@@ -69,6 +69,8 @@ def test_only_protected_contract_and_prompt_paths_are_owed_in_full(tmp_path):
     owed = {row["path"]: row["disposition"] for row in rows}
     assert owed == {
         "ouroboros/safety.py": "modified",
+        "ouroboros/safety_gates.py": "family",
+        "ouroboros/secret_masking.py": "family",
         "prompts/SYSTEM.md": "modified",
         "ouroboros/contracts/tool_abi.py": "added",
     }
@@ -297,8 +299,12 @@ def test_the_brief_states_the_manifest_is_a_minimum(tmp_path):
 @pytest.mark.parametrize("raw,extent", [(b"a = 1\n", "6 bytes"), (b"a = 1\r\n", "7 bytes")])
 def test_the_touched_manifest_carries_dispositions_and_candidate_sizes(tmp_path, raw, extent):
     repo = _repo(tmp_path)
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True)
     (repo / "keep.py").write_bytes(raw)
-    rows = touched_manifest(repo, [("M", "keep.py"), ("D", "gone.py"), ("M", "keep.py")])
+    _commit(repo)
+    tree = staged_tree_identity(repo)
+    (repo / "keep.py").write_bytes(b"not the staged blob and not the same byte size\n")
+    rows = touched_manifest(repo, [("M", "keep.py"), ("D", "gone.py"), ("M", "keep.py")], tree_sha=tree)
     assert rows == [
         {"path": "gone.py", "disposition": "deleted", "extent": "not in the candidate tree"},
         {"path": "keep.py", "disposition": "modified", "extent": extent},

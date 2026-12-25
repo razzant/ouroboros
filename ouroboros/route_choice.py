@@ -5,9 +5,9 @@ choice, and that a role's binding is a reference, not a value frozen when the tu
 leaf answers both; it holds no model call and no checkpoint store of its own.
 
 Live view. ``ROUTE_SETTING_KEYS`` (the role model slots, the web search Source its Model belongs to,
-their local flags, accounts, windows, processing preferences, the OpenRouter routing preset and every
-provider credential key) are read from the settings document as it is NOW, never from the task's entry
-snapshot: a saved Main reaches work that follows Main on its next call, and a cleared or disabled key
+their local flags, accounts, windows, processing preferences, the OpenRouter routing preset, the owner's
+manual tariffs and every provider credential key) are read from the settings document as it is NOW, never from the
+task's entry snapshot: a saved Main reaches work that follows Main on its next call, and a cleared or disabled key
 stops every task's next send. The read has ``skill_settings()`` semantics (the full effective loader over
 ``skill_environ()``: an operator's own variable still stands in for a key the document leaves
 unset; this process tree's own mirrored values never do, so a key the owner cleared cannot come
@@ -66,10 +66,9 @@ import threading
 from typing import Any, Callable, Mapping, Optional, Tuple
 
 from ouroboros import provider_models
-from ouroboros.model_slots import (
-    MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS,
-    PROCESSING_PREFERENCE_KEY,
-)
+from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY,
+                                   MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS,
+                                   model_role_local_key)
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS, settings_env_keys
 from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, runtime_setting
 
@@ -89,8 +88,9 @@ ROLE_LABELS = {"main": "Main", "light": "Light", "safety": "Supervisor", "vision
 ROUTE_CREDENTIAL_SETTING_KEYS: frozenset = frozenset(provider_models.ROUTE_CREDENTIAL_SETTING_KEYS)  # the kind table's
 ROUTE_SETTING_KEYS: frozenset = frozenset({
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
-    MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCE_KEY,
+    MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,
+    "OUROBOROS_MANUAL_PRICING",  # the owner's tariff a call pins as it is built: a cleared table prices no next send
     # Where a new agent session runs: read as the document is now, so a choice reaches the next start (remote_placement).
     "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER", "OUROBOROS_ENGINE_TRUST",
     "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_ENGINE_SCOPES",  # remote recipients and consent for the next send
@@ -120,12 +120,13 @@ def _document_stamp() -> tuple:
     return (str(path), found.st_dev, found.st_ino, found.st_mtime_ns, found.st_size)
 
 
-def _read_source() -> Mapping:
-    """The environment a read lets stand in: the task's own, else this process's."""
-    from ouroboros.settings_integrity import _TASK_SETTINGS
+def _route_input_signature() -> tuple:
+    """The task's launch evidence, else one process projection including the inputs underneath it."""
+    from ouroboros.settings_integrity import _TASK_SETTINGS, process_shadows
 
     snapshot = _TASK_SETTINGS.get()
-    return os.environ if snapshot is None else snapshot.environ
+    env, inputs = (os.environ, process_shadows()) if snapshot is None else (snapshot.environ, snapshot.launch_shadows)
+    return tuple((env.get(key), inputs.get(key)) for key in _SIGNATURE_KEYS)
 
 
 def _project(effective: dict) -> dict:
@@ -167,9 +168,7 @@ def _route_view_reading() -> Tuple[Optional[Tuple[dict, dict]], tuple]:
     from ouroboros import config
     from ouroboros.settings_integrity import read_settings_json_verified
 
-    source = _read_source()
-    signature = tuple(source.get(key) for key in _SIGNATURE_KEYS)
-    stamp = _document_stamp()
+    stamp, signature = _document_stamp(), _route_input_signature()
     for _ in range(3):  # a save landing mid-read is a moment, not a steady state: bound the cold retries
         if stamp[1] is None:
             return _ABSENT, stamp
@@ -186,12 +185,11 @@ def _route_view_reading() -> Tuple[Optional[Tuple[dict, dict]], tuple]:
                 effective, projection = route_view(lambda: config.load_settings_lock_held(_settings_lock_held=False))
             except Exception:
                 return None, stamp
-            if _document_stamp() == stamp:
+            if _document_stamp() == stamp and _route_input_signature() == signature:
                 _VIEW = (stamp, signature, effective, projection)
                 return (effective, projection), stamp
-            # a save landed during the cold read: read again against the document the stamp now names
-        stamp = _document_stamp()
-    return None, stamp  # repeated churn: the existing unreadable answer, never memoised, never an unproven pair
+        stamp, signature = _document_stamp(), _route_input_signature()
+    return None, stamp  # repeated churn: never memoise an unproven pair
 
 
 def route_settings_view() -> Optional[Tuple[dict, dict]]:
@@ -333,21 +331,21 @@ def witnessed_settings_snapshot() -> Optional[tuple]:
 
 
 @contextlib.contextmanager
-def live_route_scope():
-    """One reading of the live route view and its operator environment, held for every route read inside the scope.
+def live_route_scope(*, read_only_settings: Mapping | None = None):
+    """Keep a naming call's slot, target and dispatch witness on one reading (even if unreadable).
 
-    A naming call chooses its model, its lane and its connection together: the scope keeps the view and the
-    environment fallback that ``live_reader`` captured, so ``resolve_target`` and the dispatch-account witness read
-    the same configuration the slot was chosen from. An unreadable view (``None``) pins like any other, so a repair
-    landing mid-scope never swaps the configuration under the slot. The witness is the document stamp of that same
-    reading (``witnessed_settings_snapshot``), never a second stat taken after it, so the revision a dispatch account
-    names belongs to the document the key came from. A nested scope reuses the outer reading rather than taking a
-    second one. Outside the scope the live view is read as usual; a save that lands before the send is caught by the
-    dispatch seam's own connection check, never by sending a stale target."""
+    Nested live scopes reuse that reading, including its environment fallback and same-read document stamp;
+    dispatch still checks the connection. A read-only projection can instead bind its own effective settings,
+    replacing any outer view for its duration without a witnessed dispatch revision.
+    """
     from ouroboros.settings_integrity import SETTINGS_ENV_LOCK
 
     held = _PINNED_SNAPSHOT.get()
-    if held is not _UNPINNED:
+    if read_only_settings is not None:
+        effective = dict(read_only_settings)
+        environ = _project(effective)
+        view, snapshot = (effective, environ), None
+    elif held is not _UNPINNED:
         view, environ, snapshot = _PINNED_VIEW.get(), _PINNED_ENV.get(), held
     else:
         view, stamp = _route_view_reading()
@@ -389,8 +387,8 @@ def model_role_slot_override(task_metadata: Mapping, read: Callable[[str], Any] 
     if role == "safety" and not str(read(key) or "").strip():
         role, key = "light", MODEL_ROLE_SETTINGS["light"]  # the Supervisor has no box: an empty slot checks on Light's route
     model = str(read(key) or "").strip()
-    box = f"USE_LOCAL_{role.upper()}"
-    if box not in SETTINGS_DEFAULTS:  # Vision, the Supervisor's own slot and the helper roles: the label is their lane
+    box = model_role_local_key(role)
+    if not box:  # Vision, the Supervisor's own slot and the helper roles: the label is their lane
         return (model.removesuffix(" (local)"), model.endswith(" (local)")) if model else None
     use_local = box_checked(read(box), typed=_typed(read))
     if not model:
@@ -712,9 +710,13 @@ def _cognition(metadata: Mapping) -> Tuple[dict, str]:
 
 
 def opening_role(ctx: Any) -> str:
-    """The role a turn opened on when it carried no model of its own: a nanny of a following parent follows
+    """The role a turn opened on when it carried no model of its own: an explicit follow Main
+    carrier follows Main without overwriting ``model_role``; a nanny of a following parent follows
     that parent's role; a role-named task (a consciousness wake) its slot; everything else Main."""
     metadata = _metadata(ctx)
+    lead = lead_snapshot(metadata.get(LEAD_KEY))
+    if lead and lead.get("source") == "main":
+        return "main"
     cognitive, kind = _cognition(metadata)
     if kind == "agent_session" and cognitive.get("follows_role"):
         return str(cognitive["follows_role"])
@@ -768,6 +770,9 @@ def bind_task_route(ctx: Any, task_metadata: Mapping, *, presence: bool, admissi
     delegated = str(task_metadata.get("delegation_role") or "").lower() == "subagent"
     cognitive, kind = _cognition(task_metadata)
     if not delegated:
+        lead = lead_snapshot(task_metadata.get(LEAD_KEY))
+        if lead and lead.get("source") == "main":
+            return
         carrier = task_lead(task_metadata)
         if carrier:
             ctx.task_model_override, ctx.task_use_local_override = carrier["model"], carrier["use_local"]
@@ -811,17 +816,116 @@ def round_route(ctx: Any, llm: Any, acting: Tuple[str, bool]) -> Optional[Tuple[
 
 #: A refused call's wait yields with this reason when the role its turn follows moved (``following_moved``).
 ROUTE_MOVED_WAKE = "route_moved"
+#: A waiting API call retries its own model when its saved connection changed or became usable again.
+CONNECTION_UPDATED_WAKE = "connection_updated"
+_HELPER_SLOT_ROLES = frozenset(role for role in MODEL_ROLE_SETTINGS if role not in ("main", "fallback"))
 
 
-def following_moved(ctx: Any) -> bool:
-    """Whether the role this turn follows is bound elsewhere now than where it acts: ``round_route``'s test, read
-    only. A refused call's resource wait yields to such a move (a Settings save of Main, the Remote switch) so the
-    next round's handover moves the turn (``owner_model.waiting_wake``)."""
+def api_connection_watch_state(model: str, use_local: bool) -> Optional[Tuple[str, bool]]:
+    """``(revision_or_empty, usable_now)`` for an API route; ``None`` for local or subscription routes."""
+    if use_local or not str(model or "").strip():
+        return None
+    from ouroboros.provider_connections import (
+        CONNECTIONS_KEY, api_connection_for_model, connection_configured, connection_rows, live_connection_account,
+    )
+    from ouroboros.provider_models import parse_model_route
+
+    if not api_connection_for_model(model, False):
+        return None
+    route = parse_model_route(model, use_local=False)
+    read = lambda key, default="": (val if (val := _runtime(key)) is not None else default)
+    return (live_connection_account(model), connection_configured(route, read, connection_rows(_runtime(CONNECTIONS_KEY))))
+
+
+def _slot_role_binding(role: str) -> Tuple[str, bool, str]:
+    from ouroboros.model_slots import route_binding, safety_route
+    if role == "safety":
+        with live_route_scope():
+            return route_binding(*safety_route(), role)
+    return route_binding(*following_route(role), role)
+
+
+def _helper_role_follows_settings(waiter: Any, role: str) -> bool:
+    if role not in _HELPER_SLOT_ROLES or role in (getattr(waiter, "overrides", None) or {}):
+        return False
+    from ouroboros.deployment_policy import managed_model_roles
+    return role not in managed_model_roles()
+
+
+def _fallback_watch_state() -> tuple:
+    from ouroboros.model_slots import parse_fallback_chain, route_binding
+
+    local = _local_flag("USE_LOCAL_FALLBACK")
+    return tuple((route_binding(model, local, f"fallback:{i}"), api_connection_watch_state(model, local))
+                 for i, model in enumerate(parse_fallback_chain()))
+
+
+local_flag = _local_flag
+
+
+def primary_wait_holds(ctx: Any, role: str) -> bool:
+    """The chosen primary's slot owns the hold, not a configured alternative it let try."""
+    return bool(getattr(ctx, "route_wait_on_primary", False) and role
+                and role == (getattr(ctx, "primary_route", None) or {}).get("role"))
+
+
+def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
+                     round_wake: bool = False, after_fallback_walk: bool = False, refused: Any = None) -> dict[str, Any]:
+    """Watch edits from wait entry, from the Safety slot selected before dispatch, or from the saved key the
+    ``refused`` send proved it used (``provider_connections.refused_dispatch_account``)."""
+    from ouroboros.model_slots import SAFETY_SLOT_WATCH
+    from ouroboros.provider_connections import refused_dispatch_account
+    ctx = getattr(waiter, "tool_context", None)
+    slot_entry = None
+    if round_wake:
+        if followed := follows(getattr(ctx, "route_choice", None)):
+            slot_entry = (followed, _slot_role_binding(followed))
+    elif _helper_role_follows_settings(waiter, role):
+        watch = SAFETY_SLOT_WATCH.get() if role == "safety" else None
+        slot_entry = (role, watch.binding if watch else _slot_role_binding(role))
+    watch_fb = round_wake and (after_fallback_walk or not (getattr(ctx, "exact_model_route", False) or primary_wait_holds(ctx, role)))
+    connection = api_connection_watch_state(model, bool(use_local))
+    if connection is not None and (account := refused_dispatch_account(refused, model, bool(use_local))):
+        connection = (account, connection[1])
+    return {"model": str(model or ""), "use_local": bool(use_local), "round_wake": bool(round_wake),
+            "slot_entry": slot_entry, "fallback_entry": _fallback_watch_state() if watch_fb else None,
+            "connection_entry": connection}
+
+
+def wait_watch_change(waiter: Any, state: Mapping[str, Any], *, ignored_slot: tuple = ()) -> Tuple[str, Any]:
+    """Observe a moved slot or key; ignore only the binding and fallback connection observed by its own save."""
+    if (slot_entry := state.get("slot_entry")) is not None:
+        watched_role, entry_binding = slot_entry
+        round_wake, ctx = state.get("round_wake"), getattr(waiter, "tool_context", None)
+        eligible = (follows(getattr(ctx, "route_choice", None)) == watched_role if round_wake
+                    else _helper_role_follows_settings(waiter, watched_role))
+        if eligible and (watched_role, *(current := _slot_role_binding(watched_role))) != ignored_slot[:4]:
+            if current != entry_binding or (round_wake and following_moved(ctx, current[:2])):
+                return ROUTE_MOVED_WAKE, None if round_wake else current
+    if (entry := state.get("fallback_entry")) is not None:
+        current_fb = _fallback_watch_state()
+        if len(current_fb) != len(entry) or any(
+                now != old and not (len(ignored_slot) == 5 and now[0] != old[0] and (f"fallback:{i}", *now[0]) == ignored_slot[:4]
+                                    and (now[1] == ignored_slot[4]
+                                         or (now[1] is not None and ignored_slot[4] == ("", now[1][1]))))
+                for i, (now, old) in enumerate(zip(current_fb, entry))):
+            return ROUTE_MOVED_WAKE, None
+    if (conn_entry := state.get("connection_entry")) is not None:
+        conn_now = api_connection_watch_state(str(state.get("model") or ""), bool(state.get("use_local")))
+        if conn_now is not None and ((conn_now[0] and conn_now[0] != conn_entry[0]) or (not conn_entry[1] and conn_now[1])):
+            return CONNECTION_UPDATED_WAKE, None
+    return "", None
+
+
+def following_moved(ctx: Any, current: Tuple[str, bool] | None = None) -> bool:
+    """Read-only ``round_route`` test, including a Settings move made before the wait took its baseline."""
     role = follows(getattr(ctx, "route_choice", None))
     if not role:
         return False
     acting = (str(getattr(ctx, "active_model", "") or ""), bool(getattr(ctx, "active_use_local", False)))
-    return following_route(role) not in (acting, tuple(getattr(ctx, "_route_binding", None) or acting))
+    bound = tuple(getattr(ctx, "_route_binding", None) or acting)
+    # With no acting or previously bound model, the wait-entry snapshot is the only baseline.
+    return bool(acting[0] or bound[0]) and (current or following_route(role)) not in (acting, bound)
 
 
 def note_settings_change(ctx: Any, previous: str, current: str, role: str) -> None:

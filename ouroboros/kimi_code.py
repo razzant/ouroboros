@@ -1,0 +1,211 @@
+"""Kimi Code's documented membership API, selected by a named connection's explicit profile.
+
+Kimi's Hermes guide (https://www.kimi.com/code/docs/en/third-party-tools/hermes.html,
+read 2026-12-09, docs only) names the Chat Completions endpoint and low/high/max
+effort values; K3.1 Pro requires thinking. Its Community Guidelines require honest
+client identity. Recheck against the first live tool exchange, especially empty
+reasoning echo and schema dialect; no compatibility with the paid token API is implied.
+"""
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from urllib.parse import unquote
+
+PROFILE = "kimi-code"
+BASE_URL = "https://api.kimi.ai/coding/v1"
+ECHO_OWNER_KEY = "_kimi_echo_owner"
+
+
+def kimi_code_address(value: object) -> str:
+    """Only the documented membership endpoint, with no host or path aliases."""
+    return BASE_URL if isinstance(value, str) and value.strip() == BASE_URL else ""
+
+
+def is_kimi_code(target: dict | None) -> bool:
+    return bool(target and target.get("provider") == "openai-compatible" and target.get("profile") == PROFILE)
+
+
+def metadata_cache_key(route_fp: str, target: dict | None, model: str) -> str:
+    """Private key for learned plan limits. Public route ids and owner assertions keep their own scope."""
+    if not is_kimi_code(target):
+        return route_fp
+    from ouroboros.context_window import bound_target_scope
+
+    return f"{PROFILE}:{bound_target_scope(target, model)}:{route_fp}"
+
+
+def _echo_owner(target: dict) -> list[str]:
+    from ouroboros.context_window import bound_target_scope
+    from ouroboros.llm_routing import target_connection_identity
+
+    # Only a Kimi membership target on the remote lane can produce this witness. The connection identity names no
+    # key: an operator's key replaced under the same name, with no saved revision or document change to show it, is
+    # told apart by the private digest learned limits already use (``bound_target_scope``), never by the key itself.
+    model = str(target["resolved_model"])
+    return [*target_connection_identity(target), model, bound_target_scope(target, model)]
+
+
+def stamp_reasoning_echo(message: dict, target: dict) -> dict:
+    """Stamp only the physical reply, never a replayed or provider-supplied identity."""
+    message.pop(ECHO_OWNER_KEY, None)
+    if is_kimi_code(target) and message.get("reasoning_content"):
+        message[ECHO_OWNER_KEY] = _echo_owner(target)
+    return message
+
+
+def project_reasoning_echo(messages: list[dict], target: dict) -> list[dict]:
+    """One send-copy check, independent of which path rebuilt the history."""
+    owner = _echo_owner(target) if is_kimi_code(target) else None
+    result = []
+    for row in messages:
+        if ECHO_OWNER_KEY in row or (owner is not None and row.get("role") == "assistant"):
+            row = dict(row)
+            source = row.pop(ECHO_OWNER_KEY, None)
+            if owner is None or row.get("role") != "assistant":
+                row.pop("reasoning_content", None)
+            elif source != owner or not isinstance(row.get("reasoning_content"), str):
+                row["reasoning_content"] = ""
+        result.append(row)
+    return result
+
+
+def auth_hint(status: int) -> str:
+    return ("Invalid key. Check for an expired or revoked membership key in Kimi Code Console. "
+            "Kimi Open Platform keys cannot be used here."
+            if status == 401 else "Access denied. Check whether your Kimi Code plan includes the chosen model or feature.")
+
+
+# https://www.kimi.com/code/docs/en/kimi-code/error-reference.html (read 2026-12-10; docs only).
+# This endpoint documents message matching, not machine codes. Match the current error.message
+# at its opening, not quoted or sibling diagnostics. Recheck on the first live exchange.
+_USAGE_WINDOWS = ("you've reached your 5-hour usage limit", "you've reached your weekly (7-day) usage limit",
+                  "you've reached your monthly usage limit for this billing cycle")
+_CREDIT_LIMITS = ("your credit balance is insufficient", "your organization's extra usage balance has run out",
+                  "you've reached the extra usage limit set for your account by your organization")
+_MEMBERSHIP_LOOKUP = "we're unable to verify your membership benefits at this time"
+
+
+def refusal(status: int | None, answer) -> tuple[str, str, str]:
+    """Classify this profile's current response, never a quoted upstream history item."""
+    if status == 401:
+        return "auth_error", "", auth_hint(401)
+    error = answer.objects[0] if answer.objects else None  # provider_answer unwraps the received error object
+    text, speaker = (error.message, error.speaker) if error else ("", "")
+    opening = text.casefold()
+    if status == 403:
+        if opening.startswith(_MEMBERSHIP_LOOKUP):
+            return "provider_transient", speaker, text
+        return "auth_error", speaker, text or auth_hint(403)
+    if status == 429:
+        if opening.startswith(_USAGE_WINDOWS):
+            return "subscription_window_exhausted", speaker, text
+        if opening.startswith(_CREDIT_LIMITS):
+            return "quota_exhausted", speaker, text
+    return "", "", ""
+
+
+def mark_attempt(exc: Exception, target: dict) -> None:
+    if not is_kimi_code(target):
+        return
+    from ouroboros._usage_response import provider_answer
+
+    status = getattr(exc, "status_code", None)
+    if status in {401, 403, 429} and (fact := refusal(status, provider_answer(exc)))[0]:
+        exc.kimi_code_refusal = fact  # type: ignore[attr-defined]
+
+
+def tool_schemas(tools: list[dict]) -> list[dict]:
+    """Project the four offline-observed MFJS refusals on a copy; anything else is sent as written (an unknown
+    shape is the provider's to refuse) and runtime validation still uses the original."""
+    result = deepcopy(tools)
+    for tool in result:
+        parameters = tool.get("function", {}).get("parameters")
+        _schema(parameters, (), _pointer_targets(parameters))
+    return result
+
+
+_NAMED_SCHEMAS = ("properties", "patternProperties", "dependentSchemas", "$defs", "definitions", "dependencies")
+_SCHEMAS = ("items", "additionalItems", "additionalProperties", "unevaluatedItems", "unevaluatedProperties",
+            "contains", "propertyNames", "not", "if", "then", "else", "anyOf", "allOf", "oneOf", "prefixItems",
+            "contentSchema")
+
+
+def _schema_children(node: dict):
+    """Each subschema with its JSON-pointer segments below ``node``."""
+    for keyword in _NAMED_SCHEMAS:
+        if isinstance(children := node.get(keyword), dict):
+            for name, child in children.items():
+                yield (keyword, name), child
+    for keyword in _SCHEMAS:
+        child = node.get(keyword)
+        if isinstance(child, list):  # Includes tuple-form items in older drafts.
+            for index, branch in enumerate(child):
+                yield (keyword, str(index)), branch
+        elif isinstance(child, dict):
+            yield (keyword,), child
+
+
+def _pointer_targets(node: object, at: tuple = (), embedded: bool = False) -> set[tuple] | None:
+    """The document paths local ``$ref`` and ``$dynamicRef`` pointers reach; ``None`` if a pointer starts elsewhere
+    (another document or an embedded resource), which this projection does not place. An anchor is not a path."""
+    if not isinstance(node, dict):
+        return set()
+    resource = node.get("$id", node.get("id"))
+    embedded = embedded or bool(at) and isinstance(resource, str) and not resource.startswith("#")
+    targets = set()
+    for keyword in ("$ref", "$dynamicRef"):  # A JSON-pointer fragment makes $dynamicRef resolve as $ref does.
+        ref = node.get(keyword)
+        uri, mark, fragment = ref.partition("#") if isinstance(ref, str) else ("", "", "")
+        pointer = unquote(fragment)  # RFC 6901 section 6: decode the fragment, then split, then unescape once.
+        if not mark or not pointer.startswith("/"):
+            continue
+        if uri or embedded:
+            return None
+        targets.add(tuple(part.replace("~1", "/").replace("~0", "~") for part in pointer.split("/")[1:]))
+    for segments, child in _schema_children(node):
+        if (inner := _pointer_targets(child, at + segments, embedded)) is None:
+            return None
+        targets |= inner
+    return targets
+
+
+_TUPLE_KEYS = ("prefixItems", "items", "additionalItems", "minItems", "maxItems")
+
+
+def _schema(node: object, at: tuple = (), pointed: set[tuple] | None = frozenset()) -> None:
+    """Fold the observed shapes of ``node`` (at ``at``); a nullable array whose tuple keywords a local pointer
+    reaches, or any in a schema whose pointers are not all placed (``pointed`` None), stays as written."""
+    if not isinstance(node, dict):
+        return
+    types = node.get("type")
+    if isinstance(types, list):
+        if "default" in node:
+            _describe(node, f"Default: {json.dumps(node.pop('default'), ensure_ascii=False)}.")
+        moved = {at + (key,) for key in _TUPLE_KEYS}
+        if "array" in types and "items" in node and pointed is not None and not any(
+                target[:len(at) + 1] in moved for target in pointed):
+            node.pop("type")
+            # A tuple's keywords read each other in one schema object (2020-12 prefixItems with items, Draft 7's
+            # items list with additionalItems): they move to the array branch together, never split across it.
+            array_only = {key: node.pop(key) for key in _TUPLE_KEYS if key in node}
+            branches = [{"type": kind, **(array_only if kind == "array" else {})} for kind in types]
+            if "anyOf" in node:  # Preserve the independent union rather than overwriting it.
+                node.setdefault("allOf", []).append({"anyOf": branches})
+            else:
+                node["anyOf"] = branches
+    if "exclusiveMinimum" in node:
+        exclusive = node["exclusiveMinimum"]
+        floor = node.get("minimum") if exclusive is True else exclusive
+        if exclusive is False or isinstance(floor, (int, float)) and not isinstance(floor, bool):
+            node.pop("exclusiveMinimum")  # Draft 4's true modifies minimum; false changes nothing.
+            if exclusive is not False:
+                _describe(node, f"Value must be greater than {floor}.")
+    if node.pop("uniqueItems", None) is True:
+        _describe(node, "Items must be unique.")
+    for segments, child in _schema_children(node):
+        _schema(child, at + segments, pointed)
+
+
+def _describe(node: dict, note: str) -> None:
+    node["description"] = f"{node.get('description', '')} {note}".strip()

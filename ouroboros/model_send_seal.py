@@ -115,7 +115,12 @@ def build_model_send_seal(
     }
 
 
-EXPOSURE_ATOMS_BASIS = "source_atoms_v1_pre_redaction"
+PHYSICAL_EXPOSURE_VERSION = 5  # receipt-bearing prose requires the same ordered visible proof as an exchange
+
+# V2 declares the row basis at preparation. V1 was also written for native
+# sends; its atoms alone cannot identify the prepared representation.
+EXPOSURE_ATOMS_BASIS = "source_atoms_v2_pre_redaction"
+_LEGACY_EXPOSURE_ATOMS_BASIS = "source_atoms_v1_pre_redaction"
 
 
 def _exposure_atoms_manifest(candidate: Dict[str, Any]) -> Dict[str, Any]:
@@ -135,6 +140,226 @@ def _exposure_atoms_manifest(candidate: Dict[str, Any]) -> Dict[str, Any]:
     if not atoms:
         return {}
     return {"exposure_atoms": atoms, "exposure_atoms_basis": EXPOSURE_ATOMS_BASIS}
+
+
+def counted_wire_exposure(candidate, *, responses_spans=None):
+    """The seal's facts of one counted wire: its atoms and, in its own form, its ordered exchanges."""
+    from ouroboros.context_source_view import _ORDERED_TOOL_KEY, exchange_form, ordered_wire_exchanges
+
+    facts = {"exposure_atoms_basis": EXPOSURE_ATOMS_BASIS, **_exposure_atoms_manifest(candidate)}
+    if facts.get("exposure_atoms"):
+        facts[_ORDERED_TOOL_KEY] = {"form": exchange_form(candidate),
+                                    "counts": ordered_wire_exchanges(candidate, responses_spans=responses_spans)}
+    return facts
+
+
+def _take_ordered_group(units, ordered, native_known):
+    """Each indistinguishable source consumes its own span, or the whole group stays raw. The flat copy of a reply that
+    showed more is claimed, so no identical source borrows it, and proves nothing."""
+    from collections import Counter
+
+    taken, matched = Counter(), []
+    for unit, keys, whole, replay in sorted(units, key=lambda member: member[0] is None):  # an active twin takes last
+        key, exact = next(((key, exact) for key, exact in keys if ordered.get(key, 0) > taken[key]), (None, False))
+        if key is None:
+            return ()
+        taken[key] += 1
+        if unit is not None and (exact or whole):
+            ref = {"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256}
+            if replay is not None and not exact:
+                ref["replay_field"] = "omitted" if native_known else "unknown"
+            matched.append((unit.start, ref))
+    ordered.subtract(taken)
+    return matched
+
+
+def prove_shown_units(messages: list, atoms, carriers: dict, *, ordered=None, native_known=True) -> tuple:
+    """Match complete shown units. A real send proves every assistant unit by ``ordered``, its whole turns in its own
+    form (``counted_wire_exposure``), so no row borrows another's words; host rows, and every row of the live reader,
+    which has no order, count their parts. An active native exchange is no unit, yet its copy may be the one sent: as a
+    member it claims a copy beside its identical units, and is never proven."""
+    from collections import Counter
+
+    from ouroboros.anthropic_native_custody import native_tool_unit_active
+    from ouroboros.context_compaction import UNENCODABLE_SOURCE_ATOM, _source_atoms, context_units
+    from ouroboros.context_renewal import _protocol_spans
+    from ouroboros.context_source_view import exchange_digest, native_exposure, ordered_source_exchanges
+    from ouroboros.llm_messages import DISPLAY_KEY, shown_content
+
+    remaining: Counter = Counter({str(key): int(count) for key, count in dict(atoms).items()})
+    groups: Dict[tuple, list] = {}
+    spans = Counter((ordered or {}).get("counts") or {})
+
+    def member(unit, rows, fields):
+        first = rows[0]
+        whole, _, replay = native_exposure(first)
+        require_order = ordered is not None and first.get("role") == "assistant"
+        source, counted_fields, keys = rows, fields, []
+        if require_order:
+            keys = ordered_source_exchanges(rows, form=ordered.get("form"), native=replay)
+            if DISPLAY_KEY in first:
+                _source_atoms([first], canonical=True, fields=fields)
+                source, counted_fields = [{**first, "content": shown_content(first)}, *rows[1:]], Counter()
+        unit_atoms = _source_atoms(source, canonical=True, fields=counted_fields)
+        return (require_order, tuple(sorted(unit_atoms.items()))), (unit, keys, whole, replay)
+
+    units = context_units(messages, scope="dialogue")
+    covered = {index for unit in units for index in range(unit.start, unit.end + 1)}
+    for unit in units:
+        group, entry = member(unit, messages[unit.start:unit.end + 1], carriers.setdefault(unit.unit_id, Counter()))
+        groups.setdefault(group, []).append(entry)
+    active = {}
+    for start, end in _protocol_spans(messages).items():
+        if start in covered or end == start:
+            continue
+        try:
+            # The episode, not adjacency, binds its result IDs. Intervening dialogue or an image remains its own row;
+            # the protected exchange can only reserve a competing copy, never prove itself or that intervening row.
+            rows = [messages[start], *(r for r in messages[start + 1:end + 1] if r.get("role") == "tool")]
+            if exchange_digest(rows, canonical=True) is not None and native_tool_unit_active(messages, start, end):
+                group, entry = member(None, rows, Counter())
+                active.setdefault(group, []).append(entry)
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+            continue  # a span no reader can encode is no twin of an encodable unit
+    for group, entries in active.items():
+        if group not in groups:  # only an identical unit can borrow its copy
+            continue
+        claimed = {key for _, keys, _, _ in groups[group] for key, _ in keys}
+        # On an ordered lane only a span with a competing key can take a unit's copy.
+        groups[group].extend(entry for entry in entries if not group[0] or claimed & {key for key, _ in entry[1]})
+    demand, owners = Counter(), Counter()
+    for members in groups.values():
+        claims = Counter(key for _, keys, _, _ in members for key in {k for k, _ in keys})
+        demand.update(claims)
+        owners.update(claims.keys())
+    for key in spans.keys() & demand.keys():
+        if owners[key] > 1 and spans[key] < demand[key]:
+            del spans[key]  # competition across groups; each group checks its own multiplicity atomically
+    exposed = []
+    for (require_order, shown), units in groups.items():
+        if any(key == UNENCODABLE_SOURCE_ATOM for key, _ in shown):
+            continue
+        if require_order:
+            exposed.extend(_take_ordered_group(units, spans, native_known))
+            continue
+        copies = min((remaining[key] // count for key, count in shown), default=0)
+        remaining.subtract({key: count * min(copies, len(units)) for key, count in shown})
+        if copies >= len(units):
+            exposed.extend((unit.start, {"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256})
+                           for unit, _, whole, _ in units if unit is not None and whole)
+    return tuple(ref for _, ref in sorted(exposed, key=lambda entry: entry[0]))
+
+
+def replay_field_exposure(messages: list, atoms, *, known: bool = True, ordered=None, native_known=True) -> tuple:
+    """Units this send proved, each naming a prior turn's route-only part it did not plainly replay.
+
+    Such a part never proves or withholds a unit; a shown unit's one ``replay_field`` is ``omitted`` (a part
+    absent from this send), ``unbound`` (an identical part of another assistant row, a unit or not, leaves the sent
+    copy bound to no one row) or ``unknown`` (this record did not count such parts in the current representation).
+    Values stay hashes; no reasoning text is read back."""
+    from collections import Counter
+
+    from ouroboros.context_compaction import UNENCODABLE_SOURCE_ATOM, _source_atoms
+
+    carriers: Dict[str, Counter] = {}
+    exposed = prove_shown_units(messages, atoms, carriers, ordered=ordered, native_known=native_known)
+    total: Counter = Counter()
+    for row in messages:
+        if isinstance(row, dict) and row.get("role") == "assistant":
+            _source_atoms([row], canonical=True, fields=total)
+
+    def state(fields):
+        if not known or UNENCODABLE_SOURCE_ATOM in fields:
+            return "unknown"
+        sent = [int(atoms.get(key, 0)) for key in fields]
+        if any(0 < count < total[key] for key, count in zip(fields, sent)):
+            return "unbound"
+        return "omitted" if 0 in sent else None
+
+    return tuple({**ref, "replay_field": field} if (fields := carriers[ref["unit_id"]]) and (field := state(fields))
+                 else ref for ref in exposed)
+
+
+def _manifest_context_exposure(drive_root, manifest, *, task_id: str, messages: list):
+    """Prove complete units from this attempt's identities or its own retained projection."""
+    from ouroboros.context_compaction import _source_atoms, physical_message_rows
+    from ouroboros.context_source_view import _ORDERED_TOOL_KEY, exchange_form, ordered_wire_exchanges
+    from ouroboros.llm_anthropic import (ANTHROPIC_EXPOSURE_BASIS, anthropic_exposed_units,
+                                        anthropic_wire_exposure, anthropic_wire_shape)
+    from ouroboros.observability import read_blob_ref
+
+    basis = manifest.get("exposure_atoms_basis")
+    if basis == ANTHROPIC_EXPOSURE_BASIS:
+        blocks = manifest.get("exposure_anthropic_blocks")
+        return basis, anthropic_exposed_units(messages, blocks) if isinstance(blocks, list) else ()
+    if basis not in (None, EXPOSURE_ATOMS_BASIS, _LEGACY_EXPOSURE_ATOMS_BASIS):
+        return None
+    atoms, ordered = manifest.get("exposure_atoms"), manifest.get(_ORDERED_TOOL_KEY)
+    if basis == EXPOSURE_ATOMS_BASIS and isinstance(atoms, dict) and atoms and isinstance(ordered, dict):
+        return basis, replay_field_exposure(messages, atoms, ordered=ordered)
+
+    payload_ref = manifest.get("redacted_projection_ref")
+    if not payload_ref and manifest.get("full_payload_redacted") is not False:
+        payload_ref = manifest.get("full_payload_ref")
+    if not payload_ref:
+        return (basis, replay_field_exposure(messages, atoms, ordered={})) if isinstance(atoms, dict) and atoms else None
+    payload = read_blob_ref(drive_root, payload_ref, task_id=task_id)
+    physical = physical_message_rows(payload)
+    if physical is None:
+        return None
+    rules = (manifest.get("redaction") or {}).get("rules", ())
+    exclusions = (manifest.get("model_send_seal") or {}).get("exclusions", ())
+    paths = tuple(row["path"] for row in (*rules, *exclusions) if isinstance(row.get("path"), str))
+    if anthropic_wire_shape(payload):
+        blocks = anthropic_wire_exposure(physical, excluded_paths=paths)
+        return "redacted_projection", anthropic_exposed_units(messages, blocks or ())
+    carrier = "messages" if "messages" in payload else "input"
+    has_atoms = isinstance(atoms, dict) and bool(atoms)
+    optional_atoms = atoms if has_atoms else _source_atoms(physical)
+    # Retained projections compare only unmasked complete rows. Do not join around a masked result.
+    pattern = re.compile(r"^(?:\$\.)?" + carrier + r"\[(\d+)\](?=\.|\[|$)")
+    hidden = {int(hit[1]) for path in paths if (hit := pattern.match(path))}
+    unavailable = any(path in {"$", carrier, "$." + carrier} for path in paths)
+    ordered = {"form": exchange_form(payload), "counts": {} if unavailable else ordered_wire_exchanges(
+        {carrier: [None if i in hidden else row for i, row in enumerate(physical)]})}
+    return (basis or "prepared_atoms" if has_atoms else "redacted_projection"), replay_field_exposure(
+        messages, optional_atoms, known=basis == EXPOSURE_ATOMS_BASIS, ordered=ordered, native_known=carrier != "input")
+
+
+def read_context_exposure(drive_root, ref, *, task_id: str, messages: list):
+    from ouroboros.observability import read_call_manifest_ref
+
+    manifest = read_call_manifest_ref(drive_root, ref, task_id=task_id, call_types=("physical_llm_candidate",))
+    return _manifest_context_exposure(drive_root, manifest, task_id=task_id, messages=messages)
+
+
+def read_context_observation_exposure(ctx, messages, ref, *, source_task_id=None, answered_attempt_id=None):
+    """Read this observation's manifest within its existing context roots.
+
+    Only the frozen working-recovery consumer may supply a different task ID.
+    The manifest reader still verifies its identity and exact bytes. A fresh usable answer
+    may also confirm a child handoff from that manifest's prepared atoms; a restore may not.
+    """
+    from ouroboros.observability import read_call_manifest_ref
+
+    task_id = ctx.task_id if source_task_id is None else source_task_id
+    roots = (getattr(ctx, "budget_drive_root", None), getattr(ctx, "drive_root", None))
+    for root in dict.fromkeys(pathlib.Path(root) for root in roots if root is not None):
+        try:
+            manifest = read_call_manifest_ref(root, ref, task_id=task_id, call_types=("physical_llm_candidate",))
+            atoms = manifest.get("exposure_atoms")
+            if (source_task_id is None and answered_attempt_id and isinstance(atoms, dict) and atoms
+                    and (manifest.get("model_send_seal") or {}).get("attempt_id") == answered_attempt_id):
+                from ouroboros.child_result_handoff import observe_answered_request
+
+                observe_answered_request(ctx, atoms, attempt_id=answered_attempt_id)
+            if (proof := _manifest_context_exposure(root, manifest, task_id=task_id, messages=messages)) is not None:
+                carriers = [b["carrier_sha256"] for b in manifest.get("assembly_source_map") or () if isinstance(b, dict)
+                            and b.get("status") == "located" and isinstance(b.get("carrier_sha256"), str)]
+                return (*proof, carriers)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            log.debug("Physical context source unavailable", exc_info=True)
+    return None
 
 
 def _matched_governance_file(source: Any, path: str, content: str, carrier: str, start: int,
@@ -206,11 +431,9 @@ def persist_physical_candidate(
     the reverse reconciliation sweep enforces. ``observability.py`` keeps the
     compatibility export so existing callers use this same implementation.
 
-    ``exposure_atoms`` records the content identities (``context_compaction._source_atoms``:
-    sha256 of each call/result/text atom with its count) of the exact prepared bytes,
-    computed BEFORE redaction and custody projection. The context view's exposure check
-    reads these hashes instead of the redacted blob, so a unit whose result carries a
-    redacted secret still counts as sent; the manifest never stores the raw text.
+    Exposure identities describe the prepared candidate before redaction. An adapter's
+    optional ``exposure_facts`` declares an alternate basis; the default is counted rows.
+    These facts travel in the manifest only, not in the payload or accounting.
     """
     from ouroboros.anthropic_native_custody import physical_custody_projection
     from ouroboros.observability import persist_call
@@ -218,6 +441,12 @@ def persist_physical_candidate(
     from ouroboros.context_assembly_trace import prepared_inventory, verified_contributions, verified_layout
 
     facts = dict(candidate_facts)
+    exposure = facts.pop("exposure_facts", None)
+    if exposure is None:
+        exposure = counted_wire_exposure(candidate)
+    elif "exposure_anthropic_blocks" in exposure:
+        # Child handoff still consumes prepared content atoms, not native fold evidence.
+        exposure = {**_exposure_atoms_manifest(candidate), **exposure}
     witness = facts.pop("file_witness", None)  # only what ``_file_trace`` proves of it reaches the manifest
     bible = facts.pop("bible_witness", None)
     assembly_witnesses = facts.pop('assembly_witnesses', ())
@@ -245,7 +474,7 @@ def persist_physical_candidate(
     except Exception:
         log.debug('Prepared request inventory unavailable', exc_info=True)
         inventory = {'status': 'unavailable'}
-    lead_rule = delivered_lead_rule(candidate)
+    lead_rule = delivered_lead_rule(candidate, layout, contribution_input[6] if contribution_input else ())
     projected = physical_custody_projection(candidate)
     custody_projected = projected != candidate
     persisted = persist_call(
@@ -261,7 +490,7 @@ def persist_physical_candidate(
             "candidate_raw_digest_basis": "canonical_json_v1_pre_redaction",
             "redacted_projection_digest_basis": "observability_json_v1_post_default_redaction_cas",
             "anthropic_native_custody_projected": custody_projected,
-            **_exposure_atoms_manifest(candidate),
+            **exposure,
             **facts,
             **file_trace,
             **({'assembly_source_map': layout} if layout else {}),

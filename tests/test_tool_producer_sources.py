@@ -82,7 +82,8 @@ def test_loop_retains_parseable_source_and_annotated_review_source(tmp_path, mon
         ctx.task_metadata["parent_task_id"] = "parent"
     payload = json.dumps({"ok": False, "text": "雪" * (20000 if large else 1)}, ensure_ascii=False)
     result = extension_dispatch._extension_completion(payload, WARNING)
-    registry = SimpleNamespace(_ctx=ctx, CODE_TOOLS=frozenset(), execute_result=lambda *a: result)
+    registry = SimpleNamespace(_ctx=ctx, CODE_TOOLS=frozenset(), execute_result=lambda *a: result,
+                               get_schema_by_name=lambda _name: None)
     captured = []
     monkeypatch.setattr(execution, "persist_call", lambda *a, **k: captured.append(k["payload"]) or {})
     row = execution._execute_single_tool(

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import peer_channel_queue as delivery, peer_letters, peer_links, peer_replies, place_projection
+from ouroboros import peer_channel_queue as delivery, peer_letters, peer_link_store, peer_replies, place_projection
 from ouroboros.gateways.peer import PeerGateway, _unavailable
 from ouroboros.install_identity import acting_as
 from ouroboros.tools.peer_delegate import _message_ouroboros
@@ -106,7 +106,7 @@ def test_switch_hold_after_admission_is_reported_by_the_pass(url_pair, monkeypat
     task_id, words = "switch-after-admission", "A note that can wait"
     lid = peer_replies.message_letter_id(link, task_id, "", words)
     state, elapsed, posts = "off", 0.0, []
-    send, read_switch = PeerGateway.send_message, place_projection.switch_state
+    send, read_switch = PeerGateway.send_message, place_projection.linked_speech_switch_state
 
     def wake_after_switch(r, l):
         nonlocal state
@@ -125,7 +125,7 @@ def test_switch_hold_after_admission_is_reported_by_the_pass(url_pair, monkeypat
 
     call = _tool(url_pair, task_id=task_id)
     monkeypatch.setattr(PeerGateway, "send_message", wire)
-    monkeypatch.setattr(place_projection, "switch_state", lambda r: state if r == root else read_switch(r))
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda r: state if r == root else read_switch(r))
     with monkeypatch.context() as held:
         held.setattr(delivery, "trigger_link_flush", wake_after_switch)
         held.setattr(delivery, "time", SimpleNamespace(time=time.time, monotonic=lambda: elapsed, sleep=advance))
@@ -146,7 +146,7 @@ def test_pending_url_retry_observes_the_woken_pass_not_the_prior_hold(url_pair, 
     root, link = url_pair.root_a, url_pair.link_id
     words = "One pending note"
     call = _tool(url_pair, task_id="url-fresh-pass")
-    send, real_record = PeerGateway.send_message, peer_links.record_sending
+    send, real_record = PeerGateway.send_message, peer_link_store.record_sending
     posts, wakes = [], []
     entered, release = threading.Event(), threading.Event()
     recovering = False
@@ -162,10 +162,10 @@ def test_pending_url_retry_observes_the_woken_pass_not_the_prior_hold(url_pair, 
         if old_pass is not None:
             entered.set()
             assert release.wait(5), "the retry did not observe the sleeping pass"
-        raise peer_links.PeerLinkError("peer_links_unreadable", "cannot write the send record now", 503)
+        raise peer_link_store.PeerLinkError("peer_links_unreadable", "cannot write the send record now", 503)
 
     monkeypatch.setattr(PeerGateway, "send_message", wire)
-    monkeypatch.setattr(peer_links, "record_sending", fail_before_wire)
+    monkeypatch.setattr(peer_link_store, "record_sending", fail_before_wire)
     with monkeypatch.context() as held:
         held.setattr(delivery, "trigger_link_flush", delivery.flush_link_sync)
         first = call(words)
@@ -215,7 +215,7 @@ def test_url_retry_rearms_429_deadline_after_unreadable_switch(url_pair, monkeyp
     root, link = url_pair.root_a, url_pair.link_id
     wall, mono = time.time(), 100.0
     state, posts, sleepers = "off", [], []
-    read_switch = place_projection.switch_state
+    read_switch = place_projection.linked_speech_switch_state
 
     def wire(_self, _text, **kw):
         posts.append(kw["letter_id"])
@@ -225,7 +225,7 @@ def test_url_retry_rearms_429_deadline_after_unreadable_switch(url_pair, monkeyp
             raise err
 
     monkeypatch.setattr(PeerGateway, "send_message", wire)
-    monkeypatch.setattr(place_projection, "switch_state", lambda r: state if r == root else read_switch(r))
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda r: state if r == root else read_switch(r))
     monkeypatch.setattr(delivery, "time", SimpleNamespace(time=lambda: wall, monotonic=lambda: mono, sleep=time.sleep))
     monkeypatch.setattr(delivery, "trigger_link_flush", delivery.flush_link_sync)
     monkeypatch.setattr(delivery, "_start_flush_thread", lambda _key, _state, resume: sleepers.append(resume))
@@ -263,7 +263,7 @@ def test_switch_hold_keeps_a_channel_attempt_uncertain(tmp_path, monkeypatch):
 
     with live_channel_pair(tmp_path, monkeypatch, b_lets_a_start=False) as pair:
         root, link = pair.root_a, pair.link_id
-        read_switch = place_projection.switch_state
+        read_switch = place_projection.linked_speech_switch_state
         send, posts = PeerGateway.send_message, []
 
         def wire(self, text, **kw):
@@ -277,7 +277,7 @@ def test_switch_hold_keeps_a_channel_attempt_uncertain(tmp_path, monkeypatch):
         first = call()
         lid = first["letter_id"]
         assert first["reason"] == "channel_unconfirmed" and posts == [lid], first
-        monkeypatch.setattr(place_projection, "switch_state",
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state",
                             lambda r: "panic" if r.resolve() == root.resolve() else read_switch(r))
         again = call(retry_of=lid)
         assert (again["status"], again["reason"], again["letter_id"]) == ("queued", "panic_hold", lid), again
@@ -288,7 +288,7 @@ def test_switch_hold_keeps_a_channel_attempt_uncertain(tmp_path, monkeypatch):
 def test_switch_hold_reconciles_delivery_after_failed_local_receipt(url_pair, monkeypatch):
     root, link = url_pair.root_a, url_pair.link_id
     sender_switch, posts, receipts = "off", [], []
-    read_switch, write = place_projection.switch_state, peer_replies._record_receipt
+    read_switch, write = place_projection.linked_speech_switch_state, peer_replies._record_receipt
 
     def wire(_self, _text, **kw):
         posts.append(kw["letter_id"])
@@ -301,7 +301,7 @@ def test_switch_hold_reconciles_delivery_after_failed_local_receipt(url_pair, mo
             return False
         return write(*args, **kw)
 
-    monkeypatch.setattr(place_projection, "switch_state", lambda r: sender_switch if r == root else read_switch(r))
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda r: sender_switch if r == root else read_switch(r))
     monkeypatch.setattr(PeerGateway, "send_message", wire)
     monkeypatch.setattr(peer_replies, "_record_receipt", receipt)
     monkeypatch.setattr(delivery, "trigger_link_flush", delivery.flush_link_sync)
@@ -320,13 +320,13 @@ def test_switch_hold_does_not_mask_terminal_tool_letter(url_pair, monkeypatch, s
     root, link = url_pair.root_a, url_pair.link_id
     task_id, words = "terminal-during-switch-hold", "No further attempt"
     lid = peer_replies.message_letter_id(link, task_id, "", words)
-    read_switch = place_projection.switch_state
+    read_switch = place_projection.linked_speech_switch_state
     posts = []
     monkeypatch.setattr(PeerGateway, "send_message", lambda *a, **kw: posts.append(kw))
-    monkeypatch.setattr(place_projection, "switch_state", lambda r: "unknown" if r == root else read_switch(r))
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda r: "unknown" if r == root else read_switch(r))
     monkeypatch.setattr(delivery, "trigger_link_flush", delivery.flush_link_sync)
     with acting_as(root):
-        account = peer_links.read_registry(root)["links"][link]["peer_install_id"]
+        account = peer_link_store.read_registry(root)["links"][link]["peer_install_id"]
         origin = {"kind": "tool", "task_id": task_id}
         delivery.record_queued_message(root, link, lid, place_id=url_pair.place_a, account_id=account,
                                        text=words, reply_to="", origin=origin, approved_basis="basis",
@@ -355,11 +355,11 @@ def test_retry_observes_a_fresh_pass_in_the_same_clock_tick(url_pair, monkeypatc
     def fail_before_wire(*_a, **_kw):
         nonlocal pass_count
         pass_count += 1
-        raise peer_links.PeerLinkError("peer_links_unreadable", f"hold from pass {pass_count}", 503)
+        raise peer_link_store.PeerLinkError("peer_links_unreadable", f"hold from pass {pass_count}", 503)
 
     monkeypatch.setattr(delivery, "time", SimpleNamespace(time=time.time, monotonic=lambda: elapsed, sleep=advance))
     monkeypatch.setattr(delivery, "trigger_link_flush", delivery.flush_link_sync)
-    monkeypatch.setattr(peer_links, "record_sending", fail_before_wire)
+    monkeypatch.setattr(peer_link_store, "record_sending", fail_before_wire)
     monkeypatch.setattr(PeerGateway, "send_message", lambda *a, **kw: posted.append(kw))
     call = _tool(url_pair, task_id="retry-same-clock-tick")
     first = call()
@@ -437,7 +437,7 @@ def test_url_parked_record_leaves_active_enumeration_without_body_reads(url_pair
         assert delivery.queued_message(root, link, lid)["pending"] is False
         assert not delivery._has_pending_files_for_link(root, link)
         assert delivery.queued_messages(root, link) == []
-        assert peer_replies.resolve_message_retry(root, link, peer_links.read_registry(root)["links"][link][
+        assert peer_replies.resolve_message_retry(root, link, peer_link_store.read_registry(root)["links"][link][
             "peer_install_id"], lid)[0]["origin"]["task_id"] == "message-origin"
 
 
@@ -451,7 +451,7 @@ def test_new_approval_replaces_old_basis_and_can_clear_proven_unsent_rules_hold(
     with acting_as(root):
         def seed(words):
             lid = peer_replies.message_letter_id(link, tid, "", words)
-            account = peer_links.read_registry(root)["links"][link]["peer_install_id"]
+            account = peer_link_store.read_registry(root)["links"][link]["peer_install_id"]
             return lid, delivery.record_queued_message(root, link, lid, place_id=pair.place_a, account_id=account,
                 text=words, reply_to="", origin={"kind": "tool", "task_id": tid},
                 approved_basis=peer_letters.speech_basis(root, pair.place_a, kind="owner"),
@@ -498,7 +498,7 @@ def test_tool_origin_survives_automatic_adoption_and_creator_retry(url_pair, mon
         from ouroboros.presence_bindings import conversation_key
         place = get_place(root, pair.place_a)
         key = conversation_key(place.provider, place.account_id, place.conversation_id, "")
-        monkeypatch.setattr(peer_links, "owed_record", lambda *a: {"approved": {
+        monkeypatch.setattr(peer_link_store, "owed_record", lambda *a: {"approved": {
             hashlib.sha256(words.encode()).hexdigest(): peer_letters.speech_basis(root, pair.place_a, kind="owner")}})
         ready = True
         assert peer_replies._deliver_output(root, place, key, producer=producer, output_ref="terminal",
@@ -533,7 +533,7 @@ def test_loopback_automatic_adoption_keeps_429_deadline_after_parked_cleanup(url
     assert first["reason"] == "presence_rate_limited" and first["retry_after"] == 60.0, first
     lid = first["letter_id"]
     with acting_as(root):
-        assert peer_links.sending_record(root, link, lid)["not_before"] == wall[0] + 60.0
+        assert peer_link_store.sending_record(root, link, lid)["not_before"] == wall[0] + 60.0
         place = get_place(root, pair.place_a)
         key = conversation_key(place.provider, place.account_id, place.conversation_id, "")
         basis = peer_letters.speech_basis(root, pair.place_a, kind="owner")
@@ -543,7 +543,7 @@ def test_loopback_automatic_adoption_keeps_429_deadline_after_parked_cleanup(url
             assert delivery.queued_message(root, link, lid) is None
 
         retired = False
-        read_sending = peer_links.sending_record
+        read_sending = peer_link_store.sending_record
 
         def read_then_retire(r, l, letter_id):
             nonlocal retired
@@ -562,14 +562,14 @@ def test_loopback_automatic_adoption_keeps_429_deadline_after_parked_cleanup(url
             retire()
         with monkeypatch.context() as interleave:
             if retire_at == "between":
-                interleave.setattr(peer_links, "sending_record", read_then_retire)
+                interleave.setattr(peer_link_store, "sending_record", read_then_retire)
             outcome = send_output()
         if retire_at == "after":
             retire()
         if retire_at == "between":
             assert retired
         assert (outcome, posts) == ((False, 60.0), [lid])
-        assert peer_links.sending_record(root, link, lid)["not_before"] == wall[0] + 60.0
+        assert peer_link_store.sending_record(root, link, lid)["not_before"] == wall[0] + 60.0
         wall[0] += 60.0
         assert send_output() == (True, None)
     assert call(words, retry_of=lid)["status"] == "received" and posts == [lid, lid]
@@ -587,7 +587,7 @@ def test_retry_wait_keeps_server_deadline_and_uncertainty(tmp_path, monkeypatch)
     with live_channel_pair(tmp_path, monkeypatch, b_lets_a_start=False) as pair:
         root, link = pair.root_a, pair.link_id
         wall, posts, sleepers, switch = time.time(), [], [], "off"
-        real_send, read_switch = PeerGateway.send_message, place_projection.switch_state
+        real_send, read_switch = PeerGateway.send_message, place_projection.linked_speech_switch_state
 
         def wire(self, text, **kw):
             posts.append(kw["letter_id"])
@@ -596,7 +596,7 @@ def test_retry_wait_keeps_server_deadline_and_uncertainty(tmp_path, monkeypatch)
             return real_send(self, text, **kw)
 
         monkeypatch.setattr(PeerGateway, "send_message", wire)
-        monkeypatch.setattr(place_projection, "switch_state", lambda r: switch if r == root else read_switch(r))
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda r: switch if r == root else read_switch(r))
         monkeypatch.setattr(delivery, "time", SimpleNamespace(time=lambda: wall, monotonic=time.monotonic,
                                                              sleep=time.sleep))
         monkeypatch.setattr(delivery, "trigger_link_flush", delivery.flush_link_sync)
@@ -630,19 +630,19 @@ def test_retry_reads_indexed_result_when_settlement_wins_between_reads(url_pair,
     root, link = url_pair.root_a, url_pair.link_id
     task_id, words = "observe-concurrent-settlement", "Note to settle"
     lid = peer_replies.message_letter_id(link, task_id, "", words)
-    account = peer_links.read_registry(root)["links"][link]["peer_install_id"]
+    account = peer_link_store.read_registry(root)["links"][link]["peer_install_id"]
     origin = {"kind": "tool", "task_id": task_id}
-    read_states, read_queue, read_switch = presence_delivery.recorded_states, delivery.queued_message, place_projection.switch_state
+    read_states, read_queue, read_switch = presence_delivery.recorded_states, delivery.queued_message, place_projection.linked_speech_switch_state
     fired, posts = False, []
     monkeypatch.setattr(PeerGateway, "send_message", lambda *a, **kw: posts.append(kw))
-    monkeypatch.setattr(place_projection, "switch_state", lambda r: "panic" if r == root else read_switch(r))
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda r: "panic" if r == root else read_switch(r))
     with acting_as(root):
         delivery.record_queued_message(root, link, lid, place_id=url_pair.place_a, account_id=account,
                                        text=words, reply_to="", origin=origin, approved_basis="basis",
                                        coverage_kind="owner", wake=False)
         if terminal in {"receipt", "repeat"}:
-            peer_links.confirm_sending(root, link, lid, state="delivered", account_id=account,
-                                       place_id=url_pair.place_a, text=words, origin=origin)
+            peer_link_store.confirm_sending(root, link, lid, state="delivered", account_id=account,
+                                            place_id=url_pair.place_a, text=words, origin=origin)
         else:
             approval = read_queue(root, link, lid)
             identity = f"{lid}:{terminal}"
@@ -689,7 +689,7 @@ def test_early_wake_does_not_retire_url_deadline_when_switch_is_unreadable(url_p
     root, link = url_pair.root_a, url_pair.link_id
     wall, mono, switch = time.time(), 100.0, "off"
     posts, waits, sleepers = [], [], []
-    read_switch = place_projection.switch_state
+    read_switch = place_projection.linked_speech_switch_state
 
     def wire(_self, _text, **kw):
         posts.append((kw["letter_id"], mono))
@@ -711,7 +711,7 @@ def test_early_wake_does_not_retire_url_deadline_when_switch_is_unreadable(url_p
             switch = "off"  # recovers without an external wake
 
     monkeypatch.setattr(PeerGateway, "send_message", wire)
-    monkeypatch.setattr(place_projection, "switch_state", lambda r: switch if r == root else read_switch(r))
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda r: switch if r == root else read_switch(r))
     monkeypatch.setattr(delivery, "time", SimpleNamespace(time=lambda: wall, monotonic=lambda: mono, sleep=time.sleep))
     monkeypatch.setattr(delivery, "trigger_link_flush", delivery.flush_link_sync)
     monkeypatch.setattr(delivery, "_start_flush_thread", lambda _key, _state, resume: sleepers.append(resume))

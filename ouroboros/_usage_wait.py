@@ -42,37 +42,55 @@ def presend_wait_generation() -> int:
         return _PRESEND_WAIT_GENERATION
 
 
+def direct_accounting_wait_bound(owner):
+    """A running direct turn's local accounting allowance, not a lifetime for its transport."""
+    from ouroboros.config import get_task_idle_timeout_sec
+
+    return float(get_task_idle_timeout_sec()) if owner is not None and owner.task.get("_is_direct_chat") else None
+
+
 class _PresendWait:
     """One caller's local admission episode. Nothing here repeats a provider or tool body."""
 
-    def __init__(self, check=True, *, before_task_start=False, controls=None):
+    def __init__(self, check=True, *, before_task_start=False, controls=None, model_submission=False):
         from ouroboros.model_wait import current_model_wait, dispatch_deadline_remaining_sec
-        from ouroboros.config import get_task_idle_timeout_sec
 
         self.check = check
         self.before_task_start = before_task_start
         self.controls = controls  # a caller context whose bounds this wait's own control check reads
+        self.model_submission = model_submission
         self.owner = current_model_wait()
         self.owned = self.owner is not None or dispatch_deadline_remaining_sec() is not None
-        self.interactive_bound = (float(get_task_idle_timeout_sec()) if self.owner is not None
-                                  and self.owner.task.get("_is_direct_chat") and not before_task_start else None)
+        self.interactive_bound = None if before_task_start else direct_accounting_wait_bound(self.owner)
         self.started = time.monotonic()
         self.episode_id = uuid.uuid4().hex
         self.entered = False
 
-    def delay(self, error):
+    def _require_interactive_time(self, elapsed, *, reentry=False):
+        if self.interactive_bound is not None and elapsed >= self.interactive_bound:
+            if reentry:
+                self._check_wait_controls(reentry=True)
+            from ouroboros.llm_attempt import PhysicalDispatchInterrupted, _PhysicalSendNotStarted
+
+            # Only the local submission loop still owns a marked attempt whose sender has not been handed off.
+            refusal = _PhysicalSendNotStarted if self.model_submission else PhysicalDispatchInterrupted
+            raise refusal("accounting_wait_expired")
+
+    def check_reentry(self):
+        # A probe that would now succeed must not skip the bound crossed during the outside sleep.
+        if self.entered and self.interactive_bound is not None:
+            self._require_interactive_time(time.monotonic() - self.started, reentry=True)
+
+    def _check_wait_controls(self, *, reentry=False):
         from ouroboros.store import StoreBusy, admission_acquisition
-        from ouroboros.owner_pause import LaunchBusy
-        contention = (isinstance(error, (StoreBusy, LaunchBusy)) and error.reason == "contention"
-                      or isinstance(error, UsageLockUnavailable) and error.reason == "contention"
-                      and getattr(error, "rollback_confirmed", False))
-        if not contention or getattr(error, "rollback_confirmed", None) is False or _CLEANUP.get():
-            raise error
+
         # Controls must be checked even while the storage they usually inspect is busy.
         # A positive local control wins; a transient probe gap retains this same wait.
         try:
             with admission_acquisition():
-                if self.check:
+                if reentry and caller_left():
+                    raise asyncio.CancelledError()
+                if self.check or (reentry and self.controls is None):
                     _check()
                 elif self.owner is not None:
                     from ouroboros.model_wait import dispatch_control_reason
@@ -85,10 +103,18 @@ class _PresendWait:
         except StoreBusy as busy:
             if busy.reason != "contention" or getattr(busy, "rollback_confirmed", None) is False:
                 raise
+
+    def delay(self, error):
+        from ouroboros.store import StoreBusy
+        from ouroboros.owner_pause import LaunchBusy
+        contention = (isinstance(error, (StoreBusy, LaunchBusy)) and error.reason == "contention"
+                      or isinstance(error, UsageLockUnavailable) and error.reason == "contention"
+                      and getattr(error, "rollback_confirmed", False))
+        if not contention or getattr(error, "rollback_confirmed", None) is False or _CLEANUP.get():
+            raise error
+        self._check_wait_controls()
         elapsed = time.monotonic() - self.started
-        if self.interactive_bound is not None and elapsed >= self.interactive_bound:
-            from ouroboros.llm_attempt import PhysicalDispatchInterrupted
-            raise PhysicalDispatchInterrupted("accounting_wait_expired")
+        self._require_interactive_time(elapsed)
         if not self.owned and elapsed >= USAGE_LOCK_TIMEOUT_SEC:
             raise error
         if not self.entered:
@@ -97,12 +123,13 @@ class _PresendWait:
             _hold(self.owner, "entered", self.started, self.episode_id)
         return ACQUISITION_SLICE_SEC
 
-    def close(self):
+    def close(self, ended_at=None):
         if self.entered:
-            _hold(self.owner, "ended", self.started, self.episode_id)
+            _hold(self.owner, "ended", self.started, self.episode_id, **({} if ended_at is None else {"ended_at": ended_at}))
 
 
-def retry_presend(function, *, check=True, before_task_start=False, controls=None):
+def retry_presend(function, *, check=True, before_task_start=False, controls=None, model_submission=False,
+                  defer_wait_close=None):
     """Retry only a supplied unsent preparation/transaction AFTER it unwound its locks.
 
     The caller must keep invocation identity outside the callback and must stop using
@@ -114,13 +141,18 @@ def retry_presend(function, *, check=True, before_task_start=False, controls=Non
     accepted Pause ends preparation before the body, for its existing zero-dispatch park.
     ``controls``: the context whose bounds the waits' own control checks read (a nested start's caller); the
     function, its locks and this loop stay in the current one.
+    ``model_submission`` is only for handing a marked attempt to its executor; the wait's own expiry proves no handoff.
+    ``defer_wait_close`` is the caller's effect-boundary ExitStack: capture elapsed wait here, but publish its paired
+    end after the caller leaves that boundary. A synchronous diagnostic append cannot delay an admitted effect.
     """
     from ouroboros.store import admission_acquisition
     from ouroboros import queue_observation
 
-    episode = _PresendWait(check, before_task_start=before_task_start, controls=controls)
+    episode = _PresendWait(check, before_task_start=before_task_start, controls=controls,
+                           model_submission=model_submission)
     try:
         while True:
+            episode.check_reentry()
             try:
                 with admission_acquisition():
                     if check:
@@ -134,16 +166,20 @@ def retry_presend(function, *, check=True, before_task_start=False, controls=Non
             except Exception as exc:
                 queue_observation._sleep(episode.delay(exc))  # transaction/launch lock have exited
     finally:
-        episode.close()
+        if defer_wait_close is not None and episode.entered:
+            defer_wait_close.callback(episode.close, time.monotonic())
+        else:
+            episode.close()
 
 
-async def retry_presend_async(function, *, check=True):
+async def retry_presend_async(function, *, check=True, model_submission=False):
     """A nonblocking local submission on THIS loop; only its outside wait yields."""
     from ouroboros.store import admission_acquisition
 
-    episode = _PresendWait(check)
+    episode = _PresendWait(check, model_submission=model_submission)
     try:
         while True:
+            episode.check_reentry()
             try:
                 with admission_acquisition():
                     if check:
@@ -155,16 +191,22 @@ async def retry_presend_async(function, *, check=True):
         episode.close()
 
 
-def _check() -> None:
+def caller_left() -> bool:
+    """The caller a worker thread serves stopped awaiting it: ``_CANCEL``, set on that caller's cancellation by
+    ``presend_off_loop`` and by ``LLMClient.chat_async``'s built-in model worker."""
     cancel = _CANCEL.get()
-    if cancel is not None and cancel.is_set():
+    return cancel is not None and cancel.is_set()
+
+
+def _check() -> None:
+    if caller_left():
         raise asyncio.CancelledError()
     from ouroboros.llm_attempt import require_physical_dispatch_window
 
     require_physical_dispatch_window()
 
 
-def _hold(owner, phase: str, started: float, episode_id: str) -> None:
+def _hold(owner, phase: str, started: float, episode_id: str, *, ended_at=None) -> None:
     if owner is None:
         return
     try:
@@ -173,7 +215,8 @@ def _hold(owner, phase: str, started: float, episode_id: str) -> None:
         detail = "Waiting for accounting access" if phase == "entered" else "Accounting wait ended"
         _emit_checkpoint_event(owner.event_queue, owner.task_id, pathlib.Path(owner.drive_root) / "logs", {
             "checkpoint_kind": "usage_lock_wait", "owner_visible": True,
-            "phase": phase, "episode_id": episode_id, "elapsed_sec": time.monotonic() - started,
+            "phase": phase, "episode_id": episode_id,
+            "elapsed_sec": (time.monotonic() if ended_at is None else ended_at) - started,
             "detail": detail, "content": detail, "text": detail, "role": "system", "system_type": "task_checkpoint",
             **({"chat_id": owner.task["chat_id"]} if "chat_id" in owner.task else {}),
         })
@@ -182,55 +225,27 @@ def _hold(owner, phase: str, started: float, episode_id: str) -> None:
 
 
 def send_acquisition(check=None):
-    """Build one acquisition episode; critical-section exceptions never retry."""
+    """One probe inside retry_presend; only the caller sleeps, after accounting unwinds."""
     from ouroboros.model_wait import current_model_wait, dispatch_deadline_remaining_sec
-    from ouroboros.config import get_task_idle_timeout_sec
 
-    owner = current_model_wait()
-    owned = owner is not None or dispatch_deadline_remaining_sec() is not None
-    sliced = owned or _CANCEL.get() is not None
-    started = time.monotonic()
-    interactive_bound = (float(get_task_idle_timeout_sec()) if owner is not None
-                         and owner.task.get("_is_direct_chat") else None)
+    checked = (current_model_wait() is not None or dispatch_deadline_remaining_sec() is not None
+               or _CANCEL.get() is not None)
 
     @contextlib.contextmanager
     def acquire(root):
         from ouroboros import usage_accounting as ua
-        if not sliced or _CLEANUP.get():
+        if _CLEANUP.get():
             with ua._locked(root) as heartbeat:
                 yield heartbeat
             return
-        entered = False
-        episode_id = uuid.uuid4().hex
-        try:
-            while True:
+        if checked:
+            _check()
+            if check:
+                check()
+        with ua._locked(root, timeout_sec=0) as heartbeat:
+            if checked:
                 _check()
-                if check:
-                    check()
-                if interactive_bound is not None and time.monotonic() - started >= interactive_bound:
-                    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
-
-                    raise PhysicalDispatchInterrupted("accounting_wait_expired")
-                stack = contextlib.ExitStack()
-                try:
-                    heartbeat = stack.enter_context(ua._locked(root, timeout_sec=ACQUISITION_SLICE_SEC))
-                except UsageLockUnavailable as exc:
-                    if exc.reason != "contention" or (not owned and time.monotonic() - started >= USAGE_LOCK_TIMEOUT_SEC):
-                        raise
-                    if not entered:
-                        entered = True
-                        _note_presend_wait()
-                        _hold(owner, "entered", started, episode_id)
-                    continue
-                with stack:
-                    _check()
-                    # The reserve/dispatch body checks its authoritative scope's
-                    # fence once, after preparation and under this same hold.
-                    yield heartbeat
-                    return
-        finally:
-            if entered:
-                _hold(owner, "ended", started, episode_id)
+            yield heartbeat  # the body rechecks its own scope's fence under this same hold
     return acquire
 
 
@@ -300,24 +315,34 @@ async def presend_off_loop(function, *args, on_cancel=None, **kwargs):
 
 
 class PresendReadCancelled(asyncio.CancelledError):
-    """Cancellation at a read-only gate, before the bound generation sender can run."""
+    """Cancellation before the bound generation sender can run: at a read-only gate, or while its send waits in line
+    for its slot (``presend_gate``); its ledger reason keeps this one name for both."""
 
     def __init__(self, attempt_id: str, *args):
         super().__init__(*args)
         self.attempt_id = attempt_id
 
 
-async def presend_read_off_loop(read):
-    """Join a preparatory read; only this gate can prove its next sender was never called."""
+@contextlib.contextmanager
+def presend_gate():
+    """Around an await that precedes the bound generation sender (a preparatory read, a wait in line for its slot):
+    a cancellation there proves that sender was never called, so it rises as ``PresendReadCancelled`` naming the
+    dispatched attempt, still a cancellation for its caller."""
     from ouroboros.usage_accounting import last_physical_attempt_capture
 
     capture = last_physical_attempt_capture()
     try:
-        return await presend_off_loop(read)
+        yield
     except asyncio.CancelledError as exc:
-        if capture is None or capture.state != "dispatched":
+        if isinstance(exc, PresendReadCancelled) or capture is None or capture.state != "dispatched":
             raise
         raise PresendReadCancelled(capture.attempt_id, *exc.args) from exc
+
+
+async def presend_read_off_loop(read):
+    """Join a preparatory read; only such a gate can prove its next sender was never called."""
+    with presend_gate():
+        return await presend_off_loop(read)
 
 
 async def postresponse_off_loop(function, *args, retain_on_cancel):
@@ -437,16 +462,17 @@ def model_send(reservation, send, *, settle_late=None):
             result = send()
         except BaseException as exc:
             if sender_keeps():
-                settle_late(error=exc)
+                handover["confirmed_send"] = settle_late(error=exc)
             raise
         if sender_keeps():
-            settle_late(result=result)
+            handover["confirmed_send"] = settle_late(result=result)
         return result
 
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-send")
     abandoned = False
     try:
-        future = retry_presend(lambda: submit_model(reservation, executor.submit, owned if abandonable else send))
+        future = retry_presend(lambda: submit_model(reservation, executor.submit, owned if abandonable else send),
+                               model_submission=True)
         if not abandonable:
             return future.result()
         while True:
@@ -464,7 +490,7 @@ def model_send(reservation, send, *, settle_late=None):
             # The process still owns this sender's paid settlement (idle retirement waits).
             _ABANDONED_SENDS.add(future)
             future.add_done_callback(_ABANDONED_SENDS.discard)
-            raise _abandoned(reservation, future)
+            raise _abandoned(reservation, future, handover)
     finally:
         executor.shutdown(wait=not abandoned)
 
@@ -489,6 +515,16 @@ def _observe_late_outcome(capture) -> None:
         dispatched(capture)
 
 
+def _confirmed_late_send(capture, error):
+    """Positive sender evidence, independent of price; no inference from the local handoff alone."""
+    from ouroboros.transport_custody import attempt_end_known, is_pre_dispatch_transport_failure
+
+    if (capture is not None and capture.state not in {"released", "reserved"}
+            and not (error is not None and is_pre_dispatch_transport_failure(error))
+            and attempt_end_known(capture, error)):
+        return capture.attempt_id
+
+
 def late_settler(reservation, request, extractor, manifest_ref, capture, late_owner):
     """``model_send``'s ``settle_late``: the SENDER's settlement of an answer its receiver abandoned.
 
@@ -502,16 +538,20 @@ def late_settler(reservation, request, extractor, manifest_ref, capture, late_ow
 
     retain = retain_unadopted(request, reservation, control_reason="owner_pause_abandoned")
 
-    def settle_late(*, result=None, error=None) -> None:
+    def settle_late(*, result=None, error=None):
+        confirmed = None
         try:
             if error is not None:
                 state = ua._terminalize_failed_attempt(reservation, error, request)
-                _observe_late_outcome(ua._record_attempt_capture(
-                    reservation, request, state, candidate_manifest_ref=manifest_ref, exc=error))
+                ended = ua._record_attempt_capture(
+                    reservation, request, state, candidate_manifest_ref=manifest_ref, exc=error)
             else:
                 ua._account_response(reservation, request, result, extractor, manifest_ref)
-                _observe_late_outcome(ua.last_physical_attempt_capture())
-                retain(result, ua.last_physical_attempt_capture() or capture)
+                ended = ua.last_physical_attempt_capture() or capture
+            confirmed = _confirmed_late_send(ended, error)
+            _observe_late_outcome(ended)
+            if error is None:
+                retain(result, ended)
         except Exception:
             log.exception("Late settlement or retention of abandoned attempt %s failed; inspect durable attempt state",
                           reservation.attempt_id)
@@ -520,10 +560,11 @@ def late_settler(reservation, request, extractor, manifest_ref, capture, late_ow
                 late_owner(result, error)
             except Exception:
                 log.exception("Late transport custody of abandoned attempt %s failed", reservation.attempt_id)
+        return confirmed
     return settle_late
 
 
-def _abandoned(reservation, sender):
+def _abandoned(reservation, sender, outcome):
     """Retire the exact receiver identity, then describe the interruption.
 
     The retired consumer can never accept this answer (``conflicting_writers``
@@ -539,6 +580,18 @@ def _abandoned(reservation, sender):
     error.receiver_abandoned = True
     error.model_sender_future = sender
     error.ledger_attempt_ids = [reservation.attempt_id]
+
+    def after_confirmed_send(report):
+        """Use the same sender's completion, even if it beat the receiver's unwind."""
+        attempt_id = reservation.attempt_id
+
+        def finished(_done):
+            if outcome.get("confirmed_send") == attempt_id:
+                report(attempt_id)
+
+        sender.add_done_callback(finished)
+
+    error.after_confirmed_send = after_confirmed_send
     return error
 
 
@@ -559,6 +612,7 @@ async def model_send_async(reservation, complete, *, retain_on_cancel, retain_on
         # No await separates completion from its handover. Only the event loop
         # changes this state, so Pause cannot also take a completed outcome.
         if outcome.get("abandoned"):
+            outcome["confirmed_send"] = _confirmed_late_send(outcome["capture"], outcome.get("error"))
             _observe_late_outcome(outcome.get("capture"))
             try:
                 if "error" not in outcome:
@@ -577,7 +631,8 @@ async def model_send_async(reservation, complete, *, retain_on_cancel, retain_on
 
     try:
         future = await retry_presend_async(
-            lambda: submit_model(reservation, lambda run, fn: run(asyncio.create_task, fn()), invoke))
+            lambda: submit_model(reservation, lambda run, fn: run(asyncio.create_task, fn()), invoke),
+            model_submission=True)
     except BaseException as exc:
         exc.model_sender_not_started = True
         raise
@@ -593,7 +648,7 @@ async def model_send_async(reservation, complete, *, retain_on_cancel, retain_on
                     # its paid receipt even after this receiver has unwound.
                     _ABANDONED_SENDS.add(future)
                     future.add_done_callback(_ABANDONED_SENDS.discard)
-                    raise _abandoned(reservation, future)
+                    raise _abandoned(reservation, future, outcome)
         response = await asyncio.shield(future)
         if "error" in outcome:
             raise outcome["error"]

@@ -97,9 +97,11 @@ def host_step(name: str) -> None:
 def measured_sections() -> Iterator[None]:
     """Measure the marked sections and count the work of this block: one window, one receipt."""
     token, started, work = _SPANS.set({}), _STARTED.set((time.perf_counter(), time.thread_time())), _WORK.set(({}, set()))
+    steps = STEPS.set(None)  # only round_window binds steps to the new spans; a nested build must not inherit them
     try:
         yield
     finally:
+        STEPS.reset(steps)
         _WORK.reset(work)
         _STARTED.reset(started)
         _SPANS.reset(token)
@@ -146,6 +148,19 @@ def span_since(name: str, started: Tuple[float, float, int]) -> None:
 
 
 @contextlib.contextmanager
+def round_section(name: str) -> Iterator[None]:
+    """Measure this section only in the model round's own window, including failed attempts."""
+    if STEPS.get() is None:
+        yield
+        return
+    started = mark()
+    try:
+        yield
+    finally:
+        span_since(name, started)
+
+
+@contextlib.contextmanager
 def apart() -> Iterator[Dict[str, Any]]:
     """A window of its own for work run beside the measured one, on another thread: what it counts stays in the
     yielded holder for ``adopt`` and is never written into the window it runs beside while that one is read."""
@@ -155,6 +170,27 @@ def apart() -> Iterator[Dict[str, Any]]:
             yield holder
         finally:
             holder["window"] = _WORK.get()
+
+
+CALIBRATION = "calibration."
+
+
+@contextlib.contextmanager
+def calibration() -> Iterator[None]:
+    """``apart`` on this window's own thread, for work that calibrates the pass beside it (a cold local start's count,
+    the count of a minimum view: each renders and seals a sample the pass renders again by design). Its totals, its own
+    repeats included, join the window under ``calibration.<verb>``, apart from the pass's verbs, a failed one's too:
+    the receipt keeps the work, and none of its keys reads as the pass done again (``context_health._host_work_line``)."""
+    holder: Dict[str, Any] = {}
+    try:
+        with apart() as holder:
+            yield
+    finally:
+        window, target = holder.get("window"), _WORK.get()
+        for verb, n in (window[0].items() if window is not None and target is not None else ()):
+            if not verb.endswith("_again"):  # a total already counts each of its repeats
+                name = verb if verb.startswith(CALIBRATION) else CALIBRATION + verb  # a nested one's is named once
+                target[0][name] = target[0].get(name, 0) + n
 
 
 @contextlib.contextmanager
@@ -196,6 +232,20 @@ def carry_spans(prefix: str, receipt: Optional[Dict[str, Dict[str, int]]]) -> No
         span = spans.setdefault(prefix if name == TOTAL else f"{prefix}.{name}", [0.0, 0.0])
         span[0] += wall / 1000
         span[1] += cpu.get(name, 0) / 1000
+
+
+def join_window(receipt: Optional[Dict[str, Dict[str, int]]]) -> None:
+    """Add a window measured in another process for this one (its ``section_spans``: a memory view's job) to the
+    window being measured, under the same names: its wall time and its work. Its ``total`` and its CPU time are that
+    process's own and stay out (this window's CPU is this thread's: wall far above it is waiting, here for the job)."""
+    spans, window = _SPANS.get(), _WORK.get()
+    if spans is None or window is None or not receipt:
+        return
+    for name, wall in (receipt.get("sections_ms") or {}).items():
+        if name != TOTAL:
+            spans.setdefault(name, [0.0, 0.0])[0] += wall / 1000
+    for verb, n in (receipt.get("work") or {}).items():
+        window[0][verb] = window[0].get(verb, 0) + n
 
 
 def prologue_step(slot: Any, name: str, step: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:

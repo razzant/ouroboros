@@ -241,15 +241,22 @@ def workspace_mode_block_reason(ctx: Any) -> str:
     return ""
 
 
-def canonical_data_root(ctx: Any) -> pathlib.Path:
-    """Return canonical skill data: task budget → context budget → task drive."""
+def optional_canonical_data_root(ctx: Any) -> pathlib.Path | None:
+    """``canonical_data_root`` for a context that may name no root: the same named roots in the same order,
+    else ``None`` (no attribute, ``None`` or blank), never the process cwd."""
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
     for candidate in (metadata.get("budget_drive_root"), getattr(ctx, "budget_drive_root", "")):
         text = str(candidate or "").strip()
         if text:
             return pathlib.Path(text).resolve(strict=False)
-    return pathlib.Path(getattr(ctx, "drive_root")).resolve(strict=False)
+    drive = getattr(ctx, "drive_root", None)
+    return pathlib.Path(drive).resolve(strict=False) if str(drive or "").strip() else None
+
+
+def canonical_data_root(ctx: Any) -> pathlib.Path:
+    """Return canonical skill data: task budget → context budget → task drive."""
+    return optional_canonical_data_root(ctx) or pathlib.Path(getattr(ctx, "drive_root")).resolve(strict=False)
 
 
 def normalize_runtime_data_path(data_root: pathlib.Path, path: str) -> str:

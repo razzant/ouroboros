@@ -520,6 +520,7 @@ def search(
     registry_url: Optional[str] = None,
     timeout_sec: int = _DEFAULT_TIMEOUT_SEC,
     include_metadata: bool = False,
+    enrich: bool = True,
 ) -> Any:
     """Browse or lexical-search the modern ClawHub package catalogue."""
     base = _registry_base_url(registry_url)
@@ -555,7 +556,7 @@ def search(
             log.warning("Skipping malformed registry record: %r", record, exc_info=True)
             continue
     enrich_warnings: List[str] = []
-    if cleaned_query:
+    if cleaned_query and enrich:
         enriched_result = _enrich_search_summaries(
             summaries,
             registry_url=registry_url,

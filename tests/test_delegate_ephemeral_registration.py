@@ -256,8 +256,11 @@ def test_minted_root_names_the_host_layouts_and_follows_links(tmp_path):
     assert policy.minted_root(str(data / "task_drives" / "t-1"), data)
     assert policy.minted_root(str(data / "state" / "headless_tasks" / "t-2" / "data"), data)
     assert policy.minted_root(str(data / "state" / "review_checkouts" / "tok" / "repo"), data)
+    for shared in ((), ("seats",)):  # still minted here; only their trust is not temporary (temporary_scope)
+        assert policy.minted_root(str(data.joinpath("state", "review_checkouts", *shared)), data)
+    assert policy.minted_root(str(data / "state" / "source_handles" / "review_inputs" / "snap"), data)
     for root in (data, data / "task_drives", data / "state" / "headless_tasks", data / "projects" / "p-1",
-                 data / "task_drives" / "t-1" / "link", outside):
+                 data / "state" / "private_copies", data / "task_drives" / "t-1" / "link", outside):
         assert not policy.minted_root(str(root), data), root  # a link names where it leads
 
 

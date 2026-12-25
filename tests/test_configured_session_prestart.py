@@ -321,6 +321,49 @@ def test_blocked_session_bootstrap_terminals_unrun_with_alternatives(monkeypatch
     assert rows[-1]["host_fallback"] is False
 
 
+@pytest.mark.parametrize("declared,reason,explanation", [
+    ([], "model_context_capability_unread", "unknown; nothing was sent"),
+    ([{"method": "POST", "path": "/v2/runs", "parameters": []}],
+     "model_context_unsupported", "Update Claudexor"),
+])
+def test_scheduled_cursor_context_refusal_explains_the_remedy_without_another_engine_read(
+        monkeypatch, tmp_path, declared, reason, explanation):
+    from unittest.mock import Mock, call
+
+    from ouroboros import subagent_runtime as runtime
+    from ouroboros.agent_dispatch import _blocked_executor_terminal
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+    from ouroboros.subagent_dispatch_notes import _fill_executor_blocked_caps
+    from tests._delegated_transport_shared import CURSOR_CONTEXT_SELECTOR
+
+    gateway = Mock(spec=["agent_capabilities", "operations", "close"])
+    gateway.agent_capabilities.return_value = {"runControlKeys": ["strictModel"]}
+    gateway.operations.return_value = declared
+    monkeypatch.setattr("ouroboros.execution_domain.native_gateway", lambda **_kw: gateway)
+    monkeypatch.setattr(runtime, "current_subagent_alternatives", lambda _exclude: [])
+    start = Mock(side_effect=AssertionError("a pre-admission refusal must not start a run"))
+    monkeypatch.setattr(runtime, "exact_start", start)
+    row = _session_row(target=f"cursor={CURSOR_CONTEXT_SELECTOR}")
+    del row["effort"]  # The chosen window already names its level.
+    snapshot = _snapshot(_settings(row), "session-builder")
+    task = {"id": "cursor-blocked", "configured_subagent": snapshot, "budget_drive_root": str(tmp_path)}
+    ctx = SimpleNamespace(task_id=task["id"], drive_root=tmp_path, budget_drive_root=str(tmp_path), task_metadata={})
+
+    dispatch = runtime.resolve_configured_actor_dispatch(task, task_type="task")
+    assert dispatch.blocked and dispatch.executor_resolution.reason == reason
+    task.update(dispatch.record_fields())
+    assert bootstrap_before_context(ctx, task, dispatch) == ""
+    cap_info = {}
+    _fill_executor_blocked_caps(ctx, cap_info, dispatch, task)
+    text, usage, _trace = _blocked_executor_terminal(cap_info, task)
+
+    assert reason in text and explanation in text
+    assert "choose Default under Context in Settings › Agents" in text
+    assert usage["unavailable_reason"] == reason and usage["host_fallback"] is False
+    assert gateway.mock_calls == [call.agent_capabilities(), call.operations(), call.close()]
+    start.assert_not_called()
+
+
 def test_fence_outranks_the_blocked_terminal_and_carries_the_route_fact(
     monkeypatch, tmp_path,
 ):
@@ -635,6 +678,34 @@ def test_a_budget_continuation_never_pre_starts_the_leaf_again_and_hydrates_cust
     task.pop("_budget_pause_resume")
     bootstrap_before_context(_ctx(), task, dispatch)
     assert len(starts) == 1 and "Build" in starts[0]
+
+
+@pytest.mark.parametrize("gap", ["scratch_unavailable", ""])
+def test_a_restored_settled_run_repeats_the_gap_its_start_request_recorded(monkeypatch, tmp_path, gap):
+    """A budget continuation's first receipt lists a settled run beside the bare ``service_gap`` code its START_REQUESTED
+    row kept (its ``request_event``); an unrelated value on the replayed body or none recorded adds nothing."""
+    import ouroboros.delegate_custody_current as current
+    import ouroboros.delegate_evidence as evidence_mod
+    import ouroboros.subagent_runtime as runtime
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+
+    monkeypatch.setattr(runtime, "exact_start", lambda *_a: pytest.fail("a continuation never starts again"))
+    monkeypatch.setattr(evidence_mod, "task_execution_evidence", lambda _root, _tid: {"delegated_runs_started": 1})
+    run = SimpleNamespace(run_id="run-1", settled=True, terminal_state="succeeded", review_owned=False,
+                          invocation_id="inv-1",
+                          request_event={"request": {"service_gap": "service_directories_unavailable"},
+                                         **({"service_gap": gap} if gap else {})})
+    monkeypatch.setattr(current, "task_snapshot", lambda _root, _tid: {"runs": {"run-1": run}, "pending": []})
+    dispatch = SimpleNamespace(executor="harness", blocked=False,
+                               executor_resolution=SimpleNamespace(route=SimpleNamespace(route_id="codex")))
+    task = {"id": "child-resumed", "configured_subagent": _snapshot(_settings(_session_row()), "session-builder"),
+            "task_contract": {"objective": "Build"},
+            "_budget_pause_resume": {"pause_id": "p1", "grant_id": "g1", "grant_generation": 1}}
+    ctx = SimpleNamespace(task_id="child-resumed", drive_root=tmp_path, budget_drive_root=str(tmp_path), task_metadata={})
+    receipt = json.loads(bootstrap_before_context(ctx, task, dispatch))
+    listed, = receipt["continuation"]["runs"]
+    assert (listed["run_id"], listed["settled"]) == ("run-1", True)
+    assert listed.get("service_gap", "") == gap, listed
 
 
 @pytest.mark.parametrize("receipt_kind", ["budget_resume", "bootstrap_already_claimed"])

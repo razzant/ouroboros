@@ -281,7 +281,7 @@ def process_groups_have_live_members(pgids: "set[int]") -> Optional[dict[int, bo
 KILLED_GROUP_SETTLE_SEC = 1.0  # physical bound: SIGKILLed members finishing their exit, not a judgment
 
 
-def settled_remains(read, held: dict, killed: bool):
+def settled_remains(read, held: dict, killed: bool, deadline=None):
     """``read()``: whether an exited root's tree still runs; after a kill, re-read while it says live, inside the
     handle's one settle window.
 
@@ -293,8 +293,9 @@ def settled_remains(read, held: dict, killed: bool):
     if remains is not True or not killed:
         return remains
     until = held.setdefault("_ouroboros_settle_until", time.monotonic() + KILLED_GROUP_SETTLE_SEC)
-    while remains is True and time.monotonic() < until:
-        time.sleep(0.01)
+    until = min(until, deadline) if deadline is not None else until
+    while remains is True and (left := seconds_left(until)):
+        time.sleep(min(0.01, left))
         remains = read()
     return remains
 
@@ -304,22 +305,31 @@ def seconds_left(deadline) -> float:
     return 0.0 if deadline is None else max(0.0, deadline - time.monotonic())
 
 
-def awaited_remains(read, deadline):
+STOP_POLL_SEC = 0.05  # ordinary stop's natural-exit check and contention slice when other witnesses are owed
+
+
+def awaited_remains(read, deadline, pause=None):
     """``read(wait)`` for the ordinary stop, which confirms until its own ``deadline`` and adds no other wait.
 
     ``wait`` is what that deadline still allows, and the read spends it in one place: on the handle's witness lock,
     while the child's own starter retires the same handle (every other caller is refused there at once, and that
-    refusal looks like a lost witness). The wait ends at the starter's release, so a retirement that commits just
-    before the deadline is met; a poll would sleep through it. A tree that says live is read again every 50 ms (its
-    killed members' exits), the last time at the deadline; a POSIX membership census that cannot be read answers
-    live, conservatively, and is polled like one. An unknown is never asked again: a birth that could not be read, an
-    unreadable identity or a reaped leader is not contention, and a lock still held when the wait ran out is an
-    unknown too. Only a measured False reads as ended."""
-    remains = read(seconds_left(deadline))
-    while remains is True and seconds_left(deadline) > 0:
-        time.sleep(min(0.05, seconds_left(deadline)))
-        remains = read(seconds_left(deadline))
-    return remains
+    refusal looks like a lost witness). A live tree is polled every 50 ms. Reserve the last tenth of a slice for
+    retirement, then allow a zero-wait poll at the exact boundary if still live. ``pause(wait)`` can wake earlier
+    on the owner's measured retirement. A wake or measurement after the bound cannot certify timely exit;
+    the generation can still use a retirement already stamped within it. A POSIX census that answers live
+    conservatively is polled like one. Unknown (including a lost witness or exhausted lock wait) ends polling."""
+    if deadline is None:
+        return read(0.0)
+    pause = pause or time.sleep
+    lead = STOP_POLL_SEC / 10
+    while (left := deadline - time.monotonic()) >= 0:
+        if (remains := read(left)) is not True:
+            return remains if time.monotonic() <= deadline else None
+        if not (left := seconds_left(deadline)):
+            return True
+        if pause(min(left, STOP_POLL_SEC, max(lead, left - lead))):
+            return False if time.monotonic() <= deadline else None
+    return None
 
 
 def consumed_on_a_fresh_sample(sample, consume, await_owner, held: dict, deadline) -> bool:

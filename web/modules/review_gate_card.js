@@ -23,12 +23,13 @@ const decisionWords = (latest, limit = QUOTED) => {
 // Twins of `review_overrides._SKILL_OVER` and `_SKILL_EITHER`: what a skill was left on over, in the line's words.
 const SKILL_OVER = { review_problems: 'over review problems', no_review_verdict: 'with no review verdict' };
 const SKILL_EITHER = 'over review problems or no verdict';
-// How it came to be left on, for Details: the mind's own switch, the end of its review, or its author's acceptance.
+// How it came to be left on, for Details; the door names an event, not present readiness.
 const SKILL_WHY = { review_problems: 'its review found problems', no_review_verdict: 'no review passed its current files' };
 const SKILL_DOOR = {
     turned_on: (name, why) => `Ouroboros turned on skill ${name} although ${why}`,
     after_review: (name, why) => `Skill ${name} was left on although ${why}`,
     author_finish: (name, why) => `Skill ${name} stayed on because Ouroboros accepted it as its author, although ${why}`,
+    candidate_activate: (name, why) => `Ouroboros installed a local replacement for skill ${name} and left it on although ${why}`,
 };
 const skillName = (skills) => `"${skills?.latest?.skill || 'unknown'}"`;
 
@@ -54,9 +55,20 @@ export function reviewGateLine(fact) {
 export function syncReviewGateItem(record, detail) {
     const fact = detail?.review_overrides;
     const line = reviewGateLine(fact);
-    // Each part's count only grows and each latest carries its time (a skill left on again keeps its count and moves
-    // its latest): the sum of counts, then the newest of those times, orders two reads of one work's fact.
-    const total = counted(fact) + counted(fact?.continued) + counted(fact?.landed) + counted(fact?.skills);
+    if (!line) {
+        // Older canonical root publications stored only the formatted review_gate sentence on completion_notice.
+        const noticeLine = typeof detail?.completion_notice?.review_gate === 'string'
+            ? detail.completion_notice.review_gate.trim() : '';
+        if (!record || !noticeLine || record.reviewGateLine) return false;
+        record.reviewGateLine = noticeLine;
+        return true;
+    }
+    // Every write of the fact adds one to a count: a part's own, or `again` when a skill left on again keeps its
+    // count. Their sum orders two reads of one work's fact whatever the clocks say; the newest time breaks a tie
+    // only between reads stored before `again` existed.
+    const again = fact?.skills?.again;
+    const total = counted(fact) + counted(fact?.continued) + counted(fact?.landed) + counted(fact?.skills)
+        + (Number.isSafeInteger(again) && again > 0 ? again : 0);
     const at = [fact?.latest?.at, fact?.continued?.latest?.at, fact?.landed?.latest?.at, fact?.skills?.latest?.at]
         .map((value) => String(value || '')).sort().pop();
     const seen = record?.reviewGateTotal || 0;

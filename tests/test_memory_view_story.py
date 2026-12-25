@@ -16,11 +16,14 @@ import json
 import re
 from types import SimpleNamespace
 
+import pytest
+
 from ouroboros import chat_chain, chronicle_store
 from ouroboros import memory_inventory as mi
 from ouroboros import memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from tests import _memory_inventory_shared as shared
+from tests import _memory_view_synthetic as syn
 
 MAIN = {"id": "turn0001", "chat_id": 1}
 KID = {"id": "kid00001", "chat_id": 1, "delegation_role": "subagent"}
@@ -492,3 +495,207 @@ def test_a_view_without_the_story_reads_its_own_rooms_pages_alone(tmp_path, monk
         own = mv._story_pages(store, label, units, room)
         assert own == [entry for entry in whole if entry["kind"] == "account" or entry["room_id"] == room] and own
         assert not [text for text in parsed if any(other in text for other in others)]
+
+
+@pytest.mark.parametrize("quotes,fixes,steps,error,match", [
+    ([None], [{}], (), AttributeError, "has no attribute 'get'"),
+    ([None], [], (), AttributeError, "has no attribute 'get'"),
+    ([], [{}], (), KeyError, "kind"),
+    ([None], [{}], ("F7",), KeyError, "kind"),
+    ([None], [], ("F7",), None, ""),
+    ([None], [{}], ("F5l",), KeyError, "kind"),
+    ([None], [], ("F5", "F7"), AttributeError, "has no attribute 'get'"),
+])
+def test_saved_story_quotes_and_fixes_are_read_in_form_order(quotes, fixes, steps, error, match):
+    from ouroboros.memory_form_facts import holding_room
+
+    page, = syn.placed_pages(1, 100)
+    page.update(quotes=quotes, fixes=fixes)
+    snapshot = mv.snapshot_from_json(mv.snapshot_json(syn.snapshot(story=[page])))
+    ident = page["id"]
+    level = mv.FloorLevel(tuple((step, (f"quote:{ident}:0" if step == "F7" else ident,)) for step in steps))
+    if error is None:
+        story = mv.render_story(snapshot, level)
+        assert ident in story and "- quote (" not in story
+        assert holding_room(snapshot, level)["tokens"]["pages without part"] > 0
+        assert mv.story_chars(snapshot, level) == mv.json_chars(story)
+        # The no-quote run may be cached, but revealing the broken quote must fail on every attempt.
+        for _ in range(2):
+            with pytest.raises(AttributeError, match="has no attribute 'get'"):
+                mv.story_chars(snapshot)
+            assert mv.story_chars(snapshot, level) == mv.json_chars(story)
+    else:
+        for read in (mv.render_story, mv.story_chars, holding_room):
+            with pytest.raises(error, match=match):
+                read(snapshot, level)
+
+
+def test_a_grouped_story_record_without_kind_still_fails_without_told_members():
+    page, = syn.placed_pages(1, 100)
+    del page["kind"]
+    snapshot = syn.snapshot(story=[page])
+    level = mv.FloorLevel((("F5", (page["id"],)), ("F5a", ("story",))))
+    for read in (mv.render_story, mv.story_chars):
+        with pytest.raises(KeyError, match="kind"):
+            read(snapshot, level)
+
+
+def test_a_whole_story_record_reads_its_body_before_quotes_and_fixes():
+    from ouroboros.memory_form_facts import holding_room
+    from ouroboros.memory_floor import story_measure
+
+    page, = syn.placed_pages(1, 100)
+    del page["text"]
+    page.update(quotes=[None], fixes=[{}])
+    snapshot = syn.snapshot(story=[page])
+    for read in (mv.render_story, mv.story_chars, holding_room):
+        with pytest.raises(KeyError) as exc:
+            read(snapshot, mv.FULL_VIEW)
+        assert exc.value.args == ("text",), read.__name__
+    with pytest.raises(KeyError) as exc:
+        story_measure(snapshot.story)
+    assert exc.value.args == ("text",)
+
+
+@pytest.mark.parametrize("field,broken,match", [
+    ("quotes", [None], "has no attribute 'get'"),
+    ("text", None, "has no attribute 'strip'"),
+])
+def test_floor_listing_keeps_quote_and_lead_predicate_order(field, broken, match):
+    from ouroboros.memory_forms import list_elements
+
+    page, = syn.placed_pages(1, 100)
+    if field == "quotes":
+        del page["text"]  # F7 inspects the quote before either listing asks for the body.
+    else:
+        page["told_by"] = "a-teller"  # F5l checks the text before this exclusion.
+    page[field] = broken
+    with pytest.raises(AttributeError, match=match):
+        list_elements(syn.snapshot(story=[page]))
+
+
+def test_unfolded_pages_price_each_full_record_including_quotes_omitted_by_the_fit(monkeypatch):
+    from ouroboros import memory_floor as mf
+
+    page, = syn.placed_pages(1, 100)
+    quoted = syn.said(0, "human", "Measure this quote exactly.")
+    page.update(text='A path \\ and a "quote".\nA second line.',
+                quotes=[{"speaker": "human", "address": quoted["address"], "text": quoted["line"]}])
+    # At 1 mod 4, rounding each record separately differs from rounding their combined escaped length.
+    page["text"] += "x" * ((1 - mv.json_chars("\n".join(mv._page_lines(page)))) % 4)
+    sibling = dict(page, id="page-001", quotes=[dict(page["quotes"][0])])
+    snapshot = syn.snapshot(story=[page, sibling])
+    full = ["\n".join(mv._page_lines(entry)) for entry in snapshot.story]
+    tokens = sum(mf.view_tokens(text) for text in full)
+    assert tokens != mf.tokens_of(sum(map(mv.json_chars, full)))
+    level = mv.FloorLevel((("F7", (f"quote:{page['id']}:0",)),))
+    assert mv.story_chars(snapshot, level) < mv.story_chars(syn.snapshot(story=[page, sibling]))
+
+    escape, scanned = mv.json_chars, []
+
+    def count_escape(text):
+        scanned.append(text)
+        return escape(text)
+
+    monkeypatch.setattr(mv, "json_chars", count_escape)
+    expected = {"pages": 2, "tokens": tokens, "rooms": [["Main", tokens, 2]]}
+    assert mf.unfolded_pages(snapshot) == expected
+    assert scanned == [mv.page_quote_lines(page)[0]]
+    scanned.clear()
+    assert mf.unfolded_pages(snapshot) == expected
+    assert not scanned
+
+
+def test_story_prices_reuse_two_forms_when_fit_alternates_a_real_f7_quote(monkeypatch):
+    from ouroboros import memory_view_parts as parts
+
+    plain, quoted = syn.placed_pages(2, 100)
+    row = syn.said(0, "human", 'Keep "this".\nЯ сказал: \\')
+    quoted["quotes"] = [{"speaker": "human", "address": row["address"], "text": row["line"]}]
+    snapshot = syn.snapshot(story=[plain, quoted])
+    quote_id, = mv.story_quote_rows(snapshot)
+    full, f7 = mv.FULL_VIEW, mv.FloorLevel((("F7", (quote_id,)),))
+    f7_with_room = mv.FloorLevel((("F7", (quote_id, row["address"])),))
+    third = mv.FloorLevel((("F5", (plain["id"],)),))
+    before = mv.snapshot_json(snapshot)
+    expected = {level: mv.json_chars(mv.render_story(snapshot, level)) for level in (full, f7, third)}
+    assert expected[full] > expected[f7]
+    assert mv.json_chars(mv.render_story(snapshot, f7_with_room)) == expected[f7]
+    other = syn.snapshot(story=[dict(plain, text="A different capture."), quoted])
+    other_expected = mv.json_chars(mv.render_story(other, full))
+    assert other_expected != expected[full]
+
+    walked, runs, page_quotes = [], mv._story_runs, parts.page_quotes
+
+    def walk(view, gone, put):
+        walked.append(gone)
+        return runs(view, gone, put)
+
+    def nonempty_page_quotes(entry, *args, **kwargs):
+        assert entry.get("quotes"), "no quote walk for a plain record"
+        return page_quotes(entry, *args, **kwargs)
+
+    monkeypatch.setattr(mv, "_story_runs", walk)
+    monkeypatch.setattr(parts, "page_quotes", nonempty_page_quotes)
+    for level in (full, f7, full, f7_with_room, full, third, full, f7):
+        assert mv.story_chars(snapshot, level) == expected[f7 if level == f7_with_room else level]
+    # The third form displaced the less recent F7 total, not the just-used full total.
+    assert walked == [{}, {"F7": (quote_id,)}, {"F5": (plain["id"],)}, {"F7": (quote_id,)}]
+    assert mv.snapshot_json(snapshot) == before
+    assert mv.story_chars(other, full) == other_expected
+    assert len(walked) == 5
+
+
+def test_story_measure_matches_rendered_prices_without_reformatting_cold_pages(monkeypatch):
+    from ouroboros import memory_floor as mf, memory_view_legacy as legacy
+
+    pages = syn.placed_pages(2, 100)
+    for page in pages:
+        page.update(text='Я saw a \\ and a "quote".\nNext line.',
+                    quotes=[{"speaker": "human", "address": "row:quote", "text": "Name it\nagain."}],
+                    fixes=[{"kind": "correction", "target": "older", "text": 'Keep "both" lines.'}])
+        # Give both pages escaped lengths 1 mod 4: rounding once for their sum gives a different price.
+        page["text"] += "x" * ((1 - mv.json_chars("\n".join(mv._page_lines(page)))) % 4)
+    part = dict(pages[0], kind="part", id="part-001")
+    telling = dict(pages[0], kind="telling", id="telling-001", holds={"records": 1})
+    account = dict(pages[0], kind="account", id="account-001", selection="chosen-001")
+    told = dict(pages[0], id="held-001", told_by=account["id"])
+    del told["text"]  # Only the account's aggregate, not the held record's own display, is read.
+    old = dict(pages[0], kind="legacy", id="legacy-001", text='Old "words".\nStill here. \\')
+    gap = dict(old, id="legacy-gap", gap="source unreadable")
+    address = dict(old, id="legacy-address", text="", transfer=True, provenance="Imported from its author")
+    retellings = [old, gap, address]
+    ordinary = [*pages, part, telling]
+    story = [*retellings, *ordinary, account, told]
+
+    snapshot = syn.snapshot(story=story)
+    snapshot.legacy_blocks.update(accounts=1, accounts_shown=1, tellings=1)
+    rendered = mv.render_story(snapshot)
+    assert "1 story records told through this account" in rendered
+    assert all(f"memory_read(node_id='{entry['id']}')" in rendered for entry in (gap, address))
+    drawn = {entry["id"]: mf.view_tokens("\n".join(mv._page_lines(entry))) for entry in [*ordinary, account]}
+    drawn.update({entry["id"]: mf.view_tokens(legacy.retold_record(entry)) for entry in retellings})
+    assert {entry["id"]: mf.drawn_tokens(entry) for entry in story} == {**drawn, told["id"]: 0}
+    page_tokens = sum(drawn[page["id"]] for page in pages)
+
+    formatted, page_lines = [], mv._page_lines
+
+    def count_format(entry, *args, **kwargs):
+        if entry["kind"] != "account":
+            formatted.append(entry["id"])
+        return page_lines(entry, *args, **kwargs)
+
+    retold, retold_record = [], legacy.retold_record
+
+    def count_retold(entry):
+        retold.append(entry["id"])
+        return retold_record(entry)
+
+    monkeypatch.setattr(mv, "_page_lines", count_format)
+    monkeypatch.setattr(legacy, "retold_record", count_retold)
+    assert mf.story_measure(iter(story), snapshot.legacy_blocks) == {
+        "tokens": mf.view_tokens(rendered), "drawn": drawn,
+        "unfolded": {"pages": 2, "tokens": page_tokens, "rooms": [["Main", page_tokens, 2]]},
+    }
+    assert formatted == [entry["id"] for entry in ordinary]
+    assert retold == [entry["id"] for entry in retellings]

@@ -2,11 +2,13 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from queue import SimpleQueue
 from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import consciousness_view as view, safety_records as records
+from ouroboros import consciousness_view as view
+from ouroboros import safety_records as records
 from ouroboros.task_store import delete_document, read_document
 from tests._safety_fixtures import supervisor as supervisor_fixture
 from tests._store_shared import seed_result
@@ -122,21 +124,224 @@ def test_parallel_checks_are_bounded_and_removed_with_task(tmp_path):
     assert delete_document(tmp_path, "wake") and read_document(tmp_path, "wake") is None
 
 
-def test_a_task_drives_audit_also_reaches_the_shared_log_once(tmp_path):
+def test_a_task_drives_audit_also_reaches_the_shared_log_once(tmp_path, monkeypatch):
     """A per-task drive is pruned two days after its task: each of its audit rows is also in the canonical shared
     log. A drive that is the canonical root writes its one row there, never twice."""
+    from ouroboros import utils
+
+    # Opening the task index can separately stream a current_store_import event.
+    frames = []
+    monkeypatch.setattr(utils, "_log_sink", lambda row: frames.append(row) if row.get("task_id") in {"wake", "main"} else None)
+    torn = b'{"pending":'
+
     def lines(root):
         path = root / "logs" / "events.jsonl"
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+        prefix, *rest = path.read_bytes().splitlines()
+        assert prefix == torn
+        return [json.loads(line) for line in rest]
+
     drive, shared = tmp_path / "task-drive", tmp_path / "data"
+    for root in (drive, shared):
+        (root / "logs").mkdir(parents=True)
+        (root / "logs" / "events.jsonl").write_bytes(torn)
     ctx = SimpleNamespace(drive_root=drive, budget_drive_root=str(shared), task_id="wake", drive_logs=lambda: drive / "logs")
     records._emit_durable_safety_event(ctx, {"type": "safety_hold", "tool": "place_reply"})
     assert [row["type"] for row in lines(drive)] == [row["type"] for row in lines(shared)] == ["safety_hold"]
-    assert lines(drive) == lines(shared)
+    assert lines(drive) == lines(shared) == frames
     canonical = SimpleNamespace(drive_root=shared, task_id="main", drive_logs=lambda: shared / "logs")
     records._emit_durable_safety_event(canonical, {"type": "safety_verdict", "tool": "remote_write", "verdicts": []})
     assert [row["type"] for row in lines(shared)] == ["safety_hold", "safety_verdict"]
     assert [row["type"] for row in lines(drive)] == ["safety_hold"]
+    assert frames == lines(shared)
+
+
+def _fallback_row(root):
+    # Opening the task index may have logged a store import in this same file.
+    rows = (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()
+    event, = (row for row in map(json.loads, rows) if row.get("type") == "safety_audit_fallback")
+    return event
+
+
+def test_only_the_bus_is_available_for_the_audit(tmp_path, monkeypatch):
+    from ouroboros import utils
+    from supervisor.events import dispatch_event
+
+    frames = []
+    monkeypatch.setattr(utils, "_log_sink", frames.append)
+    # This caller has no logs directory. Exercise the audit carrier, not the optional task-index projection.
+    monkeypatch.setattr(records, "_record_task_checks", lambda *_args: None)
+    ctx = SimpleNamespace(task_id="test", event_queue=SimpleQueue())
+    records._emit_safety_mode_skip(ctx, "probe", "off", "check")
+    payload = ctx.event_queue.get_nowait()
+    dispatch_event(payload, SimpleNamespace(DRIVE_ROOT=tmp_path))
+    fallback = _fallback_row(tmp_path)
+    assert fallback["event"] == {"type": "safety_mode_skip", "task_id": "test", "ts": fallback["ts"],
+                                 "tool": "probe", "safety_mode": "off", "policy": "check"}
+    assert fallback["events_write"] == "unconfirmed" and fallback["local_events_write"] == "unavailable"
+    assert ctx.event_queue.empty() and frames == []
+    assert not (tmp_path / "logs" / "events.jsonl").exists()
+
+
+@pytest.mark.parametrize("failed, with_queue", [("task-drive", True), ("data", True), ("data", False), ("both", True)])
+def test_safety_audit_attempts_both_logs_on_unconfirmed_appends(tmp_path, monkeypatch, caplog, failed, with_queue):
+    from shutil import rmtree
+
+    from ouroboros import utils
+    from supervisor.events import dispatch_event
+
+    drive, shared = tmp_path / "task-drive", tmp_path / "data"
+    eq = SimpleQueue() if with_queue else None
+    ctx = SimpleNamespace(drive_root=drive, budget_drive_root=str(shared), task_id="wake",
+                          drive_logs=lambda: drive / "logs", event_queue=eq)
+    event = {"type": "safety_verdict", "tool": "place_reply", "verdicts": [
+        {"status": "SUSPICIOUS", "reason": "synthetic finding", "quote": "synthetic words"}],
+    }
+    frames, attempted = [], []
+    monkeypatch.setattr(utils, "_log_sink", lambda row: frames.append(row) if row.get("task_id") == "wake" else None)
+    write = utils._write_fd_fully
+
+    def write_or_fail(fd, data, path):
+        if path.name == "events.jsonl":
+            root = path.parent.parent.name
+            attempted.append(root)
+            if failed in (root, "both"):
+                utils.os.write(fd, b'{"ts')
+                raise OSError("partial record")
+        return write(fd, data, path)
+
+    monkeypatch.setattr(utils, "_write_fd_fully", write_or_fail)
+    records._emit_durable_safety_event(ctx, event)
+
+    assert attempted == ["task-drive", "data"]
+    rows = []
+    for root in (drive, shared):
+        raw = (root / "logs" / "events.jsonl").read_bytes()
+        if failed in (root.name, "both"):
+            assert raw == b'{"ts'
+        else:
+            row, = [json.loads(line) for line in raw.splitlines()]
+            assert {key: row[key] for key in event} == event
+            rows.append(row)
+    assert frames == rows
+    if failed in ("data", "both"):
+        rmtree(drive)  # the only complete ordinary copy may disappear before a reader reads the audit
+        if eq is not None:
+            dispatch_event(eq.get_nowait(), SimpleNamespace(DRIVE_ROOT=shared, append_jsonl=utils.append_jsonl,
+                                                            bridge=SimpleNamespace(push_log=frames.append)))
+        fallback = _fallback_row(shared)
+        assert fallback == {"type": "safety_audit_fallback", "ts": fallback["ts"], "task_id": "wake",
+                            "events_write": "unconfirmed", "local_events_write": (
+                                "confirmed" if failed == "data" else "unconfirmed"),
+                            "event": {**event, "ts": fallback["ts"], "task_id": "wake"}}
+        assert frames == rows and attempted == ["task-drive", "data"]
+        assert (shared / "logs" / "events.jsonl").read_bytes() == b'{"ts'
+        assert "unconfirmed; attempting supervisor log fallback" in caplog.text
+    if eq is not None:
+        assert eq.empty()
+
+
+@pytest.mark.parametrize("with_queue", [False, True])
+def test_close_uncertain_audit_is_never_replayed_or_streamed(tmp_path, monkeypatch, with_queue):
+    from ouroboros import utils
+    from supervisor.events import dispatch_event
+
+    def tracked_open(path):
+        handle = real_open(path)
+        if path.name == "events.jsonl":
+            assert isinstance(handle, int)
+            audit_handles.add(handle)
+        return handle
+
+    def uncertain_close(handle):
+        real_close(handle)
+        if handle in audit_handles:
+            audit_handles.remove(handle)
+            raise OSError("close confirmation lost after full write")
+
+    drive, shared = tmp_path / "task-drive", tmp_path / "data"
+    eq = SimpleQueue() if with_queue else None
+    ctx = SimpleNamespace(drive_root=drive, budget_drive_root=str(shared), task_id="wake",
+                          drive_logs=lambda: drive / "logs", event_queue=eq)
+    frames, audit_handles = [], set()
+    real_open, real_close = utils._open_jsonl_append, utils.os.close
+    monkeypatch.setattr(utils, "_open_jsonl_append", tracked_open)
+    monkeypatch.setattr(utils.os, "close", uncertain_close)
+    monkeypatch.setattr(utils, "_log_sink", lambda row: frames.append(row) if row.get("task_id") == "wake" else None)
+    event = {"type": "safety_mode_skip", "tool": "place_reply", "policy": "check", "safety_mode": "off"}
+    records._emit_durable_safety_event(ctx, event)
+    if eq is not None:
+        dispatch_event(eq.get_nowait(), SimpleNamespace(DRIVE_ROOT=shared, append_jsonl=utils.append_jsonl,
+                                                      bridge=SimpleNamespace(push_log=frames.append)))
+        assert eq.empty()
+    fallback = _fallback_row(shared)
+    assert fallback["type"] == "safety_audit_fallback" and fallback["task_id"] == "wake"
+    assert fallback["events_write"] == "unconfirmed"
+    for root in (drive, shared):
+        # json.loads fails if a second ordinary row was appended.
+        stored = json.loads((root / "logs" / "events.jsonl").read_text())
+        assert stored == fallback["event"] == {**event, "task_id": "wake", "ts": fallback["ts"]}
+    assert frames == [] and not audit_handles
+
+
+@pytest.mark.parametrize("secondary_locked", [False, True])
+@pytest.mark.parametrize("transport", ["bus", "host-alone", "bus-reply-lost"])
+def test_dispatch_retains_the_audit_while_primary_locks_stay_busy(
+    tmp_path, monkeypatch, caplog, secondary_locked, transport,
+):
+    from contextlib import ExitStack
+
+    from ouroboros import platform_layer, utils
+    from supervisor.events import dispatch_event
+    from supervisor.inline_carrier import _UnarmedFrames
+    from supervisor.log_addressing import TurnEventQueue
+
+    drive, shared = tmp_path / "task-drive", tmp_path / "data"
+    bus = SimpleQueue()
+
+    def put_with_lost_reply(event):
+        bus.put_nowait(event)
+        raise OSError("bus reply lost after acceptance")
+
+    inner = SimpleNamespace(put_nowait=put_with_lost_reply) if transport == "bus-reply-lost" else bus
+    carrier = _UnarmedFrames(None if transport == "host-alone" else inner)
+    ctx = SimpleNamespace(drive_root=drive, budget_drive_root=str(shared), task_id="wake",
+                          drive_logs=lambda: drive / "logs", event_queue=TurnEventQueue(
+                              carrier, "wake", None, direct_chat=False))
+    primary = [root / "logs" / "events.jsonl" for root in (drive, shared)]
+    secondary = shared / "logs" / "supervisor.jsonl"
+    real_acquire = platform_layer.acquire_exclusive_file_lock
+    with ExitStack() as stack:
+        for path in [*primary, *([secondary] if secondary_locked else [])]:
+            lock = utils.jsonl_append_lock_path(path)
+            fd = real_acquire(lock, timeout_sec=0, owner_aware_stale=True)
+            assert fd is not None
+            stack.callback(platform_layer.release_exclusive_file_lock, lock, fd)
+
+        def acquire_without_wait(path, **kwargs):
+            if path in {utils.jsonl_append_lock_path(log) for log in primary}:
+                kwargs["timeout_sec"] = 0  # reach the real contention refusal without waiting four seconds
+            if path == utils.jsonl_append_lock_path(secondary):
+                assert kwargs["timeout_sec"] == 0  # the supervisor may not wait on the log lock
+            return real_acquire(path, **kwargs)
+
+        frames = []
+        monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock", acquire_without_wait)
+        monkeypatch.setattr(utils, "_log_sink", lambda row: frames.append(row) if row.get("task_id") == "wake" else None)
+        event = {"type": "safety_hold", "tool": "place_reply", "reason": "test both locks"}
+        records._emit_durable_safety_event(ctx, event)
+        if transport != "host-alone":
+            assert not secondary.exists()  # a queue attempt, even with a lost reply, must not replay locally
+            dispatch_event(bus.get_nowait(), SimpleNamespace(DRIVE_ROOT=shared, append_jsonl=utils.append_jsonl,
+                                                             bridge=SimpleNamespace(push_log=frames.append)))
+        assert not any(path.exists() for path in primary) and frames == []
+        assert bus.empty()
+        if secondary_locked:
+            assert not secondary.exists()
+            assert "Safety audit fallback write unconfirmed" in caplog.text
+        else:
+            fallback = json.loads(secondary.read_text())
+            assert fallback["type"] == "safety_audit_fallback"
+            assert fallback["event"] == {**event, "task_id": "wake", "ts": fallback["ts"]}
 
 
 def test_index_failure_does_not_suppress_the_original_durable_audit(tmp_path, monkeypatch):

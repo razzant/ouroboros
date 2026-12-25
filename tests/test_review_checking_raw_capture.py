@@ -175,6 +175,48 @@ def test_directory_replaced_by_symlink_records_link_without_reading_target(autho
     assert b"unrelated bytes" not in pathlib.Path(evidence["evidence_dir"], "delta.patch").read_bytes()
 
 
+@pytest.mark.parametrize("replaced", ["folder", "gitlink"])
+def test_a_junction_in_place_of_a_tracked_folder_is_a_named_gap_whose_target_is_never_read(
+        author, tmp_path, monkeypatch, replaced):  # noqa: F811
+    """Windows lists a junction as a folder and ``is_symlink`` misses it, while the inventory keeps every tracked path
+    under it. Git keeps no junction: one in place of a tracked folder or a gitlink, found by its own lstat from the
+    top, is a named gap, and nothing is read or listed through it; the reviewer's file beside it is captured."""
+    from ouroboros import subagent_worktrees
+    from tests.test_delegated_verification_scratch import _Junctions, _listed, _through
+
+    if replaced == "folder":
+        (author / "nested").mkdir()
+        (author / "nested" / "tracked").write_bytes(b"baseline")
+        _git(author, "add", "nested/tracked")
+    else:
+        _git(author, "update-index", "--add", "--cacheinfo", f"160000,{_git(author, 'rev-parse', 'HEAD')},nested")
+    data, outside, marker = tmp_path / "data", tmp_path / "outside", b"outside the copy, never its evidence"
+    source = rc.freeze_checking_source(author, data_root=data, subject=rc.SUBJECT_INDEX)
+    area = pathlib.Path(rc.prepare_seat_area(data, "task", "junction", source))
+    outside.mkdir()
+    for name in ("tracked", "only-outside.txt"):  # the tracked file's name, and one Git would list as new
+        (outside / name).write_bytes(marker)
+    link = area / "nested"
+    shutil.rmtree(link, ignore_errors=True)
+    _Junctions(monkeypatch).make(outside, link)
+    (area / "report.txt").write_bytes(b"checked\n")
+    staged, stage, listed = [], subagent_worktrees.stage_raw_payload_inventory, _listed(monkeypatch)
+    monkeypatch.setattr(subagent_worktrees, "stage_raw_payload_inventory",  # the reader of every captured file
+                        lambda root, paths, *rest, **named: stage(root, staged.extend(paths) or paths, *rest, **named))
+
+    evidence = rc.capture_seat_evidence(data, "task", "junction")
+
+    inside = [path for path in staged if path == "nested" or path.startswith("nested/")]
+    assert (inside, _through(listed, link)) == ([], []), "its target was read or listed"
+    kept = [path.read_bytes() for path in pathlib.Path(evidence["evidence_dir"]).rglob("*") if path.is_file()]
+    assert not any(marker in content for content in kept) and marker.decode() not in str(evidence)
+    gap = {"path": "nested", "reason": "unsupported_entry_type"}  # Git keeps no junction
+    assert (evidence["status"], evidence["gaps"]) == ("partial", [gap])
+    assert evidence["changed"] == ["D\tnested" + ("/tracked" if replaced == "folder" else ""), "A\treport.txt"]
+    assert b"+checked" in pathlib.Path(evidence["evidence_dir"], "delta.patch").read_bytes()
+    assert (outside / "tracked").read_bytes() == marker  # releasing the copy took the junction, never its target
+
+
 @pytest.mark.parametrize("populated", [False, True])
 def test_baseline_gitlink_is_preserved_and_populated_nested_worktree_is_a_named_gap(author, tmp_path, populated):  # noqa: F811
     commit = _git(author, "rev-parse", "HEAD")

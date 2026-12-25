@@ -26,6 +26,7 @@ import pytest
 
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._browser_fakes import close_generations
+from tests._safety_fixtures import disable_safety
 from tests.test_project_unread_opening_browser import _main_bus
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data  # noqa: F401
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
@@ -110,6 +111,7 @@ def test_observer_views_read_nothing_a_human_view_reads_and_an_intentional_write
         direct_server_with_data, monkeypatch, tmp_path, engine):
     from playwright.sync_api import sync_playwright
 
+    disable_safety(monkeypatch)
     data, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
     evidence = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", tmp_path))
     evidence.mkdir(parents=True, exist_ok=True)

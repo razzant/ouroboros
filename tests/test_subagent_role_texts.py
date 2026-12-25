@@ -118,7 +118,7 @@ def test_schedule_subagent_tells_the_parent_children_write_signed_memory_and_dra
     system = (pathlib.Path(__file__).resolve().parents[1] / "prompts" / "SYSTEM.md").read_text(encoding="utf-8")
     assert "I accept, reject or correct via `chronicle_write`" in " ".join(system.split())
     assert "no commits, tool self-grants or identity/scratchpad" in description
-    assert "one objective" in description and "read the handoff (task_id)" in description
+    assert description.startswith("One objective; read the handoff (task_id).")
     assert "Default native READ-ONLY: repo/data/history, web/browser" in description
     assert "no other writes or shell/review/runtime/skills" in description
     # Which records a child drafts is said once, by the tool that writes them, in the same catalog.

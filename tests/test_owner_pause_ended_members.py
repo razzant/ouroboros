@@ -431,6 +431,35 @@ def test_a_requested_pause_types_its_tail_as_the_work_does_and_never_promotes_un
     assert [control["action"] for control in work["controls"]] == (["stop"] if stoppable else [])
 
 
+@pytest.mark.parametrize("open_run", [False, True], ids=["start_only", "open_run"])
+def test_a_requested_pause_offers_stop_for_an_open_run_never_for_an_accepted_start(tmp_path, monkeypatch, open_run):
+    """An owner Pause over an answered root whose tree holds an accepted start no run answers: the paused work says
+    the start as its unknown tail and carries the fact the Stop confirmation reads, yet offers no Stop, since no
+    door takes one for a start (``gateway.state._ended_tail``). With an open run in the same tree the Stop is
+    offered at the door that reaches the run. Resume is offered in neither: its door refuses while the start's
+    outcome is unknown, as for any unbound start."""
+    from supervisor.owner_pause_control import request_owner_pause
+    from supervisor.queue import task_subtree_is_live
+    from tests._owner_pause_ended_helpers import _decide, _pending
+
+    def tail(root):
+        assert _decide(root, _pending(root, "child-dead", "lost"))
+        if open_run:
+            _run(root)
+
+    queue, _workers, _engine = _tail_tree(tmp_path, monkeypatch, root_status="completed", tail=tail)
+    assert request_owner_pause("root-1", request_id="press", by={"actor": "owner", "text": "", "at": "t"})["ok"]
+    assert _tick(queue) == [] and _fence(tmp_path)["state"] == "requested"
+    [work] = _works(tmp_path)
+    assert work["unbound_start"] is True and work["because"][0]["code"] == "paused_by_owner", work
+    assert [(item["state"], item["ids"]) for item in work["tails"]] == [
+        ("unknown", ["run-leaf", "lost"] if open_run else ["lost"])]
+    assert task_subtree_is_live("root-1") is open_run
+    assert [(control["action"], control["target"]) for control in work["controls"]] == (
+        [("stop", "root-1")] if open_run else [])
+    assert queue.resume_budget_paused_task("root-1")["error"] == "owner_pause_effects_unsettled"
+
+
 def test_no_pause_no_stop_a_nannys_death_alone_leaves_the_healthy_leaf_running(tmp_path, monkeypatch):
     """The inverted floor stands without a Pause; a budget latch keeps its own release, custody or not."""
     from ouroboros import delegate_custody as dc
@@ -543,6 +572,91 @@ def test_a_restart_keeps_the_same_pause_its_latch_and_every_stop_it_already_issu
     assert replay["ok"] and replay["duplicate"] is True and replay["fence_id"] == ack["fence_id"]
     engine.state = "cancelled"
     assert _tick(queue) == [] and _fence(tmp_path)["state"] == "released" and "root-1" not in queue.BUDGET_ROOT_FENCES
+
+
+@pytest.mark.parametrize("pressed", ["before_its_restore", "while_its_restore_waits"])
+def test_a_pause_accepted_before_the_boot_restore_keeps_the_saved_queue_and_its_latch(tmp_path, monkeypatch, pressed):
+    """#5136: the next boot serves Pause between queue init and its restore, or while that restore waits for a snapshot
+    it cannot read. The press is accepted on the owner's request thread, yet its publication leaves the saved queue as
+    it is; the restore revives the saved Pause beside the press's latch, which the saved map does not replace, and the
+    off-loop pass stops the ended member's run once."""
+    import threading
+
+    from supervisor import queue_snapshot
+    from supervisor.owner_pause_control import request_owner_pause
+    from tests._budget_pause_exact_helpers import _parked
+    from tests.test_saved_queue_custody import _unreadable
+
+    for name, fresh in (("_RESTORED", set()), ("_RESTORING", {}), ("_RESTORE_FAILED", {})):
+        monkeypatch.setattr(queue_snapshot, name, fresh)
+    queue, workers, engine = _tail_tree(tmp_path, monkeypatch, root_status="completed")
+    _parked(tmp_path, monkeypatch, task_id="saved-root")
+    assert queue.persist_queue_snapshot(reason="seed") is True
+    path, acks = queue.QUEUE_SNAPSHOT_PATH, []
+    saved = path.read_bytes()
+    workers.PENDING[:] = []
+    queue.init(tmp_path, restore_owed=True)  # the next boot's queue init; its restore runs after it
+
+    with monkeypatch.context() as patch:
+        def press():  # the owner's request thread, never the restoring one; then the snapshot reads again
+            thread = threading.Thread(target=lambda: acks.append(request_owner_pause("root-1", request_id="press")))
+            thread.start()
+            thread.join(10)
+            patch.undo()
+            [ack] = acks
+            assert ack["ok"] and ack["state"] == "requested" and not ack["snapshot_persisted"], ack
+            assert path.read_bytes() == saved, "an accepted control decides nothing about the saved queue"
+
+        def waiting(code, _detail):
+            if code == "unreadable" and not acks:
+                press()
+            return True
+
+        _unreadable(patch, path)
+        if pressed == "before_its_restore":
+            press()
+        assert queue.restore_pending_from_snapshot(waiting=waiting) == 1
+    latch = queue.BUDGET_ROOT_FENCES["root-1"]
+    assert latch["cause"] == "owner_pause" and latch["fence_id"] == acks[0]["fence_id"]
+    assert _tick(queue) == [] and engine.cancels == ["run-leaf"], "the press's tail is stopped, once"
+    assert queue.resume_budget_paused_task("saved-root")["ok"] is True
+
+
+def test_a_late_pause_a_crash_took_before_any_publication_is_relatched_from_its_fence(tmp_path, monkeypatch):
+    """#5136: a press accepted while the boot restore is owed publishes nothing, so a crash then leaves only the
+    answered root's durable fence. The next boot finds that fence through the owner Pause index and relatches it as
+    the restore keeps a saved latch: the ended member's run is stopped once, the saved queue's work stays its own."""
+    from supervisor import queue_snapshot
+    from supervisor.owner_pause_control import request_owner_pause
+    from tests._budget_pause_exact_helpers import _install_fresh_supervisor_memory, _parked
+
+    def boot():  # a process's own restore books, then the next boot's queue init
+        for name, fresh in (("_RESTORED", set()), ("_RESTORING", {}), ("_RESTORE_FAILED", {})):
+            monkeypatch.setattr(queue_snapshot, name, fresh)
+        queue.init(tmp_path, restore_owed=True)
+
+    queue, workers, engine = _tail_tree(tmp_path, monkeypatch, root_status="completed")
+    _parked(tmp_path, monkeypatch, task_id="saved-root")
+    assert queue.persist_queue_snapshot(reason="seed") is True
+    saved = queue.QUEUE_SNAPSHOT_PATH.read_bytes()
+    workers.PENDING[:] = []
+    boot()
+    ack = request_owner_pause("root-1", request_id="press")
+    assert ack["ok"] and ack["state"] == "requested" and not ack["snapshot_persisted"], ack
+    assert queue.QUEUE_SNAPSHOT_PATH.read_bytes() == saved and not engine.cancels
+
+    queue.BUDGET_ROOT_FENCES.clear()  # the crash: the press's latch lived in memory only
+    workers.PENDING[:] = []
+    _install_fresh_supervisor_memory(monkeypatch)
+    boot()
+    assert queue.restore_pending_from_snapshot() == 1 and "root-1" not in queue.BUDGET_ROOT_FENCES
+    assert _tick(queue) == [] and engine.cancels == ["run-leaf"], "the press's tail is stopped, once"
+    latch = queue.BUDGET_ROOT_FENCES["root-1"]
+    assert latch["cause"] == "owner_pause" and latch["fence_id"] == ack["fence_id"]
+    assert _tick(queue) == [] and engine.cancels == ["run-leaf"] and _fence(tmp_path)["state"] == "requested"
+    engine.state = "cancelled"
+    assert _tick(queue) == [] and _fence(tmp_path)["state"] == "released" and "root-1" not in queue.BUDGET_ROOT_FENCES
+    assert queue.resume_budget_paused_task("saved-root")["ok"] is True
 
 
 def test_a_restored_latch_with_nothing_left_is_still_swept(tmp_path, monkeypatch):

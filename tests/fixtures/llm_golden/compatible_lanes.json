@@ -193,6 +193,7 @@
             "provider_reported_cost_only": true,
             "response_finish_reason": "stop",
             "provider": "openai-compatible",
+            "connection": "default",
             "resolved_model": "openai-compatible/glm-5",
             "cost_final": false,
             "request_wire": {
@@ -313,12 +314,27 @@
     },
     {
       "id": "cloudru.dispatch.happy_path",
-      "route": "chat -> cloud.ru Foundation Models",
+      "route": "chat -> Cloud.ru Foundation Models, one bound catalog read; billable model without FX or provider bill: unknown price",
       "spec": {
         "env": {
           "CLOUDRU_FOUNDATION_MODELS_API_KEY": "cloudru-fixture-key"
         },
         "transport": [
+          {
+            "kind": "response",
+            "json": {
+              "data": [
+                {
+                  "id": "GLM-5",
+                  "metadata": {
+                    "is_billable": true,
+                    "prompt_tokens_cost": 100,
+                    "generated_tokens_cost": 200
+                  }
+                }
+              ]
+            }
+          },
           {
             "kind": "response",
             "body": {
@@ -340,7 +356,6 @@
             }
           }
         ],
-        "pricing_estimate": 0.0005,
         "call": {
           "kind": "method",
           "name": "chat",
@@ -369,7 +384,7 @@
           "usage": {
             "prompt_tokens": 200,
             "completion_tokens": 10,
-            "cost": 0.0005,
+            "cost": null,
             "effort": {
               "requested": "medium",
               "sent": {
@@ -382,8 +397,8 @@
             },
             "response_finish_reason": "stop",
             "provider": "cloudru",
+            "connection": "default",
             "resolved_model": "cloudru/GLM-5",
-            "cost_estimated": true,
             "cost_final": false,
             "request_wire": {
               "requested_effort": "medium",
@@ -409,6 +424,16 @@
         },
         "sends": [
           {
+            "transport": "requests.get",
+            "url": "https://foundation-models.api.cloud.ru/v1/models",
+            "headers": [
+              "Authorization"
+            ],
+            "timeout": 5.0,
+            "payload": {},
+            "payload_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+          },
+          {
             "transport": "openai.chat.completions.create",
             "client": {
               "api_key": "cloudru-fixture-key",
@@ -433,21 +458,6 @@
               "reasoning_effort": "medium"
             },
             "payload_sha256": "5309e46995852dd425f588e86998086650ab410cf5d9f91749fe9bb392700d32"
-          }
-        ],
-        "pricing_calls": [
-          {
-            "model": "cloudru/GLM-5",
-            "prompt_tokens": 200,
-            "completion_tokens": 10,
-            "cache_usage": {
-              "cached_tokens": null,
-              "cache_write_tokens": null,
-              "prompt_cache_ttl": null,
-              "cache_write_tokens_by_ttl": null
-            },
-            "allow_live_fetch": true,
-            "provider": "cloudru"
           }
         ],
         "physical_attempts": [
@@ -538,6 +548,7 @@
             },
             "response_finish_reason": "stop",
             "provider": "minimax",
+            "connection": "default",
             "resolved_model": "minimax/MiniMax-M2",
             "cost_estimated": true,
             "cost_final": false,

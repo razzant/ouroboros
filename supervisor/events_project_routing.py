@@ -166,7 +166,7 @@ def _system_row_follows(evt: Dict[str, Any], fields: Dict[str, Any]) -> bool:
     status = fields.get("status")
     if fields.get("action") == "steer_task":
         issuer = evt.get("issuer")
-        return status in {"rejected", "needs_manual_target"} and not (isinstance(issuer, dict) and issuer.get("kind") == "task")
+        return status in {"rejected", "needs_manual_target", "unconfirmed"} and not (isinstance(issuer, dict) and issuer.get("kind") == "task")
     return bool(evt.get("host_initiated")) and status in {"needs_manual_target", "unconfirmed"}
 
 
@@ -289,8 +289,10 @@ def _emit_routing_receipt(
         suppressed=evt.get("origin_suppressed") is True, selected=bool(evt.get("owner_source")), picker=bool(options)))
     unplaced = _receipt_unplaced(fields)
     annotation_status = "not_applicable"
+    retained_read: Dict[str, Any] = {}
     if client_message_id:
         try:
+            from ouroboros.gateway.routing_decision import picker_refusal_guard
             from ouroboros.project_dialogue import ROUTING_RECEIPT_FIELDS, append_chat_annotation
 
             annotation_status = (
@@ -302,6 +304,8 @@ def _emit_routing_receipt(
                     reason=reason,
                     detail=detail,
                     **({"source_unplaced": True} if unplaced else {}),
+                    **({"retained_read": retained_read} if action == "steer_task" else {}),
+                    **picker_refusal_guard(evt, status),  # an obsolete card refusal writes nothing
                     **{key: value for key, value in fields.items() if key in ROUTING_RECEIPT_FIELDS},
                 )
                 else "failed"
@@ -310,6 +314,10 @@ def _emit_routing_receipt(
             annotation_status = "failed"
             log.debug("Routing annotation append failed", exc_info=True)
 
+    if retained_read:
+        # The same act was already read while the sender was losing its write receipt (or publishing the relay).
+        annotation_status, status, reason, detail = "not_applicable", "read", "", ""
+        fields = {key: retained_read[key] for key in ROUTING_RECEIPT_FIELDS if key in retained_read}
     effective_status = str(status or "needs_manual_target")
     effective_reason = str(reason or "")
     if annotation_status == "failed" and effective_status in {"scheduled", "delivered"}:
@@ -320,7 +328,7 @@ def _emit_routing_receipt(
         # True only when a row was actually written: an event that carries no
         # receipt id has no receipt, and saying "persisted" for it is how an
         # ensure_project_scope handler reported a bind nobody could read.
-        # ``annotation_status`` keeps the three-way fact for callers whose
+        # ``annotation_status`` keeps the storage fact for callers whose
         # positive authority lives elsewhere (a promote's admission record).
         "persisted": annotation_status == "persisted",
         "status": effective_status,
@@ -328,7 +336,7 @@ def _emit_routing_receipt(
         "detail": str(detail or ""),
         "annotation_status": annotation_status,
         "routing_token": str(fields.get("routing_token") or ""),
-        "target_label": str(fields["target_label"] or ""),
+        "target_label": str(fields.get("target_label") or ""),
         # What the row was written from: a publish deferred past the admission record sends exactly this.
         "fields": fields,
     }
@@ -338,14 +346,15 @@ def _emit_routing_receipt(
     # delivered it): the ACK when one carrying it was handed over and answers a chat row;
     # for a known refusal without such an ACK, the System row its path writes, if any;
     # "" when there is nothing to say.
-    receipt["routing_notice_carrier"] = "system" if fields.get("cause") and publish else ""
-    if annotation_status == "failed":
-        # Fail closed: no ACK outruns its durable row, so a landed act reads unconfirmed
-        # and a picker is never clickable without its authority.
-        return receipt
-    if publish:
+    receipt["routing_notice_carrier"] = "system" if not retained_read and fields.get("cause") and publish else ""
+    if publish and not (retained_read or annotation_status == "failed"):
+        # No ACK outruns its durable row, and the retained read has its own ACK.
         carrier = _publish_routing_ack(ctx, evt, {**fields, "status": effective_status})
         receipt["routing_notice_carrier"] = carrier or receipt["routing_notice_carrier"]
+    # A card's option: reopen it, also after a failed write that may have landed (settled against its exact claim).
+    if effective_status in {"needs_manual_target", "rejected"} and options is None:
+        from ouroboros.gateway.routing_decision import settle_picker_refusal
+        settle_picker_refusal(ctx.DRIVE_ROOT, client_message_id, fields, getattr(getattr(ctx, "bridge", None), "broadcast", None))
     return receipt
 
 
@@ -356,14 +365,19 @@ def _publish_routing_ack(ctx: Any, evt: Dict[str, Any], fields: Dict[str, Any]) 
     An ACK carrying the act's owner notice also names the carrier its receipt selects:
     itself and the owner message it answers, or the System row when it answers no chat
     row (``_routing_notice_ack_fields``, #966). The return is that carrier once the bus
-    took the ACK without raising ("" for a quiet ACK or none sent).
+    took the ACK without raising ("" for a quiet ACK or none sent). The ACK of work a ``program_turn``
+    starts annotates the program's message, so it reaches the app alone, as the rest of that turn.
     """
     try:
+        from ouroboros.chat_references import program_turn
+
         chat_id = _receipt_room(evt)
         ack = getattr(getattr(ctx, "bridge", None), "send_routing_ack", None)
         if callable(ack):
             notice = _routing_notice_ack_fields(ctx, evt, fields, notice_transport=_promotion_notice_transport(ctx, evt))
-            ack(chat_id, client_message_id=str(evt.get("client_message_id") or "").strip(), **fields, **notice)
+            starter = str((evt.get("objective_author") or {}).get("task_id") or "")
+            ack(chat_id, client_message_id=str(evt.get("client_message_id") or "").strip(), **fields, **notice,
+                **({"local_only": True} if starter and program_turn(ctx.DRIVE_ROOT, starter) else {}))
             return str(notice.get("routing_notice_carrier") or "")
     except Exception:
         log.debug("Routing typed ack failed", exc_info=True)
@@ -563,7 +577,7 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
     """Spawn a first-class pooled owner task from a conversation-lane promote.
 
     Unlike ``schedule_subagent`` the child is NOT a subagent: it is a normal
-    owner task (live card, canonical drive, project lease participation). The
+    owner task (live card, canonical drive, folder lane participation). The
     conversation lane that emitted the event stays free. Every exit returns the
     typed outcome to ``_handle_promote_chat_to_task``, the one publication
     boundary that tells the owner about a host-initiated refusal.
@@ -859,6 +873,18 @@ def _promote_chat_to_task_outcome(evt: Dict[str, Any], ctx: Any) -> Dict[str, An
         return failed_outcome
 
 
+def routing_refusal_notice(action: str, status: str, reason: str, title: str) -> tuple[str, dict]:
+    """The ordinary routing receipt's shared wording, with title and an unknown reason kept as values."""
+    from ouroboros.host_notice import phrase
+    from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES, routing_refusal_cause
+
+    reason = reason.strip()
+    opaque = bool(reason and status.strip() != "unconfirmed" and reason not in ROUTING_REFUSAL_CAUSES)
+    cause = routing_refusal_cause(action, status, "{reason}" if opaque else reason, None)
+    values = {"reason": reason} if opaque else {}
+    return phrase("routing_refusal", "{title} · " + cause, title=title, **values)
+
+
 def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, carrier: str = "") -> None:
     """The ONE place a HOST-issued promote (skill card, Swarm, picker click)
     tells the owner it did not start (Q2=A). No model turn narrates such a
@@ -878,7 +904,6 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
     if status not in {"needs_manual_target", "unconfirmed"}:
         return
     try:
-        from ouroboros.project_dialogue import routing_refusal_cause
         from supervisor.message_bus import notification_chat_route
 
         chat = notification_chat_route(evt.get("chat_id"))
@@ -897,8 +922,10 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
                          "reply_to": _routing_notice_reply(ctx, evt, chat)}
         if address:
             progress_meta["transport"] = address
+        text, said = routing_refusal_notice(action, status, reason, title)
+        progress_meta.update({"notice": said["notice"]})
         ctx.send_with_budget(
-            chat, f"{title} · {routing_refusal_cause(action, status, reason, None)}", role="system",
+            chat, text, role="system",
             system_type="task_start_unconfirmed" if status == "unconfirmed" else "task_not_started",
             task_id=str(outcome.get("task_id") or evt.get("task_id") or ""),
             progress_meta=progress_meta,
@@ -910,11 +937,29 @@ def _notify_host_initiated_refusal(ctx: Any, evt: Dict[str, Any], outcome: Any, 
 def _handle_promote_chat_to_task(evt: Dict[str, Any], ctx: Any) -> Dict[str, Any]:
     """The one publication boundary of a promote: every outcome of the handler
     body — the reservation-blocked and unconfirmed early returns included —
-    passes the host-initiated refusal notice before it is returned."""
-    outcome = _promote_chat_to_task_outcome(evt, ctx)
+    passes the host-initiated refusal notice before it is returned. A picker's
+    queued copy behind a later act on its card admits and says nothing."""
+    from ouroboros.gateway.routing_decision import picker_claim_superseded
+
+    held = picker_claim_superseded(ctx.DRIVE_ROOT, evt)  # an unreadable claim: uncertain, not superseded
+    outcome = ({"status": "superseded" if held == "superseded" else "unconfirmed", "reason": held,
+                "task_id": str(evt.get("task_id") or ""), "replayed": True}
+               if held else _promote_chat_to_task_outcome(evt, ctx))
     carrier = outcome.pop("_routing_notice_carrier", "") if isinstance(outcome, dict) else ""
     _notify_host_initiated_refusal(ctx, evt, outcome, carrier)
     return outcome
+
+
+def _dispatch_ensure_project_scope(evt: Dict[str, Any], ctx: Any) -> None:
+    from functools import partial
+    from ouroboros.project_placement import submit_project_write
+
+    def refuse():
+        _emit_routing_receipt(ctx, evt, action="ensure_project_scope", target=str(evt.get("project_id") or ""),
+                              status="rejected", reason="ensure_project_scope_failed", publish=False)
+
+    if not submit_project_write(partial(_handle_ensure_project_scope, dict(evt), ctx), on_stopped=refuse):
+        refuse()
 
 
 def _handle_ensure_project_scope(evt: Dict[str, Any], ctx: Any) -> None:

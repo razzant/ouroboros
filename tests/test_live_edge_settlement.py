@@ -135,6 +135,7 @@ def test_one_predicate_keeps_a_wedged_incumbents_switch_on_every_settlement_path
         for wedged in (False, True):
             call = _call(host, wedged=wedged)
             call.renewing = True
+            attempt = call.open_attempt = object()
             call.tool_refit.set()
 
             async def refused():
@@ -145,6 +146,7 @@ def test_one_predicate_keeps_a_wedged_incumbents_switch_on_every_settlement_path
             await asyncio.gather(call.preparing, return_exceptions=True)
             await call.check_preparation()
             assert (call.renewing, call.tool_refit.is_set()) == (wedged, wedged), wedged
+            assert call.open_attempt is (attempt if wedged else None)
             assert (call.request_renewal() is False) is not wedged, "the latch holds only a writable incumbent"
 
             call = _call(host, wedged=wedged)
@@ -260,6 +262,120 @@ def test_a_late_candidate_refusal_after_a_real_loss_leaves_one_fresh_fit(host_wo
         assert run.result[1].get("reason_code") == "finished", run.result
     asyncio.run(exercise())
 
+
+
+@pytest.mark.parametrize('refit', ['unsent-in-time', 'unsent-expired', 'after-open', 'manifest-io', 'manifest-timeout'])
+def test_an_ahead_refit_keeps_the_wait_only_until_its_attempt_reaches_transport(host_world, monkeypatch, refit):
+    """The driver taking a pending ahead fit sequentially keeps its original window only if nothing opened."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import config, live_connections, live_context_view, live_usage, observability
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from skills.live_conversation.call_setup import session_options
+
+    host, clock = host_world.host, [0.0]
+    connection = live_connections.PreparedConnection
+    fit, adopt = connection._fit, connection._adopt
+    heard, budget = live_context_view.opening_still_heard, live_usage.check_live_budget
+    manifest_error = {'manifest-io': OSError, 'manifest-timeout': asyncio.TimeoutError}.get(refit)
+    manifest = observability.write_call_manifest
+    candidate_started, finish_manifest = threading.Event(), threading.Event()
+    blocked, consumed = [], []
+    monkeypatch.setattr(config, 'get_task_idle_timeout_sec', lambda: 1)
+    monkeypatch.setattr(live_connections, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    def contended(**kwargs):
+        # The manifest precedes the last check; its test needs contention at the first check instead.
+        if not blocked and (host._connection_sequence == 2 or manifest_error and candidate_started.is_set()):
+            blocked.append(True)
+            error = UsageLockUnavailable('synthetic unavailable read before send', reason='contention')
+            error.rollback_confirmed = True
+            raise error
+        return budget(**kwargs)
+
+    async def refitted(lease, *args, **kwargs):
+        await fit(lease, *args, **kwargs)
+        if lease.view.connection_number == 3:  # time passes inside the sequential refit, not in a later poll
+            clock[0] = .5 if refit == 'unsent-in-time' else 2.0
+
+    async def exercise():
+        stale_reached, release = asyncio.Event(), asyncio.Event()
+        loop = asyncio.get_running_loop()
+        call = _call(host)
+        options = session_options(host)
+
+        def write_manifest(root, *, call_id, **kwargs):
+            if manifest_error and call_id == f'call-{host.turn.spec.call_id}-2':
+                assert blocked == [True]  # the admitted fit has already retried the temporary budget conflict
+                loop.call_soon_threadsafe(stale_reached.set)
+                assert finish_manifest.wait(20), 'test did not release the candidate manifest write'
+                raise manifest_error('synthetic failure writing the unopened candidate manifest')
+            return manifest(root, call_id=call_id, **kwargs)
+
+        async def stale_link(view):
+            if view.connection_number == 2 and refit != 'after-open':
+                stale_reached.set()
+                await release.wait()
+                raise RealtimeSetupError('prepared_stale', 'synthetic revocation of a sealed source before send')
+            await heard(view)
+
+        async def stale_on_adopt(lease):
+            if lease.ahead and refit == 'after-open':
+                assert lease.session.opened
+                raise RealtimeSetupError('prepared_stale', 'synthetic changed prefix during adoption')
+            await adopt(lease)
+
+        async def serving(session):
+            call.session = session
+            candidate_started.set()
+            call.request_renewal()
+            assert call.preparing is not None
+            if refit == 'after-open':
+                assert await asyncio.wait_for(asyncio.shield(call.preparing), 25) is not None
+            else:
+                await asyncio.wait_for(stale_reached.wait(), 25)
+            return ''  # the incumbent is gone; connections() now owns the pending candidate
+
+        async def consuming(session):
+            assert session.opened
+            consumed.append(host.connection_number)
+
+        monkeypatch.setattr(connection, '_fit', refitted)
+        monkeypatch.setattr(connection, '_adopt', stale_on_adopt)
+        monkeypatch.setattr(live_context_view, 'opening_still_heard', stale_link)
+        monkeypatch.setattr(live_usage, 'check_live_budget', contended)
+        monkeypatch.setattr(observability, 'write_call_manifest', write_manifest)
+        monkeypatch.setattr(call, 'consume', consuming)
+        try:
+            await host.session(serving, options)
+            if manifest_error:
+                [incumbent] = [session for session in host_world.sessions if session.opened]
+                assert incumbent.closed  # the manifest failure comes after the incumbent retired
+            release.set()
+            finish_manifest.set()
+            if refit == 'unsent-expired' or manifest_error:
+                with pytest.raises(live_connections.OpeningBudgetExpired):
+                    await call.connections()
+                assert clock[0] == 2.0 and not consumed
+                assert sum(session.opened for session in host_world.sessions) == 1
+                await host.session(consuming, options)  # no residue on a separate opening by the same caller
+                assert consumed == [4]
+            else:
+                await call.connections()
+                assert consumed == [3]
+            assert blocked == [True]
+            opened = [session for session in host_world.sessions if session.opened]
+            assert len(opened) == (3 if refit == 'after-open' else 2)
+        finally:
+            release.set()
+            finish_manifest.set()
+            await call.close_preparation()
+            await asyncio.gather(*host._connection_tasks, return_exceptions=True)
+        assert all(session.closed for session in opened)
+
+    asyncio.run(asyncio.wait_for(exercise(), 45))
 
 
 @pytest.mark.parametrize("transcript_done", [False, True], ids=["cut-before-its-transcript", "transcript-closed"])
@@ -396,16 +512,22 @@ def test_a_current_call_is_answered_natively_even_queued_behind_an_earlier_ones(
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("order,expected", [("answer-before-seal", 2), ("answer-after-seal", 3)])
-def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once(host_world, monkeypatch, order, expected):
-    """Gemini cannot change a live session's declarations, so enable_tools asks a fresh connection. Its open fails at
-    transport (EDGEREV1 Opus F-A, Neon F9, Carbon F5a, Astra 6): the incumbent serves, nothing is asked while the network
-    stays dead and no answer completes, the mind is told once in the room's record, and after its next completed answer
-    the host asks again and the new connection carries the tool. The engine stays silent after the delivered result:
+@pytest.mark.parametrize("order,expected,accounting_expired", [
+    ("answer-before-seal", 2, False), ("answer-after-seal", 3, False),
+    pytest.param("answer-before-seal", 2, True, id="expired-unsent-lease"),
+])
+def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once(
+    host_world, monkeypatch, order, expected, accounting_expired,
+):
+    """Gemini cannot change a live session's declarations, so enable_tools asks a fresh connection. Transport failure
+    or expiry of an unopened lease leaves the incumbent serving. The mind is told once; until an answer completes the
+    same structure keeps its latch. After the next completed answer, the host asks again and the new connection carries
+    the tool. The engine stays silent after the delivered result:
     any completed answer earns the retry, so a spoken reply there raced the first check. When a later answer lands after
     the second candidate's seal (held on purpose), Gemini cannot catch the model's own answer up, so a fresh fit carries
     it (E3: three attempts); otherwise the second candidate is adopted (two)."""
-    import threading
+    from ouroboros.live_connections import OpeningBudgetExpired
+
     later = "A later Gemini answer, after the second candidate's seal."
 
     async def exercise():
@@ -417,6 +539,10 @@ def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once
             async def fail_once(options):
                 attempts.append(1)
                 if len(attempts) == 1:
+                    if accounting_expired:
+                        error = OpeningBudgetExpired()
+                        error.incumbent_checked = True  # the host already rechecked the serving socket
+                        raise error
                     raise OSError("synthetic failed candidate open")
                 lease = await original(options)
                 if order == "answer-after-seal" and len(attempts) == 2:
@@ -435,7 +561,7 @@ def test_a_promised_catalogue_is_asked_again_after_the_next_answer_and_told_once
             await run.wait(lambda: any(needle in str(e) for e in first.sent) and first.answer is reply, 25)
             await run.quiet()
             await asyncio.sleep(.3)  # quiet, the retry owed after an answer pending: the peers worker revisits the latch
-            assert len(attempts) == 1, "no answer completed: the dead route is not asked again"
+            assert len(attempts) == 1, "no answer completed: no new preparation yet"
             run.provider.script.append(("say", "Another Gemini answer on the incumbent."))
             await run.owner_says("What did you learn from the last answer?")
             if order == "answer-after-seal":
@@ -483,7 +609,7 @@ def test_a_chosen_read_stays_whole_and_an_unaddressable_range_is_never_the_only_
     from dataclasses import replace
     from ouroboros import tool_result_delivery
     from ouroboros.live_context_view import _call_tool_row, fallback_call_tool_results, project_call_tool_results
-    from tests.test_tool_result_delivery import _row
+    from tests._tool_result_delivery_shared import result_row as _row
     host = host_world.host
     host.model = replace(host.model, facts=replace(host.model.facts, conversation_window_tokens=50000,
                                                  working_reserve_tokens=10000, basis="provider"))
@@ -504,6 +630,92 @@ def test_a_chosen_read_stays_whole_and_an_unaddressable_range_is_never_the_only_
     sent = fallback_call_tool_results(host, rows, [*host.schemas, {"type": "function", "function": {"name": "read_file"}}]) or rows
     assert out == [chosen, unasked] and chosen["result"] in sent[0]["content"]
     assert (unasked["result"] in sent[1]["content"]) is not source_saved
+
+
+@pytest.mark.parametrize("access", ["granted", "save-failed", "artifact-denied", "short-read"])
+def test_serving_fallback_offers_only_a_recoverable_typed_file_range(
+        host_world, monkeypatch, access):
+    """A plain typed file read can fall back to a saved range without changing the canonical result."""
+    from dataclasses import replace
+
+    from ouroboros import artifacts, tool_result_delivery
+    from ouroboros.live_context_view import _call_tool_row, fallback_call_tool_results, project_call_tool_results
+    from ouroboros.tools.core_file_tools import display_source_segments
+    from tests._tool_result_delivery_shared import read_ceiling, result_row
+
+    host = host_world.host
+    host.model = replace(host.model, facts=replace(
+        host.model.facts, conversation_window_tokens=50_000,
+        working_reserve_tokens=10_000, basis="provider"))
+    host.state["serving_policy"] = True
+    host._held_input = 49_900
+    host._history_at_receipt = host._history_estimate()
+    host._serving_history_at_receipt = host._serving_history_estimate()
+
+    middle = "NANO-S3-LIVE-MIDDLE-é"
+    path = host.ctx.active_repo_dir() / "nano-s3-live-scene.txt"
+    path.write_bytes(("ordinary café line " * 4 + "\r\n").encode() * 200
+                     + (middle + "\r\n").encode()
+                     + ("ordinary café line " * 4 + "\r\n").encode() * 200)
+    args = {"root": "active_workspace", "path": path.name}
+    typed = host.tools.execute_result("read_file", args)
+    full = typed.text
+    read_view = typed.meta["read_view"]
+    assert typed.status == "ok" and read_view["opened_root"] == "active_workspace"
+    assert read_view["target"] == str(path.resolve()) and middle in full
+
+    roots = ("active_workspace",) if access == "artifact-denied" else ("active_workspace", "artifact_store")
+    bindings = (("max_chars", 71),) if access == "short-read" else ()
+    monkeypatch.setattr(host.ctx, "task_contract",
+                        {"capability_ceiling": read_ceiling(bindings=bindings, roots=roots)})
+    if access == "save-failed":
+        monkeypatch.setattr(tool_result_delivery, "persist_result_source", lambda *a, **k: {})
+
+    chosen = result_row("asked", "read_file", "EXACT CHOSEN READ " * 350,
+                        args={"path": "selected", "max_lines": 256})
+    page = result_row("unasked", "read_file", full, args=args, typed=typed)
+    results = [chosen, page]
+
+    def full_fit(rows, tools):
+        return {"measurement_density": 1., "measurement_basis": "provider", "response_reserve_tokens": 10_000,
+                "target_total_tokens": 50_000, "capacity_total_tokens": 50_000, "estimated_input_tokens": 49_900}
+
+    out = project_call_tool_results(host, host.ctx, results, host.messages, host.schemas, full_fit, {})
+    assert out == results and out[1]["result"] == full and "result_partial" not in out[1]
+    rows = [_call_tool_row(r, r) for r in out]
+    host.messages.extend(rows)
+    without_reader = [s for s in host.schemas if s["function"]["name"] != "read_file"]
+    reader = next(s for s in host.tools.schemas() if s["function"]["name"] == "read_file")
+    assert fallback_call_tool_results(host, rows, without_reader) is None
+    sent = fallback_call_tool_results(host, rows, [*without_reader, reader])
+    assert host.messages[-2:] == rows and rows[1]["content"] == full
+
+    if access != "granted":
+        assert sent is None  # without the exact omitted span, serve the only complete version
+        return
+
+    assert sent is not None and sent[0] == rows[0]
+    wire = sent[1]["content"]
+    assert wire.startswith(tool_result_delivery.PAGE_CUT_NOTICE)
+    assert middle not in wire
+    view, ref = (
+        json.loads(next(line[len(marker):] for line in wire.splitlines() if line.startswith(marker)))
+        for marker in (tool_result_delivery.RESULT_VIEW_MARKER, tool_result_delivery.FULL_SOURCE_MARKER)
+    )
+    (lo, hi), = view["omitted_ranges"]
+    assert view["complete_chars"] == len(full) and middle in full[lo:hi]
+    assert view["complete_sha256"] == ref["sha256"]
+    assert artifacts.read_actor_source_bytes(
+        host.ctx.drive_root, artifacts.task_id_for_artifacts(host.ctx), ref) == full.encode()
+
+    assert ref["read"]["arguments"]["path"] == view["read_omitted"]["path"] == ref["path"]
+    omitted = dict(view["read_omitted"])
+    recovered = host.tools.execute_result(omitted.pop("tool"), omitted)
+    extent = host.ctx.last_read_view
+    assert recovered.status == "ok"
+    assert (extent["source_start_char"], extent["source_end_char"]) == (lo, hi)
+    segments = display_source_segments(extent, recovered.text)
+    assert segments and "".join(recovered.text[a:b] for a, b, _ in segments) == full[lo:hi]
 
 
 @pytest.mark.parametrize("engine", ["openai", "gemini", "grok"])
@@ -792,6 +1004,78 @@ def test_a_settlement_latches_after_its_fact_is_recorded_and_a_cancelled_fact_is
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize('order', ['during-record', 'after-record'])
+def test_an_expired_unopened_replacement_does_not_expire_a_new_native_resume(host_world, monkeypatch, order):
+    """The incumbent can take a new GoAway while recording the refusal of its earlier fresh replacement."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import config, live_connections, live_usage
+    from ouroboros.usage_ledger import UsageLockUnavailable
+
+    clock, expired = [0.0], None
+    budget = live_usage.check_live_budget
+    monkeypatch.setattr(config, 'get_task_idle_timeout_sec', lambda: 1)
+    monkeypatch.setattr(live_connections, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    def delayed_read(**kwargs):
+        nonlocal expired
+        _, wait = live_connections.OPENING_CHECK.get() or (None, None)
+        if wait is not None and wait.successor and expired is None:
+            expired = wait
+            error = UsageLockUnavailable('synthetic rolled-back spending read', reason='contention')
+            error.rollback_confirmed = True
+            raise error
+        result = budget(**kwargs)
+        if wait is not None and wait is expired:
+            clock[0] = 2.0  # the real successful probe returns after the first attempt's window
+        return result
+
+    monkeypatch.setattr(live_usage, 'check_live_budget', delayed_read)
+
+    async def exercise():
+        recording, release, recorded = (threading.Event() for _ in range(3))
+        async with stack(host_world, monkeypatch, 'gemini') as run:
+            host, call, first = run.host, run.call, run.wire
+            record = host.record_fact
+            refusal = call.settle_candidate.__func__.__globals__['TOLD_REFUSALS']['accounting_wait_expired']
+
+            async def hold_refusal(text):
+                if refusal not in text:
+                    return await record(text)
+                recording.set()
+                while not release.is_set():
+                    await asyncio.sleep(.01)
+                await record(text)
+                recorded.set()
+
+            monkeypatch.setattr(host, 'record_fact', hold_refusal)
+            try:
+                await request(run)
+                await run.wait(recording.is_set)
+                assert expired.until == 1.0 and clock[0] == 2.0
+                assert not call.renewing and not first.closed and run.provider.connections == [first]
+                previous = host._renewal_number
+                if order == 'after-record':
+                    release.set()
+                    await run.wait(recorded.is_set)
+                handle = 'resume-after-expired-opening'
+                first.put({'sessionResumptionUpdate': {'resumable': True, 'newHandle': handle}})
+                first.put({'goAway': {'timeLeft': '30s'}})
+                if order == 'during-record':
+                    await run.wait(lambda: host._renewal_number == previous + 1 and call.renewing and call.resume)
+                    assert not recorded.is_set() and not first.closed and run.provider.connections == [first]
+            finally:
+                release.set()
+            await run.wait(lambda: host.connection_number == 2 and call.connected.is_set())
+            await run.quiet()
+            assert recorded.is_set() and len(run.provider.connections) == 2 and host._renewal_number == previous + 1
+            assert call.connection_resumed and run.wire.sent[0]['setup']['sessionResumption'] == {'handle': handle}
+        assert run.result[1]['reason_code'] == 'finished' and all(w.closed for w in run.provider.connections)
+
+    asyncio.run(exercise())
+
+
 def test_a_language_answer_still_within_its_wait_is_not_a_wedge(host_world):
     """An update written moments ago and not yet answered is an ordinary pending answer (EDGEREV2 Astra 3.5): a key
     refusal of one more open is settled while it waits; once its wait expired unanswered the incumbent cannot serve and
@@ -904,6 +1188,7 @@ def test_a_settled_candidates_code_reaches_its_cleanup_row(error, code):
                "route": OSError(65, "No route to host")}[error]
     rows = []
     lease = object.__new__(PreparedConnection)
+    lease._wire_retired = asyncio.Event()
     lease.host = SimpleNamespace(_connection_ledger=SimpleNamespace(failures={}))
     lease.connection, lease.view = {}, SimpleNamespace(connection_number=2, observe=lambda kind, raw: rows.append(raw))
     task = SimpleNamespace(cancelled=lambda: False, exception=lambda: failure)

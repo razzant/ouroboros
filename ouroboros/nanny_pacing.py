@@ -41,15 +41,19 @@ def note_nanny_delegate_activity(
     ``cost`` is the task's recorded cost (``llm_pricing.add_usage``: provider prices and
     estimates summed, unpriced calls absent) or ``None`` while no cost has been recorded
     at all — never a stand-in zero; the usage carrier's ``cost_final`` False says an
-    estimated or unpriced call exists."""
+    estimated or unpriced call exists. ``tokens`` is the same fold's cumulative
+    ``reported_tokens`` fact as it stood at the anchor; it moves with ``cost`` and is
+    absent where no such fact was recorded."""
 
     if not getattr(ctx, "_nanny_route_dispatched", False):
         return
+    from ouroboros.event_usage import REPORTED_TOKENS_KEY
     from ouroboros.openai_chat_dispatch import custom_validation_by_call_id
     from ouroboros.tools.tool_discovery import resolve_gateway_call
 
     validation = tuple(getattr(ctx, "_request_wire_custom_receipts", ()) or ())
     validation_by_id = custom_validation_by_call_id(validation) if validation else None
+    reported = accumulated_usage.get(REPORTED_TOKENS_KEY)
     mark = {"round": int(round_idx), "cost": _recorded_cost(accumulated_usage.get("cost"))}
     ctx._nanny_metered_progress = mark
     verbs = set()
@@ -62,10 +66,12 @@ def note_nanny_delegate_activity(
     if not verbs:
         return
     if verbs & BASELINE_RESET_TOOLS:
-        ctx._nanny_delegate_baseline = {"round": mark["round"], "cost": mark["cost"], "cost_round": mark["round"]}
+        ctx._nanny_delegate_baseline = {"round": mark["round"], "cost": mark["cost"], "cost_round": mark["round"],
+                                        **({"tokens": dict(reported)} if isinstance(reported, dict) else {})}
     else:
         # Supervision (wait/answer/cancel/message) advances the round anchor and
         # keeps the dollar anchor at the last start/schedule call (task start: None).
+        # The token anchor rides with the dollar one; before any start there is none.
         prior = getattr(ctx, "_nanny_delegate_baseline", None)
         prior = prior if isinstance(prior, dict) else {"cost": None}
         ctx._nanny_delegate_baseline = {
@@ -73,6 +79,7 @@ def note_nanny_delegate_activity(
             **({"cost": _recorded_cost(prior.get("cost")),
                 "cost_round": prior.get("cost_round", prior.get("round"))}
                if "cost" in prior else {}),
+            **({"tokens": prior["tokens"]} if "tokens" in prior else {}),
         }
 
 
@@ -130,9 +137,18 @@ def nanny_burn_fact(ctx: Any) -> str:
     when an estimated or unpriced call exists (``add_usage`` sums estimates and has
     nothing to add for an unpriced call), or unknown when no cost was recorded at all.
     The host seed (``agent_dispatch``, round 0) anchors rounds at the host-started run
-    but records no cost there, so its dollars count from task start."""
+    but records no cost there, so its dollars count from task start.
+
+    Tokens: only their growth since the token anchor a delegate_start/schedule_subagent
+    call set, unknown counters left out. A count from task start is not repeated here:
+    the facts row this segment rides in states the task's cumulative reported tokens
+    (``event_usage.format_cumulative_token_fact``); the forced wrap-up note, which reuses
+    this segment without a row, states only the growth. The host seed, a supervision
+    verb before any start and an older checkpoint set no token anchor."""
     if not getattr(ctx, "_nanny_route_dispatched", False):
         return ""
+    from ouroboros.event_usage import format_cumulative_token_fact
+
     usage = getattr(ctx, "_accumulated_usage", None)
     partial = isinstance(usage, dict) and usage.get("cost_final") is False  # sticky per task (llm_pricing.add_usage)
     rounds, cost = nanny_metered_since_delegate_activity(ctx)
@@ -157,8 +173,11 @@ def nanny_burn_fact(ctx: Any) -> str:
         since_cost = "since task start (the host-started run records no cost anchor)"
     else:
         since_cost = f"since the last delegate_start/schedule_subagent call ({_anchor(cost_anchor)})"
+    tokens = baseline.get("tokens")  # set with the dollar anchor by a start/schedule call only
+    tok_fact = format_cumulative_token_fact(usage, baseline=tokens, label="tokens") if isinstance(tokens, dict) else ""
     return (f"nanny: {rounds} own rounds since the last delegate verb call ({_anchor(baseline.get('round'))}); "
-            f"own recorded cost {money} {since_cost}; these anchors are requests, not confirmed runs")
+            f"own recorded cost {money}" + (f", {tok_fact}" if tok_fact else "") + f" {since_cost}"
+            + "; these anchors are requests, not confirmed runs")
 
 
 # Compatibility spellings retained on ``ouroboros.loop`` through imports.

@@ -49,11 +49,18 @@ from __future__ import annotations
 import datetime
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
-from ouroboros.utils import utc_now_iso
+from ouroboros.quiz_input_facts import (
+    PUBLICATION_WITNESSES as _PUBLICATION_WITNESSES,
+    STATE_ANSWERED as STATE_ANSWERED,
+    late_answer_message_id as late_answer_message_id,
+    late_answer_owner_text as late_answer_owner_text,
+    late_answer_ref as late_answer_ref,
+    proven_publication as proven_publication,
+)
+from ouroboros.utils import machine_json, utc_now_iso
 from ouroboros.task_store import patch_document
 
 STATE_OPEN = "open"
-STATE_ANSWERED = "answered"
 STATE_EXPIRED_TERMINAL = "expired_terminal"
 STATE_CLOSED = "closed"
 
@@ -79,12 +86,67 @@ def current_question(block: Any) -> bool:
     }
 
 
-def quiz_needs_retention(block: Any) -> bool:
+def quiz_needs_retention(block: Any, address: tuple[str, str] | None = None) -> bool:
     """Canonical question or answer/closure still owing durable delivery evidence; a debt the
     owner removed from current questions (``delivery_dismissed``) is no longer current."""
     return isinstance(block, dict) and (current_question(block) or
         (isinstance(block.get("delivery"), dict) and not question_delivery_settled(block)
-         and not delivery_dismissed(block)))
+         and not delivery_dismissed(block) and not legacy_answer_without_delivery(block, address)))
+
+
+def legacy_delivery_diagnostic(block: dict, address: tuple[str, str] | None = None) -> bool:
+    """Untyped old failure, or the exact fresh-head refusal before ingress could send."""
+    delivery = block.get("delivery")
+    if not isinstance(delivery, dict) or delivery.get("state") != "owed":
+        return False
+    fields = {"state", "reason_code", "failed_at"}
+    retry = {"attempts", "last_attempt_at", "next_retry_at"}
+    reason = delivery.get("reason_code")
+    if reason == "publication_address_unknown":
+        if (not address or not all(address) or block.get("quiz_id") != address[1]
+                or delivery.keys() != fields | retry | {"route", "msg_id", "recipient_task_id"}
+                or (delivery["route"], delivery["msg_id"], delivery["recipient_task_id"])
+                != ("fresh_head", late_answer_message_id(*address), "")):
+            return False
+    elif reason != "quiz_delivery_failed" or delivery.keys() not in (fields, fields | retry):
+        return False
+    try:
+        datetime.datetime.fromisoformat(delivery["failed_at"])
+        if "attempts" in delivery:
+            if type(delivery["attempts"]) is not int or delivery["attempts"] < 1:
+                return False
+            for key in ("last_attempt_at", "next_retry_at"):
+                datetime.datetime.fromisoformat(delivery[key])
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def legacy_answer_without_delivery(block: dict, address: tuple[str, str] | None = None) -> bool:
+    """A recorded old answer, optionally with a failed duplicate's diagnostic, grants no replay."""
+    if (block.get("state") != STATE_ANSWERED or not isinstance(block.get("request_id"), str)
+            or not block["request_id"].strip()
+            or ("delivery" in block and not legacy_delivery_diagnostic(block, address))):
+        return False
+    try:
+        datetime.datetime.fromisoformat(block.get("answered_at"))
+    except (TypeError, ValueError):
+        return False
+    if "answered_index" in block:
+        index, options = block["answered_index"], block.get("options")
+        return type(index) is int and isinstance(options, list) and 0 <= index < len(options)
+    return isinstance(block.get("comment"), str) and bool(block["comment"].strip())
+
+
+def accepted_telegram_surface(block: Dict[str, Any]) -> Dict[str, str]:
+    """The winning answer's native bot and private chat, distinct from its card's publication room."""
+    surface = block.get("answer_surface") if block.get("answer_source") == "skill:telegram" else None
+    if not isinstance(surface, dict) or surface.get("kind") != "telegram":
+        return {}
+    chat, bot = (str(surface.get(key) or "") for key in ("conversation_id", "bot_id"))
+    if not (bot.isdigit() and chat.lstrip("-").isdigit()):  # as recorded by gateway.task_decision._answer_surface
+        return {}
+    return {"kind": "telegram", "conversation_id": chat, "bot_id": bot}
 
 
 def delivery_dismissed(block: Any) -> bool:
@@ -144,18 +206,24 @@ def record_answer_delivery_after_terminal(drive_root: Any, task_id: str, quiz_id
     return dict(_mutate_projection(drive_root, task_id, mutate).get(str(quiz_id)) or {})
 
 
+def _owed_delivery(block: Any) -> Dict[str, Any]:
+    delivery = block.get("delivery") if isinstance(block, dict) else None
+    if not isinstance(delivery, dict) or delivery.get("state") != "owed" or delivery.get("dismissed_at"):
+        return {}
+    kind = delivery.get("kind")
+    if (kind == "publication" and current_question(block)
+            or (block.get("state"), kind) in ((STATE_ANSWERED, "answer"), (STATE_CLOSED, "closure"))):
+        return delivery
+    return {}
+
+
 def quiz_delivery_due(block: Any, *, now: Optional[str] = None) -> bool:
     """Current addressed debt only; the retained chat history is never polled. A debt waiting
     on a fact no retry supplies stays owed and current without automatic attempts: an answer or
     closure address only an import can bind (due again once bound), or an accepted late answer
     whose dispatch witness ended with its process (``late_answer_delivery_unknown``)."""
-    if not isinstance(block, dict) or question_delivery_settled(block) or delivery_dismissed(block):
+    if not (delivery := _owed_delivery(block)):
         return False
-    delivery = block.get("delivery") if isinstance(block.get("delivery"), dict) else {}
-    if delivery.get("state") == "delivered":
-        return False
-    if not delivery:
-        return False  # Legacy schema absence authorizes neither publication nor owner-input replay.
     reason = delivery.get("reason_code")
     if reason == "late_answer_delivery_unknown" or (
             reason == "publication_address_unknown" and delivery.get("kind") != "publication"
@@ -177,13 +245,14 @@ def question_waits(document: Any, *, now: str) -> tuple:
     """
     waits, due = set(), []
     quizzes = document.get("owner_quiz") if isinstance(document, dict) else None
-    for block in quizzes.values() if isinstance(quizzes, dict) else ():
-        if not quiz_needs_retention(block):
+    for quiz_id, block in quizzes.items() if isinstance(quizzes, dict) else ():
+        if not quiz_needs_retention(block, (str(document.get("task_id") or ""), quiz_id)):
             continue
         if current_question(block):
             waits.add("owner_answer")
         delivery = block.get("delivery") if isinstance(block.get("delivery"), dict) else {}
-        if delivery and not question_delivery_settled(block) and not delivery_dismissed(block):
+        if (delivery and not legacy_delivery_diagnostic(block)
+                and not question_delivery_settled(block) and not delivery_dismissed(block)):
             waits.add(str(delivery.get("reason_code") or "delivery_retry"))
             when = str(delivery.get("next_retry_at") or "")
             if when and quiz_delivery_due(block, now=when):
@@ -207,16 +276,13 @@ def claim_quiz_delivery(drive_root: Any, task_id: str, quiz_id: str, *, force: b
 
     def mutate(quizzes: Dict[str, Dict[str, Any]]) -> Any:
         block = quizzes.get(str(quiz_id))
-        if not block or question_delivery_settled(block) or delivery_dismissed(block):
-            return _KEEP  # a removed unknown is never attempted again, not even by an owner retry
-        delivery = dict(block.get("delivery") or {})
-        if not delivery or delivery.get("state") == "delivered" or (not force and not quiz_delivery_due(block, now=now)):
+        delivery = _owed_delivery(block)
+        if not delivery or (not force and not quiz_delivery_due(block, now=now)):
             return _KEEP
         attempts = max(0, int(delivery.get("attempts") or 0)) + 1
         delay = min(3600, 30 * 2 ** min(attempts - 1, 7))
-        delivery.update(state="owed", attempts=attempts, last_attempt_at=now,
-                        next_retry_at=(datetime.datetime.fromisoformat(now) + datetime.timedelta(seconds=delay)).isoformat())
-        block["delivery"] = delivery
+        block["delivery"] = {**delivery, "attempts": attempts, "last_attempt_at": now,
+                             "next_retry_at": (datetime.datetime.fromisoformat(now) + datetime.timedelta(seconds=delay)).isoformat()}
         claimed.update(block)
         return True
 
@@ -225,16 +291,12 @@ def claim_quiz_delivery(drive_root: Any, task_id: str, quiz_id: str, *, force: b
 
 
 def record_quiz_delivery_failure(drive_root: Any, task_id: str, quiz_id: str, reason: str) -> None:
-    """Keep owed work with a typed cause, never a fabricated success or reset timer."""
+    """Record a failure on existing typed debt; failure alone never authorizes delivery."""
     def mutate(quizzes: Dict[str, Dict[str, Any]]) -> Any:
         block = quizzes.get(str(quiz_id))
-        if not block or question_delivery_settled(block) or delivery_dismissed(block):
+        if not (delivery := _owed_delivery(block)):
             return _KEEP
-        delivery = dict(block.get("delivery") or {})
-        if delivery.get("state") == "delivered":
-            return _KEEP
-        delivery.update(state="owed", reason_code=str(reason), failed_at=utc_now_iso())
-        block["delivery"] = delivery
+        block["delivery"] = {**delivery, "reason_code": str(reason), "failed_at": utc_now_iso()}
         return True
 
     _mutate_projection(drive_root, task_id, mutate)
@@ -282,9 +344,30 @@ def mark_published(drive_root: Any, task_id: str, quiz_id: str) -> None:
 _KEEP = object()
 
 
+def _projection(raw: Any) -> Dict[str, Dict[str, Any]]:
+    """The ``owner_quiz`` map as its writer reads it: only object entries are questions."""
+    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def asked_or_full(drive_root: Any, task_id: str, quiz_id: str) -> bool:
+    """Whether ``record_asked`` would keep no new words for ``quiz_id``, read as its transaction reads the row: a row
+    another schema owns refuses (``require_writable_task_result_schema``), it meets the id as already asked, or the
+    open questions are at their cap (``open_quiz_cap``). An unreadable or refused record raises before anything is
+    repaired or registered: a store's error is the ask's own refusal (``QUIZ_MEMBERSHIP_UNAVAILABLE``), so a retry
+    reads again."""
+    from ouroboros.task_results import require_writable_task_result_schema
+    from ouroboros.task_store import read_document
+
+    document = read_document(drive_root, str(task_id)) or {}
+    require_writable_task_result_schema(document)
+    quizzes = _projection(document.get("owner_quiz"))
+    return bool(quizzes.get(str(quiz_id))) or sum(
+        1 for row in quizzes.values() if str(row.get("state") or STATE_OPEN) == STATE_OPEN) >= _QUIZ_CAP
+
+
 def _mutate_projection(
     drive_root: Any, task_id: str,
-    mutator: Callable[[Dict[str, Dict[str, Any]]], Any],
+    mutator: Callable[[Dict[str, Dict[str, Any]]], Any], *, last_word=None,
 ) -> Dict[str, Dict[str, Any]]:
     """Locked writer for the ``owner_quiz`` key only (hurry idiom).
 
@@ -305,9 +388,7 @@ def _mutate_projection(
         # every write stamps the row (stamp-on-write, not a converter).
         require_writable_task_result_schema(current)
         raw = current.get("owner_quiz")
-        quizzes = {
-            str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)
-        } if isinstance(raw, dict) else {}
+        quizzes = _projection(raw)
         outcome = mutator(quizzes)
         if outcome is _KEEP:
             view.update(quizzes)
@@ -319,17 +400,17 @@ def _mutate_projection(
             paired_wait = str(wait.get("quiz_id") or "") if wait.get("state") == "waiting" else ""
             discharged = sorted(
                 (key for key, block in quizzes.items()
-                 if key != paired_wait and not (quiz_needs_retention(block) or keep_allow_card(block) or block.get("computer_offer"))),
+                 if key != paired_wait and not (
+                     quiz_needs_retention(block, (task_id, key)) or keep_allow_card(block) or block.get("computer_offer"))),
                 key=lambda key: str(quizzes[key].get("asked_at") or ""),
             )
             for key in discharged[:max(0, len(quizzes) - _QUIZ_CAP)]:
                 quizzes.pop(key, None)
-        updated = dict(current)
-        updated["owner_quiz"] = quizzes
+        opaque = {key: value for key, value in raw.items() if not isinstance(value, dict)} if isinstance(raw, dict) else {}
         view.update(quizzes)
-        return stamp_task_result_schema(updated)
+        return stamp_task_result_schema({**current, "owner_quiz": {**opaque, **quizzes}})
 
-    patch_document(drive_root, str(task_id), _mutate)
+    patch_document(drive_root, str(task_id), _mutate, last_word=last_word)
     return view
 
 
@@ -434,7 +515,8 @@ def record_asked(
     return dict(view.get(str(quiz_id)) or block)
 
 
-def record_publication(drive_root: Any, task_id: str, quiz_id: str, chat_id: int, *, evidence: str = "pre_exposure") -> Dict[str, Any]:
+def record_publication(drive_root: Any, task_id: str, quiz_id: str, chat_id: int, *, evidence: str = "pre_exposure",
+                       expected_block: Optional[dict] = None) -> Dict[str, Any]:
     """Bind the final publication destination before exposing any card.
 
     The first durable address wins across stale queued events and task rebinding.
@@ -442,12 +524,13 @@ def record_publication(drive_root: Any, task_id: str, quiz_id: str, chat_id: int
     """
     if not isinstance(chat_id, int) or isinstance(chat_id, bool):
         raise ValueError("quiz publication requires an integer chat_id")
-    if evidence not in {"pre_exposure", "history"}:
+    if evidence not in _PUBLICATION_WITNESSES:
         raise ValueError("quiz publication requires a strict pre-exposure or exact history witness")
 
     def mutate(quizzes: Dict[str, Dict[str, Any]]) -> Any:
         block = quizzes.get(str(quiz_id))
-        if block is None or "publication_chat_id" in block:
+        if (block is None or "publication_chat_id" in block
+                or (expected_block is not None and machine_json(block) != machine_json(expected_block))):
             return _KEEP
         block.update(publication_chat_id=chat_id, publication_bound_at=utc_now_iso(),
                      publication_evidence=evidence)
@@ -485,7 +568,8 @@ def dismiss_unknown_delivery(drive_root: Any, task_id: str, *, quiz_id: str, req
     return outcome
 
 
-def retire_closure_owed_nowhere(drive_root: Any, task_id: str, quiz_id: str) -> bool:
+def retire_closure_owed_nowhere(drive_root: Any, task_id: str, quiz_id: str, *, verdict: dict,
+                                expected_block: dict) -> bool:
     """An explicit closure whose card no room shows (the publication import found no witness in
     readable, stable history) owes its note nowhere: the debt becomes ``no_target`` with
     ``no_publication_target``, never ``delivered`` and never a guessed room; the closed record
@@ -493,27 +577,40 @@ def retire_closure_owed_nowhere(drive_root: Any, task_id: str, quiz_id: str) -> 
     settled: none is owed (the owner did not close it), it was written (``mailbox_at``), or no work can
     ever hold it (the author's result is truly terminal, a status that never turns back). An answer keeps
     its debt."""
+    from ouroboros.obligations import gap_holds
+    from ouroboros.task_result_schema import task_result_schema_refusal
+
+    key = f"question:{task_id}:{quiz_id}"
     retired: List[str] = []
     letter_owed: List[bool] = []
 
     def mutate(quizzes: Dict[str, Dict[str, Any]], author_gone: bool = False) -> Any:
         block = quizzes.get(str(quiz_id))
-        delivery = dict((block or {}).get("delivery") or {})
+        delivery = (block or {}).get("delivery")
         if (not block or block.get("state") != STATE_CLOSED or "publication_chat_id" in block
+                or not isinstance(delivery, dict) or delivery.get("publication_pending")
+                or machine_json(block) != machine_json(expected_block)
                 or (delivery.get("kind"), delivery.get("state"), delivery.get("reason_code"))
                 != ("closure", "owed", "publication_address_unknown")):
             return _KEEP
         if not (author_gone or block.get("closed_actor") != "owner" or delivery.get("mailbox_at")):
             letter_owed.append(True)
             return _KEEP
-        delivery.update(state=DELIVERY_NO_TARGET, reason_code="no_publication_target", retired_at=utc_now_iso())
-        block["delivery"] = delivery
-        retired.append(str(quiz_id))
+        block["delivery"] = {**delivery, "state": DELIVERY_NO_TARGET,
+                             "reason_code": "no_publication_target", "retired_at": utc_now_iso()}
         return True
 
-    _mutate_projection(drive_root, task_id, mutate)
+    def last_word(txn, current, updated):
+        if (current.get("task_id") != task_id or task_result_schema_refusal(current)
+                or not gap_holds(txn, key, verdict)):
+            return None
+        txn.delete_row("unknowns", key)  # same transaction as the current closure's no_target fact
+        retired.append(quiz_id)
+        return updated
+
+    _mutate_projection(drive_root, task_id, mutate, last_word=last_word)
     if letter_owed and _result_truly_terminal(drive_root, task_id):
-        _mutate_projection(drive_root, task_id, lambda quizzes: mutate(quizzes, author_gone=True))
+        _mutate_projection(drive_root, task_id, lambda quizzes: mutate(quizzes, author_gone=True), last_word=last_word)
     return bool(retired)
 
 
@@ -685,6 +782,15 @@ def record_answered(
     - no index and no comment → ``error="answer_empty"`` (an answer that says
       nothing is not an answer).
     """
+    # Take the shared chat stream coordinate *before* the decision, outside the task write. Both the card's room
+    # and a separately bound answer surface use this coordinate. Forwarding can be delayed; provider times can differ.
+    from ouroboros.dialogue_store import stream_end
+    from ouroboros.store import StoreError
+
+    try:
+        chat_start = stream_end(drive_root, "chat")
+    except (OSError, StoreError):
+        chat_start = None  # keep the answer; a deferred first turn must report the gap, never guess a position
     stamp = utc_now_iso()
     outcome: Dict[str, Any] = {}
 
@@ -715,7 +821,7 @@ def record_answered(
             outcome.update({"ok": False, "error": "option_out_of_range", "state": state})
             return _KEEP
         block.update({
-            "state": STATE_ANSWERED, "answered_at": stamp,
+            "state": STATE_ANSWERED, "answered_at": stamp, "answer_chat_start": chat_start,
             "request_id": str(request_id or ""),
             "answer_source": str(answer_source or "web"), **({"answer_surface": dict(answer_surface)} if answer_surface else {}),
             "delivery": _delivery_debt(task_id, quiz_id, "answer"),
@@ -835,21 +941,20 @@ ANSWER_WORDS_ABOVE = ("[Host reference: those words are the owner's words quoted
 
 def quiz_answer_frame(
     block: Dict[str, Any], option_index: Optional[int], comment: str, *, asker: str = "", reader: str = "",
-    words_above: bool = False,
+    words_above: bool = False, model_input: bool = False,
 ) -> str:
     """Host-authored structural frame around the owner's VERBATIM answer.
 
-    The ONE frame builder shared by the live mailbox control (the decision
-    ingress) and the late-answer delivery (the drain / direct turn), so the
-    model reads the same words whichever way the answer arrives.
+    The default frame is kept in history, relay envelopes and mailbox letters, where its bytes are part of the
+    record. ``model_input`` projects that same typed answer at delivery, including the selected detail and its author.
 
     The asked/answered timestamps ride inside so the MODEL judges freshness
     itself (owner decision 30=A — no host staleness verdict). With no
     ``option_index`` the owner took none of the offered options and wrote
     their own answer — say exactly that, without calling it a rejection the
     owner never stated, so the model never reads the free answer as a gloss on
-    a chosen option. A press is the owner's act on the label task ``asker`` wrote
-    (``answer_facts.option_answer``: "your text" only when ``reader`` is the asker).
+    a chosen option. A press is the owner's act on an offered label. For model input,
+    ``answer_facts.option_answer`` names program-written labels and the selected terms.
     ``words_above``: the message carrying this frame has just quoted ``comment`` whole under its own line (a helper's
     live frame, ``owner_relay._quote_body``): the frame keeps the question, the act, the route, the times, the files and
     the assumption, and names those words by the host's pointer (``ANSWER_WORDS_ABOVE``) instead of printing them twice.
@@ -859,6 +964,8 @@ def quiz_answer_frame(
         from ouroboros.secret_requests import answer_frame
 
         return answer_frame(block)
+    if model_input and block.get("secret_request"):
+        return "[Host record: protected form outcome unavailable.]"
     lines = [
         f"[Owner quiz answer] quiz {block.get('quiz_id')} — asked {block.get('asked_at')}, "
         f"answered {block.get('answered_at')}.",
@@ -875,17 +982,11 @@ def quiz_answer_frame(
             "The owner answered in their own words without choosing an offered "
             + (f"option. {ANSWER_WORDS_ABOVE}" if above else f"option. Verbatim: {comment}")
         )
-    elif above:
-        from ouroboros.answer_facts import text_owner
-
-        options = block.get("options") if isinstance(block.get("options"), list) else []
-        label = (f" («{options[option_index]}», {text_owner(asker, reader)})" if 0 <= option_index < len(options)
-                 else ", whose label is not recorded,")
-        lines.append(f"The owner pressed option {option_index + 1}{label} and wrote words beside it. {ANSWER_WORDS_ABOVE}")
     else:
         from ouroboros.answer_facts import option_answer
 
-        lines.append(option_answer(block, option_index, comment, asker=asker, reader=reader))
+        lines.append(option_answer(block, option_index, comment, asker=asker, reader=reader, model_input=model_input,
+                                   words_reference=ANSWER_WORDS_ABOVE if above else ""))
     from ouroboros.chat_uploads import retained_attachments_note  # the host names the files, never in owner words
 
     lines += [note] if (note := retained_attachments_note(block.get("attachments"))) else []
@@ -932,14 +1033,33 @@ def quiz_answer_route(block: Any) -> tuple[str, str]:
     return reply_instruction(block.get("reply_to") or None), answer_source_context(block)
 
 
-def recorded_answer_frame(block: Dict[str, Any], *, asker: str = "", reader: str = "", words_above: bool = False) -> str:
-    """The frame of an ANSWERED block, read from what the projection recorded (``asker``/``reader``: whose label;
-    ``words_above``: its comment is quoted whole just above, ``quiz_answer_frame``)."""
+def recorded_answer_frame(block: Dict[str, Any], *, asker: str = "", reader: str = "", words_above: bool = False,
+                          model_input: bool = False) -> str:
+    """An ANSWERED block as the record keeps it or as a model reads it (``quiz_answer_frame``)."""
     index = block.get("answered_index")
     return quiz_answer_frame(
         block, index if isinstance(index, int) and not isinstance(index, bool) else None,
-        str(block.get("comment") or ""), asker=asker, reader=reader, words_above=words_above,
+        str(block.get("comment") or ""), asker=asker, reader=reader, words_above=words_above, model_input=model_input,
     )
+
+
+def mailbox_answer_model_text(entry: dict, reader: str) -> str:
+    """Project the answer in its own mailbox letter, keeping the writer's route and file suffix intact.
+
+    Replace only a complete frame proved by this letter's bound snapshot. Older or inconsistent letters stay as
+    written. Neither the letter nor its snapshot is modified, and an already-read transcript is never rewritten.
+    """
+    text = str(entry.get("text") or "")
+    delivery = entry.get("quiz_delivery")
+    if (not isinstance(delivery, dict) or not isinstance(block := delivery.get("answer_snapshot"), dict)
+            or block.get("state") != STATE_ANSWERED or not (asker := delivery.get("task_id"))
+            or not block.get("quiz_id") or block["quiz_id"] != delivery.get("quiz_id")):
+        return text
+    kept = recorded_answer_frame(block, asker=asker, reader=reader)
+    suffix = text.removeprefix(kept)
+    if suffix == text or suffix and not suffix.startswith("\n"):
+        return text
+    return recorded_answer_frame(block, asker=asker, reader=reader, model_input=True) + suffix
 
 
 # A secret request's outcome reaches the model as a typed host row, never as owner words.
@@ -970,49 +1090,6 @@ def secret_facts(*views: Any) -> Dict[str, Dict[str, Any]]:
     winning per field: what a mirror of the card copies so it keeps the protected form."""
     return {key: dict(view[key]) for view in views if isinstance(view, dict)
             for key in SECRET_FIELDS if isinstance(view.get(key), dict)}
-
-
-def late_answer_owner_text(block: Dict[str, Any]) -> str:
-    """What the HUMAN did on the card, for the owner's own chat row and bubble (display).
-
-    The verbatim comment when the owner wrote one; otherwise the pressed option
-    exactly as the button showed it, ``{n}. {label}``: an act, which every corpus
-    and model reader types as such (``answer_facts``), never as the owner's words.
-    Never the host frame. A secret request's outcome is host metadata, never speakable as the owner's message."""
-    if block.get("secret_request"):
-        return ""
-    comment = str(block.get("comment") or "")
-    if comment.strip():
-        return comment
-    options = block.get("options") if isinstance(block.get("options"), list) else []
-    index = block.get("answered_index")
-    if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(options):
-        return f"{index + 1}. {options[index]}"
-    return ""
-
-
-def late_answer_ref(value: Any) -> Optional[Dict[str, Any]]:
-    """Typed late-answer provenance, preserving the host's accepted answer snapshot.
-
-    The decision ingress supplies this snapshot from the canonical winning block;
-    client answer fields never supply it. Mailbox and direct-turn continuations
-    carry the same accepted-message authority after discharged question GC.
-    """
-    if not isinstance(value, dict):
-        return None
-    task_id = str(value.get("task_id") or "").strip()
-    quiz_id = str(value.get("quiz_id") or "").strip()
-    if not task_id or not quiz_id:
-        return None
-    ref: Dict[str, Any] = {"task_id": task_id, "quiz_id": quiz_id}
-    snapshot = value.get("answer_snapshot")
-    block = snapshot.get("quiz") if isinstance(snapshot, dict) else None
-    if (isinstance(block, dict) and snapshot.get("task_id") == task_id
-            and block.get("quiz_id") == quiz_id and block.get("state") == STATE_ANSWERED
-            and (block.get("answered_after_terminal") is True or block.get("delivery_after_terminal") is True
-                 or (block.get("delivery") or {}).get("route") == "fresh_head")):
-        ref["answer_snapshot"] = {"task_id": task_id, "quiz": dict(block)}
-    return ref
 
 
 def resolved_late_quiz(drive_root: Any, ref: dict) -> dict:
@@ -1052,7 +1129,7 @@ def late_answer_model_text(drive_root: Any, late_answer: Any, owner_text: str) -
     head = f"[Late answer to a question asked by task {ref['task_id']}, {state}]\n"
     fact = "\n" + LATE_ANSWER_ROUTE_FACT
     if isinstance(block, dict) and str(block.get("state") or "") == STATE_ANSWERED:
-        return head + recorded_answer_frame(block, asker=ref["task_id"]) + fact
+        return head + recorded_answer_frame(block, asker=ref["task_id"], model_input=True) + fact
     return (
         f"{head}{owner_text}\n"
         f"[Host note] This owner message answers quiz {ref['quiz_id']}; that card "

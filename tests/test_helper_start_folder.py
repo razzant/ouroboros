@@ -239,6 +239,85 @@ def _admit_event(registry, data, repo):
     return queued[0]
 
 
+@pytest.mark.parametrize("location", ["serving_checkout", "candidate_checkout", "sibling"])
+def test_bound_candidate_in_refused_room_checks_cooperative_root_before_git(start_registry, monkeypatch, location):
+    import time
+    from ouroboros import body_candidate
+    from ouroboros.tools import control_delegation
+
+    registry, args, home, repo, data, _outside = start_registry
+    ctx = registry._ctx
+    ctx.is_direct_chat, ctx.project_id = True, "project-fixture"
+    ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
+    candidate = home / "working-copies" / "body-candidate"
+    candidate.mkdir(parents=True)
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(candidate.parent))
+    monkeypatch.setattr(body_candidate, "_attribute_surface", lambda *a, **k: {})
+    body_candidate.bind(ctx, {"candidate_id": "fixture", "path": str(candidate), "repo_dir": str(repo),
+                             "used_at": time.time()})
+    monkeypatch.setattr(control_delegation, "_COOP_SHARED_ROOTS", {})
+    projects = {"serving_checkout": repo, "candidate_checkout": candidate,
+                "sibling": repo.parent}[location] / "cooperative-projects"
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(projects))
+
+    result = registry.execute_result("schedule_subagent", {**args, "write_surface": "external_workspace"})
+    assert body_candidate.is_bound(ctx) and ctx.repo_dir == candidate
+    if location != "sibling":
+        assert not projects.exists(), list(projects.glob("**/*"))
+        reason = "overlap" if location == "serving_checkout" else "working-copy location"
+        assert result.status != "ok" and reason in result.text, result.text
+        assert not ctx.pending_events
+        return
+    assert result.status == "ok", result.text
+    row = _admit_event(registry, data, repo)
+    shared = Path(row["workspace_root"])
+    assert shared.parent == projects and (shared / ".git" / "HEAD").is_file()
+    assert row["task_constraint"]["write_root"] == str(shared)
+
+
+def test_refused_room_self_worktree_requires_an_explicit_source_in_pro(start_registry, monkeypatch):
+    registry, args, home, repo, _, _ = start_registry
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    ctx = registry._ctx
+    ctx.is_direct_chat, ctx.project_id = True, "project-fixture"
+    ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
+    subprocess.run(["git", "init", "--quiet", str(repo)], check=True, capture_output=True)
+    args = {**args, "write_surface": "self_worktree"}
+
+    result = registry.execute_result("schedule_subagent", args)
+    assert result.code == "TOOL_ARG_ERROR" and "explicit absolute workspace_root" in result.text
+    assert not ctx.pending_events
+
+    selected = home / "external-checkout"
+    selected.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(selected)], check=True, capture_output=True)
+    result = registry.execute_result("schedule_subagent", {**args, "workspace_root": str(selected)})
+    assert result.status == "ok", result.text
+    assert ctx.pending_events[-1]["workspace_root"] == str(selected)
+
+
+def test_refused_room_readonly_helper_can_stage_explicit_input(start_registry):
+    registry, args, home, _, data, _ = start_registry
+    ctx = registry._ctx
+    ctx.is_direct_chat, ctx.project_id = True, "project-fixture"
+    ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
+    selected = home / "external-folder"
+    selected.mkdir()
+    source = ctx.task_drive_root() / "brief.md"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("independent evidence", encoding="utf-8")
+
+    result = registry.execute_result("schedule_subagent", {
+        **args, "workspace_root": str(selected), "input_files": [{"root": "task_drive", "path": source.name}],
+    })
+    assert result.status == "ok", result.text
+    event = ctx.pending_events[-1]
+    assert event["workspace_root"] == str(selected)
+    [prepared] = read_result(data, event["task_id"])["prepared_input_files"]
+    assert prepared["status"] == "prepared"
+    assert Path(prepared["local"]).read_bytes() == source.read_bytes()
+
+
 def test_missing_inherited_readonly_folder_keeps_its_address_and_other_reads(start_registry):
     registry, args, home, repo, data, _outside = start_registry
     missing = home / "gone-project"

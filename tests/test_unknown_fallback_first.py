@@ -87,8 +87,6 @@ def data_root(tmp_path, monkeypatch):
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.delenv(MODEL_ACCOUNTS_KEY, raising=False)
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
-    from ouroboros import fallback_cooldown
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     # A lost answer opens the round's wait. Its entry step returns at once here and the upstream is
     # not observed unless a test says so, so the round goes on to its configured routes.
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)
@@ -221,7 +219,7 @@ def test_a_ceiling_routes_tool_fit_stays_only_where_its_notice_stays(data_root, 
     from ouroboros import provider_models
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::fb-direct,fb/two")
-    # A ceiling under the acting list: since #4818 Low/Max start with the 46-tool standing seed, below the old 100.
+    # A ceiling under the acting list: Low/Max start with the standing seed (49 tools; 52 with sessions), below the old 100.
     ceiling_limit = 30
     monkeypatch.setitem(provider_models.PROVIDER_TOOL_SCHEMA_LIMITS, "openai", ceiling_limit)
     llm = _RouteLLM(data_root, **{primary: [_death], "openai::fb-direct": [] if ceiling_route_answers else [_death]})

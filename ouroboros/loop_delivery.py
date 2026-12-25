@@ -14,7 +14,7 @@ in a returned request counts as seen."""
 
 from __future__ import annotations
 
-from ouroboros.loop_completion_schema import completion_schema as completion_schema
+from ouroboros.loop_completion_schema import completion_schema as completion_schema, selected_completion_text as selected_completion_text
 
 import hashlib
 import json
@@ -27,8 +27,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import extension_late_result, working_checkpoint
 from ouroboros.config import get_context_mode
 from ouroboros.conversation_lease import follow_loop_admission
-from ouroboros.delivery_facts import FACTS_NOTED_CONTROL, note_delivery_facts as _note_delivery_facts
-from ouroboros.delivery_facts import noted, note_shown_review, show_replaced_answer
+from ouroboros.delivery_facts import FACTS_NOTED_CONTROL, note_delivery_facts as _note_delivery_facts, settle_repair
+from ouroboros.delivery_facts import accepted_completion, answer_quiet, noted, note_shown_review, private_control_body
+from ouroboros.delivery_facts import forced_selection, retained_author, show_replaced_answer
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros.loop_nudges import accept_handover_selection
 from ouroboros.observability import timed_phase
@@ -109,6 +110,7 @@ _SUFFIX_MARKS = frozenset({"host_child_status_suffix", "plan_review_advisory"})
 # Header of the host's own rendered control block; identifies the transcript's
 # control history the way ``acceptance_observation`` marks the observation rows.
 _DELIVERY_CONTROL_MARKER = "[DELIVERY_FINALIZATION_CONTROL]"
+_PARTIAL_EVIDENCE_PREFIX = "partial:"
 
 
 def _swarm_handoff_attempt(ctx: Any) -> Dict[str, Any]:
@@ -178,15 +180,12 @@ def _unread_review_updates(tool_ctx: Any, messages: List[Dict[str, Any]], *, sel
 
 def _effective_delivery_criteria(tool_ctx: Any) -> Any:
     """The initial full requirements, then Main's explicit current criteria."""
-    existing = getattr(tool_ctx, "_delivery_effective_criteria", None)
-    if existing is not None:
+    if (existing := getattr(tool_ctx, "_delivery_effective_criteria", None)) is not None:
         return existing
     from ouroboros.review_evidence_sections import _accept_task_contract
 
-    return {
-        "task_contract": _accept_task_contract(tool_ctx),
-        "owner_requirements": getattr(tool_ctx, "_owner_directives", []) or [],
-    }
+    return {"task_contract": _accept_task_contract(tool_ctx),
+            "owner_requirements": getattr(tool_ctx, "_owner_directives", []) or []}
 
 
 def delivery_subject_projection(
@@ -203,46 +202,52 @@ def delivery_subject_projection(
 
 
 def delivery_subject_hash(
-    tool_ctx: Any, llm_trace: Dict[str, Any], full_answer: Optional[str] = None,
+    tool_ctx: Any, llm_trace: Dict[str, Any], full_answer: Optional[str] = None, *, expected_fingerprint: str = "",
 ) -> str:
+    projection = delivery_subject_projection(tool_ctx, llm_trace, full_answer)
+    if expected_fingerprint and expected_fingerprint != projection["material_evidence_fingerprint"]:
+        return ""  # the strict sample did not describe the candidate's evidence
     return hashlib.sha256(json.dumps(
-        delivery_subject_projection(tool_ctx, llm_trace, full_answer),
-        ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str,
+        projection, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str,
     ).encode("utf-8")).hexdigest()
 
 
 def apply_delivery_subject_decision(
     tools: ToolRegistry, ctx: _RoundLimitContext, llm_trace: Dict[str, Any], subject: Dict[str, Any],
 ) -> tuple[bool, str]:
-    """Apply Main's source-addressed criteria/evidence choice atomically; changed material supersedes earlier result runs."""
+    """Acknowledge ingress separately from expiring reviews or rebinding the retained answer's material."""
+    from ouroboros.loop_completion_schema import acceptance_subject_error
     from ouroboros.loop_messages import acknowledge_acceptance_observation
     from ouroboros.tools.review_result import supersede_result_runs
 
-    if not isinstance(subject, dict) or getattr(subject, "duplicate_keys", set()) or set(subject) - {
-        "owner_source_sha256", "effective_criteria", "material_tool_indices",
-    }:
-        return False, "acceptance_subject requires an exact owner source and optional criteria/tool indices"
-    criteria = subject.get("effective_criteria", _effective_delivery_criteria(tools._ctx))
-    if "effective_criteria" in subject and (not isinstance(criteria, str) or not criteria.strip()):
-        return False, "effective_criteria must state the complete current requirements"
-    indices = subject.get("material_tool_indices", getattr(tools._ctx, "_delivery_material_tool_indices", ()))
     observed = getattr(tools._ctx, "_acceptance_observation", {})
     count = min(len(llm_trace.get("tool_calls") or []), int(observed.get("tool_count") or 0))
-    if not isinstance(indices, (list, tuple)) or any(type(i) is not int or not 0 <= i < count for i in indices):
-        return False, "material_tool_indices must address tool results available to this Main turn"
-    if not isinstance(source := subject.get("owner_source_sha256"), str):
-        return False, "acceptance_subject.owner_source_sha256 must be the observed selector's sha256 string"
+    defaults = getattr(tools._ctx, "_delivery_material_tool_indices", ())
+    if error := acceptance_subject_error(subject, count, defaults):
+        return False, error
+    source = subject["owner_source_sha256"]
     ack = acknowledge_acceptance_observation(tools._ctx, source)
     if not ack:
         # The typed cause and its facts; what Main does next is Main's decision.
         return False, f"{ack.cause} {json.dumps(ack.facts, ensure_ascii=False, sort_keys=True, default=str)}"
-    tools._ctx._delivery_effective_criteria = json.loads(json.dumps(criteria, ensure_ascii=False, default=str))
-    tools._ctx._delivery_material_tool_indices = tuple(sorted(set(indices)))
+    prior_criteria = _effective_delivery_criteria(tools._ctx)  # the earlier review's selector, before this nomination
+    if (renominate := len(subject) > 1):
+        criteria = subject.get("effective_criteria", prior_criteria)
+        tools._ctx._delivery_effective_criteria = json.loads(json.dumps(criteria, ensure_ascii=False, default=str))
+        tools._ctx._delivery_material_tool_indices = tuple(sorted(set(subject.get("material_tool_indices", defaults))))
     revision, fingerprint = _loop()._delivery_evidence_state(tools, ctx, llm_trace)
-    candidate = getattr(tools._ctx, "_delivery_candidate", None)
-    if isinstance(candidate, DeliveryCandidate):
-        if candidate.evidence_fingerprint and fingerprint and candidate.evidence_fingerprint != fingerprint:
+    if isinstance(candidate := getattr(tools._ctx, "_delivery_candidate", None), DeliveryCandidate):
+        # A changed selector is known even during a gap; material-only supersession (#3304) needs two complete reads.
+        selector_changed = renominate and (json.dumps(tools._ctx._delivery_effective_criteria, sort_keys=True, default=str)
+                                           != json.dumps(prior_criteria, sort_keys=True, default=str)
+                                           or tools._ctx._delivery_material_tool_indices != tuple(defaults))
+        previous = candidate.evidence_fingerprint
+        partial = previous.startswith(_PARTIAL_EVIDENCE_PREFIX) or fingerprint.startswith(_PARTIAL_EVIDENCE_PREFIX)
+        if selector_changed or (previous and fingerprint and previous != fingerprint and not partial):
             supersede_result_runs(llm_trace, f"subject-{fingerprint[:16]}")  # changed material is a new review subject (#3304)
+        # A repeat cannot bridge a partial read in either direction. A wholly unreadable new sample still binds UNKNOWN.
+        if not renominate or (partial and fingerprint and not selector_changed):
+            return True, ""
         candidate.effective_criteria, candidate.material_tool_indices = tools._ctx._delivery_effective_criteria, tools._ctx._delivery_material_tool_indices
         candidate.owner_source_sha256 = source
         candidate.evidence_revision, candidate.evidence_fingerprint = revision, fingerprint
@@ -255,13 +260,10 @@ def apply_delivery_subject_decision(
 
 def delivery_evidence_fingerprint(
     tool_ctx: Any, llm_trace: Dict[str, Any], *, task_id: str = "",
-    status_root: Any = None, root_task_id: str = "", effective_criteria: Any = None,
+    status_root: Any = None, root_task_id: str = "", effective_criteria: Any = None, allow_partial: bool = False,
 ) -> str:
-    """Fingerprint only evidence that can invalidate a complete answer.
-
-    ``effective_criteria`` permits an explicit criteria projection.
-    """
-
+    """Hash only answer-invalidating facts; partial evidence with unread decisions cannot name a review subject."""
+    from ouroboros.loop_forced_finalization import observed_child_disposition
     from ouroboros.outcomes import read_context_verification_receipts
     from ouroboros.tools.join_ledger import _child_result_sha256
 
@@ -270,16 +272,19 @@ def delivery_evidence_fingerprint(
     task_id = str(task_id or getattr(tool_ctx, "task_id", "") or "")
     root_task_id = str(root_task_id or metadata.get("root_task_id") or task_id)
     status_root = status_root or metadata.get("budget_drive_root") or getattr(tool_ctx, "budget_drive_root", None) or getattr(tool_ctx, "drive_root", None)
-    children = _loop()._load_direct_child_results(pathlib.Path(status_root), task_id, root_task_id) if status_root and task_id else []
+    direct = _loop()._load_direct_child_results(pathlib.Path(status_root), task_id, root_task_id) if status_root and task_id else []
     children = [
         {
             "task_id": str(child.get("task_id") or child.get("id") or ""),
             "status": str(child.get("status") or ""),
             "sha256": _child_result_sha256(child),
-            "disposition": _loop()._child_disposition_state(child),
+            "disposition": observed_child_disposition(child),
         }
-        for child in children
+        for child in direct
     ]
+    partial = any(child["disposition"] is None for child in children)
+    if partial and not allow_partial:
+        raise OSError("Child result dispositions could not be read")
     receipt_root = getattr(tool_ctx, "drive_root", None) or status_root
     evidence = {
         "effective_criteria": (effective_criteria if effective_criteria is not None
@@ -309,7 +314,7 @@ def delivery_evidence_fingerprint(
         # so result review cannot judge the pre-teardown state.
         "service_finalization": finalization_evidence(llm_trace),
     }
-    return hashlib.sha256(json_dumps_utf8(
+    return (_PARTIAL_EVIDENCE_PREFIX if partial else "") + hashlib.sha256(json_dumps_utf8(
         evidence,
         ensure_ascii=False,
         sort_keys=True,
@@ -318,28 +323,23 @@ def delivery_evidence_fingerprint(
     ).encode("utf-8")).hexdigest()
 
 def observed_delivery_evidence(tool_ctx: Any, llm_trace: Dict[str, Any], **bounds: Any) -> str:
-    """The ONE fallible evidence read, typed: an uncomputable fingerprint is
-    UNKNOWN (``""``), never an exception after an answer exists and never
-    currency; the host pass, reading the subject itself, accounts the incident."""
+    """Compare available facts without raising after retention; a gap grants no currency, total failure is ``""``."""
     try:
-        return delivery_evidence_fingerprint(tool_ctx, llm_trace, **bounds)
+        return delivery_evidence_fingerprint(tool_ctx, llm_trace, allow_partial=True, **bounds)
     except Exception:
         log.debug("delivery evidence fingerprint unavailable; typed unknown", exc_info=True)
         return ""
 
 def _delivery_evidence_state(tools: ToolRegistry, ctx: _RoundLimitContext, llm_trace: Dict[str, Any]) -> tuple[int, str]:
-    """Track the shared answer-invalidating evidence fingerprint (every retention,
-    post-tool, control, publication, delivery and forced-exit path). UNKNOWN (#1224)
-    bumps no revision and keeps the last KNOWN fingerprint — missing evidence is not
-    a change; a KNOWN candidate compared against it is re-retained explicitly by its caller."""
+    """Return this comparison's fingerprint; only complete evidence advances the shared generation.
+    A partial digest still detects changes to known facts. An outage alone is not a new generation (#1224)."""
     revision = int(getattr(tools._ctx, "_delivery_evidence_revision", 0) or 0)
     fingerprint = observed_delivery_evidence(
         tools._ctx, llm_trace, task_id=ctx.task_id, root_task_id=ctx.root_task_id,
         status_root=ctx.status_drive_root or ctx.drive_root or pathlib.Path(ctx.drive_logs).parent,
     )
-    if not fingerprint:
-        return revision, ""
-    if fingerprint != str(getattr(tools._ctx, "_delivery_evidence_fingerprint", "") or ""):
+    if (fingerprint and not fingerprint.startswith(_PARTIAL_EVIDENCE_PREFIX)
+            and fingerprint != getattr(tools._ctx, "_delivery_evidence_fingerprint", "")):
         revision += 1
         tools._ctx._delivery_evidence_fingerprint = fingerprint
         tools._ctx._delivery_evidence_revision = revision
@@ -373,20 +373,26 @@ def _publish_delivery_candidate(
     """Publish subject/control facts; the complete answer remains loop-local."""
     from ouroboros.observability import redact_projection
 
-    current_fp = str(getattr(tools._ctx, "_delivery_evidence_fingerprint", "") or "")
+    current = (int(getattr(tools._ctx, "_delivery_evidence_revision", 0) or 0),
+               str(getattr(tools._ctx, "_delivery_evidence_fingerprint", "") or ""))
     subject = ""  # empty for unknown evidence or a subject the host could not compute
     if candidate.evidence_fingerprint:
         try:
-            subject = delivery_subject_hash(tools._ctx, llm_trace, candidate.full_text)
+            subject = delivery_subject_hash(tools._ctx, llm_trace, candidate.full_text,
+                                            expected_fingerprint=candidate.evidence_fingerprint)
         except Exception:  # the host's own subject computation failed: published as unavailable, never as approved
             log.debug("delivery subject unavailable for the retained answer", exc_info=True)
+    evidence_current = bool(subject) and not candidate.stale(*current)
+    binding = dict(candidate.acceptance_binding)
+    if not evidence_current and binding.get("authoritative"):
+        binding = _unaccepted_delivery_binding(tools, candidate.content_sha256)
     llm_trace["delivery_candidate"] = {
         "content_sha256": candidate.content_sha256,
         "revision": candidate.revision,
         "evidence_revision": candidate.evidence_revision,
         "evidence_fingerprint": candidate.evidence_fingerprint,
-        "evidence_current": bool(subject) and candidate.evidence_fingerprint == current_fp,
-        "acceptance_binding": dict(candidate.acceptance_binding),
+        "evidence_current": evidence_current,
+        "acceptance_binding": binding,
         "finalization_control": candidate.finalization_control,
         "control_episode_seen": candidate.control_episode_seen,
         "degraded": candidate.degraded,
@@ -408,9 +414,9 @@ def _replace_delivery_candidate(
     *,
     control: str,
     model_text: Optional[str] = None,
+    quiet: bool = False,
 ) -> DeliveryCandidate:
-    # The answer's own bytes: its sha256 is the identity selection, result review
-    # and delivery name. Redaction belongs to derived log and UI projections.
+    # Selection, review and delivery hash the answer's own bytes. Redact only in derived logs and UI.
     model_text = full_text if model_text is None else model_text
     previous_candidate = getattr(tools._ctx, "_delivery_candidate", None)
     from ouroboros.loop_messages import acknowledge_acceptance_observation, owner_source_sha256
@@ -426,6 +432,7 @@ def _replace_delivery_candidate(
             # An unchanged repeat under the same (known or UNKNOWN) evidence stays that candidate.
             and _current_delivery_candidate(ctx, llm_trace) is previous_candidate):
         previous_candidate.finalization_control = control
+        retained_author(tools._ctx, previous_candidate, fresh=control == "candidate", quiet=quiet)
         tools._ctx._delivery_control_required = False
         _publish_delivery_candidate(tools, previous_candidate, llm_trace)
         return previous_candidate
@@ -453,6 +460,7 @@ def _replace_delivery_candidate(
         owner_source_sha256=str(getattr(tools._ctx, "_acceptance_ack_source_sha256", "") or owner_source_sha256(tools._ctx)),
     )
     tools._ctx._delivery_candidate = candidate
+    retained_author(tools._ctx, candidate, fresh=control == "candidate", quiet=quiet)
     tools._ctx._delivery_control_required = False
     from ouroboros.tools.review_result import supersede_result_runs
 
@@ -505,12 +513,8 @@ def _current_delivery_candidate(
 ) -> Optional[DeliveryCandidate]:
     """Return a retained answer only after checking live answer-invalidating evidence."""
 
-    if ctx is None or getattr(ctx, "tools", None) is None:
-        return None
     candidate = _live_delivery_candidate(ctx)
-    if candidate is None:
-        return None
-    if _loop()._owner_generation_changed(ctx.tools._ctx):
+    if candidate is None or getattr(ctx, "tools", None) is None or _loop()._owner_generation_changed(ctx.tools._ctx):
         return None
     evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(
         ctx.tools, ctx, llm_trace,
@@ -575,9 +579,7 @@ def hold_completion_response(content: Any, tools: ToolRegistry, ctx: Any, trace:
     """Keep each complete model row followed by host input, even on unchanged facts."""
     raw = _loop()._extract_plain_text_from_content(content)
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
-    parsed, duplicate, embedded = _parse_delivery_control_body(raw)
-    private = bool(candidate and candidate.control_episode_seen and
-                   (duplicate or embedded or isinstance(parsed, dict) and "delivery_control" in parsed))
+    private = private_control_body(tools, raw)
     row = {"role": "assistant", "content": raw}
     # Older gates may already have recorded this response before their host notice.
     # Never deduplicate against an earlier model round with identical answer bytes.
@@ -639,24 +641,8 @@ def completion_observation(ctx: Any, trace: dict) -> dict:
     return {"subject": copy.deepcopy(getattr(ctx, "_acceptance_observation", {})),
             "model": (getattr(ctx, "_completion_observation", None) or {}).get("model"),  # until another reply answers
             "tool_count": len(trace.get("tool_calls") or []),
-            "owner_source_sha256": owner_source_sha256(ctx)}
-
-
-def selected_completion_text(request: dict, candidate: Any, messages: list,
-                             held_sha256: str = "") -> tuple[str | None, str]:
-    """Only complete explicit bytes and the two currently offered identities resolve."""
-    if "answer" in request:
-        text = request["answer"]
-        return (text, "") if isinstance(text, str) and (text.strip() or request.get("allow_empty")) else (None, "answer_unavailable")
-    selector = request.get("answer_sha256")
-    if candidate is not None and selector == candidate.content_sha256:
-        return candidate.full_text, ""
-    if selector and selector == held_sha256:
-        for row in reversed(messages):
-            text = row.get("content")
-            if row.get("role") == "assistant" and isinstance(text, str) and hashlib.sha256(text.encode("utf-8")).hexdigest() == selector:
-                return text, ""
-    return None, "selection_unavailable: select the current retained/whole held answer or supply complete bytes"
+            "owner_source_sha256": owner_source_sha256(ctx),
+            "owner_row_count": len(getattr(ctx, "_owner_directives", None) or ())}
 
 
 def forced_completion_selection(parsed: Any, malformed: bool, candidate: Any, *, tool_ctx: Any = None,
@@ -675,7 +661,13 @@ def forced_completion_selection(parsed: Any, malformed: bool, candidate: Any, *,
     request, error = completion_request(tool_ctx, {key: value for key, value in parsed.items() if key not in envelope_keys})
     if error:
         return None, None, "invalid_completion_request: " + error
-    text, error = selected_completion_text(request, candidate, messages or [], held_sha256)
+    from ouroboros.loop_completion_schema import completion_offer_selection
+    if (offer := completion_offer_selection(tool_ctx, request)) is not None:
+        text, error = offer
+        if not error:
+            request["_requires_offered_source"] = True
+    else:
+        text, error = selected_completion_text(request, candidate, messages or [], held_sha256)
     if not error and tool_ctx is not None and (request.get("wake_silent") or (  # R3: silence, or a focus's record
             records_only_now(tool_ctx) and _focus_turn(getattr(tool_ctx, "task_metadata", None)))) and owner_reply_owed(tool_ctx):
         error = OWNER_REPLY_OWED_REFUSAL
@@ -725,11 +717,11 @@ def record_forced_completion(trace: dict, tool_ctx: Any, response_meta: dict, *,
     return None if reason else verdict["request"]
 
 
-def carry_forced_selection(tool_ctx: Any, request: dict | None, candidate: Any) -> None:
-    """A selected forced request's silence travels with its bytes, as ``consume_completion_request``'s
-    does. Fresh forced prose leaves no older selection, even when it repeats the same bytes."""
-    if candidate is not None and isinstance(request, dict):
-        candidate.quiet = bool(request.get("wake_silent"))
+def carry_forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, retained: bool = False) -> None:
+    """A selected forced request's silence and its words' writers travel with its bytes (``forced_selection``).
+    Fresh forced prose leaves no older selection or writer, even when it repeats the same bytes."""
+    if candidate is not None:
+        forced_selection(tool_ctx, request, candidate, retained=retained)
     if tool_ctx is not None:
         tool_ctx._completion_selected = request
 
@@ -748,8 +740,10 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
     observation = request.get("observation") or {}
     candidate = getattr(tool_ctx, "_delivery_candidate", None)
     calls = (trace.get("tool_calls") or [])[int(observation.get("tool_count") or 0):]
-    text, error = selected_completion_text(request, candidate, ctx.messages, getattr(tool_ctx, "_completion_held_sha256", ""))
-    from ouroboros.loop_completion_schema import legacy_selection_error
+    from ouroboros.loop_completion_schema import completion_offer_selection, legacy_selection_error, offer_refused_answer
+    offered = completion_offer_selection(tool_ctx, request)
+    text, error = offered if offered is not None else selected_completion_text(
+        request, candidate, ctx.messages, getattr(tool_ctx, "_completion_held_sha256", ""))
     error = legacy_selection_error(tool_ctx, request, text, calls) or error
     from ouroboros.place_reply import _focus_turn, records_only_now, riding_sends
     if ((request.get("wake_silent") or (records_only_now(tool_ctx) and _focus_turn(getattr(tool_ctx, "task_metadata", None))))
@@ -766,7 +760,10 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
         # A legacy failed sibling may have contradicted the request or failed argument validation.
         error = ("completion_conflict_unknown: whether a failed completion request of this batch contradicted "
                  "this one is UNKNOWN (not recorded); select again after reading the completed batch")
-    if observation.get("owner_source_sha256") != owner_source_sha256(tool_ctx):
+    owner_changed = observation.get("owner_source_sha256") != owner_source_sha256(tool_ctx)
+    offer_for_owner_change = bool(owner_changed and observation.get("owner_source_sha256")
+                                  and error in {"", OWNER_REPLY_OWED_REFUSAL})
+    if owner_changed:
         error = "owner_input_changed: consider the new owner input before selecting completion"
     unseen = completion_observation_calls(calls)
     riding = riding_sends(tool_ctx, calls)  # a queued send into the turn's own conversation rides with its finish
@@ -781,14 +778,18 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
             tool_ctx._acceptance_observation = previous
     if text is not None and not error:
         from ouroboros.delivery_facts import select_answer
-        candidate = select_answer(tools, ctx, trace, text, request, emit_progress)
+        candidate = select_answer(tools, ctx, trace, text, request, emit_progress, draft=offered is not None)
         _loop()._latch_final_answer_marker(trace, "" if candidate.quiet else text)  # quiet words latch no fallback
     if not error and request["action"] == "finish" and unseen:
         error = "unobserved_tool_results: read the completed results before finishing: " + ", ".join(str(c.get("tool")) for c in unseen)
     tool_ctx._completion_request, tool_ctx._completion_conflict = None, False
     if error:
-        trace.setdefault("completion_refusals", []).append({"reason": error, "request": request})
-        ctx.messages.append({"role": "user", "content": "[SYSTEM NOTICE] Completion held: " + error})
+        reported = {k: v for k, v in request.items() if k not in {"_answer_route", "_drafted_by"}}
+        trace.setdefault("completion_refusals", []).append({"reason": error, "request": reported})
+        offer = offer_refused_answer(tool_ctx, request, text, error, conflict,
+                                     source_moved=offer_for_owner_change and not unseen,
+                                     subject_refused=applied is False and not unseen)
+        ctx.messages.append({"role": "user", "content": "[SYSTEM NOTICE] Completion held: " + error + offer})
         if candidate is not None:
             _loop()._arm_delivery_control(tools, ctx, trace)
         _void_presence_completion(tool_ctx, ctx.messages)
@@ -797,7 +798,7 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
                                 "acceptance_subject" if applied is False else error.split(":", 1)[0])
         return False
     trace.pop("task_completion", None)
-    tool_ctx._completion_selected = request
+    tool_ctx._completion_selected, tool_ctx._completion_offered = request, None  # an accepted selection ends an offer
     if isinstance(getattr(tool_ctx, "_presence_completion", None), dict):
         tool_ctx._presence_completion["message"] = text
         tool_ctx._presence_forced_declaration = {"status": "missing", "reason": "completion has not passed the common finalization gates"}
@@ -807,10 +808,7 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
 
 def _delivery_replace_required(candidate: DeliveryCandidate) -> bool:
     """Return whether a typed full replacement is mandatory for this control round."""
-
-    return candidate.finalization_control.startswith(
-        ("effect_revision_required", "skill_revision_required")
-    )
+    return candidate.finalization_control.startswith(("effect_revision_required", "skill_revision_required"))
 
 
 def _arm_delivery_control(
@@ -996,7 +994,8 @@ def _resolve_forced_delivery_control_body(
             tool_ctx._forced_completion = {"request": request, "error": error}
         if error:
             return candidate.full_text if candidate else "", candidate is not None, True, True, False
-        retained = candidate is not None and request.get("answer_sha256") == candidate.content_sha256
+        retained = (candidate is not None and not request.get("_requires_offered_source")
+                    and request.get("answer_sha256") == candidate.content_sha256)
         return text, retained, False, True, not retained
     control_kind, replacement, _error = _classify_parsed_delivery_control(
         parsed, duplicate_protocol_key, embedded_protocol, envelope_keys=envelope_keys,
@@ -1078,15 +1077,20 @@ def _parse_delivery_control_body(
     return None, False, False
 
 
+def selection_required(tools: ToolRegistry) -> bool:
+    """New prose now owes an explicit selection: ``_resolve_delivery_control`` holds it instead of keeping it."""
+    candidate = getattr(tools._ctx, "_delivery_candidate", None)
+    return candidate is not None and bool(
+        getattr(tools._ctx, "_delivery_control_required", False) or candidate.control_episode_seen
+        or candidate.finalization_control in _DELIVERY_HOLD_CONTROLS or _delivery_replace_required(candidate))
+
+
 def _resolve_delivery_control(content: Any, tools: ToolRegistry, ctx: Any, llm_trace: dict) -> tuple[str, str]:
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
     raw = _loop()._extract_plain_text_from_content(content)
     if candidate is None:
         return "fresh", raw
-    required = bool(getattr(tools._ctx, "_delivery_control_required", False) or candidate.control_episode_seen
-                    or candidate.finalization_control in _DELIVERY_HOLD_CONTROLS
-                    or _delivery_replace_required(candidate))
-    if not required:
+    if not selection_required(tools):
         if candidate.finalization_control == "owner_revision_required":
             from ouroboros.loop_messages import acknowledge_acceptance_observation
             observed = getattr(tools._ctx, "_acceptance_observation", {})
@@ -1099,12 +1103,8 @@ def _resolve_delivery_control(content: Any, tools: ToolRegistry, ctx: Any, llm_t
 
 def _compose_delivery_suffix(full_text: str, suffix: str) -> str:
     """Join host-authored fallback text and its notice, without model authorship."""
-
-    text = str(full_text or "")
-    note = str(suffix or "")
-    if not note or text.endswith(note):
-        return text
-    return text + note
+    text, note = str(full_text or ""), str(suffix or "")
+    return text if not note or text.endswith(note) else text + note
 
 
 def _plan_review_only_awaited(llm_trace: Dict[str, Any]) -> bool:
@@ -1164,10 +1164,19 @@ def _void_presence_completion(tool_ctx: Any, messages: list) -> None:
         tool_ctx._presence_completion, tool_ctx._presence_completion_accepted = None, False
 
 
+def owed_repair(state: dict, candidate: Optional[DeliveryCandidate]) -> Optional[dict]:
+    """A restored owed diagram repair (``mermaid_repair.pending_locator``): its writer's, for the offer it names."""
+    locator, held = state["delivery"].get("_delivery_repair"), state["delivery"].get("_completion_held_sha256")
+    own = isinstance(locator, dict) and candidate is not None and locator.get("task_id") == state.get("task_id")
+    return locator if own and locator.get("sha256") == (held if locator.get("held") else candidate.content_sha256) else None
+
+
 def resume_delivery_candidate(tools: ToolRegistry, working: dict, schemas: list) -> bool:
     """Restore completion tools and identify an interrupted finalization boundary."""
     ctx = tools._ctx
     candidate = getattr(ctx, "_delivery_candidate", None)
+    if candidate is not None and getattr(ctx, "_delivery_repair", None) is not None:  # its repair's row shows first
+        settle_repair(tools)  # what that row left, read once; unreadable, the first round reads it (nothing is sent)
     at_candidate = bool(working and candidate and (
         (working.get("working") or {}).get("boundary") == "candidate"
         or (working.get("resume_point") or {}).get("phase") == "candidate"
@@ -1188,8 +1197,10 @@ def resume_delivery_candidate(tools: ToolRegistry, working: dict, schemas: list)
 
 
 def _prepare_delivery_candidate(content: Any, tools: ToolRegistry, limit_ctx: Any, llm_trace: dict,
-                                *, explicit: bool, resumed: bool) -> tuple[bool, Any]:
-    """Select/save prose before gates; recovery retains its old evidence binding."""
+                                *, explicit: bool, resumed: bool, repair_step: Optional[str] = None,
+                                kept: bool = False) -> tuple[bool, Any]:
+    """Select/save prose before gates; recovery, and a ``kept`` answer as its diagram repair left it, retain their old
+    evidence binding. With ``repair_step`` it is ready only once saved, its repair row named (``pending_locator``)."""
     control = "retained" if resumed else "fresh"
     if not (resumed or explicit):
         control, content = _loop()._resolve_delivery_control(content, tools, limit_ctx, llm_trace)
@@ -1198,25 +1209,24 @@ def _prepare_delivery_candidate(content: Any, tools: ToolRegistry, limit_ctx: An
     _loop()._project_child_result_dispositions(limit_ctx, llm_trace)
     held = getattr(tools._ctx, "_delivery_candidate", None)
     quiet_held = not explicit and getattr(held, "quiet", False)  # replaced even by empty prose, never published
-    from ouroboros.dialogue_provenance import presence_caller_binding
-    from ouroboros.loop_messages import owner_reply_owed
-    # Prose after one-shot facts inherits a silent selection (delivery_facts), but not while my human's reply is owed:
-    # then it is a fresh visible answer (a place-bound run's final is speech to its place, so it keeps the silence).
-    keep_quiet = quiet_held and noted(held) and not (owner_reply_owed(tools._ctx)
-                                                     and presence_caller_binding(tools._ctx) is None)
+    quiet = answer_quiet(tools, explicit=explicit)  # read before this answer replaces the one it may inherit from
     if resumed and quiet_held:
         return False, content  # a quiet selection lost with its execution id is chosen again
     fresh = control == "fresh" and (explicit or str(content or "").strip() or quiet_held)
-    candidate = held if not fresh or (explicit and held is not None) else _replace_delivery_candidate(
-        tools, limit_ctx, llm_trace, str(content or ""), control="candidate")
+    same = kept and isinstance(held, DeliveryCandidate) and held.full_text == str(content or "")
+    candidate = held if not fresh or (explicit and held is not None) or same else _replace_delivery_candidate(
+        tools, limit_ctx, llm_trace, str(content or ""), control="candidate", quiet=quiet)
     if isinstance(candidate, DeliveryCandidate):
         if fresh:
+            from ouroboros.mermaid_repair import pending_locator
             candidate.finalization_control = "candidate"
-        selected = getattr(tools._ctx, "_completion_selected", None) or {}
-        candidate.quiet = schedule_report_ctx(tools._ctx) or keep_quiet or (explicit and bool(selected.get("wake_silent")))
+            tools._ctx._delivery_repair = pending_locator(tools._ctx, repair_step, candidate.content_sha256)
+        candidate.quiet = quiet
         content = candidate.full_text
-    if fresh or resumed:
-        working_checkpoint.save_or_log(limit_ctx, "candidate")  # this attempt survives another interruption
+    saved = (fresh or resumed) and working_checkpoint.save_or_log(limit_ctx, "candidate")  # survives an interruption
+    if repair_step is not None and not saved:  # no diagram repair waits on an unsaved answer
+        tools._ctx._delivery_repair = None
+        return False, content
     return True, content
 
 
@@ -1238,10 +1248,11 @@ def _no_tool_final_answer(
     incoming_messages: queue.Queue,
     owner_msg_seen: set,
     emit_progress: Callable[[str], None],
-    *, explicit_candidate: bool = False, resume_candidate: bool = False,
+    *, explicit_candidate: bool = False, resume_candidate: bool = False, kept_candidate: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
     """Run the no-tool finalization gates; ``None`` requests another model round."""
     messages = limit_ctx.messages
+    from ouroboros.loop_forced_finalization import child_disposition_notice
     from ouroboros.loop_messages import transcript_growth_signature, work_reply_finish_hold
     before, response_start = transcript_growth_signature(messages), len(messages)
     origin = "resume" if resume_candidate else "selection" if explicit_candidate else "prose"
@@ -1262,8 +1273,8 @@ def _no_tool_final_answer(
     with finalization_child_scope():
         prior = getattr(tools._ctx, "_delivery_candidate", None)
         was_noted = noted(prior)
-        ready, content = _prepare_delivery_candidate(content, tools, limit_ctx, llm_trace,
-                                                     explicit=explicit_candidate, resumed=resume_candidate)
+        ready, content = _prepare_delivery_candidate(content, tools, limit_ctx, llm_trace, explicit=explicit_candidate,
+                                                     resumed=resume_candidate, kept=kept_candidate)
         if not ready and resume_candidate:
             return held("quiet_selection_lost")
         if ready:
@@ -1284,12 +1295,15 @@ def _no_tool_final_answer(
                 if ready and content and content.strip():
                     messages.append({"role": "assistant", "content": content})
                 from ouroboros.child_result_handoff import CHILD_HANDOFF_KIND, stage_whole_children
+                gap = child_disposition_notice(llm_trace, limit_ctx.task_id)
                 _loop()._append_or_merge_user_message(messages, f"[SYSTEM REMINDER]\n{handoff_msg}"
-                                                      + (f"\n\n{notice}" if notice else ""), slot=tools._ctx, kind=CHILD_HANDOFF_KIND)
+                                                      + "".join(f"\n\n{line}" for line in (gap, notice) if line),
+                                                      slot=tools._ctx, kind=CHILD_HANDOFF_KIND)
                 stage_whole_children(tools._ctx, getattr(handoff_msg, "complete_children", ()), messages[-1:])
                 note = "Subagent handoff status refreshed before final response." + (
                     " Pre-delivery facts shown with it." if notice else "")
-                emit_progress(note)
+                if not getattr(tools._ctx, "_nanny_route_dispatched", False):  # no nanny line in the owner's chat
+                    emit_progress(note)
                 llm_trace["reasoning_notes"].append(note)
                 _note_delivery_facts(tools, limit_ctx, llm_trace)
                 return held("subagent_handoff", (_hold_cause(tools._ctx) or "pre_delivery_notice") if notice else "")
@@ -1354,21 +1368,7 @@ def _no_tool_final_answer(
         # No plan gate decided a stop: its disclosure reads the plan now, never an earlier hold's view.
         plan_suffix = (_loop()._plan_gate_disclosure(tools._ctx, llm_trace, author_stop=True) if stopping
                        else _loop()._plan_gate_disclosure(tools._ctx, llm_trace))
-        # The forced rails already type this fact; the single degraded_reason slot below
-        # cannot hold it beside an unsettled child, so the normal rail types it too.
-        set_terminal_plan_review_open(limit_ctx.accumulated_usage, plan_suffix)
-        orphan_suffix = _loop()._forced_orphan_note(limit_ctx, include_terminal=False)
-        set_terminal_host_notice(limit_ctx.accumulated_usage, plan_suffix, orphan_suffix)
-        candidate = getattr(tools._ctx, "_delivery_candidate", None)
-        if isinstance(candidate, DeliveryCandidate):
-            mark = ("host_child_status_suffix" if orphan_suffix else
-                    "plan_review_advisory" if plan_suffix and not _plan_review_only_awaited(llm_trace) else "")
-            # Each mark states a suffix of THIS exit: a held answer kept for a later exit drops one whose cause has
-            # gone. Another owner's degradation of the candidate is neither written over nor cleared here.
-            own = not candidate.degraded or candidate.degraded_reason in _SUFFIX_MARKS
-            if own and (mark or candidate.degraded):
-                candidate.degraded, candidate.degraded_reason = bool(mark), mark
-                _publish_delivery_candidate(tools, candidate, llm_trace)
+        if isinstance(candidate := getattr(tools._ctx, "_delivery_candidate", None), DeliveryCandidate):
             content = candidate.full_text
 
     shown_review: list = []  # what was put before the mind: a hold that only waits is told from an outcome shown
@@ -1387,7 +1387,7 @@ def _no_tool_final_answer(
         record_review_decision(llm_trace, "author_stop", ctx=tools._ctx)
     if not stopping and result_review_at_delivery(tools._ctx, content or "", llm_trace, _hold_for_review):
         cause = _hold_cause(tools._ctx)
-        note_shown_review(tools, limit_ctx, llm_trace, shown_review, cause)
+        note_shown_review(tools, limit_ctx, llm_trace, shown_review)
         return held("result_review", cause)
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
 
@@ -1448,13 +1448,13 @@ def _no_tool_final_answer(
             messages.pop()
         if post_controls.get("finalize_now"):
             text, usage, forced_trace = _loop()._maybe_early_finalize(limit_ctx, tools, post_controls)
-            _loop()._merge_finalization_trace(llm_trace, forced_trace)
+            _merge_finalization_trace(llm_trace, forced_trace)
             return text, usage, llm_trace
         from supervisor.owner_stop import presence_stop_now
         if presence_stop_now(tools._ctx):  # Stop now met this Presence answer: kept on the row, never sent
             from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
             text, usage, forced_trace = _handle_direct_turn_hard_stop(limit_ctx)
-            _loop()._merge_finalization_trace(llm_trace, forced_trace)
+            _merge_finalization_trace(llm_trace, forced_trace)
             return text, usage, llm_trace
         if not stopping and (post_controls.get("agent_note") or extension_late_result.owed_letter(tools._ctx)):
             solving_again()  # context only; never release an owner seal or change the owner corpus
@@ -1466,38 +1466,40 @@ def _no_tool_final_answer(
 
     if admitted and (out := owner_input()) is not False:
         return out
-    _loop()._project_child_result_dispositions(limit_ctx, llm_trace)
-    # Fresh after projection too: a child can finish between these synchronous calls on another worker.
-    evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(tools, limit_ctx, llm_trace)
-    candidate = getattr(tools._ctx, "_delivery_candidate", None)
-    if (not stopping and isinstance(candidate, DeliveryCandidate)
-            and candidate.stale(evidence_revision, evidence_fingerprint)):
-        if candidate.full_text:
-            messages.append({"role": "assistant", "content": candidate.full_text})
-        llm_trace["reasoning_notes"].append(
-            "Delivery evidence changed after the answer was retained; a complete replacement answer is required."
-            if evidence_fingerprint else
-            "Delivery evidence can no longer be verified; the complete answer must be restated and is retained over unknown evidence."
-        )
-        from ouroboros.delivery_facts import evidence_notice_control
-        _loop()._arm_delivery_control(tools, limit_ctx, llm_trace,
-                                      control=evidence_notice_control(evidence_revision, evidence_fingerprint))
-        solving_again()
-        return held("evidence_changed", "" if evidence_fingerprint else "unverifiable")
-    if isinstance(candidate, DeliveryCandidate):
-        _publish_delivery_candidate(tools, candidate, llm_trace)
-        content = candidate.full_text
+
+    if not stopping:  # a Pause is waited out before the fresh pass, so a warm wait never keeps an earlier child sample
+        from ouroboros.delegate_resume import selected_answer_context
+        selected, waited = selected_answer_context(limit_ctx)
+        if waited and (out := owner_input()) is not False:  # my human may have written under the Pause
+            return out
+    # A separate fresh pass after projection, review, the drain and any Pause; its child evidence owns terminal facts.
+    with finalization_child_scope():
+        evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(tools, limit_ctx, llm_trace)
+        candidate = getattr(tools._ctx, "_delivery_candidate", None)
+        if not stopping and isinstance(candidate, DeliveryCandidate) and candidate.stale(evidence_revision, evidence_fingerprint):
+            incomplete = not evidence_fingerprint or evidence_fingerprint.startswith(_PARTIAL_EVIDENCE_PREFIX)
+            if candidate.full_text:
+                messages.append({"role": "assistant", "content": candidate.full_text})
+            llm_trace["reasoning_notes"].append(
+                "Delivery evidence cannot be fully verified; restate the complete answer with the gap."
+                if incomplete else "Delivery evidence changed after the answer was retained; a complete replacement answer is required.")
+            from ouroboros.delivery_facts import evidence_notice_control
+            _loop()._arm_delivery_control(tools, limit_ctx, llm_trace,
+                                          control=evidence_notice_control(evidence_revision, evidence_fingerprint))
+            solving_again()
+            return held("evidence_changed", "unverifiable" if incomplete else "")
+        _loop()._project_child_result_dispositions(limit_ctx, llm_trace)
+        orphan = _loop()._forced_orphan_note(limit_ctx, include_terminal=False)
+        gap = child_disposition_notice(llm_trace, limit_ctx.task_id)
+        if isinstance(candidate, DeliveryCandidate):
+            _publish_delivery_candidate(tools, candidate, llm_trace)
+            content = candidate.full_text
     from ouroboros.place_reply import accept_focus_completion, prepare_focus_reply, refusal_facts
     if stopping:
         request = tools._ctx._completion_selected
         record_stopped_completion(llm_trace, request, candidate)
         if not _seal_admission_before_delivery(tools, limit_ctx, llm_trace):
             return held("admission_seal")
-    else:
-        from ouroboros.delegate_resume import selected_answer_context
-        selected, waited = selected_answer_context(limit_ctx)
-        if waited and (out := owner_input()) is not False:  # my human may have written under the Pause
-            return out
     noted_before = getattr(tools._ctx, "_records_only_noted", False)
     allowed, refusal = prepare_focus_reply(tools._ctx, str(content or ""), quiet=bool(getattr(candidate, "quiet", False)))
     if not allowed:  # the flag returns with the host facts the mind decides on: destination, its own sends, silence
@@ -1514,15 +1516,22 @@ def _no_tool_final_answer(
             _loop()._arm_delivery_control(tools, limit_ctx, llm_trace)
         solving_again()
         return held("focus_reply_refused")
+    # Only the exit the focus door let through states its suffixes; every hold stamps nothing (#5749, #5754). The plan
+    # flag types the clause the notice states, as the forced rails do (one degraded_reason slot cannot hold it beside
+    # an unsettled child); the marks go on the live candidate and on the trace its fresh pass just published.
+    set_terminal_plan_review_open(limit_ctx.accumulated_usage, plan_suffix)
+    set_terminal_host_notice(limit_ctx.accumulated_usage, plan_suffix, orphan, gap)
+    if isinstance(candidate, DeliveryCandidate) and (not candidate.degraded or candidate.degraded_reason in _SUFFIX_MARKS):
+        mark = ("host_child_status_suffix" if orphan else  # other owners' degradation marks are preserved
+                "plan_review_advisory" if plan_suffix and not _plan_review_only_awaited(llm_trace) else "")
+        candidate.degraded, candidate.degraded_reason = bool(mark), mark
+        llm_trace["delivery_candidate"].update(degraded=bool(mark), degraded_reason=mark)
     accept_focus_completion(tools._ctx, limit_ctx.accumulated_usage, _loop().TERMINAL_ORIGIN_MODEL_FINAL)
     if isinstance(letter := getattr(tools._ctx, "_letter_reply", None), dict):  # what this final gives a letter's sender
         limit_ctx.accumulated_usage.update(peer_reply=letter, terminal_origin=_loop().TERMINAL_ORIGIN_MODEL_FINAL)
     if getattr(candidate, "quiet", False) or getattr(tools._ctx, "_focus_record_only", False):  # a wake's silent or a focus's records-only finish
         limit_ctx.accumulated_usage.update(wake_silent=True, terminal_origin=_loop().TERMINAL_ORIGIN_MODEL_FINAL)
-    for key, value in (getattr(tools._ctx, "_completion_selected", None) or {}).items():
-        if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
-            limit_ctx.accumulated_usage[key] = value
-    if getattr(tools._ctx, "_owner_message_sent", False): limit_ctx.accumulated_usage["owner_message_sent"] = True
+    accepted_completion(tools._ctx, limit_ctx.accumulated_usage)
     from ouroboros.swarm_receipt import retain_comparison
     retain_comparison(tools._ctx)
     accept_handover_selection(tools._ctx, llm_trace)

@@ -46,6 +46,7 @@ def _clean_wave(monkeypatch, sends=None) -> list:
     dispatcher, ``tools.review._handle_multi_model_review``) produces no seat operation, so custody reads every
     seat as unanswered and the wave forms no verdict — the shape the pre-fold private parser accepted is gone."""
     import ouroboros.review_substrate as substrate
+    from ouroboros.tools import review_admission
     from tests import _contributor_packet_shared as shared
     from tests.review_pool_rosters import set_review_pool
 
@@ -53,7 +54,17 @@ def _clean_wave(monkeypatch, sends=None) -> list:
         actor.raw_text = "[]\nNO_FINDINGS"
         return actor
 
+    real_admission = review_admission.skill_credential_admission
+
+    def admit_with_fixture_key(plan):
+        # The golden pool's api seats find a configured key only while the real admission checks their
+        # connections; no other reader (Safety's own LLM check of an edit included) ever sees a provider key.
+        with monkeypatch.context() as scoped:
+            scoped.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+            return real_admission(plan)
+
     sends = [] if sends is None else sends
+    monkeypatch.setattr(review_admission, "skill_credential_admission", admit_with_fixture_key)
     set_review_pool(monkeypatch, shared.golden_pool())
     monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=answer))
     return sends
@@ -308,6 +319,7 @@ def test_direct_review_ignores_historical_completed_job_hash(tmp_path, monkeypat
     from tests.review_pool_rosters import set_review_pool
 
     monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "advisory")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
     set_review_pool(monkeypatch, shared.golden_pool())
     sends: list = []
     monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends))

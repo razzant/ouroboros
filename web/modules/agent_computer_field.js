@@ -127,6 +127,15 @@ export function awayEngine(row, computers) {
     return computers ? selectedEngine(row, computers) : '';
 }
 
+/** The role of the row that runs on This Mac, null for none: its work (no `awayEngine`) with the row's account, else,
+ *  marked Reviewer, its review seat with that seat's account (`reviewSeat`: it stops at the agent's own choice, so a
+ *  helper sent to Settings' default engine says nothing of it); `split` then says its other work runs elsewhere. */
+export function localSeat(row, computers) {
+    if (!awayEngine(row, computers)) return { pin: String(row?.route?.credential_profile_id || ''), split: false };
+    const seat = row?.review_eligible === true ? reviewSeat(row, computers) : null;
+    return seat && !seat.engine ? { pin: seat.pin, split: true } : null;
+}
+
 /** Account on that engine, as a start there asks it (remote_placement.onto_engine): its automatic account, or the pin a
  *  PR-era row saved beside that same engine (`pin_engine`, remote_placement.with_computers), which rides there until the
  *  roster is saved again. Any other pin is an account of This Mac's engine: it stays saved for This Mac, said so. */

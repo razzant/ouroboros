@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { historyNodeIsProtected } from '../modules/chat_history_replay.js';
 import { createProjectReadReceipt, feedScale, isAtNewestMessage, newestMessageOffset } from '../modules/project_read_state.js';
-import { ElementStub, PREVIEW_SCOPE } from './chat_dom_fixture.js';
+import { ElementStub, nextFrame, PREVIEW_SCOPE } from './chat_dom_fixture.js';
 import { TS, row, late, room, placeAtTop, until, quiet } from './project_read_state_fixture.js';
 
 test('a history read already in flight cannot acknowledge a newer revision', async (t) => {
@@ -60,19 +60,43 @@ test('a room read further up is painted but not read until the reader reaches th
     assert.equal(arrivals, 2, 'leaving and returning is a new arrival');
 });
 
-test('a hidden document paints but does not read; showing it again reports the reader once', async (t) => {
+test('a hidden document neither paints nor reads; showing it again reports the reader once', async (t) => {
     let arrivals = 0;
     const r = room(t, { onReadingLatest: () => { arrivals += 1; } });
     r.server.rows = [row(1)];
     await r.instance.refreshHistory({ revision: 1 });
+    const before = r.reads.length;
     r.setHidden(true);
     r.server.rows = [row(1), row(2)];
     const hidden = await r.instance.refreshHistory({ revision: 2 });
-    assert.equal(hidden.read, false, 'nobody can see a hidden window');
+    assert.deepEqual(hidden, { painted: false, revision: 2 }, 'without paint there is no read credit');
+    assert.deepEqual([r.reads.length, r.shown()], [before, ['chat:1']], 'no history HTTP or new row while hidden');
     r.scroll(r.messages.scrollHeight);
     assert.equal(arrivals, 0, 'scrolling a hidden window is not arriving');
     r.setHidden(false);
+    nextFrame();  // the place is put back over two frames (chat_reading_position.js position), then read
     assert.equal(arrivals, 1, 'the window shown at the newest messages retries the acknowledgement');
+    const shown = await r.instance.refreshHistory({ revision: 2 });
+    assert.deepEqual(shown, { painted: true, read: true, revision: 2 });
+    assert.deepEqual(r.reads.at(-1), ['chat:1', 'chat:2'], 'the shown receipt covers the new arrival');
+    assert.ok(r.shown().includes('chat:2'));
+});
+
+// Owner 2026-12-10: a window on screen beside another app's shows what comes at once; read credit is the owner's own.
+test('an unfocused window paints but does not read; focused again it reports the reader once', async (t) => {
+    let arrivals = 0;
+    const r = room(t, { onReadingLatest: () => { arrivals += 1; } });
+    r.server.rows = [row(1)];
+    await r.instance.refreshHistory({ revision: 1 });
+    r.setFocused(false);
+    r.server.rows = [row(1), row(2)];
+    const beside = await r.instance.refreshHistory({ revision: 2 });
+    assert.deepEqual([beside.painted, beside.read], [true, false], 'shown beside another app, read by no one yet');
+    assert.ok(r.shown().includes('chat:2'));
+    r.scroll(r.messages.scrollHeight);
+    assert.equal(arrivals, 0, 'nor is a scroll there arriving');
+    r.setFocused(true);
+    assert.equal(arrivals, 1, 'focused at the newest messages, the acknowledgement is retried');
     assert.equal((await r.instance.refreshHistory({ revision: 2 })).read, true);
 });
 
@@ -825,18 +849,39 @@ for (const [name, close] of [['closed', (r) => r.instance.destroy()], ['hidden',
 
 test('a window hidden during the reach ends it as a hidden room does: shown again, no page, jump or read', async (t) => {
     const { r, open, hold, arrivals } = deepRoom(t, chain(3));
+    const feed = r.messages;
+    feed.clientHeight = 40;
+    r.chrome({ viewport: [0, 40], below: [40, 80] });
+    // This feed actually scrolls. Like the browser, assigning scrollHeight goes only as far as the live edge.
+    const end = () => feed.scrollHeight - feed.clientHeight;
+    let top = 0;
+    Object.defineProperties(feed, {
+        scrollHeight: { get: () => Math.max(feed.clientHeight, feed.children.length * 20), set() {} },
+        scrollTop: { get: () => Math.min(top, end()), set: value => { top = Math.max(0, Math.min(value, end())); } },
+    });
     const release = hold(2);
     await open();
     await until(() => r.pageReads.length === 2);
+    assert.ok(end() > 0, 'the live edge is distinct from the top throughout the reach');
+    assert.equal(feed.scrollTop, end(), 'the opening is still at the live edge');
+    const before = feed.scrollTop;
     r.setHidden(true);
+    const recentReads = r.reads.length;
+    const hidden = await r.instance.refreshHistory({ revision: 4 });
+    assert.equal(Boolean(hidden.read), false);
+    assert.equal(r.reads.length, recentReads, 'no new recent read while hidden');
     release();
     await quiet();
     assert.deepEqual(r.pageReads, [1, 2], 'the page already asked for is drawn; nothing more is asked');
+    assert.ok(r.shown().includes('chat:199'), 'the in-flight page is applied');
+    assert.equal(feed.scrollTop, before, 'the hidden page does not move the feed');
     r.setHidden(false);
     const later = await r.instance.refreshHistory({ revision: 4 });
     await quiet();
-    assert.deepEqual([r.pageReads, r.messages.scrollTop, later.read, arrivals()], [[1, 2], r.messages.scrollHeight, false, 0],
-        'the spent opening neither pages nor lands; the dot stays');
+    assert.ok(end() > 0);
+    assert.ok(!r.shown().includes('chat:9'), 'the requested row remains outside the loaded pages');
+    assert.deepEqual([r.pageReads, feed.scrollTop, later.read, arrivals()], [[1, 2], end(), false, 0],
+        'the spent opening neither pages nor lands; it follows the live edge and the dot stays');
 });
 
 test('a failed page ends the reach at the bottom; its repair later moves no one', async (t) => {
@@ -878,6 +923,115 @@ test('a newer arrival during the reach is where the one landing goes', async (t)
     await quiet();
     assert.deepEqual(r.pageReads, [1, 2], 'the newest message is drawn: the reach stops there');
     assert.equal(r.messages.scrollTop, r.messages.scrollHeight);
+});
+
+// The room's view changes under the reach (a task bound to its Project): its older cursor is refused (409
+// history_view_changed), and the rows it walked name the newest message no longer. The present of the changed view
+// names it again; the reach goes on from there. Load more pressed later re-anchors where the reader is, as ever.
+test('a reach that meets a changed view reads the present, which names the newest message again, and lands there', async (t) => {
+    const reads = [];
+    let view = 1, arrivals = 0;
+    const addressed = (item) => ({ ...item, row_address: `row:2@${TS}#${item.history_id.split(':')[1].padStart(12, '0')}` });
+    const answer = (body) => ({ ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, window: { complete: false,
+        truncated_by: ['page'] }, ...body }) });
+    const r = room(t, { onReadingLatest: () => { arrivals += 1; }, fetchHistory: async (url) => {
+        const query = new URL(String(url), 'http://local').searchParams, cursor = query.get('cursor');
+        reads.push(query.get('around') ? 'around' : cursor || 'newest');
+        if (cursor && !cursor.startsWith(`v${view}:`)) {
+            return { ok: false, status: 409, json: async () => ({ error: 'history_view_changed', reason_code: 'history_view_changed' }) };
+        }
+        if (query.get('around')) {
+            return answer({ messages: [addressed(row(5)), addressed(late(7))], page_cursor: 'page:around', next_cursor: null,
+                has_more: false, anchor: { state: 'found', history_id: 'chat:7' } });
+        }
+        if (cursor) return answer({ messages: [addressed(late(7))], page_cursor: cursor, next_cursor: `v${view}:older-2`, has_more: true });
+        const opened = view;
+        if (view === 1) view = 2;  // the binding changes once the opening read is out
+        return answer({ messages: [addressed(row(300)), addressed(row(301))], page_cursor: `page:v${opened}`, next_cursor: `v${opened}:older`,
+            has_more: true, window: { complete: false, truncated_by: ['quota'],
+                latest_message: { history_id: opened === 1 ? 'chat:9' : 'chat:7', out_of_order: true } } });
+    } });
+    placeAtTop(t, r, 'chat:7');
+    void r.instance.showLatest({ arrive: true });
+    r.instance.cancelHistoryPaint();
+    await r.instance.refreshHistory({ revision: 4 });
+    await until(() => r.shown().includes('chat:7') && r.messages.scrollTop === 0);
+    assert.deepEqual(reads, ['newest', 'v1:older', 'newest', 'v2:older'],
+        'refused, the reach reads the present and walks its chain: never around rows that name the newest message no longer');
+    assert.equal(arrivals, 1, 'and lands once, where that present names it');
+    view = 3;  // the view changes again while the reader reads
+    const button = r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
+    for (const handler of button.listeners.get('click')) await handler({ target: button });
+    await quiet();
+    assert.deepEqual(reads.slice(4), ['v2:older-2', 'around'], 'Load more goes on around the oldest message shown, in place');
+    assert.ok(r.shown().includes('chat:5'));
+});
+
+// The opening's claim (`arrive`'s token) holds each step of the walk: a reader who moves while its page is refused
+// keeps their place, the walk reads no present and lands nowhere, and Load more re-anchors where the reader is.
+test('a reach refused by a changed view after the reader moved reads no present: Load more goes on in place', async (t) => {
+    const reads = [];
+    let view = 1, arrivals = 0, release;
+    const held = new Promise((resolve) => { release = resolve; });
+    const addressed = (item) => ({ ...item, row_address: `row:2@${TS}#${item.history_id.split(':')[1].padStart(12, '0')}` });
+    const answer = (body) => ({ ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, window: { complete: false,
+        truncated_by: ['page'] }, ...body }) });
+    const r = room(t, { onReadingLatest: () => { arrivals += 1; }, fetchHistory: async (url) => {
+        const query = new URL(String(url), 'http://local').searchParams, cursor = query.get('cursor');
+        reads.push(query.get('around') ? 'around' : cursor || 'newest');
+        if (cursor === 'v1:older') await held;
+        if (cursor) return { ok: false, status: 409, json: async () => ({ error: 'history_view_changed', reason_code: 'history_view_changed' }) };
+        if (query.get('around')) {
+            return answer({ messages: [addressed(row(5)), addressed(row(300))], page_cursor: 'page:around', next_cursor: null,
+                has_more: false, anchor: { state: 'found', history_id: 'chat:300' } });
+        }
+        view = 2;  // the binding changes once the opening read is out
+        return answer({ messages: [addressed(row(300)), addressed(row(301))], page_cursor: 'page:v1', next_cursor: 'v1:older',
+            has_more: true, window: { complete: false, truncated_by: ['quota'], latest_message: { history_id: 'chat:9', out_of_order: true } } });
+    } });
+    placeAtTop(t, r, 'chat:300');
+    void r.instance.showLatest({ arrive: true });
+    r.instance.cancelHistoryPaint();
+    await r.instance.refreshHistory({ revision: 4 });
+    await until(() => reads.length === 2);
+    r.readUp();  // the reader's own move while the walk's page is out
+    const kept = r.messages.scrollTop;
+    release();
+    await quiet();
+    assert.deepEqual([reads, r.messages.scrollTop, arrivals], [['newest', 'v1:older'], kept, 0], 'no present, no landing');
+    const button = r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
+    for (const handler of button.listeners.get('click')) await handler({ target: button });
+    await quiet();
+    assert.deepEqual(reads.slice(2), ['around'], 'the refused cursor is never read again: Load more re-anchors in place');
+    assert.equal(r.messages.scrollTop, kept);
+});
+
+// A failed page ends the walk (`arrive`): an unread opening that finds the window's own older read failed asks for no
+// page, neither that one again nor one in its place; its Retry stays the reader's.
+test('a reach that finds the window\'s older read failed reads nothing more: the failure ends it, its Retry the reader\'s', async (t) => {
+    const reads = [];
+    let target = 'chat:301';
+    const addressed = (item) => ({ ...item, row_address: `row:2@${TS}#${item.history_id.split(':')[1].padStart(12, '0')}` });
+    const r = room(t, { fetchHistory: async (url) => {
+        const cursor = new URL(String(url), 'http://local').searchParams.get('cursor');
+        reads.push(cursor || 'newest');
+        if (cursor) return { ok: false, status: 503, json: async () => ({ error: 'unavailable' }) };
+        return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, messages: [addressed(row(300)), addressed(row(301))],
+            page_cursor: 'page:newest', next_cursor: 'older', has_more: true, window: { complete: false, truncated_by: ['quota'],
+                latest_message: { history_id: target, out_of_order: target !== 'chat:301' } } }) };
+    } });
+    await r.instance.refreshHistory({ revision: 1 });
+    const button = r.messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
+    for (const handler of button.listeners.get('click')) await handler({ target: button });
+    await quiet();
+    assert.equal(button.textContent, 'Retry loading messages');
+    target = 'chat:7';  // a newer revision names a message no page drawn holds
+    void r.instance.showLatest({ arrive: true });
+    r.instance.cancelHistoryPaint();
+    await r.instance.refreshHistory({ revision: 2 });
+    await quiet();
+    assert.deepEqual(reads, ['newest', 'older', 'newest'], 'the walk reads no older page');
+    assert.equal(button.textContent, 'Retry loading messages');
 });
 
 // A searched opening: the recent read's bounded search ran out (`latest_before`).

@@ -32,6 +32,7 @@ from ouroboros.tools.chronicle import _chronicle_write, _memory_mark
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._memory_view_context import section
 from tests.test_cache_optimization import _make_env_and_memory
+from tests._chronicle_pages import read_everything
 
 
 def _text(messages):
@@ -175,7 +176,7 @@ def world(tmp_path, monkeypatch):
 
     result = SimpleNamespace(env=env, memory=memory, tasks=tasks, rows=rows, alpha=alpha, beta=beta, quiet=quiet)
     ctx = _context(result, tasks["root"])
-    page = json.loads(_chronicle_write(ctx, kind="page", room_id="1",
+    page = json.loads(_chronicle_write(read_everything(ctx), kind="page", room_id="1",
                       text="I checked the copper bridge yesterday; its eastern support is sound.",
                       covers={"from": format_address(row_address(rows["sealed-human"])),
                               "to": format_address(row_address(rows["sealed-reply"]))}))
@@ -249,7 +250,7 @@ def test_first_request_content_contract(world, case, role, full, story):
         other = section(text, "## Other conversations")
         assert "Keep the violet orchard open until I return." in other
         assert f"memory_read(room_id='{world.beta['chat_id']}', rows=true)" in other
-        captured = memory_view.snapshot_from_json(ctx.context_fit_plan.core.memory_view_json)
+        captured = ctx.context_fit_plan.core.memory_view
         guest = next(r for g in captured.conversations for r in g["rooms"] if r["room_id"] == str(world.quiet))
         assert guest["engaged"] and len(guest["words"]) == 1
         word = guest["words"][0]
@@ -986,7 +987,7 @@ def test_the_capture_boundary_rides_beside_the_view_and_moves_no_hash(world, qui
     _second, _cap, late = _request(world, "nanny")
     before, after = early.context_fit_plan.core, late.context_fit_plan.core
     assert before.memory_view_sequence < after.memory_view_sequence  # the journal grew between them
-    assert before.memory_view_json == after.memory_view_json
+    assert before.memory_view == after.memory_view
 
     def core_sha256(core):
         evidence = SimpleNamespace(route_fp="content-contract", status="asserted", stale=False, window_tokens=1_000_000)
@@ -998,6 +999,6 @@ def test_the_capture_boundary_rides_beside_the_view_and_moves_no_hash(world, qui
     glob = _marked(writer, node_id=world.page, scope="global", text="LIVE GLOBAL: measure the bridge again.")
     assert f"mark {glob['mark_id']}: marked by main" in _changes(_round(world, early, first, 2))[-1]
     _third, _cap, changed = _request(world, "nanny")
-    assert changed.context_fit_plan.core.memory_view_json != after.memory_view_json
-    assert core_sha256(dataclasses.replace(later, memory_view_json=changed.context_fit_plan.core.memory_view_json)) != (
+    assert changed.context_fit_plan.core.memory_view != after.memory_view
+    assert core_sha256(dataclasses.replace(later, memory_view=changed.context_fit_plan.core.memory_view)) != (
         core_sha256(later))

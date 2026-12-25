@@ -1,4 +1,5 @@
 """Integrating starts expose measurable waiting classes and the existing acts close each one."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 import re
@@ -15,6 +16,7 @@ from ouroboros.tools.chronicle import _chronicle_write, _memory_mark, _memory_re
 from tests import _memory_inventory_shared as shared
 from tests.test_late_review_marks import _ctx, _record
 from tests.test_memory_view_lever import plan
+from tests._chronicle_pages import read_everything
 
 
 def view(root, role="integrator"):
@@ -24,7 +26,7 @@ def view(root, role="integrator"):
 
 def line(snapshot):
     p, _ = plan()
-    return memory_facts(dataclasses.replace(p, core=dataclasses.replace(p.core, memory_view_json=mv.snapshot_json(snapshot))), "max")
+    return memory_facts(dataclasses.replace(p, core=dataclasses.replace(p.core, memory_view=canonical_view(snapshot))), "max")
 
 
 def test_counts_include_foreign_reviews_and_notes_never_open_projects_and_fall_after_their_acts(tmp_path):
@@ -52,7 +54,7 @@ def test_counts_include_foreign_reviews_and_notes_never_open_projects_and_fall_a
     assert review in listed and ordinary not in listed and "result review of task bound" in listed
     assert note in _memory_read(ctx, room_id="notes")
     assert json.loads(_memory_mark(ctx, release_ids=[review], reason="considered"))["ok"]
-    page = json.loads(_chronicle_write(ctx, kind="page", room_id=str(rooms["beta"]), text="I resolved the thought.", covers={"note_ids": [note]}))
+    page = json.loads(_chronicle_write(read_everything(ctx), kind="page", room_id=str(rooms["beta"]), text="I resolved the thought.", covers={"note_ids": [note]}))
     assert page["ok"] and page["rows"] == 0 and page["notes"] == 1
     assert "covers (notes): 0 rows" in _memory_read(ctx, node_id=page["node_id"])
     for project in pr.list_projects(tmp_path):
@@ -62,7 +64,7 @@ def test_counts_include_foreign_reviews_and_notes_never_open_projects_and_fall_a
     assert view(tmp_path).waiting["conversations"]["count"] == len(debts) > 0  # a closed state seals no words
     for item in debts:  # the class's own act: a page over each room's open words
         for room in item["rooms"]:
-            assert json.loads(_chronicle_write(ctx, kind="page", room_id=room["room_id"], text="Read and closed.",
+            assert json.loads(_chronicle_write(read_everything(ctx), kind="page", room_id=room["room_id"], text="Read and closed.",
                                                covers={"to": room["newest"]}))["ok"]
     assert all(f["count"] == 0 for f in view(tmp_path).waiting.values())
     assert review not in _memory_read(ctx, room_id="late_reviews") and note not in _memory_read(ctx, room_id="notes")
@@ -75,11 +77,11 @@ def test_note_only_page_closes_a_room_without_chat_rows_but_not_marks_and_refuse
     foreign = json.loads(_chronicle_write(ctx, kind="note", room_id="555", text="Elsewhere."))["node_id"]
     mark = json.loads(_memory_mark(ctx, node_id=note, text="Keep this."))["mark_id"]
     for ids in ([], [note, note], ["absent"], [foreign], [mark], "not-an-array"):
-        assert "TOOL_ARG_ERROR" in _chronicle_write(ctx, kind="page", text="x", covers={"note_ids": ids})
+        assert "TOOL_ARG_ERROR" in _chronicle_write(read_everything(ctx), kind="page", text="x", covers={"note_ids": ids})
     assert view(tmp_path).waiting["notes"]["count"] == 2
-    page = json.loads(_chronicle_write(ctx, kind="page", text="Settled.", covers={"note_ids": [note]}))
+    page = json.loads(_chronicle_write(read_everything(ctx), kind="page", text="Settled.", covers={"note_ids": [note]}))
     assert page["ok"] and page["notes"] == 1
-    again = json.loads(_chronicle_write(ctx, kind="page", text="Repeated.", covers={"note_ids": [note]}))
+    again = json.loads(_chronicle_write(read_everything(ctx), kind="page", text="Repeated.", covers={"note_ids": [note]}))
     assert again["reason"] == "already_sealed"
     assert [m["id"] for m in ChronicleStore(tmp_path).active_marks("1")] == [mark]
     assert note not in _memory_read(ctx, room_id="notes") and foreign in _memory_read(ctx, room_id="notes")
@@ -150,6 +152,25 @@ def test_the_line_counts_clean_passes_from_published_facts_and_the_list_reads_an
         assert f"result review of task {task}; {words}; memory_read(node_id='late-review-" in listed, task
     review_ledger.record_path(tmp_path, record_id).unlink()
     assert "result review of task beta1; outcome not recorded; memory_read(" in _memory_read(ctx, room_id="late_reviews")
+
+
+def test_the_line_names_a_kept_since_only_for_marks_that_exist(tmp_path):
+    """The late-review line's date slot: while marks exist it names each mark's kept-since stamp (a placement
+    time, never a verdict time), an unreadable stamp stays ``unknown``; with no marks the class keeps the shared
+    ``oldest ... none`` words instead of a kept-since of nothing."""
+    from ouroboros import memory_waiting
+
+    publish_late_review(tmp_path, _record(tmp_path, "bound", 1, "late words"))
+    snapshot = view(tmp_path)
+    facts, shown = snapshot.waiting["late_reviews"], line(snapshot)
+    assert facts["count"] == 1 and facts["oldest"] not in ("none", "unknown")
+    assert f"late reviews 1 in 1 room, oldest kept since {facts['oldest']}" in shown
+    empty = {**snapshot.waiting, "late_reviews": {**facts, "count": 0, "oldest": "none",
+                                                  "in_rooms": 0, "without_room": 0}}
+    assert "late reviews 0, oldest none; memory_read(room_id='late_reviews'" in memory_waiting.text(empty)
+    assert "kept since" not in memory_waiting.text(empty)
+    assert "oldest kept since unknown" in memory_waiting.text(
+        {**snapshot.waiting, "late_reviews": {**facts, "oldest": "unknown"}}), "unknown stays unknown, never none"
 
 
 @pytest.mark.parametrize("error", [ValueError, OSError, StoreLost])
@@ -250,7 +271,7 @@ def test_a_conversation_waits_while_words_where_i_spoke_are_open_and_never_for_a
     assert listing.startswith("Conversations whose words no page holds: ") and "repo.2" not in listing
     newest = chat_chain.format_address(chat_chain.row_address(answer))
     assert "chronicle_write" not in listing and "words read or said here await a page" in listing  # facts, no act
-    assert json.loads(_chronicle_write(ctx, kind="page", room_id=str(asked["chat_id"]), text="Answered; closed.",
+    assert json.loads(_chronicle_write(read_everything(ctx), kind="page", room_id=str(asked["chat_id"]), text="Answered; closed.",
                                        covers={"to": newest}))["ok"]
     assert "github:me:repo.1" not in owing()
 
@@ -304,7 +325,7 @@ def test_a_recorded_person_or_reply_engages_a_room_even_when_sealed(tmp_path, pr
         row.update(direction="out", type="presence_delivery", task_id="answer01", text="My outward reply.")
     ds.append(tmp_path, "chat", row)
     if sealed:
-        reply = json.loads(_chronicle_write(_ctx(tmp_path, "root0001"), kind="page", room_id=str(row["chat_id"]),
+        reply = json.loads(_chronicle_write(read_everything(_ctx(tmp_path, "root0001")), kind="page", room_id=str(row["chat_id"]),
                           text="I kept that exchange.", covers={"to": chat_chain.format_address(chat_chain.row_address(row))}))
         assert reply["ok"], reply
     ds.append(tmp_path, "chat", _event_row("harbor", "one", 2, "bot", text="Bot words stay whole here.\nSECOND_LINE"))
@@ -416,7 +437,7 @@ def _overheard_view(root, provider="harbor"):
     ds.append(root, "chat", focus)
     reply = _event_row(provider, "mine", 1, direction="out", type="presence_delivery", task_id="answer01")
     ds.append(root, "chat", reply)
-    result = json.loads(_chronicle_write(_ctx(root, "root0001"), kind="page", room_id=str(reply["chat_id"]),
+    result = json.loads(_chronicle_write(read_everything(_ctx(root, "root0001")), kind="page", room_id=str(reply["chat_id"]),
         text="I answered here.", covers={"to": chat_chain.format_address(chat_chain.row_address(reply))}))
     assert result["ok"], result
     for i in range(6):
@@ -487,7 +508,7 @@ def test_overheard_excludes_my_humans_or_my_participation_in_open_and_sealed_row
         row.update(direction="out", type="presence_delivery", task_id="answer01")
     ds.append(tmp_path, "chat", row)
     if sealed:
-        result = json.loads(_chronicle_write(_ctx(tmp_path, "root0001"), kind="page", room_id=str(row["chat_id"]),
+        result = json.loads(_chronicle_write(read_everything(_ctx(tmp_path, "root0001")), kind="page", room_id=str(row["chat_id"]),
             text="The earlier exchange.", covers={"to": chat_chain.format_address(chat_chain.row_address(row))}))
         assert result["ok"], result
     ds.append(tmp_path, "chat", _event_row("harbor", "one", 2, "Ann", text="Still waiting for consideration."))

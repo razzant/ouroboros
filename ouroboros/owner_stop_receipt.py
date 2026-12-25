@@ -499,14 +499,13 @@ def _run_line(row: dict) -> str:
               "observation_only": "saved terminal observation only", "none_reported": "none reported",
               "not_captured": "not captured", "retained_earlier_observation": "saved earlier payload"}.get(
                   row.get("output_state"), "unknown")
-    decided = "disposition " + str(patch.get("disposition") or "unknown") + (
-        ", result lost" + (f", {_kept(capture)}" if _kept(capture) else "") if capture.get("result_lost") else "") + (
-        f", disposed by {capture['disposed_by']}" if capture.get("disposed_by") else "")
-    parts = [f"run {row.get('run_id')}: {row.get('state') or 'unknown'}",
-             f"output {output}",
-             "patch " + str(capture.get("status") or ("captured" if patch.get("captured") else "not confirmed")),
-             decided,
-             "cost unknown" if amount is None else f"cost USD {amount}"]
+    recovery = ", recovery-only file changes (manifest_read)" if capture.get("has_unapplied_file_outputs") else ""
+    decided = ", ".join(filter(None, (f"disposition {patch.get('disposition') or 'unknown'}",
+        "result lost" if capture.get("result_lost") else "", _kept(capture) if capture.get("result_lost") else "",
+        f"disposed by {capture['disposed_by']}" if capture.get("disposed_by") else "")))
+    parts = [f"run {row.get('run_id')}: {row.get('state') or 'unknown'}", f"output {output}",
+             f"patch {capture.get('status') or ('captured' if patch.get('captured') else 'not confirmed')}{recovery}",
+             decided, "cost unknown" if amount is None else f"cost USD {amount}"]
     if money.get("settled") is False:
         parts.append("accounting not settled")
     if amount is not None and not money.get("cost_final"):
@@ -690,12 +689,12 @@ def _usd(amount: float) -> str:
     return f"${amount:.4f}" if 0 < amount < 0.01 else f"${amount:.2f}"
 
 
-def _owner_run(run: Mapping[str, Any], prefix: str) -> str:
+def _owner_run(run: Mapping[str, Any], prefix: str, *, details: bool = False) -> str:
     patch = run.get("patch") or {}
     capture = patch.get("capture") or {}
     words = [_OUTPUT_WORDS.get(run.get("output_state"), "output unknown")]
     if capture or patch.get("captured"):
-        status = capture.get("status")
+        status, recovery = capture.get("status"), capture.get("has_unapplied_file_outputs")
         kept = _kept(capture)
         change = (f"file changes lost: the private copy was gone; {kept}" if kept else _LOST_WORDS) if capture.get(
             "result_lost") else _CAPTURE_WORDS.get(status, "file changes captured" if patch.get("captured") else
@@ -704,7 +703,12 @@ def _owner_run(run: Mapping[str, Any], prefix: str) -> str:
             by = str(capture.get("disposed_by") or "")  # a recorded decision by another task names it
             change += ", " + _DISPOSITION_WORDS.get(patch.get("disposition"), "not applied") + (
                 f" by task {by}" if by not in ("", "not_recorded", str(run.get("owner_task_id") or "")) else "")
-        words.append(change + (" (whether applying finished is unknown)" if patch.get("apply_pending") else ""))
+        if status != "ready_no_changes" or not recovery:
+            words.append(change + (" (whether applying finished is unknown)" if patch.get("apply_pending") else ""))
+        if recovery:
+            reader = (capture.get("manifest_read") or {}).get("path")
+            words.append("file changes saved separately for recovery only"
+                         + (f" (capture manifest: `{reader}`)" if details and reader else " (see capture manifest)"))
     money = run.get("accounting") or {}
     amount = money.get("cost_usd")
     known = isinstance(amount, (int, float)) and not isinstance(amount, bool)
@@ -725,7 +729,7 @@ def _owner_rows(receipt: Mapping[str, Any], *, flat: bool = False) -> list:
                  "task_result_unavailable": "This task's previously saved facts could not be read."}
         rows.append(("", words.get(receipt["gap"],
                     "Which subtasks belonged to this work could not be read; this list may be incomplete.")))
-    rows.extend(("", _owner_run(run, "This task's run")) for run in _rows(receipt.get("runs")))
+    rows.extend(("", _owner_run(run, "This task's run", details=not flat)) for run in _rows(receipt.get("runs")))
     for child in _rows(receipt.get("children")):
         tid = child.get("task_id")
         custody = _custody(child)
@@ -740,7 +744,7 @@ def _owner_rows(receipt: Mapping[str, Any], *, flat: bool = False) -> list:
         rows.extend((indent, f"{prefix}Run {item} is not confirmed finished." if label.startswith("execution")
                      else f"{prefix}A requested run ({item}) is not confirmed started.")
                     for label, item in _unconfirmed(custody))
-        rows.extend((indent, f"{prefix}{_owner_run(run, 'Run')}") for run in _rows(custody.get("terminal_runs")))
+        rows.extend((indent, _owner_run(run, f"{prefix}Run", details=not flat)) for run in _rows(custody.get("terminal_runs")))
     return rows
 
 
@@ -749,24 +753,22 @@ def _owner_text(receipt: Mapping[str, Any], max_rows: int = 10) -> str:
     rows = _owner_rows(receipt, flat=True)
     if not rows:
         return ""
-    lines = [f"{SAVED_WORK_LABEL}:", *(f"{indent}- {line}" for indent, line in rows[:max_rows])]
-    # The Files entry exists wherever this receipt was stored (``wrap_up_document_view``); no link here,
-    # since a relative link in a card row reads as words.
-    stored = not receipt.get("publication_gap")
-    tail = []  # Flat bullets also work in the compact card Markdown renderer.
+    lines = [f"{SAVED_WORK_LABEL}:", *(f"- {line}" for _, line in rows[:max_rows])]
+    # A relative link would just render as words here. Files has the stored receipt's actual download.
+    download = f"“{SAVED_WORK_LABEL}” from this task's Files" if not receipt.get("publication_gap") else ""
     if len(rows) > max_rows:
-        tail.append(f"{len(rows) - max_rows} more lines are not shown here"
-                    + (f"; “{SAVED_WORK_LABEL}” in this task's Files has them all." if stored else "."))
-    tail.append(f"Download “{SAVED_WORK_LABEL}” from this task's Files for the full list and every saved text."
-                if stored else "Saving this list could not be confirmed.")
+        omitted = f"- {len(rows) - max_rows} more lines are not shown here"
+        lines.append(f"{omitted}; {download.replace(' from ', ' in ', 1)} has them all." if download else omitted + ".")
+    lines.append(f"- Download {download} for the full list and every saved text." if download else
+                 "- Saving this list could not be confirmed.")
     changes = any(((run.get("patch") or {}).get("capture") or {}).get("status") == "ready_with_changes"
                   for run in _all_runs(receipt))
     if receipt.get("children"):
-        tail.append("Each subtask's card shows what it saved"
-                    + (", and its Files list captured file changes." if changes else "."))
+        lines.append("- Each subtask's card shows what it saved"
+                     + (", and its Files list captured file changes." if changes else "."))
     elif changes:
-        tail.append("Captured file changes are listed under this task's Files.")
-    return "\n".join([*lines, *(f"- {line}" for line in tail)])
+        lines.append("- Captured file changes are listed under this task's Files.")
+    return "\n".join(lines)
 
 
 # -- The owner's full copy: written when downloaded, never on the Stop path -----------------------

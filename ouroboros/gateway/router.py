@@ -13,12 +13,21 @@ from typing import Any
 
 from starlette.routing import BaseRoute, Route, WebSocketRoute
 
+from ouroboros.gateway.claudexor_credits import account_credits_routes
+
 
 def _kept_service_routes() -> list[BaseRoute]:
     """Activity › Background: the services tasks kept running and the owner's Stop of one launch."""
     from ouroboros.gateway.kept_services import kept_service_routes
 
     return kept_service_routes()
+
+
+def _windows_hosting_routes() -> list[BaseRoute]:
+    """Settings › Host computer on Windows: hosting readiness, the switch, Setup/Undo (``/api/windows-hosting/*``)."""
+    from ouroboros.gateway.win_hosting import win_hosting_routes
+
+    return win_hosting_routes()
 
 
 def _ui_client_routes() -> list[BaseRoute]:
@@ -138,6 +147,7 @@ def collect_routes(
         file_browser_routes,
     )
     from ouroboros.gateway.history import make_cost_breakdown_endpoint
+    from ouroboros.gateway.route_preferences_api import route_preferences_routes
     from ouroboros.gateway.logs import api_logs_raw, api_logs_tail
     from ouroboros.gateway.storage import storage_routes
     from ouroboros.gateway.marketplace import (
@@ -297,7 +307,7 @@ def collect_routes(
         Route("/api/settings", endpoint=settings_post, methods=["POST"]),
         Route("/api/settings/secret", endpoint=api_settings_secret, methods=["POST"]),
         Route("/api/settings/github-origin", endpoint=api_github_origin, methods=["GET", "HEAD", "POST"]),
-        *_ui_client_routes(),
+        *_ui_client_routes(), *_windows_hosting_routes(),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_get, methods=["GET"]),
         Route("/api/desktop/autostart", endpoint=desktop_host.api_desktop_autostart_post, methods=["POST"]),
         Route("/api/desktop/background", endpoint=desktop_host.api_desktop_background_get, methods=["GET"]),
@@ -345,6 +355,7 @@ def collect_routes(
         Route("/api/update/description", endpoint=api_update_description, methods=["POST"]),
         Route("/api/update/apply", endpoint=api_update_apply, methods=["POST"]),
         Route("/api/cost-breakdown", endpoint=make_cost_breakdown_endpoint(data_dir)),
+        *route_preferences_routes(data_dir),
         *storage_routes(data_dir), *_kept_service_routes(),
         Route("/api/evolution-data", endpoint=api_evolution_data),
         *_room_reading_routes(data_dir),
@@ -371,7 +382,7 @@ def collect_routes(
         Route("/api/claudexor/status", endpoint=api_claudexor_status, methods=["GET"]),
         Route("/api/claudexor/account-resets", endpoint=api_claudexor_account_reset, methods=["POST"]),
         Route("/api/claudexor/account-resets/{operation_id}", endpoint=api_claudexor_account_reset, methods=["GET"]),
-        *harness_maintenance_routes(), *engine_connection_routes(),
+        *harness_maintenance_routes(), *engine_connection_routes(), *account_credits_routes(),
         Route("/api/claudexor/quota/refresh", endpoint=api_claudexor_quota_refresh, methods=["POST"]),
         Route("/api/claudexor/wake", endpoint=api_claudexor_wake, methods=["POST"]),
         Route("/api/claudexor/restart", endpoint=api_claudexor_restart, methods=["GET", "POST"]),

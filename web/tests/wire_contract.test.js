@@ -22,7 +22,9 @@ import test from 'node:test';
 import { accountRows } from '../modules/harness_accounts.js';
 import { accountName, nextUpAccount } from '../modules/claudexor_status_store.js';
 import { indexProfilesByHarness } from '../modules/route_editor_primitives.js';
+import { childCauseFacts } from '../modules/log_events.js';
 import { terminalChildFrame } from '../modules/settled_card.js';
+import { createSubagentCardSummarizer, rootProgressSummary } from '../modules/chat_activity.js';
 
 // Source pins below delimit across line breaks; normalize CRLF so a Windows
 // checkout (core.autocrlf) reads the same bytes the delimiters were written for.
@@ -97,12 +99,13 @@ test('the Updates panel reads only fields the published update letter shape decl
     assert.ok(promised.size >= 8, 'too few fields found — the regex or the source moved');
     // Ordinary and optional-chained reads on the panel must both be in that shape.
     // Whole names: a wire field is snake_case; `observedOffer` is the panel's own note on its kept view (#4723), set and
-    // read in updates.js alone, never a field of the letter the server sends.
-    const read = new Set([...moduleFile('updates.js').matchAll(/\bletter\??\.([A-Za-z_]+)/g)].map((m) => m[1]));
+    // read in the panel's own projection alone (update_letter_view.js), never a field of the letter the server sends.
+    const read = new Set(['updates.js', 'update_letter_view.js'].flatMap((name) =>
+        [...moduleFile(name).matchAll(/\bletter\??\.([A-Za-z_]+)/g)].map((m) => m[1])));
     assert.ok(read.delete('observedOffer'), 'the panel no longer keeps its observed offer on the letter view');
     assert.ok(read.size >= 6, 'no letter reads found — the regex or the module moved');
     const unknown = [...read].filter((field) => !promised.has(field));
-    assert.deepEqual(unknown, [], `updates.js reads letter fields the public shape does not declare: ${unknown}`);
+    assert.deepEqual(unknown, [], `the panel reads letter fields the public shape does not declare: ${unknown}`);
 });
 
 test('the live progress path forwards every progress field the endpoint emits and the chat UI consumes', () => {
@@ -136,7 +139,14 @@ test('the live progress path forwards every progress field the endpoint emits an
         assert.match(chunk, /\.\.\.cardMetaKeys\((msg|evt)\)/, 'both wire seams use the same carry owner');
         return carried;
     };
-    const whitelists = chat.split('summarizeChatLiveEvent({').slice(1)
+    // Root progress now crosses an adapter in chat_activity.js. Pin the caller
+    // as well as its adapter so the live path cannot silently stop using the carry list.
+    const rootHandler = chat.match(/^    function updateLiveCardFromProgressMessage\([\s\S]*?\n    \}/m)?.[0];
+    assert.ok(rootHandler, 'the live root progress handler must exist');
+    assert.match(rootHandler, /\brootProgressSummary\(msg\)/);
+    assert.match(chat, /const summarizeSubagentCardFrame = createSubagentCardSummarizer\(/);
+    assert.match(activity, /function createSubagentCardSummarizer\([\s\S]*?summarizeChatLiveEvent\(\{\s*\.\.\.evt,/);
+    const whitelists = [chat, activity].flatMap((source) => source.split('summarizeChatLiveEvent({').slice(1))
         .map((chunk) => chunk.slice(0, chunk.indexOf('});')))
         .filter((chunk) => !chunk.includes('...evt'));
     assert.ok(whitelists.length > 0, 'no enumerated live call site found — update this test');
@@ -144,9 +154,13 @@ test('the live progress path forwards every progress field the endpoint emits an
         const forwarded = forwardedFields(chunk);
         for (const key of DELEGATION_KEYS) {
             assert.ok(forwarded.has(key),
-                `a chat.js live whitelist drops ${key}: the chip only tells the truth after a reload`);
+                `a live progress whitelist drops ${key}: the chip only tells the truth after a reload`);
         }
     }
+    const makeChildSummary = createSubagentCardSummarizer(() => ({ parentId: 'r', role: 'scout' }), () => null);
+    const live = { task_id: 't', content: 'Preparing result', executor_route: 'codex' };
+    assert.equal(rootProgressSummary(live).executorChip?.harness, 'codex');
+    assert.equal(makeChildSummary(live, 't', { subagent_event: 'running' }).executorChip?.harness, 'codex');
     // The SECOND whitelist of the same class: routeSubagentTerminalToCard synthesizes a
     // terminal from the log-channel task_done as a frame built by terminalChildFrame
     // (settled_card.js) and hands it WHOLE to updateSubagentCardFromEvent. Forgetting the
@@ -166,7 +180,9 @@ test('the live progress path forwards every progress field the endpoint emits an
         'no terminalChildFrame frame builder found — update this test');
     for (const chunk of frameBuilders) {
         const forwarded = forwardedFields(chunk);
-        assert.match(chunk, /reason_code: evt\.reason_code \|\| ''/);
+        // The reason code travels through the shared cause-fact reader (a literal `reason_code:` line here would
+        // only restate it); the behavioural pin below proves both that it arrives and that an unstated one stays absent.
+        assert.match(chunk, /\.\.\.childCauseFacts\(evt\)/, 'the frame carries the cause facts the source stated, reason_code included');
         for (const key of DELEGATION_KEYS) {
             assert.ok(forwarded.has(key),
                 `the synthesized subagent terminal drops ${key}: a log-channel-only terminal cannot upgrade the chip`);
@@ -185,11 +201,13 @@ test('the live progress path forwards every progress field the endpoint emits an
         status: 'failed', reason_code: 'delegated_custody_unreconciled', ...delegationSample,
     });
     assert.equal(frame.reason_code, 'delegated_custody_unreconciled');
+    assert.equal(childCauseFacts({ reason_code: 'x' }).reason_code, 'x', 'the cause-fact reader is what carries reason_code');
     assert.equal(frame.subagent_event, 'failed');
     for (const key of DELEGATION_KEYS) assert.deepEqual(frame[key], delegationSample[key], key);
     // A frame that never recorded one carries none: absence stays absence (unavailable, never `unknown`).
     const sparse = terminalChildFrame('child-wire', { parentId: 'root-wire', role: 'scout' }, { status: 'completed' });
     for (const key of DELEGATION_KEYS) assert.equal(sparse[key], undefined, key);
+    assert.equal(Object.hasOwn(sparse, 'reason_code'), false, 'a source that stated no reason code gives the frame none');
 });
 
 test('both consumers of the credential-profiles wire read the SAME shape', () => {
@@ -310,8 +328,9 @@ test('live structured delivery frames keep additive grouping and size fields', (
     // chat.js draws it before final handling).
     const chat = moduleFile('chat.js');
     assert.match(moduleFile('chat_media.js'), /quiz: appendQuizMessage,/);
-    // The card gets the SAME sanitizing markdown pipeline as assistant bubbles.
-    assert.match(chat, /mountMarkdown: mountChatMarkdown/);
+    // The card gets the SAME sanitizing markdown pipeline as assistant bubbles, a saved row's links its jumps as theirs.
+    assert.match(chat, /mountMarkdown: \(host, text\) => mountChatMarkdown\(host, text, \{ rowLinks: true \}\)/);
+    assert.match(moduleFile('chat_text_bubble.js'), /renderChatMarkdown\(painted, \{ rowLinks: true,/);
     assert.match(chat, /enhanceMarkdown: enhanceMountedMarkdown/);
     assert.match(contracts, /WS_MESSAGE_TYPES[\s\S]*?"links"/);
 });

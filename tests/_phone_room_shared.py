@@ -108,3 +108,40 @@ def telegram_sdk(*, version: str = '9.1', fullscreen: str = 'grant', insets: dic
     const install = () => { window.Telegram = {WebApp: app}; window.__tg.installedAt = performance.now(); };
     if (config.late == null) install(); else setTimeout(install, config.late);
 })(%s)""" % config
+
+
+def telegram_page(seed_page, ui, width, height, sdk, *, stamp=True, script_tag=False):
+    """The SPA as the sidecar serves it (`stamp`: the proxy's host attribute), with the SDK stand-in; `script_tag`
+    puts the async SDK tag a selected interface carries, without the stamp. The caller supplies its static page seeder."""
+    page = seed_page(ui, width, height, telegram=False)
+    page.add_init_script(sdk)
+    html = (Path(__file__).resolve().parents[1] / 'web' / 'index.html').read_text(encoding='utf-8')
+    if stamp:
+        html = html.replace('<html', '<html data-ouroboros-host="telegram"', 1)
+    if script_tag:
+        html = html.replace('<head>', '<head><script async src="/telegram-web-app.js"></script>', 1)
+        page.route('**/telegram-web-app.js', lambda route: route.fulfill(content_type='text/javascript', body='/* SDK tag */'))
+    page.route(ui['url'] + '/', lambda route: route.fulfill(content_type='text/html', body=html))
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(['A saved reply in a fullscreen room.'] * 3)))
+    return page
+
+
+def boot(page, ui):
+    page.goto(ui['url'] + '/')
+    page.wait_for_selector('#chat-input', state='attached')
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+
+def offer_update(page):
+    page.route('**/api/update/status*', lambda route: route.fulfill(json={
+        'managed': True, 'available': True, 'checked_at': '2026-12-09T04:00:00Z', 'current_sha': 'b' * 40,
+        'checked_target_sha': 'a' * 40, 'latest_sha': 'a' * 40}))
+    return page.locator('#toast-stack .toast').filter(has_text='An update to Ouroboros is available')
+
+
+def tap_center(page, control):
+    box = control.bounding_box()
+    assert box, 'the control has a box in which to press it'
+    assert control.evaluate("""el => { const r = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); }"""), box
+    page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)

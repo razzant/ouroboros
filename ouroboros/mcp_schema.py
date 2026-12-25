@@ -349,12 +349,14 @@ def _normalize_input_schema(value: Any, cfg: Any = None) -> Dict[str, Any]:
 
 def annotation_marks(annotations: Any) -> str:
     """A server's boolean hints as marks: ``readOnlyHint: true`` reads ``[read-only]``, ``false``
-    ``[not read-only]``, an absent hint no mark. Every boolean key renders alike, so a hint the
-    protocol adds later needs no table. Advice from the server, never a permission."""
+    ``[not read-only]``, an absent hint no mark. Destructiveness and idempotence describe writes.
+    These marks convey advice from the server."""
     if not isinstance(annotations, dict):
         return ""
     marks = []
     for key, value in sorted(annotations.items()):
+        if key in ("destructiveHint", "idempotentHint") and annotations.get("readOnlyHint") is True:
+            continue
         if isinstance(key, str) and isinstance(value, bool):
             word = re.sub(r"(?<!^)(?=[A-Z])", "-", key.removesuffix("Hint")).lower()
             marks.append(f"[{word}]" if value else f"[not {word}]")

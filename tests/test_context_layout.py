@@ -119,6 +119,7 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
     assert "## 6.1 Agent Core — Loop, Tools & Safety (navigation map)" in m
     assert "Source: `docs/architecture/06-1-loop-tools-and-safety.md`" in m
     assert "Source: `docs/architecture/06-5-planning-memory-and-skills.md`" in m
+    assert "Source: `docs/architecture/06-6-context-fitting-and-caching.md`" in m
     # A composed-book offset is never a locator; the read instruction is stated
     # once, over the physical Source paths.
     assert 'read_file(root="system_repo", path=...)' in m
@@ -126,7 +127,6 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
 
     tool_children = (
         "Web access mechanisms (three distinct paths — do not conflate)",
-        "Context fitting, retry, and compaction",
         "Vision and local image evidence",
         "Background consciousness and Evolution",
     )
@@ -136,7 +136,8 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
         "Post-task work",
         "Durable memory and project focus",
     )
-    for title in (*tool_children, *planning_children):
+    context_children = ("Context fitting, retry, and compaction", "Prompt caching")
+    for title in (*tool_children, *planning_children, *context_children):
         assert f"    - {title} — lines " in m, title
 
     def _range(indent: str, title: str) -> tuple[int, int]:

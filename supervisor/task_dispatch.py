@@ -3,11 +3,59 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict
+from typing import Any, Callable, Dict, Iterable
 
 from ouroboros.depth_evidence import parse_task_depth
 from ouroboros.dialogue_provenance import PRESENCE_BINDING_AUTHORITY_KEY, presence_binding_authority_metadata
+from ouroboros.runtime_limits import MAX_SUBAGENT_DEPTH_HARD_CAP
 from ouroboros.subagents import subagent_intent_fields
+from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, progress_ancestors
+
+
+def admitted_child_progress_ancestors(parent_id: Any, parent: dict, running: dict) -> tuple[str, ...]:
+    """Extend the parent's captured chain once at child admission, independent of room or retry aliases.
+
+    Pre-upgrade parents can lack a chain. Follow their known parent edges in the live map, without
+    searching PENDING or fetching extra history. Each event's existing direct parent/root still index.
+    """
+    def live_parent(task_id: str) -> dict:
+        row = running.get(task_id)
+        return row["task"] if isinstance(row, dict) and isinstance(row.get("task"), dict) else {}
+
+    return _known_progress_ancestors(parent_id, parent, live_parent)
+
+
+def _progress_parent_id(task: dict) -> str:
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    return str(task.get("parent_task_id") or metadata.get("parent_task_id") or "").strip()
+
+
+def _known_progress_ancestors(parent_id: Any, parent: dict, lookup: Callable[[str], dict]) -> tuple[str, ...]:
+    known: list[str] = []
+    while (pid := str(parent_id or "").strip()) and pid not in known and len(known) < MAX_SUBAGENT_DEPTH_HARD_CAP:
+        known.append(pid)
+        if carried := progress_ancestors(parent):
+            return tuple(dict.fromkeys((*known, *carried)))[:MAX_SUBAGENT_DEPTH_HARD_CAP]
+        parent_id = _progress_parent_id(parent)
+        parent = lookup(parent_id)
+    return tuple(known)
+
+
+def restore_progress_ancestors(tasks: Iterable[dict], *sources: Iterable[dict | None]) -> None:
+    """Fill legacy order stamps from known queue rows before returning work; never infer parentage from a room or root."""
+    missing = [(task, parent) for task in tasks if not progress_ancestors(task) and (parent := _progress_parent_id(task))]
+    if not missing:
+        return
+    by_id = {task_id: row for rows in sources for row in rows
+             if isinstance(row, dict) and (task_id := str(row.get("id") or "").strip())}
+
+    def saved_parent(task_id: str) -> dict:
+        return by_id.get(task_id, {})
+
+    for task, parent in missing:
+        known = _known_progress_ancestors(parent, saved_parent(parent), saved_parent)
+        if len(known) > 1 and str(task.get("id") or "").strip() not in known:
+            task[PROGRESS_ANCESTORS_FIELD] = known
 
 
 def build_scheduled_task_payload(fields: Dict[str, Any]) -> Dict[str, Any]:

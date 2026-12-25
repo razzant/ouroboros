@@ -245,6 +245,7 @@ def test_managed_settings_and_updates_say_what_the_organization_fixes(direct_ser
                 # Updates: the administrator replaces the serving program; no channel, replace or recovery is offered.
                 _updates(page)
                 assert page.locator("#updates-summary").inner_text() == "Managed by your organization"
+                assert page.locator('[data-dashboard-tab="updates"] [data-dashboard-answer]').text_content() == "Managed by your organization"
                 assert not page.locator('#page-dashboard [data-setting-row="OUROBOROS_UPDATE_CHANNEL"]').is_visible()
                 assert not page.locator(".updates-recovery").is_visible()
                 assert not page.locator("#btn-update-replace").is_visible()

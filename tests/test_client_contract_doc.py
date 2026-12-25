@@ -67,7 +67,7 @@ def test_the_client_work_lead_contract_names_every_published_chooser():
 
     [chooser_line] = [line for line in DOC.splitlines() if line.startswith("`basis` names a followed role")]
     documented_bases = set(re.findall(r"`([a-z_]+)`", chooser_line)) - {"basis"}
-    assert documented_bases == {*LEAD_SOURCES, "fallback"}
+    assert documented_bases == {*LEAD_SOURCES, "fallback", "presence"}
 
 
 def test_every_named_websocket_type_is_indexed_and_every_section_reference_exists():

@@ -48,6 +48,7 @@ UNKNOWN = "unknown"  # knowledge.UNKNOWN_STAMP: a fact the row does not carry
 _BLOCK = 8 * 1024 * 1024  # one backward read of the journal; a longer line grows across reads
 WRITE_TAIL_BYTES = 8 * 1024 * 1024  # a write keeps both texts whole on a miss
 _FIRST_LINE_CHARS = 120
+PublicationStamp = tuple[int, int, int, int]  # device, inode, exclusive byte end, change time
 
 
 class VersionUnavailable(ValueError):
@@ -115,10 +116,21 @@ def _matching_lines(region: bytes, base: int, needle: bytes) -> Iterator[tuple[i
         end = start
 
 
-def _journal_lines(journal: Path, needle: bytes, *, after: int = 0) -> Iterator[tuple[int, bytes]]:
+def _journal_lines(journal: Path, needle: bytes, *, after: int = 0,
+                   through: PublicationStamp | None = None) -> Iterator[tuple[int, bytes]]:
     """Lines holding ``needle`` after a record boundary, newest first in blocks."""
     with journal.open("rb") as handle:
-        end, carry = os.fstat(handle.fileno()).st_size, b""
+        info, carry = os.fstat(handle.fileno()), b""
+        end = info.st_size
+        if through is not None:
+            stamp = _stamp_fields(info)
+            end = through[2]
+            if stamp[:2] != through[:2] or stamp[2] < end or (stamp[2] == end and stamp != through):
+                raise ValueError("journal identity or ending changed")
+            if end:
+                handle.seek(end - 1)
+                if handle.read(1) != b"\n":
+                    raise ValueError("incomplete journal ending")
         if after:
             handle.seek(after - 1)
             if handle.read(1) != b"\n":
@@ -295,6 +307,41 @@ class NoteHistory:
         return out
 
 
+def publication_edits(address: Any, before: PublicationStamp | list | None,
+                      after: PublicationStamp | list | None, *, current: str | None) -> list[dict[str, Any]]:
+    """Authored history facts in the two captures' half-open interval, oldest first. A revision identifies bytes, not
+    an edit: A → B → A has two writes. The stamps witness the same append-only journal; do not infer one from the
+    nearest matching SHA. A writer journals its capture before it replaces the note, both under the shelf's writers'
+    lock, so a capture is no receipt: ``written`` is true only where the note was seen holding that capture's new bytes
+    next, by the next capture of it (its ``old_sha256``, read under that lock) or, for the last one, by ``current``,
+    the revision read under the lock with ``after``. It witnesses the note's bytes alone, never that the write's index,
+    claim or source publication completed; a capture that kept the note's own bytes has no such witness. Else the
+    attempt stays listed, not confirmed as written. Walks the journal newest first, keeping only each row's facts."""
+    if not all(isinstance(stamp, (tuple, list)) and len(stamp) == 4 and all(type(part) is int for part in stamp)
+               for stamp in (before, after)):
+        raise VersionUnavailable("knowledge publication positions not recorded")
+    first, last = tuple(before), tuple(after)
+    if first == last:
+        return []
+    if first[:2] != last[:2] or not 0 <= first[2] < last[2]:
+        raise VersionUnavailable("knowledge publication positions do not share an ordered journal")
+    facts, next_old = [], current
+    try:
+        for offset, line in _journal_lines(journal_path(address), _needle(address), after=first[2], through=last):
+            row = _parse(line)
+            if row is None:
+                raise ValueError(f"unreadable history row at byte {offset}")
+            if _belongs(row, address):
+                new = row.get("new_sha256")
+                facts.append({**row_facts(row), "written": isinstance(new, str) and new == next_old
+                              and new != row.get("old_sha256")})
+                next_old = row.get("old_sha256")
+    except (OSError, ValueError) as exc:
+        raise VersionUnavailable(f"knowledge publication history unavailable: {exc}") from exc
+    facts.reverse()
+    return facts
+
+
 _CLAIMS_PUBLICATION = "claims_published"
 _UNREAD = object()  # prepare_claim_write reads the latest publication itself
 _JOURNAL_STAMP = struct.Struct(">QQQ")
@@ -305,10 +352,84 @@ def claim_names(value: Any) -> list[str]:
     return [name for name in value if isinstance(name, str)] if isinstance(value, list) else []
 
 
+def source_entries(value: Any, *, recorded: bool = False) -> list[dict[str, Any]]:
+    """The well-formed entries of a note's ``sources`` list, once each in order: ``{source, to}``, an exact source
+    (a ``conversation:`` or ``thread:`` name) and the one room that hears it (a ``room:``, ``conversation:`` or
+    ``thread:`` name; never a ``place:``, which may span many conversations, nor ``wake``); ``recorded`` keeps a
+    record's ``from_seq`` too. Syntax is the situation-name owner's; exact selection and access are the relay's checks."""
+    from ouroboros.memory_view_events import room_of_name, route_of_name
+
+    entries, seen = [], set()
+    for item in value if isinstance(value, list) else ():
+        if not isinstance(item, Mapping):
+            continue
+        source, to = item.get("source"), item.get("to")
+        if (route_of_name(source) is None or (room_of_name(to) is None and route_of_name(to) is None)
+                or (source, to) in seen):
+            continue
+        seen.add((source, to))
+        entry: dict[str, Any] = {"source": source, "to": to}
+        if recorded:
+            position = item.get("from_seq")
+            entry["from_seq"] = position if type(position) is int and position >= 0 else None
+        entries.append(entry)
+    return entries
+
+
+def recorded_sources(shelf: Path, topic: str, written: Any, *, strict: bool = False) -> list[dict[str, Any]]:
+    """The note's source entries its last publication recorded (each with its ``from_seq``) that its text still
+    writes: a ``sources`` entry acts only once a create, an overwrite or a YAML-only edit set it, as a claim does.
+    ``strict``: an unreadable or malformed record raises (``utils.json_snapshot``) instead of reading as none."""
+    record = utils.json_snapshot(claim_record_path(shelf, topic), strict=strict) or {}
+    pairs = {(entry["source"], entry["to"]) for entry in source_entries(written)}
+    return [entry for entry in source_entries(record.get("active_sources"), recorded=True)
+            if (entry["source"], entry["to"]) in pairs]
+
+
+def _link_position(address: Any) -> int | None:
+    """The chat stream's next position as this publication lands: rows from it on came after the link
+    (``held_note_sources.chat_upper``, the end a selection reads below). No dialogue history yet: every row comes after
+    (0); a store unreadable now, or history not cut over yet: unknown (``None``), never a guess from a clock, until a
+    later publication of the note records one (``ClaimWrite.publish``)."""
+    from ouroboros.held_note_sources import chat_upper
+
+    root = getattr(address, "canonical_root", None)
+    return 0 if root is None else chat_upper(root)
+
+
+def _claim_records(shelf: Path) -> Path:
+    return shelf.parent / "knowledge_note_records"
+
+
 def claim_record_path(shelf: Path, topic: str) -> Path:
     # Topic paths may share prefixes with one another's filenames.
     key = hashlib.sha256(topic.encode("utf-8")).hexdigest()
-    return shelf.parent / "knowledge_note_records" / f"{key}.json"
+    return _claim_records(shelf) / f"{key}.json"
+
+
+def _stamp_fields(info: os.stat_result) -> PublicationStamp:
+    changed = info.st_mtime_ns if os.name == "nt" else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, changed
+
+
+def _path_stamp(path: Path) -> PublicationStamp | None:
+    try:
+        return _stamp_fields(path.stat())
+    except FileNotFoundError:
+        return None
+
+
+def publication_stamp(address: Any) -> PublicationStamp | None:
+    """A cheap journal position. Bind it to a view by taking both under ``knowledge_write_lock``."""
+    return _path_stamp(journal_path(address))
+
+
+def publication_view_stamp(address: Any) -> tuple[PublicationStamp | None, PublicationStamp | None]:
+    """The two stamps a shelf-view cache compares. A repair can replace a record without appending to the journal,
+    so include the record directory's identity/change time (atomic rename), not another log or directory walk.
+    Compare cheaply at rest; capture both again under the writer's shelf lock with the dependent reads.
+    An inaccessible path raises; only missing paths produce ``None``."""
+    return publication_stamp(address), _path_stamp(_claim_records(address.shelf))
 
 
 def _held_version_path(address: Any, revision: str) -> Path:
@@ -323,9 +444,9 @@ def _journal_stamp(address: Any) -> bytes:
             journal.read(1)  # a stat alone cannot establish that a reader can open the journal
     except OSError:
         return b""
-    changed = info.st_mtime_ns if os.name == "nt" else info.st_ctime_ns
-    identity = hashlib.blake2b(f"{info.st_dev}:{info.st_ino}".encode(), digest_size=8).digest()
-    return _JOURNAL_STAMP.pack(int.from_bytes(identity, "big"), info.st_size, changed)
+    device, inode, end, changed = _stamp_fields(info)
+    identity = hashlib.blake2b(f"{device}:{inode}".encode(), digest_size=8).digest()
+    return _JOURNAL_STAMP.pack(int.from_bytes(identity, "big"), end, changed)
 
 
 def _covers_journal(stamped: bytes, observed: bytes) -> bool:
@@ -440,11 +561,12 @@ def held_write(address: Any, history: Mapping[str, Any]) -> None:
         pass  # a file left behind is a copy the journal backs: a later write removes a proof, no write a body
 
 
-def inventory_claim_names(shelf: Path, rows: Iterator[dict[str, Any]]) -> Iterator[tuple[str, list[str]]]:
-    """Intersect each inventory row with the record at its shelf address."""
+def inventory_claim_names(shelf: Path, rows: Iterator[dict[str, Any]], *,
+                          strict: bool = False) -> Iterator[tuple[str, list[str]]]:
+    """Intersect each inventory row with the record at its shelf address; ``strict``: an unreadable record raises."""
     for row in rows:
         topic = row["topic"]
-        record = utils.json_snapshot(claim_record_path(shelf, topic)) or {}
+        record = utils.json_snapshot(claim_record_path(shelf, topic), strict=strict) or {}
         written = set(row["claims"])
         yield topic, [name for name in claim_names(record.get("active_claims")) if name in written]
 
@@ -481,11 +603,16 @@ def publication_bound_to_source(rows: Iterable[tuple[Any, Any]], address: Any, w
     return commit is not None and own is not None and commit > own
 
 
-def _project_claim_record(path: Path, publication: dict | None) -> None:
+def _project_claim_record(path: Path, publication: dict | None) -> tuple[dict[str, Any], ...]:
     record = utils.json_snapshot(path)
     if not publication and record is None:
-        return
+        return ()
     updated = {**(record or {}), "active_claims": claim_names((publication or {}).get("active_claims"))}
+    sources = source_entries((publication or {}).get("active_sources"), recorded=True)
+    if sources:
+        updated["active_sources"] = sources
+    else:
+        updated.pop("active_sources", None)
     if publication:
         updated.update(topic=publication["topic"], revision=publication["new_sha256"])
         if proof := publication.get("journal_proof"):
@@ -494,6 +621,7 @@ def _project_claim_record(path: Path, publication: dict | None) -> None:
             updated.pop("journal_proof", None)
     if updated != record:
         utils.atomic_write_json(path, updated)
+    return tuple(sources)
 
 
 def rebuild_claim_record(address: Any) -> None:
@@ -514,19 +642,34 @@ class ClaimWrite:
     publication: dict | None
     created: bool = False  # a missing note's creation commits its own names, whatever an earlier note published
     restored: bool = False  # equal bytes and claims whose standing publication is not this source's own: commit it here
+    sources: tuple = ()  # the source entries active after this write ({source, to}), as claims are
+    recorded_sources: tuple = ()  # the latest publication's entries, each with the position its link was written at
+    ignored_sources: tuple = ()
+    report_sources: bool = False
 
     @property
     def changed(self) -> bool:
-        return self.active != self.recorded
+        return self.active != self.recorded or _pairs(self.sources) != _pairs(self.recorded_sources)
+
+    @property
+    def unpositioned(self) -> tuple[tuple[str, str], ...]:
+        """The active source entries whose latest publication could not read their link's position: this write's
+        publication records one, from which their rows reach a work (the rows before it are named as before the link)."""
+        pairs = set(_pairs(self.sources))
+        return tuple((entry["source"], entry["to"]) for entry in self.recorded_sources
+                     if entry.get("from_seq") is None and (entry["source"], entry["to"]) in pairs)
 
     def needs_publication(self, revision: str) -> bool:
-        return (self.changed or bool(self.active and (self.created or self.restored
-                or revision != (self.publication or {}).get("new_sha256"))))
+        return (self.changed or bool(self.unpositioned) or bool((self.active or self.sources) and (
+                self.created or self.restored or revision != (self.publication or {}).get("new_sha256"))))
 
-    def publish(self, address: Any, history: Mapping[str, Any], revision: str) -> None:
-        """Commit the names and their latest published revision after the source and index landed."""
+    def publish(self, address: Any, history: Mapping[str, Any], revision: str) -> tuple[dict[str, Any], ...]:
+        """Commit the names and their latest published revision after the source and index landed. A source entry
+        keeps the position its link was first published at; a new one, or one whose position could not be read then,
+        takes the chat stream's position now (still unknown while it cannot be read). Return those entries before
+        releasing the shelf lock so the receipt need not open a later writer's projection."""
         if self.path is None:
-            return
+            return ()
         publication = self.publication
         if self.needs_publication(revision):
             row = {key: history[key] for key in (
@@ -534,23 +677,35 @@ class ClaimWrite:
             ) if key in history}
             row.update(ts=history.get("ts") or utils.utc_now_iso(), topic=address.topic, address=address.as_dict(),
                        new_sha256=revision, publication=_CLAIMS_PUBLICATION, active_claims=self.active)
+            if self.sources or self.recorded_sources:
+                kept = {(entry["source"], entry["to"]): entry.get("from_seq") for entry in self.recorded_sources}
+                now = _link_position(address) if any(kept.get(pair) is None for pair in _pairs(self.sources)) else None
+                row["active_sources"] = [{**entry, "from_seq": now if (seq := kept.get((entry["source"], entry["to"])))
+                                          is None else seq} for entry in self.sources]
             if self.active and history.get("new_sha256") == revision and (stamp := _journal_stamp(address)):
                 row["journal_proof"] = stamp.hex()
             if not utils.append_jsonl(journal_path(address), row,
                                       ensure_record_boundary=True, require_lock=True):
                 raise OSError("Claims history publication failed")
             publication = row
-        _project_claim_record(self.path, publication)
+        return _project_claim_record(self.path, publication)
+
+
+def _pairs(entries: Iterable[Mapping[str, Any]]) -> list[tuple[str, str]]:
+    return [(entry["source"], entry["to"]) for entry in entries]
 
 
 def prepare_claim_write(address: Any, current: Any, updated: Any, *, explicit: bool,
-                        publication: Any = _UNREAD, restored: bool = False) -> ClaimWrite | None:
+                        publication: Any = _UNREAD, restored: bool = False,
+                        explicit_sources: bool = False) -> ClaimWrite | None:
     """``publication``: the latest one, when the caller already read it under the same lock; ``restored``: the
-    caller's journal read shows that publication is not this source's own (``publication_bound_to_source``)."""
+    caller's journal read shows that publication is not this source's own (``publication_bound_to_source``);
+    ``explicit_sources``: the write's own YAML sets ``sources`` (a create, an overwrite or a YAML-only edit), the one
+    way a source entry becomes recorded, as ``explicit`` is for claims."""
     before = current.metadata if current is not None else {}
     after = updated.metadata
     path = claim_record_path(address.shelf, address.topic) if address.scope == "global" else None
-    if "claims" not in before and "claims" not in after and (path is None or not path.is_file()):
+    if (not {"claims", "sources"} & (set(before) | set(after))) and (path is None or not path.is_file()):
         return None
     old, new = claim_names(before.get("claims")), claim_names(after.get("claims"))
     # This is a writer/recovery read. Starts read only the derived record.
@@ -570,8 +725,27 @@ def prepare_claim_write(address: Any, current: Any, updated: Any, *, explicit: b
     fields = ({"claims": data["claims"]} if "claims" in data else {} for data in (before, after))
     before_claims, after_claims = map(yaml_form, fields)
     report = explicit or before_claims != after_claims or recorded != active
+    written_sources = source_entries(after.get("sources"))
+    recorded_sources = source_entries((publication or {}).get("active_sources"), recorded=True)
+    if path is None:
+        sources = []
+    elif explicit_sources:
+        sources = written_sources
+    else:
+        keep = set(_pairs(source_entries(before.get("sources")))) & set(_pairs(recorded_sources))
+        sources = [entry for entry in written_sources if (entry["source"], entry["to"]) in keep]
+    value = after.get("sources")
+    well_formed = {(entry["source"], entry["to"]) for entry in written_sources}
+    ignored_sources = ([repr(item) for item in value if not (isinstance(item, Mapping) and isinstance(
+        item.get("source"), str) and isinstance(item.get("to"), str) and (item["source"], item["to"]) in well_formed)]
+        if isinstance(value, list) else [repr(value)] if "sources" in after else [])
+    report_sources = (explicit_sources or _pairs(sources) != _pairs(recorded_sources)
+                      or bool(sources and current is not None and current.state != updated.state)
+                      or any(entry.get("from_seq") is None and (entry["source"], entry["to"]) in set(_pairs(sources))
+                             for entry in recorded_sources))  # this write records the position its last one could not
     return ClaimWrite(path, recorded, active, new, ignored, removed, report, publication, created=current is None,
-                      restored=restored)
+                      restored=restored, sources=tuple(sources), recorded_sources=tuple(recorded_sources),
+                      ignored_sources=tuple(ignored_sources), report_sources=report_sources)
 
 
 _READ = object()  # find_version reads the live text itself

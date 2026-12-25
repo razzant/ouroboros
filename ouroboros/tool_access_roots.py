@@ -11,6 +11,7 @@ import pathlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # annotation-only imports (inert at runtime)
+    from collections.abc import Callable
     from ouroboros.tool_access_types import Operation
     from ouroboros.tool_access_types import ResolvedResourceBinding
     from ouroboros.tool_access_types import ResourceRoot
@@ -96,21 +97,30 @@ def active_tool_profile(ctx: Any) -> ToolProfile:
     return "self_modification"
 
 
+def task_tool_profile(task: dict) -> str:
+    """The preset a queue row's tools resolve to, read from the row alone and changing nothing: its frozen
+    ``tool_profile`` where admission bound one, else what execution resolves (``active_tool_profile``: a delegated
+    row without a valid constraint is read-only). Pure, so the folder lanes read it under the queue lock
+    (``project_lease``)."""
+    from types import SimpleNamespace
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    ctx = SimpleNamespace(
+        task_constraint=task.get("task_constraint"), task_contract=task.get("task_contract"),
+        task_metadata={**{key: value for key, value in metadata.items() if key != "tool_profile"},
+                       **{key: task[key] for key in ("tool_profile", "delegation_role") if key in task}},
+        is_workspace_mode=lambda: bool(task.get("workspace_root") and str(task.get("workspace_mode") or "").strip()),
+        workspace_mode=task.get("workspace_mode"), is_direct_chat=bool(task.get("_is_direct_chat")))
+    return active_tool_profile(ctx)
+
+
 def freeze_tool_profile(task: dict) -> str:
-    """Bind admission authority once; moving execution never selects a new preset.
+    """Bind admission authority once (``task_tool_profile``); moving execution never selects a new preset.
 
     Delegated constraints still take precedence in active_tool_profile. Presence
     and consciousness keep their separate binding/disabled-tool ceilings.
     """
-    from types import SimpleNamespace
-
-    ctx = SimpleNamespace(
-        task_constraint=task.get("task_constraint"), task_contract=task.get("task_contract"),
-        task_metadata={**{key: value for key, value in (task.get("metadata") or {}).items() if key != "tool_profile"},
-                       **{key: task[key] for key in ("tool_profile", "delegation_role") if key in task}},
-        is_workspace_mode=lambda: bool(task.get("workspace_root") and str(task.get("workspace_mode") or "").strip()),
-        workspace_mode=task.get("workspace_mode"), is_direct_chat=bool(task.get("_is_direct_chat")))
-    task["tool_profile"] = active_tool_profile(ctx)
+    task["tool_profile"] = task_tool_profile(task)
     return task["tool_profile"]
 
 
@@ -161,6 +171,10 @@ def predicted_subagent_profile(*, write_surface: str = "") -> ToolProfile:
     return "local_readonly_subagent"
 
 
+class RoomFolderUnavailable(ValueError):
+    """The room has no safe default; explicit resources can still be described."""
+
+
 def project_room_lens_dir(ctx: Any) -> Optional[pathlib.Path]:
     """Return a direct-chat room's selected folder, otherwise ``None``.
 
@@ -168,6 +182,11 @@ def project_room_lens_dir(ctx: Any) -> Optional[pathlib.Path]:
     chat without one may use the host's ``_project_room_dir``. Its address stays
     selected if the folder disappears: existence is an operation's concern,
     never permission to switch back to the system repository.
+
+    A folder in the work domain keeps its spelling (``work_domain.settle``): the
+    service never follows a link the work made. When the turn found it unusable,
+    only its absence keeps it selected; a link, a file or a folder that cannot be
+    examined there refuses with the turn's note.
     """
     if not bool(getattr(ctx, "is_direct_chat", False)):
         return None
@@ -175,12 +194,20 @@ def project_room_lens_dir(ctx: Any) -> Optional[pathlib.Path]:
         return None
     meta = getattr(ctx, "task_metadata", None)
     raw = str(meta.get("_project_room_dir") or "").strip() if isinstance(meta, dict) else ""
+    note = str(meta.get("_project_room_note") or "") if isinstance(meta, dict) else ""
     if not raw:
-        note = str(meta.get("_project_room_note") or "") if isinstance(meta, dict) else ""
         if note:
-            raise ValueError(note)
+            raise RoomFolderUnavailable(note)
         return None
-    return pathlib.Path(raw).resolve(strict=False)
+    from ouroboros import work_domain
+
+    room = work_domain.settle(raw)
+    if note and work_domain.is_work(room):
+        from ouroboros.workspace_admission import _mapped_folder_gap
+
+        if _mapped_folder_gap(room) not in ("", "missing"):
+            raise RoomFolderUnavailable(note)
+    return room
 
 
 def folderless_scratch_dir(ctx: Any, *, create: bool = True) -> Optional[pathlib.Path]:
@@ -213,6 +240,17 @@ def folderless_scratch_dir(ctx: Any, *, create: bool = True) -> Optional[pathlib
     return scratch
 
 
+def active_root_or_room_refusal(
+    ctx: Any, resolve_active_root: Callable[[Any], pathlib.Path], *, prospective_scratch: bool = False,
+) -> tuple[pathlib.Path | None, RoomFolderUnavailable | None]:
+    """Read the active root, preserving a typed room refusal for the caller's own surface."""
+    try:
+        scratch = _tool_access().folderless_scratch_dir(ctx, create=False) if prospective_scratch else None
+        return scratch or resolve_active_root(ctx), None
+    except RoomFolderUnavailable as exc:
+        return None, exc
+
+
 def load_bound_skill(binding: ResolvedResourceBinding) -> Any:
     """Load the frozen payload target while preserving lifecycle provenance; its physical location is the
     inventory's for the selected folder, as ordinary discovery gives it (the selected folder wins a collision)."""
@@ -240,6 +278,7 @@ def _skill_payload_base(
     location: str,
     skill_name: str,
     allow_missing: bool = False,
+    review_reference_only: bool = False,
 ) -> tuple[pathlib.Path, str, str]:
     """Select one physical package and project its effective source."""
     from ouroboros.skill_payload_binding import resolve_skill_payload_base
@@ -253,7 +292,44 @@ def _skill_payload_base(
         location=location,
         skill_name=skill_name,
         allow_missing=allow_missing,
+        review_reference_only=review_reference_only,
     )
+
+
+def refuse_unusable_work_root(root: pathlib.Path, *, launch: bool = False) -> None:
+    """Refuse a process cwd in a work-domain folder that no longer serves as the folder admitted there.
+
+    The folder keeps its spelling (``work_domain.settle``) and the container resolves it, so a link, a file or a
+    folder that cannot be examined in its place would start the command somewhere else: it refuses before anything
+    starts, by admission's own held metadata (``_mapped_folder_gap``). A binding keeps an absent folder selected
+    (#1799); a ``launch`` refuses it too, since nothing can start there. A path outside the work domain is not
+    examined here."""
+    from ouroboros import work_domain
+
+    if not work_domain.is_work(root):
+        return
+    from ouroboros.workspace_admission import _mapped_folder_gap
+
+    gap = _mapped_folder_gap(root)
+    if gap and (launch or gap != "missing"):
+        raise work_domain.WorkDomainRefused(
+            f"the selected folder {root} is unusable ({gap}): fix or re-attach the folder; nothing was started")
+
+
+def refuse_unusable_launch_folder(ctx: Any, cwd: pathlib.Path) -> None:
+    """The binding's check again at a launch's handoff, for a work cwd in the task's selected folder (its workspace,
+    else a direct chat's room folder as ``project_room_lens_dir`` reads it): a cwd bound earlier never starts in a
+    folder replaced, or gone, since. Any other cwd is not examined; reading the selected folder creates nothing."""
+    from ouroboros import work_domain
+
+    workspace, meta = getattr(ctx, "workspace_root", None), getattr(ctx, "task_metadata", None)
+    if workspace:  # not is_workspace_mode(): it resolves, so a link to a protected root would hide the folder
+        raw = workspace if str(getattr(ctx, "workspace_mode", "") or "").strip() else ""
+    else:
+        raw = meta.get("_project_room_dir") if getattr(ctx, "is_direct_chat", False) and isinstance(meta, dict) else ""
+    folder = work_domain.work_spelling(str(raw or "").strip())
+    if folder and pathlib.PurePath(cwd).is_relative_to(folder):
+        refuse_unusable_work_root(pathlib.Path(folder), launch=True)
 
 
 def resource_root_path(

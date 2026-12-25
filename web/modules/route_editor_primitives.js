@@ -9,6 +9,8 @@ import { API_PROVIDER_LABELS, META_PART_SEPARATOR, apiRouteParts, harnessPresent
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
+import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
+import { KIMI_CODE, isKimiCodeRow, kimiCodeSource } from './kimi_code_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
 export const ROUTE_KIND_AGENT_SESSION = 'agent_session';
@@ -40,10 +42,11 @@ export function processingIntentLabel(value, inherited = '', { helper = false } 
 }
 
 /** `choices`: the tiers to offer as `{ value, label }` (a role's own route decides them, processing_choice.js `tierChoices`). */
-export function processingSelectHtml(attrs, selected, { global = false, helper = false,
+export function processingSelectHtml(attrs, selected, { global = false, helper = false, inheritedLabel = '',
     choices = PROCESSING_CHOICES.map((value) => ({ value, label: processingLabel(value) })) } = {}) {
+    const emptyLabel = inheritedLabel || (global ? 'Keep route defaults' : helper ? 'The work\'s tier, else route default' : 'Route default');
     return selectHtml(attrs, [{ options: [
-        { value: '', label: global ? 'Keep route defaults' : helper ? 'The work\'s tier, else the global setting' : 'Use global setting' },
+        { value: '', label: emptyLabel },
         ...choices,
     ] }], selected || '');
 }
@@ -53,7 +56,7 @@ export function processingDetailsHtml(attrs, selected, inherited = '', { helper 
     return `<details class="model-role-details ui-disclosure" data-processing-details><summary><span>Processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(selected, inherited, { helper }))}</span></span></summary>
         <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper })}</label>
         <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.${helper
-            ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the global setting.' : ''}</div></details>`;
+            ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the route default.' : ''}</div></details>`;
 }
 
 /** Display only an existing execution receipt, keeping requested and observed separate. */
@@ -134,7 +137,7 @@ export const isLocalFilesystemSource = (value) => /^(?:[/~]|\\|[a-z]:[/\\]|\.\.?
 // Owner-facing order of the direct API providers. OpenRouter first because an
 // unprefixed model id routes through it; the rest follow the settings order.
 export const API_PROVIDER_ORDER = ['openrouter', 'openai', 'anthropic', 'deepseek',
-    'zai', 'minimax', 'cloudru', 'gigachat', 'openai-compatible'];
+    'zai', 'minimax', 'aimlapi', 'cloudru', 'gigachat', 'openai-compatible'];
 
 
 // Credential shapes that make a provider usable, mirroring the runtime's
@@ -150,6 +153,7 @@ const API_PROVIDER_CREDENTIALS = {
     deepseek: [['DEEPSEEK_API_KEY']],
     zai: [['ZAI_API_KEY']],
     minimax: [['MINIMAX_API_KEY']],
+    aimlapi: [['AIMLAPI_API_KEY']],
     cloudru: [['CLOUDRU_FOUNDATION_MODELS_API_KEY']],
     gigachat: [['GIGACHAT_CREDENTIALS'], ['GIGACHAT_USER', 'GIGACHAT_PASSWORD']],
     'openai-compatible': [['OPENAI_COMPATIBLE_BASE_URL'], ['OPENAI_BASE_URL', 'OPENAI_API_KEY']],
@@ -192,7 +196,8 @@ export function apiProviderLabel(id, providerProfiles = {}, connections = []) {
 }
 
 export function namedConnectionConfigured(row) {
-    if (row.kind === 'openai-compatible') return Boolean(row.base_url?.trim());
+    if (isKimiCodeRow(row)) return row.base_url?.trim() === KIMI_CODE.baseUrl && Boolean(row.api_key?.trim());
+    if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key }) : Boolean(row.base_url?.trim());
     if (row.kind === 'gigachat') return Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()));
     return Boolean(row.api_key?.trim());
 }
@@ -209,29 +214,53 @@ export function namedConnectionConfigured(row) {
  */
 export function apiConnections(settings = {}, providerProfiles = {}) {
     const listed = settings?._meta?.connections;
+    const rows = savedConnectionRows(settings);
     if (Array.isArray(listed)) {
         return listed.filter((entry) => entry && entry.id).map((entry) => {
             const id = String(entry.id);
             const name = String(entry.name || '');
-            return { id, kind: String(entry.kind || connectionParts(id).kind), name,
-                builtin: entry.builtin === true || !name, enabled: entry.enabled !== false,
+            const kind = String(entry.kind || connectionParts(id).kind);
+            const stored = rows.find((row) => row?.kind === kind && row.name === (name || 'default'));
+            // On a confirmed switch the Settings cache can have the new array before read-back refreshes its metadata.
+            const enabled = typeof stored?.enabled === 'boolean' ? stored.enabled
+                : !name && Array.isArray(settings.OUROBOROS_CONNECTIONS) && !stored ? true : entry.enabled !== false;
+            return { id, kind, name, builtin: entry.builtin === true || !name, enabled,
                 configured: entry.configured === true, source: String(entry.source || ''),
+                ...(rows.some((row) => isKimiCodeRow(row) && row.name === name && connectionParts(id).kind === row.kind)
+                    ? { profile: KIMI_CODE.profile } : {}),
+                ...(entry.refusal_episode && typeof entry.refusal_episode === 'object' ? { refusal_episode: entry.refusal_episode } : {}),
                 label: String(entry.display || '') || apiProviderLabel(id, providerProfiles) };
         });
     }
     const present = (key) => String(settings?.[key] ?? '').trim() !== '';
-    let rows = settings.OUROBOROS_CONNECTIONS || [];
-    if (typeof rows === 'string') {
-        try { rows = JSON.parse(rows); } catch { rows = []; }
-    }
-    rows = Array.isArray(rows) ? rows : [];
     return API_PROVIDER_ORDER.flatMap((id) => [{ id, kind: id, name: '', builtin: true,
         enabled: !rows.some((row) => row?.kind === id && row.name === 'default' && row.enabled === false),
         configured: API_PROVIDER_CREDENTIALS[id].some((group) => group.every(present)), source: '',
         label: apiProviderLabel(id, providerProfiles) }, ...rows.filter((row) => row?.kind === id && row.name && row.name !== 'default')
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
             enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
+            ...(isKimiCodeRow(row) ? { profile: KIMI_CODE.profile } : {}),
             label: `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}` }))]);
+}
+
+/** The document's own `OUROBOROS_CONNECTIONS` rows, saved as a list or its JSON text; [] for anything else. A QwenCloud
+ *  key's kind and name are read without surrounding blanks, as provider_connections.find_row / connection_routes read
+ *  them, so its id here is the server's (`_meta.connections`); every other row is as saved. */
+function savedConnectionRows(settings = {}) {
+    let rows = settings?.OUROBOROS_CONNECTIONS || [];
+    if (typeof rows === 'string') {
+        try { rows = JSON.parse(rows); } catch { rows = []; }
+    }
+    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row) || isKimiCodeRow(row)
+        ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
+}
+
+export function modelKeyCounts(settings) {
+    const rows = settings?._meta?.connections;
+    if (!Array.isArray(rows)) return null;
+    // Keep the count of configured rows even when one lacks an address; only a mapped row names a profile.
+    const membership = apiConnections(settings).filter((row) => row.configured && isKimiCodeRow(row)).length;
+    return { api: rows.filter((row) => row?.configured).length - membership, membership };
 }
 
 /** The sources the owner can send to: one per enabled connection that holds its credential. */
@@ -270,9 +299,14 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
 
 /** The setup contract's profile of a draft's access (settings_setup_contract.derive_provider_profile): OpenRouter, then
  *  a compatible endpoint, several direct kinds, the one direct kind, a local model alone, else OpenRouter's shipped
- *  defaults. Its defaults are what `connectionDefaults` places. */
+ *  defaults. Its defaults are what `connectionDefaults` places. A profiled key (QwenCloud, Kimi Code) counts only when
+ *  no other key serves, as provider_models.exclusive_direct_kind counts it, so a direct provider keeps its defaults. */
 export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLocalModel = false) {
-    const kinds = [...new Set(configuredApiProviders(settings, providerProfiles).map((entry) => entry.id.split('@')[0]))];
+    const profiled = new Set(savedConnectionRows(settings).filter((row) => isQwenCloudRow(row) || isKimiCodeRow(row))
+        .map((row) => `openai-compatible@${row.name}`));
+    const served = configuredApiProviders(settings, providerProfiles).map((entry) => entry.id);
+    const counted = served.filter((id) => !profiled.has(id));
+    const kinds = [...new Set((counted.length ? counted : served).map((id) => id.split('@')[0]))];
     if (kinds.includes('openrouter')) return 'openrouter';
     if (kinds.includes('openai-compatible')) return 'openai-compatible';
     if (kinds.length > 1) return 'direct-multi';
@@ -280,15 +314,15 @@ export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLo
 }
 
 /**
- * What an unauthored Light and Fallback take on a subscription Main, this computer's or a named engine's
- * (server_runtime.subscription_slot_defaults): no paid service role. Light follows Main unless it already runs on Main's
+ * What an unauthored Light and Fallback take on a subscription Main, this computer's or a named engine's, or a Kimi Code
+ * key's (`connections` name it by profile; server_runtime.subscription_slot_defaults): no paid service role. Light follows Main unless it already runs on Main's
  * own source (a subscription preset's catalog Light, as gateway/onboarding._offered_models keeps it); Fallback stays
  * empty, or takes the local lane's one label when its box is ticked (model_slots.local_lane_label). null when Main is
- * empty, runs on the local runtime or on a key: those keep the key's defaults.
+ * empty, runs on the local runtime or on another key: those keep the key's defaults.
  */
-export function subscriptionSlotDefaults(main, light = '', { localMain = false, localFallback = false } = {}) {
+export function subscriptionSlotDefaults(main, light = '', { localMain = false, localFallback = false, connections = [] } = {}) {
     const route = String(main || '').trim(), { source } = parseModelSource(route);
-    if (!route || localMain || !isSubscriptionSource(source)) return null;
+    if (!route || localMain || !(isSubscriptionSource(source) || kimiCodeSource(source, connections))) return null;
     return { light: parseModelSource(light).source === source ? light : '',
         fallback: localFallback ? (route.endsWith(' (local)') ? route : `${route} (local)`) : '' };
 }
@@ -368,8 +402,9 @@ export function remoteProfileOptions(remoteEngines, engine, harness, savedPin, {
     const roster = entry?.accounts_state === 'ok' ? (entry.accounts || []) : null;
     for (const account of roster || []) {
         if (harness && account.harness_id !== harness) continue;
-        const facts = [account.enabled === false ? 'disabled' : '',
-            account.verification && account.verification !== 'passed' ? 'not verified' : ''].filter(Boolean);
+        // Google's refusal of the account where that engine runs (#793) is its one fact; the pin choice stays the owner's.
+        const facts = [account.enabled === false ? 'disabled' : '', account.location_refused === true ? 'unavailable in that location'
+            : account.verification && account.verification !== 'passed' ? 'not verified' : ''].filter(Boolean);
         const name = account.label && account.label !== account.profile_id ? `${account.label} · ${account.profile_id}` : account.profile_id;
         options.push({ value: account.profile_id, label: `${prefix}${name}${facts.length ? ` (${facts.join(', ')})` : ''}` });
     }
@@ -488,8 +523,13 @@ export const PRICE_UNKNOWN = 'Price unknown';
 
 // The conditions a published entry prices a call under (`pricing.price_source`): in the limits line, then under a role.
 // `off_peak_usd` prices text input alone: a call carrying an image stays unknown.
-const PRICE_CONDITIONS = { off_peak_usd: 'text only, off-peak, USD only', usd: 'USD only' };
-const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD only' };
+// `reported`: AI/ML API prices no model in a table; a call counts when its reply states its own price.
+const PRICE_CONDITIONS = { off_peak_usd: 'text only, off-peak, USD only', usd: 'USD only', reported: 'when AI/ML API reports a price' };
+const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD only', reported: 'Counted when AI/ML API reports a price' };
+// A kind `pricing.price_source` answers `reported` for whatever model it names, so its catalog's row or absence says nothing.
+const REPORTED_KINDS = new Set(['aimlapi']);
+// Beside a group's reply-priced routes its unpriced ones; others in it may be counted at a listed price.
+const UNPRICED_GAP = 'not counted where the price is unknown';
 
 /** What the limits cannot count, in the one line said under them (Dashboard › Costs, and the setup wizard's limits
  *  step for its draft), from `pricing.spend_coverage`: the names with no known price (`known_spend_gaps`), then
@@ -497,32 +537,50 @@ const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD onl
  *  as not counted. '' when neither names any. */
 export function spendGapsWords(gaps, partial = []) {
     const unknown = (Array.isArray(gaps) ? gaps : []).map((name) => tx(String(name)));
-    const byCondition = new Map();
+    const conditions = new Map();  // a name under two conditions (an entry each) says both, once
     for (const entry of Array.isArray(partial) ? partial : []) {
         const name = tx(String(entry?.name || ''));
         const condition = PRICE_CONDITIONS[entry?.condition];
         if (!condition) unknown.push(name);
-        else byCondition.set(condition, [...(byCondition.get(condition) || []), name]);
+        else conditions.set(name, [...(conditions.get(name) || []), condition]);
     }
-    const groups = [...byCondition].map(([condition, names]) => `${names.join(', ')} (${tx(condition)})`);
-    return [unknown.length ? fmt('Not counted: {roles} (price unknown).', { roles: unknown.join(', ') }) : '',
+    // A name in both lists (unpriced routes beside ones whose reply states a price) is partly counted, its gap said.
+    for (const [name, said] of conditions) if (unknown.includes(name)) said.push(UNPRICED_GAP);
+    const notCounted = unknown.filter((name) => !conditions.has(name));
+    const byCondition = new Map();
+    for (const [name, said] of conditions) {
+        const key = said.join('\n');
+        byCondition.set(key, [...(byCondition.get(key) || []), name]);
+    }
+    const groups = [...byCondition].map(([key, names]) => `${names.join(', ')} (${key.split('\n').map((words) => tx(words)).join(' · ')})`);
+    return [notCounted.length ? fmt('Not counted: {roles} (price unknown).', { roles: notCounted.join(', ') }) : '',
         groups.length ? fmt('Partly counted: {groups}.', { groups: groups.join('; ') }) : ''].filter(Boolean).join(' ');
 }
 
 /** A model's price in a list's or a role line's words: its catalog's published figures (`priceWords`), else the
  *  condition its published entry prices it under (`ModelCatalogItem.price_condition`: `Estimated for text, off-peak ·
- *  USD only`, never a figure, since the rate depends on the hour); '' with neither. */
+ *  USD only`, never a figure, since the rate depends on the hour) or, on a route of `kind` its replies price, listed or
+ *  not, `Counted when AI/ML API reports a price`; '' with none. */
 export function modelPriceWords(item, options = {}) {
-    const condition = ROLE_CONDITIONS[item?.price_condition];
+    const condition = ROLE_CONDITIONS[item?.price_condition || (REPORTED_KINDS.has(options.kind) ? 'reported' : '')];
     return priceWords(item?.price, options) || (condition ? tx(condition) : '');
+}
+
+const MEDIA_CONDITIONAL_METERS = new Set([
+    'image', 'image_token', 'image_output', 'audio', 'audio_output', 'input_audio_cache', 'video',
+]);
+
+export function hasMediaConditionalCharge(row) {
+    return Array.isArray(row?.conditional_charges) && row.conditional_charges.some((k) => MEDIA_CONDITIONAL_METERS.has(k));
 }
 
 /** A catalog item as a route that does not pay its stated price sees it: on a Fast or Flex tier (`tiered`) neither
  *  its figures nor its condition; for a role whose every call carries an image (`media`: Vision), no text-only
- *  condition. Any other item is returned as it is. */
+ *  condition and no text-only tariff that carries an extra media charge. Any other item is returned as it is. */
 export function withoutPrice(item, { tiered = false, media = false } = {}) {
-    if (!item || !(tiered || (media && item.price_condition))) return item;
-    return { ...item, ...(tiered ? { price: null } : {}), price_condition: '' };
+    const mediaUnpriced = media && hasMediaConditionalCharge(item);
+    if (!item || !(tiered || mediaUnpriced || (media && item.price_condition))) return item;
+    return { ...item, ...((tiered || mediaUnpriced) ? { price: null } : {}), price_condition: '' };
 }
 
 // A dollar figure as the catalog states it, to four decimals and in cents at least: $4, $2.50, $0.075.
@@ -629,9 +687,10 @@ export function routeModelInputHtml(attrs, route, items, listId, { placeholder =
     return modelChooserHtml(attrs, routeModelFields(route).model, listId, catalogModelOptions(values), { placeholder, programs });
 }
 
-/** Catalog repaint owns suggestions and native option labels, never a draft node. */
-export function updateRouteControlOptions(current, desired) {
+/** Catalog repaint patches native options only where the form delegates their ownership to it. */
+export function updateRouteControlOptions(current, desired, ownsOptionList = () => true) {
     for (const field of current.querySelectorAll('select')) {
+        if (!ownsOptionList(field)) continue;
         const marker = [...field.attributes].find((attr) => attr.name.startsWith('data-'));
         if (!marker) continue;
         const next = [...desired.querySelectorAll('select')]
@@ -712,11 +771,54 @@ export function splitSessionTarget(target) {
     return { harness: raw.slice(0, eq), model: raw.slice(eq + 1) };
 }
 
+/** Claudexor's family selector (`family/<key>`, `route_spec.MODEL_FAMILY_SELECTOR_PREFIX`): a model chosen apart
+ *  from its effort. Only the engine resolves it, to a listed native id of the running account; this page never reads
+ *  a level from it, never builds a native id from it and never strips its prefix. */
+export const MODEL_FAMILY_PREFIX = 'family/';
+/** The engine's own reading: the namespace after leading whitespace (`trimStart`), as `route_spec`; a native id is
+ *  never trimmed. */
+export const isModelFamilySelector = (model) => typeof model === 'string'
+    && model.trimStart().startsWith(MODEL_FAMILY_PREFIX);
+/** Why a selector cannot be saved ('' when it is well formed or no selector), as `route_spec.model_family_selector_error`:
+ *  a clause after the row's name. Whitespace refuses it at its edges too, so the server never saves what this page
+ *  refuses to reopen. */
+export function modelFamilySelectorError(model) {
+    if (!isModelFamilySelector(model)) return '';
+    const key = model.startsWith(MODEL_FAMILY_PREFIX) ? model.slice(MODEL_FAMILY_PREFIX.length) : '';
+    return key && !/\s/.test(key) ? '' : `names model “${model}”, which is not a family selector (family/<key> without whitespace)`;
+}
+/** Claudexor's context offer (`context/<window>/<model>`, `route_spec.MODEL_CONTEXT_SELECTOR_PREFIX`): one model at its
+ *  level in one window, as a Cursor account lists it (`modelContexts`). Only the engine resolves it; this page saves
+ *  a selector the engine offered and never composes one. Its level is read from its model name like any slug's.
+ *  Engine vocabulary only on Cursor: on any other harness the same string is an ordinary model id (engine INV-104). */
+export const MODEL_CONTEXT_PREFIX = 'context/';
+export const isModelContextSelector = (harness, model) => String(harness || '').trim().toLowerCase() === 'cursor'
+    && typeof model === 'string' && model.trimStart().startsWith(MODEL_CONTEXT_PREFIX);
+/** Why a context selector cannot be saved ('' when well formed or no selector), as the engine's codec
+ *  (`parseModelContextSelector`) reads it: a lowercase window value, then ONE id whose last `-` token is its single level
+ *  and that carries no character of the composed vendor id. Whitespace refuses it at its edges too, as a family's. */
+export function modelContextSelectorError(harness, model) {
+    if (!isModelContextSelector(harness, model)) return '';
+    const rest = model.startsWith(MODEL_CONTEXT_PREFIX) && model === model.trim() ? model.slice(MODEL_CONTEXT_PREFIX.length) : '';
+    const slash = rest.indexOf('/'), id = rest.slice(slash + 1), tokens = id.split('-');
+    const levels = tokens.filter((token) => EFFORT_CHOICES.includes(token));
+    return slash > 0 && /^[a-z0-9][a-z0-9._-]*$/.test(rest.slice(0, slash)) && !/[\s[\]=,]/.test(id) && levels.length === 1
+        && tokens.length > 1 && tokens.at(-1) === levels[0] && tokens.slice(0, -1).join('-') ? ''
+        : `names model “${model}”, which is not a context selector (context/<window>/<model>-<level>)`;
+}
+/** The model a context selector names (after its window), only to show it and to leave the window for it. */
+export const contextSelectorModel = (harness, model) => (isModelContextSelector(harness, model)
+    && !modelContextSelectorError(harness, model) ? model.split('/').slice(2).join('/') : String(model || ''));
+
 /** Effort already encoded in a Cursor/Agy compound model slug, if any: a session target
- *  (`cursor=<slug>`) or the API-wrapped Claudexor model (`claudexor::cursor=<slug>`). */
+ *  (`cursor=<slug>`) or the API-wrapped Claudexor model (`claudexor::cursor=<slug>`). A family selector is an agent-
+ *  session contract: there it carries none, whatever its key says (its level is the row's effort or the chat's); a
+ *  raw API model keeps the name's reading (`route_spec.session_model_named_effort`). */
 export function compoundSessionEffort(target) {
-    const { harness, model } = splitSessionTarget(String(target || '').replace(/^claudexor::/, ''));
-    if (!['cursor', 'agy'].includes(String(harness || '')) || !model) return '';
+    const raw = String(target || '');
+    const api = raw.startsWith('claudexor::');
+    const { harness, model } = splitSessionTarget(api ? raw.slice('claudexor::'.length) : raw);
+    if (!['cursor', 'agy'].includes(String(harness || '')) || !model || (!api && isModelFamilySelector(model))) return '';
     const compound = model.toLowerCase().endsWith('-fast') ? model.slice(0, -5) : model;
     const encoded = compound.slice(compound.lastIndexOf('-') + 1).toLowerCase();
     return EFFORT_CHOICES.includes(encoded) ? encoded : '';
@@ -737,6 +839,19 @@ export function encodeRouteChoice(row) {
     const { source, subscription, provider, remote, engine } = routeModelFields(row?.route);
     if (remote) return `remote:${engine}:${source}`;
     return subscription ? `subscription:${source}` : `${API_CHOICE_PREFIX}${provider}`;
+}
+
+/** Convert a stored model source to a chooser value, without changing its stored spelling. */
+export function sourceChoice(source) {
+    const raw = String(source || '');
+    if (!raw || raw === 'inherit' || raw.startsWith('subscription:') || raw.startsWith('remote:')) return raw;
+    return `${API_CHOICE_PREFIX}${raw}`;
+}
+
+export function sourceFromChoice(choice) {
+    const raw = String(choice || '');
+    return raw.startsWith(API_CHOICE_PREFIX)
+        ? raw.slice(API_CHOICE_PREFIX.length) || DEFAULT_API_PROVIDER : raw;
 }
 
 export function decodeRouteChoice(value, { apiKind = ROUTE_KIND_API_MODEL } = {}) {
@@ -819,6 +934,10 @@ export function serializeRouteSpec(route, {
     return out;
 }
 
+/** A saved family on an engine (or program) whose catalogs carry no families: it is kept as saved, and the way out
+ *  is the engine, the Accounts page's own words for an older Claudexor (`ACCOUNTS_UNSUPPORTED_STATUS`). */
+export const FAMILY_NOT_OFFERED = 'model families need a newer Claudexor';
+
 function undiscoveredLabel(value, known) {
     return `${value} (${known ? 'not in discovery' : 'not checked'})`;
 }
@@ -855,7 +974,7 @@ export function routeChoiceGroups({
         .filter((harness) => harness && harness.id)
         .map((harness) => ({
             value: `session:${harness.id}`,
-            label: `${harness.display_name || harness.id} (agent)`,
+            label: `${harness.display_name || harnessPresentation(harness.id).label} (agent)${harness.unchecked ? ' · not checked' : ''}`,
             disabled: harness.status && harness.status !== 'ok' && !harness.enabled,
         }));
     const savedChoice = String(currentChoice || '');
@@ -991,16 +1110,142 @@ export function modelsGapNote(harness, catalogKnown = true) {
         ? 'model list could not be read' : '';
 }
 
+/**
+ * The family selectors a session catalog's accounts offer, as the engine published them (`modelFamilies` on each
+ * account catalog, asked only where the engine declares it: the row's `model_families`, the server's
+ * `model_families_declaration`). `state`: `offered` when a read account in scope carries the field (even empty),
+ * `unsupported` when the engine's catalog declares no families (an older engine), else `unread`: the operations
+ * were not read, or no account in scope answered with the field, so nothing is known about this family. `complete`:
+ * every account in scope answered with the field, so a family missing from them all is absent (a manifest catalog
+ * without the field leaves that account unknown: its offer is positive evidence only). `profiles` narrows the
+ * scope to those accounts (Auto's usable ones); one of them with no catalog entry is unknown too. A family keeps the
+ * label the engine gave, its levels in the engine's order, and `everywhere`: true when every account in scope lists
+ * it, false when an answering account does not, null when only unknown accounts could still lack it; members stay
+ * the engine's.
+ */
+export function sessionModelFamilies(harness, pin = '', { profiles = null } = {}) {
+    const profileOf = (account) => String(account?.credentialProfileId || '');
+    const accounts = (Array.isArray(harness?.model_catalog?.accounts) ? harness.model_catalog.accounts : [])
+        .filter((account) => (!pin || account?.credentialProfileId === pin)
+            && (!profiles || profiles.includes(profileOf(account))));
+    const offering = accounts.filter((account) => account?.catalog && typeof account.catalog === 'object'
+        && Array.isArray(account.catalog.modelFamilies));
+    const families = new Map();
+    for (const account of offering) {
+        for (const family of account.catalog.modelFamilies) {
+            if (!isModelFamilySelector(family?.selector) || modelFamilySelectorError(family.selector)) continue;
+            const entry = families.get(family.selector)
+                || { selector: family.selector, label: '', levels: [], accounts: new Set() };
+            if (!entry.label && typeof family.label === 'string' && family.label.trim()) entry.label = family.label.trim();
+            for (const level of Array.isArray(family.effortLevels) ? family.effortLevels : []) {
+                if (typeof level === 'string' && !entry.levels.includes(level)) entry.levels.push(level);
+            }
+            entry.accounts.add(profileOf(account));
+            families.set(family.selector, entry);
+        }
+    }
+    const rank = (level) => { const at = EFFORT_CHOICES.indexOf(level); return at < 0 ? EFFORT_CHOICES.length : at; };
+    const complete = offering.length > 0 && offering.length === accounts.length
+        && (!profiles || profiles.every((profile) => accounts.some((account) => profileOf(account) === profile)));
+    return {
+        state: offering.length ? 'offered' : harness?.model_families === 'undeclared' ? 'unsupported' : 'unread',
+        complete,
+        families: [...families.values()].map(({ accounts: listed, levels, ...family }) => ({
+            ...family, name: family.label || family.selector.slice(MODEL_FAMILY_PREFIX.length),
+            levels: [...levels].sort((a, b) => rank(a) - rank(b)),
+            everywhere: listed.size < offering.length ? false : complete ? true : null,
+        })),
+    };
+}
+
+/** The levels the engine lists for a family row, as listed: which one a run gets is the engine's choice at start
+ *  (it may step to a listed level or refuse) and its receipt's to report, never this page's promise. */
+export function familyLevelsText(family) {
+    const levels = family?.levels || [];
+    if (!levels.length) return '';
+    const said = levels.length === 1 ? `Listed level: ${levels[0]} only` : `Listed levels: ${levels.join(', ')}`;
+    return family.everywhere === false ? `${said} · not on every account`
+        : family.everywhere === null ? `${said} · other accounts not checked` : said;
+}
+
+/**
+ * The context offers a Cursor session catalog's accounts list for `model` (`modelContexts`, asked only by an explicit
+ * read: the row's `model_contexts` is the server's `model_contexts_declaration`). An offer is the model's only by the
+ * same account's own lists, never by its name: its `modelId` is the model, or a member (that level) of the family
+ * that `modelFamilies` lists as the model or holding it. `state` as `sessionModelFamilies`: `offered` when an account
+ * in scope answered with the field (even empty), `unsupported` when the engine declares no offers, else `unread`. Auto
+ * (`profiles`, its usable accounts) is offered only what EVERY one of them lists alike, never a window glued from
+ * different accounts; `hasOffers` says at least one account listed a compatible window. `complete` says each of
+ * them answered, its families too for a family. An offer keeps the
+ * engine's fields.
+ */
+export function sessionModelContexts(harness, pin = '', { profiles = null, model = '' } = {}) {
+    const profileOf = (account) => String(account?.credentialProfileId || '');
+    const accounts = (Array.isArray(harness?.model_catalog?.accounts) ? harness.model_catalog.accounts : [])
+        .filter((account) => (!pin || profileOf(account) === pin) && (!profiles || profiles.includes(profileOf(account))));
+    const answered = accounts.filter((account) => Array.isArray(account?.catalog?.modelContexts));
+    const wanted = String(model || '').trim(), family = isModelFamilySelector(wanted);
+    // The level ids `model` stands for on one account, each with the level its family gives it ('' for the model
+    // itself, listed in no family read); null where its families, which alone name a family's members, are unread.
+    const idsOf = (catalog) => {
+        if (!Array.isArray(catalog.modelFamilies)) return family ? null : new Map([[wanted, '']]);
+        const ids = new Map(family ? [] : [[wanted, '']]);
+        for (const entry of catalog.modelFamilies) {
+            const members = (Array.isArray(entry?.members) ? entry.members : [])
+                .filter((member) => typeof member?.id === 'string' && typeof member.effort === 'string');
+            if (family ? entry?.selector === wanted : members.some((member) => member.id === wanted)) {
+                members.forEach((member) => ids.set(member.id, member.effort));
+            }
+        }
+        return ids;
+    };
+    const text = (value) => typeof value === 'string' && value !== '' && !/\s/.test(value);
+    const same = (a, b) => ['modelId', 'context', 'effort'].every((key) => a[key] === b[key]);
+    const lists = answered.map((account) => {
+        const ids = wanted ? idsOf(account.catalog) : null;
+        // Only a well-formed selector at an explicit level of its own: a level-less offer is none (engine model-context.ts).
+        return new Map(account.catalog.modelContexts.filter((offer) => isModelContextSelector('cursor', offer?.selector)
+            && !modelContextSelectorError('cursor', offer.selector) && text(offer.modelId) && text(offer.context)
+            && EFFORT_CHOICES.includes(offer.effort) && offer.modelId.endsWith(`-${offer.effort}`)
+            && offer.selector === `${MODEL_CONTEXT_PREFIX}${offer.context}/${offer.modelId}`
+            && (!wanted || [offer.effort, ''].includes(ids?.get(offer.modelId)))).map((offer) => [offer.selector, offer]));
+    });
+    const offers = (lists[0] ? [...lists[0].values()] : []).filter((offer) => lists.every((list) => list.has(offer.selector)
+        && same(list.get(offer.selector), offer))).map(({ selector, modelId, context, effort, label }) => ({
+        selector, modelId, context, effort, label: typeof label === 'string' && label.trim() ? label.trim() : context }));
+    const complete = answered.length > 0 && answered.length === accounts.length
+        && (!profiles || profiles.every((profile) => accounts.some((account) => profileOf(account) === profile)))
+        && (!family || answered.every((account) => Array.isArray(account.catalog.modelFamilies)));
+    return { state: answered.length ? 'offered' : harness?.model_contexts === 'undeclared' ? 'unsupported' : 'unread',
+        complete, offers, hasOffers: lists.some((list) => list.size > 0) };
+}
+
+// Auto's rotation as a read Accounts list names it (enabled, verified); null while that list is not read.
+export const usableProfilesOf = (snapshot, harness) => (snapshot ? accountRows(snapshot).filter((account) => account.harness
+    === harness?.id && account.enabled !== false && account.status?.verification === 'passed')
+    .map((account) => String(account.profile_id || '')) : null);
+
 /** Catalog evidence, per supplying account. Never rewrites the selected route. */
 export function sessionModelMatches(harness, model, { snapshot = null, pin = '' } = {}) {
     const selected = String(model || '');
+    const usableProfiles = () => usableProfilesOf(snapshot, harness);
+    if (isModelFamilySelector(selected)) {
+        // A family is the engine's per-account offer, never a row of the native list and never matched by its key.
+        const usable = usableProfiles();
+        return (Array.isArray(harness?.model_catalog?.accounts) ? harness.model_catalog.accounts : []).flatMap((account) => {
+            const profile = String(account?.credentialProfileId || '');
+            if ((pin && profile !== pin) || (usable && !usable.includes(profile))) return [];
+            const offered = account?.catalog?.modelFamilies;
+            const entry = Array.isArray(offered) ? offered.find((family) => family?.selector === selected) : null;
+            return entry ? [{ entry, basis: 'family', profile }] : [];
+        });
+    }
     const claude = harness?.id === 'claude';
     // Claude documents only this terminal modifier as case insensitive.
     const spelling = (value) => claude ? String(value || '').replace(/\[1m\]$/i, '[1m]') : String(value || '');
     const target = spelling(selected);
     const base = claude && target.endsWith('[1m]') ? target.slice(0, -4) : '';
-    const usable = snapshot ? accountRows(snapshot).filter((account) => account.harness === harness?.id
-        && account.enabled !== false && account.status?.verification === 'passed').map((account) => account.profile_id) : null;
+    const usable = usableProfiles();
     return (harness?.models || []).flatMap((entry) => {
         const profile = String(entry?.credential_profile_id || '');
         if (profile && ((pin && profile !== pin) || (usable && !usable.includes(profile)))) return [];
@@ -1016,10 +1261,25 @@ export const CLAUDE_BASE_QUALIFIER = 'Base model listed; access to the [1m] vari
 
 export function sessionModelOptions(harness, currentModel, { catalogKnown = true, snapshot = null, pin = '' } = {}) {
     const models = harness?.models || [];
+    // Families as the card's status and effort caption judge them: the pin, else Auto's usable accounts. A read
+    // list with none usable offers no family; an unread one lets the whole catalog name its families, no levels.
+    const usable = pin ? null : usableProfilesOf(snapshot, harness);
+    const offer = sessionModelFamilies(harness, pin, usable ? { profiles: usable } : {});
+    const levelled = Boolean(pin) || Boolean(usable);
+    // A family first, under its own name: its effort is the row's or the chat's. Every listed variant stays
+    // choosable beneath it, for a level pinned in the model itself.
     const options = [
         { value: '', label: 'Engine default model' },
+        ...offer.families.map((family) => ({ value: family.selector, label: family.name, meta: levelled
+            && family.levels.length ? fmt('effort: {levels}', { levels: family.levels.join(' · ') }) : '' })),
         ...catalogModelOptions(models),
     ];
+    if (isModelFamilySelector(currentModel) && (offer.state !== 'offered' || !offer.complete)
+        && !options.some((option) => option.value === currentModel)) {
+        options.push({ value: currentModel, custom: true, label: `${currentModel} (${offer.state === 'unsupported'
+            ? FAMILY_NOT_OFFERED : 'not checked'})` });
+        return options;
+    }
     if (currentModel) {
         const matches = sessionModelMatches(harness, currentModel, { snapshot, pin });
         const existing = options.find((option) => option.value === currentModel);

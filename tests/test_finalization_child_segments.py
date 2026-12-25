@@ -125,10 +125,10 @@ def run_gate(root, monkeypatch, answers, *, admission=False, on_call=lambda: Non
         registry._ctx.owner_message_admission_lock = threading.Lock()
         registry._ctx.owner_message_admission_agent = SimpleNamespace(
             _busy=True, _current_task_id="parent1", _accepting_owner_messages=True)
-    result, _usage, trace = loop.run_llm_loop(
+    result, usage, trace = loop.run_llm_loop(
         messages=[{"role": "user", "content": "do the work"}], tools=registry, llm=FakeLLM(), drive_logs=root,
         emit_progress=lambda *_a, **_k: None, incoming_messages=queue.Queue(), task_id="parent1", drive_root=root)
-    return {"result": result, "model_calls": len(calls), "candidate": trace.get("delivery_candidate") or {},
+    return {"result": result, "usage": usage, "trace": trace, "model_calls": len(calls), "candidate": trace.get("delivery_candidate") or {},
             "dispositions": trace.get("child_result_dispositions")}
 
 
@@ -153,9 +153,8 @@ def test_a_delivered_answer_lists_its_children_once_per_segment(tree, monkeypatc
     scoped = run_gate(root, monkeypatch, ["Final answer."])
     scoped_rows, scoped_views, passes = list(listings.rows), listings.views, listings.passes()
     assert scoped["result"] == "Final answer." and scoped["model_calls"] == 1
-    # Candidate/gates and post-service reducers share reads; the final evidence check reads fresh.
-    assert len(passes) == 2
-    assert [sum(row["pass"] is known for row in scoped_rows) for known in passes] == [1, 1]
+    # Candidate/gates, post-service reducers and the distinct fresh final check each share their listing.
+    assert [sum(row["pass"] is known for row in scoped_rows) for known in passes] == [1, 1, 1]
     assert all(row["direct"] is True for row in scoped_rows if row["pass"] is not None), "a direct read stays direct"
 
     listings.rows.clear()
@@ -213,6 +212,7 @@ def _inject_once(monkeypatch, owner, name, act, *, after=False, when=lambda *a, 
 
 @pytest.mark.parametrize("boundary,kind", [
     ("services", "registration"), ("review", "status"), ("drain", "late_output"), ("services", "deletion"),
+    ("pause_return", "status"),
     ("inside_first_segment", "status"),
     ("last_projection", "status"), ("last_projection", "registration"),
     ("last_projection", "late_output"), ("last_projection", "deletion"),
@@ -241,15 +241,21 @@ def test_a_child_change_between_or_inside_segments_holds_the_retained_answer(tre
         done = _inject_once(monkeypatch, loop, "_drain_incoming_messages", act,  # the final close's drain only
                             when=lambda *a, **k: getattr(getattr(k.get("owner_ctx"), "owner_message_admission_agent",
                                                                  None), "_accepting_owner_messages", True) is False)
+    elif boundary == "pause_return":
+        from ouroboros import delegate_resume
+
+        # Evidence can change beside a selected answer while it is parked, even without an owner's new words.
+        done = _inject_once(monkeypatch, delegate_resume, "selected_answer_context", act, after=True)
     elif boundary == "last_projection":
         projections = []
 
-        def third_projection(*args, **kwargs):
+        def pre_review_projection(*args, **kwargs):
             projections.append(True)
-            return len(projections) == 3
+            # The last pre-delivery projection, before the independent check that now owns the published projection.
+            return len(projections) == 2
 
         done = _inject_once(monkeypatch, loop, "_project_child_result_dispositions", act,
-                            after=True, when=third_projection)
+                            after=True, when=pre_review_projection)
     else:  # the finish door's last check inside the first segment
         done = _inject_once(monkeypatch, loop, "_maybe_inject_finalization_nudges", act, after=True)
     gate = run_gate(root, monkeypatch, ["First answer.", _finish("Second answer.")], admission=boundary == "drain")
@@ -260,6 +266,108 @@ def test_a_child_change_between_or_inside_segments_holds_the_retained_answer(tre
     assert "evidence_changed" in holds, holds
     assert gate["result"] == "Second answer." and gate["model_calls"] == 2
     assert gate["candidate"]["evidence_current"] is True
+
+
+def test_delivery_uses_the_final_read_for_the_exact_deferred_result(tree, monkeypatch):
+    """An intervening read error cannot replace the final check's known decision with 'undecided'."""
+    from ouroboros import loop, task_tree_ledger
+    from ouroboros.outcomes import derive_loop_outcome
+    from ouroboros.tools.review_result import _bind_review_run
+    from tests._delivery_candidate_shared import write_confirmed_disposition_fixture
+
+    root, _ = tree
+    child = write_confirmed_disposition_fixture(root, disposition="deferred", rationale="Still owed.")
+    observed_hash = child["child_result_disposition_sha256"]
+    project, read = loop._project_child_result_dispositions, task_tree_ledger.child_result_disposition_row
+    projections = []
+
+    def fail_one(*args, **kwargs):
+        if args[2] == "child1":
+            raise OSError("temporary ledger read error")
+        return read(*args, **kwargs)
+
+    def project_at_delivery(ctx, trace):
+        projections.append(True)
+        if len(projections) == 3:
+            with monkeypatch.context() as patch:
+                patch.setattr(task_tree_ledger, "child_result_disposition_row", fail_one)
+                return project(ctx, trace)
+        return project(ctx, trace)
+
+    def review(_ctx, _answer, trace, _hold):
+        _bind_review_run(trace, {"record_id": "reviewed", "verdict": {"aggregate": "PASS"}}, "a" * 64, "advisory")
+        return False
+
+    monkeypatch.setattr(loop, "_project_child_result_dispositions", project_at_delivery)
+    monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", review)
+    gate = run_gate(root, monkeypatch, ["Final answer."])
+    assert len(projections) == 3 and gate["model_calls"] == 1
+    assert gate["candidate"]["evidence_current"] is True
+    assert {"child_task_id": "child1", "disposition": "deferred", "child_result_sha256": observed_hash} in gate["dispositions"]["current"]
+    assert gate["dispositions"]["deferred_count"] == 1 and "unavailable" not in gate["dispositions"]
+    outcome = derive_loop_outcome(gate["result"], gate["usage"], gate["trace"])
+    assert outcome["outcome_axes"]["objective"]["status"] == "best_effort"
+    assert gate["usage"]["terminal_host_notice"].count("DEFERRED CHILD RESULTS: child1") == 1
+    assert gate["result"] == "Final answer."
+
+
+@pytest.mark.parametrize("change", ["none", "child", "receipt", "recover", "late_gap"])
+def test_partial_evidence_at_the_finish_boundary_compares_the_observed_facts(tree, monkeypatch, change):
+    from ouroboros import loop, loop_delivery, task_tree_ledger
+    from ouroboros.outcome_receipt_store import append_verification_receipt
+
+    root, stores = tree
+    listings, holds = Listings(monkeypatch), _holds(monkeypatch)
+    snapshots, gap_reads = [], []
+    read = task_tree_ledger.child_result_disposition_row
+
+    def disposition(*args, **kwargs):
+        gap = bool(snapshots) if change == "late_gap" else not (snapshots and change == "recover")
+        if args[2] == "child2" and gap:
+            gap_reads.append(True)
+            raise OSError("decision for child2 unavailable")
+        return read(*args, **kwargs)
+
+    def review(ctx, _content, trace, _hold):
+        if not snapshots:
+            snapshots.append((ctx._delivery_candidate, trace["delivery_candidate"].copy(), ctx))
+            if change == "child":
+                _change(root, stores, "registration")
+            elif change == "receipt":
+                assert append_verification_receipt(root, "parent1", {"status": "pass", "returncode": 0,
+                    "contract_kind": "explicit_command", "check": "synthetic check", "ts": "2026-12-18T00:00:00Z"})
+        return False
+
+    monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", disposition)
+    monkeypatch.setattr(loop, "_compute_subagent_handoff", lambda *_a, **_k: "")
+    monkeypatch.setattr(loop, "_maybe_inject_finalization_nudges", lambda *_a, **_k: False)
+    monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", review)
+    gate = run_gate(root, monkeypatch, ["First answer.", _finish("Revised answer.")])
+    prior, old, tool_ctx = snapshots[0]
+    assert gap_reads and prior.full_text == "First answer." and prior.evidence_fingerprint == old["evidence_fingerprint"]
+    assert old["evidence_fingerprint"] and old["evidence_current"] is (change == "late_gap")
+    assert bool(old["subject_sha256"]) is (change == "late_gap")
+    assert old["acceptance_binding"]["authoritative"] is False
+    assert all(sum(row["pass"] is scope for row in listings.rows) == 1 for scope in listings.passes())
+    if change == "none":
+        assert not holds and gate["model_calls"] == 1 and gate["result"] == "First answer."
+        assert gate["candidate"]["evidence_fingerprint"] == old["evidence_fingerprint"]
+    else:
+        assert holds == ["evidence_changed"] and gate["model_calls"] == 2 and gate["result"] == "Revised answer."
+        assert gate["candidate"]["evidence_fingerprint"] != old["evidence_fingerprint"]
+    if change == "late_gap":
+        from tests._delivery_candidate_shared import holds as persisted_holds
+
+        assert [row["subreason"] for row in persisted_holds(root) if row["reason"] == "evidence_changed"] == ["unverifiable"]
+    if change == "recover":
+        assert "unavailable" not in gate["dispositions"] and gate["candidate"]["evidence_current"] is True
+        assert gate["candidate"]["subject_sha256"] and "child2" not in gate["usage"].get("terminal_host_notice", "")
+    else:
+        assert gate["dispositions"]["unavailable"] == ["child2"] and gate["candidate"]["evidence_current"] is False
+        assert gate["candidate"]["subject_sha256"] == ""
+        for subject in (loop_delivery.delivery_subject_projection, loop_delivery.delivery_subject_hash):
+            with pytest.raises(OSError, match="Child result dispositions"):
+                subject(tool_ctx, gate["trace"])
 
 
 @pytest.mark.parametrize("children", [1, 30])

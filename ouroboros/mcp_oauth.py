@@ -15,9 +15,9 @@ the builtin return page or an address the owner pasted). One file per server hol
 configuration cleanup removes it; a draft of another address (Settings Test) never replaces it. The
 OAuth client itself (the lock, refresh, the pending sign-in and its return, registration, revocation)
 is ``oauth_engine.py``; this module keeps what is MCP's: the server's file and its address binding, the
-draft rule, RFC 9728 resource metadata and the issuer it names, the choice of client, the transport's
-Bearer handling and ``MCPAuthRequired``. Only public helpers of the MCP SDK are used: its
-``OAuthClientProvider`` runs the interactive flow inside a call and forgets the expiry it learned.
+draft rule, RFC 9728 resource metadata and the issuer it names, the choice of client and its client ID
+metadata documents, the transport's Bearer handling and ``MCPAuthRequired``. Only public helpers of the MCP
+SDK are used: its ``OAuthClientProvider`` runs the interactive flow inside a call and forgets the expiry it learned.
 """
 
 from __future__ import annotations
@@ -25,7 +25,10 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import ipaddress
 import logging
+import os
+import re
 import urllib.parse
 from typing import Any, Dict, Optional
 
@@ -137,7 +140,10 @@ def _grant(cfg: Any) -> oauth_engine.Grant:
 
 
 def _load(cfg: Any) -> Dict[str, Any]:
-    return oauth_engine.load(_grant(cfg))
+    doc = oauth_engine.load(_grant(cfg))
+    if demand := oauth_engine.resource_scope_requirement(doc):
+        doc["resource_required_scope"] = demand  # keep a legacy 403's explicit demand even if a later 401 replaces the challenge
+    return doc
 
 
 def _save(cfg: Any, doc: Dict[str, Any]) -> None:
@@ -217,10 +223,27 @@ def _challenge(response: httpx.Response) -> Dict[str, Any]:
     return {key: value for key, value in facts.items() if value} or {"bearer": True}
 
 
+def _challenge_with_discovery(challenge: Dict[str, Any], doc: Dict[str, Any]) -> Dict[str, Any]:
+    """Use the current challenge's fields; of the previous challenge keep only an omitted discovery hint."""
+    address = (doc.get("challenge") or {}).get("resource_metadata")
+    return {"resource_metadata": address, **challenge} if address and "resource_metadata" not in challenge else challenge
+
+
+def _consent_key(doc: Dict[str, Any]) -> tuple:
+    """An active consent survives rotation. Before nonces, its stable fields were the issuer and client ID."""
+    token = (doc.get("tokens") or {}).get("access_token")
+    nonce = doc.get("consent_nonce")
+    if token:
+        if nonce:
+            return ("consent", nonce)
+        return ("legacy", doc.get("issuer"), (doc.get("client") or {}).get("client_id"))
+    return ("unsigned", nonce, (doc.get("sign_in") or {}).get("reason") == "signed_out")
+
+
 class StoredBearer(httpx.Auth):
     """The transport's only OAuth part: the stored bearer on requests to the server's own origin; after a
     Bearer ``401`` one refresh and one retry; a ``403 insufficient_scope`` (first answer or retried one)
-    records the scope it needs; otherwise ``self.refusal``. A bare ``401`` (no Bearer challenge) passes
+    records the scope it needs. Challenges only update the consent used by their request. A bare ``401`` passes
     through as today's error. A refusal also ends the connection (``clients``), so a session waiting on
     another request (an SSE stream) fails at once instead of at its tool timeout; so does a refresh that never left
     (``_fresh``), which proves the call unsent only while ``reached`` is 0: no request of this connection is on its
@@ -250,55 +273,69 @@ class StoredBearer(httpx.Auth):
                 await client.aclose()
         return exc
 
-    async def _fresh(self, rejected: Optional[str] = None) -> str:
-        """``current_token``, refused (``_refused``) when sign-in is needed or the refresh never left: a bundle that
-        cannot serve, or the issuer's certificate refused while connecting. Any other failure passes as it is."""
+    async def _fresh(self, rejected: Optional[str] = None, consent: Optional[str] = None) -> Dict[str, Any]:
+        """Return the grant snapshot that supplied the token; with ``consent``, only a grant of that consent.
+        Refuse when sign-in is needed or the refresh never left: a bundle that cannot serve, or the issuer's
+        certificate refused while connecting. Other failures pass as is."""
         try:
-            return await current_token(self.cfg, rejected)
+            return await oauth_engine.current_grant(_grant(self.cfg), rejected, consent=consent)
         except (MCPAuthRequired, ExtraCaBundleError, httpx.ConnectError) as exc:
             if isinstance(exc, httpx.ConnectError) and not oauth_engine.certificate_refused(exc):
                 raise
             raise await self._refused(exc) from None
 
+    async def _unauthorized(self, sent: Dict[str, Any], challenge: Dict[str, Any], *, retried: bool = False) -> None:
+        rejected = (sent.get("tokens") or {}).get("access_token")
+        async with _locked(self.cfg):
+            doc = _load(self.cfg)
+            reason = "token_rejected" if rejected else (doc.get("sign_in") or {}).get("reason") or "not_signed_in"
+            exc = MCPAuthRequired(self.cfg.id, reason)
+            if _consent_key(doc) == _consent_key(sent):
+                challenge = _challenge_with_discovery(challenge, doc)
+                if not rejected or (retried and (doc.get("tokens") or {}).get("access_token") == rejected):
+                    exc = _required(self.cfg, doc, reason, challenge=challenge)
+                else:
+                    _save(self.cfg, {**doc, "challenge": challenge})
+                    if not retried:
+                        return
+        raise await self._refused(exc) from None
+
     async def async_auth_flow(self, request: httpx.Request):
         from ouroboros.mcp_headers import origin_of
 
         own = origin_of(request.url) == origin_of(self.cfg.url)
-        tokens = (_load(self.cfg).get("tokens") or {}) if own else {}
+        sent = _load(self.cfg) if own else {}
+        tokens = sent.get("tokens") or {}
         token = tokens.get("access_token")
         if token and not oauth_engine.fresh(tokens, None):
-            token = await self._fresh()
+            sent = await self._fresh()
+            token = sent["tokens"]["access_token"]
         if token:
             request.headers["Authorization"] = f"Bearer {token}"
         self.reached += 1
         response = yield request
         challenge = self._answered(response)
         if response.status_code == 401 and challenge:
-            try:
-                async with _locked(self.cfg):
-                    doc = _load(self.cfg)
-                    if not (doc.get("tokens") or {}).get("access_token"):
-                        raise _required(self.cfg, doc, (doc.get("sign_in") or {}).get("reason") or "not_signed_in",
-                                        challenge=challenge)
-                    _save(self.cfg, {**doc, "challenge": challenge})
-            except MCPAuthRequired as exc:
-                raise await self._refused(exc) from None
-            token = await self._fresh(rejected=token)
+            await self._unauthorized(sent, challenge)
+            sent = await self._fresh(rejected=token, consent=oauth_engine.consent_ref(sent))
+            token = sent["tokens"]["access_token"]
             request.headers["Authorization"] = f"Bearer {token}"
             self.reached += 1
             response = yield request
             challenge = self._answered(response)
             if response.status_code == 401 and challenge:
-                async with _locked(self.cfg):
-                    exc = _required(self.cfg, _load(self.cfg), "token_rejected")
-                raise await self._refused(exc) from None
+                await self._unauthorized(sent, challenge, retried=True)
         if response.status_code == 403 and challenge.get("error") == "insufficient_scope":
             async with _locked(self.cfg):
                 doc = _load(self.cfg)
-                wanted = oauth_engine.union((doc.get("tokens") or {}).get("scope"), doc.get("required_scope"),
-                                            challenge.get("scope"))
-                since = doc.get("required_scope_since") if doc.get("required_scope") else utc_now_iso()
-                _save(self.cfg, {**doc, "challenge": challenge, "required_scope": wanted, "required_scope_since": since})
+                if _consent_key(doc) == _consent_key(sent):
+                    if demand := oauth_engine.union(doc.get("resource_required_scope"), challenge.get("scope")):
+                        doc["resource_required_scope"] = demand
+                    wanted = oauth_engine.union((doc.get("tokens") or {}).get("scope"), doc.get("required_scope"),
+                                                challenge.get("scope"))
+                    since = doc.get("required_scope_since") if doc.get("required_scope") else utc_now_iso()
+                    _save(self.cfg, {**doc, "challenge": _challenge_with_discovery(challenge, doc),
+                                     "required_scope": wanted, "required_scope_since": since})
             raise await self._refused(MCPAuthRequired(self.cfg.id, "insufficient_scope", challenge.get("scope") or ""))
 
 
@@ -319,6 +356,25 @@ def server_of(state: str) -> str:
         raise ValueError("not an MCP sign-in return") from exc
 
 
+def _resource_covers(resource: str, server_url: str) -> bool:
+    """Compare transport-normalized origins and path segments, keeping escaped separators inside a segment."""
+    from mcp.shared.auth_utils import resource_url_from_server_url
+
+    try:
+        resource_url, server = httpx.URL(resource), httpx.URL(resource_url_from_server_url(server_url))
+    except (httpx.InvalidURL, ValueError):
+        return False
+    if (resource_url.userinfo or "#" in resource or not resource_url.host
+            or (resource_url.scheme, resource_url.host, resource_url.port) != (server.scheme, server.host, server.port)
+            or (resource_url.query and resource_url.query != server.query)):
+        return False
+    # HTTPX removes default ports and normalizes paths as on the wire. The SDK's hierarchical comparison uses
+    # a trailing slash as the segment boundary; do that on the encoded path, not HTTPX's decoded `path`.
+    path, server_path = (url.raw_path.partition(b"?")[0] for url in (resource_url, server))
+    parent = path if path.endswith(b"/") else path + b"/"
+    return (server_path if server_path.endswith(b"/") else server_path + b"/").startswith(parent)
+
+
 async def _discover(cfg: Any, doc: Dict[str, Any], http: httpx.AsyncClient):
     """RFC 9728 resource metadata (the challenge's address first), then the authorization server's metadata,
     whose issuer must be the one the resource named (without resource metadata, the server's origin);
@@ -334,6 +390,9 @@ async def _discover(cfg: Any, doc: Dict[str, Any], http: httpx.AsyncClient):
             response.raise_for_status()  # a busy or failing server is not "no metadata": never another issuer
         prm = await handle_protected_resource_response(response)
         if prm:
+            if not _resource_covers(str(prm.resource), cfg.url):
+                raise MCPAuthRequired(cfg.id, "resource_mismatch",
+                                      "the protected resource metadata does not cover the configured MCP URL")
             break
     named = str(prm.authorization_servers[0]) if prm and prm.authorization_servers else None
     parsed = urllib.parse.urlsplit(cfg.url)
@@ -343,11 +402,67 @@ async def _discover(cfg: Any, doc: Dict[str, Any], http: httpx.AsyncClient):
     return prm, metadata, endpoints, issuer
 
 
+PUBLIC_BASE_ENV = "OUROBOROS_MCP_PUBLIC_BASE"  # env only: this server's public HTTPS origin
+DOCUMENT_PATH = "/auth/mcp-client.json"  # this server's client ID metadata document, served under that origin
+DESKTOP_CLIENT_ID = "https://ouroboros-agent.ai/mcp-client.json"  # every installation's loopback-return document
+_ORIGIN = re.compile(r"https://(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?/?", re.IGNORECASE)
+_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def public_base() -> str:
+    """``OUROBOROS_MCP_PUBLIC_BASE`` as a canonical origin, ``https://host[:port]`` (port 443 dropped), else ``""``:
+    a path, query, fragment, user, wildcard, another scheme or an invalid host or port makes it unusable."""
+    match = _ORIGIN.fullmatch((os.environ.get(PUBLIC_BASE_ENV) or "").strip())
+    if not match or not 0 < int(match.group(2) or 443) < 65536:
+        return ""
+    host, port = match.group(1).lower(), int(match.group(2) or 443)
+    if host.startswith("["):
+        try:
+            host = f"[{ipaddress.IPv6Address(host[1:-1]).compressed}]"
+        except ValueError:
+            return ""
+    elif len(host) > 253 or not all(_LABEL.fullmatch(label) for label in host.split(".")):
+        return ""
+    return f"https://{host}" + ("" if port == 443 else f":{port}")
+
+
+def client_document(base: str) -> Dict[str, Any]:
+    """This server's client ID metadata document at ``base`` (``public_base``): a public web client, no secret,
+    returning to the builtin page there."""
+    return {"client_id": base + DOCUMENT_PATH, "client_name": "Ouroboros",
+            "redirect_uris": [base + oauth_engine.RETURN_PATH], "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"], "token_endpoint_auth_method": "none",
+            "token_endpoint_auth_methods_supported": ["none"], "application_type": "web"}
+
+
+def _document_client(metadata: Any, issuer: str, redirect: str, return_base: str) -> Optional[Dict[str, Any]]:
+    """The client named by a metadata document, where the issuer accepts them (JSON ``true``) and a methods list it
+    publishes names ``none`` (an omitted list is no refusal: RFC 8414's secret default cannot apply to a document,
+    CIMD §4.1, and a provider taking none of the document's methods aborts with ``invalid_client``, §5): this
+    server's document for its configured origin or a tool's begin; the desktop document for a loopback IP (any port,
+    RFC 8252) or the published default ``localhost`` address; else None. Keep the browser's return origin."""
+    methods = metadata.token_endpoint_auth_methods_supported
+    if metadata.client_id_metadata_document_supported is not True or (methods is not None and "none" not in methods):
+        return None
+    base, parsed = public_base(), urllib.parse.urlsplit(redirect)
+    if base and (redirect == base + oauth_engine.RETURN_PATH or not return_base):
+        client_id, redirect = base + DOCUMENT_PATH, base + oauth_engine.RETURN_PATH
+    elif (parsed.scheme == "http" and parsed.path == oauth_engine.RETURN_PATH
+          and parsed.username is None and not parsed.query and not parsed.fragment
+          and (parsed.hostname in ("127.0.0.1", "::1") or parsed.netloc == f"localhost:{config.AGENT_SERVER_PORT}")):
+        client_id = DESKTOP_CLIENT_ID
+    else:
+        return None
+    return {"client_id": client_id, "client_secret": None, "token_endpoint_auth_method": "none",
+            "redirect_uri": redirect, "issuer": issuer, "source": "metadata_document"}
+
+
 async def _client_for(cfg: Any, doc: Dict[str, Any], metadata: Any, issuer: str, redirect: str,
-                      http: httpx.AsyncClient, client_id: str, client_secret: str) -> Dict[str, Any]:
-    """The owner's own registration if given, else the stored (or pending) client of this issuer and return
-    address, else dynamic registration (deprecated in 2026-07-28 but offered by most servers), else a typed
-    refusal naming the address to register."""
+                      http: httpx.AsyncClient, client_id: str, client_secret: str, return_base: str) -> Dict[str, Any]:
+    """Prefer an explicit owner app, then a compatible filed client or pending registration. A pending
+    metadata document is not a registration and must not pin the next begin. Try advertised dynamic
+    registration once (it works without fetching a public document). Use a freshly derived document
+    client as fallback if registration is absent or answers HTTP 401/403 (``gated``)."""
     if client_id:
         methods = metadata.token_endpoint_auth_methods_supported or []
         method = "none" if not client_secret else (
@@ -355,16 +470,29 @@ async def _client_for(cfg: Any, doc: Dict[str, Any], metadata: Any, issuer: str,
             else "client_secret_post")
         return {"client_id": client_id, "client_secret": client_secret or None, "token_endpoint_auth_method": method,
                 "redirect_uri": redirect, "issuer": issuer, "source": "owner"}
-    for stored in (doc.get("client") or {}, (doc.get("pending") or {}).get("client") or {}):  # reuse, never re-register
-        if stored.get("issuer") == issuer and (stored.get("source") == "owner" or stored.get("redirect_uri") == redirect):
+    document = _document_client(metadata, issuer, redirect, return_base)
+    for stored, filed in ((doc.get("client"), True), ((doc.get("pending") or {}).get("client"), False)):
+        if not stored or stored.get("issuer") != issuer:
+            continue
+        if stored.get("source") == "metadata_document":
+            if filed and document and all(stored.get(key) == document[key] for key in ("client_id", "redirect_uri")):
+                return document
+        elif stored.get("source") == "owner" or stored.get("redirect_uri") == redirect:
             return stored
-    if not metadata.registration_endpoint:
-        raise MCPAuthRequired(cfg.id, "no_self_registration",
-                              f"the provider registers no apps itself: register one there for the return address "
-                              f"{redirect}, then enter its client ID (and secret) under Sign in on this server's card "
-                              "in Extensions → MCP servers")
-    return await oauth_engine.register_client(metadata, redirect, http, issuer=issuer,
-                                              refusal=functools.partial(MCPAuthRequired, cfg.id))
+    if metadata.registration_endpoint:
+        try:
+            return await oauth_engine.register_client(metadata, redirect, http, issuer=issuer,
+                                                      refusal=functools.partial(MCPAuthRequired, cfg.id))
+        except MCPAuthRequired as exc:
+            if not (exc.gated and document):
+                raise
+            log.info("MCP server %s: registration refused (HTTP 401/403); using a client ID metadata document", cfg.id)
+    if document:
+        return document
+    raise MCPAuthRequired(cfg.id, "no_self_registration",
+                          f"the provider registers no apps itself: register one there for the return address "
+                          f"{redirect}, then enter its client ID (and secret) under Sign in on this server's card "
+                          "in Extensions → MCP servers")
 
 
 async def begin(cfg: Any, *, return_base: str = "", client_id: str = "", client_secret: str = "") -> Dict[str, Any]:
@@ -372,23 +500,32 @@ async def begin(cfg: Any, *, return_base: str = "", client_id: str = "", client_
     pending sign-in is saved nothing here is written; a certificate refused while connecting (discovery reads only
     metadata, and a registration that meets it never left) is ``oauth_engine.CertificateRefused``."""
     from mcp.client.auth.utils import get_client_metadata_scopes
+    from mcp.shared.auth_utils import resource_url_from_server_url
 
     doc = _load(cfg)
     try:
         async with oauth_engine.http_client(extra_ca=_grant(cfg).extra_ca) as http:
             prm, metadata, endpoints, issuer = await _discover(cfg, doc, http)
-            stored = doc.get("client") or {}
-            redirect = (stored["redirect_uri"] if stored.get("source") == "owner" and not client_id
-                        else redirect_uri(return_base))
-            client = await _client_for(cfg, doc, metadata, issuer, redirect, http, client_id, client_secret)
+            stored = doc.get("client") or {}  # an owner's app returns where it was registered, at its own issuer only
+            redirect = (stored["redirect_uri"] if stored.get("source") == "owner" and stored.get("issuer") == issuer
+                        and not client_id else redirect_uri(return_base))
+            client = await _client_for(cfg, doc, metadata, issuer, redirect, http, client_id, client_secret,
+                                       return_base)
     except httpx.ConnectError as exc:
         if refusal := oauth_engine.certificate_refused(exc):
             raise oauth_engine.CertificateRefused(exc, refusal, bundle=_grant(cfg).extra_ca) from exc
         raise  # any other failure keeps its own path: a registration may have reached the provider
-    # A step-up keeps what the grant already allows and adds what the server asked for (MCP step-up flow).
-    scope = oauth_engine.union(get_client_metadata_scopes((doc.get("challenge") or {}).get("scope"), prm, metadata),
-                               (doc.get("tokens") or {}).get("scope"), doc.get("required_scope"))
-    resource = str(prm.resource) if prm and prm.resource else None  # RFC 8707 where the server published PRM
+    # A step-up keeps what the grant already allows and adds what the server asked for (MCP step-up flow); the saved
+    # grant counts only at its own issuer; the resource's explicit demand remains. A document client asks for
+    # the challenge's or the resource's scopes only, never every scope its issuer lists.
+    documented, granted = client.get("source") == "metadata_document", doc if doc.get("issuer") == issuer else {}
+    scope = oauth_engine.union(get_client_metadata_scopes((doc.get("challenge") or {}).get("scope"), prm,
+                                                          None if documented else metadata),
+                               (granted.get("tokens") or {}).get("scope"), granted.get("required_scope"),
+                               doc.get("resource_required_scope"))
+    # RFC 8707: the resource the server published (PRM), else, for a document client, the server's canonical URI.
+    resource = str(prm.resource) if prm and prm.resource else (
+        resource_url_from_server_url(cfg.url) if documented else None)
     url = await oauth_engine.authorize(_grant(cfg), endpoints, client, scope, {},
                                        functools.partial(oauth_engine.state, "mcp", cfg.id), issuer=issuer,
                                        resource=resource)
@@ -416,6 +553,9 @@ async def sign_out(cfg: Any) -> Dict[str, Any]:
         tokens = doc.pop("tokens", None) or {}
         doc.pop("pending", None)
         if doc:
+            challenge = doc.get("challenge") or {}
+            if doc.get("required_scope") or doc.get("resource_required_scope") or challenge.get("error") == "insufficient_scope":
+                oauth_engine.clear_scope_requirement(doc)
             doc["sign_in"] = oauth_engine.required_state(doc, "signed_out")
             _save(cfg, doc)
     try:

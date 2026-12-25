@@ -12,15 +12,20 @@ never written as a result:
 ``test_pause_restart_retention_and_resume``
   ALPHA runs with its first model call held (sent work); the owner presses
   **Pause** in the chat card's menu. Pause stops waiting for that call and saves
-  ALPHA at its last ready point (owner S1, quiz 9312a119): the tree is saved,
+  ALPHA at its last ready point: the tree is saved,
   BRAVO starts and CHARLIE queues behind it while the provider still holds the
-  call, and its late answer runs no tool. BOTH Restart buttons (chat header,
+  call. Released, the provider writes its late tool-call answer to the open stream.
+  For the same physical attempt, the sender either settled and retained the
+  abandoned reply, or reported ``task_ended`` before feeding any bytes to the
+  assembler and left the attempt unresolved (``_late_outcome``). Either way the paused receiver
+  is retired and the tool never runs. BOTH Restart buttons (chat header,
   Settings "Restart now") open the SAME confirmation; the owner confirms, and the
   real owner Restart re-executes the server. Restart returns active work and the
   runnable queue (owner S1, quiz d2f7532b): BRAVO continues from its saved state
   under its own id and CHARLIE is admitted as ordinary queued work, both to
   completion without a click, while ALPHA is STILL paused (not cancelled, not
-  auto-resumed) until the owner's Resume runs it to completion. Its card says
+  auto-resumed) until the owner's Resume runs it to completion with one new call
+  that carries nothing of the abandoned answer. Its card says
   ``Paused`` once saved, including after Restart (who paused is its line), and the room says ``Paused``.
 
 ``test_owner_restart_returns_running_work_under_its_own_id``
@@ -50,11 +55,11 @@ every owner-visible state go to ``OUROBOROS_UI_EVIDENCE_DIR``.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pathlib
 import signal
-import threading
 import time
 
 import pytest
@@ -62,6 +67,7 @@ import pytest
 from ouroboros import dialogue_store
 from ouroboros.test_evidence import keep_startup_log
 from tests import test_ui_smoke_playwright as smoke
+from tests._owner_controls_model import _TEXT, ALPHA, BRAVO, CHARLIE, DELTA, _ScriptedModel
 from tests.settings_browser_helpers import commit_row, open_settings
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
 
@@ -69,11 +75,6 @@ direct_server_with_data = smoke.direct_server_with_data
 
 pytestmark = [pytest.mark.ui_browser]
 
-ALPHA, BRAVO, CHARLIE, DELTA = "b4-alpha", "b4-bravo", "b4-charlie", "b4-delta"
-_TEXT = {ALPHA: "ALPHA-7Q: inventory the available tools, then report.",
-         BRAVO: "BRAVO-7Q: draft the weekly summary.",
-         CHARLIE: "CHARLIE-7Q: tidy the notes.",
-         DELTA: "DELTA-7Q: collect the open questions."}
 _RESTART_SENDS = """(() => {
     const send = WebSocket.prototype.send;
     window.__restartSends = 0;
@@ -99,76 +100,6 @@ def _user_text(message):
     if isinstance(content, list):
         return "\n".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
     return str(content or "")
-
-
-class _ScriptedModel:
-    """The mock model's answers per root: a held first ALPHA call that returns a tool
-    call, BRAVO's first call and every DELTA call held until teardown, and ``OK`` for
-    everything else. ``returned_work`` makes BRAVO's returned attempt call a tool first."""
-
-    def __init__(self, monkeypatch, *, returned_work=False):
-        from tests import fixtures_mock_llm
-
-        self.returned_work = returned_work
-        self.alpha_sent, self.alpha_release = threading.Event(), threading.Event()
-        self.bravo_sent, self.delta_sent, self.teardown = threading.Event(), threading.Event(), threading.Event()
-        self.lock = threading.Lock()
-        self.calls: list[tuple[str, bool]] = []
-        monkeypatch.setattr(fixtures_mock_llm._Handler, "do_POST", lambda handler: self.handle(handler))
-
-    def main_calls(self, marker):
-        with self.lock:
-            return self.calls.count((marker, True))
-
-    def marker(self, payload):
-        from tests.system_e2e.harness import turn_texts
-
-        text = "\n".join(turn_texts(payload))  # the host context notice lists the other roots: never a root's own words
-        if "[CONTINUE]" in text:
-            return "SUCCESSOR"
-        return next((name for name in ("ALPHA", "BRAVO", "CHARLIE", "DELTA") if f"{name}-7Q" in text), "OTHER")
-
-    def handle(self, handler):
-        length = int(handler.headers.get("Content-Length", 0) or 0)
-        payload = json.loads(handler.rfile.read(length) or b"{}")
-        marker, main = self.marker(payload), bool(payload.get("tools"))
-        with self.lock:
-            self.calls.append((marker, main))
-            ordinal = self.calls.count((marker, True))
-        message, finish = {"role": "assistant", "content": "OK"}, "stop"
-        if main and marker == "ALPHA" and ordinal == 1:
-            self.alpha_sent.set()
-            self.alpha_release.wait(240)
-            message, finish = {"role": "assistant", "content": "", "tool_calls": [{
-                "id": "call_inventory", "type": "function",
-                "function": {"name": "list_available_tools", "arguments": "{}"}}]}, "tool_calls"
-        elif main and marker == "BRAVO" and self.returned_work and ordinal == 2:
-            message, finish = {"role": "assistant", "content": "", "tool_calls": [{
-                "id": "call_returned_inventory", "type": "function",
-                "function": {"name": "list_available_tools", "arguments": "{}"}}]}, "tool_calls"
-        elif main and (marker == "DELTA" or marker == "BRAVO" and ordinal == 1):
-            (self.bravo_sent if marker == "BRAVO" else self.delta_sent).set()
-            self.teardown.wait(600)
-        _reply(handler, payload, message, finish)
-
-
-def _reply(handler, payload, message, finish):
-    streaming = payload.get("stream") is True
-    if streaming and message.get("tool_calls"):
-        message = {**message, "tool_calls": [{**call, "index": index}
-                                             for index, call in enumerate(message["tool_calls"])]}
-    choice = {"index": 0, "finish_reason": finish, ("delta" if streaming else "message"): message}
-    answer = {"id": "b4-completion", "object": "chat.completion", "choices": [choice],
-              "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
-    body = (f"data: {json.dumps(answer)}\n\ndata: [DONE]\n\n" if streaming else json.dumps(answer)).encode()
-    try:
-        handler.send_response(200)
-        handler.send_header("Content-Type", "text/event-stream" if streaming else "application/json")
-        handler.send_header("Content-Length", str(len(body)))
-        handler.end_headers()
-        handler.wfile.write(body)
-    except OSError:
-        pass  # the calling worker was stopped while this call was held
 
 
 def _seed_roots(data_dir, task_ids, children=None, workspace=None):
@@ -310,6 +241,91 @@ def _fence(data_dir, task_id):
     return read_fence(data_dir, task_id)
 
 
+def _attempts(data_dir, task_id):
+    """``task_id``'s rows in the server's usage ledger, one per physical attempt; this process keeps no handle open."""
+    from ouroboros import store, usage_store
+    from tests._usage_store_testing import attempt_rows_in_start_order
+
+    try:
+        return [row for row in attempt_rows_in_start_order(data_dir) if row.get("task_id") == task_id]
+    finally:
+        usage_store.forget(data_dir)
+        store.close_connections_under(data_dir)
+
+
+def _late_outcome(data_dir, held, late):
+    """Which of the two outcomes for ALPHA's held call this run shows,
+    and the facts proving it; anything else fails. ``held`` is that call's dispatched ledger row and ``late`` its row
+    once the sender ended the attempt. Both outcomes need the receiver that row names retired by the Pause.
+
+    ``settled_retained``: the sender read the late answer, settled the attempt and kept the reply under it, unused,
+    marked ``owner_pause_abandoned``: the scripted inventory tool call with its id, and its usage.
+    ``empty_assembly_task_ended``: the sender reported ``task_ended`` and left the attempt unresolved. The retained
+    incomplete stream records that no bytes were fed to the assembler and no model output was assembled; there is
+    no retained reply. The provider's successful write does not establish what the HTTP client read."""
+    from ouroboros import store
+    from ouroboros.observability import call_manifest_path, read_blob_ref, read_call_payload
+    from ouroboros.task_results import load_task_result
+
+    attempt, consumer = held["attempt_id"], held["local_answer_consumer_id"]
+    task_attempt = held["local_answer_task_attempt"]
+    assert consumer, "the held attempt names no local answer receiver"
+    assert type(task_attempt) is int and task_attempt > 0, task_attempt
+    assert (late["attempt_id"], late["local_answer_consumer_id"],
+            late["local_answer_task_attempt"]) == (attempt, consumer, task_attempt), late
+
+    def retired():
+        try:
+            return ((load_task_result(data_dir, ALPHA) or {}).get("retired_model_consumers") or {}).get(consumer)
+        finally:
+            store.close_connections_under(data_dir)
+
+    receiver = _wait(retired, 15, "the Pause retiring the held call's receiver")
+    assert type(receiver["task_attempt"]) is int and receiver["task_attempt"] == task_attempt, receiver
+    response = f"physical_{attempt}_response"
+    kept = call_manifest_path(data_dir, ALPHA, response)
+    try:
+        if late.get("state") == "settled":
+            _wait(kept.is_file, 15, "the late reply kept under its attempt")  # kept after the settlement is written
+            manifest, payload, _ref = read_call_payload(data_dir, task_id=ALPHA, call_id=response)
+            capture = payload["physical_attempt_capture"]
+            assert (manifest["status"], manifest["state"], capture["state"]) == (
+                "received", "settled", "settled"
+            ), manifest
+            reply = payload.get("response") or {}
+            message = ((reply.get("choices") or [{}])[0] or {}).get("message") or {}
+            usage = reply.get("usage") or {}
+            facts = {"evidence": [manifest.get("call_type"), manifest.get("attempt_id"),
+                                  capture["attempt_id"]],
+                     "control_reason": manifest.get("control_reason"),
+                     "tool_calls": [[call.get("id"), (call.get("function") or {}).get("name"),
+                                     (call.get("function") or {}).get("arguments")]
+                                    for call in message.get("tool_calls") or []],
+                     "usage": {key: usage.get(key) for key in ("prompt_tokens", "completion_tokens")}}
+            assert facts == {"evidence": ["physical_response", attempt, attempt],
+                             "control_reason": "owner_pause_abandoned",
+                             "tool_calls": [["call_inventory", "list_available_tools", "{}"]],
+                             "usage": {"prompt_tokens": 1, "completion_tokens": 1}}, facts
+            return "settled_retained", facts
+        if late.get("state") == "unresolved":
+            manifest, payload, _ref = read_call_payload(data_dir, task_id=ALPHA, call_id=f"physical_{attempt}_stream")
+            wire = read_blob_ref(data_dir, payload["private_wire_ref"], task_id=ALPHA)
+            facts = {"reason": late.get("reason"),
+                     "evidence": [manifest.get("call_type"), manifest.get("attempt_id"), payload.get("attempt_id"),
+                                  wire.get("attempt_id")],
+                     "complete": payload.get("complete"), "model_output_received": payload.get("model_output_received"),
+                     "wire_bytes": len(base64.b64decode(wire["wire_base64"], validate=True)),
+                     "reply_kept": kept.is_file()}
+            assert facts == {"reason": "PhysicalDispatchInterrupted: Physical dispatch interrupted: task_ended",
+                             "evidence": ["physical_stream", attempt, attempt, attempt],
+                             "complete": False, "model_output_received": False, "wire_bytes": 0,
+                             "reply_kept": False}, facts
+            return "empty_assembly_task_ended", facts
+        raise AssertionError(f"the held attempt ended neither way Pause allows: {late}")
+    finally:
+        store.close_connections_under(data_dir)
+
+
 def _card(page, task_id):
     return page.locator(f'.chat-live-card[data-task-id="{task_id}"]')
 
@@ -424,6 +440,13 @@ def test_pause_restart_retention_and_resume(direct_server_with_data, monkeypatch
     model = _ScriptedModel(monkeypatch)
     server["stop_server"]()
     _seed_roots(data_dir, (ALPHA, BRAVO, CHARLIE))
+    # Pause leaves ALPHA's sent call with the provider (owner S1), and that send keeps its place on the
+    # one local endpoint until the provider answers (#5130: one request at a time unless a number is chosen). BRAVO's
+    # first call has to reach the endpoint while ALPHA's is still held: two places for that overlap; the one worker
+    # still keeps CHARLIE queued.
+    settings_path = data_dir / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings_path.write_text(json.dumps({**settings, "OUROBOROS_MODEL_MAX_CONCURRENCY": 2}), encoding="utf-8")
     server["start_server"]()
     _resume_after_app_stop(url, ALPHA, BRAVO, CHARLIE)
     record: dict = {}
@@ -443,25 +466,45 @@ def test_pause_restart_retention_and_resume(direct_server_with_data, monkeypatch
                 assert actions == ["finalize", "hurry", "pause", "stop_now"]
                 toast = page.locator(".toast").last
                 expect(toast).to_contain_text("Pausing", timeout=15_000)
-                # The toast never promises that work already sent finishes (owner S1, quiz 9312a119).
+                # The toast does not promise that an already-sent call will finish.
                 expect(toast).to_contain_text("running work stops at its last saved point")
                 expect(toast).not_to_contain_text("already sent")
                 shot("00-pause-toast")
-                # Owner S1 (quiz 9312a119): Pause stops waiting for the sent model call and
-                # saves ALPHA at its last ready point while the provider still holds that call.
+                # Pause saves ALPHA at its last ready point while the provider still holds the call.
                 _wait(lambda: _fence(data_dir, ALPHA).get("state") == "paused", 60, "ALPHA's tree saved")
-                assert not model.alpha_release.is_set()
                 assert model.bravo_sent.wait(60), "BRAVO never started after ALPHA parked"
+                # Both calls at the provider at once: BRAVO's first call arrived while ALPHA's was held unanswered,
+                # and ALPHA's still is (only the release below or its own bound ends it).
+                record["overlap"] = model.alpha_facts()
+                assert record["overlap"] == {
+                    "alpha_hold": "held", "bravo_met": "held", "alpha_reply": ""}, record["overlap"]
                 _wait(lambda: _phase(page, url, ALPHA) == "budget_paused", 30, "ALPHA paused")
                 assert _phase(page, url, CHARLIE) == "queued"
                 expect(_chip(page, ALPHA)).to_have_text("Paused", timeout=30_000)
                 expect(_card(page, ALPHA).locator("[data-resume-run]")).to_be_visible()
                 expect(_card(page, BRAVO).locator("[data-live-phase]")).to_have_text("Working", timeout=30_000)
                 shot("01-paused-while-its-call-was-sent")
+                # The Pause claims nothing about that send: the server's ledger holds exactly one ALPHA attempt
+                # still dispatched, the held call's.
+                held = [row for row in _attempts(data_dir, ALPHA) if row.get("state") == "dispatched"]
+                assert len(held) == 1, [row["attempt_id"] for row in held]
+                held = held[0]
+                record["held_attempt"] = held["attempt_id"]
 
-                # 2) The abandoned call answers late: its tool call never runs and ALPHA stays saved.
+                # 2) Released, the abandoned call's late tool-call answer is written whole to its open stream while
+                # BRAVO's call is still at the provider. The run must show one of the two outcomes Pause leaves open
+                # for that attempt (``_late_outcome``); either way its tool call never runs and ALPHA stays saved.
                 model.alpha_release.set()
-                time.sleep(5)  # room for an unwanted late tool run or settlement
+                assert model.alpha_answered.wait(10), "ALPHA's held call never answered once released"
+                record["late_answer"] = model.alpha_facts()
+                assert record["late_answer"] == {
+                    "alpha_hold": "released", "bravo_met": "held", "alpha_reply": "SSE written"}, record["late_answer"]
+                _wait(lambda: any(row["attempt_id"] == held["attempt_id"] and row.get("state") != "dispatched"
+                                  for row in _attempts(data_dir, ALPHA)), 15, "ALPHA's sender ending its held attempt")
+                time.sleep(5)  # room for an unwanted late tool run, settlement or kept reply
+                late = next(row for row in _attempts(data_dir, ALPHA) if row["attempt_id"] == held["attempt_id"])
+                record["late_settlement"] = {key: late.get(key) for key in ("state", "settle_reason", "reason")}
+                record["late_outcome"], record["late_outcome_facts"] = _late_outcome(data_dir, held, late)
                 assert _fence(data_dir, ALPHA)["state"] == "paused" and _phase(page, url, ALPHA) == "budget_paused"
                 assert _task(page, url, ALPHA)["status"] == "scheduled"
                 assert "list_available_tools" not in _tool_names(data_dir, ALPHA)
@@ -519,6 +562,7 @@ def test_pause_restart_retention_and_resume(direct_server_with_data, monkeypatch
                 assert _fence(data_dir, ALPHA)["state"] == "paused"
                 assert _phase(page, url, ALPHA) == "budget_paused"
                 assert model.main_calls("ALPHA") == 1, "a paused root was resumed without the owner"
+                assert "list_available_tools" not in _tool_names(data_dir, ALPHA)
                 assert bravo["root_task_id"] == BRAVO and not bravo.get("continued_by")
                 assert model.main_calls("BRAVO") == 2 and model.main_calls("SUCCESSOR") == 0, \
                     "BRAVO returns under its own id, never as a Continue successor"
@@ -547,7 +591,10 @@ def test_pause_restart_retention_and_resume(direct_server_with_data, monkeypatch
                 resume.click()
                 expect(page.locator(".toast").last).to_contain_text("Resuming", timeout=15_000)
                 _wait(lambda: _task(page, url, ALPHA)["status"] == "completed", 120, "ALPHA completed")
-                assert model.main_calls("ALPHA") >= 2
+                assert model.main_calls("ALPHA") == 2, "Resume sends ALPHA's work once, without replaying the held call"
+                assert "list_available_tools" not in _tool_names(data_dir, ALPHA)
+                # The abandoned answer's tool call is never adopted: no message of ALPHA's calls carries its id.
+                assert "call_inventory" not in model.carried_calls("ALPHA"), model.carried_calls("ALPHA")
                 page.locator('[data-nav-page="chat"]').click()
                 expect(_card(page, ALPHA).locator("[data-live-phase]")).to_have_text("Done", timeout=60_000)
                 shot("09-resumed-completed")

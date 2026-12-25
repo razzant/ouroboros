@@ -96,22 +96,28 @@ def test_workspace_terminal_pending_is_in_running_http_list(tmp_path):
 
 
 def test_effective_global_order_envelope_and_repeated_copyback(tmp_path):
+    from ouroboros.gateway.task_list_projection import compact_list_row
+
     root, child = tmp_path / "root", tmp_path / "child"
     for tid, ts in (("tie-a", "2026-01-02"), ("tie-b", "2026-01-02"), ("older", "2026-01-01")):
         seed_result(root, tid, {"status": "completed", "ts": ts, "result": tid,
                                "new_key": {"keep": [1, 2]}, "loop_outcome": {"usage": {"total_rounds": 6}}})
     seed_result(root, "child-copy", {"status": "scheduled", "ts": "2025-01-01",
                                      "metadata": {"child_drive_root": str(child)}})
-    seed_result(child, "child-copy", {"status": "completed", "ts": "2026-01-04", "result": "child answer"})
-    seed_result(root, "retry", {"status": "interrupted", "ts": "2025-01-01", "retry_task_id": "older"})
+    seed_result(child, "child-copy", {"status": "completed", "ts": "2026-01-04", "result": "child answer",
+                                      "swarm_receipt": {"revision": 2, "selected_waits": [{"to": "peer"}]}})
+    task_store.patch_document(root, "older", lambda row: {**row, "swarm_receipt": {"revision": 3}})
+    seed_result(root, "retry", {"status": "interrupted", "ts": "2025-01-01", "retry_task_id": "older",
+                                "swarm_receipt": {"revision": 1}})
     seed_result(root, "failed-parent", {"status": "failed", "ts": "2026-01-03", "child_drive_root": str(child),
                                        "result": "parent failure"})
     seed_result(child, "failed-parent", {"status": "running", "ts": "2026-01-05", "result": "stale mirror"})
     with client_for(root) as client:
         for stage in range(3):
             all_rows = client.get("/api/tasks?status=completed,failed&limit=0").json()["tasks"]
-            expected = [tasks._compact_list_row(tasks.public_task_result(tasks.effective_task_result(
-                root, row, materialize_artifacts=False))) for row in task_store.list_documents(root)]
+            # The full public projection followed by compaction is the compatibility oracle, not the fast path.
+            expected = [tasks.short_gist(compact_list_row(tasks.public_task_result(tasks.effective_task_result(
+                root, row, materialize_artifacts=False)))) for row in task_store.list_documents(root)]
             expected = sorted((row for row in expected if row["status"] in {"completed", "failed"}),
                               key=lambda row: str(row.get("ts") or ""), reverse=True)
             assert all_rows == expected
@@ -119,8 +125,14 @@ def test_effective_global_order_envelope_and_repeated_copyback(tmp_path):
                 assert client.get(f"/api/tasks?status=completed,failed&limit={limit}").json()["tasks"] == expected[:limit]
             if stage == 0:
                 assert all_rows[0]["result"] == "child answer"
+                assert all_rows[0]["swarm_receipt"] == {"summary_only": True, "detail_task_id": "child-copy", "revision": 2}
+                assert client.get("/api/tasks/child-copy").json()["swarm_receipt"]["selected_waits"] == [{"to": "peer"}]
                 assert all_rows[1]["result"] == "parent failure"
-                write_task_result(child, "child-copy", "completed", ts="2026-01-06", result="late child answer")
+                retry = next(row for row in all_rows if row.get("supersedes_task_id") == "retry")
+                assert retry["swarm_receipt"] == {"summary_only": True, "detail_task_id": "older", "revision": 3}
+                assert client.get("/api/tasks/older").json()["swarm_receipt"] == {"revision": 3}
+                write_task_result(child, "child-copy", "completed", ts="2026-01-06", result="late child answer",
+                                  _refresh_swarm_receipt=False)
             elif stage == 1:
                 # Copy-back changes the writer's selection fact and retains the response envelope.
                 task_store.patch_document(root, "child-copy", lambda row: {
@@ -130,7 +142,8 @@ def test_effective_global_order_envelope_and_repeated_copyback(tmp_path):
 def test_live_queue_unknown_and_cancellation_still_use_effective_reader(tmp_path):
     from ouroboros.cancel_intents import request_cancel
 
-    seed_result(tmp_path, "live", {"status": "running", "ts": "2026-01-01", "result": "working"})
+    seed_result(tmp_path, "live", {"status": "running", "ts": "2026-01-01", "result": "working",
+                                  "swarm_receipt": {"state": "provisional", "revision": 1}})
     seed_result(tmp_path, "old-latch", {"status": "cancel_requested", "ts": "2026-01-01"})
     seed_result(tmp_path, "unknown", {"status": "future_status", "ts": "2026-01-01"})
     request_cancel(tmp_path, "live", reason="fixture", source="fixture")
@@ -139,6 +152,8 @@ def test_live_queue_unknown_and_cancellation_still_use_effective_reader(tmp_path
         indexed = {row["task_id"]: row for row in rows}
         assert indexed["live"]["status"] == "running"
         assert indexed["live"]["cancel_state"] == "pending"
+        assert indexed["live"]["swarm_receipt"] == {"summary_only": True, "detail_task_id": "live",
+                                                    "state": "provisional", "revision": 1}
         assert indexed["live"]["queue_reconciliation_warning"] == "queue snapshot missing or invalid"
         assert indexed["old-latch"]["cancel_state"] == "pending"
         assert indexed["unknown"]["status"] == "future_status"
@@ -226,3 +241,25 @@ def test_schema_eight_get_is_read_only_and_upgrade_reads_no_bodies(tmp_path, mon
     with client_for(tmp_path) as client, observed_bodies(tmp_path, monkeypatch) as reads:
         assert len(client.get("/api/tasks?status=completed&limit=2").json()["tasks"]) == 2
         assert len(reads) == 2
+
+
+def test_a_list_row_drops_the_schedule_text_copy_and_leaves_the_document_whole(tmp_path):
+    """The schedule text a run holds is detail (``GET /api/tasks/{id}``, Continue); a list row carries neither it nor
+    the owner words it rides beside."""
+    from ouroboros.gateway.task_list_projection import compact_list_row
+
+    text = [{"source": "schedule_text", "content": "Keep the first release out."}]
+    row = {"id": "t", "status": "completed", "delegation_role": "subagent", "parent_task_id": "parent",
+           "governing_schedule_text": text, "metadata": {"label": "nightly", "governing_schedule_text": text,
+                                                        "governing_owner_words": [text]}}
+    assert compact_list_row(row)["metadata"] == {"label": "nightly"}
+    assert "governing_schedule_text" not in compact_list_row(row)
+    seed_result(tmp_path, "t", row)
+    projected = json.loads(task_store.display_documents(tmp_path, ["t"])["t"])
+    assert "governing_schedule_text" not in projected and "governing_schedule_text" not in projected["metadata"]
+    assert projected["metadata"]["label"] == "nightly"
+    with client_for(tmp_path) as client:
+        response = client.get("/api/tasks/t")
+        assert response.status_code == 200, response.text
+        detail = response.json()
+    assert detail["governing_schedule_text"] == detail["metadata"]["governing_schedule_text"] == text

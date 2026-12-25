@@ -1,4 +1,5 @@
 .model-waits { margin: var(--space-2); }
+.model-waits:not(:has(.model-wait-row:not([hidden]))) { display: none; }
 .model-wait-row {
     margin-bottom: var(--space-2);
     padding: var(--space-2);

@@ -16,28 +16,38 @@ and swept by VALUE like any other secret.
 
 Two passes:
 1. Structural: every ``settings.json`` under an ``ouroboros-data`` directory
-   gets known secret fields (``common.secrets.SECRET_KEYS`` + extras) blanked.
+   gets known secret fields blanked, including credentials in named connection rows.
 2. Value sweep: every occurrence of every secret VALUE — collected from
-   ``--secrets-from`` sources AND from ``--env-passthrough`` — is replaced with
-   ``<REDACTED:NAME>`` in text files; a secret found inside a non-text file is a
-   hard error. The sweep walks the WHOLE tree, so harbor's written job config is
+   ``--secrets-from``, ``--env-passthrough``, and the same embedded settings fields
+   that are blanked — is replaced with ``<REDACTED:NAME>`` in text files;
+   a secret found inside a non-text file is a hard error. The sweep walks the
+   WHOLE tree, so harbor's written job config is
    covered by construction, with no filename special-case to keep in sync.
 
 "Occurrence" is NOT only the literal one. Harbor persists env values through JSON
 serializers, so a value containing a quote, a backslash, a control character or a
 non-ASCII character is on disk in its ESCAPED form (``abc"12345678`` is stored as
 ``abc\"12345678``). Every secret is therefore expanded into the forms a JSON
-writer can produce (``json_encoded_forms``), and BOTH the replacement pass and the
-verify pass use that expanded needle set.
+writer can produce (``json_encoded_forms``), up to the third encoding a settings file
+echoed into JSON reaches (``expand_encoded_forms``), and BOTH the replacement pass and
+the verify pass use that expanded needle set.
 
 A final independent verify pass re-scans the tree for every needle — literal and
 encoded — and exits non-zero on any hit, so "clean" can never be reported while a
 secret survives in any persisted form. Secret values are never printed.
 
-Fail-closed: an ``--env-passthrough`` value that cannot be swept safely (too
-short, or not credential-shaped, so replacing it could rewrite unrelated text)
-aborts the run BEFORE anything is modified — refusing to produce a submission is
-correct, uploading a maybe-scrubbed tree is not.
+Fail-closed: an unsafe ``--env-passthrough`` value (too short or not credential-shaped),
+a too-short known credential in any settings source, settings JSON or connection rows that
+cannot be parsed, anything under ``--root`` that cannot be listed or inspected, an unreadable
+source/file, a dialogue store with unreadable or potentially packed rows, or a secret in a
+non-text file aborts before any write to the submission copy.
+
+An interrupted run cannot be resumed: blanking and sweeping remove the copy's own record of
+the values that only its embedded settings held, so a later run would not look for their
+echoes. Before the first write the tool puts ``.scrub-incomplete`` at the top of ``--root``
+and removes it only after the verify pass succeeds. A tree that still holds it is refused:
+discard that copy and run on a fresh copy of the original job directory. ``--root`` is the
+whole job copy: a run on a subdirectory neither sees a marker above it nor its other files.
 
 Usage:
     python scrub_submission_secrets.py --root <job_dir_copy> \
@@ -48,26 +58,35 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
+import shutil
+import sqlite3
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from common.secrets import SECRET_KEYS  # noqa: E402
+from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS  # noqa: E402
 
-# Fields blanked in embedded settings.json files, beyond common.secrets.
-EXTRA_SECRET_FIELDS = (
-    "OPENAI_COMPATIBLE_API_KEY",
-    "CLOUDRU_FOUNDATION_MODELS_API_KEY",
-    "MINIMAX_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "ZAI_API_KEY",
-    "GIGACHAT_PASSWORD",
+NON_PROVIDER_SECRET_FIELDS = (
+    "GITHUB_TOKEN",
     "OUROBOROS_NETWORK_PASSWORD",
     "TELEGRAM_BOT_TOKEN",
 )
-MIN_SECRET_LEN = 8  # ignore trivially short values (avoid mass false rewrites)
+MIN_SECRET_LEN = 8  # shorter values cannot be swept without risking unrelated text
+PACKED_DIALOGUE_VERSION = 4  # ``ouroboros.dialogue_store.PACKED_VERSION``: a progress row may be zlib-compressed
+UNPACKED_DIALOGUE_KEY = "progress_unpacked"  # ``ouroboros.dialogue_unpack.UNPACKED_KEY``: a store it rewrote
+DIALOGUE_FILES = ("dialog.sqlite", "dialog.sqlite-wal", "dialog.sqlite-journal", "dialog.sqlite-shm")
+INCOMPLETE_MARKER = ".scrub-incomplete"
+FRESH_COPY_ADVICE = ("Do not upload this copy. Discard it, copy the original job directory again "
+                     "and run on the fresh copy.")
+SOURCE_ADVICE = ("Restore readability, or recreate an intact copy from the original job directory. "
+                 "Never delete a possible source of values to get a clean result.")
 
 
 def harbor_redacted_form(value: str) -> str:
@@ -131,17 +150,29 @@ def expand_encoded_forms(secrets: dict[str, str]) -> dict[str, str]:
     verify output and the ``<REDACTED:...>`` marker say WHICH form was found; the
     sweep and the verify both match by VALUE. Applied to the merged needle set, so
     harbor's partial-disclosure form is expanded too (it can itself contain a quote).
+
+    Forms are expanded through three encodings, the deepest a real writer produces: named
+    connection rows saved as a JSON string (the isolated settings builder keeps an operator's
+    string as one) hold a value encoded once inside that string and twice in ``settings.json``,
+    and an agent reading the file into a JSON trajectory encodes it a third time. A shallower
+    needle generally misses the deeper form: a quote takes one backslash before it once encoded,
+    three twice and seven three times. Labels then read up to ``:json:json:json``; deeper nesting
+    is not covered.
     """
     expanded = dict(secrets)
-    for name, value in secrets.items():
-        for index, form in enumerate(json_encoded_forms(value)):
-            if form in expanded.values():
-                continue  # already covered by another needle
-            label = f"{name}:json" if index == 0 else f"{name}:json{index + 1}"
-            key, suffix = label, 2
-            while expanded.get(key, form) != form:
-                key, suffix = f"{label}#{suffix}", suffix + 1
-            expanded[key] = form
+    level = dict(secrets)
+    for _pass in range(3):
+        found: dict[str, str] = {}
+        for name, value in level.items():
+            for index, form in enumerate(json_encoded_forms(value)):
+                if form in expanded.values():
+                    continue  # already covered by another needle
+                label = f"{name}:json" if index == 0 else f"{name}:json{index + 1}"
+                key, suffix = label, 2
+                while expanded.get(key, form) != form:
+                    key, suffix = f"{label}#{suffix}", suffix + 1
+                expanded[key] = found[key] = form
+        level = found
     return expanded
 
 
@@ -164,6 +195,14 @@ def unsweepable_reason(value: str) -> str:
     return ""
 
 
+def _keep_needle(secrets: dict[str, str], label: str, needle: str) -> None:
+    """Keep a distinct value even if the label already names a different needle."""
+    key, suffix = label, 2
+    while secrets.get(key, needle) != needle:
+        key, suffix = f"{label}#{suffix}", suffix + 1
+    secrets[key] = needle
+
+
 def collect_env_passthrough(items: list[str]) -> tuple[dict[str, str], list[str]]:
     """Parse ``NAME=VALUE`` pairs exactly as passed to harbor's ``--ae`` / ``--ve``.
 
@@ -183,13 +222,6 @@ def collect_env_passthrough(items: list[str]) -> tuple[dict[str, str], list[str]
     secrets: dict[str, str] = {}
     refusals: list[str] = []
 
-    def keep(label: str, needle: str) -> None:
-        """Store ``needle`` under ``label``, never overwriting a DIFFERENT value."""
-        key, suffix = label, 2
-        while secrets.get(key, needle) != needle:
-            key, suffix = f"{label}#{suffix}", suffix + 1
-        secrets[key] = needle
-
     for item in items:
         name, sep, value = str(item).partition("=")
         name = name.strip()
@@ -201,11 +233,59 @@ def collect_env_passthrough(items: list[str]) -> tuple[dict[str, str], list[str]
         if reason:
             refusals.append(f"{name}: {reason}")
             continue
-        keep(name, value)
+        _keep_needle(secrets, name, value)
         partial = harbor_redacted_form(value)
         if partial:
-            keep(f"{name}:harbor-partial", partial)
+            _keep_needle(secrets, f"{name}:harbor-partial", partial)
     return secrets, refusals
+
+
+def _settings_secret_locations(settings: dict, rows):
+    """One set of fields for structural blanking and value-based removal."""
+    provider_keys = (flat for spec in PROVIDER_KINDS.values() for _, flat, secret in spec.fields if secret)
+    for key in dict.fromkeys((*provider_keys, *NON_PROVIDER_SECRET_FIELDS)):
+        yield settings, key, key
+    for row in rows:
+        spec = PROVIDER_KINDS.get(str(row.get("kind") or "").strip())
+        for field, flat, secret in spec.fields if spec else ():
+            if secret:
+                yield row, field, f"{CONNECTIONS_KEY}:{flat}"
+
+
+def _collect_settings_needles(settings: dict, rows: list[dict], secrets: dict[str, str]) -> list[str]:
+    """Collect the values before structural blanking, reporting unsweepable fields by name."""
+    too_short: list[str] = []
+    for owner, field, label in _settings_secret_locations(settings, rows):
+        value = owner.get(field)
+        if isinstance(value, str) and value:
+            if len(value) < MIN_SECRET_LEN:
+                too_short.append(label)
+            else:
+                _keep_needle(secrets, label, value)
+    return too_short
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    # A last-wins decode would lose an earlier value that may already be in the job copy.
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate JSON object field")
+    return data
+
+
+def _parse_settings(text: str) -> tuple[dict, list[dict]]:
+    """Decode the settings object and its optional list, without dropping malformed rows."""
+    data = json.loads(text, object_pairs_hook=_unique_object)
+    if not isinstance(data, dict):
+        raise ValueError("expected a settings object")
+    rows = data.get(CONNECTIONS_KEY)
+    if rows is None:
+        rows = []
+    elif isinstance(rows, str):
+        rows = json.loads(rows, object_pairs_hook=_unique_object) if rows.strip() else []
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("expected a list of connection objects")
+    return data, rows
 
 
 def collect_secrets(sources: list[Path]) -> dict[str, str]:
@@ -214,15 +294,26 @@ def collect_secrets(sources: list[Path]) -> dict[str, str]:
 
     def add(name: str, value: object) -> None:
         if isinstance(value, str) and len(value) >= MIN_SECRET_LEN:
-            secrets[name] = value
+            _keep_needle(secrets, name, value)
 
-    for src in sources:
-        text = src.read_text(encoding="utf-8", errors="replace")
+    for index, src in enumerate(sources, 1):
+        source = f"--secrets-from #{index}"
         try:
-            data = json.loads(text)
-        except ValueError:
-            data = None
-        if isinstance(data, dict):
+            text = src.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            raise ValueError(f"{source}: cannot be read as UTF-8") from None
+        # A damaged JSON document can still contain colons. Never reinterpret it as a text list.
+        if src.suffix.lower() == ".json" or text.lstrip().startswith(("{", "[", '"')):
+            try:
+                data, rows = _parse_settings(text)
+            except (ValueError, RecursionError):
+                raise ValueError(f"{source}: cannot parse the settings JSON or its connection rows") from None
+            too_short = _collect_settings_needles(data, rows, secrets)
+            if too_short:
+                raise ValueError(f"{source}: credential fields shorter than {MIN_SECRET_LEN} chars: "
+                                 f"{', '.join(sorted(set(too_short)))}")
+            # Preserve the legacy lookup of extra flat values; a name match alone does not make a
+            # short public setting a credential. The strict length check above uses known fields.
             for key, value in data.items():
                 upper = key.upper()
                 if any(tag in upper for tag in ("KEY", "TOKEN", "PASSWORD", "SECRET")):
@@ -236,18 +327,54 @@ def collect_secrets(sources: list[Path]) -> dict[str, str]:
     return secrets
 
 
-def _blank_settings_fields(path: Path) -> int:
+def _inventory(root: Path) -> tuple[list[tuple[Path, int]], list[str]]:
+    """Every entry under ``root`` with its own mode (links not followed), and what stayed hidden."""
+    entries: list[tuple[Path, int]] = []
+    hidden: list[str] = []
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            hidden.append(f"{directory}: cannot be listed")
+            continue
+        for name in names:
+            path = directory / name
+            try:
+                mode = path.lstat().st_mode
+            except OSError:
+                hidden.append(f"{path}: cannot be inspected")
+                continue
+            entries.append((path, mode))
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+    return entries, hidden
+
+
+def _read_embedded_settings(path: Path) -> tuple[dict, list[dict]] | None:
+    """The parsed settings, or None when some value they hold could not be discovered."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
+        return _parse_settings(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _blank_settings_fields(path: Path) -> int:
+    parsed = _read_embedded_settings(path)
+    if parsed is None:
         return 0
-    if not isinstance(data, dict):
-        return 0
+    data, rows = parsed
     blanked = 0
-    for field in (*SECRET_KEYS, *EXTRA_SECRET_FIELDS):
-        if isinstance(data.get(field), str) and data[field]:
-            data[field] = ""
+    rows_changed = False
+    raw = data.get(CONNECTIONS_KEY)
+    for owner, field, _label in _settings_secret_locations(data, rows):
+        if isinstance(owner.get(field), str) and owner[field]:
+            owner[field] = ""
             blanked += 1
+            rows_changed |= owner is not data
+    if rows_changed:
+        data[CONNECTIONS_KEY] = json.dumps(rows, ensure_ascii=False) if isinstance(raw, str) else rows
     if blanked:
         path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -255,19 +382,54 @@ def _blank_settings_fields(path: Path) -> int:
     return blanked
 
 
-def _sweep_file(path: Path, secrets: dict[str, str]) -> tuple[int, list[str]]:
-    """Replace secret values in one file; returns (replacements, binary_hits)."""
+def _sweep_blockers(files: list[Path], secrets: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Unreadable files and binary hits, found while every source of a value is still intact."""
+    unreadable: list[str] = []
+    binary_hits: list[str] = []
+    for path in files:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            unreadable.append(f"{path}: unreadable")
+            continue
+        hits = sorted(name for name, value in secrets.items() if value.encode() in raw)
+        if not hits:
+            continue
+        if path.name not in DIALOGUE_FILES:
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+            else:
+                continue
+        # A readable UTF-8 byte sequence does not make a SQLite file text.
+        binary_hits.append(f"{path}: secret values in a non-text file {hits}")
+    return unreadable, binary_hits
+
+
+def _mark_incomplete(marker: Path) -> None:
+    """Record, on disk before the first rewrite, that this copy is partly scrubbed."""
+    with marker.open("x", encoding="utf-8") as handle:
+        handle.write(f"A secret scrub of this copy did not finish. {FRESH_COPY_ADVICE}\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _sweep_file(path: Path, secrets: dict[str, str]) -> int:
+    """Replace secret values in one text file; the verify pass reports whatever this leaves."""
+    if path.name in DIALOGUE_FILES:
+        return 0  # never rewrite a SQLite member, even if it decodes as UTF-8
     try:
         raw = path.read_bytes()
     except OSError:
-        return 0, []
+        return 0
     hits = [name for name, value in secrets.items() if value.encode() in raw]
     if not hits:
-        return 0, []
+        return 0
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        return 0, hits  # secret inside a non-text file: caller fails hard
+        return 0
     replaced = 0
     # Longest needle first: a value's encoded form can contain the literal one (``\`` inside
     # ``\\``), and replacing the shorter form first would leave a fragment of the longer.
@@ -276,7 +438,67 @@ def _sweep_file(path: Path, secrets: dict[str, str]) -> tuple[int, list[str]]:
         replaced += text.count(value)
         text = text.replace(value, f"<REDACTED:{name}>")
     path.write_text(text, encoding="utf-8")
-    return replaced, []
+    return replaced
+
+
+def packed_dialogue_stores(root: Path, *, entries: list[tuple[Path, int]] | None = None) -> list[str]:
+    """Each ``dialog.sqlite`` under ROOT that may hide a secret from a byte scan, judged on a private copy with its WAL
+    and journal (SQLite never opens the pack's files; the scratch is one store's files at a time), or that cannot be
+    read. The judgement covers what the copy reports, not raw residue: compressed bytes another writer left in the
+    free space or a journal of a store at 2 or 3 that ``dialogue_unpack`` never rewrote are not detected."""
+    if entries is None:
+        entries, hidden = _inventory(root)
+        if hidden:
+            return hidden
+    # Include non-regular entries: a directory or an orphan companion is grounds for refusal.
+    stores: dict[Path, set[Path]] = {}
+    for member, _mode in entries:
+        if member.name in DIALOGUE_FILES:
+            stores.setdefault(member.parent, set()).add(member)
+    found: list[str] = []
+    for folder, members in sorted(stores.items()):
+        path = folder / DIALOGUE_FILES[0]
+        member = path
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                private = Path(work, path.name)
+                for name in DIALOGUE_FILES:
+                    member = folder / name
+                    try:
+                        info = member.lstat()
+                    except FileNotFoundError:
+                        if member == path or member in members:  # not an optional absent companion
+                            raise
+                        continue
+                    if (not stat.S_ISREG(info.st_mode)
+                            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        raise OSError("not a regular file of the pack")
+                    if name.endswith("-shm"):  # verify it is readable, but let SQLite rebuild its own WAL index
+                        with member.open("rb"):
+                            pass
+                    else:
+                        shutil.copyfile(member, Path(work, name))
+                member = path
+                with contextlib.closing(sqlite3.connect(private.as_uri() + "?mode=rw", uri=True)) as conn:
+                    reason = _opaque_rows(conn)
+        except (OSError, sqlite3.Error):
+            found.append(f"{member} (dialogue store unreadable)")
+        else:
+            if reason:
+                found.append(f"{path} ({reason})")
+    return found
+
+
+def _opaque_rows(conn: sqlite3.Connection) -> str:
+    """Why a byte sweep cannot vouch for this store's rows, or ''; a missing table raises (unreadable)."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if not 2 <= version < PACKED_DIALOGUE_VERSION:
+        return f"user_version {version}"
+    if conn.execute("SELECT 1 FROM dialogue WHERE typeof(body)<>'text' LIMIT 1").fetchone():
+        return "a dialogue body that is not text"
+    if conn.execute("SELECT 1 FROM meta WHERE key=?", (UNPACKED_DIALOGUE_KEY,)).fetchone():
+        return "unpacked: its free space and journals may still hold compressed rows"
+    return ""
 
 
 def main() -> int:
@@ -297,7 +519,29 @@ def main() -> int:
     root: Path = args.root
     if not root.is_dir():
         parser.error(f"not a directory: {root}")
-    secrets = collect_secrets(args.sources)
+    # Checked before anything else: no set of sources makes a partly scrubbed copy verifiable.
+    entries, hidden = _inventory(root)
+    unfinished = sorted(path for path, _mode in entries if path.name == INCOMPLETE_MARKER)
+    if unfinished:
+        print("REFUSING TO SCRUB: an earlier run did not finish and may have removed values that "
+              "a new run can no longer look for:", file=sys.stderr)
+        for marker in unfinished:
+            print(f"  {marker}", file=sys.stderr)
+        print(f"  (nothing was modified. {FRESH_COPY_ADVICE})", file=sys.stderr)
+        return 2
+    if hidden:
+        print("REFUSING TO SCRUB: parts of --root cannot be swept or verified:", file=sys.stderr)
+        for line in sorted(hidden):
+            print(f"  {line}", file=sys.stderr)
+        print(f"  (nothing was modified. {SOURCE_ADVICE})", file=sys.stderr)
+        return 2
+    try:
+        secrets = collect_secrets(args.sources)
+    except ValueError as exc:
+        print(f"REFUSING TO SCRUB: {exc}", file=sys.stderr)
+        print("  (nothing was modified. Supply an intact source and include every credential's "
+              "value. Do not omit a source to get a clean result.)", file=sys.stderr)
+        return 2
     env_secrets, refusals = collect_env_passthrough(args.env_passthrough or [])
     if refusals:
         # Fail closed BEFORE touching a single file: a partially swept tree that then gets
@@ -310,16 +554,7 @@ def main() -> int:
               "that occurrence by hand and re-run to verify.)", file=sys.stderr)
         return 2
     for name, value in env_secrets.items():
-        key, suffix = name, 2
-        while key in secrets and secrets[key] != value:
-            key, suffix = f"{name}#{suffix}", suffix + 1
-        secrets[key] = value
-    if not secrets:
-        parser.error("no secret values collected from --secrets-from sources")
-    # Sweep AND verify against every form a JSON writer can have persisted the value in.
-    # Both passes must use the same expanded set: a verify narrower than the sweep would
-    # certify a tree it never fully inspected.
-    needles = expand_encoded_forms(secrets)
+        _keep_needle(secrets, name, value)
 
     # A symlink anywhere under --root breaks BOTH halves of this tool's promise, so it is
     # refused before a single byte is written — the same fail-closed discipline as the
@@ -330,14 +565,14 @@ def main() -> int:
     #     settings.json would have its real keys replaced with <REDACTED:...> by the very
     #     tool meant to protect them. `cp -a` preserves symlinks, so the procedural "run
     #     this on a COPY" rule does not save you.
-    #   * a DIRECTORY symlink is not traversed by rglob at all, yet the verify pass then
+    #   * a DIRECTORY symlink is not traversed by the inventory at all, yet the verify pass then
     #     prints verify_leftovers=0 and exits 0 — an affirmative certification of content
     #     the tool never read, for a tree that is about to be uploaded publicly. Silent
     #     non-coverage reported as cleanliness is the one failure this tool must not have.
     #
     # Refusing is right rather than resolving-and-continuing: under --root a symlink is
     # either an accident or an escape, and the operator must decide which.
-    symlinks = sorted(p for p in root.rglob("*") if p.is_symlink())
+    symlinks = sorted(path for path, mode in entries if stat.S_ISLNK(mode))
     if symlinks:
         print("REFUSING TO SCRUB: symlinks under --root cannot be swept or verified "
               "safely:", file=sys.stderr)
@@ -353,26 +588,64 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
-    files = [p for p in root.rglob("*") if p.is_file()]
-
-    blanked_fields = 0
-    for path in files:
-        if path.name == "settings.json" and "ouroboros-data" in path.parts:
-            blanked_fields += _blank_settings_fields(path)
-
-    replacements = 0
-    binary_failures: list[str] = []
-    for path in files:
-        count, binary_hits = _sweep_file(path, needles)
-        replacements += count
-        if binary_hits:
-            binary_failures.append(f"{path}: {sorted(set(binary_hits))}")
-
-    if binary_failures:
-        print("SECRET VALUES IN NON-TEXT FILES (fix manually):", file=sys.stderr)
-        for line in binary_failures:
+    # A compressed row is the same silent non-coverage: the sweep cannot rewrite it and the
+    # verify pass cannot see into it, so such a store is refused before a byte is written.
+    packed = packed_dialogue_stores(root, entries=entries)
+    if packed:
+        print("REFUSING TO SCRUB: dialogue stores whose rows a byte sweep cannot read:", file=sys.stderr)
+        for line in packed:
             print(f"  {line}", file=sys.stderr)
+        print("  (nothing was modified. Omit each such store with its -wal, -journal and -shm files.)",
+              file=sys.stderr)
         return 2
+
+    files = sorted(path for path, mode in entries if stat.S_ISREG(mode))
+    embedded = [p for p in files if p.name == "settings.json" and "ouroboros-data" in p.parts]
+    too_short = set()
+    undiscovered = []
+    for path in embedded:
+        if (parsed := _read_embedded_settings(path)) is None:
+            undiscovered.append(path)
+        else:
+            data, rows = parsed
+            too_short.update(_collect_settings_needles(data, rows, secrets))
+    if undiscovered:
+        print("REFUSING TO SCRUB: embedded settings whose values cannot be discovered (unreadable, "
+              "not UTF-8 or not a JSON settings object):", file=sys.stderr)
+        for path in undiscovered:
+            print(f"  {path}", file=sys.stderr)
+        print(f"  (nothing was modified. {SOURCE_ADVICE})", file=sys.stderr)
+        return 2
+    if too_short:
+        print(f"REFUSING TO SCRUB: embedded credential fields shorter than {MIN_SECRET_LEN} chars: "
+              f"{', '.join(sorted(too_short))}", file=sys.stderr)
+        print("  (nothing was modified. A value this short cannot be swept or verified without "
+              "rewriting unrelated text, so blanking only the field would leave its echoed copies "
+              "unchecked. On the submission copy, remove the field and every copy of its value, or "
+              "regenerate the job without that credential, then re-run; the new run cannot look for "
+              "the removed value.)", file=sys.stderr)
+        return 2
+    if not secrets:
+        parser.error("no secret values collected from sources or embedded settings")
+    # Sweep AND verify against the same literals and JSON-encoded forms.
+    needles = expand_encoded_forms(secrets)
+    unreadable, binary_hits = _sweep_blockers(files, needles)
+    if unreadable or binary_hits:
+        print("REFUSING TO SCRUB: files that cannot be swept or verified:", file=sys.stderr)
+        for line in unreadable:
+            print(f"  {line}", file=sys.stderr)
+        if binary_hits:
+            print("SECRET VALUES IN NON-TEXT FILES (fix manually):", file=sys.stderr)
+            for line in binary_hits:
+                print(f"  {line}", file=sys.stderr)
+        print(f"  (nothing was modified. {SOURCE_ADVICE} A secret in a non-text file has to be "
+              "redacted inside that file.)", file=sys.stderr)
+        return 2
+
+    marker = root / INCOMPLETE_MARKER
+    _mark_incomplete(marker)
+    blanked_fields = sum(_blank_settings_fields(path) for path in embedded)
+    replacements = sum(_sweep_file(path, needles) for path in files)
 
     # Independent verify pass: re-read everything, zero tolerance.
     leftovers = 0
@@ -380,11 +653,17 @@ def main() -> int:
         try:
             raw = path.read_bytes()
         except OSError:
+            leftovers += 1
+            print(f"UNVERIFIED {path}: unreadable", file=sys.stderr)
             continue
         for name, value in needles.items():
             if value.encode() in raw:
                 leftovers += 1
                 print(f"LEFTOVER {name} in {path}", file=sys.stderr)
+    if leftovers:
+        print(FRESH_COPY_ADVICE, file=sys.stderr)
+    else:
+        marker.unlink()
     print(
         f"secrets={len(secrets)} env_passthrough_needles={len(env_secrets)} "
         f"needles_with_encoded_forms={len(needles)} files={len(files)} "

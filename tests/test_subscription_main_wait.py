@@ -12,7 +12,7 @@ import pytest
 from ouroboros import loop, model_wait, usage_accounting as ua
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
 from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
-from ouroboros.llm_claudexor import cache_key_for_model
+from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, cache_key_for_model
 from ouroboros.loop_model_call import _reprepare_waiting_main
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.send_clock import CLOCK_NOTE_PREFIX
@@ -101,6 +101,38 @@ def test_quota_auto_wait_rejoins_same_round_then_repairs_changed_account(main_ca
     assert [row["state"] for row in ledger(ctx.drive_root)].count("settled") == 1
 
 
+def linked_rows(ctx, tool_ctx=None):
+    """Two invented rows of a linked conversation (``held_note_relay``) appended to ``ctx``'s acting list, their
+    record on the work's context (``tool_ctx``, else the round's own): one an accepted request carried (KEPT_WORDS),
+    one staged since (PENDING_WORDS), whose links this work cannot read now (no note of it links that conversation).
+    Returns the pending row."""
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY, bound_host_row
+    from ouroboros.held_note_sources import SOURCE_HEADER, SOURCE_ROWS_KIND, linked_by, source_header
+
+    link = linked_by({"name": "conversation:chat/T/C", "links": [("team-page", "room:1", 3)]})
+    kept, pending = (bound_host_row(SOURCE_ROWS_KIND, f"{SOURCE_HEADER}\n{source_header(7, seq, seq, link)}\n{words}")
+                     for seq, words in ((4, "KEPT_WORDS: carried by an accepted request."), (5, "PENDING_WORDS: staged since.")))
+    ctx.messages.extend([kept, pending])
+    (tool_ctx or ctx.tools._ctx)._held_note_relay = {"shown": ["conversation:chat/T/C"],
+                                                     "rows": {kept[HOST_TEXT_SHA_KEY]: {"credited": True}}}
+    return pending
+
+
+def test_the_send_after_a_quota_wait_holds_only_the_linked_rows_heard_after_it(main_call, monkeypatch):
+    """The send after an in-call wait carries the linked row an accepted request carried and not the pending one
+    whose links cannot be read now (``linked_rows``); the send before the wait held both."""
+    ctx, gateway, _controller, _events, _decide, _observations = main_call
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS="")  # no configured route: the wait is in place
+    pending = linked_rows(ctx)
+    gateway.results = [_failed("subscription_window_exhausted"), result()]
+    gateway.dispatch = ["not_started", "response_received"]
+    answer, _cost, _mode = _dispatch(ctx)
+    assert answer and len(gateway.uploads) == 2
+    before, after = (json.dumps(upload[0]["messages"], ensure_ascii=False) for upload in gateway.uploads)
+    assert "KEPT_WORDS" in before and "PENDING_WORDS" in before
+    assert "KEPT_WORDS" in after and "PENDING_WORDS" not in after and pending not in ctx.messages
+
+
 @pytest.mark.parametrize("image_mode", ["off", "caption"])
 def test_wait_reprepares_vision_from_canonical_images(main_call, monkeypatch, image_mode):
     from ouroboros import vision_routing
@@ -139,7 +171,7 @@ def test_main_authored_checkpoint_after_a_real_projected_image_wait(main_call, m
     from ouroboros import vision_routing
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.tools.registry import ToolRegistry
-    from tests.test_main_authored_context import call
+    from tests._main_loop import call
 
     ctx, gateway, controller, events, _decide, _observations = main_call
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "max")
@@ -185,7 +217,8 @@ def test_reprepare_selected_vision_route_preserves_source_and_accounts_caption(m
     from ouroboros import vision_routing
     from ouroboros.loop_llm_call import _prepare_main_messages
     from ouroboros.llm_attempt import single_physical_send, single_physical_send_active, track_physical_attempts
-    from ouroboros.transport_custody import physical_attempt_tracker
+    from ouroboros.transport_custody import (note_standard_retry_answer, physical_attempt_tracker, standard_retry_attempt,
+                                             standard_retry_sink)
 
     ctx, _gateway, _controller, _events, _decide, _observations = main_call
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}}
@@ -193,11 +226,15 @@ def test_reprepare_selected_vision_route_preserves_source_and_accounts_caption(m
     monkeypatch.setattr(vision_routing, "get_image_input_mode", lambda: "auto")
     monkeypatch.setattr(vision_routing, "supports_vision", lambda model, **kw: (model == MODEL) == inline_first)
     monkeypatch.setattr(vision_routing, "resolve_vision_caption_model", lambda *a, **kw: "fixture/vision")
-    captions = []
+    captions, marked = [], []
     def caption(*args, **kwargs):
         assert ua.current_physical_attempt_context() is None
-        captions.append((single_physical_send_active(), physical_attempt_tracker()))
+        captions.append((single_physical_send_active(), physical_attempt_tracker(), standard_retry_attempt()))
+        note_standard_retry_answer()  # an answered Standard retry of the caption's own: never Main's mark
         return "A complete caption", {"prompt_tokens": 2, "completion_tokens": 3, "cost": 0.01}
+    def solve_mark():  # Main's solve-send sink, as ``llm_observability.solve_send_mark`` binds it
+        marked.append(1)
+    solve_mark.task_attempt = 1
     monkeypatch.setattr(ctx.llm, "vision_query", caption)
     sent = _prepare_main_messages(ctx.messages, model=MODEL, model_role="main", model_account_override=None,
         llm=ctx.llm, accumulated_usage=ctx.accumulated_usage, drive_root=ctx.drive_root,
@@ -205,14 +242,17 @@ def test_reprepare_selected_vision_route_preserves_source_and_accounts_caption(m
     assert (sent[-1]["content"] == [image]) is inline_first
     physical = loop._physical_context_for_fit(loop._measure_round_main_fit(ctx, automatic_pass_used=False))
     tracker = object()  # no Main send happens in this probe; only its scope is read
-    with ua.bind_physical_attempt_context(physical), single_physical_send(lambda _reservation: None), track_physical_attempts(tracker):
+    with (ua.bind_physical_attempt_context(physical), single_physical_send(lambda _reservation: None),
+          track_physical_attempts(tracker), standard_retry_sink(solve_mark)):
         prepared = _reprepare_waiting_main(ctx, {"messages": sent, "model": "openai::vision-route",
                                                 "model_role": "main", "tools": []})
-        assert single_physical_send_active() and physical_attempt_tracker() is tracker  # Main's scopes resume after helper preparation
+        # Main's scopes resume after helper preparation, its Standard retry sink too
+        assert single_physical_send_active() and physical_attempt_tracker() is tracker and standard_retry_attempt() == 1
     prepared_source = _without_context_facts(prepared.kwargs["messages"])
     assert (prepared_source[-1]["content"] == [image]) is not inline_first
     assert "image caption" in str(prepared_source[-1]["content"] if inline_first else sent[-1]["content"])
-    assert _without_context_facts(ctx.messages)[-1]["content"] == [image] and captions == [(False, None)]
+    assert _without_context_facts(ctx.messages)[-1]["content"] == [image] and captions == [(False, None, None)]
+    assert marked == []
     assert ctx.accumulated_usage["cost"] == 0.01
 
 
@@ -305,7 +345,12 @@ def test_processing_repair_does_not_authorize_native_source_reset(main_call, mon
 def test_manual_switch_updates_only_waiting_role_and_continues_current_main_call(
     main_call, monkeypatch, destination, use_local, pin,
 ):
+    from supervisor.active_activity import TurnExecution, dispatch_basis
+    from supervisor.log_addressing import TurnEventQueue
+
     ctx, gateway, controller, events, decide, _observations = main_call
+    execution = TurnExecution(chat_id=1, task_id="task-one", owner_turn=True)
+    ctx.event_queue = TurnEventQueue(events, "task-one", 1, on_frame=execution.observe)
     saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS="")  # the wait is in place
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "light": "light-account"}))
     gateway.results = [_failed("subscription_window_exhausted"), result(route=ROUTE_B), result(route=ROUTE_B)]
@@ -316,6 +361,7 @@ def test_manual_switch_updates_only_waiting_role_and_continues_current_main_call
     decisions = []
 
     def catalog(*_args, **_kwargs):
+        assert not any("direct_turn" in event for event in events.queue), "the quota refusal or prepare frame proves no send"
         wait = next(event for event in reversed(list(events.queue)) if event.get("type") == "task_model_wait")
         response = decide({"request_id": "switch-once", "decision_id": f"model_wait:task-one:{wait['wait_id']}",
                            "revision": wait["revision"], "action": "switch", "model": destination,
@@ -346,6 +392,12 @@ def test_manual_switch_updates_only_waiting_role_and_continues_current_main_call
     monkeypatch.setattr(ctx.llm, "_chat_remote", remote_call)
     monkeypatch.setattr(ctx.llm, "_chat_local", lambda messages, tools, *_args, **_kwargs: direct(messages, destination, tools))
     answer, cost, _mode = _dispatch(ctx)
+    [first_answer] = [event for event in events.queue if "direct_turn" in event]
+    assert first_answer["phase"] == ("observed" if destination == MODEL else "finished")
+    receipt = first_answer["direct_turn"]
+    assert receipt["dispatch"] == dispatch_basis(first_answer["phase"], first_answer) == "response_only"
+    assert receipt["execution_id"] == execution.execution_id and "observed_at" in receipt
+    assert not {"dispatched_at", "handler_wait_sec", "owner_wait_sec"}.intersection(receipt)
     assert answer and len(decisions) == 1 and decisions[0]["saved"] is False
     assert ctx.active_model == destination and ctx.active_use_local is use_local
     assert controller.overrides == {"main": {"model": destination, "use_local": use_local, "model_account_override": pin}}
@@ -396,9 +448,66 @@ def test_native_repair_without_main_callback_refuses_stale_physical_fit(setup):
         measurement_basis="cold_estimate", round_id="round-one", target_total_tokens=None,
         capacity_total_tokens=900_000, context_target_miss=False, automatic_pass_used=False)
     with ua.bind_physical_attempt_context(physical):
-        with pytest.raises(model_wait.ModelWaitInterrupted, match="model_wait_reprepare_required"):
+        with pytest.raises(ClaudexorModelNotDispatched) as raised:
             client.chat([result()["message"]], MODEL, model_role="main")
+    assert raised.value.code == "invalid_continuation" and raised.value.operation_id == "op-0"
     assert len(gateway.accepted_operations) == 1
+
+
+@pytest.mark.parametrize("dispatch", ["response_received", "not_started", "unknown"])
+def test_reading_child_finishes_at_round_limit_without_redialing_an_unprepared_send(main_call, monkeypatch, tmp_path, dispatch):
+    """Wrap-up binds a physical fit, outside the ordinary round's reprepare scope."""
+    from ouroboros.tools.registry import ToolRegistry
+    from tests._main_loop import call
+
+    ctx, gateway, controller, events, _, _ = main_call
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("MCP_ENABLED", "false")
+    repo = tmp_path / "reader"
+    repo.mkdir()
+    (repo / "source.txt").write_text("A complete synthetic observation.\n", encoding="utf-8")
+    registry = ToolRegistry(repo_dir=repo, drive_root=ctx.drive_root)
+    registry._ctx.context_fit_plan = replace(ctx.context_fit_plan, model_role="subagent:reader")
+    registry._ctx.task_model_override = MODEL
+    registry._ctx.exact_model_route = True
+    registry._ctx._configured_subagent_route_kind = "api_model"
+    controller.tool_context = registry._ctx
+    # Observe the real controller's refusal, without changing the role binding.
+    reprepare, refusals = controller.reprepare, []
+
+    def observe_reprepare(role, values):
+        try:
+            return reprepare(role, values)
+        except model_wait.ModelWaitInterrupted as error:
+            refusals.append((role, error.control_reason, ua.current_physical_attempt_context() is not None))
+            raise
+
+    monkeypatch.setattr(controller, "reprepare", observe_reprepare)
+    first = {**result(), "message": call("read_file", {"path": "source.txt"}, "read")}
+    last = ({**result(), "message": {"role": "assistant", "content": "The observation was read."}}
+            if dispatch == "response_received" else _failed("auth_changed"))
+    gateway.results, gateway.dispatch = [first, last], ["response_received", dispatch]
+
+    answer, usage, trace = loop.run_llm_loop(
+        messages=list(ctx.context_fit_plan.messages_for("max")), tools=registry,
+        llm=ctx.llm, drive_logs=ctx.drive_logs, drive_root=ctx.drive_root,
+        incoming_messages=queue.Queue(), emit_progress=lambda *_a, **_k: None,
+        event_queue=events, task_id="task-one")
+
+    assert len(gateway.uploads) == len(gateway.creates) == 2
+    [read] = [m for m in gateway.uploads[-1][0]["messages"] if m.get("tool_call_id") == "read"]
+    assert "A complete synthetic observation." in read["content"]
+    assert refusals == ([("subagent:reader", "model_wait_reprepare_required", True)] if dispatch == "not_started" else [])
+    assert usage["reason_code"] == "round_limit"
+    assert trace["forced_finalization"]["reason_code"] == "round_limit"
+    if dispatch == "response_received":
+        assert answer == "The observation was read."
+        assert ledger(ctx.drive_root)[-1]["state"] == "settled"
+    else:
+        assert "MAX_ROUNDS (1)" in answer
+        assert usage["_last_llm_error_kind"] == ("bad_request" if dispatch == "not_started" else "provider_outcome_unknown")
+        assert ledger(ctx.drive_root)[-1]["state"] == ("released" if dispatch == "not_started" else "unresolved")
 
 
 def test_unknown_main_outcome_never_retries_or_waits_for_quota(main_call):
@@ -419,8 +528,6 @@ def test_original_fallback_ordinal_keeps_account_after_filters(tmp_path, monkeyp
     seen = []
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda _plan, *_args, **kwargs: (seen.append(kwargs["model_role"]) or _plan, "max"))
     monkeypatch.setattr(loop, "_call_round_model", lambda call: (None, 0, "max"))
-    from ouroboros import fallback_cooldown
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     loop._run_cross_model_fallback_chain(
         llm=ctx.llm, ctx=ctx.tools._ctx, tools=ctx.tools, messages=ctx.messages,
         active_model=ctx.active_model, active_use_local=False, tool_schemas=[], active_effort="medium",
@@ -442,8 +549,8 @@ def test_same_round_delivery_uses_the_route_changed_inside_model_call(tmp_path, 
         call.active_model, call.active_use_local = "local-destination", True
         return {"role": "assistant", "content": "finished"}, 0, "max"
 
-    def final(_content, limit, trace, tools, *_args, explicit_candidate=False, resume_candidate=False):
-        assert not explicit_candidate and not resume_candidate  # This fixture's first ordinary reply stays plain.
+    def final(_content, limit, trace, tools, *_args, explicit_candidate=False, resume_candidate=False, kept_candidate=False):
+        assert not (explicit_candidate or resume_candidate or kept_candidate)  # This fixture's first ordinary reply stays plain.
         assert limit.active_model == tools._ctx.active_model == "local-destination"
         assert limit.active_use_local is tools._ctx.active_use_local is True
         return "finished", limit.accumulated_usage, trace
@@ -549,10 +656,12 @@ def _run_loop(tmp_path, monkeypatch, rounds, registry=None):
         # they must never be read as the start of a new transport turn (P5).
         messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nkeep going"})
 
+    def ordinary_reply(_content, limit, trace, *_args, explicit_candidate=False, resume_candidate=False, kept_candidate=False):
+        assert not (explicit_candidate or resume_candidate or kept_candidate)
+        return "finished", limit.accumulated_usage, trace
+
     monkeypatch.setattr(loop, "_call_round_model", call_round)
-    monkeypatch.setattr(loop, "_no_tool_final_answer",
-                        lambda _content, limit, trace, *_args, explicit_candidate=False, resume_candidate=False:
-                        ("finished", limit.accumulated_usage, trace))
+    monkeypatch.setattr(loop, "_no_tool_final_answer", ordinary_reply)
     monkeypatch.setattr(loop, "handle_tool_calls", tools_then_steering)
     registry = registry if registry is not None else ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     loop.run_llm_loop(
@@ -647,8 +756,8 @@ def test_live_owner_wait_reprojects_affinity(main_call, monkeypatch, destination
 
     reprepare = loop_model_call._reprepare_waiting_main
 
-    def observed_reprepare(call, values, *carried):
-        answer = reprepare(call, values, *carried)
+    def observed_reprepare(call, values, *carried, **options):  # the seam passes ``hint=`` by keyword
+        answer = reprepare(call, values, *carried, **options)
         prepared.append(
             {
                 "model": answer.kwargs["model"],

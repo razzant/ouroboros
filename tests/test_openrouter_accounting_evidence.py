@@ -227,6 +227,7 @@ def test_r3_non_json_http_failure_retains_actual_text_without_inventing_price(ro
     response.status_code = 502
     response.encoding = "utf-8"
     response._content = "synthetic gateway body: upstream unavailable".encode()
+    response._content_consumed = True  # Already buffered by the caller. Evidence must not read a live socket.
     with pytest.raises(requests.HTTPError):
         ua.execute_physical_attempt(ua.AttemptRequest(model="synthetic", provider="anthropic",
             drive_root=root, task_id="child", root_task_id="parent"), response.raise_for_status)

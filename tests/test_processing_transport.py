@@ -9,71 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import config, model_wait, pricing, usage_accounting as ua
+from ouroboros import model_wait, pricing, usage_accounting as ua
 from ouroboros.llm import LLMClient
 from ouroboros.llm_attempt import apply_processing_preference, processing_contract_headers
+from tests._api_provider_testing import transport as transport  # the API provider double these tests request
 from tests._usage_store_testing import ledger_rows
-
-
-@pytest.fixture
-def transport(tmp_path, monkeypatch):
-    root = tmp_path / "data"
-    root.mkdir()
-    monkeypatch.setattr(config, "DATA_DIR", root)
-    monkeypatch.setattr(config, "SETTINGS_PATH", root / "settings.json")
-    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
-    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "")
-    monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", "{}")
-    monkeypatch.setenv("TOTAL_BUDGET", "100")
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setattr(pricing, "estimate_cost_optional", lambda *a, **kw: None)
-    monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **kw: None)
-    monkeypatch.setattr("ouroboros.llm.transport_no_proxy", lambda: False)  # the spawner's transport policy fact
-    monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", True)
-    monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_CACHE", {})
-    monkeypatch.setattr(LLMClient, "_get_supported_parameters", lambda *a: None)
-    sent = []
-
-    class Response:
-        status_code = 200
-
-        def __init__(self, candidate):
-            self.candidate = candidate
-
-        def model_dump(self):
-            if "speed" in self.candidate:
-                return self.json()
-            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 1, "cost": 0},
-                    "service_tier": self.candidate.get("service_tier")}
-
-        def json(self):
-            return {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
-                    "usage": {"input_tokens": 10, "output_tokens": 1,
-                              "speed": self.candidate.get("speed")}}
-
-    def create(**candidate):
-        sent.append(copy.deepcopy(candidate))
-        return Response(candidate)
-
-    async def create_async(**candidate):
-        return create(**candidate)
-
-    client = LLMClient(api_key="test-key")
-    monkeypatch.setattr(client, "_get_remote_client", lambda target: SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda target: SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create_async))))
-
-    def post(url, *, headers, json, **kwargs):
-        sent.append({"payload": copy.deepcopy(json), "headers": copy.deepcopy(headers)})
-        return Response(json)
-
-    monkeypatch.setattr("requests.post", post)
-    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="processing", root_task_id="processing")):
-        yield root, client, sent
 
 
 @pytest.mark.parametrize("status", [307, 308])
@@ -730,7 +670,13 @@ def test_openrouter_ultrafast_retries_only_a_clean_refusal_at_standard(transport
     assert [p["service_tier"] for p in sent] == ["ultrafast", "default"]
     first_payload, second_payload = sent
     assert first_payload["max_tokens"] == 123
-    assert second_payload == {**first_payload, "service_tier": "default"}
+    first_extra = dict(first_payload.get("extra_body") or {})
+    second_extra = dict(second_payload.get("extra_body") or {})
+    assert first_extra.get("session_id") and second_extra.get("session_id")
+    assert second_extra["session_id"] != first_extra["session_id"]  # P2: Standard retry re-partitions sticky session_id
+    assert {**second_payload, "extra_body": {**second_extra, "session_id": first_extra["session_id"]}} == {
+        **first_payload, "service_tier": "default",
+    }
     first, second = ledger_rows(root)
     assert (first["state"], first["settle_reason"]) == ("settled", "processing_not_started")
     if evidence in {"sdk_zero", "returned_zero"}:
@@ -1023,6 +969,94 @@ def test_anthropic_fast_rate_refusal_settles_then_sends_standard(transport, monk
     assert rows[0]["settle_reason"] == "processing_not_started"
 
 
+@pytest.mark.parametrize(("provider", "terminal"), [("anthropic", False), ("openrouter", False), ("openrouter", True)])
+def test_output_reduction_keeps_retry_and_terminal_cleanup(transport, monkeypatch, provider, terminal):
+    import httpx
+    import requests
+    from openai import APIStatusError
+    from ouroboros.capability_evidence import utc_now_iso
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import recipient_scope
+    from ouroboros.response_limits import ResponseLimit
+
+    root, client, sent = transport
+    model = f"{provider}::test-model"
+    scope = recipient_scope(client._resolve_remote_target(model))
+    at = utc_now_iso()
+    total = WindowLimit(1_048_576, "total", "provider_metadata", at)
+    record = WindowRecord(scope, total=total, reserve=65_536)
+    ctx = ua.PhysicalAttemptContext("owner_max", "max", "fresh_route_usage", scope, "round", None,
+        total.tokens, False, False, measurement_density=1.0, window_observation_fp=scope, window_record=record)
+    monkeypatch.setattr("ouroboros.response_limits.response_limit_for_target",
+                        lambda *a, **kw: ResponseLimit(524_288, "confirmed", "owner_ack", at, route_fp=scope))
+    upper = {"type": "invalid_request_error", "message": "max_tokens is too large: 524288. This model "
+             "supports at most 131072 completion tokens, whereas you provided 524288."}
+    if provider == "anthropic":
+        success = requests.post
+
+        def post(url, **kwargs):
+            if len(sent) == 2:
+                return success(url, **kwargs)
+            sent.append({"payload": copy.deepcopy(kwargs["json"]), "headers": kwargs["headers"]})
+            status, error = (400, upper) if len(sent) == 1 else (429, {"type": "rate_limit_error", "message": "Fast rate limit"})
+            response = requests.Response()
+            response.status_code, response.reason, response.url = status, "Rejected", url
+            response._content, response._content_consumed = json.dumps({"error": error}).encode(), True
+            return response
+
+        monkeypatch.setattr("requests.post", post)
+    else:
+        success = client._get_remote_client({}).chat.completions.create
+
+        def create(**candidate):
+            if len(sent) == 2:
+                assert not terminal, "a second output refusal cannot authorize another reduction"
+                return success(**candidate)
+            sent.append(copy.deepcopy(candidate))
+            if terminal and len(sent) == 1:
+                # The DeepSeek payload builder can stage this same note before the generic ladder.
+                from ouroboros.llm_openai_compatible import _stage_effort_clamp_disclosure
+
+                _stage_effort_clamp_disclosure("medium", "high", "deepseek-v4-flash")
+            status, error = ((400, {"code": 400, "message": "Provider returned error", "metadata": {
+                "provider_name": "upstream", "raw": json.dumps({"error": upper})}}) if len(sent) == 1 else
+                (400, {**upper, "message": "Invalid max_tokens value, the valid range of max_tokens is [1, 70000]"}) if terminal else
+                (429, {"code": "resource_unavailable", "message": "Flex capacity"}))
+            response = httpx.Response(status, json={"error": error}, request=httpx.Request("POST", "https://provider.invalid"))
+            raise APIStatusError("pre-output refusal", response=response, body=error)
+
+        monkeypatch.setattr(client, "_get_remote_client", lambda _: SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
+
+    chosen = "fast" if provider == "anthropic" else "economy"
+    messages = [{"role": "user", "content": "unchanged input"}]
+
+    def call():
+        with ua.bind_physical_attempt_context(ctx):
+            return client.chat(messages, model, processing_preference=chosen, max_tokens=524_288, reasoning_effort="high")
+
+    if terminal:
+        with pytest.raises(APIStatusError) as caught:
+            call()
+        assert [candidate["max_tokens"] for candidate in sent] == [524_288, 131_072]
+        assert caught.value.physical_attempt_capture.max_completion_tokens == 131_072
+        message, usage = client.chat(messages, "anthropic::backup", max_tokens=65_536)
+        assert message["content"] == "ok" and "reasoning_effort_clamped" not in usage
+        return
+    message, _usage = call()
+    assert message["content"] == "ok"
+    tier = "speed" if provider == "anthropic" else "service_tier"
+    fast, standard = ("fast", "standard") if provider == "anthropic" else ("flex", "default")
+    candidates = [row.get("payload", row) for row in sent]
+    assert [(candidate["max_tokens"], candidate[tier]) for candidate in candidates] == [
+        (524_288, fast), (131_072, fast), (131_072, standard)]
+    assert candidates[0]["messages"] == candidates[1]["messages"] == candidates[2]["messages"]
+    rows = ledger_rows(root)
+    assert len({row["attempt_id"] for row in rows}) == 3
+    assert rows[0]["state"] == "unresolved" and rows[0].get("cost_usd") is None
+    assert rows[1]["settle_reason"] == "processing_not_started"
+
+
 def _known_sibling_charge_before_the_retry(monkeypatch, root, task_id, first_mode):
     """Price the first mode at $0.01; before the standard retry is priced, a sibling's
     $0.02 lands at a final price: the tree's KNOWN spend reaches the $0.02 cap (#1487)."""
@@ -1220,10 +1254,11 @@ def test_chat_estimates_tokens_only_when_they_cover_the_call(transport, monkeypa
 
 
 def test_plain_chat_can_still_reask_a_router_verdict(transport, monkeypatch):
+    from tests._openrouter_wire import http_error
+
     root, client, sent = transport
-    error = RuntimeError("router verdict")
-    error.status_code = 502
-    error.openrouter_metadata = {"attempts": [{"provider": "upstream", "status": 504}]}
+    error = http_error(502, {"error": {"code": 502, "message": "router verdict"},
+                             "openrouter_metadata": {"attempts": [{"provider": "upstream", "status": 504}]}})
 
     def create(**candidate):
         sent.append(candidate)
@@ -1330,3 +1365,64 @@ def test_second_key_without_an_echo_has_its_own_unknown_receipt(transport, monke
     assert receipts[1]["observedNative"] == []
     assert [row["provider_receipt_binding"]["credential_sha256"] for row in rows] == [
         hashlib.sha256(key.encode()).hexdigest() for key in keys]
+
+
+@pytest.mark.parametrize("lane", ["chat", "responses", "generation_conflict"])
+def test_raised_reply_preserves_cache_repair_but_not_a_conflicting_receipt(transport, monkeypatch, lane):
+    import httpx
+    from openai import APIStatusError
+    from ouroboros.capability_evidence import utc_now_iso
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import recipient_scope
+    from ouroboros.response_limits import ResponseLimit
+
+    root, client, posts = transport
+    provider = {"chat": "openai-compatible", "responses": "openai", "generation_conflict": "openrouter"}[lane]
+    base = "https://openrouter.ai/api/v1" if lane == "generation_conflict" else "https://provider.invalid/v1"
+    surface = "responses" if lane == "responses" else "chat.completions"
+    target = {"provider": provider, "resolved_model": "fixture", "usage_model": f"{provider}/fixture",
+              "base_url": base, "api_surface": surface, "api_key": "test-key"}
+    scope, at = recipient_scope(target), utc_now_iso()
+    total = WindowLimit(1_048_576, "total", "provider_metadata", at)
+    ctx = ua.PhysicalAttemptContext("owner_max", "max", "fresh_route_usage", scope, "round", None,
+        total.tokens, False, False, measurement_density=1.0, window_observation_fp=scope,
+        window_record=WindowRecord(scope, total=total, reserve=65_536))
+    monkeypatch.setattr("ouroboros.response_limits.response_limit_for_target",
+                        lambda *a, **kw: ResponseLimit(524_288, "confirmed", "owner_ack", at, route_fp=scope))
+    field = "max_output_tokens" if lane == "responses" else "max_tokens"
+    frame = {"role": "user", "content": "unchanged input"}
+    body = {"model": "fixture", field: 524_288, **(
+        {"input": [frame], "reasoning": {"effort": "high"}, "prompt_cache_key": "original-key"} if lane == "responses"
+        else {"messages": [frame], "extra_body": {"cache": {"no-cache": True}}} if lane == "chat"
+        else {"messages": [frame]})}
+    accepted = SimpleNamespace(model_dump=lambda: {"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+    def create(**candidate):
+        posts.append(copy.deepcopy(candidate))
+        if len(posts) == 3:
+            return accepted
+        request = httpx.Request("POST", base + ("/responses" if lane == "responses" else "/chat/completions"))
+        text = (f"Invalid {field} value, the valid range of {field} is [1, 393216]" if len(posts) == 1
+                else "Unsupported parameter: prompt_cache_key" if lane == "responses" else "Unknown parameter: cache")
+        error = {"type": "invalid_request_error", "message": text}
+        wire = {"error": error}
+        headers = {}
+        if lane == "generation_conflict":
+            wire["id"], headers["X-Generation-Id"] = "gen-body", "gen-header"
+        response = httpx.Response(400, json=wire, headers=headers, request=request)
+        raise APIStatusError(text, response=response, body=error)
+
+    with ua.bind_physical_attempt_context(ctx):
+        if lane == "generation_conflict":
+            with pytest.raises(APIStatusError) as refused:
+                client._create_chat_completion_with_retries(create, body, target)
+            assert refused.value.http_generation_conflict and len(posts) == 1
+            row, = ledger_rows(root)
+            assert row["provider_receipt_binding"]["conflict"] == {"observed_generation_id": "gen-body"}
+            return
+        assert client._create_chat_completion_with_retries(create, body, target) is accepted
+    assert [post[field] for post in posts] == [524_288, 131_072, 131_072]
+    assert posts[1] == {**posts[0], field: 131_072} and body[field] == 524_288
+    assert posts[2] == {key: value for key, value in posts[1].items()
+                        if key != ("prompt_cache_key" if lane == "responses" else "extra_body")}
+    assert len(ledger_rows(root)) == 3

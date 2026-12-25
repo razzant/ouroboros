@@ -752,9 +752,13 @@ def _refused_after_catchup(host_world, gemini, monkeypatch, tail_chars, witness=
         candidate = fit.session_candidate
 
         def witnessed(view, factory, options, *, observation_fp=None):
+            from ouroboros.density_identity import realtime_scope
+
+            tokenizer = realtime_scope(view.turn.route, view.turn.native_model)
             ce.record_token_density(view.ctx.drive_root, normalize_model_identity(view.turn.model),
                 route_fp=observation_fp, view_kind=view.plan.view_kind, basis=ce.MAIN_DENSITY_BASIS,
-                prompt_chars=witness * 4, prompt_tokens=round(witness * 1.17), source="live_text_usage")
+                prompt_chars=witness * 4, prompt_tokens=round(witness * 1.17), source="live_text_usage",
+                tokenizer=tokenizer)
             return candidate(view, factory, options, observation_fp=observation_fp)
         monkeypatch.setattr(fit, "session_candidate", witnessed)
     monkeypatch.setitem(host_world.provider, "session", lambda choice, options, *, observe: gemini.GeminiSession(

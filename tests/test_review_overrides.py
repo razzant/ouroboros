@@ -20,7 +20,7 @@ import pytest
 
 from ouroboros.review_overrides import (
     COUNTER_REL, card_line, landed_line, landed_outcome, note_author_continuation, note_override_landing,
-    record_override,
+    note_skill_over_review, record_override,
 )
 from ouroboros.utils import read_json_dict
 from tests._git_review_pipeline_shared import _make_ctx
@@ -681,16 +681,67 @@ process.stdout.write(JSON.stringify(JSON.parse(input).map(reviewGateLine)));
 """
 
 
-def _app_lines(facts):
+def _app_lines(facts, script=_TWIN):
     import shutil
     from pathlib import Path
 
     node = shutil.which("node")
     assert node, "Node is required for the Python-to-web twin witness"
     card = Path(__file__).resolve().parents[1] / "web" / "modules" / "review_gate_card.js"
-    probe = subprocess.run([node, "--input-type=module", "-e", _TWIN % {"card": card.as_uri()}], input=json.dumps(facts),
+    probe = subprocess.run([node, "--input-type=module", "-e", script % {"card": card.as_uri()}], input=json.dumps(facts),
                            encoding="utf-8", capture_output=True, timeout=60, check=True)
     return json.loads(probe.stdout)
+
+
+# Skill review gates ``skill_review_status.runs_over`` reads as left on over its review's problems, or with no verdict.
+_PROBLEMS = {"executable_review": True, "blocking_reason": "blockers_allowed_by_advisory_enforcement",
+             "status": "blockers"}
+_UNREVIEWED = {"executable_review": True, "blocking_reason": "cyber_authority", "status": "pending"}
+
+# One open card takes the reads in turn: whether each changed it, then its line and its Details.
+_READS = """
+import { syncReviewGateItem } from '%(card)s';
+let input = ''; for await (const chunk of process.stdin) input += chunk;
+const record = { groupId: 'root-1', items: [] };
+const changed = JSON.parse(input).map((fact) => syncReviewGateItem(record, { review_overrides: fact }));
+process.stdout.write(JSON.stringify({ changed, line: record.reviewGateLine, body: record.items[0]?.body || '' }));
+"""
+
+
+def test_a_skill_left_on_again_reaches_the_open_card_whatever_its_clock_read(tmp_path, monkeypatch):
+    """#5228: two writes can read one tick of a coarse clock (Windows), and a clock can step back. The writer keeps
+    each time as its clock read it and counts a seen skill's repeat in ``again`` in the same write; the real card
+    takes each newer read, the outcome of another call in between, and refuses a repeated or older one, such as the
+    live copy the outcome's event carried, arriving late."""
+    import ouroboros.review_overrides as overrides
+    from ouroboros.tools.registry import ToolContext
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root-1")  # the writer reads no repository
+    seed_result(ctx.drive_root, "root-1", {"status": "running"})
+    tick, back = "2026-12-01T10:00:00.000001+00:00", "2026-12-01T09:59:00+00:00"
+    clock = [tick]
+    monkeypatch.setattr(overrides, "utc_now_iso", lambda: clock[0])
+    reads = []
+    for step in ("first", "outcome", "door", "reason"):
+        if step == "outcome":
+            _decide(ctx, "critical_findings")
+        else:
+            if step == "reason":
+                clock[0] = back  # the clock stepped back
+            overrides.note_skill_over_review(ctx, "weather", _UNREVIEWED if step == "reason" else _PROBLEMS,
+                                             "after_review" if step == "first" else "turned_on")
+        reads.append(copy.deepcopy(_fact(ctx.drive_root, "root-1")))
+    skills = reads[-1]["skills"]
+    assert (skills["count"], skills["again"], skills["seen"]) == (1, 2, ["weather"])
+    assert [read["skills"]["latest"]["at"] for read in reads] == [tick, tick, tick, back], "each time as its clock read"
+    assert reads[-1]["latest"]["at"] == tick, "the outcome read the same tick"
+    late = _events(ctx)[-1]["review_overrides"]  # the outcome's live copy, the second read
+    assert late == reads[1]
+    seen = _app_lines([*reads, reads[-1], late], _READS)
+    assert seen["changed"] == [True, True, True, True, False, False]
+    assert seen["line"] == card_line(reads[-1]) == (
+        'Review: FAIL or no verdict 1× (latest: critical findings) · skill "weather" left on with no review verdict')
+    assert seen["body"].endswith('\nOuroboros turned on skill "weather" although no review passed its current files.')
 
 
 def test_the_app_line_is_the_python_line_for_every_recorded_part_and_for_none():
@@ -743,7 +794,8 @@ _CARD_ON_LOAD = """
 import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from '%(fixture)s';
 import { createChatInstance } from '%(chat)s';
 let input = ''; for await (const chunk of process.stdin) input += chunk;
-const messages = JSON.parse(input);
+const pages = JSON.parse(input);  // the rows of each history read, in turn
+let messages = pages[0];
 const reads = [];
 const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () => {
     if (String(url).startsWith('/api/tasks/')) reads.push(String(url));
@@ -754,10 +806,17 @@ const instance = createChatInstance({ ws: { on() { return () => {}; }, isConnect
     stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }),
         gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {} },
     chatId: 1, idPrefix: 'chat', mountEl: mount });
-await instance.refreshHistory({ revision: 1 });
 const card = (id) => walkCard(globalThis.document.byId.get('chat-messages'), id);
 const meta = (id) => card(id)?.querySelector('[data-live-meta]')?.innerHTML ?? null;
-const painted = { gate: meta('gate-work'), plain: meta('plain-work'), reads,
+const gate = [];
+let first = null;
+for (const [index, page] of pages.entries()) {
+    messages = page;
+    await instance.refreshHistory({ revision: index + 1 });
+    first ??= card('gate-work');
+    gate.push(meta('gate-work'));
+}
+const painted = { gate, sameCard: Boolean(first) && card('gate-work') === first, plain: meta('plain-work'), reads,
     finished: ['gate-work', 'plain-work'].map((id) => card(id)?.dataset.finished === '1') };
 instance.destroy(); restoreDom(prior);
 process.stdout.write(JSON.stringify(painted));
@@ -765,15 +824,17 @@ process.stdout.write(JSON.stringify(painted));
 
 
 @pytest.mark.parametrize("finished", [True, False], ids=["finished", "running"])
-def test_a_page_load_shows_a_works_field_from_the_history_endpoint(tmp_path, finished):
+def test_a_page_load_shows_a_works_field_from_the_history_endpoint(tmp_path, monkeypatch, finished):
     """The real history endpoint carries the work's fact on its row and the real card paints the Python line before
     Details, every recorded part of it, with no detail read, for a finished and a running work; a work without
-    decisions shows nothing. Without it the line is absent."""
+    decisions shows nothing. Without it the line is absent. #5228: a skill left on twice counts once, with its repeat
+    in ``again``, timed by the writer's own UTC clock; while the work runs, the next history read brings a further
+    repeat that keeps the count, and the same card redraws its line."""
     import asyncio
     import shutil
     from pathlib import Path
 
-    from ouroboros import dialogue_store
+    from ouroboros import dialogue_store, review_overrides
     from ouroboros.agent_task_pipeline import _store_task_result
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.post_task_checkpoint import set_root_post_task_checkpoint
@@ -784,6 +845,13 @@ def test_a_page_load_shows_a_works_field_from_the_history_endpoint(tmp_path, fin
     ctx = _make_ctx(tmp_path)
     root = ctx.drive_root
     env = SimpleNamespace(drive_root=root, repo_dir=ctx.repo_dir)
+    tick, back = "2026-12-01T10:00:00.000001+00:00", "2026-12-01T09:59:00+00:00"
+
+    def leave_on(gate, door, at):
+        with monkeypatch.context() as clock:
+            clock.setattr(review_overrides, "utc_now_iso", lambda: at)
+            note_skill_over_review(ctx, "weather", gate, door)
+
     for task_id in ("gate-work", "plain-work"):
         task = {"id": task_id, "type": "task", "chat_id": 1}
         write_task_result(root, task_id, STATUS_SCHEDULED, chat_id=1, root_task_id=task_id,
@@ -800,30 +868,54 @@ def test_a_page_load_shows_a_works_field_from_the_history_endpoint(tmp_path, fin
             ctx._author_commit_record = {"disposition": "accepted", "rationale": "The lock order is intended."}
             note_author_continuation(ctx, ctx._author_commit_record)
             note_override_landing(ctx, "f" * 40)
+            for door in ("after_review", "turned_on"):  # the same skill left on twice
+                leave_on(_PROBLEMS, door, tick)
         if not finished:
             continue
         _store_task_result(env, task, "Done.", {"rounds": 1, "cost": 0}, {"tool_calls": []})
         _record_task_facts(env, task, {"rounds": 1}, {"tool_calls": []}, root / "logs")
         set_root_post_task_checkpoint(env, task, "completed")  # post-task synthesis settled: the work is finished
-    response = asyncio.run(make_chat_history_endpoint(root)(SimpleNamespace(query_params={"chat_id": "1"})))
-    messages = json.loads(response.body)["messages"]
+    endpoint = make_chat_history_endpoint(root)
+
+    def history() -> list:
+        response = asyncio.run(endpoint(SimpleNamespace(query_params={"chat_id": "1"})))
+        return json.loads(response.body)["messages"]
+
+    pages, facts = [history()], [_fact(root, "gate-work")]
+    if not finished:  # left on again while the work runs: the next read of the page brings it
+        leave_on(_UNREVIEWED, "turned_on", back)
+        pages.append(history())
+        facts.append(_fact(root, "gate-work"))
     node = shutil.which("node")
     assert node, "Node is required for the Python-to-web page-load witness"
     web = Path(__file__).resolve().parents[1] / "web"
     script = _CARD_ON_LOAD % {"fixture": (web / "tests" / "chat_dom_fixture.js").as_uri(),
                               "chat": (web / "modules" / "chat.js").as_uri()}
-    probe = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps(messages), encoding="utf-8",
+    probe = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps(pages), encoding="utf-8",
                            capture_output=True, timeout=60, check=True)
     painted = json.loads(probe.stdout)
-    line = card_line(_fact(root, "gate-work"))
+    skills = facts[0]["skills"]
+    assert (skills["count"], skills["again"], skills["seen"]) == (1, 1, ["weather"]), "one skill, its repeat counted"
+    assert skills["latest"]["at"] == tick, "the stored UTC reading is unchanged on a shared tick"
+    line = card_line(facts[0])
     assert line == ('Review: FAIL or no verdict 1× (latest: critical findings) · author continued 1× (latest: accepted '
-                    '— "The lock order is intended.") · landed over it: 1 commit')
-    assert line in painted["gate"], painted
+                    '— "The lock order is intended.") · landed over it: 1 commit · skill "weather" left on over review '
+                    'problems')
+    assert line in painted["gate"][0], painted
     assert painted["plain"] is not None and "Review:" not in painted["plain"], painted
     assert painted["reads"] == [], "the page load needs no per-card detail read"
     assert painted["finished"] == [finished, finished], "the works' cards are in their real phase"
-    carried = {(m["task_id"], m["review_overrides"]["count"]) for m in messages if "review_overrides" in m}
-    assert carried == {("gate-work", 1)}, "only the work with a decision carries its fact, on its history row"
+    for page, fact in zip(pages, facts):
+        carried = [(m["task_id"], m["review_overrides"]) for m in page if "review_overrides" in m]
+        assert carried and all(row == ("gate-work", fact) for row in carried), (
+            "only the work with a decision carries its fact, as stored, on its history row")
+    if not finished:
+        again = facts[1]["skills"]
+        assert (again["count"], again["again"], again["latest"]["reason"]) == (1, 2, "no_review_verdict")
+        assert again["latest"]["at"] == back, "the later write keeps its earlier UTC reading"
+        assert card_line(facts[1]) == line.replace("over review problems", "with no review verdict")
+        assert card_line(facts[1]) in painted["gate"][1] and line not in painted["gate"][1], painted
+        assert painted["sameCard"], "the next read redraws the same card"
 
 
 @pytest.mark.parametrize("drive_state", ["retired", "custody_locked", "present"])

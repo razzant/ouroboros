@@ -27,6 +27,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -42,14 +43,14 @@ from tests.system_e2e.harness import (
     wait_until,
     write_settings_file,
 )
-from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
+from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _OBSERVE_STATE_READS, _wait_state_reads_quiescent
 
 pytestmark = [pytest.mark.browser,
               pytest.mark.skipif(os.name == "nt", reason="FIFO/crash qualification requires POSIX")]
 
 REPO = Path(__file__).resolve().parents[1]
 REPEATED_PROVIDER_ID = "call_repeated"
-SERVED_MODULES = ("chat.js", "chat_activity.js", "log_events.js", "evolution.js", "logs.js", "activity.js")
+SERVED_MODULES = ("chat.js", "chat_activity.js", "log_events.js", "evolution.js", "logs.js", "activity.js", "activity_clock.js")
 
 
 def _launch(pw):
@@ -270,52 +271,78 @@ def _jsonl(path: Path) -> list:
 class _Observer:
     """Every page error, console error, failed request and HTTP error, by scenario phase."""
 
-    def __init__(self, page):
+    def __init__(self, page, base_url):
+        origin = urlsplit(base_url)
+        self.origin = (origin.scheme, origin.netloc)
         self.phase = "boot1"
         self.rows = []
-        self.statuses = {}
+        self._heads = {}
+        self.state_reads_finished = 0
         page.on("pageerror", lambda error: self._add("pageerror", str(error)))
         page.on("console", lambda msg: msg.type == "error" and self._add("console", msg.text))
-        page.on("requestfailed", lambda req: self._add("requestfailed", f"{req.method} {req.url} {req.failure}", url=req.url))
+        page.on("requestfailed", self._failed)
+        page.on("requestfinished", self._finished)
         page.on("response", self._response)
 
+    def _failed(self, req):
+        url = urlsplit(req.url)
+        status, sent, returned = self._heads.pop(req, (None, None, None))
+        facts = {"url": req.url, "status": status}
+        if (req.failure == "net::ERR_ABORTED" and req.method == "GET" and req.resource_type == "fetch"
+                and (url.scheme, url.netloc) == self.origin and not url.query):
+            # These client reads deliberately consume headers alone on these statuses. A navigation
+            # abort, timeout, or another request's response for the same URL proves no such outcome.
+            if (url.path, status) == ("/api/onboarding", 204):
+                facts["benign"] = "same readiness probe received its bodyless 204"
+            elif (url.path, status) == ("/api/ui/preferences", 304):
+                facts.update(if_none_match=sent, etag=returned)
+                # read_ahead.js accepts 304 only for the named tag it sent, never for a wildcard.
+                if sent and sent == returned and re.fullmatch(r'W/"[0-9a-f]{64}"', sent):
+                    facts["benign"] = "same preferences read received its matching bodyless 304"
+        self._add("requestfailed", f"{req.method} {req.url} {req.failure}", **facts)
+
     def _response(self, resp):
-        self.statuses.setdefault(resp.url, []).append(resp.status)
+        # Read the event's local facts only. req.response() would pump the
+        # Playwright connection and could cross a phase change before _add.
+        req = resp.request
+        self._heads[req] = (resp.status, req.headers.get("if-none-match"), resp.headers.get("etag"))
         if resp.status >= 400:
             self._add("http", f"{resp.status} {resp.url}")
 
-    def _add(self, kind, text, url=""):
-        self.rows.append({"phase": self.phase, "kind": kind, "text": text, "url": url})
+    def _finished(self, req):
+        status, _, _ = self._heads.pop(req, (None, None, None))
+        url = urlsplit(req.url)
+        if (status == 200 and req.method == "GET" and req.resource_type == "fetch"
+                and (url.scheme, url.netloc, url.path) == (*self.origin, "/api/state")):
+            self.state_reads_finished += 1
 
-    def classified(self):
-        """Chromium reports a body-less 204 fetch as ERR_ABORTED although the page got it."""
-        for row in self.rows:
-            if (row["kind"] == "requestfailed" and "ERR_ABORTED" in row["text"]
-                    and 204 in self.statuses.get(row["url"], [])):
-                row["benign"] = "response 204 received for the same URL"
-        return self.rows
+    def _add(self, kind, text, **facts):
+        self.rows.append({"phase": self.phase, "kind": kind, "text": text, **facts})
 
     def outside(self, phases):
-        return [row for row in self.classified() if row["phase"] not in phases and not row.get("benign")]
+        return [row for row in self.rows if row["phase"] not in phases and not row.get("benign")]
 
 
 def _card(page, task_id):
     return page.locator(f'#page-chat .chat-live-card[data-task-id="{task_id}"]')
 
 
-def _card_text(page, task_id):
-    return page.evaluate("id => document.querySelector(`#page-chat .chat-live-card[data-task-id=\"${id}\"]`)?.textContent || ''",
-                         task_id)
+def _own_lines(card):
+    return card.locator(":scope > [data-live-timeline] > .chat-live-line")
 
 
 def _card_lines(page, task_id):
-    """Every rendered line of one live card (hidden ones included) with its phase class."""
-    return page.evaluate("""id => {
+    """Only this card's own rendered facts, including its collapsed Details."""
+    return page.evaluate(r"""id => {
         const card = document.querySelector(`#page-chat .chat-live-card[data-task-id="${id}"]`);
         if (!card) return null;
-        return {phase: card.querySelector('[data-live-phase]')?.textContent?.trim() || '',
-                lines: [...card.querySelectorAll('.chat-live-line')].map(line => ({
-                    cls: line.className, text: line.textContent.replace(/\\s+/g, ' ').trim()}))};
+        const phase = card.querySelector(':scope > [data-live-summary-button] [data-live-phase]');
+        const meta = card.querySelector(':scope > [data-live-foot] > [data-live-meta]');
+        const words = node => node?.textContent.replace(/\s+/g, ' ').trim() || '';
+        return {phase: words(phase), finished: card.dataset.finished,
+                meta: words(meta), lines: [...card.querySelectorAll(':scope > [data-live-timeline] > .chat-live-line')]
+                    .map(line => ({cls: line.className, title: words(line.querySelector('.chat-live-line-title')),
+                                   text: words(line)}))};
     }""", task_id)
 
 
@@ -331,7 +358,33 @@ def _expand(page, task_id):
 
 
 def _fold(view):
-    return next((line for line in (view or {}).get("lines", []) if " tool call" in line["text"]), None)
+    return next((line for line in (view or {}).get("lines", []) if re.match(r"^\d+ tool calls?\b", line["title"])), None)
+
+
+_PROVISIONAL_WAIT = "Tool wait ended; operation may still settle"
+_ERROR_COUNT = re.compile(r"\b\d+ errors?\b")
+_TOOL_COUNT = re.compile(r"\b\d+ tool calls?\b")
+
+
+def _settled_turn_a(view, *, terminal):
+    """Separate the activity evidence's result and the card's own lifecycle (DESIGN §5)."""
+    if not view or view["finished"] != ("1" if terminal else "0"):
+        return False
+    folds = [line for line in view["lines"] if _TOOL_COUNT.match(line["title"])]
+    return (
+        len(folds) == 1
+        and folds[0]["title"] == "3 tool calls · wait ended"
+        and "result" in folds[0]["cls"].split()
+        and not {"calling", "warn", "error"}.intersection(folds[0]["cls"].split())
+        and (not terminal or view["phase"] == "Done with warnings")
+        and all(_PROVISIONAL_WAIT not in line["title"] and "error" not in line["cls"].split() for line in view["lines"])
+        and _TOOL_COUNT.findall(view["meta"]) == ["3 tool calls"]
+        and not _ERROR_COUNT.search(view["meta"])
+    )
+
+
+def _wait_initial_chat(page):
+    page.locator('#page-chat #chat-messages[data-history-hydrated="true"]').wait_for(timeout=60000)
 
 
 def _chip(page):
@@ -380,7 +433,7 @@ def _direct_task(oracle, marker, timeout=120):
 
 
 def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clone, tmp_path, monkeypatch):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     from ouroboros.tool_call_log import logical_calls
 
@@ -463,11 +516,14 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                 browser, engine = _launch(pw)
                 receipt["browser"] = {"engine": engine, "version": browser.version}
                 page = browser.new_page(viewport={"width": 1440, "height": 1000}, reduced_motion="reduce")
-                observer = _Observer(page)
+                observer = _Observer(page, server.base_url)
                 page.add_init_script(f"({_CAPTURE_TEST_SOCKET})()")
+                page.add_init_script(f"({_OBSERVE_STATE_READS})()")
                 try:
                     page.goto(server.base_url, wait_until="domcontentloaded")
                     page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === WebSocket.OPEN)", timeout=60000)
+                    # Dashboard's SPA navigation cancels an in-flight Chat history read.
+                    _wait_initial_chat(page)
                     chip = _wait_chip(page, UNKNOWN_CHIP)
                     # An unknown control is never Off: a faint ring and no word, the words say unknown.
                     assert not chip["off"] and chip["shape"] == "ring" and chip["word"] == "", chip
@@ -481,10 +537,11 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     passed("evolution_panel_unknown", pills=pills)
                     # A narrow viewport: the bar keeps the chip whole beside the title and Panic.
                     mobile = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
-                    mobile_observer = _Observer(mobile)
+                    mobile_observer = _Observer(mobile, server.base_url)
                     try:
                         mobile.goto(server.base_url, wait_until="domcontentloaded")
                         mobile_chip = _wait_chip(mobile, UNKNOWN_CHIP)
+                        _wait_initial_chat(mobile)
                         fit = mobile.evaluate("""() => [...document.querySelectorAll('#page-chat .cx-chip, '
                             + '#page-chat [data-chat-command="panic"]')].map(b => { const r = b.getBoundingClientRect();
                             return {left: r.left, right: r.right, width: r.width, visible: r.width > 0 && r.height > 0,
@@ -514,14 +571,16 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     assert calls[2]["started"]["timeout_sec"] == 15 and calls[2]["wait_ended"]["waited_ms"] >= 14000
                     card = _card(page, a_id)
                     card.wait_for(state="attached", timeout=30000)
-                    page.wait_for_function("id => (document.querySelector(`#page-chat .chat-live-card[data-task-id=\"${id}\"]`)"
-                                           "?.textContent || '').includes('3 tool calls · wait ended')", arg=a_id, timeout=30000)
-                    held_text = _card_text(page, a_id)
-                    assert "Tool wait ended; operation may still settle · journal_write" in held_text, held_text
+                    lines = _own_lines(card)
+                    wait_row = lines.get_by_text(f"{_PROVISIONAL_WAIT} · journal_write", exact=True)
+                    settled_title = lines.locator(".chat-live-line-title").filter(
+                        has_text=re.compile(r"^3 tool calls · wait ended$"))
+                    # Open before waiting on the visible diagnostics; a nested child's row cannot satisfy this card.
+                    _expand(page, a_id)
+                    expect(wait_row).to_be_visible(timeout=30000)
                     held = _card_lines(page, a_id)
                     fold = _fold(held)
-                    assert fold and "error" not in fold["text"] and " warn" not in fold["cls"] and "calling" not in fold["cls"], held
-                    _expand(page, a_id)
+                    assert fold and fold["title"].startswith("3 tool calls · wait ended") and "result" in fold["cls"].split(), held
                     card.scroll_into_view_if_needed()
                     page.screenshot(path=str(shots / "03-boot1-wait-ended-before-settlement.png"), animations="disabled")
                     passed("live_wait_end_is_not_failure", invocation_ids=[c["invocation_id"] for c in calls],
@@ -533,11 +592,10 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     assert settled and settled[2]["settled"]["is_error"] is False
                     assert settled[2]["settled"]["result_preview"].startswith("OK: journal[batch1-fifo-a]")
                     assert settled[2]["wait_ended"]["invocation_id"] == settled[2]["invocation_id"]
-                    page.wait_for_function("id => !(document.querySelector(`#page-chat .chat-live-card[data-task-id=\"${id}\"]`)"
-                                           "?.textContent || '').includes('operation may still settle')", arg=a_id, timeout=30000)
+                    expect(settled_title).to_be_visible(timeout=30000)
+                    expect(wait_row).to_have_count(0, timeout=30000)
                     late = _card_lines(page, a_id)
-                    assert "3 tool calls · wait ended" in _fold(late)["text"] and "error" not in _fold(late)["text"], late
-                    assert not any(" warn" in line["cls"] or " error" in line["cls"] for line in late["lines"]), late
+                    assert _settled_turn_a(late, terminal=False), late
                     page.screenshot(path=str(shots / "04-boot1-late-settlement-while-turn-continues.png"), animations="disabled")
                     passed("late_success_retires_notice_while_task_continues",
                            settlement=settled[2]["settled"]["result_preview"][:80],
@@ -545,14 +603,16 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     hold_a["release"].set()
                     result_a = wait_durable_result(oracle, a_id, timeout=120)
                     page.get_by_text("Batch1 turn A is complete.", exact=True).wait_for(timeout=60000)
-                    page.wait_for_timeout(1500)
-                    done = _card_lines(page, a_id)
-                    assert "3 tool calls" in _fold(done)["text"] and "error" not in _fold(done)["text"], done
+                    expect(card).to_have_attribute("data-finished", "1", timeout=30000)
                     _expand(page, a_id)
-                    fold = card.locator(".chat-live-line.expandable").filter(has_text="3 tool calls")
-                    if fold.count() and fold.first.is_visible():
-                        fold.first.click()
-                        page.wait_for_timeout(500)
+                    expect(settled_title).to_be_visible(timeout=30000)
+                    done = _card_lines(page, a_id)
+                    assert _settled_turn_a(done, terminal=True), done
+                    evidence_row = lines.filter(has_text="3 tool calls · wait ended")
+                    toggle = evidence_row.locator("[data-live-line-toggle]")
+                    if toggle.get_attribute("aria-expanded") != "true":
+                        toggle.click()
+                    expect(evidence_row.locator(".chat-live-line-body")).to_be_visible(timeout=15000)
                     receipt["turn_a_expanded"] = _card_lines(page, a_id)
                     page.screenshot(path=str(shots / "05-boot1-turn-a-terminal-expanded.png"), animations="disabled")
                     execution_a = (result_a.get("outcome_axes") or {}).get("execution") or {}
@@ -607,7 +667,6 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     }""", frames)
                     page.wait_for_function("id => (document.querySelector(`#page-chat .chat-live-card[data-task-id=\"${id}\"]`)"
                                            "?.textContent || '').includes('1 tool call · wait ended')", arg=c_id, timeout=30000)
-                    c_text = _card_text(page, c_id)
                     c_view = _card_lines(page, c_id)
                     receipt["order_b_card"] = c_view
                     assert "1 tool call · wait ended" in _fold(c_view)["text"] and "error" not in _fold(c_view)["text"], c_view
@@ -616,7 +675,7 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     page.screenshot(path=str(shots / "08-boot1-order-b-settled-before-wait-end.png"), animations="disabled")
                     passed("order_b_one_invocation_not_failed", durable_order=order,
                            invocation_id=durable_c[0]["invocation_id"], card=c_view)
-                    if "operation may still settle" in c_text:
+                    if any(_PROVISIONAL_WAIT in line["title"] for line in c_view["lines"]):
                         (shots / "08-order-b-card-dom.html").write_text(_card(page, c_id).evaluate("n => n.outerHTML"),
                                                                         encoding="utf-8")
                         red("order_b_stale_wait_notice", card=c_view, frames=[f["type"] for f in frames],
@@ -652,10 +711,13 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     # -- Boot 2 on the same root: reconnect, reload, Logs backfill.
                     server.start(ready_timeout=300)
                     receipt["candidate_boot2"] = _candidate_facts(server, batch1_clone)
-                    page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === WebSocket.OPEN)", timeout=120000)
-                    api2 = _api(server, "/api/state")
-                    assert api2["evolution_enabled"] is False and api2["bg_consciousness_enabled"] is None, api2
-                    observer.phase = "boot2"
+                    state_reads = observer.state_reads_finished
+                    with page.expect_event("requestfinished", lambda _: observer.state_reads_finished > state_reads,
+                                           timeout=120000):
+                        page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === WebSocket.OPEN)", timeout=120000)
+                        api2 = _api(server, "/api/state")
+                        assert api2["evolution_enabled"] is False and api2["bg_consciousness_enabled"] is None, api2
+                        observer.phase = "boot2"
                     receipt["reconnected_b_initial"] = _card_lines(page, b_id)
                     # The restore hands the caught direct turn to the cancel-intent watchdog
                     # (20 s cadence, intents >= 10 s old): wait for ITS terminal, then read the card.
@@ -680,10 +742,12 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                         red("kept_open_terminal_card_keeps_interrupted_call_calling", card=reconnected_b,
                             durable=receipt["b_durable_after_restart"])
                     page.screenshot(path=str(shots / "10-boot2-reconnected-same-page.png"), animations="disabled")
+                    _wait_state_reads_quiescent(page)
                     page.reload(wait_until="domcontentloaded")
+                    _wait_initial_chat(page)
                     page.get_by_text("Batch1 turn A is complete.", exact=True).wait_for(timeout=60000)
                     _wait_chip(page, UNKNOWN_CHIP)
-                    page.wait_for_timeout(3000)
+                    expect(card).to_have_attribute("data-finished", "1", timeout=30000)
                     for label, task in (("a", a_id), ("b", b_id), ("c", c_id)):
                         if _card(page, task).count():
                             _expand(page, task)
@@ -693,11 +757,9 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     reloaded = {task: _card_lines(page, task) for task in (a_id, b_id, c_id)}
                     page.screenshot(path=str(shots / "11-boot2-reloaded-chat.png"), full_page=True, animations="disabled")
                     receipt["reload"] = {"chip": _chip(page), "cards": reloaded, "reconnected_b": reconnected_b}
-                    a_reload_text = _card_text(page, a_id)
-                    if re.search(r"\b\d+ errors?\b", a_reload_text) or (_fold(reloaded[a_id]) or {}).get("cls", "").find("warn") >= 0:
-                        red("reload_turn_a_timeout_counted_as_error", card=reloaded[a_id],
-                            detail="after reload the card carries only host round totals; the durable late success "
-                                   "in tools.jsonl does not reach Chat")
+                    expect(settled_title).to_be_visible(timeout=30000)
+                    reloaded[a_id] = _card_lines(page, a_id)
+                    assert _settled_turn_a(reloaded[a_id], terminal=True), reloaded[a_id]
                     view_b = reloaded[b_id]
                     if view_b and (view_b["phase"] in ("Working", "Cancelling…")
                                    or any("calling" in line["cls"] for line in view_b["lines"])):
@@ -710,6 +772,7 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                            states={task: [(c["tool"], c["state"], "wait_ended" in c) for c in calls] for task, calls in served_calls.items()})
                     page.locator('[data-nav-page="dashboard"]').click()
                     page.locator('[data-dashboard-tab="logs"]').click()
+                    page.locator(".logs-history-status[hidden]").wait_for(state="attached", timeout=60000)
                     page.wait_for_function("ids => ids.every(id => document.querySelector(`[data-task-group=\"${id}\"]`))",
                                            arg=[a_id, b_id, c_id], timeout=60000)
                     logs_view = page.evaluate("""ids => Object.fromEntries(ids.map(id => {
@@ -744,7 +807,7 @@ def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clon
                     page.screenshot(path=str(shots / "14-boot2-known-controls-evolution-panel.png"), animations="disabled")
                     passed("known_enabled_and_disabled_distinct", chip_on=chip_on, chip_off=chip_off, pills=pills2)
                     observer.phase = "boot2"
-                    receipt["observer"] = observer.classified()
+                    receipt["observer"] = observer.rows
                     unexpected = observer.outside({"crash-restart"})
                     receipt["unexpected_console_network"] = unexpected
                     assert not unexpected, unexpected

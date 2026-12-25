@@ -34,6 +34,7 @@ def development(tmp_path, monkeypatch):
     from tests.review_pool_rosters import set_review_pool
 
     set_review_pool(monkeypatch, shared.golden_pool())
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-review-fixture")
 
     def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
         if slot.slot_id == "t1":
@@ -155,18 +156,25 @@ def test_a_skill_left_on_over_its_review_is_named_on_the_works_card(development,
     actions.run_skill_action(ctx, "held", "grant", expected_content_hash=held_hash, repo_path="")
     assert named == [("held", "turned_on", True)]
 
-    # The note is timed at its write: another task's outcome that lands while the note waits for the store leaves the
-    # note the newer of the two, which is what tells the open card that a skill counted before was left on again.
+    # A skill counted before and left on again keeps its count, and the same write counts the repeat in ``again``:
+    # that, never its time, tells the open card the part changed, also when another task's outcome lands while the
+    # note waits for the store and both writes read one tick of a coarse clock (Windows).
+    tick = overrides.utc_now_iso()
+    monkeypatch.setattr(overrides, "utc_now_iso", lambda: tick)
+
     def another_lands_first(ctx_, change):
         monkeypatch.setattr(overrides, "_keep_on_work", keep_on_work)
         keep_on_work(ctx_, lambda fact: {**fact, "count": 1, "latest": {"reason": "critical_findings", "at": overrides.utc_now_iso()}})
         return keep_on_work(ctx_, change)
 
+    before = part()
     monkeypatch.setattr(overrides, "_keep_on_work", another_lands_first)
     note(ctx, "demo", {"executable_review": True, "blocking_reason": "cyber_authority", "status": "pending"}, "turned_on")
     fact = load_task_result(drive, ctx.task_id, strict=True)["review_overrides"]
     assert (fact["skills"]["count"], fact["skills"]["latest"]["reason"]) == (1, "no_review_verdict")
-    assert fact["skills"]["latest"]["at"] > fact["latest"]["at"]
+    assert fact["skills"]["latest"]["at"] == fact["latest"]["at"] == tick, "each write keeps the time its clock read"
+    assert before["again"] >= 1, "the mind's switch noted demo again"
+    assert fact["skills"]["again"] == before["again"] + 1, "this note counts one more repeat of demo"
 
 
 def test_free_replay_refreshes_disabled_auto_flow_without_another_panel(development, monkeypatch):

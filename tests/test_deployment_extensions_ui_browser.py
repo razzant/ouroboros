@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 import pytest
 
 from tests.settings_browser_helpers import open_settings, settings_page
-from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
+from tests.test_ui_smoke_playwright import _fixture_interpreter, direct_server_with_data  # noqa: F401
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 NOTES = "org_notes"
@@ -63,6 +63,23 @@ def _seed(data_dir: pathlib.Path) -> dict:
         pins[loaded.name] = {"name": loaded.name, "path": str(loaded.skill_dir), "content_hash": loaded.content_hash}
     pins["error_tracker"]["settings"] = {"SENTRY_DSN": DSN}
     return pins
+
+
+def _require_the_dev_sdk(fixture) -> None:
+    """The tracker imports sentry_sdk when it loads (its plugin.py), granted or not, in the server's own Python with
+    the server's environment, never this process's PYTHONPATH or user site. Without the dev group's sentry-sdk 2.71.0
+    there (pyproject.toml), it would be unready for a missing module, not for the grant these tests read: say so."""
+    import subprocess
+
+    python = _fixture_interpreter()
+    probe = subprocess.run([python, "-c", "import sentry_sdk; print(sentry_sdk.VERSION)"], cwd=fixture["repo_dir"],
+                           env=fixture["env"], capture_output=True, text=True, timeout=120)
+    found = probe.stdout.strip() if probe.returncode == 0 else probe.stderr.strip()[-500:]
+    if found != "2.71.0":
+        pytest.fail(f"the server's Python {python} has no dev-group sentry-sdk 2.71.0: set this checkout up with "
+                    "`uv sync --locked --extra browser --group dev --no-install-project`, then run pytest with its "
+                    ".venv Python (.venv/bin/python; .venv\\Scripts\\python.exe on Windows), whose packages the "
+                    f"server's Python imports (DEVELOPMENT 14). Found: {found}")
 
 
 def _policy(path: pathlib.Path, mode: str, rows: list) -> None:
@@ -200,6 +217,7 @@ def test_required_extensions_in_skills_settings_and_the_worker(direct_server_wit
     evidence = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path / "frames")))
     evidence.mkdir(parents=True, exist_ok=True)
     fixture["stop_server"]()
+    _require_the_dev_sdk(fixture)
     pins = _seed(data_dir)
     enabled_file = data_dir / "state" / "skills" / NOTES / "enabled.json"
     saved_off = enabled_file.read_bytes()
@@ -366,17 +384,13 @@ def test_the_loaded_error_tracker_widget_draws_what_each_process_observed(direct
     own route,
     names each process with what its transport observed: the server's own running record, an ended worker and a
     worker of unknown liveness whose last report failed, which is the problem it states. No DSN reaches the page.
-    The SDK is the real sentry-sdk 2.71.0 this test process imports, handed to the server's environment."""
-    sentry_sdk = pytest.importorskip("sentry_sdk")
-    if sentry_sdk.VERSION != "2.71.0":
-        pytest.skip("the transport hooks are verified on sentry-sdk 2.71.0")
+    The SDK is the dev group's real sentry-sdk 2.71.0 the server's own Python imports (_require_the_dev_sdk)."""
     fixture = direct_server_with_data
     data_dir, url = fixture["data_dir"], fixture["url"]
     evidence = pathlib.Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", str(tmp_path / "frames")))
     evidence.mkdir(parents=True, exist_ok=True)
     fixture["stop_server"]()
-    site = str(pathlib.Path(sentry_sdk.__file__).resolve().parents[1])
-    fixture["env"]["PYTHONPATH"] = os.pathsep.join(path for path in (site, fixture["env"].get("PYTHONPATH")) if path)
+    _require_the_dev_sdk(fixture)
     receiver, serving = _loopback_receiver()
     try:
         _draw_tracker(fixture, data_dir, url, evidence, tmp_path, receiver)

@@ -1,27 +1,26 @@
-// Dashboard -> Storage: the whole footprint and coloured bar first, then Cleanup and every folder. The last
-// finished count of everything Ouroboros owns (the data folder with the engine home, working copies, project
-// folders, Deliverables, the installed program), its date and the growth since the count before it.
-// `POST /api/storage/measure` starts one complete count in a server child; `GET /api/storage` is its passive
-// projection, polled only while counting, listing or freeing (including trash deletion, not an entry the
-// maintenance child reported stuck) AND this tab is on screen. The bar is drawn only for a finished count (the
-// owner's choice «Полоса и группы», 2026-10-05): five group shares that sum to the headline; a count replaces the saved
-// one only once its places finish, so the bar and the list stay while a new count runs. Each group
-// folds under its head, its places, sizes and removers one press away. Unknown is never zero: a place that could
-// not be listed has no size. The first card holds the flow of Free temporary space (storage_free.js): a pure
-// preview, the ordinary pool read whole by its real ids, one Remove, progress and the result in place. Finished
-// copies not verified saved are a separate, deliberate form: their own list read whole, each id chosen by the owner
-// (nothing chosen to begin with), the shared confirm dialog as the acknowledgement of the whole copy's loss.
-// The folders deleted projects left behind are one read-only fold under the groups (storage_deleted.js).
+// Dashboard -> Storage: the whole footprint and coloured bar first, then Cleanup and every folder. The last finished count
+// of everything Ouroboros owns (data folder with the engine home, working copies, project folders, Deliverables, the
+// installed program), its date and the growth since the count before. `POST /api/storage/measure` starts one complete
+// count in a server child; `GET /api/storage` is its passive projection, polled only while this tab is on screen AND a
+// count, listing or freeing runs (trash deletion included, not an entry the maintenance child reported stuck), or once
+// after an answer a count's admission crossed. The bar is drawn only for a finished count (the owner's choice «Полоса и
+// группы», 2026-10-05): five group shares summing to the headline; a new count replaces it only once its places finish.
+// Each group folds under its head. Unknown is never zero: a place that could not be listed has no size. Cleanup holds
+// Free temporary space (storage_free.js): a pure preview, the ordinary pool read whole by its real ids, one Remove,
+// progress and the result in place; finished copies not verified saved are a separate, deliberate form (each id chosen,
+// nothing to begin with, the shared confirm dialog as the acknowledgement). Deleted projects' folders: storage_deleted.js.
 
 import { apiClient, isStoreMigrating } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt } from './i18n.js';
 import { showToast } from './toast.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
-import { DOTS, durationLabel, formatBytes, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
+import { DOTS, durationLabel, formatBytes, freePhaseWords, freeStopResult, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
 import { DELETED_ROWS, deletedProjectsHtml } from './storage_deleted.js';
-import { mountTabSettings } from './dashboard.js';
-import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, confirmCopy, doorOffered, excludedCount, holdsPhrase, lostNotice, manualConfirmCopy, manualFacts, manualKnown, manualOf, notStarted, payloadConfirmCopy, payloadFacts, payloadOf, resultSentences, savedGroups, trayHtml, trayState } from './storage_free.js';
+import { removerLine } from './storage_removers.js';
+import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
+import { livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
+import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, confirmCopy, countProgress, doorOffered, excludedCount, heldFlow, lostNotice, manualConfirmCopy, manualFacts, manualKnown, manualOf, namesPending, notStarted, payloadConfirmCopy, payloadFacts, payloadOf, listRows, resultSentences, savedGroups, trayHtml, trayState, uncounted } from './storage_free.js';
 
 export { durationLabel, formatBytes, whenLabel };
 
@@ -66,85 +65,6 @@ const PLACE_WORDS = {
 // ---------------------------------------------------------------------------
 
 const words = (place) => PLACE_WORDS[place?.id] || { label: String(place?.id || ''), why: '' };
-
-// Who removes or shrinks what a place holds, and how its last pass ended (server `removers`, read fresh
-// on every answer): one plain line; unknown, unavailable and unsupported are said as such, never as zero.
-const JOB_WORDS = {
-    runtime_retirement: 'Retirement',
-    saved_states: 'Saved states for exact return',
-    custody_trash: 'Deleting moved folders',
-    evidence_packing: 'Evidence packing',
-    record_compression: 'Compression',
-    drive_settlement: 'Work folder settlement',
-    copy_retirement: 'Worktree retirement',
-    review_checkout_prune: 'Review copy retirement',
-    session_scratch_release: 'Scratch release',
-    engine_runtime_prune: 'Engine program copies',
-};
-const JOB_STATES = {
-    done: '{job}: done',
-    pending: '{job}: in progress',
-    running: '{job}: running',
-    failed: '{job}: failed',
-    never: '{job}: not run yet',
-    unsupported: '{job}: not supported on this system',
-    unavailable: '{job}: unknown, its record could not be read',
-};
-
-function engineLine(fact, now) {
-    const head = fmt('Removed by engine retention');
-    if (fact.state === 'none') return `${head} · ${fmt('no pass yet')}`;
-    if (fact.state === 'unsupported') return `${head} · ${fmt('last pass unknown: this engine does not report it')}`;
-    if (!['completed', 'held', 'truncated', 'failed'].includes(fact.state)) return `${head} · ${fmt('last pass unknown: the engine is not answering')}`;
-    const when = whenLabel(fact.at, now);
-    // The state says how the pass ended; a hold is said even when it held no folder (a namespace or an anchor set).
-    const parts = [head, fact.state === 'failed' ? fmt('last pass {when} failed', { when })
-        : fact.state === 'truncated' ? fmt('last pass {when} stopped early', { when })
-            : fact.state === 'held' && !(fact.held > 0) ? fmt('last pass {when} held', { when }) : fmt('last pass {when}', { when })];
-    if (isSize(fact.freed_bytes)) parts.push(fmt('{size} freed', { size: formatBytes(fact.freed_bytes) }));
-    if (fact.held > 0) {
-        parts.push(fact.held_since ? fmt('holding {n} folders since {when}', { n: number(fact.held), when: whenLabel(fact.held_since, now) })
-            : fmt('holding {n} folders', { n: number(fact.held) }));
-    }
-    if (fact.errors > 0) parts.push(plural(fact.errors, '{n} error', '{count} errors'));
-    return parts.join(' · ');
-}
-
-/** This place's own compression plane (task evidence, reviewer seat homes, closed log segments), never one total
- *  under two places: what it compressed, what that saved where reported, and an unfinished pass said as such. */
-function compressionLine(fact, job) {
-    const files = plural(fact.compressed, '{n} file compressed', '{count} files compressed');
-    const line = isSize(fact.saved_bytes) ? fmt('{job}: {files}, {size} saved', { job, files, size: formatBytes(fact.saved_bytes) })
-        : fmt('{job}: {files}', { job, files });
-    return fact.state === 'pending' ? fmt('{line}, in progress', { line }) : line;
-}
-
-function jobPhrase(fact, now) {
-    const job = fmt(JOB_WORDS[fact.id] || String(fact.id));
-    if (fact.last_error) {
-        return fmt('{job}: stopped by an error ({error}, {when})', { job, error: fact.last_error.class, when: whenLabel(fact.last_error.at, now) });
-    }
-    const compressing = fact.id === 'record_compression' && fact.state !== 'unsupported' && fact.compressed > 0;
-    if (Array.isArray(fact.holds) || isSize(fact.released)) {  // a pass's report: what it released, what it holds and why
-        // A count only from a pass that keeps one: a job that holds without counting what it released says none, never 0.
-        // An unfinished compression pass that has compressed nothing in this place yet is still said as in progress.
-        const head = compressing ? compressionLine(fact, job)
-            : fact.id === 'record_compression' && fact.state === 'pending' ? fmt(JOB_STATES.pending, { job })
-                : fact.at ? fmt('{job}: last change {when}', { job, when: whenLabel(fact.at, now) }) : job;
-        const parts = [head,
-            isSize(fact.released) ? plural(fact.released, '{n} released', '{count} released') : '',
-            holdsPhrase(fact, now), fact.errors > 0 ? plural(fact.errors, '{n} error', '{count} errors') : ''];
-        return parts.filter(Boolean).join(' · ');
-    }
-    if (compressing) return compressionLine(fact, job);
-    return fmt(JOB_STATES[fact.state] || '{job}: {state}', { job, state: String(fact.state || '') });
-}
-
-/** One place's removers as one line ('' when nothing removes it). */
-export function removerLine(removers, now = new Date()) {
-    const facts = Array.isArray(removers) ? removers.filter((fact) => fact && fact.id) : [];
-    return facts.map((fact) => (fact.id === 'engine' ? engineLine(fact, now) : jobPhrase(fact, now))).join(' · ');
-}
 
 function engineSplit(place) {
     const part = (name) => place.parts.find((row) => row.name === name)?.bytes || 0;
@@ -226,9 +146,14 @@ function countedWords(iso, now) {
     return fmt('Counted {date} — {age}', { date: at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), age: plural(days, '{n} day ago', '{count} days ago') });
 }
 
-/** The hero's meta lines under the footprint: the count's age, then what it grew by since the one before. */
+// A count's figures where the platform reports no allocated blocks (server `basis` 'logical'): said once in that
+// count's own block (the saved count, a running one, an unfinished one), never for 'allocated' or a basis not stated.
+const sizesOf = (counted) => (counted?.basis === 'logical' ? fmt('File sizes, not the space they take on disk.') : '');
+const metaLine = (words) => (words ? `<p class="storage-meta" data-i18n-fmt="storage.measured">${text(words)}</p>` : '');
+
+/** The hero's meta lines under the footprint: what its figures are, its age, what it grew by since the count before. */
 function countLines(count, now) {
-    const lines = [countedWords(count.finished_at, now)];
+    const lines = [sizesOf(count), countedWords(count.finished_at, now)];
     if (isSize(count.growth_bytes) && count.growth_since) {
         const when = whenLabel(count.growth_since, now);
         lines.push(count.growth_bytes === 0 ? fmt('No change since {when}', { when })
@@ -247,27 +172,59 @@ function countFactsHtml(count) {
     return facts.filter(Boolean).map((fact) => `<p class="storage-meta" data-i18n-fmt="storage.facts">${text(fact)}</p>`).join('');
 }
 
+const FIRST_LOOK = 'first_look';  // a count's first look at each place on its own (storage.GLANCE_PHASE)
+const OUTSIDE = 'deleted_projects';  // folders outside every place (storage.OUTSIDE_PHASE): its places are saved by then
+
+const placeFacts = (counting) => ({
+    place: words({ id: counting.place }).label ? fmt(words({ id: counting.place }).label) : '',
+    current: counting.current,
+    size: formatBytes(counting.bytes || 0),
+    done: Math.min(Number(counting.places_done || 0) + 1, Number(counting.places_total || 0)),
+    total: number(counting.places_total),
+});
+
 function progressHtml(counting) {
-    const sentence = counting.place === 'deleted_projects' ? fmt('Measuring folders of deleted projects outside these places · {current} · {size} so far. You can leave this tab.', {
+    const sentence = counting.place === OUTSIDE ? fmt('Measuring folders of deleted projects outside these places · {current} · {size} so far. You can leave this tab.', {
         current: counting.current || '',
         size: formatBytes(counting.bytes || 0),
-    }) : fmt('Measuring {place} · {current} · {size} so far · {done} of {total} places. You can leave this tab.', {
-        place: words({ id: counting.place }).label ? fmt(words({ id: counting.place }).label) : '',
-        current: counting.current || '',
-        size: formatBytes(counting.bytes || 0),
-        done: Math.min(Number(counting.places_done || 0) + 1, Number(counting.places_total || 0)),
-        total: number(counting.places_total),
-    });
+    }) : counting.place === FIRST_LOOK ? fmt('First look at {place}. You can leave this tab.', { place: fmt(words({ id: counting.current }).label) })
+        : !counting.place ? fmt('Measuring. You can leave this tab.')
+        : counting.current ? fmt('Measuring {place} · {current} · {size} so far · {done} of {total} places. You can leave this tab.', placeFacts(counting))
+        : fmt('Measuring {place} · {size} so far · {done} of {total} places. You can leave this tab.', placeFacts(counting));
     return `<p class="storage-progress" data-i18n-fmt="storage.progress">${DOTS}<span>${text(sentence)}</span></p>`;
 }
 
-/** The places already finished in a first count, under the progress line; nothing is summed into a headline. */
-function firstCountHtml(counting) {
-    const done = (Array.isArray(counting.done) ? counting.done : []).filter((row) => isSize(row?.bytes) && PLACE_WORDS[row.name]);
-    if (!done.length) return '';
-    return `<ul class="storage-first-count">${done.map((row) => `<li><span>${text(fmt(PLACE_WORDS[row.name].label))}</span>
-        <span data-i18n-fmt="storage.size">${text(formatBytes(row.bytes))}</span></li>`).join('')}</ul>`;
+/** What a running or an unfinished count has measured, one row per place in the order it first answered: its first
+ *  look (that folder on its own; `partial`: what its turn read before it ended) until the count reaches the place and
+ *  puts its share in that row. Never summed into a headline, never beside the saved count's figures; a place without a
+ *  size has no row. */
+function measuredRows(counted) {
+    const rows = new Map();  // a later row of the same place keeps the first one's position
+    for (const key of ['glance', 'done']) {
+        for (const row of Array.isArray(counted?.[key]) ? counted[key] : []) {
+            if (isSize(row?.bytes) && PLACE_WORDS[row.name]) rows.set(row.name, { ...row, firstLook: key === 'glance' });
+        }
+    }
+    return [...rows.values()];
 }
+
+function measuredHtml(counted, lead = '') {
+    const rows = measuredRows(counted);
+    if (!rows.length) return '';
+    const label = (row) => [fmt(PLACE_WORDS[row.name].label), row.firstLook ? fmt('first look') : '',
+        row.firstLook && row.partial === true ? fmt('not finished') : '',
+        row.unreadable > 0 ? fmt('some items could not be read') : ''].filter(Boolean).join(' · ');
+    const note = metaLine(rows.some((row) => row.firstLook) ? fmt(
+        'First look: each folder on its own, so a file two folders share counts in both and these sizes do not add up.') : '');
+    // The server's `kept: false`: the disk refused these rows, so only this server shows them until a write takes.
+    const lost = metaLine(counted.kept === false ? fmt('These sizes could not be saved on disk, so a restart loses them.') : '');
+    return `${lead}<ul class="storage-measured" data-storage-measured>${rows.map((row) => `<li data-place="${attr(row.name)}"${row.firstLook ? ' data-first-look' : ''}>
+        <span data-i18n-fmt="storage.measured">${text(label(row))}</span><span data-i18n-fmt="storage.size">${text(formatBytes(row.bytes))}</span></li>`).join('')}</ul>${note}${lost}`;
+}
+
+/** An unfinished count that followed the saved one (Stop, a failure, a restart): its own start, apart from the saved count. */
+const attemptLead = (attempt, now) => `<p class="storage-meta" data-i18n-fmt="storage.measured">${text(
+    fmt('Measured by the count started {when} before it stopped:', { when: whenLabel(attempt.started_at, now) }))}</p>`;
 
 function statusSentence(error, count, now) {
     const when = count ? whenLabel(count.finished_at, now) : '';
@@ -290,17 +247,16 @@ export function announceSentence(response, { readFailed = false, now = new Date(
         const { count, counting, error } = response;
         if (counting) parts.push(fmt('Measuring. You can leave this tab.'));
         else if (error) parts.push(statusSentence(error, count, now));
-        else if (count) parts.push(fmt('Ouroboros uses {size}.', { size: formatBytes(count.bytes) }));
+        else if (count) parts.push(fmt('Ouroboros uses {size}.', { size: formatBytes(count.bytes) }), sizesOf(count));
         else parts.push(fmt('Not counted yet.'));
         const free = freeOf(response);
         const state = trayState(free, tray?.dismissed);
-        parts.push(...attemptSentences(tray));  // what happened to the owner's attempt, before the phase it stands beside
-        if (state === 'listing') parts.push(fmt('Checking for files to remove. Nothing is removed.'));
+        parts.push(...attemptSentences(tray, free.state === 'measuring'), freeStopResult(free));
+        if (['listing', 'measuring', 'running'].includes(free.state)) parts.push(freePhaseWords(free));
         else if (state === 'ready' && free.pool?.count > 0) parts.push(fmt('{items} ready to remove.', { items: plural(free.pool.count, '{n} item', '{count} items') }));
-        else if (state === 'running') parts.push(fmt('Removing. You can leave this tab.'));
         else if (state === 'done') {
-            const { problems, lead } = resultSentences(free);
-            parts.push(...problems, lead);
+            const { problems, spoken } = resultSentences(free);
+            parts.push(...problems, spoken);
         } else if (state === 'failed') parts.push(fmt('Temporary space could not be listed. Nothing was removed.'));
     }
     return parts.filter(Boolean).join(' ');
@@ -316,26 +272,29 @@ function diskHtml(response, now) {
 
 /** The hero's words (style.css "The Dashboard tab body"): the whole footprint, its count's age and growth; the free
  *  space of the disk stands under it only while there is no count yet. */
-function summaryHtml(response, { readFailed, now }) {
-    const count = response?.count;
-    const value = count ? formatBytes(count.bytes) : readFailed ? fmt('Could not be read') : !response ? fmt('Loading…') : fmt('Not measured yet');
-    return `<p class="dashboard-hero-kicker">Space used by Ouroboros</p><p class="dashboard-hero-figure storage-total${count ? '' : ' is-unknown'}" data-i18n-fmt="storage.total">${text(value)}</p>
-        ${count ? countLines(count, now) : diskHtml(response, now)}
+const storageHero = (value = '', count = null) => `<p class="dashboard-hero-kicker">Space used by Ouroboros</p><p class="dashboard-hero-figure storage-total${count ? '' : ' is-unknown'}" data-i18n-fmt="storage.total">${text(value)}</p>`;
+const storageValue = (count, empty) => count ? formatBytes(count.bytes) : fmt(empty);
+const emptyValue = (response, readFailed) => readFailed ? 'Could not be read' : response ? 'Not measured yet' : 'Loading…';
+
+function summaryMetaHtml(response, { readFailed, now }) {
+    return `${response?.count ? countLines(response.count, now) : diskHtml(response, now)}
         ${readFailed ? '<p class="ui-status storage-status" data-tone="warn">Storage status could not be read. Showing the last answer.</p>' : ''}`;
 }
 
-/** The second card's head: how the saved count stands, or why there is none yet. */
+/** Under the saved count's bar: a running count's progress and what it has measured, how the last one ended, an
+ *  unfinished count's measured places, or why there is no count yet. */
 function countStatusHtml(response, now) {
     if (!response) return '';
-    const { count, counting, error } = response;
+    const { count, counting, error, attempt } = response;
     const lines = [];
-    if (counting) {
-        lines.push(progressHtml(counting));
-        if (!count) lines.push(firstCountHtml(counting));
-    } else if (error) {
-        lines.push(statusHtml(error, count, now));
-    } else if (!count) {
-        lines.push('<div class="storage-meta">Measuring reads file sizes only and changes nothing. It can take a while on a large data folder.</div>');
+    if (counting) {  // past its places they stand in the saved count above: then only the progress is new
+        const saved = counting.place === OUTSIDE || count?.started_at === counting.started_at;
+        lines.push(progressHtml(counting), ...(saved ? [] : [measuredHtml(counting), metaLine(sizesOf(counting))]));
+    } else {
+        if (error) lines.push(statusHtml(error, count, now));
+        else if (!count) lines.push('<div class="storage-meta">Measuring reads file sizes only and changes nothing. It can take a while on a large data folder.</div>');
+        const measured = attempt ? measuredHtml(attempt, attemptLead(attempt, now)) : '';
+        if (measured) lines.push(measured, metaLine(sizesOf(attempt)));
     }
     return lines.join('');
 }
@@ -395,12 +354,14 @@ export const freeOf = (response) => response?.free || { state: 'idle', groups: [
  *  Stop and the door are offered, and the flow for the owner's state (see `trayHtml`). */
 export function renderStorage(response, { pending = false, readFailed = false, now = new Date(), tray = null, deletedShown = {} } = {}) {
     const state = storageState(response);
-    const counting = state === 'counting' || (pending && !response?.count);
-    const busy = Boolean(pending || response?.counting);
-    const label = counting ? 'Measuring…' : response?.count ? 'Refresh sizes' : state === 'failed' ? 'Try again' : 'Measure sizes';
+    const counting = state === 'counting';
+    const label = counting || (pending && !response?.count) ? 'Measuring…' : response?.count ? 'Refresh sizes' : state === 'failed' ? 'Try again' : 'Measure sizes';
+    const value = storageValue(response?.count, emptyValue(response, readFailed));
+    const summaryMeta = summaryMetaHtml(response, { readFailed, now });
     return {
         state,
-        summary: summaryHtml(response, { readFailed, now }),
+        value,
+        summary: storageHero(value, response?.count) + summaryMeta, summaryMeta,
         facts: countFactsHtml(response?.count),
         bar: barHtml(response, now),
         status: countStatusHtml(response, now),
@@ -408,8 +369,8 @@ export function renderStorage(response, { pending = false, readFailed = false, n
         places: placesHtml(response, now, deletedShown),
         tray: response ? trayHtml(freeOf(response), tray || { checked: new Set(), dismissed: false }, response.retention_days ?? 7, { volume: response.volume, now }) : '',
         door: Boolean(response) && doorOffered(trayState(freeOf(response), tray?.dismissed)),
-        measure: { label, busy },
-        stop: Boolean(response?.counting),
+        measure: { label, busy: Boolean(pending || counting) },
+        stop: counting,
     };
 }
 
@@ -417,20 +378,29 @@ export function renderStorage(response, { pending = false, readFailed = false, n
 // The Dashboard tab
 // ---------------------------------------------------------------------------
 
-/** Replace a region only when its markup changed, keeping open disclosures and the focused control by key. */
-function patch(node, html, painted) {
-    if (painted.get(node) === html) return;
+/** Replace a region only when its markup changed, keeping open disclosures and the focus by key (compared, never put into
+ *  a selector: it can carry an item's id), never from a waiting control to a live one. Returns the scroll that keeps a seen
+ *  focused list checkbox where the reader saw it in `scroller` (a re-sort moved it or lines above changed height); else 0. */
+function patch(node, html, painted, scroller = null) {
+    if (painted.get(node) === html) return 0;
     painted.set(node, html);
-    const open = Array.from(node.querySelectorAll('details[open][data-key]'), (element) => element.dataset.key);
-    const focused = node.contains(document.activeElement) ? document.activeElement?.dataset?.key : '';
+    const open = new Set(Array.from(node.querySelectorAll('details[open][data-key]'), (element) => element.dataset.key));
+    const active = node.contains(document.activeElement) ? document.activeElement : null;
+    const waited = active?.getAttribute?.('aria-disabled') === 'true';
+    const [box, was, from] = [scroller?.getBoundingClientRect?.(), active?.getBoundingClientRect?.(), scroller?.scrollTop];
     node.innerHTML = html;
-    open.forEach((key) => node.querySelector(`details[data-key="${key}"]`)?.setAttribute('open', ''));
-    if (focused) node.querySelector(`[data-key="${focused}"]`)?.focus({ preventScroll: true });
+    node.querySelectorAll('details[data-key]').forEach((element) => { if (open.has(element.dataset.key)) element.setAttribute('open', ''); });
+    const again = active?.dataset?.key ? Array.from(node.querySelectorAll('[data-key]')).find((element) => element.dataset.key === active.dataset.key) : null;
+    const kept = again && (!waited || again.getAttribute('aria-disabled') === 'true');
+    if (kept) again.focus({ preventScroll: true });
+    const seen = kept && box && was && was.bottom > box.top && was.top < box.bottom && active.dataset.freePick !== undefined;
+    const shift = seen ? (again.getBoundingClientRect?.()?.top ?? was.top) - was.top + scroller.scrollTop - from : 0;  // net of a clamp
     // A bar share is a measured runtime value: one narrowly named custom property.
     node.querySelectorAll('[data-share]').forEach((element) => element.style?.setProperty('--storage-share', element.dataset.share));
+    return shift;
 }
 
-export function initStorage({ state, mount } = {}) {
+export function initStorage({ state, mount, onTabAnswer = null } = {}) {
     if (!mount) return null;
     const page = document.createElement('div');
     page.id = 'page-storage';
@@ -439,14 +409,14 @@ export function initStorage({ state, mount } = {}) {
         <section class="storage-summary ui-card" aria-label="Space used by Ouroboros">
             <p class="storage-announce" data-storage-live role="status" aria-live="polite"></p>
             <div class="dashboard-hero">
-                <div class="storage-summary-text" data-storage-summary></div>
+                <div class="storage-summary-text" data-storage-summary>${storageHero()}<div class="storage-summary-text" data-storage-summary-meta></div></div>
                 <div class="dashboard-hero-actions storage-summary-actions">
                     <button type="button" class="btn btn-default" data-storage-action="measure">Measure sizes</button>
                     <button type="button" class="btn btn-default" data-storage-action="stop" hidden>Stop</button>
                 </div>
             </div>
             <details class="ui-disclosure storage-count-details" data-storage-details hidden><summary>Details</summary><div data-storage-facts></div></details>
-            <div data-storage-status></div><div data-storage-bar></div>
+            <div data-storage-bar></div><div data-storage-status></div>
         </section>
         <section class="storage-panel storage-cleanup ui-card" aria-label="Cleanup">
             <h3 class="storage-card-title">Cleanup</h3>
@@ -460,8 +430,9 @@ export function initStorage({ state, mount } = {}) {
         </section>
     `;
     mount.appendChild(page);
+    const unmount = mountLivePage('storage', { state, body: page });  // the one body both lists show (live_pages.js)
     const regions = {
-        summary: page.querySelector('[data-storage-summary]'),
+        summary: page.querySelector('[data-storage-summary-meta]'),
         facts: page.querySelector('[data-storage-facts]'),
         status: page.querySelector('[data-storage-status]'),
         bar: page.querySelector('[data-storage-bar]'),
@@ -472,15 +443,13 @@ export function initStorage({ state, mount } = {}) {
     // screen reader hears phase changes and not the figures the progress line repaints every second.
     const live = page.querySelector('[data-storage-live]');
     const panel = page.querySelector('[data-storage-panel]');
-    // The owner's flow state, for one plan: the lists read so far, the items chosen (every one, once all are read),
-    // the saved groups checked (none to begin with). A dismissed list or result hides without asking the server.
-    // `sending`: a Remove, Free or Discard is out. `postUnknown`: the action ('Remove', 'Free' or 'Discard') whose answer was lost, so this plan
-    // is never sent again; `confirming`
-    // while no read has answered since. `outdated`: 'refused' or 'read' when the server no longer holds this plan.
-    // `notice`: what happened to the owner's attempt under a plan the server has since replaced (attemptSentences).
-    // `manualOpen`: a by-hand screen (`manualKind` 'copies', or 'payload': proposals of stored files, `payloadChosen`);
-    // `manualChosen`: the copy ids the owner chose there, none to begin with.
-    const freshFlow = (plan = null) => ({ plan, chosen: new Set(), checked: new Set(), dismissed: false, saved: false, sending: false, outdated: '',
+    // The owner's flow state for one plan: the lists read, the items chosen (all, once read), the saved groups checked (none
+    // at first); a dismissed list or result hides without asking the server. `sending`: the action out ('Remove', 'Free',
+    // 'Discard', 'count'). `postUnknown`: the removal whose answer was lost, never sent again; `confirming` until a read answers.
+    // `outdated`: 'refused' or 'read' when the server no longer holds this plan. `notice`: the owner's attempt under a replaced
+    // plan (attemptSentences). `manualOpen`: a by-hand screen (`manualKind` 'copies' with `manualChosen`, or 'payload' with
+    // `payloadChosen`), nothing chosen to begin with.
+    const freshFlow = (plan = null, revision = 0, version = '') => ({ plan, revision, version, pooled: false, chosen: new Set(), checked: new Set(), dismissed: false, saved: false, sending: false, outdated: '',
         postUnknown: false, confirming: false, notice: '', poolShown: LIST_PAGE, pool: EMPTY_LIST(), excluded: EMPTY_LIST(), outcomes: EMPTY_LIST(),
         manual: EMPTY_LIST(), manualOpen: false, manualKind: 'copies', manualChosen: new Set(), payloadChosen: new Set(), manualShown: MANUAL_ROWS });
     let ui = freshFlow();
@@ -493,57 +462,84 @@ export function initStorage({ state, mount } = {}) {
     const retention = mountTabSettings(page.querySelector('[data-storage-settings]'), 'storage', { state, onSaved: () => void refresh() });
     const scroller = page;
     const details = page.querySelector('[data-storage-details]');
+    const total = page.querySelector('.storage-total');
     const painted = new Map();
     let response = null;
+    let crossed = false;  // the last answer was read across a count's admission: it held no count's state
     let readFailed = false;
-    let pending = false;  // any POST out: a second one is dropped until it answers
+    let pending = 0;  // the POSTs out: another one is dropped until they answer, except one tray Stop that names its operation (act)
     let measuring = false;  // the measure POST out: the one that reads "Measuring…" before the server does
+    let stopping = false;  // that named Stop out: a second press of it is dropped
     let disposed = false;
     let generation = 0;
     let controller = null;
     let timer = 0;
     const deletedShown = {};  // how far the owner continued each list of deleted projects' folders
 
-    const onScreen = () => !document.hidden && state?.activePage === 'dashboard' && state?.dashboardActiveSubtab === 'storage';
+    const onScreen = () => !document.hidden && Boolean(livePageShown('storage'));
 
     /** A new plan is a new flow: whatever was read or chosen under the last one means nothing now. What happened to the
      *  owner's attempt on it is still said beside the new facts, never merged into them. */
     function syncPlan() {
-        const { plan = null, run = null } = freeOf(response);
+        const { plan = null, run = null, revision = 0, version = '', state: phase } = freeOf(response);
         if (plan !== ui.plan) {
             abortLists();
             const { dismissed } = ui;
             const notice = ui.postUnknown ? lostNotice(ui.postUnknown) : ui.outdated || ui.notice;
-            ui = freshFlow(plan);
+            ui = freshFlow(plan, revision, version);
             ui.dismissed = plan === null ? dismissed : false;
             ui.notice = notice;
+        } else if (revision !== ui.revision || version !== ui.version) {
+            // Reread the lists that gained sizes (their page version moved). The plan, ids and choices stay, and the rows of
+            // the pool and of the by-hand list stay drawn, without their old sizes, until each is whole again (`listRows`).
+            abortLists();
+            const unsized = (view) => listRows(ui[view]).map(({ bytes, bytes_complete, ...row }) => row);
+            const prior = { pool: unsized('pool'), manual: unsized('manual') };
+            for (const view of ['pool', 'excluded', 'manual']) ui[view] = { ...EMPTY_LIST(), want: ui[view].want, prior: prior[view] };
+            Object.assign(ui, { revision, version });
         }
+        // A count of this plan, joined here or started elsewhere, opens the review it counts even when it was dismissed.
+        if (phase === 'measuring') ui.dismissed = false;
         // A run of this plan is the answer a lost request could not give. One that began after this list was
         // dismissed has a result to show: only Done dismisses that.
         if (run && !ui.runSeen) Object.assign(ui, { runSeen: true, dismissed: false, postUnknown: false, confirming: false });
     }
 
+    const repaintValue = () => { if (!disposed) setDashboardAnswerText(total, storageValue(response?.count, emptyValue(response, readFailed))); };
     function paint() {
         syncPlan();
-        const view = renderStorage(response, { pending: measuring, readFailed, tray: ui, deletedShown });
-        const top = scroller.scrollTop;
+        // `waiting`: another POST is out, so the flow's sends would be dropped (act): they say so; choices and its Stop stay live.
+        const view = renderStorage(response, { pending: measuring, readFailed, tray: { ...ui, liveProgress: true, waiting: pending > 0 }, deletedShown });
+        let top = scroller.scrollTop;
         const flowHeld = regions.tray.contains(document.activeElement) || document.activeElement === door;
-        patch(regions.summary, view.summary, painted);
+        total.classList.toggle('is-unknown', !response?.count);
+        setDashboardAnswerText(total, view.value);
+        patch(regions.summary, view.summaryMeta, painted);
+        if (response || readFailed) {
+            const count = response?.count, empty = emptyValue(response, readFailed);
+            onTabAnswer?.({ key: count ? count.bytes ?? 'unknown size' : empty, say: () => storageValue(count, empty), repaint: repaintValue });
+        }
         patch(regions.facts, view.facts, painted);
         details.hidden = !view.facts;
         if (live.textContent !== view.announce) live.textContent = view.announce;
         patch(regions.status, view.status, painted);
         patch(regions.bar, view.bar, painted);
         patch(regions.places, view.places, painted);
-        patch(regions.tray, view.tray, painted);
+        top += patch(regions.tray, view.tray, painted, scroller);
+        // A progress tick leaves the list nodes (and native text selections) in place.
+        const moving = regions.tray.querySelector('[data-storage-moving]');
+        if (moving) setDashboardAnswerText(moving, countProgress(freeOf(response)));
+        // The copies drawn now hold their places through a fresh read (`manualEntries`) until the screen is opened anew.
+        const drawn = [...regions.tray.querySelectorAll('[data-free-manual-item]')].map((row) => row.getAttribute('data-free-manual-item'));
+        if (drawn.length) ui.manualDrawn = drawn;
         panel.hidden = !response?.count;
         door.hidden = !view.door;
         door.parentElement.parentElement.classList.toggle('has-door', view.door);
         door.textContent = freeOf(response).run ? fmt('Check again') : fmt('Check for files to remove');
         door.parentElement.hidden = !view.door;  // the empty row takes no room on a phone
-        door.setAttribute('aria-disabled', pending ? 'true' : 'false');
+        for (const control of [door, stopButton]) control.setAttribute('aria-disabled', pending ? 'true' : 'false');
         if (measureButton.textContent !== view.measure.label) measureButton.textContent = view.measure.label;
-        measureButton.setAttribute('aria-disabled', view.measure.busy ? 'true' : 'false');
+        measureButton.setAttribute('aria-disabled', view.measure.busy || pending ? 'true' : 'false');
         if (view.measure.busy) measureButton.setAttribute('aria-busy', 'true');
         else measureButton.removeAttribute('aria-busy');
         stopButton.hidden = !view.stop;
@@ -576,16 +572,24 @@ export function initStorage({ state, mount } = {}) {
         abortLists();
     }
 
-    const working = () => Boolean(response?.counting) || ['listing', 'running'].includes(freeOf(response).state)
+    const working = () => crossed || Boolean(response?.counting) || ['listing', 'measuring', 'running'].includes(freeOf(response).state)
         || freeOf(response).run?.deleting > 0 || ui.confirming;
 
     function schedule() {
         stopPolling();
-        if (!disposed && working() && onScreen()) timer = setTimeout(refresh, POLL_MS);
+        if (disposed || !onScreen()) return;
+        if (working()) timer = setTimeout(refresh, POLL_MS);
     }
 
-    /** A read that names the count it holds gets no `count`: the held one stays. */
+    /** A read that names the count it holds gets no `count`: the held one stays. One read across a count's admission
+     *  (`crossed`) holds no count's state: what is shown stays, and the next ordinary poll reads again. */
     function apply(next) {
+        crossed = next.crossed === true;
+        if (crossed) {
+            paint();
+            schedule();
+            return;
+        }
         response = { ...next, count: 'count' in next ? next.count : (response?.count ?? null) };
         readFailed = false;
         // A read answered; it cannot say a lost request will never land, so the plan stays unsendable (syncPlan).
@@ -618,11 +622,13 @@ export function initStorage({ state, mount } = {}) {
         }
     }
 
-    /** A flow action replaces the control it came from; keyboard focus moves to the flow's next control
-     *  (Stop while it works, Remove on the review, the door at rest) instead of falling to the body. */
+    /** A flow action or a fresh answer replaced the focused control: focus moves to the flow's next control that removes
+     *  nothing (Stop, Count sizes, Done, Check again, Back, the open list's summary, Cancel, else one that waits), else the door. */
     function refocusTray() {
         if (disposed || regions.tray.contains(document.activeElement)) return;
-        const next = ['stop', 'go', 'done', 'preview', 'saved-back', 'manual-back', 'cancel'].map((name) => regions.tray.querySelector(`[data-free-${name}]`)).find(Boolean);
+        const named = (name) => regions.tray.querySelector(`[data-free-${name}]`);
+        const next = ['stop', 'measure', 'done', 'preview', 'saved-back', 'manual-back'].map(named).find(Boolean)
+            || regions.tray.querySelector('details[open]')?.querySelector('summary') || named('cancel') || regions.tray.querySelector('[aria-disabled="true"]');
         if (next) next.focus({ preventScroll: true });
         else if (!door.hidden) door.focus({ preventScroll: true });
     }
@@ -650,29 +656,27 @@ export function initStorage({ state, mount } = {}) {
         const abort = new AbortController();
         Object.assign(list, { run: mine, abort, loading: true, error: '' });
         paint();
-        const restart = () => {
-            Object.assign(list, { items: [], ids: new Set(), total: null, version: '', next: 0, complete: false, restarts: list.restarts + 1 });
-            if (view === 'manual') Object.assign(ui, { manualChosen: new Set(), payloadChosen: new Set() });  // read again, chosen again
-        };
+        // Sizing can reorder the same ids without changing choices. Outcomes move as the trash settles.
+        const restart = () => Object.assign(list, { items: [], ids: new Set(), total: null, version: '', next: 0, complete: false, restarts: list.restarts + 1 });
         try {
             while (!list.complete && list.items.length < list.want) {
-                let page = null;
-                try {
-                    page = await apiClient.storageFreeItems({ plan, view, cursor: list.next, limit: LISTS[view].size, version: list.version, signal: abort.signal });
-                } catch (error) {
-                    if (error?.body?.reason_code !== 'view_changed') throw error;
-                    if (list.run !== mine) return;
-                    if (list.restarts >= LIST_RESTARTS) { list.error = 'changing'; return; }
-                    restart();
-                    paint();
-                    continue;
-                }
+                // The server's 409 for a version that moved under the list brings the news of a page that moved ('moved').
+                const page = await apiClient.storageFreeItems({ plan, view, cursor: list.next, limit: LISTS[view].size, version: list.version, signal: abort.signal })
+                    .catch((error) => { if (error?.body?.reason_code === 'view_changed') return null; throw error; });
                 if (disposed || list.run !== mine) return;
-                const expected = view === 'pool' ? freeOf(response).pool?.count ?? null : view === 'manual' ? manualOf(freeOf(response))?.count ?? null : null;
-                const problem = acceptPage(list, page, { plan, view, expected });
-                if (problem === 'moved' && list.restarts < LIST_RESTARTS) restart();
-                else if (problem) { list.error = problem; return; }
-                if (view === 'pool' && list.complete) ui.chosen = new Set(list.items.map((item) => item.id));
+                const free = freeOf(response);
+                const expected = view === 'pool' ? free.pool?.count ?? null : view === 'manual' ? manualOf(free)?.count ?? null : null;
+                // A page of another version than the summary shown (another window counted): one status read, which
+                // rereads the list itself if the version moved there, else this list again from its first page.
+                const problem = page ? acceptPage(list, page, { plan, view, expected, version: view === 'outcomes' ? '' : free.version }) : 'moved';
+                if ((problem === 'moved' || problem === 'revision') && list.restarts < LIST_RESTARTS) {
+                    restart();
+                    if (problem === 'revision') await refresh();
+                    if (disposed || list.run !== mine) return;
+                } else if (problem) { list.error = problem; return; }
+                // The whole pool starts chosen once per plan; a reread keeps the owner's choices by id and drops the rows drawn meanwhile.
+                if (view === 'pool' && list.complete) Object.assign(ui, { chosen: new Set(list.items.map((item) => item.id).filter((id) => !ui.pooled || ui.chosen.has(id))), pooled: true });
+                if (list.complete) delete list.prior;
                 paint();
             }
             list.restarts = 0;
@@ -737,21 +741,23 @@ export function initStorage({ state, mount } = {}) {
 
     function retryList(view) {
         // A failed request resumes where it stopped; an answer that could not be trusted starts the list over.
-        const untrusted = ['incomplete', 'moved', 'changing'].includes(ui[view].error);
+        const untrusted = ['incomplete', 'moved', 'revision'].includes(ui[view].error);
         Object.assign(ui[view], { error: '', restarts: 0 }, untrusted ? { items: [], ids: new Set(), total: null, version: '', next: 0, complete: false } : {});
         if (view === 'manual' && untrusted) Object.assign(ui, { manualChosen: new Set(), payloadChosen: new Set() });
         paint();
         syncLists();
     }
 
-    /** One POST whose answer is the same envelope as the GET; `measure` marks the measure POST, `removal` a Remove, Free
-     *  or Discard ('Remove' | 'Free' | 'Discard'), whose flow is held (`sending`) until it is answered. */
-    async function act(request, failure, { measure = false, removal = false } = {}) {
-        if (disposed || pending) return;
-        pending = true;
-        measuring = measure;
+    /** One POST whose answer is the same envelope as the GET; `measure` marks the measure POST, `removal` a Remove, Free or Discard
+     *  ('Remove' | 'Free' | 'Discard') and `count` Count sizes, whose flow is held (`sending`) until it is answered. `stop`, the operation
+     *  a tray Stop names, goes at once beside another POST: their answers can cross, so neither is applied and one read follows both. */
+    async function act(request, failure, { measure = false, removal = false, count = false, stop = '' } = {}) {
+        if (disposed || (pending && (!stop || stopping))) return;
+        pending += 1;
+        if (measure) measuring = true;
+        if (stop) stopping = true;
         const flow = ui;
-        if (removal) flow.sending = true;
+        if (removal || count) flow.sending = removal || 'count';
         stopPolling();
         controller?.abort();
         const mine = ++generation;
@@ -763,8 +769,10 @@ export function initStorage({ state, mount } = {}) {
         } catch (error) {
             failed = error || new Error(fmt(failure));
         }
-        pending = false;
-        measuring = false;
+        pending -= 1;
+        if (measure) measuring = false;
+        if (stop) stopping = false;
+        if (pending) generation += 1;  // the one still out is not applied either: its end reads (`refresh` waits for it)
         flow.sending = false;
         if (disposed) return;
         if (failed) {
@@ -775,29 +783,31 @@ export function initStorage({ state, mount } = {}) {
             const unknown = !failed.status || failed.status >= 500 && !isStoreMigrating(failed);
             const lost = Boolean(removal && unknown);
             if (lost) Object.assign(flow, { postUnknown: removal, confirming: true });
+            // Another start that may have landed (a count, a listing, a Stop) is read for, never sent again, until a read answers;
+            // Count sizes says so beside its button (`confirming: 'count'`) rather than that it failed.
+            else if (unknown) ui.confirming = count ? 'count' : true;
             showToast(lost ? fmt(`The answer to ${removal === 'Free' || removal === 'Discard' ? removal : 'Remove'} was lost; nothing is sent again.`)
-                : failed.message || fmt(failure), 'warn');
-            paint();
-            if ((mine === generation || removal) && onScreen()) void refresh();
-            else schedule();
-            return;
-        }
-        // A hide moved the generation while the POST was out: a hidden tab reads nothing until it is shown again
-        // (onSubtab/onPage), and a shown one reads now rather than trust an answer it stopped waiting for.
-        if (mine === generation) apply(next);
-        else {
-            paint();
-            if (onScreen()) void refresh();
-        }
+                : unknown && count ? fmt('The answer to Count sizes was lost; checking whether the count started.') : failed.message || fmt(failure), 'warn');
+        } else if (mine === generation) return apply(next);
+        // A hide, or a Stop beside another POST, moved the generation: a hidden tab reads nothing until it is shown again
+        // (onSubtab/onPage), and a shown one reads, until a read answers, rather than trust an answer it stopped waiting for.
+        else ui.confirming = true;
+        paint();
+        if (onScreen()) void refresh();
+        else schedule();
     }
 
-    function measure() {
-        if (response?.counting || measureButton.getAttribute('aria-disabled') === 'true') return Promise.resolve();
-        return act(() => apiClient.measureStorage(), 'Storage could not be measured.', { measure: true });
-    }
-
+    const measure = () => (response?.counting ? Promise.resolve() : act(() => apiClient.measureStorage(), 'Storage could not be measured.', { measure: true }));
     const stopCount = () => act(() => apiClient.cancelStorageMeasure(), 'The count could not be stopped.');
-    const stopFree = () => act(() => apiClient.cancelStorageFree(), 'Freeing could not be stopped.').then(refocusTray);
+    // The Stop names the listing, count or run this page saw, so a late one never stops another; without a name it never goes beside another POST.
+    const stopFree = ({ operation } = freeOf(response)) => act(() => apiClient.cancelStorageFree(operation), 'Freeing could not be stopped.', { stop: operation }).then(refocusTray);
+    /** Count the sizes of the list on screen; a refusal keeps the plan and is said once: another phase or a list the server
+     *  replaced by a toast, a count the system could not start by the answer's `free.error` beside Count sizes (`sizesHtml`). */
+    const countSizes = () => act(async () => {
+        const next = await apiClient.measureStorageFree(ui.plan);
+        if (next?.started === false && next.reason !== 'start_failed') showToast(fmt(next.reason === 'busy' ? 'Sizes were not counted: something else is still running.' : 'Sizes were not counted: the list changed.'), 'warn');
+        return next;
+    }, 'Sizes could not be counted.', { count: true }).then(refocusTray);
 
     /** The answer's new plan opens the flow; until then the dismissed one stays dismissed. */
     function preview() {
@@ -808,12 +818,16 @@ export function initStorage({ state, mount } = {}) {
 
     /** One POST for this plan; a refusal says why and a stale list stops offering Remove. Nothing is ever resent. */
     async function postRemoval(send, failure, action) {
+        // A count seen while the dialog stood open holds the server: the confirmed press is answered, not sent.
+        if (freeOf(response).state === 'measuring') return void showToast(notStarted('busy'), 'warn');
         ui.notice = '';  // the owner's next send: an earlier attempt's sentence has been read
         await act(async () => {
             const next = await send();
             if (next?.started === false) {
                 showToast(notStarted(next.reason), 'warn');
                 if (OUTDATES_PLAN.has(next.reason)) ui.outdated = 'refused';
+                // The copies' page moved after the confirmation read it: the same plan is read again, then chosen and confirmed anew.
+                if (next.reason === 'view_changed') ui.notice = 'changed';
             }
             return next;
         }, failure, { removal: action });
@@ -821,25 +835,26 @@ export function initStorage({ state, mount } = {}) {
         revealFlow();
     }
 
+    // A Remove, Free or Discard goes only from a ready list, with no POST out and no refusal or lost answer on it.
+    const sendable = () => trayState(freeOf(response), ui.dismissed) === 'ready' && !pending && !ui.outdated && !ui.postUnknown;
+
     /** The review was the one confirmation: its Remove sends the real ids of exactly the items chosen. */
     async function removeChosen() {
         const free = freeOf(response);
         const items = ui.pool.items.filter((item) => ui.chosen.has(item.id)).map((item) => item.id);
-        if (trayState(free, ui.dismissed) !== 'ready' || pending || ui.outdated || ui.postUnknown) return;
-        if (free.plan !== ui.plan || !ui.pool.complete || !items.length) return;
-        await postRemoval(() => apiClient.freeStorageItems(free.plan, items), 'Nothing was removed.', 'Remove');
+        if (!sendable() || free.plan !== ui.plan || !ui.pool.complete || !items.length) return;
+        await postRemoval(() => apiClient.freeStorage(free.plan, { items }), 'Nothing was removed.', 'Remove');
     }
 
     /** The saved groups: the shared confirm dialog, then one POST naming the plan and the checked groups. */
     async function freeSavedGroups() {
         const free = freeOf(response);
         const groups = savedGroups(free).filter((group) => ui.checked.has(group.id)).map((group) => group.id);
-        const sendable = () => trayState(freeOf(response), ui.dismissed) === 'ready' && !pending && !ui.outdated && !ui.postUnknown;
-        if (!sendable() || !groups.length) return;
-        const confirmed = await openConfirmDialog(confirmCopy(free, ui.checked));
+        if (!sendable() || !groups.length || namesPending(free, ui)) return;  // the dialog names every pool environment it also deletes
+        const confirmed = await openConfirmDialog(confirmCopy(free, ui.checked, listRows(ui.pool)));
         // The dialog was open while the server could answer: the plan must still be this one and still sendable.
-        if (!confirmed || disposed || freeOf(response).plan !== free.plan || !sendable()) return;
-        await postRemoval(() => apiClient.freeStorage(free.plan, groups), 'Nothing was removed.', 'Free');
+        if (!confirmed || disposed || freeOf(response).plan !== free.plan || !sendable() || namesPending(freeOf(response), ui)) return;
+        await postRemoval(() => apiClient.freeStorage(free.plan, { groups }), 'Nothing was removed.', 'Free');
     }
 
     /** The copies chosen by hand: the shared confirm dialog states the whole copy's loss, and only its confirmation sends
@@ -847,22 +862,22 @@ export function initStorage({ state, mount } = {}) {
      *  chosen, or from a refused plan; the acknowledgement alone never stands in for a choice. */
     async function discardChosen(payload = false) {  // proposals of stored files go the same way, from their own choice
         const free = freeOf(response);
-        const sendable = () => trayState(freeOf(response), ui.dismissed) === 'ready' && !pending && !ui.outdated && !ui.postUnknown
-            && ui.manualOpen && ui.manual.complete && !ui.manual.error;
+        const ready = () => sendable() && ui.manualOpen && ui.manual.complete && !ui.manual.error;
         const chosen = payload ? ui.payloadChosen : ui.manualChosen;
         const ids = (payload ? payloadFacts : manualFacts)(ui.manual, chosen).rows.map((item) => item.id);
-        if (!sendable() || free.plan !== ui.plan || !ids.length) return;
-        const confirmed = await openConfirmDialog((payload ? payloadConfirmCopy : manualConfirmCopy)(ui.manual, chosen));
-        // The dialog was open while the server could answer: the plan must still be this one and still sendable.
-        if (!confirmed || disposed || freeOf(response).plan !== free.plan || !sendable()) return;
-        await postRemoval(() => apiClient.freeStorageManual(free.plan, ids, true), 'Nothing was removed.', 'Discard');
+        // Copies and scratch carry the page version the dialog shows (a server without `free.version` gets none); proposals, sized when listed, none.
+        const version = !payload && free.version ? ui.manual.version : '';
+        if (!ready() || free.plan !== ui.plan || !ids.length) return;
+        const confirmed = await openConfirmDialog((payload ? payloadConfirmCopy : manualConfirmCopy)(ui.manual, chosen, uncounted(free)));
+        // The dialog was open while the server could answer: the plan must still be this one and still sendable, and a
+        // count seen meanwhile moved the page it showed, so nothing goes until the copies are read again and confirmed anew.
+        if (!confirmed || disposed || freeOf(response).plan !== free.plan) return;
+        if (version && freeOf(response).version !== version) { ui.notice = 'changed'; paint(); }
+        else if (ready()) await postRemoval(() => apiClient.freeStorageManual(free.plan, ids, true, version), 'Nothing was removed.', 'Discard');
     }
 
-    // A Remove, Free or Discard that is out or whose answer was lost holds the flow: nothing hides or re-chooses it.
-    const held = () => ui.sending || ui.postUnknown;
-
     const dismiss = () => {
-        if (held()) return;
+        if (heldFlow(ui)) return;
         abortLists();
         ui.notice = '';
         ui.dismissed = true;
@@ -880,27 +895,26 @@ export function initStorage({ state, mount } = {}) {
         const target = event.target?.closest?.('button');
         if (!target || target.disabled || target.getAttribute('aria-disabled') === 'true') return;
         const has = (name) => target.hasAttribute(name);
+        const retry = ['pool', 'excluded', 'manual', 'outcomes'].find((view) => has(`data-free-retry-${view}`));
+        const more = ['excluded', 'outcomes'].find((view) => has(`data-free-more-${view}`));
         if (has('data-free-preview')) void preview();
         else if (has('data-free-cancel') || has('data-free-done')) dismiss();
         else if (has('data-free-go')) void removeChosen();
         else if (has('data-free-stop')) void stopFree();
+        else if (has('data-free-measure')) void countSizes();
         else if (has('data-free-saved-go')) void freeSavedGroups();
         else if (has('data-free-manual-go') || has('data-free-payload-go')) void discardChosen(has('data-free-payload-go'));
-        else if (has('data-free-retry-pool')) retryList('pool');
-        else if (has('data-free-retry-excluded')) retryList('excluded');
-        else if (has('data-free-retry-manual')) retryList('manual');
-        else if (has('data-free-retry-outcomes')) retryList('outcomes');
-        else if (has('data-free-more-excluded')) showMore('excluded');
-        else if (has('data-free-more-outcomes')) showMore('outcomes');
+        else if (retry) retryList(retry);
+        else if (more) showMore(more);
         else {
-            if (held() && !has('data-free-more-picks') && !has('data-free-more-manual')) return;
+            if (heldFlow(ui) && !has('data-free-more-picks') && !has('data-free-more-manual')) return;
             if (has('data-free-saved')) ui.saved = true;
             else if (has('data-free-saved-back')) ui.saved = false;
-            else if (has('data-free-manual-open') || has('data-free-payload-open')) Object.assign(ui, { manualOpen: true, manualKind: has('data-free-payload-open') ? 'payload' : 'copies' });
+            else if (has('data-free-manual-open') || has('data-free-payload-open')) Object.assign(ui, { manualOpen: true, manualKind: has('data-free-payload-open') ? 'payload' : 'copies', manualDrawn: [] });
             else if (has('data-free-manual-back')) ui.manualOpen = false;
             else if (has('data-free-manual-none')) ui[ui.manualKind === 'payload' ? 'payloadChosen' : 'manualChosen'] = new Set();
             else if (has('data-free-more-manual')) ui.manualShown += MANUAL_ROWS;
-            else if (has('data-free-all')) ui.chosen = new Set(ui.pool.items.map((item) => item.id));
+            else if (has('data-free-all')) ui.chosen = new Set(listRows(ui.pool).map((item) => item.id));
             else if (has('data-free-none')) ui.chosen = new Set();
             else if (has('data-free-more-picks')) ui.poolShown += LIST_PAGE;
             else return;
@@ -916,7 +930,7 @@ export function initStorage({ state, mount } = {}) {
     const onTrayChange = (event) => {
         const box = event.target?.closest?.('[data-free-group], [data-free-pick], [data-free-manual-pick]');
         if (!box) return;
-        if (held()) {
+        if (heldFlow(ui)) {
             paint();  // the box shows the choice that was sent again
             return;
         }
@@ -924,8 +938,9 @@ export function initStorage({ state, mount } = {}) {
             if (box.checked) ui.checked.add(box.dataset.freeGroup);
             else ui.checked.delete(box.dataset.freeGroup);
         } else if (box.hasAttribute('data-free-manual-pick')) {
-            // One copy, one choice: only a row the server offered by hand and described can be chosen.
-            const copy = ui.manual.complete ? ui.manual.items[Number(box.dataset.freeManualPick)] : null;
+            // One copy, one choice: only a row the server offered by hand and described can be chosen; while the list is read
+            // again after a count, one of the rows drawn from before it (Discard waits for the whole list).
+            const copy = listRows(ui.manual)[Number(box.dataset.freeManualPick)];
             if (!copy || !manualKnown(copy)) {
                 paint();
                 return;
@@ -934,7 +949,7 @@ export function initStorage({ state, mount } = {}) {
             if (box.checked) chosen.add(copy.id);
             else chosen.delete(copy.id);
         } else {
-            const item = ui.pool.items[Number(box.dataset.freePick)];
+            const item = listRows(ui.pool)[Number(box.dataset.freePick)];  // the rows drawn: while a count's sizes are read again, those before it
             if (!item) return;
             if (box.checked) ui.chosen.add(item.id);
             else ui.chosen.delete(item.id);
@@ -957,39 +972,24 @@ export function initStorage({ state, mount } = {}) {
         paint();
         regions.places.querySelector(`[data-deleted-list="${key}"]`)?.children[from]?.focus({ preventScroll: true });
     };
-    const onSubtab = (event) => {
-        if (event?.detail?.tab === 'storage' && onScreen()) void refresh();
-        else cancelRead();
-    };
-    const onPage = () => {
+    // The page shown under either list (live_pages.js), and the window seen again or put away while it is.
+    const onShown = () => {
         if (onScreen()) void refresh();
         else cancelRead();
     };
-    measureButton.addEventListener('click', onClick);
-    stopButton.addEventListener('click', onClick);
-    door.addEventListener('click', onTrayClick);
-    regions.tray.addEventListener('click', onTrayClick);
-    regions.tray.addEventListener('change', onTrayChange);
-    regions.tray.addEventListener('toggle', onTrayToggle, true);
-    regions.places.addEventListener('click', onPlacesClick);
-    window.addEventListener('ouro:dashboard-subtab-shown', onSubtab);
-    window.addEventListener('ouro:page-shown', onPage);
-    document.addEventListener('visibilitychange', onPage);
+    // Every listener the tab adds, in one table that destroy() removes the same way.
+    const listeners = [[measureButton, 'click', onClick], [stopButton, 'click', onClick], [door, 'click', onTrayClick], [regions.tray, 'click', onTrayClick],
+        [regions.tray, 'change', onTrayChange], [regions.tray, 'toggle', onTrayToggle, true], [regions.places, 'click', onPlacesClick], [document, 'visibilitychange', onShown]];
+    for (const [node, type, handler, capture] of listeners) node.addEventListener(type, handler, capture);
+    const offShown = watchLivePage('storage', state, { shown: onShown, hidden: cancelRead });
 
     function destroy() {
         if (disposed) return;
         disposed = true;
         cancelRead(), retention.dispose();
-        measureButton.removeEventListener('click', onClick);
-        stopButton.removeEventListener('click', onClick);
-        door.removeEventListener('click', onTrayClick);
-        regions.tray.removeEventListener('click', onTrayClick);
-        regions.tray.removeEventListener('change', onTrayChange);
-        regions.tray.removeEventListener('toggle', onTrayToggle, true);
-        regions.places.removeEventListener('click', onPlacesClick);
-        window.removeEventListener('ouro:dashboard-subtab-shown', onSubtab);
-        window.removeEventListener('ouro:page-shown', onPage);
-        document.removeEventListener('visibilitychange', onPage);
+        for (const [node, type, handler, capture] of listeners) node.removeEventListener(type, handler, capture);
+        offShown();
+        unmount();
     }
 
     paint();

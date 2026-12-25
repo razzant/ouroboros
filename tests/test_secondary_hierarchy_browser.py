@@ -81,15 +81,16 @@ def _ledger(**accounting):
 
 
 COST_CASES = [
-    # width, theme, ledger, status, figure, meta line, the quiet "Not counted" line, {facts in Details}. Money beside
+    # width, theme, ledger, status, figure, meta line, the coverage line, {facts in Details}. Money beside
     # a limit is written at the limit's own precision: a whole-dollar limit reads the spend rounded up and what is
     # left rounded down (docs/DESIGN.md "A limit's card", PR #3369); Details keep cents.
     (390, "light", _ledger(confirmed_usd=58.1, estimated_usd=5.32, reserved_usd=4.3, unresolved_upper_bound_usd=1.25,
                            unknown_unmetered=3, cost_final=False, non_final_rows=2),
-     200, "$64 of $200", "$136 left", "Not counted: up to $2 in calls without a known price",
-     {"Final": "No (2 open)", "Unresolved upper bound": "$1.25", "Calls without a price": "3", "Reserved": "$4.30"}),
+     200, "$64 of $200", "$136 left", "For 3 usage records without a complete price, only known amounts count. "
+     "Not counted: up to $2 in tracked unresolved charges",
+     {"Final": "No (2 open)", "Unresolved upper bound": "$1.25", "Usage records without a complete price": "3", "Reserved": "$4.30"}),
     (1100, "dark", _ledger(), 200, "$64 of $200", "$136 left", "",
-     {"Final": "Yes", "Unresolved upper bound": "$0.00", "Calls without a price": "0", "Reserved": "$0.00"}),
+     {"Final": "Yes", "Unresolved upper bound": "$0.00", "Usage records without a complete price": "0", "Reserved": "$0.00"}),
     (390, "dark", {"error": "Spend records could not be read"}, 500, "Unavailable", "", "", {}),
 ]
 
@@ -140,6 +141,41 @@ def test_costs_names_the_known_spend_with_what_is_still_open_before_anything_els
         assert "$" not in seen["visibleText"], "an unavailable ledger invents no zero"
     assert not seen["sideways"], "the page never scrolls sideways"
     _shot(page, ui, "costs", width, theme)
+
+
+@pytest.mark.parametrize("width,theme,unpriced,attempts,word", [
+    pytest.param(390, "dark", 14, 10, "14 usage records", id="mixed-usage-phone"),
+    pytest.param(1100, "light", 1, 0, "1 usage record", id="session-only-window"),
+])
+def test_costs_shows_unpriced_usage_beside_zero_known_spend(ui, width, theme, unpriced, attempts, word):
+    ledger = _ledger(settled_usd=0, confirmed_usd=0, estimated_usd=0, cost_final=False,
+                     unknown_unmetered=unpriced, non_final_rows=unpriced, accounting_open_rows=int(attempts > 0))
+    ledger.update(total_calls=attempts, total_cost=0, by_model={}, by_api_key={}, by_model_category={}, by_task_category={})
+    page = _open(ui, width=width, theme=theme, place="dashboard", tab="costs",
+                 routes=[("**/api/cost-breakdown", _json(ledger))])
+    details = page.locator("#cost-details")
+    details.wait_for(state="visible")
+    assert details.get_attribute("open") is None
+    assert [page.locator(f"#cost-{part}").inner_text() for part in ("spent", "of", "left")] == [
+        "$0", "of $200", "$200 left",
+    ]
+    note = page.locator("#cost-open")
+    assert note.is_visible()
+    assert note.inner_text() == f"For {word} without a complete price, only known amounts count."
+    box = note.bounding_box()
+    assert box and 0 <= box["x"] < box["x"] + box["width"] <= width
+    assert 0 <= box["y"] < box["y"] + box["height"] <= 844
+    _shot(page, ui, "costs-unpriced", width, theme)
+    details.locator("summary").click()
+    facts = details.locator("#cost-facts")
+    for label, value in (("Usage records without a complete price", str(unpriced)),
+                         ("Physical attempts", str(attempts)), ("Unresolved upper bound", "$0.00")):
+        assert facts.locator("dt", has_text=label).locator("xpath=following-sibling::dd[1]").inner_text() == value
+    explanation = details.locator(".costs-copy")
+    assert "only tracked reservations" in explanation.inner_text()
+    assert "excludes unpriced usage without a reservation" in explanation.inner_text()
+    explanation.scroll_into_view_if_needed()
+    _shot(page, ui, "costs-unpriced-details", width, theme)
 
 
 # ------------------------------------------------------------------------------------------------------- Activity

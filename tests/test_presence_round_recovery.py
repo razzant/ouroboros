@@ -30,7 +30,7 @@ TASK = "presence-round-recovery"
 
 @pytest.fixture
 def data_root(tmp_path, monkeypatch):
-    from ouroboros import context, fallback_cooldown
+    from ouroboros import context
     root = tmp_path / "data"
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
@@ -38,7 +38,6 @@ def data_root(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.delenv(MODEL_ACCOUNTS_KEY, raising=False)
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     monkeypatch.setattr(context, "_context_fit_route", lambda task, **_kw: (
         {"model": task["model"], "provider": "claudexor"},
         SimpleNamespace(route_fp="fixture-" + task["model"], status="confirmed", stale=False,

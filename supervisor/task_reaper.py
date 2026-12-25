@@ -16,7 +16,9 @@ import uuid
 from typing import Any, Dict, Optional
 
 from ouroboros.outcomes import EXECUTION_INFRA_FAILED, terminal_outcome_axes
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.utils import append_jsonl, utc_now_iso
+from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, progress_ancestors
 from supervisor.events_chat_delivery import HOST_NARRATION
 from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
 from supervisor.message_bus import notification_chat_route, send_with_budget
@@ -156,10 +158,19 @@ def ensure_reaper_started() -> None:
         _reaper_thread.start()
 
 
+def task_event_ancestry(task: Any) -> dict[str, Any]:
+    """The order and direct lineage a host event knows from its already captured task row."""
+    if not isinstance(task, dict):
+        return {}
+    return {**{field: value for field in ("parent_task_id", "root_task_id")
+               if isinstance(value := task.get(field), str) and value},
+            **({PROGRESS_ANCESTORS_FIELD: ancestors} if (ancestors := progress_ancestors(task)) else {})}
+
+
 def request_finalization_grace(
     task_drive: pathlib.Path, task_id: str, terminal_reason: str, *, chat_id: int, stamp: int,
-    control_msg_id: str = "", toast_text: str = "", control_text: str = "",
-    quiet: bool = False,
+    control_msg_id: str = "", toast: tuple[str, dict] | None = None, control_text: str = "",
+    quiet: bool = False, task: dict | None = None, once: bool = False,
 ) -> str:
     """Ask a task to finalize cooperatively before the supervisor stops it.
 
@@ -170,21 +181,22 @@ def request_finalization_grace(
     supervisor's terminal-path mechanics so ``queue.py``'s enforce loop keeps
     only the DECISION.
 
-    ``control_msg_id`` (S3, additive): the OWNER-STOP episode derives its
-    control identity deterministically from the durable stop ``request_id``
-    (§12.2 item 5) so a watchdog/restart replay appends the SAME id — the drain
-    dedupes by msg_id, never a duplicate control. Absent = the generic timeout
-    episode's fresh random id, byte-identical to the prior behavior.
-    ``toast_text`` (additive) replaces the generic reached-terminal wording for
+    Owner Stop derives ``control_msg_id`` from the durable ``request_id`` so a
+    watchdog/restart retry uses the same id and the drain deduplicates it. The
+    timeout caller mints its id before writing and keeps it for withdrawal.
+    An omitted id is generated here.
+    ``toast`` replaces the generic reached-terminal wording and carries its notice for
     an owner-requested episode.
 
-    Returns the control's msg_id — the grace EPISODE's identity. The caller
-    stores it next to the latch so ``withdraw_finalization_grace`` can retract
-    exactly this episode; "" means no control is outstanding.
+    Returns the control's id on confirmed append or, with ``once`` and a
+    stable id, when locked readback finds the whole control. If placement is
+    unconfirmed, return "" (and with ``once`` suppress the notice). Keep the
+    caller's preassigned id for revocation in case a readable control landed.
     """
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, MailboxWriteUnconfirmed, write_owner_message
+
     control_msg_id = str(control_msg_id or "") or uuid.uuid4().hex
     try:
-        from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
         if not write_owner_message(
             # ``control_text`` (additive) lets the owner-stop episode carry its
             # typed reason plus the bounded child projection in the control
@@ -192,28 +204,36 @@ def request_finalization_grace(
             # toast/incident; absent = the reason itself, as before.
             task_drive, str(control_text or "") or terminal_reason, task_id,
             msg_id=control_msg_id, kind=KIND_FINALIZE_NOW,
+            **({"once": True, "require_absent_on_failure": True} if once else {}),
         ):
             control_msg_id = ""
+    except MailboxWriteUnconfirmed as exc:
+        if not (once and exc.row_visible is True):
+            control_msg_id = ""
+            log.debug("Placement of finalize_now for %s is unconfirmed", task_id, exc_info=True)
     except Exception:
         control_msg_id = ""
         log.debug("Failed to write finalize_now control for %s", task_id, exc_info=True)
-    if quiet:
-        # A cascade sweep speaks for the whole tree once; the per-task toast
-        # would only decorate its summary.
+    if quiet or (once and not control_msg_id):
+        # A quiet caller speaks separately, if at all. An unconfirmed once-only
+        # arm has no grace to announce yet.
         return control_msg_id
     try:
-        from ouroboros.host_notice import notice
+        from ouroboros.host_notice import phrase
         from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
         from supervisor import workers as _workers_mod
         cause = TASK_CAUSE_PHRASES.get(terminal_reason, "The task reached a limit")  # an unknown rail: its details
+        text, said = toast or phrase("finalization_grace", f"{cause}; it is wrapping up and stops after its grace window.")
+        notice = {**said["notice"], "details": f"task {task_id}, {terminal_reason}"}
         _workers_mod.get_event_q().put({
             "type": "send_message",
             "chat_id": chat_id,
-            "text": str(toast_text or "") or f"{cause}; it is wrapping up and stops after its grace window.",
+            "text": text,
             "role": "system", "system_type": "finalization_notice",
             "format": "markdown",
             "is_progress": True,
             "task_id": task_id,
+            **task_event_ancestry(task),
             # Addressed to the task's card, authored by the supervisor: see
             # events.HOST_NARRATION. Without it this toast stamped the task's
             # last_progress_at and the next tick withdrew the episode it announced.
@@ -221,7 +241,7 @@ def request_finalization_grace(
             # toast_tone=warning: a rail is a limit the task hit, not an error the owner must fix (TZ-2 C1).
             "progress_meta": {"task_incident": terminal_reason, "toast_tone": "warning",
                               "toast_once": f"{task_id}:{terminal_reason}:{stamp}",
-                              "notice": notice("finalization_grace", details=f"task {task_id}, {terminal_reason}")},
+                              "notice": notice},
             "ts": utc_now_iso(),
         })
     except Exception:
@@ -235,9 +255,9 @@ def withdraw_finalization_grace(
     """Retract a grace window the supervisor no longer wants — the symmetric twin
     of ``request_finalization_grace``, and the ONLY correct way to end an episode.
 
-    An episode is two things written together: the durable ``finalize_now``
-    control in the task's mailbox and the ``finalization_requested_at`` latch in
-    its RUNNING metadata. Retiring only the latch left the task holding a live
+    An episode pairs the possibly readable ``finalize_now`` control in the
+    mailbox with the ``finalization_requested_at`` latch in RUNNING metadata.
+    Retiring only the latch left the task holding a live
     kill order it would obey on its next drain — with no terminal condition
     pending and no kill coming — so this owns BOTH halves (plus the owner toast
     that promised a stop) and refuses to split them: if the control cannot be
@@ -269,7 +289,7 @@ def withdraw_finalization_grace(
         # Plain progress, NOT a task_incident: the request's toast is styled as an
         # error in the UI, and its retraction is good news. It is emitted at most
         # once per episode, because the latch is already gone by here.
-        from ouroboros.host_notice import notice
+        from ouroboros.host_notice import fixed_source, notice
         from supervisor import workers as _workers_mod
         _workers_mod.get_event_q().put({
             "type": "send_message",
@@ -279,12 +299,12 @@ def withdraw_finalization_grace(
             # already consumed the control is in-process state (`loop._owner_msg_seen`)
             # the supervisor cannot see, and claiming a cancelled stop after the task
             # took the order was a plain lie. Correcting the sentence, not adding an ack.
-            "text": ("The stop request was withdrawn because its condition no longer applies; if the task "
-                     "already read it, it may still wrap up."),
+            "text": fixed_source("finalization_withdrawn"),
             "role": "system", "system_type": "finalization_notice",
             "format": "markdown",
             "is_progress": True,
             "task_id": task_id,
+            **task_event_ancestry(meta.get("task")),
             HOST_NARRATION: True,
             "progress_meta": {"notice": notice("finalization_withdrawn", details=f"task {task_id}, {reason}")},
             "ts": utc_now_iso(),
@@ -410,22 +430,23 @@ def _stop_detail(ceiling_reached: bool, deadline_reached: bool) -> str:
 
 
 def _hold_wedged_worker(task_id: str, task_type: str, worker_id: int, terminal_reason: str,
-                        runtime_sec: float, notify_chat_id: Optional[int]) -> None:
+                        runtime_sec: float, notify_chat_id: Optional[int], task: Optional[dict] = None) -> None:
     """Strict fail-closed handling for a worker that would not confirm dead after repeated kills:
     persist a durable STATUS_RUNNING result so the task is reconcilable on the next generation (the
     custody reaper terminalizes the orphan after a worker_boot) instead of vanishing into limbo, then
     record a `task_reaper_wedged` event + an owner /restart hint. The caller leaves the slot
     reaping=True; this writes no terminal/retry/task_done and clears no flag, so it cannot race the
     still-live worker. The STATUS_RUNNING write is rank-2 (below the cancel-intent floor), so the
-    monotonic merge guard drops it if the worker self-finalized a terminal/cancel result first.
-    Never raises."""
+    monotonic merge guard drops it if the worker self-finalized a terminal/cancel result first. My human's
+    direct turn (``task``) whose worker recorded nothing yet keeps its opening ref (``admitted_opening``) there,
+    for the reap that settles it from that row alone. Never raises."""
     from supervisor import queue as _q
 
     try:
         from ouroboros.task_results import STATUS_RUNNING, write_task_result
 
         write_task_result(
-            _q.DRIVE_ROOT, task_id, STATUS_RUNNING,
+            _q.DRIVE_ROOT, task_id, STATUS_RUNNING, _field_projector=lambda *row: admitted_opening(task or {}, *row),
             reason_code="reaper_wedged_worker_alive",
             result=(f"Timed-out worker for task {task_id} did not confirm dead after kill/join; slot "
                     "held reaping, task left running pending custody reap on the next generation."),
@@ -448,12 +469,11 @@ def _hold_wedged_worker(task_id: str, task_type: str, worker_id: int, terminal_r
         log.debug("Reaper: failed to log task_reaper_wedged for %s", task_id, exc_info=True)
     if notify_chat_id is not None:
         try:
-            from ouroboros.host_notice import notice
+            from ouroboros.host_notice import fixed_source, notice
 
             send_with_budget(
                 notify_chat_id,
-                ("A timed-out worker did not stop after repeated kills; its task keeps running rather than race a "
-                 "process that may still be alive, and its slot is held."),
+                fixed_source("task_reaper_wedged"),
                 is_progress=True,
                 task_id=task_id,
                 progress_meta={
@@ -480,9 +500,11 @@ def _emit_reap_task_done(
         done_chat_id = int(task.get("chat_id") or 0) if isinstance(task, dict) else 0
         workers_mod.get_event_q().put({
                 "type": "task_done", "task_id": task_id, "task_type": task_type,
+                "ts": utc_now_iso(),  # publication of this newly settled timeout, not a death timestamp
                 "chat_id": done_chat_id, "status": "failed", "reason_code": terminal_reason,
                 "outcome_axes": terminal_outcome_axes(lifecycle="failed", execution=EXECUTION_INFRA_FAILED, reason_code=terminal_reason, review_trigger="supervisor_terminal"),
                 **recon_fields,
+                **task_event_ancestry(task),
                 "metadata": terminal_metadata,
         })
     except Exception:
@@ -578,6 +600,8 @@ def _finish_self_finalized_task(
         done_chat_id = int(task.get("chat_id") or 0) if isinstance(task, dict) else 0
         workers_mod.get_event_q().put({
                 "type": "task_done", "task_id": task_id, "task_type": task_type,
+                "ts": utc_now_iso(),
+                **task_event_ancestry(_existing), **task_event_ancestry(task),
                 "chat_id": done_chat_id, "status": self_status,
                 "reason_code": str((_existing or {}).get("reason_code") or ""),
                 "metadata": terminal_metadata,
@@ -742,7 +766,7 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
         return
     if not confirmed:
         _hold_wedged_worker(task_id, task_type, worker_id, terminal_reason, runtime_sec,
-                            _incident_chat_id(task, owner_chat_id, _q))
+                            _incident_chat_id(task, owner_chat_id, _q), task)
         return
 
     workers_mod._reconcile_confirmed_dead_review_owner(int(getattr(proc, "pid", 0) or 0))
@@ -822,6 +846,7 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
                 write_task_result(
                     _q.DRIVE_ROOT, task_id,
                     STATUS_FAILED,
+                    _field_projector=lambda current, incoming: admitted_opening(task, current, incoming),
                     reason_code=terminal_reason,
                     outcome_axes=terminal_outcome_axes(
                         lifecycle=STATUS_FAILED,

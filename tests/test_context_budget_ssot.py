@@ -22,7 +22,7 @@ def test_agent_context_budget_values_pinned():
     # turn and a helper leave one (owner decision 2026-10-29, question 3 = A).
     assert cb.OWNER_LOW_TARGET_TOKENS == 250_000
     assert cb.OWNER_NANO_TARGET_TOKENS == 85_000
-    # Main's reply (#4392): the reserve Low and Max fit with, and the most any Main request asks for.
+    # Main's reply (#4392): the reserve Low and Max fit with, and the ceiling of Auto.
     assert (cb.MAIN_REPLY_RESERVE_TOKENS, cb.MAIN_REPLY_CEILING_TOKENS) == (65_536, 131_072)
     assert cb.start_room_levels("integrator") == 2
     assert cb.start_room_levels("consciousness") == cb.start_room_levels("consciousness", direct_chat=True) == 1
@@ -48,11 +48,11 @@ def test_reclaim_low_water_divisor_is_one_constant_read_at_call_time(monkeypatch
 
     assert "RECLAIM_LOW_WATER_DIVISOR" in inspect.getsource(context_fit.reclaim_low_water_margin)
     assert "/ 8" not in inspect.getsource(context_fit.measure_main_fit)
-    assert [field.name for field in dataclasses.fields(context_fit.MainFitMeasurement)][-18:] == [
+    assert [field.name for field in dataclasses.fields(context_fit.MainFitMeasurement)][-19:] == [
         "low_water_margin_tokens", "raw_input_tokens", "reply_allowance_tokens", "anchor_input_tokens",
         "anchor_round", "anchor_rewritten", "accepted_input_tokens", "window_reading_tokens", "view_kind", "window_witness_bound",
         "window_observation_fp", "window", "required_book_tokens", "preferred_mode", "mode_cause", "no_memory_tokens",
-        "window_boundary_tokens", "requested_load_window"]
+        "window_boundary_tokens", "requested_load_window", "target_input_tokens"]
     assert context_fit.reclaim_low_water_margin(250_000, 500_000) == 31_250  # target binds
     assert context_fit.reclaim_low_water_margin(None, 70_000) == 8_750  # capacity alone
     assert context_fit.reclaim_low_water_margin(None, None) == 0  # nothing known
@@ -70,7 +70,7 @@ def test_reclaim_request_and_receipt_are_exact_frozen_records():
         "reclaim_goal_tokens",
         "allow_partial_shrink",
         "working_note", "expected_view_revision", "keep_unit_ids", "restore_unit_refs", "schema_names",
-        "replace_note_ids",
+        "replace_note_ids", "required_exposed_unit_ids",
     ]
     assert [field.name for field in dataclasses.fields(cb.ContextReclaimReceipt)] == [
         "status",
@@ -83,9 +83,10 @@ def test_reclaim_request_and_receipt_are_exact_frozen_records():
         "checkpoint_ref",
         "capsule_refs",
         "observed_view_revision", "view_revision", "retained_unit_ids", "restored_unit_refs",
-        "source_refs", "schema_names", "fit", "replaced_notes",
+        "source_refs", "schema_names", "fit", "replaced_notes", "replay_fields",
     ]
     request = cb.ContextReclaimRequest("route", "round", "a" * 64, "cold_estimate", 1.0, 1)
+    assert request.required_exposed_unit_ids == ()
     with pytest.raises(dataclasses.FrozenInstanceError):
         request.reclaim_goal_tokens = 2
 
@@ -204,6 +205,45 @@ def test_a_cited_number_recognises_size_only_by_equality_with_a_declared_limit_a
         983_616, ("input", "the endpoint catalogue (alibaba max_prompt_tokens)"), "Alibaba", alibaba[1][1])
     assert reads == [1]
     assert cb.cited_declared_limit(alibaba, 65_536, {1_000_000: ("total", "record")}, dict) is None  # no catalogue row
+
+
+@pytest.mark.parametrize(("text", "stated"), [
+    ("Invalid max_tokens value, the valid range of max_tokens is [1, 393216]", 393_216),  # DeepSeek's
+    ("max_completion_tokens is too large: 524288. This model supports at most 393216 completion tokens, whereas you "
+     "provided 524288.", 393_216),  # OpenAI's, on its own carrier
+    ("max_tokens: 524288 > 128000, which is the maximum allowed number of output tokens for this model", 128_000),
+    ("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens'.", False),
+    ("max_tokens exceeds the limit", False),  # no bound
+    ("Invalid max_tokens value, the valid range of max_tokens is [1, 32768]", 32_768),  # recognized, not necessarily retryable
+    ("Invalid max_tokens value, the valid range of max_tokens is [393216, 1048576]", False),  # minimum, not cap
+    ("max_completion_tokens is too large: 262144. This model supports at most 196608 completion tokens, whereas you "
+     "provided 262144.", False),  # another request's value
+    ("max_completion_tokens is out of range. Reference 393216.", False),  # unrelated number
+    ("max_tokens: 393,216 is the most this route serves", False),  # a grouped number is no plain integer
+    ("'max_tokens' or 'max_completion_tokens' is too large: 524288. This model's maximum context length is 80000 "
+     "tokens and your request has 1000 input tokens (524288 > 80000 - 1000).", False),  # a window, not the output
+    ("input length and max_tokens exceed context limit: 30000 + 524288 > 393216", False),
+    ("request body too large: 393216 bytes", False),
+])
+def test_an_output_refusal_states_its_routes_bound_below_the_reply_sent(text, stated):
+    """Read the upper bound for the actual wire field, never a nearby or echoed number."""
+    from ouroboros.size_refusal import stated_output_bound
+
+    field = "max_completion_tokens" if text.startswith("max_completion_tokens") else "max_tokens"
+    assert stated_output_bound(text, field, 524_288) == (stated or 0)
+
+
+def test_model_named_output_refusal_matches_its_wire_field_and_echo():
+    import json
+
+    from ouroboros.size_refusal import stated_output_bound
+
+    text = json.loads(_src("tests/fixtures/size_refusals/bodies/ctl-max-tokens-cap.body.json"))["error"]["message"]
+    assert stated_output_bound(text, "max_tokens", 100_000) == 32_768
+    assert stated_output_bound(text, "max_tokens", 100_001) == 0
+    assert stated_output_bound(text, "max_completion_tokens", 100_000) == 0
+    assert stated_output_bound(text + " or another endpoint", "max_tokens", 100_000) == 0
+    assert stated_output_bound(text.replace("output tokens", "total tokens"), "max_tokens", 100_000) == 0
 
 
 @pytest.mark.parametrize("reserve", ["max_tokens", "`max_tokens`"])

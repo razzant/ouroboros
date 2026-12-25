@@ -1,10 +1,10 @@
-import { tr, fmt } from './i18n.js';
+import { tr, fmt, isEnglish, lookupString } from './i18n.js';
 import { shortName } from './chat_model_routes.js';
 import { parseModelSource } from './route_editor_primitives.js';
 import { taskPresentation } from './log_events.js';
 import { taskCostMeta } from './chat_activity.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { formatLimitUsd, formatUsd, number } from './storage_format.js';
+import { formatLimitUsd, formatUsd, limitUsdParts, number } from './storage_format.js';
 
 /** The same account stamp on wake and delivery rows; account names remain authored. */
 export function sendsAsHtml(sender) {
@@ -35,7 +35,7 @@ export const SILENT_CARD = "Writes through this connector's declared tools and d
 export const SAFETY_LEVELS = Object.freeze([
     { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
     { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
-    { value: 'full', label: '+ Commands', note: 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.' },
+    { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' },
 ]);
 
 /** The typed facts of `places.WAKE_FACTS`: wake choices and observations about one message. */
@@ -68,7 +68,7 @@ export const AUTHOR_WORDS = Object.freeze({
 export const CHECK_CHIPS = Object.freeze({
     checked: { label: 'checked', tone: 'neutral' },
     warned: { label: 'warned', tone: 'warn' },
-    sent_despite: { label: 'let through despite the check', tone: 'warn' },
+    sent_despite: { label: 'allowed despite the check', tone: 'warn' },
     held: { label: 'held', tone: 'warn' },
     not_checked: { label: 'not checked', tone: 'neutral' },
 });
@@ -192,22 +192,23 @@ export function placeScopeText(place) {
 /** A dollar amount as Costs writes it (grouped); an absent amount is the dash, never $0.00. */
 export const usdText = formatUsd;
 
+export const incompletePriceCoverage = count => count > 0
+    ? `For ${number(count)} usage ${count === 1 ? 'record' : 'records'} without a complete price, only known amounts count.` : '';
+
+export function allowanceCoverage({ unknownUnmetered, allowanceOpenRows }) {
+    const open = allowanceOpenRows > 0 ? 'The total may change as accounting settles.' : '';
+    return [incompletePriceCoverage(unknownUnmetered), open].filter(Boolean).join(' ');
+}
+
 /** The money line of the chip's Shade and the Dashboard's headline card: «$2 of $15 in the last 24 hours», in the
- *  limit's money; what it leaves out (calls without a known price, calls in progress) said after it, or "so far" while
- *  only calls in progress may add more; '' when either amount is unknown. */
+ *  limit's money; the same coverage as the Costs meter, or simply "so far" when only accounting is open. */
 export function allowanceText(snapshot) {
     const { spentUsd, dailyUsd } = snapshot;
     if (spentUsd === null || dailyUsd === null) return '';
-    // The money of the limit's card (storage_format.js `formatLimitUsd`), and what the number leaves out said after it
-    // in words, where a floor sign stood before it.
-    // Open accounting keeps "so far" (DESIGN): a call still open may add more, so even $0 is no final total. Beside calls
-    // without a known price it is named among what is not counted, in the words of the meter's note (costs.js).
-    const open = snapshot.allowanceOpenRows > 0;
-    const out = snapshot.unknownUnmetered > 0
-        ? `; ${number(snapshot.unknownUnmetered)} calls without a known price${open ? ' and calls in progress' : ''} are not counted` : '';
-    const sofar = !out && open ? ' so far' : '';
+    const coverage = snapshot.unknownUnmetered > 0 ? allowanceCoverage(snapshot) : '';
+    const sofar = !coverage && snapshot.allowanceOpenRows > 0 ? ' so far' : '';
     const degraded = snapshot.integrityDegraded ? ' (ledger integrity degraded)' : '';
-    return `${formatLimitUsd(spentUsd, dailyUsd)}${sofar} of ${formatLimitUsd(dailyUsd, dailyUsd, 'limit')} in the last 24 hours${out}${degraded}`;
+    return `${formatLimitUsd(spentUsd, dailyUsd)}${sofar} of ${formatLimitUsd(dailyUsd, dailyUsd, 'limit')} in the last 24 hours${degraded}${coverage ? `. ${coverage}` : ''}`;
 }
 
 // The owner's move (DESIGN "Status marks", amber): consciousness stopped by a spending limit (new starts refused by
@@ -230,7 +231,7 @@ const OWNER_HOLDS = new Set([...SPENDING_HOLDS, 'restart', 'panic']);
 const HELD_MARKS = Object.freeze({ owner: 'pause', sleep: 'still', queued: 'still' });
 const PAUSED = ['task.phase.paused', 'Paused'];
 const HELD_WORDS = Object.freeze({ owner: PAUSED, sleep: ['task.phase.waiting', 'Waiting'],
-    queued: ['task.phase.queued', 'Queued'], technical: PAUSED, technical_resume: PAUSED });
+    queued: ['task.phase.queued', 'Queued'], technical: PAUSED, technical_resume: PAUSED, safety_record_unwritable: PAUSED });
 
 /** The task id of its own wake while it is held and consciousness is on, else '': the one wake the clock waits for,
  *  whatever holds it (consciousness_hold.held_sentence says what). */
@@ -242,42 +243,56 @@ export const heldWake = (snapshot) => (snapshot?.enabled === true && snapshot.st
 export const allowanceHold = (snapshot) => Boolean(heldWake(snapshot)) && ALLOWANCE_HOLDS.has(snapshot.holdCause);
 
 /** The held wake's one mark (DESIGN "Status marks") and its status word, from the cause its records prove. */
-export function heldWakeState(snapshot) {
+export function heldWakeState(snapshot, translate = tr) {
     const cause = snapshot.holdCause;
-    if (OWNER_HOLDS.has(cause)) return { mark: { shape: 'dot', hue: 'owner' }, word: tr(...PAUSED) };
+    if (OWNER_HOLDS.has(cause)) return { mark: { shape: 'dot', hue: 'owner' }, word: translate(...PAUSED) };
     const [key, fallback] = HELD_WORDS[cause] || ['task.phase.unknown', 'State unknown'];
-    return { mark: { shape: HELD_MARKS[cause] || 'ring', hue: 'ink' }, word: tr(key, fallback) };
+    return { mark: { shape: HELD_MARKS[cause] || 'ring', hue: 'ink' }, word: translate(key, fallback) };
 }
+
+/** The block and Costs keep the English advice until its node has a scope. Static advice used to be
+ *  overlay text: honour those scoped words. Never look up a sentence with amounts filled in. */
+export const mountedAdvice = (template, params) => node => {
+    const exact = !params && !isEnglish() && lookupString(template, node);
+    return exact?.found ? exact.text : fmt(template, params);
+};
 
 /** Whether the total budget has room now, from the accounting one `/api/state` body carries (`remaining_known_usd`;
  *  the Resume door refuses only when nothing is left): `room` true or false with the line that says the next step, or
  *  null with no line when the body does not say. A wake held by the total budget keeps its pause after a raise, so
  *  this, not the pause's rail, decides whether raising it is still the step. */
-export function totalBudgetNow(accounting) {
+export function totalBudgetNow(accounting, say = fmt) {
     const left = accounting && accounting.available !== false ? accounting.remaining_known_usd : null;
     if (typeof left !== 'number' || !Number.isFinite(left)) return { room: null, words: '' };
-    return left > 0
-        ? { room: true, words: `The total budget has ${formatLimitUsd(left, accounting.limit_usd, 'left')} left now: Resume continues it.` }
-        : { room: false, words: 'The total budget has nothing left now: raise it in Costs, then Resume.' };
+    if (left <= 0) return { room: false, words: say('The total budget has nothing left now: raise it in Costs, then Resume.') };
+    const { amount, lessThan } = limitUsdParts(left, accounting.limit_usd, 'left');
+    return { room: true, words: say(lessThan ? 'The total budget has less than {amount} left now: Resume continues it.'
+        : 'The total budget has {amount} left now: Resume continues it.', { amount }) };
 }
+
+const COSTS_NEXT = 'the limit alone resumes nothing. Stop now on its card ends it and frees the clock for its next check.';
 
 /** What Resume of a wake held at its daily share may add, as the host estimates it now
  *  (`live_wake_hold.resume_additional_usd`, consciousness_api.js `holdAdditionalUsd`), in one action's money (`formatUsd`:
  *  cents, a sub-cent amount in its own digits): an estimate until the press, never a ceiling, for the grant its answer
  *  names may differ; none, or unknown. The total budget is its own limit beside the allowance and binds every send: what
  *  it leaves of the room (`holdAvailableUsd`) is said beside it when that is less, and an empty total budget is not the
- *  allowance spent. '' when the host gave no estimate; that proves nothing about a subsequent Resume. Costs and Main's
- *  card say it in these words. */
-export function wakeResumeRoomWords(snapshot) {
+ *  allowance spent. '' when the host gave no estimate, unless Costs also needs its own next steps. Compose that
+ *  entire Costs note before translation, so its estimate and actions fall back together. */
+export function wakeResumeRoomWords(snapshot, { costs = false, render = fmt } = {}) {
     const more = snapshot?.holdAdditionalUsd;
-    if (more === undefined) return '';
+    if (more === undefined) return costs ? render(`No spending estimate is available for Resume. Raising ${COSTS_NEXT}`) : '';
     const now = snapshot.holdAvailableUsd;
-    let words = more === null ? 'unknown now' : more > 0 ? formatUsd(more) : 'none';
-    if (more === null && now === 0) words = 'none now, the total budget has nothing left';
-    else if (more > 0 && typeof now === 'number' && now < more) {
-        words += ` from the allowance, ${formatUsd(now)} available now because the total budget has less left`;
+    const say = (template, params) => render(costs ? `${template}; raising ${COSTS_NEXT}` : template, params);
+    if (more === null) return now === 0 ? say('Estimated room on Resume: none now, the total budget has nothing left')
+        : say('Estimated room on Resume: unknown now');
+    if (more <= 0) return say('Estimated room on Resume: none');
+    if (typeof now === 'number' && now < more) {
+        return say('Estimated room on Resume: {additional} from the allowance, {available} available now because the total budget has less left', {
+            additional: formatUsd(more), available: formatUsd(now),
+        });
     }
-    return `Estimated room on Resume: ${words}`;
+    return say('Estimated room on Resume: {amount}', { amount: formatUsd(more) });
 }
 
 /** Whether the next step is a limit edited in Costs: new starts refused by the allowance, or its own wake held by the
@@ -368,26 +383,28 @@ export function wakeFactsText(wake) {
     ].filter(Boolean).join(' · ');
 }
 
-export function wakeCheckText(check) {
+export function wakeCheckText(check, { compact = false } = {}) {
     const words = {
         checked: 'Safety Supervisor checked {tool}', warned: 'Safety Supervisor warned about {tool}',
         held: 'Safety Supervisor held {tool}', not_checked: 'not checked ({tool})',
-        sent_despite: check.tool === 'place_reply' ? '{tool} sent despite the check' : '{tool} let through despite the check',
+        sent_despite: '{tool} was allowed despite the check',
     };
     if (check.chip === 'not_checked' && !check.tool) return tr('consciousness.check.not_checked', 'Not checked');
     const named = { place_reply: tr('consciousness.tool.reply', 'the reply'), send_user_message: tr('consciousness.tool.message', 'the message') }[check.tool];
     const text = words[check.chip] ? fmt(words[check.chip], { tool: named || check.tool }) : '';
     // Sentence case for the chip, except when it starts with a raw tool id.
-    return !named && check.tool && text.startsWith(check.tool) ? text : capitalized(text);
+    const line = !named && check.tool && text.startsWith(check.tool) ? text : capitalized(text);
+    return check.chip === 'sent_despite' && !compact
+        ? `${line}. ${tr('consciousness.check.effect_unconfirmed', 'This does not confirm that the action happened.')}` : line;
 }
 
 /** A warning chip on the wake row says what the Safety Supervisor did in words; a tool it names in words stays, a raw
  *  tool id waits in the row's Details (wakeCheckText). */
 export function wakeCheckChip(check) {
-    if (!check.tool || ['place_reply', 'send_user_message'].includes(check.tool)) return wakeCheckText(check);
+    if (!check.tool || ['place_reply', 'send_user_message'].includes(check.tool)) return wakeCheckText(check, { compact: true });
     const words = { checked: 'Safety Supervisor checked a step', warned: 'Safety Supervisor warned about a step',
-        held: 'Safety Supervisor held a step', sent_despite: 'A step was let through despite the check', not_checked: 'Not checked' };
-    return words[check.chip] ? tr(`consciousness.chip.${check.chip}`, words[check.chip]) : '';
+        held: 'Safety Supervisor held a step', sent_despite: 'A step was allowed despite the check', not_checked: 'Not checked' };
+    return words[check.chip] ? tr(`consciousness.chip.${check.chip}${check.chip === 'sent_despite' ? '.admission' : ''}`, words[check.chip]) : '';
 }
 
 /** Keep the card's scoped cost projection and its words; openness is said, and an unknown cost leaves the row for its

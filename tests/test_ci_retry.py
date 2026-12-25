@@ -15,6 +15,7 @@ import pytest
 from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
 from ouroboros.test_parallelism import NESTED_WORKERS_ENV
 from tests import ci_accepted
+from tests._shared import suite_python
 from tests.ci_evidence import reconcile_shards, render_annotations
 from tests.ci_verdicts import render_run_verdict
 
@@ -558,7 +559,7 @@ def _entry(tmp_path, suite):
 
 def _command(tmp_path, suite, *options):
     return [sys.executable, "-I", "-S", str(REPO / "scripts/safe_test.py"), "--temp-parent", str(tmp_path), "--",
-            sys.executable, str(_entry(tmp_path, suite)), "tests/", "-p", "tests.conftest", "-o", "addopts=",
+            suite_python(), str(_entry(tmp_path, suite)), "tests/", "-p", "tests.conftest", "-o", "addopts=",
             "--rootdir", str(suite), "--confcutdir", str(suite), "-q", *options]
 
 

@@ -63,6 +63,91 @@ def test_two_paid_cycles_and_finite_author_window_are_the_live_consumers_budget(
     assert smoke._REVIEW_TEST_TIMEOUT_SEC > smoke._REVIEW_AUTHOR_TIMEOUT_SEC
 
 
+@pytest.mark.parametrize("end, error", [
+    ("no-answer", "original author window expired"),
+    ("owner-exited", "owner_process_exited"),
+    ("job-replaced", "job identity changed"),
+    ("wrong-subject", "record identity mismatch"),
+    ("dispatch-refused", "review_wave_budget_insufficient"),
+    ("wrong-projection", "projection identity mismatch"),
+])
+def test_drain_keeps_pending_refused_or_mismatched_review_red(tmp_path, monkeypatch, end, error):
+    from ouroboros import review_ledger, skill_review_runner as runner
+    import tests.skill_smoke_author as author
+
+    job = {"skill": "probe", "task_id": "task", "root_task_id": "task", "content_hash": "hash", "source": "tool",
+           "job_id": "job", "record_id": "record", "status": "running", "wave_pending": True}
+    terminal = {**job, "status": "completed", "finished_at": "done", "wave_pending": False}
+    following = {
+        "no-answer": job, "owner-exited": job, "job-replaced": {**job, "job_id": "other"},
+        "wrong-subject": job,
+        "dispatch-refused": {**terminal, "dispatch_refusal_code": "review_wave_budget_insufficient"},
+        "wrong-projection": terminal,
+    }[end]
+    observations = iter((job, following))
+    clock = []
+    monkeypatch.setattr(author, "time", SimpleNamespace(monotonic=lambda: sum(clock), sleep=clock.append))
+    monkeypatch.setattr(runner, "read_review_job", lambda _data, _name: next(observations))
+    monkeypatch.setattr(runner, "_running_job_interrupt_reason", lambda _row:
+                        "owner_process_exited" if end == "owner-exited" else None)
+    monkeypatch.setattr(review_ledger, "load_record", lambda _data, _ref: {
+        "record_id": "record", "surface": "skill", "task_id": "task", "root_task_id": "task",
+        "subject": {"skill": "probe", "tree_sha": "other" if end == "wrong-subject" else "hash"},
+        "brief": {"skill": {"job_id": "job"}},
+    })
+    if end == "wrong-projection":
+        state = tmp_path / "state/skills/probe"
+        state.mkdir(parents=True)
+        (state / "review.json").write_text('{"record_id":"another-record","content_hash":"hash","status":"clean"}')
+    with pytest.raises(TimeoutError if end == "no-answer" else AssertionError, match=error):
+        author._drain_review_job(tmp_path, "probe", "task", "hash", 0.125)
+    assert clock == ([] if end in {"owner-exited", "wrong-subject"} else [0.125])
+
+
+def test_author_drain_spends_only_time_left_after_submission_and_author_wait(tmp_path, monkeypatch):
+    from ouroboros import review_ledger, skill_review_runner as runner
+    import tests.skill_smoke_author as author
+
+    source = tmp_path / "source"
+    payload = source / "skills/ouroboroshub/probe"
+    payload.mkdir(parents=True)
+    (payload / "SKILL.md").write_text("---\nname: probe\ntype: instruction\n---\nProbe\n")
+    digest = smoke.find_skill(source, "probe").content_hash
+    job = {"status": "running", "wave_pending": True, "source": "tool", "job_id": "job", "record_id": "record",
+           "skill": "probe", "task_id": "task", "root_task_id": "task", "content_hash": digest}
+    clock, steps = [100.0], []
+
+    def post(_url, method, path, body):
+        steps.append((method, path, body["execution_timeout_sec"]))
+        clock[0] += 2.0
+        return {"task_id": "task"}
+
+    def finish(task_id, timeout):
+        steps.append(("wait", task_id, timeout))
+        clock[0] += 7.875
+        return {"status": "completed"}
+
+    def sleep(delay):
+        steps.append(("drain", delay))
+        clock[0] += delay
+
+    monkeypatch.setattr(author, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(author, "SmokeAuthorServer", lambda *_a, **_kw: SimpleNamespace(
+        start=lambda: None, stop=lambda: steps.append("stop"), wait_task=finish, base_url="unused"))
+    monkeypatch.setattr(author, "_api", post)
+    monkeypatch.setattr(author, "author_policy", lambda *_a: [])
+    monkeypatch.setattr(author, "seed_owner_state", lambda *_a: None)
+    monkeypatch.setattr(runner, "read_review_job", lambda *_a: job)
+    monkeypatch.setattr(review_ledger, "load_record", lambda *_a: {**job, "surface": "skill",
+        "subject": {"skill": "probe", "tree_sha": digest}, "brief": {"skill": {"job_id": "job"}}})
+    with pytest.raises(TimeoutError, match="original author window expired"):
+        author.run_author_review(candidate=SimpleNamespace(path=tmp_path / "repo"), source_data=source,
+                                 root=tmp_path / "author", name="probe", model="stub", timeout_sec=10,
+                                 credential=("OPENROUTER_API_KEY", "synthetic-key"))
+    assert steps == [("POST", "/api/tasks", 10), ("wait", "task", 70), ("drain", 0.125), "stop"]
+    assert json.loads((tmp_path / "author/author-evidence.json").read_text())["server_stopped"]
+
+
 def test_no_import_oracle_detects_import_even_when_loader_catches_exception(tmp_path):
     from tests.system_e2e.test_skill_smoke_author import assert_not_imported
     plugin = tmp_path / "plugin.py"
@@ -211,6 +296,28 @@ def test_export_keeps_full_judgments_but_not_credentials_or_private_runtime(tmp_
     assert exported["review_history"][0]["raw_actor_records"][0]["parsed_items"][0]["reason"] == judgment
     assert exported["review_history"][1]["rebuttal_sha256"] == "arg"
     assert exported["review_calls"][0]["arguments"]["review_rebuttal"] == judgment + "***"
+
+
+def test_export_tells_a_free_reference_read_from_a_new_review_request(tmp_path, monkeypatch):
+    from tests.skill_smoke_author import persist_author_evidence
+    destination = tmp_path / "durable"
+    monkeypatch.setenv("OUROBOROS_TEST_EVIDENCE_ROOT", str(destination))
+    reference = {"record_id": "record", "job_id": "job", "content_hash": "hash"}
+    seats = [{"seat_id": "seat", "operation_id": "operation"}]
+    calls = [{"skill": "probe"},
+             {"skill": "probe", "review_reference": {**reference, "path": "/private/runtime", "record": ["private"]}},
+             {"skill": "probe", "review_reference": reference, "continue_seats": seats},
+             {"skill": "probe", "review_reference": "/private/runtime"}]
+    evidence = {"author_tool_calls": [{"tool": "skill_review", "status": "ok", "args": args} for args in calls]}
+    assert not persist_author_evidence(tmp_path, evidence, "synthetic-credential-not-a-token-pattern")
+    [path] = destination.glob("skill-smoke-author/*/author-evidence.json")
+    assert [row["arguments"] for row in json.loads(path.read_text())["review_calls"]] == [
+        {"skill": "probe"},
+        {"skill": "probe", "review_reference": reference},
+        {"skill": "probe", "review_reference": reference, "continue_seats": True},
+        {"skill": "probe", "review_reference": {}},
+    ]
+    assert "/private/runtime" not in path.read_text()
 
 
 @pytest.mark.parametrize("export_error", [False, True])

@@ -166,13 +166,15 @@ def test_the_model_has_no_argument_that_could_widen_the_profile():
     from ouroboros.tools import delegate
 
     entry = next(e for e in delegate.get_tools() if e.name == "delegate_start")
-    properties = set(entry.schema["parameters"]["properties"])
+    schema = entry.schema["parameters"]
+    properties = set(schema["properties"])
     # `retry_of` names an INVOCATION, not authority (ownership-checked replay);
     # `continue_from` names a settled run of this task's line (custody-checked; access
     # never wider) and `continue_carrier` only how the engine re-briefs it;
     # root/bucket/skill_name are a SELECTOR resolved through the same
     # ResolvedResourceBinding authorizer as ordinary writes (R1 item 9); `effort` is reasoning
     # depth inside the owner's effort range (a pin or a level in the model name keeps its own).
+    # `persistent` quotes the owner's opt-in for a fresh direct session's reasoning mode; it grants no access.
     # D2 exposes ask/plan/agent and explicit readiness override; the retained ceiling still governs.
     # `workspace` (owner 25.10, Q2-A) names WHERE a Git writer works inside the task's own write root,
     # a private copy (default) or that root in place; it is never a path and never wider access.
@@ -190,7 +192,7 @@ def test_the_model_has_no_argument_that_could_widen_the_profile():
     # anything is queued or sent, and the choice grants no new access.
     assert properties == {
         "prompt", "subagent_id", "max_seconds", "retry_of", "continue_from", "continue_carrier", "root",
-        "bucket", "skill_name", "directory_strategy", "scope_paths", "access", "effort", "mode",
+        "bucket", "skill_name", "directory_strategy", "scope_paths", "access", "effort", "persistent", "mode",
         "override_plan_readiness", "workspace", "attachment_paths", "attachment_import", "input_files",
         "knowledge_notes", "computer", "computer_confirmation",
     }
@@ -206,6 +208,9 @@ def test_the_model_has_no_argument_that_could_widen_the_profile():
     assert entry.schema["parameters"]["properties"]["workspace"]["enum"] == ["copy", "in_place"]
     from ouroboros.settings_scales import EFFORT_SCALE
     assert entry.schema["parameters"]["properties"]["effort"]["enum"] == ["auto", *EFFORT_SCALE]
+    persistent = schema["properties"]["persistent"]
+    assert persistent["type"] == "string" and "default" not in persistent
+    assert "persistent" not in schema.get("required", ())
     assert entry.schema["parameters"]["properties"]["continue_carrier"]["enum"] == ["auto", "packet"]
     assert entry.schema["parameters"]["properties"]["root"]["enum"] == ["active_workspace", "skill_payload"]
     assert entry.schema["parameters"]["properties"]["access"]["enum"] == ["readonly", "workspace_write"]
@@ -696,3 +701,29 @@ def test_an_inactive_workspace_is_refused_even_when_the_root_is_set(tmp_path):
     assert refusal, "an inactive workspace must be refused"
     assert "workspace_not_active" in refusal.text, refusal
     assert record == {}
+
+
+def test_the_one_computer_card_names_the_call_and_recipient_never_the_works_captured_level(monkeypatch):
+    """A queued Auto row carries the delegating work's level (``work_effort``), captured by the host after the
+    recipient was chosen: a repeat of the same call after the work's level moved opens the same card; a change of
+    the recipient itself (its route) is another card."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_start_claims as claims, presence_owner_contact
+
+    keys = []
+
+    def capture(_task, _kind, _payload, key):
+        keys.append(key)
+        raise LookupError("captured")
+
+    monkeypatch.setattr(claims, "_choice_context", lambda _ctx: ("root", 1))
+    monkeypatch.setattr(presence_owner_contact, "contact_identity", capture)
+    row = {"subagent_id": "builder", "route": {"kind": "agent_session", "target_id": "codex=gpt-5.6-sol"},
+           "placement": {"recipient_digest": "r"}, "selected_at": "2026-12-06T10:00:00Z"}
+    for snapshot in ({**row, "work_effort": "low"}, {**row, "work_effort": "xhigh"}, row,
+                     {**row, "route": {**row["route"], "target_id": "codex=gpt-6-astra"}}):
+        with pytest.raises(LookupError):
+            claims.confirm_computer(SimpleNamespace(), snapshot, "Studio", door="schedule_subagent", args={},
+                                    geometry=("", "", ""))
+    assert keys[0] == keys[1] == keys[2] != keys[3]

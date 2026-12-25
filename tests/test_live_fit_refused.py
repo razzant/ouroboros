@@ -576,7 +576,9 @@ def test_the_owners_end_says_whether_the_call_ever_opened(opened):
 
     words, usage = call_ending('finished', 'ok', opened=opened)
     assert words == ('Call ended. Its transcript is in this room.' if opened else 'Call ended before it started.')
-    assert usage == {'terminal_origin': 'host_notice', 'execution_status': 'ok', 'reason_code': 'finished'}
+    assert usage == {'terminal_origin': 'host_notice', 'execution_status': 'ok', 'reason_code': 'finished',
+                     'host_notice_row': {'text': words, 'record': words,
+                                         'notice': {'code': 'call_ended', 'template': words, 'values': {}}}}
 
 
 def test_end_pressed_before_the_engine_opened_is_the_ordinary_ending(host_world, monkeypatch):
@@ -615,7 +617,8 @@ def test_end_during_the_session_candidate_stays_the_owners_end(host_world, monke
     words, usage, host, state = _run_call(host_world, monkeypatch, _refusing_handler(host_world, opened=False),
                                           window=11_000)
     assert hub.ended_by_owner and not host._session_opened
-    assert (words, usage) == call_ending('finished', 'ok', opened=False) and 'host_notice_row' not in usage
+    assert (words, usage) == call_ending('finished', 'ok', opened=False)
+    assert usage['host_notice_row']['notice']['code'] == 'call_ended'
     assert state['reason'] == 'finished' and state['detail'] == 'Call ended before it started.'
     assert not state.get('action')
     assert 'fit_refusal' in host.trace
@@ -660,11 +663,20 @@ def test_an_end_during_an_admitted_first_fit_never_opens_the_engine(host_world, 
     async def bounded(port):
         await asyncio.wait_for(drive(port), timeout=30)
     words, usage, host, state = _run_call(host_world, monkeypatch, bounded)
-    assert hub.ended_by_owner and state['reason'] == 'finished' and 'host_notice_row' not in usage
+    assert hub.ended_by_owner and state['reason'] == 'finished'
     if bye_at == 'fit':
         assert opens == [] and not host._session_opened
         assert (words, usage) == call_ending('finished', 'ok', opened=False)
         assert state['detail'] == 'Call ended before it started.' and not state.get('action')
     else:
-        assert opens == [False] and host._session_opened
+        assert opens == [False] and not host._session_opened  # transport opened, but End prevented adoption
+        assert 'session_open_at' in host.timing
         assert (words, usage) == call_ending('finished', 'ok', opened=True)
+    from ouroboros.task_finalization import prepare_terminal_send_event
+    from supervisor.terminal_delivery import delivery_id_for
+
+    root, task = host.ctx.drive_root, host.task
+    frame = prepare_terminal_send_event(root, task, words, usage, {'text': words}, presence=False, custody_audit={})
+    assert frame['role'] == 'system' and frame['text'] == frame['terminal_record'] == words
+    assert frame['delivery_id'] == delivery_id_for(task['id'], words)
+    assert frame['progress_meta']['notice'] == {'code': 'call_ended', 'template': words, 'values': {}}

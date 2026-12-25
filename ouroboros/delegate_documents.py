@@ -162,7 +162,7 @@ def task_contract(ctx: Any) -> Dict[str, Any]:
 
 
 def retained_inputs(drive_root: Any, task_id: str, contract: Any) -> List[Dict[str, Any]]:
-    """This task's retained inputs: its manifest plus owner-mailbox rows, from its own store.
+    """This task's retained inputs: its manifest plus ordinary owner text mail, from its own store.
 
     The staged path is rebuilt from the manifest relpath under this task's artifact root;
     a serialized host path never redirects the reader.
@@ -184,24 +184,29 @@ def retained_inputs(drive_root: Any, task_id: str, contract: Any) -> List[Dict[s
     return rows
 
 
-def select_inputs(rows: List[Dict[str, Any]], paths: Any) -> List[Dict[str, Any]]:
-    """The staged, non-image rows PATHS name, in order: strict identity, never normalized."""
+def validate_attachment_paths(paths: Any, field: str = "attachment_paths") -> None:
     if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
-        raise DocumentSelectionError("attachment_paths_invalid", "attachment_paths is a list of manifest relpaths.")
+        raise DocumentSelectionError("attachment_paths_invalid", f"{field} is a list of manifest relpaths.")
     if len(paths) > MAX_ATTACHMENT_PATHS or len(set(paths)) != len(paths):
         raise DocumentSelectionError("attachment_paths_invalid",
-                                     f"attachment_paths holds at most {MAX_ATTACHMENT_PATHS} distinct relpaths.")
-    selected = []
+                                     f"{field} holds at most {MAX_ATTACHMENT_PATHS} distinct relpaths.")
     for path in paths:
         parts = pathlib.PurePosixPath(path).parts
-        if path != "/".join(parts) or len(parts) != 2 or parts[0] != "attachments" or "\\" in path:
+        if path != "/".join(parts) or len(parts) != 2 or parts[0] != "attachments" or parts[1] == ".." or "\\" in path:
             raise DocumentSelectionError("attachment_path_invalid",
                                          f"{path!r} is not an exact 'attachments/<name>' manifest relpath.")
+
+
+def select_inputs(rows: List[Dict[str, Any]], paths: Any, *, allow_images: bool = False) -> List[Dict[str, Any]]:
+    """Select exact staged rows in request order. Only local copies can select images."""
+    validate_attachment_paths(paths)
+    selected = []
+    for path in paths:
         matches = [row for row in rows if row.get("status") == "staged" and row.get("relpath") == path]
         if not matches or not all(row.get("abs_path") for row in matches):
             raise DocumentSelectionError("attachment_path_unknown",
                                          f"{path!r} names no staged retained input of this task.")
-        if any(row.get("is_image") for row in matches):
+        if not allow_images and any(row.get("is_image") for row in matches):
             raise DocumentSelectionError("attachment_image_unsupported",
                                          f"{path!r} is an image; images keep their existing path.")
         if len({(row.get("sha256"), row.get("size"), row.get("mime")) for row in matches}) != 1:

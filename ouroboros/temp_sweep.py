@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
+import stat
 import threading
 import time
 import uuid
@@ -25,14 +27,18 @@ _ATOMIC_TEMP_PRUNED = (("state", "headless_tasks"), ("state", "review_checkouts"
 
 # A file name is at most 255 bytes on the filesystems Ouroboros runs on (a physical limit).
 _NAME_MAX_BYTES = 255
-_SIGNATURE = set("0123456789abcdef.")  # pid, tid and uuid after the final ``.tmp.``
+# What the writers put after the final ``.tmp.``: pid, tid and an 8-hex uuid (``atomic_temp_path``), pid and an 8-hex
+# uuid (``observability``), pid and a 32-hex uuid (``verified_download``, ``betterleaks_runtime``), or a 32-hex uuid
+# alone (``source_retention``, ``chat_annotations``, ``peer_link_store``).
+_SIGNATURE = re.compile(r"(?:[0-9]+\.){1,2}[0-9a-f]{8}|(?:[0-9]+\.)?[0-9a-f]{32}")
+_SCRIPT_NAME = re.compile(r"script_[0-9a-f]{32}\.(?:py|sh|js|cjs|mjs)")  # tools/shell.py fallback writer
 
 
 def is_atomic_temp(name: str) -> bool:
-    """The signature ``atomic_temp_path`` writes (hex digits and dots after the final ``.tmp.``), so a
-    user dotfile such as ``.config.tmp.backup`` never matches."""
+    """A temporary in one of the writers' forms (``_SIGNATURE``) after the final ``.tmp.`` of a dotfile, so neither a
+    user dotfile such as ``.config.tmp.backup`` nor a file saved as ``.report.tmp.2026`` matches."""
     suffix = name.rsplit(".tmp.", 1)
-    return name.startswith(".") and len(suffix) == 2 and bool(suffix[1]) and not set(suffix[1]) - _SIGNATURE
+    return name.startswith(".") and len(suffix) == 2 and bool(_SIGNATURE.fullmatch(suffix[1]))
 
 
 def atomic_temp_path(path: pathlib.Path, *, tag: str = "") -> pathlib.Path:
@@ -68,6 +74,37 @@ def _atomic_temp_candidates(root: pathlib.Path) -> Iterator[pathlib.Path]:
             yield from (here / name for name in files if name.startswith(".") and ".tmp." in name)
 
 
+def _sweep_fallback_scripts(root: pathlib.Path, cutoff: float) -> int:
+    from ouroboros.confined_files import confined_directory
+
+    removed = 0
+    try:
+        with confined_directory(root, ("tmp_scripts",)) as directory:
+            for name, is_dir in directory.entries():
+                if is_dir or not _SCRIPT_NAME.fullmatch(name):
+                    continue
+                path = root / "tmp_scripts" / name
+                try:
+                    info = path.lstat() if directory.api else os.stat(name, dir_fd=directory.handle, follow_symlinks=False)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mtime > cutoff
+                            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        continue
+                    if directory.api:  # Windows exposes no dir_fd unlink: revalidate the parent name before removing.
+                        with confined_directory(root, ("tmp_scripts",)) as current:
+                            if current.revision()[:2] == directory.revision()[:2] and path.lstat() == info:
+                                path.unlink()
+                            else:
+                                continue
+                    else:
+                        os.unlink(name, dir_fd=directory.handle)
+                    removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        pass  # missing, linked or unavailable fallback directory: nothing to retire
+    return removed
+
+
 def sweep_stale_temp_files(root: pathlib.Path, *, min_age_sec: float = 3600.0,
                            atomic_temps: bool = True, scripts: bool = True) -> int:
     """Remove orphaned atomic-write temp files left behind by a hard kill.
@@ -80,9 +117,9 @@ def sweep_stale_temp_files(root: pathlib.Path, *, min_age_sec: float = 3600.0,
     deleting a temp file from an in-flight write in another process.
     Returns the number removed. Best-effort: never raises.
 
-    Only files whose suffix after the final ``.tmp.`` is the atomic signature
-    (pid/tid/uuid → hex digits and dots) are reaped, so a legitimate user dotfile
-    such as ``.config.tmp.backup`` is never deleted.
+    Only files whose suffix after the final ``.tmp.`` is a writer's form
+    (``is_atomic_temp``) are reaped, so a legitimate user dotfile such as
+    ``.config.tmp.backup`` or a result saved as ``.report.tmp.2026`` is never deleted.
 
     The data-root ``tmp_scripts/`` fallback is in scope too (CPL4-C20):
     ``tools/shell.py`` unlinks its ``script_<uuid>.<ext>`` files in a
@@ -95,20 +132,15 @@ def sweep_stale_temp_files(root: pathlib.Path, *, min_age_sec: float = 3600.0,
     root = pathlib.Path(root)
     if not root.is_dir():
         return 0
-    removed = 0
     now = time.time()
+    removed = _sweep_fallback_scripts(root, now - min_age_sec) if scripts else 0
     try:
         candidates = list(_atomic_temp_candidates(root)) if atomic_temps else []
-        if scripts:
-            candidates.extend(root.glob("tmp_scripts/script_*"))
     except OSError:
-        return 0
-    fallback_scripts = root / "tmp_scripts"
+        return removed
     for tmp in candidates:
         try:
-            if not tmp.is_file():
-                continue
-            if not (tmp.parent == fallback_scripts and tmp.name.startswith("script_")) and not is_atomic_temp(tmp.name):
+            if not is_atomic_temp(tmp.name) or not tmp.is_file():
                 continue  # never an unrelated dotfile that happens to match
             if now - tmp.stat().st_mtime < min_age_sec:
                 continue

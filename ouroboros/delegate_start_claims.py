@@ -6,9 +6,10 @@ import hashlib
 import json
 import logging
 import pathlib
+import time
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
 
@@ -18,9 +19,202 @@ PENDING_START_RETRY = ("Use delegate_start(retry_of=pending_invocation_id, promp
                        "After a Resume risk decision it can only look up the start. A plain call starts a new run.")
 
 
-def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str) -> Tuple[str, str, Dict[str, Any]]:
-    """A refused replay reports the pending invocation; it cannot disprove the first POST, so it keeps no word that
-    nothing was sent (``definitely_unrun``, ``workspace_unprepared``)."""
+# Claudexor's own schema bound on maxSeconds (packages/schema/src/control.ts).
+_CLAUDEXOR_MAX_SECONDS = 604_800
+
+class MaxSecondsBound(NamedTuple):
+    """One decided ``maxSeconds``: the seconds, HOW they were decided
+    (``delegate_registration_policy.CAP_BASIS_*``), or the typed refusal."""
+
+    seconds: int
+    basis: str
+    refusal_code: str = ""
+    refusal_detail: str = ""
+
+
+def bounded_max_seconds(ctx: Any, requested: Optional[int], *, handoff_reserve: int = 0) -> MaxSecondsBound:
+    """Narrow-only: the delegated run may never outlive the nanny's own deadline
+    or its finite lifetime, and the decision is RECORDED beside the number.
+
+    A caller must ask ``deadline_expired`` FIRST: an expired deadline cannot
+    produce an honest bound at all. Less than one second of deadline or of
+    lifetime is refused typed (``task_deadline_too_close`` /
+    ``task_lifetime_exhausted``): ``int()`` would truncate it to 0, which the
+    fallback branch read as "no bound" and answered with hours of delegated
+    work. An explicit ask is ``requested`` unless the deadline, the lifetime or
+    the engine's schema bound narrowed it (each named); an omitted ask derives
+    from the tighter of deadline and lifetime, else no cap (``seconds`` 0).
+    A fresh paid body may leave one wire quantum before the final admission;
+    this narrows the body, never gives the host another second of authority.
+    """
+    from ouroboros.config import resolve_task_execution_timeout_sec
+    from ouroboros.deadline_utils import deadline_remaining_sec, has_deadline
+    from ouroboros.delegate_registration_policy import (
+        CAP_BASIS_DEADLINE_DERIVED, CAP_BASIS_LIFETIME_DERIVED, CAP_BASIS_REQUESTED,
+        CAP_BASIS_REQUESTED_CLAMPED_DEADLINE, CAP_BASIS_REQUESTED_CLAMPED_LIFETIME,
+        CAP_BASIS_REQUESTED_CLAMPED_SCHEMA, CAP_BASIS_UNBOUNDED,
+    )
+
+    try:
+        asked = max(0, int(requested)) if requested is not None else 0
+    except (TypeError, ValueError):
+        asked = 0
+    deadline_left: Optional[float] = None
+    if has_deadline(ctx):
+        deadline_left = float(deadline_remaining_sec(ctx))
+        if deadline_left < 1.0:
+            return MaxSecondsBound(0, "", "task_deadline_too_close",
+                                   "Less than one second of this task's deadline remains: no delegated run "
+                                   "can be started under it. Finalize with what you have.")
+    # Seconds of the task's FINITE execution bound still unspent (``None`` = unlimited):
+    # the narrower of its API/CLI ``execution_timeout_sec`` and the global ceiling (#939).
+    # Cumulative EXECUTION time decides, never a reset clock: the live model-wait
+    # owner's window (offset plus elapsed minus the quota union minus the budget-paused
+    # carrier) when this task's is bound, else the same arithmetic over the
+    # original ``task_started_at`` and the paused carrier the resume handed over
+    # (quota waits unknown here count as execution — the narrower direction).
+    # No recorded start uses the operation-bounded ceiling; a failed clock read
+    # is a typed unknown-lifetime refusal, never a fresh finite window.
+    metadata = getattr(ctx, "task_metadata", None)
+    metadata = metadata if isinstance(metadata, dict) else {}
+    lifetime_left: Optional[float] = resolve_task_execution_timeout_sec(metadata)
+    if lifetime_left is not None:
+        try:
+            from ouroboros.model_wait import current_model_wait, execution_elapsed_seconds
+
+            waiter = current_model_wait()
+            remaining = None
+            if (waiter is not None
+                    and str(getattr(waiter, "task_id", "") or "") == str(getattr(ctx, "task_id", "") or "")):
+                remaining = waiter.execution_window_remaining()
+            started = getattr(ctx, "task_started_at", None)
+            if remaining is not None:
+                lifetime_left = float(remaining)
+            elif started:
+                paused = getattr(ctx, "_budget_paused_sec", None)
+                if paused is None:
+                    paused = (getattr(ctx, "budget_pause_resume", None) or {}).get("paused_duration_sec")
+                executed = execution_elapsed_seconds(
+                    {"_execution_consumed_sec": metadata.get("_execution_consumed_sec"),
+                     "started_at": float(started), "budget_paused_sec": float(paused or 0.0),
+                     "model_wait_quota_clock": {}}, time.time())
+                lifetime_left = max(0.0, float(lifetime_left) - executed)
+            else:
+                lifetime_left = float(lifetime_left)
+        except Exception:
+            return MaxSecondsBound(0, "", "task_lifetime_unknown",
+                                   "This task's remaining finite lifetime could not be established; no delegated run started.")
+    if lifetime_left is not None and lifetime_left < 1.0:
+        return MaxSecondsBound(0, "", "task_lifetime_exhausted",
+                               "This task's finite lifetime is spent (cumulative execution time, the "
+                               "paused interval excluded): no delegated run can be started. Finalize.")
+    if handoff_reserve:
+        if deadline_left is not None:
+            deadline_left = max(1.0, deadline_left - handoff_reserve)
+        if lifetime_left is not None:
+            lifetime_left = max(1.0, lifetime_left - handoff_reserve)
+    if asked > 0:
+        seconds, basis = asked, CAP_BASIS_REQUESTED
+        if deadline_left is not None and int(deadline_left) < seconds:
+            seconds, basis = int(deadline_left), CAP_BASIS_REQUESTED_CLAMPED_DEADLINE
+        if lifetime_left is not None and int(lifetime_left) < seconds:
+            seconds, basis = int(lifetime_left), CAP_BASIS_REQUESTED_CLAMPED_LIFETIME
+        if seconds > _CLAUDEXOR_MAX_SECONDS:
+            # Clamp HERE too, not only on the fallback below: `max_seconds` is a model-supplied
+            # tool argument with no maximum in its schema (control.ts `.max(604_800)`).
+            seconds, basis = _CLAUDEXOR_MAX_SECONDS, CAP_BASIS_REQUESTED_CLAMPED_SCHEMA
+        return MaxSecondsBound(max(1, seconds), basis)
+    candidates = []
+    if deadline_left is not None:
+        candidates.append((int(deadline_left), CAP_BASIS_DEADLINE_DERIVED))
+    if lifetime_left is not None:
+        candidates.append((int(lifetime_left), CAP_BASIS_LIFETIME_DERIVED))
+    if candidates:
+        seconds, basis = min(candidates, key=lambda item: item[0])
+        return MaxSecondsBound(max(1, min(_CLAUDEXOR_MAX_SECONDS, seconds)), basis)
+    # Neither a deadline nor a finite lifetime: no cap. `maxSeconds` is omitted, which the pinned
+    # engine reads as its run clock off; Stop, money and custody (the start row plus reconciliation) remain.
+    return MaxSecondsBound(0, CAP_BASIS_UNBOUNDED)
+
+
+def freeze_start_cap(ctx, gateway, request, requested, initial):
+    from ouroboros.claudexor_credit_dispatch import add_session_approval
+
+    add_session_approval(gateway, request, ctx=ctx)
+    cap = min((initial, _current_start_cap(ctx, requested, handoff_reserve=int("creditApproval" in request))),
+              key=lambda bound: bound.seconds or float("inf"))
+    if cap.seconds:
+        request["maxSeconds"] = cap.seconds
+    return cap.seconds, cap.basis
+
+
+def _current_start_cap(ctx, requested, *, frozen=None, handoff_reserve=0):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    bound = bounded_max_seconds(ctx, requested, handoff_reserve=handoff_reserve)
+    if bound.refusal_code:
+        raise ClaudexorUnavailable(bound.refusal_code, bound.refusal_detail)
+    if frozen is not None and bound.seconds and (not frozen or frozen > bound.seconds):
+        raise ClaudexorUnavailable("task_start_cap_changed", "The recorded run cap no longer fits this task's "
+                                   "remaining time. Nothing was sent; a new start must take a fresh bound.")
+    return bound
+
+
+def admit_credited_start(ctx, request, requested, frozen):
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.claudexor_credit_dispatch import require_paid_dispatch
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+    from ouroboros.owner_pause import _caller_context, _start_phase, launch_admission
+    from ouroboros.store import physical_acquisition
+
+    def admit():
+        # A money read reserves nothing. Repeat it after contention, outside the launch lock and
+        # with its usual acquisition policy, before rechecking the controls and the frozen cap.
+        with physical_acquisition():
+            require_paid_dispatch(request, ctx=ctx)
+        with launch_admission(ctx, dispatch=True, wait=False):
+            _current_start_cap(ctx, requested, frozen=frozen)
+
+    try:
+        retry_presend(admit, check=False, controls=_caller_context(ctx))
+    except PhysicalDispatchInterrupted as exc:
+        raise _start_phase(exc, ctx)
+
+
+def admit_fresh_credit_claim(ctx, key, request, requested, frozen, *, claimed):
+    """Gate only a fresh create. The engine rechecks the original grant; lookup needs no new approval."""
+    if not claimed:
+        admit_credited_start(ctx, request, requested, frozen)
+        return
+    from functools import partial
+
+    from ouroboros.budget_pause import dispatch_fenced
+    from ouroboros.cancel_intents import immediate_stop
+    from ouroboros.claudexor_credit_dispatch import require_paid_dispatch
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.delegate_recovery import owner_restart_in_progress
+    from ouroboros.delegate_resume import StartHeld
+    from ouroboros.owner_pause import _member_coordinates, current_tool_operation, require_tool_dispatch
+
+    def before_arm():
+        if not current_tool_operation(ctx, "delegate_start"):
+            require_tool_dispatch(ctx)  # Direct callers have no registry invocation for operation_start to check.
+        drive, _tree, task = _member_coordinates(ctx)
+        if drive and owner_restart_in_progress(drive):
+            raise StartHeld("owner_restart")
+        if drive and task and immediate_stop(drive, task) is not None:
+            raise StartHeld("cancelled")
+        if dispatch_fenced(task):
+            raise StartHeld("budget_pausing_no_send")
+        _current_start_cap(ctx, requested, frozen=frozen)
+
+    before_create(key, check_payment=partial(require_paid_dispatch, request, ctx=ctx), before_arm=before_arm)
+
+
+def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str, recorded: Any = None) -> Tuple[str, str, Dict[str, Any]]:
+    """A refused replay reports the pending invocation and the preparation its request record kept as failed
+    (``service_gap`` of RECORDED); it cannot disprove the first POST, so it keeps no word that nothing was sent
+    (``definitely_unrun``, ``workspace_unprepared``). A fresh refusal records no start and carries no gap."""
     if not refusal:
         refusal = {"reason": "start_request_row_unwritable", "detail":
                    "The durable start-request row could not be written. Fix the drive/event log before retrying.",
@@ -29,14 +223,17 @@ def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str) -> Tuple[st
     reason = str(facts.pop("reason", "") or "replacement_custody_unknown")
     detail = str(facts.pop("detail", "") or "Actor start claim unavailable.")
     if replay_token:
+        from ouroboros.helper_receipt import service_gap_fact
+
         facts.pop("definitely_unrun", None)
         facts.pop("workspace_unprepared", None)
-        facts.update(pending_invocation_id=replay_token, retry_hint=PENDING_START_RETRY)
+        facts.update(pending_invocation_id=replay_token, retry_hint=PENDING_START_RETRY, **service_gap_fact(recorded))
     return reason, detail, facts
 
 
 def claimed_start_request(
     drive: pathlib.Path, *, actor_ctx: Any = None, initial_bootstrap: bool = False,
+    after_initial_refusal: str = "",
     serving_store_id: Any = "", gateway: Any = None, registration_resolution=None, first_start: bool = False,
     **request_row: Any,
 ) -> Tuple[bool, Dict[str, Any]]:
@@ -52,6 +249,8 @@ def claimed_start_request(
     predecessor can interleave with its hand-over (``delegate_continuation``).
     A start bound to a managed work engine whose request names a path that
     engine does not see is refused before its row (``execution_domain``).
+    The actor lock fences the initial assignment and its explicit successor after a recorded
+    claim refusal; a stale competing claim never writes START_REQUESTED.
     With the start's ``gateway`` the row is claimed while the registration it
     adopted is held (``delegate_registration_policy.registration_held``), inside
     that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start
@@ -74,6 +273,8 @@ def claimed_start_request(
     request_row.setdefault("handshake_store_id", str(serving_store_id or ""))
     request_row.setdefault("daemon_store_id", "")
     request_row.setdefault("store_identity_unproven", True)
+    if not first_start and (denied := _replay_denied(drive, gateway, request_row, serving_store_id)):
+        return False, denied
     try:
         with ExitStack() as locks:
             if request_row.get("capture_id") and request_row.get("continuation_of"):
@@ -83,7 +284,7 @@ def claimed_start_request(
             if refusal := locks.enter_context(registration_held(drive, gateway, request_row, registration_resolution,
                                                                 first_start)):
                 return False, refusal
-            return _claimed(drive, actor_ctx, initial_bootstrap, request_row, serving_store_id)
+            return _claimed(drive, actor_ctx, initial_bootstrap, request_row, serving_store_id, after_initial_refusal)
     except BillingAuthorityUnavailable as exc:
         # Refused before any START row or POST; not a budget limit.
         return False, {"reason": "billing_authority_unavailable", "billing_authority": exc.kind, "detail": (
@@ -93,8 +294,34 @@ def claimed_start_request(
                "The authority could not be read; a later start rereads it once the cause is fixed."))}
 
 
+def _replay_denied(drive: pathlib.Path, gateway: Any, row: Dict[str, Any], serving_store_id: Any) -> Dict[str, Any]:
+    """Before a local delegate replay of a full start re-sends, outside every lock, its scope's written denial is read
+    as its first send read it. Bound runs, claim-mode observation and a store refusal do not read trust."""
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.delegate_plan import read_start_scope_trust
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    if gateway is None or getattr(gateway, "stages_workspace", False) or (row.get("request") or {}).get("access") != "full":
+        return {}
+    try:
+        prior = custody.invocation_record(drive, str(row.get("invocation_id") or ""))
+    except (OSError, TimeoutError, ValueError):
+        prior = None  # its claim below reads it again under the actor's lock
+    if prior is not None and (prior.get("state") != "pending" or opted_in(prior)
+                              or custody.replay_store_unproven(prior, serving_store_id)):
+        return {}
+    try:
+        read_start_scope_trust(gateway, drive, row["request"],
+                               str(row.get("execution_root") or "") if row.get("snapshot_id") else "")
+    except ClaudexorUnavailable as exc:
+        return {"reason": exc.code, "detail": (
+            f"Nothing was re-sent: {str(exc).rstrip('.')}. The recorded start stays pending and its outcome unknown; "
+            "this refusal is no evidence that its first POST started no run.")}
+    return {}
+
+
 def _claimed(drive: pathlib.Path, actor_ctx: Any, initial_bootstrap: bool,
-             request_row: Dict[str, Any], serving_store_id: Any = "") -> Tuple[bool, Dict[str, Any]]:
+             request_row: Dict[str, Any], serving_store_id: Any = "", after_initial_refusal: str = "") -> Tuple[bool, Dict[str, Any]]:
     task_id = str(request_row.get("task_id") or "").strip()
     try:
         with custody.actor_decision_lock(drive, task_id):
@@ -142,12 +369,11 @@ def _claimed(drive: pathlib.Path, actor_ctx: Any, initial_bootstrap: bool,
                 return False, {"reason": "invocation_store_unproven", "detail": (
                     f"Nothing was re-sent: {unproven}. The recorded start stays pending and its outcome "
                     "unknown; this refusal is no evidence that its first POST started no run.")}
-            if initial_bootstrap:
-                from ouroboros.delegate_bootstrap_identity import claim_initial_invocation
+            if initial_bootstrap or after_initial_refusal:
+                from ouroboros.delegate_bootstrap_identity import record_initial_start
 
-                refusal = claim_initial_invocation(drive, task_id, request_row)
-                if refusal:
-                    return False, refusal
+                return record_initial_start(drive, task_id, request_row, after_refusal=after_initial_refusal,
+                                            assignment=bootstrap if isinstance(bootstrap, dict) else None)
             return custody.record_start_requested(drive, **request_row), {}
     except (OSError, TimeoutError, ValueError) as exc:
         return False, {
@@ -255,6 +481,7 @@ class ComputerChoice:
     def _used(self, admission: str) -> ComputerRefusal:
         """Only the ordinary child or invocation record can turn a claim into an observed outcome."""
         from ouroboros.delegate_invocation import invocation_record
+        from ouroboros.helper_receipt import service_gap_fact
         from ouroboros.task_store import read_document
 
         try:
@@ -271,10 +498,10 @@ class ComputerChoice:
                 if row.get("task_id") == self.task_id and _recipient_digest(row.get("engine_ref")) == self.recipient:
                     if row.get("state") == "started" and row.get("run_id"):
                         return ComputerRefusal("computer_already_claimed", "Read the recorded run with delegate_wait.",
-                                               run_id=row["run_id"])
+                                               run_id=row["run_id"], **service_gap_fact(row))
                     if row.get("state") == "pending" and isinstance(row.get("request"), dict):
                         return ComputerRefusal("computer_already_claimed", "Use retry_of for this recorded start only.",
-                                               pending_invocation_id=admission)
+                                               pending_invocation_id=admission, **service_gap_fact(row))
                     if row.get("state") == "failed_definite":
                         return ComputerRefusal("computer_already_claimed", "The recorded start was refused.",
                                                observed_status="failed_definite")
@@ -343,7 +570,9 @@ def confirm_computer(ctx: Any, snapshot: Mapping[str, Any], label: str, *, door:
         return None
     task, chat = _choice_context(ctx)
     raw = {key: value for key, value in args.items() if key not in {"computer_confirmation", "_resolved_binding"}}
-    selected = {key: value for key, value in snapshot.items() if key != "selected_at"}
+    # The card names the call and its recipient: host-captured context (when it was selected, the delegating
+    # work's level a queued Auto leaf starts from) is not part of either, so a repeat is the same card.
+    selected = {key: value for key, value in snapshot.items() if key not in ("selected_at", "work_effort")}
     fingerprint = _digest([door, task, chat, getattr(ctx, "project_id", "") or "", geometry, raw, selected])
     key = f"one-computer:{fingerprint}"
     quiz, _ = contact_identity(task, "quiz", {}, key)

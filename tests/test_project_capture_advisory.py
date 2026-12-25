@@ -1,4 +1,5 @@
 """A PEM observation stays visible while Cyber allows the requested file result."""
+import os
 import subprocess
 
 import pytest
@@ -30,6 +31,12 @@ def test_a_private_copy_holds_the_pem_file_and_the_capture_keeps_the_original_fi
     assert manifest["status"] == ("ready_with_changes" if mode == "cyber_pro" else "ready_no_changes")
     if mode == "cyber_pro":
         assert any(row.get("advisory") and row.get("path") == "notes.txt" for row in manifest["diagnostics"])
+        # Beside the advisory, the diagnostics name the tracked diff and the one batched untracked diff (#3747).
+        commands = [row["command"] for row in manifest["diagnostics"] if "command" in row]
+        assert len(commands) == 2 and "--ita-invisible-in-index" in commands[1], commands
+        per_file = subprocess.run(["git", "diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv",
+                                   "--no-color", "--", os.devnull, "notes.txt"], cwd=root, capture_output=True).stdout
+        assert (tmp_path / "artifacts" / "workspace.patch").read_bytes() == per_file
 
 
 @pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])

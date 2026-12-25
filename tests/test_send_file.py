@@ -1,6 +1,7 @@
 """Tests for the send_file (document/file) tool and MIME detection."""
 import base64
 import json
+import re
 import types
 
 import pytest
@@ -190,6 +191,32 @@ class TestSendFile:
         assert event["download_url"].startswith("/api/tasks/t-send-file/artifacts/")
         assert event["download_url_compat"].startswith("/api/files/download?path=")
         assert "task_results/artifacts" in event["download_url_compat"]
+
+    @pytest.mark.parametrize("live", [True, False], ids=["live", "deferred"])
+    def test_reply_ends_with_a_link_to_the_stored_copy_and_names_none_without_one(self, tmp_path, monkeypatch, live):
+        """Both directions: an accepted file with a stored copy ends its reply with a Markdown link at the event's own
+        address (quoted whole, so no mark of the name reaches it), under task review Off too, labelled by the name
+        when chat markup reads it as words and ``Download`` otherwise; the inline copy kept when storage is
+        unavailable has no address, so no link."""
+        from ouroboros import config
+
+        monkeypatch.setattr(config, "get_task_review_mode", lambda: "off")
+        doc = tmp_path / "Отчёт (1) [v2].html"
+        doc.write_text("<p>x</p>", encoding="utf-8")
+        ctx, sent = _make_ctx(drive_root=tmp_path / "data"), []
+        if live:
+            ctx.event_queue = types.SimpleNamespace(put_nowait=sent.append)
+        receipt, link = _send_file(ctx, file_path=str(doc)).split("\n")
+        [event] = sent or ctx.pending_events
+        assert receipt.startswith("OK: file 'Отчёт (1) [v2].html' ") and event["file_ref"]
+        assert link == f"Link to it, for a message read in the app: [Download]({event['download_url']})"
+        assert re.fullmatch(r"/api/tasks/t-send-file/artifacts/[^/()\[\]\s]+", event["download_url"])
+        plain = tmp_path / "Отчёт за неделю (1).html"
+        plain.write_text("<p>y</p>", encoding="utf-8")
+        assert _send_file(ctx, file_path=str(plain)).endswith(
+            f"Link to it, for a message read in the app: [Отчёт за неделю (1).html]({(sent or ctx.pending_events)[-1]['download_url']})")
+        inline = _make_ctx()
+        assert "\n" not in _send_file(inline, file_path=str(doc)) and inline.pending_events[0]["file_ref"] is None
 
     def test_canonical_url_survives_unrelated_browser_root(self, tmp_path, monkeypatch):
         # The canonical task route is independent of the current Files root.

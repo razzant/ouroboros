@@ -162,11 +162,12 @@ def record_parent_close(drive_root: Any, task_id: str, token: Any, *, requester:
     if not requester or not valid_token(token) or stop_action_id:
         return "Close refused: use the exact expired offer for your own direct child, without a Stop action id.", False
     try:
+        from supervisor.cancel_publication import agent_cancel_origin
         intent = request_cancel(drive_root, task_id, reason="the deadline expired", source=PARKED_CLOSE_SOURCE,
                                 requested_by=requester, parked_close={"requested_by": requester, "token": token},
                                 observation={"observed_at": utc_now_iso(), "requested_task_id": task_id,
                                              "observed_task_id": task_id,
-                                             "request_origin": {"kind": "agent_task", "task_id": requester}})
+                                             "request_origin": agent_cancel_origin(drive_root, requester, "the deadline expired")})
     except Exception:
         log.debug("Close of %s was not recorded", task_id, exc_info=True)
         return f"Close of {task_id} was not recorded; nothing changed. Retry the same call.", False

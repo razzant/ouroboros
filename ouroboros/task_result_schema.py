@@ -11,15 +11,15 @@ converter, no compat machinery). The bytes move unchanged into
 ``task_results/quarantine/`` and the read reports "no result". Visibility is
 the durable events log ONLY (owner decision 6.3=B: no UI counter, no chat
 notice): ONE ``task_results_quarantined`` event per read/scan batch, never
-one per file. Retention/GC never touches the quarantine namespace; recovery
-is a manual owner action (re-stamp and move the file back).
+one per file. Retention/GC never touches quarantine; for manual recovery,
+see the ``task_results/quarantine/`` entry in ``docs/PERSISTENCE.md``.
 
 Exactly ONE carve-out is admitted (owner 4A), and it lives outside this module
 in ``cancel_intents.migrate_legacy_cancel_latches``: unstamped rows still
-LATCHED at ``cancel_requested`` are re-stamped in place at boot before any
-ordinary read, because quarantining them stranded the wedged task with no
-terminal at all. It re-writes, it does not convert — the status and every
-field are unchanged — and nothing else escapes the quarantine.
+LATCHED at ``cancel_requested`` receive their stamp on import (``store_import._admit``),
+before ordinary readers can quarantine them and strand the cancellation. The
+migrator replays an active latch or discharges a proved replaced attempt without
+rewriting its text or declaring a terminal. No other unstamped row is admitted.
 
 Split out of ``ouroboros/task_results.py`` (module-size discipline); the
 facade re-exports every name here, and callers keep importing through it.

@@ -547,8 +547,10 @@ def test_a_dense_still_screen_on_a_line_that_pauses_keeps_probing_and_returns_wh
             run.page.video(dense())  # one capture: the screen stays still from here on
             await run.wait(lambda: uplink.paused, timeout=60)
             paused = loop.time()
-            await asyncio.sleep(5)
-            probes = bench.received(paused, paused + 5)
+            # The reduced picture can already have taken a retry slot. Pause does not start a new
+            # schedule. Keep the slow line until the provider receives two probes and the fence answers.
+            await run.wait(lambda: len(bench.received(paused)) >= 2 and not uplink.flying, timeout=60)
+            probes = bench.received(paused)
             for link in links:
                 link.rate = FAST
             freed = loop.time()

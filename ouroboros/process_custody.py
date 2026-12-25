@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import pathlib
+import stat
 import subprocess
 import time
 import uuid
@@ -52,6 +53,7 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 log = logging.getLogger(__name__)
 
 LEDGER_FILENAME = "process_ledger.jsonl"
+LIMITED_LEDGER_CAP = 8 * 1024 * 1024  # the most of the ledger the launcher's limited close reads (#5015)
 # One ledger generation per server process; recorded into every entry so the
 # reaper can tell "mine" from "previous generation" without guessing.
 _SESSION_ID = uuid.uuid4().hex
@@ -451,23 +453,28 @@ def custody_record_id(entry: Dict[str, Any]) -> str:
     return f"{kind}-{value}"
 
 
+def _ledger_bytes(drive_root: pathlib.Path, cap: int = -1) -> bytes:
+    """The ledger's bytes without waiting: a regular file (no FIFO) of ``cap`` bytes at most, else OSError (#5015)."""
+    with open(ledger_path(drive_root), "rb", opener=lambda n, f: os.open(n, f | getattr(os, "O_NONBLOCK", 0))) as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise OSError("the process ledger is not a regular file")
+        if len(snapshot := file.read(cap + 1 if cap >= 0 else -1)) > cap >= 0:  # read first, whatever the cap
+            raise OSError(f"the process ledger exceeds {cap} bytes")
+    return snapshot
+
+
 def _read_ledger_records(
-    drive_root: pathlib.Path, *, strict: bool
+    drive_root: pathlib.Path, *, strict: bool, cap: int = -1
 ) -> tuple[bool, List[Dict[str, Any]], bytes]:
-    """Return the latest row per custody key (``custody_key``) and the exact bytes that produced it."""
-    path = ledger_path(drive_root)
+    """The latest row per custody key (``custody_key``) and the exact bytes that produced it (``_ledger_bytes``)."""
     try:
-        path.stat()
+        snapshot = _ledger_bytes(drive_root, cap)
     except FileNotFoundError:
-        if strict and path.is_symlink():
-            return False, [], b""
-        return True, [], b""
+        return not (strict and ledger_path(drive_root).is_symlink()), [], b""
     except OSError:
         return False, [], b""
     entries: List[Dict[str, Any]] = []
-    snapshot = b""
     try:
-        snapshot = path.read_bytes()
         # Match the compactor's physical JSONL boundaries. Unicode separators
         # inside JSON strings are payload bytes, not new ledger records.
         for raw_line in snapshot.splitlines():
@@ -485,7 +492,7 @@ def _read_ledger_records(
                     return False, [], snapshot
                 continue
             entries.append(obj)
-    except (OSError, UnicodeError):
+    except UnicodeError:
         return False, [], snapshot
     # Last record per key wins: a launch's later row (what its stop still owes) replaces its own
     # older one; an unmarked PID re-registered by a newer spawn replaces the older spawn's.
@@ -507,6 +514,55 @@ def _read_ledger_strict(drive_root: pathlib.Path) -> tuple[bool, List[Dict[str, 
 
 def _read_ledger(drive_root: pathlib.Path) -> List[Dict[str, Any]]:
     return _read_ledger_records(drive_root, strict=False)[1]
+
+
+def stop_proven_companions(drive_root: pathlib.Path, companions: dict, log) -> list:
+    """The launcher's limited close of its recorded companions (``kill_runtime_orphans``, #5015). Their record names
+    a PID, no birth; this ledger's row of that start (same PID and purpose) proves it by measured birth and command,
+    before and after its pin; the stop goes to that pin, never the PID. Others alive: one ``log`` line, left running."""
+    from ouroboros.platform_layer import capture_process_stop_target, request_process_tree_kill
+    try:  # with no companion the ledger is not opened
+        rows, unread = (_limited_ledger_rows(drive_root) if companions else {}), ""
+    except Exception as exc:  # a FIFO, a folder, an oversize or unreadable ledger proves nothing
+        rows, unread = {}, f"process ledger not read: {type(exc).__name__}: {exc}"
+    requests, unconfirmed = [], []
+    for item in companions.values():
+        pid, purpose, why = 0, str(item)[:200], unread or "no matching custody row"
+        try:
+            pid, purpose = int(item.get("pid") or 0), f"companion:{item.get('skill_name')}:{item.get('name')}"
+            row = rows.get((pid, purpose[:200]))  # as ``record_process`` writes it
+            if row is not None and process_fingerprint_matches(row, require_measured=True):
+                why = "its pin failed"
+                target = capture_process_stop_target(pid)
+                if not process_fingerprint_matches(row, require_measured=True):
+                    why = "another identity once pinned"
+                elif (request := request_process_tree_kill(target)).get("requested"):
+                    requests.append(request)
+                    continue
+                else:
+                    why = f"its pin cannot be signalled: {request.get('error', '')}"
+        except Exception as exc:  # a malformed item or a failed measurement: unconfirmed; the others still looked at
+            why = f"{why}: {type(exc).__name__}"
+        try:
+            named = pid <= 0 or pid_is_alive(pid)
+        except Exception:
+            named = True
+        if named:
+            unconfirmed.append(f"{purpose} pid={pid} ({why})")
+    if unconfirmed:
+        log.warning("Recorded companions left running, not stopped as this installation's own: %s",
+                    "; ".join(unconfirmed))
+    return requests
+
+
+def _limited_ledger_rows(drive_root: pathlib.Path) -> dict:
+    """``(pid, purpose)``: the latest row; read without waiting, one regular file of ``LIMITED_LEDGER_CAP`` at most."""
+    try:
+        snapshot = _ledger_bytes(drive_root, LIMITED_LEDGER_CAP)
+    except FileNotFoundError:
+        return {}
+    latest = {key: row for row, key in map(_ledger_line, snapshot.splitlines()) if key}
+    return {(int(row["pid"]), str(row.get("purpose") or "")): row for row in latest.values()}
 
 
 def _rewrite_ledger(
@@ -775,7 +831,7 @@ def _ledger_kept_pids(drive_root: pathlib.Path) -> "set[int]":
 
 def live_daemon_root_pids(
     drive_root: pathlib.Path, *, retained_purposes: Optional[set[str]] = None,
-    purposes: Optional[set[str]] = None, strict: bool = False,
+    purposes: Optional[set[str]] = None, strict: bool = False, cap: int = -1,
 ) -> "set[int]":
     """PIDs of still-alive installation-owned (``daemon``-scope) ledger roots.
 
@@ -787,13 +843,13 @@ def live_daemon_root_pids(
     an excluded pid together with its own descendants, so the delegated harness
     runs under the daemon survive too. Sparing is the safe direction — a row the
     reaper would keep is a row a worker teardown must not kill. Lifecycle admission
-    may restrict ``purposes`` and require a readable ledger with ``strict=True``;
+    may restrict ``purposes`` and require a readable ledger with ``strict=True`` (of ``cap`` bytes at most);
     absence is empty, corruption is unknown. Neither form grants signal authority.
     """
     pids: set[int] = set()
     try:
         if strict:
-            readable, entries = _read_ledger_strict(pathlib.Path(drive_root))
+            readable, entries = _read_ledger_records(pathlib.Path(drive_root), strict=True, cap=cap)[:2]
             if not readable:
                 raise OSError("process custody ledger is unreadable or corrupt")
         else:

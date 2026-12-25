@@ -60,8 +60,9 @@ def themed_page(web_dir: pathlib.Path, title: str, body: str, css: str = "", hea
     )
 
 
-def window_page(title: str, body: str) -> str:
+def window_page(title: str, body: str, css: str = "") -> str:
     """A launcher window's own page: no saved choice can reach it, so it follows the device (macOS),
-    in the web/ shipped with the launcher's own code (the app's when frozen, the checkout's otherwise)."""
+    in the web/ shipped with the launcher's own code (the app's when frozen, the checkout's otherwise).
+    ``css`` lays out a page's own parts on the same tokens, after the window's layout."""
     code_dir = pathlib.Path(sys._MEIPASS) if getattr(sys, "frozen", False) else pathlib.Path(__file__).parent.parent
-    return themed_page(code_dir / "web", title, f'<div class="window">{body}</div>', _WINDOW_CSS)
+    return themed_page(code_dir / "web", title, f'<div class="window">{body}</div>', _WINDOW_CSS + css)

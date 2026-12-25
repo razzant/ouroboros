@@ -15,7 +15,7 @@ from typing import Any, Dict, Mapping
 from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
 from ouroboros.chat_uploads import delivery_failures, web_attachment_caption
 from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
-from ouroboros.store import StoreBusy, StoreError, StoreMigrating
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
 
 TELEGRAM_SOURCE = "skill:telegram"  # the bundled owner bridge's authenticated ingress identity
 # The host's mark on a proven Telegram address (``proven_address``), never an ingress's: a room's binding drops it
@@ -54,8 +54,20 @@ def accepted_work_card(reference: Any) -> Dict[str, Any]:
     a reader holding the Reply's reference without its chat row; no task is read and nothing is granted. {} for any
     other reference, an unresolved ``task:`` address included: it captured no card to name."""
     reference = reference if isinstance(reference, Mapping) else {}
-    if not (str(reference.get("address") or "").startswith("task:") and reference.get("kind") == "work_card"
-            and not reference.get("unresolved")):
+    address = reference.get("address")
+    if not (isinstance(address, str) and address.startswith("task:") and reference.get("kind") == "work_card"
+            and reference.get("task_id", address[5:]) == address[5:] and reference.get("role", "assistant") == "assistant"
+            and not any(reference.get(key) for key in ("unresolved", "excerpt", "program_source", "card_id"))):
+        return {}
+    from ouroboros.task_results import validate_task_id
+
+    try:
+        if validate_task_id(address[5:]) != address[5:]:
+            return {}
+    except ValueError:
+        return {}
+    if any(key in reference and type(reference[key]) is not (int if key in ("chat_id", "chars") else str)
+           for key in WORK_CARD_FIELDS):
         return {}
     return {key: reference[key] for key in WORK_CARD_FIELDS if key in reference}
 
@@ -69,18 +81,20 @@ def exact_row_address(address: Any) -> bool:
     return True
 
 
-def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False) -> Dict[str, Any]:
+def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, visible: bool = False) -> Dict[str, Any]:
     """One exact read of a Reply target as context, never my human's words. Late results keep a locator;
     an ordinary selected passage keeps its captured source if the original is now unreadable. ``with_source``, for a
     reader that tells a source it could not read from an empty one: ``source_available``, whether the addressed row
     was read (even empty, or files alone) or a selected passage's captured source rides by value (no such key for a
-    late result's locator), and ``AUTHORED_SOURCE`` (``authored_source``) where the text opens with its row's words."""
+    late result's locator), and ``AUTHORED_SOURCE`` (``authored_source``) where the text opens with its row's words.
+    ``visible`` shows a lifecycle row's authored answer from that same read; the default keeps the stored notice
+    for the owner corpus and Safety."""
     reference = reference if isinstance(reference, Mapping) else {}
     address = str(reference.get("address") or "")
     if not address or address.startswith("task:"):
         return {}
     citation = {"excerpt": reference["excerpt"]} if reference.get("excerpt") else {}
-    from ouroboros.dialogue_provenance import program_source, quote_words, render_row_text, row_author
+    from ouroboros.dialogue_provenance import program_source, quote_words, render_row_text
 
     base = {"address": address, "author": "", "text": ""}
     if reference.get("unresolved"):
@@ -88,14 +102,20 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False) 
     try:
         from ouroboros import chat_chain
 
-        row = chat_chain.resolve_row(drive_root, address)[0] if drive_root is not None else None
+        row, found = chat_chain.resolve_row(drive_root, address) if drive_root is not None else (None, {})
     except (StoreError, OSError, ValueError, TypeError):
-        row = None
+        row, found = None, {}
     kind = program_source(row) if row else reference.get("program_source")
     if kind == "late_result":
         return {**base, "program_source": kind}
     if kind:
-        base.update(program_source=kind, snippet=_snippet(quote_words(row)) if row else reference.get("snippet", ""))
+        base["program_source"] = kind
+        if row:
+            base["snippet"] = _snippet(quote_words(row))
+        elif reference.get("project_notice") is True:
+            base["project_notice"] = True  # the stored preview is a receipt, not the program's words
+        else:
+            base["snippet"] = reference.get("snippet", "")
     if not row:
         held = reference.get("text")
         by_value = ({"text": held, **({"attachments": reference["attachments"]} if reference.get("attachments") else {})}
@@ -106,16 +126,52 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False) 
     read = {"source_available": True} if with_source else {}
     if display := card_reply_display(drive_root, row):
         return {**base, "author": "System", "text": display, **citation, **read}
-    base["author"] = "Ouroboros" if citation and project_answer_text(row) else row_author(row)["label"]
+    answer = project_answer_text(row) if citation or visible else ""
+    base["author"] = "Ouroboros" if answer else _author(drive_root, row, found.get("seq"))
+
+    def proof(text):
+        fact = authored_source(drive_root, row, text) if read else {}
+        if fact and not citation:
+            fact[AUTHORED_SOURCE]["author"] = base["author"]
+        return fact
+
     if citation or delivery_failures(row.get("attachments")):
         files = excerpt_source_attachments(row)
         text = "" if row.get("text_placeholder") else excerpt_source_text(row)
         return {**base, "text": text, **citation, **({"role": reply_role(row)} if citation else {}),
-                **({"attachments": files} if files else {}), **read, **(authored_source(drive_root, row, text) if read else {})}
+                **({"attachments": files} if files else {}), **read, **proof(text)}
     own_reply = row.get("reply_to")
-    text = (quote_words(row) if isinstance(own_reply, Mapping) and own_reply.get("excerpt")
-            else render_row_text(row, model_reply=True))
-    return {**base, "text": text, **read, **(authored_source(drive_root, row, text) if read else {})}
+    text = answer or (quote_words(row) if isinstance(own_reply, Mapping) and own_reply.get("excerpt")
+                      else render_row_text(row, model_reply=True))
+    return {**base, "text": text, **read, **proof(text)}
+
+
+# An outgoing row whose author only the lineage epoch decides, where that epoch or the row's position is unread here.
+LINEAGE_UNREAD_AUTHOR = "outgoing, author not established (lineage not read here)"
+
+
+def _author(root: Any, row: Dict[str, Any], seq: Any) -> str:
+    """``row``'s author as ``memory_read(rows=true)`` names it (``dialogue_recall.label_authors``), read in the store
+    that holds it at ``seq``. An outgoing row without lineage is mine only by the lineage epoch at its position: one
+    written before lineage was recorded that no task result claims reads ``outgoing, author not recorded``. Where that
+    reader can only note the epoch or position unread, such a row keeps that fact (``LINEAGE_UNREAD_AUTHOR``), never
+    mine by its fields."""
+    from pathlib import Path
+
+    from ouroboros.dialogue_provenance import _LINEAGE_FIELDS, row_author
+
+    author = row_author(row)  # "ouroboros" from its fields alone is only that reader's last rule, after the epoch's
+    if author["kind"] != "ouroboros" or any(str(row.get(key) or "").strip() for key in _LINEAGE_FIELDS):
+        return author["label"]  # its own fields name it, whatever the lineage epoch says
+    from ouroboros.dialogue_recall import OWNER_ACCOUNTS_UNREAD, label_authors
+
+    try:
+        named, notes = label_authors(Path(root), [(seq, row)]) if type(seq) is int else ({}, ())
+    except Exception:  # an unread lineage stays that fact, never a failed read of the Reply
+        named, notes = {}, ()
+    if seq in named and all(note == OWNER_ACCOUNTS_UNREAD for note in notes):
+        return named[seq]["label"]
+    return LINEAGE_UNREAD_AUTHOR
 
 
 def _proof(digest: str, text: str, chars: int) -> dict:
@@ -154,9 +210,19 @@ def _captured_source(reference: Mapping[str, Any], text: str) -> dict:
     return {}
 
 
+def corpus_reply_target(root: Any, reference: Any, *, held: Any = None) -> Dict[str, Any]:
+    """A host-accepted Reply's target for an owner corpus, not a rendered source or an authority check.
+
+    A rebuilt owner row can hold the card separately; an ordinary reference keeps its existing reader.
+    """
+    return accepted_work_card(reference or held) or reply_target(root, reference)
+
+
 def selected_reply_target(root, source, matching_deliveries):
-    """Use the selected row's retained target, or later deliveries of that same address and passage."""
+    """Keep the selected row's accepted card preview, else its retained target or a later copy of its passage."""
     held = source.get("_owner_reply_target")
+    if card := accepted_work_card(source.get("reply_to")) or accepted_work_card(held):
+        return card  # a card preview cannot take a body from another delivery
     target = held if isinstance(held, Mapping) and held else reply_target(root, source.get("reply_to"))
     if not target.get("address") or has_source(target):
         return target
@@ -205,14 +271,12 @@ def card_reply_display(root, row: dict) -> str:
 
 
 def projection_fields(row: dict, root=None) -> dict:
-    """Additive fields for live frames and history, from the same stored row.
-
-    An outgoing chat row saved under its own name (a relay's ``relay:<id>:<task>``) carries that name as
-    ``row_client_message_id``: on a live assistant/system frame ``client_message_id`` names the owner's
-    submission the row answers, so the row's own name travels under a field of its own. A progress
-    record is not named: it merges its frame's meta, owner correlation included.
-    """
+    """Live and history fields from the same row. ``client_message_id`` names the submission answered;
+    ``row_client_message_id`` names the outgoing row itself (e.g. ``relay:<id>:<task>``).
+    Progress merges its frame's meta, including owner correlation, and has no such name."""
     fields = {key: row[key] for key in ("reply_to", "relay", "room_revisions") if isinstance(row.get(key), dict)}
+    if root is not None and (reply := fields.get("reply_to")) and reply.get("project_notice") is True:
+        fields["reply_to"] = _project_notice_preview(root, reply)
     if row.get("reply_to_relay"):
         fields["reply_to_relay"] = row["reply_to_relay"]
     # A host-fact ingress row (a call's opening) is the host's own row named by that id, as history keys it.
@@ -220,7 +284,9 @@ def projection_fields(row: dict, root=None) -> dict:
             and row.get("client_message_id"):
         fields["row_client_message_id"] = str(row["client_message_id"])
     fields["row_address"] = format_address(row_address(row))
-    fields["reply_author_label"] = _reply_author_label(row)
+    fields["reply_author_label"], default_author = _reply_author(row)
+    if default_author:
+        fields["reply_author_default"] = True
     if _card_display_only(row, _card_display(root, row)):
         fields["reply_excerpt_disabled"] = True
     return fields
@@ -232,11 +298,52 @@ def _snippet(text) -> str:
     return words if len(words) <= 160 else words[:159].rstrip() + "…"
 
 
-def _preview(text) -> dict:
-    """``snippet`` and, when it cuts the text, ``chars``: the whole text's length, which only the model's reading of
-    the reference states (``dialogue_provenance.relation_text``); the stored snippet stays the contract's."""
+def program_reply_preview(target: Mapping[str, Any]) -> str:
+    """A proved program preview, or a locator: a Project notice's stored receipt contains no quoted words."""
+    from ouroboros.dialogue_provenance import excerpt_citation, program_reply_locator
+
+    address = target["address"]
+    if target.get("project_notice") is True:
+        author = target.get("author") or target.get("author_label") or "a program"
+        return f"[Reply to {author} at {address}; original text not available in this read]"
+    return excerpt_citation(target) or (
+        f"[Program message from {target['author']} at {address}; reply preview, not owner words]\n{target['snippet']}"
+        if target.get("author") and target.get("snippet") else program_reply_locator(target))
+
+
+def drawn_words(text) -> str:
+    """The words a question card draws of its Markdown ``text`` (chat_markdown.js), read by the host from the stored
+    row, never a client's account: ``markdown_source.markdown_words``. A question's Reply preview and the quote over a
+    later answer read it (DESIGN "Replies"); every other row's preview is its text as stored, as is a question's while
+    the grammars cannot be loaded."""
+    from ouroboros.markdown_source import MarkdownSourceError, markdown_words
+
+    try:
+        return markdown_words(text)
+    except MarkdownSourceError:
+        return str(text or "")
+
+
+def _preview(text, shown=None) -> dict:
+    """``snippet`` and, when it cuts what is shown, ``chars``: the source text's length, which only the model's reading
+    of the reference states (``dialogue_provenance.relation_text``); the stored snippet stays the contract's. ``shown``
+    is the words a person reads (a question's ``drawn_words``); the 160-character cut counts them."""
     full = str(text or "")
-    return {"snippet": _snippet(full), **({"chars": len(full)} if len(" ".join(full.split())) > 160 else {})}
+    words = full if shown is None else str(shown)
+    return {"snippet": _snippet(words), **({"chars": len(full)} if len(" ".join(words.split())) > 160 else {})}
+
+
+def _project_notice_preview(root, reply):
+    """Only the UI projects the words into a saved Reply's preview; older readers keep its neutral receipt."""
+    from ouroboros.host_notice import project_notice_skill, project_notice_words
+
+    try:
+        row, _ = resolve_row(root, str(reply.get("address") or ""))
+        if row is not None and project_notice_skill(row) and (body := project_notice_words(row)):
+            return {**reply, **_preview(body)}
+    except (OSError, StoreError, ValueError):
+        pass
+    return {**reply, "snippet": "", "unresolved": True}
 
 
 def project_answer_text(row: dict) -> str:
@@ -251,16 +358,26 @@ def project_answer_text(row: dict) -> str:
 REPLY_ROLES = ("user", "assistant", "system")
 
 
-def _reply_author_label(row: dict) -> str:
-    from ouroboros.dialogue_provenance import author_words, declared_author, dialogue_speaker, place_machine_actor, recorded_speaker_name, row_provenance
+def _reply_author(row: dict) -> tuple[str, bool]:
+    """A recorded label stays literal. Only the role's own fallback is interface text."""
+    from ouroboros.dialogue_provenance import (author_words, declared_author, dialogue_speaker, place_machine_actor,
+                                               recorded_speaker_name, row_author, row_provenance)
+    from ouroboros.host_notice import project_notice_skill
 
     if author := declared_author(row):
-        return author_words(author)
+        return author_words(author), False
+    if project_notice_skill(row):
+        return row_author(row)["label"], False
     if place_machine_actor(row):
-        return dialogue_speaker(row)
-    if reply_role(row) == "user":
-        return recorded_speaker_name(row) or ("author not recorded" if row_provenance(row) == "place" else "You")
-    return "Ouroboros" if reply_role(row) == "assistant" else "System"
+        return dialogue_speaker(row), False
+    role = reply_role(row)
+    # Older Place replies copied the participant into sender_label. Only user rows
+    # identify their speaker by that field. Signed notices were handled above.
+    if role == "user":
+        if name := recorded_speaker_name(row):
+            return name, False
+        return ("author not recorded", False) if row_provenance(row) == "place" else ("You", True)
+    return ("Ouroboros" if role == "assistant" else "System"), True
 
 
 def reply_role(row: dict) -> str:
@@ -271,13 +388,15 @@ def reply_role(row: dict) -> str:
         row.get("direction"), "system")
 
 
-def reference_from_row(row: dict, root=None) -> dict:
+def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
+    """The stored row as a Reply quotes it. ``shown``: the words its caller already read of a question card."""
     kind = str(row.get("type") or "message")
     # The address still hashes the raw System row of an authored lifecycle answer.
     answer = project_answer_text(row)
     # My human's recorded answer to a card reads as their choice, never the host frame the System row stores;
     # its role and address stay the row's, which room membership and saved stamps read.
-    from ouroboros.dialogue_provenance import agent_note_text, declared_author, program_source
+    from ouroboros.dialogue_provenance import agent_note_text, program_source
+    from ouroboros.host_notice import project_notice_skill
     from ouroboros.owner_relay import owner_text, quotable_owner_row
     chose = owner_text(row) if kind == "quiz_answer" and quotable_owner_row(row) else ""
     kind = ("question" if kind == "quiz" else "completion" if kind in
@@ -288,12 +407,29 @@ def reference_from_row(row: dict, root=None) -> dict:
     from ouroboros.room_membership import reply_target_home
     address = row_address(row)
     failures = delivery_failures(row.get("attachments"))
-    preview = agent_note_text(row) if declared_author(row) else body or answer or chose or row.get("text") or row.get("caption")
+    program = program_source(row)
+    project_notice = bool(project_notice_skill(row))
+    preview = (agent_note_text(row) if program in {"agent_note", "late_result"} and not project_notice
+               else body or answer or chose or row.get("text") or row.get("caption"))
+    if project_notice:  # the previous kernel can carry this snippet inside its system view
+        from ouroboros.host_notice import project_notice_receipt
+
+        preview = project_notice_receipt(project_notice_skill(row))
+    if row.get("text_placeholder"):
+        preview = ""
+    if shown is None and row.get("type") == "quiz" and not body:
+        shown = drawn_words(preview)  # its card draws Markdown
+    quiz = row.get("quiz") if row.get("type") in {"quiz", "quiz_answer"} else None
+    label, default_author = ((str(row.get("sender_label") or "You"), not row.get("sender_label"))
+                             if chose else _reply_author(row))
     return {"address": format_address(address), "row_sha256": address["row_sha256"], "chat_id": address["chat_id"],
-            **({"program_source": program} if (program := program_source(row)) else {}),
+            **({"quiz_id": str(quiz["quiz_id"])} if isinstance(quiz, dict) and quiz.get("quiz_id") else {}),
+            **({"program_source": program} if program else {}),
+            **({"project_notice": True} if project_notice else {}),
             **({"quote_role": "user"} if chose else {}),
-            "role": role, "author_label": str(row.get("sender_label") or "You") if chose else _reply_author_label(row),
-            "kind": kind, **_preview("" if row.get("text_placeholder") else preview),
+            "role": role, "author_label": label,
+            **({"author_default": True} if default_author else {}),
+            "kind": kind, **_preview(preview, shown),
             "ts": str(row.get("ts") or ""), "task_id": str(row.get("task_id") or ""),
             **({"attachment_failures": failures} if failures else {}),
             "target_home": reply_target_home(row)}
@@ -318,7 +454,7 @@ def resolve_reply(root, address: str, *, strict_transient: bool = False) -> dict
             task = None
         if task:
             return {"address": address, "chat_id": int(task.get("chat_id") or 1), "role": "assistant",
-                    "author_label": "Ouroboros", "kind": "work_card",
+                    "author_label": "Ouroboros", "author_default": True, "kind": "work_card",
                     **_preview(task.get("title") or task.get("text")),
                     "ts": str(task.get("updated_at") or task.get("started_at") or ""), "task_id": task_id,
                     "target_home": "work"}
@@ -600,61 +736,68 @@ def _origin_bindings(bindings, ts, client_id="", chat_id=None):
     return candidates
 
 
-def visible_source_reply(root, ref, chat_id, *, reply=None, row=None, display_row=None):
+def visible_source_reply(root, ref, chat_id, *, reply=None, row=None, display_row=None, visibility=None):
     """Main can quote its owner's local Project original. Other rooms need membership or a permitted copy.
 
-    A saved reply is a preview of the addressed row. Its words alone cannot establish room membership.
+    The preview's words cannot prove membership. History may lend its ``visibility`` cache for reservations only.
     """
-    from ouroboros.chat_chain import _row_chat_id, parse_address
+    from ouroboros.chat_chain import _row_chat_id
     from ouroboros.owner_relay import quotable_owner_row
     from ouroboros.project_dialogue import (owner_message_ref_is_valid, project_origin_rows,
                                             resolve_owner_message_source, source_refs_for_project)
-    from ouroboros.projects_registry import RoomResolver, reserved_project_chat_ids
+    from ouroboros.projects_registry import RoomResolver
     from ouroboros.room_membership import binding_origin_allowed, room_membership, row_rooms
 
     if row is None and not ref and not (isinstance(reply, dict) and reply.get("address")):
         return {}
+    supplied_row = row is not None
+
+    def read(rooms, projects):
+        try:
+            source = row
+            # A shared live frame has one preview for all its appearances.
+            destinations = {chat_id}
+            if display_row is not None:
+                destinations.update(row_rooms(chat_id, display_row, projects, rooms))
+            if source is not None:
+                written = _row_chat_id(source)
+                for room in destinations - row_rooms(written, source, projects, rooms):
+                    if room == 1 and supplied_row:
+                        # A carried quote alone cannot establish a home in this store.
+                        source, _ = resolve_row(root, row_address(source))
+                        if source is None:
+                            return {}
+                    if not binding_origin_allowed(written, source):
+                        return {}
+                    if (room == 1 and (written == 1 or written in projects) and quotable_owner_row(source)
+                            and history_row_destination(root, source, 1, projects, [], rooms)["state"] == "moved"):
+                        continue
+                    if room not in projects:
+                        return {}
+                    bindings = _origin_bindings(rooms.bindings, source.get("ts"),
+                                                str(source.get("client_message_id") or ""), written)
+                    refs = source_refs_for_project(root, room, bindings=bindings)
+                    if not room_membership(room, projects, refs, rooms)(written, source):
+                        return {}
+                return reference_from_row(source, root)
+            if isinstance(reply, dict) and destinations <= projects:
+                # A verified copy from another drive is visible only where its binding projects it.
+                candidates = _origin_bindings(rooms.bindings, parse_address(reply.get("address"))["ts"])
+                bindings = [b for b in candidates.values()
+                            if owner_message_ref_is_valid(ref_row := b.get("source_ref")) and ref_row.get("row_sha256")
+                            and (not ref or ref_row == ref) and format_address(ref_row) == reply.get("address")]
+                if all(project_origin_rows(root, room, bindings=bindings) for room in destinations):
+                    return dict(reply)
+        except (OSError, ValueError, StoreError):
+            pass  # an unknown room or source cannot attest its visibility
+        return {}
+
     try:
-        supplied_row = row is not None
         if row is None:
             row = resolve_owner_message_source(root, ref) if ref else resolve_row(root, reply["address"])[0]
-        rooms = RoomResolver(root, strict=True)
-        projects = reserved_project_chat_ids(root, strict=True)
-        # A shared live frame has one preview for all its appearances.
-        destinations = {chat_id}
-        if display_row is not None:
-            destinations.update(row_rooms(chat_id, display_row, projects, rooms))
-        if row is not None:
-            written = _row_chat_id(row)
-            for room in destinations - row_rooms(written, row, projects, rooms):
-                if room == 1 and supplied_row:
-                    # A carried quote alone cannot establish a home in this store.
-                    row, _ = resolve_row(root, row_address(row))
-                    if row is None:
-                        return {}
-                if not binding_origin_allowed(written, row):
-                    return {}
-                if (room == 1 and (written == 1 or written in projects) and quotable_owner_row(row)
-                        and history_row_destination(root, row, 1, projects, [], rooms)["state"] == "moved"):
-                    continue
-                if room not in projects:
-                    return {}
-                bindings = _origin_bindings(rooms.bindings, row.get("ts"), str(row.get("client_message_id") or ""), written)
-                refs = source_refs_for_project(root, room, bindings=bindings)
-                if not room_membership(room, projects, refs, rooms)(written, row):
-                    return {}
-            return reference_from_row(row, root)
-        if isinstance(reply, dict) and destinations <= projects:
-            # A verified copy from another drive is visible only where its binding projects it.
-            candidates = _origin_bindings(rooms.bindings, parse_address(reply.get("address"))["ts"])
-            bindings = [b for b in candidates.values()
-                        if owner_message_ref_is_valid(source := b.get("source_ref")) and source.get("row_sha256")
-                        and (not ref or source == ref) and format_address(source) == reply.get("address")]
-            if all(project_origin_rows(root, room, bindings=bindings) for room in destinations):
-                return dict(reply)
+        return RoomResolver.read_source_reply(root, visibility, read)
     except (OSError, ValueError, StoreError):
-        pass  # an unknown room or source cannot attest its visibility
-    return {}
+        return {}
 
 
 def shown_reply_fields(root, chat_id, row, fields, *, visibility=None):
@@ -692,11 +835,11 @@ def projected_reply_fields(root, chat_id, row, fields, *, visibility=None):
                and (reply.get("quote_role") or reply.get("role")) == "user"))
     if origin:
         cache = visibility if visibility is not None else {}
-        address = reply["address"]
-        if address not in cache:
-            cache[address] = visible_source_reply(root, None, chat_id, reply=reply)
-        if cache[address]:
-            fields["reply_to"] = cache[address]
+        key = ("source_reply", str(root), chat_id, reply["address"])
+        if key not in cache:
+            cache[key] = visible_source_reply(root, None, chat_id, reply=reply, visibility=visibility)
+        if cache[key]:
+            fields["reply_to"] = cache[key]
         else:
             fields.pop("reply_to")
     return fields
@@ -836,12 +979,15 @@ def exact_reply_ingress(root, source, chat_id, client_message_id, transport) -> 
 
 def keeps_binding(msg: dict) -> bool:
     """Whether an inbound row leaves its room's binding as it was: the host's delivery of the owner's Telegram act (a
-    late answer, a card press, an exact room reply) or an accepted ``/late_result`` report into its owning room neither
-    binds that room nor clears another connector's binding (a Telegram act's own address: ``turn_reply_transport``)."""
+    late answer, a card press, an exact room reply) or a program's accepted words (an agent's note, a ``/late_result``
+    report) neither bind that room nor clear another connector's binding (a Telegram act's own address:
+    ``turn_reply_transport``; what a program's words open answers in the app: ``program_turn``)."""
+    from ouroboros.dialogue_provenance import declared_author
+
     meta = msg.get("task_metadata") if isinstance(msg.get("task_metadata"), dict) else {}
     accepted = msg.get("accepted_source_row") if isinstance(msg.get("accepted_source_row"), dict) else {}
     reply = accepted.get("reply_to")
-    return bool(accepted.get("late_report_sha256")) or (msg.get("source") == TELEGRAM_SOURCE and bool(
+    return bool(declared_author(accepted)) or (msg.get("source") == TELEGRAM_SOURCE and bool(
         meta.get("late_answer") or meta.get("card_press") or
         (isinstance(reply, dict) and type(reply.get("telegram_room_chat_id")) is int and reply["telegram_room_chat_id"] > 0)))
 
@@ -922,24 +1068,33 @@ def with_turn_address(metadata, row: dict) -> dict:
 
 
 def _turn_task(root, task_id: str, *, live_only: bool = False) -> dict:
-    """The live task, or for durable delivery its stored result, including its host-owned lineage."""
-    from ouroboros.task_status import load_effective_task_result
+    """The live task (including a parked or inline turn for ``live_only``), or its effective result."""
     from supervisor import queue
 
     with queue._queue_lock:
         running = queue.RUNNING.get(task_id)
+        parked = next((item for item in queue.PENDING if item.get("id") == task_id), None) \
+            if running is None and live_only else None
     if running is not None:
         return running.get("task") or {}
+    if parked is not None:
+        return parked
     if live_only:
         from supervisor.workers import direct_chat_turn
 
         return direct_chat_turn(task_id) or {}
+    from ouroboros.task_status import load_effective_task_result
+
     return load_effective_task_result(root, task_id, materialize_artifacts=False) or {}
 
 
 def _turn_metadata(task: dict) -> dict:
     meta = task.get("metadata")
     return meta if isinstance(meta, dict) else {}
+
+
+def _subagent_root(task: dict) -> str:
+    return str(task.get("root_task_id") or task.get("parent_task_id") or "") if task.get("delegation_role") == "subagent" else ""
 
 
 def turn_reply_transport(root, task_id: str, *, anchor: bool = True, strict: bool = False, live_only: bool = False) -> dict:
@@ -949,18 +1104,15 @@ def turn_reply_transport(root, task_id: str, *, anchor: bool = True, strict: boo
     (``TURN_ADDRESS``), so no read of the source row is needed; his late answer to a question there, the bot and
     chat that answer came from (``late_answer_surface``). A helper inherits its root's surface without the root's
     anchor. ``{}`` for every other turn: the room's binding, as before.
-    Ordinary host progress relies on live lineage only, not a full saved result (``live_only``).
-    A record that cannot be read answers ``{}`` too, or raises for ``strict``."""
+    Ordinary host progress checks only live provenance (``live_only``). Unreadable answers ``{}``, or raises for ``strict``."""
     if not root or not task_id:
         return {}
     try:
         task = _turn_task(root, task_id, live_only=live_only)
         address = reply_transport_from_metadata(root, _turn_metadata(task), anchor=anchor)
-        if not address and task.get("delegation_role") == "subagent":
-            root_id = str(task.get("root_task_id") or task.get("parent_task_id") or "")
-            if root_id and root_id != task_id:
-                parent = _turn_task(root, root_id, live_only=live_only)
-                address = reply_transport_from_metadata(root, _turn_metadata(parent), anchor=False)
+        if not address and (root_id := _subagent_root(task)) and root_id != task_id:
+            parent = _turn_task(root, root_id, live_only=live_only)
+            address = reply_transport_from_metadata(root, _turn_metadata(parent), anchor=False)
         return address
     except (OSError, ValueError, TypeError, StoreError):
         if strict:
@@ -986,19 +1138,32 @@ def late_answer_surface(root, late) -> dict:
     """The Telegram bot and chat the owner's late answer came from, as its question's record keeps it
     (``answer_surface``, written with the answer the bundled bridge relayed), marked ``reply``, without an anchor;
     ``{}`` for an answer from anywhere else, and for one recorded before the record kept its surface."""
-    from ouroboros.owner_quiz import late_answer_ref, resolved_late_quiz
+    from ouroboros.owner_quiz import accepted_telegram_surface, late_answer_ref, resolved_late_quiz
 
     ref = late_answer_ref(late)
     try:
         block = resolved_late_quiz(root, ref) if ref else {}
     except (OSError, ValueError, TypeError, StoreError):
         return {}
-    surface = block.get("answer_surface") if block.get("answer_source") == TELEGRAM_SOURCE else None
-    if not (isinstance(surface, dict) and surface.get("kind") == "telegram"
-            and str(surface.get("bot_id") or "").isdigit() and str(surface.get("conversation_id") or "")):
-        return {}
-    return {"kind": "telegram", "conversation_id": str(surface["conversation_id"]), "bot_id": str(surface["bot_id"]),
-            ADDRESS: REPLY_ADDRESS}
+    surface = accepted_telegram_surface(block)
+    return {**surface, ADDRESS: REPLY_ADDRESS} if surface else {}
+
+
+def program_turn(root, task_id: str, *, live_only: bool = False, root_task_id: str = "") -> bool:
+    """Whether a program's words (an agent's note, a ``/late_result`` report) opened ``task_id``'s turn, or its root's
+    for a helper: nobody on a connector asked it, so what it says, shows or asks stays in the app. Its senders publish
+    no event (a connector may mirror even an empty address). A host lifecycle card can name a helper's root before
+    that helper has a record. An unreadable record proves no program turn here."""
+    if not root or not task_id:
+        return False
+    try:
+        task = _turn_task(root, task_id, live_only=live_only)
+        root_id = _subagent_root(task) if task else str(root_task_id or "")
+        if root_id and root_id != task_id:
+            task = _turn_task(root, root_id, live_only=live_only)
+        return bool(task.get("admission_author"))
+    except (OSError, ValueError, TypeError, StoreError):
+        return False
 
 
 def delivery_transport(root, bound: dict, task_id) -> dict:
@@ -1012,8 +1177,8 @@ def answer_reference(root, meta: dict, task_id: str, *, is_progress: bool, chat_
     """The send seam's quote and address for one answer of ``task_id`` (``meta``, set only where absent): it quotes
     the owner message that began its turn (``origin_reply``, best effort), and answers where that turn's own address
     says (``turn_reply_transport``), its own row read or not. A row naming another source keeps the quote it names and
-    the room's binding; a host receipt names its address itself (``host_operation_reply_kwargs``); progress is
-    ``live_transport``'s."""
+    the room's binding; a host receipt names its address itself (``host_operation_reply_kwargs``). Progress gets
+    its address separately, without an anchor."""
     if is_progress:
         return
     explicit = "reply_to" in meta
@@ -1027,44 +1192,84 @@ def answer_reference(root, meta: dict, task_id: str, *, is_progress: bool, chat_
         meta["logical_room_chat_id"] = 1  # physical owner turn, independent of a coincident Project number
 
 
-def live_transport(root, meta: dict, room_binding: Callable[[], dict], task_id: str, *, role: str, system_type: str,
-                   is_progress: bool) -> dict:
-    """What a row's live frame carries, after its rows are written (never stored): a helper's card or notice, its
-    root's address (``helper_card_address``), which alone needs the room's binding read. With a binding, add the address
-    beside it (``telegram_root``, which only the bundled bridge reads), so another connector bound there keeps the row;
-    an exact Reply's turn's progress, where its answer goes but without the anchor, so Silent mode replaces it as
-    before; ``{}`` for any other row."""
-    address = helper_card_address(root, meta, role=role, system_type=system_type, is_progress=is_progress)
-    if address:
-        bound = room_binding()
-        return {**bound, "telegram_root": address} if bound else address
-    # An ordinary host status has a room even without a live turn. Unlike a helper card or
-    # a turn's own speech, it need not reload completed work to reconstruct a Telegram route.
-    return turn_reply_transport(root, task_id, anchor=False, live_only=role == "system") if is_progress and task_id else {}
-
-
-def helper_card_address(root, meta: dict, *, role: str, system_type: str, is_progress: bool) -> dict:
-    """``telegram_root_address`` of the root for a helper's card (``subagent_event``) or a separate row about
-    the helper (its host notice: ``terminal_incident`` or a card row; its typed message), so the phone gets
-    them in a room without its own Telegram binding. Ordinary narration and a helper's final report get none."""
+def _helper_card(meta: dict, role: str, system_type: str, *, is_progress: bool) -> bool:
+    """A helper's lifecycle card or typed notice, not its ordinary narration or final report."""
     child = meta.get("delegation_role") == "subagent"
     notice = child and (role == "system" and (bool(meta.get("card_row")) or system_type == "terminal_incident")
                         or (not is_progress and role != "system" and bool(system_type)))
-    if not (meta.get("subagent_event") or notice):
-        return {}
-    root_id = str(meta.get("root_task_id") or meta.get("parent_task_id") or "")
-    return turn_reply_transport(root, root_id, anchor=False) or telegram_root_address(root, root_id)
+    return bool(meta.get("subagent_event") or notice)
 
 
-def telegram_root_address(root, root_task_id: str) -> dict:
+def _mirror_helper(bound: dict, address: dict) -> dict:
+    """Keep the room binding beside the helper card's parallel route to its root's phone: ``telegram_root``
+    is read only by the bundled bridge, so another connector bound to the room still gets the row."""
+    return {**bound, "telegram_root": address} if bound else address
+
+
+def live_transport(root, meta: dict, room_binding: Callable[[], dict], task_id: str, *, role: str, system_type: str,
+                   is_progress: bool) -> dict:
+    """What a row's live frame carries, after its rows are written (never stored): a helper's card or notice
+    and its root's address, which alone needs the room's binding read. With a binding, the address rides
+    beside it (``telegram_root``, read only by the bundled bridge, so another connector bound there keeps
+    the row); an exact Reply's turn's progress gets where its answer goes but without the anchor, so Silent
+    mode replaces it as before; ``{}`` for any other row. An ordinary host status has a room even without a
+    live turn and never reloads completed work to reconstruct a Telegram route."""
+    if _helper_card(meta, role, system_type, is_progress=is_progress):
+        root_id = str(meta.get("root_task_id") or meta.get("parent_task_id") or "")
+        if address := turn_reply_transport(root, root_id, anchor=False) or telegram_root_address(root, root_id):
+            return _mirror_helper(room_binding(), address)
+    return turn_reply_transport(root, task_id, anchor=False, live_only=role == "system") if is_progress and task_id else {}
+
+
+def delegated_activity_transport(root, task_id: str, bound: dict, meta: dict, *, role: str, system_type: str) -> dict | None:
+    """Resolve only delegated activity, even after Stop. Unknown, incomplete or program-opened stays app-only.
+
+    A live admission row is complete for the opener field. A saved result must attest the opener's owner ingress
+    or explicitly non-direct origin: a first cancellation row may lack both. Use its own lineage and Reply route,
+    never the frame's hint naming another tree."""
+    from ouroboros.dialogue_provenance import run_origin
+    from ouroboros.task_results import load_task_result
+
+    if not root or not task_id:
+        return None
+    try:
+        with acquisition_budget(0):
+            live = _turn_task(root, task_id, live_only=True)
+            task = live or load_task_result(root, task_id, strict=True) or {}
+            root_id = _subagent_root(task)
+            if root_id and root_id != task_id:
+                live = _turn_task(root, root_id, live_only=True)
+                opener = live or load_task_result(root, root_id, strict=True) or {}
+            else:
+                opener = task
+            if (not opener or opener.get("delegation_role") == "subagent" or opener.get("admission_author")
+                    or task.get("admission_author") or (not live and opener.get("_is_direct_chat") is not False
+                                                       and not run_origin(opener)["owner_ingress"])):
+                return None
+            if "transport" in meta:
+                return bound  # the bridge applies that explicit address, once the turn is shown to have an audience
+            card = _helper_card(meta, role, system_type, is_progress=True)
+            address = (reply_transport_from_metadata(root, _turn_metadata(task), anchor=False)
+                       if not card and task is not opener else {})
+            address = address or reply_transport_from_metadata(root, _turn_metadata(opener), anchor=False)
+            if card:
+                address = address or telegram_root_address(root, root_id or task_id, record=opener)
+            return _mirror_helper(bound, address) if card and address else address or bound
+    except (OSError, ValueError, TypeError, StoreError):
+        return None
+
+
+def telegram_root_address(root, root_task_id: str, *, record: dict | None = None) -> dict:
     """Where the bundled bridge accepted the owner message that began ``root_task_id``: its ``proven_address``,
-    marked ``root``, never that message's anchor; ``{}`` when it came another way or proves no bot and chat."""
+    marked ``root``, never that message's anchor; ``{}`` when it came another way or proves no bot and chat.
+    If the caller already read that turn's record, use its reference without reopening task storage."""
     if not root or not root_task_id:
         return {}
     from ouroboros.project_dialogue import resolve_owner_message_source
 
     try:
-        ref = _origin_ref(root, root_task_id)
+        ref = _origin_ref(root, root_task_id) if record is None else (
+            record.get("origin_message_ref") or _turn_metadata(record).get("origin_message_ref"))
         row = resolve_owner_message_source(root, ref) if ref else None
     except (OSError, ValueError, TypeError, StoreError):
         return {}
@@ -1122,11 +1327,12 @@ def question_key(row) -> tuple | None:
 def published_question(root, task: str, quiz_id: str, cache=None):
     """The card ``quiz_id`` of ``task`` as published (``message_bus.send_quiz``): one exact lookup of its name, else,
     for a card published before cards were named, the asker's cards — read once per ``cache`` (a read's) for every
-    question of that asker, a legacy question published in more than one room quoting nowhere, as the publication
-    migration knows; None when neither holds it. That read needs the whole chat history readable (no archive still
-    importing, no skipped line: ``range_coverage``, checked once per ``cache`` before any scan, since an import that
-    ends mid-scan proves nothing); otherwise it finds no card. Without ``cache`` the fallback stops at its first exact
-    hit: an ordinary single lookup reads no more of the asker's history than before."""
+    question of that asker, a legacy question published as two different rows, in one room or two, quoting nowhere
+    (``published_question_addresses``'s rule; one row read twice is one); None when neither holds it.
+    That read needs the whole chat history readable (no archive still importing, no skipped line: ``range_coverage``,
+    checked once per ``cache`` before any scan, since an import that ends mid-scan proves nothing); otherwise it
+    finds no card. Without ``cache`` the fallback stops at its first exact hit: an ordinary single lookup reads no more
+    of the asker's history than before."""
     from ouroboros import dialogue_store as ds
 
     for entry in ds.iter_probes(root, "chat", [("client_message_id", f"quiz_publication:{task}:{quiz_id}")]):
@@ -1142,17 +1348,57 @@ def published_question(root, task: str, quiz_id: str, cache=None):
         cache[("chat_whole",)] = coverage["imported"] and not coverage["gaps"]
     if ("asker_cards", task) not in cache:
         cards = cache[("asker_cards", task)] = {}
-        card_rooms: dict = {}
+        addresses: dict = {}
         for entry in ds.iter_probes(root, "chat", [("task_id", task)]) if cache[("chat_whole",)] else ():
             if (key := question_key(entry.row)) and key[0] == task:
-                card = entry.row.get("chat_id")
-                if isinstance(card, int) and not isinstance(card, bool):
-                    card_rooms.setdefault(key[1], set()).add(card)
+                addresses.setdefault(key[1], set()).add(format_address(row_address(entry.row)))
                 cards.setdefault(key[1], entry)
-        for quiz, rooms in card_rooms.items():
-            if len(rooms) > 1:  # one legacy question, two rooms: ambiguous, never a guess by insertion order
+        for quiz, rows in addresses.items():
+            if len(rows) > 1:  # one legacy question, two rows: ambiguous, never a guess by insertion order
                 cards.pop(quiz)
     return cache[("asker_cards", task)].get(quiz_id)
+
+
+def published_question_addresses(root, questions, *, legacy=frozenset()) -> dict:
+    """``(asker, quiz id) -> row address`` of each ``(asker, quiz id, publication chat)`` question whose card is one
+    row, standing in the chat its proven ``publication_chat_id`` fixed: where it was published, whatever room shows
+    it now, so a work moved to a Project still quotes its card in Main. One lookup of the cards' names
+    (``quiz_publication:<asker>:<quiz>``); for the ``legacy`` keys (one task's current questions in its detail, never
+    a census), a card published before cards were named is sought among its asker's rows once the whole chat history
+    is readable (``published_question``'s rule). Two different rows, in one room or two, are no address; one row read
+    twice (an archive and its import) is one. Unreadable is no address: the question stands, never a guessed one."""
+    from ouroboros import dialogue_store as ds
+
+    wanted = {(str(task), str(quiz)): chat for task, quiz, chat in questions if task and quiz and type(chat) is int}
+    seen: dict = {}
+
+    def take(entry, keys, named=False):
+        key = question_key(entry.row)
+        if key in keys and (not named or entry.row.get("client_message_id") == "quiz_publication:%s:%s" % key):
+            seen.setdefault(key, {})[format_address(row_address(entry.row))] = entry.row.get("chat_id")
+
+    try:
+        names = [("client_message_id", f"quiz_publication:{task}:{quiz}") for task, quiz in sorted(wanted)]
+        for entry in ds.iter_probes(root, "chat", names) if names else ():
+            take(entry, wanted, named=True)
+        unnamed = {key for key in wanted if key not in seen and key in legacy}
+        if unnamed and (coverage := ds.range_coverage(root, "chat"))["imported"] and not coverage["gaps"]:
+            for entry in ds.iter_probes(root, "chat", [("task_id", task) for task in sorted({k[0] for k in unnamed})]):
+                take(entry, unnamed)
+    except (OSError, StoreError):
+        return {}
+    return {key: address for key, rows in seen.items() if len(rows) == 1
+            for address, chat in rows.items() if chat == wanted[key]}
+
+
+def name_question_copies(root, copies) -> None:
+    """Each census copy ``(pointer, proven publication chat)`` of a Project question (Main's counter, a waiting work),
+    shown before any history page, carries its card's ``row_address`` by one lookup of their names, so its Reply quotes
+    that row from the first show; a copy that lookup cannot place keeps none (its opening reads the detail)."""
+    found = published_question_addresses(root, [(row["task_id"], row["quiz_id"], chat) for row, chat in copies])
+    for row, _chat in copies:
+        if address := found.get((row["task_id"], row["quiz_id"])):
+            row["row_address"] = address
 
 
 def saved_decisions(root, keys) -> dict:
@@ -1223,22 +1469,18 @@ def history_row_destination(root, row, thread_id, project_ids, source_refs, room
     def belongs(chat, refs):
         return room_membership(chat, project_ids, refs, rooms)(written, row)
 
-    if thread_id in {1, *project_ids} and belongs(thread_id, source_refs):
+    if (thread_id == 1 or thread_id in project_ids) and belongs(thread_id, source_refs):
         home = thread_id
     else:
         work = bound_room_chat(rooms, row)
-        candidates = {1, written, work} & {1, *project_ids}
-        homes = [chat for chat in candidates if belongs(chat, [])]
+        homes = [chat for chat in {1, written, work} if (chat == 1 or chat in project_ids) and belongs(chat, [])]
         if len(homes) > 1 and work in homes:  # work speech shown where it was written too: its work's room is home,
             homes = [1 if private_main_row(dict(row)) else work]  # private contact's is Main, its address
         if len(homes) != 1:
             return {"state": "ambiguous" if homes else "unavailable"}
         home = homes[0]
-    # Every room's identity, then only the home's routing: a malformed unrelated room blocks nothing. A strict
-    # resolver lent one read's registry (``reserved``) checks the home in it.
-    lent = getattr(rooms, "reserved", None)
-    if home != 1 and reserved_project_for_chat(root, home, rows=None if lent is None else list(lent.values())).get(
-            "lifecycle") != "active":
+    # Every room's identity, then only the home's routing. Reuse a lent read where available.
+    if home != 1 and reserved_project_for_chat(root, home, rows=rooms.home_reservations(home)).get("lifecycle") != "active":
         return {"state": "unavailable"}
     return {"state": "found" if home == thread_id else "moved", "chat_id": home}
 
@@ -1313,14 +1555,15 @@ def _strict_room(root, chat_id, cache):
 
 def _question_quote(root, chat_id, asker: str, quiz_id: str, facts, cache) -> dict:
     from ouroboros.project_facts import project_display_name
-    from ouroboros.utils import strip_markdown
 
     entry = published_question(root, asker, quiz_id, cache)
     where = history_row_destination(root, entry.row, chat_id, *facts) if entry is not None else {"state": "absent"}
-    lines = strip_markdown(str(entry.row.get("text") or "")).splitlines() if entry is not None else []
+    if where["state"] not in {"found", "moved"}:
+        return {}  # nowhere to open it
+    lines = drawn_words(entry.row.get("text")).splitlines()
     title = next((" ".join(line.split()) for line in lines if line.strip()), "")
-    if where["state"] not in {"found", "moved"} or not title:
-        return {}  # nowhere to open it, or no words to show: no "Attachment" stands in for a question's title
+    if not title:
+        return {}  # no words to show: no "Attachment" stands in for a question's title
     project = next((row for row in facts[2].reserved.values() if row["chat_id"] == where["chat_id"]), {})
     if where["state"] == "found":
         room = {}
@@ -1330,7 +1573,7 @@ def _question_quote(root, chat_id, asker: str, quiz_id: str, facts, cache) -> di
         room = {"room_label": display}
     else:
         room = {"room_label": "Project", "room_label_kind": "project"}
-    reference = reference_from_row(entry.row, root)
+    reference = reference_from_row(entry.row, root, shown=title)  # the one reading of the card
     for key in ("chars", "attachment_failures"):  # the title alone: the whole card's length and files are not its
         reference.pop(key, None)
     return {**reference, **_preview(title), "derived_question": True, **room}

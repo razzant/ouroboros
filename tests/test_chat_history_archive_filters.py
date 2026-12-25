@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 
-from ouroboros.memory import Memory
+from ouroboros.memory import Memory, normalized_chat_history_query
 from ouroboros import dialogue_store as ds
 from tests._dialogue import import_all
 from ouroboros.tools.control import get_tools
@@ -142,6 +144,114 @@ def test_chat_history_snapshot_pages_when_source_is_unchanged(tmp_path):
     assert mismatch.startswith("CHAT_HISTORY_SNAPSHOT_CHANGED:")
 
 
+def _arrival(index: int, text: str) -> dict:
+    return {"ts": f"2026-08-21T09:0{index}:00Z", "direction": "in", "chat_id": 4242, "type": "place_arrival",
+            "task_id": f"arrival-{index}", "text": text}
+
+
+def _token(page: str) -> str:
+    return re.search(r"snapshot=([0-9a-f]{64})", page).group(1)
+
+
+def test_a_search_snapshot_binds_the_words_and_order_of_its_matches(tmp_path):
+    """A context recorded later with an arrival (``place_arrivals.retain_focus_source``) changes the words a search
+    reads in a stored row and nothing a generation records. The search's token still refuses the next page, whether
+    its total stays put or a row that comes to match moves the newer ones across the cut."""
+    from ouroboros.place_arrivals import retain_focus_source
+
+    for index, text in enumerate(("needle a", "needle b", "needle c", "plain d")):
+        ds.append(tmp_path, "chat", _arrival(index, text))
+    memory = Memory(tmp_path)
+
+    first = memory.chat_history(count=2, search="needle")
+    retain_focus_source(tmp_path, "arrival-0")
+    again = memory.chat_history(count=2, search="needle")
+    assert first.startswith("Showing 2 of 3 messages;") and again.startswith("Showing 2 of 3 messages;")
+    assert memory.chat_history(count=2, offset=2, search="needle", snapshot=_token(first)).startswith(
+        "CHAT_HISTORY_SNAPSHOT_CHANGED:")
+    rest = memory.chat_history(count=2, offset=2, search="needle", snapshot=_token(again))
+    assert "needle a\n[Context recorded with this event" in rest
+
+    retain_focus_source(tmp_path, "arrival-1")
+    first = memory.chat_history(count=1, search="context recorded")
+    assert first.startswith("Showing 1 of 2 messages; 1 older remain.") and "needle b" in first
+    retain_focus_source(tmp_path, "arrival-2")  # the newest match now: the next page would show "needle b" again
+    assert memory.chat_history(count=1, offset=1, search="context recorded", snapshot=_token(first)).startswith(
+        "CHAT_HISTORY_SNAPSHOT_CHANGED:")
+
+
+def test_a_search_snapshot_refuses_when_identical_match_text_moves_to_another_row(tmp_path):
+    stamp = "2026-08-21T09:00:00Z"
+    left = ds.append(tmp_path, "chat", _row(stamp, "needle same"))
+    right = ds.append(tmp_path, "chat", _row(stamp, "plain text"))
+    ds.append(tmp_path, "chat", _row("2026-08-21T09:01:00Z", "needle newest"))
+    memory = Memory(tmp_path)
+    upper = ds.stream_end(tmp_path, "chat")
+    first = memory.chat_history(count=1, search="needle")
+    older = memory.chat_history(count=1, offset=1, search="needle", snapshot=_token(first))
+    assert first.startswith("Showing 1 of 2 messages;") and "needle newest" in first
+    assert older.startswith("Showing 1 of 2 messages;") and "needle same" in older
+
+    ds.revise_text(tmp_path, "chat", left.seq, "plain text")
+    ds.revise_text(tmp_path, "chat", right.seq, "needle same")
+    assert ds.stream_end(tmp_path, "chat") == upper
+    stale = memory.chat_history(count=1, offset=1, search="needle", snapshot=_token(first))
+    assert stale.startswith("CHAT_HISTORY_SNAPSHOT_CHANGED:") and "needle same" not in stale
+
+    fresh = memory.chat_history(count=1, search="needle")
+    rest = memory.chat_history(count=1, offset=1, search="needle", snapshot=_token(fresh))
+    for before, after in ((first, fresh), (older, rest)):
+        assert after.startswith("Showing 1 of 2 messages;")
+        assert after.split("\n\n", 1)[1] == before.split("\n\n", 1)[1]
+
+
+def test_a_query_without_search_keeps_its_snapshot_token(tmp_path):
+    """Only a search binds its matches: the token of every other query stays byte for byte what it was."""
+    ds.append(tmp_path, "chat", _row("2026-08-21T09:00:00Z", "kept"))
+    ds.append(tmp_path, "chat", _row("2026-08-21T09:01:00Z", "elsewhere", conversation_id="room-2"))
+    filters = {"conversation_id": "room-1"}
+    payload = {"schema_version": 2, "query": normalized_chat_history_query(filters, ""), "card_matches": [],
+               "generations": [{"name": "dialog.sqlite", "first_line_sha256": "dialogue:chat",
+                                "size": ds.stream_end(tmp_path, "chat")}], "durable_gap_ids": []}
+    token = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                           .encode("utf-8")).hexdigest()
+    page = Memory(tmp_path).chat_history(count=5, **filters)
+    assert page.startswith("Showing 1 of 1 messages;") and f"snapshot={token}." in page
+
+
+def test_a_search_pages_a_row_that_keeps_a_posix_name_byte(tmp_path):
+    """The byte and its literal spelling are separate matches; a continuation keeps the same rendered row."""
+    byte_text, literal_text = "needle \udcff", r"needle \udcff"
+    for index, text in enumerate((byte_text, "needle plain", literal_text)):
+        ds.append(tmp_path, "chat", _row(f"2026-08-21T09:0{index}:00Z", text))
+    memory = Memory(tmp_path)
+
+    found = memory.chat_history(count=5, search="\udcff")
+    label = "[JSON literal] "
+    line = found.split("\n\n", 1)[1]
+    assert found.startswith("Showing 1 of 1 messages;") and line.startswith(label)
+    assert json.loads(line[len(label):]).endswith(byte_text)
+    plain = memory.chat_history(count=5, search=r"\udcff")
+    assert plain.startswith("Showing 1 of 1 messages;") and plain.endswith(literal_text) and label not in plain
+    assert _token(plain) != _token(found)
+    first = memory.chat_history(count=2, search="needle")
+    assert first.endswith(literal_text) and label not in first
+    older = memory.chat_history(count=2, offset=2, search="needle", snapshot=_token(first))
+    assert _token(older) == _token(first) and older.split("\n\n", 1)[1] == line
+
+
+def test_a_matching_card_press_shows_the_words_its_search_read(tmp_path, monkeypatch):
+    """A card press reads its answer from the card's receipt, which can change between two renders: the page shows
+    the words the search matched, rendered once."""
+    from ouroboros import answer_facts
+
+    ds.append(tmp_path, "chat", {**_row("2026-08-21T09:00:00Z", "pressed"), "card_press": {"card_id": "c1"}})
+    readings = iter(("needle as matched", "needle read again"))
+    monkeypatch.setattr(answer_facts, "card_answer_row", lambda row, root=None: {**row, "text": next(readings)})
+    page = Memory(tmp_path).chat_history(count=5, search="needle")
+    assert "needle as matched" in page and "needle read again" not in page
+
+
 def test_chat_history_snapshot_freezes_the_upper_bound_during_capture(tmp_path, monkeypatch):
     ds.append(tmp_path, "chat", _row("2026-08-21T09:00:00Z", "first"))
     memory = Memory(tmp_path)
@@ -251,6 +361,60 @@ def test_chat_history_recognizes_legacy_memory_gap_block_without_gap_id(tmp_path
     assert "completeness unknown" in result
 
 
+def _durable(memory):
+    """The durable-gap part of one capture's coverage, and the coverage itself."""
+    from ouroboros.dialogue_recall import capture_coverage
+
+    coverage = capture_coverage(memory, upper=0, matched=0,
+                                imported={"pending": False, "mismatch": False, "imported": False})
+    return [gap for gap in coverage["gaps"] if gap["kind"] == "durable_consolidation_gap"], coverage
+
+
+def _gap_blocks(path, *gap_ids):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([{"gap_id": gap_id, "content": "[MEMORY GAP] lost"} for gap_id in gap_ids]),
+                    encoding="utf-8")
+
+
+def test_durable_gap_blocks_are_parsed_once_per_file_identity_and_handed_out_as_copies(tmp_path, monkeypatch):
+    from ouroboros import utils
+
+    monkeypatch.setattr(utils, "_RACY_NS", -1)  # written just now: let the file identity alone decide
+    parses = []
+    load = Memory._load_json_blocks
+    monkeypatch.setattr(Memory, "_load_json_blocks", lambda self, path: parses.append(path) or load(self, path))
+    _gap_blocks(tmp_path / "memory" / "dialogue_blocks.json", "gap:a", "gap:b")
+    memory = Memory(tmp_path)
+    expected = memory._durable_dialogue_gaps()
+    parses.clear()
+
+    gaps, coverage = _durable(memory)
+    assert (gaps, coverage["durable_gap_ids"]) == expected
+    gaps[0]["gap_id"] = "mutated"
+    coverage["durable_gap_ids"].append("mutated")
+    gaps, coverage = _durable(memory)
+    assert (gaps, coverage["durable_gap_ids"]) == expected
+    assert len(parses) == 1
+
+
+def test_durable_gap_blocks_follow_every_change_of_the_file_at_once(tmp_path, monkeypatch):
+    from ouroboros import utils
+
+    monkeypatch.setattr(utils, "_RACY_NS", -1)
+    blocks = tmp_path / "memory" / "dialogue_blocks.json"
+    memory = Memory(tmp_path)
+    assert _durable(memory)[1]["durable_gap_ids"] == []
+    _gap_blocks(blocks, "gap:a")  # appears after a read that found none
+    assert _durable(memory)[1]["durable_gap_ids"] == ["gap:a"]
+    _gap_blocks(blocks, "gap:a", "gap:bb")  # rewritten in place
+    assert _durable(memory)[1]["durable_gap_ids"] == ["gap:a", "gap:bb"]
+    _gap_blocks(blocks.with_name("next.json"), "gap:c")
+    os.replace(blocks.with_name("next.json"), blocks)  # an atomic replace: a new inode
+    assert _durable(memory)[1]["durable_gap_ids"] == ["gap:c"]
+    blocks.unlink()
+    assert _durable(memory)[1]["durable_gap_ids"] == []
+
+
 def test_chat_history_tool_exposes_only_exact_filter_fields():
     tool = next(entry for entry in get_tools() if entry.name == "chat_history")
     assert set(tool.schema["parameters"]["properties"]) == {
@@ -259,3 +423,17 @@ def test_chat_history_tool_exposes_only_exact_filter_fields():
         "words", "room_id", "voice", "order",  # the words reader (tests/test_chat_history_words.py)
     }
     assert tool.schema["parameters"]["additionalProperties"] is False
+
+
+def test_a_blocks_path_that_cannot_be_identified_answers_as_the_reader_does(tmp_path):
+    from ouroboros import dialogue_recall
+
+    memory = Memory(tmp_path)
+    assert dialogue_recall._durable_gaps(memory) == memory._durable_dialogue_gaps() == ([], [])  # no file at all
+    link = tmp_path / "memory" / "dialogue_blocks.json"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(link)  # a link to itself: resolving it fails, and the reader sees no file
+    except (OSError, NotImplementedError):
+        return  # a platform that grants no symlink here
+    assert dialogue_recall._durable_gaps(memory) == memory._durable_dialogue_gaps() == ([], [])

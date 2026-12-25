@@ -278,12 +278,17 @@ class TestWrapupAffordability:
             ) is None
 
     def test_priced_cloudru_screen_requires_the_exact_candidate(self, monkeypatch):
+        import time
+
         from ouroboros import pricing
+        from ouroboros.llm_pricing import cloudru_catalog
 
         model = "cloudru/vendor/new-model"
-        tariffs = {model: (1.0, None, None, 5.0)}
-        monkeypatch.setattr(pricing, "get_pricing", lambda **kw: tariffs if kw["provider"] == "cloudru" else {})
-        request = _request(provider="cloudru", model=model, task_id="wrapup", allow_live_fetch=False)
+        monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "offline-test")
+        catalog = cloudru_catalog(model)
+        monkeypatch.setitem(pricing._cached_pricing, catalog.cache_key, {model: (1.0, None, None, 5.0)})
+        monkeypatch.setitem(pricing._pricing_fetched_at, catalog.cache_key, time.time())
+        request = _request(provider="cloudru", model=model, task_id="wrapup", allow_live_fetch=False, cloudru_catalog=catalog)
         funds = {"root_cap_usd": 1.0, "deciding_usd": 0.0}
         with _scoped("wrapup", "wrapup"):
             # A small estimate fits, but only measuring the physical input can decide this input-priced route.
@@ -505,6 +510,8 @@ class TestWrapupAffordability:
         assert prospective.candidate_raw_sha256 == actual.candidate_raw_sha256
 
     def test_wire_recovery_matches_physical_candidate(self, monkeypatch, tmp_path):
+        from copy import deepcopy
+
         from ouroboros import llm as llm_module
         from ouroboros.llm import LLMClient
         from ouroboros.request_wire_contract import physical_candidate_bytes, physical_candidate_sha256
@@ -517,9 +524,9 @@ class TestWrapupAffordability:
         captured = {}
         real_prepare = llm_module.prepare_wire_payload_for_send
 
-        def prepare(target_, payload, *, api_surface, logical_payload=None):
+        def prepare(target_, payload, *, api_surface, logical_payload=None, reply_budget=None):
             prepared = real_prepare(
-                target_, payload, api_surface=api_surface, logical_payload=logical_payload,
+                target_, payload, api_surface=api_surface, logical_payload=logical_payload, reply_budget=reply_budget,
             )
             prepared["recovered_wire_field"] = True
             captured.setdefault("prepared", []).append(prepared)
@@ -550,11 +557,13 @@ class TestWrapupAffordability:
             )
             candidate["timeout"] = 33.0
             client._normalize_payload_cache_ttl(target, candidate)
+            original = deepcopy(candidate)
             client._create_chat_completion_with_retries(lambda **_kwargs: None, candidate, target)
 
         actual = captured["request"]
         assert len(captured["prepared"]) == len(captured["logical"]) == 2
-        assert captured["logical"][-1] is candidate
+        assert captured["logical"][-1] == original == candidate
+        assert captured["logical"][-1] is not candidate
         assert captured["logical"][-1]["timeout"] == 33.0
         assert all("timeout" not in payload for payload in captured["prepared"])
         prepared = captured["prepared"][-1]
@@ -608,6 +617,8 @@ class TestCacheSplitOwnership:
         import asyncio
 
         from ouroboros import review_substrate
+        from ouroboros.configured_subagents import SUBAGENTS_SETTING
+        from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
         from ouroboros.tools import plan_review_runtime
         from tests.test_reviewer_slot_identity import _fake_ctx, _substrate_stub
 
@@ -615,20 +626,28 @@ class TestCacheSplitOwnership:
         real = _substrate_stub(ran)
 
         def capture(request, **kwargs):
-            seen.append(dict(request.usage_attribution))
+            seen.append((request.retry_key, dict(request.usage_attribution), dict(kwargs["reserved_operations"])))
             return real(request, **kwargs)
 
         monkeypatch.setattr(review_substrate, "run_review_request", capture)
         monkeypatch.setattr(plan_review_runtime, "LLMClient", lambda *a, **k: object())
-        monkeypatch.delenv("OUROBOROS_REVIEWER_SLOTS", raising=False)
-        monkeypatch.setenv("OUROBOROS_REVIEW_MODELS", "m/one")
         ctx = _fake_ctx(tmp_path)
-        slots = plan_review_runtime.plan_review_slots()
+        seats = ("critic-a", "critic-b")  # two rows on the same model share neither seat nor operation identity
+        settings = {SUBAGENTS_SETTING: {"enabled": True, "items": [
+            {"subagent_id": seat, "route": {"kind": "api_model", "target_id": "m/one"},
+             "recommended_use": "Reviews plans.", "review_eligible": True, "delivery": "packet"} for seat in seats
+        ]}}
+        with task_settings_scope(task_settings_snapshot(settings, {})):
+            slots = plan_review_runtime.plan_review_slots()
+        assert tuple(slot.slot_id for slot in slots) == seats
         for key in ("plan_review:fp-a:1", "plan_review:fp-b:2"):
-            asyncio.run(plan_review_runtime.run_plan_review_slots(
-                ctx, slots, system_prompt="s", user_content="u", retry_key=key,
+            reserved = {seat: f"{key}:{seat}:operation" for seat in seats}
+            rows = asyncio.run(plan_review_runtime.run_plan_review_slots(
+                ctx, slots, system_prompt="s", user_content="u", retry_key=key, reserved_operations=reserved,
             ))
-        assert [row.get("review_wave_id") for row in seen] == ["plan_review:fp-a:1", "plan_review:fp-b:2"]
+            assert [(row["slot_id"], row["operation_id"]) for row in rows] == list(reserved.items())
+            assert seen[-1] == (key, {"review_wave_id": key}, reserved)
+        assert len(seen) == 2 and ran == list(seats) * 2
 
     def test_a_rebuilt_attempt_starts_from_a_cold_split(self, tmp_path, monkeypatch):
         import queue as queue_module
@@ -1466,3 +1485,67 @@ class TestGlobalBudgetDefault:
         disabled = task_pacing.resolve_cost_ceiling(None, normalize_budget_profile(None))
 
         assert _check_budget_limits(ctx, None, disabled) is None
+
+    @staticmethod
+    def _dispatch_room(monkeypatch, tmp_path, saved=None):
+        """``budget_remaining`` (the supervisor's dispatch authority) on an empty ledger, after an optional hand edit
+        of the settings document: written directly, with no save call and no refresh."""
+        import json
+
+        from ouroboros import config, usage_store
+        from supervisor import state
+
+        monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+        if saved is not None:
+            (tmp_path / "settings.json").write_text(json.dumps(saved), encoding="utf-8")
+        root = tmp_path / "data"
+        (root / "state").mkdir(parents=True, exist_ok=True)
+        usage_store.migrate_from_journal(root)
+        monkeypatch.setattr(state, "DRIVE_ROOT", root)
+        return state.budget_remaining({}, strict=True)
+
+    @pytest.mark.parametrize("saved", [None, {"OUROBOROS_MODEL": "openai/gpt-5.2"}, {"TOTAL_BUDGET": "not-a-number"}],
+                             ids=["no-document", "absent-key", "invalid-value"])
+    def test_the_dispatch_authority_reads_the_default_for_an_absent_or_invalid_budget(self, monkeypatch, tmp_path,
+                                                                                      saved):
+        from ouroboros.config import SETTINGS_DEFAULTS
+
+        monkeypatch.delenv("TOTAL_BUDGET", raising=False)
+
+        assert self._dispatch_room(monkeypatch, tmp_path, saved) == float(SETTINGS_DEFAULTS["TOTAL_BUDGET"])
+
+    def test_the_dispatch_authority_reads_a_hand_edited_document_with_no_save(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TOTAL_BUDGET", "90")  # the saved document wins over the environment's projection
+
+        assert self._dispatch_room(monkeypatch, tmp_path, {"TOTAL_BUDGET": 12.5}) == 12.5
+        assert self._dispatch_room(monkeypatch, tmp_path, {"TOTAL_BUDGET": 30}) == 30.0  # edited again by hand
+
+    def test_no_limit_is_unbounded_and_an_unreadable_run_cap_is_a_zero_allowance(self, monkeypatch, tmp_path):
+        """The resolver's ``None`` (a non-positive TOTAL_BUDGET) is the owner's "no limit"; its ``0.0`` (an unreadable
+        isolated-review run cap) is a zero allowance decided on the ledger, never read as "no limit"."""
+        import math
+
+        monkeypatch.setenv("TOTAL_BUDGET", "0")
+        assert math.isinf(self._dispatch_room(monkeypatch, tmp_path))
+        monkeypatch.setenv("OUROBOROS_REVIEW_RUN_CAP_USD", "unreadable")
+        assert self._dispatch_room(monkeypatch, tmp_path) == 0.0
+
+    def test_the_dispatch_authority_reads_the_ledger_it_is_handed(self, monkeypatch, tmp_path):
+        from ouroboros import usage_store
+        from supervisor import state
+
+        monkeypatch.setenv("TOTAL_BUDGET", "10")
+        spent, other = tmp_path / "spent", tmp_path / "other"
+        for root in (spent, other):
+            (root / "state").mkdir(parents=True)
+            usage_store.migrate_from_journal(root)
+        reservation = usage_accounting.reserve_attempt(usage_accounting.AttemptRequest(
+            model="openai/gpt-5.2", provider="openai", reservation_usd=0.01, drive_root=spent,
+            task_id="t", root_task_id="t", source="test"))
+        usage_accounting.mark_dispatched(reservation)
+        usage_accounting.settle_attempt(reservation, {"prompt_tokens": 5, "completion_tokens": 2}, cost_usd=3.0,
+                                        cost_final=True)
+        monkeypatch.setattr(state, "DRIVE_ROOT", other)
+
+        assert state.budget_remaining({}, strict=True, drive_root=spent) == pytest.approx(7.0)
+        assert state.budget_remaining({}, strict=True) == pytest.approx(10.0)  # the module's own root by default

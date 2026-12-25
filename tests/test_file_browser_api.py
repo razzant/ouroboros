@@ -30,6 +30,29 @@ def test_network_requests_require_explicit_file_root(monkeypatch: pytest.MonkeyP
     assert "OUROBOROS_FILE_BROWSER_DEFAULT" in response.json()["error"]
 
 
+def test_files_still_refuses_settings_key_and_named_policy_by_file_identity(tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros.deployment_policy import POLICY_ENV
+    from ouroboros.settings_launch_inputs import launch_binding_key_path
+
+    document = tmp_path / "custom-settings.json"
+    key = launch_binding_key_path(document)
+    policy = tmp_path / "custom-policy.json"
+    key.parent.mkdir()
+    monkeypatch.setattr(config, "SETTINGS_PATH", document)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setenv(POLICY_ENV, str(policy))
+    with _make_client(tmp_path, monkeypatch) as client:
+        for which, target in enumerate((document, key, policy)):
+            target.write_text("original", encoding="utf-8")
+            alias = tmp_path / f"alias-{which}.txt"
+            alias.hardlink_to(target)
+            for path in (target.relative_to(tmp_path).as_posix(), alias.name):
+                assert client.post("/api/files/write", json={"path": path, "content": "changed"}).status_code == 403
+                assert client.get("/api/files/download", params={"path": path}).status_code == 403
+            assert target.read_text(encoding="utf-8") == "original"
+
+
 def test_a_folder_lists_its_own_entries_before_hidden_ones_and_sorts_before_the_cap(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,

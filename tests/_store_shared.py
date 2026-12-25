@@ -28,6 +28,20 @@ def seed_result(root: Any, task_id: str, document: Dict[str, Any]) -> Dict[str, 
     return patch_document(root, task_id, lambda _current: body)
 
 
+def seed_old_task(txn, tid, **fields):
+    """Write the old task row/body pair, leaving absent derived lineage NULL."""
+    from ouroboros import store, store_hot_facts
+
+    document = {"task_id": tid, "status": "running", "_schema_version": 1, **fields}
+    columns = {key: value for key, value in store.typed_columns(document).items() if key not in store_hot_facts.TASK_COLUMNS}
+    columns["root_task_id"] = document.get("root_task_id")
+    columns["write_seq"] = (txn.row(tid, "write_seq") or 0) + 1
+    txn.conn.execute("INSERT OR REPLACE INTO task_bodies VALUES (?,?)", (tid, store.encode_document(document)))
+    names = ("task_id", *columns)
+    txn.conn.execute(f"INSERT OR REPLACE INTO tasks ({','.join(names)}) VALUES ({','.join('?' * len(names))})",
+                     (tid, *columns.values()))
+
+
 def add_artifact_conflict(root, task_id, record):
     """Publish two measured claims for the same address, preserving any original records."""
     from hashlib import sha256

@@ -165,12 +165,12 @@ def test_owner_stop_hold_never_bypasses_hard_task_axes(
     monkeypatch.setattr(q, "FINALIZATION_GRACE_SEC", 120.0, raising=False)
     monkeypatch.setattr(q, "get_task_abs_ceiling_sec", lambda: absolute_ceiling)
     requested = []
-    monkeypatch.setattr(
-        q,
-        "_request_finalization_grace",
-        lambda _drive, tid, reason, **_kwargs: requested.append((tid, reason))
-        or f"hard:{tid}",
-    )
+
+    def request_grace(_drive, tid, reason, *, control_msg_id, **_kwargs):
+        requested.append((tid, reason, control_msg_id))
+        return control_msg_id
+
+    monkeypatch.setattr(q, "_request_finalization_grace", request_grace)
 
     intent = ci.active_intent(tmp_path, task_id)
     assert intent is not None
@@ -180,9 +180,10 @@ def test_owner_stop_hold_never_bypasses_hard_task_axes(
 
     q_isolated._enforce_task_timeouts_locked(None, now, 0, {})
 
-    assert requested == [(task_id, expected_reason)]
+    [(requested_id, reason, control_msg_id)] = requested
+    assert (requested_id, reason) == (task_id, expected_reason)
     assert meta["finalization_reason"] == expected_reason
-    assert meta["finalization_control_msg_id"] == f"hard:{task_id}"
+    assert control_msg_id and meta["finalization_control_msg_id"] == control_msg_id
 
 
 def _fake_queue(tmp_path, running):
@@ -198,9 +199,11 @@ def _fake_queue(tmp_path, running):
     )
 
 
+@pytest.mark.parametrize("fault", ["none", "close-eio", "close-eio-readback-unavailable", "open-refused"])
 def test_stop_now_revokes_the_queued_owner_finalization_control(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, fault,
 ):
+    from ouroboros import owner_mailbox, utils
     from ouroboros.owner_mailbox import (
         KIND_CONTROL_REVOKED,
         drain_owner_entries,
@@ -215,13 +218,53 @@ def test_stop_now_revokes_the_queued_owner_finalization_control(
     }
     q = _isolate_queue(monkeypatch, tmp_path, running={task_id: meta})
     monkeypatch.setattr(q, "FINALIZATION_GRACE_SEC", 120.0, raising=False)
-    monkeypatch.setattr(
-        workers, "get_event_q", lambda: SimpleNamespace(put=lambda _event: None),
-    )
+    notices = []
+    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=notices.append))
     graceful = _graceful_intent(tmp_path, task_id)
-    assert ostop.sweep_owner_stop_hold(q, task_id, graceful, now=time.time()) is True
     control_id = ostop.owner_stop_control_id(graceful)
+    mail_path = _mailbox_path(tmp_path, task_id)
+    handles, failed_closes = set(), []
+    open_append, close, holds = utils._open_jsonl_append, utils.os.close, owner_mailbox._holds
+
+    def open_mail(path):
+        if path == mail_path and fault == "open-refused":
+            raise OSError("append handle unavailable")
+        handle = open_append(path)
+        if path == mail_path and fault.startswith("close-eio"):
+            assert isinstance(handle, int)
+            handles.add(handle)
+        return handle
+
+    def close_mail(handle):
+        close(handle)
+        if handle in handles:
+            handles.remove(handle)
+            failed_closes.append(handle)
+            raise OSError("close EIO after writing the entire control")
+
+    def read_mail(path, msg_id):
+        if fault == "close-eio-readback-unavailable" and path == mail_path and path.exists():
+            raise OSError("mailbox readback unavailable")
+        return holds(path, msg_id)
+
+    with monkeypatch.context() as fault_scope:
+        fault_scope.setattr(utils, "_open_jsonl_append", open_mail)
+        fault_scope.setattr(utils.os, "close", close_mail)
+        fault_scope.setattr(owner_mailbox, "_holds", read_mail)
+        assert ostop.sweep_owner_stop_hold(q, task_id, graceful, now=time.time()) is True
+    assert not handles and len(failed_closes) == int(fault.startswith("close-eio"))
+    if fault in {"open-refused", "close-eio-readback-unavailable"}:
+        assert "finalization_control_msg_id" not in meta and not notices
+    else:
+        assert meta["finalization_control_msg_id"] == control_id and len(notices) == 1
+    assert [row["msg_id"] for row in _finalize_rows(tmp_path, task_id)] == (
+        [] if fault == "open-refused" else [control_id]
+    )
+    assert ostop.sweep_owner_stop_hold(q, task_id, graceful, now=time.time()) is True
+    assert ostop.sweep_owner_stop_hold(q, task_id, graceful, now=time.time()) is True
     assert meta["finalization_control_msg_id"] == control_id
+    assert [row["msg_id"] for row in _finalize_rows(tmp_path, task_id)] == [control_id]
+    assert [event.get("system_type") for event in notices] == ["finalization_notice"]
 
     hardened = ci.request_cancel(
         tmp_path,
@@ -390,30 +433,89 @@ def test_descendant_custody_failure_never_arms_the_root_final_turn(
     assert "owner_stop_descendants_pending" in forensic
 
 
+@pytest.mark.parametrize("case", ["lost-send", "already-delivered", "evicted", "evicted-other-room", "evicted-other-attempt",
+                                  "silent", "parent-handoff"])
 def test_completed_retry_leaf_settles_logical_cascade_without_duplicate_summary(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, case,
 ):
+    from ouroboros import headless
     from supervisor import task_lifecycle as lifecycle
+    from supervisor import terminal_delivery as delivery
 
     root_id, leaf_id = "complete-root", "complete-leaf"
-    _write_root_retry_pair(tmp_path, root_id, leaf_id)
+    if case == "parent-handoff":
+        root_id = leaf_id
+        write_task_result(tmp_path, "parent-wrap", "running")
+        write_task_result(tmp_path, leaf_id, "running", delegation_role="subagent", parent_task_id="parent-wrap")
+    else:
+        _write_root_retry_pair(tmp_path, root_id, leaf_id)
     _isolate_queue(monkeypatch, tmp_path)
     intent = _graceful_intent(tmp_path, root_id, scope=ci.SCOPE_CASCADE)
-    write_task_result(tmp_path, leaf_id, "completed", result="final answer")
+    answer = {"result": "final answer", "chat_id": 77, "task_attempt": 2, "terminal_origin": "model_final"}
+    if case == "lost-send":
+        child = headless.prepare_task_drive(tmp_path, leaf_id, "empty")
+        write_task_result(tmp_path, leaf_id, "running", child_drive_root=str(child), task_attempt=2)
+        write_task_result(child, leaf_id, "completed", **answer)
+    else:
+        terminal = write_task_result(tmp_path, leaf_id, "completed", wake_silent=case == "silent", **answer)
+    expected_id = delivery.delivery_id_for(leaf_id, answer["result"])
+    if case == "already-delivered":
+        assert delivery.register_delivery(tmp_path, expected_id)
+    if case.startswith("evicted"):
+        from ouroboros import terminal_outbox
+        from ouroboros.project_completion_facts import projected_delivery
+        from ouroboros.terminal_time import task_attempt_witness
+
+        # The card kept the send address; the temporary answer binding was already consumed.
+        attempt = 1 if case == "evicted-other-attempt" else 2
+        sent = {"chat_id": 78 if case == "evicted-other-room" else 77, "delivery_id": expected_id}
+        kept = write_task_result(tmp_path, leaf_id, "completed", canonical_terminal_projection={
+            "attempt": {**task_attempt_witness(terminal), "task_attempt": attempt}, "task_attempt": attempt,
+            "answer_sent_to": sent,
+        })
+        if attempt == 2:
+            assert projected_delivery(kept) == {"state": "delivered", **sent}
+        monkeypatch.setattr(terminal_outbox, "_REGISTRY_CAP", 1)
+        assert delivery.register_delivery(tmp_path, expected_id, strict=True)
+        assert delivery.register_delivery(tmp_path, "later", strict=True)
+        assert not delivery.already_delivered(tmp_path, expected_id)
     summaries = []
     monkeypatch.setattr(
         "supervisor.terminal_delivery.deliver_cascade_summary",
         lambda *_args, **_kwargs: summaries.append(1) or True,
     )
 
-    outcomes = lifecycle.sweep_cancel_intents(
-        now=ostop._requested_ts(intent) + 11.0,
-    )
+    def sweep():
+        return lifecycle.sweep_cancel_intents(now=ostop._requested_ts(intent) + 11.0)
 
-    assert outcomes == {root_id: lifecycle.CANCEL_CANCELLED}
+    if case == "lost-send":
+        attempts = []
+
+        def fail_registration(_root, event):
+            attempts.append(event["delivery_id"])
+            return False  # registration and live send were lost; the canonical terminal survives
+
+        with monkeypatch.context() as fault:
+            fault.setattr(delivery, "register_pending_delivery", fail_registration)
+            assert sweep() == {root_id: lifecycle.CANCEL_FAILED}
+        assert attempts == [expected_id] and not summaries
+        assert ci.active_intent(tmp_path, root_id)["request_id"] == intent["request_id"]
+        assert load_task_result(tmp_path, leaf_id, strict=True)["result"] == answer["result"]
+        assert not delivery.pending_deliveries(tmp_path, strict=True)
+
+    assert sweep() == {root_id: lifecycle.CANCEL_CANCELLED}
     assert summaries == []
     assert ci.active_intent(tmp_path, root_id) is None
     assert load_task_result(tmp_path, leaf_id)["status"] == "completed"
+    pending = delivery.pending_deliveries(tmp_path, strict=True)
+    if case in {"lost-send", "evicted-other-room", "evicted-other-attempt"}:
+        owed, = pending
+        assert (owed["delivery_id"], owed["task_id"], owed["task_attempt"], owed["chat_id"], owed["text"]) == (
+            expected_id, leaf_id, 2, 77, answer["result"],
+        )
+    else:
+        assert not pending
+    assert not sweep() and delivery.pending_deliveries(tmp_path, strict=True) == pending
     assert not lifecycle.task_subtree_is_live(root_id, ignore_intents=True)
     forensic = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
     assert "owner_stop_summary_suppressed" in forensic

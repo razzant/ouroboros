@@ -17,6 +17,7 @@ import pytest
 from ouroboros import llm_claudexor as transport
 from ouroboros import usage_accounting as ua
 from ouroboros.loop_llm_call import classify_llm_exception
+from tests._native_model_testing import live_wait as live_wait
 from tests.test_llm_claudexor import MODEL, ROUTE, ledger, result, setup as setup_fixture
 from tests.test_model_substitution_rail import substituted
 from tests.test_processing_claudexor import receipt, refusal
@@ -61,22 +62,19 @@ def test_released_auth_change_answers_from_one_new_operation_on_the_same_route(s
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_reissue_whose_next_attempt_cannot_be_prepared_is_not_recorded(setup, monkeypatch, asynchronous):
-    """The reissue is recorded once its next attempt is prepared: a preparation that refuses (a helper without a wait
-    owner inside a physical attempt, ``model_wait_reprepare_required``) leaves no second operation and no
-    ``model_operation_reissued``."""
-    from ouroboros.model_wait import ModelWaitInterrupted
-
-    root, gateway, client = setup
+@pytest.mark.parametrize("with_waiter", [False, True])
+def test_a_reissue_without_a_fresh_fit_preserves_the_original_refusal(setup, request, asynchronous, with_waiter):
+    """A physical request can outlive its maker or have a waiter without a callback for this role."""
+    root, gateway, client = request.getfixturevalue("live_wait")[:3] if with_waiter else setup
     gateway.results, gateway.dispatch = [auth_refusal(), result()], ["not_started", "response_received"]
-
-    def refuse(_target, _payload, parameters, error):
-        raise ModelWaitInterrupted("model_wait_reprepare_required", role=parameters.get("model_role", ""), cause=error)
-
-    monkeypatch.setattr(transport, "_retry_preparation", refuse)
-    with pytest.raises(ModelWaitInterrupted) as raised:
-        send(client, asynchronous)
-    assert raised.value.control_reason == "model_wait_reprepare_required"
+    fit = ua.PhysicalAttemptContext("owner_max", "max", "cold_estimate", "old-account", "round-one", None, 900_000,
+                                  False, False)
+    with ua.bind_physical_attempt_context(fit):
+        with pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
+            send(client, asynchronous, model_role="main")
+    assert raised.value.code == "auth_changed" and raised.value.operation_id == "op-0"
+    assert raised.value.presence_all_operations_not_started is True
+    assert [row["state"] for row in ledger(root)] == ["released"]
     assert len(gateway.accepted_operations) == 1 and not events(root, "model_operation_reissued")
 
 

@@ -816,15 +816,20 @@ test('a task-incident toast carries the frame tone; absent tone keeps the alarm 
             task_incident: 'network_wait', toast_once: 'eph:network_wait:recovered:1', toast_tone: 'ok', content: 'again',
         }), null);
         assert.deepEqual(stack.querySelectorAll('.toast'), [recovered, waiting, fault, odd]);
+        // #5639: the incident's words are the toast's final words (a filled sentence names its task and countdown);
+        // the overlay must not report them to the generator, nor read them again as a dictionary key.
+        for (const toast of [recovered, waiting, fault, odd]) {
+            assert.ok(toast.querySelector('.toast-words').hasAttribute('data-i18n-skip'), `${toast.className}: composed words stay out of the overlay`);
+        }
     } finally {
         globalThis.document = priorDocument;
         globalThis.setTimeout = priorTimeout;
     }
 });
 
-// The two implicit file routes into the composer. The Playwright smoke drives
-// the real drop path in a browser; the paste path has no clipboard case there,
-// so it is pinned here instead.
+// The two implicit file routes into the composer: the paste is the field's own and is pinned here (no browser case has a
+// clipboard); the drag is the window's (window_file_drop.test.js has who receives and what lights), so this pins only
+// that the composer offers its room to it with its own stager and withdraws it when released.
 function composerTargetStub() {
     const listeners = new Map();
     const classes = new Set();
@@ -835,7 +840,10 @@ function composerTargetStub() {
                 if (force) classes.add(name); else classes.delete(name);
             },
         },
-        addEventListener(type, fn) { listeners.set(type, fn); },
+        addEventListener(type, fn, options) {
+            listeners.set(type, fn);
+            options?.signal?.addEventListener('abort', () => listeners.delete(type));
+        },
         fire(type, event) {
             const fn = listeners.get(type);
             assert.ok(fn, `no ${type} listener bound`);
@@ -845,52 +853,57 @@ function composerTargetStub() {
     };
 }
 
-test('bindComposerFileTargets stages pasted images and dropped files', () => {
-    const page = composerTargetStub();
-    const inputArea = composerTargetStub();
-    const input = composerTargetStub();
+test('bindComposerFileTargets stages pasted images and offers the room to the window\'s file drags', () => {
+    const win = composerTargetStub(), inputArea = composerTargetStub(), input = composerTargetStub();
+    // The page is also the element the drag is over: the window's drag puts its own leave listener on it.
+    const leaves = new Set();
+    const page = { getClientRects: () => [{}], closest: () => null, contains: (node) => node === page,
+        addEventListener: (type, fn) => leaves.add(fn), removeEventListener: (type, fn) => leaves.delete(fn) };
+    const hint = { textContent: '', toggleAttribute() {}, style: { setProperty() {} }, parentElement: { getBoundingClientRect: () => ({}) },
+        scrollWidth: 100, clientWidth: 100, scrollHeight: 20, clientHeight: 20 };  // its sentence shows whole
     const staged = [];
-    bindComposerFileTargets({ page, inputArea, input, stagePendingFiles: (files) => staged.push(...Array.from(files)) });
+    const prior = [globalThis.window, globalThis.document];
+    [globalThis.window, globalThis.document] = [win, { documentElement: { dataset: {} }, querySelectorAll: () => [], querySelector: () => null }];
+    try {
+        const release = bindComposerFileTargets({ page, inputArea, input, hint, isMain: true,
+            stagePendingFiles: (files) => staged.push(...Array.from(files)) });
 
-    // A clipboard image is staged under a generated name; the browser's own
-    // paste is suppressed so the image never lands in the textarea as text.
-    let prevented = 0;
-    const pasteEvent = (items) => ({ preventDefault() { prevented += 1; }, clipboardData: { items } });
-    input.fire('paste', pasteEvent([{
-        kind: 'file', type: 'image/png', getAsFile: () => new File(['x'], 'pasted.png', { type: 'image/png' }),
-    }]));
-    assert.equal(prevented, 1);
-    assert.equal(staged.length, 1);
-    assert.match(staged[0].name, /^clipboard-\d+\.png$/);
+        // A clipboard image is staged under a generated name; the browser's own
+        // paste is suppressed so the image never lands in the textarea as text.
+        let prevented = 0;
+        const pasteEvent = (items) => ({ preventDefault() { prevented += 1; }, clipboardData: { items } });
+        input.fire('paste', pasteEvent([{
+            kind: 'file', type: 'image/png', getAsFile: () => new File(['x'], 'pasted.png', { type: 'image/png' }),
+        }]));
+        assert.equal(prevented, 1);
+        assert.equal(staged.length, 1);
+        assert.match(staged[0].name, /^clipboard-\d+\.png$/);
 
-    // Ordinary text keeps the native paste: nothing staged, nothing prevented.
-    input.fire('paste', pasteEvent([{ kind: 'string', type: 'text/plain', getAsFile: () => null }]));
-    assert.equal(prevented, 1);
-    assert.equal(staged.length, 1);
+        // Ordinary text keeps the native paste: nothing staged, nothing prevented.
+        input.fire('paste', pasteEvent([{ kind: 'string', type: 'text/plain', getAsFile: () => null }]));
+        assert.equal(prevented, 1);
+        assert.equal(staged.length, 1);
 
-    // A file drag arms the input-area affordance and disarms on leave.
-    const fileDrag = (files = []) => ({
-        preventDefault() {}, dataTransfer: { types: ['Files'], files, dropEffect: '' },
-    });
-    page.fire('dragenter', fileDrag());
-    assert.ok(inputArea.classes.has('drag-active'));
-    assert.equal(page.fire('dragover', fileDrag()).dataTransfer.dropEffect, 'copy');
-    page.fire('dragleave', fileDrag());
-    assert.ok(!inputArea.classes.has('drag-active'));
+        // A file dragged over the room lights this composer's input area as Main's; let go, it goes to this stager.
+        const fileDrag = (type, files = []) => ({ type, target: page, preventDefault() {}, dataTransfer: { types: ['Files'], files } });
+        win.fire('dragover', fileDrag('dragover'));
+        assert.ok(inputArea.classes.has('drag-active'));
+        assert.equal(hint.textContent, 'Drop files anywhere to attach to Main');
+        win.fire('drop', fileDrag('drop', [new File(['y'], 'dropped.txt', { type: 'text/plain' })]));
+        assert.ok(!inputArea.classes.has('drag-active'));
+        assert.deepEqual(staged.map((file) => file.name).slice(1), ['dropped.txt']);
 
-    // The drop stages its files and always clears the affordance.
-    page.fire('dragenter', fileDrag());
-    page.fire('drop', fileDrag([new File(['y'], 'dropped.txt', { type: 'text/plain' })]));
-    assert.ok(!inputArea.classes.has('drag-active'));
-    assert.equal(staged.length, 2);
-    assert.equal(staged[1].name, 'dropped.txt');
-
-    // A drag carrying no files is not ours: never captured, never armed.
-    page.fire('dragenter', {
-        preventDefault() { throw new Error('a text drag must keep its default'); },
-        dataTransfer: { types: ['text/plain'] },
-    });
-    assert.ok(!inputArea.classes.has('drag-active'));
+        // Released with its composer, neither the window nor the element the drag was over keeps a listener of a
+        // composer that is gone.
+        win.fire('dragover', fileDrag('dragover'));
+        assert.equal(leaves.size, 1, 'the case: a drag is over the page when the composer goes');
+        release();
+        for (const type of ['dragenter', 'dragover', 'drop', 'pointerdown', 'pointermove', 'keydown', 'blur']) {
+            assert.throws(() => win.fire(type, fileDrag(type)), /no .* listener bound/);
+        }
+        assert.equal(leaves.size, 0);
+        assert.ok(!inputArea.classes.has('drag-active'));
+    } finally { [globalThis.window, globalThis.document] = prior; }
 });
 
 // --- Owner attachments (DESIGN "Chat attachments") ---------------------------------
@@ -1011,6 +1024,35 @@ test('a staged file is removed by the shared × in the shared round button, name
             { round: true, glyph: true, name: 'Remove attachment plan &quot;draft&quot;.md' },
             { round: true, glyph: true, name: 'Remove attachment b.pdf' }]);
         assert.doesNotMatch(parts.preview.innerHTML, />\s*×\s*</, 'no typed × beside a staged file');
+        composer.destroy();
+    } finally {
+        fx.controller.destroy();
+        fx.restore();
+    }
+});
+
+test('a press on a staged file\'s × keeps a focused field\'s focus, and the file goes only on its click (#4650)', async () => {
+    const fx = fixture();
+    try {
+        const parts = Object.fromEntries(['preview', 'attachBtn', 'fileInput', 'input'].map((key) => [key, new NodeStub('div', fx.tracker)]));
+        parts.input.ownerDocument = globalThis.document;
+        const composer = createComposerAttachments({ ...parts, onLayout() {}, showToast() {} });
+        composer.stage([new File(['x'], 'a.md'), new File(['x'], 'b.md')]);
+        const press = (type, button = 0) => {
+            const event = { type, button, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+            const remove = parts.preview.querySelectorAll('[data-attachment-remove]')[0];
+            for (const listener of remove.listeners.get(type) || []) listener(event);
+            return event.defaultPrevented;
+        };
+        parts.input.focus();
+        assert.deepEqual([press('pointerdown'), press('mousedown'), press('mousedown', 2)], [false, true, false],
+            'a primary press leaves the focused field its focus at its mousedown; its pointerdown stays free, or WebKit '
+            + 'drops a touch\'s click; a secondary one keeps its menu');
+        assert.equal(composer.count, 2, 'a press alone removes nothing: a swipe that cancels it keeps the file');
+        globalThis.document.activeElement = null;
+        assert.deepEqual([press('pointerdown'), press('mousedown')], [false, false], 'an unfocused field: the press as before');
+        await parts.preview.querySelectorAll('[data-attachment-remove]')[0].click();
+        assert.equal(composer.count, 1, 'the click removes the file');
         composer.destroy();
     } finally {
         fx.controller.destroy();

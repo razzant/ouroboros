@@ -47,7 +47,8 @@ def _note(root):
 
 
 def _sleep(mode):
-    """The selected sources as ``model_sleep.request_sleep`` arms them (a service pin included)."""
+    """The selected sources as an older ``model_sleep.request_sleep`` saved them (a service pin included): its
+    ``senders`` beside ``tasks``, which the roster reads as one named list."""
     return {"sleep_id": f"s-{mode}", "mode": mode, "senders": ["sender-a"], "tasks": ["child-1", "child-2"],
             "runs": ["run-9"], "wake_at": _WAKE_AT, "any_mail": False,
             "services": [{"name": "api", "service_id": "warm:api", "started_at": 1790400000.0,
@@ -81,7 +82,7 @@ def test_a_warm_sleep_is_a_sleep_with_its_recorded_wake_sources_not_an_owner_ans
     waits = _waits(tmp_path)
     sleep = waits["sleeper"][0]
     assert sleep["kind"] == "sleep" and sleep["mode"] == "warm"
-    assert sleep["senders"] == ["sender-a"] and sleep["tasks"] == ["child-1", "child-2"] and sleep["runs"] == ["run-9"]
+    assert sleep["tasks"] == ["child-1", "child-2", "sender-a"] and "senders" not in sleep and sleep["runs"] == ["run-9"]
     assert sleep["wake_at"] == _WAKE_AT and sleep["services"] == ["api"] and "any_mail" not in sleep
     assert "quiz_id" not in sleep and "until" not in sleep and sleep["since"]
     assert waits["asker"][0]["kind"] == "owner" and waits["asker"][0]["quiz_id"] == "q7"
@@ -89,7 +90,7 @@ def test_a_warm_sleep_is_a_sleep_with_its_recorded_wake_sources_not_an_owner_ans
 
     note = _note(tmp_path)
     sleeper_line = next(line for line in note.splitlines() if line.startswith("  waiting") and "sleep (" in line)
-    assert ("sleep (mode=warm, wake_at=2026-09-26T09:30:00+00:00, senders=sender-a, tasks=child-1,child-2, "
+    assert ("sleep (mode=warm, wake_at=2026-09-26T09:30:00+00:00, tasks=child-1,child-2,sender-a, "
             "runs=run-9, services=api, since=") in sleeper_line
     assert "owner answer" not in sleeper_line
     assert "owner answer (quiz_id=q7, since=" in note and "review (since=unknown)" in note
@@ -208,18 +209,18 @@ def test_a_restart_retained_warm_sleep_keeps_its_warm_mode_and_says_it_was_retai
     assert len(waits) == 1
     kept = waits[0]
     assert kept["kind"] == "sleep" and kept["mode"] == "warm" and kept["retained"] is True
-    assert kept["state"] == "paused" and kept["tasks"] == ["child-1", "child-2"] and kept["since"] == _PAUSED_ISO
+    assert kept["state"] == "paused" and kept["tasks"] == ["child-1", "child-2", "sender-a"] and kept["since"] == _PAUSED_ISO
     assert "sleep (mode=warm, retained=true, state=paused, wake_at=" in _note(tmp_path)
 
 
-def test_a_queued_root_names_the_work_that_keeps_its_projects_or_its_folders_lane(tmp_path):
-    """Owner 15.11.2026, one queue per recorded folder, and 21.11.2026 («5A»), the same for a Project's own lane: the
+def test_a_queued_root_names_the_work_that_keeps_its_folders_lane(tmp_path):
+    """Owner 15.11.2026, one queue per recorded folder (since #4538 the only lane), and 21.11.2026 («5A»): the
     ``lane_wait`` the queue publishes beside a row reaches the roster the mind reads, naming the holder, its lane and
     its room; a running root, a queued one without it and an older build's wait saved inside a task say nothing."""
     from ouroboros.peer_roster import independent_roots, roster_fingerprint
 
     wait = {"lane": "folder", "task_id": "holder", "project_id": "room-a", "folder": "/work/shared"}
-    behind = {"lane": "project", "task_id": "holder", "project_id": "room-a"}
+    behind = {"lane": "folder", "task_id": "holder", "project_id": "room-a", "folder": "/work/other"}
     write_queue_document(tmp_path / "state" / "queue_snapshot.json", {
         "ts": utc_now_iso(),
         "running": [{"id": "holder", "attempt": 1, "task": {"id": "holder", "title": "Weekly review", "_attempt": 1,
@@ -239,7 +240,8 @@ def test_a_queued_root_names_the_work_that_keeps_its_projects_or_its_folders_lan
     note = _note(tmp_path)
     assert ('  lane_wait={"folder": "/work/shared", "lane": "folder", "project_id": "room-a", "task_id": "holder"}'
             in note)
-    assert '  lane_wait={"lane": "project", "project_id": "room-a", "task_id": "holder"}' in note
+    assert ('  lane_wait={"folder": "/work/other", "lane": "folder", "project_id": "room-a", "task_id": "holder"}'
+            in note)
     roster = independent_roots(tmp_path)
     freed = {**roster, "roots": [{**row, "lane_wait": {}} for row in roster["roots"]]}
     assert roster_fingerprint(roster) != roster_fingerprint(freed), "a wait that ends is a roster change"

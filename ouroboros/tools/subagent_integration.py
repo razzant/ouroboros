@@ -33,18 +33,17 @@ import zipfile
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple, Union
 
 from ouroboros.tools.registry import ToolContext, ToolEntry
-from ouroboros.tools.tool_result import append_published_text, completed_local_read
+from ouroboros.tools.tool_result import ToolResult, append_published_text, completed_local_read
 from ouroboros.tool_access_paths import entry_path
 from ouroboros.task_results import cancellation_blocks_child_result, load_task_result
 from ouroboros.task_status import effective_task_result
 from ouroboros.tools.join_ledger import (
-    _cancelled_result_facts, _cancelled_result_note, _cancelled_result_refusal, _child_result_sha256,
-    _record_child_result_disposition,
+    _cancelled_result_facts, _cancelled_result_note, _cancelled_result_refusal,
+    _child_disposition_outcome, _child_result_sha256,
 )
 from ouroboros.workspace_file_outputs import (
-    file_output_states, prepare_file_outputs, verify_file_outputs,
+    file_output_states, file_return_sources, prepare_file_outputs, verify_file_outputs,
 )
-from ouroboros.review_state import invalidate_advisory_after_mutation
 from ouroboros.runtime_mode_policy import protected_paths_in
 from ouroboros.workspace_copies import protected_apply_refusal, protected_write_admitted
 from ouroboros.contracts.task_constraint import normalize_task_constraint
@@ -95,14 +94,15 @@ def _record_integration_disposition(
             retained = ("a later Continue successor can read the retained verdict artifact above"
                         if verdict else "the verdict artifact was not written either; no retained decision "
                         "has been confirmed")
-            return ("\n⚠️ INTEGRATE_DISPOSITION_FAILED: this decision's custody record did not land or cannot "
+            return (f"{gap}\n⚠️ INTEGRATE_DISPOSITION_FAILED: this decision's custody record did not land or cannot "
                     f"be read, so acceptance evidence omits it; {retained}.")
         return (f"{gap}\nDecided as the owner-Continue successor of {lineage['original_parent_task_id']}: "
                 "the verdict is the decision record; that task's tree ledger is unchanged.")
-    recorded = _record_child_result_disposition(ctx, {
+    outcome = _child_disposition_outcome(ctx, {
         "type": "child_result_disposition", "child_task_id": child_task_id,
         "disposition": disposition, "child_result_sha256": result_sha,
     }, reason)
+    recorded = outcome.text if isinstance(outcome, ToolResult) else outcome
     if recorded.startswith("OK:"):
         return gap
     return f"{gap}\n⚠️ INTEGRATE_DISPOSITION_FAILED: {recorded}"
@@ -179,7 +179,8 @@ def _sha256_file(path: pathlib.Path) -> str:
 # the historical private name stays importable for callers and tests.
 from ouroboros.tools.patch_verdict import decision_reason_refusal, write_patch_verdict as _write_verdict  # noqa: E402
 from ouroboros.tools.patch_staging import (  # noqa: E402
-    index_entries, sparse_absent, stage_applied, staging_receipt, undo_applied,
+    apply_and_stage, apply_failure_detail, apply_failure_receipt, index_entries, index_neighbours,
+    sparse_absent, staging_receipt,
 )
 
 
@@ -203,7 +204,8 @@ def _read_binding(ctx: ToolContext, root: str, path: pathlib.Path, entry: bool) 
     from dataclasses import replace
     from ouroboros.tool_access import build_resolved_resource_binding
 
-    binding = build_resolved_resource_binding(ctx, root=root, operation="read", path=str(path.parent if entry else path))
+    binding = build_resolved_resource_binding(ctx, root=root, operation="read", path=str(path.parent if entry else path),
+                                              allow_virtual=False)
     return replace(binding, target_path=pathlib.Path(binding.target_path) / path.name) if entry else binding
 
 
@@ -405,75 +407,46 @@ def _patch_touched_paths(patch_path: pathlib.Path, target: pathlib.Path, env: An
 
 def _baseline_drifted_paths(
     target: pathlib.Path, baseline_sha: str, touched: List[str], baseline_entries: Optional[Dict[str, str]] = None,
-) -> tuple[List[str], str]:
-    """Touched paths whose CURRENT target state differs from the run's baseline.
+    *, exact_paths: Iterable[str] = (),
+) -> tuple[Dict[str, str], Dict[str, str], set[str]]:
+    """B, W and raw-only matches for touched paths. An unobserved comparison raises.
 
-    A plain ``git apply`` relocates hunks by offset and ignores whole files whose
-    context happens to still match, so "the target drifted since the snapshot"
-    cannot be inferred from the apply's exit code — a moved target could be
-    patched at a shifted position and silently accepted. Drift is therefore
-    PROVEN first, against the baseline commit, with the same temp-index machinery
-    the baseline itself was built with (identical filter/attribute treatment):
-    seed a scratch index from the baseline tree, stage the current worktree state
-    of exactly these paths into it, and ask git which entries now differ.
-
-    Once the owner released a result's pins and Git collected the baseline,
-    ``baseline_entries`` (the capture's recorded "mode blob" of each path B held)
-    make the same proof without B: the current entries staged into an empty
-    scratch index must equal them, and a path B lacked must still be absent.
-
-    Returns ``(drifted_paths, error)``; a non-empty error means the comparison
-    could not be made and the caller must refuse rather than apply blind.
+    Plain Git can relocate a hunk on changed content. Observe W under the same Git attributes in a scratch index,
+    using recorded entries if B was released. Exact file results compare their own preimages, outside Git's filters.
+    For a clean-form difference in the patch, compare B's raw blob and Git mode independently of the real index.
     """
+    from ouroboros import work_domain
+    from ouroboros.git_observation import raw_unchanged_paths
+    from ouroboros.tools.patch_staging import observed_index, stage_index_info, stage_worktree, observed_entries
+
     if not touched:
-        return [], ""
+        return {}, {}, set()
     if not str(baseline_sha or "").strip():
-        return [], "the run's custody row carries no baseline commit"
-    payload = b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in touched) + b"\0"
-    scratch = tempfile.mkdtemp(prefix="ouro_baseline_drift_")
-    env = {**os.environ, "GIT_INDEX_FILE": str(pathlib.Path(scratch) / "index")}
-    try:
-        for args in (
-            ["git", "read-tree", str(baseline_sha)],
-            ["git", "update-index", "-z", "--add", "--remove", "--stdin"],
-            ["git", "diff-index", "--cached", "--name-only", "-z", str(baseline_sha)],
-        ):
-            proc = subprocess.run(
-                args, cwd=str(target), capture_output=True, env=env,
-                input=payload if args[1] == "update-index" else None,
-            )
-            if proc.returncode != 0 and args[1] == "read-tree" and baseline_entries is not None:
-                return _recorded_baseline_drift(target, env, payload, touched, baseline_entries)
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace")
-                return [], f"{args[1]} failed: {detail.strip()[:300]}"
-        drifted = sorted(
-            chunk.decode("utf-8", errors="surrogateescape")
-            for chunk in (proc.stdout or b"").split(b"\0") if chunk
-        )
-        return drifted, ""
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-
-
-def _recorded_baseline_drift(target: pathlib.Path, env: Dict[str, str], payload: bytes, touched: List[str],
-                             entries: Dict[str, str]) -> tuple[List[str], str]:
-    """The drift proof against recorded baseline entries. The scratch index is seeded with them first, as
-    ``read-tree`` of B would be, so ``core.fileMode=false`` or ``core.symlinks=false`` keep B's modes."""
-    seed = "".join(f"{entries[path]}\t{path}\0" for path in touched if path in entries)
-    current: Dict[str, str] = {}
-    for args, data in ((["update-index", "-z", "--index-info"], seed.encode("utf-8", "surrogateescape")),
-                       (["update-index", "-z", "--add", "--remove", "--stdin"], payload),
-                       (["ls-files", "--stage", "-z"], None)):
-        proc = subprocess.run(["git", *args], cwd=str(target), capture_output=True, env=env, input=data)
-        if proc.returncode != 0:
-            return [], f"{args[0]} failed: {(proc.stderr or b'').decode('utf-8', errors='replace').strip()[:300]}"
-    for line in proc.stdout.split(b"\0"):
-        meta, _, path = line.partition(b"\t")
-        if path:
-            mode, blob, _stage = meta.decode("ascii").split()
-            current[path.decode("utf-8", errors="surrogateescape")] = f"{mode} {blob}"
-    return sorted(path for path in touched if current.get(path) != entries.get(path)), ""
+        raise ValueError("the run's custody row carries no baseline commit")
+    compare = sorted(set(touched).difference(exact_paths))
+    with observed_index(target) as git:
+        try:
+            git("read-tree", baseline_sha)
+        except subprocess.CalledProcessError:
+            if baseline_entries is None:
+                raise
+            base, recorded = {p: baseline_entries[p] for p in touched if p in baseline_entries}, True
+            git("read-tree", "--empty")
+            stage_index_info(git, base)
+        else:
+            base, recorded = observed_entries(git, touched), False
+        disk, raw = stage_worktree(git, compare), set()
+        candidates = {p: tuple(base[p].encode("ascii").split()) for p, after in disk.items()
+                      if p in base and base[p] != after and base[p][:7] == after[:7]
+                      and base[p].startswith(("100644 ", "100755 "))}
+        if candidates:
+            if recorded:
+                stage_index_info(git, {p: base[p] for p in candidates})
+            else:
+                git("read-tree", baseline_sha)
+            raw = raw_unchanged_paths(git, lambda p: work_domain.lstat(target / p), candidates, candidates)
+            disk.update((p, base[p]) for p in raw)
+        return base, disk, raw
 
 
 def _drift_state(captured: Any, current: Any) -> str:
@@ -1043,6 +1016,8 @@ def _continued_lineage(
           or str(current.get("artifact_status") or "") in ARTIFACT_NONTERMINAL_STATUSES
           or task_has_live_queue_ownership(drive, child_task_id)):
         problem = f"it is not provably finished (status {status or 'unknown'!r}; a worker may still own it)"
+    elif current.get("child_result_disposition_read_status") == "unavailable":
+        problem = f"the task-tree disposition for this exact result could not be read from {child_parent}'s ledger"
     elif (decided := _current_child_result_disposition(current)) in ("integrated", "irrelevant"):
         problem = f"{child_parent} already marked this exact result {decided}; inspect the target instead"
     else:
@@ -1211,12 +1186,14 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
     child_copy = copy_binding(child_result) or child_result.get("workspace_copy") or {}
     constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
     is_acting = bool(constraint and getattr(constraint, "mode", "") == ACTING_SUBAGENT_MODE)
-    try:
-        active_root = pathlib.Path(ctx.active_repo_dir()).resolve(strict=False)
-    except Exception as exc:
-        return f"⚠️ INTEGRATE_TARGET_ERROR: could not resolve active repo: {type(exc).__name__}: {exc}."
+    if recorded_source := child_copy.get("source_root"):
+        target = pathlib.Path(recorded_source).resolve()
+    else:  # Only an unbound legacy capture needs this room's active repo.
+        try:
+            target = pathlib.Path(ctx.active_repo_dir()).resolve(strict=False)
+        except Exception as exc:
+            return f"⚠️ INTEGRATE_TARGET_ERROR: could not resolve active repo: {type(exc).__name__}: {exc}."
     requested_target = str(target_root or "").strip()
-    target = pathlib.Path(child_copy["source_root"]).resolve() if child_copy.get("source_root") else active_root
     if requested_target and not same_directory(requested_target, target):
         return "⚠️ INTEGRATE_TARGET_FORBIDDEN: target_root must name this copy's recorded source; legacy patches target the active root."
     if not (target / ".git").exists():
@@ -1246,7 +1223,8 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
             f"⚠️ INTEGRATE_PATCH_UNREADABLE: cannot parse {child_task_id} workspace.patch for the "
             f"protected-path check (git apply --numstat failed): {parse_error[:300]}"
         )
-    touched = sorted(patch_touched | {row["path"] for row in file_rows})
+    all_touched = patch_touched | {row["path"] for row in file_rows}
+    touched = sorted(all_touched)
     target_is_body = source_is_system_repo(target, system_repo_dir_for(ctx)) if child_copy else _target_is_system_repo(ctx)
     protected = protected_paths_in(touched) if target_is_body else []
     if protected:
@@ -1263,100 +1241,105 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
                 action=f"integrate subagent patch {child_task_id} touching", grant_ok=not is_acting or grant,
             )
 
-    unindexed, reverted = [], False
     if child_copy:
         if refusal := copy_apply_refusal(ctx, target, touched):
             return f"⚠️ INTEGRATE_TARGET_FORBIDDEN: {refusal}"
         try:
             outcome = _locked_apply(
                 ctx, target, patch_path, touched, child_copy["baseline_sha"],
-                file_changes=file_rows, file_baseline=child_copy.get("file_baseline", {}),
+                file_changes=file_rows, file_baseline=child_copy.get("file_baseline", {}), baseline_entries=manifest.get("baseline_entries"),
+                source_preimages=file_return_sources(child_copy, (row["path"] for row in file_rows)),
+                clean_dispatch=child_copy.get("clean_dispatch") is True,
                 three_way=bool(child_copy.get("source_index_clean") and child_copy.get("target_head") == child_copy["baseline_sha"]),
-                admission_check=lambda: copy_apply_refusal(ctx, target, touched))
+                admission_check=lambda: copy_apply_refusal(ctx, target, touched),
+                locked_preflight=lambda: recovery_path_apply_refusal(target, manifest, all_touched))
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
-            return f"⚠️ INTEGRATE_APPLY_UNKNOWN: {type(exc).__name__}: {exc}. Inspect the target before another apply; the captured result is retained."
+            outcome = {"uncertain": True, "staging_failure": f"{type(exc).__name__}: {exc}"}
         if outcome.get("lock_error"):  # a busy target is no conflict (06.11): nothing applied, no verdict, result kept
             return f"⚠️ INTEGRATE_NOT_STARTED: {child_task_id} into {target}: the target is busy ({outcome['lock_error']}). Retry later."
-        detail = outcome.get("admission_refusal") or outcome.get("drift_error")
-        if outcome.get("drifted"):
-            detail = "source files changed since copy: " + ", ".join(outcome["drifted"])
-        proc, unindexed = outcome["proc"], outcome.get("unindexed") or []
-        apply_attempted = proc is not None
-        reverted = outcome["reverted"]
-        partial_applied = bool(outcome["staging_failure"] and not reverted)
-        if detail or outcome["staging_failure"] or proc is None:
-            proc = subprocess.CompletedProcess([], 1, "", detail or outcome["staging_failure"] or "copy apply was not attempted")
     else:
         from ouroboros.tools.git import _acquire_git_lock, _release_git_lock
+        from ouroboros.workspace_patch_capture import _looks_like_git_oid
         try:
             _git_lock = _acquire_git_lock(ctx, repo_dir=target)
         except Exception as exc:
             return f"⚠️ INTEGRATE_NOT_STARTED: {child_task_id} into {target}: the target is busy ({type(exc).__name__}: {exc}). Retry later."
-        partial_applied = False
-        apply_attempted = False
         try:
+            if refusal := recovery_path_apply_refusal(target, manifest, all_touched):
+                return refusal
             # Match --index semantics for file results too: never replace a parent's
             # staged preimage merely because its working copy matches the child base.
             index_tree = subprocess.run(
                 ["git", "write-tree"], cwd=str(target), capture_output=True, text=True, check=True,
             ).stdout.strip() if file_rows else ""
             with prepare_file_outputs(file_rows, target, baseline_sha=index_tree) as prepared:
-                indexed = index_entries(target, touched)  # the text patch's paths follow the same membership rule
-                sparse, apply_attempted = sparse_absent(target, touched, indexed), has_patch
-                proc = (subprocess.run(
-                    ["git", "apply", "--3way", "--index", str(patch_path)],
-                    cwd=str(target), capture_output=True, text=True,
-                ) if has_patch else subprocess.CompletedProcess([], 0, "", ""))
-                if proc.returncode == 0:
-                    try:
-                        if file_rows:
-                            apply_attempted = True
-                            prepared.apply()
-                            if not prepared.verify_applied():
-                                raise OSError("file outputs changed before staging")
-                        failure, unindexed = stage_applied(target, touched, indexed)
-                        if failure:
-                            raise OSError(failure)
-                    except Exception as exc:  # undo the whole attempt: text patch, file results, index entries
-                        reverted, problems = undo_applied(
-                            target, patch_path if has_patch else None, prepared, touched, indexed, sparse)
-                        partial_applied = not reverted
-                        detail = (f"rollback incomplete: {problems}" if problems else
-                                  "the patch, file results and index entries were put back; nothing is half-applied")
-                        proc = subprocess.CompletedProcess([], 1, "", f"{exc}; {detail}")
+                indexed = index_entries(target, sorted(set(touched) | index_neighbours(target, touched)))
+                sparse = sparse_absent(target, sorted(patch_touched), indexed)
+                base_ref = str(manifest.get("base_ref" if manifest.get("base_is_empty_tree") else "base_head") or "")
+                try:
+                    base, disk, _ = _baseline_drifted_paths(target, base_ref if _looks_like_git_oid(base_ref) else "",
+                                                           sorted(patch_touched))
+                    drift = [p for p in patch_touched if base.get(p) != disk.get(p)]
+                    sparse = [p for p in sparse if p in base and indexed[p][0] == f"{base[p]} 0"]
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    # Legacy capture with no provable base: do not undo over an existing selection.
+                    drift = [p for p in patch_touched if p in indexed or _entry_kind(target, p) != "absent"]
+                    sparse = []
+                outcome = apply_and_stage(target, patch_path if has_patch else None, prepared if file_rows else None,
+                                          touched, indexed, sparse, three_way=True, patch_names=sorted(patch_touched),
+                                          drifted=drift)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
-            proc = subprocess.CompletedProcess([], 1, "", str(exc))
+            outcome = {"drift_error": str(exc)}
         finally:
             _release_git_lock(_git_lock)
-    if proc.returncode != 0:
-        stderr = (proc.stderr or proc.stdout or "").strip()
-        conflicts = [ln.strip() for ln in stderr.splitlines() if "conflict" in ln.lower() or "patch failed" in ln.lower()]
-        _write_verdict(
-            ctx, child_task_id, outcome="partially_applied" if partial_applied else "conflict", reason=reason, files=touched,
-            manifest=manifest, applied=partial_applied, conflicts=conflicts or [stderr[:500]],
+    if refusal := outcome.get("preflight_refusal"):
+        return refusal
+    proc, unindexed = outcome.get("proc"), outcome.get("unindexed") or []
+    kept = outcome.get("index_preserved") or {}
+    failure = apply_failure_detail(outcome)
+    reached, reverted = outcome.get("transfer_reached") is True, outcome.get("reverted", False)
+    if not reverted and (reached or (proc is not None and not proc.returncode and not failure)):
+        from ouroboros.tools.commit_gate import _invalidate_advisory
+        _invalidate_advisory(ctx, mutation_root=target, changed_paths=touched, source_tool="integrate_subagent_patch")
+    not_started = outcome.get("not_started")
+    detail = outcome.get("admission_refusal") or outcome.get("drift_error") or outcome.get("index_refusal") or not_started
+    if outcome.get("drifted"):
+        detail = "source files changed since copy: " + ", ".join(outcome["drifted"])
+    if detail or failure or proc is None or proc.returncode:
+        uncertain = outcome.get("uncertain", False)
+        partial = uncertain or bool(failure and not reverted)
+        recovery = outcome.get("file_recovery", "")
+        stderr = str(detail or failure or ((proc.stderr or proc.stdout or "") if proc else "apply was not attempted")).strip()
+        verdict_path = _write_verdict(
+            ctx, child_task_id, outcome="apply_unknown" if uncertain else "partially_applied" if partial else "conflict",
+            reason=reason, files=touched, manifest=manifest,
+            applied=partial and not uncertain and bool(outcome.get("transfer_complete")),
+            conflicts=[stderr] + ([recovery.strip()] if recovery else []),
             protected=[p.path for p in protected], target=str(target), lineage=lineage,
             child_result_sha256=result_sha, cancelled=cancelled,
+            observation={"observed_outcome": "unknown"} if uncertain else None,
         )
-        detail = ("Integration did not finish cleanly." if apply_attempted else
-                  "Result preparation failed. No file or patch apply was attempted.")
-        next_step = ("Inspect with vcs_read diff and resolve, or run vcs_restore to abort, then retry or pick another child."
-                     if apply_attempted else "The copy and patch are retained. Reconcile changed source files with this copy, or reject the result.")
-        file_outcome = "incomplete" if partial_applied else "reverted" if reverted else "retained"
-        return (f"⚠️ INTEGRATE_CONFLICT: {child_task_id} into {target}: {detail} "
-                f"Details: {stderr[:600]}\n{next_step}{_format_patch_exclusions(manifest, file_rows, file_outcome)}")
-
-    try:
-        from ouroboros.review_ledger import ledger_root
-        invalidate_advisory_after_mutation(
-            pathlib.Path(getattr(ctx, "drive_root", ".")),
-            ledger_root=ledger_root(ctx),
-            mutation_root=target,
-            changed_paths=touched,
-            source_tool="integrate_subagent_patch",
-            mutating_task_id=str(getattr(ctx, "task_id", "") or ""),
-        )
-    except Exception:
-        pass
+        record = f"Verdict: {verdict_path or '(unwritten)'}."
+        inspection = "Inspect working and staged diffs (vcs_read diff; staged=true for the index)"
+        if partial:
+            settle = "Confirm the outstanding process has ended, then " if outcome.get("process_unconfirmed") else ""
+            text = (f"⚠️ INTEGRATE_APPLY_UNKNOWN: {child_task_id} into {target}. Do NOT apply it again. "
+                    f"{settle}{inspection} and any unmerged index versions. Save needed versions before deciding. "
+                    f"{record}{recovery}"
+                    f"{_format_patch_exclusions(manifest, file_rows, 'incomplete')}\nDetails: {stderr}")
+            return apply_failure_receipt(ctx, text, target, touched, reached=reached)
+        detail = ("Integration did not finish cleanly. The patch, file results and index entries were put back; "
+                  "nothing is half-applied." if reverted else
+                  "Integration did not finish cleanly." if proc is not None else "No file or patch apply was attempted.")
+        next_step = ("Your prior edits were preserved. Fix the reported cause, then retry or pick another child." if reverted else
+                     f"{inspection} and resolve the conflict, then retry or pick another child." if proc is not None else
+                     f"The {'copy and patch are' if os.path.lexists(child_copy.get('execution_root') or '') else 'patch is'} retained. "
+                     f"{inspection}. Fix the reported cause, then retry or reject the result.")
+        code = "INTEGRATE_NOT_STARTED" if not_started else "INTEGRATE_CONFLICT"
+        text = (f"⚠️ {code}: {child_task_id} into {target}: {detail} {next_step} {record}"
+                f"{_format_patch_exclusions(manifest, file_rows, 'reverted' if reverted else 'retained')}\nDetails: {stderr}")
+        return apply_failure_receipt(ctx, text, target, touched, no_effect=True,
+                                     **({"process_not_started": True} if not_started else {}))
 
     facts: List[str] = []
     from ouroboros.headless import record_native_received_files
@@ -1368,22 +1351,24 @@ def _apply_to_parent_repo(ctx: ToolContext, child_task_id: str, *, reason: str, 
         ctx, child_task_id, outcome="applied", reason=reason, files=touched,
         manifest=manifest, applied=True, conflicts=[], protected=[p.path for p in protected],
         target=str(target), lineage=lineage, child_result_sha256=result_sha, failures=facts,
-        observation={"unindexed": unindexed} if unindexed else None, cancelled=cancelled,
+        observation={**({"unindexed": unindexed} if unindexed else {}),
+                     **({"index_preserved": kept} if kept else {})}, cancelled=cancelled,
     )
     diffstat = str(manifest.get("diffstat") or "").strip()
     note = ""
     if protected:
         note = f" Includes {len(protected)} protected path(s) (allowed: runtime_mode={runtime_mode})."
     disposition_warning = _record_integration_disposition(
-        ctx, child_task_id, "integrated", reason or "applied and staged the child result in the parent worktree",
+        ctx, child_task_id, "integrated", reason or "applied the child result in the parent worktree",
         result_sha, lineage=lineage, verdict=verdict_path, unretained=facts,
     )
-    staged, delivered, closing = staging_receipt(len(touched), unindexed)
+    staged, delivered, closing = staging_receipt(len(touched), unindexed, kept, has_verdict=bool(verdict_path))
+    action = "." if kept else " — review and run commit_reviewed yourself (you are the sole committer)."
     return (
         f"✅ Integrated subagent patch from {child_task_id} into {target} ({staged}).{note}{delivered}\n"
-        f"{diffstat}{_format_patch_exclusions(manifest, file_rows, 'applied', unindexed)}\n"
+        f"{diffstat}{_format_patch_exclusions(manifest, file_rows, 'applied', set(unindexed) | kept.keys())}\n"
         f"Verdict: {verdict_path or '(unwritten)'}.\n"
-        f"{closing} — review and run commit_reviewed yourself (you are the sole committer)."
+        f"{closing}{action}"
         f"{disposition_warning}"
     )
 
@@ -1455,7 +1440,7 @@ def _compare_subagent_patches(ctx: ToolContext, task_ids: Any = None) -> str:
 
 
 from ouroboros.workspace_patch_rules import (  # noqa: E402 — patch-rule SSOT
-    declared_capture_paths, format_patch_exclusions as _format_patch_exclusions,
+    declared_capture_paths, format_patch_exclusions as _format_patch_exclusions, recovery_path_apply_refusal,
 )
 
 
@@ -1491,32 +1476,28 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "integrate_subagent_patch",
                 "description": (
-                    "Integrate a mutative child's result or record a rejection: self_worktree uses "
-                    "a source-bound apply/stage into its recorded source under your current write authority (clean copies support 3-way synthesis); native external_workspace "
-                    "verifies files already in the shared tree WITHOUT reapplying. Its capture is every change in "
-                    "that tree since the child's base, which may include other writers' work and names no author; "
-                    "results give each captured path's state since capture, and a mismatch stays undecided until "
-                    "you choose: decision='accept' with a reason records your acceptance of the result as it now "
-                    "stands beside that observation (never verification), or reject. A cancelled child stays "
-                    "cancelled, but its retained capture, once ready with nothing owed and no direct run of its own "
-                    "still live in its shared folder, can be decided these ways with a reason; only that capture is judged. "
-                    "Genesis is a standalone directory, not a repo patch. After the owner's Continue, the new root may "
-                    "also decide the FINISHED native result of a direct child of its recorded predecessor the same ways: "
-                    "apply/verify, accept a shared result as it stands, or reject (same checks; a "
-                    "decision already recorded on that exact result stands; the verdict names the original "
-                    "parent; old helpers stay outside its control). "
-                    "This never commits; self-modification still requires your "
-                    "commit_reviewed. For best-of-N pick a child "
-                    "and integrate it, or integrate several to synthesize. Own-body protected-path changes require Pro or "
-                    "Cyber Pro runtime mode (in Pro, a nested acting parent also needs protected_paths_grant). Conflicts "
-                    "are reported for you to resolve (vcs_read diff) or abort (vcs_restore). Writes a "
-                    "subagent_patch_verdict_<task_id>.json audit artifact; an earlier one stays readable beside it."
+                    "Decide a mutative child's result: self_worktree applies/stages at its recorded source under current "
+                    "write authority; native external_workspace verifies files already in the shared tree WITHOUT "
+                    "reapplying. Clean copies support 3-way synthesis. A new index split after clean dispatch refuses "
+                    "before writes. Keep separate index choices; deliver ignored new files unstaged. Shared capture covers "
+                    "all changes since the child's base, including others' work, and names no author. Report per-path "
+                    "state; on mismatch, accept as-is with reason (never verification) or reject. A cancelled child stays "
+                    "cancelled, but its retained capture alone can be decided with reason once ready, with nothing owed and"
+                    " no own direct run live in its shared folder. Genesis is a standalone directory, not a repo patch. "
+                    "After owner Continue, the new root may decide the FINISHED native result of a direct child of its "
+                    "recorded predecessor: apply/verify, accept a shared result as it stands, or reject. Same checks; a "
+                    "decision already recorded on that exact result stands. The verdict names the original parent; old "
+                    "helpers stay outside its control. This never commits; use commit_reviewed for own-body commits. For "
+                    "best-of-N pick a child and integrate it, or integrate several to synthesize. Own-body protected-path "
+                    "changes require Pro or Cyber Pro runtime mode (in Pro, a nested acting parent also needs "
+                    "protected_paths_grant). Conflicts retain the result; inspect both diffs with vcs_read. Records "
+                    "subagent_patch_verdict_<task_id>.json; old verdicts stay readable."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "task_id": {"type": "string", "description": "The child subagent task_id whose workspace.patch to integrate."},
-                        "decision": {"type": "string", "enum": ["apply", "reject", "accept"], "default": "apply", "description": "apply = apply/stage an isolated self_worktree patch (a new file the source's ignore rules exclude is delivered unstaged and named), or verify shared external_workspace files already written; reject = record a rejection without applying; accept = external_workspace only, after reading its findings: record that you keep the shared result as it now stands, beside what the check observed; nothing is applied, reverted or marked verified."},
+                        "decision": {"type": "string", "enum": ["apply", "reject", "accept"], "default": "apply", "description": "apply = apply/stage a self_worktree patch, naming kept index entries and new ignored files delivered unstaged, or verify shared external_workspace files already written in the recorded folder; reject = record rejection without applying or undoing shared writes; accept = external_workspace only, after reading findings: keep the shared result as it stands beside the observation; nothing is applied, reverted or marked verified."},
                         "reason": {"type": "string", "description": "Rationale recorded in the verdict as given (why apply, accept, reject or synthesize); required for accept and for applying a cancelled child's capture: non-blank, at most 500 characters once each run of whitespace counts as one."},
                         "target_root": {"type": "string", "description": "Optional target assertion: external_workspace verifies at the child’s recorded folder under your current read authority, without transfer; an explicit target must equal that folder. Isolated copies return to their recorded source under current write authority; legacy patches target your active root."},
                     },
@@ -1530,45 +1511,34 @@ def get_tools() -> List[ToolEntry]:
             {
                 "name": "integrate_delegated_patch",
                 "description": (
-                    "EXPLICITLY apply or reject the captured result of ONE terminal delegated run. "
-                    "Its starter or host-confirmed retry successor may decide it; terminal-owner "
-                    "orphan recovery remains available to top-level tasks. Current target authority still applies. "
-                    "Git runs edit a private execution snapshot; apply verifies its complete result "
-                    "against the recorded baseline under the repository lock, applies and stages "
-                    "changed files into the recorded target, and never commits. A terminal owner's orphan "
-                    "may return to its original target inside the configured projects/worktrees roots, "
-                    "including manually placed folders, under current write authority; no workspace is rebound. Skill-payload runs "
-                    "apply LIVE apply into the non-Git payload with content-hash CAS (nothing is staged into your active root) and make its review "
-                    "stale before reuse. Ordinary-folder copies use the engine's complete file "
-                    "manifest and per-file baseline checks; paths may select files and remaining "
-                    "results stay retained; files a partial or refused apply delivered (wrote, or found already in place) "
-                    "stay and are never sent again, and a later apply is a new attempt for the rest. Kept for comparison "
-                    "instead: a change one may have left half made and what depends on it; a change under a folder an "
-                    "apply delivered or may have made that is not a folder just before sending; a change under a folder "
-                    "that replaced a file or link of the original, which the engine's check on a copy of the original "
-                    "cannot make. A delivered folder removed after that check may be made again. A copy an older "
-                    "Ouroboros applied without recording all it delivered sends no apply: compare its files, then reject. "
-                    "Direct ordinary-folder work has already changed the "
-                    "source: apply acknowledges those effects, reject cannot undo them, and no full "
-                    "rollback is promised. Unapplied copies can be explicitly rejected; conflicts "
-                    "retain their snapshot and results. A Git run whose private copy is gone with no usable capture "
-                    "and no pinned or Git-held result can only be rejected: that reject records the result as lost, "
-                    "keeps what a failed capture saved and applies nothing. A Git run's new .review-evidence/ files are retained "
-                    "beside its capture, never applied; while its surviving copy holds named evidence that "
-                    "could not be retained, apply and reject both refuse (INTEGRATE_DELEGATED_EVIDENCE_UNRETAINED) "
-                    "and keep the copy. Newly captured changes are shown before apply; reject can decide "
-                    "immediately, and eligible empty Git captures close as no_changes. An already ready "
-                    "capture can be applied; read it before deciding. "
-                    "Own-body protected-path changes require Pro or Cyber Pro runtime mode (in Pro, a nested acting "
-                    "parent also needs protected_paths_grant). "
-                    "Undisposed snapshots or directory-copy results remain custody debt; direct runs "
-                    "do not create that debt."
+                    (
+                        "Apply or reject one terminal capture. Its starter, confirmed retry successor, or top-level orphan recovery may "
+                        "decide. Apply needs current write authority. Orphans need a terminal owner and the original target in configured "
+                        "projects/worktrees roots (including manually placed folders); no rebind. For a Git snapshot, apply verifies its "
+                        "complete result against the recorded baseline under lock; applies to the recorded target and stages except named "
+                        "separate index choices and ignored new files. Never commits. Skill runs LIVE apply into the non-Git payload with "
+                        "content-hash CAS; nothing is staged into your active root. Review goes stale. Folder copies use the complete "
+                        "engine manifest and per-file baseline: choose paths or take all. After partial/refused apply, retain written or "
+                        "already present files and retry only the rest as a new attempt. Compare instead for possibly half-applied "
+                        "changes, their dependents, or descendants of a delivered/possibly created folder no longer a folder just before "
+                        "send, or a folder that replaced a file/link (not reproducible on the baseline). A delivered folder removed after "
+                        "the check may be recreated. If old delivery records are incomplete, compare then reject. Direct-folder apply "
+                        "acknowledges existing changes; reject cannot undo them. Explicitly reject unwanted copies. Conflicts retain the "
+                        "capture; inspect both diffs. If the Git copy is proven gone and no usable capture, pin or Git-held result "
+                        "remains, only reject can record loss, keeping saved evidence and writing no result files. New Git "
+                        ".review-evidence/ stays beside the capture, never applied. If named evidence survives only in the copy and "
+                        "cannot be retained, apply and reject refuse (INTEGRATE_DELEGATED_EVIDENCE_UNRETAINED) and keep the copy. Read "
+                        "new captures before apply; reject can decide immediately. Eligible empty Git captures close as no_changes. "
+                        "Own-body protected-path changes require Pro or Cyber Pro runtime mode (in Pro, a nested acting parent also needs "
+                        "protected_paths_grant). Undisposed snapshots or directory-copy results remain custody debt; direct runs do not "
+                        "create that debt."
+                    )
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "run_id": {"type": "string", "description": "The delegated run whose captured patch to integrate (from delegate_start)."},
-                        "decision": {"type": "string", "enum": ["apply", "reject"], "default": "apply", "description": "apply = integrate the captured result: Git changes are STAGED into the recorded target (a new file its ignore rules exclude is delivered unstaged and named); skill changes are applied LIVE into the non-Git payload with content-hash CAS; directory copies use engine file delivery. reject = explicit discard of unapplied results, never an undo of direct effects."},
+                        "decision": {"type": "string", "enum": ["apply", "reject"], "default": "apply", "description": "apply = Git changes are STAGED into the recorded target except named separate index choices and ignored new files delivered unstaged; skill changes are applied LIVE into the non-Git payload with content-hash CAS; directory copies use engine delivery. reject = discard unapplied results, not undo direct effects."},
                         "paths": {"type": "array", "items": {"type": "string"}, "description": "For an engine directory copy, optionally select a nonempty list of captured file paths to apply; omit for the complete result. Remaining changes stay retained until applied or explicitly rejected. Git and skill captures are whole-result operations: omit paths or pass [] for the complete capture; nonempty selections are unsupported there."},
                         "reason": {"type": "string", "description": "Optional rationale recorded in the verdict and the durable disposition row."},
                         "acknowledge_ambiguous": {"type": "boolean", "default": False, "description": "Set true ONLY after inspecting an INTEGRATE_DELEGATED_APPLY_AMBIGUOUS state (an apply left a durable intent with an unknown outcome): resolves that stale intent and re-runs the normal disposition guards, which re-verify the tree. A directory copy's apply instead resends only its original paths selection under the original key, and its reject has the engine discard what it still holds, keeping what that apply wrote. A no-op when no ambiguity is pending."},

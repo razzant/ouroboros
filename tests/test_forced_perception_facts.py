@@ -71,28 +71,34 @@ ADVISORY_OPEN = {
 }
 
 
-def _round_limit_prompt(tmp_path, monkeypatch, decision, *, deferred_child):
+def _round_limit_prompt(tmp_path, monkeypatch, decision, *, deferred_child, after_prompt=None):
     if deferred_child:
         write_child(tmp_path)
         write_confirmed_disposition_fixture(tmp_path, disposition="deferred", rationale="defer it")
     loop, _registry, limit_ctx, _trace = _forced_test_context(tmp_path)
     captured = []
-    monkeypatch.setattr(loop, "call_llm_with_retry", lambda _llm, messages, *_a, **_k: (
-        captured.append([dict(m) for m in messages]) or {"content": "Forced answer."}, 0.0))
+
+    def respond(_llm, messages, *_a, **_k):
+        captured.append([dict(m) for m in messages])
+        if after_prompt is not None:
+            after_prompt()
+        return {"content": "Forced answer."}, 0.0
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", respond)
     monkeypatch.setattr(loop, "_plan_gate_decision", lambda *_a, **_k: dict(decision))
     monkeypatch.setattr(loop, "_plan_gate_disclosure",
                         lambda *_a, **_k: OWNER_NOTICE if decision.get("open_objections") else "")
-    text, usage, _returned = loop._handle_round_limit(limit_ctx)
+    text, usage, returned = loop._handle_round_limit(limit_ctx)
     assert text == "Forced answer." and len(captured) == 1
     last = next(m for m in reversed(captured[0]) if m["role"] == "user")
     content = last["content"]
     if isinstance(content, list):
         content = "".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
-    return str(content), usage
+    return str(content), usage, returned
 
 
 def test_the_forced_prompt_carries_typed_facts_not_the_owner_notice(tmp_path, monkeypatch):
-    content, usage = _round_limit_prompt(tmp_path, monkeypatch, ADVISORY_OPEN, deferred_child=True)
+    content, usage, _returned = _round_limit_prompt(tmp_path, monkeypatch, ADVISORY_OPEN, deferred_child=True)
     block = content[content.index("[TASK_STATE_FACTS]"):]
     for fact in ("plan_review_open=true", "plan_gate_status=objections_open", "plan_open_objections=1",
                  "children_deferred=1"):
@@ -105,6 +111,57 @@ def test_the_forced_prompt_carries_typed_facts_not_the_owner_notice(tmp_path, mo
 def test_a_clean_gate_adds_no_facts_block(tmp_path, monkeypatch):
     clean = {"required": True, "self_opened": True, "status": "clear", "allow": True,
              "open_objections": [], "pending_asks": [], "asks_dispatched": 1, "force_plan_met": True}
-    content, usage = _round_limit_prompt(tmp_path, monkeypatch, clean, deferred_child=False)
+    content, usage, _returned = _round_limit_prompt(tmp_path, monkeypatch, clean, deferred_child=False)
     assert "[TASK_STATE_FACTS]" not in content
     assert "terminal_plan_review_open" not in usage
+
+
+def test_forced_prompt_keeps_each_unavailable_child_even_if_the_final_read_recovers(tmp_path, monkeypatch):
+    from ouroboros import task_tree_ledger
+
+    ids = {f"gap-child-{i:02}" for i in range(12)}
+    for tid in sorted(ids):
+        write_child(tmp_path, tid)
+    read = task_tree_ledger.child_result_disposition_row
+
+    def unavailable(*args, **kwargs):
+        if args[2] in ids:
+            raise OSError("temporary child decision gap")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", unavailable)
+    content, usage, returned = _round_limit_prompt(tmp_path, monkeypatch, ADVISORY_OPEN, deferred_child=False,
+        after_prompt=lambda: monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", read))
+    fact = next(line for line in content.splitlines() if line.startswith("children_disposition_unavailable=12: "))
+    assert {row.split()[0] for row in fact.split(": ", 1)[1].split("; ")} == ids
+    assert set(returned["child_result_dispositions"]["undecided"]) == ids
+    assert "unavailable" not in returned["child_result_dispositions"]
+    assert "could not verify child result decisions" not in usage["terminal_host_notice"]
+
+
+@pytest.mark.parametrize("gap", ["child_decision", "child_listing"])
+def test_forced_prompt_keeps_independent_plan_and_retained_answer_facts_on_child_read_failure(tmp_path, monkeypatch, gap):
+    from ouroboros import task_tree_ledger
+
+    loop, registry, ctx, trace = _forced_test_context(tmp_path)
+    write_child(tmp_path)
+    old = loop._replace_delivery_candidate(registry, ctx, trace, "Original answer.", control="candidate")
+    monkeypatch.setattr(loop, "_plan_gate_decision", lambda *_a, **_k: dict(ADVISORY_OPEN))
+
+    def unavailable(*_a, **_k):
+        raise OSError("temporary child evidence gap")
+
+    if gap == "child_decision":
+        monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", unavailable)
+        expected = "children_disposition_unavailable=1: child1 [completed]"
+    else:
+        write_child(tmp_path, "another-child")
+        expected = "children_unavailable=true"
+    _revision, observed = loop._delivery_evidence_state(registry, ctx, trace)
+    assert observed and observed != old.evidence_fingerprint
+    if gap == "child_listing":
+        monkeypatch.setattr(loop, "_load_direct_child_results", unavailable)
+    prompt = loop._prepare_forced_prompt(ctx, "Finalize.", trace)
+    assert "plan_review_open=true" in prompt and expected in prompt
+    assert "retained_answer_differs_from_last_evidence_fingerprint=true" in prompt
+    assert "retained_answer_predates_current_evidence" not in prompt

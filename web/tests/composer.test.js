@@ -5,10 +5,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { composerMarkup, createPlusMenu } from '../modules/composer.js';
+import { composerMarkup, createPlusMenu, NEW_WORK_CHANGED, SETTINGS_NOT_SAVED } from '../modules/composer.js';
 import { applyPayload } from '../modules/i18n.js';
 import { fluentIcon } from '../modules/page_icons.js';
-import { ElementStub, installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey } from './chat_dom_fixture.js';
+import { ElementStub, installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey, toastMessages } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -17,15 +17,17 @@ const SUFFIXES = ['input-area', 'attachment-preview', 'model-mode', 'subagents-m
 
 function fetchStub(history = []) {
     return async (url) => ({ ok: true, json: async () => (String(url).startsWith('/api/chat/history')
-        ? { profile_scope: PREVIEW_SCOPE, messages: history, window: { complete: true } }
+        ? { profile_scope: PREVIEW_SCOPE, messages: history, page_cursor: 'page:recent', has_more: false, next_cursor: null,
+            window: { complete: true, truncated_by: [] } }
         : { active_chat_activities: [], active_chat_activities_complete: true, supervisor_ready: true }) });
 }
 
-function mount(env, { chatId = 1, projectId = '', idPrefix = 'chat', frames = [], status = 'sent', handlers = {} } = {}) {
+function mount(env, { chatId = 1, projectId = '', idPrefix = 'chat', frames = [], status = 'sent', handlers = {}, transport = {} } = {}) {
     let generation = 0;
     return createChatInstance({
         ws: { on: (event, fn) => { (handlers[event] ||= []).push(fn); return () => {}; }, isConnected: () => true,
-            send: (frame) => { if (status !== 'failed') frames.push(frame); return { status, clientMessageId: `cm-${frames.length}` }; } },
+            send: (frame) => { if (status !== 'failed') frames.push(frame); return { status, clientMessageId: `cm-${frames.length}` }; },
+            ...transport },
         state: { activePage: 'chat', projectChatIds: new Set(chatId === 1 ? [] : [chatId]), unreadCount: 0 },
         updateUnreadBadge() {}, chatId, projectId, idPrefix, mountEl: env.mount, asPanel: chatId !== 1,
         stateSnapshots: { begin: () => ({ generation: ++generation, requestedAt: Date.now() }),
@@ -151,7 +153,7 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
         actions: (n) => actions(n).map((made) => made.textContent),
         act: (n, word) => actions(n).find((made) => made.textContent === word).click(),
         value: () => capsule.querySelector('.chat-capsule-value').textContent,
-        toasts: () => document.body.querySelectorAll('.toast, [data-toast]').map((made) => made.textContent),
+        toasts: () => toastMessages(document.body),
         close() { instance.destroy(); restoreDom(env.prior); } };
 }
 
@@ -183,10 +185,14 @@ test('Send waits for the room\'s model to be saved, Panic never does; a refused 
         assert.equal(r.frames.length, 1, 'a refused save sends nothing');
         assert.equal(r.input.value, 'still here', 'and keeps the draft');
         assert.equal(r.value(), 'gpt-6.1-sol', 'the saved choice again');
+        const line = node(r.instance, 'pchat-p7-send-failure');
+        assert.equal(line.textContent, SETTINGS_NOT_SAVED, 'the field says at once that nothing was sent, whatever room the notices have');
+        assert.ok(r.toasts().some((said) => said.includes('The project is not available')), 'the save says why in its own notice');
         r.press('next');
         await tick();
         assert.deepEqual(r.frames.map((frame) => [frame.content, frame.new_work]), [['start on Sol', 'token-sol'], ['next', undefined]],
             'an earlier refusal never blocks later sends, and arms none of them');
+        assert.equal(line.textContent, '', 'the next attempt clears the line');
     } finally { r.close(); }
 });
 
@@ -499,6 +505,9 @@ test('another window\'s change of the room\'s model stops the message: the draft
         await tick();
         assert.deepEqual([r.frames.length, r.input.value, r.send.textContent], [0, 'compare the drafts', 'Send'],
             'nothing went out, the words stay, and the pick made here no longer stands');
+        const alert = node(r.instance, 'pchat-p7-send-failure');
+        assert.equal(alert.textContent, NEW_WORK_CHANGED);
+        assert.deepEqual(r.toasts(), [], 'the explanation does not wait for the toast column');
         r.press('compare the drafts');
         await tick();
         assert.deepEqual(r.frames.map((frame) => [frame.content, frame.new_work]), [['compare the drafts', undefined]],
@@ -798,6 +807,45 @@ test('a pointer opens and chooses from "+" without taking the field\'s focus; Es
     } finally { f.close(); }
 });
 
+test('an open "+" menu stands clear of the words a file drag lights above a draft, and comes back to "+" (#5035)', () => {
+    const env = installDomDouble();
+    const { doc, el } = env;
+    const observers = [];
+    doc.defaultView.ResizeObserver = class {
+        constructor(heard) { this.heard = heard; this.on = false; observers.push(this); }
+        observe(target, options) { this.on = true; this.target = target; this.options = options; }
+        disconnect() { this.on = false; }
+    };
+    const button = el('button', { attrs: { 'aria-label': 'More actions', 'aria-expanded': 'false' } });
+    const words = el('span', { className: 'chat-drop-hint' });
+    const row = el('div', { className: 'chat-text-row' }, button, el('textarea'), words);
+    const area = el('div', { className: 'chat-input-area' }, row);
+    doc.body.append(area);
+    const menu = createPlusMenu({ button, hostItems: [{ key: 'attach', label: 'Attach file', onSelect() {} }] });
+    const top = () => doc.body.children.find((child) => child.classList.contains('chat-plus-menu'))?.css.get('--ui-popup-top');
+    try {
+        // "+" on the draft's last line; the words' line above the draft, at the top of the risen field (style.css).
+        button.rect = { left: 40, right: 76, top: 700, bottom: 736, width: 36, height: 36 };
+        words.rect = { left: 52, right: 400, top: 650, bottom: 666, width: 348, height: 16 };
+        button.emit('click', { detail: 1 });
+        assert.equal(top(), '666px', 'at rest it opens above "+"');
+        const [lights] = observers;
+        assert.deepEqual([lights.on, lights.target, lights.options.box], [true, row, 'border-box'], 'it hears the text row\'s size');
+        area.classList.add('drag-active');  // the light's line grows the field
+        lights.heard([]);
+        assert.equal(top(), '616px', 'while the field is lit the menu stands above its words, still open');
+        // Dictated words arrive while the file is still held: the draft grows under the words' line, "+" stays on its last.
+        words.rect = { left: 52, right: 400, top: 602, bottom: 618, width: 348, height: 16 };
+        lights.heard([]);
+        assert.equal(top(), '568px', 'the draft grown under the lit words: the menu still above them');
+        area.classList.remove('drag-active');  // the line goes and the field with it
+        lights.heard([]);
+        assert.equal(top(), '666px', 'the drag over (dropped or cancelled), it is back above "+"');
+        menu.close();
+        assert.equal(lights.on, false, 'closed, it hears nothing');
+    } finally { menu.destroy(); env.restore(); }
+});
+
 test('later controls add labelled sections after Attach file; a disabled item is skipped and an empty section omitted', () => {
     const f = plusFixture();
     try {
@@ -852,6 +900,94 @@ test('refused Send keeps the current text and its cold copy without sending anyt
         assert.equal(instance.composer.getDraft(), 'try again');
         assert.deepEqual(frames, []);
     } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
+// Inside Telegram (haptics.js) the owner's own Send that did not go through is felt once, as an error toast is; a
+// message held back by another window's change adds nothing, nor does a refused settings save, whose own error toast
+// is felt.
+test('inside Telegram a Send that did not go through is felt once; a stale pick or a refused save adds nothing', async () => {
+    const played = [];
+    const telegram = { WebApp: { initData: 'q', isVersionAtLeast: () => true, HapticFeedback: {
+        notificationOccurred: (type) => played.push(type), impactOccurred: (style) => played.push(style),
+        selectionChanged: () => played.push('tick') } } };
+    const env = installDom(fetchStub());
+    globalThis.window.Telegram = telegram;
+    const instance = mount(env, { ...PROJECT, status: 'failed' });
+    try {
+        instance.composer.setDraft('try again');
+        played.length = 0;
+        node(instance, 'pchat-p7-send').click();
+        await tick();
+        assert.deepEqual([node(instance, 'pchat-p7-send-failure').textContent, played], ['Message not sent.', ['error']]);
+    } finally { instance.destroy(); restoreDom(env.prior); }
+    const r = modelRoom();
+    globalThis.window.Telegram = telegram;
+    try {
+        await r.pick(SOL);
+        r.saved(0, SOL, 'token-sol');
+        await tick(); await tick();
+        r.instance.hydrateStateSnapshot(r.state({ kind: 'model', model: KIMI, use_local: false }));  // another window's pick
+        played.length = 0;
+        r.press('compare the drafts');
+        await tick();
+        assert.deepEqual([node(r.instance, 'pchat-p7-send-failure').textContent, played], [NEW_WORK_CHANGED, []],
+            'held back by another window\'s change: said on the field, not felt');
+        await r.pick(SOL);
+        played.length = 0;
+        r.press('still here');
+        await tick();
+        r.reply(1, { error: 'The project is not available', saved: false, code: 'project_unavailable' }, false, 404);
+        await tick(); await tick();
+        assert.deepEqual([node(r.instance, 'pchat-p7-send-failure').textContent, played], [SETTINGS_NOT_SAVED, ['error']],
+            'a refused save is felt once, by its own error toast');
+    } finally { r.close(); }
+});
+
+test('failed file Send says so before cleanup; retry leaves no stale error', async () => {
+    const uploads = ['a', 'b'].map((id) => `${id.repeat(32)}_note.txt`);
+    const deleted = [], attempts = [], played = [];
+    const deletion = Promise.withResolvers(), fallback = fetchStub();
+    const env = installDom(async (url, init = {}) => {
+        if (String(url) !== '/api/chat/upload') return fallback(url);
+        if (init.method === 'DELETE') {
+            deleted.push(JSON.parse(init.body).filename);
+            return deletion.promise;
+        }
+        const filename = uploads[attempts.length];
+        const view = { name: 'note.txt', kind: 'file', mime: 'text/plain', size: 4,
+            available: true, url: `/api/files/download?upload=${filename}` };
+        return { ok: true, json: async () => ({ ok: true, filename, display_name: view.name, mime: view.mime, view }) };
+    });
+    window.Telegram = { WebApp: { initData: 'q', HapticFeedback: { notificationOccurred: (type) => played.push(type) } } };
+    const instance = mount(env, { ...PROJECT, transport: { ws: { readyState: WebSocket.OPEN }, send(frame, options) {
+        const n = attempts.push([frame.attachments?.[0]?.filename, options]);
+        return { status: n === 1 ? 'failed' : 'sent', clientMessageId: `cm-${n}` };
+    } } });
+    try {
+        const file = node(instance, 'pchat-p7-file-input'), send = node(instance, 'pchat-p7-send');
+        const line = node(instance, 'pchat-p7-send-failure'), { composer } = instance;
+        file.files = [new File(['note'], 'note.txt', { type: 'text/plain' })];
+        for (const fn of file.listeners.get('change')) fn({ target: file });
+        composer.setDraft('see attached');
+        played.length = 0;
+        send.click();
+        await tick();
+        assert.deepEqual([deleted, send.disabled, composer.getDraft()], [[uploads[0]], false, 'see attached']);
+        const result = () => [line.textContent, composer.input.getAttribute('aria-describedby'), [...played]];
+        const first = result();
+        send.click();
+        await tick();
+        assert.deepEqual(attempts, uploads.map((filename) => [filename, { queue: false }]));
+        assert.equal(composer.getDraft(), '', 'the socket took the retry before DELETE completed');
+        assert.equal(line.textContent, '');
+        composer.setDraft('next draft');
+        deletion.resolve({ ok: true });
+        await tick();
+        assert.equal(composer.getDraft(), 'next draft');
+        assert.deepEqual(result(), ['', '', ['error']], 'cleanup cannot paint or vibrate after retry');
+        assert.deepEqual(first, ['Connection lost before send. Reconnect and try again.', line.id, ['error']]);
+        assert.deepEqual(deleted, [uploads[0]], 'cleanup never deletes the retry upload');
+    } finally { deletion.resolve({ ok: true }); await tick(); instance.destroy(); restoreDom(env.prior); }
 });
 
 test('storage refusal leaves the new words in the field and does not replace the saved text', () => {

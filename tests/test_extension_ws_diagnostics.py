@@ -11,7 +11,9 @@ import time
 
 import pytest
 
-from tests._extension_loader_shared import _prepare_extension
+from tests._extension_loader_shared import (
+    _add_fake_native_dep, _mark_isolated_deps_installed, _prepare_extension,
+)
 from tests._shared import clean_extension_runtime_state
 
 
@@ -81,7 +83,22 @@ def child_env(tmp_path, drive, repo):
     return env
 
 
+def prepare_relay_interaction(tmp_path, name, plugin, permissions):
+    """Publish the normal child descriptors, including their separate skill checkout."""
+    from ouroboros import extension_loader
+
+    skill, skills_repo, drive = _prepare_extension(
+        tmp_path, name, plugin, permissions, extra_frontmatter="dependencies:\n  - dummy_pkg\n",
+    )
+    _add_fake_native_dep(skill)
+    _mark_isolated_deps_installed(drive, skill)
+    assert extension_loader.load_extension(skill, lambda: {}, drive_root=drive,
+                                           repo_path=str(skills_repo)) is None
+    return skill, drive
+
+
 def run_relay_child(tmp_path, status, *, mode="tool", concurrent=False):
+    from ouroboros import extension_loader
     from ouroboros import extension_process_runner as runner
     from ouroboros.extension_surface_names import extension_surface_name
 
@@ -97,19 +114,25 @@ def run_relay_child(tmp_path, status, *, mode="tool", concurrent=False):
     CATALOG
 '''.replace('SEND', "import concurrent.futures\n        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:\n            list(pool.map(send, range(1000)))" if concurrent else "for index in range(5):\n            send(index)")
     plugin = plugin.replace('CATALOG', 'run(None)' if mode == 'catalog' else 'pass')
-    skill, skills_repo, drive = _prepare_extension(
-        tmp_path, "ws_diagnostic", plugin, permissions=["tool", "ws_handler", "route"])
     repo = Path(__file__).resolve().parents[1]
+    permissions = ["tool", "ws_handler", "route"]
+    binding = {}
+    if mode in {"route", "ws"}:
+        skill, drive = prepare_relay_interaction(tmp_path, "ws_diagnostic", plugin, permissions)
+        surface, specs = (f"/api/extensions/{skill.name}/run", extension_loader.list_routes()) if mode == "route" else (
+            extension_surface_name(skill.name, "run"), extension_loader.list_ws_handlers())
+        _, skills_repo, binding = runner._interaction_target(specs[surface], drive, repo)
+    else:
+        skill, skills_repo, drive = _prepare_extension(tmp_path, "ws_diagnostic", plugin, permissions)
+        surface = extension_surface_name(skill.name, "run")
     env = child_env(tmp_path, drive, repo)
     with relay_endpoint(status) as (bridge, requests):
         env.update(bridge)
-        surface = (f"/api/extensions/{skill.name}/run" if mode == 'route'
-                   else extension_surface_name(skill.name, "run"))
         result = runner._run_child(
             {"mode": mode, "skill_name": skill.name, "surface": surface,
              "args": {}, "message": {}, "request": {"method": "GET"},
              "drive_root": str(drive), "repo_dir": str(repo),
-             "skills_repo_path": str(skills_repo)},
+             "skills_repo_path": str(skills_repo), **binding},
             skill_dir=skill.skill_dir, drive_root=drive, repo_dir=repo,
             env=env, timeout_sec=30)
     return result, requests

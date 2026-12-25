@@ -19,7 +19,7 @@ from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
 from tests._live_world import host_world as host_world
 from tests.test_live_conversation_driver import Host, until
 from tests.test_live_deferred_custody import MAIL, READY, answer, holding_mail, mail_updates, outputs, pointers, successor
-from tests.test_live_delivery_owner import ROOM_POINTER, Socket, never, opened, position, room_pointers
+from tests.test_live_delivery_owner import ROOM_POINTER, Socket, dying_on, never, opened, position, room_pointers
 from tests.test_live_delivery_owner_stack import RESTART, handle, live_frames, spoken
 from tests.test_live_tool_continuity import POINTER
 from tests.test_live_tool_continuity_stack import native_output
@@ -423,6 +423,39 @@ def test_a_native_resume_continues_the_conversation_that_holds_the_request(answe
             third = await successor(world, second)
             await asyncio.sleep(.04)
             assert call.conversation == 2 and room_pointers(third) == int(not answered)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('answered', [False, True], ids=['unanswered', 'answered-on-the-resumed-conversation'])
+def test_an_ask_whose_write_failed_is_asked_once_more_on_a_native_resume(answered):
+    """The write asking for the room's answer raises, so it may or may not have reached the conversation: it is never
+    repeated. A native resume continues that conversation, so the answer still owed is asked for once more by a pointer
+    claiming nothing about what the conversation holds; the words are not written again. A fresh fit after that asks
+    only if the answer is still owed."""
+    from skills.live_conversation.driver import RESUMED_POINTER
+
+    async def scenario():
+        async with opened(holds=never, fit_failed=False) as world:
+            box = mailbox_of(world)
+            call, first = world.call, world.first
+            await written_mail(box, first)
+            world.make = dying_on(ContextUpdate, ROOM_POINTER)
+            second = await successor(world, first)  # its fit holds the words; its pointer's write raises
+            await until(lambda: second.refused)
+            assert sum(ROOM_POINTER in str(command) for command in second.refused) == 1 and not room_pointers(second)
+            assert not call.pending_offers, 'neither offered again nor credited'
+            world.make = Socket
+            third = await resumed(world, second)
+            await until(lambda: RESUMED_POINTER in str(third.sent))
+            await asyncio.sleep(.04)
+            assert world.host.options[-1].resume_handle == 'covering' and call.conversation == 2
+            assert sum(RESUMED_POINTER in str(command) for command in third.sent) == 1
+            assert not room_pointers(third) and not mail_updates(third)
+            if answered:
+                await answer(third, 'answer')
+            fourth = await successor(world, third)
+            await asyncio.sleep(.04)
+            assert room_pointers(fourth) == int(not answered) and RESUMED_POINTER not in str(fourth.sent)
     asyncio.run(scenario())
 
 

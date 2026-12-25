@@ -9,6 +9,10 @@ import platform
 import sys
 from dataclasses import dataclass
 
+if __name__ == "__main__":  # WA6, as the CLI entry: no bytecode into a signed bundle, before any project import
+    sys.dont_write_bytecode = True
+    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 from ouroboros.packaged_cli import PackagedCLIError, resolve_packaged_runtime
 from ouroboros.platform_layer import ensure_windows_user_path, is_unstable_macos_app_path
 

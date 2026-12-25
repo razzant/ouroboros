@@ -20,6 +20,11 @@ test('open upkeep keeps the answered card open; the Pause cutting it settles the
             assert.equal(summarizeChatLiveEvent(record).observedOutcome, status === 'failed' ? 'error' : 'done');
         }
     }
+    // A late outcome of work still open revises the card's facts and ends nothing.
+    const late = (post_task_synthesis) => summarizeChatLiveEvent({ type: 'task_outcome_updated', task_id: 't',
+        current_outcome: { status: 'completed', root_phase_checkpoint: { post_task_synthesis } } });
+    assert.equal(late('running').terminal, false);
+    assert.equal(late('completed').terminal, true);
     // The Pause ends the upkeep `degraded` with its skip disclosed: the card closes like any settled phase.
     for (const post_task_synthesis of ['completed', 'degraded']) {
         assert.equal(isTerminalTaskDetail({ status: 'completed', root_phase_checkpoint: { post_task_synthesis } }), true);
@@ -48,7 +53,7 @@ test('the census-only Activity row offers Resume only while deferred late work w
         started_at: 1_700_000_000 }, now);
     assert.match(paused, /data-act="task-control" data-id="late-root" data-root="1" data-budget-paused="1"/);
     // The row says its state in the chip's words, never the census code.
-    assert.match(paused, /<span data-i18n-skip>Paused<\/span> · 2 min/, 'a running time reads in words, never as 100s');
+    assert.match(paused, /<span data-i18n-skip>Paused<\/span><span data-i18n-skip> · 2 min<\/span>/, 'a running time reads in words, never as 100s');
     assert.doesNotMatch(paused, /budget_paused ·/);
     const pausing = liveActivityRowHtml({ activity_id: 'late-root', kind: 'managed_task', phase: 'budget_pausing' }, now);
     assert.doesNotMatch(pausing, /data-budget-paused/, 'the Pause is still ending sent work: Stop only, no Resume');

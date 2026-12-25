@@ -127,7 +127,7 @@ def test_wrapper_retains_only_unresolved_custody(candidate, monkeypatch, tmp_pat
                            output=str(output), drive_root=str(drive), no_isolated_checkout=False,
                            preflight_reviewer="api-scout")
     monkeypatch.setattr(runner, "_parse_args", lambda: args)
-    monkeypatch.setattr(runner, "_prepare_review_configuration", lambda args: (None, {}, runner._review_view()))
+    monkeypatch.setattr(runner, "_prepare_review_configuration", lambda args: (None, {}, runner._review_view(), None))
     monkeypatch.setattr("ouroboros.tools.review_change.run_review_change",
                         lambda *a, **kw: pytest.fail("wrapper must not pay before cycle admission"))
     created: list[Path] = []
@@ -199,6 +199,58 @@ def test_wrapper_retains_only_unresolved_custody(candidate, monkeypatch, tmp_pat
             assert summary["preflight"]["status"] == "performed"
             assert [seat["answer"] for seat in summary["seats"]] == [full_source]
             assert (output / "preflight.txt").read_text(encoding="utf-8") == full_source + "\n"
+    finally:
+        for checkout in created:
+            if checkout.exists():
+                review_subject._git_bytes(repo, ["worktree", "remove", "--force", str(checkout)])
+
+
+def test_a_wrapper_run_left_in_custody_keeps_the_frames_its_seats_were_handed(candidate, monkeypatch, tmp_path):  # noqa: F811
+    """The operator froze its frames into the review drive before the cycle; while a seat's answer is still owed the
+    checkout and the drive stay, and the frozen frames stay readable there for the reconciliation."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+    from tests.test_git_review_preflight_gate import _roster
+
+    _roster(monkeypatch)
+    repo, raw = candidate.repo_dir, _png("red")
+    (repo / "VERSION").write_text("1.0.0\n")
+    output, drive = tmp_path / "output", tmp_path / "review-data"
+    manifest = _frames_manifest(tmp_path / "shots", {"after.png": raw})
+    monkeypatch.setattr(runner, "REPO", repo)
+    args = SimpleNamespace(contributor=False, commit_message="candidate", goal="", scope="", output=str(output),
+                           drive_root=str(drive), no_isolated_checkout=False, preflight_reviewer="",
+                           frames_manifest=str(manifest))
+    monkeypatch.setattr(runner, "_parse_args", lambda: args)
+    monkeypatch.setattr(runner, "_prepare_review_configuration", lambda args: (None, {}, runner._review_view(), None))
+    created, handed = [], []
+    materialize = review_subject.isolated_checkout
+
+    def capture_checkout(ctx, spec, **kwargs):
+        import contextlib
+
+        @contextlib.contextmanager
+        def observed():
+            with materialize(ctx, spec, **kwargs) as frozen:
+                created.append(Path(frozen.checkout))
+                yield frozen
+        return observed()
+
+    def cycle(ctx, message, **kwargs):
+        handed.append(kwargs.get("frames"))
+        ctx._last_triad_raw_results = [{"slot_id": "s", "operation_id": "op", "operation_state": "in_flight",
+                                        "late_result_pending": True}]
+        return {"status": "blocked", "block_reason": "review_custody_unresolved", "message": "a seat is still owed"}
+    monkeypatch.setattr(review_subject, "isolated_checkout", capture_checkout)
+    monkeypatch.setattr(git, "_run_non_committing_review_cycle", cycle)
+    try:
+        assert runner.main() == 3
+        [frames] = handed
+        frame = frames["frames"][0]
+        assert Path(frames["data_root"]) == drive.resolve()
+        assert json.loads((output / "outcome.json").read_text(encoding="utf-8"))["outcome"]["retained_custody"]
+        (tmp_path / "shots" / "after.png").write_bytes(b"edited after the run started")
+        assert read_actor_source_bytes(frames["data_root"], frames["task_id"], frame["ref"]) == raw
     finally:
         for checkout in created:
             if checkout.exists():

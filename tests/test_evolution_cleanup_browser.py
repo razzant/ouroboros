@@ -30,8 +30,10 @@ PAGE = """<!doctype html><html class="ouro-ui" data-theme="{theme}"><head><meta 
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/static/ui.css"><link rel="stylesheet" href="/static/style.css">
 <script src="/static/purify.min.js"></script><script src="/static/marked.min.js"></script></head>
-<body><main id="content"></main></body></html>"""
-START_CHAT = """async () => {
+<body><main id="content"></main><script type="module">{mount}</script></body></html>"""
+# The page's own module mounts the production chat, as the app's page does, and says when it stands (`ready`) or
+# why it does not.
+MOUNT_CHAT = """try {
     const { createChatInstance } = await import('/static/modules/chat.js');
     const handlers = new Map();
     window.cleanupChat = createChatInstance({
@@ -43,6 +45,9 @@ START_CHAT = """async () => {
         chatId: 7, mountEl: document.querySelector('#content'), asPanel: true,
     });
     window.cleanupEmit = (type, frame) => handlers.get(type)(frame);
+    window.cleanupMount = 'ready';
+} catch (error) {
+    window.cleanupMount = String(error?.stack || error);
 }"""
 SCROLL_END = """id => { const box = document.getElementById(`chat-live-timeline-${id}`);
     if (!box || box.scrollHeight <= box.clientHeight + 1) return false;
@@ -105,9 +110,11 @@ def _detail(scene):
 
 
 def _open_page(ui, scene, *, history_payload, width, theme, reads=None):
-    """``reads`` collects every history request the page makes, so a scene can tell its reads apart."""
+    """``reads`` collects every history request the page makes, so a scene can tell its reads apart. The page is
+    returned once the chat stands on its own first history read: mounted is not yet read."""
     page = ui["new_page"](viewport={"width": width, "height": 900})
-    page.route("**/cleanup-card", lambda route: route.fulfill(content_type="text/html", body=PAGE.format(theme=theme)))
+    page.route("**/cleanup-card", lambda route: route.fulfill(content_type="text/html",
+                                                              body=PAGE.format(theme=theme, mount=MOUNT_CHAT)))
 
     def history(route):
         (reads if reads is not None else []).append(route.request.url)
@@ -117,8 +124,32 @@ def _open_page(ui, scene, *, history_payload, width, theme, reads=None):
     detail = _detail(scene)
     page.route(f"**/api/tasks/{TASK}*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(detail)))
     page.goto(ui["url"] + "/cleanup-card")
-    page.evaluate(START_CHAT)
+    mount = page.wait_for_function("() => window.cleanupMount").json_value()
+    assert mount == "ready", f"the chat did not mount: {mount}"
+    page.wait_for_function("() => cleanupChat.hasPaintedHistory()")
     return page
+
+
+def _hold_reads(page):
+    """From now on the page's history and task-detail reads wait in flight, as a slow server's would: what it shows
+    meanwhile is drawn by the frames it is sent, never by a history read, a resync it schedules or a detail read. The
+    returned ``release`` hands each held read to its endpoint, which answers what it holds then, and lets later reads
+    through; called again, it does nothing."""
+    held, patterns = [], ("**/api/chat/history?*", f"**/api/tasks/{TASK}*")
+
+    def hold(route):
+        held.append(route)
+
+    for pattern in patterns:
+        page.route(pattern, hold)
+
+    def release():
+        for pattern in patterns:
+            page.unroute(pattern, hold)
+        while held:
+            held.pop(0).fallback()
+
+    return release
 
 
 def _shot(page, name, tmp_path, theme):
@@ -185,6 +216,7 @@ def _close(page):
 def test_no_op_cleanup_on_the_real_card_live_and_after_reload(request, cycle, tmp_path, width, theme):  # noqa: F811
     playwright = pytest.importorskip("playwright.sync_api")
     dirty(cycle)
+    before = _history_payload(cycle)  # what the endpoint answered before the cycle narrated, ended or cleaned up
     _progress(cycle)
     (cycle.repo / "long_named_directory_with_underscores").mkdir()
     (cycle.repo / "long_named_directory_with_underscores" / "__init__.py").write_text("x = 1\n", encoding="utf-8")
@@ -198,10 +230,16 @@ def test_no_op_cleanup_on_the_real_card_live_and_after_reload(request, cycle, tm
     frames = [frame for frame in cycle.frames if frame.get("card_row_id")]
     assert len(frames) == 1
     history = _history_payload(cycle)
+    served = {"now": before}
     ui = request.getfixturevalue("subscription_ui")
-    page = _open_page(ui, cycle, history_payload=lambda: history, width=width, theme=theme)
+    page = _open_page(ui, cycle, history_payload=lambda: served["now"], width=width, theme=theme)
+    release = _hold_reads(page)
     try:
-        # Live: the card exists, the owed row lands on it, the terminal closes it with the fact it carried.
+        # Live: the page stands on the history it read before the cleanup. From here the endpoint holds the cleanup,
+        # but no read it makes is answered until this stage is judged, so only the frames draw: the card exists, the
+        # owed row lands on it, the terminal closes it with the fact it carried.
+        served["now"] = history
+        assert line not in page.locator("#content").inner_text(), "the page starts from before the cleanup"
         page.evaluate("""f => cleanupEmit('chat', f)""", PROGRESS)
         page.evaluate("""f => cleanupEmit('chat', f)""", frames[0])
         page.evaluate("""f => cleanupEmit('log', f)""", {"type": "log", "chat_id": CHAT, "data": event})
@@ -209,14 +247,16 @@ def test_no_op_cleanup_on_the_real_card_live_and_after_reload(request, cycle, tm
         assert "whole dirty checkout" in row.inner_text()
         _shot(page, "no-op-live", tmp_path, theme)
 
-        # The same page repaints from the history endpoint: still one row.
+        # Replay: the held reads get the endpoint's answer, then the same page repaints from it: still one row.
+        release()
         replay = page.evaluate("() => cleanupChat.refreshHistory({revision: 1})")
         assert replay["painted"]
         _expect_card(playwright, page, "Done", line, details)
     finally:
+        release()
         _close(page)
 
-    # A reload knows only the history endpoint.
+    # Fresh: a reload knows only the history endpoint.
     page = _open_page(ui, cycle, history_payload=lambda: history, width=width, theme=theme)
     try:
         assert page.evaluate("() => cleanupChat.refreshHistory({revision: 1})")["painted"]

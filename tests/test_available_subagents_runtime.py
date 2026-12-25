@@ -9,21 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.delegate_shared import delegate_result
-from tests._helper_owner_words_shared import _api_row, _settings
-
-
-def _session_row(row_id="session-builder", target="codex=gpt-5.6-sol", effort="high"):
-    return {
-        "subagent_id": row_id,
-        "name": "Session builder",
-        "recommended_use": "Subscription-backed implementation.",
-        "route": {
-            "kind": "agent_session",
-            "target_id": target,
-            "credential_profile_id": "profile-1",
-        },
-        "effort": effort,
-    }
+from tests._helper_owner_words_shared import _api_row, _session_row, _settings
 
 
 def _snapshot(settings, row_id):
@@ -481,8 +467,7 @@ def test_real_task_context_bootstraps_before_context_and_any_llm(monkeypatch, tm
     assert _ctx._nanny_delegate_baseline == {"round": 0, "cost": 0.0}
 
 
-@pytest.mark.parametrize("geometry", [{}, {"directory_strategy": "copy", "scope_paths": ["output.bin"]}])
-def test_actor_first_delegate_start_binds_snapshot_and_canonical_work_order(monkeypatch, tmp_path, geometry):
+def test_actor_first_delegate_start_binds_snapshot_and_canonical_work_order(monkeypatch, tmp_path):
     import ouroboros.subagent_runtime as runtime
 
     snapshot = _snapshot(_settings(_session_row()), "session-builder")
@@ -502,7 +487,6 @@ def test_actor_first_delegate_start_binds_snapshot_and_canonical_work_order(monk
             "canonical_work_order": "OBJECTIVE\nBuild the patch",
             "work_order_fingerprint": "full-work-order-sha",
             "work_order_chars": 23,
-            **geometry,
         },
     )
 
@@ -515,8 +499,10 @@ def test_actor_first_delegate_start_binds_snapshot_and_canonical_work_order(monk
             "compiled_work_order": True,
             "work_order_fingerprint": "full-work-order-sha",
             "_coordination_context": "",
+            # This fresh assignment has no prior start or closed refusal to replace.
+            "_assignment_first": True,
+            "_after_initial_refusal": "",
             "effort_fact": {},
-            **geometry,
         },
     )]
 

@@ -21,6 +21,7 @@ const text = (value) => (value === null || value === undefined ? '' : String(val
 const MODEL_LAYERS = ['place', 'circle', 'consciousness'];
 const list = (value) => (Array.isArray(value) ? value : []);
 const object = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+const phraseNotice = (value) => typeof value?.template === 'string' && value.template && object(value.values) ? value : null;
 const count = (value) => (Number.isInteger(Number(value)) && value !== null && value !== '' ? Number(value) : null);
 const amount = (value) => {
     if (value === null || value === undefined || value === '') return null;
@@ -225,27 +226,34 @@ export function normalizeWake(raw) {
 }
 
 /**
- * The consciousness snapshot: `/api/state`'s `bg_consciousness_state` (plus the separate `enabled` it
- * carries), or `GET /api/consciousness`, which carries `places_brief` (id, label, state, open turns; full Places come from `/api/places`) and `recent_wakes`. Missing facts stay null.
+ * The effective snapshot from `/api/state` or `GET /api/consciousness` (also places and recent wakes).
+ * An older state answer may only have the separate bit. A clock's explicit unknown outranks that bit.
  */
 export function normalizeConsciousness(raw, { enabled } = {}) {
     const top = object(raw) || {};
     const nested = object(top.bg_consciousness_state);
     const bg = nested ? { ...nested, ...top } : top;
-    const known = typeof enabled === 'boolean' ? enabled : typeof bg.enabled === 'boolean' ? bg.enabled : null;
+    const position = Object.hasOwn(bg, 'enabled') ? bg.enabled : enabled;
+    const legacySavedOn = position === true && ['starting', 'stopped'].includes(bg.status);
+    const savedOn = position !== false && (bg.saved_enabled === true || legacySavedOn);
+    const known = savedOn ? null : typeof position === 'boolean' ? position : null;
+    const savedPosition = savedOn ? 'Saved switch: On' : '';
     return {
         enabled: known,
+        savedOn,
         panicChoiceAvailable: known === true && bg.panic_choice_available === true,
         status: text(bg.status),
         detail: text(bg.detail),
+        detailNotice: phraseNotice(bg.detail_notice),
         // The switch's position by meaning and its gloss, in the host's words (consciousness_view.position_words).
-        position: text(bg.position),
+        position: legacySavedOn ? savedPosition : text(bg.position) || savedPosition,
         // The same position in a one-line row's words (a linked Ouroboros makes the whole longer); absent: the whole.
-        positionShort: text(bg.position_short),
+        positionShort: legacySavedOn ? savedPosition : text(bg.position_short) || (savedOn ? text(bg.position) || savedPosition : ''),
         gloss: text(bg.gloss),
         // What follows from that state, said beneath it (a held wake's allowance: what Resume does, what ends it).
         detailNote: text(bg.detail_note),
         coverage: bg.recent_wakes === undefined ? '' : text(bg.recent_wakes_coverage),
+        coverageNotice: bg.recent_wakes === undefined ? null : phraseNotice(bg.recent_wakes_coverage_notice),
         level: text(bg.level),
         nextWakeAt: text(bg.next_wake_at),
         appointmentAt: text(bg.appointment_at),
@@ -341,6 +349,18 @@ export async function readConsciousnessFromState(init = {}) {
         throw new Error('Consciousness state unavailable');
     }
     return normalizeConsciousness(data?.bg_consciousness_state || {}, { enabled: data?.bg_consciousness_enabled });
+}
+
+/** Only the clock view confirms a turn. An older core's top-level bit could just be the saved choice. */
+export function waitForConsciousnessPosition(enabled, { signal } = {}) {
+    return withinRequestLifetime(async (transport) => {
+        while (!transport.aborted) {
+            const state = await readStateJson({ signal: transport });
+            if (normalizeConsciousness(state?.bg_consciousness_state).enabled === enabled) return state;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        throw transport.reason;
+    }, { signal, lifetimeMs: 5_000 });
 }
 
 export async function readPlaces(init = {}) {
@@ -492,23 +512,25 @@ export async function saveSafetyRules(rules, { headers } = {}) {
 }
 
 /**
- * The settings only the owner's checker transaction may change (`gateway/safety_settings.py`
- * SAFETY_MODEL_KEYS): the Safety Supervisor slot and the slots an empty one inherits (Light, then Main),
- * their Local flags and per-slot options, and the Agents roster, where the second-check row is marked.
- * Outside Cyber Pro the generic settings save refuses any change to the checker they resolve.
+ * Keys that may need the owner transaction (`gateway/safety_settings.py`): Safety, the roles it follows,
+ * their Local flags, role maps, and Agents. Fallback-only map changes go with the chain in generic Settings,
+ * which refuses changes to the resolved checker outside Cyber Pro.
  */
 export const SAFETY_MODEL_KEYS = Object.freeze([
-    'OUROBOROS_MODEL_SAFETY', 'OUROBOROS_MODEL_LIGHT', 'OUROBOROS_MODEL', 'USE_LOCAL_LIGHT', 'USE_LOCAL_MAIN',
+    'OUROBOROS_MODEL_SAFETY', 'OUROBOROS_MODEL_SAFETY_RECHECK',
+    'OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT', 'OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING',
+    'OUROBOROS_MODEL_LIGHT', 'OUROBOROS_MODEL', 'USE_LOCAL_LIGHT', 'USE_LOCAL_MAIN',
     'OUROBOROS_MODEL_ACCOUNTS', 'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES',
     'OUROBOROS_SUBAGENTS',
 ]);
 
-/** One owner transaction for any of SAFETY_MODEL_KEYS; a refusal throws the server's sentence. A roster that
+/** One owner transaction, including a Vision or Consciousness route paired with map changes. A roster that
  *  leaves no reviewer saves only with the owner's confirmation, sent beside the settings as the generic save does;
  *  `ifUnchanged` (`{ KEY: token }`) makes the write refuse when one of those keys changed since it was read. */
 export async function saveCheckerSettings(settings, { allowEmptyReviewPool = false, ifUnchanged = null, headers,
-    recipientConfirmation = null } = {}) {
+    recipientConfirmation = null, roleOptions = '' } = {}) {
     const body = { settings, ...(allowEmptyReviewPool ? { allow_empty_review_pool: true } : {}), ...(ifUnchanged ? { if_unchanged: ifUnchanged } : {}),
+        ...(roleOptions ? { role_options: roleOptions } : {}),
         // the owner's answer about what Main or a role following it sends to a server engine (recipient_disclosure.js)
         ...(recipientConfirmation ? { recipient_confirmation: recipientConfirmation } : {}) };
     return ownerAnswer(await jsonPost('/api/owner/safety-model', body, { headers }), 'The change');
@@ -537,11 +559,36 @@ export function recheckFromSettings(settings = {}) {
     const eligible = items.filter((item) => text(item.route?.kind).toLowerCase() === 'api_model'
         && text(item.delivery || 'native').toLowerCase() === 'packet' && item.enabled !== false);
     const marked = items.find((item) => item.rechecks_flags === true);
+    let remote = '';
+    if (marked) {
+        const target = text(marked.route?.target_id);
+        const low = target.toLowerCase();
+        const routeEngine = text(marked.route?.engine);
+        if (low.startsWith('claudexor@') || (routeEngine && !['local', 'this_computer', 'default'].includes(routeEngine))) {
+            remote = 'remote_engine';
+        } else if (low.startsWith('claudexor::')) {
+            const rawComp = settings.OUROBOROS_SUBAGENT_COMPUTERS;
+            if (rawComp !== undefined && rawComp !== null && rawComp !== '') {
+                try {
+                    const comp = typeof rawComp === 'string' ? JSON.parse(rawComp) : rawComp;
+                    if (!object(comp)) {
+                        remote = 'placement_unreadable';
+                    } else {
+                        // Stored shape is the flat map `{ subagent_id: computer }` (remote_placement.py:76-99);
+                        // Settings default never moves a second check.
+                        const placed = text(comp[text(marked.subagent_id)]);
+                        if (placed && !['local', 'this_computer', 'default'].includes(placed)) remote = 'remote_engine';
+                    }
+                } catch { remote = 'placement_unreadable'; }
+            }
+        }
+    }
     return {
         known: true,
         rowId: marked ? text(marked.subagent_id) : '',
-        // The host consults only an enabled marked row, and only while the roster's Delegation is on.
-        offReason: !marked ? '' : marked.enabled === false ? 'row_disabled' : roster.enabled === false ? 'delegation_off' : '',
+        // The host consults only an enabled marked row on this computer's engine or an API key, while Delegation is on.
+        offReason: !marked ? '' : marked.enabled === false ? 'row_disabled'
+            : roster.enabled === false ? 'delegation_off' : remote,
         eligibleRows: [...new Set(eligible.map((item) => text(item.subagent_id)).filter(Boolean))],
         measured: false,
     };

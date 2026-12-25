@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-import re
+import logging
 from pathlib import Path
 from typing import Any, Dict
 
 
 DELEGATED_REVIEW_THREAD_MIN_VERSION = "3.23.0"
+log = logging.getLogger(__name__)
 
 
 def require_delegated_review_threads(gateway: Any) -> None:
@@ -22,8 +23,7 @@ def require_delegated_review_threads(gateway: Any) -> None:
     from ouroboros.review_execution import ReviewRouteUnavailable
 
     version = str(getattr(gateway, "engine_version", "") or "")
-    if (not re.fullmatch(r"\d+\.\d+\.\d+", version)
-            or not engine_at_least(version, DELEGATED_REVIEW_THREAD_MIN_VERSION)):
+    if not engine_at_least(version, DELEGATED_REVIEW_THREAD_MIN_VERSION, release=True):
         raise ReviewRouteUnavailable(
             "Persistent writable review requires Claudexor "
             f"{DELEGATED_REVIEW_THREAD_MIN_VERSION} or newer; "
@@ -244,3 +244,25 @@ def review_thread_receipt(
             for row in (detail.get("sessions") or []) if isinstance(row, dict)
         ],
     }
+
+
+def collected_plan_thread_facts(gateway, invocation, detail, run_id, observed, summary):
+    """Read continuity only for the collected run's recorded thread. A gap never discards its reply."""
+    from ouroboros.delegate_custody_usage import held_run_names
+
+    body = invocation.get("request") or {}
+    thread_id = str(body.get("_thread_id") or "")
+    auth = summary.get("authRoute")
+    facts = {"auth_route_receipt": auth} if isinstance(auth, dict) else {}
+    if not thread_id:
+        return facts  # an unthreaded invocation has no conversation to continue
+    try:
+        receipt = review_thread_receipt(gateway, thread_id, run_id, "", run_names=held_run_names(detail, run_id),
+                                        expected_profile=str(body.get("credentialProfileId") or ""),
+                                        applied_profile=observed.get("profile_id", ""))
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        log.debug("Plan thread receipt unavailable for %s", run_id, exc_info=True)
+        return {**facts, "review_thread_receipt": {"prior_thread_id": thread_id, "run_id": run_id,
+                "status": "unavailable", "reason": getattr(exc, "code", "") or "review_thread_unreadable"}}
+    return {**facts, "review_thread_id": receipt["thread_id"], "review_turn_id": receipt["turn_id"],
+            "review_thread_receipt": receipt, "profile_continuity_receipt": receipt["profile_continuity"]}

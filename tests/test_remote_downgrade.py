@@ -161,18 +161,22 @@ def test_the_next_body_is_resolved_like_the_engine_pin(world, monkeypatch):
 
 
 def test_an_adoption_candidate_is_told_apart_untouched_changed_or_unknown(tmp_path, monkeypatch):
-    from ouroboros import body_adoption
+    from ouroboros import body_adoption, body_switch
 
     handoff = {"phase": "authorized", "restart_bound": True, "cand": "c", "repo_dir": str(tmp_path),
                "switch": [{"path": remote_engines.CAPABILITY_MARKER}]}
-    monkeypatch.setattr(body_adoption, "read", lambda root: handoff)
-    monkeypatch.setattr(body_adoption, "bound_candidate_file", lambda root, rel: None)  # removed, or git timed out
+    directory = body_adoption.helper_dir(tmp_path)
+    directory.mkdir(parents=True)
+    body_switch.write_handoff(str(directory), handoff)
+    monkeypatch.setattr(body_adoption, "_candidate_bytes", lambda row, rel: None)  # removed, or git did not answer
     assert body_adoption.candidate_file_state(tmp_path, remote_engines.CAPABILITY_MARKER) == ("unknown", None)
-    monkeypatch.setattr(body_adoption, "bound_candidate_file", lambda root, rel: FULL)
+    monkeypatch.setattr(body_adoption, "_candidate_bytes", lambda row, rel: FULL)
     assert body_adoption.candidate_file_state(tmp_path, remote_engines.CAPABILITY_MARKER) == ("changed", FULL)
     handoff["switch"] = [{"path": "ouroboros/other.py"}]
+    body_switch.write_handoff(str(directory), handoff)
     assert body_adoption.candidate_file_state(tmp_path, remote_engines.CAPABILITY_MARKER) == ("untouched", None)
     handoff["phase"] = "switched"
+    body_switch.write_handoff(str(directory), handoff)
     assert body_adoption.candidate_file_state(tmp_path, remote_engines.CAPABILITY_MARKER) == ("none", None)
 
 

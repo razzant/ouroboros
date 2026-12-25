@@ -111,7 +111,7 @@ def test_a_shown_skill_operation_that_ended_takes_the_newest_page_again(tmp_path
     operation = {"text": "Skill review: `x` — running", "role": "system", "system_type": "skill_lifecycle",
                  "ts": TS.format(5), "is_progress": True, "task_id": "", "chat_id": 1, "lifecycle_virtual": True}
     running = {"row": operation}
-    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter: running["row"])
+    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter, _data_dir: running["row"])
     _append(tmp_path, "chat", [{"ts": TS.format(0), "direction": "in", "chat_id": 1, "text": "hello"}])
     _, page = _read(tmp_path)
     assert _cursor(page["after_cursor"])["lifecycle"] is True

@@ -36,9 +36,12 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-from typing import Any, Dict, Iterator, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, NamedTuple, Optional, Tuple
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
+
+# An existing scope denial or a thread whose recorded workspace cannot admit another send.
+SCOPE_REFUSALS = frozenset({"trust_full_access_required", "thread_binding_unproven"})
 
 log = logging.getLogger(__name__)
 
@@ -192,16 +195,139 @@ def minted_root(root: str, drive: Any) -> bool:
 
 def minted_shape(root: str, drive: Any) -> bool:
     """``minted_root``'s data-root half: the tree's place under the data root alone, no registry read."""
+    parts = _data_parts(root, drive)
+    return _host_place(parts) or any(parts[i:i + 2] == ("source_handles", "review_inputs") for i in range(len(parts) - 1))
+
+
+def _data_parts(root: str, drive: Any) -> Tuple[str, ...]:
     import pathlib
 
+    path, data = pathlib.Path(root).resolve(), pathlib.Path(drive).resolve()
+    return path.relative_to(data).parts if path.is_relative_to(data) else ()
+
+
+def _host_place(parts: Tuple[str, ...]) -> bool:
+    """An isolated review checkout or a folder inside a task's own drive, by its place under the data root."""
     from ouroboros.tools.review_subject import CHECKOUT_SUBDIR
 
-    path, data = pathlib.Path(root).resolve(), pathlib.Path(drive).resolve()
-    parts = path.relative_to(data).parts if path.is_relative_to(data) else ()
-    return (parts[:2] == ("state", CHECKOUT_SUBDIR)
-            or any(parts[i:i + 2] == ("source_handles", "review_inputs") for i in range(len(parts) - 1))
-            or (len(parts) > 1 and parts[0] == "task_drives")
+    return (parts[:2] == ("state", CHECKOUT_SUBDIR) or (len(parts) > 1 and parts[0] == "task_drives")
             or (len(parts) > 2 and parts[:2] == ("state", "headless_tasks")))
+
+
+def temporary_scope(root: str, drive: Any) -> bool:
+    """Did this installation make ``root`` for one task, run or review? Its place under the canonical data root
+    ``drive``: ``_host_place`` except the folders holding all review checkouts, seats and views, or exactly a task's
+    retained results (``task_results/artifacts/<task>/source_handles/tool_results``, a result review's root when no
+    workspace changed); else a private copy or body candidate whose own record in that root names ``root`` or the
+    folder holding it. Nothing is listed; an unreadable record proves nothing."""
+    import pathlib
+
+    from ouroboros.private_copy_read import record_at
+    from ouroboros.tools.review_subject import CHECKOUT_SUBDIR
+
+    if not str(root or "").strip() or not drive:
+        return False
+    parts = _data_parts(root, drive)
+    shared = (("state", CHECKOUT_SUBDIR), ("state", CHECKOUT_SUBDIR, "seats"), ("state", CHECKOUT_SUBDIR, "views"))
+    results = ("task_results", "artifacts")
+    if ((_host_place(parts) and parts not in shared)
+            or (len(parts) == 5 and parts[:2] == results and parts[3:] == ("source_handles", "tool_results"))):
+        return True
+    path = pathlib.Path(root).resolve()
+    for folder in (path, *path.parents):
+        try:
+            row = record_at(folder, drive) if folder.name else None
+        except (OSError, ValueError):
+            return False
+        if row is not None:
+            return pathlib.Path(str(row["path"])).resolve() == folder and bool(row.get("task_id"))
+    return False
+
+
+def delegated_thread(detail: Any, thread_id: Any, root: str, workspace_root: str, *, in_place: bool = False) -> bool:
+    """Is a reused thread's run delegated, by the engine's own record of it (``GET /v2/threads/:id``)? True when it
+    binds the thread to ``root``, the ``repoRoot`` its turns are checked on, in delegated mode at ``workspace_root``;
+    False when an ``in_place`` caller expecting no copy (``workspace_root`` "") finds it in place on ``root``. Any other
+    record (another thread or root, no copy or another one) proves no binding and refuses: nothing is granted or sent."""
+    thread = detail.get("thread") if isinstance(detail, dict) else None
+    if isinstance(thread, dict) and thread_id and thread.get("id") == thread_id and thread.get("repoRoot") == root:
+        bound = (thread.get("workspaceMode"), thread.get("workspaceRoot"))
+        if workspace_root and bound == ("delegated", workspace_root):
+            return True
+        if in_place and not workspace_root and bound == ("in_place", None):
+            return False
+    raise _thread_unproven()
+
+
+def _thread_unproven() -> Exception:
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    return ClaudexorUnavailable("thread_binding_unproven", "The engine's record of this thread does not bind it to this "
+                                "scope and its expected copy; nothing was granted or sent.")
+
+
+def thread_full_access(gateway: Any, root: str, drive: Any, thread_id: str, workspace_root: str, *,
+                       read_only: bool = False) -> None:
+    """A new review thread is prepared as delegated. On a source-naming engine, a reused thread must prove its
+    checking copy and only read trust, even on an ordinary project. Read a distinct creation scope first: the
+    thread still runs there even when its checking copy now carries a different subject."""
+    if thread_id and getattr(gateway, "trust_source_named", False) is True:
+        detail = gateway.get_thread(thread_id)
+        thread = detail.get("thread") if isinstance(detail, dict) else None
+        made_on = thread.get("repoRoot") if isinstance(thread, dict) else None
+        if not isinstance(made_on, str) or not made_on.strip():
+            raise _thread_unproven()
+        delegated_thread(detail, thread_id, made_on, workspace_root)
+        if made_on != root:
+            gateway.ensure_full_access(made_on, temporary=True)
+        read_only = True
+    scope_full_access(gateway, root, drive, delegated=lambda: True, read_only=read_only)
+
+
+def scope_full_access(gateway: Any, root: str, drive: Any, *, delegated: Callable[[], bool], fresh: bool = False,
+                      read_only: bool = False) -> None:
+    """Check full access on a scope. For a fresh dispatch, only a delegated scope that the host made for the work
+    skips the durable grant. Before a later send of a delegated request, read even an ordinary scope without writing:
+    the engine may ignore trust for delegated execution, but an explicit denial still binds. Older engines keep
+    their preparation and replay rules. ``fresh`` identifies the input folder made by this call."""
+    if (getattr(gateway, "trust_source_named", False) is True
+            and (read_only or fresh or temporary_scope(root, drive)) and delegated()):
+        gateway.ensure_full_access(root, temporary=True)
+    elif not read_only:
+        gateway.ensure_full_access(root)
+
+
+def read_review_scope_trust(gateway, drive, body, execution_root) -> None:
+    """Read a full seat's scoped trust from its exact request; a thread must attest its checking copy."""
+    if body.get("access") != "full":
+        return
+    execution, thread = body.get("execution") or {}, str(body.get("_thread_id") or "")
+    root = str((body.get("scope") or {}).get("root") or "")
+    if thread:
+        copies = {str(path) for path in (execution.get("workspaceRoot"), execution_root) if path}
+        thread_full_access(gateway, root, drive, thread, next(iter(copies)) if len(copies) == 1 else "", read_only=True)
+    else:
+        scope_full_access(gateway, root, drive, read_only=True, delegated=lambda: execution.get("delegated") is True)
+
+
+def prepare_remote_scope_trust(gateway, ensure: Callable, staged: dict, key: str) -> None:
+    """Check the mapped wire scope, not the local path; reread it for a delegated create."""
+    if staged.get("access") != "full":
+        return
+    import posixpath
+    from functools import partial
+
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.remote_workspace import run_folder
+
+    root = str((staged.get("scope") or {}).get("root") or "")
+    execution = staged.get("execution") if isinstance(staged.get("execution"), dict) else {}
+    delegated = execution.get("delegated") is True
+    temporary = (not (gateway.engine_ref or {}).get("workspace") and delegated
+                 and root == posixpath.join(run_folder(str(gateway.tunnel.get("remote_root") or ""), key), "work"))
+    ensure(root, temporary=temporary)
+    if delegated and gateway.trust_source_named:
+        before_create(key, create_check=partial(ensure, root, temporary=True))
 
 
 def ephemeral_scope(gateway: Any, *, thread: bool = False) -> bool:
@@ -372,6 +498,7 @@ def resolve_for_start(drive, gateway, root, execution_root, access, *, minted=Fa
 
 RETIRED, KEPT = "removed", "kept"
 REGISTRATION_IN_USE = "registration_in_use"
+REGISTRATION_STORE_BUSY = "registration_store_busy"
 PROJECT_HAS_THREADS = "project_has_threads"
 REMOVAL_CONFLICTS = frozenset((PROJECT_HAS_THREADS, "project_has_active_run"))
 # A binding the served base cannot answer for: the record answers from another store (``store_mismatch``) or its
@@ -380,6 +507,14 @@ REMOVAL_CONFLICTS = frozenset((PROJECT_HAS_THREADS, "project_has_active_run"))
 # folder, so only ``project_root_mismatch`` is that store's own answer, and another store's word keeps the intent
 # waiting for the original store's return.
 ANSWERED_BY_OWN_STORE = frozenset(("project_root_mismatch",))
+
+
+def registration_store_busy(exc):
+    """Typed contention, without a possibly committed transaction."""
+    from ouroboros import store
+
+    return (isinstance(exc, store.StoreBusy) and exc.reason == "contention"
+            and getattr(exc, "rollback_confirmed", None) is not False)
 
 
 def daemon_keeps_project(exc: Any) -> bool:
@@ -411,6 +546,10 @@ class RegistrationUse(NamedTuple):
     settled: bool
     registration_root: str
     tasks: tuple[str, ...]
+    stamp: Any
+    ownership: Any
+    creator_run_id: str
+    missing_creation_duty: bool
 
 
 def engine_facts(source: Any) -> Dict[str, Any]:
@@ -485,11 +624,11 @@ def _offered(gateway, engine, registration_root):
         return exc
 
 
-def mark_release(root, gateway, project_id, engine, *, registration_root="", lane="custody", offered=None):
+def mark_release(root, gateway, project_id, engine, *, registration_root="", lane="custody", offered=None, checkpoint=None):
     """Under the project lock and a short hold of the route's workspace lock, local reads and writes only: whether
     the bound release may go, and its marks. ``(outcome, None)``: it does not go and ``outcome`` is final;
-    ``(None, pending)``: the marks are set, and ``send_release`` sends it once the workspace lock went. ``offered``:
-    the bound operations' support read before the hold (``None``: read here; a failed read: raised here).
+    ``(None, pending)``: the marks and optional job checkpoint committed together. ``send_release`` sends and drains
+    the archive outside the workspace hold. ``offered`` is the support read before the hold (``None``: read here).
 
     The registration and its folder stay marked from before the request until a definite answer: no start adopts
     the one or uses the other meanwhile (``registration_held``, ``delegate_workspace_hold``), and while another
@@ -501,8 +640,9 @@ def mark_release(root, gateway, project_id, engine, *, registration_root="", lan
     bound release sets just before it leaves (this store, root and id) is still there; a mark without it, and a
     ``historical_walk`` one (an older walk's id-only DELETE), prove no such request: they hold and send nothing.
     """
-    from ouroboros.delegate_custody_current import mark_removal, removal_status
-    from ouroboros.delegate_workspace_hold import folder_release, mark_folder_release
+    from ouroboros import store
+    from ouroboros.delegate_custody_current import commit_removal_marks, removal_status
+    from ouroboros.delegate_workspace_hold import FOLDER, folder_release
     from ouroboros.execution_domain import registration_engine
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.gateways.claudexor_maintenance import bound_registration_supported
@@ -526,42 +666,54 @@ def mark_release(root, gateway, project_id, engine, *, registration_root="", lan
         return ("kept", "registration_unproven"), None
     if holder not in ("", project_id):
         raise ClaudexorUnavailable("registration_unconfirmed", "Another release of this folder is unconfirmed")
-    if not pending:  # one step under the one hold: the registration's mark, then its folder's
-        mark_removal(root, project_id, engine, lane)
+    marks = [] if pending else [(project_id, lane)]
     if not holder:
-        mark_folder_release(root, registration_root, engine, project_id)
+        marks.append((FOLDER + registration_root, project_id))
+    try:
+        commit_removal_marks(root, engine, marks, checkpoint=checkpoint)
+    except store.StoreBusy as exc:
+        if not registration_store_busy(exc):
+            raise
+        return ("held", REGISTRATION_STORE_BUSY), None
     return None, pending
 
 
 def send_release(root, gateway, project_id, engine, *, registration_root, lane="custody", pending=""):
     """Outside the workspace lock (the project lock and the Keep gates still held): the bound release ``mark_release``
     marked, and its answer recorded. A lost answer leaves both marks for the next pass."""
+    from ouroboros.delegate_custody_current import flush_outbox
     from ouroboros.execution_domain import registration_engine
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     store_id = registration_engine(engine)[1]
     try:
-        reply = gateway.bound_registration(project_id, store_id, registration_root, release=True)
-    except ClaudexorUnavailable as exc:
-        if removal_not_applied(exc, repeated=bool(pending)):
-            kept = lane == "custody" and daemon_keeps_project(exc)
-            removal_answered(root, project_id, engine, registration_root, "custody_kept" if kept else "")
-        raise
-    removal_answered(root, project_id, engine, registration_root)  # the caller records the registration's own end
-    if pending:
-        return ("removed" if reply["state"] == "released" else "gone_after_unknown"), reply
-    return {"released": "removed", "absent": "absent"}[reply["state"]], reply
+        try:
+            reply = gateway.bound_registration(project_id, store_id, registration_root, release=True)
+        except ClaudexorUnavailable as exc:
+            if removal_not_applied(exc, repeated=bool(pending)):
+                kept = lane == "custody" and daemon_keeps_project(exc)
+                removal_answered(root, project_id, engine, registration_root, "custody_kept" if kept else "")
+            raise
+        removal_answered(root, project_id, engine, registration_root)  # the caller records the registration's own end
+        if pending:
+            return ("removed" if reply["state"] == "released" else "gone_after_unknown"), reply
+        return {"released": "removed", "absent": "absent"}[reply["state"]], reply
+    finally:
+        flush_outbox(root)
 
 
 def removal_answered(drive, project_id, engine, registration_root, lane=None):
-    """A definite answer frees the folder this registration's release held; ``lane`` (unless None) ends its mark."""
-    from ouroboros.delegate_custody_current import mark_removal
-    from ouroboros.delegate_workspace_hold import folder_release, mark_folder_release
+    """A definite answer frees the folder it held and optionally ends the registration's mark. Only the caller
+    drains the committed outbox, outside the route lock."""
+    from ouroboros.delegate_custody_current import commit_removal_marks
+    from ouroboros.delegate_workspace_hold import FOLDER, folder_release
 
+    marks = []
     if folder_release(drive, registration_root, engine) == project_id:
-        mark_folder_release(drive, registration_root, engine, "")
+        marks.append((FOLDER + registration_root, ""))
     if lane is not None:
-        mark_removal(drive, project_id, engine, lane)
+        marks.append((project_id, lane))
+    commit_removal_marks(drive, engine, marks)
 
 
 def removal_not_applied(exc, *, repeated=False):
@@ -601,68 +753,178 @@ def fresh_root_key(path, engine):
     return recorded_workspace_key(path if is_work_ref(recorded_ref(engine)) else os.path.realpath(path))
 
 
-def remove_custody_registration(drive, gateway, project_id, engine, use, *, live_task_ids=None, recoverable_handles=()):
-    """Under the project lock, in short local holds of the route's workspace lock: each reads a preparation of this
-    registration (a creating start's is installed under that lock, an adopter's under the project lock), an early Keep
-    on its own tasks and its folder's uses (``folder_uses``). Once the lock went an older use's request body is read
-    (its uses read again) or the engine is asked about them, each run it matched to the folder kept in the owed duty
-    before anything else (``matched``); a use read after a question is asked again (``ROUNDS`` at most, then held).
-    Under the last hold the uses decide, every Keep gate (its own tasks', each related ended user's) is taken without
-    waiting and the release is marked; it goes once that hold ended, its gates held until its answer is recorded. A
-    held workspace or a busy or unreadable gate sends no release."""
-    from ouroboros.delegate_custody_usage import project_preparing
-    from ouroboros.delegate_workspace_hold import (
-        ROUNDS, Bodies, ask_folders, folder_uses, judged, matched, unasked, workspace_lock,
-    )
-    from ouroboros.owner_keep import OWNER_KEEP, gate, is_kept
+def workspace_use_basis(uses):
+    """The folder and continuation identity of each use, not its full custody body."""
+    return {(instance, folder, None if ended is None else
+             (ended.task_id, ended.root_task_id, ended.invocation_id, ended.source))
+            for instance, folder, ended in uses}
 
-    root, answers, bodies, durable = use.registration_root, {}, Bodies(), set()
+
+@contextlib.contextmanager
+def registration_gates(drive, tasks, *ownership):
+    """Take Keep for the actual users, and serialize each observed Continue edge with its claim writer. No queue
+    probe or waiting for a task gate while held. Extra line locks are needed only through the marks, not the POST."""
+    from ouroboros.owner_keep import gate
+    from ouroboros.task_custody import CustodyBusy, task_custody_lock
+
+    lineage = set().union(*ownership)
+    with contextlib.ExitStack() as keep, contextlib.ExitStack() as line:
+        reason = blocked_task = ""
+        for task_id in sorted(lineage | set(tasks)):
+            try:
+                reason = (keep.enter_context(gate(drive, task_id, timeout_sec=0)) if task_id in tasks else
+                          "" if line.enter_context(task_custody_lock(drive, task_id, timeout_sec=0)) else "busy")
+            except CustodyBusy:
+                reason = "busy"
+            if reason:
+                blocked_task = task_id
+                break
+        yield reason, blocked_task, line.close
+
+
+def observe_continuable(drive, entry, live_task_ids, ownership, *, recoverable_handles=(), reprove=False):
+    """Ask the existing continuation policy for one run, retaining just its proof addresses and signatures. With
+    ``reprove``, a yes over rows rewritten since (a cost refresh) is no proof; the final gate checks it again."""
+    from ouroboros.delegate_continuation import still_continuable
+    from supervisor.task_ownership import TaskOwnershipRead
+
+    read = TaskOwnershipRead(drive)
+    if still_continuable(drive, entry, live_task_ids, recoverable_handles=recoverable_handles,
+                         ownership=read) and not (reprove and any(moved_ownership(drive, read.stamps))):
+        return True
+    for task, stamp in read.stamps.items():
+        ownership.setdefault(task, stamp)  # keep the first proof; a second negative never makes it current
+    return False
+
+
+def moved_ownership(drive, *observations):
+    """Validate proofs with one nonwaiting signature read; a read failure proves no movement."""
+    from ouroboros import store, task_store
+
+    with store.acquisition_budget(0):
+        current = task_store.signatures(drive, {task for read in observations for task in read})
+    return tuple(any(current.get(task) != stamp for task, stamp in read.items()) for read in observations)
+
+
+def registration_hold_after_movement(root, project_id, engine, prior):
+    """Outside the route lock, distinguish a new direct holder from a stale revision. No release on either result:
+    a changed body without a proved new holder needs a fresh pass (e.g. a settled adopter's output was published)."""
+    from ouroboros.delegate_custody_current import registration_observation
+    from ouroboros.execution_domain import may_share_registration, registration_engine
+
+    named, pending, owed, _ = registration_observation(root, project_id, engine)
+    direct = {rid: row for rid, row in named.items() if may_share_registration(row, engine)}
+    authority = registration_engine(engine)
+    if (set(direct) != {row.run_id for row in prior} or owed or
+            any(may_share_registration(request, engine) for request in pending) or
+            any(not row.settled or row.project_owned or row.project_persistent
+                or registration_engine(row) != authority for row in direct.values())):
+        return "held", "custody_changed"
+    return "workspace_wait", "custody_recheck"
+
+
+def remove_custody_registration(drive, gateway, project_id, engine, use, *, live_task_ids=None, recoverable_handles=()):
+    """The project lock spans the decision. Off the shared route lock: body reads, engine questions, matching and
+    task authority. Under it: current uses, nonblocking signature checks and the release marks. The answer returns
+    outside the route lock, with Keep still held."""
+    from ouroboros import store
+    from ouroboros.delegate_custody_current import registration_unchanged
+    from ouroboros.delegate_custody_usage import project_preparing, registration_lock_acquired
+    from ouroboros.delegate_workspace_hold import (
+        MOVED, ROUNDS, Bodies, FolderView, HistoricalWindow, ask_folders, judged, matched, unasked, workspace_lock,
+    )
+    from ouroboros.owner_keep import OWNER_KEEP, is_kept
+
+    root, answers, classifications, durable = use.registration_root, {}, {}, set()
     offered = _offered(gateway, engine, root)  # before any hold
-    with contextlib.ExitStack() as gates:  # opened before the last hold, closed after the release's answer
-        for round_ in range(ROUNDS + 1):
-            with workspace_lock(drive, engine):
+    if any(is_kept(drive, task_id) for task_id in use.tasks):
+        return "held", OWNER_KEEP
+    if not HistoricalWindow(project_id).handoff(drive):
+        return "held", REGISTRATION_IN_USE
+    window = (HistoricalWindow(project_id, legacy_creator=use.creator_run_id)
+              if offered is True and use.missing_creation_duty else None)
+    bodies = Bodies(shared=window is None)
+    if window is not None:
+        window.open(drive, root, engine, ())
+    view = FolderView(drive, project_id, root, engine, live_task_ids=live_task_ids,
+                      recoverable_handles=recoverable_handles, bodies=bodies, durable=durable, window=window)
+    for _ in range(ROUNDS + 1):
+        view.observe()
+        try:
+            with workspace_lock(drive, engine), store.acquisition_budget(0):
                 if project_preparing(drive, project_id, engine):
                     return "held", REGISTRATION_IN_USE
-                if any(is_kept(drive, task_id) for task_id in use.tasks):  # an early read: the gates below still decide
-                    return "held", OWNER_KEEP
-                uses = folder_uses(drive, project_id, root, engine, live_task_ids=live_task_ids,
-                                   recoverable_handles=recoverable_handles, bodies=bodies, durable=durable)
-                if uses is None:
-                    return "held", REGISTRATION_IN_USE
-                if not bodies.cold and not unasked(uses, answers):
-                    in_use, tasks = judged(drive, uses, answers, live_task_ids=live_task_ids,
-                                           recoverable_handles=recoverable_handles)
-                    if in_use:
-                        return "held", REGISTRATION_IN_USE
-                    for task_id in sorted(tasks.union(use.tasks)):
-                        if why := gates.enter_context(gate(drive, task_id, timeout_sec=0)):
-                            return "held", why
-                    done, pending = mark_release(drive, gateway, project_id, engine, registration_root=root,
-                                                 offered=offered)
-                    break
-                if round_ == ROUNDS:  # uses keep arriving: held, asked again next pass
-                    return "held", REGISTRATION_IN_USE
-            if bodies.cold:
-                bodies.read(drive)
-                continue
+                uses = view.final()
+        except store.StoreBusy as exc:
+            if not registration_store_busy(exc):
+                raise
+            return "held", REGISTRATION_STORE_BUSY
+        if uses is None:
+            return "held", REGISTRATION_IN_USE
+        if bodies.cold or uses is MOVED:
+            bodies.read(drive)
+            continue
+        if unasked(uses, answers):
             verdicts = {}
             holds = ask_folders(gateway, project_id, root, engine, uses, answers, classifications=verdicts)
-            if not matched(drive, project_id, root, engine, verdicts, durable) or holds:
+            if window is not None:
+                classifications.update(verdicts)
+            if not matched(drive, project_id, root, engine, verdicts, durable,
+                           creator_run_id=use.creator_run_id) or holds:
                 return "held", REGISTRATION_IN_USE
-        if done is not None:
-            return done
-        return send_release(drive, gateway, project_id, engine, registration_root=root, pending=pending)
+            continue
+        if window is not None:
+            window.confirm(uses, classifications)
+            if window.unconfirmed:
+                return "held", REGISTRATION_IN_USE
+            try:
+                if not window.advance(drive) or window.more or window.order_gap:
+                    return "held", REGISTRATION_IN_USE
+            except store.StoreBusy as exc:
+                if not registration_store_busy(exc):
+                    raise
+                return "held", REGISTRATION_STORE_BUSY
+        related = {}
+        in_use, tasks = judged(drive, uses, answers, live_task_ids=live_task_ids,
+                               recoverable_handles=recoverable_handles, ownership=related)
+        if in_use:
+            return "held", REGISTRATION_IN_USE
+        basis = workspace_use_basis(uses)
+        with registration_gates(drive, tasks.union(use.tasks), use.ownership, related) as (why, _, free_line):
+            if why:
+                return "held", why
+            lock = workspace_lock(drive, engine, timeout_sec=0)
+            try:
+                with registration_lock_acquired(lock) as taken, store.acquisition_budget(0):
+                    if (not taken or project_preparing(drive, project_id, engine)
+                            or not registration_unchanged(drive, project_id, engine, use.stamp)
+                            or any(moved_ownership(drive, use.ownership, related))):
+                        return "held", REGISTRATION_IN_USE
+                    final = view.final()
+                    if final is None:
+                        return "held", REGISTRATION_IN_USE
+                    if final is MOVED or bodies.cold or workspace_use_basis(final) != basis:
+                        continue
+                    done, pending = mark_release(drive, gateway, project_id, engine, registration_root=root,
+                                                 offered=offered)
+            except store.StoreBusy as exc:
+                if not registration_store_busy(exc):
+                    raise
+                return "held", REGISTRATION_STORE_BUSY
+            free_line()
+            return done if done is not None else send_release(drive, gateway, project_id, engine,
+                                                              registration_root=root, pending=pending)
+    return "held", REGISTRATION_IN_USE  # new uses kept arriving; ask again next pass
 
 
 def registration_use(drive_root, record, *, live_task_ids=None, recoverable_handles=(), continuable=True) -> Optional[RegistrationUse]:
     """Possible sharers hold a removal. Only the same route and store can own or discharge the duty."""
-    from ouroboros.delegate_continuation import still_continuable
-    from ouroboros.delegate_custody_current import registration_snapshot
+    from ouroboros.delegate_custody_current import registration_observation, registration_owner_matches
     from ouroboros.delegate_pending import request_body
     from ouroboros.execution_domain import may_share_registration, registration_engine
 
-    own_run = str(_fact(record, "run_id") or "")
-    runs, requests, owed = registration_snapshot(drive_root, str(_fact(record, "project_id") or ""), record)
+    own_run, project_id = (str(_fact(record, key) or "") for key in ("run_id", "project_id"))
+    runs, requests, owed, stamp = registration_observation(drive_root, project_id, record)
     rows = [row for row in runs.values() if may_share_registration(row, record)]
     key = registration_engine(record)
     if own_run and (own_run not in runs or registration_engine(runs[own_run]) != key):
@@ -681,16 +943,19 @@ def registration_use(drive_root, record, *, live_task_ids=None, recoverable_hand
     roots = {origin["registration_root"] for origin in origins if origin.get("registration_store_id") == key[1]
              and isinstance(origin.get("registration_root"), str) and origin["registration_root"]}
     bound_root = roots.pop() if len(roots) == 1 else ""
+    creator = next((row.run_id for row in rows if registration_owner_matches(row, project_id, record, bound_root)), "")
     # An unbound persistent row can protect this registration without ending its owner's duty.
     durable = any(registration_engine(row) == key and
                   (not (origin := _fact(row, "project_resolution")) or registration_engine(origin) == key)
                   for row in persistent)
     live = bool(pending) or any(not row.settled and row.run_id != own_run for row in rows)
-    in_use = live or bool(persistent) or (continuable and any(
-        still_continuable(drive_root, row, live_task_ids, recoverable_handles=recoverable_handles) for row in rows))
+    ownership = {}
+    in_use = live or bool(persistent) or (continuable and any(observe_continuable(
+        drive_root, row, live_task_ids, ownership, recoverable_handles=recoverable_handles) for row in rows))
     tasks = {row.task_id for row in rows} | {_fact(record, "task_id"), _fact(owed, "task_id")}
     return RegistrationUse(bool(origins), durable, in_use, not pending and all(row.settled for row in rows), bound_root,
-                           tuple(sorted(task for task in tasks if task)))
+                           tuple(sorted(task for task in tasks if task)), stamp, ownership, creator,
+                           bool(creator) and owed is None)
 
 
 def owe_registration(drive_root: Any, project_id: str, engine: Dict[str, Any], *, task_id: str = "",

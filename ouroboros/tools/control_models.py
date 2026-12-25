@@ -5,6 +5,7 @@ import hashlib
 import json
 import time
 import uuid
+from typing import NamedTuple
 
 from ouroboros.composer_cognition import (
     main_chat_choice, model_choice_binds, normalize_model_choice, project_model_choice, read_room,
@@ -16,6 +17,20 @@ from ouroboros.tools.tool_result import ToolResult, publish_no_effect, _publish_
 
 def refuse(ctx, text: str) -> str:
     return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
+
+
+class SwitchOutcome(NamedTuple):
+    """What one cited switch did to its own target, carried as a value and never read back from its text.
+
+    ``applied``: the durable writer, or the supervisor for this work's primary, confirmed the choice;
+    ``requested``: this work's primary change was emitted and its outcome is not yet confirmed; ``refused``:
+    nothing changed; ``unconfirmed``: the writer failed and whether it wrote is unknown. ``model`` and
+    ``use_local`` name the resolved target of an applied or requested choice."""
+
+    text: str
+    state: str
+    model: str = ""
+    use_local: bool = False
 
 
 def cyber_pro(ctx) -> bool:
@@ -249,7 +264,7 @@ def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "")
                                task={"id": tid, "root_task_id": rtid, "metadata": meta} if tid or meta else None)
 
 
-def request_work_model(ctx, choice: dict) -> tuple[str, bool]:
+def request_work_model(ctx, choice: dict) -> SwitchOutcome:
     """The worker emits; only the supervisor's durable writer can change the primary."""
     from ouroboros.tools.control_events import _emit_control_event, _PROMOTE_CONFIRM_TIMEOUT_SEC, _PROMOTE_CONFIRM_POLL_SEC
     from ouroboros.tool_call_log import current_tool_call_id
@@ -259,8 +274,9 @@ def request_work_model(ctx, choice: dict) -> tuple[str, bool]:
 
     actor = str(ctx.task_id or "")
     stored = load_task_result(canonical_data_root(ctx), actor)
+    target = {"model": choice["model"], "use_local": choice["use_local"]}
     if not stored or eligibility(stored):
-        return refuse(ctx, "This work has no eligible durable root for a primary change."), False
+        return SwitchOutcome(refuse(ctx, "This work has no eligible durable root for a primary change."), "refused")
     call_id = current_tool_call_id() or uuid.uuid4().hex
     nonce = hashlib.sha256(json.dumps([actor, "switch_model", call_id]).encode()).hexdigest()
     event = {"type": "mind_task_control", "action": "switch_model", "task_id": actor,
@@ -269,7 +285,7 @@ def request_work_model(ctx, choice: dict) -> tuple[str, bool]:
              "cited_source": choice["source"], "reason": "My human chose this work's primary."}
     mode = _emit_control_event(ctx, event)
     if mode == "serialization_failed":
-        return refuse(ctx, "Model request was not emitted. The primary has not changed."), False
+        return SwitchOutcome(refuse(ctx, "Model request was not emitted. The primary has not changed."), "refused")
     deadline = time.monotonic() + (_PROMOTE_CONFIRM_TIMEOUT_SEC if mode == "live" else 0)
     while True:
         entries = drain_owner_entries(canonical_data_root(ctx), actor, include_acknowledged=True,
@@ -281,17 +297,27 @@ def request_work_model(ctx, choice: dict) -> tuple[str, bool]:
             text = json.dumps(outcome, ensure_ascii=False)
             if not outcome.get("ok"):
                 # A failed wake or queue publication may follow the durable primary write.
-                return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE", text=text)), False
+                return SwitchOutcome(_publish_tool_result(ctx, ToolResult(
+                    status="error", code="TOOL_REPORTED_FAILURE", text=text)), "unconfirmed")
             apply_current(ctx)
-            return text, True
+            return SwitchOutcome(text, "applied", **target)
         if time.monotonic() >= deadline:
-            return json.dumps({"ok": True, "status": "requested", "action_nonce": nonce,
-                               "note": "Primary change requested; not yet confirmed. The supervisor's outcome arrives in your task mailbox."}), True
+            return SwitchOutcome(json.dumps({
+                "ok": True, "status": "requested", "action_nonce": nonce,
+                "note": "Primary change requested; not yet confirmed. The supervisor's outcome arrives in your task mailbox."}),
+                "requested", **target)
         time.sleep(_PROMOTE_CONFIRM_POLL_SEC)
 
 
-def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: str, effort: str = "",
-                 model_as_typed: bool = False) -> str:
+def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: object, effort: str = "",
+                 model_as_typed: bool = False, match_model: str = "") -> str:
+    """The tool reply of ``cited_switch_outcome``."""
+    return cited_switch_outcome(ctx, model=model, owner_words=owner_words, scope=scope, project_id=project_id,
+                                effort=effort, model_as_typed=model_as_typed, match_model=match_model).text
+
+
+def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, project_id: object, effort: str = "",
+                         model_as_typed: bool = False, match_model: str = "") -> SwitchOutcome:
     """Only an integrating focus can carry the owner's room, new-work or Main choice.
 
     ``new`` saves the model new work starts on in the Main chat, which a new room starts on: the composer
@@ -305,19 +331,22 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
     from ouroboros.gateway.ui_preferences import record_model_recent
     from ouroboros.gateway.owner_effort import BindingRefused, _write_main_route, write_main_chat_model
     from ouroboros.gateway.owner_settings import settings_document_mutation
-    from ouroboros.composer_cognition import update_project_model_choice
+    from ouroboros.composer_cognition import update_project_model_choice, update_projects_model_choice
     from ouroboros.tools.control_routing import _inherited_project_scope
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
     from ouroboros.remote_recipients import RecipientsUnconfirmed
     from ouroboros.safety_config import SupervisorOwnerRefusal
 
+    def refused(text: str) -> SwitchOutcome:
+        return SwitchOutcome(refuse(ctx, text), "refused")
+
     if scope in {"room", "new", "main"} and not is_integrating_focus(ctx):
-        return refuse(ctx, "Only an integrating work can set a room's model, new work's or Main. Ask the work that delegated you to carry your human's choice.")
+        return refused("Only an integrating work can set a room's model, new work's or Main. Ask the work that delegated you to carry your human's choice.")
     basis, error = cited_owner_basis(ctx, owner_words, call_speech=True)
     if error or not basis:
         hint = (" In Cyber Pro you may make your own room or Main change through its existing writer; this tool carries your human's words."
                 if cyber_pro(ctx) and scope in {"room", "new", "main"} else "")
-        return refuse(ctx, "This model choice requires verified owner_words. Cite your human's exact words or the complete label they pressed." + hint)
+        return refused("This model choice requires verified owner_words. Cite your human's exact words or the complete label they pressed." + hint)
     def finished(text):
         if effort:
             from ouroboros.tools.control_runtime import _effort_switch
@@ -328,17 +357,34 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
             text += "\n" + (f"effort={applied}. " if applied else "") + effort_note
         return text
 
+    if match_model and scope != "room":
+        return refused("match_model belongs to scope='room' only.")
     root = canonical_data_root(ctx)
+    batch_rooms = False
     try:
         choice, note = (({"kind": "main"}, "") if scope in {"room", "new"} and str(model).strip() in {"", "main"}
                         else resolve_model(model, model_as_typed=model_as_typed))
         if scope == "room":
-            project_id = project_id or _inherited_project_scope(ctx)
-            if not project_id:
-                return refuse(ctx, "This work has no room. Name project_id, use scope='new' for new work in Main "
-                                   "and new rooms, or scope='main' for Main itself.")
+            if isinstance(project_id, (list, tuple)):
+                batch_rooms = True
+            elif isinstance(project_id, str) and project_id.strip() == "*":
+                project_id = "*"
+                batch_rooms = True
+            elif match_model:
+                pid_clean = str(project_id or "").strip()
+                if not pid_clean:
+                    return refused("With match_model, pass project_id='*' (all active rooms) or a list of room ids.")
+                project_id = [pid_clean]
+                batch_rooms = True
+            else:
+                project_id = (str(project_id or "").strip() if isinstance(project_id, str) else "") or _inherited_project_scope(ctx)
+                if not project_id:
+                    return refused("This work has no room. Name project_id, pass project_id='*' for all active rooms, "
+                                   "use scope='new' for new work in Main and new rooms, or scope='main' for Main itself.")
     except ValueError as exc:
-        return refuse(ctx, str(exc))
+        return refused(str(exc))
+    target = ({"model": choice["model"], "use_local": choice["use_local"]} if choice.get("kind") == "model"
+              else {})  # a room or new work following Main names no model of its own
     if scope == "work":
         from ouroboros.remote_recipients import work_choice_refusal  # words never confirm a server recipient
 
@@ -348,38 +394,52 @@ def cited_switch(ctx, *, model: str, owner_words: str, scope: str, project_id: s
                                           str(metadata.get("usage_category") or ""),
                                           task={"id": tid, "metadata": metadata} if tid or metadata else None,
                                           own=True, role="lead"):  # what its next send accepts; words add nothing
-            return refuse(ctx, refusal + " Words in chat confirm nothing new; your human confirms a new recipient on this work's card.")
-        text, accepted = request_work_model(ctx, {**choice, **_cited_choice(basis)})
-        return finished(text + "\n" + note) if accepted else text
+            return refused(refusal + " Words in chat confirm nothing new; your human confirms a new recipient on this work's card.")
+        outcome = request_work_model(ctx, {**choice, **_cited_choice(basis)})
+        if outcome.state in ("applied", "requested"):
+            return outcome._replace(text=finished(outcome.text + "\n" + note))
+        return outcome
     result = None
     origin = {"surface": "tool", "actor": "ouroboros", "actor_task_id": ctx.task_id}
     try:
         with settings_document_mutation():
             if scope == "room":
-                previous, saved = update_project_model_choice(root, project_id, choice)
-                result = {"ok": True, "project_id": project_id, "model_choice": saved, "previous_model_choice": previous}
+                if batch_rooms:
+                    result = update_projects_model_choice(root, project_id, choice, match_model=match_model)
+                else:
+                    previous, saved = update_project_model_choice(root, project_id, choice)
+                    result = {"ok": True, "project_id": project_id, "model_choice": saved, "previous_model_choice": previous}
             elif scope == "new":
                 previous, saved = write_main_chat_model(None, choice, origin=origin)
                 result = {"ok": True, "scope": "new", "model_choice": saved, "previous_model_choice": previous}
             else:
                 result = _write_main_route(None, choice, origin=origin)
-            if choice["kind"] == "model":
+            if choice["kind"] == "model" and (not batch_rooms or int((result or {}).get("updated_count") or 0) > 0):
                 record_model_recent(root, choice["model"], choice["use_local"])
     except BindingRefused as exc:
-        return refuse(ctx, str(exc))
+        return refused(str(exc))
+    except ValueError as exc:
+        if result is None:
+            return refused(f"{exc} Nothing was saved.")
+        detail = "Model choice saved; recent suggestion could not be recorded. " + json.dumps(result)
+        return SwitchOutcome(_publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
+                                                                  text=f"{detail} (ValueError)")),
+                             "applied", **target)
     except RecipientsUnconfirmed as exc:  # cited words never confirm what goes to a server engine
-        return refuse(ctx, f"{exc} Your human confirms it where they choose that model: the room's or Main chat's model "
-                           "sheet, or Settings for Main the role; a request in chat cannot confirm it.")
+        return refused(f"{exc} Your human confirms it where they choose that model: the room's or Main chat's model "
+                       "sheet, or Settings for Main the role; a request in chat cannot confirm it.")
     except SupervisorOwnerRefusal:  # an empty Light leaves the checker on Main, so it would move with Main
-        return refuse(ctx, "The Safety Supervisor follows Main here, and words in chat cannot change who checks; nothing "
-                           "was saved. Your human changes Main in Settings → Models.")
+        return refused("The Safety Supervisor follows Main here, and words in chat cannot change who checks; nothing "
+                       "was saved. Your human changes Main in Settings → Models.")
     except DeploymentPolicyRefusal:
-        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
-            text="Model write refused by deployment policy; nothing was saved."))
+        return SwitchOutcome(publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
+            text="Model write refused by deployment policy; nothing was saved.")), "refused")
     except Exception as exc:
         # Suggestion failure cannot turn a completed write into a no-effect refusal.
         detail = ("Model choice saved; recent suggestion could not be recorded. " + json.dumps(result)
                   if result else "Model write was not confirmed; read the current choice before retrying.")
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
-                                                    text=f"{detail} ({type(exc).__name__})"))
-    return finished(json.dumps(result, ensure_ascii=False) + ("\n" + note if note else ""))
+        return SwitchOutcome(_publish_tool_result(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE",
+                                                                  text=f"{detail} ({type(exc).__name__})")),
+                             "applied" if result else "unconfirmed", **(target if result else {}))
+    return SwitchOutcome(finished(json.dumps(result, ensure_ascii=False) + ("\n" + note if note else "")),
+                         "applied", **target)

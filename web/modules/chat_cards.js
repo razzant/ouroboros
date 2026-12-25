@@ -14,6 +14,7 @@
 import { apiClient, apiFetch, fetchJson } from './api_client.js';
 import { createCardPresses, mountCardComponents, setCardPinned } from './card_components.js';
 import { isPlaceChange } from './contributions.js';
+import { fmt, tx, withPassiveLookups } from './i18n.js';
 import { createInlineFit, mountCardApp } from './card_frames.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad, START_SETTLE_MS } from './holds.js';
 import { errorWords } from './ui_primitives.js';
@@ -117,6 +118,12 @@ export function createFrameBudget({ max = MAX_LIVE_CARD_FRAMES, mount, unmount, 
 }
 
 const button = (label, data) => `<button type="button" class="btn btn-default btn-sm chat-card-action" ${data}>${escapeHtml(label)}</button>`;
+const loading = () => tx('Loading the card…');
+function say(node, text) {
+    if (!node || node.textContent === text) return false;
+    node.textContent = text;
+    return true;
+}
 
 /**
  * One room's card rows. `frameNode(msg, node)` wraps a node in an Ouroboros bubble (sender, time, row address);
@@ -171,11 +178,12 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         scrolling = false;
         if (pendingNear.size) flushNear();
     };
+    // Only noted here: the place is read on the frame (restTick), once however many scroll events the engine sends it,
+    // and no layout is read inside a scroll event (a read there would lay the page out again at each of them).
     const noteScroll = () => {
         if (destroyed || typeof requestAnimationFrame !== 'function') return;
         scrolling = true;
         restFrames = 0;
-        if (scrollRoot) lastScrollTop = scrollRoot.scrollTop || 0;
         if (!restRaf) restRaf = requestAnimationFrame(restTick);
     };
     const unbindScrollRoot = () => {
@@ -214,15 +222,21 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         room.insertAtCursor(`${before && !before.endsWith('\n') ? '\n' : ''}${line}`);
         return true;
     };
-    const setStatus = (record, text, tone = 'muted') => {
-        record.status.hidden = !text;
-        record.status.textContent = text;
+    // `text` is the words, or a function that says them again: another interface language repaints a mounted card.
+    const words = (text) => (typeof text === 'function' ? text() : text);
+    const setStatus = (record, text, tone = 'muted', retry = false) => {
+        record.statusText = text;
+        const line = words(text);
+        record.status.hidden = !line && !retry;
+        say(record.statusWords, retry && line ? `${line} ` : line);
         record.status.dataset.tone = tone;
+        const action = record.status.querySelector('[data-card-retry]');
+        if (!retry) action?.remove();
+        else if (!action) record.status.insertAdjacentHTML('beforeend', button(tx('Retry'), 'data-card-retry'));
     };
     const showFallback = (record, note = '', tone = 'muted', retry = false) => write(() => {
         record.body.innerHTML = `<p class="chat-card-fallback">${escapeHtml(record.fallback)}</p>`;
-        setStatus(record, note, tone);
-        if (retry) record.status.insertAdjacentHTML('beforeend', ` ${button('Retry', 'data-card-retry')}`);
+        setStatus(record, note, tone, retry);
     });
     // Every disposal starts a new draw: a draw still resolving (the widget list, a widget's first paint) finds its
     // generation passed and mounts nothing, so overlapping draws never both mount and a later draw always wins.
@@ -240,28 +254,31 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
 
     // The foot: "Ouroboros made this", then what the owner can do with it — keep a component card on Widgets (and
     // take it off again), or ask Ouroboros to make an app into a skill. A widget card is a skill's: nothing to keep.
+    const keepFailure = ({ pinned, error }) => pinned ? fmt('Not kept: {error}', { error }) : fmt('Not removed: {error}', { error });
     function paintActions(record, justPinned = false) {
         const body = record.data;
+        record.pinFailure = null;
         let html = '';
         if (body?.kind === 'components') {
             html = body.pinned
-                ? `<span class="ui-status" data-tone="ok">Kept on Widgets</span> ${button(justPinned ? 'Undo' : 'Remove', 'data-card-unpin')}`
-                : button('Keep on Widgets', 'data-card-pin');
-        } else if (body?.kind === 'app') html = button('Make it a skill', 'data-card-make-skill');
-        if (record.framed) html = `${html} ${button('Close', 'data-card-close')}`.trim();
+                ? `<span class="ui-status" data-card-kept data-tone="ok">${escapeHtml(tx('Kept on Widgets'))}</span> ${justPinned
+                    ? button(tx('Undo'), 'data-card-unpin data-card-undo') : button(tx('Remove'), 'data-card-unpin')}`
+                : button(tx('Keep on Widgets'), 'data-card-pin');
+        } else if (body?.kind === 'app') html = button(tx('Make it a skill'), 'data-card-make-skill');
+        if (record.framed) html = `${html} ${button(tx('Close'), 'data-card-close')}`.trim();
         record.actions.innerHTML = html;
     }
 
     async function setPinned(record, pinned) {
         record.actions.querySelectorAll('button').forEach((node) => { node.disabled = true; });
         const result = await setCardPinned(record.id, pinned);
-        if (destroyed || !records.has(record.id)) return;
+        if (destroyed || records.get(record.id) !== record) return;
         if (result.ok && record.data) record.data = { ...record.data, pinned };
         write(() => {
             paintActions(record, pinned && result.ok);
             if (!result.ok) {
-                record.actions.insertAdjacentHTML('afterbegin', `<span class="ui-status" data-tone="danger">${escapeHtml(
-                    `${pinned ? 'Not kept' : 'Not removed'}: ${result.error}`)}</span> `);
+                record.pinFailure = { pinned, error: result.error };
+                record.actions.insertAdjacentHTML('afterbegin', `<span class="ui-status" data-card-pin-error data-tone="danger">${escapeHtml(keepFailure(record.pinFailure))}</span> `);
             }
         });
     }
@@ -269,9 +286,9 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
     function showFace(record) {
         const line = HELD_LINES[heldReason(record)] || '';
         write(() => {
-            record.body.innerHTML = `<div class="chat-card-face"><p class="chat-card-fallback">${escapeHtml(record.fallback)}</p>${button('Open', 'data-card-open')}</div>`;
+            record.body.innerHTML = `<div class="chat-card-face"><p class="chat-card-fallback">${escapeHtml(record.fallback)}</p>${button(tx('Open'), 'data-card-open')}</div>`;
             record.toggle.hidden = true;
-            setStatus(record, line);
+            setStatus(record, () => tx(line));
         });
     }
 
@@ -310,9 +327,9 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
                 onLeave: () => {
                     pendingNear.delete(record);
                     budget.forget(record);
-                    write(() => setStatus(record, 'The app tried to open a page and was stopped.', 'danger'));
+                    write(() => setStatus(record, () => tx('The app tried to open a page and was stopped.'), 'danger'));
                 },
-            }))), (error) => fail(`The app could not be read: ${error.message || error}`));
+            }))), (error) => fail(() => fmt('The app could not be read: {error}', { error: error.message || error })));
         } else {
             const { tab } = record;
             const hooks = { fit: fit.fit, fault };
@@ -324,7 +341,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
                     fit.fit(frameHeight(tab.render));
                 }
                 done(fn);
-            }, (error) => fail(`The widget could not start: ${error.message || error}`));
+            }, (error) => fail(() => fmt('The widget could not start: {error}', { error: error.message || error })));
         }
         return () => {
             controller.abort();
@@ -346,11 +363,11 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         } catch (error) {
             if (!current()) return;
             console.warn('widget list read failed', error);
-            showFallback(record, `The widget list could not be read. ${errorWords(error).text}`, 'danger', true);
+            showFallback(record, () => fmt('The widget list could not be read. {error}', { error: errorWords(error).text }), 'danger', true);
             return;
         }
         if (!current()) return;
-        if (!tab) { showFallback(record, 'This skill is off.'); return; }
+        if (!tab) { showFallback(record, () => tx('This skill is off.')); return; }
         record.tab = tab;
         record.widgetSignature = chatWidgetSignature(tab);
         if (tab.render?.kind === 'declarative') {
@@ -379,7 +396,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             else record.mounted = { dispose };
             return;
         }
-        if (!['module', 'iframe'].includes(tab.render?.kind)) { showFallback(record, 'This widget cannot be shown in a message.'); return; }
+        if (!['module', 'iframe'].includes(tab.render?.kind)) { showFallback(record, () => tx('This widget cannot be shown in a message.')); return; }
         record.framedKind = 'widget';
         showFace(record);
         observeBubble(record.bubble);
@@ -404,7 +421,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             showFace(record);
             observeBubble(record.bubble);
         } else {
-            showFallback(record, 'This card cannot be shown here.');
+            showFallback(record, () => tx('This card cannot be shown here.'));
         }
     }
 
@@ -418,7 +435,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         record.fallback = fallback;
         write(() => {
             record.heading.textContent = title;
-            record.node.setAttribute('aria-label', title || 'Card');
+            record.node.setAttribute('aria-label', title || tx('Card'));
             record.bubble.dataset.rowWords = fallback;
         });
     }
@@ -460,18 +477,15 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             if (!finishRead() || (quiet && record.data)) return;
             if (error?.status === 404) {
                 disposeBody(record);
-                showFallback(record, 'This card is no longer available.');
+                showFallback(record, () => tx('This card is no longer available.'));
             } else if (record.data?.kind === 'components' && record.mounted) {
                 // A failed read did not replace the declaration. Its drafts stay until a new body arrives.
-                write(() => {
-                    setStatus(record, `The card could not be loaded. ${errorWords(error).text}`, 'danger');
-                    record.status.insertAdjacentHTML('beforeend', ` ${button('Retry', 'data-card-retry')}`);
-                });
+                write(() => setStatus(record, () => fmt('The card could not be loaded. {error}', { error: errorWords(error).text }), 'danger', true));
             }
             // The shared failure words (U131); the raw text is the log's.
             else {
                 console.warn('card read failed', error);
-                showFallback(record, `The card could not be loaded. ${errorWords(error).text}`, 'danger', true);
+                showFallback(record, () => fmt('The card could not be loaded. {error}', { error: errorWords(error).text }), 'danger', true);
             }
         });
     }
@@ -483,11 +497,11 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             bodies.delete(record.id);
             widgetTabs = null;
             if (record.data?.kind === 'components' && record.mounted) {
-                write(() => setStatus(record, 'Loading the card…'));
+                write(() => setStatus(record, loading));
             } else {
                 record.data = null;
                 disposeBody(record);
-                showFallback(record, 'Loading the card…');
+                showFallback(record, loading);
             }
             load(record, record.revision);
         } else if (target.hasAttribute('data-card-open')) {
@@ -520,12 +534,12 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         node.className = 'chat-card';
         node.dataset.cardId = id;
         node.dataset.cardKind = String(card.kind || '');
-        node.setAttribute('aria-label', title || 'Card');
+        node.setAttribute('aria-label', title || tx('Card'));
         node.innerHTML = `<div class="chat-card-title" role="heading" aria-level="3">${escapeHtml(title)}</div>
             <div class="chat-card-body" data-card-body><p class="chat-card-fallback">${escapeHtml(fallback)}</p></div>
-            <div class="chat-card-status ui-status" data-tone="muted" role="status" aria-live="polite">Loading the card…</div>
-            <button type="button" class="btn btn-ghost btn-sm chat-card-expand" aria-expanded="false" hidden>Expand</button>
-            <div class="chat-card-foot"><span class="chat-card-made">Ouroboros made this</span><span class="chat-card-actions" data-card-actions></span></div>`;
+            <div class="chat-card-status ui-status" data-tone="muted" role="status" aria-live="polite"><span data-card-status-words>${escapeHtml(loading())}</span></div>
+            <button type="button" class="btn btn-ghost btn-sm chat-card-expand" aria-expanded="false" hidden>${escapeHtml(tx('Expand'))}</button>
+            <div class="chat-card-foot"><span class="chat-card-made">${escapeHtml(tx('Ouroboros made this'))}</span><span class="chat-card-actions" data-card-actions></span></div>`;
         const bubble = frameNode(msg, node);
         bubble.classList.add('chat-card-bubble');
         bubble.dataset.cardId = id;
@@ -535,9 +549,10 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         if (prior) release(prior.bubble);
         const record = {
             id, title, fallback, node, bubble, revision: Number(card.revision) || 0, heading: node.querySelector('.chat-card-title'),
-            body: node.querySelector('[data-card-body]'), status: node.querySelector('.chat-card-status'),
+            body: node.querySelector('[data-card-body]'), status: node.querySelector('.chat-card-status'), statusWords: node.querySelector('[data-card-status-words]'),
             toggle: node.querySelector('.chat-card-expand'), actions: node.querySelector('[data-card-actions]'),
             data: null, mounted: null, framed: null, framedKind: '', fit: null, tab: null, draw: 0,
+            statusText: loading, pinFailure: null,
         };
         node.addEventListener('click', (event) => onClick(record, event));
         records.set(id, record);
@@ -592,6 +607,30 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         }), () => {});
     }
 
+    // Another interface language: a mounted card says its host words again in place. Its frame and the
+    // widget's own state are untouched, and a resay reports no missing entry.
+    const resay = () => write(() => withPassiveLookups(() => {
+        let changed = false;
+        for (const record of records.values()) {
+            const { node, toggle } = record;
+            for (const [selector, english] of [['.chat-card-made', 'Ouroboros made this'], ['[data-card-open]', 'Open'],
+                ['[data-card-retry]', 'Retry'], ['[data-card-kept]', 'Kept on Widgets'], ['[data-card-pin]', 'Keep on Widgets'],
+                ['[data-card-unpin]', node.querySelector('[data-card-undo]') ? 'Undo' : 'Remove'],
+                ['[data-card-make-skill]', 'Make it a skill'], ['[data-card-close]', 'Close']]) {
+                changed = say(node.querySelector(selector), tx(english)) || changed;
+            }
+            changed = say(toggle, tx(toggle.getAttribute('aria-expanded') === 'true' ? 'Collapse' : 'Expand')) || changed;
+            const line = words(record.statusText);
+            changed = say(record.statusWords, line && record.status.querySelector('[data-card-retry]') ? `${line} ` : line) || changed;
+            if (record.pinFailure) changed = say(node.querySelector('[data-card-pin-error]'), keepFailure(record.pinFailure)) || changed;
+            const label = record.title || tx('Card');
+            if (node.getAttribute('aria-label') !== label) { node.setAttribute('aria-label', label); changed = true; }
+        }
+        return changed;
+    }));
+    const languageWindow = typeof globalThis.window?.addEventListener === 'function' ? globalThis.window : null;
+    languageWindow?.addEventListener('ouro:language-changed', resay);
+
     /** The socket opened again: a change missed meanwhile is read now (a card drawn already stays as it is). */
     function reconnect() {
         for (const record of records.values()) {
@@ -628,6 +667,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
             restRaf = 0;
             pendingNear.clear();
             unbindScrollRoot();
+            languageWindow?.removeEventListener('ouro:language-changed', resay);
             for (const record of records.values()) releaseRecord(record);
             observer?.disconnect();
             messageHandlers.clear();

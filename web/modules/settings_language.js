@@ -373,8 +373,12 @@ export function bindLanguageSettings(page, {
         if (!payload || payload.english || busy) return;
         busy = true;
         try {
-            await client.regenerateI18n({ language: payload.language });
-            toast('Generated translations dropped; your own and imported ones stay. Rebuilding.', 'success');
+            const result = await client.regenerateI18n({ language: payload.language });
+            if (result?.host_templates_not_requeued > 0) {
+                toast('Rebuilding translations. Some interface text could not be queued and may stay in English.', 'warning');
+            } else {
+                toast('Generated translations dropped; your own and imported ones stay. Rebuilding.', 'success');
+            }
             await reload();
         } catch {
             toast('Regeneration could not be started.', 'error');

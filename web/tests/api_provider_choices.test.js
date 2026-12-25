@@ -27,7 +27,7 @@ test('a provider is offered only while its credential is stored, in one owner-fa
         OPENAI_COMPATIBLE_BASE_URL: 'http://localhost:11434/v1',
         GIGACHAT_USER: 'owner', GIGACHAT_PASSWORD: '***set***',
         CLOUDRU_FOUNDATION_MODELS_API_KEY: '***set***', MINIMAX_API_KEY: 'mm',
-        DEEPSEEK_API_KEY: 'ds', ZAI_API_KEY: 'zai',
+        DEEPSEEK_API_KEY: 'ds', ZAI_API_KEY: 'zai', AIMLAPI_API_KEY: '***set***',
         ANTHROPIC_API_KEY: 'sk-ant', OPENAI_API_KEY: 'sk',
         OPENROUTER_API_KEY: 'sk-or',
     });
@@ -130,6 +130,18 @@ test('the model field holds the model alone; the editor composes the provider pr
     // An agent session is a harness and a model, with no provider at all.
     assert.deepEqual(routeModelFields({ kind: 'agent_session', target_id: 'cursor=gpt-5.6-sol' }),
         { harness: 'cursor', model: 'gpt-5.6-sol', subscription: false, provider: '', providerLabel: '' });
+});
+
+test('every offered provider is a route head the editor reads back, never an opaque OpenRouter id', () => {
+    for (const id of API_PROVIDER_ORDER) {
+        const fields = routeModelFields(api(`${id}::vendor/model-x`));
+        assert.equal(fields.provider, id, id);
+        assert.equal(fields.model, 'vendor/model-x', id);
+        assert.equal(routeTargetFromModel(api(`${id}::vendor/model-x`), 'vendor/model-y'),
+            id === 'openrouter' ? 'vendor/model-y' : `${id}::vendor/model-y`, id);
+    }
+    // An AI/ML API-only setup's proposed defaults keep their own source.
+    assert.equal(routeModelFields(api('aimlapi::anthropic/claude-sonnet-5.5')).provider, 'aimlapi');
 });
 
 test('composing the target restores every spelling the backend routes on', () => {

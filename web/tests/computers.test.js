@@ -11,10 +11,11 @@ import {
 } from '../modules/computers.js';
 import {
     APPLIES_NOW, changeWords, createRemoteSessions as mountRemoteSessions, endWords, failedPressWords, fileSizeWords, hhmm, outageWords, panicLines,
-    pressWords, sessionLine, sessionRows, sizeWords, stillToComeWords,
+    pressWords, sentWords, sessionLine, sessionRows, sizeWords, startedByWords, stillToComeWords,
 } from '../modules/remote_sessions.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
+import { defaultChoices } from '../modules/settings_computers.js';
 
 // The host's whole listing (gateway/engine_connections.py _listing): every member, its stop ledger read. The scenes
 // below give only what they are about; `raw` answers (a failed or malformed listing) go through as they are.
@@ -59,6 +60,15 @@ test('an agent\'s Engine offers its own choice, and the map changes one agent', 
     assert.deepEqual(withAgentComputer({ a: 'vps' }, 'a', ''), { a: '' }, 'a draft distinguishes clearing from no edit');
 });
 
+test('the explicit local default from Settings readback selects This computer just like the legacy blank', () => {
+    const key = computersModule.NEW_SESSIONS_KEY;
+    assert.equal(defaultChoices({ [key]: 'studio' }).saved, 'studio');
+    for (const value of ['', LOCAL]) {
+        const { saved, choices } = defaultChoices({ [key]: value });
+        assert.deepEqual(choices.find((choice) => choice.value === saved), { value: LOCAL, label: THIS_COMPUTER });
+    }
+});
+
 const SESSION = { invocation_id: 'inv-1', run_id: 'run-9', computer: 'vps', policy: 'stop', finish_until: null, period_sec: 900,
     ends_at: at(18, 53), boundary: 'cgroup', change: null, confirmed: true, ended: '', unreachable_since: null, engine_not_running: false, stop_owed: false,
     started_by: 'install-a1', started_here: true, state: 'running', returned: null,
@@ -68,19 +78,19 @@ const SESSION = { invocation_id: 'inv-1', run_id: 'run-9', computer: 'vps', poli
 test('a session\'s words are conditional: no later than, not confirmed yet, the engine\'s own promise', () => {
     assert.equal(hhmm(at(18, 53)), '18:53');
     assert.equal(hhmm(null), '');
-    assert.equal(endWords(SESSION, 'build-box'), 'permission ends at 18:53; if the build-box engine is running, it stops this work');
+    assert.equal(endWords(SESSION, 'build-box'), 'Permission ends at 18:53; if the build-box engine is running, it stops this work');
     assert.equal(endWords({ ...SESSION, confirmed: false, ends_at: null }, 'build-box'), 'its end is not confirmed yet');
     assert.equal(endWords({ ...SESSION, engine_not_running: true }, 'build-box'),
         'engine not running on build-box — work there may continue, not confirmed');
     assert.equal(sessionLine(SESSION, 'build-box'), null, 'a session that answers needs no line');
     assert.deepEqual(sessionLine({ ...SESSION, stop_owed: true }, 'build-box'),
-        { chip: 'Stop asked, not confirmed', check: true, text: 'permission ends at 18:53; if the build-box engine is running, it stops this work' });
-    assert.match(sessionLine({ ...SESSION, unreachable_since: at(18, 38) }, 'build-box').text, /^No answer since 18:38 · permission ends at 18:53/);
+        { chip: 'Stop asked, not confirmed', check: true, text: 'Permission ends at 18:53; if the build-box engine is running, it stops this work' });
+    assert.match(sessionLine({ ...SESSION, unreachable_since: at(18, 38) }, 'build-box').text, /^No answer since 18:38 · Permission ends at 18:53/);
     assert.equal(sessionLine({ ...SESSION, ended: 'expired', stop_owed: true }, 'build-box'), null, 'an ended session claims nothing more');
     const rows = sessionRows(SESSION, { computers: computersOf(STATE), nowMs: at(18, 40) * 1000 });
     assert.deepEqual(rows.map(([label]) => label),
         ['Runs on', 'If MacBook Pro goes silent', 'Sent', 'Still to come', 'Started by', 'Files']);
-    assert.equal(rows[2][1], 'A copy of the project folder (2,318 files, 41 MB), the task&#39;s instructions with the memory '
+    assert.equal(rows[2][1], '2,318 files (41 MB), the task&#39;s instructions with the memory '
         + 'they carry (12 KB) · 18:32');
     assert.equal(rows[3][1], 'Its changed files and outputs, when it ends; 1 file still on build-box (below)');
     assert.match(rows[4][1], /Ouroboros on MacBook Pro · 18:32/);
@@ -89,6 +99,11 @@ test('a session\'s words are conditional: no later than, not confirmed yet, the 
     assert.match(rows[1][1], /aria-checked="true" data-remote-policy="stop">Stop after 15 min</);
     assert.match(rows[1][1], /data-remote-policy="finish_until" data-until="\d+">Finish on its own until 21:00</);
     assert.ok(rows[1][1].includes(APPLIES_NOW));
+    const policyNote = (extra) => sessionRows({ ...SESSION, ...extra }, { computers: computersOf(STATE) })[1][1]
+        .match(/<span class="remote-session-note">([^<]*)<\/span>/)[1];
+    assert.equal(policyNote({ confirmed: false }), `${APPLIES_NOW} Its end is not confirmed yet.`);
+    assert.equal(policyNote({ engine_not_running: true }),
+        `${APPLIES_NOW} Engine not running on build-box — work there may continue, not confirmed.`);
     assert.match(rows[5][1], /build\.log<\/span> · 48 KB · too large/);
     assert.match(rows[5][1], /data-remote-release="inv-1">Let them go</);
     const elsewhere = sessionRows({ ...SESSION, started_here: false, started_by: 'f3c9a1b27d', files_waiting: [],
@@ -99,6 +114,54 @@ test('a session\'s words are conditional: no later than, not confirmed yet, the 
     assert.deepEqual(sessionRows({ ...SESSION, ended: 'expired', files_waiting: [] }).map(([label]) => label),
         ['Runs on', 'Sent', 'Still to come', 'Started by'],
         'an ended session offers no choice for its silence');
+});
+
+test('remote session clauses translate before inserting literal machine labels, times and engine codes', async (t) => {
+    const { applyPayload, currentPayload, pendingMisses, setMissTransport } = await import('../modules/i18n.js');
+    const previous = currentPayload();
+    setMissTransport(async () => null);
+    t.after(() => { applyPayload(previous); setMissTransport(null); });
+    applyPayload({ language: 'fr', entries: {
+        'Permission ends at {time}; if the {where} engine is running, it stops this work': { text: 'Fin {time}; arrêt sur {where}' },
+        'stops no later than {time}': { text: 'au plus tard {time}' },
+        'its engine did not accept the renewal ({code}); {deadline}': { text: 'Refus {code}; {deadline}' },
+        'its deadline there is in a state this computer does not know ({state})': { text: 'État inconnu ({state})' },
+        'ended there ({code})': { text: 'Terminé ({code})' },
+        '{count} files': { text: '{count} fichiers' },
+        '{count} attached input': { text: '{count} pièce jointe' },
+        '{size} MB': { text: '{size} Mo' }, '{size} KB': { text: '{size} Ko' },
+        "{files} ({bytes}), the task's instructions with the memory they carry ({instructions}) and {inputs}":
+            { text: '{inputs} ; instructions ({instructions}) ; {files} ({bytes})' },
+        'size unknown': { text: 'taille inconnue' },
+        'another Ouroboros ({starter})': { text: 'autre Ouroboros ({starter})' },
+        '{where} unreachable since {since} · {status}': { text: 'Depuis {since}, {where} : {status}' },
+        'when it stops {what} is not confirmed yet': { text: 'fin inconnue pour {what}' },
+        'this work': { text: 'ce travail' },
+        '{n} sessions on {where}: stop asked, not confirmed': { text: '{where} : arrêt demandé pour {n} sessions' },
+        'the last stops no later than {last}': { text: 'dernier arrêt avant {last}' },
+        'Its list of changed files never came back, and you let its files go': { text: 'Liste absente, fichiers abandonnés' },
+        'File return not confirmed yet; {waiting}': { text: 'Retour incertain : {waiting}' },
+        '{files} still on {where} (below)': { text: 'sur {where} : {files}' },
+        'files this computer cannot name': { text: 'des fichiers inconnus' },
+    } });
+    const where = 'build<literal>&box';
+    const code = 'engine<literal>&code';
+    const session = { ...SESSION, computer: where, refused_code: code };
+    const facts = (extra) => sessionRows({ ...session, ...extra })[0][1];
+    assert.equal(endWords(session, where), `Fin 18:53; arrêt sur ${where}`);
+    assert.match(facts(), /Refus engine&lt;literal&gt;&amp;code; au plus tard 18:53:00$/);
+    assert.match(facts({ deadline_state: 'unknown', deadline_word: code }), /État inconnu \(engine&lt;literal&gt;&amp;code\)$/);
+    assert.match(facts({ ended: code }), /Terminé \(engine&lt;literal&gt;&amp;code\)$/);
+    assert.equal(sentWords({ ...SESSION.sent, inputs: 1 }), '1 pièce jointe ; instructions (12 Ko) ; 2,318 fichiers (41 Mo) · 18:32');
+    assert.equal(fileSizeWords(null), 'taille inconnue');
+    assert.equal(startedByWords({ started_here: false, started_by: '<raw>&id' }), 'autre Ouroboros (<raw>&id)');
+    assert.equal(outageWords({ ...session, confirmed: false, unreachable_since: at(18, 38) }, where),
+        `Depuis 18:38, ${where} : fin inconnue pour ce travail`);
+    assert.deepEqual(panicLines([{ computer: where, unconfirmed: 2, latest_end: at(18, 53) }]),
+        [`${where} : arrêt demandé pour 2 sessions; dernier arrêt avant 18:53:00`]);
+    assert.equal(stillToComeWords({ deliveryOnly: true, returned: { state: 'unlisted', outcome: 'released' } }), 'Liste absente, fichiers abandonnés');
+    assert.equal(stillToComeWords({ ...session, returned: undefined }, [{ path: '' }]), `Retour incertain : sur ${where} : des fichiers inconnus`);
+    assert.ok(!pendingMisses().some(key => key.includes('<literal>') || key.includes('18:53')));
 });
 
 test('a deadline the engine is enforcing, one that ended the run, one that came before it began, and a state it never named', () => {
@@ -142,7 +205,7 @@ test('round 4: a start its engine accepted nothing for, a normal end with a rema
         /its engine did not accept the renewal \(run_deadline_frozen\); stops no later than \d\d:\d\d:\d\d$/);
     const line = sessionLine(refused, 'build-box');
     assert.equal(line.chip, 'Unconfirmed');
-    assert.match(line.text, /^Renewal not accepted there \(run_deadline_frozen\) · permission ends at \d\d:\d\d; if the build-box engine is running, it stops this work$/);
+    assert.match(line.text, /^Renewal not accepted there \(run_deadline_frozen\) · Permission ends at \d\d:\d\d; if the build-box engine is running, it stops this work$/);
     assert.equal(sessionLine({ ...refused, stop_owed: true }, 'build-box').chip, 'Stop asked, not confirmed', 'an owed stop says itself first');
 });
 
@@ -252,10 +315,10 @@ test('a group promises what each of its sessions does; a weaker or unsaid bounda
     assert.equal(outageWords([silent, { ...other, boundary: '' }], 'build-box'),
         'build-box unreachable since 18:38 · when it stops these 2 sessions is not confirmed yet', 'nor with an unsaid boundary');
     assert.equal(outageWords([silent, { ...other, stop_requested: true }], 'build-box', at(18, 42) * 1000).includes('stop not confirmed'), true);
-    assert.equal(endWords({ ...SESSION, boundary: 'marker' }, 'build-box'), 'permission ends at 18:53; the build-box engine then '
+    assert.equal(endWords({ ...SESSION, boundary: 'marker' }, 'build-box'), 'Permission ends at 18:53; the build-box engine then '
         + 'stops only its marked processes, and work started through other services may go on');
     assert.equal(endWords({ ...SESSION, boundary: '' }, 'build-box'),
-        'permission ends at 18:53; whether the build-box engine then stops all of this work is not confirmed');
+        'Permission ends at 18:53; whether the build-box engine then stops all of this work is not confirmed');
     assert.match(sessionRows({ ...SESSION, boundary: '' })[0][1], /its deadline there is 18:53:00; whether all of it stops then is not confirmed$/);
     assert.deepEqual(panicLines([{ computer: 'vps', unconfirmed: 2, finishing: 0, latest_end: null, ends_unknown: 1 }], () => 'build-box'),
         ['2 sessions on build-box: stop asked, not confirmed; when the last stops is not confirmed yet']);
@@ -267,7 +330,7 @@ test('a group promises what each of its sessions does; a weaker or unsaid bounda
 test('a Stop asked is an intent: said as asked and not confirmed, and the choice of its silence is gone', () => {
     const asked = { ...SESSION, stop_requested: true };
     assert.deepEqual(sessionLine(asked, 'build-box'), { chip: 'Stop asked, not confirmed', check: true,
-        text: 'permission ends at 18:53; if the build-box engine is running, it stops this work' });
+        text: 'Permission ends at 18:53; if the build-box engine is running, it stops this work' });
     const row = sessionRows(asked, { computers: computersOf(STATE) })[1][1];
     assert.match(row, /data-remote-policy="finish_until" data-until="\d+" disabled>/);
     assert.match(row, /aria-live="polite">Its Stop was asked: nothing lengthens it any more\.</);
@@ -339,6 +402,21 @@ test('a folder its collector could not list in full is said as that folder, neve
         'Its changed files and outputs, when it ends; 1 file and 2 folders not listed in full still on build-box (below)');
     assert.equal(stillToComeWords({ ...SESSION, ended: 'completed' }, files.slice(0, 1), 'build-box'),
         '1 folder not listed in full still on build-box (below)');
+});
+
+test('a copy whose list of changed files never came back says how its return ended, never a count or a time', () => {
+    const released = { state: 'unlisted', outcome: 'released', changed_files: null, evidence_files: null, ignored: 0, at: null };
+    const ended = { ...SESSION, ended: 'completed', state: 'terminal', files_waiting: [] };
+    assert.equal(stillToComeWords({ ...ended, returned: released }, [], 'build-box'),
+        'Nothing; its list of changed files never came back, and you let its files go');
+    assert.equal(stillToComeWords({ ...ended, returned: { ...released, outcome: 'unavailable' } }, [], 'build-box'),
+        'Nothing; its list of changed files never came back, and build-box no longer held it, so its files could not be fetched');
+    assert.equal(stillToComeWords({ ...ended, returned: { ...released, outcome: 'ended' } }, [], 'build-box'),
+        'Nothing; its run ended without success and made no list of changed files', 'a failed or cancelled run: no wait');
+    const rows = sessionRows({ computer: 'vps', returned: released, deliveryOnly: true }, { computers: computersOf(STATE) });
+    assert.equal(rows[1][0], 'Returned');
+    assert.equal(rows[1][1], 'Its list of changed files never came back, and you let its files go');
+    assert.doesNotMatch(rows[1][1], /came back at|time unknown|0 changed|its changes/, 'no delivery is said');
 });
 
 test('two sessions on one card keep their own facts; each row names the computer its recorded run names; history stays', async (t) => {
@@ -473,6 +551,147 @@ test('a press says Applying… while it waits, then its own outcome; no answer a
         await settle();
         assert.equal(result(), 'Not applied: its stop was asked');
     } finally { remote.destroy(); }
+});
+
+test('a held remote permission press cannot acquire a new cutoff or invocation', async (t) => {
+    const env = setup(t);
+    const { page } = roomPage(env);
+    const record = cardWithRuns(page, ['run-9']);
+    const win = env.window;
+    let now = at(19, 0) * 1000 - 1000;
+    t.mock.method(Date, 'now', () => now);
+    let session = { ...SESSION, files_waiting: [] };
+    const calls = [];
+    const api = { engineConnections: async () => ({ sessions: [session] }),
+        remoteSessionPermission: async (id, body) => { calls.push([id, body]); return {}; } };
+    const remote = createRemoteSessions({ page, records: new Map([['card', record]]), latest: () => STATE, api, win });
+    t.after(() => remote.destroy());
+    const finish = () => record.root.querySelector('[data-remote-policy="finish_until"]');
+    const pointer = type => page.fire(type, { target: finish(), button: 0, pointerId: 7, pointerType: 'touch', isPrimary: true });
+    const click = (detail = 1) => page.fire('click', { target: finish(), detail, pointerId: 7 });
+    const release = async () => { await pointer('pointerup'); await click(); };
+    const reword = () => win.dispatchEvent({ type: 'ouro:language-changed' });
+
+    remote.update(); await settle();
+    const first = finish();
+    first.focus();
+    assert.equal(Number(first.dataset.until), at(21, 0));
+    await pointer('pointerdown');
+    now += 2000;  // same button, but the next whole half hour is now 21:30
+    reword();
+    assert.equal(finish(), first);
+    assert.equal(env.document.activeElement, first);
+    assert.equal(first.disabled, false);
+    assert.equal(Number(first.dataset.until), at(21, 30));
+    await release();
+    assert.deepEqual(calls, [], 'the old gesture must not authorize the later offer');
+
+    await pointer('pointerdown');
+    reword();  // a repaint with the same offer preserves native activation
+    await release(); await settle();
+    assert.deepEqual(calls, [['inv-1', { policy: 'finish_until', finish_until: at(21, 30) }]]);
+    calls.length = 0;
+
+    await pointer('pointerdown');
+    session = { ...session, invocation_id: 'inv-2' };  // the next read binds the same run ID to a new session
+    now += 2001;
+    remote.update(); await settle();
+    assert.notEqual(finish(), first);
+    assert.equal(finish().closest('[data-remote-invocation]').dataset.remoteInvocation, 'inv-2');
+    await release();
+    assert.deepEqual(calls, [], 'an adjusted late click must not authorize the replacement session');
+
+    // Space has separate down and up, while assistive activation need not have a pointer event at all.
+    await page.fire('keydown', { target: finish(), key: ' ' });
+    now = at(19, 30) * 1000 + 1000;
+    reword();
+    await click(0);
+    assert.deepEqual(calls, [], 'a held Space must not authorize a different cutoff either');
+    await click(0);
+    assert.deepEqual(calls, [['inv-2', { policy: 'finish_until', finish_until: at(22, 0) }]]);
+    await settle();
+});
+
+test('remote repaint keeps mounted controls and holds one release from confirmation through readback', async (t) => {
+    const { applyPayload, currentPayload, pendingMisses } = await import('../modules/i18n.js');
+    const previous = currentPayload();
+    const env = setup(t);
+    const { page, note } = roomPage(env);
+    const record = cardWithRuns(page, ['run-9']);
+    const records = new Map([['card', record]]);
+    const silent = { ...SESSION, unreachable_since: at(18, 38) };
+    let reads = 0, asks = 0, confirm, completeRelease, completeRead;
+    const releases = [];
+    const api = {
+        engineConnections: () => ++reads === 1 ? Promise.resolve({ sessions: [silent] })
+            : new Promise(resolve => { completeRead = resolve; }),
+        remoteSessionReleaseCopy: (id) => { releases.push(id); return new Promise(resolve => { completeRelease = resolve; }); },
+    };
+    const win = env.window;
+    const remote = createRemoteSessions({ page, records, latest: () => STATE, api, win,
+        ask: () => { asks += 1; return new Promise(resolve => { confirm = resolve; }); } });
+    const policy = () => record.root.querySelector('[data-remote-policy="finish_until"]');
+    const release = () => record.root.querySelector('[data-remote-release]');
+    const check = () => note.querySelector('[data-remote-check]');
+    const clickRelease = () => page.fire('click', { target: release() });
+    const reword = (payload) => {
+        // Exercise the event handler without the unrelated document-wide overlay.
+        delete globalThis.document;
+        try { applyPayload(payload); } finally { globalThis.document = env.document; }
+        win.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+    try {
+        remote.update(); await settle();
+        const [firstPolicy, firstRelease, firstCheck] = [policy(), release(), check()];
+        firstRelease.focus();
+        reword({ language: 'fr', entries: {
+            'Let them go': { text: 'Supprimer la copie' }, 'Check': { text: 'Vérifier' },
+            'Finish on its own until {time}': { text: 'Laisser finir avant {time}' },
+        } });
+        assert.equal(pendingMisses().length, 0, 'saying the existing view again is passive');
+        assert.equal(env.document.activeElement, firstRelease);
+        assert.equal(policy(), firstPolicy);
+        assert.equal(check(), firstCheck);
+        assert.equal(release(), firstRelease);
+        assert.equal(firstRelease.textContent, 'Supprimer la copie');
+        assert.match(firstPolicy.textContent, /^Laisser finir avant /);
+        assert.equal(firstCheck.textContent, 'Vérifier');
+        assert.equal(reads, 1, 'a dictionary change only repaints');
+        await clickRelease();
+        remote.update();
+        assert.equal(release().disabled, true);
+        await clickRelease();
+        assert.equal(asks, 1);
+        confirm(false);
+        await settle();
+        assert.equal(release(), firstRelease);
+        assert.equal(release().disabled, false, 'cancelling settles the action without sending');
+        assert.deepEqual(releases, []);
+
+        await clickRelease();
+        confirm(true);
+        await settle();
+        const remounted = cardWithRuns(page, ['run-9']);
+        records.set('second', remounted);
+        remote.update();
+        const secondRelease = remounted.root.querySelector('[data-remote-release]');
+        assert.ok(secondRelease && secondRelease !== firstRelease);
+        assert.equal(secondRelease.disabled, true);
+        await page.fire('click', { target: secondRelease });
+        completeRelease({ released: 1 });
+        await settle();
+        assert.equal(reads, 2);
+        assert.equal(secondRelease.disabled, true, 'keep the hold until current custody is read');
+        assert.deepEqual(releases, ['inv-1']);
+        completeRead({ sessions: [{ ...silent, files_waiting: [] }] });
+        await settle();
+        assert.equal(release(), null);
+        assert.equal(remounted.root.querySelector('[data-remote-release]'), null);
+    } finally {
+        remote.destroy();
+        reword(previous);
+    }
+    assert.equal(win.events.get('ouro:language-changed').length, 0);
 });
 
 test('this page\'s Panic is said at once, never behind a read a lost connection holds', async (t) => {
@@ -871,6 +1090,49 @@ test('a visible run on a computer removed during its stop is still asked by id u
         assert.doesNotMatch(record.root.textContent, /Stop asked, not confirmed/, 'the card no longer says a stop is pending');
         assert.match(record.root.textContent, /cancelled there/);
     } finally { Date.now = now; remote.destroy(); }
+});
+
+test('a copy whose list never came back settles once its files are let go: its last receipt is said and its run no longer asked', async (t) => {
+    const env = setup(t);
+    const ticks = [];
+    const realSet = globalThis.setInterval, realClear = globalThis.clearInterval;
+    globalThis.setInterval = (fn, ms) => { if (ms === 30_000) ticks.push(fn); return ticks.length; };
+    globalThis.clearInterval = () => {};
+    t.after(() => { globalThis.setInterval = realSet; globalThis.clearInterval = realClear; });
+    const { page } = roomPage(env);
+    const record = cardWithRuns(page, ['run-9']);
+    const asked = [];
+    let letGo = false;
+    const ended = { ...SESSION, state: 'terminal', ended: 'completed',
+        files_waiting: [{ path: './', bytes: null, reason: 'its listing did not come home' }] };
+    const receipt = { state: 'unlisted', outcome: 'released', changed_files: null, evidence_files: null, ignored: 0, at: null };
+    // The host's bulk listing leaves out a terminal run with nothing waiting; only a read by id answers it.
+    const api = { engineConnections: async ({ runs = [] } = {}) => {
+        asked.push([...runs]);
+        const byId = runs.includes('run-9');
+        return { sessions: byId ? [letGo ? { ...ended, files_waiting: [] } : ended] : [],
+            places: byId ? [{ run_id: 'run-9', computer: 'vps', invocation_id: 'inv-1', returned: letGo ? receipt : null }] : [] };
+    } };
+    const remote = createRemoteSessions({ page, records: new Map([['card', record]]), latest: () => STATE, api, win: null });
+    try {
+        remote.update();
+        await settle();
+        const facts = () => record.root.querySelector('.remote-session-facts');
+        assert.match(facts().textContent, /1 folder not listed in full still on build-box/);
+        assert.ok(facts().querySelector('[data-remote-release]'), 'what waits there can be let go');
+        letGo = true;  // the owner let them go; the sweep wrote the copy's last receipt
+        for (const tick of ticks) tick();
+        await settle();
+        assert.ok(asked.at(-1).includes('run-9'), 'asked by id while something of it waited');
+        assert.match(facts().textContent, /Nothing; its list of changed files never came back, and you let its files go/);
+        assert.equal(facts().querySelector('[data-remote-release]'), null, 'nothing is left to let go');
+        const reads = asked.length;
+        for (const tick of ticks) tick();
+        await settle();
+        assert.equal(asked.length, reads + 1, 'the page keeps its one half-minute read');
+        assert.ok(!asked.at(-1).includes('run-9'), 'a run its last receipt settled is no longer asked by id');
+        assert.match(facts().textContent, /you let its files go/, 'and its card keeps that receipt');
+    } finally { remote.destroy(); }
 });
 
 test('a page that has read nothing reads at its first room, with no computer saved and no card waiting', async (t) => {

@@ -9,23 +9,211 @@ sources there until canonical copies have been verified.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import logging
+import os
 import shutil
+import stat
 import uuid
 from pathlib import Path
 from typing import Any
 
-from ouroboros.utils import append_jsonl, utc_now_iso
+from ouroboros.utils import append_jsonl, machine_json, utc_now_iso
 
 
+log = logging.getLogger(__name__)
 DEFERRED_KIND = "history_retention_deferred"
 _EVIDENCE_GAP_KIND = "test_evidence"
 _EVIDENCE_GAP_ROWS = 20  # transient facts one result row keeps (the rest is one count); deterministic ones stay exact
 _EVIDENCE_COLLISION = "different or unreadable bytes already hold this canonical address"
+_MEMORY_EXPORT_ERROR = "The child’s memory export could not be saved."
+
+
+def build_memory_export(child_drive_root: Path, task: dict[str, Any], strict: bool = False) -> dict[str, Any]:
+    """Build an explicit export without merging child memory into the parent's.
+
+    Recovery must not treat an unreadable source as a successful empty/partial copy;
+    ordinary exports keep their existing best-effort read contract.
+    """
+    root = Path(child_drive_root)
+    memory = root / "memory"
+
+    def unreadable(exc):
+        raise exc
+
+    if strict:
+        if not stat.S_ISDIR(memory.lstat().st_mode):
+            raise NotADirectoryError(memory)
+        paths = (Path(folder) / name for folder, _, names in os.walk(memory, onerror=unreadable) for name in names)
+    else:
+        paths = memory.rglob("*") if memory.is_dir() else ()
+    files: dict[str, str] = {}
+    for path in sorted(paths):
+        if path.name.startswith("."):
+            continue
+        try:
+            if strict:
+                mode = path.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    raise OSError("linked memory file cannot be verified in this execution drive")
+                if not stat.S_ISREG(mode):
+                    continue
+            elif not path.is_file():
+                continue
+            files[path.relative_to(memory).as_posix()] = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue  # binary files were never part of this export
+        except OSError:
+            if strict:
+                raise
+    return {"schema_version": 1, "created_at": utc_now_iso(), "task_id": str(task.get("id") or ""),
+            "memory_mode": str(task.get("memory_mode") or ""), "child_drive_root": str(root), "files": files}
+
+
+def _write_recovery_memory_export(base, payload, task, *, staged=False):
+    from ouroboros.headless import _memory_export_artifact
+    from ouroboros.task_custody import fence_publication
+    from ouroboros.temp_sweep import atomic_temp_path
+    from ouroboros.utils import fsync_folder
+
+    directory = base / f"memory-export-{uuid.uuid4().hex}"
+    fence_publication()
+    directory.mkdir(exist_ok=False)
+    fence_publication()
+    staging = atomic_temp_path(directory / "memory_export.json") if staged else None
+    row = _memory_export_artifact(directory, payload, task, fsync=True, staging=staging)
+    fsync_folder(base)
+    return {**row, "immutable": True, "relpath": f"{directory.name}/memory_export.json", "status": "ready"}, staging
+
+
+def _memory_files_digest(payload):
+    # The exporter walks sorted paths; a new export timestamp is not a new source.
+    return hashlib.sha256(machine_json(payload["files"]).encode("utf-8")).hexdigest()
+
+
+def has_readable_memory_export(root, base, rows):
+    """The adopted export already has its own readable canonical address."""
+    from ouroboros.confined_files import confined_directory, lexical_relative, physical_path
+    from ouroboros.workspace_capture_result import restored_store_spellings
+
+    spellings = restored_store_spellings(root)
+    base = physical_path(spellings, base)
+    for row in rows:
+        if (row.get("kind") != "memory_export" or row.get("copy_status") or row.get("released")
+                or row.get("status") not in (None, "ready")):
+            continue
+        if address := lexical_relative(base, row.get("path"), spellings):
+            parts = address.split("/")
+            try:
+                with confined_directory(spellings[0], (*base.relative_to(spellings[0]).parts, *parts[:-1])) as held:
+                    held.open_for_read(parts[-1])[0].close()
+            except FileNotFoundError:
+                continue
+            return True
+    return False
+
+
+def recovery_memory_export(base, child, task, *, source):
+    """Publish beside previous exports, outside workspace capture generations.
+
+    The failed artifact itself holds the exact input witness for drive settlement.
+    It cannot satisfy or reopen a workspace capture obligation.
+    """
+    from ouroboros.headless import build_memory_export
+    from ouroboros.task_custody import PublicationClosed
+    from ouroboros.terminal_time import task_attempt_witness
+
+    payload, source = None, source or {}
+    try:
+        payload = build_memory_export(child, task, True)
+        row, _ = _write_recovery_memory_export(base, payload, task)
+        return row, ""
+    except PublicationClosed:
+        raise
+    except Exception:
+        log.warning("Memory export failed for %s", task["id"], exc_info=True)
+        return {"kind": "memory_export", "name": "memory_export.json", "status": "failed",
+                "errors": [_MEMORY_EXPORT_ERROR], "recovery_export_source": {
+                    "drive": str(child), "attempt": task_attempt_witness(source), "owner": source.get("execution_owner"),
+                    **({"files_sha256": _memory_files_digest(payload)} if payload is not None else {})}}, _MEMORY_EXPORT_ERROR
+
+
+def retry_recovery_memory_export(parent, child, current, spellings):
+    """Phase A, under custody and off Q: retry only this drive's own failed recovery export."""
+    from ouroboros.confined_files import physical_path
+    from ouroboros.headless import _artifact_projection, _capture_history, build_memory_export, task_artifacts_dir
+    from ouroboros.post_task_checkpoint import replica_attempt_matches
+    from ouroboros.task_custody import _Retained, fence_publication, recorded_execution_drive
+    from ouroboros.task_results import cancellation_blocks_child_result, load_task_result, write_task_result
+    from ouroboros.terminal_time import same_attempt_witness, task_attempt_witness
+    from ouroboros.utils import fsync_folder
+
+    rows = current.get("artifacts") or []
+    owed = [(row, evidence) for row in rows if isinstance(row, dict)
+            and isinstance(evidence := row.get("recovery_export_source"), dict)
+            and physical_path(spellings, evidence.get("drive")) == child]
+    if not owed:
+        return current
+    if (len(owed) != 1 or owed[0][0].get("kind") != "memory_export" or owed[0][0].get("status") != "failed"
+            or cancellation_blocks_child_result(current) or not recorded_execution_drive(current, child, spellings)):
+        raise _Retained("memory_export_source_unproven")
+    failed, evidence = owed[0]
+    task_id = current["task_id"]
+    source = load_task_result(child, task_id, strict=True) or {}
+    witness = task_attempt_witness(source)
+    owner = evidence.get("owner")
+    if (source.get("status") not in {"completed", "failed"} or not replica_attempt_matches(current, source)
+            or not same_attempt_witness(witness, evidence.get("attempt"))
+            or source.get("execution_owner") != owner
+            or (owner and current.get("execution_owner") not in (None, owner))
+            or not (any(type(value) is int for value in witness.values())
+                    or witness["started_at"] and witness["started_at"] == current.get("started_at"))):
+        raise _Retained("memory_export_source_changed")
+    try:
+        # A prepared execution drive has this directory even in empty-memory mode.
+        (child / "memory").lstat()
+    except FileNotFoundError as exc:
+        raise _Retained("memory_export_source_missing") from exc
+    staging = None
+    try:
+        task = {**current, "id": task_id}
+        payload = build_memory_export(child, task, True)
+        if (expected := evidence.get("files_sha256")) and _memory_files_digest(payload) != expected:
+            raise _Retained("memory_export_source_changed")  # the original write failed after reading different bytes
+        if source != load_task_result(child, task_id, strict=True):
+            raise _Retained("canonical_changed")  # changed while the memory was being read; don't publish it
+        base = task_artifacts_dir(parent, task_id, create=False)
+        export, staging = _write_recovery_memory_export(base, payload, task, staged=True)
+        kept = _capture_history([row for row in rows if row is not failed], {"memory_export"})
+        fields = _artifact_projection(current, {
+            "artifacts": [*kept, export], "artifact_status": current["artifact_status"],
+            "artifact_error": str(current.get("artifact_error") or "").removesuffix(" " + _MEMORY_EXPORT_ERROR),
+        })
+
+        def project(row, _incoming):
+            fence_publication()
+            if row != current or not same_attempt_witness(task_attempt_witness(current), task_attempt_witness(row)):
+                raise _Retained("canonical_changed")
+            # Only the verified row can expose these bytes. The heavy read, write and hash are done.
+            os.replace(staging, export["path"])
+            fsync_folder(staging.parent)
+            return fields
+
+        row = write_task_result(parent, task_id, current["status"], strict_existing_dict=True,
+                                _field_projector=project, _refresh_swarm_receipt=False)
+        if export not in row.get("artifacts", []):
+            raise _Retained("memory_export_pending")
+        return row
+    except OSError as exc:
+        raise _Retained("memory_export_pending") from exc  # next custody pass, not the boot/ZIP path
+    finally:
+        if staging is not None:
+            staging.unlink(missing_ok=True)
 
 
 def prepare_result_retention(parent: Path, child: Path, task_id: str,
-                             result: dict[str, Any]) -> tuple[dict, dict]:
+                             result: dict[str, Any], *, capture_targets=None) -> tuple[dict, dict]:
     """Copy deliverables, retain source custody, and leave history to maintenance."""
     from ouroboros.artifacts import promote_task_attachment_refs
     from ouroboros.headless import _copy_child_artifacts_to_parent
@@ -42,7 +230,7 @@ def prepare_result_retention(parent: Path, child: Path, task_id: str,
     promote_task_attachment_refs(parent, child, task_id, copied, state)
     if isinstance(copied.get("artifacts"), list):
         copied["artifacts"] = _copy_child_artifacts_to_parent(
-            parent, task_id, child, copied["artifacts"], promotion=state)
+            parent, task_id, child, copied["artifacts"], promotion=state, capture_targets=capture_targets)
     carry_raw_evidence(parent, child, task_id, state)
     # Logs is diagnostic only: the task-result publication owns the durable duty.
     event = {
@@ -290,13 +478,11 @@ def call_inventory_custodied(parent: Path, child: Path, task_id: str,
     Compare that cheap revision here; scanning and copying calls remains off the
     completion path. The no-live custody check owns whether GC may proceed.
     """
-    from ouroboros.task_custody import attempt_basis, fence_publication, publication_fence, task_custody_lock
+    from ouroboros.task_custody import _calls_revision, attempt_basis, fence_publication, publication_fence, task_custody_lock
     from ouroboros.task_results import write_task_result
 
-    directory = child / "observability" / "calls" / task_id
-    try:
-        revision = directory.stat().st_mtime_ns
-    except FileNotFoundError:
+    revision = _calls_revision(child, task_id)
+    if revision is None:
         return True
     promotion = current.get("child_ref_promotion") or {}
     if promotion.get("call_inventory_preserved") is True and promotion.get("call_inventory_mtime_ns") == revision:

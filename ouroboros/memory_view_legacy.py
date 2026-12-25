@@ -32,19 +32,21 @@ def indented(text: Any) -> str:
     return "\n".join(INDENT + line if line else line for line in str(text or "").split("\n"))
 
 
-def retelling_status(status, refusals, part):
+def retelling_status_runs(status, refusals, put):
     """Progress of the old retelling, including the distinct response source of each refused fold."""
     if not status or status.get("folded", 0) >= status.get("total", 0):
-        return []
-    lines = part([f"Story status: the helper retelling is folded {status['folded']} of {status['total']} blocks; "
-                  f"{status['open_records']} retold records are still open ({status['open_rows']} rows, "
-                  f"{status['open_chars']} chars; future folds use helper route {status['helper_route']})."], "story_status")
+        return
+    put(("retelling status",), lambda: [f"Story status: the helper retelling is folded {status['folded']} of {status['total']} blocks; "
+        f"{status['open_records']} retold records are still open ({status['open_rows']} rows, "
+        f"{status['open_chars']} chars; future folds use helper route {status['helper_route']})."], "story_status")
     for refusal in refusals:
-        answer = (f"its answer: read_file(root='runtime_data', path='{refusal['path']}')" if refusal.get("path")
-                  else "its answer was not retained")
-        lines += part([f"A helper could not fold: {refusal['label']}; {refusal['period']}; {refusal['kind']}; {answer}"],
-                      "refusal", [refusal])
-    return lines
+        put(("refusal", id(refusal)), lambda: [_refusal_line(refusal)], "refusal", [refusal])
+
+
+def _refusal_line(refusal):
+    answer = (f"its answer: read_file(root='runtime_data', path='{refusal['path']}')" if refusal.get("path")
+              else "its answer was not retained")
+    return f"A helper could not fold: {refusal['label']}; {refusal['period']}; {refusal['kind']}; {answer}"
 
 
 def _count(n: int, noun: str) -> str:
@@ -120,25 +122,28 @@ def room_pointer(entries: List[Dict[str, Any]]) -> str:
     return "\n".join(map(_room_line, _tellings(entries)))
 
 
-def retold_lines(retold: List[Dict[str, Any]], rooms: Any, *, part=None) -> List[str]:
+def retold_key(entry: Mapping[str, Any], *, counted: bool = False) -> tuple[str, int, str]:
+    """A legacy run's price key, shared by the story and the directory's full-view price."""
+    form = "count" if counted else "gap" if entry.get("gap") else "whole" if entry.get("text") else "address"
+    return ("legacy", id(entry), form)
+
+
+def retold_runs(retold: List[Dict[str, Any]], rooms: Any, put) -> None:
     """The retold records in story order under their headings (``HEADINGS``: a transfer's after the helper's); in a
     room the floor took, its helper retelling and its transfers are each one line where their first record stood."""
     firsts = {told[0]["id"]: told for room, entries in pointer_rooms(retold).items() if room in rooms
               for told in _tellings(entries)}
-    lines, heading = [], None
+    heading = None
     for entry in retold:
         if entry.get("gap") or str(entry["room_id"]) not in rooms:
-            line, sources = retold_record(entry), [entry]
-            form = "gap" if entry.get("gap") else "whole" if entry.get("text") else "address"
+            sources, key = [entry], retold_key(entry)
         elif entry["id"] in firsts:
-            sources, form = firsts[entry["id"]], "count"
-            line = _room_line(sources)
+            sources, key = firsts[entry["id"]], retold_key(entry, counted=True)
         else:
             continue
         moved = bool(entry.get("transfer"))
         if moved is not heading:
-            drawn = ["", HEADINGS[moved]]
-            lines += part(drawn) if part else drawn
+            put(("legacy heading", moved), lambda: ["", HEADINGS[moved]])
             heading = moved
-        lines += part([line], "legacy", sources, form) if part else [line]
-    return lines
+        form = key[2]
+        put(key, lambda: [_room_line(sources) if form == "count" else retold_record(entry)], "legacy", sources, form)

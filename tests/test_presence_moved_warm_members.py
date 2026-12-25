@@ -28,11 +28,15 @@ def test_an_already_warm_member_reads_its_roots_owner_lift_where_it_continues_an
     from ouroboros import owner_pause, task_pacing
     from ouroboros.control_actor import owner_door
     from ouroboros.loop_budget import _resolve_task_cost_ceiling
+    from ouroboros.model_wait import operation_wait_scope, task_model_wait_scope
     from ouroboros.owner_wait import consume_warm_resume
     from ouroboros.presence_carrier import lifted_record
+    from ouroboros.review_operation import ReviewOperation
+    from ouroboros.review_substrate import build_review_usage_scope
     from ouroboros.task_results import load_task_result, stamp_task_result_schema
     from ouroboros.task_store import patch_document
-    from ouroboros.usage_accounting import usage_scope
+    from ouroboros.usage_accounting import AttemptRequest, record_received_attempt, usage_scope
+    from ouroboros.usage_admission import optional_paid_dispatch_allowed
     from ouroboros.usage_origin import UsageScope
 
     tid, _built, _metadata, _meta, args, root_scope, loop = _warm_parked_turn(
@@ -74,6 +78,31 @@ def test_an_already_warm_member_reads_its_roots_owner_lift_where_it_continues_an
     assert child._cost_ceiling.state == task_pacing.COST_CEILING_DISABLED
     assert child.task_metadata == {"root_task_id": tid}
     assert members["warm-explicit"][0]._cost_ceiling == explicit
+    # Close a receipt already incurred before Pause; no new test send or mocked money gate.
+    record_received_attempt(AttemptRequest(model="earlier-call", provider="openai", drive_root=root,
+                            task_id=tid, root_task_id=tid), {}, cost_usd=0.50)
+
+    def isolated_can_use_credits(member):
+        with task_model_wait_scope(task={"id": member.task_id, "_attempt": 1}, drive_root=root,
+                                   event_queue=None, worker_slot_held=False) as author:
+            author.tool_context = member
+            review_scope = build_review_usage_scope(member, drive_root=root, surface="plan_review")
+            op = ReviewOperation(parent=author, request=SimpleNamespace(surface="plan_review"),
+                                 task_id=member.task_id, result_root=root)
+            with operation_wait_scope(op.wait), usage_scope(review_scope):
+                assert op.wait.tool_context is None
+                return optional_paid_dispatch_allowed()
+
+    with usage_scope(members["warm-child"][1]):
+        assert optional_paid_dispatch_allowed(child), "The child's scope still carries the retired $0.40 allowance"
+        assert isolated_can_use_credits(child), "An isolated reviewer inherits the ordinary child's owner lift"
+        with monkeypatch.context() as limit:
+            limit.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.50)
+            assert not optional_paid_dispatch_allowed(child), "The owner lifted only the early producer stop"
+    explicit_ctx, explicit_scope, _ = members["warm-explicit"]
+    with usage_scope(explicit_scope):
+        assert not optional_paid_dispatch_allowed(explicit_ctx), "The member's own explicit ceiling stays binding"
+        assert not isolated_can_use_credits(explicit_ctx), "An isolated reviewer cannot discard the member's own ceiling"
 
 
 @pytest.mark.parametrize("door", ["owner", "mind", "automatic"])

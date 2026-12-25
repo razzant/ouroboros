@@ -52,7 +52,7 @@ def test_remote_task_keeps_the_cards_outcome_when_fold_read_carries_its_gist(wor
 def test_form_caches_leave_the_neighbors_capture_hash_and_equality_unchanged(world):
     _messages, _cap, ctx = _request(world, "main")
     core = ctx.context_fit_plan.core
-    snap = mv.snapshot_from_json(core.memory_view_json)
+    snap = core.memory_view
     before = mv.snapshot_json(snap)
     other = dataclasses.replace(snap, chronicle_sequence=(core.memory_view_sequence or 0) + 100)
     level = mf.fit_memory_view(snap, {"margin": 0, "physical": 0, "budget": 0})

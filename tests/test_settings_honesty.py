@@ -14,43 +14,11 @@ import json
 
 
 import pytest
-from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-
-@pytest.fixture
-def isolated_settings(tmp_path, monkeypatch):
-    from ouroboros import config as cfg
-
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    settings_path = data_dir / "settings.json"
-    monkeypatch.setattr(cfg, "DATA_DIR", data_dir, raising=True)
-    monkeypatch.setattr(cfg, "SETTINGS_PATH", settings_path, raising=True)
-    cfg.reset_runtime_mode_baseline_for_tests()
-    from ouroboros import server_process
-    monkeypatch.setattr(server_process, "_applied_restart_settings", {
-        key: cfg.SETTINGS_DEFAULTS[key] for key in (
-            "OUROBOROS_SERVER_HOST", "OUROBOROS_HOST_SERVICE_PORT", "OUROBOROS_UI_DIR",
-            "OUROBOROS_SKILLS_REPO_PATH")})
-    yield settings_path
-    cfg.reset_runtime_mode_baseline_for_tests()
-
-
-def _settings_app(monkeypatch, settings_path):
-    from ouroboros.gateway import settings as settings_mod
-
-    monkeypatch.setattr(settings_mod, "apply_runtime_provider_defaults", lambda s: (s, False, []))
-    monkeypatch.setattr(settings_mod, "_start_supervisor_if_needed_for_request",
-                        lambda *_a, **_k: False)
-    monkeypatch.setattr(settings_mod, "_apply_settings_to_env", lambda *_a, **_k: None)
-    monkeypatch.setattr(settings_mod, "_apply_settings_save_side_effects", lambda *_a, **_k: None)
-    app = Starlette(routes=[
-        Route("/api/settings", endpoint=settings_mod.api_settings_post, methods=["POST"])])
-    app.state.drive_root = settings_path.parent
-    app.state.repo_dir = settings_path.parent
-    return app
+from tests._settings_http import isolated_settings as isolated_settings
+from tests._settings_http import settings_app as _settings_app
 
 
 def _save(monkeypatch, isolated_settings, payload):
@@ -263,13 +231,28 @@ def test_failed_task_start_reload_is_disclosed_loudly(monkeypatch):
     ``except: pass`` — the task then ran on the previous task's env while the
     save UI promised "applies from the next task"."""
     from ouroboros import subagent_runtime
+    from ouroboros.settings_integrity import (
+        PROJECTED_SETTINGS_ENV, SETTINGS_ENV_LOCK, env_digest, set_process_shadows, skill_environ, task_settings_scope,
+    )
+
+    region = "MINIMAX_REGION"
+    monkeypatch.delenv(subagent_runtime.SUBAGENTS_SETTING, raising=False)
+    monkeypatch.setenv(region, "global_en")
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, json.dumps({region: env_digest("global_en")}))
+    set_process_shadows({region: "CN_ZH"})
 
     def _boom():
+        with SETTINGS_ENV_LOCK:
+            set_process_shadows({})  # a later projection must not change the paired fallback capture
         raise RuntimeError("settings.json unreadable")
 
     monkeypatch.setattr(subagent_runtime, "apply_task_start_settings", _boom)
     events, emit = _live_log_collector()
-    subagent_runtime.apply_task_start_settings_or_disclose("task-9", emit)
+    previous = subagent_runtime.apply_task_start_settings_or_disclose("task-9", emit)
+    assert previous.settings[region] == previous.environ[region] == "global_en"
+    assert subagent_runtime.SUBAGENTS_SETTING not in previous.settings
+    with task_settings_scope(previous):
+        assert skill_environ()[region] == "CN_ZH"
 
     assert len(events) == 1
     event = events[0]
@@ -386,18 +369,19 @@ def test_every_default_has_one_effect_without_changing_actor_snapshot_policy():
     original_restart = {"OUROBOROS_SERVER_HOST", "OUROBOROS_HOST_SERVICE_PORT",
                         "OUROBOROS_UI_DIR", "OUROBOROS_SKILLS_REPO_PATH", "LOCAL_MODEL_SOURCE", "LOCAL_MODEL_FILENAME",
                         "LOCAL_MODEL_PORT", "LOCAL_MODEL_N_GPU_LAYERS", "LOCAL_MODEL_CONTEXT_LENGTH", "LOCAL_MODEL_CHAT_FORMAT"}
-    classes = {"now", "next_call", "next_wake", "next_task", "restart", "local_model"}
+    classes = {"now", "next_call", "next_wake", "next_task", "next_task_engine", "restart", "local_model"}
     for key in SETTINGS_DEFAULTS:
         effect = setting_effect(key)
         assert effect in classes, key
         live, later = _effect_buckets([key])
         assert bool(live) == (effect in {"now", "next_call"}), key
-        assert bool(later) == (effect in {"next_wake", "next_task"}), key
+        assert bool(later) == (effect in {"next_wake", "next_task", "next_task_engine"}), key
         assert _next_task_setting(key) == (key not in original_live | original_restart | {"OUROBOROS_RUNTIME_MODE"}), key
     assert setting_effect("UNRECOGNIZED_KEY") == "next_task"
     assert setting_effect("OUROBOROS_SAFETY_OWNER_RULES") == "next_task"
     assert setting_effect("OUROBOROS_NETWORK_PASSWORD") == "now"
     assert setting_effect("OUROBOROS_FINALIZATION_GRACE_SEC") == "now"
+    assert setting_effect("OUROBOROS_EXTRA_CA_BUNDLE") == "next_task_engine"  # new tasks, and the engine's next own start
     assert setting_effect("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS") == "now"
 
 
@@ -594,8 +578,8 @@ def test_legacy_equal_caps_are_mirrors_but_fresh_equal_inputs_survive(isolated_s
     from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, drop_projection
     from ouroboros.settings_scales import OWNER_CAP_KEY, SUBAGENT_CAP_KEY
 
-    env = {OWNER_CAP_KEY: "10", SUBAGENT_CAP_KEY: "6"}
-    isolated_settings.write_text(json.dumps({key: int(value) for key, value in env.items()}), encoding="utf-8")
+    env = {OWNER_CAP_KEY: "10", SUBAGENT_CAP_KEY: "6", "TOTAL_BUDGET": "30.0"}  # an integer budget projects as 30.0
+    isolated_settings.write_text(json.dumps({key: int(float(value)) for key, value in env.items()}), encoding="utf-8")
     for marker in ({}, {PROJECTED_SETTINGS_ENV: "{}"}):
         projected = {**env, **marker}
         config.apply_settings_to_env(config.load_settings(), environ=projected)
@@ -609,7 +593,8 @@ def test_child_with_empty_live_projection_leaves_no_stale_cap_markers(monkeypatc
     from ouroboros.settings_scales import OWNER_CAP_KEY, SUBAGENT_CAP_KEY
 
     unrelated = {"OUROBOROS_CONTEXT_MODE": "recorded-by-task"}
-    old = {**unrelated, OWNER_CAP_KEY: "old-first", SUBAGENT_CAP_KEY: "old-second", "_shadowed_cap_inputs": {OWNER_CAP_KEY: "2"}}
+    old = {**unrelated, OWNER_CAP_KEY: "old-first", SUBAGENT_CAP_KEY: "old-second", "TOTAL_BUDGET": "old-third",
+           "_shadowed_cap_inputs": {OWNER_CAP_KEY: "2", "TOTAL_BUDGET": "5"}}
     monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
     with task_settings_scope(task_settings_snapshot({}, {PROJECTED_SETTINGS_ENV: json.dumps(old)})):
         assert json.loads(runtime_environ()[PROJECTED_SETTINGS_ENV]) == unrelated
@@ -618,11 +603,13 @@ def test_child_with_empty_live_projection_leaves_no_stale_cap_markers(monkeypatc
 @pytest.mark.parametrize(("saved", "launch", "expected"), [
     (None, ("light", "light"), (("light", "environment"), ("light", "environment"))),
     (None, ("light", None), (("light", "environment"), ("full", "default"))),
-    (None, (None, None), (("full", "default"), ("full", "default"))),
+    (None, (None, None), (("light", "default"), ("full", "default"))),
+    ((None, None), (None, None), (("full", "default"), ("full", "legacy"))),
     (("full", "full"), ("light", "light"), (("full", "saved"), ("full", "saved"))),
     (("off", None), ("light", "light"), (("off", "saved"), ("off", "unknown"))),
     ((None, None), ("light", "light"), (("light", "environment"), ("full", "unknown"))),
-], ids=["forwarded-both", "forwarded-owner", "defaults", "explicit-full", "legacy-owner", "legacy-empty"])
+], ids=["forwarded-both", "forwarded-owner", "defaults", "keyless-file", "explicit-full", "legacy-owner",
+        "legacy-empty"])
 def test_settings_supervisor_rows_match_real_task_admission(isolated_settings, monkeypatch, saved, launch, expected):
     import os
 

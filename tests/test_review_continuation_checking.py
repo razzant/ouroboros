@@ -96,8 +96,11 @@ def test_a_thread_seat_moves_to_its_successor_turn_without_rematerializing(tmp_p
 
 def test_a_writable_successor_runs_in_the_held_copy_its_predecessor_left(tmp_path, monkeypatch):
     """Transport and projection together: the stopped run's copy stays, the successor's start names the SAME
-    copy, finds the earlier work there, and its own terminal releases the copy after its receipt."""
+    copy, finds the earlier work there, and its own terminal releases the copy after its receipt. The service folders
+    the first start could not make stay that copy's limitation, already said in the instructions the successor
+    inherits: the successor's receipt repeats the code its predecessor recorded and nothing is prepared again."""
     import copy as copy_module
+    import json
 
     import pytest
 
@@ -107,6 +110,7 @@ def test_a_writable_successor_runs_in_the_held_copy_its_predecessor_left(tmp_pat
     from ouroboros.observability import write_blob
     from ouroboros.review_continuation import _start_requested
     from ouroboros.review_execution import run_delegated_review_session
+    from tests._private_scratch import scratch_allocations
     from tests._review_session_route_shared import FakeGateway, _terminal_detail
     from tests.test_review_session_rights import _git, _invocation
 
@@ -125,6 +129,8 @@ def test_a_writable_successor_runs_in_the_held_copy_its_predecessor_left(tmp_pat
     monkeypatch.setenv("OUROBOROS_REVIEW_SESSION_ROUTE", "fake-review=fake-small:low")
     custody._CUSTODY.clear()
     FakeGateway.catalog_entry["accessProfilesSupported"] = ["readonly", "workspace_write", "full"]
+    monkeypatch.setitem(FakeGateway.catalog_entry, "accessControl", {"auxiliaryWritableRoots": True})
+    allocations = scratch_allocations(monkeypatch, made=False)  # the first start's service folders cannot be made
     original_init = FakeGateway.__init__
 
     def init(self, *args, **kwargs):
@@ -160,20 +166,28 @@ def test_a_writable_successor_runs_in_the_held_copy_its_predecessor_left(tmp_pat
         run_delegated_review_session(prompt="review", root=str(repo), custody_drive=drive, invocation=_invocation(
             access="workspace_write", checking_source=source, pending_invocation_checkpoint=keys.append))
     assert area.is_dir() and rc._receipt(drive, "task-1", "op-1")["status"] in ("retained", "partial")
+    gap = invocation_record(drive, keys[0])["work_order_source_request"]["service_gap"]
+    assert gap == "service_directories_unavailable" and len(allocations) == 1
     original = invocation_record(drive, keys[0])["request"]
+    assert f"{gap}: OSError: " in original["instructions"]  # said to the first run, in words its successor inherits
     successor = {**original, "prompt": "continue", "continueFrom": "run-1"}
     decision = {"operation_id": "review_continue_checking", "invocation_id": "token-2", "surface": "multi_model_review", "thread_id": "",
                 "continues_run": "run-1", "predecessor_invocation_id": keys[0], "origin_invocation_id": keys[0],
                 "request_ref": write_blob(drive, successor, kind="json"), "supersedes": "op-1"}
     transfer_checking_copy(drive, "task-1", "op-1", "review_continue_checking")
-    assert _start_requested(drive, "task-1", "t1", decision) is True
+    assert _start_requested(drive, "task-1", "t1", decision, record={}, closes=None) is True
     recorded = invocation_record(drive, "token-2")
     assert recorded["execution_root"] == str(area) and recorded["request"]["execution"]["workspaceRoot"] == str(area)
+    assert recorded["work_order_source_request"]["service_gap"] == gap  # inherited with the copy, never a new failure
+    assert recorded["request"]["instructions"] == original["instructions"]
     custody._CUSTODY.clear()
     facts = run_delegated_review_session(prompt="continue", root=str(repo), custody_drive=drive, invocation=_invocation(
         access="workspace_write", checking_source=source, operation_id="review_continue_checking",
         retry_state={"pending_invocation_id": "token-2"}, reconcile_only=True))
     assert facts["text"] == "[]" and not area.exists()  # captured from the same path, then released
+    assert facts["review_source_delivery"]["service_gap"] == gap and len(allocations) == 1  # nothing prepared again
+    sent = [body for gateway in FakeGateway.instances for body in gateway.start_requests]
+    assert len(sent) >= 2 and not any("service_gap" in json.dumps(body) for body in sent)  # no start payload says it
     receipt = facts["checking_evidence"]
     assert {"first.txt", "second.txt", "f.txt"} <= {line.split("\t")[-1] for line in receipt["changed"]}
     patch = (Path(receipt["evidence_dir"]) / "delta.patch").read_text()

@@ -260,6 +260,105 @@ def test_boot_restore_fences_an_unrecovered_owner_row_never_a_presence_turn(root
     assert (task["id"] in active_intents(root, strict=True)) is fenced
 
 
+@pytest.mark.parametrize("failures", [1, 2], ids=["transient", "repeat"])
+def test_selected_moved_turn_does_not_enter_shutdown_fence_on_binding_gap(root, monkeypatch, failures):
+    import copy
+
+    from ouroboros import projects_registry
+    from ouroboros.cancel_intents import active_intents
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.store import StoreBusy
+    from supervisor import queue
+    from supervisor.events_budget import budget_hold_fact
+    from supervisor.queue_snapshot import _fence_snapshot_running_rows
+    from supervisor.restart_retention import recover_saved_running
+
+    binding, faults, waits = projects_registry.project_binding_for_task, [], []
+
+    def scenario(_author, task):
+        tid = task["id"]
+        _admit_lane_row(task)
+        _checkpoint(root, tid)
+        _move(root, tid, PROJECT)
+        rows = [copy.deepcopy(next(row for row in load_queue_document(root)["running"] if row["id"] == tid))]
+        transaction = {"return_ids": [tid], "task_ids": [tid]}
+
+        def read(drive, task_id, **kwargs):
+            if task_id == tid and len(faults) < failures:
+                assert kwargs["strict"] and not queue._queue_lock._is_owned()
+                faults.append(task_id)
+                raise StoreBusy("fixture: moved task binding unavailable")
+            return binding(drive, task_id, **kwargs)
+
+        def waiting(code, _detail):
+            assert not queue._queue_lock._is_owned()
+            waits.append(code)
+            return True
+
+        def restore_and_fence():
+            restored = recover_saved_running(copy.deepcopy(rows), root, cause="owner_restart",
+                                            transaction=transaction, waiting=waiting)
+            assert not _fence_snapshot_running_rows(rows, restored_ids={row["id"] for row in restored})
+            [restored] = restored
+            assert (restored["id"], restored["_attempt"], budget_hold_fact(restored)) == (tid, 2, None)
+            assert restored["_working_recovery"]["source_ref"]
+
+        with monkeypatch.context() as gap:
+            gap.setattr(projects_registry, "project_binding_for_task", read)
+            if failures == 2:
+                with pytest.raises(StoreBusy, match="moved task binding unavailable"):
+                    restore_and_fence()
+            else:
+                restore_and_fence()
+        assert faults == [tid] * failures and waits == ["unreadable"]
+        assert tid not in active_intents(root, strict=True)
+        if failures == 2:
+            restore_and_fence()  # the same selected saved attempt returns after the source answers
+
+    _live_turn(root, scenario)
+
+
+@pytest.mark.parametrize("answer", ["busy", "absent", "call", "cancelled"])
+def test_shutdown_keeps_a_named_moved_turn_when_placement_cannot_answer(root, monkeypatch, answer):
+    from ouroboros import projects_registry
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.store import StoreBusy
+    from supervisor import queue, workers
+    from supervisor.restart_retention import RETAINED_FOR_BOOT, prepare_restart_returns, retain_saved_running
+
+    def scenario(_author, task):
+        tid = task["id"]
+        _admit_lane_row(task)
+        _checkpoint(root, tid)
+        _move(root, tid, PROJECT)
+        assert prepare_restart_returns(root, workers.RUNNING, [], transaction_id="tx-binding-gap") == {tid}
+        running = workers.RUNNING
+        row = running[tid]["task"]
+        if answer == "call":
+            row["metadata"] = {**row["metadata"], "execution_transport": {"call_id": "c"}}
+        if answer == "cancelled":
+            request_cancel(root, tid, reason="owner stop", source="owner", requested_by="owner")
+        original, reads = projects_registry.project_binding_for_task, []
+
+        def binding(drive, task_id, **kwargs):
+            if task_id != tid:
+                return original(drive, task_id, **kwargs)
+            assert kwargs["strict"] and queue._queue_lock._is_owned()
+            reads.append(task_id)
+            if answer == "absent":
+                return None
+            raise StoreBusy("placement temporarily unavailable", reason="contention")
+
+        with monkeypatch.context() as outage, queue._queue_lock:
+            outage.setattr(projects_registry, "project_binding_for_task", binding)
+            kept = retain_saved_running(running, (), root)
+            assert kept == ([tid] if answer == "busy" else [])
+            assert bool(running[tid].get(RETAINED_FOR_BOOT)) == (answer == "busy")
+            assert reads == ([] if answer == "call" else [tid]), "boot, not Q, owns the repeat"
+
+    _live_turn(root, scenario)
+
+
 def test_a_moved_turns_saved_work_takes_every_stop_door_as_its_projects_work(root, monkeypatch):
     """#2566 S2 beside the two tests above (their negative controls): once the owner moved the turn to a Project as
     text, its saved stack is that Project's work, so the same doors return, retain, hold, address and wait for it
@@ -355,7 +454,8 @@ def test_a_warm_paused_moved_turn_keeps_its_lifecycle_so_activity_offers_resume_
 
     _live_turn(root, scenario)
     row, work = found["working"]
-    assert row["presence_pause"] is True and _actions(work) == ["pause", "stop"]
+    assert row["presence_pause"] is True and _actions(work) == ["model", "pause", "stop"]
+    assert any(c == {"action": "model", "target": row["activity_id"], "can_wait": False} for c in work["controls"])
     row, work, complete = found["paused"]
     assert complete is True and row["phase"] == "budget_paused" and row["presence_pause"] is True
     assert work["activity"] == "paused" and _actions(work) == ["resume", "stop"]
@@ -458,19 +558,22 @@ def test_a_witnessed_carried_authors_stop_is_its_runners_never_a_carrier_kill(ro
     assert seen["reads"] == (True, False)  # a carried author reads its Stop; a pooled worker's Stop stays the kill
 
 
-def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_runners_rail(root, monkeypatch):
-    """Review R2 F3 (Grok): a Resume or a restart's return runs a moved text turn's saved work as its author in a
-    pool worker, its row stamped ``pooled``. Once the census witnesses that author, the owner's Stop is its runner's
-    as on the lane (#2012): custody captures and kills no worker and writes nothing, the Stop stays pending
-    (``finish_in_process_turn``) while the author reads it itself, and custody settles it from the author's own
-    terminal. An author not yet witnessed (its carrier has not taken the conversation) and ordinary pooled work keep
-    the capture and kill; a parked turn's saved work keeps the queue's cancel (``test_a_stop_reaches_saved_work_...``
-    in ``test_presence_moved_lifecycle``)."""
+@pytest.mark.parametrize("scope", ("single", "cascade"))
+def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_runners_rail(root, monkeypatch, caplog, scope):
+    """A moved turn resumed by a pool worker still publishes its own Stop terminal once witnessed.
+
+    Single custody settles from that terminal. A cascade reports the cooperative wait once and settles through
+    the subtree postcondition. Unwitnessed and ordinary pooled work still take the capture-and-kill path.
+    A parked turn takes the queue's Cancel (``test_a_stop_reaches_saved_work_...`` in ``test_presence_moved_lifecycle``).
+    """
+    import json
+    import logging
     import os
     from types import SimpleNamespace
 
     from ouroboros import presence_runner
     from ouroboros.cancel_intents import active_intent, request_cancel
+    from ouroboros.gateway import tasks as routes
     from ouroboros.task_results import load_task_result, write_task_result
     from supervisor import cancel_publication, queue as q, task_lifecycle, workers
     from supervisor.owner_stop import in_process_stop_now, owner_stop_origin
@@ -483,17 +586,18 @@ def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_
                         lambda task_id, worker, *_a, **_k: captured.append(task_id) or "cancelled")
     _seed, built = _seed_and_built(root)
 
-    def running(task_id, wid, task):
+    def running(task_id, wid, task, *, stop_scope="single"):
         _mirror_assigned_running_status(task)
         workers.RUNNING[task_id] = {"task": task, "worker_id": wid, "attempt": 2}
-        request_cancel(root, task_id, source="http_cascade", requested_stop_policy="immediate")
+        request_cancel(root, task_id, source=f"http_{stop_scope}", scope=stop_scope, requested_stop_policy="immediate")
         return _slot(workers, wid, os.getpid(), task_id, lane="project")
 
-    def continuation(task_id, wid):
+    def continuation(task_id, wid, *, stop_scope="single"):
         _boot_window_row(root, task_id, {**built, "id": task_id})
         return running(task_id, wid, {**built, "id": task_id, "drive_root": str(root), "_attempt": 2,
                                       "_working_recovery": {"cause": "owner_restart"},
-                                      "metadata": {**built["metadata"], "presence_request_waits": False}})
+                                      "metadata": {**built["metadata"], "presence_request_waits": False}},
+                       stop_scope=stop_scope)
 
     # Not witnessed yet: the ordinary capture and kill of its worker.
     early = built["id"] + "-early"
@@ -514,17 +618,37 @@ def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_
     assert captured == [early, "ordinary-work"]
     # The author its carrier bound (``presence_carrier._SavedCarrier.bind``): the census witnesses it.
     tid = built["id"]
-    slot = continuation(tid, 91)
+    slot = continuation(tid, 91, stop_scope=scope)
     lease, _busy = presence_runner._configured_gate(root).try_admit(_event().conversation_key)
     lease.bind_author(tid)
     try:
         assert cancel_publication.runner_takes_stop(q, tid, load_task_result(root, tid)) is True
-        assert task_lifecycle.cancel_task_custody(tid) == "failed"  # pending, for its runner's next stop check
+        intent = active_intent(root, tid)
+        assert intent["scope"] == scope
+        if scope == "cascade":
+            incidents = []
+            monkeypatch.setattr(routes, "_record_cascade_incident", lambda *args: incidents.append(args))
+            response = routes._drive_stop(tid, intent, cascade=True)
+            assert response.status_code == 202
+            pending = json.loads(response.body)
+            assert (pending["cancel_state"], pending["request_id"]) == ("pending", intent["request_id"])
+            assert task_lifecycle.cancel_task_by_id(tid) is False  # the same request still waits
+            rows = [json.loads(line) for line in (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert not [row for row in rows if row.get("type") == "task_cancel_subtree_snapshot"
+                        and row.get("root_task_id") == tid], "two drives on a root with no descendants add no snapshot cards"
+            [waiting] = [row for row in rows if row.get("type") == "cancel_intent"
+                         and row.get("event") == "cascade_waiting" and row.get("task_id") == tid]
+            assert (waiting["request_id"], waiting["waiting_for"]) == (intent["request_id"], "inline_presence")
+            assert incidents == []
+            assert not [record for record in caplog.records if record.name == cancel_publication.__name__
+                        and record.levelno >= logging.ERROR]
+        else:
+            assert task_lifecycle.cancel_task_custody(tid) == "failed"  # waits on its runner
         assert captured == [early, "ordinary-work"] and slot.busy_task_id == tid and not slot.reaping
         assert workers.RUNNING[tid]["worker_id"] == 91 and load_task_result(root, tid)["status"] == "running"
-        intent = active_intent(root, tid)
-        assert intent["state"] == "requested"
-        assert intent["last_error"] == "Presence turn has not reached its next stop check"
+        open_intent = active_intent(root, tid)
+        assert (open_intent["state"], open_intent["request_id"]) == ("requested", intent["request_id"])
+        assert open_intent["last_error"] == "Presence turn has not reached its next stop check"
         waiter = SimpleNamespace(worker_slot_held=True, task_id=tid, canonical_root=root, task={"_presence_turn": True})
         assert in_process_stop_now(SimpleNamespace(model_wait_context=waiter)) is True
         # Its stop check lands its own cancelled terminal while custody's next pass is under way: that pass settles the
@@ -537,11 +661,16 @@ def test_a_moved_turns_pooled_author_the_census_witnesses_takes_its_stop_on_its_
             return real_read(queue_module, task_id)
 
         monkeypatch.setattr(cancel_publication, "_load_result_row", read_after_terminal)
-        assert task_lifecycle.cancel_task_custody(tid) == "cancelled"
+        if scope == "cascade":
+            assert routes._drive_stop(tid, intent, cascade=True).status_code == 200
+        else:
+            assert task_lifecycle.cancel_task_custody(tid) == "cancelled"
     finally:
         lease.release()
     assert captured == [early, "ordinary-work"] and active_intent(root, tid) is None
-    assert load_task_result(root, tid)["cancel_origin"]["request_id"] == origin["request_id"] == intent["request_id"]
+    terminal = load_task_result(root, tid)
+    assert terminal["status"] == "cancelled"
+    assert terminal["cancel_origin"]["request_id"] == origin["request_id"] == intent["request_id"]
 
 
 def test_a_pooled_author_that_leaves_its_census_before_its_terminal_keeps_the_stop_for_the_next_pass(root, monkeypatch):

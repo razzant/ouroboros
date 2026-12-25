@@ -14,7 +14,7 @@ def test_target_miss_is_non_terminal_fit_evidence(monkeypatch, tmp_path):
     from ouroboros.context_fit import measure_main_fit
 
     plan = _plan()
-    messages = [*plan.messages_for("low"), {"role": "user", "content": "x" * 900_000}]
+    messages = [*plan.messages_for("low"), {"role": "user", "content": "x" * 1_100_000}]
     disposition = measure_main_fit(
         plan, messages, [], anchor=_ANCHOR, profile="owner_low",
         rendered_mode="low", round_id="exec:round:1", automatic_pass_used=True,

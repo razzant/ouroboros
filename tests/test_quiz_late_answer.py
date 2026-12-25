@@ -689,6 +689,45 @@ def test_a_late_answer_head_running_as_queued_work_still_holds_its_askers_thread
     assert [e["late_answer"]["quiz_id"] for e in drain_owner_entries(tmp_path, "pooled-head", set())] == ["q1"]
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["live-quiz-mail", "late-owner-text"])
+def test_quiz_reply_file_is_selectable_only_on_the_late_owner_text_route(tmp_path, monkeypatch, late):
+    import asyncio
+    from pathlib import Path
+
+    from ouroboros.chat_uploads import store_upload
+    from ouroboros.delegate_documents import DocumentSelectionError, retained_inputs, select_inputs
+    from ouroboros.gateway.task_decision import answer_decision
+    from ouroboros.owner_mailbox import KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, drain_owner_entries
+
+    asker, quiz = "task-1", "q1"
+    record_asked(tmp_path, asker, quiz_id=quiz, question="Any evidence?", options=["Attached"], chat_id=1)
+    if late:
+        reconcile_terminal(tmp_path, asker)
+    bridge, _ = _late_bridge(tmp_path, monkeypatch)
+    _decision_app(tmp_path, monkeypatch, live_task=None if late else {"id": asker, "chat_id": 1})
+    content = b"Evidence from the owner."
+    _, upload = store_upload(content, "evidence.txt", data_dir=tmp_path)
+    status, body = asyncio.run(answer_decision(tmp_path, {
+        "request_id": "reply-file", "decision_id": f"quiz:{asker}:{quiz}",
+    }, attachments=[upload]))
+    assert status == 200 and body["state"] == STATE_ANSWERED
+    reader = asker
+    if late:
+        reader = "late-head"
+        _late_answer_head(reader, asker, 1)
+        assert _intake(tmp_path, monkeypatch, bridge) == []
+    [mail] = drain_owner_entries(tmp_path, reader, set())
+    assert mail["kind"] == (KIND_OWNER_TEXT if late else KIND_QUIZ_ANSWER)
+    [row] = mail["attachment_manifest"]
+    inputs = retained_inputs(tmp_path, reader, {})
+    if late:
+        [selected] = select_inputs(inputs, [row["relpath"]])
+        assert Path(selected["abs_path"]).read_bytes() == content
+    else:
+        with pytest.raises(DocumentSelectionError, match="no staged retained input"):
+            select_inputs(inputs, [row["relpath"]])
+
+
 def test_a_late_answer_head_that_stopped_reading_leaves_the_next_answer_to_a_fresh_head(tmp_path, monkeypatch):
     from ouroboros.owner_mailbox import drain_owner_entries
     from ouroboros.projects_registry import create_project

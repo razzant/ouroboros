@@ -76,8 +76,9 @@ def pywebview_exposed(api):
 def test_the_bridge_exposes_the_alert_methods_and_hides_its_background():
     api = bridge(Recorder())
     assert pywebview_exposed(api) == ["notify_owner", "open_local_context_report", "panic_stop", "request_attention",
-                                     "request_native_notifications", "set_interface_size", "set_native_appearance",
-                                     "shell_info", "show_native_notification"]  # no rooms, requests or report on this bridge
+                                     "request_native_notifications", "request_windows_hosting_approval",
+                                     "set_interface_size", "set_native_appearance", "shell_info",
+                                     "show_native_notification"]  # no rooms, requests or report on this bridge
     assert api.notify_owner(True, "Task finished", "", False) == {"ok": True, "args": (True, "Task finished", "", False)}
 
 
@@ -92,6 +93,7 @@ def test_launcher_main_api_inherits_the_bridge():
 def test_shell_info_is_the_apps_own_facts():
     info = bridge(Recorder(status="not_determined")).shell_info()
     assert info["shell_version"] == (REPO / "VERSION").read_text(encoding="utf-8").strip()
+    # test_appearance_static checks this claim against all six webview.start calls.
     assert info["persistent_storage"] is True
     assert info["native_notifications"] == {"available": True, "status": "not_determined", "platform": "test",
                                             "reason": ""}
@@ -107,14 +109,6 @@ def test_local_archive_availability_uses_only_the_loaded_backend(monkeypatch, re
     assert api.shell_info()["local_context_archive"] is supported
     if not supported:
         assert api.open_local_context_report() == {"state": "unavailable"}
-
-
-def test_the_persistent_storage_claim_is_the_webview_flag():
-    """``shell_info`` says the WebView keeps website data; that is true only while every window asks for it."""
-    assert lb.PERSISTENT_WEBVIEW_STORAGE is True
-    for rel in ("launcher.py", "ouroboros/launcher_onboarding.py"):
-        calls = re.findall(r"^\s*webview\.start\((.*)\)\s*$", (REPO / rel).read_text(encoding="utf-8"), re.M)
-        assert calls and all("private_mode=False" in args for args in calls), rel
 
 
 def test_no_adapter_is_a_typed_unavailable_answer():

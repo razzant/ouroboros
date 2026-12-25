@@ -53,6 +53,13 @@ def _chain():
     origin = {"daemon_store_id": "store", "registration_store_id": "store", "registration_root": "/fixture/canonical"}
     add(custody.STARTED, run_id="bound-run", task_id="t1", project_id="bound", project_owned=True,
         daemon_store_id="store", project_resolution=origin)
+    add(custody.STARTED, run_id="legacy-creator", task_id="t1", project_id="legacy", project_owned=True,
+        daemon_store_id="store", project_resolution=origin)
+    # A creator can anchor a match without OWED, including a pending invocation that binds later.
+    add(current.USE_MATCHED, run_id="legacy-creator", project_id="legacy", **origin,
+        matched_runs=["link-run"], matched_invocations=["inv-link"])
+    add(current.USE_MATCHED, run_id="legacy-creator", project_id="legacy", daemon_store_id="store",
+        registration_root="/fixture/wrong-root", matched_runs=["wrong-root"])
     add(custody.REGISTRATION_OWED, project_id="bound", daemon_store_id="store",
         registration_store_id="store", registration_root="/fixture/canonical")
     add(custody.REGISTRATION_OWED, project_id="project", removal_lane="custody")
@@ -134,8 +141,12 @@ def test_required_chain_matches_at_every_prefix_and_at_import(tmp_path):
     assert set(live["refused"]) == {"inv-b"}
     [duty] = live["registrations"].values()
     bound_key = current.owed_key("bound", {"daemon_store_id": "store"})
+    legacy_key = current.owed_key("legacy", {"daemon_store_id": "store"})
+    legacy_match = {"same": True, "registration_root": "/fixture/canonical"}
     assert live["registration_uses"] == {f"{bound_key}\ninv-link": {"invocation_id": "inv-link"},
-                                         f"{bound_key}\nrun:link-run": {"run_id": "link-run", "same": True}}, (
+                                         f"{bound_key}\nrun:link-run": {"run_id": "link-run", "same": True},
+                                         f"{legacy_key}\nrun:link-run": {**legacy_match, "run_id": "link-run"},
+                                         f"{legacy_key}\ninvocation:inv-link": {**legacy_match, "invocation_id": "inv-link"}}, (
         "one row per linked START and per matched run, never a rewritten list; the closed duty's rows went with it")
     origin = live["runs"]["bound-run"][0]["project_resolution"]
     assert all(duty[key] == value for key, value in origin.items())

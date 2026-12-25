@@ -108,6 +108,31 @@ def test_nonterminal_task_done_without_an_owner_terminalizes_and_frees_the_slot(
     # snapshot reason), not a private partial copy.
     assert snapshots == ["task_done"]
 
+def test_a_lifecycle_fault_over_a_main_turn_its_worker_never_placed_keeps_only_its_opening_ref(
+        tmp_path, terminal_completion):
+    """Fifth panel (Neon): an unbacked ``task_done`` for my human's admitted Main turn, before its worker wrote any row,
+    is terminalized by the supervisor's lifecycle fault; that write keeps the admitting row's ref in its own reading
+    field (``task_carrier.admitted_opening``) and no room fact, so the next wake can name the turn. Continue, delivery
+    and frames never read it."""
+    from ouroboros.task_carrier import ADMITTED_OPENING_REF
+    from ouroboros.utils import append_jsonl
+
+    ref = {"chat_id": 1, "client_message_id": "fixture-fault", "ts": "2026-12-08T04:00:00+00:00",
+           "text_sha256": "0" * 64}
+    task = {"id": "t12", "type": "task", "chat_id": 1, "_is_direct_chat": True, "root_task_id": "t12",
+            "origin_message_ref": ref, "metadata": {"work_kind": "owner", "origin_message_ref": ref},
+            "_execution_owner": {"kind": "direct", "task_id": "t12", "task_attempt": 1, "lane": "conversation",
+                                 "executor": "worker"}}
+    ctx = types.SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={"t12": {"task": task}},
+                                WORKERS={3: types.SimpleNamespace(busy_task_id="t12", reaping=False)},
+                                append_jsonl=append_jsonl, persist_queue_snapshot=lambda reason="": None)
+    terminal_completion({"task_id": "t12", "status": "running", "worker_id": 3}, ctx)
+    stored = load_task_result(tmp_path, "t12") or {}
+    assert stored["reason_code"] == "task_done_lifecycle_fault" and stored[ADMITTED_OPENING_REF] == ref
+    assert stored.get("_is_direct_chat") is None and stored.get("chat_id") is None
+    assert stored.get("origin_message_ref") is None
+
+
 def test_interrupted_task_done_is_the_formalized_transient_not_a_fault(tmp_path, terminal_completion):
     """A1.11: the update/restart teardown publishes ``interrupted`` for this
     generation — a real transient with an owner (snapshot restore / orphan

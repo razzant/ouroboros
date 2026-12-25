@@ -513,7 +513,7 @@ _PART_FACTS = """({feed, mark}) => {
                   composer?.getClientRects().length ? composer.getBoundingClientRect().top - band.top : root.clientHeight];
     return {top: box.top - band.top + root.scrollTop, height: box.height, viewport: root.clientHeight, seen,
             scrollTop: root.scrollTop, clipped: pre ? pre.scrollWidth > pre.clientWidth : null,
-            revisions: JSON.parse(node.dataset.roomRevisions || '{}')};
+            address: node.dataset.rowAddress, revisions: JSON.parse(node.dataset.roomRevisions || '{}')};
 }"""
 
 
@@ -748,9 +748,25 @@ def test_a_shared_notice_read_in_main_leaves_its_projects_own_unread_landing_and
                     assert facts["height"] > facts["viewport"], facts  # taller than the window: read by parts
                     above, below = facts["seen"]
                     top = facts["top"] - above
-                    while top < facts["top"] + facts["height"]:
-                        _scroll_to(page, main_feed, top)
-                        top += (below - above) // 2
+                    # Main hides its own badge while open and the Project stays unread throughout.
+                    # Neither mark tells us the host has recorded this row yet.
+                    def records_notice(response):
+                        req = response.request
+                        return (req.method == "POST" and response.url.endswith("/api/ui/preferences")
+                                and facts["address"] in (req.post_data_json or {}).get("shared_read", []))
+
+                    with page.expect_response(records_notice) as saved:
+                        # A wheel gesture supersedes the opening's landing. A scrollTop assignment
+                        # alone can be undone by that landing before the first part was ever painted.
+                        feed = page.locator(main_feed)
+                        feed.hover()
+                        page.mouse.wheel(0, -feed.evaluate("el => el.scrollHeight"))
+                        page.wait_for_function("s => document.querySelector(s).scrollTop === 0", arg=main_feed)
+                        assert above <= facts["top"] < below, facts
+                        while top < facts["top"] + facts["height"]:
+                            _scroll_to(page, main_feed, top)
+                            top += (below - above) // 2
+                    assert saved.value.ok, saved.value.status
                     # The Project's own message stays unread there: one read, of one message.
                     _project_unread(page, project, True)
                     page.wait_for_function(

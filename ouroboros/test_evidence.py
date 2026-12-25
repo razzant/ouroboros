@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -14,14 +15,20 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from ouroboros.git_observation import unhide_live_entries
+from ouroboros.test_environment import EVIDENCE_POINTER
 from ouroboros.utils import write_bytes_atomic
 
+log = logging.getLogger(__name__)
+
 EVIDENCE_ENV = "OUROBOROS_TEST_EVIDENCE_ROOT"
-EVIDENCE_POINTER = "OUROBOROS_TEST_EVIDENCE.txt"
+# Beside EVIDENCE_ENV, holding the same parent, when the host chose it as a default (a bound candidate's shell):
+# while the two agree, a parent that cannot be created falls back like the implicit default (``safe_test_supervisor``).
+EVIDENCE_DEFAULT_ENV = "OUROBOROS_TEST_EVIDENCE_ROOT_IS_DEFAULT"
 # The owner's persisted durations table (tests/ci_verdicts.py spells the same key, stdlib-only): every session
 # an owner starts reads it for its weights and folds its files' seconds into it at its end.
 TEST_DURATIONS_ENV = "OUROBOROS_TEST_DURATIONS"
@@ -40,7 +47,15 @@ EVIDENCE_RUN_MARKER = "OUROBOROS_TEST_EVIDENCE_RUN.txt"
 _LISTED_GAPS = 5  # a display bound; source.json keeps every gap
 
 
-def _private_copy_evidence_parent(repo, data_root=None) -> Path | None:
+def task_evidence_parent(data_root, task_id) -> Path:
+    """A task's test evidence, beside its other retained sources (PERSISTENCE ``source_handles/test-evidence``)."""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.task_custody import canonical_owner_root
+
+    return task_artifact_dir_path(canonical_owner_root(data_root), task_id) / "source_handles" / "test-evidence"
+
+
+def private_copy_evidence_parent(repo, data_root=None) -> Path | None:
     """Return the registered copy owner's task evidence parent, if this is a private copy.
 
     The private-copy record is the existing ownership source of truth. This reader does not
@@ -51,16 +66,13 @@ def _private_copy_evidence_parent(repo, data_root=None) -> Path | None:
     if not data_root:
         return None
     try:
-        from ouroboros.artifacts import task_artifact_dir_path
         from ouroboros.private_copy_read import record_at
-        from ouroboros.task_custody import canonical_owner_root
 
         row = record_at(Path(repo).resolve(), data_root)
         task_id = str(row.get("task_id") or "").strip() if row else ""
         if not task_id:
             return None
-        return (task_artifact_dir_path(canonical_owner_root(data_root), task_id)
-                / "source_handles" / "test-evidence")
+        return task_evidence_parent(data_root, task_id)
     except Exception:
         # A copy without a readable owner is not a reason to invent task custody or
         # stop a verification command. Its ordinary checkout-parent evidence remains visible.
@@ -88,7 +100,7 @@ def evidence_directory(repo, *, parent=None, ctx=None, owner_data_root=None) -> 
                 # already supplied the destination that outlives that scratch.
                 parent = os.environ.get(EVIDENCE_ENV)
     parent = (parent or os.environ.get(EVIDENCE_ENV)
-              or _private_copy_evidence_parent(repo, owner_data_root)
+              or private_copy_evidence_parent(repo, owner_data_root)
               or Path(repo).resolve().parent / ".test-evidence")
     parent = Path(parent).resolve()
     boundary = os.environ.get("OUROBOROS_TEST_TEMP_ROOT")
@@ -304,14 +316,115 @@ def _source_record(repo, destination, git) -> dict:
             # A vanished, unreadable or too-long input is a named gap in an
             # incomplete recipe; each caller decides what that gap prevents.
             gaps.append({"path": relative, "error": f"{type(exc).__name__}: {exc}"})
+    try:  # the files the command reads as one tree (tracked edits and untracked inputs, run outputs excluded by name)
+        git("add", "-A", "--", ".", *(f":(exclude,literal){path}" for path in sorted(excluded)))
+        worktree = {"tree": git("write-tree").decode().strip()}
+    except (OSError, subprocess.SubprocessError) as exc:  # a named gap of this field, never of the whole recipe
+        worktree = {"tree": None, "error": f"{type(exc).__name__}: {exc}"}
     record = {"repository": str(repo), "head": head, "base": base,
               "source_snapshot": "incomplete" if gaps else "complete",
               "input_scope": "Git tracked candidate, non-ignored untracked regular files, and symlink text; link target "
                              "contents unrecorded; run outputs (this destination, marked runs) excluded by name",
-              "diff_sha256": hashlib.sha256(diff).hexdigest(), "index": index, "untracked": inputs,
+              "diff_sha256": hashlib.sha256(diff).hexdigest(), "index": index, "worktree": worktree, "untracked": inputs,
               "excluded_outputs": sorted(excluded), "gaps": gaps}
     write_record(destination / "source.json", record)
     return record
+
+
+def _record_or_none(path):
+    """A run record's object; ``None`` when the file does not exist; ``ValueError`` when it exists and cannot be
+    read as one (never confused with a record not written yet)."""
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{Path(path).name} could not be read ({type(exc).__name__})") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{Path(path).name} is not an object")
+    return value
+
+
+def _run_facts(run: Path, command: list, result) -> dict:
+    """What one run's ``result.json`` states (``None``: not written, the run still going or stopped before it),
+    each fact only when recorded: whether the command started (``execution`` ``not_run`` or a launch error alone:
+    it did not; ``attempted``: its process was created and setup then failed, outcome unknown), the child's exit
+    only where its return was observed (after a timeout or interrupt the status is the supervisor's,
+    ``supervisor_status``), a stop, process containment and duration."""
+    if result is None:
+        return {"run": run, "command": command, "outcome": "no_terminal"}
+    stopped, launch, execution = (str(result.get(key) or "") for key in ("stopped", "launch_error", "execution"))
+    started = execution != "attempted" and not launch and execution != "not_run"
+    code = {"supervisor_status" if stopped else "exit": result["returncode"]} if type(result.get("returncode")) is int \
+        else {}
+    return {"run": run, "command": command, "outcome": "attempted" if execution == "attempted" else "stopped" if (
+            started and stopped) else "exited" if started else "not_started", **(code if started else {}),
+            **({"stopped_by": stopped} if started and stopped else {}), **({"launch_error": launch} if launch else {}),
+            **({"containment": str(result["containment_error"] or "") or "clean"} if "containment_error" in result
+               else {}), "scratch": result.get("scratch"),
+            **({"seconds": result["elapsed_seconds"]} if type(result.get("elapsed_seconds")) in (int, float) else {})}
+
+
+def recorded_runs(parent) -> list[dict]:
+    """The command runs ``scripts/safe_test.py`` recorded directly beneath ``parent`` (one task's evidence), in
+    the order they started: each run's folder, command and terminal facts (``_run_facts``) and
+    ``source/source.json`` (``None`` when not written or unreadable: the terminal facts stand). A run of
+    ``safe_test`` (it wrote ``owner.json``) with a record that exists but cannot be read, or whose records name no
+    command, and a run folder whose ``owner.json`` cannot be examined, are ``{"run", "unreadable"}``, never
+    dropped. Runs of other owners (the hermetic gate's record a verdict, not a command) and runs nested inside a
+    run are not read. A parent that cannot be listed raises ``OSError``."""
+    try:
+        folders = [path for path in Path(parent).iterdir() if path.name.startswith("run-")]
+    except FileNotFoundError:
+        return []
+    runs = []
+    for run in folders:
+        try:
+            started = (run / "owner.json").stat().st_mtime
+        except (FileNotFoundError, NotADirectoryError):
+            started = None
+        except OSError as exc:  # present or not, it cannot be examined: an unreadable run, never attributed
+            runs.append((0.0, run.name, {"run": run, "unreadable": f"owner.json unexamined ({type(exc).__name__})"}))
+            continue
+        try:
+            owner, result = _record_or_none(run / "owner.json"), _record_or_none(run / "result.json")
+            command = next((record["command"] for record in (result, owner)
+                            if record and isinstance(record.get("command"), list)), None)
+            if command is None:
+                raise ValueError("its records name no command")
+            found = _run_facts(run, command, result)
+            try:
+                found["source"] = _record_or_none(run / "source" / "source.json")
+            except ValueError:
+                found["source"] = None  # its relation is not established; its terminal facts stand
+        except ValueError as exc:
+            if started is None:
+                continue  # not a safe_test run
+            found = {"run": run, "unreadable": str(exc)}
+        runs.append((started or 0.0, run.name, found))
+    return [found for _started, _name, found in sorted(runs, key=lambda item: item[:2])]
+
+
+def run_relation(source, head: str, tree: str) -> dict:
+    """How a run's recorded source relates to a candidate: ``head`` and its staged ``tree``.
+
+    The working copy's tree recorded before the command started (``worktree.tree``) decides: equal to the staged
+    tree over the same HEAD is ``same_bytes``; a different HEAD or tree is ``other_bytes``, naming which. The run's
+    index and untracked inputs are details of that tree, never a difference by themselves. No recorded tree (an
+    older record, a failed capture) or an incomplete record is ``unverified``, with why. ``tested`` (HEAD, working
+    tree, index) comes with every related record."""
+    if not isinstance(source, dict) or not source.get("head"):
+        return {"relation": "unverified", "why": "no readable source record"}
+    recorded = source.get("worktree") or {}
+    worktree, index = recorded.get("tree"), (source.get("index") or {}).get("tree")
+    if source.get("source_snapshot") != "complete" or source.get("gaps"):
+        return {"relation": "unverified", "why": "the recorded source is incomplete"}
+    if not worktree:
+        return {"relation": "unverified", "why": f"the working tree could not be recorded ({recorded['error']})"
+                if recorded.get("error") else "the record names no tested working tree"}
+    tested = {"tested": {"head": source["head"], "tree": worktree, "index_tree": index}}
+    differs = [name for name, differ in (("head", source["head"] != head), ("working tree", worktree != tree)) if differ]
+    return {"relation": "other_bytes", "differs": differs, **tested} if differs else {"relation": "same_bytes", **tested}
 
 
 # Inside one producer folder of a test owner's destination: that producer declared the folder's output for
@@ -599,11 +712,11 @@ class CapturedPass(tuple):
 def _gate_container(root, identity):
     """Resolve only this fresh gate's issued identity, using the shared scratch predicate."""
     from ouroboros.session_scratch import SCRATCH_WORKSPACE, _recorded_scratch
-    from ouroboros.test_environment import default_temp_parent
+    from ouroboros.test_environment import temp_parents
 
     if identity is None:
         if (root.name == SCRATCH_WORKSPACE and root.parent.name.startswith("obs-")
-                and root.parent.parent == default_temp_parent().resolve()):
+                and root.parent.parent in temp_parents()):
             raise ValueError("no identity issued by this gate's fresh allocator")
         return root  # an older or nested gate: no new identity can be inferred for it
     if (not isinstance(identity, dict) or identity.get("schema_version") != 2
@@ -619,14 +732,18 @@ def record_kept_scratch(ctx, root, kept, tokens, *, identity=None) -> None:
     allocator's per-run carrier, not the contents of an unknown directory. Existing records are read
     and re-noted unchanged, v1 included. A run with no task or with an outer owner records nothing."""
     from ouroboros.session_scratch import recorded_scratch
-    from ouroboros.test_environment import default_temp_parent
+    from ouroboros.session_scratch_removal import bind_preflight_task
+    from ouroboros.test_environment import temp_parents
     from ouroboros.tool_access_paths import canonical_data_root
     from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME, _note_open_scratch, _owned_directory
 
     task_id, drive = str(getattr(ctx, "task_id", "") or ""), getattr(ctx, "drive_root", "")
     root = _gate_container(root, identity)
-    if not task_id or not drive or root.parent != default_temp_parent().resolve():
+    if not task_id or not drive or root.parent not in temp_parents():
         return
+    canonical = canonical_data_root(ctx)
+    if identity is not None and root.name.startswith("obs-preflight-"):
+        bind_preflight_task(root, canonical, task_id)
     owner = _owned_directory(drive, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, root.name), root)
     record = owner / "scratch.json"
     if os.path.lexists(record):
@@ -636,7 +753,7 @@ def record_kept_scratch(ctx, root, kept, tokens, *, identity=None) -> None:
         if identity is None:
             raise ValueError("no identity issued by this gate's fresh allocator")
         write_record(record, {**identity, "kept": kept, "containment_tokens": tokens})
-    _note_open_scratch(canonical_data_root(ctx), task_id, root.name, owner)
+    _note_open_scratch(canonical, task_id, root.name, owner)
 
 
 def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
@@ -644,7 +761,8 @@ def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
 
     What stays is recorded with the outcome: the kept paths, why, the lanes' containment tokens
     and, for a task's run, one session-scratch record (``record_kept_scratch``)."""
-    from ouroboros.test_environment import kept_facts, marker_text, retain_tree, retained_folders
+    from ouroboros.session_scratch_removal import remove_nonce_container
+    from ouroboros.test_environment import SCRATCH_CONTAINER_MARKER, kept_facts, marker_text, retain_tree, retained_folders
 
     cleanup = evidence.get("cleanup")
     # The run's own hold keeps its whole root; a marker beneath the root keeps only its folder.
@@ -685,18 +803,18 @@ def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
         record["evidence_errors"].append(reason)
         report_diagnostic(f"PREFLIGHT_EVIDENCE_INCOMPLETE {exc}")
     if cleanup:
-        if hold:
-            retain_tree(cleanup[1], hold)
-        cleanup_status = "unconfirmed"
+        marked = bool(hold) and retain_tree(cleanup[1], hold)
+        cleanup_status, kept_by_release = "unconfirmed", None
         held_root = cleanup[1]
         try:
             if release_allowed:
-                release(*cleanup[:4], hold)
-                if container != cleanup[1] and not cleanup[1].exists():
-                    # The workspace owner proved release. Its outside marker still must match before
-                    # the enclosing allocation goes; partial/nested holds never reach this branch.
-                    _gate_container(cleanup[1], evidence["scratch_ownership"])
-                    remove_scratch_tree(container)
+                kept_by_release = release(*cleanup[:4], hold)
+                if container != cleanup[1] and not (hold or kept or kept_by_release):
+                    try:
+                        os.lstat(cleanup[1])
+                    except FileNotFoundError:  # unreadable is not absent; the outer nonce must still match
+                        remove_nonce_container(container, SCRATCH_CONTAINER_MARKER,
+                                               verify=lambda: _gate_container(cleanup[1], evidence["scratch_ownership"]))
                 cleanup_status = "released"
             if container.exists():
                 cleanup_status = "retained"
@@ -708,6 +826,17 @@ def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
                 cleanup_status = "retained"
             else:
                 cleanup_status = "unconfirmed"
+        else:
+            # A whole-root keep, by this gate's hold or the release's own cause (a Git removal that failed or
+            # timed out), is "retained" only with a confirmed marker. Without one no scratch record is written
+            # either: custody would delete an unmarked recorded tree once its task is over. The verdict stands.
+            answered = isinstance(kept_by_release, tuple)
+            if cleanup_status == "retained" and (hold or answered):
+                if not hold:
+                    reason, kept = kept_by_release[0], {}
+                if not (marked or (answered and kept_by_release[1])):
+                    reason = f"{reason}; retention marker not confirmed"
+                    cleanup_status = "unconfirmed"
         record.update(cleanup=cleanup_status, retention_reason=reason)
         if cleanup_status == "retained":
             report_diagnostic(f"PREFLIGHT_RETAINED {held_root}: {reason or 'release incomplete'}")
@@ -735,8 +864,6 @@ def remove_scratch_tree(path) -> None:
     Unlike subagent_worktrees._force_rmtree this reports a failed retry: test
     owners must retain/disclose it, not silently report a successful deletion.
     """
-    import stat
-
     def onerror(function, name, info):
         if os.name != "nt" or not isinstance(info[1], PermissionError):
             raise info[1]
@@ -744,6 +871,129 @@ def remove_scratch_tree(path) -> None:
         function(name)  # Sharing/ACL failures still propagate to the owner.
 
     shutil.rmtree(path, onerror=onerror)
+
+
+def preflight_owner_record(repo: Path | None) -> dict:
+    """The process and repository facts shared by allocation and Git add."""
+    from ouroboros.process_identity import process_kernel_birth as birth
+
+    return {"pid": os.getpid(), "birth": birth(os.getpid()), **({"repo": os.fspath(repo)} if repo is not None else {})}
+
+
+def stamp_preflight_owner(container: Path, *, repo: Path | None = None, materializing: bool | None = None) -> bool:
+    """Update add custody without changing the existing Keep binding (nested gate: False)."""
+    from ouroboros.test_environment import PREFLIGHT_OWNER_MARKER
+    from ouroboros.utils import atomic_write_json
+
+    stamp = container / PREFLIGHT_OWNER_MARKER
+    if not container.name.startswith("obs-preflight-"):
+        return False
+    if not stat.S_ISREG(stamp.lstat().st_mode):
+        raise ValueError("preflight owner marker is not a regular file")
+    record = json.loads(stamp.read_text(encoding="utf-8"))
+    if not isinstance(record, dict):
+        raise ValueError("preflight owner marker is not a record")
+    if materializing is not None:
+        record["materializing"] = materializing
+    atomic_write_json(stamp, {**record, **preflight_owner_record(repo)})
+    return True
+
+
+# Test scratch retained for a reaped runner failure stays this long after its owner died, for diagnosis.
+_RETAINED_PREFLIGHT_MIN_AGE_SEC = 24 * 3600.0
+_WORKTREE_REMOVAL_FAILURE = "git worktree removal failed:"
+_REAPED_RUNNER_FAILURES = (_WORKTREE_REMOVAL_FAILURE, "scratch release failed:")
+
+
+def _reaped_runner_failure_text(markers: list[Path]) -> str:
+    """The retention text when every line of every marker is a reaped runner failure, else ``""`` (held)."""
+    from ouroboros.test_environment import RETENTION_MARKER
+
+    texts: list[str] = []
+    for marker in markers:
+        if marker.name != RETENTION_MARKER or marker.is_symlink():
+            return ""  # a subtree that could not be walked
+        try:
+            text = marker.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return ""
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines or not all(line.startswith(_REAPED_RUNNER_FAILURES) for line in lines):
+            return ""
+        texts.append(text.strip())
+    return "\n".join(texts)
+
+
+def sweep_abandoned_preflight_trees(repo: Path, *, data_root=None, min_age_sec: float = 3600.0) -> int:
+    """Reap abandoned preflights with settled custody; Keep and unproven registration retain them."""
+    from ouroboros import maintenance_jobs
+    from ouroboros.install_identity import canonical_root
+    from ouroboros.session_scratch_removal import PreflightKeep, preflight_sweep_proof, remove_nonce_container
+    from ouroboros.test_environment import (
+        SCRATCH_CONTAINER_MARKER, SCRATCH_WORKSPACE,
+        default_temp_parent, retention_markers, session_scratch_parent,
+    )
+    from ouroboros.worktree_removal import (
+        listed_worktree, remove_worktree_registration, repo_worktrees_registry, worktree_gitdir,
+    )
+
+    now, uid, removed = time.time(), getattr(os, "getuid", lambda: None)(), 0
+    repo_worktrees = repo_worktrees_registry(Path(repo))
+    keep = PreflightKeep(Path(data_root) if data_root is not None else canonical_root())
+    for parent in dict.fromkeys((default_temp_parent(), session_scratch_parent())):
+        if not parent.is_dir():
+            continue
+        for entry in list(parent.iterdir()):
+            if not entry.name.startswith("obs-preflight-") or not entry.is_dir() or entry.is_symlink():
+                continue
+            try:
+                st = entry.lstat()
+                if (uid is not None and st.st_uid != uid) or (now - st.st_mtime < min_age_sec):
+                    continue
+                owner, verify = preflight_sweep_proof(entry, st)
+                if not isinstance(owner, dict) or ("materializing" in owner and owner["materializing"] is not False):
+                    continue  # an add its owner began and never measured gone holds all, gitfile or not, lock or not
+                if maintenance_jobs.runner_alive({"runner": owner}) is not False:
+                    continue
+                retained = ""  # walked only once the owner is proven gone: a live or unrecorded tree costs no walk
+                if markers := retention_markers(entry):
+                    retained = _reaped_runner_failure_text(markers)
+                    if not retained or now - st.st_mtime < _RETAINED_PREFLIGHT_MIN_AGE_SEC:
+                        continue
+                current, legacy = entry / SCRATCH_WORKSPACE / "repo", entry / "repo"
+                wt = current if os.path.lexists(current) else legacy
+                if wt.is_symlink() or current.parent.is_symlink():
+                    continue
+                git_entry = wt / ".git"
+                with keep.gate(entry, owner) as held:
+                    if held:
+                        continue
+                    verify()  # no Git removal after observing another owner or container under the gate
+                    if os.path.lexists(git_entry):
+                        if repo_worktrees is None or worktree_gitdir(wt).resolve(strict=False).parent != repo_worktrees:
+                            continue
+                        ended = owner.get("materializing") is False  # its add measured gone: no Git writes there
+                        if remove_worktree_registration(repo, wt, override_initializing=ended, timeout=15):
+                            continue  # Git still lists it or we could not read the list
+                    # Shared temp parents hold other repos' trees: no gitfile clears a failed removal or proves none.
+                    elif any(line.startswith(_WORKTREE_REMOVAL_FAILURE) for line in retained.splitlines()):
+                        log.warning("Preflight tree %s kept: Git removal failed and no gitfile identifies its repository", entry)
+                        continue
+                    elif not isinstance(recorded := owner.get("repo"), str) or not Path(recorded).is_absolute() or (
+                            repo_worktrees is None or repo_worktrees_registry(Path(recorded)) != repo_worktrees):
+                        log.warning("Preflight tree %s kept: no gitfile or recorded owner of this repository", entry)
+                        continue
+                    elif any(listed_worktree(repo, path)[0] != "not listed" for path in (current, legacy)):
+                        log.warning("Preflight tree %s kept: Git has or may still have a worktree registration", entry)
+                        continue
+                    if retained:
+                        log.info("Sweeping dead-owner preflight tree %s retained for: %s", entry, retained)
+                    remove_nonce_container(entry, SCRATCH_CONTAINER_MARKER, verify=verify)
+                    if not os.path.lexists(entry):
+                        removed += 1
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+                continue
+    return removed
 
 
 if __name__ == "__main__":

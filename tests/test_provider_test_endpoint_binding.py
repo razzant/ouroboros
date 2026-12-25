@@ -257,6 +257,31 @@ def test_unsaved_named_draft_is_tested_from_the_draft_alone(monkeypatch, sends):
     assert status == 200 and {call[3] for call in sends} == {("",), ()}
 
 
+@pytest.mark.parametrize("occupied", [False, True], ids=["free-name", "occupied-after-open"])
+def test_draft_only_cloudru_never_uses_a_concurrent_same_name(monkeypatch, sends, occupied):
+    from ouroboros.gateway import owner_settings
+
+    row = {"kind": "cloudru", "name": "new-key", "api_key": SAVED,
+           "base_url": "https://other-client.invalid/v1", "enabled": False}
+    settings = {CONNECTIONS_KEY: [row] if occupied else [], "OUROBOROS_MODEL": "cloudru::fixture"}
+    monkeypatch.setattr(owner_settings, "settings_read_view", lambda *, strict: (copy.deepcopy(settings), {}))
+    payload = {"provider_id": "cloudru", "connection": "new-key", "draft_only": True, "overrides": {"api_key": TYPED}}
+    status, body = _test(monkeypatch, settings, payload)
+    if occupied:
+        assert (status, body["code"], sends) == (409, "draft_connection_occupied", [])
+    else:
+        assert (status, body, sends) == (200, {"ok": True}, [
+            ("probe", "cloudru", "https://foundation-models.api.cloud.ru/v1", (TYPED,)),
+        ])
+
+
+@pytest.mark.parametrize("fields", [{}, {"connection": "default"},
+                                     {"connection": "lab", "connection_edit": "openai-compatible@lab#" + "1" * 24}])
+def test_draft_only_rejects_builtin_and_saved_edit_requests(monkeypatch, sends, fields):
+    status, body = _test(monkeypatch, _named(), {"provider_id": "openai-compatible", "draft_only": True, **fields})
+    assert status == 400 and "draft_only" in body["error"] and sends == []
+
+
 CLOUDRU = {"CLOUDRU_FOUNDATION_MODELS_API_KEY": SAVED, "CLOUDRU_FOUNDATION_MODELS_BASE_URL": ""}
 
 

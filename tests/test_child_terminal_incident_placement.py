@@ -30,6 +30,11 @@ from tests._store_shared import seed_result
 
 
 RAW = "RAW INTERMEDIATE OUTPUT " * 40
+SALVAGE_ENGLISH = (
+    "⚠️ A model-provider outage stopped this task before Ouroboros produced "
+    "a complete answer. The full intermediate output and technical details are preserved in the task details."
+)
+SALVAGE_NOTICE = {"code": "host_salvage", "template": SALVAGE_ENGLISH, "values": {}}
 LINEAGE = {"delegation_role": "subagent", "parent_task_id": "root-1", "root_task_id": "root-1",
            "subagent_role": "researcher"}
 CHILD_TASK = {"id": "kid-1", "chat_id": 1, **LINEAGE}
@@ -49,7 +54,7 @@ def _project(task, *, origin="host_salvage", meta=None, task_id="kid-1"):
 def test_subagent_salvage_row_names_its_card_placement():
     event = _project(CHILD_TASK)
     assert event["system_type"] == "terminal_incident" and event["role"] == "system"
-    assert event["progress_meta"] == {"card_row": "timeline", "card_row_id": ROW_ID}
+    assert event["progress_meta"] == {"card_row": "timeline", "card_row_id": ROW_ID, "notice": SALVAGE_NOTICE}
     assert len(ROW_ID) <= 200, "the stored row keeps an id only up to 200 characters"
 
 
@@ -58,7 +63,7 @@ def test_lineage_carried_by_the_send_event_is_enough_and_is_kept():
     the stamp joins those facts instead of replacing them."""
     meta = {"subagent_task_id": "kid-1", **LINEAGE}
     event = _project({"id": "kid-1", "chat_id": 1}, meta=meta)
-    assert event["progress_meta"] == {**meta, "card_row": "timeline", "card_row_id": ROW_ID}
+    assert event["progress_meta"] == {**meta, "card_row": "timeline", "card_row_id": ROW_ID, "notice": SALVAGE_NOTICE}
 
 
 @pytest.mark.parametrize("task", [
@@ -69,7 +74,7 @@ def test_lineage_carried_by_the_send_event_is_enough_and_is_kept():
 def test_root_salvage_row_carries_no_placement(task):
     event = _project(task, task_id="root-1")
     assert event["system_type"] == "terminal_incident"
-    assert "progress_meta" not in event
+    assert event["progress_meta"] == {"notice": SALVAGE_NOTICE}
 
 
 @pytest.mark.parametrize("origin", ["host_notice", "model_final", None])
@@ -121,8 +126,21 @@ def _worker_final(tmp_path, task, *, origin="host_salvage", text=RAW, **usage):
 
 
 def test_placement_reaches_the_stored_row_history_the_live_frame_and_the_skill_event(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ouroboros import i18n_memory
+    from ouroboros.observability import preserved_salvage_path
+    from supervisor.terminal_delivery import build_completed_result_event
+    from tests.test_telegram_i18n import _seed
+
     host, frames, published = _wire(tmp_path, monkeypatch)
-    event = _worker_final(tmp_path, CHILD_TASK)
+    event = _worker_final(tmp_path, CHILD_TASK)  # no provider cause or description
+    reconstructed = build_completed_result_event(tmp_path, CHILD_TASK, "kid-1",
+                                                  {"result": RAW, "terminal_origin": "host_salvage"})
+    assert reconstructed["delivery_id"] == event["delivery_id"] == delivery_id_for("kid-1", RAW)
+    for key in ("notice", "card_row", "card_row_id"):
+        assert reconstructed["progress_meta"][key] == event["progress_meta"][key]
+    assert Path(preserved_salvage_path(tmp_path, "kid-1")).read_bytes() == RAW.encode()
 
     delivery._handle_send_message(event, host)
 
@@ -141,6 +159,14 @@ def test_placement_reaches_the_stored_row_history_the_live_frame_and_the_skill_e
     (outbound,) = published
     assert outbound["card_row"] == "timeline" and outbound["delegation_role"] == "subagent"
     assert outbound["root_task_id"] == "root-1"
+    for row in (stored, replayed, live, outbound):
+        assert (row.get("text") or row.get("content")) == SALVAGE_ENGLISH
+        assert {key: row["notice"][key] for key in SALVAGE_NOTICE} == SALVAGE_NOTICE
+    translated = "Задача прервана. Промежуточный вывод сохранён."
+    _seed(tmp_path, "ru", {i18n_memory.key_text(SALVAGE_ENGLISH): {"text": translated}})
+    monkeypatch.setattr(i18n_memory, "current_language", lambda: "ru")
+    (localized,) = _replayed_rows(tmp_path)
+    assert localized["notice"]["line"] == translated and localized["text"] == SALVAGE_ENGLISH
 
 
 def test_root_salvage_row_stays_an_ordinary_system_row_end_to_end(tmp_path, monkeypatch):
@@ -234,6 +260,7 @@ def test_owed_outbox_replay_keeps_the_same_row_identity(tmp_path):
     assert register_pending_delivery(tmp_path, event)
     (owed,) = pending_deliveries(tmp_path)
     assert owed["progress_meta"]["card_row_id"] == ROW_ID
+    assert owed["progress_meta"]["notice"] == SALVAGE_NOTICE
 
     events = DeliveryBus()
     registry = tmp_path / "state" / "terminal_deliveries.json"
@@ -245,6 +272,7 @@ def test_owed_outbox_replay_keeps_the_same_row_identity(tmp_path):
     assert replayed["system_type"] == "terminal_incident"
     assert replayed["progress_meta"]["card_row"] == "timeline"
     assert replayed["progress_meta"]["card_row_id"] == ROW_ID
+    assert replayed["progress_meta"]["notice"] == SALVAGE_NOTICE
 
 
 def test_a_host_notice_beside_a_salvaged_child_answer_yields_no_second_row(tmp_path, monkeypatch):

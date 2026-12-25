@@ -24,6 +24,7 @@ from ouroboros.gateway.contracts import HTTP_ENDPOINTS, WS_MESSAGE_TYPES
 from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import (
     _BODY_MEDIA,
+    _strip_qualifier,
     CONTRACT_MODULES,
     contract_document,
     contract_typed_dict,
@@ -51,7 +52,7 @@ def test_host_notice_is_nested_and_optional_in_live_history_and_search(tmp_path)
     from ouroboros import host_notice
     from ouroboros.gateway.contracts import ChatOutbound
     from ouroboros.gateway.history_contracts import ChatHistoryMessage, ChatSearchCandidate
-    from ouroboros.gateway.reference_contracts import HostNotice, HostNoticeField
+    from ouroboros.gateway.reference_contracts import HostNotice, HostNoticeField, HostNoticePart, HostNoticeTerm
 
     with TestClient(_contract_app(tmp_path)) as client:
         response = client.get("/api/contract")
@@ -78,6 +79,23 @@ def test_host_notice_is_nested_and_optional_in_live_history_and_search(tmp_path)
     assert not notice_schema.get("required"), "every HostNotice field stays optional"
     assert notice_schema["properties"]["template"] == {"type": "string"}
     assert notice_schema["properties"]["values"] == {"type": "object"}
+    assert _strip_qualifier(notice_hints["terms"]) == _strip_qualifier(
+        typing.get_type_hints(HostNoticePart, include_extras=True)["terms"]) == dict[str, HostNoticeTerm]
+    term_types = typing.get_type_hints(HostNoticeTerm, include_extras=True)
+    assert {key: _strip_qualifier(hint) for key, hint in term_types.items()} == {"text": str, "scope": str, "code": str}
+    labels = {"type": "object"}
+    assert notice_schema["properties"]["terms"] == labels
+    assert notice_schema["properties"]["step_text"] == {"type": "string"}
+    part = notice_schema["properties"]["parts"]["items"]
+    assert set(part["required"]) == {"template", "values"}
+    assert part["properties"] == {"template": {"type": "string"}, "values": {"type": "object"}, "terms": labels}
+    from ouroboros.gateway.owner_settings import settings_change_notice
+
+    text, fields = settings_change_notice({"OUROBOROS_MODEL": {"new": "Low"}}, {"actor": "owner"})
+    grouped = host_notice.view({"role": "system", "text": text, **fields}, lang="en")["notice"]
+    assert grouped["parts"][0]["terms"] == {"old": {"text": "not set"}}  # the model name is data
+    assert grouped["line"] == text and not validate_ingress(grouped, HostNotice)
+    assert validate_ingress({**grouped, "parts": [{"template": 3, "values": {}}]}, HostNotice)
     # The real shapes the wire carries: the variable phrase's own producer — the same call history.py makes for
     # an omitted Project origin — fills the row's text with its values and carries the template (what gets
     # translated) beside them (never translated); an older row's plain string carries neither, and the schema
@@ -113,6 +131,22 @@ def test_host_notice_is_nested_and_optional_in_live_history_and_search(tmp_path)
     assert not validate_ingress(old, HostNotice) and not {"template", "values"} & set(old), (
         "an older row's notice, a plain string's, carries neither template nor values and still admits"
     )
+
+
+def test_a_completion_copys_answer_row_is_published_optional_live_and_in_history(tmp_path):
+    """A Main completion copy's door names its answer's row (DESIGN "Project completion mirror") on both carriers the
+    contract publishes: the live frame and the history row, where an older copy's is derived on read."""
+    from ouroboros.gateway.contracts import ChatOutbound, NotRequired
+    from ouroboros.gateway.history_contracts import ChatHistoryMessage
+
+    with TestClient(_contract_app(tmp_path)) as client:
+        schemas = client.get("/api/contract").json()["schemas"]
+    for cls, schema in ((ChatOutbound, schemas["ChatOutbound"]),
+                        (ChatHistoryMessage, schemas["ChatHistoryResponse"]["properties"]["messages"]["items"])):
+        # Python 3.10's typing keeps typing_extensions' NotRequired wrapper, which later versions strip.
+        assert typing.get_type_hints(cls, include_extras=True)["project_row_address"] in (str, NotRequired[str]), cls.__name__
+        assert schema["properties"]["project_row_address"] == {"type": "string"}, cls.__name__
+        assert "project_row_address" not in schema.get("required", ()), cls.__name__
 
 
 def test_contract_exposes_calls_without_diagnostic_probe_frames():
@@ -299,7 +333,8 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
         assert entry["auth"] == ("asset_lease" if entry["path"] in {'/api/widget-assets/{token}/{path:path}',
                                                                   '/api/widget-resources/{token}/{path:path}'} else
                                  "public" if entry["path"] in {"/api/health", "/auth/login", "/auth/logout",
-                                                               "/api/widget-bridge.js"} else "gate")
+                                                               "/api/widget-bridge.js", "/auth/mcp-client.json"}
+                                 else "gate")
         for body in [entry.get("request"), *entry.get("responses", {}).values()]:
             for name in (body or {}).get("schemas", []):
                 assert name in document["schemas"], (token, name)
@@ -310,6 +345,9 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     by_token = {f"{e['method']} {e['path']}": e for e in document["http"]}
     assert by_token["GET /onboarding"]["query"] == ["builtin"]
     assert by_token["GET /auth/login"]["query"] == ["next", "builtin"]
+    assert by_token["GET /api/storage/free/items"]["query"] == ["plan", "view", "cursor", "limit", "version"]
+    assert by_token["GET /api/model-catalog"]["query"] == [
+        "view", "provider_id", "source_id", "harness_id", "credential_profile_id", "processing_model", "contexts"]
     assert by_token["GET /auth/login"]["responses"] == {"200": {"content_type": "text/html", "schemas": []}}
     auth_login = by_token["POST /auth/login"]
     assert auth_login["request"] == {
@@ -329,8 +367,36 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     assert by_token["GET /api/tasks/{task_id}/events"]["responses"]["200"] == {
         "content_type": "text/event-stream", "schemas": ["TaskEvent"]}
     assert by_token["POST /api/chat/upload"]["request"]["content_type"] == "multipart/form-data"
+    settings_read = by_token["GET /api/settings"]
+    assert {"role", "window", "window_from", "window_account", "websearch_preview"} <= set(settings_read["query"])
+    assert {"ResponseLimitPreview", "WebSearchRoute"} <= set(settings_read["responses"]["200"]["schemas"])
+    assert settings_read["responses"]["400"]["schemas"] == ["ErrorResponse"]
+    preview = document["schemas"]["ResponseLimitPreview"]
+    inherited, absent = preview["properties"]["window_inheritance"]["anyOf"]
+    assert "window_inheritance" in preview["required"] and absent == {"type": "null"}
+    assert inherited["type"] == "object" and inherited["properties"] == {
+        "role": {"type": "string"}, "tokens": {"type": "integer"}, "limited_by_account": {"type": "boolean"}}
+    assert set(inherited["required"]) == set(inherited["properties"])
     assert by_token["POST /api/settings"]["responses"]["503"]["schemas"] == ["SettingsWriteRefusal"]
+    assert set(by_token["POST /api/decisions"]["responses"]["503"]["schemas"]) == {"DecisionResponse", "ErrorResponse"}
+    assert {"decision_id", "state", "error", "reason"} <= document["schemas"]["DecisionResponse"]["properties"].keys()
     assert by_token["GET /api/tasks/{task_id}"]["path_params"] == ["task_id"]
+    [schedule_request] = by_token["POST /api/schedules"]["request"]["schemas"]
+    schedule = document["schemas"][schedule_request]
+    template = schedule["properties"]["task"]
+    assert schedule["required"] == ["trigger"] and not template.get("required")
+    fields = template["properties"]
+    for field, kind in {"project_id": "string", "chat_id": "integer", "context": "string"}.items():
+        assert fields[field] == {"anyOf": [{"type": kind}, {"type": "null"}]}, field
+    for field in ("text", "description"):
+        assert fields[field] == {"type": "string"}, field
+    [schedule_conflict] = by_token["POST /api/schedules"]["responses"]["409"]["schemas"]
+    refusal = document["schemas"][schedule_conflict]
+    assert refusal["required"] == ["error"] and refusal["properties"] == {
+        "error": {"type": "string"}, "audit": {"enum": ["unconfirmed", "not_written"]},
+        "operation_id": {"type": "string"}, "adopted": {"type": "boolean"},
+        "adoption_audit": {"type": "string"}, "adoption_operation_id": {"type": "string"},
+    }
     assert by_token["GET /api/extensions/{skill}/module/{entry:path}"]["path_params"] == ["skill", "entry"]
     assert all(entry["typed"] for entry in document["http"]), "every indexed route publishes its shapes"
     assert by_token["GET /api/reset"]["responses"]["200"]["schemas"] == ["ResetResponse"]
@@ -350,6 +416,9 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     assert "served_ui" in document["schemas"]["StateResponse"]["properties"]
     history = document["schemas"]["ChatHistoryResponse"]["properties"]["messages"]["items"]
     assert {"text", "role", "ts", "is_progress", "system_type", "task_id"} <= set(history["required"])
+    reply = history["properties"]["reply_to"]
+    assert reply["properties"]["project_notice"] == {"enum": [True]}
+    assert "project_notice" not in reply.get("required", ())
 
 
 def test_published_update_status_letter_matches_the_real_projection(tmp_path):
@@ -373,6 +442,39 @@ def test_published_update_status_letter_matches_the_real_projection(tmp_path):
     assert project_letter(None, head_sha="", latest_sha="") is None
 
 
+def test_published_remote_return_receipt_names_an_unlisted_ending_beside_the_earlier_form(tmp_path):
+    """The card's delivery receipt as ``GET /api/contract`` publishes it: ``outcome`` is optional and only ``released``,
+    ``unavailable`` or ``ended``, how an ``unlisted`` return settled (``delegate_folder_results._unlisted``). A receipt kept
+    before it has none; the card's reader (``remote_returns.card_return_receipt``) reads each from its capture's
+    ``returned.json`` as kept, and each matches the published shape."""
+    from ouroboros.gateway.engine_connection_contracts import RemoteReturned
+    from ouroboros.remote_returns import RETURNED_MANIFEST, card_return_receipt
+
+    with TestClient(_contract_app(tmp_path)) as client:
+        reply = client.get("/api/contract")
+    assert reply.status_code == 200
+    listing = reply.json()["schemas"]["EngineConnectionsResponse"]["properties"]
+    shape = json_schema_for(RemoteReturned)
+    for carrier in (listing["sessions"]["items"], listing["places"]["items"]):
+        assert carrier["properties"]["returned"]["anyOf"] == [shape, {"type": "null"}]
+    assert shape["properties"].get("outcome") == {"enum": ["released", "unavailable", "ended"]}
+    assert shape["properties"]["state"] == {"type": "string"}
+    assert shape["required"] == ["at", "changed_files", "evidence_files", "ignored", "state"]
+
+    kept = {"earlier": {"state": "applied", "changed_files": 2, "evidence_files": 1, "at": 1795000000.0},
+            "unlisted": {"state": "unlisted", "outcome": "unavailable", "changed_files": None, "evidence_files": None,
+                         "at": None}}
+    for name, receipt in kept.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / RETURNED_MANIFEST).write_text(json.dumps(
+            {"folder": "", "files": [], "receipt": receipt, "receipted_outputs": 0}), encoding="utf-8")
+        read = card_return_receipt(tmp_path / name)
+        assert read == {**receipt, "ignored": 0} and not validate_ingress(read, RemoteReturned), (name, read)
+    assert [validate_ingress({**read, "outcome": value}, RemoteReturned)
+            for value in ("released", "unavailable", "ended", "delivered")] == [
+        [], [], [], ["outcome must be one of: released, unavailable, ended"]]
+
+
 def test_contract_modules_name_typed_dicts_only():
     for module_name in CONTRACT_MODULES:
         module = __import__(module_name, fromlist=["__all__"])
@@ -384,6 +486,8 @@ def test_contract_modules_name_typed_dicts_only():
 
 def test_the_setup_bootstrap_types_mirror_the_producer_rows():
     from ouroboros import settings_setup_contract as producer
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.settings_launch_inputs import role_map_layer_key
 
     bootstrap = producer.build_setup_bootstrap({}, "web", fresh_install=True)
     assert set(bootstrap) == set(typing.get_type_hints(client_contracts.SetupBootstrap))
@@ -404,8 +508,23 @@ def test_the_setup_bootstrap_types_mirror_the_producer_rows():
         assert set(preset) == set(typing.get_type_hints(client_contracts.SetupLocalPreset))
     fixed = set(typing.get_type_hints(client_contracts.SetupInitialState))
     keyed = {row["stateKey"] for name in ("providerFields", "budgetFields", "modelSlots") for row in contract[name]}
-    assert set(bootstrap["initialState"]) == fixed | keyed
-    assert not validate_ingress(json.loads(json.dumps(bootstrap)), client_contracts.SetupBootstrap)
+    # A wizard with no saved document has no tier read token. A kept global tier has both facts.
+    initial = set(bootstrap["initialState"])
+    assert initial == (fixed - {"retainedTier", "role_tiers_if_unchanged"}) | keyed
+    saved = producer.build_setup_bootstrap({}, "web", document={})
+    assert set(saved["initialState"]) == initial | {"role_tiers_if_unchanged"}
+    kept = producer.build_setup_bootstrap({}, "web", document={"OUROBOROS_PROCESSING_PREFERENCE": "fast"})
+    assert set(kept["initialState"]) == fixed | keyed
+    assert set(kept["initialState"]["retainedTier"]) == {"tier", "launch"}
+    # Saving Default for one role keeps the global tier for the others.
+    edited = producer.build_setup_bootstrap({}, "web", document={
+        "OUROBOROS_PROCESSING_PREFERENCE": "fast", tiers: '{"vision":""}', role_map_layer_key(tiers): True,
+    })
+    fact = edited["initialState"]["retainedTier"]
+    assert set(fact) == set(typing.get_type_hints(client_contracts.RetainedTier))
+    assert fact["tier"] == "fast" and fact["chosen"] == ["vision"]
+    for sample in (bootstrap, saved, kept, edited):
+        assert not validate_ingress(json.loads(json.dumps(sample)), client_contracts.SetupBootstrap)
 
 
 def test_the_bootstrap_read_writes_nothing_and_equals_the_page_bootstrap(tmp_path, monkeypatch):

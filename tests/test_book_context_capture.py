@@ -126,8 +126,8 @@ def test_a_later_capture_reuses_book_parses_and_restored_mtime_edit_is_fresh(tmp
     assert "Next mechanism" in chapter.text
     books._book_source.cache_clear()
     fresh = context._capture_context_core(env, memory, task, None, None)
-    assert (fresh.body_map, fresh.development_md, fresh.memory_view_json) == (
-        after.body_map, after.development_md, after.memory_view_json)
+    assert (fresh.body_map, fresh.development_md, fresh.memory_view) == (
+        after.body_map, after.development_md, after.memory_view)
     source.unlink()
     assert context._capture_context_core(env, memory, task, None, None).reference_book_errors
 

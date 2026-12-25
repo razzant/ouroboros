@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import logging
 import pathlib
 import threading
@@ -20,9 +21,21 @@ from types import SimpleNamespace
 from typing import Any, Dict
 from ouroboros.utils import utc_now_iso
 from ouroboros.observability import emit_finalization_timing, timed_phase
-from ouroboros.store import acquisition_budget
+from ouroboros.store import acquisition_budget, open_store
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
 from ouroboros.owner_stop_receipt import EVENT_FIELD as RETAINED_WORK_FIELD
+from supervisor.event_observation import (
+    activity_room_available,
+    carried_activity,
+    event_lane,
+    main_pass_owns_retry,
+    outstanding_answers_task,
+    requeue_room_event,
+    room_retry_count,
+    room_retry_expired,
+    withdraw_activity,
+)
+from supervisor.event_taxonomy import PROGRESS_LANE
 
 log = logging.getLogger(__name__)
 
@@ -36,11 +49,37 @@ log = logging.getLogger(__name__)
 # stamped last_progress_at, the next 0.5s tick read the task as resumed, and the
 # episode it had just opened was withdrawn before the worker could ever drain it.
 from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
-from supervisor.message_bus import notification_chat_route
+from supervisor.message_bus import direct_activity_follows_placement, notification_chat_route
 from ouroboros.subagent_messages import delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta
 
 
 HOST_NARRATION = "host_narration"
+RETRY_PROGRESS = object()  # consumed by the main drain; not a delivery receipt
+_UNNAMED_ROOM_RETRY_LIMIT = 50  # legacy unnamed, non-progress delivery only
+
+
+def _said(evt: Dict[str, Any]) -> Dict[str, int]:
+    """The attempt that wrote a frame's words, as its producer stamped it where it composed them
+    (``owner_delivery.stamp_lineage``, ``task_finalization.prepare_terminal_send_event``); a carrier's attempt
+    (``task_attempt``, an endpoint, a replay) names none, and a frame without the fact adds none."""
+    return {"reply_attempt": evt["reply_attempt"]} if type(evt.get("reply_attempt")) is int else {}
+
+
+def _answered(evt: Dict[str, Any]) -> Dict[str, int]:
+    """The attempt whose answer a frame carries, as its producer stamped it (``agent_task_pipeline``:
+    ``source_task_attempt``, a first direct turn's 0 too; its replay keeps it): its row and the owner's frame
+    name it (``ChatOutbound.task_attempt``), so another attempt's ending never revises it."""
+    attempt = evt.get("task_attempt")
+    return {"task_attempt": attempt} if type(attempt) is int and attempt >= 0 else {}
+
+
+def _beneath_lineage(meta: Any, child: Dict[str, Any]) -> Any:
+    """A frame's metadata over its child's lineage (the event's own facts win); unchanged without child lineage."""
+    if not child:
+        return meta
+    merged = dict(child)
+    merged.update(meta or {})
+    return merged
 
 
 def _on_consumer(handler):
@@ -136,6 +175,10 @@ def _handle_typing_start(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 _DELIVERED_MESSAGE_IDS: deque = deque(maxlen=256)  # (id/token, actual destination facts); text stays in the outbox
+# What an emitted answer's record keeps for its recovery (``terminal_outbox.registered_answer``): a Presence root's own
+# delivery and its attempt's decided end (``task_finalization.ended_by_event``). This cache keeps the end alone, so a
+# remembered duplicate attests its first send's end or none, never its own frame's.
+_RECOVERY_FACTS = ("presence_delivery", "ended_by")
 _DELIVERY_LOCK = threading.Lock()
 _ACTIVE_DELIVERIES: set = set()  # physical handler ownership, released only after send/receipt returns
 _DEFERRED_DELIVERIES: set = set()  # wake hints only; payload authority remains terminal_deliveries.json
@@ -294,7 +337,7 @@ def _handoff_delivered_review(ctx: Any, task_id: str, delivery_id: str) -> None:
         log.debug("terminal projection settlement after delivery deferred", exc_info=True)
 
 
-def _handle_send_message(evt: Dict[str, Any], ctx: Any) -> bool:
+def _handle_send_message(evt: Dict[str, Any], ctx: Any) -> Any:
     """Own this physical send until it returns; contention leaves the exact outbox debt."""
     key = _delivery_key(getattr(ctx, "DRIVE_ROOT", None), evt)
     claimed = bool(key[1]) and not (evt.get("terminal_custody_notice") or evt.get(RETAINED_WORK_FIELD))
@@ -304,8 +347,11 @@ def _handle_send_message(evt: Dict[str, Any], ctx: Any) -> bool:
         if claimed:
             _ACTIVE_DELIVERIES.add(key)
     try:
+        carried = bool(not key[1] and carried_activity(evt))
+        room_available = not (evt.get("is_progress") and not key[1]) or activity_room_available(ctx, evt, carried=carried)
         with acquisition_budget(0 if evt.get("is_progress") and not key[1] else ACQUISITION_SLICE_SEC):
-            return _send_message(evt, ctx) is not False
+            outcome = _send_message(evt, ctx, carried=carried, room_available=room_available)
+            return RETRY_PROGRESS if outcome is RETRY_PROGRESS else outcome is not False
     finally:
         if claimed:
             with _DELIVERY_LOCK:
@@ -366,7 +412,26 @@ def bundled_rows(evt: Dict[str, Any]) -> tuple:
     return answer, rows
 
 
-def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
+def _retry_busy_progress(evt: Dict[str, Any], ctx: Any) -> Any:
+    """Only a proven pre-send refusal of ordinary progress may keep its original sequence."""
+    meta = evt.get("progress_meta")
+    if (event_lane(evt) != PROGRESS_LANE or outstanding_answers_task(evt)
+            or (isinstance(meta, dict) and "delegated_activity" in meta)):
+        return None  # existing receipt/coverage paths own these frames
+    if not room_retry_expired(evt):
+        if main_pass_owns_retry.get():
+            return RETRY_PROGRESS
+        requeue_room_event(ctx, evt, progress=True)
+    else:
+        _log_error(ctx, "progress_room_retry_exhausted", task_id=str(evt.get("task_id") or ""),
+                   retries=room_retry_count(evt))
+    return False
+
+
+def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_available: bool = True) -> Any:
+    from supervisor.events_worker_reports import note_progress
+
+    sending = False  # past the send seam's door an activity frame's outcome is unknown: never sent again
     try:
         if evt.get("terminal_custody_notice") or evt.get(RETAINED_WORK_FIELD):
             from supervisor.terminal_delivery import register_pending_delivery
@@ -421,7 +486,17 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             # This copy is suppressed because the FIRST one was sent, so record
             # that durably: it also clears any pending-outbox row, which would
             # otherwise be replayed (and suppressed again) until it gave up.
-            emitted = {**evt, **remembered}
+            emitted = {**{key: value for key, value in evt.items() if key != "ended_by"}, **remembered,
+                       "resolved_chat_id": remembered.get("resolved_chat_id")}
+            sent_hash = emitted.pop("text_sha256", None)
+            if sent_hash is None:
+                emitted.pop("task_attempt", None)  # a cache entry without byte evidence proves no attempt
+            elif hashlib.sha256(str(emitted.get("text") or "").encode("utf-8")).hexdigest() != sent_hash:
+                original = pending.get("text")
+                if not isinstance(original, str) or hashlib.sha256(original.encode("utf-8")).hexdigest() != sent_hash:
+                    _defer_delivery(ctx, evt)  # do not resend or attest different bytes
+                    return False
+                emitted["text"] = original
             if not _register_delivered(ctx, delivery_id, emitted=emitted, task_id=str(evt.get('task_id') or '')):
                 _defer_delivery(ctx, {**evt, "emitted": emitted})
                 return False
@@ -452,12 +527,9 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
         is_progress = bool(evt.get("is_progress"))
         raw_ts = evt.get("ts")
         task_id = str(evt.get("task_id") or "")
-        # Real-progress signal (activity model): a progress narration line is genuine work,
-        # so stamp the EMITTING task's last_progress_at. (A productively-waiting parent is
-        # kept alive separately by _subtree_progressing detecting fresh DESCENDANT progress,
-        # not by re-stamping its own last_progress_at from child narration.) HOST_NARRATION
-        # frames are addressed to the task's card but authored by the supervisor, so they
-        # are narration ABOUT the task, never work BY it.
+        # Real-progress signal: stamp the EMITTING task's last_progress_at; a waiting parent is never
+        # re-stamped from child narration (queue_timeouts._subtree_progressing owns its liveness on
+        # fresh DESCENDANT progress). HOST_NARRATION is narration ABOUT the task, never work BY it.
         progress_meta = evt.get("progress_meta") if isinstance(evt.get("progress_meta"), dict) else None
         if is_progress and evt.get("_is_direct_chat") is True:
             # Stamped by value on the turn's own queue (TurnEventQueue); the live
@@ -472,13 +544,9 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             # cancel that popped this task is never resurrected.
             if isinstance(_m, dict):
                 if is_progress and not evt.get(HOST_NARRATION):
-                    _m["last_progress_at"] = time.time()
+                    note_progress(evt, _m, clock=time.time)
                 task_row = _m.get("task") if isinstance(_m.get("task"), dict) else {}
-                child_meta = subagent_message_meta(task_row, task_id=task_id)
-                if child_meta:
-                    event_meta = dict(progress_meta or {})
-                    progress_meta = dict(child_meta)
-                    progress_meta.update(event_meta)
+                progress_meta = _beneath_lineage(progress_meta, subagent_message_meta(task_row, task_id=task_id))
             if is_progress and isinstance(_m, dict):
                 # Host-attested RUNNING lineage is the cancel authority.
                 progress_meta = dict(progress_meta or {})
@@ -503,26 +571,21 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 except Exception:
                     log.debug("cancelable lineage resolution failed for %s", task_id, exc_info=True)
             if is_progress and not isinstance(_m, dict):
-                # The in-process direct-chat turn has no RUNNING row; it is a
-                # root by construction and owner-addressable through the same
-                # ownership seam the cancel ingress uses (workers.direct_chat_turn),
-                # so its live card carries the same host-attested marker.
+                # The in-process direct-chat turn has no RUNNING row; the cancel ingress owns its card's marker.
                 from supervisor import workers
 
                 if workers.direct_chat_turn(task_id) is not None:
                     progress_meta = dict(progress_meta or {})
                     progress_meta["cancelable"] = True
+        if not room_available:
+            return False  # No send; any span claim was withdrawn. The emitter's silence clock still advances.
         result = {}
         if task_id and not is_progress and not task_row and not subagent_message_meta(progress_meta, task_id=task_id):
             try:
                 from ouroboros.task_status import load_effective_task_result
 
                 result = load_effective_task_result(ctx.DRIVE_ROOT, task_id, materialize_artifacts=False)
-                child_meta = subagent_message_meta(result, task_id=task_id)
-                if child_meta:
-                    event_meta = dict(progress_meta or {})
-                    progress_meta = dict(child_meta)
-                    progress_meta.update(event_meta)
+                progress_meta = _beneath_lineage(progress_meta, subagent_message_meta(result, task_id=task_id))
             except Exception:
                 log.debug("final lineage recovery failed for %s", task_id, exc_info=True)
         if (evt.get("system_type") == "project_completion_summary"
@@ -538,6 +601,14 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                     log.debug("legacy completion metadata unavailable for %s; keeping retained text", task_id, exc_info=True)
                     result = {}
             progress_meta = completion_event_view(ctx.DRIVE_ROOT, {**evt, "progress_meta": progress_meta or {}}, result).get("progress_meta")
+        if evt.get("system_type") == "project_completion_summary" and progress_meta and not progress_meta.get("project_row_address"):
+            # A copy that did not name its answer's row (queued before, or unknown when published) names it as a history
+            # read does (``copied_answer_row``), so its door opens that answer at once; the event's own bytes stay.
+            from ouroboros.project_completion_facts import copied_answer_row
+
+            if named := copied_answer_row(ctx.DRIVE_ROOT, {**progress_meta, "system_type": "project_completion_summary", "task_id": task_id}):
+                progress_meta = dict(progress_meta)
+                progress_meta["project_row_address"] = named["project_row_address"]
         if progress_meta and "executor_observation" in progress_meta:
             progress_meta = dict(progress_meta)
             observation = executor_observation_meta(
@@ -555,7 +626,8 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             progress_meta = dict(progress_meta)
             show_requested_executor_route(progress_meta)
         meta = progress_meta or {}
-        bound_chat = _bound_project_chat_id(
+        sender_routes = carried or direct_activity_follows_placement(evt.get("chat_id"), meta, is_progress)
+        bound_chat = 0 if sender_routes else _bound_project_chat_id(
             ctx, task_id,
             meta.get("parent_task_id") or evt.get("parent_task_id"),
             meta.get("root_task_id") or evt.get("root_task_id"),
@@ -566,11 +638,13 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
 
         # Project lifecycle rows and a root's Main notice pin Main; others keep lineage routing.
         chat_id = int(evt["chat_id"]) if system_type in ROOM_FIXED_ROW_TYPES else bound_chat or int(evt["chat_id"])
-        local_only = not is_progress and (evt.get("address") or pending.get("address")) == LOCAL_FINAL_ADDRESS
+        local_only = evt.get("local_only") is True or (
+            not is_progress and (evt.get("address") or pending.get("address")) == LOCAL_FINAL_ADDRESS)
         if delivery_id:
             progress_meta = dict(progress_meta or {})
             progress_meta["delivery_id"] = delivery_id
         with timed_phase("sender", timing=evt.get("_finalization_timing") or {}):
+            sending = True
             send_facts = ctx.send_with_budget(
                 chat_id,
                 str(evt.get("text") or ""),
@@ -584,18 +658,28 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 role=str(evt.get("role") or ""),
                 system_type=system_type,
                 **({"local_only": True} if local_only else {}),
+                **({} if is_progress else {**_said(evt), **_answered(evt)}),
                 **({"require_write": True} if delivery_id else {}),
                 **({"replay_delivery_id": delivery_id}
                    if delivery_id and evt.get("_delivery_replay") and not publication_token else {}),
             )
             if send_facts is False:
                 return False  # replay was no longer owed/allowed; no send or receipt
+            if isinstance(send_facts, dict) and send_facts.get("withheld") == "task_room_unreadable":
+                if carried:
+                    withdraw_activity(ctx, evt)  # before any effect: never another room
+                    return False
+                if send_facts.get("room_busy") is True:
+                    return _retry_busy_progress(evt, ctx)
         # Register only after send; a failed first copy must not suppress retry.
         if delivery_id:
             # The send seam owns the final room lookup. Retain its selection,
             # never a new binding read after transport (placement can race both).
             # Legacy send-only adapters return None and keep the passed address.
+            resolved_chat = None
             if isinstance(send_facts, dict):
+                if type(send_facts.get("chat_id")) is int:
+                    resolved_chat = send_facts.get("resolved_chat_id")
                 chat_id = int(send_facts["chat_id"])
             emitted = {
                 "text": str(evt.get("text") or ""), "chat_id": chat_id, "task_id": task_id, "format": fmt,
@@ -603,15 +687,18 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 "sent_at": utc_now_iso(),
                 "role": str(evt.get("role") or ""), "system_type": system_type,
                 "terminal_origin": str(evt.get("terminal_origin") or ""),
+                "task_attempt": evt.get("task_attempt"),  # from the producing frame, not a current RUNNING row
+                "resolved_chat_id": resolved_chat,
                 "terminal_projection_token": publication_token,
                 "routing": {"basis": "terminal_sender_bound_project", "intended_chat_id": int(evt["chat_id"]),
                             "routed_chat_id": chat_id} if bound_chat == chat_id or chat_id != int(evt["chat_id"]) else None}
-            if isinstance(evt.get("presence_delivery"), dict):  # its conversation's own delivery, for the receipt
-                emitted["presence_delivery"] = evt["presence_delivery"]
+            emitted.update({key: evt[key] for key in _RECOVERY_FACTS if isinstance(evt.get(key), dict)})
             if isinstance(evt.get("terminal_record"), str):  # a host notice's record: what recovery keeps as the result
                 emitted["terminal_record"] = evt["terminal_record"]
-            _DELIVERED_MESSAGE_IDS.append((memory_id, {k: v for k, v in emitted.items()
-                                                       if k not in ("text", "presence_delivery", "terminal_record")}))
+            cached = {k: v for k, v in emitted.items() if k not in ("text", "terminal_record", "presence_delivery")}
+            if emitted["terminal_origin"] == "model_final" or "ended_by" in emitted:  # bytes its replay must repeat
+                cached["text_sha256"] = hashlib.sha256(emitted["text"].encode("utf-8")).hexdigest()
+            _DELIVERED_MESSAGE_IDS.append((memory_id, cached))
             # Retain the physical-send fact before slower capture/ack. A failed registry
             # write is covered by the existing bounded in-process dedupe until replay.
             _defer_delivery(ctx, {**evt, "emitted": emitted, "transport_failed": False})
@@ -622,16 +709,12 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
         from ouroboros.store import StoreBusy
         from supervisor.message_bus import MessageTransportError
 
-        retried = int(evt.get("_room_retries") or 0)
-        if isinstance(e, StoreBusy) and not evt.get("delivery_id") and retried < 50:
-            try:  # a busy room read: the bus takes the row back for a later pass, never a drop
-                from supervisor import workers
-
-                (getattr(ctx, "EVENT_Q", None) or workers.get_event_q(create=False)).put(
-                    {**evt, "_room_retries": retried + 1})
-                return False
-            except Exception:
-                log.warning("A busy room's row could not go back on the bus", exc_info=True)
+        if carried and room_available and not sending:  # the binding warm-up already withdrew on refusal
+            withdraw_activity(ctx, evt)
+        elif (isinstance(e, StoreBusy) and getattr(e, "before_room_send", False) is True
+              and not (evt.get("is_progress") or evt.get("delivery_id"))
+              and room_retry_count(evt) < _UNNAMED_ROOM_RETRY_LIMIT and requeue_room_event(ctx, evt)):
+            return False  # unnamed chat rows retain their legacy put; arbitrary StoreBusy proves no outcome
         failed_transport = isinstance(e, MessageTransportError)
         _defer_delivery(ctx, {**evt, "transport_failed": failed_transport})
         ctx.append_jsonl(
@@ -642,7 +725,6 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             },
         )
         return False
-
 
 
 def _delivery_chat_id(evt: Dict[str, Any], ctx: Any) -> "int | None":
@@ -683,7 +765,7 @@ def _handle_send_photo(evt: Dict[str, Any], ctx: Any) -> None:
         photo_bytes = b64mod.b64decode(image_b64)
         ok, err = ctx.bridge.send_photo(
             chat_id, photo_bytes, caption=caption, mime=mime,
-            task_id=str(evt.get("task_id") or ""),
+            task_id=str(evt.get("task_id") or ""), **_said(evt),
         )
         if not ok:
             _log_error(ctx, "send_photo_error", chat_id=chat_id, error=err)
@@ -705,7 +787,7 @@ def _handle_send_video(evt: Dict[str, Any], ctx: Any) -> None:
         video_bytes = b64mod.b64decode(video_b64)
         ok, err = ctx.bridge.send_video(
             chat_id, video_bytes, caption=caption, mime=mime,
-            task_id=str(evt.get("task_id") or ""),
+            task_id=str(evt.get("task_id") or ""), **_said(evt),
         )
         if not ok:
             _log_error(ctx, "send_video_error", chat_id=chat_id, error=err)
@@ -732,7 +814,7 @@ def _handle_send_document(evt: Dict[str, Any], ctx: Any) -> None:
             download_url=str(evt.get("download_url") or ""),
             task_id=str(evt.get("task_id") or ""),
             file_ref=file_ref,
-            download_url_compat=str(evt.get("download_url_compat") or ""),
+            download_url_compat=str(evt.get("download_url_compat") or ""), **_said(evt),
         )
         if not ok:
             _log_error(ctx, "send_document_error", chat_id=chat_id, error=err)
@@ -752,7 +834,7 @@ def _handle_send_links(evt: Dict[str, Any], ctx: Any) -> None:
             chat_id,
             actions,
             title=str(evt.get("title") or ""),
-            task_id=str(evt.get("task_id") or ""),
+            task_id=str(evt.get("task_id") or ""), **_said(evt),
         )
         if not ok:
             _log_error(ctx, "send_links_error", chat_id=chat_id, error=err)
@@ -846,8 +928,7 @@ def _handle_send_quiz_state(evt: Dict[str, Any], ctx: Any) -> None:
     block = quiz_states(ctx.DRIVE_ROOT, tid).get(qid) or {}
     if not block or block.get("state") != "closed":
         return
-    block = claim_quiz_delivery(ctx.DRIVE_ROOT, tid, qid, force=evt.get("owner_retry") is True)
-    if not block:
+    if not (block := claim_quiz_delivery(ctx.DRIVE_ROOT, tid, qid, force=evt.get("owner_retry") is True)):
         return
     try:
         if (block.get("delivery") or {}).get("publication_pending") and "publication_chat_id" not in block:
@@ -893,7 +974,8 @@ def _handle_send_quiz_state(evt: Dict[str, Any], ctx: Any) -> None:
                     return live is True
                 repeat = {"once": True, "admit": admit}
             elif (task := _mail_holder(tid)[0]) is not None:  # a paused author learns it when it continues
-                reader, drive, msg_id, repeat = tid, _task_drive_for_task(task, tid), f"quiz_closed:{qid}", {}
+                reader, drive, msg_id = tid, _task_drive_for_task(task, tid), f"quiz_closed:{qid}"
+                repeat = {"once": True}  # a lost close acknowledgment settles on the row (or ack) that landed
             if drive is not None:
                 frame = (f"[Owner question closed without answer] quiz {qid} — "
                          f"closed {block['closed_at']}. Reason: {block['closed_reason']}\n"
@@ -912,13 +994,14 @@ def _handle_send_quiz_state(evt: Dict[str, Any], ctx: Any) -> None:
                     record_quiz_delivery_failure(ctx.DRIVE_ROOT, tid, qid, "mailbox_write_failed")
                     return
         if chat_id is None:
-            if reason == "publication_address_unknown":  # the import's verdict may owe its note nowhere
-                from ouroboros import obligations
-                from ouroboros.startup_migrations import retire_closures_owed_nowhere
+            if reason == "publication_address_unknown":  # re-prove an absent card after the letter stage
+                from ouroboros.startup_migrations import recheck_question_gaps
 
                 key = f"question:{tid}:{qid}"
-                if verdict := obligations.members(ctx.DRIVE_ROOT, "unknowns").get(key):
-                    retire_closures_owed_nowhere(ctx.DRIVE_ROOT, {key: verdict})  # after the letter stage above
+                with open_store(ctx.DRIVE_ROOT, write=False) as txn:
+                    verdict = txn.get_row("unknowns", key)
+                if verdict:
+                    recheck_question_gaps(ctx.DRIVE_ROOT, {key: verdict}, closures_only=True)
             return
         block = mark_discharged(ctx.DRIVE_ROOT, tid, qid) or block
         ctx.bridge.send_quiz_state(quiz_id=qid, task_id=tid, state="closed", chat_id=chat_id,

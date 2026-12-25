@@ -76,6 +76,9 @@ def test_remove_task_scratch_never_promotes_forged_terminal_result(tmp_path):
         artifacts=[],
     )
 
+    write_task_result(tmp_path, "parent1", "running")
+    assert not remove_subagent_task_drive(tmp_path, tid, live=lambda _task: False) and child_drive.is_dir()
+    write_task_result(tmp_path, "parent1", "completed")
     assert remove_subagent_task_drive(tmp_path, tid, live=lambda _task: False) is True
     stored = load_task_result(tmp_path, tid) or {}
     assert "terminal_child_result_snapshot" not in stored
@@ -109,6 +112,8 @@ def test_remove_subagent_drive_does_not_promote_custom_late_result(tmp_path):
     scratch = tmp_path / TASK_DRIVES_DIR / tid
     scratch.mkdir(parents=True)
 
+    assert not remove_subagent_task_drive(tmp_path, tid, live=lambda _task: False) and scratch.is_dir()
+    write_task_result(tmp_path, "parent1", "completed")
     assert remove_subagent_task_drive(tmp_path, tid, live=lambda _task: False) is True
     stored = load_task_result(tmp_path, tid) or {}
     assert stored["status"] == STATUS_CANCELLED

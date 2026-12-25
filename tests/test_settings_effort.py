@@ -66,11 +66,12 @@ def test_review_effort_default_carriers_stay_in_sync():
     import pathlib
 
     root = pathlib.Path(__file__).resolve().parents[1]
-    editor = (root / "web" / "modules" / "subagents_settings.js").read_text(encoding="utf-8")
-    # The UI no longer mirrors the Python constant: a marked row's Auto option says it reviews
-    # at the top of the owner's chat range (DECISIONS v3 §2), and the JS twin is gone.
-    assert "REVIEW_POOL_DEFAULT_EFFORT" not in editor
-    assert "'Auto (reviews at the top of the chat range)'" in editor
+    modules = root / "web" / "modules"
+    editor = (modules / "subagents_settings.js").read_text(encoding="utf-8")
+    facets = (modules / "agent_reasoning_facets.js").read_text(encoding="utf-8")
+    # The UI no longer mirrors the Python constant. Its rendered Auto option is
+    # covered by web/tests/agents_effort_facet.test.js.
+    assert "REVIEW_POOL_DEFAULT_EFFORT" not in editor + facets
     # The surface effort keys are retired (review pool: effort lives on the reviewer
     # row); the read seam migrates them, so they are no shipped default any more.
     assert "OUROBOROS_EFFORT_REVIEW" not in SETTINGS_DEFAULTS
@@ -158,8 +159,8 @@ def test_vision_settings_defaults_and_setup_contract(monkeypatch):
     assert slots["vision"]["settingKey"] == "OUROBOROS_MODEL_VISION"
     assert slots["vision"]["settingsToggleId"] == ""
     import pathlib
-    model_roles = (pathlib.Path(__file__).resolve().parents[1] / "web" / "modules" / "model_roles.js").read_text(encoding="utf-8")
-    assert "modelRolesHost(hostId)" in model_roles  # a role's page in Settings draws the shared editor
+    models_page = (pathlib.Path(__file__).resolve().parents[1] / "web" / "modules" / "settings_models.js").read_text(encoding="utf-8")
+    assert "modelRolesHost(hostId)" in models_page  # a role's page in Settings draws the shared editor
     assert slots["vision"]["settingsInputId"] == "s-model-vision"
 
 
@@ -380,7 +381,7 @@ def test_apply_settings_clears_task_review_restores_default_and_ignores_retired_
 # apply_settings_to_env propagation
 # ---------------------------------------------------------------------------
 
-def test_apply_settings_to_env_includes_effort_keys(monkeypatch, tmp_path):
+def test_apply_settings_to_env_includes_effort_keys(monkeypatch):
     """apply_settings_to_env propagates all effort keys."""
     settings = {
         "OUROBOROS_EFFORT_TASK": "low",
@@ -427,14 +428,30 @@ def test_apply_settings_to_env_includes_effort_keys(monkeypatch, tmp_path):
               "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS", "OUROBOROS_RETURN_REASONING"):
         os.environ.pop(k, None)
 
-    import ouroboros.config as cfg
 
-    settings_path = tmp_path / "settings.json"
-    settings_path.write_text(json.dumps({"OUROBOROS_RETURN_REASONING": True}), encoding="utf-8")
-    monkeypatch.setattr(cfg, "SETTINGS_PATH", settings_path, raising=True)
-    monkeypatch.setenv("OUROBOROS_RETURN_REASONING", "")
+def test_independent_blank_reasoning_input_is_not_a_projected_blank(monkeypatch, tmp_path):
+    from ouroboros import config, settings_integrity
+    from ouroboros.settings_launch_inputs import PROJECTED_SETTINGS_ENV, set_process_shadows
 
-    loaded = cfg.load_settings()
-    assert loaded["OUROBOROS_RETURN_REASONING"] == ""
-    cfg.apply_settings_to_env(loaded)
-    assert os.environ.get("OUROBOROS_RETURN_REASONING") == ""
+    key = "OUROBOROS_RETURN_REASONING"
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({key: True}), encoding="utf-8")
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setattr("ouroboros.settings_launch_inputs._process_shadows", {})
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    monkeypatch.delenv(key, raising=False)
+
+    apply_settings_to_env({key: ""})
+    assert os.environ[key] == ""
+    assert config.load_settings()[key] is True
+    assert key not in settings_integrity.successor_settings_environ()  # the matching mirror names no launch input
+
+    # Simulate independent process entry: the same text bytes now come from the operator,
+    # with neither a projection digest for this key nor this generation's private shadow.
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    set_process_shadows({})
+    monkeypatch.setenv(key, "")
+    loaded = config.load_settings()
+    assert loaded[key] == ""
+    apply_settings_to_env(loaded)
+    assert settings_integrity.runtime_setting(key) == ""

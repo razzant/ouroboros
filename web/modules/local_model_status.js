@@ -63,13 +63,26 @@ export function localModelStatusWords(d = {}, { setup = false } = {}) {
             else parts.push(model);
         }
     }
-    if (d.runtime_status === 'install_ok') parts.push(tx('runtime installed'));
+    // Which llama-cpp-python the install left, and the one Ouroboros's checks run against when it is another: said of
+    // an install alone and of the start it asked for (`started_after_install`): while that model loads and runs, and
+    // after the error when it did not start.
+    const startedWith = d.started_after_install && d.runtime_package_version;
+    const installedWords = () => {
+        const facts = { version: d.runtime_package_version, verified: d.runtime_verified_version };
+        const words = [facts.version ? fmt('runtime {version} installed', facts) : tx('runtime installed')];
+        if (facts.version && facts.verified && facts.version !== facts.verified) words.push(fmt('Ouroboros is verified with {verified}', facts));
+        return words;
+    };
+    if (d.runtime_status === 'install_ok' || (startedWith && ['loading', 'ready'].includes(status))) parts.push(...installedWords());
     if (d.runtime_status === 'install_error') parts.push(tx('the runtime install failed'));
     if (d.runtime_status === 'missing') {
         const offer = Object.hasOwn(RUNTIME_WORDS.missing, d.runtime_install) ? d.runtime_install : '';
         const kind = d.runtime_check_error ? 'unchecked' : d.runtime_load_error ? 'unloadable' : 'missing';
         parts.push(tx(RUNTIME_WORDS[kind][offer]));
-    } else if (d.error && !install) parts.push(d.error_summary || d.error.split('\n')[0]);
+    } else if (d.error && !install) {
+        parts.push(d.error_summary || d.error.split('\n')[0]);
+        if (status === 'error' && startedWith) parts.push(...installedWords());
+    }
     const refusal = setup ? localModelRefusal(d).text : '';  // Settings says it beside its own Update
     if (refusal) parts.push(refusal);
     return { text: parts.join(' · '), tone: installing ? 'muted' : status === 'ready' ? 'ok'
@@ -77,7 +90,8 @@ export function localModelStatusWords(d = {}, { setup = false } = {}) {
 }
 
 /** The advice for a start the loader refused, one phrase on both screens: its `kind` (`update` where this server
- *  updates the runtime, `managed` where an administrator does, `retried` after an install) and its words, or none. */
+ *  updates the runtime, `managed` where an administrator does, `retried` after an update to the newest release) and
+ *  its words, or none. */
 export function localModelRefusal(d = {}) {
     const kind = d.runtime_status === 'model_refused_after_update' ? 'retried' : d.runtime_status !== 'model_refused' ? ''
         : d.runtime_install === 'offered' ? 'update' : d.runtime_install === 'managed' ? 'managed' : '';

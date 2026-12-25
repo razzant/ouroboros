@@ -12,28 +12,10 @@ from ouroboros.model_slots import task_model_binding, task_processing_preference
 from ouroboros.task_results import load_task_result
 from ouroboros.tools import control
 from ouroboros.tools.control_scheduling import _schedule_task
-from ouroboros.tools.registry import ToolContext
 from tests.test_available_subagents_runtime import _api_row, _session_row, _settings
+from tests._helper_owner_words_shared import root_context, schedule
 from tests.test_supervisor_route import cognition_row, selected_task
 from tests.test_swarm_host_admission import host as host
-
-
-
-def root_context(tmp_path, settings, monkeypatch):
-    from tests._shared import saved_settings
-
-    monkeypatch.setattr(control, "load_settings", lambda: settings)
-    saved_settings(monkeypatch, tmp_path, **settings)  # route keys (a row's key) read the saved document
-    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
-    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root")
-    ctx.active_model, ctx.active_effort, ctx.active_use_local = "openai::parent", "xhigh", False
-    ctx.task_metadata = {"root_task_id": "root"}
-    return ctx
-
-
-def schedule(ctx, **extra):
-    return _schedule_task(ctx, subagent_id="session-builder", objective="Inspect the assigned files",
-                          expected_output="Findings", memory_mode="empty", **extra)
 
 
 @pytest.mark.parametrize("role", ["main", "consciousness"])

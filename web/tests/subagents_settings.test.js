@@ -361,6 +361,9 @@ test('the editor shows a numbered row and only one owner-authored prose field', 
     assert.match(html, /class="available-subagent-heading"[^>]*>Subagent 3</);
     assert.match(html, />Description\s*<textarea\b[^>]*data-subagent-field="recommended_use"/);
     assert.equal((html.match(/<textarea\b/g) || []).length, 1);
+    // Setup asks its question under the field, where it stays readable while the person writes; the field holds no example.
+    assert.doesNotMatch(html.match(/<textarea\b[^>]*>/)[0], /placeholder=/);
+    assert.match(html, /<span class="ui-field-help" id="actor-api_scout-recommended_use-help">When should Ouroboros choose this subagent\?<\/span><\/label>/);
     assert.doesNotMatch(html, /data-subagent-field="(?:id|name)"/);
     assert.doesNotMatch(html, />Stable ID<|<label>Name/);
     assert.match(html, /data-subagent-field="model"/);
@@ -991,6 +994,8 @@ test('access edit saves and clones the lower choice, resets for API and restores
     assert.equal(editor.setting.items[0].access, 'workspace_write');
     assert.equal(changes.at(-1).items[0].route.access, undefined);
     assert.match(control('access').attributes['aria-describedby'], /-access-help/);
+    assert.match(control('recommended_use').attributes['aria-describedby'], /^actor-\S+-meta actor-\S+-recommended_use-help$/);
+    assert.match(control('model').attributes['aria-describedby'], /^actor-\S+-meta$/, 'a field without words of its own is described by the row alone');
     dom.row().querySelector('[data-subagent-duplicate]').emit('click');
     assert.equal(editor.setting.items.length, 3);
     assert.equal(editor.setting.items[1].access, 'workspace_write');
@@ -1293,7 +1298,7 @@ test('every card carries the Reviewer box and its Review cost; a marked API row 
     assert.match(availableSubagentRowMarkup(apiRow({ review_eligible: true, effort: '' }), QUIET_STATE, 0),
         /<option value="" selected>Auto \(reviews at the top of the chat range\)<\/option>/);
     assert.match(availableSubagentRowMarkup(apiRow({ effort: '' }), QUIET_STATE, 0),
-        /<option value="" selected>Auto \(chat range\)<\/option>/);
+        /<option value="" selected>Auto \(work’s effort\)<\/option>/);
     // A session is spoken as a seat and time, and has no packet delivery.
     const session = availableSubagentRowMarkup(sessionRow({ review_eligible: true }), QUIET_STATE, 0);
     assert.match(session, /data-subagent-review-facts>uses a session seat and time</);
@@ -1380,6 +1385,22 @@ test('a reviewer says its model\'s published tariff until a review is measured, 
     assert.equal(reviewMoneyLine(api, null, 'Price unknown'), 'Price unknown');
     assert.equal(reviewMoneyLine(api, null, ''), '');
     assert.equal(reviewMoneyLine(sessionRow(), null, ''), 'uses a session seat and time');
+    // AI/ML API prices each call by its reply: said listed or not, after a failed read and on any tier, never in a
+    // rate; a measured review still wins; an OpenRouter id that merely contains `aimlapi::` stays OpenRouter's.
+    const reported = 'Counted when AI/ML API reports a price';
+    const aiml = apiRow({ route: { kind: ROUTE_KIND_API_MODEL, target_id: 'aimlapi::vendor/chat' } });
+    const failed = { read_state: 'failed', items: [] };
+    for (const [read, tier] of [[{ read_state: 'ok', items: [{ value: 'aimlapi::vendor/chat' }] }, ''],
+        [catalog, ''], [failed, ''], [{}, ''], [catalog, 'economy']]) {
+        assert.equal(modelTariffText(aiml, read, tier), reported);
+        assert.equal(modelTariffText(aiml, read, tier, { rate: true }), '');
+    }
+    assert.equal(modelTariffText(apiRow({ route: { kind: ROUTE_KIND_API_MODEL, target_id: 'aimlapi@team::vendor/chat' },
+        processing_preference: 'fast' }), failed), reported);
+    assert.equal(modelTariffText(apiRow({ route: { kind: ROUTE_KIND_API_MODEL, target_id: 'openrouter::aimlapi::x' } }), catalog),
+        'Price unknown');
+    assert.equal(reviewMoneyLine(aiml, measured, reported), '≈$0.42 per review (median of 3 measured, $0.30–$0.90)');
+    assert.equal(reviewMoneyLine(aiml, { usd_per_review: null, basis: 'unknown' }, reported), reported);
 });
 
 test('a list head\'s rate is the whole figures its own key publishes, by the route\'s one spelling', () => {

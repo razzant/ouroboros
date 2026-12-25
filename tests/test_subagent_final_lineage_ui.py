@@ -4,6 +4,7 @@ import pytest
 
 from ouroboros import dialogue_store
 from tests._store_shared import seed_result
+from tests._task_map_shared import pick_on_map
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
 
@@ -44,6 +45,8 @@ def test_ui_smoke_final_only_child_stays_inside_child_card(direct_server_with_da
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
                 child = page.locator('.chat-live-card.subagent[data-task-id="child-final-only"]')
+                child.wait_for(state="attached", timeout=30_000)
+                pick_on_map(page, "child-final-only")  # a helper is read under its root's map once picked there
                 child.wait_for(state="visible", timeout=30_000)
                 assert child.get_attribute("data-parent-task-id") == "parent-final-only"
                 assert child.get_attribute("data-finished") == "1"

@@ -9,22 +9,30 @@ server-written: a POST naming either or an unknown key answers 400. ``model_pins
 ``pin``/``unpin`` route lists, never as a whole list.
 ``shared_read`` (row addresses) is an input only: the host records it as read-ahead.
 Only an absent file is new: a GET of a saved one it cannot read answers the defaults with ``unreadable: true``.
+GET names a readable saved document's normalized JSON with a weak ``ETag``. A matching ``If-None-Match``
+gets an empty 304; identical bytes on a fresh read let it skip parsing and normalization too.
 """
 from __future__ import annotations
 
-import pathlib
 import copy
+import hashlib
+import json
+import logging
+import pathlib
 from contextlib import contextmanager
 from typing import Any
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from ouroboros.extension_ui_validation import WIDGET_START_MODES
 from ouroboros.installation_stop import confirm_absent
 from ouroboros.store import StoreError
 from ouroboros.gateway._helpers import json_error, request_drive_root, request_json_or
 from ouroboros.utils import atomic_write_json, read_json_dict
+
+log = logging.getLogger(__name__)
+_READ_HEADERS = {"Cache-Control": "private, no-store"}
 
 DEFAULT_UI_PREFERENCES: dict[str, Any] = {
     "widget_order": [],
@@ -419,6 +427,18 @@ def main_room_revision(drive_root: Any) -> int | None:
         return None
 
 
+def _read_preferences_bytes(path: pathlib.Path) -> bytes | None:
+    """Read a regular file once; only confirmed absence returns None."""
+    try:
+        if path.is_file():
+            return path.read_bytes()
+    except FileNotFoundError:
+        pass
+    # is_file() can swallow lookup failures; Windows also reports a non-directory parent as not found.
+    confirm_absent(path)
+    return None
+
+
 def _stored_preferences(path: pathlib.Path) -> dict[str, Any]:
     """Saved preferences; ``None`` from the read (absent, unreadable or no object) is the defaults."""
     return _preferences_of(read_json_dict(path))
@@ -449,21 +469,46 @@ def record_model_recent(drive_root: Any, model: str, use_local: bool = False) ->
         atomic_write_json(path, prefs, trailing_newline=True)
 
 
-async def api_ui_preferences_get(request: Request) -> JSONResponse:
+async def api_ui_preferences_get(request: Request) -> Response:
     drive_root = request_drive_root(request)
     path = pathlib.Path(drive_root) / "state" / "ui_preferences.json"
+    # Compare named tags weakly. A wildcard does not identify a copy the client holds.
+    asked = {
+        item.strip().removeprefix("W/")
+        for field in request.headers.getlist("if-none-match")
+        for item in field.split(",")
+    } if request.method == "GET" else set()
+    state = request.app.state
     try:
-        stored = read_json_dict(path)
-        if stored is None:
-            # Only a lookup that finds nothing below a real directory (no file, its folder not created yet) is new;
-            # exists() swallows OSError, and Windows reports a non-directory parent as FileNotFoundError too.
-            confirm_absent(path)
-        return JSONResponse(_preferences_of(stored))
-    except Exception:
+        data = _read_preferences_bytes(path)
+        if data is None:
+            state.ui_preferences_unreadable = False
+            return JSONResponse(_preferences_of(None), headers=_READ_HEADERS)
+        digest = hashlib.sha256(data).digest()
+        # The last proven snapshot: file digest and response tag, never either body.
+        memo = getattr(state, "ui_preferences_etag", None)
+        if memo is not None and memo[0] == digest and memo[1].removeprefix("W/") in asked:
+            tag = memo[1]
+        else:
+            stored = json.loads(data.decode("utf-8"))
+            if not isinstance(stored, dict):
+                raise ValueError("saved preferences must be a JSON object")
+            response = JSONResponse(_preferences_of(stored), headers=_READ_HEADERS)
+            tag = f'W/"{hashlib.sha256(response.body).hexdigest()}"'
+            state.ui_preferences_etag = (digest, tag)
+            if tag.removeprefix("W/") not in asked:
+                response.headers["ETag"] = tag
+                state.ui_preferences_unreadable = False
+                return response
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         # The defaults stand in for a saved file that cannot be read, or that may exist where it cannot be looked up
-        # (its bytes are left as they are), so they say so: none of them is the owner's choice (the Costs page starts no
-        # widget by itself on them).
-        return JSONResponse({**DEFAULT_UI_PREFERENCES, "unreadable": True})
+        # (without rewriting its bytes); they are not owner choices (Costs starts no widget on them).
+        if not getattr(state, "ui_preferences_unreadable", False):
+            state.ui_preferences_unreadable = True
+            log.warning("Could not load UI preferences %s", path, exc_info=True)
+        return JSONResponse({**DEFAULT_UI_PREFERENCES, "unreadable": True}, headers=_READ_HEADERS)
+    state.ui_preferences_unreadable = False
+    return Response(status_code=304, headers={**_READ_HEADERS, "ETag": tag})
 
 
 async def api_ui_preferences_post(request: Request) -> JSONResponse:

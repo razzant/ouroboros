@@ -86,9 +86,10 @@ const regionAttrs = ['tabindex', 'role', 'aria-label'];
 
 /** Follow actual scroll travel on the named axis (x, y or both), never a settled edge. An optional `region` names
  * an otherwise-unlabelled body while it scrolls: WebKit gives no keyboard entry to a short or non-focusable box.
+ * `stop` lends only that entry, while it scrolls, to a body whose own role says what it is (a failed Send's alert).
  * `sideways` marks a strip [data-scroll-x] exactly while it travels sideways: the drawer's drag leaves it its own
  * finger then (drawer_drag.js), and passes over it while it fits. */
-export function bindScrollFade(scroller, { axis = 'y', region = '', sideways = false } = {}) {
+export function bindScrollFade(scroller, { axis = 'y', region = '', stop = false, sideways = false } = {}) {
     if (!scroller) return () => {};
     const existing = activeBindings.get(scroller);
     if (existing) return existing;
@@ -99,7 +100,14 @@ export function bindScrollFade(scroller, { axis = 'y', region = '', sideways = f
     const vertical = axis !== 'x';
     let frame = null;
     let disposed = false;
+    // What the body is lent while it scrolls and gives back once it fits: a region's stop, role and name, or the stop
+    // alone. A body that already carries any of them is left as it is.
+    const marks = region ? regionAttrs : stop ? ['tabindex'] : [];
     let ownsRegion = false;
+    const unmark = () => {
+        marks.forEach((attr) => scroller.removeAttribute(attr));
+        ownsRegion = false;
+    };
     const update = () => {
         frame = null;
         if (disposed) return;
@@ -116,15 +124,14 @@ export function bindScrollFade(scroller, { axis = 'y', region = '', sideways = f
             scroller.toggleAttribute(edgeAttrs.y[0], y.start);
             scroller.toggleAttribute(edgeAttrs.y[1], y.end);
         }
-        if (!region) return;
+        if (!marks.length) return;
         if (x?.scrolls || y?.scrolls) {
-            if (!regionAttrs.some(attr => scroller.hasAttribute(attr))) {
+            if (!marks.some(attr => scroller.hasAttribute(attr))) {
                 markRegion(scroller, region);
                 ownsRegion = true;
             }
         } else if (ownsRegion) {
-            markRegion(scroller, '');
-            ownsRegion = false;
+            unmark();
         }
     };
     const schedule = () => {
@@ -205,7 +212,7 @@ export function bindScrollFade(scroller, { axis = 'y', region = '', sideways = f
         if (horizontal) for (const attr of edgeAttrs.x) scroller.toggleAttribute(attr, false);
         if (sideways) scroller.toggleAttribute('data-scroll-x', false);
         if (vertical) for (const attr of edgeAttrs.y) scroller.toggleAttribute(attr, false);
-        if (ownsRegion) markRegion(scroller, '');
+        if (ownsRegion) unmark();
         left = null;
         if (activeBindings.get(scroller) === dispose) activeBindings.delete(scroller);
     };
@@ -214,12 +221,10 @@ export function bindScrollFade(scroller, { axis = 'y', region = '', sideways = f
 }
 
 function markRegion(scroller, name) {
-    if (!name) regionAttrs.forEach((attr) => scroller.removeAttribute(attr));
-    else {
-        scroller.tabIndex = 0;
-        scroller.setAttribute('role', 'region');
-        scroller.setAttribute('aria-label', name);
-    }
+    scroller.tabIndex = 0;
+    if (!name) return;
+    scroller.setAttribute('role', 'region');
+    scroller.setAttribute('aria-label', name);
 }
 
 /** Shared folded-Markdown keyboard-stop owner (Updates preview + mirrored Project answers).

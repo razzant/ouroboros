@@ -25,7 +25,7 @@ import re
 from typing import Any, Callable, Dict, Iterable, Mapping
 from urllib.parse import urlsplit
 
-from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError, update_to
 
 HOLDS = "ollama_addresses"  # address -> the Ollama read there: {type, version, observed_at, source}
 PRIOR_ROUTES = "compatible_prior_routes"  # connection id -> the endpoint a server answered it at under an earlier body
@@ -227,6 +227,13 @@ def note_check(target: Mapping[str, Any], program: str, version: str = "") -> No
         _put(CHECKS, key, {"type": program, **({"version": version} if version else {}), "observed_at": utc_now_iso()})
 
 
+def checked_program(target: Mapping[str, Any]) -> str:
+    """What this connection's own last check before a send identified at its endpoint (``note_check``): a program's
+    name, ``UNIDENTIFIED``, or "" with none on record. Read from the shared lenient read, never the network."""
+    row = (_store().get(CHECKS) or {}).get(_check_key(_connection(target), endpoint_id(target.get("base_url"))))
+    return str(row.get("type") or "") if isinstance(row, dict) else ""
+
+
 def _admission(connection: str, base_url: Any, consent: Any, store: Mapping[str, Any]) -> str:
     endpoint = endpoint_id(base_url)
     if consented(base_url, consent):
@@ -403,11 +410,10 @@ def retire_prior_routes(serving: Callable[[], Iterable[tuple[str, Any]]], root: 
 def connection_facts(connection: str, base_url: Any, consent: Any) -> dict:
     """What Settings shows of a private compatible connection, from stored facts alone: its admission, the
     Ollama read at its address and what its own last check identified at its endpoint, an Ollama whose
-    version is too old for its native chat with the release to update to (``llm_ollama.update_to``, the
+    version is too old for its native chat with the release to update to (``llm_ollama_wire.update_to``, the
     transport's own threshold). Nothing here reads the network. A store that cannot be read blocks no page:
     the consent the settings themselves prove still shows, and the stored facts are named unreadable rather
     than imagined empty."""
-    from ouroboros.llm_ollama import update_to
     from ouroboros.server_window import private_host
 
     scope = scope_id(base_url)

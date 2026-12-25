@@ -249,6 +249,44 @@ class TestSupervisorPhotoChatZero:
         assert sent == [0]
 
 
+@pytest.mark.parametrize("key", ["task_attempt", "reply_attempt"])
+@pytest.mark.parametrize("attempt", [0, 2, None])
+def test_a_chat_row_frame_hands_its_attempt_to_the_row_writer(attempt, key):
+    """The handler of each frame that becomes an outgoing chat row passes the author its producer stamped
+    (``reply_attempt``, 0 is one) to that row's writer; a carrier's attempt (``task_attempt``: the publishing attempt,
+    the delivery receipts' key) names no author, a frame naming none passes nothing, and a progress line never does."""
+    import base64
+
+    from supervisor import events_chat_delivery as delivery
+
+    calls = {}
+
+    class _Bridge:
+        def __getattr__(self, name):
+            def send(*_args, **kwargs):
+                calls[name] = kwargs
+                return True, ""
+            return send
+
+    def send_with_budget(_chat, text, **kwargs):
+        calls[text] = kwargs
+        return {"chat_id": 5}
+
+    ctx = types.SimpleNamespace(bridge=_Bridge(), append_jsonl=lambda *a, **k: None, DRIVE_ROOT=None, RUNNING={},
+                                send_with_budget=send_with_budget)
+    blob = base64.b64encode(b"x" * 120).decode()
+    frame = {"chat_id": 5, "task_id": "t-1", **({} if attempt is None else {key: attempt})}
+    delivery._handle_send_message({**frame, "type": "send_message", "text": "words"}, ctx)
+    delivery._handle_send_message({**frame, "type": "send_message", "text": "a step", "is_progress": True}, ctx)
+    delivery._handle_send_photo({**frame, "type": "send_photo", "image_base64": blob}, ctx)
+    delivery._handle_send_video({**frame, "type": "send_video", "video_base64": blob}, ctx)
+    delivery._handle_send_document({**frame, "type": "send_document", "file_base64": blob}, ctx)
+    delivery._handle_send_links({**frame, "type": "send_links", "actions": [{"label": "a", "url": "https://a.example"}]}, ctx)
+    assert set(calls) == {"words", "a step", "send_photo", "send_video", "send_document", "send_links"}
+    assert {name: kwargs.get("reply_attempt", "none") for name, kwargs in calls.items()} == {
+        **dict.fromkeys(calls, "none" if attempt is None or key == "task_attempt" else attempt), "a step": "none"}
+
+
 @pytest.mark.parametrize("move", [False, True, "unread"])
 @pytest.mark.parametrize("name, frame_type", [("send_user_message", "chat"), ("send_photo", "photo"),
     ("send_video", "video"), ("send_file", "document"), ("send_links", "links"), ("show_card", "card")])
@@ -339,7 +377,7 @@ def test_peer_receipt_follows_public_project_placement_and_real_delivery(runtime
         assert words == "OK: message queued for delivery to the peer conversation."
     else:
         assert not delivered and not peer_replies
-        assert "PEER_DELIVERY_UNSUPPORTED" in words and "not delivered" in words
+        assert "PEER_DELIVERY_UNSUPPORTED" in words and "not delivered" in words and "](/api/" not in words
         assert not queued and not getattr(ctx, "_owner_message_sent", False)
     if name == "show_card":
         from ouroboros.card_store import load_card
@@ -375,7 +413,7 @@ class TestShowRecord:
         doc = tmp_path / "mockup.html"
         doc.write_bytes(b"<p>dock</p>")
         digest = hashlib.sha256(b"<p>dock</p>").hexdigest()
-        receipt, show = _send_file(ctx, file_path=str(doc)).split("\n")
+        receipt, show, _link = _send_file(ctx, file_path=str(doc)).split("\n")
         assert receipt == "OK: file 'mockup.html' accepted for delivery to owner chat."
         assert show == (f"Host fact: accepted for delivery: mockup.html, sha256 {digest[:12]}, 11 B. "
                         "Reviews on record naming these bytes: none in this task's recent records.")
@@ -394,7 +432,7 @@ class TestShowRecord:
             f"Reviews on record naming these bytes: result review {record_id} (settled, PASS); plan ask a1.")
         other = tmp_path / "other.html"
         other.write_bytes(b"<p>other</p>")
-        assert _send_file(ctx, file_path=str(other)).endswith(
+        assert _send_file(ctx, file_path=str(other)).split("\n")[1].endswith(
             "Reviews on record naming these bytes: none in this task's recent records.")
 
     @pytest.mark.parametrize("name, label", [("report-雪.txt", "report-雪.txt"),
@@ -420,13 +458,14 @@ class TestShowRecord:
         caption = r"Exact caption: \udcff."
         text = _send_file(ctx, file_path=str(doc), caption=caption)
         text.encode("utf-8")
-        receipt, show = text.split("\n")
+        receipt, show, link = text.split("\n")
         assert receipt == f"OK: file '{label}' accepted for delivery to owner chat."
         assert show.startswith(f"Host fact: accepted for delivery: {label}, sha256 {hashlib.sha256(data).hexdigest()[:12]}")
         [event] = ctx.event_queue.items  # fake sink, no real recipient
         assert ctx._owner_message_sent and not ctx.pending_events
         assert event["filename"] == name and event["caption"] == caption
         assert resolve_task_file_reference(ctx.drive_root, ctx.task_id, event["file_ref"]).read_bytes() == data
+        assert link == f"Link to it, for a message read in the app: [{name if name == label else 'Download'}]({event['download_url']})"
 
     def test_material_fact_distinguishes_byte_and_literal_labels_without_filesystem_assumptions(self, tmp_path, monkeypatch):
         from ouroboros.tools.owner_delivery import show_record, shown_material

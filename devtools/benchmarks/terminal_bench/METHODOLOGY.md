@@ -364,11 +364,32 @@ leaderboard" for the verified mechanics. Methodology-relevant consequences:
   review; flagged trials are zeroed at `/apply`).
 - Submitted jobs become **public**. Because campaign runs inject provider
   keys into task containers (disclosed limitation below), the submission copy
-  of a job MUST pass `scrub_submission_secrets.py` (structural blanking of
-  embedded settings + value sweep over the literal AND JSON-escaped forms +
-  zero-leftover verification over that same expanded set)
-  before upload. Scrubbing only removes credential values; results, traces,
-  and disclosure artifacts are uploaded unmodified.
+  of a job MUST pass `scrub_submission_secrets.py` (blank the flat and named
+  credentials in embedded settings, sweep literal values and their forms
+  JSON-escaped once, twice or three times, and verify that none remains)
+  before upload. Each `--secrets-from` accepts a UTF-8 settings object or a
+  text list of literal `name: value` entries. A `.json` path or content starting
+  with `{`, `[` or `"` (after whitespace) must parse as settings JSON, never as
+  a text list. Embedded settings use the same decoder, including the named
+  connections list whether stored directly or as a JSON string. Unreadable or
+  malformed settings sources stop the tool before any change. So does a known
+  settings credential shorter than 8 characters: regenerate the job without it
+  or remove every copy of the value by hand before re-running, since the next
+  run cannot look for a removed value. `--root` is the whole job copy, never a
+  subdirectory. Unlistable or uninspectable entries, unreadable files and
+  secrets in non-text files also stop the tool before any change. Restore
+  readability or recreate an intact copy; do not omit a source to get a clean
+  result. An interrupted or failed rewrite is never resumed: the tool puts
+  `.scrub-incomplete` in the copy
+  before its first write, removes it only after verification succeeds, and
+  refuses a tree that still holds it, since the earlier run may have removed
+  the only record of a value. Do not upload such a copy or delete the marker;
+  discard the copy, copy the original job directory again, and run the tool on
+  the fresh copy. Do the same for a copy that an earlier version of the tool,
+  which left no marker, may have left partly scrubbed. The marker records a
+  stopped or failed run; it is no guarantee across a power loss, after which
+  the copy is also discarded. Scrubbing only removes credential values;
+  results, traces, and disclosure artifacts are uploaded unmodified.
 - Numbers submitted to the leaderboard must come from `leaderboard_valid`
   generated-name runs (k≥5, no overrides, agent-web off, no explicit base
   `job_name`) under the review-mode disclosure rules above; advisory-mode rows

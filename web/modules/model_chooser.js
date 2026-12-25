@@ -85,7 +85,7 @@ export function bindModelChooser(input) {
     let restoringFocus = false;
     const programs = bindModelProgramFooter(input, footer, (restoreFocus) => {
         if (opened && restoreFocus) focusInput();
-        position?.reposition();
+        paintPopup();
     });
     programs.update(JSON.parse(input.dataset.modelPrograms || '[]'));
     const disposers = [];
@@ -113,6 +113,11 @@ export function bindModelChooser(input) {
         const label = owner.querySelector('[data-model-custom]');
         if (label) label.hidden = !String(input.value || '').trim() || items.some(item => !item.custom && item.value === String(input.value || '').trim());
     }
+    function paintPopup() {
+        popup.hidden = !opened || (!visible.length && !list.querySelector('.ui-model-empty') && footer.hidden);
+        input.setAttribute('aria-expanded', String(!popup.hidden));
+        if (!popup.hidden) position?.reposition();
+    }
     customLabel();
     function render() {
         customLabel();
@@ -121,7 +126,8 @@ export function bindModelChooser(input) {
         // Catalogs can answer between pointerdown and click. Patch surviving options by model value,
         // keeping the pressed node and the ID referenced by the keyboard even if siblings are inserted.
         const removed = new Set(rowNodes.keys());
-        if (visible.length) list.querySelector('.ui-model-empty')?.remove();
+        const needsEmpty = !visible.length && owner.querySelector('[data-model-custom]')?.hidden !== false;
+        if (!needsEmpty) list.querySelector('.ui-model-empty')?.remove();
         for (const [index, item] of visible.entries()) {
             removed.delete(item.value);
             let record = rowNodes.get(item.value);
@@ -145,7 +151,7 @@ export function bindModelChooser(input) {
             rowNodes.get(value).node.remove();
             rowNodes.delete(value);
         }
-        if (!visible.length && !list.querySelector('.ui-model-empty')) {
+        if (needsEmpty && !list.querySelector('.ui-model-empty')) {
             const empty = doc.createElement('div');
             empty.className = 'ui-model-empty';
             empty.textContent = owner.querySelector('[data-model-custom]') ? MODEL_ID_HELP
@@ -153,7 +159,7 @@ export function bindModelChooser(input) {
             list.appendChild(empty);
         }
         highlight(selected === undefined ? -1 : visible.findIndex((item) => item.value === selected));
-        position?.reposition();
+        paintPopup();
     }
 
     function close() {
@@ -174,10 +180,8 @@ export function bindModelChooser(input) {
         if (input.disabled) return;
         const wasOpen = opened;
         opened = true;
-        popup.hidden = false;
         const portal = input.closest('dialog[open]') || doc.body;
         if (popup.parentElement !== portal) portal.appendChild(popup);
-        input.setAttribute('aria-expanded', 'true');
         render();
         if (!position) position = bindPopoverPosition(popup, { anchor: input, field: input.closest('.ui-field') || input });
         doc.addEventListener('pointerdown', outside);

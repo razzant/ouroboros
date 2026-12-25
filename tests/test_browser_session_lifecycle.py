@@ -735,12 +735,12 @@ def test_the_owners_stop_on_a_sub_tasks_card_governs_its_sub_tasks_before_the_sw
     generation, owner, guard = _session(ctx)
     drive, seen = queue.drive_cancel_intent_scope, {}
 
-    def before_the_sweep(task_id):
+    def before_the_sweep(task_id, **kwargs):
         seen["intents"] = cancel_intents.active_intents(tmp_path)
         route = _Route(_Request("http://127.0.0.1:9/idle"))
         _between_calls(owner, guard(route)).result(10)
         seen["answers"] = route.answers
-        return drive(task_id)
+        return drive(task_id, **kwargs)
 
     monkeypatch.setattr(queue, "drive_cancel_intent_scope", before_the_sweep)
     app = Starlette(routes=[Route("/api/tasks/{task_id}/cancel", api_task_cancel, methods=["POST"])])

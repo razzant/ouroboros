@@ -125,6 +125,89 @@ def test_the_step_lists_the_offer_and_the_completion_carries_the_choices(subscri
     assert payload["skill_source_trust"] == {"ouroboros": "trusted", "ouroboros-community": "trusted"}
 
 
+REPLACED_PITCH = "Fixture: offered from the replaced source"  # synthetic words a test can see arrive
+
+
+def _viewed(replaced=()):
+    """The fixture list with each item's opaque source view (synthetic keys); ``replaced`` items now come from another
+    source under the same id, with a visible pitch of their own so a test can wait for that list to be painted."""
+    def view(item):
+        if item["id"] in replaced:
+            return {"source_view": "git:replaced|official", "pitch": REPLACED_PITCH}
+        return {"source_view": "builtin|" if item.get("builtin") else "git:shown|official"}
+    return {**STARTER, "groups": [{**group, "items": [{**item, **view(item)} for item in group["items"]]}
+                                  for group in STARTER["groups"]]}
+
+
+@pytest.mark.parametrize("width", [1360, 390])
+def test_a_tick_whose_source_changed_is_asked_again_and_the_rest_of_the_draft_stays(starter_ui, width):
+    """Finish carries the view each tick was shown from. When the host answers that one changed (409
+    ``starter_source_changed``, nothing saved), the wizard returns to Skills with exactly that tick cleared and its
+    row saying why; the other ticks and the hub trust choice (the adjacent interaction) stay as they were. Ticking it
+    again binds the source as it is now, and the next Finish carries it. Chromium and WebKit (``starter_ui``).
+    Synthetic list and answers; nothing installs."""
+    ui = starter_ui
+    page = ui["page"]
+    listed = {"answer": _viewed()}
+    page.route("**/api/onboarding/starter-skills", lambda route: route.fulfill(
+        status=200, content_type="application/json", body=json.dumps(listed["answer"])))
+    sent, answers = [], [
+        {"status": 409, "json": {"ok": False, "saved": False, "code": "starter_source_changed",
+                                 "items": ["ouroboros/duckduckgo"],
+                                 "error": "Nothing was saved. Review the skills whose source changed, then finish setup."}},
+        {"status": 200, "json": {"ok": True, "runtime_mode": "pro", "restart_required": True}}]
+
+    def complete(route):
+        if route.request.method != "POST":
+            return route.fallback()
+        sent.append(route.request.post_data_json)
+        return route.fulfill(**answers.pop(0))
+
+    page.route("**/api/onboarding/complete", complete)
+    page = _skills_step(ui, width=width, route=False)
+    page.wait_for_selector("[data-starter-skill]")
+    _settled(page)
+    page.locator('[data-starter-item="ouroboros/pdf_tools"]').uncheck()  # the owner's own edit of the list
+    trust = page.locator(".skills-starter-trust")
+    trust.locator("[data-starter-trust-toggle]").click()
+    trust.locator('[data-starter-trust="ouroboros-community"][data-trust="trusted"]').click()
+    listed["answer"] = _viewed(replaced={"ouroboros/duckduckgo"})  # the source behind one tick changes meanwhile
+    page.click("#next-btn")
+    page.locator(ROW).wait_for()
+    page.click("#next-btn")  # Start: the host refuses that one tick, nothing saved
+
+    page.wait_for_selector("[data-starter-recheck]")
+    duck = _row(page, "ouroboros/duckduckgo")
+    duck.get_by_text(REPLACED_PITCH).wait_for()  # the list read anew after the refusal is the one painted
+    assert page.locator(".step-title").inner_text() == "Skills"
+    assert "Review the skills whose source changed" in page.locator(".wizard-error").inner_text()
+    assert sent[0]["starter_sources"]["ouroboros/duckduckgo"] == "git:shown|official"
+    assert not duck.locator("input").is_checked()
+    assert duck.locator("[data-starter-recheck]").inner_text() == (
+        "The source for this skill changed. Tick it again to install it.")
+    assert duck.locator("[data-starter-recheck]").is_visible(), "said in words on the row, never on hover alone"
+    assert page.locator("[data-starter-recheck]").count() == 1
+    assert not _row(page, "ouroboros/pdf_tools").locator("input").is_checked(), "the owner's own untick stays"
+    assert _row(page, "builtin/telegram").locator("input").is_checked(), "an untouched tick stays"
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    capture(page, f"skills-step-recheck-{ui['engine']}-{width}")
+
+    duck.locator("input").check()
+    assert page.locator("[data-starter-recheck]").count() == 0
+    page.click("#next-btn")
+    page.locator(ROW).wait_for()
+    page.click("#next-btn")
+    for _ in range(200):
+        if len(sent) > 1:
+            break
+        page.wait_for_timeout(25)
+    again = sent[1]
+    assert "ouroboros/duckduckgo" in again["starter_skills"] and "ouroboros/pdf_tools" not in again["starter_skills"]
+    assert again["starter_sources"]["ouroboros/duckduckgo"] == "git:replaced|official"
+    assert set(again["starter_sources"]) == set(again["starter_skills"])
+    assert again["skill_source_trust"] == {"ouroboros": "trusted", "ouroboros-community": "trusted"}
+
+
 def test_summary_change_returns_to_the_step_with_the_ticks_kept(subscription_ui):
     ui = subscription_ui
     page = _skills_step(ui)

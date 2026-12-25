@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 
 RUN_LOOKUP = ("POST", "/v2/runs/lookup")
 TURN_LOOKUP = ("POST", "/v2/threads/:id/turns/lookup")
-_HANDLE_FACTS = ("jobId", "runId", "state", "runDir", "taskId", "threadId", "turnId", "problem")
+_HANDLE_FACTS = ("jobId", "runId", "state", "runDir", "taskId", "threadId", "turnId", "problem", "deadline")
 # The engine's ``ControlRunState``: a found job's ``state`` is one of these or the answer is malformed.
 RUN_STATES = frozenset({"queued", "running", "succeeded", "failed", "cancelled", "interrupted"})
 # ``recover`` reasons that keep a start pending with no replay at all: work the engine accepted that
@@ -99,9 +99,12 @@ def _field(container: Dict[str, Any], key: str, *, nullable: bool = False) -> Op
 
 def locate(gateway: Any, record: Dict[str, Any]) -> Lookup:
     """Read the accepted work behind ``record`` (an invocation record with its resolved ``request``)."""
+    from ouroboros.delegate_engine_claims import opted_in
     from ouroboros.execution_domain import is_peer_ref, recorded_ref
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
+    if opted_in(record):
+        return Lookup("unavailable", detail="a claimed start needs its own engine receipt, not a partition lookup")
     body, key = record.get("request"), str(record.get("invocation_id") or "")
     if not isinstance(body, dict) or not body or not key:
         return Lookup("unavailable", detail="the recorded request or its invocation key is unavailable")
@@ -194,7 +197,7 @@ def _validated(answer: Any, record: Dict[str, Any], thread_id: str, engine: Any)
 
 def bind_started(drive_root: Any, entry: Any, *, shape: Optional[Dict[str, Any]] = None,
                  exclusive: bool = False, observed_state: str = "", accepted_only: bool = False,
-                 held_out: Optional[Dict[str, Any]] = None) -> Bound:
+                 held_out: Optional[Dict[str, Any]] = None, propagate_contention: bool = False) -> Bound:
     """Write ``entry``'s STARTED row unless its invocation already holds a run.
 
     Under the actor decision lock (no network inside it) the invocation's record decides: a run it
@@ -207,6 +210,7 @@ def bind_started(drive_root: Any, entry: Any, *, shape: Optional[Dict[str, Any]]
     (``started_uncustodied`` with its retry token); the invocation stays pending for a read to bind once,
     and that run's money waits for the bound row (``deferred_money``).
     ``accepted_only`` lets Stop republish its known physical handle only under the recorded decision.
+    An opted-in collector gets typed contention, not a false negative about the accepted run.
     ``held_out``, when given, receives the binding this decision adopts as it read it (``binding``), which a caller
     compares with its own answer (``held_apart``) without reading again; it stays empty while none is adopted.
     """
@@ -265,10 +269,18 @@ def bind_started(drive_root: Any, entry: Any, *, shape: Optional[Dict[str, Any]]
                 decided = False  # an owner that cannot be bound publishes nothing; the invocation stays pending
                 bind_registration_owner(drive_root, entry, prior)
                 decided = True
-            return Bound(entry, bool(custody.record_started(drive_root, entry, shape=shape)), existing is not None)
-    except Exception:
+            written = custody.record_started(drive_root, entry, shape=shape, propagate_contention=propagate_contention)
+            return Bound(entry, bool(written), existing is not None)
+    except Exception as exc:
         if decided:
             raise  # the decision was taken and its write failed loudly: never write it twice
+        if propagate_contention:
+            from ouroboros.store import StoreBusy
+
+            if isinstance(exc, StoreBusy) and exc.reason == "contention":
+                raise
+            if isinstance(exc, custody.ActorDecisionLockUnavailable) and exc.reason == "contention":
+                raise StoreBusy(str(exc), reason="contention") from exc
         log.warning("STARTED of %s not published: its invocation record or decision lock is unavailable",
                     invocation_id, exc_info=True)
     if exclusive:
@@ -298,7 +310,8 @@ def deferred_money(drive_root: Any, entry: Any) -> Dict[str, str]:
         if held_entry is not None:
             if held_entry.task_id != entry.task_id or held_entry.invocation_id != invocation_id:
                 return {"deferred": "custody_owner_mismatch"}
-            return {}
+            if not getattr(held_entry, "_pending_stop_binding", False):
+                return {}
         record = custody.invocation_record(drive_root, invocation_id) or {}
     except Exception:
         log.debug("Binding of %s unreadable: its money waits for its STARTED row", invocation_id, exc_info=True)
@@ -311,7 +324,8 @@ def deferred_money(drive_root: Any, entry: Any) -> Dict[str, str]:
 
 
 def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
-            facts: Optional[Dict[str, Any]] = None) -> Tuple[Any, Dict[str, Any]]:
+            facts: Optional[Dict[str, Any]] = None, located: Optional[Lookup] = None,
+            propagate_contention: bool = False) -> Tuple[Any, Dict[str, Any]]:
     """Read the accepted work behind one pending invocation and bind it once; nothing is POSTed.
 
     ``record`` carries the resolved ``request`` and the ``invocation_id``. Returns ``(custody, receipt)``:
@@ -324,7 +338,7 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     """
     from ouroboros.delegate_custody_reconcile import _mark_root_cost, recovered_custody
 
-    located = locate(gateway, record)
+    located = locate(gateway, record) if located is None else located  # ``located``: a start claim's settlement
     receipt: Dict[str, Any] = {"invocation_id": str(record.get("invocation_id") or ""),
                                "task_id": str(record.get("task_id") or ""), "lookup": located.outcome,
                                **({"store_id": located.store_id} if located.store_id else {}),
@@ -342,7 +356,8 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
     shape.update(facts or {}, accepted_start_lookup=located.outcome, **(
         {"accepted_start_state": located.state} if located.state else {}))
     seen: Dict[str, Any] = {}  # the binding another writer made first, as this decision read it
-    bound = bind_started(drive_root, entry, shape=shape, exclusive=True, observed_state=located.state, held_out=seen)
+    bound = bind_started(drive_root, entry, shape=shape, exclusive=True, observed_state=located.state,
+                         held_out=seen, propagate_contention=propagate_contention)
     held, staged = bound.custody, getattr(gateway, "stages_workspace", False)
     if held is not None and (bound.durable or bound.adopted) and staged:
         from ouroboros.remote_stops import grant_found  # its permission follows the found run: no second POST
@@ -369,7 +384,8 @@ def recover(drive_root: Any, gateway: Any, record: Dict[str, Any], *,
 
 
 def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
-                           error: BaseException, *, bound: bool = False) -> Tuple[Any, Dict[str, Any]]:
+                           error: BaseException, *, bound: bool = False,
+                           source_observation: Optional[Dict[str, Any]] = None) -> Tuple[Any, Dict[str, Any]]:
     """Read the work behind a start whose POST the engine answered with an error and no run; bind it once.
 
     An HTTP answer to an entered POST generally proves no non-admission (the gateway types a non-JSON body
@@ -382,8 +398,9 @@ def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
     pre-admission refusal (``delegate_continuation.settle_pre_admission_continuation_rejection``, ``start_sent=True``,
     never ``START_UNSENT`` and never retiring snapshots or owned registrations) once this read returns same-store
     ``not_found``. A transport fault, no answer at all, is left to the start's existing readers.
-    Returns ``(custody or None, receipt)``; the receipt, and a STARTED row it writes, name the refusal it read
-    behind (``start_refusal``). The run's own terminal stays its outcome: its typed failure, never a success.
+    Returns ``(custody or None, receipt)``; the receipt and a new STARTED keep the create error as ``start_refusal``.
+    A validated already-consumed claim carries no create error or new body measurement. The run's terminal stays
+    its own outcome. ``source_observation`` enriches only a newly bound STARTED, not the replay request.
     ``bound``: the start answering its own caller (``tools/delegate_integration.accepted_refused_start``) also
     reports a binding another reader made before this error arrived (a sweep's) on the store the attempt recorded:
     the custody ``attempt_binding`` reads for it and what that reader's validated lookup recorded with it
@@ -399,9 +416,18 @@ def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
     so the first answer says it (``known_end``, ``apart_note``)."""
     refusal = {"code": str(getattr(error, "code", "") or type(error).__name__),
                "status": int(getattr(error, "status_code", 0) or 0)}
-    receipt: Dict[str, Any] = {"invocation_id": str(invocation_id or ""), "lookup": "not_read",
-                               "start_refusal": refusal}
-    if not invocation_id or not refusal["status"]:
+    claimed = bool(getattr(error, "engine_claim", ""))
+    exact = getattr(error, "claim_lookup", None)
+    create_skipped = claimed and exact is not None and getattr(error, "claim_create_skipped", False)
+    refusal_facts = {} if create_skipped else {"start_refusal": refusal}
+    receipt: Dict[str, Any] = {"invocation_id": str(invocation_id or ""), "lookup": "not_read", **refusal_facts}
+    if claimed and bound and exact is None:
+        held, seen = _bound_before_lost_reply(drive_root, invocation_id, receipt)
+        if refusal["status"]:
+            seen.pop("start_reply", None)
+            seen["start_refusal"] = refusal
+        return held, seen  # absent STARTED is no authority for the legacy lookup path
+    if not invocation_id or (not refusal["status"] and exact is None):
         return _bound_before_lost_reply(drive_root, invocation_id, receipt) if invocation_id and bound else (
             None, receipt)
     from ouroboros import delegate_custody as custody
@@ -431,15 +457,18 @@ def accepted_after_refusal(drive_root: Any, gateway: Any, invocation_id: str,
                 {"action": "accepted_start_adopted", "run_id": held.run_id, "store_id": held.daemon_store_id,
                  **bound_facts(record)} if held else {})}
         else:
+            if source_observation and claimed and exact is not None and not create_skipped:
+                record = {**record, "work_order_source_request": {
+                    **(record.get("work_order_source_request") or {}), **source_observation}}
             held, read = recover(drive_root, gateway, {**record, "invocation_id": invocation_id, **named},
-                                 facts={"start_refusal": refusal})
+                                 facts=refusal_facts, **({"located": exact} if claimed else {}))
     except Exception:  # a read that failed outright binds nothing; the start stays as unknown as before it
         log.warning("Accepted-start read behind the refused start of %s failed", invocation_id, exc_info=True)
         held, read = None, {**receipt, "lookup": "failed"}
     # What the answer proved of its own command rides every receipt, whatever the read bound, adopted, missed or failed
     # on, unless a binding told apart already names that command (``held_apart``): beside a binding not told apart it is
     # that binding's command (``locate_started``), and beside none it has no local address (``apart_note``).
-    return held, {**read, "start_refusal": refusal, **({} if "start_admitted" in read else ended)}
+    return held, {**read, **refusal_facts, **({} if "start_admitted" in read else ended)}
 
 
 def _bound_before_lost_reply(drive_root: Any, invocation_id: str, receipt: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
@@ -476,6 +505,11 @@ def attempt_binding(drive_root: Any, invocation_id: str, record: Dict[str, Any],
     if held is None:
         return None, {}
     own, apart = _of_attempt(binding(held.run_id, held, record), record, answer or {})
+    from ouroboros.delegate_engine_claims import opted_in
+    from ouroboros.execution_domain import recorded_ref
+
+    if own and opted_in(record) and recorded_ref(held) != recorded_ref(record):
+        return None, {**named_command(answer), "bound_elsewhere": binding(held.run_id, held, record)}
     return (held if own else None), apart
 
 
@@ -559,12 +593,15 @@ def saved_facts(invocation_id: str, row: Any, record: Dict[str, Any]) -> Dict[st
     binding of a remote start stands beside what that start's refused answer named, as its permission keeps it
     (``remote_stops.kept_answer``), and, shown to be the command that answer confirmed, keeps the end it proved
     (``named_command``) as the start's own answer does (``accepted_after_refusal``); a permission that cannot be read
-    leaves what the POST did unknown, so the binding is told alone, never as the command the engine accepted."""
+    leaves what the POST did unknown, so the binding is told alone, never as the command the engine accepted. Every
+    answer repeats the start metadata its request record kept: preparation gap and submitted reasoning choice or
+    ordinary replacement (``recorded_start_metadata``)."""
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.execution_domain import is_peer_ref, is_remote_ref, recorded_ref
+    from ouroboros.helper_receipt import recorded_start_metadata
 
-    end = recorded_end(row or {}, record)
     request = record.get("request") if isinstance(record.get("request"), dict) else {}
+    end = {**recorded_end(row or {}, record), **recorded_start_metadata(request)}
     ref = recorded_ref(request)
     if not isinstance(row, dict) or row.get("window_started_at") is None or is_peer_ref(ref):
         return end

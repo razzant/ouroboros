@@ -27,19 +27,16 @@ from ouroboros._outcome_tool_errors import (  # explicit re-exports, one stateme
     HOST_INTERRUPTED as HOST_INTERRUPTED,
     _BLOCKING_TOOL_STATUSES as _BLOCKING_TOOL_STATUSES,
     _classify_tool_errors as _classify_tool_errors,
-    _COSMETIC_TOOL_NAMES as _COSMETIC_TOOL_NAMES,
     _is_ignored_readonly_block as _is_ignored_readonly_block,
-    _NON_BLOCKING_READONLY_BLOCK_STATUSES as _NON_BLOCKING_READONLY_BLOCK_STATUSES,
-    _NON_BLOCKING_RECOVERABLE_STATUSES as _NON_BLOCKING_RECOVERABLE_STATUSES,
     _NON_EFFECT_OBSERVATION_STATUSES as _NON_EFFECT_OBSERVATION_STATUSES,
     _OK_TOOL_STATUSES as _OK_TOOL_STATUSES,
     _POLICY_DENIAL_STATUSES as _POLICY_DENIAL_STATUSES,
-    _RECOVERY_TOOL_NAMES as _RECOVERY_TOOL_NAMES,
     _ROOT_WRITE_TOOLS as _ROOT_WRITE_TOOLS,
     SAFETY_HELD_STATUSES as SAFETY_HELD_STATUSES,
+    SAFETY_OVERRIDE_FACT, safety_overridden as safety_overridden,
     _unresolved_tool_errors as _unresolved_tool_errors,
+    WARN_SAFETY_OVERRIDDEN as WARN_SAFETY_OVERRIDDEN,
     warns_without_review as warns_without_review,
-    _user_file_basenames as _user_file_basenames,
 )
 from ouroboros.headless import (
     ARTIFACT_STATUS_FAILED,
@@ -281,8 +278,8 @@ def _merge_objective_warning(objective: Dict[str, Any], code: str) -> None:
 
 def result_unexamined(llm_trace: Dict[str, Any]) -> bool:
     """Whether nothing examined this result since it last changed: the turn has reviewable effects and, after the
-    last one that changed it (``_outcome_receipts.result_changes``), no executed check ran (``verify_and_record`` of a
-    run kind, any verdict: its author saw the outcome) and no result review was asked for (a call the ceiling or a
+    last one that changed it (``_outcome_receipts.result_changes``), no check counted (``executed_check``: even a
+    failed check, but not an explicitly unconfirmed run) and no result review was asked for (a call the ceiling or a
     continuation refused at $0 asks for nothing) or bound. A reviewed commit as the last effect passed its change
     review. The finish-door notice and the ``receipt_absent`` record read this one fact (P7; audit 11.11, item 18).
     Typed calls only, never message content (P5)."""
@@ -553,21 +550,20 @@ def _review_axis(llm_trace: Dict[str, Any]) -> Dict[str, Any]:
             "eligibility": str(review_decision.get("eligibility") or "not_eligible"),
             **({"mode": review_decision["mode"]} if review_decision.get("mode") else {}),
             "trigger": str(review_decision.get("trigger") or "not_evaluated"),
-            "run_count": 0,
+            "run_count": 0, **({"reason": str(review_decision["reason"])} if review_decision.get("reason") else {}),
         }
         if selection.superseded_only_acceptance_gap:
             axis["superseded_run_count"] = len(selection.all_runs)
             axis["superseded_aggregate_signals"] = selection.superseded_aggregate_signals
         if acceptance_decision:
             axis["acceptance_decision"] = _acceptance_decision_projection(acceptance_decision, str(review_decision.get("binding_hash") or ""))
-        _obligations = [o for o in (llm_trace.get("acceptance_obligations") or []) if isinstance(o, dict)]
-        if _obligations:
-            axis["acceptance_obligations"] = _obligations[:20]
+        if obligations := [o for o in (llm_trace.get("acceptance_obligations") or []) if isinstance(o, dict)]:
+            axis["acceptance_obligations"] = obligations[:20]
         return axis
     signals = [str(run.get("aggregate_signal") or "").upper() for run in runs]
     if "FAIL" in signals:
         status = "fail"
-    elif all(run.get("pending_finish") for run in runs):  # the author finished while its review still ran
+    elif all(run.get("pending_finish") for run in runs) and "PASS" not in signals:  # finished before any verdict
         status = AWAITING_PROJECTION
     elif "DEGRADED" in signals or any(bool(run.get("degraded")) for run in runs):
         # A panel that was only awaited holds no verdict yet: a gap, not a degraded review.
@@ -593,9 +589,11 @@ def _review_axis(llm_trace: Dict[str, Any]) -> Dict[str, Any]:
         if accepted and (status != "pass" or any(run.get("earlier_revision") for run in accepted)):
             axis["author_finish"] = ("author_finish_pending" if status == AWAITING_PROJECTION else
                                      "previous_revision_accepted" if status == "pass" else "author_finish")
-            if status == AWAITING_PROJECTION:  # the review its late verdict will be read from (``late_review_marks``)
-                axis["pending_review"] = {"record_id": str(accepted[0].get("record_id") or ""),
-                                          "subject_sha": str(accepted[0].get("binding_hash") or "")}
+            axis["author_finish_over"] = _outcome_receipts.author_finish_over(accepted[0])
+        late = next((run for run in accepted if run.get("pending_finish") or status == AWAITING_PROJECTION), None)
+        if late is not None and status in {"pass", AWAITING_PROJECTION}:  # awaited, or running beside a received PASS:
+            axis["pending_review"] = {"record_id": str(late.get("record_id") or ""),  # its late verdict's review
+                                      "subject_sha": str(late.get("binding_hash") or "")}  # (``late_review_marks``)
         if any(run.get("enforcement") == "blocking" and run.get("dispatch_refusal") == REASON_REVIEW_CYCLES_EXHAUSTED
                for run in runs):
             axis["blocked_reason"] = REASON_REVIEW_CYCLES_EXHAUSTED  # no review of this result could be bought
@@ -773,7 +771,7 @@ def _advisory_procedural_refusal(axes: Dict[str, Any], result: Dict[str, Any]) -
 
 
 def normalize_outcome_axes(result: Dict[str, Any]) -> Dict[str, Any]:
-    """Return canonical axes for new and historical task result records."""
+    """Return canonical axes for new and historical task result records (a work's own Safety override fact told)."""
 
     legacy = str(result.get("result_status") or "").strip().lower()
     reason = str(result.get("reason_code") or "").strip()
@@ -873,6 +871,7 @@ def normalize_outcome_axes(result: Dict[str, Any]) -> Dict[str, Any]:
         normalized["execution"].get("unresolved_tool_errors"), normalized["execution"].get("cosmetic_tool_errors"),
     ):
         _merge_objective_warning(normalized["objective"], WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW)
+    _merge_objective_warning(normalized["objective"], WARN_SAFETY_OVERRIDDEN if result.get(SAFETY_OVERRIDE_FACT) is True else "")
     return normalized
 
 
@@ -890,7 +889,8 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
                 item_key: item_value
                 for item_key, item_value in value.items()
                 if item_key not in {"result_status", "compat_result_status"}
-                and (parent is not None or item_key not in {"swarm_fanouts", "swarm_fanout_basis", "swarm_fanout_rollup"})
+                and (parent is not None or item_key not in {"swarm_fanouts", "swarm_fanout_basis", "swarm_fanout_rollup", "mermaid_repairs"})
+                and (parent is None or parent is not public.get("model_waits") or not item_key.startswith("_"))
             }
             if parent is None:
                 public = clone
@@ -901,17 +901,16 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
                     stack.append((child_value, clone, child_key))
         elif isinstance(value, list):
             clone = list(value)
-            if parent is None:
-                public = clone
-            else:
-                parent[key] = clone
+            parent[key] = clone  # the root was validated as a dictionary
             for child_key, child_value in enumerate(clone):
                 if isinstance(child_value, (dict, list)):
                     stack.append((child_value, clone, child_key))
-    # ABI-3 projection boundary: the public contract carries NO retired cost alias —
-    # a stored legacy row's pair resolves deprecated-wins and leaves it under the honest
-    # names only, through the ONE shared normalizer with the write_task_result rewrite
-    # seam; internal evidence blobs keep their own schemas and pass through untouched.
+    if isinstance(stop := public.get("current_stop"), dict) and stop:
+        from ouroboros.work_stop import stop_for_reader
+        public["current_stop"] = stop_for_reader(stop, task={}, reader_id="")
+    # ABI-3 publishes no retired cost alias. The same normalizer as write_task_result
+    # resolves legacy pairs (deprecated wins) under the current names only, leaving
+    # internal evidence blobs in their own schemas.
     from ouroboros.cost_projection import normalize_task_result_cost_planes
 
     public = normalize_task_result_cost_planes(public)
@@ -925,13 +924,11 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     public = project_task_output_readers(public, readers=False)
     from ouroboros.history_retention import retention_summary
 
-    retention = retention_summary(result)
-    if retention:
+    if retention := retention_summary(result):
         public["history_retention"] = retention
     from ouroboros.task_finalization import terminal_host_notice_text
 
-    notice = terminal_host_notice_text(public)
-    if notice:
+    if notice := terminal_host_notice_text(public):
         public["terminal_host_notice"] = notice
     plan_state = public.get("plan_review_state")
     if isinstance(plan_state, dict) and plan_state.get("schema_version") == 1:
@@ -943,8 +940,10 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
         public["outcome_axes"] = normalize_outcome_axes(result)
         if isinstance(public.get("artifact_bundle"), dict) and public["artifact_bundle"].get("status"):
             public["artifact_status"] = public["outcome_axes"]["artifacts"]["status"]
-    from ouroboros.terminal_projection import provider_completion_fields
+    from ouroboros.terminal_projection import INTERNAL_RETRY_FIELDS, provider_completion_fields
 
+    for field in INTERNAL_RETRY_FIELDS:
+        public.pop(field, None)
     public.update(provider_completion_fields(public))
     return public
 
@@ -1044,14 +1043,9 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
     deferred_child_count = int(disposition_projection.get("deferred_count") or 0)
     degraded_reason = str(delivery_candidate.get("degraded_reason") or "")
     deferred_child_suffix = bool(deferred_child_count and degraded_reason == "host_child_status_suffix")
-    forced_best_effort_with_deferred_child = bool(
-        deferred_child_count
-        # provider_unavailable left the best-effort set (2026-08-10 saga:
-        # a provider-killed task is failed, not best-effort), but a forced
-        # provider rail must still not erase the more specific
-        # deferred-child objective below.
-        and (degraded_reason in BEST_EFFORT_REASON_CODES or degraded_reason == "provider_unavailable")
-    )
+    # A provider-killed task can fail execution while the known deferral still limits the objective.
+    forced_best_effort_with_deferred_child = deferred_child_count and (
+        degraded_reason in BEST_EFFORT_REASON_CODES or degraded_reason == "provider_unavailable")
     verification_failures: List[Dict[str, Any]] = []
     for event in llm_trace.get("verification_events") or []:
         if not isinstance(event, dict):
@@ -1149,7 +1143,9 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
     review = _review_axis(llm_trace)
     if usage_reason in ACCEPTANCE_BYPASS_REASON_BY_RAIL:  # a rail ended the task before its delivery's review step
         review.update(trigger="forced_rail", rail=usage_reason)
-    objective = _objective_axis(review)
+    _merge_objective_warning(objective := _objective_axis(review), _outcome_receipts.required_not_sent(review))
+    if disposition_projection.get("unavailable"):
+        _merge_objective_warning(objective, "child_dispositions_unavailable")
     # The planning gate holds or releases the final answer; it names no objective of its
     # own (plans have no cycle cap, no quorum and no author stop: the stop path is the
     # task's). Its open objections and pending asks ride ``execution.plan_review`` below.
@@ -1183,6 +1179,8 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
     # failure or an automatic review. Any recorded critic already judged its subject.
     if warns_without_review(cosmetic_tool_errors, tool_errors) and objective.get("status") == OBJECTIVE_NOT_EVALUATED:
         _merge_objective_warning(objective, WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW)
+    if safety_overridden(llm_trace):  # whatever any review judged: the mind ran a call over a DANGEROUS reading
+        _merge_objective_warning(objective, WARN_SAFETY_OVERRIDDEN)
     final_answer_payload = selected_final_answer(text, llm_trace)
     headline_reason = reason_code
     headline_failure = failure
@@ -1264,6 +1262,8 @@ def collect_trace_refs(usage: Dict[str, Any], llm_trace: Dict[str, Any]) -> Dict
     for key in ("timeout_repeat", "output_recovery", "forced_finalization", "forced_completion_request"):
         if isinstance(llm_trace.get(key), dict):
             refs[key] = copy.deepcopy(llm_trace[key])
+    if unavailable := _trace_mapping(llm_trace, "child_result_dispositions").get("unavailable"):
+        refs["child_result_dispositions"] = {"unavailable": copy.deepcopy(unavailable)}
     llm_refs = [
         {key: item.get(key) for key in (
             "llm_call_id", "execution_id", "round_id", "round", "request_ref",

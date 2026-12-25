@@ -111,31 +111,35 @@ class TestAdvisoryUsageEmit:
     ("openai-compatible::my-model", "openai-compatible"),
     ("", "openrouter"),
 ])
-def test_infer_provider_from_model(model, expected_provider):
-    """infer_provider_from_model must return correct provider for all prefixes."""
+def test_infer_provider_from_model_parses_requested_route_only(model, expected_provider):
+    """Requested-route grammar is separate from attribution of a reply."""
     from ouroboros.pricing import infer_provider_from_model
     assert infer_provider_from_model(model) == expected_provider
 
 
 class TestScopeReviewProviderAttribution:
-    """_emit_usage in scope_review must use correct provider per model prefix."""
+    """A scope review attributes the observed provider, never the requested model's spelling."""
 
     def _get_fn(self):
         from ouroboros.tools.review_helpers import emit_review_usage
         return lambda ctx, model, usage: emit_review_usage(ctx, model=model, usage=usage, source="scope_review")
 
-    @pytest.mark.parametrize("model,expected_provider", [
+    @pytest.mark.parametrize("model,provider", [
         ("anthropic::claude-opus-4.6", "anthropic"),
         ("openai::gpt-5.5", "openai"),
         ("minimax::MiniMax-M3", "minimax"),
+        ("anthropic/claude-opus-4.6", "openrouter"),
     ])
-    def test_provider_per_model_prefix(self, model, expected_provider):
+    @pytest.mark.parametrize("reported", [True, False], ids=["observed", "absent"])
+    def test_provider_requires_observed_attribution(self, model, provider, reported):
         fn = self._get_fn()
         ctx = _FakeCtx()
-        fn(ctx, model, {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.05})
+        fn(ctx, model, {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.05,
+                        **({"provider": provider} if reported else {})})
         assert len(ctx.pending_events) == 1
-        ev = ctx.pending_events[0]
-        assert ev["provider"] == expected_provider
+        event = ctx.pending_events[0]
+        expected = provider if reported else "unknown"
+        assert (event["provider"], event["api_key_type"], event["model"]) == (expected, expected, model)
 
 
 class TestAdvisoryFallbackProviderAttribution:
@@ -159,7 +163,7 @@ class TestAdvisoryFallbackProviderAttribution:
     @pytest.mark.parametrize("model,expected_provider", [
         ("anthropic::claude-3-5-sonnet", "anthropic"),
         ("openai::gpt-5.5-mini", "openai"),
-        ("anthropic/claude-sonnet-4.6", "openrouter"),  # un-prefixed → openrouter
+        ("anthropic/claude-sonnet-4.6", "openrouter"),  # explicitly observed provider
     ])
     def test_provider_kwarg_propagated(self, model, expected_provider):
         fn = self._get_fn()

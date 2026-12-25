@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from pathlib import Path
 
 import pytest
 
@@ -50,26 +51,35 @@ def end_cycle(scene, how):
     return evolution_lifecycle.complete_evolution_campaign("owner stop", status="stopped")["transaction_history"][-1]
 
 
-def side_repository(path):
-    """A real repository at ``path`` with one saved edit, and the record a cleanup there would leave."""
+def side_repository(path, monkeypatch):
+    """A real cleanup outside the fixture checkout, with recovery checked at its own path."""
+    from supervisor import evolution_cleanup, git_ops
+
     path.mkdir()
     git(path, "init", "-q", "-b", "ouroboros")
     (path / "tracked.txt").write_text("base\n", encoding="utf-8")
     git(path, "add", ".")
     git(path, "commit", "-qm", "base")
     (path / "tracked.txt").write_text("saved\n", encoding="utf-8")
-    label = "evolution-cycle-cleanup-side"
-    git(path, "stash", "push", "-m", label)
-    oid = git(path, "rev-parse", "refs/stash")
-    return oid, {"transaction_id": "side", "base_head": git(path, "rev-parse", "HEAD"), "cleanup_status": "stashed_dirty",
-                 "cleanup_stash": label, "cleanup_stash_oids": [oid], "cleanup_repo": str(path)}
+    monkeypatch.setattr(git_ops, "REPO_DIR", path)
+    tx = {"transaction_id": "side", "base_head": git(path, "rev-parse", "HEAD")}
+    evolution_cleanup._cleanup_worktree_after_cycle(tx, TASK)
+    assert tx["cleanup_status"] == "stashed_dirty"
+    return git(path, "rev-parse", "refs/stash"), tx
 
 
-@pytest.mark.parametrize(("where", "how"), [("at_base", "terminal"), ("ahead", "stop")])
-def test_a_stash_that_failed_after_saving_names_its_bytes_beside_the_failure(cycle, read_only, how, where):
+@pytest.mark.parametrize(("where", "how", "ignored"), [
+    ("at_base", "terminal", False), ("ahead", "stop", False), ("at_base", "terminal", True),
+])
+def test_a_stash_that_failed_after_saving_names_its_bytes_beside_the_failure(cycle, read_only, how, where, ignored):
     """Real Git stores the entry before it clears the tree. Its failure refuses the reset and hides nothing:
     the row names the entry, the cause and the checkout, and what it printed puts the removed file back."""
     leftover = ahead(cycle) if where == "ahead" else ""
+    if ignored:
+        info = cycle.repo / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "exclude").write_bytes(b"draft.local\n")
+        (cycle.repo / "draft.local").write_bytes(b"private\x00\r\n")
     undeletable(cycle, read_only)
 
     recorded = end_cycle(cycle, how)
@@ -92,6 +102,14 @@ def test_a_stash_that_failed_after_saving_names_its_bytes_beside_the_failure(cyc
     assert_honest_words(text)
     fact = result_fact(cycle)
     assert fact["status"] == "skipped_stash_failed" and fact["stash_oids"] == [oid] and fact["stash_partial"] is True
+
+    if ignored:
+        assert "stash apply" not in text and "restore --source=" not in text
+        assert "both local changes and ignored files" in text
+        raw = Path(recorded["cleanup_rescue_path"]) / "untracked"
+        assert str(raw) in text and (raw / "untracked.txt").is_file()
+        assert (cycle.repo / "draft.local").read_bytes() == b"private\x00\r\n"
+        return
 
     restore = run_printed(printed_restore_command(text.split("Restore the changes", 1)[1]))
     assert restore.returncode != 0, "with files still in place it reports errors, as the row says"
@@ -257,9 +275,8 @@ def test_a_replay_names_the_newest_branch_its_transaction_kept(cycle):
     assert f"- Branch: `{prefix}-20261101_000100-aaaaaa` at `{newer}`" in row["text"]
 
 
-def test_an_older_record_without_a_repository_prints_no_empty_path_and_still_restores(cycle):
-    """A pre-upgrade record reaches the row through a duplicate terminal: no fabricated ``git -C ''``, and its
-    branch keeps the commit that record paired with it."""
+def test_an_older_record_without_a_checkout_proof_names_the_stash_without_issuing_a_command(cycle, monkeypatch):
+    """A pre-upgrade record still carries its branch and stash, without guessing the checkout to recover into."""
     from supervisor import evolution_cleanup
 
     dirty(cycle)
@@ -269,6 +286,8 @@ def test_an_older_record_without_a_repository_prints_no_empty_path_and_still_res
     tx = {"transaction_id": "old", "base_head": cycle.base, "cleanup_status": "reset_to_base", "cleanup_stash": label,
           "cleanup_stash_oids": [oid], "cleanup_preserved_ref": "old-keep", "cleanup_head": "c" * 40}
 
+    monkeypatch.setattr("supervisor.evolution_cleanup._check_stash_recovery",
+                        lambda *_a: pytest.fail("publication tried to verify an old checkout"))
     evolution_cleanup.publish_cleanup(tx, TASK, cycle.data)
     cycle.deliver()
 
@@ -276,14 +295,13 @@ def test_an_older_record_without_a_repository_prints_no_empty_path_and_still_res
     text = row["text"]
     assert "git -C" not in text and "- Repository: not recorded" in text and "POSIX" not in text
     assert f"- Branch: `old-keep` at `{'c' * 40}`" in text
-    assert "from inside that repository" in text
-    assert next(part for part in code_spans(text) if " stash apply " in part) == f"git stash apply {oid}"
-    run_printed(f"git stash apply {oid}", cwd=cycle.repo, check=True)
-    assert (cycle.repo / "untracked.txt").read_text(encoding="utf-8") == "somebody's new file\n"
+    assert oid in text and "recover needed files outside this checkout" in text
+    assert "stash apply" not in text and "restore --source=" not in text
+    assert git(cycle.repo, "show", f"{oid}^3:untracked.txt") == "somebody's new file"
 
 
 @pytest.mark.parametrize("name", ["back`tick", "line\nbreak"], ids=["backtick", "line_break"])
-def test_a_path_no_code_span_can_carry_is_shown_escaped_with_no_ready_command(cycle, name):
+def test_a_path_no_code_span_can_carry_is_shown_escaped_with_no_ready_command(cycle, monkeypatch, name):
     """The card, a bubble and Telegram read a backtick inside a span differently, and a line break in one becomes a
     space. Such a path is shown escaped, nothing copyable pretends to hold it, and the command runs from inside it."""
     from supervisor import evolution_cleanup
@@ -291,7 +309,7 @@ def test_a_path_no_code_span_can_carry_is_shown_escaped_with_no_ready_command(cy
     if os.name == "nt" and "\n" in name:
         pytest.skip("Windows has no such path")
     repo = cycle.repo.parent / name
-    oid, tx = side_repository(repo)
+    oid, tx = side_repository(repo, monkeypatch)
 
     evolution_cleanup.publish_cleanup(tx, TASK, cycle.data)
     cycle.deliver()
@@ -307,13 +325,13 @@ def test_a_path_no_code_span_can_carry_is_shown_escaped_with_no_ready_command(cy
     assert (repo / "tracked.txt").read_text(encoding="utf-8") == "saved\n"
 
 
-def test_a_path_with_quotes_and_runs_of_spaces_is_exact_in_the_printed_command(cycle):
+def test_a_path_with_quotes_and_runs_of_spaces_is_exact_in_the_printed_command(cycle, monkeypatch):
     from supervisor import evolution_cleanup
 
     if os.name == "nt":
         pytest.skip("Windows has no such path")
     repo = cycle.repo.parent / "it's   $HOME \"odd\""
-    _, tx = side_repository(repo)
+    _, tx = side_repository(repo, monkeypatch)
 
     evolution_cleanup.publish_cleanup(tx, TASK, cycle.data)
     cycle.deliver()

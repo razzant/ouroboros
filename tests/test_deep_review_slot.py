@@ -305,6 +305,44 @@ class _FakeSessionExecutor:
         )
 
 
+def test_a_split_root_system_review_books_its_session_in_the_canonical_root(
+    tmp_path, review_repo, review_drive, monkeypatch, fake_route,
+):
+    """A system review reads the fork's memory but charges the same ledger that admits its parent."""
+    from ouroboros import claudexor_daemon, review_checking, review_execution
+    from ouroboros.usage_accounting import usage_projection
+
+    parent, child = tmp_path / "parent-data", review_drive
+    (parent / "state").mkdir(parents=True)
+    (parent / "logs").mkdir()
+    checking_roots = []
+    real_wave_checking_source = review_checking.wave_checking_source
+
+    def capture_checking(session_root, slots, *, data_root, **kwargs):
+        checking_roots.append(data_root)
+        return real_wave_checking_source(session_root, slots, data_root=data_root, **kwargs)
+
+    monkeypatch.setattr(review_checking, "wave_checking_source", capture_checking)
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: fake_route())
+    monkeypatch.setattr(review_execution, "session_route_for_review_slot", lambda _slot: review_execution.review_session_route())
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    fake_route.detail = _terminal_detail(_REPORT)
+    fake_route.detail["summary"]["spendUsd"] = 0.4
+    ctx = SimpleNamespace(drive_root=str(child), budget_drive_root=str(parent), task_id="split-task",
+                          root_task_id="split-task", task_metadata={})
+    text, usage = deep_self_review.run_deep_self_review(
+        review_repo, child, FakeLLM(), lambda _message: None,
+        task_id="split-task", slot=_session_row(), usage_ctx=ctx)
+
+    assert text.endswith(_REPORT), text
+    assert checking_roots == [parent.resolve()]
+    [body] = [body for gateway in fake_route.instances for body in gateway.start_requests]
+    assert "## FILE: drive/memory/identity.md\nI am Ouroboros.\n" in body["prompt"]
+    assert usage["cost_disclosed_usd"] == 0.4 and usage["settlement"]["ledger_recorded"] is True
+    assert usage_projection(parent, global_limit_usd=1.0)["remaining_known_usd"] == pytest.approx(0.6)
+    assert usage_projection(child, global_limit_usd=1.0)["remaining_known_usd"] == pytest.approx(1.0)
+
+
 def test_session_row_runs_through_the_session_executor_with_the_report_contract(review_repo, review_drive, monkeypatch):
     """An agent_session row: the same hand-built request rides the seam, the
     report contract and the real data root travel in the policy, the slot
@@ -363,10 +401,53 @@ def test_session_row_runs_through_the_session_executor_with_the_report_contract(
         assert (executor._logical_deadline_monotonic is None) == (expected is None)
 
 
+def test_a_session_starts_failed_preparation_is_said_by_its_report_and_its_failure(review_repo, review_drive, monkeypatch):
+    """#5353: the session start could not prepare its scratch (DELEGATED_ADMISSION §2), as its receipts'
+    ``review_source_delivery`` says. The report's provenance keeps the bare code in its comment and says the gap on
+    its human line after completeness; a session that then fails says it in its record and behind Details, never in
+    the phrase, and the record its notice row repeats stays the returned text, the ledger record named too."""
+    import ouroboros.review_execution as review_execution
+    from ouroboros.helper_receipt import service_gaps
+
+    delivery = {"strict_model": {"requested": True, "submitted": True, "reason": ""}, "service_gap": "scratch_unavailable"}
+
+    class _Unprepared(_FakeSessionExecutor):
+        def failure_custody(self):
+            return {**super().failure_custody(), "review_source_delivery": dict(delivery)}
+
+        def execute(self):
+            result = super().execute()
+            return ReviewAttemptResult(message=result.message, raw_text=result.raw_text,
+                                       usage={**result.usage, "review_source_delivery": dict(delivery)})
+
+    class _Lost(_Unprepared):
+        def execute(self):
+            raise RuntimeError("socket reset")
+
+    [said] = service_gaps("scratch_unavailable")
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Unprepared)
+    text, _usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, slot=_session_row())
+    comment, human = text.split("\n")[:2]
+    assert "service_gap=scratch_unavailable" in comment.removesuffix(" -->").split(", "), comment
+    assert said in human, human
+    assert text.endswith(_REPORT) and "strict_model" not in text
+
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Lost)
+    text, usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, slot=_session_row())
+    row = usage["host_notice_row"]
+    assert text == row["record"]
+    assert row["text"].strip() and said not in row["text"]
+    for detail in (row["record"], row["notice"]["details"]):
+        assert "RuntimeError" in detail and "socket reset" in detail and said in detail
+    assert deep_self_review.with_review_record(text, usage, "rl-1") == row["record"] and "rl-1" in row["notice"]["details"]
+
+
 @pytest.mark.parametrize("opened,elapsed,window,expected", [
     (124.00000000000013, 5.25, 900.0, 895),
     (1024.0, 0.0, math.nextafter(900, math.inf), 901),
-    pytest.param(124.0, 30.0, 30.0, 1, id="elapsed-exactly-at-expiry"),
+    pytest.param(124.0, 29.5, 30.0, 1, id="half-second-before-expiry"),
+    pytest.param(124.0, 30.0, 30.0, 0, id="elapsed-exactly-at-expiry"),
     (124.0, 0.0, None, None),
 ])
 def test_deep_session_first_wire_uses_the_clock_that_opened_its_window(
@@ -391,10 +472,19 @@ def test_deep_session_first_wire_uses_the_clock_that_opened_its_window(
 
     monkeypatch.setattr(review_execution.AgentSessionReviewExecutor, "_run_session", run_session)
     fake_route.detail = _terminal_detail(_REPORT)
-    text, _usage = run_deep_self_review(review_repo, review_drive, FakeLLM(), lambda _m: None,
-                                       task_id="deep-wire", slot=_session_row())
+    text, usage = run_deep_self_review(review_repo, review_drive, FakeLLM(), lambda _m: None,
+                                      task_id="deep-wire", slot=_session_row())
+    starts = [body for gateway in fake_route.instances for body in gateway.start_requests]
+    if expected == 0:
+        assert not starts
+        assert (usage["execution_status"], usage["reason_code"]) == ("infra_failed", "deep_self_review_error")
+        row = usage["host_notice_row"]
+        cause = "ReviewRouteUnavailable: review window ended before the start"
+        assert text == row["record"] and cause in text and cause in row["notice"]["details"]
+        return
+
     assert text.endswith(_REPORT), text
-    [body] = [body for gateway in fake_route.instances for body in gateway.start_requests]
+    [body] = starts
     assert ("maxSeconds" in body) is (expected is not None)
     assert body.get("maxSeconds") == expected
 
@@ -1001,3 +1091,58 @@ def test_the_retrieving_task_inlines_the_bodys_dated_facts(review_repo, tmp_path
     line = next(l for l in task.splitlines() if l.startswith("Body (the Runtime section's vitals"))
     assert "body as of " in line and "boot 10-25 18:00 ouroboros@abcdef123456" in line  # another day: the day is shown
     assert "runtime python " in line and ", sqlite " in line
+
+
+@pytest.mark.parametrize("reported,shown", [("", "unreported"), ("gemini-4-neon-high", "gemini-4-neon-high")])
+def test_a_family_session_row_never_reports_its_selector_as_the_model_that_ran(review_repo, review_drive, monkeypatch,
+                                                                                 reported, shown):
+    """``family/<key>`` names no model that ran: with no observation the provenance says unreported; a native row
+    still falls back to its own target (``test_session_row_runs_through_the_session_executor_...``)."""
+    import ouroboros.review_execution as review_execution
+
+    class _Family(_FakeSessionExecutor):
+        def execute(self):
+            return ReviewAttemptResult(
+                message={"content": _REPORT, "session_transcript": _REPORT, "delegated_run_id": "run-1",
+                         "verdict_method": "report"},
+                usage={"provider": "claudexor", "delegated_route": "agy", "delegated_run_id": "run-1",
+                       "verdict_method": "report", **({"resolved_model": reported} if reported else {})},
+                raw_text=_REPORT)
+
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Family)
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    target = "agy=family/gemini-4-neon"
+    text, usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, task_id="dsr-family",
+                                       slot=_row("agent_session", target, session_target=target, profile_id="lagoon"))
+    assert usage.get("resolved_model", "") == reported
+    assert f"model={shown}," in text and f"(model {shown})" in text
+    assert "model=family/" not in text and "model=agy=family/" not in text
+
+
+@pytest.mark.parametrize("has_run_dir", [True, False], ids=["missing-file", "managed-no-run-dir"])
+def test_cursor_deep_review_reports_an_unobserved_window_as_unreported(
+        review_repo, review_drive, monkeypatch, fake_route, has_run_dir):
+    from ouroboros import claudexor_daemon
+    from tests._delegated_transport_shared import CURSOR_CONTEXT_CATALOG, CURSOR_CONTEXT_SELECTOR
+
+    target = f"cursor={CURSOR_CONTEXT_SELECTOR}"
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", fake_route)
+    monkeypatch.setattr(fake_route, "operations", lambda self, **_kw: CURSOR_CONTEXT_CATALOG, raising=False)
+    monkeypatch.setattr(fake_route, "agent_capabilities", lambda self: {
+        "harnesses": [{**fake_route.catalog_entry, "id": "cursor"}], "runControlKeys": ["strictModel"],
+    })
+    fake_route.run_dir = None  # Do not let the double write any final-attempt telemetry.
+    fake_route.detail = _terminal_detail(_REPORT, model=CURSOR_CONTEXT_SELECTOR)
+    if has_run_dir:
+        fake_route.detail["summary"]["runDir"] = str(review_drive / "run-without-telemetry")
+
+    row = _row("agent_session", target, session_target=target, access="readonly")
+    text, usage = run_deep_self_review(review_repo, review_drive, FakeLLM(), lambda _m: None,
+                                       task_id="dsr-cursor-window", slot=row)
+
+    [body] = [body for gateway in fake_route.instances for body in gateway.start_requests]
+    assert (body["primaryHarness"], body["model"], body["strictModel"]) == ("cursor", CURSOR_CONTEXT_SELECTOR, True)
+    assert text.endswith(_REPORT) and usage["delegated_run_id"] == "run-1"
+    assert usage["observed_attempt"] == {} and usage["resolved_model"] == ""
+    assert "model=unreported," in text and f"agent session {target} (model unreported)" in text
+    assert f"model={target}" not in text and f"model={CURSOR_CONTEXT_SELECTOR}" not in text

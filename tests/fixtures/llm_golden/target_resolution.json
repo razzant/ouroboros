@@ -118,6 +118,7 @@
             "supports_generation_cost": false,
             "provider_routing": null,
             "connection": "",
+            "_explicit_settings": true,
             "capability_route": {
               "provider": "openrouter",
               "model": "x-ai/grok-4.5",
@@ -125,7 +126,7 @@
               "dispatch_base_url": "https://proxy.invalid/v1"
             }
           },
-          "value_sha256": "4628ce3fe431e82949f549f4940492a4df52fa7850558e8a616f2dd6a3951393"
+          "value_sha256": "7ec6b34a63a3774f0461ee413b1068e0875fd739d5c0fe39ab9b7e9d46151095"
         },
         "sends": [],
         "unused_script_steps": 0
@@ -153,6 +154,7 @@
             "base_url": "https://api.openai.com/v1",
             "default_headers": {},
             "api_surface": "chat_completions",
+            "sdk_account": {},
             "supports_openrouter_extensions": false,
             "supports_generation_cost": false,
             "connection": "",
@@ -163,7 +165,7 @@
               "dispatch_base_url": "https://api.openai.com/v1"
             }
           },
-          "value_sha256": "33cd962fb4baad1f40ef114ff2bf15511df361e9cb673e37a6a12485c81170a2"
+          "value_sha256": "db4da90828bbe54230640b97ae7b449704fd168faaa8682236ec144c9b322cbe"
         },
         "sends": [],
         "unused_script_steps": 0

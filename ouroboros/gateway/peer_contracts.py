@@ -36,6 +36,8 @@ REFUSAL_STATUS = {
     "invite_unknown": 401, "invite_transport_mismatch": 400,
     "channel_session_stale": 409, "invalid_session": 400, "peer_channel_refused": 400, "channel_end_missing": 400,
     "peer_door_unsupported": 501, "peer_door_not_running": 503, "peer_door_dir_invalid": 503,
+    "peer_cert_mismatch": 502, "peer_door_tls_invalid": 503, "remote_shell_unsupported": 422,
+    "gateway_ports_exposed": 409, "channel_return_unverified": 409,
 }
 
 # What GET reads of an accepted letter; a refused one was never recorded, so its refusal is the POST's answer.
@@ -253,6 +255,92 @@ class PeerChannelCheckResponse(TypedDict):
     session: str
     code_check: Literal["pending", "confirmed"]  # the responding installation's state
     return_check: NotRequired[Literal["verified", "unavailable", "mismatch", "unreadable", "unreported"]]
+
+
+class WindowsHostingEnableRequest(TypedDict, total=False):
+    enabled: Required[bool]
+    force: bool  # replace another program already installed as the ``ouroboros`` command
+    approval: Required[str]  # the preview the owner approved for exactly this change; else 403 owner_approval_required
+
+
+class WindowsHostingSetupRequest(TypedDict, total=False):
+    """Copy commands (and Setup's own fields): the other computer's key line and the ticked Public network ids."""
+    key: str  # one OpenSSH public key line; a non-ASCII comment is dropped
+    interfaces: List[str]  # connection profile ids (InstanceID) of the Public networks the owner ticked
+
+
+class WindowsHostingSetupPressRequest(TypedDict, total=False):
+    """Setup: the fields of ``WindowsHostingSetupRequest`` and the approved preview of exactly them."""
+    key: str
+    interfaces: List[str]
+    approval: Required[str]
+
+
+class WindowsHostingUndoRequest(TypedDict):
+    """Only the approved preview; the recorded setup receipt says what to reverse."""
+    approval: str
+
+
+class WindowsHostingKeyRequest(TypedDict):
+    key: str  # one OpenSSH public key line
+    approval: str
+
+
+class WindowsHostingRevokeKeyRequest(TypedDict):
+    """Remove one key Ouroboros added to this account's own key file: its line's SHA-256 from ``managed_keys``."""
+    sha: str
+    approval: str
+
+
+class WindowsHostingPreviewRequest(TypedDict, total=False):
+    """One change for the owner to approve: ``operation`` and that change's own fields (no ``approval``)."""
+    operation: Required[Literal["enable", "setup", "undo", "authorize_key", "revoke_key", "add_passkey",
+                                "remove_passkey"]]
+    enabled: bool
+    force: bool
+    key: str
+    interfaces: List[str]
+    sha: str  # revoke_key
+    pending: str  # add_passkey: the pending passkey's id
+    id: str  # remove_passkey: one passkey; without it (or empty) every passkey
+
+
+class WindowsHostingPasskeyNameRequest(TypedDict, total=False):
+    name: str  # the owner's label for the new passkey
+
+
+class WindowsHostingPasskeyCeremonyRequest(TypedDict):
+    """The browser's answer to one begun ceremony: its ``token`` and ``PublicKeyCredential.toJSON()``."""
+    token: str
+    credential: Dict[str, Any]
+
+
+class WindowsHostingPasskeyAddRequest(TypedDict):
+    pending: str  # the pending passkey's id
+    approval: str  # the approved add_passkey preview of exactly it
+
+
+class WindowsHostingPasskeyRemoveRequest(TypedDict, total=False):
+    id: str  # one passkey; without it every passkey is removed (approval from other devices off)
+    approval: Required[str]  # the approved remove_passkey preview of exactly it
+
+
+class WindowsHostingPasskeyApproveRequest(TypedDict):
+    preview_id: str  # the open preview this passkey approves
+
+
+class WindowsHostingPreviewResponse(TypedDict):
+    """The server's words for one change and its approval state; ``basis`` binds an approval to exactly them."""
+    preview_id: str
+    operation: str
+    title: str
+    lines: List[str]
+    basis: str
+    state: Literal["pending", "approved", "stale"]
+    elevated: bool  # needs Windows administrator rights: approved only in the desktop app on that computer
+    remote: bool  # a passkey may approve it: own SSH keys of a standard account, adding or removing passkeys
+    local_only: str  # when not remote: why only the desktop app on that computer approves it
+    expires_in: int
 
 
 class PeerChannelAnnouncement(PeerChannelCheckResponse):

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { updateVerdict } from '../modules/updates.js';
+import { updateRowAnswer, updateVerdict } from '../modules/updates.js';
+import { homeAnswers } from '../modules/settings_home.js';
 
 
 test('a failed or never-run status read never fabricates "up to date" (R8)', () => {
@@ -23,6 +24,33 @@ test('a failed or never-run status read never fabricates "up to date" (R8)', () 
     assert.equal(verdict.action.id, 'check');
 });
 
+
+test('the Dashboard list says the panel\'s verdict in a row\'s words, a failed check and an unmanaged checkout included', () => {
+    const answer = (data) => updateRowAnswer(updateVerdict(data, ''));
+    assert.deepEqual(answer({ managed: true, check_ok: false, warnings: ['fetch_failed'] }), { text: 'Could not check', owner: false });
+    assert.deepEqual(answer({ managed: false }), { text: 'Managed updates unavailable', owner: false });
+    assert.deepEqual(answer({ managed: true, check_ok: true, available: true, safe_to_apply: true, behind: 7, local_changes: 'absent',
+        current_version: '7.13.2', latest_version: '7.13.3', checked_at: '2026-11-29T17:00:00Z' }), { text: '7.13.2 → 7.13.3', owner: true });
+});
+
+test('a managed deployment is one verdict for its page and its row, before any check too, and keeps only a permitted restart', () => {
+    const why = 'Updated by your administrator.';
+    const status = (facts) => ({ managed: true, managed_by_deployment: why, ...facts });
+    const never = { check_ok: null, warnings: ['official_status_requires_check'] };
+    const offer = { check_ok: true, available: true, safe_to_apply: true, behind: 7, local_changes: 'absent',
+        current_version: '7.13.2', latest_version: '7.13.3', checked_at: '2026-11-29T17:00:00Z' };
+    for (const facts of [never, offer, { check_ok: false, warnings: ['fetch_failed'] }, { managed: false }]) {
+        const verdict = updateVerdict(status(facts), '');
+        assert.deepEqual([verdict.headline, verdict.hint, verdict.action], ['Managed by your organization', why, null]);
+        const row = { text: 'Managed by your organization', owner: false };
+        assert.deepEqual(updateRowAnswer(verdict), row, 'the open page\'s answer');
+        assert.deepEqual(homeAnswers({ update: status(facts) }).updates, row, 'the answer of the header\'s reading');
+    }
+    const restart = updateVerdict(status(offer), 'restart_needed');
+    assert.deepEqual([restart.headline, restart.action.id, updateRowAnswer(restart).text],
+        ['Managed by your organization', 'restart', 'Managed by your organization']);
+    assert.deepEqual(updateRowAnswer(updateVerdict({ managed: true, ...never }, '')), { text: 'Not checked', owner: false });
+});
 
 test('up to date is claimed only over a real check result, with its age', () => {
     const fresh = updateVerdict({ managed: true, check_ok: true, available: false, current_version: '1', current_short_sha: 'aaaa' }, '');

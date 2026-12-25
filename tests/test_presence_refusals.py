@@ -372,14 +372,15 @@ def test_terminal_pipeline_stamps_no_effect_certificate_only_on_typed_proof(tmp_
     assert row.get("delegated_runs_unreconciled", []) == (["leaf"] if open_debt else [])
 
 
-def test_producer_records_only_terminal_engine_not_started_as_no_effect(tmp_path):
+@pytest.mark.parametrize("task_type", ["presence", "task"], ids=["inline", "pooled"])
+def test_producer_records_only_terminal_engine_not_started_as_no_effect(tmp_path, task_type):
     from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
     from ouroboros.loop_llm_call import _LlmErrorContext, _record_llm_call_error
     from ouroboros.usage_accounting import PhysicalAttemptCapture
     from dataclasses import replace
 
     usage = {}
-    context = _LlmErrorContext(task_id="presence-test", task_type="presence", execution_id="e",
+    context = _LlmErrorContext(task_id="presence-test", task_type=task_type, execution_id="e",
                                round_id="r", llm_call_id="c", round_idx=1, attempt=0,
                                model="claudexor::codex=model", request_ref=None,
                                drive_logs=tmp_path / "logs", event_queue=None,

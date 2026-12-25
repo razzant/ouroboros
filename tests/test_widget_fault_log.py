@@ -11,6 +11,8 @@ widget lost meanwhile; the widgets remembered are bounded too.
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -190,9 +192,98 @@ def test_the_widgets_remembered_are_bounded(client, monkeypatch):
     assert "" in widgets._FAULT_WINDOWS and "kotokulator:w0" not in widgets._FAULT_WINDOWS
 
 
-def test_an_unwritten_row_answers_503(client, monkeypatch):
+@pytest.mark.parametrize("landed", [False, True])
+def test_an_unconfirmed_widget_fault_write_answers_503_even_if_the_row_landed(client, monkeypatch, landed):
     from ouroboros import utils
 
-    monkeypatch.setattr(utils, "append_jsonl", lambda *_args, **_kwargs: False)
+    real_append = utils.append_jsonl
+
+    def append_without_confirmation(*args, **kwargs):
+        if landed:
+            assert real_append(*args, **kwargs)
+        return False
+
+    monkeypatch.setattr(utils, "append_jsonl", append_without_confirmation)
     response = client.post("/api/widgets/fault", json=FAULT)
     assert response.status_code == 503
+    assert response.json() == {"error": "the widget fault write was not confirmed"}
+    assert [row["tab_id"] for row in _rows(client)] == ([FAULT["tab_id"]] if landed else [])
+
+
+def test_two_confirmed_widget_faults_stay_readable_after_a_torn_post(tmp_path, client, monkeypatch):
+    from ouroboros import utils
+
+    write = utils._write_fd_fully
+    torn = b'{"ts":'
+
+    def break_first_post(fd, data, path):
+        if path == tmp_path / "logs" / "events.jsonl" and b"torn report" in data:
+            utils.os.write(fd, torn)
+            raise OSError("partial widget fault record")
+        return write(fd, data, path)
+
+    monkeypatch.setattr(utils, "_write_fd_fully", break_first_post)
+    assert client.post("/api/widgets/fault", json={**FAULT, "message": "torn report"}).status_code == 503
+    for message in ("first complete report", "second complete report"):
+        response = client.post("/api/widgets/fault", json={**FAULT, "message": message})
+        assert response.status_code == 200 and response.json() == {"ok": True, "logged": True}
+    prefix, first, second = (tmp_path / "logs" / "events.jsonl").read_bytes().splitlines()
+    assert prefix == torn  # the repair separates the next record without editing the surviving prefix
+    assert [json.loads(line)["message"] for line in (first, second)] == ["first complete report", "second complete report"]
+    assert [row["message"] for row in _rows(client)] == ["first complete report", "second complete report"]
+
+
+@pytest.mark.parametrize("before_write", [True, False], ids=["lock-refused", "row-may-have-landed"])
+def test_a_carried_widget_fault_count_is_restored_only_before_write(tmp_path, client, clock, monkeypatch, before_write):
+    from ouroboros import platform_layer, utils
+
+    path = tmp_path / "logs" / "events.jsonl"
+    lock = utils.jsonl_append_lock_path(path)
+    acquire = platform_layer.acquire_exclusive_file_lock
+    write = utils._write_fd_fully
+    entered, release = Event(), Event()
+
+    monkeypatch.setattr(widgets, "FAULT_ROWS_PER_WIDGET", 1)
+    monkeypatch.setattr(widgets, "FAULT_ROWS_PER_WINDOW", 1)
+    assert client.post("/api/widgets/fault", json={**FAULT, "message": "initial"}).json()["logged"] is True
+    for _ in range(2):
+        assert client.post("/api/widgets/fault", json=FAULT).json()["logged"] is False
+    clock[0] += widgets.FAULT_WINDOW_SEC
+
+    def refuse_lock(target, **kwargs):
+        if target == lock:
+            entered.set()
+            assert release.wait(10), "the other request must be suppressed before this append returns"
+            return None
+        return acquire(target, **kwargs)
+
+    def lose_confirmation(fd, data, target):
+        write(fd, data, target)
+        if target == path:
+            entered.set()
+            assert release.wait(10), "the other request must be suppressed before this append returns"
+            raise OSError("fault row written but not confirmed")
+
+    with monkeypatch.context() as fault, ThreadPoolExecutor(max_workers=1) as pool:
+        if before_write:
+            fault.setattr(platform_layer, "acquire_exclusive_file_lock", refuse_lock)
+        else:
+            fault.setattr(utils, "_write_fd_fully", lose_confirmation)
+        pending = pool.submit(client.post, "/api/widgets/fault", json={**FAULT, "message": "unconfirmed"})
+        try:
+            assert entered.wait(10), "the new window must attempt one write"
+            assert client.post("/api/widgets/fault", json=FAULT).json()["logged"] is False
+        finally:
+            release.set()
+        assert pending.result(timeout=10).status_code == 503
+
+    # The failed attempt still consumes a slot; an unrelated widget also hits the shared limit.
+    assert client.post("/api/widgets/fault", json={**FAULT, "tab_id": "other"}).json()["logged"] is False
+    clock[0] += widgets.FAULT_WINDOW_SEC
+    assert client.post("/api/widgets/fault", json={**FAULT, "message": "replenished"}).json()["logged"] is True
+    initial, *rest = _rows(client)
+    assert initial["message"] == "initial" and "suppressed_count" not in initial
+    if before_write:
+        assert [(row["message"], row["suppressed_count"]) for row in rest] == [("replenished", 3)]
+    else:
+        assert [(row["message"], row["suppressed_count"]) for row in rest] == [("unconfirmed", 2), ("replenished", 1)]

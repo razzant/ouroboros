@@ -33,12 +33,15 @@ from ouroboros.delegate_start_instructions import (
     execution_binding_fingerprint,
     no_copy_binding_instruction,
 )
+from ouroboros.helper_receipt import run_result_line, service_gaps
 from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
+from ouroboros.workspace_preflight import PREPARATION_FAILURES, SCRATCH_UNAVAILABLE, SERVICE_DIRECTORIES_UNAVAILABLE
+from tests._delegate_start_shared import _settle, _start
 from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transport fixture
     _owned_gateway_uses_each_test_transport,
     _select_transport_access,
 )
-from tests.test_delegate_continuation import _settle, _start
+from tests._private_scratch import _synthetic_temp_parent, scratch_allocations  # noqa: F401 -- autouse fixture
 
 _BOUND = "the private execution root for this run is "
 
@@ -327,6 +330,9 @@ def test_full_lowered_to_workspace_write_restates_access_and_the_newly_granted_s
     first, _p = _leg(tmp_path, monkeypatch, ctx, "run-1", prompt="start", access="full", row=_GRANT_ROW)
     assert first["access"] == "full" and not first["execution"].get("auxiliaryWritableRoots")
     [owned] = _GRANTED.findall(first["instructions"])  # full access: named, never granted
+    workspace = pathlib.Path(owned)
+    assert workspace.parent.parent == (tmp_path / "temp").resolve()
+    (workspace / "sentinel").write_bytes(b"same scratch across the continuation")
     _settle(tmp_path, "run-1", ctx.task_id)
     request, payload = _leg(tmp_path, monkeypatch, ctx, "run-2", prompt="continue", access="workspace_write",
                             row=_GRANT_ROW, continue_from="run-1")
@@ -335,6 +341,8 @@ def test_full_lowered_to_workspace_write_restates_access_and_the_newly_granted_s
     assert request["access"] == "workspace_write" and request["execution"]["auxiliaryWritableRoots"]
     # The same snapshot keys the same owned scratch: lowered access now grants exactly that folder.
     assert _GRANTED.findall(facts["binding"]) == [owned] == request["execution"]["auxiliaryWritableRoots"][:1]
+    assert (pathlib.Path(request["execution"]["auxiliaryWritableRoots"][0]) / "sentinel").read_bytes() == (
+        b"same scratch across the continuation")
     assert access_instruction("full") in first["instructions"] and access_instruction("full") not in request["prompt"]
     _pairings([first], request, facts)
 
@@ -376,6 +384,84 @@ def test_in_place_after_a_closed_copy_and_a_copy_after_in_place(tmp_path, monkey
     facts = _turn(third, "now in a copy")
     assert facts["kind"] == "copy" and facts["root"] != target and "wrote DIRECTLY" in third["prompt"]
     _pairings([first, request], third, facts)
+
+
+@pytest.mark.parametrize("workspace", ["copy", "in_place"])
+def test_each_leg_states_the_outcome_of_its_own_scratch_preparation(tmp_path, monkeypatch, workspace):
+    """Whether a scratch was made is a fact of one start, like its root: a leg that got none says why, with the rule
+    for another place, in the turn a resumed session reads, and a leg that got one repeats no earlier failure, in the
+    same copy too. Each start's record and receipt speak for that start alone."""
+    from ouroboros import workspace_preflight
+    from ouroboros.delegate_start_instructions import UNOWNED_SCRATCH
+
+    def prepare(owner, execution, private=False):
+        if made:
+            return allocate(owner, execution, private)
+        raise OSError(28, "No space left on device", str(owner))
+
+    ctx, allocate, earlier = _ctx(tmp_path, "git"), workspace_preflight._session_scratch, {}
+    monkeypatch.setattr(workspace_preflight, "_session_scratch", prepare)
+    for run_id, made in (("run-1", False), ("run-2", True), ("run-3", False)):
+        request, payload = _leg(tmp_path, monkeypatch, ctx, run_id, access="full", workspace=workspace, **earlier)
+        stated = [request["instructions"].split("\n\nDELEGATED ", 1)[1].split("\n\n", 1)[0]]
+        if earlier:
+            (_line, binding), = _run_blocks(request["prompt"])
+            assert binding == "DELEGATED " + stated[0]  # one fact, where either kind of session reads it
+            stated.append(request["prompt"])
+        for text in stated:
+            assert (len(_GRANTED.findall(text)), UNOWNED_SCRATCH in text) == (int(made), not made), text
+            assert text.count(f"{workspace_preflight.SCRATCH_UNAVAILABLE}: ") == int(not made), text
+        gap = "" if made else workspace_preflight.SCRATCH_UNAVAILABLE
+        record = custody.invocation_record(tmp_path, payload["invocation_id"])
+        assert (payload.get("service_gap", ""), record.get("service_gap", "")) == (gap, gap)
+        _settle(tmp_path, run_id, ctx.task_id)
+        earlier = {"continue_from": run_id}
+
+
+@pytest.mark.parametrize("workspace, access, row, made, code", [
+    ("copy", "full", _GRANT_ROW, False, SCRATCH_UNAVAILABLE),
+    ("copy", "workspace_write", _GRANT_ROW, False, SERVICE_DIRECTORIES_UNAVAILABLE),
+    ("in_place", "full", _GRANT_ROW, False, SCRATCH_UNAVAILABLE),
+    ("copy", "full", _GRANT_ROW, True, ""),
+    ("copy", "workspace_write", _GRANT_ROW, True, ""),
+    ("in_place", "full", _GRANT_ROW, True, ""),
+    ("copy", "workspace_write", {}, None, ""),  # its engine negotiates none: a limitation, never a failure
+    ("in_place", "workspace_write", _GRANT_ROW, None, ""),  # owning one would be a grant it never had
+])
+def test_a_failed_preparation_reaches_the_run_its_record_and_its_starter(
+        tmp_path, monkeypatch, workspace, access, row, made, code):
+    """The run still starts. Its binding, the one host fact a continuation restates, carries the typed reason and the
+    rule for a place that is not its own; its record, its starter's receipt and what the finished run leaves carry the
+    bare code, since the reason names host folders; the engine is sent neither. A scratch that was made, or that
+    nothing was tried for (``made`` None), is a gap nowhere. One start prepares once."""
+    from ouroboros.delegate_start_instructions import UNOWNED_SCRATCH
+    from ouroboros.delegate_terminal import terminal_custody_disclosure
+
+    ctx, attempts = _ctx(tmp_path, "git"), scratch_allocations(monkeypatch, made)
+    request, payload = _leg(tmp_path, monkeypatch, ctx, "run-1", access=access, row=row, workspace=workspace)
+    assert len(attempts) == (made is not None), attempts
+    record = custody.invocation_record(tmp_path, payload["invocation_id"])
+    _settle(tmp_path, "run-1", ctx.task_id)
+    finished = run_result_line(ctx, custody.replay(tmp_path)["run-1"], {"effective": access})
+    (ended,) = terminal_custody_disclosure(tmp_path, ctx.task_id)["terminal_runs"]
+    binding = request["instructions"].split("\n\nDELEGATED ", 1)[1].split("\n\n", 1)[0]
+    assert (UNOWNED_SCRATCH in binding) is (made is not True)
+    assert "service_gap" not in json.dumps([request, record["resource_ref"]])
+    if code:
+        assert binding.count(f"{code}: OSError: ") == 1 and "auxiliaryWritableRoots" not in request["execution"]
+        for choice in ("only if your assignment allows temporary files", "exclusively create a fresh directory",
+                       "in an allowed location outside every Git working tree",
+                       "never clearing or reusing an existing path",
+                       "otherwise do the independent work and return the dependent check unverified"):
+            assert choice in binding, binding
+        assert "for example" not in binding
+        assert payload["service_gap"] == record["service_gap"] == ended["service_gap"] == code
+        assert all(gap in said for gap in service_gaps(code) for said in (payload["note"], finished)), finished
+        kept = {key: value for key, value in record.items() if key != "request"}
+        assert "No space left" not in json.dumps([payload, kept, finished, ended], default=str)
+    else:
+        said = json.dumps([request, payload, record, finished, ended], default=str)
+        assert not any(word in said for word in ("service_gap", *PREPARATION_FAILURES)), said
 
 
 @pytest.mark.parametrize("strategy", ["direct", "copy"])

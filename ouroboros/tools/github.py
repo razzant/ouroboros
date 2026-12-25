@@ -31,7 +31,7 @@ import threading
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import wraps
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from ouroboros.platform_layer import PATH_SEP, common_tool_directories
@@ -684,6 +684,30 @@ def _send_facts(res: GhResult) -> str:
 
 
 
+def _note_merge(ctx: ToolContext, record_id: str, receipt: Dict[str, Any]) -> None:
+    """Keep a merge that names a review record on that record (``review_doctrine.MERGED_UNDER_KEY``), so the work
+    that owns the record reads it whoever merged (a parent merging its child's reviewed change included), then let
+    this task's review accounts read the family again at this tool boundary: the family alone, so no record's raw
+    answers come back as news. A record that cannot be revised keeps the merge on this task's receipt alone."""
+    from ouroboros.review_doctrine import MERGED_UNDER_KEY
+    from ouroboros.review_history_view import queue_review_history_context
+    from ouroboros.review_ledger import RecordUnchanged, ledger_root, record_revision, revise_record
+
+    fact = {"task_id": str(ctx.task_id or ""), "receipt_id": str(receipt.get("receipt_id") or ""),
+            "pr": receipt.get("number"), "merged_at": (receipt.get("outcome") or {}).get("merged_at")}
+
+    def note(record: Dict[str, Any]) -> Dict[str, Any]:  # the revision it writes is named: no later review
+        kept = [row for row in record.get(MERGED_UNDER_KEY) or [] if isinstance(row, dict)]
+        if any(row.get("receipt_id") == fact["receipt_id"] for row in kept):
+            raise RecordUnchanged
+        return {**record, MERGED_UNDER_KEY: [*kept, {**fact, "revision": record_revision(record) + 1}]}
+    try:
+        revise_record(ledger_root(ctx), record_id, note)
+    except (OSError, ValueError):
+        pass
+    queue_review_history_context(ctx, family="commit")
+
+
 def _pr_merge(ctx: ToolContext, number: int, expected_head_sha: str, method: str,
               review_task_ids: Optional[List[str]] = None, reviewed_head_sha: str = "",
               reviewed_base_sha: str = "", review_scope: str = "full", review_verdict: str = "",
@@ -728,6 +752,9 @@ def _pr_merge(ctx: ToolContext, number: int, expected_head_sha: str, method: str
                                           read_only_lookup, request_reach)
 
     status = (receipt.get("outcome") or {}).get("status", "unknown")
+    merged_record = ((receipt.get("review") or {}).get("record") or {}).get("record_id")
+    if status == "merged" and merged_record:
+        _note_merge(ctx, str(merged_record), receipt)
     # The stored outcome is GitHub's readback; the receipt's own request may still be proven to have changed nothing.
     ended = no_effect_request(receipt).removeprefix("request ")
     refused = bool(ended) and status != "merged"
@@ -851,11 +878,11 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("pr_merge", {
             "name": "pr_merge",
             "description": (
-                "Merge a GitHub pull request so a receipt exists: one synchronous merge request for the exact head you "
-                "expect and the method (never auto-merge, a merge queue or admin; nothing is sent while GitHub shows "
-                "auto-merge or the PR blocked, behind or conflicting), records the host review record you name or the "
-                "review you declare beside what the host observes, reads GitHub back, and writes the receipt to this "
-                "task's record, its card and the PR body. A missing review is recorded loudly, never a lock. Call it "
+                "Merge a GitHub PR at the expected head by your method with declared checks including cost_contract "
+                "(work as unrelated history grows). One synchronous request, no auto-merge, queue or admin. No send "
+                "on auto-merge, blocked, behind or conflicting PRs. Records the named host review or your declaration "
+                "beside host observations, reads GitHub back and puts the receipt in this task's record, card and PR "
+                "body. Missing review is disclosed, never a lock. Call it "
                 "only to merge, never to check status: github_read(method='get', kind='pr', target=NUMBER, "
                 "repo='[HOST/]OWNER/REPO') reads a PR without merging. A plain repeat reads an earlier unknown or "
                 "queued request's receipt back and publishes it only if that receipt is still observed when the call "
@@ -867,7 +894,7 @@ def get_tools() -> List[ToolEntry]:
                 "number": {"type": "integer", "description": "PR number"},
                 "expected_head_sha": {"type": "string", "description": "The PR head you intend to merge; GitHub refuses if it moved"},
                 "method": {"type": "string", "enum": ["merge", "squash", "rebase"]},
-                "checks": {"type": "array", "description": "Execution declarations retained in the merge commit. Name full_battery and cost_contract explicitly; omissions stay unknown. Describe accepted FAILs and checks not run.",
+                "checks": {"type": "array", "description": "Declare full_battery and its cost_contract (tests/test_cost_contract.py, scale and not integration). List partial runs apart. Explain skips and accepted FAILs. Missing = unknown. Merge/squash commits keep details.",
                            "items": {"type": "object", "properties": {
                                "name": {"type": "string"},
                                "status": {"type": "string", "enum": ["passed", "failed", "not_run", "unknown"]},

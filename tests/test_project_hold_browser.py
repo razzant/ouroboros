@@ -10,7 +10,10 @@ import threading
 
 import pytest
 
-from tests._shared import producer_evidence_dir
+from tests._shared import answer_projects, producer_evidence_dir
+from tests._work_projection_shared import state_fields
+from tests.test_header_question_a_browser import engine_ui as engine_ui, subscription_ui as subscription_ui
+from tests.test_one_work_placement import place, runtime as runtime
 from tests.test_project_admission_refusal_browser import (
     PROJECT, PROJECT_NAME, _open_project, _producers,
 )
@@ -25,7 +28,7 @@ WAIT = "Waiting for Project verification"
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
         direct_server_with_data, monkeypatch, tmp_path, engine):  # noqa: F811
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     from ouroboros import projects_registry as registry
     from ouroboros.project_dialogue import build_owner_message_ref
@@ -100,10 +103,33 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 # independent: after that Resume it still holds the task until it heals.
                 held = page.request.get(url + f"/api/tasks/{TASK}").json()
                 assert held["status"] == "scheduled" and held["reason_code"] == "saved_work_hold", held
-                resumed = page.request.post(url + f"/api/tasks/{TASK}/resume")
-                assert resumed.ok and resumed.json().get("ok"), resumed.text()
-                record("resumed", resumed.json())
                 page.goto(url, wait_until="domcontentloaded")
+                page.wait_for_function("() => window.__testSockets?.some(s => s.readyState === 1)")
+                # The owner's own press: the held row's control offers Resume, and its answer says the whole
+                # Project hold it leaves (``work_stop.resume_outcome``), promising no start and offering no action.
+                page.locator('[data-nav-page="dashboard"]').click()
+                page.locator('[data-dashboard-tab="activity"]').click()
+                trigger = page.locator(f'[data-act="task-control"][data-id="{TASK}"]')
+                expect(trigger).to_have_attribute("data-resume", "1", timeout=30_000)
+                # Before the press, the same row's line: the hold's label said once beside the stop the Resume lifts,
+                # framed beside the answer after it (resumed.png) for one look at both.
+                before = page.locator(".activity-row").filter(has=trigger).inner_text()
+                assert before.count(WAIT) == 1, before
+                record("before_resume", before)
+                page.screenshot(path=str(evidence / "before-resume.png"), animations="disabled")
+                trigger.click()
+                menu = page.locator("body > .task-control-menu")
+                expect(menu).to_be_visible()
+                menu.locator('[data-task-control="resume"]').click()
+                toast = page.locator(".toast").filter(has_text="Resume accepted")
+                expect(toast).to_have_count(1, timeout=15_000)
+                said = toast.locator(".toast-words").inner_text()
+                assert said == f"Resume accepted. {WAIT}. Ouroboros checks it again by itself.", said
+                assert toast.locator(".toast-action").count() == 0 and "start" not in said
+                assert page.request.get(url + f"/api/tasks/{TASK}").json().get("reason_code") != "saved_work_hold"
+                record("resumed", said)
+                page.screenshot(path=str(evidence / "resumed.png"), animations="disabled")
+                page.locator('[data-nav-page="chat"]').click()
                 for label in ("waiting", "reload", "reconnect"):
                     if label == "reload":
                         page.reload(wait_until="domcontentloaded")
@@ -142,7 +168,7 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 held_row = page.locator(".activity-row").filter(has=page.locator(".activity-name", has_text=name))
                 held_row.wait_for(state="visible")
                 assert held_row.locator(".activity-name").inner_text() == name
-                assert WAIT in held_row.inner_text()
+                assert held_row.inner_text().count(WAIT) == 1  # the queue and census describe the same wait
                 assert held_row.locator('[data-act="task-control"]').is_visible()
                 record("activity", held_row.inner_text())
                 page.screenshot(path=str(evidence / "activity.png"))
@@ -172,3 +198,83 @@ def test_project_hold_reload_reconnect_and_automatic_same_id_recovery(
                 browser.close()
     finally:
         fixtures_mock_llm.HOLD_RELEASE.set()
+
+
+def test_moved_preparing_turn_shows_folder_wait_until_its_carrier_gets_it(engine_ui, runtime, tmp_path, monkeypatch):
+    """The Project work list says why its unstarted conversation turn waits and still offers Stop."""
+    from types import SimpleNamespace
+
+    from playwright.sync_api import expect
+
+    from ouroboros import project_placement as placement, projects_registry as registry
+    from supervisor import conversation_lane as lane, queue
+    from tests.test_subscription_setup_browser import PROFILE_FRAME
+
+    root, _, workers = runtime
+    monkeypatch.setattr(queue, "RUNNING", workers.RUNNING)  # as in init_queue_refs
+    monkeypatch.setattr(queue, "publish_queue_snapshot", queue.persist_queue_snapshot)
+    folder, offline = tmp_path / "field-notes", tmp_path / "offline"
+    folder.mkdir()
+    project = registry.create_project(root, PROJECT, name=PROJECT_NAME, working_dir=str(folder))
+    bind = registry.bind_task_to_project
+
+    def bind_then_disconnect(*args, **kwargs):
+        binding = bind(*args, **kwargs)
+        folder.rename(offline)
+        return binding
+
+    monkeypatch.setattr(registry, "bind_task_to_project", bind_then_disconnect)
+    turn_id = "project-folder-wait"
+    with queue._queue_lock:
+        meta = lane.admit_turn({"id": turn_id, "type": "task", "chat_id": 1, "_is_direct_chat": True,
+                               "title": "Summarize the field notes", "text": "Summarize the field notes."}, chat_id=1)
+    assert place(root, turn_id, PROJECT, workers)["status"] == "delivered"
+    bindings = {turn_id: {"chat_id": project["chat_id"], "project_id": PROJECT}}
+
+    def state():
+        fields = state_fields(root, bindings, question_details=False)
+        return {"sha": "", "supervisor_ready": True, "projects": [project], "task_bindings": bindings,
+                "project_chat_ids": [project["chat_id"]], "active_chat_activities_complete": True, **fields}
+
+    page = engine_ui["page"]
+    engine_ui["errors"].watch(page)  # a navigation can cancel the prior page's outstanding reads
+    page.route("**/api/state", lambda route: route.fulfill(json=state()))
+    page.route("**/api/projects*", lambda route: answer_projects(route, [project]))
+    page.route(f"**/api/tasks/{turn_id}", lambda route: route.fulfill(json={"task_id": turn_id, "status": "running"}))
+    page.route_web_socket("**/ws", lambda socket: socket.send(PROFILE_FRAME))
+    page.goto(engine_ui["url"] + "/")
+    trigger = page.locator("#project-panel .rw-trigger")
+    row = page.locator(f'.rw-row[data-id="{turn_id}"]')
+    wait = "Waiting for the Project folder"
+    engine = engine_ui["engine"]
+    evidence = producer_evidence_dir(tmp_path / "placement-wait" / engine, f"placement-wait-{engine}")
+    evidence.mkdir(parents=True, exist_ok=True)
+    for name in ("before", "reload"):
+        if name == "reload":
+            page.reload(wait_until="domcontentloaded")
+        _open_project(page)
+        expect(trigger.locator(".status-badge")).to_have_text("Waiting", timeout=15_000)
+        trigger.click()
+        expect(row.locator(".rw-secondary")).to_have_text(wait)
+        row.locator(".rw-more").click()
+        menu = page.locator("body > .task-control-menu")
+        expect(menu.locator('[data-task-control="stop_now"]')).to_be_visible()
+        expect(menu.locator('[data-task-control="resume"]')).to_have_count(0)
+        page.screenshot(path=str(evidence / f"{name}.png"), animations="disabled")
+        page.keyboard.press("Escape")
+
+    packets = []
+    carrier = SimpleNamespace(wid=9, in_q=SimpleNamespace(put=packets.append))
+    monkeypatch.setattr(lane, "ready_idle_carrier", lambda **_kw: carrier)
+    offline.rename(folder)
+    placement.retry_preparing_placement(root, workers.RUNNING, meta)
+    lane.dispatch_admitted_turn(meta)
+    [sent] = packets
+    assert (sent["id"], sent["workspace_root"]) == (turn_id, str(folder.resolve()))
+    page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+    expect(trigger.locator(".status-badge")).to_have_text("Working", timeout=15_000)
+    if not row.is_visible():
+        trigger.click()
+    expect(row).to_be_visible()
+    expect(row).not_to_contain_text(wait)
+    page.screenshot(path=str(evidence / "recovered.png"), animations="disabled")

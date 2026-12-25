@@ -1,7 +1,8 @@
 """Settings contains its controls (docs/DESIGN.md "Settings"): the home and every page fit their column on a phone,
 and fit a narrow column inside a wide window too, where no viewport rule could rescue a track: the layout reads the
 Settings box, never the window. The pages that moved to Extensions (MCP servers, a server's page, a skill's form, the
-skill sources) are walked by their old addresses and measured in Extensions' box, under the same rule."""
+skill sources) are walked by their old addresses and measured in Extensions' box, under the same rule; the pages
+Settings shows beside the Dashboard (live_pages.js) are measured at their one body, the scroller in Settings' level."""
 from __future__ import annotations
 
 import json
@@ -17,7 +18,8 @@ pytestmark = [pytest.mark.ui_browser]
 
 OVERFLOW = """() => {
     const column = [...document.querySelectorAll('#page-settings .settings-home, #page-settings .settings-page, '
-        + '#page-skills .section-rail, #page-skills .settings-page')].filter((box) => box.getClientRects().length);
+        + '#page-settings .settings-live-page > .dashboard-body, #page-skills .section-rail, #page-skills .settings-page')]
+        .filter((box) => box.getClientRects().length);
     return column.length ? Math.max(...column.map((box) => box.scrollWidth - box.clientWidth)) : NaN;
 }"""
 FORM = {"skills": [dict(name="gate_skill", enabled=True, loaded=True, type="extension")],

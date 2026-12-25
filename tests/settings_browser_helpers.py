@@ -13,9 +13,32 @@ skill sources) keep their old addresses: the opener shows them in ``#page-skills
 section is shown."""
 from __future__ import annotations
 
+from urllib.parse import urlparse
+
 SETTINGS = "#page-settings"
 HOME = f"{SETTINGS} [data-settings-home]"
 EXTENSIONS = "#page-skills"
+
+# An install in a left-to-right and in a right-to-left language: the fields the page reads of the gateway's answer
+# (gateway/ui_i18n.py memory_payload), a profile and no words of its own, so labels stay English and only the
+# direction differs.
+LANGUAGES = {direction: {"language": tag, "chosen": True, "english": False, "revision": 1, "entries": {},
+                         "profile": {"label": label, "instruction": "", "direction": direction, "lexicon_chars": 0}}
+             for direction, tag, label in (("ltr", "es", "Español"), ("rtl", "ar", "العربية"))}
+
+
+def install_language(page, language):
+    """Before the page opens: every GET /api/ui/i18n answers `language`, the boot's and the one after each socket open
+    (app.js refreshDictionary), so no later read takes the direction back. A page route answers before the fixture's
+    catch-all."""
+    page.route(lambda url: urlparse(url).path == "/api/ui/i18n", lambda route: route.fulfill(json=language))
+    page.route("**/api/ui/i18n/missing", lambda route: route.fulfill(json={"ok": True}))
+
+
+def wait_language(page, language):
+    """`language` is applied (i18n.js applyPayload): <html lang> is its tag, `dir` its profile's."""
+    page.wait_for_function("([lang, dir]) => document.documentElement.lang === lang && document.documentElement.dir === dir",
+                           arg=[language["language"], "rtl" if language["profile"]["direction"] == "rtl" else ""])
 
 
 def in_extensions(path: str) -> bool:
@@ -43,12 +66,14 @@ def open_settings(page, path: str = "", row: str = "", *, timeout: float = 10_00
     return level
 
 
-# Settings has no tab strip: what it shows is its home, every page a module registered, and, where a page lists
-# entries, the editor of one. `skill` is the list of skill forms; a skill's own page needs a skill, so the caller
-# names one that registered a form. A path no page registers is no view: it lands on the home.
+# Settings has no tab strip: what it shows is its home, every page a module registered, the pages it shows beside the
+# Dashboard (live_pages.js), and, where a page lists entries, the editor of one. `skill` is the list of skill forms; a
+# skill's own page needs a skill, so the caller names one that registered a form. A path no page registers is no view:
+# it lands on the home.
 SETTINGS_PATHS = """async (skill) => {
     const { settingsPagePrefixes } = await import('/static/modules/settings_pages.js');
-    return settingsPagePrefixes().flatMap((path) => (path === 'skill' && skill ? ['skill', `skill/${skill}`] : [path]));
+    const { LIVE_PAGES } = await import('/static/modules/live_pages.js');
+    return [...settingsPagePrefixes().flatMap((path) => (path === 'skill' && skill ? ['skill', `skill/${skill}`] : [path])), ...LIVE_PAGES];
 }"""
 SETTLED = "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
 
@@ -216,3 +241,47 @@ def press_editor_save(page, *, timeout: float = 10_000, answer=None) -> str:
             && save?.getAttribute('aria-busy') !== 'true');
     }""", arg=before, timeout=timeout)
     return result.inner_text().strip()
+
+
+# Arm on the actual Save gesture of a model-role editor. On a085 the first request is the save's own GET; Back (or a
+# departure to the chat) synchronously starts a competing GET. Let the first JSON reach the client and its continuations
+# run before letting any of the later reads answer. On a direct-POST implementation the same gate holds the POST while
+# the editor is left. `onlyPost` holds only the Save's POST and passes every read through.
+HOLD_ROLE_SAVE = """(button, onlyPost) => {
+    const fetch = window.fetch.bind(window);
+    const gate = window.roleSaveGate = { first: null };
+    const first = new Promise(resolve => { gate.releaseFirst = resolve; });
+    const later = new Promise(resolve => { gate.releaseReads = resolve; });
+    let armed = false;
+    button.addEventListener('click', () => { armed = true; }, { capture: true, once: true });
+    window.fetch = async (input, init) => {
+        const method = (init?.method || input.method || 'GET').toUpperCase();
+        const url = new URL(input.url || input, location.href);
+        if (!armed || url.origin !== location.origin || url.search ||
+            !(url.pathname === '/api/settings' || (method === 'POST' && url.pathname === '/api/owner/safety-model')) ||
+            (onlyPost && method !== 'POST')) return fetch(input, init);
+        if (gate.first) {
+            if (method === 'GET' && gate.first === 'GET') await later;
+            return fetch(input, init);
+        }
+        gate.first = method;
+        await first;
+        const response = await fetch(input, init);
+        if (method === 'GET') {
+            const json = response.json.bind(response);
+            response.json = async () => {
+                const data = await json();
+                // A task boundary, not a sleep: the client's JSON and settings
+                // promise continuations run before this MessageChannel callback.
+                const channel = new MessageChannel();
+                channel.port1.onmessage = () => {
+                    channel.port1.close(); channel.port2.close();
+                    gate.releaseReads();
+                };
+                channel.port2.postMessage(null);
+                return data;
+            };
+        }
+        return response;
+    };
+}"""

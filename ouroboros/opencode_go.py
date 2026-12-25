@@ -13,7 +13,7 @@ import hashlib
 import json
 import uuid
 
-from ouroboros import __version__
+from ouroboros.net_transport import ouroboros_client_headers
 
 # https://opencode.ai/docs/console/harnesses/#base-urls (Chat Completions)
 GO_CHAT_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
@@ -40,7 +40,7 @@ def compatible_models_url(provider: str, base_url: str) -> str:
 
 def go_client_headers(provider: str | None, base_url: str | None) -> dict[str, str]:
     """Identify this client on Go; reading metadata is not a coding conversation."""
-    return {"User-Agent": f"Ouroboros/{__version__}"} if is_go_chat_route(provider, base_url) else {}
+    return ouroboros_client_headers() if is_go_chat_route(provider, base_url) else {}
 
 
 def go_chat_headers(target: dict) -> dict[str, str]:

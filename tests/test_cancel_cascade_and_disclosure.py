@@ -135,6 +135,7 @@ def test_cascade_over_a_settled_root_with_live_children_still_delivers(qenv, mon
         {"id": "kid1", "chat_id": 77, "parent_task_id": "root-dead", "root_task_id": "root-dead"},
     ]
     write_task_result(qenv.drive, "kid1", "scheduled")
+    ci.request_cancel(qenv.drive, "root-dead", scope=ci.SCOPE_CASCADE, allow_settled_target=True)
 
     assert qenv.tl.cancel_task_by_id("root-dead") is True
 
@@ -154,7 +155,7 @@ def test_cascade_mints_child_intents_and_records_scope(qenv, monkeypatch):
         {"id": "c-root", "chat_id": 2},
         {"id": "c-kid", "chat_id": 2, "parent_task_id": "c-root", "root_task_id": "c-root"},
     ]
-    ci.request_cancel(qenv.drive, "c-root", reason="stop the tree")
+    ci.request_cancel(qenv.drive, "c-root", reason="stop the tree", scope=ci.SCOPE_CASCADE)
 
     assert qenv.tl.cancel_task_by_id("c-root") is False  # custody refused
 
@@ -280,10 +281,7 @@ def test_project_delete_refuses_teardown_when_the_intent_write_fails(qenv, monke
     the deletion fails visibly instead of tearing down without a durable fence."""
     from supervisor import queue_transitions as qt
 
-    monkeypatch.setattr(
-        qt, "_live_project_task_ids",
-        lambda root, pid, roots_only=False, covering=None: ["p-task1"],
-    )
+    qenv.q.PENDING[:] = [{"id": "p-task1", "project_id": "proj1"}]
     failed: list = []
     monkeypatch.setattr("ouroboros.projects_registry.fail_project_deletion",
                         lambda root, pid, err: failed.append((pid, err)))
@@ -331,7 +329,7 @@ def test_cascade_descendant_intent_failure_is_surfaced_not_silent(qenv, monkeypa
         {"id": "d-root", "chat_id": 2},
         {"id": "d-kid", "chat_id": 2, "parent_task_id": "d-root", "root_task_id": "d-root"},
     ]
-    real_request(qenv.drive, "d-root", reason="stop the tree")
+    real_request(qenv.drive, "d-root", reason="stop the tree", scope=ci.SCOPE_CASCADE)
 
     assert qenv.tl.cancel_task_by_id("d-root") is True
     assert "d-kid" in calls, "custody still runs on the child this sweep"

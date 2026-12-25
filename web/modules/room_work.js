@@ -13,6 +13,7 @@
  *   question    the instance's revealQuestion (chat_decision.js); it navigates and never answers
  *   reading     the instance's reading intent and timeline anchors (`Back to reading`); an unloaded row reads
  *               the page around its task through the instance's pager (`around`), Back its own page (`revisit`)
+ *               unless a moved work's portal stands for it (the work facts, through the instance's Continue links)
  *   commands    the list's last group, Room commands: the room's `search` (chat_search.js) first, then what a narrow
  *               bar keeps here (page_header.js: Main's Restart and budget; Telegram's row: the consciousness chip)
  */
@@ -20,10 +21,11 @@ import { fetchTaskDetail, fetchTaskDetailStrict } from './api_client.js';
 import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
-import { compareHistoryPosition } from './chat_history_replay.js';
-import { createHistoryReveal } from './chat_history_reveal.js';
+import { compareTimelineOrder } from './chat_timeline_order.js';
+import { anchorTaskId } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
-import { fmt, tr, tx } from './i18n.js';
+import { catalogChrome, chromeTextSource, fmt, isEnglish, patchChromeAttribute, patchChromeText, refreshScopedChrome, tr, translateNow, translateString, tx } from './i18n.js';
+import { verifiedRunTitle, workTitle } from './task_episodes.js';
 import { questionPresentation, questionWords } from './question_presentation.js';
 import { taskCancelPending } from './log_events.js';
 import { desiredLiveCardPhase, replayTerminalPhase } from './task_phase_chip.js';
@@ -62,11 +64,16 @@ const ASKS = ['question', 'unanswered'];
 
 /** The latest represented root card: the newest unfinished one, else the newest of all. */
 export function latestRepresentedRoot(records = []) {
-    const roots = records.filter((record) => !record.isSubagent && record.root?.isConnected)
-        .sort((a, b) => Number(a.root.dataset?.ts || 0) - Number(b.root.dataset?.ts || 0)
-            || compareHistoryPosition(a.historyPosition, b.historyPosition));
+    const roots = records.filter((record) => !record.isSubagent && drawnCard(record))
+        .sort((a, b) => compareTimelineOrder(a.root.dataset || {}, b.root.dataset || {}));
     return roots.filter((record) => !record.finished).at(-1) || roots.at(-1) || null;
 }
+
+/** A card drawn where the reader sees it: neither a folded earlier episode's hidden shell nor inside one. */
+const drawnCard = (record) => {
+    const root = record?.root;
+    return Boolean(root?.isConnected) && !root.hidden && !root.closest?.('[hidden]');
+};
 
 /** A card's own words as a row's view (a settled row, the Project's latest root): a known outcome keeps its tone and
  *  its dot; any other state of a card is unconfirmed here (a ring). The owner's move is a work's turn, never a card's. */
@@ -82,7 +89,10 @@ export function cardRowView(view = {}, { settled = false, closing = '' } = {}) {
 export function workCard(work, records) {
     for (const id of [work?.episode?.task_id, work?.work_id, ...listOf(work?.members?.ids)]) {
         const record = records?.get?.(String(id || ''));
-        if (record && !record.isSubagent && record.root?.isConnected && !record.root.hidden) return record;
+        // A folded earlier episode keeps a hidden shell: the successor card shown in its place is the work's card.
+        const owner = !record?.isSubagent && record?.root?.dataset?.episodeOf && records?.get?.(record.root.dataset.episodeOf);
+        const shown = record && !record.isSubagent ? owner || record : null;
+        if (shown && !shown.isSubagent && drawnCard(shown)) return shown;
     }
     return null;
 }
@@ -161,9 +171,19 @@ export function createRoomWork({
     pendingSubmissions: pending = new Map(), pendingSuggestedNames: names = new Map(),
     cancelRunFromCard = null, refreshHeaderControlState = async () => {},
     captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true, hostBoot = () => null,
-    historyPager = null, showLatest = null, search = null,
+    historyReveal: history = null, showLatest = null, search = null,
+    episodes: { predecessorOf = () => undefined, successorOf = () => undefined } = {},
 } = {}) {
     if (!page || !statusBadge || !messagesDiv) return null;
+    // A card's task with the episodes this chat saw Continue link to it (task_episodes.js keeps a host-admitted link
+    // after its cards leave), both ways.
+    const chained = (id) => {
+        const ids = new Set([id]);
+        for (const step of [predecessorOf, successorOf]) for (let at = step(id); at && !ids.has(at); at = step(at)) ids.add(at);
+        return ids;
+    };
+    const readingEpisodes = anchor => [anchorTaskId(anchor), ...listOf(anchor?.cardChain).map(link => link?.taskId)]
+        .flatMap(id => id ? [...chained(String(id))] : []);
     const doc = page.ownerDocument;
     const uid = `room-work-${(sequence += 1)}`;
     const scope = asPanel ? 'project' : 'main';
@@ -301,8 +321,6 @@ export function createRoomWork({
     let navigationIntent = 0;
     const expanded = new Set();  // keys whose details are open (cleared on close)
     const lookups = new Map();   // id -> what a press found for an unloaded row, and for which census facts (cleared on close)
-    const history = historyPager && createHistoryReveal({ pager: historyPager, reading, feed: messagesDiv, records,
-        present: () => !destroyed && !page.hidden && page.isConnected });
     const views = new Map();     // key -> painted row
     const detailNames = new Map();
     const detailReads = new Set();
@@ -333,18 +351,23 @@ export function createRoomWork({
     }
 
     // `text` is the bounded visible name; `full` is the whole one, for the accessible name and the details.
-    // Its card's coined name first (the newest), then the work's own name (never a Continue's "Continue: …"
-    // title), then the card's title.
+    // Its card's name first; a root without a card can use the same census's proven run name. The work's own
+    // name follows (never a Continue's "Continue: …" title).
     function nameOf(item, bubble) {
         const named = (full, source) => ({ text: clip(full, NAME_CHARS), full, source });
         const coinedOnCard = clean(item.record?.suggestedName);
-        if (coinedOnCard) return named(coinedOnCard, 'card');
+        if (coinedOnCard) return named(workTitle(coinedOnCard, item.record.ownTimeTitle), 'card');
+        const early = names.get(item.episode);
+        const runName = item.runTitle;
+        if (runName && !early?.adopted && !early?.coinedName) return named(workTitle(runName.text, runName.own_time_title), 'work');
         const work = clean(item.work?.name);
         if (work) return named(work, 'work');
         const own = clean(item.record?.titleEl?.textContent);
         if (own) return named(own, 'card');
-        const coined = clean(names.get(item.episode) || names.get(item.id));
-        if (coined) return named(coined, 'task_named');
+        // Before a first root has a census name, the early notification can name it in its own right.
+        const coined = clean(early?.name);
+        if (coined) return named(workTitle(coined, early.ownTimeTitle && item.id === item.episode
+            && (item.attempt == null || item.attempt <= 1)), 'task_named');
         const read = clean(detailNames.get(item.id));
         if (read) return named(read, 'task_detail');
         const said = clean(bubble?.querySelector?.('.message')?.textContent);
@@ -380,8 +403,13 @@ export function createRoomWork({
             const shown = current ? work : { ...work, activity: 'unknown', because: [], tails: [], last_resume: undefined,
                 turn: [], confirmed: false, mark: 'ring' };
             const view = workRowView(shown, { stopping: records.get(episode)?.cancelPendingPolicy || '' });
+            const attempt = state.attempts?.get(episode) ?? null;
+            const memberAttempt = state.memberStates?.get(episode)?.queue_attempt;
+            const runTitle = current && work.confirmed !== false && work.episode?.live === true && id === episode
+                && (memberAttempt == null || memberAttempt === attempt)
+                ? verifiedRunTitle(state.runTitles?.get(episode), episode, attempt) : null;
             items.push({ id, kind: work.kind === 'task' ? 'task' : 'direct', work, record: workCard(work, records), view,
-                episode, attempt: state.attempts?.get?.(episode) ?? null, activity: current ? String(work.activity || '') : 'unknown',
+                episode, attempt, runTitle, activity: current ? String(work.activity || '') : 'unknown',
                 online: current, confirmed: current && work.confirmed !== false, cmid: String(work.client_message_id || ''),
                 startedAt: Number(work.since) || 0 });
         }
@@ -429,7 +457,7 @@ export function createRoomWork({
 
     function decorate(item) {
         const { view, record, work } = item;
-        const card = record?.root?.isConnected ? record.root : null;
+        const card = drawnCard(record) ? record.root : null;
         const bubble = item.cmid && !card ? bubbleFor(item.cmid) : null;
         const name = nameOf(item, bubble);
         const finished = Boolean(item.latest && record?.finished);
@@ -466,7 +494,7 @@ export function createRoomWork({
     function settled(row) {
         const record = records.get(row.episode) || records.get(row.id);
         const outcome = record?.finished ? desiredLiveCardPhase(record, replayTerminalPhase(record)) : null;
-        const card = record?.root?.isConnected ? record.root : null;
+        const card = workCard({ episode: { task_id: row.episode }, work_id: row.id }, records)?.root || null;
         const target = card || (row.cmid ? bubbleFor(row.cmid) : null);
         const view = outcome ? cardRowView(outcome, { settled: true, closing: closingLine(record) })
             : { word: tr('room_work.ended', 'No longer listed as active'), secondary: '', tone: 'ended', mark: 'ring',
@@ -856,19 +884,12 @@ export function createRoomWork({
         });
     }
 
-    // The word goes whole or not at all (DESIGN "Shell"): shown, measured, dropped when the row would cut it, in one
-    // task so nothing paints between; a preparing turn's start step beside it (the badge's data-step) goes first. The
-    // mark stays and the control's name keeps the whole status. Measured again when the word, step, mark or available
-    // width changes. Remember the capsule's width AFTER fitting, so observing its content-sized box does not feed a
-    // hide/show cycle back into the ResizeObserver.
-    // A Project's name keeps one line (room_work.css). Where the room covers Main (a phone, a finger's docked column) a
-    // name still cut there makes the consciousness chip show its brain alone (its name keeps the whole state); a desk's
-    // panel beside Main keeps the chip's word and the name ellipsizes.
-    // Panic never yields.
-    // In Telegram's shared row (style.css) Main's title also goes whole or not at all, as Ouroboros's card in the sidebar
-    // names it: it wins while it fits whole beside the status's mark; a "Main Chat" that would still be cut gives the
-    // capsule to the room's state, whose word may then come back, whole.
-    let fittedWord = null, fittedWidth = null, fitNeeded = false, narrow = false;
+    // DESIGN "Shell": drop a cut step, then the whole word, in one task before paint. The mark stays and the
+    // control's name keeps the full status. Observe the capsule's width AFTER fitting to avoid a hide/show loop.
+    // A cut Project name takes the chip's word (not its accessible state) where the room covers Main; on a desk only a
+    // name showing no start does (showsStart), then the bar tightens if still needed (#5001). Panic never yields.
+    // In Telegram, if Main's title won't fit beside the mark, give the capsule to the status and retry its whole word.
+    let fittedInputs = [], fittedWidth = null, fitNeeded = false, narrow = false, prefixInk;
     // Whether a box that ellipsizes its line cuts it, to the fraction of a pixel: an ellipsis shows for any overflow,
     // while scrollWidth rounds a word a fraction too wide down to its box (a "Sendi…" measured as fitting on a 393 pt
     // phone). The box's whole width is read by letting it take that width for a moment (room_work.css .rw-measure-whole),
@@ -883,26 +904,54 @@ export function createRoomWork({
         box.classList.remove('rw-measure-whole');
         return whole > given + 0.01;
     }
+    // Whether a cut name shows its first three characters and an ellipsis (a shorter name all of itself; three is an
+    // implementation choice), in its own font, as the composer measures a capsule's prefix (composer_owner_controls.js).
+    function showsStart(box) {
+        const style = globalThis.getComputedStyle?.(box);
+        const ink = prefixInk ??= doc.createElement('canvas').getContext?.('2d');
+        if (!style || !ink) return true;
+        ink.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        const letters = Array.from(box.textContent.trim());
+        const start = letters.length > 3 ? `${letters.slice(0, 3).join('')}…` : letters.join('');
+        return box.getBoundingClientRect().width >= ink.measureText(start).width;  // A fraction short drops a letter.
+    }
+    // A Project's consciousness chip in its bar (not the row it becomes in Telegram's shared row).
+    const barChip = () => name && [...bar.querySelectorAll('.cx-chip')].find((node) => !extras.contains(node));
     function fitWord() {
         if (destroyed) return;
+        fitNeeded = false;
         delete trigger.dataset.word;
         delete trigger.dataset.step;
         if (titleRow) delete titleRow.dataset.title;
-        const chip = name && [...bar.querySelectorAll('.cx-chip')].find((node) => !extras.contains(node));
+        const chip = barChip();
         if (chip) delete chip.dataset.fit;
-        const cut = () => cuts(statusBadge);
-        if (statusBadge.dataset.step && cut()) trigger.dataset.step = 'off';
-        if (cut()) trigger.dataset.word = 'off';
+        if (name) delete bar.dataset.fit;
+        const cut = () => {
+            // Measure the rendered word, not the English waiting for the overlay's next frame.
+            if (statusBadge.statusTitle?.code) refreshScopedChrome(statusBadge);
+            else translateNow(statusBadge.firstChild);
+            return cuts(statusBadge);
+        };
+        let clipped = cut();
+        if (clipped && statusBadge.dataset.step) {
+            trigger.dataset.step = 'off';
+            clipped = cut();
+        }
+        if (clipped) trigger.dataset.word = 'off';
         const mainTitle = !name && inSharedRow() && titleRow?.querySelector('.app-page-title');
         if (mainTitle && cuts(mainTitle)) {
             titleRow.dataset.title = 'off';
             delete trigger.dataset.word;
             if (cut()) trigger.dataset.word = 'off';
         }
-        if (chip && roomCoversMain({ root: doc.documentElement }) && cuts(name)) {
-            chip.dataset.fit = 'mark';
-        }
+        // The chip yields first; the bar's smaller gaps and insets (room_work.css) only for a start the mark did not bring.
+        const covers = roomCoversMain({ root: doc.documentElement });
+        const yields = cuts(name) && (covers || !showsStart(name));
+        if (chip && yields) chip.dataset.fit = 'mark';
+        if (yields && !covers && !showsStart(name)) bar.dataset.fit = 'tight';
         fittedWidth = titleRow?.clientWidth;
+        refreshTriggerWords();  // Keep the rendered word in its resulting scope as well as its source.
+        fittedInputs = fitInputs();
     }
 
     // In Telegram's shared row (style.css "Telegram's shared row") the bar keeps the room's name and Panic beside
@@ -937,7 +986,7 @@ export function createRoomWork({
     }
 
     function paintTrigger() {
-        const text = [clean(statusBadge.textContent), clean(statusBadge.dataset.step)].filter(Boolean).join(' · ');
+        const step = clean(statusBadge.dataset.step);
         // A Project's list always has its head, the room's whole name, so its title opens it even with no work; a room's
         // commands (Search this chat) open it too; a failed start always has its line and Restart, a start its sentence of
         // what runs, and a socket the server answers around its sentence.
@@ -949,12 +998,11 @@ export function createRoomWork({
         // class name for a second opinion. Before the producer's first answer the room is not online yet: an unknown
         // tone paints as offline.
         const tone = statusBadge.dataset.tone || 'offline';
-        trigger.disabled = !listed;
-        trigger.dataset.tone = tone;
-        trigger.dataset.open = open ? '1' : '0';
-        trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
-        trigger.title = text;  // the whole status, never clipped away (an extra, not the only path)
-        caret.hidden = !listed;
+        if (trigger.disabled !== !listed) trigger.disabled = !listed;
+        if (trigger.dataset.tone !== tone) trigger.dataset.tone = tone;
+        if (trigger.dataset.open !== (open ? '1' : '0')) trigger.dataset.open = open ? '1' : '0';
+        if (trigger.getAttribute('aria-expanded') !== String(open)) trigger.setAttribute('aria-expanded', String(open));
+        if (caret.hidden !== !listed) caret.hidden = !listed;
         // Where the bar has folded its own controls into this list (page_header.js: a narrow Main's Restart and budget;
         // Telegram's row, its consciousness chip) its status ends in the shell's ⋯; a bar that folds nothing, as a
         // Project's, keeps its caret. The ⋯ takes the caret's own slot (room_work.css), so the switch moves nothing and
@@ -978,15 +1026,38 @@ export function createRoomWork({
         // their shape, and an action only the owner takes keeps the dot.
         const asks = narrow && view.shape === 'dot' && view.hue === 'owner'
             && (tone === 'wait' || ASKS.includes(statusBadge.dataset.amber));
-        question.hidden = !asks;
+        if (question.hidden !== !asks) question.hidden = !asks;
         const reshaped = paintStatusMark(mark, asks ? { shape: 'none' } : view);
         // The owner's move said in words too, where the word does not already say it.
-        const said = amberNote(statusBadge.dataset.amber || '');
-        if (waitNote.textContent !== said) waitNote.textContent = said;
-        waitNote.hidden = !said;
-        // A new word, or a mark of another width beside the same word (the owner's dot for the dots), is measured again.
-        if (text !== fittedWord || reshaped || fitNeeded) { fittedWord = text; fitNeeded = false; fitWord(); }
+        const amber = statusBadge.dataset.amber;
+        const note = catalogChrome(say => amberNote(amber, say));
+        if (waitNote.hidden !== !note.text) waitNote.hidden = !note.text;
+        patchChromeText(waitNote, note.text, note.catalog, note.source);
+        refreshTriggerWords();
+        if (fitNeeded || reshaped || fitInputs().some((value, i) => value !== fittedInputs[i])) fitWord();
+        paintTriggerTitle(step);
         if (!listed && open) close({ restoreFocus: false });
+    }
+
+    // Equal folded words can come from different sources or scopes and differ when unfolded. So can the shown room's Project
+    // chip word, hidden for the name: its change (tomorrow's date dropped at midnight) moves no box a resize would report.
+    const fitInputs = () => [chromeTextSource(statusBadge), statusBadge.statusTitle?.code, statusBadge.statusTitle?.source,
+        statusBadge.textContent, statusBadge.className, statusBadge.dataset.step, statusBadge.dataset.tone,
+        statusBadge.dataset.mark, statusBadge.dataset.owner, statusBadge.dataset.amber, open, caret.hidden,
+        !page.hidden && barChip()?.querySelector('.cx-chip-word')?.textContent];
+    // The overlay doesn't watch the facts, disclosure or fit attributes; only a scoped source needs a recheck.
+    function refreshTriggerWords() {
+        for (const leaf of [statusBadge, waitNote]) { refreshScopedChrome(leaf); refreshScopedChrome(leaf, 'title'); }
+    }
+
+    function paintTriggerTitle(step = clean(statusBadge.dataset.step)) {
+        const badgeWord = clean(chromeTextSource(statusBadge));
+        const { source = null, code } = statusBadge.statusTitle || {};
+        // A title has its own scope. Resolve it now, even when the previous dictionary owned the badge word.
+        if (!step) return patchChromeAttribute(trigger, 'title', source ?? badgeWord, badgeWord, code);
+        // A known whole phrase wins. Otherwise give each part as its producer said it.
+        const label = code ? statusBadge.textContent : isEnglish() ? badgeWord : translateString(badgeWord, statusBadge);
+        patchChromeAttribute(trigger, 'title', source, [clean(label), step].filter(Boolean).join(' · '));
     }
 
     function paintNote() {
@@ -1097,7 +1168,7 @@ export function createRoomWork({
     }
 
     function scrollToNode(node) {
-        reading.cancel();
+        if (reading.claim) reading.claim(); else reading.cancel();
         // A row lands below the bar and its frosted edge (readBand), in Main below its error note too (the measured
         // reserve); a Project's in-flow status bar already clears the feed.
         const clear = readBand(messagesDiv, bar, null).top - messagesDiv.getBoundingClientRect().top;
@@ -1107,25 +1178,32 @@ export function createRoomWork({
         reading.scroll();
     }
 
+    // Where a work's card stands: a Project keeps its one merged card at the current episode (task_episodes.js);
+    // Main keeps its portal at the original request, so its jump stays the work's own id.
+    const placeId = (row) => (asPanel && row.kind === 'task' && row.episode ? row.episode : row.id);
+
     // Going to a card closes the list: the reader came to read it. Back to reading undoes the trip.
     function navigate(row) {
         const target = row?.target;
-        if (!target?.isConnected) return;
+        if (!drawnCard({ root: target })) return;
         navigationIntent += 1;
-        arrive(row, target, departure());
+        arrive(target, departure());
     }
 
     const captureReturnAnchor = () => captureVisibleTimelineAnchor(null, { inPlace: false });
     const departure = () => (history ? history.departure(captureReturnAnchor())
         : { anchor: captureReturnAnchor(), present: reading?.stick === true && reading.nearBottom?.() === true });
 
-    function arrive(row, target, place) {
+    function arrive(target, place) {
         close({ restoreFocus: false });
+        history?.surface?.(target);
         scrollToNode(target);
         showBack(place.anchor, place);
         // The card's one control of its own, "Details", takes the keyboard; a portal (which hides it) takes it itself.
-        const disclosure = records.get(row.id)?.disclosureEl;
-        const focus = disclosure?.isConnected && disclosure.getClientRects?.().length ? disclosure : target;
+        // The episode the reader actually reached can differ from the row's work and current episode IDs.
+        const owner = records.get(target.dataset?.taskId);
+        const disclosure = owner?.root === target ? owner.disclosureEl : null;
+        const focus = disclosure?.getClientRects?.().length ? disclosure : target;
         if (focus === target && !target.hasAttribute?.('tabindex')) target.setAttribute('tabindex', '-1');
         focus.focus?.({ preventScroll: true });
     }
@@ -1139,14 +1217,18 @@ export function createRoomWork({
         expanded.add(row.key);
         live.textContent = tr('room_work.lookup.loading', 'Loading its message…');
         schedule();
-        const found = await history.task(row.id, () => intent === navigationIntent);
+        const placed = placeId(row);
+        const current = () => intent === navigationIntent;
+        let found = await history.task(placed, current);
+        // A new episode may not have written a row yet. Only a confirmed absence warrants trying the work's first row.
+        if (found?.state === 'absent' && placed !== row.id && current()) found = await history.task(row.id, current);
         if (!found) {
             if (intent === navigationIntent) live.textContent = '';
             if (lookups.get(row.id)?.intent === intent) { lookups.delete(row.id); expanded.delete(row.key); schedule(); }
             return;
         }
         lookups.delete(row.id);
-        if (found.target) { arrive(row, found.target, place); return; }
+        if (found.target) { arrive(found.target, place); return; }
         if (found.left) showBack(place.anchor, place);  // its page was drawn yet shows nothing of it: Back undoes that
         // The owner's own message is a message: a row that carries one is never told it has none.
         const state = found.state === 'absent' && row.cmid ? 'unknown' : found.state;
@@ -1193,23 +1275,60 @@ export function createRoomWork({
         const intent = ++navigationIntent;
         clearTimeout(backTimer);
         // The reader was following the present: Back is the return to it.
-        if (place?.present && showLatest) { backAnchor = null; hideBack(); await showLatest(); return; }
-        reading.cancel();
-        const restore = () => (restoreVisibleTimelineAnchor(anchor, { exact: true }) ? 'exact'
-            : restoreVisibleTimelineAnchor(anchor, { cardOnly: true }) ? 'near' : '');
-        let returned = restore();
-        if (!returned && place?.cursor && history) {  // the page the reader left was let go: read it again
-            const drawn = await history.revisit(place.cursor, () => intent === navigationIntent);
-            if (drawn === null) return;
-            if (drawn === false) {  // the read failed for now: Back stays for another try
-                live.textContent = 'The earlier reading place could not be read. Try again.';
-                return;
+        if (place?.present && showLatest) { backAnchor = backPlace = null; hideBack(); await showLatest(); return; }
+        const claim = reading.claim?.();
+        if (!claim) reading.cancel();
+        const current = () => intent === navigationIntent && (!claim || claim());
+        const retry = () => { live.textContent = 'The earlier reading place could not be read. Try again.'; };
+        // The work left went on in a Project after its page was let go: its portal here (its Project's, so a landing
+        // opens and reads nothing under it) stands for the saved cards when the work facts tie it to them (a work's first
+        // root or current episode, as the room's snapshot lists it or the portal kept it once listed, so also after that
+        // episode ended) or the Continue links this chat saw (task_episodes.js); one such card only, never by that page's
+        // cursor, a neighbour or a name.
+        const portal = () => {
+            const ids = new Set(readingEpisodes(anchor));
+            const found = new Set([...(works()?.episodes?.values?.() || [])]
+                .filter((work) => ids.has(String(work.work_id)) || ids.has(String(work.episode?.task_id || '')))
+                .map((work) => String(work.episode?.task_id || '')));
+            for (const [id, record] of records) {
+                if (record.root?.dataset?.portal === '1' && drawnCard(record) && (ids.has(id) || ids.has(record.portalWork))) found.add(id);
             }
-            if (drawn === true) returned = restore();
+            const card = found.size === 1 ? records.get([...found][0])?.root : null;
+            return card?.dataset?.portal === '1' && drawnCard({ root: card }) ? card : null;
+        };
+        const exact = async () => {
+            if (place?.exact?.() === false) return false; // a surviving key can now show different words
+            const ready = place?.anchor ? await history?.prepareReturn(place, current) : undefined;
+            if (!current() || ready === null) return null;
+            if (ready === 'retry') return ready;
+            return ready !== false && restoreVisibleTimelineAnchor(anchor, { exact: true });
+        };
+        // A mounted passage remains usable even when the pager replaced its chain; a proven moved-work portal
+        // remains a near landing whether or not that old chain is held. Other fallbacks follow a needed replay.
+        let restored = await exact();
+        if (!current() || restored === null) return;
+        if (restored === 'retry') return retry();
+        let returned = restored ? 'exact' : '';
+        const moved = !returned && portal();
+        if (moved && restoreVisibleTimelineAnchor({ node: moved, offset: anchor.cardChain?.at(-1)?.offset ?? anchor.offset },
+            { cardOnly: true })) returned = 'near';
+        if (!returned && (place?.held?.() !== false && place?.exact?.() !== false)
+            && restoreVisibleTimelineAnchor(anchor, { cardOnly: true, neighbours: false })) returned = 'near';
+        if (!returned && place?.cursor && history) {
+            const drawn = await history.revisit(place.cursor, current);
+            if (!current() || drawn === null) return;
+            if (drawn === false) return retry();
+            if (drawn === true) {
+                restored = await exact();
+                if (!current() || restored === null) return;
+                if (restored === 'retry') return retry();
+                if (restored) returned = 'exact';
+            }
         }
+        if (!returned && restoreVisibleTimelineAnchor(anchor, { cardOnly: true, work: portal })) returned = 'near';
         reading.stick = false;
         reading.scroll();
-        backAnchor = null;
+        backAnchor = backPlace = null;
         if (!returned) {
             backLabel.textContent = 'Earlier place is no longer loaded';
             live.textContent = 'The earlier reading place is no longer loaded.';
@@ -1221,12 +1340,11 @@ export function createRoomWork({
     }
 
     // ---- wiring
-    listen(globalThis.window, 'ouro:language-changed', schedule);
-    // Whether a cut Project name takes the chip's word depends on the layout and the input (fitWord), so a switch fits
-    // again; Telegram's shared row comes and goes with the layout and with Telegram's fullscreen (host_telegram.js), and
-    // the consciousness chip's place and Main's title follow it.
-    listen(globalThis.window, 'ouro:layout-changed', () => { fitNeeded = true; schedule(); });
-    listen(globalThis.window, 'ouro:host-chrome', () => { fitNeeded = true; schedule(); });
+    const scheduleFit = () => { fitNeeded = true; schedule(); };
+    // Dictionaries can change a hidden variant; shell changes can also move the chip and Main's title.
+    for (const event of ['ouro:language-changed', 'ouro:layout-changed', 'ouro:host-chrome']) {
+        listen(globalThis.window, event, scheduleFit);
+    }
     // A click with detail 0 is Enter or Space on the focused control: a keyboard open lands in the list.
     listen(trigger, 'click', (event) => { if (open) close(); else openSurface(event?.detail === 0); });
     listen(trigger, 'keydown', (event) => {
@@ -1330,15 +1448,20 @@ export function createRoomWork({
         if (away) { navigationIntent += 1; close({ restoreFocus: false }); showBack(null); }
         trigger.hidden = away;
         placeChip();
-        if (!away) fitWord();
+        if (!away) { refreshTriggerWords(); fitWord(); paintTriggerTitle(); }
     }) : null;
     watcher?.observe(page, { attributes: true, attributeFilter: ['hidden'] });
+    // A Project chip's word changes in place: the room shown fits again if it differs from the fitted one (fitInputs); a
+    // room away leaves the shared bar alone and fits on its return (above).
+    const chipWord = barChip()?.querySelector?.('.cx-chip-word');
+    const wordWatch = chipWord && typeof Observer === 'function' ? new Observer(() => !page.hidden && schedule()) : null;
+    wordWatch?.observe(chipWord, { childList: true, characterData: true, subtree: true });
     const Resize = globalThis.ResizeObserver;
     const sizer = bar && typeof Resize === 'function' ? new Resize((entries) => {
         if (entries.some(entry => entry.target === bar) || titleRow?.clientWidth !== fittedWidth) {
             // Use the existing paint frame: resizing an observed capsule inside delivery
             // would produce an undelivered-notifications loop warning in WebKit.
-            fitNeeded = true; schedule();
+            scheduleFit();
         } else if (open) schedule();  // another capsule of the bar moved: the open list follows its edges
     }) : null;
     sizer?.observe(bar);
@@ -1355,6 +1478,7 @@ export function createRoomWork({
     render();
     return {
         update() { schedule(); remote.update(); },
+        holdsReadingEpisode: id => !backPlace?.present && readingEpisodes(backAnchor).includes(id),
         extras,
         close: () => close({ restoreFocus: false }),
         // The room leaves the screen: the list closes, a Model sheet its composer or a card opened closes, and the saved
@@ -1381,6 +1505,7 @@ export function createRoomWork({
             clearTimeout(outsideClickTimer);
             if (outsideClick) doc.removeEventListener('click', outsideClick, true);
             watcher?.disconnect();
+            wordWatch?.disconnect();
             sizer?.disconnect();
             for (const dispose of disposers.splice(0)) dispose();
             uncover();

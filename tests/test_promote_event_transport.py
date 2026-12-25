@@ -269,7 +269,7 @@ def test_tool_snapshot_precheck_skips_source_side_effects(monkeypatch, tmp_path)
     state = tmp_path / "state"
     state.mkdir(parents=True)
     (state / "queue_snapshot.json").write_text(
-        json.dumps({"worker_pool_disabled_reason": "worker_readiness_exhausted"}),
+        json.dumps({"pending": [], "running": [], "worker_pool_disabled_reason": "worker_readiness_exhausted"}),
         encoding="utf-8",
     )
     ctx = types.SimpleNamespace(

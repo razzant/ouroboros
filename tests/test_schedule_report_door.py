@@ -336,7 +336,8 @@ def _outcome(root, usage, text, status):
     from ouroboros.task_finalization import terminal_result_fields
 
     write_task_result(root, TASK, status, result=text, _terminal_observed=True, **terminal_result_fields(usage))
-    return _scan_outcomes(root, {"tasks": [{"id": SCHEDULE, "last_task_id": TASK}]})[SCHEDULE]
+    preview, _stamp = _scan_outcomes(root, {"tasks": [{"id": SCHEDULE, "last_task_id": TASK}]})[SCHEDULE]
+    return preview
 
 
 def test_a_held_report_is_selected_once_and_stays_the_runs_quiet_record(tmp_path, monkeypatch, held):
@@ -524,31 +525,45 @@ def test_a_cold_return_accepts_the_existing_selection_without_a_repeated_call(tm
     assert usage["wake_silent"] is True
 
 
-def test_the_schedulers_own_admission_of_an_older_template_confirms_its_run(q, monkeypatch, held):  # noqa: F811
+@pytest.mark.parametrize("has_origin", [True, False], ids=["host-followup", "unproven-template"])
+def test_the_schedulers_own_admission_of_an_older_template_confirms_its_run(q, monkeypatch, held, has_origin):  # noqa: F811
     """A template saved by an older Presence follow-up (its speaker and frozen ceiling by value) goes through the
-    real occurrence protocol; the task it admits binds the door from that receipt and ends as a quiet record."""
+    real occurrence protocol. The route and receipt let it end quietly; neither attests the old event.
+    The same template without the follow-up's origin must not acquire a Place or its report door."""
+    from ouroboros.safety_evidence import call_sources
     from ouroboros.tools.registry import ToolContext
 
     monkeypatch.setattr("supervisor.queue_schedules.in_worker_process", lambda: False)
 
+    speaker = {**SPEAKER, "observed_text": "Please check the report.",
+               "event": {**SPEAKER["event"], "source_event_id": "report-request", "account_id": "acct", "thread_id": ""}}
     template = {"type": "task", "text": "Check the reference report.", "chat_id": 1,
-                "metadata": {"presence": SPEAKER, "resource_intent": {"kind": "system_repo"}},
+                "metadata": {"presence": speaker, "resource_intent": {"kind": "system_repo"}},
                 "task_contract": {"capability_ceiling": ceiling()}}
     q.queue.upsert_scheduled_task(
         {"id": SCHEDULE, "name": "Glossary check", "enabled": True, "source": "task_followup",
          "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00+00:00"}, "task": template},
-        writer_kind="consciousness", writer_metadata={"presence": SPEAKER},
+        writer_kind="consciousness", writer_metadata={"presence": speaker},
         host_followup={"followup_relation": {"kind": "independent"},
-                       "followup_origin": {"task_id": "", "root_task_id": ""}})
+                       "followup_origin": ({"task_id": "place-origin", "root_task_id": "place-origin"}
+                                           if has_origin else {})})
     q.queue.check_scheduled_tasks()
     q.queue.check_scheduled_tasks()
     [task] = q.pending
-    assert "capability_ceiling" in task["task_contract"] and task["metadata"]["presence"]["place_id"] == "place-1"
     registry = ToolRegistry(repo_dir=q.root, drive_root=q.root)
     ctx = ToolContext(repo_dir=q.root, drive_root=q.root, task_id=task["id"], task_contract=task["task_contract"],
                       task_metadata={**task["metadata"], "root_task_id": task["root_task_id"],
                                      "delegation_role": task["delegation_role"]})
     registry.set_context(ctx)
+    sources = call_sources([], task["metadata"], [])
+    assert not any("event" in row for row in sources)
+    if not has_origin:
+        assert "presence" not in task["metadata"]
+        assert getattr(ctx, "_schedule_door", None) is None
+        assert registry.get_schema_by_name("presence_finish") is None
+        return
+    assert "capability_ceiling" in task["task_contract"] and task["metadata"]["presence"] == speaker
+    assert any(row["source"] == "schedule_place_gap" for row in sources)
     assert ctx._schedule_door["token"] == task["metadata"]["schedule_occurrence"]["token"]
     safety_calls(monkeypatch)
     asked, replies = [], iter([{"content": REPORT}, door(answer_sha256=SELECTOR)])
@@ -840,7 +855,7 @@ def test_schedule_last_outcome_never_uses_a_legacy_report_as_its_preview(tmp_pat
 
     write_task_result(tmp_path, TASK, "completed", result=REPORT, metadata=run_metadata(), wake_silent=True,
                       task_contract={"capability_ceiling": ceiling()}, terminal_origin="model_final")
-    outcome = _scan_outcomes(tmp_path, {"tasks": [{"id": SCHEDULE, "last_task_id": TASK}]})[SCHEDULE]
+    outcome, _stamp = _scan_outcomes(tmp_path, {"tasks": [{"id": SCHEDULE, "last_task_id": TASK}]})[SCHEDULE]
     assert outcome["line"] == "" and outcome["quiet"] is True
 
 
@@ -918,11 +933,71 @@ def test_after_a_busy_bind_each_catalog_read_publishes_the_door_itself(tmp_path,
     assert ctx._schedule_door["root_task_id"] == TASK
 
 
-def test_completion_wins_keeps_only_the_legacy_custody_notice_not_the_report(tmp_path):
-    from supervisor.terminal_delivery import build_completed_result_event
+@pytest.mark.parametrize("placement", ["main", "place", "project"])
+def test_completion_wins_keeps_only_the_legacy_custody_notice_not_the_report(tmp_path, monkeypatch, placement):
+    """The local card shows the audit even when no ordinary send is owed. A proven Project can also
+    receive the custody-only System message; the Place replay has no reply in either case."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_terminal import terminal_custody_disclosure
+    from ouroboros.gateway.history import _assemble_history_response
+    from ouroboros.presence_runner import presence_result_from_stored
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.task_results import load_task_result
+    from ouroboros.terminal_projection import settle_terminal_projection
+    from supervisor import events_chat_delivery, terminal_delivery as td
+    from supervisor.cancel_publication import _register_owed_terminal_delivery
+    from tests._cancel_intents_shared import local_answer_host
 
-    stored = {"status": "completed", "result": REPORT, "wake_silent": True,
-              "metadata": run_metadata(), "task_contract": {"capability_ceiling": ceiling()}}
-    event = build_completed_result_event(tmp_path, {"id": TASK, "chat_id": 1}, TASK, stored,
-                                         unreconciled_runs=["run-unsettled"])
-    assert event is not None and "run-unsettled" in event["text"] and REPORT not in event["text"]
+    admitted_room, run_id = (1 if placement == "main" else 810001), "run-unsettled"
+    in_project = placement == "project"
+    project = create_project(tmp_path, "checks", name="Scheduled checks")
+    admit(tmp_path, chat_id=admitted_room)
+    if in_project:
+        bind_task_to_project(tmp_path, TASK, project["id"], project["chat_id"], origin={"absent": "system"})
+    assert custody.emit(tmp_path, custody.STARTED, {"task_id": TASK, "run_id": run_id})
+    audit = terminal_custody_disclosure(tmp_path, TASK)
+    assert audit["unreconciled"] == [run_id]
+    stored = write_task_result(tmp_path, TASK, "completed", _terminal_observed=True, result=REPORT,
+                               wake_silent=True, terminal_origin="model_final", metadata=run_metadata(),
+                               task_contract={"capability_ceiling": ceiling()},
+                               delegate_terminal_reconciliation=audit, delegated_runs_unreconciled=audit["unreconciled"])
+    task = {"id": TASK, "chat_id": admitted_room}
+    host, broadcast = local_answer_host(tmp_path, monkeypatch)
+    assert _register_owed_terminal_delivery(host, task, TASK, stored, deliver=True, unreconciled_runs=[run_id])
+    monkeypatch.setattr(td, "_REPLAY_MIN_AGE_SEC", 0)
+    owed = td.pending_deliveries(tmp_path, strict=True)
+    if in_project:
+        (notice,) = owed
+        assert (notice["chat_id"], notice["terminal_origin"], notice["role"]) == (
+            project["chat_id"], "host_notice", "system")
+        assert run_id in notice["text"] and REPORT not in notice["text"]
+        assert td.replay_pending_deliveries(tmp_path, event_queue=host.EVENT_Q) == [notice["delivery_id"]]
+        assert events_chat_delivery._handle_send_message(host.EVENT_Q.get_nowait(), host)
+        host.EVENT_Q.release_delivery(notice["delivery_id"])
+    else:
+        assert owed == []
+        assert td.replay_pending_deliveries(tmp_path, event_queue=host.EVENT_Q) == [] and host.EVENT_Q.empty()
+    assert [(f["chat_id"], f["role"], f["content"]) for f in broadcast if f.get("type") == "chat"
+            and f.get("task_id") == TASK] == (
+        [(project["chat_id"], "system", notice["text"])] if in_project else [])
+    place_reply = presence_result_from_stored(stored, TASK)
+    assert (place_reply.outcome, place_reply.text) == ("silent", "")
+
+    settle_terminal_projection(tmp_path, TASK, event_queue=host.EVENT_Q)
+    saved = load_task_result(tmp_path, TASK, strict=True)
+    assert saved["result"] == REPORT
+    assert saved["canonical_terminal_projection"]["summary_id"] == f"task-terminal:{TASK}"
+    room = project["chat_id"] if in_project else admitted_room
+    history = _assemble_history_response(tmp_path, room, 50, 200).decode("utf-8")
+    (card,) = [row for row in json.loads(history)["messages"] if row.get("task_id") == TASK
+               and row.get("system_type") == "task_summary"]
+    assert card["role"] == "system" and card["schedule_report_only"] is True
+    assert card["delegated_runs_unreconciled"] == [run_id]
+    if placement == "main":  # Main hides the physical summary and sends replay evidence for the card.
+        assert card["historical_terminal"]["phase"] == "warn" and card["text"] == ""
+    else:  # The visible summary's history ID removes its duplicate replay evidence.
+        assert card["outcome_phase"] == "warn" and card["outcome_final"] is True
+        assert "Some delegated work was never reconciled." in card["text"]
+    assert REPORT not in history
+    assert REPORT not in json.dumps(td.pending_deliveries(tmp_path, strict=True))
+    assert all(REPORT not in json.dumps(event) for event in list(host.EVENT_Q.queue))

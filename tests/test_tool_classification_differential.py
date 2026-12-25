@@ -388,6 +388,9 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     "OUTPUT_NOT_UTF8": (False, "ok"),
     # Staging was refused before any effect; the producer must publish that refusal, not a successful warning.
     "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED": (True, "blocked"),
+    # #5180: a new wave over staged entries whose working files differ is refused at $0 before any effect; the
+    # producer publishes that refusal as blocked, never as a successful warning.
+    "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED": (True, "blocked"),
     # commit_reviewed refused to switch branches under a staged merge (a checkout would drop it); nothing changed.
     "GIT_MERGE_IN_PROGRESS_BLOCKED": (True, "blocked"),
     # The new retained-review selection guard refuses a changed subject before dispatch or Git; no old answer exists.
@@ -433,6 +436,10 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # keeps the recorded identifier row's answer (delta A.1657); only the native pair is new to the harvest.
     "SERVICE_ALREADY_RUNNING": (True, "blocked"),
     "native:LEGACY_BLOCKED:SERVICE_ALREADY_RUNNING": (True, "blocked"),
+    # ``skill_exec`` refusing a skill use lease publishes native LEGACY_BLOCKED. The bare text keeps the
+    # recorded identifier row's answer; only the native pair is new to the harvest.
+    "SKILL_EXEC_BLOCKED": (True, "blocked"),
+    "native:LEGACY_BLOCKED:SKILL_EXEC_BLOCKED": (True, "blocked"),
     # #1657: containment failure is already an error through the legacy adapter
     # (LEGACY_TOOL_ERROR). Its new native TOOL_ERROR publication preserves that
     # outcome when wrapped by an authority-refusal message after a local commit.
@@ -480,6 +487,11 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # its golden `ident:SHELL_ERROR` answer, restated here and retained intact.
     "SHELL_ERROR": (True, "shell_error"),
     "native:SHELL_ERROR:SHELL_ERROR": (True, "shell_error"),
+    # A run_command/run_script that reaches its per-command timeout publishes the calling tool's native TOOL_TIMEOUT
+    # (shell_process.unfinished_command_result). Only the native producer is new; the bare text keeps its golden
+    # `ident:TOOL_TIMEOUT` answer, restated here and retained intact.
+    "TOOL_TIMEOUT": (True, "timeout"),
+    "native:TOOL_TIMEOUT:TOOL_TIMEOUT": (True, "timeout"),
     # Owner Batch4: a call the owner's Pause fenced before its launch handoff never
     # ran; it is the substrate's answer, homed with the other runtime refusals.
     "OWNER_PAUSE_NOT_STARTED": (True, "blocked"),
@@ -503,6 +515,12 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # tools/vision.py `_no_image_route`: no configured model could take the image at all,
     # told apart from VLM_NO_VISION_MODEL (every candidate confirmed unable); same VLM family answer.
     "VLM_NO_MODEL": (True, "vlm_error"),
+    # vlm_query keeps the reason an original was withheld before dispatch: size, unknown audio format,
+    # no media route, or a recipient that changed after selection. All four publish VLM_ERROR.
+    "VLM_MEDIA_TOO_LARGE": (True, "vlm_error"),
+    "VLM_ERROR": (True, "vlm_error"),
+    "VLM_NO_MEDIA_ROUTE": (True, "vlm_error"),
+    "VLM_MEDIA_RECIPIENT_CHANGED": (True, "vlm_error"),
     # Foreign-install refusals (copied data folder, owner Q3): a parent escalation keeps its
     # approved plain delta and a forward names the foreign mailbox; both publish ACCESS_BLOCKED.
     "ESCALATE_UNWRITTEN": (True, "error"),
@@ -743,6 +761,12 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # join_ledger leaves the disposition unrecorded while child custody is held.
     # This plain warning uses the generic legacy bucket, not a typed success receipt.
     "CHILD_RESULT_DISPOSITION_BUSY": (False, "ok"),
+    # Bare historical replies keep their answers; live write outcomes carry
+    # typed availability and say whether this append's effect is unknown.
+    "CHILD_RESULT_DISPOSITION_PARTIAL": (False, "ok"),
+    "native:LEGACY_UNAVAILABLE:CHILD_RESULT_DISPOSITION_PARTIAL": (True, "unavailable"),
+    "CHILD_RESULT_DISPOSITION_WRITE_FAILED": (True, "error"),
+    "native:LEGACY_UNAVAILABLE:CHILD_RESULT_DISPOSITION_WRITE_FAILED": (True, "unavailable"),
     # #3687 loop_completion_schema.fixed_refusal: an older schedule's frozen ceiling fixes message/answer_sha256 on
     # presence_finish, refused before Safety/staging with native ACCESS_BLOCKED; bare `_ARGUMENT` is generic ok.
     "SCHEDULE_REPORT_FIXED_ARGUMENT": (False, "ok"),
@@ -750,6 +774,17 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # #3981 control_storage._read_refusal: a task outside what the caller may read is refused before anything is read
     # or proposed. The bare line is a policy denial like every ACCESS_BLOCKED publication; the retired pair never saw it.
     "ACCESS_BLOCKED": (True, "blocked"),
+    # Settings files: the legacy text classifier uses the marker; native replies use the code.
+    # A cleanup warning alone is an error. As a suffix it preserves the process's own result.
+    "SECRET_FILES_INCOMPATIBLE": (False, "ok"),
+    "native:TOOL_ARG_ERROR:SECRET_FILES_INCOMPATIBLE": (True, "argument_error"),
+    "SECRET_FILES_UNAVAILABLE": (True, "unavailable"),
+    "native:CAPABILITY_UNAVAILABLE:SECRET_FILES_UNAVAILABLE": (True, "unavailable"),
+    "SECRET_FILES_INVALID": (False, "ok"),
+    "native:TOOL_ARG_ERROR:SECRET_FILES_INVALID": (True, "argument_error"),
+    "SECRET_FILES_PREPARATION_FAILED": (True, "error"),
+    "native:TOOL_ERROR:SECRET_FILES_PREPARATION_FAILED": (True, "error"),
+    "SECRET_FILE_CLEANUP_FAILED": (True, "error"),
 }
 
 

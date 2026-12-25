@@ -12,6 +12,7 @@ from threading import Thread
 
 import pytest
 
+from tests._task_map_shared import pick_on_map
 from tests._work_projection_shared import with_work_fields
 from tests.ui_console_errors import PageErrors
 
@@ -164,6 +165,7 @@ def test_selected_counter_in_chat(tmp_path, engine):
                     page.evaluate("textOnly()")
                     expect(page.locator('.chat-live-card[data-task-id="plain"]')).to_have_count(0)
                     page.evaluate("child(false)")
+                    pick_on_map(page, "counter-child")  # a helper is read under its root's map once picked there
                     kid = page.locator('.chat-live-card[data-task-id="counter-child"]')
                     kidmeta = kid.locator(':scope > [data-live-foot] > [data-live-meta]')
                     expect(kidmeta).to_be_visible()  # no actions or Reviews to unhide the footer end

@@ -1,8 +1,8 @@
 import { apiFetch, fetchJson } from './api_client.js';
-import { tr } from './i18n.js';
+import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { downloadBlobViaHostBridge, shellBridgeApi } from './ui_helpers.js';
-import { machineWords } from './utils.js';
+import { escapeHtmlAttr as escape, machineWords } from './utils.js';
 
 // One explicit opening owns one page. The source is fixed until it is closed: a repeated event must never
 // silently substitute newer bytes. File rows use the gateway's verified reader; unreferenced live events say
@@ -10,12 +10,13 @@ import { machineWords } from './utils.js';
 // The record is the last section of the event's one fold (logs.js): opening the fold reads it, closing it lets the
 // page go. Paging shows only for a record of more than one page. The tools are small neutral capsules, as every other
 // Retry is (UI_CONTROL_TEXT_INVENTORY.md).
-export const LOG_RAW_HTML = `<div class="scroll-fade-focus-frame"><pre class="log-raw scroll-fade-y" hidden></pre></div>
+const firstLabel = () => tx('First page'), nextLabel = () => tx('Next page'), retryLabel = () => tx('Retry'), downloadLabel = () => tx('Download full');
+export const logRawHtml = () => `<div class="scroll-fade-focus-frame"><pre class="log-raw scroll-fade-y" hidden></pre></div>
     <div class="log-raw-tools" hidden><div class="log-raw-status ui-status" role="status"></div>
-        <div class="log-raw-pages"><button class="btn btn-default btn-sm" data-raw-action="first" type="button" hidden>First page</button>
-        <button class="btn btn-default btn-sm" data-raw-action="next" type="button" hidden>Next page</button>
-        <button class="btn btn-default btn-sm" data-raw-action="retry" type="button" hidden>Retry</button>
-        <a class="btn btn-default btn-sm log-raw-download" download="log-row.json" hidden>Download full</a></div></div>`;
+        <div class="log-raw-pages"><button class="btn btn-default btn-sm" data-raw-action="first" type="button" hidden>${escape(firstLabel())}</button>
+        <button class="btn btn-default btn-sm" data-raw-action="next" type="button" hidden>${escape(nextLabel())}</button>
+        <button class="btn btn-default btn-sm" data-raw-action="retry" type="button" hidden>${escape(retryLabel())}</button>
+        <a class="btn btn-default btn-sm log-raw-download" download="log-row.json" hidden>${escape(downloadLabel())}</a></div></div>`;
 const PAGE_BYTES = 65536;
 const SOURCE_KEYS = ['v', 'kind', 'placement', 'task_id', 'log', 'start', 'length', 'sha256'];
 const sameSource = (a, b) => a && b && SOURCE_KEYS.every(key => a[key] === b[key]);
@@ -24,7 +25,9 @@ const rawUrl = (raw, params) => `/api/logs/${encodeURIComponent(raw.source.log)}
 const RECEIPT_GAPS = { receipt_unavailable: 'receipt unavailable', receipt_mismatch: 'receipt does not match' };
 function receiptGap(data) {
     const missing = data.unavailable_fields?.length || 0;
-    return missing ? ` · ${RECEIPT_GAPS[data.unavailable_reason] || 'receipt not used'}: ${missing} declared ${missing === 1 ? 'field' : 'fields'} missing` : '';
+    if (!missing) return '';
+    const reason = tx(Object.hasOwn(RECEIPT_GAPS, data.unavailable_reason) ? RECEIPT_GAPS[data.unavailable_reason] : 'receipt not used');
+    return ` · ${fmt(missing === 1 ? '{reason}: {n} declared field missing' : '{reason}: {n} declared fields missing', { reason, n: missing })}`;
 }
 const digest = (sha) => `${String(sha).slice(0, 12)}…`;  // a glance compares it; a download is checked whole
 // A record of one page reads whole: no paging, no byte range, one JSON value indented. A longer one's page is as read.
@@ -90,7 +93,17 @@ export function createLogRaw({ visible }) {
         selection.removeAllRanges();
         ranges.forEach(range => selection.addRange(range));
     }
-    function status(view, text) { view.status.textContent = text; }
+    function status(view, say) { view.sayStatus = say; view.status.textContent = say(); }
+    function resay(view) {
+        withPassiveLookups(() => {
+            for (const [node, label] of [[view.first, firstLabel], [view.nextButton, nextLabel], [view.retry, retryLabel],
+                [view.download, downloadLabel], [view.status, view.sayStatus]]) {
+                if (!label) continue;
+                const words = label();
+                if (node.textContent !== words) node.textContent = words;
+            }
+        });
+    }
     function showPage(view, data) {
         view.ranges = null;
         view.next = data.next_offset;
@@ -103,8 +116,13 @@ export function createLogRaw({ visible }) {
         view.first.hidden = view.nextButton.hidden = whole(data);
         view.retry.hidden = true;
         view.download.hidden = false;
-        const identity = view.raw ? `${machineWords(data.representation)}${receiptGap(data)} · Source SHA-256 ${digest(data.source.sha256)}` : 'Received event';
-        status(view, whole(data) ? identity : `${data.offset}–${data.next_offset} of ${data.total_bytes} bytes · ${identity}`);
+        const { text: _text, ...facts } = data;
+        status(view, () => {
+            const identity = view.raw ? `${machineWords(facts.representation)}${receiptGap(facts)} · ${fmt('Source SHA-256 {hash}', { hash: digest(facts.source.sha256) })}` : tx('Received event');
+            return whole(facts) ? identity : fmt('{start}–{end} of {total} bytes · {identity}', {
+                start: facts.offset, end: facts.next_offset, total: facts.total_bytes, identity,
+            });
+        });
         view.loading = false;
     }
     async function read(view, offset = 0) {
@@ -117,7 +135,7 @@ export function createLogRaw({ visible }) {
         if (!again) {
             view.first.disabled = view.nextButton.disabled = true;
             view.retry.hidden = true;
-            status(view, 'Loading Raw…');
+            status(view, () => tx('Loading Raw…'));
         }
         try {
             if (view.raw) {
@@ -174,7 +192,9 @@ export function createLogRaw({ visible }) {
             view.retry.hidden = false;
             view.download.hidden = true;
             const code = [error.status && `HTTP ${error.status}`, error.body?.reason_code].filter(Boolean).join(', ');
-            status(view, `Raw unavailable${code ? ` (${code})` : ''}: ${error.message}`);
+            const reason = error.message;
+            status(view, () => code ? fmt('Raw unavailable ({code}): {reason}', { code, reason })
+                : fmt('Raw unavailable: {reason}', { reason }));
         }
     }
     function close(view) {
@@ -186,7 +206,7 @@ export function createLogRaw({ visible }) {
         // Packaged launchers accept only their older file routes. An explicit download uses their existing bytes
         // bridge; ordinary browsers stream the attachment URL. Neither path puts the full value in the DOM.
         const turn = view.turn, abort = view.downloadAbort = new AbortController();
-        status(view, 'Downloading full Raw…');
+        status(view, () => tx('Downloading full Raw…'));
         try {
             const response = await apiFetch(rawUrl(view.raw, { download: 1 }), { signal: abort.signal, cache: 'no-store' });
             if (!response.ok) {
@@ -200,30 +220,39 @@ export function createLogRaw({ visible }) {
             if (!current(view, turn) || abort.signal.aborted) return;
             if (blob.size !== view.total || hash !== view.payloadHash) throw new Error('Raw source changed; download was not substituted');
             const result = await downloadBlobViaHostBridge(blob, 'log-row.json');
-            if (current(view, turn)) status(view, result.ok ? 'Full Raw saved.' : `Raw download unavailable: ${result.error || 'save refused'}`);
+            if (current(view, turn)) status(view, () => result.ok ? tx('Full Raw saved.')
+                : fmt('Raw download unavailable: {reason}', { reason: result.error || tx('save refused') }));
         } catch (error) {
-            if (current(view, turn) && !abort.signal.aborted) status(view, `Raw download unavailable: ${error.message}`);
+            if (current(view, turn) && !abort.signal.aborted) {
+                const reason = error.message;
+                status(view, () => fmt('Raw download unavailable: {reason}', { reason }));
+            }
         } finally { if (view.downloadAbort === abort) view.downloadAbort = null; }
     }
     return {
+        resayLabels() {
+            for (const view of opened) if (shown(view)) resay(view);
+        },
         rememberSelection() { for (const view of opened) if (shown(view)) keepSelection(view); },
         bind(fold, source) { bindings.set(fold, source); },
         changed(root) {
             for (const view of opened) {
                 if (!root.contains(view.fold)) continue;
                 const next = view.source();
-                if (next === view.event || (view.raw?.ref && next?._raw?.ref === view.raw.ref && sameSource(next._raw.source, view.raw.source))) continue;
+                if (next === view.event || (view.raw?.ref && next?._raw?.ref === view.raw.ref && sameSource(next._raw.source, view.raw.source))
+                    || (!view.raw && view.event?.cancel_record_id && next?.cancel_record_id === view.event.cancel_record_id)) continue;
                 release(view); view.invalid = true;
                 view.first.disabled = view.nextButton.disabled = true; view.retry.hidden = view.download.hidden = true;
-                status(view, 'This entry changed. Close and reopen its record to read its current source.');
+                status(view, () => tx('This entry changed. Close and reopen its record to read its current source.'));
             }
         },
         remove(root) { for (const view of opened) if (root.contains(view.fold)) { opened.delete(view); release(view); view.disposeFade?.(); view.disposeFade = null; } },
         exposure() {
             for (const view of opened) {
-                if (view.invalid) continue;
-                if (!shown(view)) { view.owed ||= view.loading || !view.raw; release(view); }
-                else if (view.owed) void read(view, view.offset);
+                if (shown(view)) {
+                    resay(view);
+                    if (!view.invalid && view.owed) void read(view, view.offset);
+                } else if (!view.invalid) { view.owed ||= view.loading || !view.raw; release(view); }
             }
         },
         // The record follows its fold: opened, its first page is read; closed, the page is let go.
@@ -238,6 +267,7 @@ export function createLogRaw({ visible }) {
                 pre: fold.querySelector('.log-raw'), tools: fold.querySelector('.log-raw-tools'), status: fold.querySelector('.log-raw-status'),
                 first: fold.querySelector('[data-raw-action="first"]'), nextButton: fold.querySelector('[data-raw-action="next"]'),
                 retry: fold.querySelector('[data-raw-action="retry"]'), download: fold.querySelector('.log-raw-download') };
+            resay(view);
             opened.add(view); view.pre.hidden = view.tools.hidden = false;
             view.disposeFade = bindScrollFade(view.pre, { region: tr('logs.raw_record', 'Raw log record') });
             void read(view);

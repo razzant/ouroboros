@@ -524,6 +524,9 @@ def test_short_sidebar_bounds_projects_list_and_cost_cards_keep_their_tables_ins
             "estimated_usd": 0, "reserved_usd": 2,
             "unresolved_upper_bound_usd": 0.4, "unknown_unmetered": 1,
             "limit_usd": 200, "cost_final": False},
+            # The preferences card is only drawn for a saved route. Measure it with the other cards.
+            "route_preferences": [{"route": "openrouter::qwen/qwen3", "options": {"only": ["wafer/us"]},
+                                   "by": "owner_words", "updated_at": "2026-12-05T21:00:00Z"}],
             "by_model": {"provider/a-long-model-name-for-real-table-overflow": {"calls": 42, "cost": 27.4}}}
     page.route("**/api/cost-breakdown", lambda route: route.fulfill(content_type="application/json", body=json.dumps(data)))
     page.set_viewport_size({"width": 844, "height": 320})
@@ -585,17 +588,50 @@ def test_short_sidebar_bounds_projects_list_and_cost_cards_keep_their_tables_ins
     page.locator('[data-dashboard-tab="costs"]').click()
     page.wait_for_function(  # a whole-dollar limit reads in whole dollars (DESIGN "A limit's card")
         "document.querySelector('#cost-spent').textContent==='$25' && document.querySelector('#cost-of').textContent==='of $200'")
-    for width in [390, 641, 768, 981]:
+    # Ouroboros's saved provider preferences (the breakdown's `route_preferences`, costs.js `renderRoutePreferences`) have
+    # their card only while the answer holds one: drawn, it is measured with the other cards; the longest saved route
+    # is said whole and wraps inside it with its Clear whole on screen; and an answer that holds none hides it again.
+    prefs = page.locator("#costs-route-prefs")
+    route = "openrouter@work-account::provider/a-long-model-name-for-real-table-overflow:floor"
+    order = ["a-provider-with-a-rather-long-name", "another-provider-with-a-long-name"]
+    why = "The first provider answered this model's long calls fastest last week; the second keeps the same price."
+    tables = ["cost-by-model", "cost-by-key", "cost-by-model-cat", "cost-by-task-cat"]  # costs.js TABLES, drawn even empty
+    # The cards this page always draws, each by the heading that names it: the two meters, the limits, the subscriptions,
+    # the room-by-day and period cards (cost_project_days.js, cost_period.js, mounted into `#costs-rooms` and
+    # `#costs-period`) and one card per table. A skill's optional widget card is measured where drawn, never required.
+    cards = ["costs-meter-total", "costs-meter-consciousness", "costs-budget-title", "costs-subscriptions-title",
+             "costs-rooms-title", "costs-period-title", *(f"{table}-title" for table in tables)]
+
+    def show_costs(width, shot):
+        saved = [each["route"] for each in data.get("route_preferences") or []]  # what the breakdown answers now
         page.set_viewport_size({"width": width, "height": 600})
         if width <= 640:
             setup_browser.wait_drawer_closed(page)
+        # The page has drawn that answer: its rows alone, each shown, and the card shown only while it holds one
+        # (shown as Playwright's visible: a box with a size, not visibility: hidden).
+        page.wait_for_function("""saved => { const card = document.querySelector('#costs-route-prefs');
+            const shown = node => { const r = node?.getBoundingClientRect();
+                return Boolean(r?.width && r.height) && getComputedStyle(node).visibility !== 'hidden'; };
+            const rows = [...card?.querySelectorAll('[data-pref-route]') || []];
+            return shown(card) === (saved.length > 0) && rows.every(shown)
+                && JSON.stringify(rows.map(row => row.dataset.prefRoute)) === JSON.stringify(saved); }""", arg=saved)
+        drawn = []
         for card in page.locator("#page-costs .ui-card").all():
+            if card.is_hidden():
+                continue
+            label = card.get_attribute("aria-labelledby")
             card.scroll_into_view_if_needed()
             box = hit_box(card)
             valid = box["reachable"] and box["x"] >= 0 and box["right"] <= width + 1
             if not valid:
                 setup_browser.capture(page, f"shell-cost-failure-{width}")
-            assert valid, json.dumps([width, box])
+            assert valid, json.dumps([width, label, box])
+            drawn.append(label)
+        expected = cards + (["costs-route-prefs-title"] if saved else [])
+        assert [label for label in expected if drawn.count(label) != 1] == [], (width, drawn)
+        for table in tables:  # each named table sits in its own card
+            held = page.locator(f'.costs-table-card[aria-labelledby="{table}-title"] table#{table}')
+            assert held.count() == 1, (width, table)
         for table in page.locator(".costs-table-card").all():
             # The cell is the amount; a long name ends in an ellipsis inside its card, so nothing scrolls sideways.
             assert table.evaluate("el=>el.scrollWidth<=el.clientWidth+1"), width
@@ -603,8 +639,59 @@ def test_short_sidebar_bounds_projects_list_and_cost_cards_keep_their_tables_ins
         name = page.locator("#cost-by-model .cost-cell-name").first
         assert name.evaluate("el=>getComputedStyle(el).textOverflow") == "ellipsis"
         assert name.get_attribute("title") == "provider/a-long-model-name-for-real-table-overflow"
+        if saved:  # nothing in the preferences card scrolls sideways
+            assert prefs.evaluate("el=>el.scrollWidth<=el.clientWidth+1"), width
+        if route in saved:
+            row = prefs.locator(f'[data-pref-route="{route}"]')
+            # Each part of the long row is drawn inside the card (costs.js `routePreferenceRowHtml`), and the route's
+            # own span says it whole: every line of its text inside the span's box, nothing scrolled or cut away,
+            # on more than one line in the narrowest window.
+            facts = row.evaluate("""el => {
+                const card = el.closest('.ui-card').getBoundingClientRect();
+                const span = el.querySelector('.costs-pref-route');
+                const own = span.getBoundingClientRect();
+                const text = document.createRange();
+                text.selectNodeContents(span);
+                const lines = [...text.getClientRects()].filter(line => line.width && line.height);
+                return {
+                    outside: ['route', 'summary', 'meta', 'clear'].filter(part => {
+                        const r = el.querySelector('.costs-pref-' + part)?.getBoundingClientRect();
+                        return !r || !r.width || !r.height || r.left < card.left - 1 || r.right > card.right + 1
+                            || r.top < card.top - 1 || r.bottom > card.bottom + 1; }),
+                    text: span.innerText,
+                    lines: new Set(lines.map(line => Math.round(line.top))).size,
+                    cut: span.scrollWidth > span.clientWidth + 1 || span.scrollHeight > span.clientHeight + 1
+                        || lines.some(line => line.left < own.left - 1 || line.right > own.right + 1),
+                }; }""")
+            assert facts["outside"] == [] and facts["text"] == route and not facts["cut"], (width, facts)
+            assert width > 390 or facts["lines"] > 1, ("the long route wraps at 390", facts)
+            clear = row.locator(".costs-pref-clear")
+            clear.scroll_into_view_if_needed()
+            box = hit_box(clear)  # whole in the window, its middle under no other layer
+            valid = (box["reachable"] and box["x"] >= 0 and box["y"] >= 0
+                     and box["right"] <= width + 1 and box["bottom"] <= 600)
+            if not valid:
+                setup_browser.capture(page, f"shell-cost-clear-failure-{width}")
+            assert valid, json.dumps([width, box])
+            if width <= 640:  # the narrow window's own frame of the long row in its card, before the page goes back up
+                row.scroll_into_view_if_needed()
+                setup_browser.capture(page, f"shell-costs-{shot}row-{width}")
         page.locator("#page-costs .ui-card").first.scroll_into_view_if_needed()
-        setup_browser.capture(page, f"shell-costs-{width}")
+        setup_browser.capture(page, f"shell-costs-{shot}{width}")
+
+    widths = [390, 641, 768, 981]
+    for width in widths:  # the answer as first drawn, with any preference it already holds
+        show_costs(width, shot="")
+    data["route_preferences"] = [{
+        "route": route, "by": "mind", "updated_at": "2026-12-05T10:42:00+00:00",
+        "options": {"order": order, "allow_fallbacks": False}, "why": why}]
+    page.locator("#btn-refresh-costs").click()  # the page's own Refresh reads the breakdown again
+    for width in widths:
+        show_costs(width, shot="prefs-")
+    data["route_preferences"] = []  # the last one cleared: the breakdown then answers an empty list
+    page.locator("#btn-refresh-costs").click()
+    for width in widths:  # every width again without the card, whatever the first answer held
+        show_costs(width, shot="prefs-none-")
 
 
 def test_mcp_transport_fields_use_named_shared_controls_without_changing_drafts(subscription_ui):
@@ -929,6 +1016,10 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
     assert own.evaluate(CARD_FORM_JS) == card('waiting').evaluate(CARD_FORM_JS)
     setup_browser.capture(page, f'question-mirror-same-form-{width}')
     page.locator('#project-panel-close').click()
+    # A closed Project keeps its place until it has gone: until its panel is hidden, the room it covered on a phone
+    # stays inert and a desk's scrim takes the press (DESIGN "Moving between places", #4814).
+    page.wait_for_function("() => document.querySelector('#project-panel').hidden")
+    assert card('waiting').locator('.chat-quiz-comment').evaluate("el => !el.closest('[inert]')"), 'Main takes input'
 
     # One touch answers from Main: the result remains readable past the earliest
     # retirement time. Once the owner scrolls away, only the Main copy goes.
@@ -957,16 +1048,21 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
         task_id: 'proof-task', quiz_id: 'waiting'}}))""", project)
     own.locator('.chat-quiz-option.chosen').filter(has_text='Wait for written permission').wait_for()
     page.locator('#project-panel-close').click()
+    page.wait_for_function("() => document.querySelector('#project-panel').hidden")
 
     # The Project form answers another question while the owner reads further down: the copy
-    # above the reader settles and leaves without moving the reading position. Closing the
-    # Project returns Main to its newest message a frame or more later (showLatest), and
-    # reading on supersedes that return (DESIGN "A room always opens at its newest message"),
-    # so the owner turns back with the wheel before reading further down.
+    # above the reader settles and leaves without moving the reading position. Main comes back as
+    # it was left (app.js closeProjectPanel, DESIGN "History edges"): left following, it lands on its
+    # newest message a frame or more later, and the reader's own scroll supersedes that landing
+    # (chat_reading_position.js). So, once the closed Project has gone, the owner turns back with
+    # the wheel, over Main, before reading further down.
     page.evaluate("""() => document.querySelector('#chat-messages').addEventListener(
         'wheel', () => { window.__turnedBack = true; }, {once: true, passive: true})""")
     feed = page.locator('#chat-messages').bounding_box()
-    page.mouse.move(feed['x'] + feed['width'] / 2, feed['y'] + min(feed['height'], height) / 2)
+    point = [feed['x'] + feed['width'] / 2, feed['y'] + min(feed['height'], height) / 2]
+    assert page.evaluate("""([x, y]) => { const at = document.elementFromPoint(x, y);
+        return Boolean(at?.closest('#chat-messages')) && !at.closest('[inert]'); }""", point), 'the wheel meets Main'
+    page.mouse.move(*point)
     page.mouse.wheel(0, -120)
     page.wait_for_function('() => window.__turnedBack')
     page.evaluate("() => new Promise(r => requestAnimationFrame(()=>requestAnimationFrame(r)))")

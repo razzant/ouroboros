@@ -32,10 +32,14 @@ def _repo(path: pathlib.Path, marker: str) -> pathlib.Path:
     return clone_repository(template / "repo", path)
 
 
-def _registry(tmp_path: pathlib.Path):
+def _registry(tmp_path: pathlib.Path, *, plain_install: bool = False):
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
-    system = _repo(tmp_path / "system", "system")
+    if plain_install:
+        system = tmp_path / "plain-install"
+        system.mkdir()
+    else:
+        system = _repo(tmp_path / "system", "system")
     project = _repo(tmp_path / "project", "project")
     data = tmp_path / "data"
     data.mkdir()
@@ -128,34 +132,251 @@ def test_status_and_diff_default_to_project_and_explicit_system_is_distinct(tmp_
     assert f"root=system_repo; repo={system}" in system_status
 
 
-def test_restore_protects_names_only_for_explicit_system_root(tmp_path):
-    registry, _ctx, system, project = _registry(tmp_path)
+@pytest.mark.parametrize("plain_install", [False, True], ids=["body-checkout", "plain-install"])
+def test_restore_protects_names_only_for_explicit_system_root(tmp_path, monkeypatch, plain_install):
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    registry, _ctx, system, project = _registry(tmp_path, plain_install=plain_install)
     (project / "BIBLE.md").write_text("ordinary project change\n", encoding="utf-8")
     (system / "BIBLE.md").write_text("system change\n", encoding="utf-8")
 
     project_result = registry.execute(
         "vcs_restore", {"paths": ["BIBLE.md"], "confirm": True},
     )
-    system_result = registry.execute(
-        "vcs_restore", {"root": "system_repo", "paths": ["BIBLE.md"], "confirm": True},
-    )
-
-    assert "RESTORE_BLOCKED" not in project_result
+    assert "Restored 1 path(s)" in project_result and "safety-critical" not in project_result, project_result
     assert (project / "BIBLE.md").read_text(encoding="utf-8") == "project base\n"
-    assert "RESTORE_BLOCKED" in system_result
+    if not plain_install:
+        system_result = registry.execute(
+            "vcs_restore", {"root": "system_repo", "paths": ["BIBLE.md"], "confirm": True},
+        )
+        assert "RESTORE_BLOCKED" in system_result, system_result
     assert (system / "BIBLE.md").read_text(encoding="utf-8") == "system change\n"
 
 
-def test_restore_protects_plain_default_when_active_workspace_is_system(tmp_path):
+@pytest.mark.parametrize("mode", ["advanced", "pro"])
+def test_restore_applies_body_rights_to_a_linked_checkout_opened_as_a_project(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+    registry, ctx, system, _project = _registry(tmp_path)
+    linked = tmp_path / "linked"
+    _git(system, "worktree", "add", "--detach", str(linked), "HEAD")
+    ctx.workspace_root = linked
+    bible = linked / "BIBLE.md"
+    bible.write_bytes(b"linked edit\n")
+    result = registry.execute("vcs_restore", {"paths": [bible.name], "confirm": True})
+
+    assert "safety-critical" in result, result
+    assert ("RESTORE_BLOCKED" in result) is (mode == "advanced"), result
+    assert bible.read_bytes() == (b"linked edit\n" if mode == "advanced" else (system / bible.name).read_bytes())
+    assert (system / bible.name).read_text(encoding="utf-8") == "system base\n"
+
+
+@pytest.mark.parametrize("selector", ["*/", "BIBLE.md/", "BIBLE.md/.", "./BIBLE.md//"])
+def test_restore_directory_only_selection_never_selects_the_body_file(tmp_path, monkeypatch, selector):
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    registry, repo = _plain_registry(tmp_path)
+    bible = repo / "BIBLE.md"
+    bible.write_bytes(b"staged edit\n")
+    _git(repo, "add", "--", bible.name)
+    bible.write_bytes(b"different working edit\n")
+    index = _git(repo, "ls-files", "-s", "--", bible.name)
+    assert _git(repo, "status", "--porcelain", "--", selector) == ""
+    for confirm in (False, True):
+        result = registry.execute("vcs_restore", {"paths": [selector], "confirm": confirm})
+        assert "Nothing to restore" in result and bible.name not in result, result
+        assert bible.read_bytes() == b"different working edit\n"
+        assert _git(repo, "ls-files", "-s", "--", bible.name) == index
+
+
+@pytest.mark.parametrize("mode,cap,admitted", [
+    ("advanced", "", False), ("pro", "", True), ("cyber_pro", "", True), ("cyber_pro", "advanced", False),
+])
+def test_restore_body_index_and_files_follow_effective_write_authority(tmp_path, monkeypatch, mode, cap, admitted):
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
     registry, system = _plain_registry(tmp_path)
-    (system / "BIBLE.md").write_text("system change\n", encoding="utf-8")
+    registry._ctx.task_metadata = {"runtime_mode_cap": cap}
+    constitution, neighbor = system / "BIBLE.md", system / "plain-system.txt"
+    base = constitution.read_bytes()
+    constitution.write_bytes(b"staged-only work\n")
+    _git(system, "add", "BIBLE.md")
+    constitution.write_bytes(base)  # diff HEAD vs files alone is empty, but the index still holds the edit
+    neighbor.write_bytes(b"unselected\n")
+    sha = _git(system, "rev-parse", "HEAD")
+    index = _git(system, "ls-files", "-s")
+    paths = ["BIB*.md"]
+    preview = registry.execute("vcs_restore", {"paths": paths, "confirm": False})
+    assert "BIBLE.md" in preview and "safety-critical" in preview and sha in preview
+    assert "M / M" in preview and "plain-system.txt" not in preview
+    assert _git(system, "ls-files", "-s") == index and constitution.read_bytes() == base
 
-    result = registry.execute(
-        "vcs_restore", {"paths": ["BIBLE.md"], "confirm": True},
-    )
+    result = registry.execute("vcs_restore", {"paths": paths, "confirm": True})
 
-    assert "RESTORE_BLOCKED" in result
-    assert (system / "BIBLE.md").read_text(encoding="utf-8") == "system change\n"
+    assert "BIBLE.md" in result and sha in result
+    assert ("RESTORE_BLOCKED" not in result) is admitted, result
+    if admitted:
+        assert _git(system, "diff", "--cached", "--name-only") == ""
+        assert "P9" in preview and "Restored 1 path(s)" in result
+    else:
+        assert _git(system, "ls-files", "-s") == index and "held" in result
+    assert _git(system, "rev-parse", "HEAD") == sha
+    assert constitution.read_bytes() == base and neighbor.read_bytes() == b"unselected\n"
+
+
+def test_clean_protected_name_in_mixed_selection_does_not_block_other_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    registry, repo = _plain_registry(tmp_path)
+    ordinary = repo / "plain-system.txt"
+    ordinary.write_bytes(b"change\n")
+
+    result = registry.execute("vcs_restore", {"paths": ["BIBLE.md", ordinary.name], "confirm": True})
+
+    assert "Restored 1 path(s)" in result and "BIBLE.md" not in result, result
+    assert _git(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("body", [True, False], ids=["body", "external"])
+def test_restore_one_case_rename_side_keeps_the_body_constitution_and_its_index(tmp_path, monkeypatch, body):
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    registry, _ctx, system, project = _registry(tmp_path)
+    repo, root = (system, "system_repo") if body else (project, "active_workspace")
+    original = (repo / "BIBLE.md").read_bytes()
+    original_index = _git(repo, "ls-files", "-s")
+    _git(repo, "mv", "-f", "BIBLE.md", "bible.md")
+    renamed = repo / "bible.md"
+    renamed.write_bytes(b"working version after the rename\n")
+    index = _git(repo, "ls-files", "-s")
+    assert "\tbible.md" in index and "\tBIBLE.md" not in index
+    args = {"root": root, "paths": ["bible.md"]}
+
+    preview = registry.execute("vcs_restore", {**args, "confirm": False})
+    narrow = registry.execute("vcs_restore", {**args, "confirm": True})
+
+    if body:
+        assert all("bible.md" in text and "held" in text and "Constitution" in text
+                   for text in (preview, narrow)), (preview, narrow)
+        assert "RESTORE_PARTIAL" in narrow and "index entry selected for removal" not in narrow, narrow
+        assert renamed.read_bytes() == b"working version after the rename\n"
+        assert _git(repo, "ls-files", "-s") == index
+    else:
+        assert "Restored 1 path(s)" in narrow and not renamed.exists(), narrow
+        assert _git(repo, "ls-files", "--", "bible.md") == ""
+    full = registry.execute("vcs_restore", {"root": root, "paths": ["BIBLE.md", "bible.md"], "confirm": True})
+    assert "RESTORE_" not in full and not _git(repo, "status", "--porcelain"), full
+    assert _git(repo, "ls-files", "-s") == original_index
+    assert (repo / "BIBLE.md").read_bytes() == original
+    assert {p.name for p in repo.iterdir()} & {"BIBLE.md", "bible.md"} == {"BIBLE.md"}
+
+
+def test_pro_case_rename_keeps_working_constitution_until_checkout(tmp_path, monkeypatch):
+    from ouroboros.tools import git_vcs_ops
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    registry, repo = _plain_registry(tmp_path)
+    renamed, neighbor = repo / "bible.md", repo / "plain-system.txt"
+    insensitive = renamed.exists()  # The fixture has only BIBLE.md before the rename.
+    _git(repo, "config", "core.ignorecase", "true" if insensitive else "false")
+    _git(repo, "mv", "-f", "BIBLE.md", renamed.name)
+    edit = b"working version after the rename\n"
+    renamed.write_bytes(edit)
+    neighbor.write_bytes(b"staged neighbor\n")
+    _git(repo, "add", "--", neighbor.name)
+    neighbor_index = _git(repo, "ls-files", "-s", "--", neighbor.name)
+    neighbor.write_bytes(b"unstaged neighbor\n")
+    bible_index = _git(repo, "ls-files", "-s", "--", "BIBLE.md", "bible.md")
+    assert "\tbible.md" in bible_index and "\tBIBLE.md" not in bible_index
+    restore_git = git_vcs_ops._restore_git
+
+    def fail_before_checkout(top, args, **kwargs):
+        if args[0] == "checkout":
+            assert args[args.index("--") + 1:] == [":(literal)BIBLE.md"]
+            raise OSError("fixture failure before checkout")
+        return restore_git(top, args, **kwargs)
+
+    monkeypatch.setattr(git_vcs_ops, "_restore_git", fail_before_checkout)
+    outcome = registry.execute_result("vcs_restore", {
+        "root": "system_repo", "paths": ["BIBLE.md", "bible.md"], "confirm": True,
+    })
+    result = outcome.text
+
+    if insensitive:
+        code, completed, phase = "RESTORE_PARTIAL", "index removal: bible.md", "later checkout"
+    else:
+        code, completed, phase = "RESTORE_ERROR", "none", "early checkout"
+    assert (outcome.status, outcome.code) == ("error", "TOOL_ERROR" if insensitive else "LEGACY_TOOL_ERROR")
+    assert f"{code}: fixture failure before checkout" in result and "to HEAD." not in result, result
+    assert (f"Git batches that returned success:\n  {completed}\n"
+            f"Stopped at {phase} (effect unconfirmed): BIBLE.md.") in result, result
+    assert "No subsequent Git batches started. Inspect both staged and working changes" in result, result
+    assert _git(repo, "ls-files", "-s", "--", "BIBLE.md", "bible.md") == ("" if insensitive else bible_index)
+    assert renamed.read_bytes() == edit
+    assert {p.name for p in repo.iterdir()} & {"BIBLE.md", "bible.md"} == {"bible.md"}
+    assert _git(repo, "ls-files", "-s", "--", neighbor.name) == neighbor_index
+    assert neighbor.read_bytes() == b"unstaged neighbor\n"
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["present", "missing"])
+@pytest.mark.parametrize("flag", ["assume-unchanged", "skip-worktree"])
+def test_pro_restore_names_an_unchecked_working_entry_beside_the_visible_body_edit(tmp_path, monkeypatch, flag, missing):
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    registry, repo = _plain_registry(tmp_path)
+    bible, hidden = repo / "BIBLE.md", repo / "plain-system.txt"
+    original = bible.read_bytes()
+    hidden_bytes = b"live bytes hidden from status\n"
+    _git(repo, "update-index", f"--{flag}", "--", hidden.name)
+    if missing:
+        hidden.unlink()
+    else:
+        hidden.write_bytes(hidden_bytes)
+    flag_entry = _git(repo, "ls-files", "-v", "--", hidden.name)
+    bible.write_bytes(b"visible body edit\n")
+    if not missing:
+        assert _git(repo, "status", "--porcelain") == "M BIBLE.md"
+
+    preview = registry.execute("vcs_restore", {"confirm": False})
+    result = registry.execute("vcs_restore", {"confirm": True})
+
+    if missing and flag == "skip-worktree":
+        assert hidden.name not in preview and "matches HEAD" in result, (preview, result)
+    else:
+        state = "missing" if missing else "unchecked"
+        for text in (preview, result):
+            assert f"{hidden.name}; held: working entry {state} ({flag})" in text, text
+        assert "RESTORE_PARTIAL" in result and "matches HEAD" not in result, result
+    assert bible.read_bytes() == original
+    if missing:
+        assert not hidden.exists()
+    else:
+        assert hidden.read_bytes() == hidden_bytes
+    assert _git(repo, "ls-files", "-v", "--", hidden.name) == flag_entry
+
+
+@pytest.mark.parametrize("cap,grant,body,admitted", [
+    ("", False, True, True), ("pro", False, True, False), ("pro", True, True, True),
+    ("light", True, True, False), ("advanced", False, False, True),
+])
+def test_restore_in_an_acting_copy_uses_admitted_source_and_grant(tmp_path, monkeypatch, cap, grant, body, admitted):
+    from ouroboros.contracts.task_constraint import TaskConstraint
+
+    # Only a Cyber installation exposes this entry to an acting child; its task cap is independent.
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    registry, ctx, system, project = _registry(tmp_path)
+    ctx.workspace_mode = "self_worktree"
+    ctx.task_constraint = TaskConstraint(mode="acting_subagent", surface="self_worktree", write_root=str(project),
+                                         protected_paths_grant=grant)
+    ctx.task_metadata = {"runtime_mode_cap": cap, "workspace_copy": {
+        "execution_root": str(project), "source_is_system_repo": body,
+    }}
+    base = (project / "BIBLE.md").read_bytes()
+    (project / "BIBLE.md").write_bytes(b"child working edit\n")
+    (system / "BIBLE.md").write_bytes(b"other checkout\n")
+
+    result = registry.execute("vcs_restore", {"paths": ["BIBLE.md"], "confirm": True})
+
+    if admitted:
+        assert "Restored 1 path(s)" in result and (project / "BIBLE.md").read_bytes() == base, result
+        assert ("safety-critical" in result) is body  # also covers confirmation without a preview
+    else:
+        assert ("LIGHT_MODE_BLOCKED" if cap == "light" else "protected_paths_grant") in result, result
+        assert (project / "BIBLE.md").read_bytes() == b"child working edit\n"
+    assert (system / "BIBLE.md").read_bytes() == b"other checkout\n"
 
 
 @pytest.mark.parametrize("mode", ["advanced", "pro", "cyber_pro"])
@@ -299,7 +520,7 @@ def test_pull_fetches_and_only_fast_forwards_the_selected_working_copy(tmp_path,
 def test_light_mode_uses_selected_vcs_target_and_commit_stays_system_intrinsic(
     tmp_path, monkeypatch,
 ):
-    registry, _ctx, system, project = _registry(tmp_path)
+    registry, ctx, system, project = _registry(tmp_path)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
     (project / "project.txt").write_text("project changed\n", encoding="utf-8")
     (system / "system.txt").write_text("system changed\n", encoding="utf-8")
@@ -320,6 +541,21 @@ def test_light_mode_uses_selected_vcs_target_and_commit_stays_system_intrinsic(
     assert "LIGHT_MODE_BLOCKED" in system_preview
     assert "LIGHT_MODE_BLOCKED" in system_commit
     assert "LIGHT_MODE_BLOCKED" in system_revert
+
+    project_restore = registry.execute_result("vcs_restore", {"paths": ["project.txt"], "confirm": True})
+    assert "Restored 1 path(s)" in project_restore.text, project_restore.text
+    linked = tmp_path / "linked"
+    _git(system, "worktree", "add", "--detach", str(linked), "HEAD")
+    ctx.workspace_root = linked
+    ordinary = linked / "system.txt"
+    ordinary.write_bytes(b"staged ordinary edit\n")
+    _git(linked, "add", "--", ordinary.name)
+    ordinary.write_bytes(b"working ordinary edit\n")
+    index = _git(linked, "ls-files", "-s", "--", ordinary.name)
+    refused = registry.execute_result("vcs_restore", {"paths": [ordinary.name], "confirm": True})
+    assert refused.code == "LIGHT_MODE_BLOCKED", refused.text
+    assert ordinary.read_bytes() == b"working ordinary edit\n"
+    assert _git(linked, "ls-files", "-s", "--", ordinary.name) == index
 
 
 def test_workspace_focus_exposes_but_does_not_retarget_system_review_lifecycle(tmp_path):

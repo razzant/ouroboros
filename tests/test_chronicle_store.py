@@ -1,5 +1,6 @@
 """Chronicle store: append-only authority, set-based page coverage, folds, heads and typed refusals."""
 import ast
+import hashlib
 import json
 import pathlib
 import sqlite3
@@ -8,12 +9,16 @@ from contextlib import closing
 
 import pytest
 
+from ouroboros import chronicle_store
 from ouroboros.chronicle_store import ChronicleStore, PublishResult, correction_line
+from tests._chronicle_pages import fixed_ids_and_clock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 MIND = {"kind": "mind", "task_id": "t1", "focus": {"role": "root", "task_id": "t1"}}
 LIGHT = {"kind": "helper", "route": "configured-light"}
 LEGACY = {"kind": "legacy_helper", "writer": "old_consolidator"}
+CHILD = {"kind": "helper", "task_id": "kid1", "focus": {"role": "child", "task_id": "kid1"}}  # a delegated focus
+WAKE = {"kind": "mind", "task_id": "w1", "focus": {"role": "consciousness", "task_id": "w1"}}
 
 
 def covers(*refs, at=0):
@@ -33,6 +38,10 @@ def page(store, *refs, room="r", at=0, author=MIND, text=None, **kwargs):
 
 def body(record):
     return {k: v for k, v in record.items() if k != "sequence"}
+
+
+def telling(store, *, rooms=None, over=(), author=MIND, room="1", text="told once", **kwargs):
+    return store.publish_telling(room_id=room, text=text, author=author, rooms=rooms, tellings=list(over), **kwargs)
 
 
 def legacy(store, block, room="r"):
@@ -478,7 +487,9 @@ def test_parts_fold_adjacent_records_of_one_level_once(tmp_path):
     head = store.room_head("r")
     gap_in_order = store.publish_part(room_id="r", text="0 and 20", member_ids=[p0["id"], p20["id"]], author=MIND,
                                       expected_sequence=head)
-    assert gap_in_order.reason == "invalid" and "adjacent" in gap_in_order.detail
+    assert (gap_in_order.reason, gap_in_order.detail) == ("invalid", "members are adjacent in their room's order of "
+                                                          f"unfolded records; records of that kind between them: 1, "
+                                                          f"from {p10['id']} to {p10['id']}")
     part = store.publish_part(room_id="r", text="0 and 10", member_ids=[p10["id"], p0["id"]], author=MIND,
                               expected_sequence=head)
     assert part.ok and part.record["covers"]["member_ids"] == [p0["id"], p10["id"]]
@@ -498,6 +509,19 @@ def test_parts_fold_adjacent_records_of_one_level_once(tmp_path):
     second = store.publish_part(room_id="r", text="20 alone", member_ids=[p20["id"]], author=MIND,
                                 expected_sequence=store.room_head("r"))
     assert second.ok
+    # A wide gap names its count and its two ends, never the records between them.
+    wide = [page(store, f"w{at}", room="w", at=at).record["id"] for at in range(30)]
+    refused = store.publish_part(room_id="w", text="ends", member_ids=[wide[0], wide[-1]], author=MIND,
+                                 expected_sequence=store.room_head("w")).detail
+    assert refused.endswith(f"records of that kind between them: 28, from {wide[1]} to {wide[-2]}")
+    assert not any(ident in refused for ident in wide[2:-2]) and wide[0] not in refused
+    # Members named out of order, and two gaps: the count is of the records that are not members, the ends the first
+    # and last of those (a member between them is no gap).
+    def refusal(*members):
+        return store.publish_part(room_id="w", text="gaps", member_ids=[wide[n] for n in members], author=MIND,
+                                  expected_sequence=store.room_head("w")).detail
+    assert refusal(3, 1).endswith(f"records of that kind between them: 1, from {wide[2]} to {wide[2]}")
+    assert refusal(5, 0, 2).endswith(f"records of that kind between them: 3, from {wide[1]} to {wide[4]}")
     of_parts = store.publish_part(room_id="r", text="story so far", member_ids=[part.record["id"], second.record["id"]],
                                   author=MIND, expected_sequence=store.room_head("r"))
     assert of_parts.ok
@@ -752,15 +776,55 @@ def test_rebuilt_index_has_the_same_rows_folds_sequences_and_page_order(tmp_path
     assert snapshot() == before
 
 
-def test_index_schema_is_version_three_and_a_foreign_version_replays(tmp_path):
+def test_index_schema_is_version_five_and_an_index_of_either_four_or_a_foreign_one_replays_the_journal(tmp_path):
+    """Two bodies numbered their index 4: one that knew a telling's claims (``held_by``) and no placed late review,
+    one the reverse. This body's index is 5, and it trusts neither of them, nor one from before both (3), nor a
+    foreign number: each replays the journal once and ends with both projections, the claims and the mark's room."""
+    import hashlib
+
     store = ChronicleStore(tmp_path)
-    kept = note(store, "survives")
-    with sqlite3.connect(store.index_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+    kept = page(store, "a1", room="a").record
+    told = telling(store, rooms={"a": ["a2"]}, over=[kept["id"]]).record
+    host = {"kind": "host", "operation": "late_review"}
+    words = "The reviewer's late words, placed where its work lives."
+    late = store.publish([{"kind": "mark", "room_id": "", "target_ref": {"kind": "task", "id": "t9"}, "text": "a late review waits",
+                           "author": host, "scope": "room", "visibility": "full",
+                           "review": {"placement_text": {"sha256": hashlib.sha256(words.encode()).hexdigest()}}}]).record
+    assert store.publish([{"kind": "mark_place", "target_id": late["id"], "room_id": "7", "author": host, "text": words}]).ok
+    claims = _index_tables(store, "page_rows", "held_by")
+    assert claims["held_by"] == [[kept["id"], told["id"]]] and ["a", told["id"], "a2"] in claims["page_rows"]
+
+    def placed():
+        return [(mark["id"], mark["room_id"], mark["text"]) for mark in store.active_marks("7", include_global=False)]
+
+    assert placed() == [(late["id"], "7", words)] and store.active_marks("", include_global=False) == []
+    with closing(sqlite3.connect(store.index_path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
         names = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert {"records", "state", "active_marks", "page_rows", "folded", "tail_rows", "told"} <= names
-        db.execute("PRAGMA user_version=7")
-    assert store.get(kept["id"])["sequence"] == kept["sequence"]
+        assert {"records", "state", "active_marks", "page_rows", "folded", "tail_rows", "told", "held_by"} <= names
+
+    def leave(version, *statements):
+        with closing(sqlite3.connect(store.index_path)) as db:
+            for sql, args in statements:
+                db.execute(sql, args)
+            db.execute(f"PRAGMA user_version={version}")
+            db.commit()
+
+    no_claims = (("DELETE FROM held_by", ()), ("DELETE FROM page_rows WHERE page_id=?", (told["id"],)))
+    unplaced = (("UPDATE active_marks SET room='', body=? WHERE id=?",
+                 (json.dumps({**late, "sequence": late.get("sequence")}), late["id"])),)
+    for version, left in ((4, no_claims),  # the four that placed late reviews and knew no telling
+                          (4, unplaced),  # the four that knew a telling and left a late review roomless
+                          (3, (*no_claims, *unplaced)), (7, ())):
+        leave(version, *left)
+        assert store.holder_of(kept["id"]) == told["id"] and store.sealed_row_refs("a") == {"a1", "a2"}, version
+        assert _index_tables(store, "page_rows", "held_by") == claims and placed() == [(late["id"], "7", words)], version
+        assert store.get(kept["id"])["sequence"] == kept["sequence"]
+        with closing(sqlite3.connect(store.index_path)) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+    # The other direction: this body's own number is read as it stands, without a replay.
+    leave(5, *no_claims)
+    assert store.holder_of(kept["id"]) is None and store.sealed_row_refs("a") == {"a1"}
 
 
 def test_scan_state_merges_by_top_level_key(tmp_path):
@@ -868,15 +932,514 @@ def test_an_account_freezes_source_versions_folds_nothing_and_a_selection_choose
     assert store.accounts()[0]["current_text"].startswith("Across a and b.\n\n[correction ")
 
 
-def test_store_imports_no_writer_view_or_model_code():
-    tree = ast.parse((REPO / "ouroboros" / "chronicle_store.py").read_text(encoding="utf-8"))
+# --- a journal of the kinds that existed before ``telling`` reads exactly as it did -----------------------
+
+# sha256 of ``_old_readings`` over ``_old_kinds``, taken on the store as it stood before the ``telling`` kind (the
+# commit that added this pin changed no line of the store). A reader's answer for an old record moves it: that is the
+# claim "existing readers keep their exact results on a journal that holds no telling", for the index and a capture.
+OLD_KINDS_SHA256 = "7ea8513e793d173da554c611573828a3174796832e6cd2039d8fb3571a70d807"
+
+
+def _fold(store, room, *members, author=MIND):
+    result = store.publish_part(room_id=room, text=f"part over {len(members)} of {room}", member_ids=list(members),
+                                author=author, expected_sequence=store.room_head(room))
+    assert result.ok, result
+    return result.record
+
+
+def _account(store, text, sources, replaces=None, reason="told once"):
+    result = store.publish_account(room_id="1", text=text, sources=sources, author=MIND)
+    assert result.ok, result
+    if replaces is not None:
+        assert store.select_account(result.record["id"], replaces=replaces, author=MIND, reason=reason).ok
+    return result.record
+
+
+def _old_kinds(store):
+    """Every kind and derived fact a journal could hold before ``telling``: legacy sections and a part over them,
+    pages, nested parts, a conversation page, helper drafts accepted, rejected, pending, adopted and later withdrawn,
+    a withdrawn page of the mind, a helper's part acting and one rejected, a sealed note, two corrections of one
+    page, accounts shown, re-selected, withdrawn and never selected, one telling another, a page both folded into a
+    part and replaced by an account (``p[0]``), marks seen, viewed and released, and a gap."""
+    old = [legacy(store, block, room="a") for block in (0, 1)]
+    era = _fold(store, "a", old[0]["id"], old[1]["id"])
+    p = [page(store, f"a{n}", room="a", at=n).record for n in range(6)]
+    inner = _fold(store, "a", p[0]["id"], p[1]["id"])
+    outer = _fold(store, "a", inner["id"])
+    accepted = page(store, "a10", room="a", at=10, author=LIGHT).record
+    assert store.decide(accepted["id"], True, MIND, "matches the rows").ok
+    rejected = page(store, "a11", room="a", at=11, author=LIGHT).record
+    assert store.decide(rejected["id"], False, MIND, "not what happened").ok
+    assert page(store, "a12", room="a", at=12, author=LIGHT, metadata={"candidate": True}).ok  # pending
+    adopted = page(store, "a13", room="a", at=13, author=LIGHT, metadata={"candidate": True}).record
+    assert store.decide(adopted["id"], True, MIND, "adopt").ok
+    sealing = page(store, "note:" + note(store, "an open question", room="a")["id"], "a20", room="a", at=20).record
+    first = store.correct(sealing["id"], "said better", MIND)
+    assert first.ok and store.correct(sealing["id"], "said better still", MIND, expected_revision=first.record["id"]).ok
+    withdrawn = page(store, "a30", room="a", at=30).record
+    assert store.decide(withdrawn["id"], False, MIND, "the wrong outcome").ok
+    assert _fold(store, "a", p[2]["id"], author=LIGHT)  # a helper's part, acting and undecided
+    assert store.decide(_fold(store, "a", p[3]["id"], author=LIGHT)["id"], False, MIND, "loses the owner's words").ok
+    b = [page(store, f"b{n}", room="b", at=n).record for n in range(2)]
+    wide = store.publish_page(room_id="b", text="the conversation's page", author=MIND, covers={
+        "mode": "conversation", "rows": ["b9", "c9"], "stream_span": [9, 9], "rooms": {"b": ["b9"], "c": ["c9"]}})
+    assert wide.ok, wide
+    one = _account(store, "Across a and b.", [inner["id"], b[0]["id"], accepted["id"],
+                                              {"id": sealing["id"], "revision": first.record["id"]}],
+                   replaces=[p[0]["id"], b[0]["id"]])
+    two = _account(store, "b alone.", [b[1]["id"]], replaces=[b[1]["id"]])
+    assert store.select_account(two["id"], replaces=[], author=MIND, reason="not now", shown=False).ok
+    _account(store, "Never chosen.", [p[4]["id"]])
+    _account(store, "Told once more.", [one["id"], p[5]["id"]], replaces=[one["id"], p[5]["id"]])
+    assert store.correct(one["id"], "Across a and b, said better.", MIND).ok
+    assert store.correct(b[0]["id"], "b0, corrected after the account", MIND).ok
+    assert store.decide(accepted["id"], False, MIND, "withdrawn after the account").ok
+    assert store.select_account(one["id"], replaces=[p[0]["id"], b[0]["id"], wide.record["id"]], author=MIND,
+                                reason="it stands itself again").ok
+    assert store.publish([{"id": "gap-b", "kind": "gap", "room_id": "b", "author": {"kind": "host"},
+                           "metadata": {"source_gap": "test"}}]).ok
+    seen = store.mark({"kind": "chronicle", "id": sealing["id"]}, "keep", MIND, room_id="a", quote="better").record
+    assert store.set_mark_view(seen["id"], "meaning", MIND, "enough").ok
+    assert store.mark({"kind": "task", "task_id": "t1"}, "for all", MIND, room_id="b", scope="global").ok
+    gone = store.mark({"kind": "task", "task_id": "t1"}, "later", MIND, room_id="a").record
+    assert store.release_mark(gone["id"], MIND, "done").ok
+    return {"era": era["id"], "inner": inner["id"], "outer": outer["id"], "sealing": sealing["id"],
+            "first_fix": first.record["id"], "dual": p[0]["id"], "one": one["id"]}
+
+
+def _index_tables(store, *names):
+    # closed here: a dropped connection stays open until garbage collection, and Windows cannot unlink an open file
+    with closing(sqlite3.connect(store.index_path)) as db:
+        return {name: sorted(map(list, db.execute(f"SELECT * FROM {name}"))) for name in names}
+
+
+def _old_readings(store, named):
+    """What every reader of the old kinds answers, and the three projections they read."""
+    records, rooms = store.records(), ("a", "b", "c", "1")
+    return {"interpret": store.interpret(records), "frozen": store.interpret(records, sources=False),
+            "as_of": store.interpret([store.get(named["sealing"])], revision=named["first_fix"]),
+            "room_records": {room: store.room_records(room) for room in rooms}, "story": store.room_records(None),
+            "pages": {room: store.pages_of_room(room) for room in rooms}, "accounts": store.accounts(),
+            "folded_members": {key: store.folded_members(named[key]) for key in ("era", "inner", "outer")},
+            "sealed": {room: sorted(store.sealed_row_refs(room)) for room in rooms},
+            "heads": {room: store.room_head(room) for room in rooms},
+            "acting": [store.acting_pages(), store.acting_parts(), store.waiting_drafts()],
+            "told": store.telling_selections([record["id"] for record in records]),
+            "marks": store.active_marks(), "tables": _index_tables(store, "page_rows", "folded", "told")}
+
+
+def test_a_journal_of_old_kinds_reads_exactly_as_before_the_telling(tmp_path, monkeypatch):
+    fixed_ids_and_clock(monkeypatch)
+    store = ChronicleStore(tmp_path)
+    named = _old_kinds(store)
+    outside = _old_readings(store, named)
+    # The fixture holds what it claims to: a page folded and replaced, and each draft state.
+    assert outside["tables"]["folded"] and [named["dual"], named["one"]] in [row[:2] for row in outside["tables"]["told"]]
+    assert {r.get("status") for r in outside["interpret"]} >= {"final", "draft", "accepted", "rejected", "candidate"}
+    with chronicle_store.capture(tmp_path):
+        assert _old_readings(store, named) == outside
+    store.index_path.unlink()
+    assert _old_readings(store, named) == outside
+    canonical = json.dumps(outside, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    assert hashlib.sha256(canonical).hexdigest() == OLD_KINDS_SHA256, len(canonical)
+
+
+# --- a telling that stands over rows and records: one holder at a time ---------------------------------------
+
+def _frozen(store, record, **changed):
+    """A record's frozen source version as ``publish_telling`` and ``publish_account`` write it."""
+    status = store.interpret([record])[0].get("status")
+    return {"id": record["id"], "kind": record["kind"], "room_id": record["room_id"], "revision": record["id"],
+            "sha256": chronicle_store.body_sha256(store.get(record["id"])), **({"status": status} if status else {}),
+            **changed}
+
+
+def _lines(store):
+    return store.log_path.read_bytes().count(b"\n")
+
+
+def test_a_telling_takes_free_rows_of_two_rooms_and_a_free_page_in_one_transaction(tmp_path):
+    store = ChronicleStore(tmp_path)
+    kept, free = page(store, "a1", room="a").record, page(store, "a9", room="a", at=9).record
+    lines = _lines(store)
+    told = telling(store, rooms={"a": ["a2", "a3"], "b": ["b1", "note:n1"]}, over=[kept["id"]])
+    assert told.ok and told.reason == "saved" and _lines(store) == lines + 1
+    record = told.record
+    # The record as the journal holds it: rows each in their room, the page frozen as an account's source is.
+    assert record == store.get(record["id"]) and body(record) == {
+        "id": record["id"], "kind": "telling", "room_id": "1", "text": "told once", "author": MIND, "ts": record["ts"],
+        "over": {"rooms": {"a": ["a2", "a3"], "b": ["b1", "note:n1"]}, "tellings": [_frozen(store, kept)]},
+        "metadata": {}}
+    assert store.sealed_row_refs("a") == {"a1", "a2", "a3", "a9"} and store.sealed_row_refs("b") == {"b1", "note:n1"}
+    assert _index_tables(store, "held_by")["held_by"] == [[kept["id"], record["id"]]]
+    assert (store.holder_of(kept["id"]), store.holder_of(free["id"]), store.holder_of(record["id"])) == (record["id"], None, None)
+    # It moves its home room's head and gives its revision, as a page does; the rooms it took rows in keep theirs.
+    assert (told.current_head, told.current_revision) == (record["sequence"], record["id"])
+    assert store.room_head("1") == record["sequence"] and store.room_head("a") == free["sequence"]
+    acting, held, standing = store.interpret([record, kept, free])
+    assert acting["status"] == "final" and acting["folded_into"] is None and "held_by" not in acting
+    source = acting["over"]["tellings"][0]
+    assert (source["id"], source["held_by"], source["status"], source["status_now"]) == (kept["id"], record["id"], "final", "final")
+    assert held["held_by"] == record["id"] and "held_by" not in standing  # only what a telling holds says so
+    # The default story list is the view's and stays as it was; a telling is read where it is asked for by kind.
+    assert store.room_records("1") == [] and [r["id"] for r in store.room_records("1", kinds=("telling",))] == [record["id"]]
+
+
+def test_a_telling_stands_over_something_or_cites_what_it_stands_beside(tmp_path):
+    store = ChronicleStore(tmp_path)
+    read, taken = page(store, "a1", room="a").record, page(store, "a2", room="a", at=1).record
+    rows = {"row:1@t1#aaaaaaaaaaaa": ("The owner said: ship it on Friday", "human")}
+    owner = {"address": "row:1@t1#aaaaaaaaaaaa", "text": "ship it on Friday", "speaker": "human"}
+    before = store.log_path.read_bytes()
+    assert telling(store).reason == "invalid"  # over nothing, beside nothing
+    assert telling(store, rooms={"a": []}).reason == "invalid" and telling(store, rooms={"a": ["a5", "a5"]}).reason == "invalid"
+    assert telling(store, over=[read["id"]], cite=[read["id"]]).reason == "invalid"  # stood over or cited, not both
+    assert telling(store, over=["absent"]).conflict_ids == ("absent",) and telling(store, cite=["absent"]).reason == "target_missing"
+    assert telling(store, over=[note(store)["id"]]).reason == "invalid"  # a note is taken by ref, as a page takes it
+    assert telling(store, rooms={"a": ["a5"]}, author={"kind": "host", "operation": "x"}).reason == "invalid"
+    assert telling(store, rooms={"a": ["a5"]}, text=" ").reason == "invalid"
+    assert telling(store, rooms={"a": ["a5"]}, quotes=[owner]).reason == "quote_mismatch"  # no resolver, no quote
+    assert store.log_path.read_bytes().startswith(before) and _lines(store) == before.count(b"\n") + 1  # the note alone
+    beside = telling(store, cite=[read["id"]])
+    assert beside.ok and beside.record["cite"] == [_frozen(store, read)] and beside.record["over"] == {"rooms": {}, "tellings": []}
+    assert store.holder_of(read["id"]) is None and store.sealed_row_refs("a") == {"a1", "a2"}  # a cited record keeps its place
+    whole = telling(store, rooms={"a": ["a5"]}, over=[taken["id"]], cite=[read["id"]], quotes=[owner], quote_resolver=rows.get,
+                    host_stamp={"t1": "completed"}, left={"unread": 2}, request=[{"to": "row:a5"}], metadata={"lead_rule": 1},
+                    scope={"conversations": ["room:a"], "stream_span": [5, 5]})
+    assert whole.ok and body(whole.record) == {
+        "id": whole.record["id"], "kind": "telling", "room_id": "1", "text": "told once", "author": MIND,
+        "ts": whole.record["ts"], "quotes": [owner], "host_stamp": {"t1": "completed"}, "metadata": {"lead_rule": 1},
+        "over": {"rooms": {"a": ["a5"]}, "tellings": [_frozen(store, taken)], "left": {"unread": 2},
+                 "request": [{"to": "row:a5"}], "scope": {"conversations": ["room:a"], "stream_span": [5, 5]}},
+        "cite": [_frozen(store, read)]}  # what the writer says of what it left, was asked and stands over, verbatim
+    assert telling(store, rooms={"a": ["a6"]}, scope=["room:a"]).reason == "invalid"  # the scope is an object or absent
+    smuggled = store.publish([{**body(whole.record), "id": "by-hand", "over": {"rooms": {"a": ["a6"]}, "tellings": []}}])
+    assert smuggled.reason == "quote_mismatch"  # the raw path verifies no quote, so it carries none
+    forged = store.publish([{"kind": "telling", "room_id": "1", "text": "x", "author": MIND, "metadata": {},
+                             "over": {"rooms": {}, "tellings": [_frozen(store, read, sha256="0" * 64)]}}])
+    assert forged.reason == "invalid" and "the record's own" in forged.detail  # a hand-made reference is checked
+    shown = store.interpret([whole.record])[0]
+    assert shown["cite"][0]["current_revision"] == read["id"] and "held_by" not in shown["cite"][0]
+    assert store.interpret([whole.record], sources=False)[0]["cite"] == whole.record["cite"]
+
+
+def test_a_held_row_and_a_held_record_are_refused_with_their_holders_named(tmp_path):
+    store = ChronicleStore(tmp_path)
+    p = [page(store, f"a{n}", room="a", at=n).record for n in range(5)]
+    first = telling(store, rooms={"a": ["a7"]}, over=[p[0]["id"]]).record
+    fold = store.publish_part(room_id="a", text="a1 and a2", member_ids=[p[1]["id"], p[2]["id"]], author=MIND,
+                              expected_sequence=store.room_head("a")).record
+    account = store.publish_account(room_id="1", text="Across.", sources=[p[3]["id"]], author=MIND).record
+    assert store.select_account(account["id"], replaces=[p[3]["id"], p[1]["id"]], author=MIND, reason="told").ok
+    before = store.log_path.read_bytes()
+    row = telling(store, rooms={"a": ["a7", "a8"]})
+    assert (row.ok, row.reason, row.conflict_ids, row.record) == (False, "already_sealed", (first["id"],), None)
+    for member, holders in ((p[0], (first["id"],)), (p[2], (fold["id"],)), (p[3], (account["id"],)),
+                            (p[1], (fold["id"], account["id"]))):  # the last: folded and told, both holders named
+        held = telling(store, rooms={"a": ["a9"]}, over=[member["id"]])
+        assert (held.reason, held.conflict_ids, held.record) == ("already_held", holders, None), member
+        assert "told" not in repr(held) and "page over" not in repr(held)  # ids, never text
+    # The writers of old kinds meet the same holders: a page over a row a telling sealed, a part over a page it holds.
+    assert page(store, "a7", room="a", at=7).conflict_ids == (first["id"],)
+    part = store.publish_part(room_id="a", text="x", member_ids=[p[0]["id"]], author=MIND, expected_sequence=store.room_head("a"))
+    assert (part.reason, part.conflict_ids) == ("already_held", (first["id"],))
+    assert store.log_path.read_bytes() == before and store.sealed_row_refs("a") == {"a0", "a1", "a2", "a3", "a4", "a7"}
+    # To take what is held one stands over its holder; what is free beside it is taken in the same telling.
+    over = telling(store, rooms={"a": ["a8", "a9"]}, over=[first["id"], fold["id"], account["id"], p[4]["id"]])
+    assert over.ok and [store.holder_of(i) for i in (first["id"], fold["id"], account["id"], p[4]["id"], p[0]["id"])] == [
+        over.record["id"]] * 4 + [first["id"]]
+    # A record that does not act cannot be stood over; nor can the same holder be taken twice.
+    gone = page(store, "a20", room="a", at=20).record
+    assert store.decide(gone["id"], False, MIND, "wrong").ok and telling(store, over=[gone["id"]]).reason == "invalid"
+    assert telling(store, over=[first["id"]]).conflict_ids == (over.record["id"],)
+
+
+def test_a_selection_replaces_free_records_and_never_one_a_telling_holds(tmp_path):
+    store = ChronicleStore(tmp_path)
+    free, held = page(store, "a1", room="a").record, page(store, "a2", room="a", at=1).record
+    told = telling(store, rooms={"a": ["a7"]}, over=[held["id"]], through_gist={"count": 0, "task_ids": []}).record
+    assert told["over"]["through_gist"] == {"count": 0, "task_ids": []}  # the caller's account, kept verbatim
+    assert store.row_holders({"a": ["a7", "a1", "a9"], "b": ["a7"]}) == {("a", "a7"): told["id"], ("a", "a1"): free["id"]}
+    account = store.publish_account(room_id="1", text="Across.", sources=[free["id"], held["id"]], author=MIND).record
+    before = store.log_path.read_bytes()
+    refused = store.select_account(account["id"], replaces=[free["id"], held["id"]], author=MIND, reason="told")
+    assert (refused.ok, refused.reason, refused.conflict_ids) == (False, "already_held", (told["id"],))
+    assert store.log_path.read_bytes() == before and store.holder_of(free["id"]) is None
+    # Over free records it works as it always did; standing over the holder is how the held one is taken; hiding
+    # the account needs no free record at all.
+    assert store.select_account(account["id"], replaces=[free["id"]], author=MIND, reason="told").ok
+    assert store.holder_of(free["id"]) == account["id"] and store.holder_of(held["id"]) == told["id"]
+    assert store.select_account(account["id"], replaces=[free["id"], told["id"]], author=MIND, reason="over the holder").ok
+    assert store.select_account(account["id"], replaces=[held["id"]], author=MIND, reason="not now", shown=False).ok
+
+
+def test_a_telling_over_a_telling_nests_and_the_walk_finds_the_leaves(tmp_path):
+    store = ChronicleStore(tmp_path)
+    named = _nested_tellings(store)
+    lower, upper, fold, account = (named[key] for key in ("lower", "upper", "fold", "account"))
+    p, b = named["pages"], named["b"]
+    assert store.held_members(upper) == [lower, account, fold, p[2], b, p[0], p[1]]
+    assert store.held_members(lower) == [fold, p[2], p[0], p[1]] and store.held_members(p[0]) == []
+    assert {i: store.holder_of(i) for i in (upper, lower, account, fold, p[2], b, p[0], p[3])} == {
+        upper: None, lower: upper, account: upper, fold: lower, p[2]: lower, b: account, p[0]: fold, p[3]: None}
+    # A part's own walk is what it was: its folded members, and nothing for a telling, which folds nothing.
+    assert store.folded_members(fold) == [p[0], p[1]] and store.folded_members(lower) == []
+    nested = store.interpret([store.get(upper)])[0]["over"]["tellings"]
+    assert [(src["id"], src["kind"], src["held_by"]) for src in nested] == [(lower, "telling", upper), (account, "account", upper)]
+
+
+def _nested_tellings(store):
+    """Pages of room a (two under a part), a page of room b told by a shown account, a telling over the part, a page
+    and rows, and a telling over that telling and the account."""
+    p = [page(store, f"a{n}", room="a", at=n).record["id"] for n in range(4)]
+    fold = store.publish_part(room_id="a", text="a0 and a1", member_ids=p[:2], author=MIND,
+                              expected_sequence=store.room_head("a")).record["id"]
+    b = page(store, "b1", room="b").record["id"]
+    account = store.publish_account(room_id="1", text="Across.", sources=[b], author=MIND).record["id"]
+    assert store.select_account(account, replaces=[b], author=MIND, reason="told").ok
+    lower = telling(store, rooms={"a": ["a7"], "b": ["b7"]}, over=[fold, p[2]], text="the lower telling")
+    upper = telling(store, over=[lower.record["id"], account], cite=[p[3]], text="the upper telling")
+    assert lower.ok and upper.ok, (lower, upper)
+    return {"pages": p, "fold": fold, "b": b, "account": account, "lower": lower.record["id"], "upper": upper.record["id"]}
+
+
+def test_withdrawing_a_telling_releases_its_rows_and_members_and_they_act_again(tmp_path):
+    store = ChronicleStore(tmp_path)
+    one, two = (page(store, f"a{n}", room="a", at=n).record for n in (1, 2))
+    target = telling(store, rooms={"a": ["a5"], "b": ["b5"]}, over=[one["id"]], text="I told it wrongly.").record
+    other = telling(store, rooms={"a": ["a6"]}, over=[two["id"]]).record
+    child = {"kind": "mind", "task_id": "kid", "focus": {"role": "child"}}
+    assert store.decide(target["id"], False, child, "withdraw").reason == "not_integrator"
+    assert store.decide(target["id"], True, MIND, "it is mine already").reason == "invalid"
+    before = store.log_path.read_bytes()
+    withdrawn = store.decide(target["id"], False, WAKE, "It missed the owner's condition.")
+    assert withdrawn.ok and store.log_path.read_bytes().startswith(before) and store.room_head("1") == withdrawn.record["sequence"]
+    # Both tables let go of the withdrawn telling and of nothing else.
+    assert _index_tables(store, "held_by")["held_by"] == [[two["id"], other["id"]]]
+    assert store.sealed_row_refs("a") == {"a1", "a2", "a6"} and store.sealed_row_refs("b") == set()
+    assert (store.holder_of(one["id"]), store.holder_of(two["id"])) == (None, other["id"])
+    shown = store.interpret([target, one])
+    assert shown[0]["status"] == "rejected" and "held_by" not in shown[1] and store.get(target["id"])["text"] == "I told it wrongly."
+    assert store.room_records("1", kinds=("telling",)) == [store.interpret([other])[0]]
+    for accepted in (False, True):  # a withdrawn telling stays withdrawn
+        again = store.decide(target["id"], accepted, MIND, "again")
+        assert (again.reason, again.conflict_ids) == ("invalid", (withdrawn.record["id"],))
+    assert telling(store, over=[target["id"]]).reason == "invalid"
+    # What it held acts at the top again: a new telling, or a part of the room, takes it.
+    assert telling(store, rooms={"a": ["a5"], "b": ["b5"]}, over=[one["id"]], text="Told anew.").ok
+
+
+def test_a_record_under_a_telling_is_corrected_or_withdrawn_and_the_telling_stays_acting(tmp_path):
+    store = ChronicleStore(tmp_path)
+    draft, mine = page(store, "a1", room="a", author=LIGHT).record, page(store, "a2", room="a", at=1).record
+    inner = telling(store, rooms={"a": ["a5"]}, over=[draft["id"]], text="the inner telling").record
+    outer = telling(store, over=[inner["id"], mine["id"]], text="the outer telling").record
+    fixed = store.correct(mine["id"], "a2, said better", MIND)
+    assert fixed.ok and store.decide(draft["id"], False, MIND, "not what happened").ok  # no "withdraw the holder first"
+    assert store.sealed_row_refs("a") == {"a2", "a5"} and store.holder_of(draft["id"]) == inner["id"]
+    below = store.interpret([inner])[0]
+    assert below["status"] == "final" and below["held_by"] == outer["id"] and below["current_text"] == "the inner telling"
+    assert (below["over"]["tellings"][0]["status"], below["over"]["tellings"][0]["status_now"]) == ("draft", "rejected")
+    # The telling above is withdrawn from under its holder too, and that holder reads the change beside itself.
+    assert store.decide(inner["id"], False, MIND, "it rested on a wrong draft").ok
+    above = store.interpret([outer])[0]
+    assert above["status"] == "final" and store.sealed_row_refs("a") == {"a2"} and store.holder_of(mine["id"]) == outer["id"]
+    states = {src["id"]: src for src in above["over"]["tellings"]}
+    assert (states[inner["id"]]["status"], states[inner["id"]]["status_now"]) == ("final", "rejected")
+    assert states[mine["id"]]["later_corrections"] == [fixed.record["id"]] and states[mine["id"]]["revision"] == mine["id"]
+    changed = {(change["source_id"], change["event"]["kind"]) for change in states[inner["id"]]["nested_changes"]}
+    assert changed == {(draft["id"], "decision")}
+    # A telling is corrected like any record: the correction stands under its words and never replaces them.
+    fix = store.correct(outer["id"], "The outer telling, said better.", MIND)
+    assert fix.ok and store.interpret([outer])[0]["current_text"] == (
+        f"the outer telling\n\n{correction_line(fix.record)}\nThe outer telling, said better.")
+    assert store.correct(outer["id"], "again", MIND).reason == "revision_required" and store.get(outer["id"])["text"] == "the outer telling"
+    # A fold is still the other contract: a page inside an acting part is withdrawn only after that part.
+    fold = store.publish_part(room_id="a", text="a part", member_ids=[page(store, "a9", room="a", at=9).record["id"]],
+                              author=MIND, expected_sequence=store.room_head("a")).record
+    assert store.decide(fold["covers"]["member_ids"][0], False, MIND, "x").conflict_ids == (fold["id"],)
+
+
+def test_a_helpers_telling_over_another_helpers_record_is_an_offer_accepted_or_not(tmp_path):
+    """A delegated helper's telling acts at once only over rows, notes, legacy sections and the drafts it signed
+    itself. Another helper's record is the integrating mind's to place, whether the mind has decided on it or not:
+    a telling over one is an offer and takes nothing. The Light writer, a helper without a delegated focus, keeps
+    its reach."""
+    store = ChronicleStore(tmp_path)
+    other = {**CHILD, "task_id": "kid2", "focus": {"role": "child", "task_id": "kid2"}}
+    mine = page(store, "a0", room="a", at=0).record
+    accepted = store.publish_part(room_id="a", text="Light's part, accepted", member_ids=[mine["id"]], author=LIGHT,
+                                  expected_sequence=store.room_head("a")).record
+    assert store.decide(accepted["id"], True, MIND, "it reads well").ok
+    undecided = page(store, "a3", room="a", at=3, author=other).record
+    theirs = telling(store, rooms={"a": ["a4"]}, author=other, room="a").record
+    assert store.decide(theirs["id"], True, MIND, "I take it").ok and store.interpret([theirs])[0]["status"] == "accepted"
+    for target in (accepted, undecided, theirs):
+        offer = telling(store, rooms={"a": [f"x-{target['id']}"]}, over=[target["id"]], author=CHILD, room="a",
+                        text=f"over {target['id']}")
+        assert offer.ok and offer.record["metadata"] == {"candidate": True}, target
+        assert store.interpret([offer.record])[0]["status"] == "candidate"
+        assert store.holder_of(target["id"]) is None and f"x-{target['id']}" not in store.sealed_row_refs("a")
+        by_hand = store.publish([{**body(offer.record), "id": f"by-hand-{target['id']}", "metadata": {}}])
+        assert by_hand.reason == "not_integrator" and store.get(f"by-hand-{target['id']}") is None
+    assert store.holder_of(mine["id"]) == accepted["id"]  # the accepted part still holds the mind's page
+    # The other direction: its own draft, an own draft the mind accepted, a legacy section and rows act at once.
+    own = page(store, "a5", room="a", at=5, author=CHILD).record
+    kept = page(store, "a6", room="a", at=6, author=CHILD).record
+    assert store.decide(kept["id"], True, MIND, "kept").ok
+    section = legacy(store, 1, room="a")
+    acts = telling(store, rooms={"a": ["a7"]}, over=[own["id"], kept["id"], section["id"]], author=CHILD, room="a",
+                   text="over my own")
+    assert acts.ok and "candidate" not in (acts.record.get("metadata") or {})
+    assert {store.holder_of(r["id"]) for r in (own, kept, section)} == {acts.record["id"]} and "a7" in store.sealed_row_refs("a")
+    # Light has no delegated focus: over another helper's record and over the mind's it drafts at once, as its parts do.
+    light = telling(store, over=[undecided["id"]], author=LIGHT, room="a", text="Light over a child's page")
+    assert light.ok and store.interpret([light.record])[0]["status"] == "draft"
+    assert store.holder_of(undecided["id"]) == light.record["id"]
+    # One accepting decision of the mind makes an offer over the accepted part act.
+    first = store.records(kinds=["telling"])
+    offer = next(r for r in first if r["text"] == f"over {accepted['id']}")
+    assert store.decide(offer["id"], True, MIND, "I take it").ok and store.holder_of(accepted["id"]) == offer["id"]
+
+
+def test_a_helpers_telling_drafts_at_once_over_rows_and_offers_over_the_minds_record(tmp_path):
+    store = ChronicleStore(tmp_path)
+    mine = [page(store, f"a{n}", room="a", at=n).record for n in range(3)]
+    own = page(store, "a5", room="a", at=5, author=CHILD).record
+    draft = telling(store, rooms={"a": ["a7"]}, over=[own["id"]], author=CHILD, room="a").record
+    # Over rows and its own draft it acts at once, a signed draft the mind has not met.
+    assert store.interpret([draft])[0]["status"] == "draft" and store.holder_of(own["id"]) == draft["id"]
+    assert "a7" in store.sealed_row_refs("a") and ("a", draft["ts"]) in store.waiting_drafts()
+    # Over a record the mind wrote it is an offer: stored, signed, readable by id, and it takes nothing.
+    offer = telling(store, rooms={"a": ["a8"]}, over=[mine[0]["id"]], author=CHILD, room="a")
+    rival = telling(store, over=[mine[0]["id"]], author={**CHILD, "task_id": "kid2"}, room="a")  # two offers never collide
+    assert offer.ok and rival.ok and offer.record["metadata"] == {"candidate": True}
+    assert store.interpret([offer.record])[0]["status"] == "candidate" and store.get(offer.record["id"])["author"] == CHILD
+    assert store.holder_of(mine[0]["id"]) is None and "a8" not in store.sealed_row_refs("a")
+    assert [r["id"] for r in store.room_records("a", kinds=("telling",))] == [draft["id"]]
+    assert [room for room, _ts in store.waiting_drafts()] == ["a", "a"]  # the page and the draft telling; no offer waits
+    assert telling(store, over=[offer.record["id"]]).reason == "invalid"  # a pending offer does not act
+    by_hand = store.publish([{**body(offer.record), "id": "by-hand", "metadata": {}}])
+    assert by_hand.reason == "not_integrator" and store.get("by-hand") is None
+    assert telling(store, rooms={"a": ["a9"]}, metadata={"candidate": True}).reason == "invalid"  # the mind offers nothing
+    # The Light writer has no delegated focus: over the mind's page it drafts at once, as its parts do today.
+    light = telling(store, over=[mine[1]["id"]], author=LIGHT, room="a")
+    assert light.ok and store.interpret([light.record])[0]["status"] == "draft" and store.holder_of(mine[1]["id"]) == light.record["id"]
+    # One accepting decision of the integrating mind projects the offer's claims, re-checking each holder then.
+    assert store.decide(offer.record["id"], True, {"kind": "mind", "task_id": "kid", "focus": {"role": "child"}},
+                        "mine").reason == "not_integrator"
+    taken = page(store, "a8", room="a", at=8)  # the offer's row is sealed by another before the mind decides
+    late = store.decide(offer.record["id"], True, MIND, "I take it")
+    assert taken.ok and (late.reason, late.conflict_ids) == ("already_sealed", (taken.record["id"],))
+    assert store.decide(taken.record["id"], False, MIND, "let the offer have the row").ok
+    assert store.decide(offer.record["id"], True, MIND, "I take it").ok
+    assert store.interpret([offer.record])[0]["status"] == "accepted" and store.holder_of(mine[0]["id"]) == offer.record["id"]
+    assert "a8" in store.sealed_row_refs("a")
+    second = store.decide(rival.record["id"], True, MIND, "this one too")
+    assert (second.reason, second.conflict_ids) == ("already_held", (offer.record["id"],))
+    assert store.interpret([rival.record])[0]["status"] == "candidate" and store.holder_of(mine[0]["id"]) == offer.record["id"]
+
+
+def test_offers_are_taken_with_the_telling_over_them_in_one_transaction_or_not_at_all(tmp_path):
+    store = ChronicleStore(tmp_path)
+    mine = [page(store, f"a{n}", room="a", at=n).record for n in range(3)]
+    offers = [telling(store, over=[mine[n]["id"]], author=CHILD, room="a", text=f"offer {n}").record for n in range(3)]
+    before = store.log_path.read_bytes()
+    assert telling(store, over=[offers[0]["id"]], accept=[offers[0]["id"]]).reason == "invalid"  # a decision has a reason
+    assert telling(store, over=[mine[2]["id"]], accept=[offers[0]["id"]], accept_reason="taken").conflict_ids == (offers[0]["id"],)
+    assert telling(store, over=[offers[0]["id"]], accept=["absent"], accept_reason="taken").reason == "target_missing"
+    # Nothing at all when the telling itself is refused: the offer named with it stays an offer.
+    held = telling(store, rooms={"a": ["a0"]}, over=[offers[0]["id"]], accept=[offers[0]["id"]], accept_reason="taken")
+    assert (held.reason, held.conflict_ids) == ("already_sealed", (mine[0]["id"],))
+    assert store.log_path.read_bytes() == before and store.interpret([offers[0]])[0]["status"] == "candidate"
+    assert store.holder_of(mine[0]["id"]) is None
+    took = dict(over=[offers[0]["id"], offers[1]["id"]], accept=[offers[0]["id"], offers[1]["id"]],
+                accept_reason="taken into my telling", record_id="my-telling", text="what the children saw")
+    first = telling(store, **took)
+    assert first.ok and first.reason == "saved" and _lines(store) == before.count(b"\n") + 1
+    written = json.loads(store.log_path.read_text(encoding="utf-8").splitlines()[-1])["records"]
+    assert [(r["kind"], r["id"]) for r in written] == [
+        ("decision", f"my-telling-takes-{offers[0]['id']}"), ("decision", f"my-telling-takes-{offers[1]['id']}"),
+        ("telling", "my-telling")]
+    assert [src["status"] for src in first.record["over"]["tellings"]] == ["accepted", "accepted"]  # as they stand under it
+    assert store.held_members("my-telling") == [offers[0]["id"], offers[1]["id"], mine[0]["id"], mine[1]["id"]]
+    assert store.interpret([offers[2]])[0]["status"] == "candidate" and store.holder_of(mine[2]["id"]) is None
+    # The same record again is the first result, and the journal is not touched.
+    after = store.log_path.read_bytes()
+    again = telling(store, **took)
+    assert (again.ok, again.reason, again.record) == (True, "unchanged", first.record) and store.log_path.read_bytes() == after
+    assert telling(store, **{**took, "text": "other words"}).reason == "invalid"  # the id holds another record
+
+
+def _telling_readings(store, named, ids):
+    return {"interpreted": store.interpreted(), "tellings": store.interpreted(kinds=("telling",), sources=False),
+            "story": {room: store.room_records(room, kinds=("page", "part", "telling", "account")) for room in ("a", "b", "1")},
+            "holders": {ident: store.holder_of(ident) for ident in ids},
+            "members": {ident: store.held_members(ident) for ident in ids},
+            "folded": store.folded_members(named["fold"]), "drafts": store.waiting_drafts(),
+            "sealed": {room: sorted(store.sealed_row_refs(room)) for room in ("a", "b")},
+            "heads": {room: store.room_head(room) for room in ("a", "b", "1")},
+            "acting": [store.acting_pages(), store.acting_parts()], "accounts": store.accounts()}
+
+
+def test_a_journal_with_tellings_reads_the_same_from_the_index_a_capture_and_a_rebuild(tmp_path):
+    store = ChronicleStore(tmp_path)
+    named = _nested_tellings(store)
+    draft = telling(store, rooms={"b": ["b8"]}, author=CHILD, room="b")
+    offer = telling(store, over=[named["pages"][3]], author=CHILD, room="a")
+    gone = telling(store, rooms={"a": ["a9"]}, text="withdrawn")
+    assert draft.ok and offer.ok and store.decide(gone.record["id"], False, MIND, "wrong").ok
+    assert store.correct(named["lower"], "the lower telling, corrected", MIND).ok
+    ids = [record["id"] for record in store.records()] + ["absent"]
+    tables = _index_tables(store, "page_rows", "held_by", "folded", "told")
+    outside = _telling_readings(store, named, ids)
+    assert all(tables.values()) and outside["drafts"] == [("b", draft.record["ts"])]
+    entered, real = [], ChronicleStore._index
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ChronicleStore, "_index", lambda self: entered.append(1) or real(self))
+        with chronicle_store.capture(tmp_path):
+            assert _telling_readings(store, named, ids) == outside
+    assert entered == [1]  # the capture's own read: every answer about a telling came from its one state
+    store.index_path.unlink()  # the journal alone: the next read replays it into the same claims
+    assert _telling_readings(store, named, ids) == outside
+    assert _index_tables(store, "page_rows", "held_by", "folded", "told") == tables
+
+
+def test_holder_of_keeps_todays_answers_for_the_records_of_old_kinds(tmp_path, monkeypatch):
+    """Before a telling exists nothing is in ``held_by``: a folded record's holder is its part, also where an account
+    replaces it too (the story drops what is folded before it looks at accounts), and every other record's is the
+    account the story's own precedence names (``memory_view_account.told_by``), or nobody."""
+    from ouroboros.memory_view_account import told_by
+
+    fixed_ids_and_clock(monkeypatch)
+    store = ChronicleStore(tmp_path)
+    named = _old_kinds(store)
+    ids = [record["id"] for record in store.records()]
+    view, folds = told_by(store, ids), {member: part for member, part in _index_tables(store, "folded")["folded"]}
+    assert folds[named["dual"]] == named["inner"] and view[named["dual"]] == named["one"]  # both stand in the journal
+    assert store.holder_of(named["dual"]) == named["inner"]
+    assert {ident: store.holder_of(ident) for ident in ids} == {ident: folds.get(ident) or view[ident] for ident in ids}
+    assert view[named["one"]] is None and sum(1 for holder in view.values() if holder) >= 3  # a re-selected account stands
+    with chronicle_store.capture(tmp_path):
+        assert {ident: store.holder_of(ident) for ident in ids} == {ident: folds.get(ident) or view[ident] for ident in ids}
+    assert store.held_members(named["one"]) == [ident for ident in ids if view[ident] == named["one"] and ident not in folds]
+
+
+def _imports(module):
     imported = set()
-    for node in ast.walk(tree):
+    for node in ast.walk(ast.parse((REPO / "ouroboros" / module).read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
             imported.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add(node.module or "")
             imported.update(f"{node.module}.{alias.name}" for alias in node.names)
+    return imported
+
+
+def test_store_imports_no_writer_view_or_model_code():
+    store, rules = _imports("chronicle_store.py"), _imports("chronicle_rules.py")
     forbidden = ("ouroboros.consolidator", "ouroboros.room_consolidation", "ouroboros.chronicle_view", "ouroboros.llm")
-    assert not [name for name in imported if name.startswith(forbidden)]
-    assert {"ouroboros.platform_layer", "ouroboros.utils"} <= imported
+    assert not [name for name in store | rules if name.startswith(forbidden)]
+    assert {"ouroboros.platform_layer", "ouroboros.utils", "ouroboros.chronicle_rules"} <= store
+    # The rules read the projection only through the store that inherits them: they never import it.
+    assert not [name for name in rules if name.startswith("ouroboros.chronicle_store")]

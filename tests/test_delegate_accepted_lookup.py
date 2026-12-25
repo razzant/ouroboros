@@ -23,6 +23,7 @@ from ouroboros import delegate_collection as body, delegate_custody as c, delega
 from ouroboros import delegate_custody_reconcile as reconcile
 from ouroboros.gateways import claudexor as cx
 from ouroboros.delegate_custody_usage import run_names
+from ouroboros.workspace_preflight import SCRATCH_UNAVAILABLE
 from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture applies on import)
     _owned_gateway_uses_each_test_transport,
     Engine, ENQUEUE_ERROR, LOOKUPS, _delegating, _held, _lost_start, _rows, _start, _sweep,
@@ -114,7 +115,170 @@ def test_an_explicit_retry_reads_its_accepted_start_before_route_health_and_send
     assert c.invocation_record(tmp_path, token)["state"] == "started" and c.pending_invocations(tmp_path) == []
     again = _start(registry, retry_of=token)
     assert (again["reason"], again["run_id"]) == ("invocation_already_started", accepted["run"])
+    assert all(not {"persistent", "persistent_replacement"} & row.keys() for row in (payload, again))
     assert len(engine.creates) == 1 and len(engine.lookups) == 1
+
+
+def _persistent_catalog(monkeypatch):
+    from tests._delegated_transport_shared import _REAL_GATEWAY
+
+    read = _REAL_GATEWAY.agent_capabilities
+
+    def capabilities(self, **kwargs):
+        catalog = read(self, **kwargs)
+        return {**catalog, "runControlKeys": ["reasoningMode", "strictModel"],
+                "harnesses": [{**row, "reasoningModes": ["persistent"]} for row in catalog["harnesses"]]}
+
+    monkeypatch.setattr(_REAL_GATEWAY, "agent_capabilities", capabilities)
+
+
+@pytest.mark.parametrize("lookup", [True, False], ids=["accepted-lookup", "physical-replay"])
+def test_retry_receipt_preserves_the_persistent_requests_original_provenance(tmp_path, monkeypatch, lookup):
+    registry, engine = _delegating(tmp_path, monkeypatch, lookup=lookup)
+    _persistent_catalog(monkeypatch)
+    token = "persistent-pending"
+    request = {"prompt": "Original assignment", "instructions": "Original instructions", "mode": "ask",
+               "access": "readonly", "scope": {"kind": "project", "root": str(tmp_path)},
+               "harnesses": ["some-route"], "primaryHarness": "some-route", "model": "weak-model",
+               "authPreference": "subscription", "reasoningMode": "persistent", "strictModel": True}
+    expected = {"requested": "persistent", "submitted": "persistent", "origin": "owner_words",
+                "basis": {"source": "initial_user", "msg_id": "original-words"}}
+    with engine.gateway() as gateway:
+        handle = gateway.start_run(request, idempotency_key=token)
+    assert c.record_start_requested(tmp_path, run_id="", task_id=registry._ctx.task_id,
+                                    project_id="prj-existing", project_owned=False, route="some-route",
+                                    invocation_id=token, idempotency_key=token, request=request, persistent=expected,
+                                    daemon_store_id=c.admitted_store_id(handle), store_identity_unproven=False)
+    assert c.invocation_record(tmp_path, token)["persistent"] == expected
+    engine.paths.clear()
+    c._CUSTODY.clear()
+    recovered = _start(registry, retry_of=token)
+    assert (recovered["status"], recovered["run_id"], recovered["persistent"]) == ("started", handle["runId"], expected)
+    assert bool(recovered.get("recovered_without_start")) is lookup
+    original = (token, engine.store, request)
+    assert engine.creates == [original] * (1 if lookup else 2)
+    assert engine.lookups == ([("run", token, request)] if lookup else [])
+    if lookup:
+        assert ("GET", "/v2/agent-capabilities") not in engine.paths
+    c._CUSTODY.clear()
+    paths = list(engine.paths)
+    already_bound = _start(registry, retry_of=token)
+    assert (already_bound["reason"], already_bound["run_id"], already_bound["persistent"]) == (
+        "invocation_already_started", handle["runId"], expected)
+    assert engine.paths == paths, "the saved receipt must not consult the engine again"
+
+
+@pytest.mark.parametrize("bind_before_adoption", [False, True], ids=["pending", "bound"])
+@pytest.mark.parametrize("choice", ["persistent", "replacement", "ordinary"])
+def test_crash_successor_keeps_the_lost_starts_reasoning_choice(tmp_path, monkeypatch, choice, bind_before_adoption):
+    """A physical start's reply is lost, and the worker's local handles are gone. The next episode must name only
+    the original request's choice, whether the accepted run has since been bound or is still an open invocation."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_bootstrap_identity, delegate_recovery, subagent_bootstrap
+    from ouroboros.persistent_reasoning import persistent_fact
+    from ouroboros.tools import delegate
+
+    registry, engine = _delegating(tmp_path, monkeypatch)
+    task_id = registry._ctx.task_id
+    task = {"id": task_id, "_attempt": 2, "drive_root": str(tmp_path), "_working_recovery": {}}
+    successor = SimpleNamespace(task_id=task_id, task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
+    choose = delegate.prepare_delegate_start_actor
+    basis = {"source": "initial_user", "msg_id": "owner-mode"}
+    if choice == "persistent":
+        _persistent_catalog(monkeypatch)
+
+    def actor(ctx, drive, **kwargs):
+        selected, refusal = choose(ctx, drive, **kwargs)
+        assert not refusal, refusal
+        if kwargs.get("recovering"):
+            return selected, refusal
+        effort = selected.get("effort_fact") or {}
+        if choice == "persistent":
+            effort = persistent_fact("scheduled", basis)
+        elif choice == "replacement":  # what the scheduled actor emits for a later fresh assignment start
+            effort = {**effort, "persistent_replacement": True}
+        return {**selected, "effort_fact": effort, "work_order_fingerprint": "a" * 64,
+                "authority_fingerprint": delegate_recovery.authority_fingerprint_from_task(task)}, refusal
+
+    monkeypatch.setattr(delegate, "prepare_delegate_start_actor", actor)
+    engine.lose = 1
+    token = _start(registry)["pending_invocation_id"]
+    (key, store, wire), = engine.creates
+    assert (key, store) == (token, engine.store)
+    expected = {}
+    if choice == "persistent":
+        assert wire["reasoningMode"] == "persistent" and wire["strictModel"] is True and "effort" not in wire
+        expected = {"persistent": {"requested": "persistent", "submitted": "persistent",
+                                   "origin": "scheduled", "basis": basis}}
+    else:
+        assert "reasoningMode" not in wire and "strictModel" not in wire and wire["effort"]
+        if choice == "replacement":
+            expected = {"persistent_replacement": True}
+    assert "persistent_replacement" not in wire
+
+    def reasoning(row):
+        return {key: row[key] for key in ("persistent", "persistent_replacement") if key in row}
+
+    c._CUSTODY.clear()
+    record = c.invocation_record(tmp_path, token)
+    assert reasoning(record) == expected
+    assert reasoning(c.pending_invocations(tmp_path)[0]) == expected
+    if choice == "persistent":  # the first assignment's marker can also be recovered from its durable pending row
+        bootstrap = {key: record[key] for key in ("work_order_fingerprint", "selected_subagent_id", "config_fingerprint")}
+        before = list(engine.paths)
+        unbound = delegate_bootstrap_identity.initial_receipt(successor, bootstrap)
+        assert (unbound["invocation_state"], unbound["retry_of"], reasoning(unbound)) == ("pending", token, expected)
+        assert engine.paths == before
+    reservation = delegate_recovery.prepare_worker_crash_handoff(
+        tmp_path, task, old_attempt=1, new_attempt=2, worker_id=1, exitcode=1)
+    assert reservation["pending_invocation_id"] == token and not reservation["run_id"]
+
+    if bind_before_adoption:
+        accepted = _start(registry, retry_of=token)
+        assert accepted["recovered_without_start"] and reasoning(accepted) == expected
+        assert engine.lookups == [("run", token, wire)]
+        run_id = accepted["run_id"]
+        c._CUSTODY.clear()
+    paths = list(engine.paths)
+    wake = json.loads(subagent_bootstrap._adopt_recovery_handoff(successor, task))
+    recovered = wake["recovery"]
+    assert wake["status"] == "configured_session_continuation"
+    assert recovered["status"] == "adopted" and recovered["liveness"] == "unobserved"
+    assert reasoning(recovered) == expected
+    if bind_before_adoption:
+        assert recovered["run_id"] == run_id
+        replied = _start(registry, retry_of=token)
+        assert replied["reason"] == "invocation_already_started" and reasoning(replied) == expected
+    else:
+        assert recovered["pending_invocation_id"] == token and not recovered["run_id"]
+    assert engine.paths == paths and len(engine.creates) == 1
+
+
+@pytest.mark.parametrize("path", ["retry", "sweep"])
+def test_credit_start_lookup_miss_cannot_create_again(tmp_path, monkeypatch, path):
+    from ouroboros import claudexor_credit_dispatch
+    from ouroboros.delegate_resume import LOOKUP_ONLY
+
+    approval = {"client": "ouroboros-fixture", "revisions": ["revision-a"]}
+    # This transport double's harness is named some-route; stamp its first
+    # body at the exact producer seam to exercise the real recovery consumers.
+    def approve(_gateway, request, *, ctx):
+        request["creditApproval"] = approval
+
+    monkeypatch.setattr(claudexor_credit_dispatch, "add_session_approval", approve)
+    monkeypatch.setattr(claudexor_credit_dispatch, "paid_dispatch_allowed", lambda _ctx=None: True)
+    registry, engine, token = _lost_start(tmp_path, monkeypatch)
+    engine.commands.clear()  # even an authoritative not_found proves no permission to POST here
+    engine.lookups.clear()
+    if path == "retry":
+        assert _start(registry, retry_of=token)["reason"] == LOOKUP_ONLY
+    else:
+        _sweep(tmp_path, engine)
+    assert len(engine.creates) == 1
+    assert engine.lookups and all(body == engine.creates[0][2] for _, _, body in engine.lookups)
+    assert engine.creates[0][2]["creditApproval"] == approval
+    assert c.invocation_record(tmp_path, token)["state"] == "pending"
 
 
 def test_accepted_lookup_keeps_the_original_named_note_receipt_after_an_edit(tmp_path, monkeypatch):
@@ -148,9 +312,9 @@ def test_accepted_lookup_keeps_the_original_named_note_receipt_after_an_edit(tmp
     assert engine.lookups[0][2] == engine.creates[0][2] and original in engine.lookups[0][2]["instructions"]
 
 
-@pytest.mark.parametrize("selected", [True, False], ids=["selected", "lineage"])
+@pytest.mark.parametrize("selection", ["selected", "lineage", "empty"])
 def test_an_accepted_retry_names_its_recorded_selection_and_lineage_only_where_copies_could_be(
-        tmp_path, monkeypatch, selected):
+        tmp_path, monkeypatch, selection):
     """A found start answers with what this invocation recorded: its selected copies, from the invocation row (the
     binding this read makes carries no request row), and "no record" of automatic lineage only for a folderless
     read-only start that selected nothing, the one start that could have received such copies."""
@@ -169,7 +333,8 @@ def test_an_accepted_retry_names_its_recorded_selection_and_lineage_only_where_c
     drive.mkdir(parents=True, exist_ok=True)
     (drive / "one.md").write_text("known", encoding="utf-8")
     engine.lose = 1
-    chosen = {"input_files": [{"root": "task_drive", "path": "one.md"}]} if selected else {}
+    chosen = {} if selection == "lineage" else {
+        "input_files": [{"root": "task_drive", "path": "one.md"}] if selection == "selected" else []}
     lost = json.loads(delegate._delegate_start(ctx, "Read it.", max_seconds=120, **chosen).text)
     token = lost.get("pending_invocation_id")
     assert token, json.dumps(lost)
@@ -177,12 +342,82 @@ def test_an_accepted_retry_names_its_recorded_selection_and_lineage_only_where_c
     c._CUSTODY.clear()  # the worker that held the reply is gone
     answer = _start(registry, retry_of=token)
     assert answer["recovered_without_start"] and len(engine.creates) == len(engine.lookups) == 1, answer
-    if selected:
+    assert ("input_files" in answer) is (selection != "lineage") and answer.get("input_files") == recorded, answer
+    if selection == "selected":
         assert [(row["path"], row["size"]) for row in recorded] == [("one.md", 5)], recorded
         assert "inputs: 1 file, 5 bytes, prepared before the first send" in answer["note"], answer["note"]
         assert "automatic lineage" not in answer["note"], "a nonempty selection replaces lineage copies"
     else:
-        assert recorded is None and "inputs: automatic lineage, no record" in answer["note"], answer["note"]
+        assert recorded == ([] if selection == "empty" else None)
+        assert "inputs: automatic lineage, no record" in answer["note"], answer["note"]
+    paths = engine.paths[:]
+    again = _start(registry, retry_of=token)
+    assert (again["status"], again["reason"], again["run_id"]) == (
+        "refused", "invocation_already_started", answer["run_id"]), again
+    assert ("input_files" in again) is (selection != "lineage") and again.get("input_files") == recorded, again
+    assert engine.paths == paths, "the already-bound retry does not contact the engine"
+
+
+@pytest.mark.parametrize("binding", ["retry", "sweep"])
+def test_an_accepted_retry_returns_the_staged_range_it_actually_sent(tmp_path, monkeypatch, binding):
+    """After restaging, recover the original product rows whether the retry or the sweep binds the run."""
+    import subprocess
+    from pathlib import Path
+
+    from ouroboros.tools import delegate
+
+    registry, engine = _delegating(tmp_path, monkeypatch)
+    repo = tmp_path / "fixture"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+                                        *args], cwd=repo).strip().decode("ascii")
+
+    git("init", "-q")
+    selected = repo / "note.txt"
+    selected.write_bytes(b"before\n")
+    git("add", "--", selected.name)
+    base = git("commit-tree", git("write-tree"), "-m", "Synthetic base")
+    selected.write_bytes(b"first staging \xff\n")  # a text diff with a lossless UTF-8 companion
+    git("add", "--", selected.name)
+    engine.lose = 1
+    lost = json.loads(delegate._delegate_start(registry._ctx, "Read it.", max_seconds=120, input_files=[{
+        "git_range": {"repository": repo.name, "base": base, "head": "[staged]"}}]).text)
+    token = lost.get("pending_invocation_id")
+    assert token, lost
+    recorded = c.invocation_record(tmp_path, token)["input_files"]
+    assert {row["path"] for row in recorded} == {"range.json", "range.patch", "range.patch.txt"}, recorded
+    frozen = recorded[0]["git_range"]
+    assert frozen["kinds"] == {"base": "commit", "head": "staged_index"}
+    home = Path(recorded[0]["retained"]).parents[4]
+    before = {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+    patch = next(Path(row["retained"]) for row in recorded if row["path"] == "range.patch")
+    assert b"first staging \xff\n" in before[patch]
+
+    selected.write_bytes(b"second staging\n")
+    git("add", "--", selected.name)
+    assert git("write-tree") != frozen["head"]
+    c._CUSTODY.clear()
+    if binding == "sweep":
+        from tests._delegated_transport_shared import _delegate_registry
+
+        outcome, = _sweep(tmp_path, engine, live={registry._ctx.task_id}, replay=lambda: False)
+        assert outcome["action"] == "accepted_start_bound", outcome
+        paths = engine.paths[:]
+        outsider = _start(_delegate_registry(tmp_path, monkeypatch, task_id="other"), retry_of=token)
+        assert outsider["reason"] == "invocation_not_owned" and "input_files" not in outsider, outsider
+        monkeypatch.setattr(delegate, "start_inputs", lambda *_a, **_kw: pytest.fail("retried selection preparation"))
+    answer = _start(registry, retry_of=token)
+    if binding == "sweep":
+        assert (answer["status"], answer["reason"], answer["run_id"]) == (
+            "refused", "invocation_already_started", outcome["run_id"]), answer
+        assert engine.paths == paths, "neither retry looks up or sends again"
+    else:
+        assert answer["status"] == "started" and answer["recovered_without_start"], answer
+    assert answer["input_files"] == recorded
+    assert len(engine.creates) == len(engine.lookups) == 1 and engine.lookups[0][2] == engine.creates[0][2]
+    assert {path: path.read_bytes() for path in home.rglob("*") if path.is_file()} == before
 
 
 @pytest.mark.parametrize("case", ["drive_untraversable", "moved_to_folderless", "moved_to_folder"])
@@ -440,7 +675,7 @@ def test_a_start_whose_decision_lock_a_recovery_holds_publishes_no_rival_row(tmp
     assert len(engine.creates) == 1
 
 
-def _start_under_a_held_decision(tmp_path, monkeypatch):
+def _start_under_a_held_decision(tmp_path, monkeypatch, *, start=_start):
     """A recovery has read the accepted job and is still inside its decision, nothing published yet, when the
     start's own receipt (naming the run id) cannot take the lock: the run stays this process's handle with its
     invocation pending, and the engine then finishes it. The held decision is returned for the test to end."""
@@ -452,7 +687,7 @@ def _start_under_a_held_decision(tmp_path, monkeypatch):
         seen["job"], seen["decision"] = job, _DecisionHeld(tmp_path, "t-family").__enter__()
     engine.on_accept = hold
     try:
-        payload = _start(registry)
+        payload = start(registry)
         run, token, job = payload["run_id"], payload["invocation_id"], seen["job"]
         assert (payload["status"], c.invocation_record(tmp_path, token)["state"]) == ("started_uncustodied", "pending")
     except BaseException:
@@ -526,6 +761,55 @@ def test_a_deferred_run_its_wait_publishes_first_records_once_and_the_stale_read
     assert {row["run_id"] for row in _rows(tmp_path, c.STARTED, token)} == {run} and len(engine.creates) == 1
 
 
+def test_a_process_local_runs_terminal_answer_repeats_the_gap_its_start_recorded(tmp_path, monkeypatch):
+    """A start whose scratch failed and whose STARTED publication was deferred (a recovery held the decision) keeps the
+    bare ``service_gap`` code beside its handle, so the caller's terminal ``delegate_wait`` line still says it: the
+    code only, never a request body, with nothing sent again and no second cost."""
+    from ouroboros.tools import delegate
+    from ouroboros.workspace_preflight import PREPARATION_FAILURES
+
+    monkeypatch.setattr(delegate, "recorded_beside", lambda _row: {"service_gap": SCRATCH_UNAVAILABLE})
+    registry, engine, run, token, job, decision = _start_under_a_held_decision(tmp_path, monkeypatch)
+    decision.__exit__()
+    assert c._CUSTODY[run].request_event == {"service_gap": SCRATCH_UNAVAILABLE}, "this handle's start metadata only"
+    waited = json.loads(registry.execute_result("delegate_wait", {"run_id": run}).text)
+    assert f"{SCRATCH_UNAVAILABLE}: the host could not prepare {PREPARATION_FAILURES[SCRATCH_UNAVAILABLE]}" in (
+        waited.get("receipt") or ""), waited
+    assert len(engine.creates) == 1 and len(_rows(tmp_path, c.LEDGER_RECORDED)) <= 1
+
+
+def test_uncustodied_persistent_handle_keeps_the_mode_through_a_terminal_read(tmp_path, monkeypatch):
+    from ouroboros import subagent_runtime
+    from ouroboros.subagents import DelegationRoute
+    from ouroboros.tools import delegate
+    from tests._delegated_transport_shared import _transport_snapshot
+
+    _persistent_catalog(monkeypatch)
+    monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
+
+    def persistent_start(registry):
+        ctx = registry._ctx
+        words = "Run this one in Persistent mode."
+        ctx._owner_directives = [{"source": "initial_user", "content": words, "msg_id": "original-words"}]
+        return json.loads(subagent_runtime.exact_start(ctx, "Summarize the layout.", {
+            "snapshot": _transport_snapshot(DelegationRoute("some-route", "weak-model"), "readonly"),
+            "persistent": words,
+        }).text)
+
+    registry, engine, run, token, job, decision = _start_under_a_held_decision(tmp_path, monkeypatch, start=persistent_start)
+    decision.__exit__()
+    expected = c.invocation_record(tmp_path, token)["persistent"]
+    assert (expected["origin"], expected["basis"]["source"]) == ("owner_words", "initial_user")
+    assert c._CUSTODY[run].request_event["persistent"] == expected
+    assert not c._CUSTODY[run].request_event.get("request"), "the memo needs no original prompt or request body"
+    # Only the job name binds. The run's process-local handle must still deliver its own compact evidence.
+    _stale_read(engine, job)
+    _sweep(tmp_path, engine)
+    waited = json.loads(registry.execute_result("delegate_wait", {"run_id": run}).text)
+    assert waited["persistent"] == {**expected, "receipt": "missing", "observed": None, "observed_source": None}
+    assert {row["run_id"] for row in _rows(tmp_path, c.STARTED, token)} == {job} and len(engine.creates) == 1
+
+
 @pytest.mark.parametrize("handle_first", [False, True])
 def test_a_wait_beside_a_running_process_local_handle_still_delivers_a_ready_durable_terminal(tmp_path, monkeypatch,
                                                                                               handle_first):
@@ -582,6 +866,46 @@ def test_process_local_money_waits_wherever_its_invocation_could_still_be_bound(
         assert money == {"settled": False, "ledger_recorded": False, "retried": False,
                          "deferred": "custody_publication_unconfirmed"}
         assert _rows(tmp_path, c.LEDGER_RECORDED) == [] and c._CUSTODY["run-x"] is entry and not entry.settled
+
+
+@pytest.mark.parametrize("fault", ["foreign_store", "custody_reread"])
+def test_retry_keeps_its_recorded_claim_acceptance_when_later_proof_is_unavailable(tmp_path, monkeypatch, fault):
+    from ouroboros import delegate_engine_claims as claims, execution_domain
+    from ouroboros.delegate_invocation import RECEIPT
+    from ouroboros.delegate_resume import UNREADABLE
+    from tests.test_delegate_engine_claims import ClaimEngine, _tool
+
+    registry, engine = _tool(tmp_path, monkeypatch)
+    engine.create_result, engine.settle_result = "not_received", (503, {})
+    token = _start(registry)["pending_invocation_id"]
+    initial = c.invocation_record(tmp_path, token)
+    engine.settle_result = (200, {"status": "accepted_unretained", "acceptedAs": {"kind": "job", "id": "job-original"}})
+    _sweep(tmp_path, engine, live={initial["task_id"]})
+    recorded = c.invocation_record(tmp_path, token)
+    assert recorded[RECEIPT]["accepted_as"]["id"] == "job-original" and recorded["state"] == "pending"
+    settles = list(engine.settle_requests)
+    other = None
+    if fault == "foreign_store":
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        other = ClaimEngine(foreign, store="store-other")
+        monkeypatch.setattr(execution_domain, "start_engine", lambda *_a, **_kw: ({}, other.gateway()))
+        reason = "engine_claim_store_mismatch"
+    else:
+        def failed_reread(*_a, **_kw):
+            raise OSError("the claim reread failed after validation")
+
+        monkeypatch.setattr(claims, "_read", failed_reread)
+        reason = UNREADABLE
+
+    answer = _start(registry, retry_of=token)
+    assert (answer["reason"], answer["pending_invocation_id"]) == (reason, token)
+    assert answer["claim_resolution"] == claims.resolution(recorded[RECEIPT])
+    assert answer["lookup"]["claim_resolution"] == answer["claim_resolution"]
+    assert c.invocation_record(tmp_path, token) == recorded
+    assert not _held(tmp_path, token) and len(engine.creates) == 1 and engine.settle_requests == settles
+    if other is not None:
+        assert not other.creates and not other.settle_requests and not other.lookups
 
 
 @pytest.mark.parametrize("consumer", ["retry", "sweep"])
@@ -861,6 +1185,31 @@ def test_every_answer_short_of_a_binding_keeps_the_start_pending_unknown_and_uns
     assert c.invocation_record(tmp_path, token)["state"] == "pending"
 
 
+@pytest.mark.parametrize("gap", [SCRATCH_UNAVAILABLE, ""])
+@pytest.mark.parametrize("refusal", ["store", "route"])
+def test_a_retry_refused_before_its_replay_repeats_the_gap_its_pending_start_recorded(tmp_path, monkeypatch, refusal, gap):
+    """A refused retry leaves the original start pending and its outcome unknown, so it repeats the bare code of the
+    preparation that failed for that start, as its request record kept it (none when none failed): refused by the
+    store rule, which no read proved, or by the route check, which runs before it. Nothing is sent either way."""
+    from ouroboros import subagents
+    from ouroboros.tools import delegate
+
+    with monkeypatch.context() as first:  # the first start records what a failed scratch leaves beside its request
+        if gap:
+            first.setattr(delegate, "recorded_beside", lambda _row: {"service_gap": gap})
+        registry, engine, token = _lost_start(tmp_path, monkeypatch)
+    assert c.invocation_record(tmp_path, token).get("service_gap", "") == gap
+    engine.answer = (503, {"code": "daemon_busy", "message": "busy"})  # no read binds it or proves its store
+    if refusal == "route":
+        monkeypatch.setattr(subagents, "route_health", lambda *_a, **_k: ("route_disabled", ""))
+    refused = _start(registry, retry_of=token)
+    assert (refused["reason"] == "invocation_store_unproven") is (refusal == "store"), refused
+    assert refused["pending_invocation_id"] == token and refused["retry_hint"], refused
+    assert refused.get("service_gap", "") == gap and "definitely_unrun" not in refused, refused
+    assert len(engine.creates) == 1, "a refusal sends nothing"
+    assert c.invocation_record(tmp_path, token)["state"] == "pending"
+
+
 @pytest.mark.parametrize("answer", ["not_found", "continuation_predecessor_not_retained", "request_conflict"])
 def test_a_typed_read_refusal_never_falls_through_to_a_replay_its_proven_store_would_allow(tmp_path, monkeypatch, answer):
     """An orphaned continuation start whose admitting store is proven (it names the store its predecessor ran in,
@@ -1037,7 +1386,7 @@ def _review_seat(tmp_path, *, operation_id="", generation_end_at="", restore=Non
 
     write_task_result(tmp_path, "t-root", "running", root_task_id="t-root")
     request = {"prompt": "review this", "instructions": "review", "authPreference": "subscription", "mode": "ask",
-               "access": "readonly", "scope": {"kind": "project", "root": "/tmp/fake-repo"},
+               "access": "readonly", "scope": {"kind": "project", "root": restore["root"] if restore else "/tmp/fake-repo"},
                "harnesses": ["fake-review"], "primaryHarness": "fake-review", "maxSeconds": 30, "model": "fake-small"}
     assert c.record_start_requested(
         tmp_path, run_id="", task_id="t-b", idempotency_key="k-seat", invocation_id="inv-seat", max_seconds=30,
@@ -1049,25 +1398,37 @@ def _review_seat(tmp_path, *, operation_id="", generation_end_at="", restore=Non
         **({"review_subject_restore": restore} if restore else {}))
 
 
-def _review_lookup(monkeypatch, gateway_class, *, supported=True):
+def _review_lookup(monkeypatch, gateway_class, *, supported=True, serving_store="store-a"):
     reads = []
 
     def lookup_run(self, request, *, idempotency_key):
         reads.append((idempotency_key, request))
         return {"status": "found", "storeId": "store-a",
                 "handle": {"jobId": "job-seat", "runId": "run-1", "state": "succeeded"}}
+    # Lookup's reply identifies the accepting store; the gateway's handshake independently identifies the serving one.
+    monkeypatch.setattr(gateway_class, "store_identity", serving_store, raising=False)
     monkeypatch.setattr(gateway_class, "operations", lambda self: LOOKUPS if supported else [], raising=False)
     monkeypatch.setattr(gateway_class, "lookup_run", lookup_run, raising=False)
     return reads
 
 
-def test_a_review_seat_rejoins_its_accepted_start_with_no_second_post(tmp_path, monkeypatch, fake_route):
+@pytest.mark.parametrize("serving_store", ["store-a", "store-b"])
+def test_a_review_seat_rejoins_its_accepted_start_with_no_second_post(tmp_path, monkeypatch, fake_route, serving_store):
+    from ouroboros.review_execution import ReviewPollUnavailable
     from tests._review_session_route_shared import _run_session_directly, _terminal_detail
 
     _review_seat(tmp_path)
-    reads = _review_lookup(monkeypatch, fake_route)
+    reads = _review_lookup(monkeypatch, fake_route, serving_store=serving_store)
     fake_route.detail = _terminal_detail('{"findings": []}', conformance="passed")
     state = {"pending_invocation_id": "inv-seat"}
+    if serving_store != "store-a":
+        with pytest.raises(ReviewPollUnavailable) as unavailable:
+            _run_session_directly(tmp_path, retry_state=state)
+        assert unavailable.value.delegated_run_id == "run-1"
+        assert [key for key, _ in reads] == ["inv-seat"] and state["pending_invocation_id"] == "inv-seat"
+        assert not any(gateway.run_gets or gateway.start_requests or gateway.cancels for gateway in fake_route.instances)
+        assert not _rows(tmp_path, c.SETTLED, run_id="run-1")
+        return
     facts = _run_session_directly(tmp_path, retry_state=state)
     assert facts["run_id"] == "run-1" and facts["idempotent_recovery"] is True and '"findings"' in facts["text"]
     assert [key for key, _ in reads] == ["inv-seat"]
@@ -1108,8 +1469,7 @@ def test_a_review_seat_whose_read_is_refused_sends_nothing_where_its_store_permi
 def test_an_accepted_continuation_is_collected_after_its_window_closed_and_its_checkout_went(
         tmp_path, monkeypatch, fake_route, supported):
     """An explicit continuation's recorded start, its generation window over and its released checkout
-    gone: both bound only a new POST. Read first, its accepted run is collected; without the read the
-    start is refused before any POST, exactly as before."""
+    gone. Lookup collects an accepted run. Without it the closed window bars a new POST before restore."""
     from ouroboros.review_continuation import PREFIX
     from ouroboros.review_execution import ReviewRouteUnavailable
     from tests._review_session_route_shared import _run_session_directly, _terminal_detail
@@ -1124,14 +1484,17 @@ def test_an_accepted_continuation_is_collected_after_its_window_closed_and_its_c
     fake_route.detail = _terminal_detail('{"findings": []}', conformance="passed")
     state = {"pending_invocation_id": "inv-seat"}
     if supported:
-        facts = _run_session_directly(tmp_path, retry_state=state, operation_id=operation)
+        facts = _run_session_directly(tmp_path, root=str(gone), retry_state=state, operation_id=operation)
         assert facts["run_id"] == "run-1" and facts["late_success_accepted"] is True
-        assert not gone.exists(), "a known run needs no checkout put back"
+        assert [key for key, _ in reads] == ["inv-seat"]
     else:
         with pytest.raises(ReviewRouteUnavailable) as refused:
-            _run_session_directly(tmp_path, retry_state=state, operation_id=operation)
-        assert refused.value.code == "review_subject_unavailable"
+            _run_session_directly(tmp_path, root=str(gone), retry_state=state, operation_id=operation)
+        assert refused.value.code == "continuation_window_ended"
+        assert state["pending_invocation_id"] == "inv-seat"
+        assert not any(row.get("definite") for row in _rows(tmp_path, c.START_FAILED, "inv-seat"))
         assert reads == [] and c.invocation_record(tmp_path, "inv-seat")["state"] == "pending"
+    assert not gone.exists(), "neither a known run nor an expired send needs the checkout restored"
     assert [request for gateway in fake_route.instances for request in gateway.start_requests] == []
 
 

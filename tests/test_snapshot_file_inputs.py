@@ -26,7 +26,7 @@ def target_tree(tmp_path, geometry="ordinary"):
     root = tmp_path / "target"
     root.mkdir()
     git(root, "init")
-    (root / "code.txt").write_text("committed\n", encoding="utf-8")
+    (root / "code.txt").write_bytes(b"committed\n")
     git(root, "add", "code.txt")
     if geometry != "unborn":
         git(root, "-c", "user.name=Fixture", "-c", "user.email=f@invalid", "commit", "-m", "base")
@@ -34,9 +34,9 @@ def target_tree(tmp_path, geometry="ordinary"):
         linked = tmp_path / "linked"
         git(root, "worktree", "add", "--detach", str(linked))
         root = linked
-    (root / "code.txt").write_text("staged\n", encoding="utf-8")
+    (root / "code.txt").write_bytes(b"staged\n")
     git(root, "add", "code.txt")
-    (root / "code.txt").write_text("unstaged\n", encoding="utf-8")
+    (root / "code.txt").write_bytes(b"unstaged\n")
     return root
 
 
@@ -61,6 +61,24 @@ def capture(tmp_path, handle):
     changed = git(handle.path, "diff-tree", "-r", "--no-renames", "--name-only", handle.baseline_sha,
                   result["result_sha"]).stdout.decode().split()
     return result, patch, changed
+
+
+def test_whole_snapshot_reads_diff_files_once_without_literal_path_batches(tmp_path, monkeypatch):
+    from ouroboros import git_observation, subagent_worktrees
+
+    target = target_tree(tmp_path)
+    runs, original = [], subagent_worktrees._git_env
+
+    def observe(root, *args, **kwargs):
+        if args[0] == "diff-files":
+            runs.append(args)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(subagent_worktrees, "_git_env", observe)
+    monkeypatch.setattr(git_observation, "_pathspec_batches", lambda *_: pytest.fail("whole snapshot batched paths"))
+    handle = snapshot(tmp_path, target)
+    assert (Path(handle.path) / "code.txt").read_bytes() == b"unstaged\n"
+    assert runs == [("diff-files", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=all", "-z", "--")]
 
 
 @pytest.mark.parametrize(("operation", "geometry"), [

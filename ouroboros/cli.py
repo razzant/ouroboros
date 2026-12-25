@@ -57,6 +57,8 @@ def _read_http_error(exc: urllib.error.HTTPError, base_url: str) -> str:
 
 
 class OuroborosHTTPClient:
+    started_here = False
+
     def __init__(self, base_url: str = "", timeout: float = 30.0):
         self.base_url = (base_url or _default_base_url()).rstrip("/")
         self.timeout = timeout
@@ -160,6 +162,24 @@ class OuroborosHTTPClient:
                 f"stream from Ouroboros server at {self.base_url} broke off: {exc or type(exc).__name__}") from exc
 
 
+def _interactive_command(args: argparse.Namespace) -> int:
+    from ouroboros.cli_rooms import endpoint, named_url, safe_text
+
+    if not _terminal_available():
+        raise CLIError("interactive mode needs a terminal; scripts use the one-shot commands (ouroboros --help)")
+    try:
+        if url := named_url(args):
+            endpoint(url)
+    except ValueError as exc:
+        raise CLIError(safe_text(exc)) from None
+    from ouroboros.cli_interactive import run
+
+    try:
+        return run(args)
+    except KeyboardInterrupt:
+        return 130
+
+
 def _server_command(args: argparse.Namespace) -> int:
     old_argv = sys.argv[:]
     reexec_argv: list[str] = []
@@ -260,6 +280,13 @@ def _effort_field(args: argparse.Namespace) -> Dict[str, str]:
         raise CLIError(f"--reasoning-effort: {exc}")
 
 
+def _source_run_path(value: str) -> str:
+    from ouroboros.launch_roots import bind_caller_path
+
+    # Like task admission, trim outer whitespace; don't collapse symlink-sensitive components.
+    return str(bind_caller_path(pathlib.Path(value.strip()).expanduser())) if value.strip() else value
+
+
 def _run_command(args: argparse.Namespace) -> int:
     prompt = _resolve_prompt(args)
     if not prompt:
@@ -281,14 +308,31 @@ def _run_command(args: argparse.Namespace) -> int:
             raise CLIError("--task-metadata-json must be a JSON object")
         user_metadata = parsed_metadata
     client = _client(args, start=args.start)
-    attachments = [{"path": str(pathlib.Path(p).expanduser())} for p in args.attach]
+    attachments = [{"path": p} for p in args.attach]
+    workspace = args.workspace or ""
+    task_client = client
+    if (workspace or attachments) and os.environ.get("OUROBOROS_PACKAGED_CLI") != "1":
+        from ouroboros.cli_rooms import local_owner_client
+
+        # Bind and send on the same checked transport. A health answer, launch handle or port hint
+        # alone cannot authorize adding the caller's absolute paths to the request.
+        if local := local_owner_client(client.base_url, allow_localhost=True):
+            task_client = local
+            if client.base_url != local.base_url:
+                client = OuroborosHTTPClient(local.base_url)
+            workspace = _source_run_path(workspace)
+            attachments = [{"path": _source_run_path(item["path"])} for item in attachments]
+        elif getattr(client, "started_here", False) and any(
+                value.strip() and not pathlib.Path(value.strip()).is_absolute() for value in (workspace, *args.attach)):
+            raise CLIError("Could not verify the newly started server for caller-relative paths. Use absolute "
+                           "paths for --workspace and --attach; no task was sent.")
     disabled_tools = []
     for raw in args.disable_tools or []:
         disabled_tools.extend(part.strip() for part in str(raw or "").split(",") if part.strip())
     body = {
         "description": prompt,
         "title": getattr(args, "title", "") or "",
-        "workspace_root": args.workspace or "",
+        "workspace_root": workspace,
         "workspace_mode": "external" if args.workspace else "",
         "project_id": getattr(args, "project_id", "") or "",
         "memory_mode": args.memory_mode or ("forked" if args.workspace else "shared"),
@@ -306,7 +350,7 @@ def _run_command(args: argparse.Namespace) -> int:
         body["timeout_sec"] = float(args.timeout or 0)
     if execution_timeout > 0:
         body["execution_timeout_sec"] = execution_timeout
-    created = client.request("POST", "/api/tasks", body)
+    created = task_client.request("POST", "/api/tasks", body)
     task_id = str(created.get("task_id") or "")
     if not task_id:
         raise CLIError(f"task creation did not return task_id: {created}")
@@ -378,29 +422,42 @@ def _tasks_watch_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _note_flags(tokens: List[str]) -> tuple[List[str], List[str]]:
-    """Pull exact ``--from-agent`` flags out of the words before ``--``.
+# A note's flags and the request field each one fills (``origin.<key>`` fills the note's return address;
+# ``--text-file`` the text itself, from a UTF-8 file or stdin, so no shell or ``cmd.exe`` parses its words).
+# ``--workspace-hex`` is ``--workspace`` as the hex of its UTF-8 (an absolute folder in words every shell, ``cmd.exe``
+# included, reads alike); ``--installation`` (or ``-hex``) names no field: it is the data folder of the one Ouroboros
+# that must receive the note (``_note_destination``).
+NOTE_FLAGS = {"--from-agent": "label", "--project": "project_id", "--workspace": "workspace_path",
+              "--idempotency-key": "idempotency_key", "--origin-program": "origin.program",
+              "--origin-session": "origin.session_id", "--correlation-id": "origin.correlation_id",
+              "--origin-hop": "origin.hop", "--text-file": "text_file", "--workspace-hex": "workspace_hex",
+              "--installation": "installation", "--installation-hex": "installation_hex"}
+
+
+def _note_flags(tokens: List[str]) -> tuple[Dict[str, List[str]], List[str]]:
+    """Pull exact note flags (``NOTE_FLAGS``) out of the words before ``--``.
 
     ``argparse.REMAINDER`` keeps a flag placed after the text as a word; parsing it here means an
     option-order mistake names the agent instead of becoming the owner's words. The separator
     and words after it never enter this scan.
     """
-    labels: List[str] = []
+    found: Dict[str, List[str]] = {}
     rest: List[str] = []
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if token == "--from-agent":
+        flag = token.split("=", 1)[0]
+        if flag in NOTE_FLAGS and "=" in token:
+            found.setdefault(flag, []).append(token.split("=", 1)[1])
+        elif token in NOTE_FLAGS:
             index += 1
-            if index >= len(tokens) or tokens[index] == "--from-agent" or tokens[index].startswith("--from-agent="):
-                raise CLIError("--from-agent needs a label (flags go before the text, then --)")
-            labels.append(tokens[index])
-        elif token.startswith("--from-agent="):
-            labels.append(token.split("=", 1)[1])
+            if index >= len(tokens) or tokens[index].split("=", 1)[0] in NOTE_FLAGS:
+                raise CLIError(f"{token} needs a value (flags go before the text, then --)")
+            found.setdefault(token, []).append(tokens[index])
         else:
             rest.append(token)
         index += 1
-    return labels, rest
+    return found, rest
 
 
 def _chat_send_command(args: argparse.Namespace) -> int:
@@ -410,11 +467,16 @@ def _chat_send_command(args: argparse.Namespace) -> int:
         head, tail = words[:split], words[split + 1:]
     else:
         head, tail = words, []
-    labels, head = _note_flags(head)
-    labels = (args.from_agent or []) + labels
-    if len(labels) > 1:
-        raise CLIError("--from-agent given twice; name the agent once, before the text")
+    flags, head = _note_flags(head)
+    for flag, field in NOTE_FLAGS.items():
+        given = getattr(args, "from_agent" if field == "label" else field.replace(".", "_"), None) or []
+        flags[flag] = list(given) + flags.get(flag, [])
+    if any(len(values) > 1 for values in flags.values()):
+        raise CLIError("a note flag was given twice; give each once, before the text")
+    labels = flags.pop("--from-agent")
     if not labels:
+        if any(flags.values()):
+            raise CLIError(f"{', '.join(f for f, v in flags.items() if v)} need --from-agent; nothing was sent")
         # The owner's own words, exactly as the ordinary 7.x line sent them: a `--` the text already
         # contains is not a separator here and stays in it.
         text = " ".join(args.text).strip()
@@ -428,15 +490,115 @@ def _chat_send_command(args: argparse.Namespace) -> int:
     # An agent's note: literal text (each word's own whitespace kept, no strip), never retried as a
     # command, so a host that refuses it can never record it as the owner's words.
     text = " ".join(head + tail)
+    workspace = _one_path(flags, "--workspace", "--workspace-hex")
+    installation = _one_path(flags, "--installation", "--installation-hex")
+    files = flags.pop("--text-file")
+    if files:
+        if text:
+            raise CLIError("give the note's text after -- or with --text-file, not both; nothing was sent")
+        text = _note_text_file(files[0])
     if not text.strip():
         raise CLIError("chat send requires text")
-    data = _client(args).request("POST", "/api/command", {"text": text, "author": {"kind": "agent", "label": label}})
+    body: Dict[str, Any] = {"text": text, "author": {"kind": "agent", "label": label}}
+    if workspace:
+        body["workspace_path"] = os.path.abspath(_from_caller(*workspace))
+    elif not flags["--project"] and not flags["--correlation-id"] and (folder := _caller_folder()):
+        # A first note without a room goes where its agent works (its folder's open Project, else Main); a note that
+        # answers a letter (``--correlation-id``) keeps the room its recipe names, Main when it names none.
+        body["workspace_path"] = folder
+    for flag, values in flags.items():
+        if values:
+            field = NOTE_FLAGS[flag]
+            if field.startswith("origin."):
+                body.setdefault("origin", {})[field[len("origin."):]] = values[0]
+            else:
+                body[field] = values[0]
+    client = _note_destination(args, installation) if installation else _client(args)
+    data = client.request("POST", "/api/command", body)
     if not (isinstance(data, dict) and data.get("accepted") is True and data.get("row_address")
             and isinstance(data.get("author"), dict) and data["author"].get("kind") == "agent"):
         raise CLIError("this Ouroboros did not acknowledge the agent note (it may predate agent notes); "
                        "acceptance is unconfirmed and it was not resent as the owner's words")
     _print_json(data)
     return 0
+
+
+def _one_path(flags: Dict[str, List[str]], plain: str, encoded: str) -> Optional[tuple[str, str]]:
+    """``(path, flag)`` from a path flag or its UTF-8 hex twin (popped from ``flags``); an encoded one must be
+    absolute, since it exists for a caller that has no folder to be relative to."""
+    given, hexed = flags.pop(plain), flags.pop(encoded)
+    if given and hexed:
+        raise CLIError(f"give {plain} or {encoded}, not both; nothing was sent")
+    if given:
+        return given[0], plain
+    if not hexed:
+        return None
+    try:
+        path = bytes.fromhex(hexed[0]).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        raise CLIError(f"{encoded} is not the hex of a UTF-8 path; nothing was sent") from None
+    if not os.path.isabs(path):
+        raise CLIError(f"{encoded} must name an absolute path; nothing was sent")
+    return path, encoded
+
+
+def _note_destination(args: argparse.Namespace, named: tuple[str, str]) -> Any:
+    """The one Ouroboros whose data folder a note names: that folder's live ``main`` binding, reached the way
+    ``ouroboros link`` reaches its own server (``cli_local_http``: literal ``127.0.0.1``, no proxy, no redirect, on
+    Windows the connection accepted by the recorded process). The calling shell's defaults (``OUROBOROS_URL``, its
+    port file, its app root) never stand in, and ``--url`` is not combined with it, so a letter's return address
+    cannot reach another installation; with no such binding nothing is sent."""
+    from ouroboros import cli_local_http
+
+    if (getattr(args, "url", "") or "").strip():
+        raise CLIError(f"{named[1]} chooses its own server; give it or --url, not both; nothing was sent")
+    root = pathlib.Path(os.path.abspath(_from_caller(*named)))
+    try:
+        binding = cli_local_http.main_binding(root)
+        if binding.get("host") not in (cli_local_http.LOOPBACK, "0.0.0.0"):
+            raise ConnectionCLIError("the main server did not bind IPv4 loopback")
+        return cli_local_http.LocalOwnerClient(binding)
+    except ConnectionCLIError as exc:
+        raise CLIError(f"the Ouroboros of {root} is not reachable ({exc}); nothing was sent") from None
+
+
+def _from_caller(value: str, flag: str) -> str:
+    """A note's path as the shell that typed it meant it. The packaged command runs this CLI inside the managed
+    repository and hands over the calling folder. Refuse anything that still needs an unknown folder or drive."""
+    if os.environ.get("OUROBOROS_PACKAGED_CLI") != "1":
+        return value
+
+    caller = _caller_folder()
+    path = os.path.join(caller, value)
+    if not pathlib.Path(path).is_absolute():
+        why = ("this app's command did not say which folder it was called from (an older app does not)"
+               if not caller else "the calling folder does not resolve this path")
+        raise CLIError(f"{flag} {value!r}: {why}; give an absolute path; nothing was sent")
+    return path
+
+
+def _caller_folder() -> str:
+    """The folder the command was called from, ``""`` when that is not known: the packaged command's inner CLI runs in
+    the managed repository and knows the caller's folder only when its outer command said it (``_from_caller``)."""
+    if os.environ.get("OUROBOROS_PACKAGED_CLI") == "1":
+        from ouroboros.packaged_cli import CALLER_DIR_ENV
+
+        caller = os.environ.get(CALLER_DIR_ENV, "")
+        return caller if pathlib.Path(caller).is_absolute() else ""
+    try:
+        return os.getcwd()
+    except OSError:  # a folder removed under the shell
+        return ""
+
+
+def _note_text_file(path: str) -> str:
+    """A note's words from a UTF-8 file (``-``: stdin) exactly as written, a leading byte-order mark dropped."""
+    try:
+        data = sys.stdin.buffer.read() if path == "-" else pathlib.Path(
+            _from_caller(os.path.expanduser(path), "--text-file")).read_bytes()
+        return data.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CLIError(f"--text-file {path!r} is not readable UTF-8 text ({exc}); nothing was sent") from None
 
 
 def _chat_history_command(args: argparse.Namespace) -> int:
@@ -696,6 +858,12 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", action="store_true")
     status.set_defaults(func=_status_command)
 
+    interactive = subparsers.add_parser("interactive", allow_abbrev=False,
+                                        help="talk with Ouroboros in this terminal (also bare on a terminal)")
+    interactive.add_argument("--start", action="store_true",
+                             help="start the local Ouroboros when none answers (the app opens its window)")
+    interactive.set_defaults(func=_interactive_command)
+
     run = subparsers.add_parser("run", help="run a managed headless task")
     run.add_argument("--start", action="store_true", help="start a local server if attach fails")
     run.add_argument("--workspace", default="", help="external workspace root")
@@ -755,6 +923,8 @@ def build_parser() -> argparse.ArgumentParser:
     chat_send.add_argument(
         "--from-agent", action="append", metavar="LABEL",
         help="leave the text as a note from this agent (not your own words); flags go before the text, then --")
+    for flag, field in list(NOTE_FLAGS.items())[1:]:  # with --from-agent only: a room, a key, a return address
+        chat_send.add_argument(flag, dest=field.replace(".", "_"), action="append", metavar=field.split(".")[-1].upper())
     chat_send.add_argument("text", nargs=argparse.REMAINDER)
     chat_send.set_defaults(func=_chat_send_command)
     chat_history = chat_sub.add_parser("history")
@@ -924,7 +1094,7 @@ def _add_mcp_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPClient:
     client = OuroborosHTTPClient(getattr(args, "url", "") or "")
-    own = None  # --start with no URL named: only this data root's main server will do
+    own = None
     if start and not (getattr(args, "url", "") or os.environ.get("OUROBOROS_URL", "").strip()):
         from ouroboros.launch_roots import data_dir
         from ouroboros.server_process import serves_data_root
@@ -933,7 +1103,8 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
     answered = False
     try:
         client.request("GET", "/api/health")
-        if own is None or serves_data_root(client.base_url, own):
+        own_server = own is not None and serves_data_root(client.base_url, own)
+        if not start or own is None or own_server:
             return client
         answered = True
     except ConnectionCLIError:
@@ -947,7 +1118,9 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
     if answered:
         print(f"the Ouroboros answering at {client.base_url} is not the one for {own}; starting its own "
               "server (pass --url to use the one answering)", file=sys.stderr, flush=True)
-    return _wait_for_dialogue(client, proc, data_dir=own)
+    client = _wait_for_dialogue(client, proc, data_dir=own)
+    client.started_here = True
+    return client
 
 
 def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> OuroborosHTTPClient:
@@ -981,7 +1154,8 @@ def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> O
                   "or see the failed boot step in /api/health", file=sys.stderr, flush=True)
             return client
         if boot.get("phase") == "failed":
-            raise CLIError(f"server start failed at {client.base_url}: {boot.get('error') or 'unknown'}")
+            error = boot.get("error") or "unknown"
+            raise CLIError(f"server start failed at {client.base_url}: {error}")
         phase = str(boot.get("phase") or "")
         if phase != last_phase:
             print(f"server boot: {phase}", file=sys.stderr, flush=True)
@@ -990,8 +1164,8 @@ def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> O
     raise CLIError(f"server exited with code {proc.returncode} before it became ready at {client.base_url}")
 
 
-def _default_base_url() -> str:
-    env_url = os.environ.get("OUROBOROS_URL", "").strip()
+def _default_base_url(*, installation: bool = False) -> str:
+    env_url = "" if installation else os.environ.get("OUROBOROS_URL", "").strip()
     if env_url:
         return env_url
     port = DEFAULT_PORT
@@ -999,7 +1173,7 @@ def _default_base_url() -> str:
         from ouroboros.config import resolve_port_file
 
         explicit = any(os.environ.get(k, "").strip() for k in ("OUROBOROS_PORT_FILE", "OUROBOROS_DATA_DIR", "OUROBOROS_APP_ROOT"))
-        client_port = "" if explicit else os.environ.get("OUROBOROS_CLIENT_PORT_FILE", "").strip()
+        client_port = "" if explicit or installation else os.environ.get("OUROBOROS_CLIENT_PORT_FILE", "").strip()
         port_path = pathlib.Path(client_port) if client_port else resolve_port_file()
         port_text = port_path.read_text(encoding="utf-8").strip()
         if port_text:
@@ -1012,7 +1186,8 @@ def _default_base_url() -> str:
 def _start_local_server(base_url: str) -> subprocess.Popen:
     if os.environ.get("OUROBOROS_PACKAGED_CLI") == "1":
         raise CLIError("packaged CLI must launch the desktop app for --start, not source server.py")
-    from ouroboros.launch_roots import AmbiguousDataRoot, direct_data_dir
+    from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, AmbiguousDataRoot, bind_caller_path, direct_data_dir
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
 
     try:  # the server's own refusal would be lost with its discarded output
         direct_data_dir()
@@ -1021,11 +1196,22 @@ def _start_local_server(base_url: str) -> subprocess.Popen:
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or DEFAULT_HOST
     port = int(parsed.port or DEFAULT_PORT)
+    # The caller's project is not an import root for this installation. Resolve its explicit path overrides
+    # before changing cwd; unselected roots still derive in the server's ordinary launch entry.
+    source = pathlib.Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(source)}
+    for key in TUPLE_KEYS:
+        if key in env and (key != "OUROBOROS_PORT_FILE" or env[key].strip()):
+            value = env[key].strip() if key == "OUROBOROS_PORT_FILE" else env[key]
+            env[key] = str(bind_caller_path(pathlib.Path(value)))
+    for key in WORK_ROOT_KEYS:
+        if (value := env.get(key, "").strip()) and not value.startswith("~"):
+            env[key] = str(bind_caller_path(pathlib.Path(value)))
     cmd = [sys.executable, "-m", "ouroboros.cli", "server", "--host", host, "--port", str(port)]
-    from ouroboros.platform_layer import subprocess_new_group_kwargs
-
     return subprocess.Popen(
         cmd,
+        cwd=source,
+        env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         **subprocess_new_group_kwargs(),
@@ -1370,14 +1556,20 @@ def _print_json(data: Any) -> None:
     print(json_dumps_utf8(data, ensure_ascii=False, indent=2))
 
 
+def _terminal_available() -> bool:
+    return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
-    if not hasattr(args, "func"):
+    command = getattr(args, "func", _interactive_command if not argv and _terminal_available() else None)
+    if command is None:
         parser.print_help()
         return 0
     try:
-        return int(args.func(args))
+        return int(command(args))
     except PatchCLIError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -1390,4 +1582,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # ``python -m ouroboros.cli`` (as the app's command runs it) makes this file ``__main__``, a second copy of each
+    # class here; the canonical module's ``main`` catches what its helpers raise (``cli_local_http``, ``cli_peer``).
+    from ouroboros.cli import main as canonical_main
+
+    sys.exit(canonical_main())

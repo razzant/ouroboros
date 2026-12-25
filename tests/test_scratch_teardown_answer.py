@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -433,6 +436,339 @@ def test_a_released_new_gate_removes_its_workspace_and_verified_outside_containe
     assert json.loads((run["path"] / "result.json").read_text())["cleanup"] == "released"
 
 
+@pytest.mark.parametrize("held", [True, False], ids=["release-holds", "absence-unconfirmed"])
+def test_gate_cannot_remove_container_on_unconfirmed_workspace_absence(tmp_path, monkeypatch, held):
+    run, ctx, root, record = _file_gate(tmp_path, monkeypatch)
+    worktree, container = root / "repo", root.parent
+    source = tmp_path / "source"
+    source.mkdir()
+    repo = _make_repo(source, {"payload": "gate bytes"})
+    subprocess.run(["git", "worktree", "add", "--detach", str(worktree), "HEAD"],
+                   cwd=repo, check=True, capture_output=True)
+    run["cleanup"] = (repo, root, worktree, True, UNCONFIRMED if held else "")
+    owner = container / test_environment.PREFLIGHT_OWNER_MARKER
+    owner.write_text(json.dumps({"pid": 123, "birth": "synthetic", "repo": str(repo), "materializing": False}),
+                     encoding="utf-8")
+    nonce = container / session_scratch.SCRATCH_MARKER
+    owner_facts, nonce_bytes = json.loads(owner.read_text()), nonce.read_bytes()
+    lstat, released, failed = os.lstat, False, False
+
+    def unreadable_once(path, *args, **kwargs):
+        nonlocal failed
+        if released and not failed and os.fspath(path) == os.fspath(root):
+            failed = True
+            raise OSError(errno.EIO, "workspace observation failed")
+        return lstat(path, *args, **kwargs)
+
+    def release(*args):
+        nonlocal released
+        answer = pr._release_hermetic_tree(*args)
+        released = True
+        return answer
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "lstat", unreadable_once)
+            test_evidence.finish_gate(run, None, "pre_commit", release, ctx=ctx)
+        assert json.loads(owner.read_text()) == {**owner_facts,
+            "task_keep": {"root": ctx.drive_root, "task_id": ctx.task_id}}
+        assert nonce.read_bytes() == nonce_bytes
+        assert session_scratch.recorded_scratch(record) == container
+        data = pathlib.Path(ctx.drive_root)
+        assert (data / "state" / "session_scratch" / ctx.task_id / f"{container.name}.json").is_file()
+        result = json.loads((run["path"] / "result.json").read_text())
+        assert result["cleanup"] == "retained"
+        assert _registered(repo, root) is held
+        if held:
+            assert UNCONFIRMED in result["retention_reason"]
+            assert (worktree / "payload").read_text() == "gate bytes"
+        else:
+            assert failed and not root.exists()
+            assert "workspace observation failed" in result["retention_reason"]
+    finally:
+        if held:
+            retire_synthetic_gate_hold(repo, root, UNCONFIRMED)
+        else:
+            retire_synthetic_retention(container, f"scratch release failed: {OSError(errno.EIO, 'workspace observation failed')}")
+
+
+@pytest.mark.parametrize("via", ["sweep", "trash", "finish"])
+def test_busy_preflight_payload_keeps_both_proofs_until_retry(tmp_path, monkeypatch, via):
+    from ouroboros import maintenance_jobs, task_custody
+    from ouroboros.workspace_preflight import release_finished_scratch
+    from tests._store_shared import seed_result
+
+    run, ctx, root, record = _file_gate(tmp_path, monkeypatch)
+    container, data = root.parent, pathlib.Path(ctx.drive_root)
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: container.parent)
+    monkeypatch.setattr(maintenance_jobs, "runner_alive", lambda _row: False)
+    source = tmp_path / "source"
+    source.mkdir()
+    repo = _make_repo(source, {"file": "synthetic"})
+    run["cleanup"] = (repo, *run["cleanup"][1:])
+    owner, nonce = container / test_environment.PREFLIGHT_OWNER_MARKER, container / session_scratch.SCRATCH_MARKER
+    owner.write_text(json.dumps({"pid": 123, "birth": "synthetic", "repo": str(repo), "materializing": False}),
+                     encoding="utf-8")
+    nonce_bytes = nonce.read_bytes()
+    busy = container / "payload"
+    busy.mkdir()
+    gone, kept = busy / "removed-before-error", busy / "still-busy"
+    gone.write_bytes(b"gone")
+    kept.write_bytes(b"keep until retry")
+
+    def finish(release):
+        test_evidence.finish_gate(run, None, "pre_commit", release, ctx=ctx)
+
+    def first_error(*_args):
+        raise OSError(errno.EBUSY, "workspace release interrupted after reap")
+
+    if via != "finish":
+        finish(first_error)
+        assert session_scratch.recorded_scratch(record) == container
+    proofs = owner.read_bytes(), nonce_bytes  # task ownership is bound only by a retained finish
+    if via == "trash":
+        seed_result(data, ctx.task_id, {"status": "completed"})
+        monkeypatch.setattr(session_scratch, "task_hold", lambda *_a: "")
+        assert release_finished_scratch(data, lambda _t: False)["released"]
+        assert [h["class"] for h in task_custody.remove_custody_trash(data)["holds"]] == ["producer_retained"]
+        (container / RETENTION_MARKER).unlink()  # remove only the synthetic retain note
+        [record] = (data / "state" / "custody_trash").rglob("scratch.json")
+
+    def sweep():
+        old = time.time() - 25 * 3600
+        os.utime(container, (old, old))  # after loss of a child, wait out the same age gate again
+        return test_evidence.sweep_abandoned_preflight_trees(repo, data_root=data)
+
+    rmtree = shutil.rmtree
+
+    def fail_mid_payload(path, *args, **kwargs):
+        assert pathlib.Path(path) != container, "whole-container rmtree can destroy both proofs before a busy child"
+        if pathlib.Path(path) == busy:
+            gone.unlink()
+            raise OSError(errno.EBUSY, "interrupted after deleting one payload file")
+        return rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(shutil, "rmtree", fail_mid_payload)
+        if via == "sweep":
+            assert sweep() == 0
+        elif via == "trash":
+            report = task_custody.remove_custody_trash(data)
+            assert report["removed"] == 0 and [h["class"] for h in report["holds"]] == ["removal_failed"]
+        else:
+            finish(pr._release_hermetic_tree)
+            outcome = json.loads((run["path"] / "result.json").read_text())
+            assert outcome["cleanup"] == "retained" and outcome["retention_reason"].startswith("scratch release failed:")
+            assert not root.exists(), "the fault was in the outer container, not the workspace"
+    assert not gone.exists() and kept.read_bytes() == b"keep until retry"
+    if via == "finish":
+        assert json.loads(owner.read_text()) == {**json.loads(proofs[0]),
+            "task_keep": {"root": ctx.drive_root, "task_id": ctx.task_id}}
+        assert nonce.read_bytes() == nonce_bytes
+    else:
+        assert (owner.read_bytes(), nonce.read_bytes()) == proofs
+    assert session_scratch.recorded_scratch(record) == container
+    if via == "trash":
+        assert task_custody.remove_custody_trash(data)["removed"] == 1
+    else:
+        assert (container / RETENTION_MARKER).is_file()
+        assert sweep() == 1
+    assert not container.exists()
+
+
+@pytest.mark.parametrize("case", ["before-add", "keep-after-add", "wrong-store", "taskless"])
+def test_unfinished_preflight_is_swept_only_with_its_opening_custody(tmp_path, monkeypatch, case):
+    from ouroboros import install_identity, maintenance_jobs, owner_keep
+    from ouroboros.session_scratch_removal import bind_preflight_task
+    from tests._store_shared import seed_result
+
+    parent, repo, data = (tmp_path / name for name in ("temp", "source", "data"))
+    for folder in (parent, repo, data):
+        folder.mkdir()
+    repo = _make_repo(repo, {"file": "git worktree bytes"})
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: parent)
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: parent)
+    monkeypatch.delenv("OUROBOROS_TEST_TEMP_ROOT", raising=False)
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_KEEP", raising=False)
+    ctx = None if case == "taskless" else SimpleNamespace(
+        task_id="gate-task", budget_drive_root=str(data), drive_root=str(tmp_path / "execution"))
+    run = {"path": tmp_path / "evidence"}
+    with install_identity.acting_as(data):
+        install_id = install_identity.initialize_install()["id"]
+        if ctx is not None:
+            seed_result(data, ctx.task_id, {"status": "completed"})
+        root = pr._open_preflight_root(run, repo, ctx)
+        container, worktree = root.parent, root / "repo"
+        owner = container / test_environment.PREFLIGHT_OWNER_MARKER
+        payload = root / "diagnostic"
+        payload.write_bytes(b"not yet finalized")
+        if case == "keep-after-add":
+            rc, stderr, unproven = pr._add_hermetic_worktree(repo, worktree)
+            # Git can report successful worktree preparation on stderr.
+            assert rc == 0, stderr
+            assert unproven == ""
+            assert _registered(repo, root)
+            assert (worktree / "file").read_bytes() == b"git worktree bytes"
+            stamp = owner.read_bytes()
+            assert json.loads(stamp)["materializing"] is False
+            assert json.loads(stamp)["task_keep"] == {
+                "root": str(data.resolve()), "task_id": ctx.task_id, "install_id": install_id}
+            bind_preflight_task(container, data, ctx.task_id)  # same binder the finisher uses
+            assert owner.read_bytes() == stamp
+
+        old = time.time() - 25 * 3600
+        os.utime(container, (old, old))
+        liveness = True
+        monkeypatch.setattr(maintenance_jobs, "runner_alive", lambda _row: liveness)
+        assert test_evidence.sweep_abandoned_preflight_trees(repo, data_root=data) == 0
+        liveness = None
+        assert test_evidence.sweep_abandoned_preflight_trees(repo, data_root=data) == 0
+        liveness = False
+        assert not run["path"].exists() and not (data / "state" / "session_scratch").exists()
+        if case == "keep-after-add":
+            assert owner_keep.set_owner_keep(data, ctx.task_id, keep=True, source={"basis": "test"})["status"] == "kept"
+            assert test_evidence.sweep_abandoned_preflight_trees(repo, data_root=data) == 0
+            assert _registered(repo, root) and payload.read_bytes() == b"not yet finalized"
+            assert owner.read_bytes() == stamp
+            assert owner_keep.set_owner_keep(data, ctx.task_id, keep=False, source={"basis": "test"})["status"] == "released"
+        elif case == "wrong-store":
+            foreign = tmp_path / "foreign"
+            foreign.mkdir()
+            with monkeypatch.context() as fault:
+                fault.setattr(owner_keep, "gate", lambda *_a, **_kw: pytest.fail("foreign store reached Keep gate"))
+                assert test_evidence.sweep_abandoned_preflight_trees(repo, data_root=foreign) == 0
+            assert not list(foreign.iterdir()) and payload.read_bytes() == b"not yet finalized"
+        elif case == "taskless":
+            monkeypatch.setattr(owner_keep, "gate", lambda *_a, **_kw: pytest.fail("taskless sweep read a task"))
+        assert test_evidence.sweep_abandoned_preflight_trees(repo, data_root=data) == 1
+        assert not container.exists() and not _registered(repo, root)
+
+
+@pytest.mark.parametrize('owner_kind', ['task-stamp', 'stamp-without-note', 'legacy-task-note',
+                                        'legacy-without-note', 'failed-handoff', 'failed-retirement', 'taskless'])
+def test_aged_failed_preflight_respects_keep_before_git_and_payload(tmp_path, monkeypatch, owner_kind):
+    from ouroboros import maintenance_jobs, owner_keep, workspace_preflight
+    from ouroboros.task_custody import _STAGING_DIR
+    from tests._store_shared import seed_result
+
+    run, ctx, root, record = _file_gate(tmp_path, monkeypatch)
+    container, data, worktree = root.parent, pathlib.Path(ctx.drive_root), root / 'repo'
+    monkeypatch.setattr(test_environment, 'session_scratch_parent', lambda: container.parent)
+    monkeypatch.setattr(maintenance_jobs, 'runner_alive', lambda _row: False)
+    source = tmp_path / 'source'
+    source.mkdir()
+    repo = _make_repo(source, {'file': 'git worktree contents'})
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(worktree), 'HEAD'],
+                   cwd=repo, check=True, capture_output=True)
+    run['cleanup'] = (repo, root, worktree, True, '')
+    owner = container / test_environment.PREFLIGHT_OWNER_MARKER
+    stamp = {'pid': 123, 'birth': 'synthetic', 'repo': str(repo), 'materializing': False}
+    if owner_kind == 'taskless':
+        stamp['task_keep'] = {'root': str(data.resolve()), 'task_id': None}
+    owner.write_text(json.dumps(stamp), encoding='utf-8')
+    payload = container / 'probe.log'
+    payload.write_bytes(b'unreleased diagnostics')
+
+    release_error = OSError(errno.EBUSY, 'failed release after the runner returned')
+
+    def failed_release(*_args):
+        raise release_error
+
+    with monkeypatch.context() as fault:
+        if owner_kind == 'failed-handoff':
+            write = test_evidence.write_record
+
+            def fail_scratch_record(path, value):
+                if pathlib.Path(path).resolve() == record.resolve():
+                    raise OSError(errno.EBUSY, 'could not publish scratch to the task drive')
+                return write(path, value)
+
+            fault.setattr(test_evidence, 'write_record', fail_scratch_record)
+        test_evidence.finish_gate(run, None, 'pre_commit', failed_release, ctx=None if owner_kind == 'taskless' else ctx)
+    assert json.loads((run['path'] / 'result.json').read_text())['cleanup'] == 'retained'
+    if owner_kind.startswith('legacy-'):  # the prior writer published the record without this stamp field
+        owner.write_text(json.dumps(stamp), encoding='utf-8')
+    note = data / 'state' / 'session_scratch' / ctx.task_id / f'{container.name}.json'
+    if owner_kind.endswith('without-note'):
+        note.unlink()  # reproduce loss of the best-effort index; the original record is still owned
+    if owner_kind in {'taskless', 'failed-handoff', 'stamp-without-note', 'legacy-without-note'}:
+        assert not note.exists()
+    now = time.time() - 25 * 3600
+    os.utime(container, (now, now))
+
+    def sweep():
+        return test_evidence.sweep_abandoned_preflight_trees(repo, data_root=data)
+
+    if owner_kind != 'taskless':
+        seed_result(data, ctx.task_id, {'status': 'completed'})
+        if owner_kind == 'failed-retirement':
+            with monkeypatch.context() as fault:
+                fault.setattr(session_scratch, 'task_hold', lambda *_a: '')
+                fault.setattr(workspace_preflight, '_publish_released', failed_release)
+                retirement = workspace_preflight.release_finished_scratch(data, lambda _t: False)
+            assert retirement['errors'] and not record.exists() and note.exists()
+            [staged] = (data / _STAGING_DIR).rglob('scratch.json')
+            assert session_scratch.recorded_scratch(staged) == container
+        if owner_kind == 'failed-handoff':
+            assert not record.exists()
+            assert json.loads(owner.read_text())['task_keep']['task_id'] == ctx.task_id
+        elif owner_kind != 'failed-retirement':
+            assert session_scratch.recorded_scratch(record) == container
+        kept = owner_keep.set_owner_keep(data, ctx.task_id, keep=True, source={'basis': 'test'})
+        assert kept['status'] == 'kept'
+        if owner_kind not in {'failed-handoff', 'failed-retirement'}:
+            assert str(container) in kept['retained']
+        proofs = owner.read_bytes(), (container / session_scratch.SCRATCH_MARKER).read_bytes()
+        assert sweep() == 0
+        assert _registered(repo, root) and (worktree / 'file').is_file() and payload.read_bytes() == b'unreleased diagnostics'
+        assert (owner.read_bytes(), (container / session_scratch.SCRATCH_MARKER).read_bytes()) == proofs
+        assert owner_keep.set_owner_keep(data, ctx.task_id, keep=False, source={'basis': 'test'})['status'] == 'released'
+        if owner_kind == 'legacy-without-note':
+            assert sweep() == 0  # even after release, missing evidence still does not prove a taskless origin
+            assert _registered(repo, root) and payload.read_bytes() == b'unreleased diagnostics'
+            assert retire_synthetic_retention(container, f'scratch release failed: {release_error}')
+            return
+    else:
+        assert not record.exists()
+        monkeypatch.setattr(owner_keep, 'is_kept', lambda *_a: pytest.fail('taskless sweep read a task'))
+    assert sweep() == 1 and not _registered(repo, root) and not container.exists()
+
+
+@pytest.mark.parametrize('mismatch', ['identity-free-root', 'taskless-root', 'install-id'])
+def test_preflight_sweep_does_not_take_custody_from_a_different_store(tmp_path, monkeypatch, mismatch):
+    from ouroboros import install_identity, maintenance_jobs, owner_keep
+
+    _run, ctx, root, _record = _file_gate(tmp_path, monkeypatch)
+    container, data = root.parent, pathlib.Path(ctx.drive_root).resolve()
+    other = tmp_path / 'other-data'
+    other.mkdir()
+    monkeypatch.setattr(test_environment, 'session_scratch_parent', lambda: container.parent)
+    monkeypatch.setattr(maintenance_jobs, 'runner_alive', lambda _row: False)
+    source = tmp_path / 'source'
+    source.mkdir()
+    repo = _make_repo(source, {'file': 'kept Git worktree bytes'})
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(root / 'repo'), 'HEAD'],
+                   cwd=repo, check=True, capture_output=True)
+    binding = {'root': str(other), 'task_id': None if mismatch == 'taskless-root' else ctx.task_id}
+    if mismatch == 'install-id':
+        with install_identity.acting_as(data):
+            old = install_identity.initialize_install()['id']
+        assert old and install_identity.recorded_id(data) == old
+        binding.update(root=str(data), install_id='older-installation-id')
+    owner = container / test_environment.PREFLIGHT_OWNER_MARKER
+    owner.write_text(json.dumps({'pid': 123, 'birth': 'synthetic', 'repo': str(repo),
+                                 'materializing': False, 'task_keep': binding}), encoding='utf-8')
+    preflight_marks = (owner, container / session_scratch.SCRATCH_MARKER)
+    original = tuple(mark.read_bytes() for mark in preflight_marks)
+    monkeypatch.setattr(owner_keep, 'gate', lambda *_a, **_kw: pytest.fail('unproven owner reached Keep gate'))
+    old = time.time() - 25 * 3600
+    os.utime(container, (old, old))
+    assert test_evidence.sweep_abandoned_preflight_trees(repo, data_root=data) == 0
+    assert _registered(repo, root) and (root / 'repo' / 'file').read_text() == 'kept Git worktree bytes'
+    assert tuple(mark.read_bytes() for mark in preflight_marks) == original
+    assert not list(other.iterdir())
+
+
 @pytest.mark.parametrize("fault", ["carrier-lost", "nonce-changed", "record-write"])
 def test_an_unknown_or_failed_new_gate_writer_never_invents_ownership_or_removes_the_retained_tree(
         tmp_path, monkeypatch, capsys, fault):
@@ -464,6 +800,51 @@ def test_an_unknown_or_failed_new_gate_writer_never_invents_ownership_or_removes
     assert retire_synthetic_retention(root, "synthetic hold", reason, "hermetic preflight: synthetic hold")
 
 
+@pytest.mark.parametrize("fault", ["unwritable", "unpublished"])
+@pytest.mark.parametrize("held", [False, True], ids=["removal-failed", "already-held"])
+def test_a_whole_root_keep_without_a_confirmed_marker_is_unconfirmed_and_gets_no_deletable_record(
+        tmp_path, monkeypatch, capsys, held, fault):
+    run, ctx, root, record = _file_gate(tmp_path, monkeypatch)
+    (tmp_path / "source").mkdir()
+    repo = _make_repo(tmp_path / "source", {"a.txt": "a\n"})
+    worktree = root / "repo"
+    worktree.rmdir()
+    git = ["git", "-C", str(repo), "worktree"]
+    subprocess.run([*git, "add", "-q", "--detach", str(worktree), "HEAD"], check=True, capture_output=True)
+    subprocess.run([*git, "lock", "--reason", "operator hold", str(worktree)], check=True, capture_output=True)
+    (root / "payload").write_bytes(b"KEPT")
+    hold = "synthetic lane never proven gone" if held else ""
+    run.update(execution="executed", cleanup=(repo, root, worktree, True, hold))
+    marker = root / RETENTION_MARKER
+    if fault == "unwritable":
+        marker.mkdir()  # a real refusal to append, on any OS and uid
+    else:
+        def unreadable(_declaration):
+            raise PermissionError("synthetic unreadable declaration above the root")
+        monkeypatch.setattr(test_environment, "_declared_scratch", unreadable)
+    try:
+        test_evidence.finish_gate(run, "synthetic red", "pre_commit", pr._release_hermetic_tree, ctx=ctx)
+        result = json.loads((run["path"] / "result.json").read_text(encoding="utf-8"))
+        assert (result["verdict"], result["execution"], result["cleanup"]) == ("synthetic red", "executed", "unconfirmed")
+        reason = result["retention_reason"]
+        assert reason.startswith(hold if held else "git worktree removal failed: ")
+        assert held or "operator hold" in reason
+        assert reason.endswith("; retention marker not confirmed")
+        if fault == "unpublished":  # written, but never told to the enclosing layers
+            said = [hold, f"hermetic preflight: {hold}"] if held else [reason.removesuffix("; retention marker not confirmed")]
+            assert retire_synthetic_retention(root, *said)
+        assert result["kept"] == [] and not record.exists()
+        stderr = capsys.readouterr().err
+        assert f"PREFLIGHT_CLEANUP_UNCONFIRMED {root.parent}: {reason}" in stderr
+        assert "PREFLIGHT_RETAINED" not in stderr
+        assert (root / "payload").read_bytes() == b"KEPT" and (worktree / "a.txt").is_file()
+    finally:
+        if marker.is_dir():
+            marker.rmdir()
+        subprocess.run([*git, "unlock", str(worktree)], check=True, capture_output=True)
+        subprocess.run([*git, "remove", "--force", str(worktree)], check=True, capture_output=True)
+
+
 @pytest.mark.parametrize("mismatch", [False, True])
 def test_a_former_kept_gate_record_stays_v1_byte_for_byte_and_still_holds_a_device_mismatch(
         tmp_path, monkeypatch, mismatch):
@@ -477,7 +858,7 @@ def test_a_former_kept_gate_record_stays_v1_byte_for_byte_and_still_holds_a_devi
     record = data / "task_drives" / ctx.task_id / "session_scratch_owners" / root.name / "scratch.json"
     record.parent.mkdir(parents=True)
     seen = root.lstat()
-    row = {"schema_version": 1, "path": str(root), "identity": [seen.st_dev + mismatch, seen.st_ino],
+    row = {"schema_version": 1, "path": str(root), "identity": [seen.st_dev, seen.st_ino + mismatch],
            "kept": [{"path": str(root), "reasons": ["former facts"]}], "containment_tokens": ["old-token"]}
     test_evidence.write_record(record, row)  # the former writer's exact shape is the negative control
     before = record.read_bytes()

@@ -1,8 +1,8 @@
 # Written by scripts/promote_stable.py into main's promotion commit for this
 # Stable release, from its published proof. Do not edit by hand.
 cask "ouroboros" do
-  version "7.13.3"
-  sha256 "39737402c553915bb2cd25edd43ac29be0751f3f9adcb8f2b45920cbc330dde9"
+  version "7.14.8"
+  sha256 "429d3689f43e03f67cb274b0b1e300d548847382e5339d72f8962dc7a2e8febc"
 
   url "https://github.com/razzant/ouroboros/releases/download/v#{version}/Ouroboros-#{version}.dmg"
   name "Ouroboros"

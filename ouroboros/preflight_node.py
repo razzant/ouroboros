@@ -2,9 +2,11 @@
 
 A sibling of ``preflight_runner.run_hermetic_pytest`` (which sits at its
 module-size band ceiling, hence a separate module): once the candidate worktree
-is assembled, this lane runs the browser-module suite exactly as both CI jobs
-and ``web/package.json`` do, so client-side regressions stop sailing through a
-gate that previously executed no JavaScript at all.
+is assembled, this lane runs the browser-module tests as both CI jobs and
+``web/package.json`` do, so client-side regressions stop sailing through a
+gate that previously executed no JavaScript at all. A full run, like CI, runs
+every web test; a selected run executes the Node floor unless its change
+touches a Node input, then every web test (``test_selection.node_scope``).
 
 The lane keys on CONTENT, not configuration: it is active only when the
 candidate tree carries ``web/tests/*.test.js`` files, so the gate's synthetic
@@ -36,15 +38,18 @@ NODE_MIN_VERSION = (20, 11)
 
 # The web package boundary and its test glob. `web/package.json` runs
 # `node --test tests/*.test.js` FROM web/; the gate and both CI jobs (through
-# `scripts/run_tests.py --node`) run `candidate_node_tests` over these two
-# constants, so the gate, CI, and the package script cannot drift apart silently.
-# The lane globs in Python (sorted, cross-platform) instead of relying on a shell.
+# `scripts/run_tests.py --node`) list the suite with `candidate_node_tests` over
+# these two constants, and a selected run's floor is chosen from that list
+# (`test_selection.node_scope`), so the gate, CI, and the package script cannot
+# drift apart silently. The lane globs in Python (sorted, cross-platform)
+# instead of relying on a shell.
 WEB_DIR = "web"
 TESTS_GLOB = "tests/*.test.js"
 
 _REMEDIATION = (
-    "The hermetic gate runs the browser-module suite (web/tests/*.test.js) with "
-    "`node --test`, exactly as both CI jobs do. It takes the reviewed pinned Node "
+    "The hermetic gate runs the browser-module tests (web/tests/*.test.js) with "
+    "`node --test` as both CI jobs do: all of them on a full run, the Node floor "
+    "on a selected one that changes no Node input. It takes the reviewed pinned Node "
     "first (prepared by the app, or staged under node-standalone/ by "
     "`python scripts/download_node_standalone.py` from the repository root), else "
     "a `node` >= 20.11 on PATH, which it names. The gate does NOT skip the lane when "
@@ -100,6 +105,18 @@ def node_environment(env: dict, node: Optional[str] = None) -> dict:
     return projected
 
 
+def node_scope_error(result: Optional[dict], owed) -> str:
+    """Why the lane's ``result`` cannot stand for ``owed``, the web tests a bound workload names (``None``: no proof
+    to mint), or ``""``. Only the files its green run proved count (``ran``, its argv's), exactly those: a count or an
+    exit status alone could hide a floor run in place of the whole lane (#5253)."""
+    ran = (result or {}).get("ran") or []
+    if owed is None or sorted(ran) == sorted(owed):
+        return ""
+    return ("⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_NODE_SCOPE (hard block): the Node lane proved "
+            f"{len(ran)} web test file(s), not exactly the {len(owed)} this candidate's workload names; "
+            "no proof is minted")
+
+
 def _version_tuple(version: str) -> tuple:
     """Leading numeric components of a `--version` string, floor-comparable."""
     parts = []
@@ -118,12 +135,15 @@ def run_node_tests(
     temp_root: pathlib.Path,
     timeout: Optional[float],
     max_output: int,
+    files=None,
 ) -> Optional[dict]:
-    """Run the candidate's browser-module suite once, contained, or block typed.
+    """Run the candidate's browser-module tests (all, or ``files``) once, contained, or block typed.
 
-    Returns ``None`` while the lane is inactive (no ``web/tests/*.test.js`` in
+    ``files`` (web-relative) is a selected run's Node floor (``test_selection.node_scope``); ``None`` runs every
+    web test. Returns ``None`` while the lane is inactive (no ``web/tests/*.test.js`` in
     the candidate). Otherwise a small result dict whose ``error`` key carries
-    the bounded typed diagnosis — ``None`` on green. The caller runs this as
+    the bounded typed diagnosis — ``None`` on green, when ``ran`` lists the files
+    proved, for the caller to match to its workload. The caller runs this as
     the FIRST consumer of the shared preflight budget, before any pytest pass.
     ``reap_error`` is the container's reason when a process the lane spawned
     was not proven gone (empty otherwise): the caller then keeps the tree.
@@ -134,7 +154,7 @@ def run_node_tests(
     from ouroboros.preflight_inventory import note_lane_process
     from ouroboros.process_containment import ProcessContainer
 
-    files = candidate_node_tests(worktree)
+    files = candidate_node_tests(worktree) if files is None else list(files)
     if not files:
         return None
     result = {"files": len(files), "node": None, "returncode": None, "error": None, "reap_error": "", "execution": "not_run"}
@@ -241,9 +261,11 @@ def run_node_tests(
         result["error"] = pr._diagnosis(
             "⚠️ PRE_PUSH_TEST_ERROR: NODE_TESTS_FAILED (hard block): "
             f"node pass, exit {returncode}, {elapsed:.0f}s",
-            f"`node --test` over the candidate's {WEB_DIR}/tests suite failed "
+            f"`node --test` over {len(files)} {WEB_DIR}/tests file(s) of the candidate failed "
             f"under {node} (v{version}). Fix the failing browser-module test "
-            "named below; both CI jobs run this exact suite.",
+            "named below; both CI jobs run every web test, these included.",
             output, max_output,
         )
+    else:  # green and contained: the web tests it proved, as its argv named them
+        result["ran"] = list(files)
     return result

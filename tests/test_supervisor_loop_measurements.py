@@ -240,7 +240,8 @@ def test_the_loop_publishes_one_monotonic_stamp_per_tick_phase():
     assert re.findall(r'loop_phase_facts\(liveness, (\w+|"\w+")\), time\.(\w+)\(\)', helper) == [
         ("phase", "monotonic"), ('"startup"', "monotonic")], helper
     # The bounded drain receives the loop's own liveness list; what it observes there is the lag test's.
-    assert re.search(r"drain_worker_events\(\s*get_event_q\(\), _event_ctx, _loop_liveness,", source), source
+    _, bound, tick = source.partition("event_q = get_event_q()")
+    assert bound and re.search(r"drain_worker_events\(\s*event_q, _event_ctx, _loop_liveness,", tick), source
 
 
 def _run_custody_tick(monkeypatch, *, failing_step=None):
@@ -362,7 +363,7 @@ def test_failed_init_is_not_ready_on_the_state_api_while_boot_waiters_still_sett
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
     migrate(root)  # the store the refused boot never created, so the state API reads money
     monkeypatch.setattr(config, "REPO_DIR", repo)
-    monkeypatch.setattr(state_mod, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(state_mod, "load_state", lambda: {"current_branch": None, "current_sha": None})
     monkeypatch.setattr(workers, "WORKERS", {})
     monkeypatch.setattr(workers, "PENDING", [])
@@ -503,23 +504,23 @@ def test_a_stamp_names_the_interval_its_cpu_covers():
 def test_the_watchdog_watches_startup_and_every_generation_exit_stops_it():
     """Source pin: the watchdog starts BEFORE the init block, so a hung recovery,
     worktree prune or worker spawn is a journaled "startup" stall with its stack
-    instead of a silent wedge behind ``_supervisor_ready``; and all THREE generation
-    exits — a Stop before init (its behaviour: test_boot_readiness), the init-failure
-    return and the loop exit — set the per-generation stop token, so no watchdog
-    outlives the liveness list it reads."""
+    instead of a silent wedge behind ``_supervisor_ready``; and every generation
+    exit — the Stop exits before readiness (behaviour: test_boot_readiness, which
+    stops at each and reads the token), the init-failure return and the loop exit —
+    sets the per-generation stop token, so no watchdog outlives the liveness list it reads."""
     import server
+    from ouroboros import server_boot
 
     source = inspect.getsource(server._run_supervisor)
     start = source.index("_start_supervisor_liveness_watchdog(_loop_liveness, _watchdog_stop)")
     assert start < source.index("migrate_from_journal("), "the watchdog must start before init"
     assert source.index("\n    try:\n", source.index("prior_worker_pids:")) < start, "watchdog setup must use the init failure rail"
     assert source.index('loop_phase_facts(_loop_liveness, "startup", new_tick=True)') < start
-    assert source.count("_watchdog_stop.set()") == 3, "Stop-before-init exit, init-failure exit and loop exit"
-    stopped = source.index("server_boot.wait_event_queue(")
-    assert start < stopped, "a Stop before init comes after the watchdog started"
-    assert source.index("_watchdog_stop.set()", stopped) < source.index("\n            return\n", stopped)
-    failure = source.index('_supervisor_error = f"Supervisor init failed: {exc}"')
-    assert source.index("_watchdog_stop.set()", failure) < source.index("\n        return\n", failure)
+    assert source.count("_watchdog_stop.set()") == 2, "init-failure exit and loop exit"
+    assert "watchdog_stop.set()" in inspect.getsource(server_boot.stopped_before_init)
+    failure = source.index('error = f"Supervisor init failed: {exc}"')
+    published = source.index("_supervisor_error, _bootstrap_ok = error, bootstrap_ok", failure)
+    assert published < source.index("_watchdog_stop.set()", failure) < source.index("\n        return\n", failure)
 
 
 def test_watchdog_start_failure_publishes_init_failure_without_running_recovery_on_live_data(monkeypatch):

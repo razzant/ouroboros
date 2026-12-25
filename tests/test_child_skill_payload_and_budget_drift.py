@@ -99,6 +99,34 @@ class TestChildDriveSkillPayload:
 
         assert canonical_data_root(_CtxBare()) == (tmp_path / "child").resolve()
 
+    def test_optional_canonical_data_root_precedence_and_absence(self, tmp_path):
+        from types import SimpleNamespace
+
+        from ouroboros.tool_access_paths import canonical_data_root, optional_canonical_data_root
+
+        meta, budget, drive = tmp_path / "meta", tmp_path / "canonical", tmp_path / "child"
+        named = (
+            (SimpleNamespace(task_metadata={"budget_drive_root": f" {meta} "}, budget_drive_root=str(budget),
+                             drive_root=drive), meta),
+            (SimpleNamespace(task_metadata={"budget_drive_root": "  "}, budget_drive_root=str(budget),
+                             drive_root=drive), budget),
+            (SimpleNamespace(task_metadata=None, budget_drive_root="\t", drive_root=drive), drive),
+            (SimpleNamespace(drive_root=str(drive)), drive),
+        )
+        for ctx, expected in named:  # the strict order and resolution; a blank name never masks the next one
+            assert optional_canonical_data_root(ctx) == canonical_data_root(ctx) == expected.resolve()
+
+        unnamed = (
+            SimpleNamespace(),
+            SimpleNamespace(task_metadata={"budget_drive_root": None}, budget_drive_root=None, drive_root=None),
+            SimpleNamespace(task_metadata={"budget_drive_root": " "}, budget_drive_root="\n", drive_root=""),
+            SimpleNamespace(drive_root="  "),
+        )
+        for ctx in unnamed:  # where the strict reader fails or falls to the process cwd, no root is named
+            assert optional_canonical_data_root(ctx) is None
+        with pytest.raises(AttributeError):
+            canonical_data_root(SimpleNamespace())  # the strict reader still requires a root
+
     def test_readonly_child_reads_canonical_payload(self, tmp_path):
         repo = tmp_path / "repo"
         repo.mkdir()
@@ -279,7 +307,8 @@ class TestBudgetDriftOpenRouterOnly:
                      calls: int = 50, integrity_degraded: bool = False):
         from supervisor import state as sup_state
 
-        sup_state.init(tmp_path, total_budget_limit=0.0)
+        sup_state.init(tmp_path)
+        monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
         sup_state.save_state({})  # an initialized install: only explicit init creates state (#1307)
         monkeypatch.setenv("OPENROUTER_API_KEY", "unit-test-key-1")
 

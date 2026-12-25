@@ -15,6 +15,7 @@ import { fmt, tr } from './i18n.js';
 import { apiClient, apiFetch } from './api_client.js';
 import { documentReaderKind } from './document_reader.js';
 import { SHELL_ICONS, fileIcon, fluentIcon } from './page_icons.js';
+import { writeLeadingText, writeTextInPlace } from './selection_lifecycle.js';
 
 // At most this many `[Attached file: …]` lines ride the message text.
 export const ATTACHMENT_PREVIEW_COUNT = 25;
@@ -267,6 +268,13 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
         if (item.thumb) try { URL.revokeObjectURL(item.thumb); } catch { /* already released */ }
         item.thumb = '';
     };
+    // A primary press on × leaves a focused field its focus, so a phone keeps its keyboard (as "+" and the capsules
+    // do): its mousedown, where a tap moves the focus, is held back, never its pointerdown, which WebKit answers by
+    // dropping a touch's click. The file goes on the click: a swipe that cancels the press removes nothing, and an
+    // unfocused field, a keyboard or a screen reader press × as before.
+    const keepField = (event) => {
+        if (event.button === 0 && input.ownerDocument?.activeElement === input) event.preventDefault();
+    };
 
     function render() {
         preview.classList.toggle('visible', pending.length > 0);
@@ -279,6 +287,7 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
             </span>
         `).join('');
         preview.querySelectorAll('[data-attachment-remove]').forEach((button) => {
+            button.addEventListener('mousedown', keepField);
             button.addEventListener('click', () => {
                 if (uploading) return;
                 const removeId = button.dataset.attachmentRemove || '';
@@ -425,7 +434,11 @@ function keptFrame(frame) {
     if (frame?.type !== 'chat' || typeof frame.content !== 'string' || !frame.client_message_id) return null;
     return { ...Object.fromEntries(KEPT_FRAME_KEYS.filter((key) => key in frame).map((key) => [key, frame[key]])),
         attachments: Array.from(Array.isArray(frame.attachments) ? frame.attachments : [], (item) => ({
-            filename: String(item?.filename || ''), display_name: String(item?.display_name || ''), mime: String(item?.mime || '') })) };
+            filename: String(item?.filename || ''), display_name: String(item?.display_name || ''), mime: String(item?.mime || '') })),
+        // The model shown at the first Send stays this message's: Send again never names a later one.
+        ...(typeof frame.attachment_recipient?.model === 'string' ? { attachment_recipient: {
+            model: frame.attachment_recipient.model, use_local: frame.attachment_recipient.use_local === true,
+            witness: String(frame.attachment_recipient.witness || '') } } : {}) };
 }
 
 /**
@@ -443,6 +456,24 @@ export function placeIngressNote(bubble, note) {
     if (quiet) note.title = note.textContent; else note.removeAttribute('title');
     if (quiet && note.parentNode !== time) time.insertBefore(note, time.lastChild);
     else if (!quiet && (note.parentNode !== bubble || note.nextElementSibling !== time)) bubble.insertBefore(note, time);
+}
+
+const doubtWords = saved => saved ? tr('chat.saved_delivery_unconfirmed', 'Saved; delivery not confirmed.')
+    : `${tr('chat.send_unconfirmed', 'Not confirmed as saved.')} `;
+const actionWords = kind => kind === 'retry' ? tr('chat.send_again', 'Send again') : kind === 'discard'
+    ? tr('chat.send_discard', 'Discard') : tr('chat.send_as_new_short', 'Send as new');
+const asNewLabel = () => tr('chat.send_as_new', 'Send as a new message');
+
+export function resayUnconfirmedSends(feed, retained) {
+    const notes = [...feed.querySelectorAll('[data-ingress-unconfirmed]'), ...feed.querySelectorAll('[data-ingress-saved="unconfirmed"]')];
+    for (const note of notes) {
+        writeLeadingText(note, doubtWords(note.dataset.ingressSaved === 'unconfirmed'), retained);
+    }
+    for (const button of feed.querySelectorAll('[data-unconfirmed-action]')) {
+        const kind = button.dataset.unconfirmedAction;
+        writeTextInPlace(button, actionWords(kind), retained);
+        if (kind === 'send_as_new') button.setAttribute('aria-label', asNewLabel());
+    }
 }
 
 /**
@@ -602,12 +633,13 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
         return changed;
     }
 
-    function action(label, kind, onClick) {
+    function action(kind, onClick) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'btn btn-default btn-sm';
         button.dataset.unconfirmedAction = kind;
-        button.textContent = label;
+        button.textContent = actionWords(kind);
+        if (kind === 'send_as_new') button.setAttribute('aria-label', asNewLabel());
         button.addEventListener('click', onClick);
         return button;
     }
@@ -618,11 +650,9 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
     function sendAsNew(bubble, reply, id = '') {
         const words = () => bubble.querySelector('.message')?.textContent || '';
         // Words the composer took are the owner's next message: what the copy still owed its sender goes with them.
-        const asNew = action(tr('chat.send_as_new_short', 'Send as new'), 'send_as_new', () => {
+        return action('send_as_new', () => {
             if (compose(words(), reply?.excerpt ? reply : null) === true && id) onGivenUp(id);
         });
-        asNew.setAttribute('aria-label', tr('chat.send_as_new', 'Send as a new message'));
-        return asNew;
     }
 
     // The doubt on its bubble, or a pending saved note after a disconnect, gains the two actions; a selected reply, which
@@ -637,15 +667,15 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
             note = document.createElement('div');
             note.className = 'msg-pending';
             note.dataset.ingressUnconfirmed = '';
-            note.textContent = `${tr('chat.send_unconfirmed', 'Not confirmed as saved.')} `;
+            note.textContent = doubtWords(false);
             bubble.insertBefore(note, bubble.querySelector('.msg-time'));
         }
         const { frame, reply } = frames.get(id);
         // A selected reply can also go back to the composer as words with its quote.
         const again = frame.reply_excerpt ? reply?.reply_to || { address: frame.reply_to, excerpt: frame.reply_excerpt } : null;
-        note.append(action(tr('chat.send_again', 'Send again'), 'retry', () => retry(id, note)),
+        note.append(action('retry', () => retry(id, note)),
             ...(compose && again ? [sendAsNew(bubble, again, id)] : []),
-            action(tr('chat.send_discard', 'Discard'), 'discard', () => { forget(id); onGivenUp(id); onDomWrite(() => (clearActions(note, bubble), true)); }));
+            action('discard', () => { forget(id); onGivenUp(id); onDomWrite(() => (clearActions(note, bubble), true)); }));
         placeIngressNote(bubble, note);  // a pending saved note with actions is a row again
         return true;
     }
@@ -661,7 +691,7 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
         bubble.querySelector('[data-ingress-unconfirmed]')?.remove();
         clearActions(note);
         note.dataset.ingressSaved = 'unconfirmed';
-        note.textContent = tr('chat.saved_delivery_unconfirmed', 'Saved; delivery not confirmed.');
+        note.textContent = doubtWords(true);
         if (compose) note.append(sendAsNew(bubble, reply, id));
         placeIngressNote(bubble, note);
         return true;

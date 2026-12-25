@@ -81,6 +81,87 @@ def _event() -> PresenceTurnEvent:
     )
 
 
+@pytest.mark.parametrize("mode", ["initial", "settlement", "error"])
+@pytest.mark.parametrize("physical_retry", [False, True])
+def test_presence_carrier_orders_host_delivery_after_its_progress(tmp_path, monkeypatch, mode, physical_retry):
+    import os
+    from types import SimpleNamespace
+
+    from ouroboros import presence_admission, presence_carrier
+    from ouroboros.presence_executions import PresenceTurnExecutions
+    from ouroboros.presence_runner import PresenceTurnResult
+    from supervisor import events, queue
+    from supervisor.event_observation import ObservedEventQueue
+
+    admission, event = _admission(), _event()
+    payload = {key: getattr(event, key) for key in (
+        "source_event_id", "provider", "account_id", "conversation_id", "thread_id", "conversation_key",
+        "actor", "conversation", "message", "text",
+    )}
+    task = presence_carrier.presence_seed_task(
+        admission=admission, event=event, skill_name="telegram-bot",
+        event_payload=payload, staged_files=[], gate_wait=False,
+    )
+    turn_id, chat_id = task["id"], task["chat_id"]
+    physical_id = f"{turn_id}-retry" if physical_retry else turn_id
+    bus, registry, seen = ObservedEventQueue(), PresenceTurnExecutions(), []
+
+    def step(event_queue, n, task_id, room, **lineage):
+        event_queue.put({"type": "send_message", "n": n, "is_progress": True,
+                         "task_id": task_id, "chat_id": room, **lineage})
+
+    step(bus, 1, "foreign", chat_id)
+    step(bus, 2, turn_id, 1)
+    execution, started = registry.start_or_dispatch(
+        turn_id, reserve=lambda: True, release=lambda: seen.append("released"), dispatch=lambda _execution: None,
+    )
+    assert started
+
+    def runner(*, admitted, event_queue, **_kwargs):
+        admitted.bind_author(physical_id)
+        step(event_queue, 3, physical_id, chat_id)
+        step(event_queue, 4, "child", chat_id, parent_task_id=physical_id)
+        if mode == "initial":
+            assert admitted.execution.publish_initial(PresenceTurnResult(
+                outcome="deferred", text="", task_id=physical_id, work_ref="next", status="continuing",
+            ), return_capacity=False)
+        if mode == "error":
+            raise RuntimeError("body failed without an error address")
+        return PresenceTurnResult(outcome="message", text="presence answer", task_id=physical_id)
+
+    monkeypatch.setattr(presence_admission, "admit_presence_turn", lambda **_kw: admission)
+    monkeypatch.setattr(presence_carrier, "_runner", lambda _root: runner)
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **_kw: True)
+    monkeypatch.setitem(events.EVENT_HANDLERS, "send_message", lambda row, _ctx: seen.append(row["n"]))
+    slot = SimpleNamespace(busy_task_id=turn_id, proc=SimpleNamespace(pid=os.getpid()))
+    ctx = SimpleNamespace(
+        DRIVE_ROOT=tmp_path, RUNNING={turn_id: {"task": task, "worker_id": 7}}, WORKERS={7: slot},
+        append_jsonl=lambda *_a, **_kw: pytest.fail("worker frame dispatch failed"),
+    )
+    assert presence_carrier.carry_presence_turn(task, bus, tmp_path, tmp_path, worker_id=7) == []  # no task_done
+    [*prefix, delivery] = bus.drain(4)
+    assert [row["n"] for row, *_ in prefix] == [2, 3, 4]  # both logical and physical predecessors; no foreign row
+    for row, *_ in prefix:
+        events.dispatch_event(row, ctx)
+    assert not execution.initial.done() and not execution.result.done()
+    assert delivery[0]["type"] == ("presence_turn_initial" if mode == "initial" else "presence_turn_settled")
+    events.dispatch_event(delivery[0], ctx)
+    if mode == "initial":
+        assert execution.initial.result(timeout=0).work_ref == "next"
+        assert not execution.result.done() and turn_id in ctx.RUNNING
+        assert seen == [2, 3, 4]
+        [settled] = bus.drain(1)
+        events.dispatch_event(settled[0], ctx)
+    if mode == "error":
+        with pytest.raises(RuntimeError, match="body failed without an error address"):
+            execution.result.result(timeout=0)
+    else:
+        assert execution.result.result(timeout=0).text == "presence answer"
+    assert registry.find(turn_id) is None and turn_id not in ctx.RUNNING and slot.busy_task_id is None
+    assert seen == [2, 3, 4, "released"]
+    assert [row["n"] for row, *_ in bus.drain(1)] == [1]
+
+
 def test_runner_builds_bounded_fresh_task_and_logs_shared_dialogue(tmp_path):
     repo = tmp_path / "repo"
     data = tmp_path / "data"

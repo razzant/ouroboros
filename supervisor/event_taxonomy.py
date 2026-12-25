@@ -30,21 +30,16 @@ Tiers, exhaustive:
     the log-event handler, so it never needs a dispatch key of its own. Without
     a row here such an event reads as a producer nobody answers.
 
-Lanes, exhaustive (``lane``): the one supervisor event bus carries two lanes and
-its single consumer always serves ``control`` before ``telemetry``
-(``supervisor/event_observation.py``), so a stream of worker telemetry can never
-sit in front of a chat message or a start/stop/control event (owner decision,
-14 Oct 2026). ``telemetry`` is the three high-volume streams whose handlers take
-no runtime action and need no RUNNING row to be correct — heartbeats, usage
-rows and the ``log_event`` envelope with every nested kind it carries. Everything
-authority-changing stays ``control``: every ``send_message`` (progress narration
-is a chat row), ``task_done``, scheduling, cancel, owner/model waits, worker
-readiness and quiescence, the cognitive-operation lifecycle, fences, restart.
-The rare ``telemetry_only`` tier rows stay in the control lane too: they are
-single typed facts, not streams, and their readers (health checks, audits)
-expect them in FIFO order with the task's own control events. A kind without a
-row rides the control lane. The lane is declared here once; the bus reads it
-and the drain loop never carries a second classification.
+The bus serves ``control`` in FIFO order. Only best-effort chat progress can
+move to ``progress`` (a payload-level exception in ``event_observation``).
+``progress_barrier`` names which earlier progress a control consumes before
+it can run: progress of the addressed work and descendants named by lineage,
+plus progress with no task identity. A room is a delivery address, independent
+of queue order.
+An undeclared kind stays in ``control``. ``telemetry`` is the separate lane
+for heartbeats, usage rows and ``log_event`` including its nested kinds.
+The ``telemetry_only`` tier is deliberately still in ``control``: readers
+expect those individual facts in order with the task's controls.
 
 The table is data. Nothing here decides policy or dispatches anything; the
 dispatch table stays the single execution authority.
@@ -63,9 +58,12 @@ NESTED_LOG_EVENT = "nested_log_event"
 TIERS: Tuple[str, ...] = (WORKER_HANDLER, TELEMETRY_ONLY, SERVER_INTERCEPT, NESTED_LOG_EVENT)
 
 CONTROL_LANE = "control"
+PROGRESS_LANE = "progress"
 TELEMETRY_LANE = "telemetry"
 
-LANES: Tuple[str, ...] = (CONTROL_LANE, TELEMETRY_LANE)
+LANES: Tuple[str, ...] = (CONTROL_LANE, PROGRESS_LANE, TELEMETRY_LANE)
+TREE_BARRIER = "tree"
+PRESENCE_PARK_BARRIER_FIELD = "_presence_turn_park"
 
 
 @dataclass(frozen=True)
@@ -78,11 +76,12 @@ class EventDisposition:
     note: str = ""
     idle_input: bool = False  # its handler can change an existing task-idle input
     lane: str = CONTROL_LANE  # the bus lane; a nested kind names the envelope's lane
+    progress_barrier: str = ""  # only deliveries, task closure and placements need predecessors
 
 
 def _handled(answered_by: str, *producers: str, note: str = "", idle_input: bool = False,
-             lane: str = CONTROL_LANE) -> EventDisposition:
-    return EventDisposition(WORKER_HANDLER, answered_by, tuple(producers), note, idle_input, lane)
+             lane: str = CONTROL_LANE, progress_barrier: str = "") -> EventDisposition:
+    return EventDisposition(WORKER_HANDLER, answered_by, tuple(producers), note, idle_input, lane, progress_barrier)
 
 
 def _telemetry(*producers: str, note: str = "") -> EventDisposition:
@@ -94,7 +93,7 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     "acceptance_fence": _handled(
         "supervisor.events_worker_reports", "ouroboros/agent.py"),
     "budget_pause": _handled(
-        "supervisor.events_budget", "ouroboros/agent.py", idle_input=True),
+        "supervisor.events_budget", "ouroboros/agent.py", "ouroboros/presence_carrier.py", idle_input=True),
     "mind_task_control": _handled(
         "supervisor.events_mind_controls", "ouroboros/tools/control_mind.py", "ouroboros/tools/control_models.py", idle_input=True),
     "peer_link_wake": _handled(
@@ -113,11 +112,11 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     "deep_self_review_request": _handled(
         "supervisor.events_runtime_controls", "ouroboros/tools/control_runtime.py"),
     "ensure_project_scope": _handled(
-        "supervisor.events_project_routing", "ouroboros/tools/control_delegation.py"),
+        "supervisor.events_project_routing", "ouroboros/tools/control_delegation.py", progress_barrier=TREE_BARRIER),
     "llm_usage": _handled(
         "supervisor.events_budget", "ouroboros/agent.py",
         "ouroboros/pricing.py", "ouroboros/tools/search.py", "ouroboros/tools/vision.py",
-        "ouroboros/tools/skill_publish.py", "ouroboros/tools/review_helpers.py", idle_input=True,
+        "ouroboros/tools/skill_publish.py", "ouroboros/tools/review_helpers.py",
         lane=TELEMETRY_LANE,
         note="the producer's per-task endpoint stamps lineage and chat by value (a queue-less server "
              "review's row, put on the bus directly, carries its usage scope and its carrier's chat); "
@@ -127,6 +126,9 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         note="the envelope every worker log line rides; the payload types that "
              "need their own answer are the nested_log_event rows below"),
     "work_lead": _handled("supervisor.events", "ouroboros/lead_fact.py"),
+    "processing_standard_retry": _handled(
+        "supervisor.events_budget", "ouroboros/llm_observability.py",
+        note="the provider answered a work's own Standard retry: its live card, or that attempt's ended one"),
     "main_llm_call_state": _handled(
         "supervisor.events", "ouroboros/llm_observability.py",
         note="the last handler still resolving on the facade itself", idle_input=True),
@@ -138,13 +140,16 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     "project_digest": _handled(
         "supervisor.events_project_routing", "ouroboros/agent_task_pipeline.py"),
     "promote_chat_to_task": _handled(
-        "supervisor.events_project_routing", "ouroboros/tools/control_routing.py"),
+        "supervisor.events_project_routing", "ouroboros/tools/control_routing.py", progress_barrier=TREE_BARRIER),
     "rollback_request": _handled("supervisor.events_runtime_controls", "ouroboros/tools/git_rollback.py"),
     "promote_to_stable": _handled(
         "supervisor.events_runtime_controls", "ouroboros/tools/control_runtime.py"),
     "free_storage": _handled(
         "supervisor.events_runtime_controls", "ouroboros/tools/control_storage.py",
-        note="the mind's Storage -> Free (owner Q3 = A): the server's one Free owner runs it with the supervisor's probes"),
+        note="the mind's whole-pool preview or run through the server's Free owner"),
+    "free_storage_plan": _handled(
+        "supervisor.events_runtime_controls", "ouroboros/tools/control_storage.py",
+        note="one ordinary-pool page or exact removal, never the legacy whole-pool action"),
     "review_late_result": _handled(
         "supervisor.cognitive_operations", "ouroboros/review_custody.py"),
     "schedule_subagent": _handled(
@@ -152,26 +157,26 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         idle_input=True, note="the only producer of the schedule handler; the schedule_task key "
              "retired beside this row had none"),
     "send_document": _handled(
-        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py"),
+        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py", progress_barrier=TREE_BARRIER),
     "send_links": _handled(
-        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py"),
+        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py", progress_barrier=TREE_BARRIER),
     "send_card": _handled(
-        "supervisor.events_chat_delivery", "ouroboros/tools/cards.py",
+        "supervisor.events_chat_delivery", "ouroboros/tools/cards.py", progress_barrier=TREE_BARRIER,
         note="the card is stored before the event; the row carries its identity, the body stays in the store"),
     "send_message": _handled(
         "supervisor.events_chat_delivery", "ouroboros/agent.py",
-        "supervisor/task_reaper.py", "supervisor/terminal_delivery.py", idle_input=True),
+        "supervisor/task_reaper.py", "supervisor/terminal_delivery.py", idle_input=True, progress_barrier=TREE_BARRIER),
     "send_photo": _handled(
-        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py"),
+        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py", progress_barrier=TREE_BARRIER),
     "send_quiz": _handled(
-        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py"),
+        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py", progress_barrier=TREE_BARRIER),
     "send_quiz_state": _handled(
         "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py",
-        "ouroboros/gateway/task_decision.py",
+        "ouroboros/gateway/task_decision.py", progress_barrier=TREE_BARRIER,
         note="persists an explicit closure reason and discharges its delivery; "
              "the live quiz_state frame is a separate transport discriminator"),
     "send_video": _handled(
-        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py"),
+        "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py", progress_barrier=TREE_BARRIER),
     "mcp_configuration_changed": _handled(
         "supervisor.events_worker_reports", "ouroboros/skill_mcp.py", "ouroboros/mcp_client.py",
         note="content-free: the server lister re-reads settings and lists a changed or moved MCP server"),
@@ -198,15 +203,16 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         note="a carrier coined a title: the bridge broadcasts it as the server's own namer did"),
     # --- a Host-admitted Presence turn's body in a carrier: its envelope and its settlement --
     "presence_turn_initial": _handled(
-        "supervisor.events", "ouroboros/presence_carrier.py",
+        "supervisor.events", "ouroboros/presence_carrier.py", progress_barrier=TREE_BARRIER,
         note="a continuing author's initial envelope resolves the Host's initial future (a lazy wrapper: the "
              "dispatcher never imports Presence at module level)"),
     "presence_turn_settled": _handled(
-        "supervisor.events", "ouroboros/presence_carrier.py",
+        "supervisor.events", "ouroboros/presence_carrier.py", progress_barrier=TREE_BARRIER,
         note="the body's result or error by value resolves the Host's future and frees the row (lazy wrapper)"),
     "task_done": _handled(
         "supervisor.events_task_done", "ouroboros/agent_task_pipeline.py",
-        "supervisor/queue.py", "supervisor/task_reaper.py", "supervisor/worker_health.py", idle_input=True),
+        "supervisor/queue.py", "supervisor/task_reaper.py", "supervisor/worker_health.py",
+        idle_input=True, progress_barrier=TREE_BARRIER),
     "task_heartbeat": _handled(
         "supervisor.events_worker_reports", "ouroboros/agent.py", lane=TELEMETRY_LANE,
         note="liveness only: a heartbeat of a task that already left RUNNING is a no-op"),
@@ -224,6 +230,9 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
     "ui_i18n_updated": _handled(
         "supervisor.events_worker_reports", "ouroboros/tools/control_ui_translation.py",
         note="the memory file is already written; the host broadcasts the same-named frame to its windows"),
+    "ui_preferences_changed": _handled(
+        "supervisor.events_worker_reports", "ouroboros/tools/control_route_options.py",
+        note="standing serving preference saved/cleared; the host broadcasts ui_preferences_changed to its windows"),
     "mcp_signed_in": _handled(
         "supervisor.events_worker_reports", "ouroboros/tools/mcp_sign_in.py",
         note="the sign-in file is already written; the host lists that server again, as only it publishes catalogs"),
@@ -256,6 +265,9 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "ouroboros/tools/review_helpers.py",
         note="the v6.69.0-class omission: the fix registered one branch of "
              "review_helpers' if/else and missed this one"),
+    "safety_audit_fallback": _telemetry(
+        "ouroboros/safety_records.py",
+        note="an unconfirmed Safety audit kept in supervisor.jsonl without replay or live publication"),
     "task_message_injected": _telemetry(
         "ouroboros/owner_mailbox.py",
         note="its own handler rather than the shared passthrough, because the "

@@ -118,10 +118,13 @@ class Hook:
 def test_native_view_binds_before_load_and_releases_on_close(monkeypatch):
     monkeypatch.setattr(media.sys, "platform", "linux")
     view = View()
+    signals = {}
+    native = SimpleNamespace(get_children=lambda: [view],
+                             connect=lambda name, action: signals.__setitem__(name, action))
+    view.get_toplevel = lambda: native
     window = SimpleNamespace(gui=SimpleNamespace(__name__="webview.platforms.gtk",
         webkit=SimpleNamespace(WebView=View, UserMediaPermissionRequest=Request)),
-        native=SimpleNamespace(get_children=lambda: [view]),
-        events=SimpleNamespace(before_show=Hook(), closed=Hook()))
+        native=native, events=SimpleNamespace(before_show=Hook(), closed=Hook()))
     assert media.attach_media_permissions(window, ORIGIN) is window
     assert view.handlers == {}
     window.events.before_show.fire()
@@ -132,7 +135,11 @@ def test_native_view_binds_before_load_and_releases_on_close(monkeypatch):
     request = Request()
     view.handlers[1](view, request)
     assert request.outcomes == ["deny"]
-    window.events.closed.fire()
+    view.url = ORIGIN
+    view.get_toplevel = lambda: view  # retained but detached after renderer failure
+    request = Request()
+    assert view.handlers[1](view, request) and request.outcomes == ["deny"]
+    signals["destroy"](native)  # on GTK, before pywebview emits closed off-thread
     assert view.handlers == {} and not window.events.before_show.handlers and not window.events.closed.handlers
 
 

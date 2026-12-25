@@ -1,18 +1,22 @@
 """Chronicle reads: lock-free while the index is current, the publisher's locked catch-up otherwise."""
 import contextlib
+import errno
+import io
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import weakref
 from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import chat_chain, chronicle_store, memory_inventory
+from ouroboros import chat_chain, chronicle_import, chronicle_store, memory_inventory
 from ouroboros import memory_view as mv
-from ouroboros.chronicle_store import ChronicleStore, capture, source_time_span
+from ouroboros.chronicle_import import legacy_frontier
+from ouroboros.chronicle_store import ChronicleStore, ChronicleViewReader, capture, source_time_span
 from ouroboros.context_timing import measured_sections, section_spans
 from ouroboros.tools.chronicle import page_covers
 from tests import _memory_inventory_shared as shared
@@ -31,6 +35,33 @@ def _counted_locks(monkeypatch):
     monkeypatch.setattr(chronicle_store, "acquire_exclusive_file_lock",
                         lambda *args, **kwargs: taken.append(1) or real(*args, **kwargs))
     return taken
+
+
+@pytest.mark.skipif(os.name == "nt", reason="native inode checks are POSIX only")
+def test_chronicle_publisher_keeps_index_on_native_stat_refusal(tmp_path, monkeypatch):
+    from ouroboros import store
+
+    chronicle = ChronicleStore(tmp_path)
+    kept = _note(chronicle, "already published")
+    index = chronicle.index_path.stat()
+    stat, refused = os.stat, []
+
+    def fail_at_open(path, *args, **kwargs):
+        caller = sys._getframe(1)
+        if path in (chronicle.index_path, str(chronicle.index_path)) and (
+                caller.f_code.co_name == "counted_connect"
+                or (caller.f_back and caller.f_back.f_code.co_name == "_opening_identity")):
+            refused.append(1)
+            raise PermissionError(errno.EACCES, "refused native probe", str(path))
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(os, "stat", fail_at_open)
+        with pytest.raises(store.StoreOpenUnavailable, match="EACCES"):
+            with chronicle._publishing():
+                pytest.fail("the index was opened")
+    assert refused == [1] and os.path.samestat(index, chronicle.index_path.stat())
+    assert chronicle.get(kept["id"])["text"] == "already published"
 
 
 def _reads(store, record_id):
@@ -277,6 +308,10 @@ def _readers(store, nested):
             store.tail_facts(SOURCE, terminal_only=True), store.tail_facts({"store": [0], "frontier": 0}))
 
 
+def _pinned_facts(store):
+    return [row for page in store._pinned().tail_pages for row in page.rows()]
+
+
 def test_every_reader_inside_a_capture_answers_as_the_index_and_enters_it_once(tmp_path, monkeypatch):
     store = ChronicleStore(tmp_path)
     nested = _every_kind(store)
@@ -290,7 +325,7 @@ def test_every_reader_inside_a_capture_answers_as_the_index_and_enters_it_once(t
     assert inside == outside
 
 
-@pytest.mark.parametrize("scope, held, entered", [("terminal", [1, 2], 3), ("none", [], 4)])
+@pytest.mark.parametrize("scope, held, entered", [("terminal", [1, 2], 2), ("none", [], 3)])
 def test_a_capture_holds_the_tail_rows_its_view_reads_and_answers_every_reader_as_the_index(
         tmp_path, monkeypatch, scope, held, entered):
     store = ChronicleStore(tmp_path)
@@ -300,9 +335,11 @@ def test_a_capture_holds_the_tail_rows_its_view_reads_and_answers_every_reader_a
     count, real = [], ChronicleStore._index
     monkeypatch.setattr(ChronicleStore, "_index", lambda self: count.append(1) or real(self))
     with chronicle_store.capture(tmp_path, tail=scope):
-        assert [row[0] for row in store._pinned().tail_rows] == held  # the rows its view reads, no more
+        assert [row[0] for row in _pinned_facts(store)] == held  # the rows its view reads, no more
+        assert store.tail_facts({"store": [0], "frontier": 0}) is None
+        assert count == [1]  # a source mismatch is known from the pinned state, without another index read
         inside = _readers(store, nested)
-    assert inside == outside and len(count) == entered  # each tail read it does not hold asks the index
+    assert inside == outside and len(count) == entered  # only matching, unheld tail reads reopen the index
 
 
 def _counts_from_bodies(store):
@@ -362,7 +399,7 @@ def _tail_store(root, rows=10):
     store = ChronicleStore(root)
     assert store.publish([], scan_state={"probe": 1}).ok
     facts = [[n, 100 + n, f"{n:064x}", ["gen", n] if n % 2 else None,
-              {"chat_id": 1, "text_chars": n, **({"sender_label": "Ann \U0001F600"} if n == 4 else {})},
+              {"chat_id": 1, "text_chars": n, **({"sender_label": 'Ann \U0001F600\x1e"line"'} if n == 4 else {})},
               "completed" if n % 3 == 0 else None] for n in range(rows)]
     state = {"source": SOURCE, "upper": 100 + rows, "anchor": [99 + rows, facts[-1][2]], "complete": True}
     assert store.extend_tail(None, facts, state, replace=True)
@@ -378,28 +415,60 @@ def _one_shot(store, terminal_only=False):
         return sorted(json.loads(db.execute(sql).fetchone()[0]))
 
 
-def _pages(monkeypatch, between=None):
-    """The rows of each tail page, as the index connection a reader is given answers it; ``between`` runs before
-    every page after the first, inside the reader's open read transaction."""
-    answers, real = [], ChronicleStore._index
+class _Answers(list):
+    """The rows each page answered; ``markers``: a weak reference to the marker of each page answered as bytes,
+    ``open``: whether a read transaction is."""
+
+
+class _Marker:
+    """Hangs on a page's buffer, which no weak reference reaches, and lives as long as the buffer does."""
+
+    def __init__(self, n):
+        self.n = n  # the page's place among the pages answered as bytes
+
+
+class _Buffer(bytes):
+    """A page's bytes as the reader is given them, with its marker."""
+
+
+def _pages(monkeypatch, between=None, statement="max(pos)", *, count_rows=None):
+    """The rows of each tail page (or each page of another ``statement``: the records'), as the index connection a
+    reader is given answers it; ``between`` runs before every page after the first, inside the reader's open read
+    transaction."""
+    answers, real = _Answers(), ChronicleStore._index
+    answers.markers, answers.open = [], False
 
     class Connection:
         def __init__(self, db):
             self.db = db
 
         def execute(self, sql, *args):
-            if "max(pos)" not in sql:
+            if statement not in sql:
                 return self.db.execute(sql, *args)
             if answers and between is not None:
                 between()
             row = self.db.execute(sql, *args).fetchone()
-            answers.append(len(json.loads(row[0])))
+            if count_rows is not None:
+                answers.append(count_rows(row[0]))
+            else:  # Tail page: count the actual ordinary and terminal frames, independently of SQL count(*).
+                count = sum(blob.count(b"\x1e") + 1 for blob in row[:2] if blob)
+                assert count == row[-1]
+                answers.append(count)
+            if isinstance(row[0], bytes):  # kept by nothing here but its marker's weak reference
+                buffer = _Buffer(row[0])
+                buffer.marker = _Marker(len(answers.markers))
+                answers.markers.append(weakref.ref(buffer.marker))
+                row = (buffer, *row[1:])
             return SimpleNamespace(fetchone=lambda: row)
 
     @contextlib.contextmanager
-    def index(self):
-        with real(self) as db:
-            yield Connection(db)
+    def index(self, **kwargs):
+        with real(self, **kwargs) as db:
+            answers.open = True
+            try:
+                yield Connection(db)
+            finally:
+                answers.open = False
 
     monkeypatch.setattr(ChronicleStore, "_index", index)
     return answers
@@ -407,20 +476,182 @@ def _pages(monkeypatch, between=None):
 
 @pytest.mark.parametrize("page", [1, 3, 2_000])
 def test_the_stored_tail_is_read_in_pages_into_the_rows_one_whole_read_gave(tmp_path, monkeypatch, page):
+    from ouroboros import chronicle_pages
+
     store = _tail_store(tmp_path)
     whole, terminal = _one_shot(store), _one_shot(store, terminal_only=True)
     assert [row[0] for row in whole] == list(range(10)) and [row[0] for row in terminal] == [0, 3, 6, 9]
     monkeypatch.setattr(chronicle_store, "_TAIL_PAGE", page)
     answers = _pages(monkeypatch)
+    parsed = []
+
+    def parse(text, **kwargs):
+        parsed.append(answers.open)
+        return json.loads(text, **kwargs)
+
+    monkeypatch.setattr(chronicle_pages, "json", SimpleNamespace(dumps=json.dumps, loads=parse))
     for scope, rows in (("all", whole), ("terminal", terminal)):
         answers.clear()
+        parsed.clear()
         with chronicle_store.capture(tmp_path, tail=scope):
-            assert store._pinned().tail_rows == rows and store.tail_facts(SOURCE, terminal_only=True)[1] == terminal
+            assert not parsed  # a pure capture hands the same bytes to its eventual readers
+            assert _pinned_facts(store) == rows and store.tail_facts(SOURCE, terminal_only=True)[1] == terminal
+        assert parsed and not any(parsed)
         # A statement a page, never more rows than a page in one answer, and the empty page that ends the read.
         assert answers == [min(page, len(rows) - done) for done in range(0, len(rows), page)] + [0]
     answers.clear()
     assert store.tail_facts(SOURCE) == (store.tail_state(), whole)  # outside a capture the index reads pages too
     assert answers == [min(page, 10 - done) for done in range(0, 10, page)] + [0]
+
+
+def test_the_terminal_index_is_created_on_tail_replacement_only(tmp_path, monkeypatch):
+    import sqlite3
+
+    store = _tail_store(tmp_path)
+    with contextlib.closing(sqlite3.connect(store.index_path)) as db:
+        db.execute("DROP INDEX tail_terminal")
+        db.commit()
+        version = db.execute("PRAGMA user_version").fetchone()
+        before = store.tail_state(), _one_shot(store)
+        with chronicle_store.capture(tmp_path, tail="terminal", read_only=True):
+            assert store.tail_facts(SOURCE, terminal_only=True) == (before[0], _one_shot(store, terminal_only=True))
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='tail_terminal'").fetchone() is None
+        assert store.publish([], scan_state={"another_fact": 1}).ok
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='tail_terminal'").fetchone() is None
+        assert (store.tail_state(), _one_shot(store)) == before
+
+        traced, connect = [], sqlite3.connect
+
+        def observe(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(traced.append)
+            return connection
+
+        clears, execute = [], chronicle_store.store._StoreConnection.execute
+
+        def observe_clear(connection, sql, *args):
+            if sql == "DELETE FROM tail_rows":
+                clears.append({op[1] for op in execute(connection, "EXPLAIN " + sql)})
+            return execute(connection, sql, *args)
+
+        monkeypatch.setattr(sqlite3, "connect", observe)
+        monkeypatch.setattr(chronicle_store.store._StoreConnection, "execute", observe_clear)
+        row = before[1][0]
+        state = {**before[0], "source": {**SOURCE, "meta": 16}, "upper": row[1] + 1, "anchor": row[1:3]}
+        assert store.extend_tail(before[0], [row], state, replace=True)
+        phases = [sql for sql in traced if sql.startswith(("DELETE FROM tail_rows", "CREATE INDEX IF NOT EXISTS tail_terminal"))]
+        assert len(phases) == 2 and phases[0] == "DELETE FROM tail_rows"
+        assert len(clears) == 1 and "Clear" in clears[0] and "Delete" not in clears[0]
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='tail_terminal'").fetchone() == (1,)
+        assert db.execute("PRAGMA user_version").fetchone() == version
+        assert store.tail_facts(state["source"]) == (state, [row])
+
+
+def test_tail_pages_join_coordinate_ranges_without_changing_ordinal_selection(tmp_path, monkeypatch):
+    store = ChronicleStore(tmp_path)
+    assert store.publish([], scan_state={"probe": 1}).ok
+    rows = [[pos, seq, f"{pos:064x}", ["gen", pos], {"task_id": f"t{pos}", "read_spans": {"task_id": "nested\x1eignored"}},
+             "" if pos != 2 else None] for pos, seq in enumerate((10, 40, 20, 30, 50))]
+    state = {"source": SOURCE, "upper": 51, "anchor": rows[-1][1:3], "complete": True}
+    assert store.extend_tail(None, rows, state, replace=True)
+    monkeypatch.setattr(chronicle_store, "_TAIL_PAGE", 2)  # the first two ranges overlap in coordinate order
+    with chronicle_store.capture(tmp_path):
+        _, pages = store.tail_fact_pages(SOURCE)
+        assert [row for page in pages for row in page.rows()] == sorted(rows, key=lambda row: row[1])
+        assert [fact for page in pages for fact in page.at_positions({2})] == [rows[2]]
+        assert set().union(*(page.tasks() - {""} for page in pages)) == {f"t{pos}" for pos in range(5)}
+    _, pages = store.tail_fact_pages(SOURCE, terminal_only=True, after_pos=0)
+    assert [row for page in pages for row in page.terminals()] == [rows[3], rows[1], rows[4]]
+    assert store.tail_facts(SOURCE) == (state, rows)  # explicit stored facts keep their position order
+
+
+def test_stored_lineage_warm_decodes_only_candidate_frames_and_leaves_exact_rows_for_retries(tmp_path, monkeypatch):
+    from ouroboros import chronicle_pages as pages
+
+    store = ChronicleStore(tmp_path)
+    assert store.publish([], scan_state={"probe": 1}).ok
+    metas = [{}, {"task_id": 'Задача \\" 🌱', "parent_task_id": False}, {"unrelated": "é"},
+             {"parent_task_id": {"values": [1, None]}, "root_task_id": -3}, {},
+             {"reply_to": {"task_id": "nested-only"}}, {"root_task_id": ["é", True]}, {},
+             {"task_id": "terminal"}, {}]
+    rows = [[pos, pos + 3, f"{pos:064x}", None, meta, "" if pos == 8 else None]
+            for pos, meta in enumerate(metas)]
+    assert store.extend_tail(None, rows, {"source": SOURCE}, replace=True)
+    _, (page,) = store.tail_fact_pages(SOURCE)
+    calls, load = [], pages._load
+    expected_tasks = {str(row[4].get(key) or "") for blob in (page.blob, page.terminal_blob)
+                      for row in load(blob) for key in pages.TASK_KEYS}  # the former complete warm pass
+
+    def observed(blob):
+        facts = load(blob)
+        calls.append(tuple(row[0] for row in facts))
+        return facts
+
+    monkeypatch.setattr(pages, "_load", observed)
+    assert page.tasks() == expected_tasks
+    assert calls == [(1, 3, 6), (8,)]  # the scanner proves the nested lookalike is not a task field
+    assert list(page.rows()) == list(page.rows()) == rows and page.tasks() == expected_tasks
+    all_ordinary = (0, 1, 2, 3, 4, 5, 6, 7, 9)
+    assert calls[2:] == [all_ordinary, all_ordinary, (1, 3, 6)]
+    assert list(page.at_positions({2})) == [rows[2]]
+
+
+def test_stored_lineage_warm_keeps_an_escaped_key_even_when_the_literal_marker_is_absent():
+    from ouroboros.chronicle_pages import FactPage
+
+    page = FactPage(rb'[0,4,"row",null,{"ta\u0073k_id":"id \u00e9"},null]', None, 1, (4, 4))
+    assert page.tasks() == {"id é", ""}
+
+
+def test_stored_lineage_warm_preserves_the_old_sqlite_decode_error_without_task_keys(monkeypatch):
+    import sqlite3
+
+    from ouroboros import chronicle_pages as pages
+
+    monkeypatch.setattr(pages, "sqlite3", SimpleNamespace(sqlite_version_info=(3, 37, 2),
+                                                         OperationalError=sqlite3.OperationalError))
+    page = pages.FactPage(b'[0,4,"row",null,{"number":NaN},null]', None, 1, (4, 4))
+    with pytest.raises(sqlite3.OperationalError, match="malformed JSON"):
+        page.tasks()
+
+
+def test_repacking_a_tail_wide_overlap_keeps_exact_frames_without_copying_source_payloads():
+    from ouroboros.chronicle_pages import FactPage, coordinate_pages
+
+    slices = []
+
+    class Source(bytes):
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if isinstance(key, slice):
+                slices.append(len(value))
+            return value
+
+        def split(self, *args, **kwargs):
+            frames = super().split(*args, **kwargs)
+            slices.extend(map(len, frames))
+            return frames
+
+    # The first coordinate in the last page joins all earlier ordinal pages into one band.
+    keys = (10, 20, 20, 40, 50, 60, 70, 80, 90, 1, 20, 100)
+    rows = [[pos, seq, f"{pos:064x}", ["gen", pos], {"body": 'é 🌱 \\" \x1e' * 64},
+             "done" if pos % 3 == 2 and pos != 11 else None] for pos, seq in enumerate(keys)]
+    packed = [(row[1], row[5] is not None, json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode())
+              for row in rows]
+
+    def make_page(part):
+        blobs = [Source(b"\x1e".join(frame for _, lane, frame in part if lane == terminal)) for terminal in (False, True)]
+        bounds = min(row[0] for row in part), max(row[0] for row in part)
+        return FactPage(*blobs, len(part), bounds)
+
+    result = coordinate_pages([make_page(packed[n:n + 3]) for n in range(0, len(rows), 3)], 3)
+    # The prior implementation sorted complete frame bytes by (seq, terminal, frame).
+    control = sorted(packed)
+    expected = [make_page(control[n:n + 3]) for n in range(0, len(rows), 3)]
+    assert [(page.blob, page.terminal_blob, page.count, page.bounds) for page in result] == [
+        (page.blob, page.terminal_blob, page.count, page.bounds) for page in expected]
+    assert max(slices, default=0) <= 3  # frame-sized copies from split/slice would cross the source-buffer boundary
+    assert [fact for page in result for fact in page.rows()] == [json.loads(row[2]) for row in control]
 
 
 @pytest.mark.parametrize("locks", ["kernel", "name"])
@@ -437,11 +668,443 @@ def test_a_writer_between_two_pages_waits_for_the_read_and_the_next_capture_hold
     tried = []
     answers = _pages(monkeypatch, lambda: tried.append(ChronicleStore(tmp_path).extend_tail(state, extra, later)))
     with chronicle_store.capture(tmp_path):
-        assert store._pinned().tail_rows == whole
+        assert _pinned_facts(store) == whole
     assert answers == [3, 3, 3, 1, 0] and tried == [False] * 4  # refused before each page after the first
     assert ChronicleStore(tmp_path).extend_tail(state, extra, later)
     with chronicle_store.capture(tmp_path):
-        assert store._pinned().tail_rows == whole + extra
+        assert _pinned_facts(store) == whole + extra
+
+
+# --- the records in pages too: no answer the size of the chronicle, none parsed while the read is open ------------
+
+def _record_page_count(page):
+    # Count frames actually delivered, independently of both SQL count(*) and the production decoder.
+    count = 0
+    with io.BytesIO(page) as frames:
+        while header := frames.readline():
+            assert header.endswith(b"\n")
+            size = max(0, json.loads(header)[-1])
+            assert frames.seek(size, io.SEEK_CUR) <= len(page)
+            count += 1
+    return count
+
+
+def _record_count(store):
+    import sqlite3
+
+    with contextlib.closing(sqlite3.connect(f"{store.index_path.as_uri()}?mode=ro", uri=True)) as db:
+        return db.execute("SELECT count(*) FROM records").fetchone()[0]
+
+
+@pytest.mark.parametrize("page", ["standard", "the count", "one less"])
+def test_a_capture_reads_the_records_in_pages_of_bytes_and_parses_them_after_its_read(tmp_path, monkeypatch, page):
+    """The records a page at a time by sequence, 2 000 a page as the store reads them, one statement a page answering
+    bytes (a whole answer as a string is four bytes a character for one astral character). A short page is the last:
+    ``count // size + 1`` statements, the empty one after an exact multiple's full last page included. Once the read
+    transaction closed the pages parse in turn, no buffer of a page before one alive when it does, and every reader
+    answers as the index does."""
+    store = ChronicleStore(tmp_path)
+    nested = _every_kind(store)
+    _note(store, "Ann \U0001F600")
+    outside, count = _readers(store, nested), _record_count(store)
+    assert chronicle_store._RECORD_PAGE == 2_000 and 2 < count < 2_000
+    size = {"standard": 2_000, "the count": count, "one less": count - 1}[page]
+    monkeypatch.setattr(chronicle_store, "_RECORD_PAGE", size)
+    answers = _pages(monkeypatch, statement=chronicle_store._RECORD_PAGE_SQL, count_rows=_record_page_count)
+    parsed, decode = [], chronicle_store._decode_record_page
+
+    def parse(page):
+        n = page.marker.n  # also proves each page was returned as bytes, including an empty final page
+        parsed.append((n, answers.open, sum(ref() is not None for ref in answers.markers[:n])))
+        return decode(page)
+
+    monkeypatch.setattr(chronicle_store, "_decode_record_page", parse)
+    with chronicle_store.capture(tmp_path):
+        inside = _readers(store, nested)
+    assert inside == outside and answers == [size] * (count // size) + [count % size], answers
+    assert parsed == [(n, False, 0) for n in range(count // size + 1)], parsed
+    assert all(ref() is None for ref in answers.markers)
+
+
+@pytest.mark.parametrize("count, pages", [(1_999, [1_999]), (2_000, [2_000, 0]), (2_001, [2_000, 1])])
+def test_record_pages_keep_headers_paired_with_exact_bodies_at_the_real_page_boundary(tmp_path, monkeypatch, count, pages):
+    store = ChronicleStore(tmp_path)
+    assert store.publish([], scan_state={"fixture": True}).ok
+    # Sparse keys and distinct headers and bodies make skipping, repeating or mispairing any row observable.
+    expected = [(2 * n + 1, f"record-{n}", "note" if n % 2 else "gap", f"room-{n % 3}", f"target-{n}",
+                 json.dumps({"text": f"body-{n}"})) for n in range(count)]
+    with store._publishing() as db:
+        db.executemany("INSERT INTO records VALUES (?,?,?,?,?,?)", expected)
+        db.commit()
+
+    answers = _pages(monkeypatch, statement=chronicle_store._RECORD_PAGE_SQL, count_rows=_record_page_count)
+    with capture(tmp_path, tail="none"):
+        assert [tuple(row) for row in store._pinned().records] == expected
+    assert answers == pages
+
+
+def test_record_page_carries_a_wide_text_body_without_json_reencoding(tmp_path):
+    store = ChronicleStore(tmp_path)
+    kept = _note(store, 'wide "quote" \\ and \r\n\U0001f600\x00\n' * 512)
+    with store._index() as db:
+        stored = db.execute("SELECT body FROM records WHERE id=?", (kept["id"],)).fetchone()[0].encode()
+        page, last, count = db.execute(chronicle_store._RECORD_PAGE_SQL, (0, chronicle_store._RECORD_PAGE)).fetchone()
+    assert (last, count) == (kept["sequence"], 1)
+    assert isinstance(page, bytes) and stored in page and len(page) < len(stored) + 512
+
+
+def test_record_frames_preserve_unusual_headers_and_leave_malformed_body_text_lazy(tmp_path):
+    store = ChronicleStore(tmp_path)
+    room = 'room[,"\\\r\n\x00\U0001f680'
+    first, bad, last = [_note(store, text, room=room) for text in ('first \\n\x00\U0001f680\r\n', 'bad', 'last')]
+    # TEXT from an older projection need not use today's compact serialization. The unread malformed row also
+    # has a physical LF, a header-like prefix and NUL; capture must leave its failure until an addressed read.
+    pretty = "\r\n" + json.dumps({k: v for k, v in first.items() if k != "sequence"},
+                                ensure_ascii=False, indent=2).replace("\n", "\r\n") + "\r\n"
+    malformed = '\r\n[7,"header-like",0]\n\x00\U0001f680'
+    with store._publishing() as db:
+        db.executemany("UPDATE records SET body=? WHERE id=?", [(pretty, first["id"]), (malformed, bad["id"])])
+        db.commit()
+        expected = db.execute("SELECT sequence,id,kind,room,target,body FROM records ORDER BY sequence").fetchall()
+
+    with measured_sections(), capture(tmp_path, tail="none"):
+        rows = store._pinned().records
+        assert [tuple(row) for row in rows] == expected
+        assert store.get(first["id"]) == first and store.get(last["id"]) == last
+        assert rows[1][5] == malformed and section_spans()["work"]["records_parsed"] == 2
+        with pytest.raises(json.JSONDecodeError):
+            store.get(bad["id"])
+
+
+def test_a_blob_in_the_text_column_still_refuses_capture_before_any_reader(tmp_path):
+    import sqlite3
+
+    store = ChronicleStore(tmp_path)
+    kept = _note(store, "the index had TEXT")
+    with store._publishing() as db:
+        db.execute("UPDATE records SET body=? WHERE id=?", (b"{}", kept["id"]))
+        db.commit()
+    with pytest.raises(sqlite3.OperationalError, match="JSON cannot hold BLOB"):
+        with capture(tmp_path, tail="none"):
+            pytest.fail("the BLOB reached the capture as text")
+
+
+def test_automatic_view_omits_only_the_page_row_array_on_the_pinned_cut(tmp_path, monkeypatch):
+    import sqlite3
+    from dataclasses import replace
+
+    rooms = shared.world(tmp_path)
+    store, alpha, beta = ChronicleStore(tmp_path), str(rooms["alpha"]), str(rooms["beta"])
+    alpha_row = next(address["row_sha256"] for address, _row, pos in chat_chain.iter_rows(tmp_path) if pos == 13)
+    refs = [f"{n:064x}" for n in range(400, 0, -1)]  # exact reader keeps the original nonascending order
+    covers = {"rows": [*refs, alpha_row], "rooms": {alpha: [alpha_row], beta: refs}, "stream_span": [13, 14],
+              "ts_span": source_time_span(["2026-09-03T00:03:00+00:00", "2026-09-03T00:04:00+00:00"])}
+    page = store.publish_page(room_id=beta, text="From both rooms: café 🚀.", covers=covers, author=MIND)
+    assert page.ok
+    ident = page.record["id"]
+    part = store.publish_part(room_id=beta, text="A wider history.", member_ids=[ident], author=MIND,
+                              expected_sequence=store.room_head(beta))
+    assert part.ok
+    account = store.publish_account(room_id="1", text="Both Projects.", sources=[part.record["id"]], author=MIND)
+    assert account.ok and store.select_account(account.record["id"], replaces=[part.record["id"]],
+                                              author=MIND, reason="One account").ok
+    assert store.correct(ident, "An attributed correction.", MIND).ok
+    # Finish the requisite tail before comparing captures; the independent full reader sees the same cut.
+    assert memory_inventory.fill_tail(tmp_path, lambda: False)["state"] == "done"
+
+    exact, acting = store.get(ident), store.acting_pages()
+    interpreted = store.interpret([exact])[0]
+    decode, bytes_seen = chronicle_store._decode_record_page, {}
+    connect, statements = sqlite3.connect, []
+
+    def trace(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    def observe(blob):
+        rows = decode(blob)
+        for _sequence, node, _kind, _room, _target, body in rows:
+            if node == ident:
+                bytes_seen["page"] = len(body.encode())
+        return rows
+
+    monkeypatch.setattr(chronicle_store, "_decode_record_page", observe)
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    for role in ("integrator", "child", "nanny"):
+        spec = replace(mv.ROLE_DEFAULTS[role], room_id=alpha)
+        task = {"id": "turn0001", "chat_id": int(alpha)}
+        capture_args = {key: value for key, value in memory_inventory.view_capture_args(spec).items()
+                        if key != "compact_pages"}
+        mv._STORIES.clear()
+        with capture(tmp_path, **capture_args):  # an ordinary view_plan changes tail/seals, not the record contract
+            assert store.get(ident) == exact and store.acting_pages() == acting
+            full_size, full = bytes_seen["page"], mv.capture_memory_view(tmp_path, task, spec)
+            assert full.active and any(seal["id"] == ident for seal in full.room["sealed_by"])
+
+        mv._STORIES.clear()
+        statements.clear()
+        compact = mv.capture_memory_view(tmp_path, task, spec)
+        assert compact.active and mv.snapshot_json(compact) == mv.snapshot_json(full), role
+        assert bytes_seen["page"] < full_size - 400 * 64, role  # removed before copying through the frame
+        assert not any(sql.startswith("SELECT sequence,body FROM records WHERE") for sql in statements), role
+
+    with capture(tmp_path, tail="none", compact_pages=True) as memo:
+        view = ChronicleViewReader(tmp_path).get(ident)
+        assert "rows" not in view["covers"] and view["covers"]["count"] == len(covers["rows"])
+        assert view["covers"]["rooms"] == covers["rooms"] and alpha_row in store.sealed_row_refs(alpha)
+        found = store.get(ident)
+        assert found == exact and chronicle_store.body_sha256(found) == chronicle_store.body_sha256(exact)
+        assert store.interpret([found]) == [interpreted]
+        with capture(tmp_path, tail="none", compact_pages=False) as nested:
+            assert nested is memo
+            assert store.records(beta, kinds=("page",), after_seq=exact["sequence"] - 1, limit=1) == [exact]
+            assert store.interpreted(beta, kinds=("page",)) == [interpreted]
+            assert store.room_records(beta, kinds=("page",)) == [interpreted]
+            assert next(r for r in store.pages_of_room(beta) if r["id"] == ident) == interpreted
+
+
+@pytest.mark.parametrize("tier", ["passive", "name"])
+def test_compact_widening_checks_offset_with_the_body_in_one_transaction(tmp_path, monkeypatch, tier):
+    import sqlite3
+
+    store = ChronicleStore(tmp_path)
+    ident, note = _page(store, "a2", "a1", at=0), _note(store, "kept")
+    exact, view = store.get(ident), ChronicleViewReader(tmp_path)
+    if tier == "name":
+        monkeypatch.setattr(chronicle_store, "kernel_file_locks_enforced", lambda *_a, **_k: False)
+    connect, transactions = sqlite3.connect, []
+
+    def trace(*args, **kwargs):
+        db, statements = connect(*args, **kwargs), []
+        transactions.append(statements)
+        db.set_trace_callback(lambda sql: statements.append((sql, db.in_transaction)))
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
+    with capture(tmp_path, tail="none", compact_pages=True, read_only=tier == "passive") as memo:
+        transactions.clear()
+        with capture(tmp_path, tail="none") as nested:
+            assert nested is memo and store.get(note["id"]) == note and not transactions
+            assert store.get(ident) == exact
+        statements, = transactions  # the body needs one index connection, not another record-frame scan
+        # Name-tier catch-up checks the journal before the widening transaction. Its offset is not the pin.
+        body = (f"SELECT sequence,body FROM records WHERE id='{ident}'", True)
+        assert statements.count(body) == 1
+        position = statements.index(body)
+        assert position > 0 and statements[position - 1] == ("SELECT value FROM state WHERE key='offset'", True)
+
+        late = store.publish_account(room_id="r", text="Frozen source", sources=[ident], author=MIND)
+        assert late.ok and late.record["sources"][0]["sha256"] == chronicle_store.body_sha256(exact)
+        transactions.clear()
+        with capture(tmp_path, tail="none"):
+            assert store.get(late.record["id"]) is None and "rows" not in view.get(ident)["covers"]
+            supplied = {**exact, "covers": {"count": 2}}
+            assert store.interpret([supplied])[0]["covers"] == supplied["covers"]
+            assert not transactions  # metadata, absence and explicit compact bodies are still pinned
+            with pytest.raises(OSError, match="changed before the wider page read"):
+                store.get(ident)
+        statements, = transactions
+        assert not any(sql.startswith("SELECT sequence,body FROM records WHERE id=") for sql, _ in statements)
+
+
+def test_passive_compact_capture_never_catches_up_a_nested_exact_reader(tmp_path, monkeypatch):
+    store = ChronicleStore(tmp_path)
+    ident = _page(store, "ref", at=0)
+    taken, mtime = _counted_locks(monkeypatch), store.index_path.stat().st_mtime_ns
+    with capture(tmp_path, tail="none", read_only=True, compact_pages=True):
+        # Simulate an interrupted publication: the authority advances without its projection.
+        with store.log_path.open("ab") as authority:
+            authority.write(b'\n{"kind":"transaction","schema":1,"records":[]}\n')
+        with capture(tmp_path, tail="none"):
+            with pytest.raises(OSError, match="index is not current"):
+                store.records(kinds=("page",))
+        assert "rows" not in ChronicleViewReader(tmp_path).get(ident)["covers"]
+    assert taken == [] and store.index_path.stat().st_mtime_ns == mtime
+
+
+def test_old_index_projection_upgrade_preserves_the_journal_and_passive_capture(tmp_path, monkeypatch):
+    import sqlite3
+
+    store = ChronicleStore(tmp_path)
+    page = store.publish_page(room_id="r", text="Historical page.", author=LIGHT,
+                              covers={"rows": ["a2", "a1"], "count": None, "stream_span": [1, 2]})
+    assert page.ok
+    ident, exact, acting = page.record["id"], store.get(page.record["id"]), store.acting_pages()
+    journal = store.log_path.read_bytes()
+    with contextlib.closing(sqlite3.connect(store.index_path)) as db:
+        old_version = db.execute("PRAGMA user_version").fetchone()
+        db.executescript("DROP TRIGGER page_view_insert; DROP TRIGGER page_view_delete; DROP TRIGGER page_view_update; "
+                         "DROP TABLE page_view; DELETE FROM state WHERE key='page_view_backfill';")
+
+    taken, mtime = _counted_locks(monkeypatch), store.index_path.stat().st_mtime_ns
+    with capture(tmp_path, tail="none", read_only=True, compact_pages=True):
+        assert store.get(ident) == exact and store.acting_pages() == acting
+    assert store.acting_pages("r") == acting
+    assert taken == [] and store.index_path.stat().st_mtime_ns == mtime
+
+    # The existing refill is a writer. It installs the missing projection without resetting the SQLite version,
+    # rewriting history or changing what the exact reader and its sealed refs see.
+    assert store.extend_tail(None, [], {"source": SOURCE, "upper": 0, "anchor": None, "complete": True}, replace=True)
+    assert len(taken) == 1 and store.log_path.read_bytes() == journal
+    with store._index() as db:
+        assert db.execute("PRAGMA user_version").fetchone() == old_version
+    with capture(tmp_path, tail="none", read_only=True, compact_pages=True):
+        compact = ChronicleViewReader(tmp_path).get(ident)
+        kept = {key: value for key, value in exact["covers"].items() if key != "rows"}
+        assert compact == {**exact, "covers": kept} and compact["covers"]["count"] is None
+        assert store.get(ident) == exact
+        assert store.acting_pages() == acting and store.sealed_row_refs("r") == {"a1", "a2"}
+    assert store.get(ident) == exact and len(taken) == 1
+
+
+@pytest.mark.parametrize(("index_state", "page_commits"), [("fresh", 2), ("current", 1), ("reset", 3)])
+def test_native_page_then_note_needs_no_backfill_transaction(tmp_path, monkeypatch, index_state, page_commits):
+    import sqlite3
+
+    store = ChronicleStore(tmp_path)
+    if index_state != "fresh":
+        first = _page(store, "ref-first", at=0)
+    if index_state == "reset":
+        with contextlib.closing(sqlite3.connect(store.index_path)) as db:
+            db.execute("PRAGMA user_version=4")
+            db.execute("INSERT INTO page_view VALUES (999999,'{}','[]')")  # no old page deletion will reach it
+            db.commit()
+
+    statements, connect = [], sqlite3.connect
+
+    def observe(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    def commits():
+        return sum(sql.strip().rstrip(";").upper() == "COMMIT" for sql in statements)
+
+    monkeypatch.setattr(sqlite3, "connect", observe)
+    page = _page(store, "ref-page", at=1)
+    assert commits() == page_commits  # explicit COMMIT statements for publication, reset and replay as applicable
+    assert not any(sql.startswith("SELECT max(sequence),count(*) FROM (SELECT sequence FROM records")
+                   for sql in statements)  # a reset must not leave a replay suffix to backfill
+    statements.clear()
+    _note(store, "after the native page")
+    assert commits() == 1  # only the note, not a second transaction to recheck the previous page
+    with store._index() as db:
+        projected = {row[0] for row in db.execute("SELECT id FROM page_view LEFT JOIN records USING(sequence)")}
+        assert projected == ({page} if index_state == "fresh" else {first, page})
+    assert store.get(page)["covers"]["rows"] == ["ref-page"]
+
+
+def test_native_page_does_not_retire_a_partial_legacy_backfill(tmp_path, monkeypatch):
+    import sqlite3
+
+    from ouroboros import chronicle_records
+
+    store = ChronicleStore(tmp_path)
+    anchor = _note(store, "seed")
+    with monkeypatch.context() as old:
+        old.setattr(chronicle_store, "store_page_view", lambda *_a: None)
+        old.setattr(chronicle_store, "backfill_page_views", lambda *_a: None)
+        first = _page(store, "legacy-first", at=0)
+        second = _page(store, "legacy-second", at=1)
+
+    monkeypatch.setattr(chronicle_records, "_FILL_BATCH", 1)
+    native = _page(store, "native", at=2)
+    with contextlib.closing(sqlite3.connect(store.index_path)) as db:
+        projected = "SELECT id FROM records JOIN page_view USING(sequence)"
+        assert {row[0] for row in db.execute(projected)} == {first, native}
+        cursor = db.execute("SELECT value FROM state WHERE key='page_view_backfill'").fetchone()
+        assert cursor == (str(anchor["sequence"] + 1),)
+        _note(store, "advance the legacy fill")
+        assert {row[0] for row in db.execute(projected)} == {first, second, native}
+
+
+def test_older_writer_and_reset_cannot_reuse_a_page_projection(tmp_path, monkeypatch):
+    import sqlite3
+
+    from ouroboros.chronicle_heads import HEADS_SCHEMA
+    from ouroboros.chronicle_records import PAGE_VIEW_SCHEMA, store_page_view
+
+    store, view = ChronicleStore(tmp_path), ChronicleViewReader(tmp_path)
+    first = _page(store, "ref-first", at=0)
+    with monkeypatch.context() as old:
+        # Keep the installed projection and heads in the DB, but let the writer from before either write, replay
+        # and reset with its own statements: its schema carried neither suffix, and its reset cleared the tail
+        # rows without managing heads or the projection.
+        older_schema = chronicle_store._SCHEMA.removesuffix(PAGE_VIEW_SCHEMA + HEADS_SCHEMA)
+        older_reset = ("DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; DELETE FROM page_rows; DELETE FROM folded; "
+                       "DELETE FROM tail_rows; DELETE FROM told; DELETE FROM held_by; DELETE FROM sqlite_sequence WHERE name='records'; "
+                       "PRAGMA user_version=5;")
+        assert older_schema != chronicle_store._SCHEMA  # the probe simulates the older writer, not the current one
+        assert "page_view" not in older_schema and "tail_heads" not in older_schema + older_reset
+        old.setattr(chronicle_store, "_SCHEMA", older_schema)
+        old.setattr(chronicle_store, "_RESET", older_reset)
+        old.setattr(chronicle_store, "PAGE_VIEW_RESET", "")
+        old.setattr(chronicle_store, "store_page_view", lambda *_a: None)
+        old.setattr(chronicle_store, "backfill_page_views", lambda *_a: None)
+        second = _page(store, "ref-second", at=1, author=LIGHT)
+        second_exact = store.get(second)
+        with contextlib.closing(sqlite3.connect(store.index_path)) as db:
+            # The preexisting projection and heads outlive the older writer, which adds no projection of its own.
+            assert db.execute("SELECT count(*) FROM page_view").fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM sqlite_master WHERE name='tail_heads'").fetchone()[0] == 1
+        with capture(tmp_path, tail="none", compact_pages=True):
+            assert "rows" not in view.get(first)["covers"] and view.get(second) == second_exact
+            assert store.get(first)["covers"]["rows"] == ["ref-first"]
+        with contextlib.closing(sqlite3.connect(store.index_path)) as db:
+            db.execute("PRAGMA user_version=4")  # exercise the older reset statement on the same physical index
+        assert store.get(second) == second_exact  # replays the unchanged journal
+        with store._index() as db:
+            assert db.execute("SELECT count(*) FROM page_view").fetchone()[0] == 0
+
+    # Current writer recovers its projection; a legacy UPDATE must then use its new body and header, never the cache.
+    assert store.extend_tail(None, [], {"source": SOURCE, "upper": 0}, replace=True)
+    with capture(tmp_path, tail="none", compact_pages=True):
+        assert "rows" not in view.get(second)["covers"]
+    date = "2026-09-15T12:00:00+00:00"
+    old_sequence, new_sequence = second_exact["sequence"], second_exact["sequence"] + 100
+    with contextlib.closing(sqlite3.connect(store.index_path)) as db:
+        db.execute("INSERT INTO page_view SELECT ?,view_body,acting_header FROM page_view WHERE sequence=?",
+                   (new_sequence, old_sequence))  # orphaned projection for the new key
+        original = db.execute("SELECT body FROM records WHERE id=?", (second,)).fetchone()[0]
+        updated = {**json.loads(original), "ts": date}
+        db.execute("UPDATE records SET body=?,sequence=? WHERE id=?", (json.dumps(updated), new_sequence, second))
+        db.commit()
+        assert not db.execute("SELECT sequence FROM page_view WHERE sequence IN (?,?)", (old_sequence, new_sequence)).fetchall()
+    expected = {**second_exact, "ts": date, "sequence": new_sequence}
+    with capture(tmp_path, tail="none", read_only=True, compact_pages=True):
+        assert view.get(second) == store.get(second) == expected
+        assert next(page for page in store.acting_pages() if page["id"] == second)["ts"] == date
+    with contextlib.closing(sqlite3.connect(store.index_path)) as db:
+        db.execute("INSERT INTO page_view VALUES (?,?,?)", (new_sequence, "{}", "[]"))
+        store_page_view(db, new_sequence)
+        db.commit()
+    with capture(tmp_path, tail="none", read_only=True, compact_pages=True):
+        rebuilt = view.get(second)
+        assert rebuilt["ts"] == date and rebuilt["covers"]["count"] == 1 and "rows" not in rebuilt["covers"]
+        assert store.get(second) == expected
+
+
+@pytest.mark.parametrize("locks", ["kernel", "name"])
+def test_a_writer_between_two_record_pages_waits_for_the_read(tmp_path, monkeypatch, locks):
+    """The record pages share the capture's one read transaction with its tables and tail pages: a zero-wait writer
+    between two of them is told busy, so all of them are one state of the index. Once the capture closed it stores."""
+    store = _tail_store(tmp_path)
+    notes = [_note(store, f"note {n}")["id"] for n in range(5)]
+    whole, state = _one_shot(store), store.tail_state()
+    extra, later = [[10, 110, "e" * 64, None, {"chat_id": 1}, None]], {**state, "upper": 111, "anchor": [110, "e" * 64]}
+    if locks == "name":
+        monkeypatch.setattr(chronicle_store, "kernel_file_locks_enforced", lambda *_a, **_k: False)
+    monkeypatch.setattr(chronicle_store, "_RECORD_PAGE", 2)
+    tried = []
+    answers = _pages(monkeypatch, lambda: tried.append(ChronicleStore(tmp_path).extend_tail(state, extra, later)),
+                     statement=chronicle_store._RECORD_PAGE_SQL, count_rows=_record_page_count)
+    with chronicle_store.capture(tmp_path):
+        assert [record["id"] for record in store.room_records("r")] == notes and _pinned_facts(store) == whole
+    assert len(answers) > 2 and tried == [False] * (len(answers) - 1)  # refused before each page after the first
+    assert ChronicleStore(tmp_path).extend_tail(state, extra, later)
+    with chronicle_store.capture(tmp_path):
+        assert _pinned_facts(store) == whole + extra
 
 
 # ---- one capture parses each record once; every reader takes its top level by copy, and nothing inside changes -------
@@ -477,6 +1140,81 @@ def test_a_capture_parses_each_record_once(root):
         store.interpreted(kinds=("page",))
         work = section_spans()["work"]
     assert work["records_parsed"] and not work.get("records_parsed_again")
+
+
+def test_a_record_is_parsed_when_a_reader_first_asks_and_takes_the_place_of_its_stored_text(root):
+    """A capture parses no record before a reader asks for it and holds one form of each: the parsed record takes
+    the place of its stored text in the row, and the next reader parses nothing again."""
+    store = ChronicleStore(root)
+    with measured_sections(), capture(root):
+        rows = store._pinned().records
+        assert len(rows) > 1 and all(isinstance(row[5], str) for row in rows)
+        first, second = store.get(rows[-1][1]), store.get(rows[-1][1])
+        assert first == second == {**rows[-1][5], "sequence": rows[-1][0]} and first is not second
+        assert all(isinstance(row[5], str) for row in rows[:-1])  # the others wait for their readers
+        work = section_spans()["work"]
+    assert work["records_parsed"] == 1 and not work.get("records_parsed_again")
+
+
+def test_legacy_frontier_reuses_only_its_own_capture(tmp_path, monkeypatch):
+    store, other = ChronicleStore(tmp_path / "first"), ChronicleStore(tmp_path / "other")
+    initial = {"pos": 5, "last_covered": {"ref": ["old", 4]}, "chat_log_signature": {"generation": "old"}}
+    later = {**initial, "pos": 7}
+    assert store.publish([], scan_state={"legacy_frontier": initial, "unrelated_scan": ["keep"]}).ok
+    assert other.publish([], scan_state={"legacy_frontier": {"pos": 12}}).ok
+    reads, read_scan = [], ChronicleStore.scan_state
+
+    def observed(reader):
+        reads.append(reader.data_root)
+        return read_scan(reader)
+
+    monkeypatch.setattr(ChronicleStore, "scan_state", observed)
+    with capture(store.data_root, tail="none"):
+        first = legacy_frontier(store)
+        assert first == initial
+        first["last_covered"]["ref"].append("changed by this reader")
+        first["chat_log_signature"]["generation"] = "changed"
+        assert store.publish([], scan_state={"legacy_frontier": later}).ok
+        assert legacy_frontier(other) == {"pos": 12}
+        with capture(store.data_root, tail="none"):
+            assert legacy_frontier(ChronicleStore(store.data_root)) == initial
+        assert reads == [store.data_root, other.data_root]
+
+    assert legacy_frontier(store) == later
+    with capture(store.data_root, tail="none"):
+        assert legacy_frontier(store) == later
+    assert reads == [store.data_root, other.data_root, store.data_root, store.data_root]
+
+
+def test_legacy_frontier_reparses_pinned_scan_when_copy_recurses(tmp_path, monkeypatch):
+    store = ChronicleStore(tmp_path)
+    initial = {"pos": 5, "chat_log_signature": {"nested": ["original"]}}
+    later = {**initial, "pos": 7}
+    assert store.publish([], scan_state={"legacy_frontier": initial}).ok
+
+    def copy_recursion(_frontier):
+        raise RecursionError("frontier copy exceeded the recursion limit")
+
+    # Inject the new copy failure without relying on the interpreter's stack depth.
+    monkeypatch.setattr(chronicle_import, "deepcopy", copy_recursion, raising=False)
+    with capture(tmp_path, tail="none"):
+        first = legacy_frontier(store)
+        assert first == initial
+        first["chat_log_signature"]["nested"].append("changed by this reader")
+        assert store.publish([], scan_state={"legacy_frontier": later}).ok
+        assert legacy_frontier(store) == initial
+
+    assert legacy_frontier(store) == later
+
+
+def test_legacy_frontier_does_not_hide_malformed_scan(tmp_path, monkeypatch):
+    store = ChronicleStore(tmp_path)
+    assert store.publish([], scan_state={"legacy_frontier": {"pos": 5}}).ok
+    with capture(tmp_path, tail="none"):
+        monkeypatch.setitem(store._pinned().values, "scan", "{")
+        for _ in range(2):
+            with pytest.raises(json.JSONDecodeError):
+                legacy_frontier(store)
 
 
 def test_a_folded_part_is_parsed_once_in_a_real_capture(root, monkeypatch):
@@ -541,12 +1279,75 @@ def test_a_capture_s_readers_never_change_what_a_record_holds_inside(root, monke
     plain = chronicle_store._Snapshot.body
 
     def frozen(self, row):
-        known = row[0] in self.bodies
+        known = not isinstance(row[5], str)  # a parsed record has taken the place of the row's stored text
         parsed = plain(self, row)
         if not known:
-            parsed = self.bodies[row[0]] = _freeze(parsed)
+            parsed = row[5] = _freeze(parsed)
         return parsed
 
     monkeypatch.setattr(chronicle_store._Snapshot, "body", frozen)
     snapshot = mv.capture_memory_view(root, MAIN, mv.view_spec_for_task(MAIN, root))
     assert mv.render_story(snapshot) and mv.render_room(snapshot)
+
+
+class _FrozenList(list):
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = append = extend = insert = pop = remove = clear = sort = \
+        reverse = _Frozen._refuse
+
+
+def _frozen_facts(value):
+    """Stored tail facts whose every list and dict refuses change: the rows and all their metas hold."""
+    if isinstance(value, list):
+        return _FrozenList(_frozen_facts(item) for item in value)
+    return _Frozen({key: _frozen_facts(item) for key, item in value.items()}) if isinstance(value, dict) else value
+
+
+@pytest.mark.parametrize("heads", [False, True], ids=["full", "heads"])
+def test_a_capture_s_tail_facts_are_its_readers_own_and_no_reader_changes_them(root, monkeypatch, heads):
+    """A capture holds the stored tail facts once; a read copies each row (``tail_facts`` hands it out) and shares
+    what it holds: with every list and dict in them refusing change, a real view is drawn as the plain facts draw it,
+    and a stored ``source_keys`` becomes tuples on a copy."""
+    from ouroboros import memory_sealing
+    from ouroboros.chronicle_heads import HeadPage
+    from ouroboros.chronicle_pages import FactPage
+    from ouroboros.platform_layer import kernel_file_locks_enforced
+
+    assert memory_inventory.fill_tail(root, lambda: False)["state"] == "done"
+    store = ChronicleStore(root)
+    if heads and not kernel_file_locks_enforced(store.lock_path):
+        pytest.skip("two-pass capture requires enforced kernel locks")
+    assert any("source_keys" in fact[4] for fact in store.tail_facts(store.tail_state()["source"])[1])
+
+    spec = mv.view_spec_for_task(MAIN, root)
+    mv._STORIES.clear()
+    plain = mv.snapshot_json(mv.capture_memory_view(root, MAIN, spec, heads=False))
+    scanned, hydrated, snapshots = [], [], []
+    rows, facts, terminals = FactPage.rows, HeadPage.facts, FactPage.terminals
+    read_whole, read_snapshot = memory_sealing.read_whole, chronicle_store._read_snapshot
+
+    def freeze_rows(reader):
+        def observe(page):
+            for row in reader(page):
+                scanned.append(len(row))
+                yield _frozen_facts(row)
+        return observe
+
+    def freeze_whole(*args):
+        found = read_whole(*args)
+        hydrated.extend(found.values())
+        return _frozen_facts(found)
+
+    def observe_capture(*args, **kwargs):
+        snapshots.append(1)
+        return read_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(chronicle_store, "_read_snapshot", observe_capture)
+    monkeypatch.setattr(FactPage, "rows", freeze_rows(rows))
+    monkeypatch.setattr(FactPage, "terminals", lambda page: _frozen_facts(terminals(page)))
+    monkeypatch.setattr(HeadPage, "facts", freeze_rows(facts))
+    monkeypatch.setattr(memory_sealing, "read_whole", freeze_whole)
+    mv._STORIES.clear()
+    snapshot = mv.capture_memory_view(root, MAIN, spec, heads=heads)
+    assert snapshots == [1] and scanned and (5 in scanned) == heads
+    assert any("source_keys" in row[4] for row in hydrated) == heads
+    assert mv.render_story(snapshot) and mv.render_room(snapshot) and mv.snapshot_json(snapshot) == plain

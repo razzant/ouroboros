@@ -9,6 +9,28 @@ from dataclasses import asdict, replace
 from ouroboros.contracts.realtime import RealtimeSetupError
 
 
+def prepare_turn_step(agent, task, step, *args):
+    """Attribute connector call preparation failures here, not after voice dispatch."""
+    try:
+        return step(*args)
+    except Exception as exc:
+        turn = getattr(agent, "_realtime_turn", None)
+        if task.get("_presence_turn"):
+            from ouroboros.presence_call import raise_call_preparation_failure
+
+            raise_call_preparation_failure(turn, task, exc)
+        raise
+
+
+def refuse_call_authority(agent, task, refusal):
+    """A connector call refused for an unavailable authority source fails its start; other turns answer it."""
+    code = refusal.get("reason_code")
+    if task.get("_presence_turn") and code == "authority_source_unavailable":
+        from ouroboros.presence_call import raise_call_preparation_failure
+
+        raise_call_preparation_failure(getattr(agent, "_realtime_turn", None), task, None, refused=code)
+
+
 def recovery_refusal(task, turn):
     """A persisted transport intent cannot recreate its process-local authority."""
     request = (task.get("metadata") or {}).get("execution_transport")
@@ -40,11 +62,13 @@ class RealtimeTurn:
         realtime socket. Unknown evidence stays unknown; no model/window table.
         """
         from ouroboros.config import DATA_DIR
+        from ouroboros.density_identity import realtime_scope
         from ouroboros.response_limits import resolve_response_limit
 
         route = dict(provider=self.route.accounting_provider, model=self.model,
                      base_url=self.route.endpoint, use_local=False,
                      model_role="main", options={})
+        route["density_scope"] = realtime_scope(self.route, self.native_model)
         args = {key: route[key] for key in ("provider", "model", "base_url")}
         from ouroboros.capability_evidence import record_route_facts
         evidence = record_route_facts(DATA_DIR, **args, facts=self.catalog_model.facts)

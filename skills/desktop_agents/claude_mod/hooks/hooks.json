@@ -1,0 +1,1 @@
+{ "description": "Answers its own hidden command with one $.session.send and nothing else.", "modules": ["./register.ts"] }

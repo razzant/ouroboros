@@ -508,7 +508,9 @@ def test_the_addressed_read_keeps_unknown_until_the_answer_proves_its_run_and_st
             foreign.setattr(engine, "_named", lambda _request: {"storeId": "replacement"})
             substitute = engine.gateway()  # another serving store answers for the same run name
             try:
-                assert json.loads(_read_run(ctx, rid, gateway=substitute))["reason"] == "run_identity_mismatch"
+                before = list(engine.paths)
+                assert json.loads(_read_run(ctx, rid, gateway=substitute))["reason"] == "run_store_mismatch"
+                assert engine.paths == before  # the handshake, not a foreign run reply, identifies the mismatch
             finally:
                 substitute.close()
         assert run(tmp_path, rid).resume_start_state == "unknown" and not _rows(tmp_path, custody.START_STATE_OBSERVED)

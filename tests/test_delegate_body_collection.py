@@ -1036,6 +1036,38 @@ def test_small_retained_inline_delivery_credits_only_the_actual_full_view(tmp_pa
     assert current.run(tmp_path, entry.run_id).output_consumed
 
 
+@pytest.mark.parametrize("sibling", [False, True])
+@pytest.mark.parametrize("step", [False, True])
+def test_inline_credit_keeps_the_original_batch_price_even_beside_a_file(tmp_path, money, sibling, step):
+    """The whole answer and its empty envelope can select different density witnesses."""
+    import math
+
+    from ouroboros.tools.delegate_terminal_evidence import _retained_terminal_payload
+    from ouroboros.tools.tool_result import ToolResult
+    from tests._tool_result_delivery_shared import deliver, delivery_ctx, result_row
+
+    entry = started(tmp_path)
+    body.collect_terminal(tmp_path, entry.run_id, detail=terminal(text="x" * 11_000))
+    ctx = delivery_ctx(tmp_path, entry.task_id)
+    payload = _retained_terminal_payload(ctx, current.run(tmp_path, entry.run_id))
+    assert payload["output_delivery"]["complete"] and not current.run(tmp_path, entry.run_id).output_consumed
+    rows = [result_row("wait", "delegate_wait", json.dumps(payload), args={"run_id": entry.run_id})]
+    if sibling:
+        page = ToolResult(status="ok", code="OK", text="ok\n", meta={"read_view": {"opened_root": "active_workspace"}})
+        rows.append(result_row("read", "read_file", page.text, args={"path": "file"}, typed=page))
+
+    def fit(messages, schemas):
+        raw = 50_000 + sum(len(m["content"]) for m in messages) // 4
+        density = 1.25 if step and raw > 52_000 else 0.65
+        return dict(raw_input_tokens=raw, estimated_input_tokens=math.ceil(raw * density),
+                    capacity_total_tokens=80_000, response_reserve_tokens=8_192,
+                    measurement_density=density, send_tail=lambda pending: (0, density))
+
+    _, trace = deliver(ctx, rows, fit)
+    assert bool(trace["tool_calls"][0].get("result_partial")) is step
+    assert current.run(tmp_path, entry.run_id).output_consumed is not step
+
+
 def _until(check):
     end = time.monotonic() + 10
     while time.monotonic() < end:
@@ -1264,7 +1296,9 @@ def test_directory_capture_keeps_complete_files_while_money_is_pending(tmp_path,
     captured = result["workspace_capture"]
     assert captured["status"] == "ready" and captured["capture_kind"] == "engine_directory"
     assert captured["complete"] is True
-    assert Path(captured["file_outputs"][1]["path"]).read_bytes() == engine.body
+    from ouroboros.task_source_views import read_virtual_handle_bytes  # the reader of a container-kept capture file
+
+    assert read_virtual_handle_bytes(Path(captured["file_outputs"][1]["path"])) == engine.body
     assert fresh.terminal_state == "succeeded" and fresh.patch_captured and fresh.output_complete
     assert not fresh.settled and not fresh.ledger_recorded and not fresh.output_consumed
     assert not fresh.patch_disposed and not engine.applies and not engine.decisions

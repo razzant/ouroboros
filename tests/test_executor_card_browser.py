@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._task_map_shared import pick_on_map
 from tests.test_delegated_activity_browser import engine_ui as engine_ui  # chromium and webkit
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
@@ -64,6 +65,8 @@ def test_observed_executor_role_activity_and_project_pointer_live_replay(subscri
         await executorProof.instance.refreshHistory();
     }''')
     card = page.locator('#executor-proof [data-task-id="child"]')
+    card.wait_for(state='attached')
+    pick_on_map(page, 'child', within='#executor-proof')  # a helper is read under its root's map once picked there
     card.wait_for()
     root_card = page.locator('#executor-proof [data-task-id="root"]')
     root_meta = root_card.locator(':scope > .chat-live-foot > .chat-live-meta')
@@ -218,7 +221,8 @@ def open_matrix(ui, page, theme, size):
     page.wait_for_selector('#chat-input')
     assert page.locator('html').get_attribute('data-theme') == theme
     page.evaluate(MOUNT, rows)
-    page.locator('#executor-matrix [data-task-id="m-blocked"]').wait_for()
+    # The helpers rest on their root's map and no card shows until it is picked there (DESIGN §5, the subagent map).
+    page.locator('#executor-matrix [data-task-id="m-blocked"]').wait_for(state='attached')
 
 
 def part(card, selector):
@@ -235,9 +239,14 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     engine = page.context.browser.browser_type.name
     shot = f'executor-label-{engine}-{theme}-{size["width"]}x{size["height"]}'
     open_matrix(ui, page, theme, size)
-    cards = {task: page.locator(f'#executor-matrix [data-task-id="{task}"]') for task, *_ in MATRIX}
+
+    def look(task, on=page):
+        # One helper is read under its root's map at a time: the reader picks it there, then reads its card.
+        pick_on_map(on, task, within='#executor-matrix')
+        return on.locator(f'#executor-matrix [data-task-id="{task}"]')
+
     for task, _, label, fragment in MATRIX:
-        card = cards[task]
+        card = look(task)
         assert card.get_attribute('data-expanded') == '0', task
         assert part(card, '.chat-live-executor-chip').inner_text().strip() == label, task
         detail = executor_sentence(card)
@@ -262,8 +271,13 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
         const again = document.createElement('dl'); again.innerHTML = facts.innerHTML;
         return probe.innerHTML === html && facts.innerHTML.includes('"none"') && again.innerHTML === facts.innerHTML;
     }''', unreadable)
+    # The phase chip stays the work indicator: the quiet name is not a running proof. A nested card says its own
+    # member's state and a saved row proves no current one (#3929, DESIGN "Room work status"), so this replayed running
+    # helper, which no server read lists, is unconfirmed, whatever its executor chip names.
+    assert look('m-assigned').locator(':scope > .chat-live-summary-button [data-live-phase]').inner_text() == \
+        'Activity unconfirmed'
     # Pointer: the card's Details button opens the sentence as the details' Executor row; the compact line stays as it was.
-    mixed = cards['m-mixed']
+    mixed = look('m-mixed')
     part(mixed, '[data-live-disclosure]').click()
     assert mixed.get_attribute('data-expanded') == '1'
     detail_text = executor_sentence(mixed)
@@ -275,11 +289,6 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     facts_copy = ' '.join(mixed.locator(':scope > .chat-live-details > [data-live-facts]').evaluate(COPY).split())
     assert f'Executor {sentence}' in facts_copy, facts_copy
     assert part(mixed, '.chat-live-executor-chip').inner_text().strip() == 'Codex · 1 of 2 runs failed'
-    # The phase chip stays the work indicator: the quiet name is not a running proof. A nested card says its own
-    # member's state and a saved row proves no current one (#3929, DESIGN "Room work status"), so this replayed running
-    # helper, which no server read lists, is unconfirmed, whatever its executor chip names.
-    assert cards['m-assigned'].locator(':scope > .chat-live-summary-button [data-live-phase]').inner_text() == \
-        'Activity unconfirmed'
     capture(page, f'{shot}-expanded')
     # Keyboard: Enter closes and Space reopens through the same control.
     mixed.locator(':scope > .chat-live-summary-button [data-live-disclosure]').focus()
@@ -289,9 +298,8 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     assert mixed.get_attribute('data-expanded') == '1' and detail_text.is_visible()
     # Live: an assignment, then the run's own report, then the terminal receipt.
     emit = 'frame => { for (const fn of executorMatrix.handlers.get("chat") || []) fn({...frame, chat_id: 102}); }'
-    live = page.locator('#executor-matrix [data-task-id="m-live"]')
     page.evaluate(emit, {**child('m-live', 'live', executor_route='codex'), 'ts': '2026-09-09T10:02:00Z'})
-    live.wait_for()
+    live = look('m-live')  # a newcomer joins the map, and the reader picks it there
     assert part(live, '.chat-live-executor-chip').inner_text().strip() == 'Codex'
     page.evaluate(emit, {**child('m-live', 'live', executor_route='codex',
                                 executor_observation={**OBSERVED, 'harness_id': 'codex', 'task_id': 'm-live'}),
@@ -305,7 +313,7 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     # Touch: the same sentence opens by tap on a touch context, not by hover.
     touch = ui['new_page'](has_touch=True, viewport={'width': 375, 'height': 812})
     open_matrix(ui, touch, theme, {'width': 375, 'height': 812})
-    unverified = touch.locator('#executor-matrix [data-task-id="m-unverified"]')
+    unverified = look('m-unverified', on=touch)
     unverified.locator(':scope > .chat-live-summary-button [data-live-disclosure]').tap()
     assert unverified.get_attribute('data-expanded') == '1'
     assert executor_sentence(unverified).is_visible()
@@ -518,7 +526,7 @@ class SelectionProducers:
         patch.setattr(workers, 'get_event_q', lambda *_a, **_k: SimpleNamespace(put=emitted.append))
         patch.setattr(task_lifecycle, 'CANCELLED_ROOT_FENCES', {}, raising=False)
         patch.setattr(task_lifecycle, '_ACTIVE_CASCADE_FENCES', {}, raising=False)
-        cancel_intents.request_cancel(self.data, tid, source='http_single')
+        cancel_intents.request_cancel(self.data, tid, source='http_cascade', scope=cancel_intents.SCOPE_CASCADE)
         assert task_lifecycle.cancel_task_by_id(tid) and queue.PENDING == [] and queue.RUNNING == {}
         [done] = [event for event in emitted if event.get('type') == 'task_done']
         assert '_files_prepared_attempt' not in done, done
@@ -546,10 +554,22 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     ui['backend']['task_gateway'] = _client(data)
     sockets, details = [], []
 
+    # The missed child's ending is in the store, so the page's own re-read of history (700 ms after a visible card
+    # settles) would settle it before the stored detail is ever needed. Until the recovery stage is measured the history
+    # the page reads leaves that ending out, so only the child's stored detail (the real task route) can settle it.
+    held_ending = {'on': True}
+    ENDING_ROWS = {'task_summary', 'subagent_terminal_notice'}
+
     def history_route(route):
         url = route.request.url
         response = history.get(url[url.index('/api/chat/history'):])
-        route.fulfill(status=response.status_code, content_type='application/json', body=response.text)
+        body = response.text
+        if held_ending['on'] and response.status_code == 200:
+            page_ = json.loads(body)
+            page_['messages'] = [row for row in page_['messages']
+                                 if not (row.get('task_id') == SEL_MISSED and row.get('system_type') in ENDING_ROWS)]
+            body = json.dumps(page_)
+        route.fulfill(status=response.status_code, content_type='application/json', body=body)
 
     def task_route(route):
         details.append(route.request.url)
@@ -578,25 +598,31 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     measured = {}
 
     def measure(stage):
-        page.evaluate(SEL_EXPAND, [SEL_ROOT, *ids])
-        page.wait_for_timeout(200)
-        measured[stage] = page.evaluate(SEL_META, ids)
-        capture(page, f'selected-model-{engine}-{theme}-{stage}')
-        if evidence := os.environ.get('OUROBOROS_UI_EVIDENCE_DIR'):  # each card whole, so none is judged off-screen
-            top = page.evaluate("document.getElementById('chat-messages').scrollTop")
-            for tid in ids:  # centred clear of the fixed header and composer, then the reader's place is restored
+        # A helper is read on its root's map: each is picked there, opened and read in turn, one plate at a time.
+        evidence = os.environ.get('OUROBOROS_UI_EVIDENCE_DIR')
+        top = page.evaluate("document.getElementById('chat-messages').scrollTop") if evidence else 0
+        page.evaluate(SEL_EXPAND, [SEL_ROOT])
+        measured[stage] = {}
+        for tid in ids:
+            pick_on_map(page, tid)
+            page.evaluate(SEL_EXPAND, [tid])
+            page.wait_for_timeout(200)
+            measured[stage].update(page.evaluate(SEL_META, [tid]))
+            if evidence:  # each card whole, so none is judged off-screen
                 card = page.locator(f'.chat-live-card[data-task-id="{tid}"]')
-                card.evaluate("el => el.scrollIntoView({block: 'center'})")
+                card.evaluate("el => el.scrollIntoView({block: 'center'})")  # centred clear of the header and composer
                 card.screenshot(path=str(Path(evidence) / f'selected-model-{engine}-{theme}-{stage}-{tid}.png'),
                                 animations='disabled')
+        if evidence:  # the reader's place is restored
             page.evaluate("top => { document.getElementById('chat-messages').scrollTop = top; }", top)
+        capture(page, f'selected-model-{engine}-{theme}-{stage}')
         return measured[stage]
 
     producers.message_bus.send_with_budget(1, 'Coordinating three helpers.', is_progress=True, task_id=SEL_ROOT,
                                            narration=True)
     push(producers.live)
     push(producers.queued())
-    page.locator(f'.chat-live-card[data-task-id="{SEL_MISSED}"]').wait_for()
+    page.locator(f'.chat-live-card[data-task-id="{SEL_MISSED}"]').wait_for(state='attached')
     queued = measure('1-queued')
     # Queued: each card names its selected executor and model as a request; an API row has no harness chip.
     assert queued[SEL_KID]['chip'] == 'Codex' and 'requested gpt-5.5' in queued[SEL_KID]['line'], queued
@@ -635,13 +661,12 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     assert [frame['data'].get('requested_executor_route') for frame in cancelled if frame.get('type') == 'log'
             and frame['data'].get('type') == 'task_done'] == [SEL_CHILDREN[SEL_CANCELLED][1]], cancelled
     push(cancelled)
-    producers.finish(SEL_MISSED)  # its terminal frames never reach this page
     page.wait_for_function(f"document.querySelector('.chat-live-card[data-task-id=\"{SEL_KID}\"]').dataset.finished === '1'")
     done = measure('3-done')
     # Done: the observed model takes the line and the request moves to Details; the missed child is still open.
     assert 'gpt-5.5-codex' in done[SEL_KID]['line'] and 'requested' not in done[SEL_KID]['line'], done[SEL_KID]
     assert done[SEL_KID]['facts'].get('Requested') == 'Codex · gpt-5.5', done[SEL_KID]
-    assert not done[SEL_MISSED]['finished'] and f'requested {SEL_LONG_MODEL}' in done[SEL_MISSED]['line']
+    assert not done[SEL_MISSED]['finished'] and f'requested {SEL_LONG_MODEL}' in done[SEL_MISSED]['line'], done[SEL_MISSED]
     # Cancelled before dispatch: it lost no run, so it keeps its selection and request with no missing-receipt warning.
     undispatched = 'Selected Codex, model gpt-5.5-mini (requested); no dispatch was recorded before it ended'
     assert done[SEL_CANCELLED]['finished'] and done[SEL_CANCELLED]['chip'] == 'Codex', done[SEL_CANCELLED]
@@ -655,16 +680,22 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     assert done[SEL_LOCAL]['finished'] and 'qwen.gguf' in done[SEL_LOCAL]['line'], done[SEL_LOCAL]
     assert 'requested' not in done[SEL_LOCAL]['line'] and 'Requested' not in done[SEL_LOCAL]['facts'], done[SEL_LOCAL]
     # The root ends: the page reads the missed child's stored detail (the real task route) and settles it from there.
+    # Its ending is stored only now: reading each helper on the map reads its stored detail again, so an ending stored
+    # earlier would be learned by the reader's own pick and the root's end would have nothing left to recover.
+    producers.finish(SEL_MISSED)  # its terminal frames never reach this page
+    reads_before_root_end = len(details)
     push(producers.finish(SEL_ROOT))
     page.wait_for_function(f"document.querySelector('.chat-live-card[data-task-id=\"{SEL_MISSED}\"]').dataset.finished === '1'")
     recovered = measure('4-missed-terminal-recovered')
-    assert any(SEL_MISSED in url for url in details), details
+    assert any(SEL_MISSED in url for url in details[reads_before_root_end:]), details[reads_before_root_end:]
+    held_ending['on'] = False  # history now tells the ending too: a reload replays what recovery showed
     assert 'claude-opus-5-5' in recovered[SEL_MISSED]['line'] and 'requested' not in recovered[SEL_MISSED]['line']
     assert recovered[SEL_MISSED]['chip'] == 'Claude Code', recovered[SEL_MISSED]
     assert recovered[SEL_MISSED]['facts'].get('Requested') == f'Claude Code · {SEL_LONG_MODEL}', recovered[SEL_MISSED]
     assert recovered[SEL_MISSED]['facts'].get('Coordinator') == coordinators[SEL_MISSED], recovered[SEL_MISSED]
     page.reload()
-    # A finished root opens collapsed, its finished children folded inside it (DESIGN §5): measure() opens it.
+    # A finished root opens collapsed and its settled helpers wait behind the team capsule on its map (DESIGN §5):
+    # measure() opens the root, then reads each helper where a reader meets it, on the plate.
     page.locator(f'.chat-live-card[data-task-id="{SEL_MISSED}"]').wait_for(state='attached')
     reloaded = measure('5-reloaded')
     for tid in ids:  # history replays what live showed
@@ -680,3 +711,172 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
         Path(root).mkdir(parents=True, exist_ok=True)
         (Path(root) / f'selected-model-{engine}-{theme}.json').write_text(json.dumps(
             {'measured': measured, 'frames': frames, 'detail_reads': details}, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+def test_failed_child_retry_keeps_addressed_report(engine_ui):
+    from urllib.parse import parse_qs, urlsplit
+
+    from playwright.sync_api import expect
+
+    from tests.test_subscription_setup_browser import PROFILE_FRAME
+    from tests.ui_chat_viewport_smoke import (
+        _CAPTURE_TEST_SOCKET, _OBSERVE_STATE_READS, _wait_socket_open_quiescent,
+    )
+
+    ui, page = engine_ui, engine_ui['page']
+    origin = ui['url']
+    parent_id, child_id = 'failed-retry-root', 'failed-retry-child'
+    parent_row = dict(chat_id=1, task_id=parent_id, role='assistant', is_progress=True,
+                      narration=True, text='Check the notebook.', ts='2026-11-18T09:00:00Z',
+                      history_id='progress:1')
+    report_text = 'I catalogued one sample.'
+    cause = 'The provider reported a server timeout.'
+    diagnostic_text = 'The catalogue retained the first entry.'
+    report_ts, terminal_ts = '2026-11-18T09:00:01Z', '2026-11-18T09:00:02Z'
+    address = f'row:1@{report_ts}#012345abcdef'
+    child = dict(chat_id=1, task_id=child_id, subagent_task_id=child_id,
+                 parent_task_id=parent_id, root_task_id=parent_id,
+                 delegation_role='subagent', subagent_role='reader', task_attempt=0)
+    report = dict(child, type='chat', role='assistant', terminal_origin='model_final',
+                  content=report_text, markdown=True, ts=report_ts, row_address=address,
+                  delivery_id=f'final:{child_id}:partial')
+    ending = dict(status='failed', reason_code='provider_unavailable',
+                  completion_notice={'provider_incident': cause})
+    detail = dict(ending, task_id=child_id, task_attempt=0, ts=report_ts,
+                  updated_at=terminal_ts, result=report_text)
+    notice = dict(child, **ending, type='chat', role='system', is_progress=True,
+                  narration=False, system_type='subagent_terminal_notice', subagent_event='failed',
+                  ts='2026-11-18T09:00:03Z', content='Subagent failed.',
+                  result=report_text, trace_summary=diagnostic_text)
+    detail_url = f'{origin}/api/tasks/{child_id}'
+    recover = False
+    sockets, outbound, reads = [], [], []
+
+    def capture_outbound(message):
+        outbound.append(message)
+
+    def connect(socket):
+        sockets.append(socket)
+        socket.on_message(capture_outbound)
+        socket.send(PROFILE_FRAME)
+        socket.send(json.dumps({'type': 'heartbeat'}))
+
+    def task_detail(route):
+        assert route.request.method == 'GET'
+        reads.append('detail')
+        if recover:
+            route.fulfill(status=200, json=detail)
+        else:
+            route.fulfill(status=503, json={'error': 'service unavailable'})
+
+    page.route('**/*', lambda route: route.fallback() if route.request.url.startswith(origin + '/') else route.abort())
+    def history(route):
+        reads.append('history')
+        route.fulfill(json={
+            'profile_scope': PREVIEW_SCOPE, 'messages': [parent_row], 'progress': [],
+            'has_more': False, 'page_cursor': 'recent', 'window': {'complete': True, 'truncated_by': []},
+        })
+
+    page.route(f'{origin}/api/chat/history*', history)
+    page.route(detail_url, task_detail)
+    page.route_web_socket('**/*', lambda socket: socket.close())
+    page.route_web_socket(origin.replace('http://', 'ws://', 1) + '/ws', connect)
+    page.add_init_script(f'({_CAPTURE_TEST_SOCKET})(); ({_OBSERVE_STATE_READS})();')
+    page.goto(origin, wait_until='domcontentloaded')
+    _wait_socket_open_quiescent(page)
+    parent = page.locator(f'.chat-live-card[data-task-id="{parent_id}"]')
+    expect(parent).to_be_visible()
+    head = ':scope > [data-live-summary-button]'
+    if parent.get_attribute('data-expanded') != '1':
+        parent.locator(f'{head} [data-live-disclosure]').click()
+    socket = sockets[-1]
+    # The live completion schedules its own history read. Let it land before measuring dictionary changes.
+    def settlement(response):
+        url = urlsplit(response.url)
+        return url.path == '/api/chat/history' and parse_qs(url.query).get('reason') == ['settled']
+
+    with page.expect_response(settlement) as repair:
+        socket.send(json.dumps(report))
+    assert repair.value.status == 200
+    repair.value.finished()
+    card = parent.locator(f'.chat-live-card[data-task-id="{child_id}"][data-parent-task-id="{parent_id}"]')
+    phase = card.locator(f'{head} [data-live-phase]')
+    activity = card.locator(f'{head} [data-live-activity]')
+    expect(phase).to_have_text('Done')
+    pick_on_map(page, child_id)  # the helper is read under its root's map once the reader picks it there
+    with page.expect_response(lambda r: r.url == detail_url and r.status == 503):
+        card.locator(f'{head} [data-live-disclosure]').click()
+    retry = card.locator('[data-review-hydrate-retry]')
+    expect(retry).to_be_visible()
+    expect(phase).to_have_text('Done')  # This is a failed read, not a failed task.
+
+    timeline = card.locator(':scope > [data-live-timeline]')
+    author = timeline.locator(':scope > .chat-live-line[data-work-reply-row="assistant"]'
+                              f'[data-row-address={json.dumps(address)}]')
+
+    def open_body(row):
+        expect(row).to_be_visible()
+        toggle = row.locator(':scope > [data-live-line-toggle][aria-expanded="false"]')
+        if toggle.count():
+            toggle.click()
+        body = row.locator(':scope > .chat-live-line-body')
+        expect(body).to_be_visible()
+        return body
+
+    def assert_failure():
+        expect(phase).to_have_text('Failed')
+        expect(activity).to_be_visible()
+        expect(activity).to_have_text(cause)
+
+    recover = True
+    with page.expect_response(lambda r: r.url == detail_url and r.status == 200):
+        retry.click()
+    expect(retry).to_have_count(0)
+    assert_failure()  # No terminal WS notice has been sent yet.
+    expect(open_body(author)).to_contain_text(report_text)
+
+    socket.send(json.dumps(notice))
+    diagnostic = timeline.locator(':scope > .chat-live-line.error:not([data-work-reply-row="assistant"])')
+    diagnostic = diagnostic.filter(has_text=cause)
+    expect(diagnostic.locator(':scope > [data-live-line-toggle]')).to_be_visible()
+    expect(open_body(diagnostic)).to_contain_text(diagnostic_text)
+    assert_failure()
+
+    socket.send(json.dumps(report))
+    # Observe a later frame on the same socket before checking the repeated report's effects.
+    marker = 'The next notebook is ready.'
+    socket.send(json.dumps(dict(type='chat', chat_id=1, role='user', source='web',
+                                content=marker, ts='2026-11-18T09:00:04Z')))
+    expect(page.locator('#chat-messages .chat-bubble.user').get_by_text(marker, exact=True)).to_be_visible()
+    assert_failure()
+    diagnostic_body = open_body(diagnostic)
+    expect(diagnostic_body).to_contain_text(cause)
+    expect(diagnostic_body).to_contain_text(diagnostic_text)
+    report_body = open_body(author)
+    expect(report_body).to_contain_text(report_text)
+    # Leave the same card and its addressed report open while a dictionary, then a newer one, arrives.
+    before = list(reads)
+    existing_report = author.element_handle()
+    for revision, translation in enumerate(('Délai du fournisseur dépassé.', 'Le fournisseur a dépassé le délai.'), 1):
+        page.evaluate("""async (payload) => {
+            const i18n = await import('/static/modules/i18n.js');
+            i18n.setMissTransport(() => Promise.resolve(null));
+            i18n.applyPayload(payload);
+        }""", dict(language='fr', english=False, revision=revision, entries={
+            cause: {'text': translation}, report_text: {'text': 'An incorrect translation of the report'},
+        }))
+        expect(activity).to_have_text(translation)
+        expect(phase).to_have_text('Failed')
+        expect(report_body).to_contain_text(report_text)
+        assert author.evaluate('(node, before) => node === before', existing_report)
+    assert reads == before, reads
+    report_body.click(button='right')
+    page.get_by_role('menu').locator('[data-row-action="reply"]').click()
+    quote = page.locator('#chat-input-reply')
+    expect(quote).to_be_visible()
+    expect(quote).to_contain_text(report_text)
+    ref = page.evaluate('key => JSON.parse(sessionStorage.getItem(key))', f'ouro_chat_reply:{PREVIEW_SCOPE}')
+    expected = dict(address=address, chat_id=1, task_id=child_id, role='assistant', kind='message')
+    assert ref and {key: ref.get(key) for key in expected} == expected, ref
+    assert not [packet for packet in map(json.loads, outbound) if packet.get('type') == 'chat'], outbound
+    assert not [path for path, _ in ui['posts'] if path.startswith('/api/chat/')], ui['posts']

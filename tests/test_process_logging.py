@@ -389,29 +389,36 @@ def test_a_failed_managed_update_is_recorded_once(tmp_path, monkeypatch, caplog,
     status, so the same exception is not recorded a second time."""
     from ouroboros.gateway import control
     from supervisor import git_ops, update_merge
-    from tests.test_git_lock_owners import _repo
+    from tests.test_git_lock_owners import _commit, _git, _repo
 
-    # The pre-stop lock observation needs a real checkout before the injected failure.
-    monkeypatch.setattr(git_ops, "REPO_DIR", _repo(tmp_path))
-    plan = {"available": True, "kind": "clean", "base_sha": "a" * 40, "target_sha": "b" * 40}
-    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_kwargs: plan)
+    # Both pre-stop checks see a real checkout and Replace can inspect an actual target.
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    target = _commit(repo, "official", {"official.txt": "release\n"})
+    _git(repo, "reset", "--hard", base)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    plan = {"available": True, "kind": "clean", "base_sha": base, "target_sha": target}
+    planned, started = [], []
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kw: planned.append(kw) or plan)
     monkeypatch.setattr(update_merge, "acquire_update_lock", lambda: object())
     monkeypatch.setattr(update_merge, "release_update_lock", lambda _value: None)
     monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
-    monkeypatch.setattr(control.update_progress, "begin", lambda **_kwargs: None)  # base/target SHAs since #2159
+    monkeypatch.setattr(control.update_progress, "begin", lambda **kw: started.append(kw))
     monkeypatch.setattr(control.update_progress, "_finish", lambda *_args: None)
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     error = RuntimeError("synthetic update failure")
 
-    def fail(_reason):
+    def fail(reason):
+        assert reason == ("smart" if function_name == "_apply_smart_update_fenced" else "replace_recovery")
         raise error
 
     monkeypatch.setattr(control, "_quiesce_repo_writers", fail)
     caplog.set_level(logging.WARNING)
-    response = getattr(control, function_name)(None, expected_base_sha="a" * 40, expected_target_sha="b" * 40)
-    assert response.status_code == 500
+    response = getattr(control, function_name)(None, expected_base_sha=base, expected_target_sha=target)
+    assert response.status_code == 500 and json.loads(response.body)["error"] == str(error)
+    assert planned == [{"fetch": True, "build": False}] and started == [{"base_sha": base, "target_sha": target}]
     records = [r for r in caplog.records if r.exc_info and r.exc_info[1] is error]
-    assert len(records) == 1 and records[0].levelno == logging.ERROR
+    assert len(records) == 1 and (records[0].name, records[0].levelno) == (control.log.name, logging.ERROR)
 
 
 def test_the_bootstrap_is_inert_inside_the_pytest_process(tmp_path):

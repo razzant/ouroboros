@@ -4,8 +4,8 @@ The one producer is ``body_candidate.process_environment``: it declares the fold
 state and names its owning task and copy in the declaration: a purpose and an owner, never a promise that
 its contents come back byte for byte. Nothing else enrolls: no folder name, no age alone,
 no ``.venv``, ``/tmp`` or project environment. Such a folder goes once its owner is proven over, its copy
-is gone, no producer retained anything in it and the owner has not kept it. The next process in a recreated
-copy gets a fresh folder from the same producer; installed packages come back only if that work installs
+is gone, no producer retained anything in it, no kept service owes outputs in it and the owner has not kept it.
+The next process in a recreated copy gets a fresh folder from the same producer; installed packages come back only if that work installs
 them, and a refused preparation is that work's own ``CANDIDATE_ENVIRONMENT_UNAVAILABLE``.
 """
 
@@ -79,11 +79,12 @@ def retire_environment(entry: pathlib.Path, data_root: Any, live: Callable[[str]
     """Remove one environment; why it stayed, or ``""``. The verdict, liveness probe included, is read
     before the owner's keep gate (``owner_keep``: no probe under the custody lock); inside it only recorded
     facts are read again: the declaration unchanged, the copy still gone, the owner still terminal, the
-    retention witness unchanged. A stale positive deletes nothing."""
+    retention witness unchanged, no outputs owed. A stale positive deletes nothing."""
     from ouroboros.body_candidate import _recorded_terminal
     from ouroboros.owner_keep import gate
     from ouroboros.subagent_worktrees import _deletable, _force_rmtree
     from ouroboros.test_environment import scratch_retention
+    from ouroboros.tools.kept_service_outputs import owed_output_hold
 
     owner = scratch_owner(entry) or {}
     declared = _declaration(entry)
@@ -97,6 +98,8 @@ def retire_environment(entry: pathlib.Path, data_root: Any, live: Callable[[str]
                 or not _recorded_terminal(str(owner.get("task_id")), data_root)
                 or scratch_retention(entry, previous=_SEEN.get(str(entry)))["retained"]):
             return "changed"
+        if why := owed_output_hold(data_root, entry):
+            return why
         if not _deletable(entry, copies_root):
             return "other"
         _force_rmtree(entry)

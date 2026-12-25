@@ -81,9 +81,10 @@ class BrowserOwner:
     def started(self) -> bool:
         return self._loop is not None
 
-    def run(self, coro: Any, *, clean: bool = False) -> Any:
+    def run(self, coro: Any, *, clean: bool = False, active: bool = True) -> Any:
         """Run ``coro`` on this generation's loop and wait for its outcome; ``clean`` submits it
-        from an empty context (the session's own callbacks start there)."""
+        from an empty context (the session's own callbacks start there). A passive observation
+        shares pending/close custody but never gives page requests an admitted command."""
         self._refuse_own_thread(coro)
         with self._lock:
             if self._closing or (self._thread is not None and not self._thread.is_alive()):
@@ -95,7 +96,8 @@ class BrowserOwner:
                 except BaseException:
                     coro.close()
                     raise
-            submit = functools.partial(asyncio.run_coroutine_threadsafe, self._command(coro), self._loop)
+            submit = functools.partial(asyncio.run_coroutine_threadsafe,
+                                       self._command(coro) if active else coro, self._loop)
             future = contextvars.Context().run(submit) if clean else submit()
             self._pending.add(future)
         try:

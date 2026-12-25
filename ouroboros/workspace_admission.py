@@ -22,17 +22,20 @@ Two invariants this module enforces (BIBLE P3/P5):
 
 The heavy per-task preflight (git snapshot + toolchain probes) stays on the
 creation surface that can afford it: the async gateway handler runs it inline;
-the promote path runs it under a hard time cap (``resolve_room_workspace`` does
-only the cheap registry read + folder validation, keeping the supervisor
-event-drain thread responsive).
+the promote path runs it under a hard time cap. ``resolve_room_workspace`` does
+only the registry read and the folder validation. For a folder inside a
+deployment's mapping, whichever surface names it, that validation includes a
+bounded Git check in the work container: ``git rev-parse``, and a look for Git
+itself when that exits 127, each with a 5-second timeout.
 """
 from __future__ import annotations
 
 import logging
 import os
 import pathlib
+import stat
 import subprocess
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from ouroboros.platform_layer import bootstrap_process_path
 
@@ -97,40 +100,191 @@ def _git_root_probe_failure(result: subprocess.CompletedProcess[str]) -> str:
     return f"git rev-parse exited {result.returncode}" + (f": {detail}" if detail else "")
 
 
+def _run_work_probe(argv: list[str], root: pathlib.Path, **kwargs: Any) -> subprocess.CompletedProcess:
+    """One Git probe of a mapped folder, run where its work runs and never on the service. A refusal that says nothing
+    started there refuses the folder; any other failure keeps its type, since a command may have run."""
+    from ouroboros import work_domain
+
+    def refuse_local(*_args: Any, **_kwargs: Any) -> None:
+        raise WorkspaceRootError("workspace_root is no longer mapped")
+
+    try:
+        return work_domain.run(argv, cwd=str(root), capture_output=True, timeout=5, local_run=refuse_local, **kwargs)
+    except (work_domain.WorkDomainRefused, RuntimeError) as exc:
+        if getattr(exc, "process_not_started", None) is not True:
+            raise
+        raise WorkspaceRootError(f"workspace_root Git probe did not start: {exc}") from exc
+
+
+def _managed_git_metadata(address: str, *, check_bare: bool = False, unsearched: str = "") -> bool:
+    """Check mapped Git markers along the executor's directory ancestry, up to the folder Git named as the first one
+    on another filesystem (``unsearched``): a ``.git`` there or above belongs to a tree Git never examined. The folder's
+    own marker must round-trip through the mappings; an ancestor's is read at the host path its container address names
+    (the most specific backend mapping), even when another mapping of that host folder spells it first."""
+    from ouroboros import work_domain
+    from ouroboros.confined_files import confined_directory
+    from ouroboros.execution_domain import managed_executor_ref
+    from ouroboros.workspace_executor_paths import BackendPathNoMatch, map_backend_path_lexical
+
+    backend = pathlib.PurePosixPath(address)
+    for parent in (backend, *backend.parents):
+        if parent != backend and str(parent) == unsearched:
+            break
+        try:
+            marker_address = str(parent / ".git")
+            if parent == backend:
+                work_domain.lstat(work_domain.mapped_host_path(marker_address), pinned=True)
+            else:
+                # Git searched this backend ancestor. Do not choose a new backend from its host spelling.
+                marker = map_backend_path_lexical(managed_executor_ref(), marker_address, posix_names=True)
+                with confined_directory(marker.anchor, marker.parts[1:-1], search_only=True) as held:
+                    os.stat(marker.name, dir_fd=held.handle, follow_symlinks=False)
+        except (BackendPathNoMatch, FileNotFoundError):
+            continue
+        return True
+    if not check_bare:
+        return False
+    # Bare repositories have no .git marker. Require their layout as Git does (HEAD, objects/ and refs/), so a plain
+    # folder with a file called HEAD beside a folder called objects can still be attached.
+    try:
+        head, objects, refs = (work_domain.mapped_host_path(str(backend / name))
+                               for name in ("HEAD", "objects", "refs"))
+        return (stat.S_ISREG(work_domain.lstat(head, pinned=True).st_mode)
+                and all(stat.S_ISDIR(work_domain.lstat(path, pinned=True).st_mode) for path in (objects, refs)))
+    except FileNotFoundError:
+        return False
+
+
+def _check_managed_git_root(address: str, git_root: str,
+                            result: Optional[subprocess.CompletedProcess[str]], failure: str,
+                            *, git_missing: bool) -> bool:
+    if git_root:
+        if git_root != address:
+            raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
+        return True
+    stderr = (result.stderr or "") if result is not None else ""
+    if git_missing or stderr.strip().startswith("fatal: not a git repository"):
+        from ouroboros.body_candidate import _PROBE_NO_REPO
+
+        miss = _PROBE_NO_REPO.fullmatch(stderr)  # only Git's whole message names where its search stopped
+        unsearched = (miss["unsearched"] or "") if miss else ""
+        try:
+            if not _managed_git_metadata(address, check_bare=git_missing, unsearched=unsearched):
+                return False
+        except OSError as exc:
+            raise WorkspaceRootError(f"workspace_root Git metadata could not be examined: {exc}") from exc
+    reason = _git_root_probe_failure(result) if result is not None else failure
+    raise WorkspaceRootError(f"workspace_root Git worktree could not be resolved: {reason}")
+
+
+def _mapped_project_path(root: pathlib.Path) -> pathlib.Path:
+    """The deployment's spelling of a mapped Project folder (``work_domain.project_path``). An older row may name its
+    folder through a link of the service's own, outside every mapping: it answers as the mapped folder that link
+    leads to (``work_domain.work_spelling``), and links inside the work stay unresolved."""
+    from ouroboros import work_domain
+
+    direct = root.is_absolute() and ".." not in root.parts and "\0" not in str(root)
+    spelling = work_domain.work_spelling(root) if direct else ""
+    return work_domain.project_path(pathlib.Path(spelling) if spelling else root)
+
+
+def validate_project_workspace(value: Any, *, system_repo_dir: Any, drive_root: Any,
+                               owner_picker: bool = False) -> Optional[pathlib.Path]:
+    """Classify a Project's folder as every reader does (``validate_workspace_root``); the owner's picker also refuses
+    one outside the deployment's mappings."""
+    return validate_workspace_root(value, system_repo_dir=system_repo_dir, drive_root=drive_root,
+                                   project_picker=owner_picker)
+
+
+class WorkspaceAdmission(NamedTuple):
+    """Validated folder with the executor's Git classification (None for the service's own folders)."""
+
+    root: pathlib.Path
+    managed_git: bool | None = None
+
+
 def validate_workspace_root(
     value: Any,
     *,
     system_repo_dir: Any,
     drive_root: Any,
     copy_source_area: Any = None,
+    project_picker: bool = False,
 ) -> Optional[pathlib.Path]:
-    """Return an existing ordinary folder or Git worktree root, ``None`` for
+    """Return just the admitted folder (or None); see ``inspect_workspace_root`` for geometry and refusals."""
+    admitted = inspect_workspace_root(value, system_repo_dir=system_repo_dir, drive_root=drive_root,
+                                      copy_source_area=copy_source_area, project_picker=project_picker)
+    return admitted.root if admitted else None
+
+
+def inspect_workspace_root(
+    value: Any,
+    *,
+    system_repo_dir: Any,
+    drive_root: Any,
+    copy_source_area: Any = None,
+    project_picker: bool = False,
+) -> WorkspaceAdmission | None:
+    """Admit an existing ordinary folder or Git worktree root, return ``None`` for
     empty input, or raise ``WorkspaceRootError``. Git is optional, but an
-    existing repository must resolve to its worktree root, not a subdirectory.
-    Repo/data overlap and broken addresses never become workspace-less tasks.
+    existing repository must resolve to its worktree root, not a subdirectory:
+    the root Git names or another name of that same directory (#5153). The
+    folder keeps the spelling it was given; a mapped folder takes the
+    deployment's own (``work_domain.project_path``). Repo/data overlap and broken
+    addresses never become workspace-less tasks.
+
+    One domain for every reader: under a managed deployment a folder inside its mappings is examined where its work
+    runs, by Git there and held metadata here, whichever surface names it (a Project's folder view, an explicit
+    ``workspace_root``, a promotion, a due follow-up, a delegated child's folder). ``project_picker`` (the owner's
+    choice in a picker) also refuses a folder outside the mappings; any other unmapped folder is a task's own, checked
+    by the service's Git.
 
     ``copy_source_area`` is the one folder of runtime data a worktree child's copy SOURCE may lie in: the
     scheduling work's own task drive. The child writes its copy outside runtime data (its destination keeps
     ``subagent_worktrees._provision_git_copy``'s own refusal); only the copy's Git records reach the source's
     repository: a worktree entry and a branch, removed when the child's copy is retired, and the snapshot's
     objects, which that repository's own gc or the drive's pruning removes. Every other overlap still refuses.
+    A mapping never overlaps runtime data (DEPLOYMENT), so that area is always the service's own.
     """
     text = str(value or "").strip()
     if not text:
         return None
-    root = pathlib.Path(text).expanduser().resolve(strict=False)
+    from ouroboros import work_domain
+    from ouroboros.git_observation import git_output_line
+
+    root = pathlib.Path(text).expanduser()
+    in_work = work_domain.managed() and (project_picker or work_domain.is_work(root))
+    if in_work:
+        # Recheck the named folder without following work links, in the deployment's spelling (a configured alias,
+        # an older row's link of the service's own).
+        try:
+            root = _mapped_project_path(root)
+            address = work_domain.project_git_address(root)
+            directory = stat.S_ISDIR(work_domain.lstat(root, pinned=True).st_mode)
+        except (OSError, ValueError) as exc:
+            raise WorkspaceRootError(f"workspace_root is not an available mapped directory: {text}: {exc}") from exc
+    else:
+        root = root.resolve(strict=False)
+        directory = root.is_dir()
     _refuse_protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root, admitted=copy_source_area)
-    if not root.exists() or not root.is_dir():
+    if not directory:
         raise WorkspaceRootError(f"workspace_root is not a directory: {text}")
-    bootstrap_process_path()
+    if not in_work:
+        bootstrap_process_path()
+
+    failure = ""
+    argv = ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"]
     try:
-        res = subprocess.run(
-            ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        if in_work:
+            # Set the locale in the executor even if the service already uses C.
+            res = _run_work_probe(["env", "LC_ALL=C", *argv], root)
+        else:
+            res = subprocess.run(argv, cwd=str(root), capture_output=True, timeout=5)
+        # Keep the previous diagnostic text behavior. The reported path stays in bytes until parsed below.
+        res.stderr = (res.stderr or b"").decode("utf-8", "strict" if in_work else "replace").replace(
+            "\r\n", "\n").replace("\r", "\n")
+    except work_domain.WorkDomainUnsettled:
+        raise  # Git may have run: its exit is unconfirmed, never "could not start" (``_run_work_probe``)
     except FileNotFoundError:
         res, failure = None, "could not start git: executable or working directory not found"
     except subprocess.TimeoutExpired:
@@ -141,10 +295,28 @@ def validate_workspace_root(
     except (subprocess.SubprocessError, UnicodeError) as exc:
         failure = f"git rev-parse could not complete ({type(exc).__name__})"
         res = None
-    output = (res.stdout or "").strip() if res is not None else ""
-    if output.splitlines()[:1] == ["true"]:
+    bare, _, raw_root = ((res.stdout or b"") if res is not None else b"").partition(b"\n")
+    if bare.strip() == b"true":
         raise WorkspaceRootError("workspace_root must be a Git worktree, not a bare repository")
-    git_root_text = output.partition("\n")[2] if res is not None and res.returncode == 0 else ""
+    git_root_text = git_output_line(raw_root) if res is not None and res.returncode == 0 else ""
+    if any("\udc80" <= char <= "\udcff" for char in git_root_text):
+        raise WorkspaceRootError("workspace_root must be the git worktree root: Git reported a path that is not UTF-8")
+    if in_work:
+        try:
+            git_missing = False
+            if res is not None and res.returncode == 127:
+                # The launch and Git can both return 127. Ask the same executor
+                # whether Git is on PATH without depending on env's diagnostic locale.
+                probe = _run_work_probe(["sh", "-c", "command -v git >/dev/null || printf '%s\\n' git-missing"], root)
+                git_missing = probe.returncode == 0 and probe.stdout == b"git-missing\n"
+            managed_git = _check_managed_git_root(address, git_root_text, res, failure, git_missing=git_missing)
+        except work_domain.WorkDomainRefused as exc:
+            raise WorkspaceRootError(str(exc)) from exc
+        except work_domain.WorkDomainUnsettled:
+            raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorkspaceRootError(f"workspace_root Git availability could not be checked: {exc}") from exc
+        return WorkspaceAdmission(root, managed_git)
     git_root = pathlib.Path(git_root_text).resolve(strict=False) if git_root_text else None
     if git_root is None:
         # A failed probe must not reclassify an existing/broken Git worktree
@@ -152,12 +324,15 @@ def validate_workspace_root(
         if has_git_metadata(root):
             reason = _git_root_probe_failure(res) if res is not None else failure
             raise WorkspaceRootError(f"workspace_root Git worktree could not be resolved: {reason}")
-        return root
-    if git_root != root:
+        return WorkspaceAdmission(root)
+    if not matches_git_root(root, git_root):
         raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}")
+    if str(git_root) != str(root):
+        _refuse_protected_overlap(git_root, system_repo_dir=system_repo_dir, drive_root=drive_root,
+                                  admitted=copy_source_area)
     if copy_source_area and folders_overlap(root, drive_root) == "inside":
         _refuse_foreign_git_store(root, system_repo_dir=system_repo_dir, drive_root=drive_root, area=copy_source_area)
-    return root
+    return WorkspaceAdmission(root)
 
 
 def _refuse_foreign_git_store(root: pathlib.Path, *, system_repo_dir: Any, drive_root: Any, area: Any) -> None:
@@ -189,29 +364,60 @@ def _refuse_foreign_git_store(root: pathlib.Path, *, system_repo_dir: Any, drive
 
 
 def kept_path(path: pathlib.Path) -> pathlib.Path:
-    """``path`` (resolved) as its volume keeps it: on macOS its deepest existing folder's kept spelling
-    (``platform_darwin_abi.kept_spelling``) followed by the not-yet-existing rest as given. Elsewhere, or
-    where no folder answers, the resolved spelling stays: an error is never taken for a physical fact."""
+    """``path`` (resolved; a work path by its spelling, ``work_domain.settle``) as its volume keeps it: on macOS
+    its deepest existing folder's kept spelling (``platform_darwin_abi.kept_spelling``) followed by the
+    not-yet-existing rest as given. Elsewhere, or where no folder answers, the given spelling stays: an error is
+    never taken for a physical fact. A work folder is read from a descriptor held without following a link."""
+    from ouroboros import work_domain
+    from ouroboros.confined_files import confined_directory
     from ouroboros.platform_darwin_abi import IS_DARWIN, kept_spelling
 
     for depth, folder in enumerate((path, *path.parents) if IS_DARWIN else ()):
-        kept = kept_spelling(str(folder))
+        if not work_domain.is_work(folder):
+            kept = kept_spelling(str(folder))
+        else:
+            try:
+                with confined_directory(folder.anchor, folder.parts[1:], search_ancestors=True) as held:
+                    kept = kept_spelling(str(folder), directory_fd=held.handle)
+            except OSError:
+                kept = None
         if kept:
             return pathlib.Path(kept, *path.parts[len(path.parts) - depth:])
     return path
 
 
+def directory_file_id(path: pathlib.Path) -> tuple[int, int] | None:
+    """Current device and inode of an existing directory, not a persistent identity."""
+    try:
+        info = path.expanduser().stat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return (info.st_dev, info.st_ino) if info.st_ino and stat.S_ISDIR(info.st_mode) else None
+
+
+def matches_git_root(workspace: pathlib.Path, toplevel: pathlib.Path) -> bool:
+    """Compare resolved paths for an admitted Git worktree or its read tools, not ancestor containment.
+
+    Path equality alone folds case on Windows even where the directory distinguishes it. Read the volume
+    only when the strings differ, and never treat missing file IDs as equal.
+    """
+    if str(workspace) == str(toplevel) or str(kept_path(workspace)) == str(toplevel):
+        return True
+    identity = directory_file_id(workspace)
+    return identity is not None and identity == directory_file_id(toplevel)
+
+
 def folders_overlap(folder: pathlib.Path, target: pathlib.Path) -> str:
     """Whether two paths name one folder or hold one another, in either direction, and how: ``"inside"`` when
-    ``folder`` is ``target`` or lies in it, ``"around"`` when it holds ``target``, else ``""``. Resolved, compared
-    case-folded as tool access compares spellings, and as one physical folder however the volume keeps it
-    (``kept_path``: case, Unicode form, firmlink). This is the geometry ``protected_overlap`` applies to Ouroboros's
-    own roots, as one predicate for any pair; a spelling that agrees is never read as proof of an alias the volume
-    does not confirm."""
-    from ouroboros.tool_access_paths import _path_is_relative_to_casefold as within
+    ``folder`` is ``target`` or lies in it, ``"around"`` when it holds ``target``, else ``""``. Resolved (a work path
+    keeps its spelling: the service never follows the work's links), compared case-folded as tool access compares
+    spellings, and as one physical folder however the volume keeps it (``kept_path``: case, Unicode form, firmlink).
+    This is the geometry ``protected_overlap`` applies to Ouroboros's own roots, as one predicate for any pair; a
+    spelling that agrees is never read as proof of an alias the volume does not confirm."""
+    from ouroboros import work_domain
+    from ouroboros.deliverables_paths import lexical_path_is_relative_to_casefold as within
 
-    left = pathlib.Path(folder).expanduser().resolve(strict=False)
-    right = pathlib.Path(target).expanduser().resolve(strict=False)
+    left, right = (work_domain.settle(pathlib.Path(path).expanduser()) for path in (folder, target))
     kept, guard = kept_path(left), kept_path(right)
     if within(left, right) or kept.is_relative_to(guard):
         return "inside"
@@ -277,6 +483,21 @@ def _refuse_protected_overlap(root: pathlib.Path, *, system_repo_dir: Any, drive
         raise WorkspaceRootError(f"workspace_root must not overlap the {label}", overlap=(label, side))
 
 
+def _mapped_folder_gap(folder: pathlib.Path) -> str:
+    """What keeps a mapped folder from serving now, by its own held metadata (no link the work made is followed):
+    ``""`` for a directory, ``"missing"`` only when nothing is there. A link, a file or a folder that cannot be
+    examined is never taken for absence."""
+    from ouroboros import work_domain
+
+    try:
+        mode = work_domain.lstat(folder, pinned=True).st_mode
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError) as exc:
+        return f"cannot be examined: {type(exc).__name__}: {exc}"
+    return "" if stat.S_ISDIR(mode) else "not a directory"
+
+
 def unavailable_workspace_address(value: Any, *, system_repo_dir: Any, drive_root: Any) -> str:
     """The resolved address of a selected folder that is merely absent now, else ``""``.
 
@@ -284,17 +505,24 @@ def unavailable_workspace_address(value: Any, *, system_repo_dir: Any, drive_roo
     instead of waiting or falling back, as a direct room keeps its missing folder
     (``room_chat_lens_dir``). Only absence qualifies: the repo/data overlap refusal of
     ``validate_workspace_root`` still applies, and anything at the path (a file, a bare
-    or non-root Git tree) keeps its own refusal.
+    or non-root Git tree) keeps its own refusal. A mapped folder answers by its held metadata.
     """
     text = str(value or "").strip()
     if not text:
         return ""
-    root = pathlib.Path(text).expanduser().resolve(strict=False)
+    from ouroboros import work_domain
+
     try:
+        root = pathlib.Path(text).expanduser()
+        mapped = work_domain.is_work(root)
+        if not mapped and root.is_symlink():
+            return ""  # A broken link is present and needs repair. Never substitute its missing destination.
+        root = _mapped_project_path(root) if mapped else root.resolve(strict=False)
         _refuse_protected_overlap(root, system_repo_dir=system_repo_dir, drive_root=drive_root)
-    except WorkspaceRootError:
+        absent = _mapped_folder_gap(root) == "missing" if mapped else not (root.exists() or root.is_symlink())
+    except (OSError, ValueError, RuntimeError):
         return ""
-    return "" if root.exists() or root.is_symlink() else str(root)
+    return str(root) if absent else ""
 
 
 def admitted_absent_workspace(task: Any, *, system_repo_dir: Any, drive_root: Any) -> bool:
@@ -340,12 +568,14 @@ def resolve_room_workspace(
     REQUESTED (explicit path or a set project working_dir) but is unusable, AND when
     the project's registry entry cannot be READ at all — the caller MUST fail the task
     loudly rather than fall back to a workspace-less self_modification profile (the
-    loud-fail invariant)."""
+    loud-fail invariant). A check whose Git the work container did not confirm ended is
+    such an error too: it keeps that diagnostic, and the caller's refusal (with its
+    cleanup) runs as for an unusable folder."""
     if str(workspace_sentinel or "").strip().lower() == WORKSPACE_NONE:
         return "", ""
 
     requested = str(explicit_workspace or "").strip()
-    source = "explicit workspace_root"
+    source, validate = "explicit workspace_root", validate_workspace_root
     if not requested and str(project_id or "").strip():
         try:
             from ouroboros.projects_registry import project_admission_view
@@ -370,18 +600,22 @@ def resolve_room_workspace(
                 f"({type(exc).__name__}: {exc}) — cannot determine the task's workspace"
             )
         requested = str(project.get("working_dir") or "").strip()
-        source = f"project {project_id!r} working_dir"
+        source, validate = f"project {project_id!r} working_dir", validate_project_workspace
     if not requested:
         return "", ""  # file-less project (or no working_dir): a non-workspace task
 
+    from ouroboros.work_domain import WorkDomainUnsettled
+
     try:
-        resolved = validate_workspace_root(
+        resolved = validate(
             requested, system_repo_dir=system_repo_dir, drive_root=drive_root
         )
     except WorkspaceRootError as exc:
         # LOUD FAIL: a set-but-broken working_dir must never silently degrade to a
         # workspace-less (self_modification-profile) task over the system repo.
         return "", f"{source} is unusable: {exc}"
+    except WorkDomainUnsettled as exc:  # Git may still run there: neither a usable folder nor a broken one
+        return "", f"{source} could not be checked: {exc}"
     return (str(resolved) if resolved else ""), ""
 
 
@@ -424,10 +658,8 @@ def workspace_repair_hint(
         )
     requested = pathlib.Path(explicit).expanduser()
     if system_repo_dir is not None:
-        from ouroboros.tool_access import paths_overlap_casefold
-
         try:
-            under_repo = paths_overlap_casefold(requested, pathlib.Path(system_repo_dir))
+            under_repo = bool(folders_overlap(requested, pathlib.Path(system_repo_dir)))
         except Exception:
             under_repo = False
             log.debug("workspace repair hint: repo-overlap check failed for %r", explicit, exc_info=True)
@@ -438,10 +670,11 @@ def workspace_repair_hint(
             )
     if not retired_worktree:
         try:
+            from ouroboros import work_domain
             from ouroboros.config import get_subagent_worktree_root
-            from ouroboros.tool_access_paths import path_is_relative_to
 
-            retired_worktree = path_is_relative_to(requested, pathlib.Path(get_subagent_worktree_root()))
+            retired_worktree = work_domain.settle(requested).is_relative_to(
+                work_domain.settle(pathlib.Path(get_subagent_worktree_root())))
         except Exception:
             log.debug("workspace repair hint: worktree-root check failed for %r", explicit, exc_info=True)
     folder = str(project_folder or "").strip()
@@ -464,14 +697,15 @@ def workspace_repair_hint(
     )
 
 
-def room_chat_lens_dir(drive_root: Any, project_id: str, *, basis: Any = None) -> tuple[str, str]:
+def room_chat_lens_dir(drive_root: Any, project_id: str, *, basis: Any = None,
+                      system_repo_dir: Any = None, protected_drive_root: Any = None) -> tuple[str, str]:
     """The selected folder for a direct conversation, with an availability note.
 
-    Ordinary folders need no Git admission. A missing folder keeps its selected
-    address so tools cannot fall back to the system repository; an unreadable
-    registry instead returns a note without inventing an address. A turn's carried
-    admission ``basis`` names the folder it was admitted with (``admitted_folder``),
-    so resumed work keeps it; without one the room's current row decides.
+    Ordinary folders need no Git admission. A missing folder keeps its address;
+    a protected overlap or unreadable registry returns only a note, never a new
+    default. A carried ``basis`` selects the folder for resumed work; otherwise
+    the current room row does. Workers pass their runtime roots (the canonical
+    data drive may differ from the drive used to read the registry).
     """
     pid = str(project_id or "").strip()
     if not pid:
@@ -495,13 +729,29 @@ def room_chat_lens_dir(drive_root: Any, project_id: str, *, basis: Any = None) -
             )
     if not raw:
         return "", ""
+    from ouroboros import work_domain
+
     try:
-        resolved = pathlib.Path(raw).expanduser().resolve(strict=False)
+        resolved = pathlib.Path(raw).expanduser()
+        mapped = work_domain.is_work(resolved)
+        resolved = _mapped_project_path(resolved) if mapped else resolved.resolve(strict=False)
+        if system_repo_dir is None:
+            from ouroboros.config import REPO_DIR
+
+            system_repo_dir = REPO_DIR
+        overlap = protected_overlap(resolved, system_repo_dir=system_repo_dir,
+                                    drive_root=protected_drive_root or drive_root)
+        if overlap:
+            return "", (f"project {pid!r} working_dir {raw!r} overlaps the {overlap}. "
+                        "Keep the original. Choose an independent copy without agent state via ‘Working folder…’ in the project. "
+                        "With managed execution use a work mapping: an agent can attach an unmapped local folder, "
+                        "but the executor cannot run commands there.")
+        gap = _mapped_folder_gap(resolved) if mapped else "" if resolved.is_dir() else "missing or not a directory"
     except (OSError, ValueError, RuntimeError) as exc:
         return "", f"project {pid!r} working_dir is unusable: {type(exc).__name__}: {exc}"
-    if not resolved.is_dir():
+    if gap:
         return str(resolved), (
-            f"project {pid!r} working_dir {raw} is unusable (missing or not a directory) — "
+            f"project {pid!r} working_dir {raw} is unusable ({gap}) — "
             "the selected folder remains the active target; fix or re-attach the folder"
         )
     return str(resolved), ""
@@ -595,6 +845,14 @@ def bounded_workspace_preflight(workspace_root: Any, *, timeout_sec: float = 8.0
     return dict(result["summary"])
 
 
+def _workspace_insertion(description: str) -> tuple[str, str] | None:
+    """Where an existing workspace frame takes its additional lines, including any caller text after it."""
+    end = description.rfind("[END_HEADLESS_WORKSPACE]")
+    if end >= 0 and "[HEADLESS_WORKSPACE]" in description:
+        return description[:end].rstrip(), description[end:]
+    return None
+
+
 def compose_task_text(
     description: str,
     *,
@@ -606,7 +864,8 @@ def compose_task_text(
 ) -> str:
     """The text of a task the HTTP door admits (``gateway.tasks``): its description, then the
     ``[HEADLESS_WORKSPACE]`` block (``compose_workspace_block``; folded into a block the description
-    already carries) and its ``[ATTACHMENTS]`` lines (``artifacts.render_attachment_lines``)."""
+    already carries) and its ``[ATTACHMENTS]`` lines (``artifacts.render_attachment_lines``).
+    Recognised by ``description_then_host_blocks`` below; keep both in sync if markers change."""
     from ouroboros.artifacts import render_attachment_lines
 
     parts = [description]
@@ -619,13 +878,40 @@ def compose_task_text(
             memory_mode=memory_mode,
             workspace_preflight=workspace_preflight,
         )
-        if "[HEADLESS_WORKSPACE]" in description and "[END_HEADLESS_WORKSPACE]" in description:
-            marker = "[END_HEADLESS_WORKSPACE]"
-            idx = description.rfind(marker)
-            parts = [description[:idx].rstrip(), "\n", workspace_lines, description[idx:]]
+        if split := _workspace_insertion(description):
+            parts = [split[0], "\n", workspace_lines, split[1]]
         else:
             parts.append(f"\n\n[HEADLESS_WORKSPACE]\n{workspace_lines}[END_HEADLESS_WORKSPACE]")
     rendered = render_attachment_lines(attachments)
     if rendered:
         parts.append(f"\n\n[ATTACHMENTS]\n{rendered}\n[END_ATTACHMENTS]")
     return "".join(parts)
+
+
+def description_then_host_blocks(description: str, text: str) -> bool:
+    """Whether ``text`` is ``description`` followed only by the blocks ``compose_task_text`` appends; its
+    folded-in branch, where workspace lines land inside the description's own block, never qualifies."""
+    import re
+
+    if not description or not text.startswith(description) or len(text) == len(description):
+        return False
+    if "[HEADLESS_WORKSPACE]" in description and "[END_HEADLESS_WORKSPACE]" in description:
+        return False
+    return re.fullmatch(r"(\n\n\[HEADLESS_WORKSPACE\]\n.*?\[END_HEADLESS_WORKSPACE\])?"
+                        r"(\n\n\[ATTACHMENTS\]\n.*\n\[END_ATTACHMENTS\])?", text[len(description):], re.S) is not None
+
+
+def opening_additions(description: str, text: str) -> tuple[str, dict] | None:
+    """The rest of the delivered opening, referring only to exact spans in the displayed API request.
+    A reference records equal text, not a claim that caller-supplied markers attest an author."""
+    source = "occasion.sources[0].description"
+    if text == description or description_then_host_blocks(description, text):
+        return text[len(description):], {"follows": source}
+    if split := _workspace_insertion(description):
+        before, after = split
+        if text.startswith(description):  # the caller already included a frame and only files were appended
+            return text[len(description):], {"follows": source}
+        if text.startswith(before + "\n") and (end := text.find(after, len(before) + 1)) >= 0:
+            return text[len(before):end], {"insert_into": source, "replace_chars": [len(before), len(description) - len(after)],
+                                          "appended": text[end + len(after):]}
+    return None

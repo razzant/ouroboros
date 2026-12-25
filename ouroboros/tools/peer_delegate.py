@@ -573,7 +573,7 @@ def _message_ouroboros(ctx: Any, place_id: str = "", text: str = "", retry_of: s
     task's short launch gate (``owner_pause.run_operation``). It reads as received only beside its delivered receipt
     in this room."""
     from ouroboros import (
-        delegate_custody as custody, owner_pause, peer_channel_queue, peer_letters, peer_links,
+        delegate_custody as custody, owner_pause, peer_channel_queue, peer_letters, peer_link_store, peer_links,
     )
     from ouroboros.delegate_shared import AGENT_FAULT_CODE, SUBSTRATE_REFUSAL_CODE, _fail, delegate_result
     from ouroboros.gateway.peer_contracts import LETTER_ID_PATTERN, TEXT_MAX_CHARS
@@ -595,7 +595,7 @@ def _message_ouroboros(ctx: Any, place_id: str = "", text: str = "", retry_of: s
                      host_code=AGENT_FAULT_CODE)
     try:
         found = peer_links.link_of_place(drive, place)
-    except peer_links.PeerLinkError as exc:
+    except peer_link_store.PeerLinkError as exc:
         if retry_id:
             return _fail(MESSAGE_TOOL_NAME, "peer_links_unreadable",
                          f"the link registry cannot be read now ({exc}); nothing was sent; "
@@ -618,7 +618,7 @@ def _message_ouroboros(ctx: Any, place_id: str = "", text: str = "", retry_of: s
         if recorded is None and not read_err:
             try:
                 recorded = peer_channel_queue.queued_message(drive, link_id, retry_id)
-            except peer_links.PeerLinkError:
+            except peer_link_store.PeerLinkError:
                 read_err = "peer_links_unreadable"
         if read_err:
             return _fail(MESSAGE_TOOL_NAME, read_err,

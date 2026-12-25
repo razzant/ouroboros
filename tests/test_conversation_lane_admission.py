@@ -61,6 +61,12 @@ def test_owner_turn_is_admitted_to_the_lane_and_runs_in_the_carrier(lane):
     assert conversation_lane.lane_turn_rows()[0]["phase"] == "working"
 
 
+def test_admit_turn_claim_annotation_resolves():
+    from typing import Callable, Optional, get_type_hints
+
+    assert get_type_hints(conversation_lane.admit_turn)["claim"] == Optional[Callable[[Callable[[], dict]], dict | None]]
+
+
 def test_hello_under_an_exhausted_project_pool_is_admitted_to_the_lane_never_pending(lane, monkeypatch):
     monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "worker_readiness_exhausted")
     workers.WORKERS[0].proc.alive = False  # every project worker is dead
@@ -91,7 +97,7 @@ def test_wake_is_admitted_quietly_with_its_input_bound_before_dispatch(lane, mon
     monkeypatch.setattr(worker_chat_lane, "wake_gate_refusal", lambda: "")
     monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True, "owner_chat_id": 1})
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: 5.0)
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root: False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root, **_kw: False)
     bound = []
     second = workers.Worker(6, Process(5006), InputQueue(), lane=LANE_CONVERSATION)  # a wake leaves the owner's spare
     affirm_ready(second)
@@ -103,6 +109,52 @@ def test_wake_is_admitted_quietly_with_its_input_bound_before_dispatch(lane, mon
     meta = workers.RUNNING[receipt["task_id"]]
     assert meta["lane"] == LANE_CONVERSATION and meta["worker_id"] == 5 and second.busy_task_id is None
     assert lane.spare.in_q.get_nowait()["_conversation_prepare"]["quiet"] is True
+
+
+def test_place_attention_survives_the_carrier_handoff_and_rereads_controls(tmp_path, monkeypatch):
+    from ouroboros import places
+    from ouroboros.place_intake import decide_attention
+    from ouroboros.presence_admission import admit_presence_turn
+    from ouroboros.presence_runner import PresenceTurnEvent
+    from supervisor import panic_choice, state
+
+    root = tmp_path / "place-installation"
+    root.mkdir()
+    place = places.connect_place(root, connector="bridge", provider="chat", account_id="a",
+                                 conversation_id="r", wakes=["mention"])
+    admission = admit_presence_turn(drive_root=root, authenticated_transport_skill="bridge", binding_id=place.place_id)
+    event = PresenceTurnEvent("event1", "chat", "a", "r", "", "chat:a:r", {"platform_actor_id": "person"},
+                              {}, {}, "Hello", facts=("mention",))
+    allowance = {"status": "available", "remaining_usd": 2}
+    saved, local_stop, panic = {"bg_consciousness_enabled": True}, False, False
+    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+    monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path / "other-installation")
+
+    def read_state(requested_root):
+        assert requested_root == root
+        return state.StateRead("current", "primary", saved)
+
+    def clock():
+        assert os.environ.get("OUROBOROS_IN_WORKER") != "1", "a carrier cannot observe the server's clock"
+        return SimpleNamespace(stopped_here=lambda target: target == root and local_stop)
+
+    monkeypatch.setattr(state, "read_state", read_state)
+    monkeypatch.setattr(panic_choice, "bound_clock", clock)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, **_kw: panic)
+    monkeypatch.setattr("ouroboros.presence_admission.focus_allowance", lambda _root: allowance)
+    assert decide_attention(root, admission, event) == ("focus", allowance)
+    local_stop = True
+    assert decide_attention(root, admission, event) == ("silent", {"reason": "off"})
+    local_stop = False
+
+    # Same entry point used by the Host and by presence_runner before the carrier creates the agent.
+    monkeypatch.setenv("OUROBOROS_IN_WORKER", "1")
+    assert decide_attention(root, admission, event) == ("focus", allowance)
+    saved["bg_consciousness_enabled"] = False
+    assert decide_attention(root, admission, event) == ("silent", {"reason": "off"})
+    saved["bg_consciousness_enabled"] = True
+    panic = True
+    assert decide_attention(root, admission, event) == ("silent", {"reason": "off"})
 
 
 def test_carrier_first_step_lays_the_input_onto_the_seed(tmp_path, monkeypatch):
@@ -134,6 +186,29 @@ def test_lane_tasks_get_the_full_endpoint_and_pooled_tasks_the_telemetry_stamp()
     pooled.put({"type": "tool_call_started", "task_id": "t2", "tool": "read_file"})
     frame = inner.get_nowait()
     assert "cancelable" not in frame and fired == [1]
+
+
+def test_either_endpoint_carries_a_chat_row_frame_as_its_producer_stamped_it():
+    """A task's endpoint is a carrier, made per attempt: it names no author on any chat-row frame (the attempt that
+    wrote the words is stamped where they were composed, ``owner_delivery.stamp_lineage``), adds no ``task_attempt``
+    (the delivery receipts' key), and a frame its producer stamped keeps that attempt, in either lane."""
+    from supervisor.log_addressing import task_event_queue
+
+    inner = stdqueue.Queue()
+
+    def sent(endpoint, **frame):
+        endpoint.put(frame)
+        return inner.get_nowait()
+
+    pooled = task_event_queue(inner, {"id": "t2", "chat_id": 7, "_attempt": 2, "_execution_owner": {
+        "kind": "pooled", "lane": LANE_PROJECT, "task_id": "t2", "task_attempt": 2}})
+    direct = task_event_queue(inner, {"id": "t1", "chat_id": 7, "_is_direct_chat": True, "_execution_owner": {
+        "kind": "direct", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER, "task_id": "t1", "task_attempt": 0}})
+    for endpoint, task in ((pooled, "t2"), (direct, "t1")):
+        for kind in ("send_message", "send_photo", "send_video", "send_document", "send_links", "send_card", "send_quiz"):
+            frame = sent(endpoint, type=kind, task_id=task)
+            assert "reply_attempt" not in frame and "task_attempt" not in frame, (task, kind)
+        assert sent(endpoint, type="send_message", task_id=task, reply_attempt=1)["reply_attempt"] == 1
 
 
 def test_carrier_phase_frames_land_on_the_row_and_titles_broadcast(pool):
@@ -281,7 +356,7 @@ def _wake_doubles(monkeypatch):
     monkeypatch.setattr(worker_chat_lane, "wake_gate_refusal", lambda: "")
     monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True, "owner_chat_id": 1})
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **k: 5.0)
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root: False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root, **_kw: False)
 
 
 WAKE = {"initiator": "consciousness", "wake_cause": "own_clock", "work_kind": "consciousness"}
@@ -382,36 +457,186 @@ def test_a_turn_awaiting_its_carrier_with_a_stop_on_record_is_never_dispatched(l
     assert workers.RUNNING[held]["worker_id"] is None and workers.RUNNING[free]["worker_id"] is not None
 
 
-def test_a_failed_admission_barrier_keeps_the_turn_unstarted_until_its_row_lands(lane, monkeypatch):
+@pytest.mark.parametrize("route", ["carrier", "degraded", "unconfirmed", "custody_already_took_row"])
+def test_stop_during_wake_admission_barrier_keeps_custody(lane, monkeypatch, route):
+    """The admitting caller must read a Stop after the barrier, before either executor gets the wake."""
+    from ouroboros import cancel_intents
+    from ouroboros.task_carrier import EXECUTOR_INLINE_DEGRADED
+    from ouroboros.task_results import load_task_result
+    from supervisor import inline_carrier, queue, task_lifecycle
+
+    _wake_doubles(monkeypatch)
+    # Isolate the admitting caller's handoff. The tests immediately above cover the next tick and custody.
+    monkeypatch.setattr(conversation_lane, "replenish_after_claim", lambda: None)
+    inline, ids, reads = [], [], []
+    if route == "degraded":
+        lane.spare.busy_task_id = "other"
+        monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
+    else:
+        second = workers.Worker(6, Process(5006), InputQueue(), lane=LANE_CONVERSATION)
+        affirm_ready(second)
+        workers.WORKERS[6] = second  # the wake can take a worker while leaving one for the owner
+    monkeypatch.setattr(inline_carrier, "start_inline_turn", lambda meta, **kwargs: inline.append((meta, kwargs)))
+    real_publish, real_read = queue.publish_queue_snapshot, cancel_intents.read_active_intents
+
+    def publish(reason=""):
+        if len(ids) == 1 and reason == "conversation_turn_admitted":
+            assert not queue._queue_lock._is_owned()
+            assert workers.RUNNING[ids[0]]["_unpublished"] and workers.RUNNING[ids[0]]["worker_id"] is None
+            cancel_intents.request_cancel(queue.DRIVE_ROOT, ids[0], reason="owner stop", source="owner",
+                                          requested_by="owner")
+            if route == "custody_already_took_row":
+                assert task_lifecycle.cancel_task_custody(ids[0]) == task_lifecycle.CANCEL_CANCELLED
+            if route == "unconfirmed":
+                return None  # publication cannot retire a row the Stop already owns
+        return real_publish(reason=reason)
+
+    def read(drive_root, **kwargs):
+        # The cancellation claimant also uses this reader; count only the lane's disclosed enforcement read.
+        disclosed = kwargs.get("disclose_corruption") is True
+        if disclosed:
+            assert not queue._queue_lock._is_owned(), "reading the Stop file must not hold Q"
+        result = real_read(drive_root, **kwargs)
+        if disclosed:
+            reads.append(set(result[0]))
+        return result
+
+    monkeypatch.setattr(queue, "publish_queue_snapshot", publish)
+    monkeypatch.setattr(cancel_intents, "read_active_intents", read)
+
+    def wake():
+        return worker_chat_lane.handle_wake_direct(1, "[Wake-up]", dict(WAKE),
+                                                   bind_input=lambda task: ids.append(task["id"]))
+
+    stopped = wake()
+    tid = ids[0]
+    assert stopped == {"admitted": True, "task_id": tid, "reason": ""}
+    assert lane.spare.in_q.empty() and not inline
+    if route == "custody_already_took_row":
+        assert tid not in workers.RUNNING and not reads, "no projection read after custody already removed the row"
+    else:
+        assert reads == [{tid}] and workers.RUNNING[tid]["worker_id"] is None
+
+    free = wake()
+    free_row = workers.RUNNING[free["task_id"]]
+    if route == "degraded":
+        assert inline == [(free_row, {"executor": EXECUTOR_INLINE_DEGRADED, "reason": "carrier_spawn_refused:OSError"})]
+    else:
+        assert free_row["worker_id"] == lane.spare.wid and lane.spare.in_q.get_nowait()["id"] == ids[1]
+        assert not inline
+    if route != "custody_already_took_row":
+        assert reads == [{tid}], "the unchanged Stop projection is reused without reopening it"
+        assert task_lifecycle.cancel_task_custody(tid) == task_lifecycle.CANCEL_CANCELLED
+    assert tid not in workers.RUNNING and (load_task_result(queue.DRIVE_ROOT, tid) or {})["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("fenced", [False, True], ids=["no_project_demand", "project_fence"])
+def test_a_failed_admission_barrier_keeps_the_turn_unstarted_until_its_row_lands(lane, monkeypatch, fenced):
     """Astra M1: the row is on disk before any carrier can hold the turn. A failed barrier (False: the documents
     on disk are the previous generation's) keeps the row visibly unstarted and the READY spare untouched, pass
     after pass; once a publication lands (the lane's pass runs the barrier outside Q, then dispatches under it),
     the turn goes to the carrier."""
-    from supervisor import queue
+    from ouroboros.gateway.state import _direct_turns_snapshot_safe
+    from ouroboros.gateway.work_status import classify_member
+    from supervisor import queue, state
 
     real = queue.publish_queue_snapshot
     monkeypatch.setattr(queue, "publish_queue_snapshot", lambda reason="": False)
     worker_chat_lane.handle_chat_direct(1, "hello", None, task_metadata={"client_message_id": "cm-m1"})
     meta = next(m for m in workers.RUNNING.values() if m.get("lane") == LANE_CONVERSATION)
+
+    def activity_row():
+        return next(row for row in _direct_turns_snapshot_safe() if row["activity_id"] == meta["task"]["id"])
+
     assert meta["worker_id"] is None and meta["_unpublished"] and lane.spare.busy_task_id is None and lane.spare.in_q.empty()
+    assert lane.actions[-1][1]["phase"] == "preparing"
+    row = activity_row()
+    assert (row["phase"], row["carrier"], classify_member(row)["call"]) == ("preparing", "awaiting", "preparing")
     conversation_lane.publish_awaiting_rows()  # the barrier still fails: the turn stays held
     with workers._queue_lock:
         conversation_lane.dispatch_awaiting_turns()
     assert meta["worker_id"] is None and meta["_unpublished"] and lane.spare.in_q.empty()
     monkeypatch.setattr(queue, "publish_queue_snapshot", real)
-    conversation_lane.reconcile_conversation_lane()  # the tick's pass: the barrier outside Q, the dispatch under it
+
+    if fenced:
+        monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "worker_readiness_exhausted")
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 1)
+    workers.assign_tasks()  # no project dispatch does not strand the admitted owner turn
     assert "_unpublished" not in meta
     assert meta["worker_id"] == lane.spare.wid and lane.spare.in_q.get_nowait()["id"] == meta["task"]["id"]
+    row = activity_row()
+    assert (row["phase"], row["carrier"], classify_member(row)["activity"]) == ("working", "worker", "working")
+    workers.assign_tasks()
+    assert lane.spare.in_q.empty()
+
+
+@pytest.mark.parametrize("blocked_at", ["cancellation", "global_money", "task_money", "returned_choice", "project_choice"])
+def test_a_blocked_assignment_tick_does_not_reconcile_either_lane(lane, monkeypatch, blocked_at):
+    from supervisor import dispatch_choice, state, worker_assignment
+
+    observed, reconciled = [], []
+
+    def blocked():
+        observed.append(blocked_at)
+        return False
+
+    def budget(*_args, **_kwargs):
+        if blocked_at == "global_money":
+            blocked()
+            raise OSError("budget unavailable")
+        return 0 if blocked_at == "task_money" else 1
+
+    monkeypatch.setattr(workers, "_drop_cancelled_pending", blocked if blocked_at == "cancellation" else lambda: True)
+    monkeypatch.setattr(state, "budget_remaining", budget)
+    monkeypatch.setattr(conversation_lane, "reconcile_without_project_assignment", lambda: reconciled.append("lane"))
+    monkeypatch.setattr(lifecycle, "reconcile_worker_capacity", lambda *_a: reconciled.append("capacity"))
+    if blocked_at == "task_money":
+        workers.PENDING.append({"id": "money-probe", "type": "task", "depth": 0})
+        # The tick's off-Q answer: the row needs paid admission at the reached limit.
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",
+                            lambda works, **_k: dict.fromkeys(works, True))
+
+        def unavailable_cost(*_args, **_kwargs):
+            blocked()
+            return {"cost_accounting_status": "unavailable"}
+
+        monkeypatch.setattr(workers, "reconstruct_task_cost", unavailable_cost)
+    if blocked_at == "returned_choice":
+        monkeypatch.setattr(worker_assignment, "_assign_returned_turns", lambda *_a: blocked())
+    monkeypatch.setattr(dispatch_choice, "run_pass", lambda *_a: blocked() or None)
+
+    workers.assign_tasks()
+
+    assert observed == [blocked_at] and reconciled == []
+
+
+@pytest.mark.parametrize(("armed", "publication"), [(True, None), (False, False)],
+                         ids=["saved_queue_kept", "no_retrying_lane"])
+def test_unconfirmed_first_intake_with_no_publication_path_is_refused(lane, monkeypatch, armed, publication):
+    from supervisor import inline_carrier, queue
+
+    if not armed:
+        conversation_lane.arm(None)
+    monkeypatch.setattr(queue, "publish_queue_snapshot", lambda reason="": publication)
+    monkeypatch.setattr(inline_carrier, "start_inline_turn", lambda *a, **kw: pytest.fail("unconfirmed turn started"))
+    closed = []
+    monkeypatch.setattr(worker_chat_lane, "open_owner_intake", lambda task, root: "test-intake")
+    monkeypatch.setattr(worker_chat_lane, "close_owner_intake", lambda task, root: closed.append(task["id"]))
+    assert worker_chat_lane.handle_chat_direct(1, "hello", None, task_metadata={"client_message_id": "cm-refused"}) is None
+    assert len(closed) == 1 and closed[0] not in workers.RUNNING
+    assert lane.spare.in_q.empty() and lane.actions[-1][1]["phase"] == "preparing"
+    assert lane.sent[-1]["system_type"] == "task_not_started"
+    assert lane.sent[-1]["task_id"] == closed[0] and "turn did not start" in lane.sent[-1]["text"]
 
 
 def test_an_owner_turns_row_is_written_under_q_and_published_outside_it(lane, monkeypatch):
     """Q spans memory only: the admission transaction (Q and the repo-writer gate lock) writes the row and marks
     the queue; the barrier that puts the row on disk runs after it released both, and the carrier takes the
     turn under Q again. Without the two-hold shape the barrier ran, and could wait on the disk, under Q."""
-    from supervisor import queue
+    from supervisor import queue, queue_publication
 
     seen = []
-    real_publish, real_mark = queue.publish_queue_snapshot, queue.persist_queue_snapshot
+    real_publish, real_mark = queue.publish_queue_snapshot, queue_publication.mark_dirty_locked
 
     def publish(reason=""):
         seen.append(("barrier", reason, queue._queue_lock._is_owned(), workers._repo_writer_gate_lock._is_owned()))
@@ -419,10 +644,10 @@ def test_an_owner_turns_row_is_written_under_q_and_published_outside_it(lane, mo
 
     def mark(reason=""):
         seen.append(("mark", reason, queue._queue_lock._is_owned(), workers._repo_writer_gate_lock._is_owned()))
-        return real_mark(reason=reason)
+        return real_mark(reason)
 
     monkeypatch.setattr(queue, "publish_queue_snapshot", publish)
-    monkeypatch.setattr(queue, "persist_queue_snapshot", mark)
+    monkeypatch.setattr(queue_publication, "mark_dirty_locked", mark)
     worker_chat_lane.handle_chat_direct(1, "hello", None, task_metadata={"client_message_id": "cm-q"})
     meta = next(m for m in workers.RUNNING.values() if m.get("lane") == LANE_CONVERSATION)
     assert meta["worker_id"] == lane.spare.wid and "_unpublished" not in meta

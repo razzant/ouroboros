@@ -2,6 +2,7 @@
 admitted RUNNING row the conversation lane carries, until the wake's pooled terminal settles it."""
 
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ from ouroboros import consciousness as clock_module
 from ouroboros.consciousness import APPOINTMENT_STATE_KEY, BackgroundConsciousness
 from supervisor.active_activity import get_direct_activity_registry
 from tests import test_consciousness as clocks
-from tests.test_consciousness import T0, FLOOR, DEFAULT, _launched, _register
+from tests.test_consciousness import AVAILABLE, T0, FLOOR, DEFAULT, _launched, _register
 
 clock = clocks.clock
 
@@ -270,3 +271,148 @@ def test_clock_never_holds_writer_gate_while_waiting_for_queue(clock, monkeypatc
     finally:
         holder.join(5)
     assert not holder.is_alive() and acquired == [True]
+
+
+def _wait_for_clock_pass():
+    deadline = time.monotonic() + 5
+    while clock_module.tick_in_flight() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not clock_module.tick_in_flight()
+
+
+def test_idle_or_live_clock_does_not_start_a_checker(clock, monkeypatch):
+    due = clock.clock.next_wake_at
+    _launched(clock)
+    with monkeypatch.context() as patch:
+        patch.setattr(clock_module, "threading", SimpleNamespace(
+            Thread=lambda **kwargs: pytest.fail("a quiet clock started a thread")))
+        clock.clock.tick_background(due + 1, stopping=lambda: False)  # the lane carries our own wake
+        clock.clock.tick_background(due + 1, stopping=lambda: True)
+        clock.clock.tick_background(due - 1, stopping=lambda: False)
+    assert not clock_module.tick_in_flight()
+
+
+@pytest.mark.parametrize("phase", ["allowance", "routing"])
+def test_due_checker_leaves_the_loop_free_during_a_blocking_read(clock, monkeypatch, phase):
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    reads = []
+
+    def blocked():
+        entered.set()
+        assert release.wait(10)
+
+    def allowance(root, *, now, allow_stale, **kwargs):
+        reads.append((threading.current_thread(), allow_stale, kwargs))
+        if phase == "allowance":
+            blocked()
+        return dict(AVAILABLE)
+
+    monkeypatch.setattr(clock_module, "allowance_window", allowance)
+    if phase == "routing":
+        monkeypatch.setattr(clock.clock, "_routing_metadata_fn", lambda cid: blocked() or {"route_test": cid})
+    due = clock.clock.next_wake_at
+
+    def supervisor_passes():
+        clock.clock.tick_background(due, stopping=lambda: False)
+        assert entered.wait(5)
+        clock.clock.tick_background(due + 1, stopping=lambda: False)
+        returned.set()
+
+    loop = threading.Thread(target=supervisor_passes, daemon=True)
+    loop.start()
+    try:
+        assert entered.wait(5)
+        assert returned.wait(3), "the loop could not reach its next pass while a wake read was blocked"
+        assert clock_module.tick_in_flight()
+        assert clock.clock._lock.acquire(blocking=False), "the blocked read owns the switch/terminal lock"
+        try:
+            assert not clock.launches and len(reads) == 1
+        finally:
+            clock.clock._lock.release()
+    finally:
+        release.set()
+        loop.join(5)
+        _wait_for_clock_pass()
+    assert reads[0][0] is not loop and reads[0][1:] == (False, {})
+    assert len(clock.launches) == 1
+    launch = clock.launches[0]
+    assert launch["metadata"]["root_cost_ceiling_usd"] == 17.5
+    if phase == "routing":
+        assert launch["metadata"]["route_test"] == 7
+
+
+@pytest.mark.parametrize("status,expected_launches", [("allowance_unknown", 0), ("available", 1)])
+def test_background_admission_uses_a_strict_read_not_the_cached_display(clock, monkeypatch, status, expected_launches):
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+    due = clock.clock.next_wake_at
+    clock.clock._allowance = (due - 1, dict(AVAILABLE), True)
+    calls = []
+
+    def allowance(root, *, now, allow_stale, **kwargs):
+        calls.append((allow_stale, kwargs))
+        if status == "allowance_unknown":
+            return {"status": status, "limit_usd": 20.0, "error": "usage unavailable"}
+        return {**AVAILABLE, "unknown_unmetered": 3, "unresolved_upper_bound_usd": 200.0}
+
+    monkeypatch.setattr(clock_module, "allowance_window", allowance)
+    clock.clock.tick_background(due, stopping=lambda: False)
+    _wait_for_clock_pass()
+    assert calls == [(False, {})] and len(clock.launches) == expected_launches
+    if expected_launches:
+        assert clock.launches[0]["prepare"]["window"]["unknown_unmetered"] == 3
+        assert clock.launches[0]["metadata"]["root_cost_ceiling_usd"] == 17.5
+    else:
+        assert clock.store[clock_module.LAST_SKIP_STATE_KEY]["reason"] == "allowance_unknown"
+        assert clock.clock.next_wake_at == due + FLOOR
+
+
+@pytest.mark.parametrize("change", ["off", "off_on", "new_limit", "generation"])
+def test_blocked_allowance_cannot_carry_its_old_switch_limit_or_generation(clock, monkeypatch, change):
+    from supervisor import consciousness_carriers
+
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+    monkeypatch.setattr(consciousness_carriers, "cited_owner_schedules", lambda root: [])
+    stopped, entered, release = threading.Event(), threading.Event(), threading.Event()
+    limits = []
+
+    def window(root, *, now=None, allow_stale=False, **kwargs):
+        limit = clock_module.get_consciousness_daily_usd()
+        if not allow_stale:
+            limits.append(limit)
+            if len(limits) == 1:
+                entered.set()
+                assert release.wait(10)
+        return {**AVAILABLE, "limit_usd": limit, "remaining_usd": limit - 2.5}
+
+    monkeypatch.setattr("ouroboros.consciousness_allowance.allowance_window", window)
+    monkeypatch.setattr(clock_module, "allowance_window", window)
+    original = clock.clock
+    alarm = original
+    due = original.next_wake_at
+    original.tick_background(due, stopping=stopped.is_set)
+    try:
+        assert entered.wait(5)
+        if change in {"off", "off_on"}:
+            original.stop(source=clock_module.OWNER_STOP)
+            assert not original.enabled and clock.store["bg_consciousness_enabled"] is False
+            if change == "off_on":
+                original.start()
+                assert original.enabled and clock.store["bg_consciousness_enabled"] is True
+        if change == "generation":
+            stopped.set()  # a new clock can be constructed before the retired pass leaves its read
+            alarm = BackgroundConsciousness(clock.root, clock.root / "repo", lambda: 7, now=T0)
+        if change != "off":
+            monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "7")
+            alarm.tick_background(alarm.next_wake_at, stopping=lambda: False)
+        assert limits == [20] and not clock.launches and clock_module.tick_in_flight()
+    finally:
+        release.set()
+        _wait_for_clock_pass()
+    assert not clock.launches and not clock.store.get(clock_module.OWN_WAKE_STATE_KEY)
+    assert clock_module.LAST_SKIP_STATE_KEY not in clock.store
+    if change != "off":
+        alarm.tick_background(alarm.next_wake_at, stopping=lambda: False)
+        _wait_for_clock_pass()
+        assert limits == [20, 7] and len(clock.launches) == 1
+        assert clock.launches[0]["metadata"]["root_cost_ceiling_usd"] == 4.5

@@ -103,26 +103,30 @@ test('a module frame that loads a second document is retired at once and revokes
     }
 });
 
-test('a board frame takes no report from before its latest fresh fit, and every report after it', async () => {
+test('a board frame takes no report from before its latest fit (Natural height, Reset, a height the host gives it), and every one after it', async () => {
     const dom = installCardDom();
     const server = serve();
+    let dispose = null;
     try {
         const card = document.createElement('div');
         card.setAttribute('data-widget-key', TAB.key);
         card.innerHTML = '<div data-widget-status hidden></div><div data-widget-mount></div>';
         const mount = card.querySelector('[data-widget-mount]');
-        // The board's policy for a self-sizing card: as tall as its last report, the 320 px loading height before one.
+        // The board's policy for a self-sizing card: as tall as its last report, the 320 px loading height before one,
+        // or as tall as the owner's height at its ceiling.
         let natural = 0;
+        let owner = 0;
         const measured = [];
         let refit = null;
+        let shown = true;
         const board = {
             starting() {},
-            geometry: () => ({ auto: true, height: natural || 320, ceiling: 8192, floor: 0, hidden: 0, expandable: false }),
-            held: () => 0,
+            shown: () => shown,
+            geometry: () => ({ auto: true, height: owner || natural || 320, ceiling: 8192, floor: 0, hidden: 0, expandable: false }),
             measured(height) { measured.push(height); natural = height; },
             attach(next) { refit = next; return () => {}; },
         };
-        const dispose = await mountModuleWidget(mount, TAB, { kind: 'module', entry: 'widget.js' }, null, new Set(), null, board);
+        dispose = await mountModuleWidget(mount, TAB, { kind: 'module', entry: 'widget.js' }, null, new Set(), null, board);
         const frame = mount.querySelector('iframe');
         frame.contentWindow = { postMessage() { throw new Error('nothing is posted to the frame window'); } };
         const own = joinFrame(frame, (event) => window.emit('message', event));
@@ -148,16 +152,148 @@ test('a board frame takes no report from before its latest fresh fit, and every 
         assert.deepEqual([measured, height()], [[197, 198], '320px']);
         own.send({ type: 'ouro-widget-resize', height: 199, fit: 2 });
         assert.deepEqual([measured, height()], [[197, 198, 199], '199px']);
-        // Unchanged bounds are not sent again, except when Widgets shows the frame it kept running.
+        // Unchanged bounds are not sent again.
         const replies = own.replies.length;
         refit();
         assert.equal(own.replies.length, replies);
+        // While Widgets hides its page, the frame may measure in a window the board does not give it (its box divided by a
+        // zoom changed meanwhile): a report is taken then only if it says it was measured at the height the host gives
+        // the frame (widgets_geometry_polling.test.js), not one that says another window, or none.
+        shown = false;
+        own.send({ type: 'ouro-widget-resize', height: 150, fit: 2 });
+        own.send({ type: 'ouro-widget-resize', window: 181, height: 150, fit: 2 });
+        assert.deepEqual([measured, height()], [[197, 198, 199], '199px']);
+        // Shown again, the frame hears so as the next fit, number 3: a report from before it, measured in the hidden page
+        // and still on its way, is not taken either; the one it measures anew is.
+        shown = true;
         refit({ shown: true });
-        assert.deepEqual(own.replies.at(-1), { type: 'ouro-widget-viewport', floor: 0, ceiling: 8192, nonce: own.nonce });
+        assert.deepEqual(own.replies.at(-1),
+            { type: 'ouro-widget-viewport', floor: 0, ceiling: 8192, frame: 199, fit: 3, shown: true, nonce: own.nonce });
+        own.send({ type: 'ouro-widget-resize', height: 150, fit: 2 });
+        assert.deepEqual([measured, height()], [[197, 198, 199], '199px']);
+        own.send({ type: 'ouro-widget-resize', height: 210, fit: 3 });
+        assert.deepEqual([measured, height()], [[197, 198, 199, 210], '210px']);
+        // The answer to a report is not said. Any other height the host gives within the same bounds (as when an
+        // owner's height at the ceiling is set, or cleared in another window) is said as the next fit, as on showing,
+        // after a fresh fit too: the frame may be waiting for the height named before, which no longer comes.
+        assert.equal(own.replies.length, replies + 1);
+        const given = (to, frameHeight, number) => {
+            owner = to;
+            refit();
+            assert.deepEqual(own.replies.at(-1), { type: 'ouro-widget-viewport', floor: 0, ceiling: 8192,
+                frame: frameHeight, fit: number, shown: true, nonce: own.nonce });
+        };
+        given(8192, 8192, 4);
+        given(0, 210, 5);
+        fresh(6);
+        given(8192, 8192, 7);
+        own.send({ type: 'ouro-widget-resize', height: 240, fit: 6 });
+        assert.deepEqual([measured, height()], [[197, 198, 199, 210], '8192px']);
+        own.send({ type: 'ouro-widget-resize', height: 240, fit: 7 });
+        assert.deepEqual([measured, height(), own.replies.length], [[197, 198, 199, 210, 240], '8192px', replies + 5]);
         const stopped = dispose();
         own.send({ type: 'ouro-widget-disposed' });
         await stopped;
     } finally {
+        await dispose?.();
+        server.restore();
+        dom.restore();
+    }
+});
+
+// A fit started before a kept frame's hello reached the page is started by the hello's first bounds, and what the
+// frame measured before it is not taken: Widgets shown again (sent while hidden, heard after); Natural height, a fresh
+// one, over a height given after it; a height given within the same bounds (an owner's height at the author's ceiling,
+// baked, cleared in another window), as on showing. The stop the card keeps is baked, never named in a word.
+for (const [name, baked, before, word] of [
+    ['Widgets shows it again', { height: 352, ceiling: 8192 }, (refit) => refit({ shown: true }),
+        { floor: 0, ceiling: 8192, frame: 352, fit: 1, shown: true }],
+    ['Natural height, then a height given', { height: 352, ceiling: 560 }, (refit, page) => {
+        page.height = 320;
+        refit({ fresh: true });
+        page.height = 560;
+        refit();
+    }, { floor: 0, ceiling: 560, frame: 560, fit: 1 }],
+    ['an owner\'s height at the ceiling cleared', { height: 560, ceiling: 560 }, (refit, page) => {
+        page.height = 352;
+        refit();
+    }, { floor: 0, ceiling: 560, frame: 352, fit: 1, shown: true }],
+]) {
+    test(`a fit started before a board frame's hello (${name}) is started with its first bounds`, async () => {
+        const dom = installCardDom();
+        const server = serve();
+        let dispose = null;
+        try {
+            const card = document.createElement('div');
+            card.setAttribute('data-widget-key', TAB.key);
+            card.innerHTML = '<div data-widget-status hidden></div><div data-widget-mount></div>';
+            const mount = card.querySelector('[data-widget-mount]');
+            const page = { ...baked };
+            const measured = [];
+            let refit = null;
+            const board = {
+                starting() {},
+                shown: () => true,
+                geometry: () => ({ auto: true, height: page.height, ceiling: page.ceiling, floor: 0, hidden: 0,
+                    expandable: false }),
+                asked: () => ({ height: 352, window: 352, echoed: 0, held: 16 }),
+                measured(height) { measured.push(height); },
+                attach(next) { refit = next; return () => {}; },
+            };
+            const widget = { kind: 'module', entry: 'widget.js' };
+            dispose = await mountModuleWidget(mount, TAB, widget, null, new Set(), null, board);
+            const frame = mount.querySelector('iframe');
+            frame.contentWindow = { postMessage() { throw new Error('nothing is posted to the frame window'); } };
+            // What its document is baked with is read in what that document does (widgets_geometry_polling.test.js).
+            before(refit, page);
+            const own = joinFrame(frame, (event) => window.emit('message', event));
+            assert.deepEqual(own.replies, [{ type: 'ouro-widget-viewport', ...word, nonce: own.nonce }]);
+            own.send({ type: 'ouro-widget-resize', height: 320 });
+            assert.deepEqual(measured, []);
+            own.send({ type: 'ouro-widget-resize', height: 368, fit: 1 });
+            assert.deepEqual(measured, [368]);
+            const stopped = dispose();
+            own.send({ type: 'ouro-widget-disposed' });
+            await stopped;
+        } finally {
+            await dispose?.();
+            server.restore();
+            dom.restore();
+        }
+    });
+}
+
+test('a fixed board frame hears no bounds, nor that Widgets shows it again', async () => {
+    const dom = installCardDom();
+    const server = serve();
+    let dispose = null;
+    try {
+        const card = document.createElement('div');
+        card.setAttribute('data-widget-key', TAB.key);
+        card.innerHTML = '<div data-widget-status hidden></div><div data-widget-mount></div>';
+        const mount = card.querySelector('[data-widget-mount]');
+        let refit = null;
+        const board = {
+            starting() {},
+            shown: () => true,
+            geometry: () => ({ auto: false, height: 300, ceiling: 300, floor: 300, hidden: 0, expandable: false }),
+            measured() {},
+            attach(next) { refit = next; return () => {}; },
+        };
+        dispose = await mountModuleWidget(mount, TAB, { kind: 'module', entry: 'widget.js', height: 300 }, null, new Set(), null, board);
+        const frame = mount.querySelector('iframe');
+        frame.contentWindow = { postMessage() { throw new Error('nothing is posted to the frame window'); } };
+        const own = joinFrame(frame, (event) => window.emit('message', event));
+        const viewports = () => own.replies.filter((message) => message.type === 'ouro-widget-viewport');
+        refit();
+        refit({ fresh: true });
+        refit({ shown: true });
+        assert.deepEqual(viewports(), []);
+        const stopped = dispose();
+        own.send({ type: 'ouro-widget-disposed' });
+        await stopped;
+    } finally {
+        await dispose?.();
         server.restore();
         dom.restore();
     }

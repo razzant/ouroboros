@@ -1,4 +1,5 @@
 """The Max room of a start: one fact beside the resident Body Map, its cause and the words that carry it."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 import math
@@ -24,7 +25,7 @@ def _core(*, pages=40, page_chars=4_000, map_chars=40_000, root=None):
     snap = syn.snapshot(role="consciousness", story=syn.pages(pages, page_chars), room_facts=syn.room(lane2=3))
     snap = dataclasses.replace(snap, spec=dataclasses.replace(snap.spec, work_room_levels=2))
     return cf.ContextCore("Required core", "Constitution", "b" * map_chars, "", "Identity",
-                          "f" * 1_000, '"Assignment"', body_map_parts=PARTS, memory_view_json=mv.snapshot_json(snap),
+                          "f" * 1_000, '"Assignment"', body_map_parts=PARTS, memory_view=canonical_view(snap),
                           section_root=str(root or ""), section_task_id="room01" if root else "")
 
 
@@ -301,7 +302,7 @@ def _wide_start(window, monkeypatch, *, provider="test", effort="", tools=WIDE):
     snap = syn.snapshot(room_facts=syn.room("1"), conversations=[], story=syn.pages(1, 300))
     snap = dataclasses.replace(snap, spec=dataclasses.replace(snap.spec, work_room_levels=2))
     core = cf.ContextCore("Core", "BIBLE", "# Architecture\n\n" + "Full book. " * 2000, "", "Identity", "Facts",
-                          '"Assignment"', memory_view_json=mv.snapshot_json(snap))
+                          '"Assignment"', memory_view=canonical_view(snap))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     return cf.build_context_fit_plan(None, core, {"id": "wide01", "chat_id": 1}, preferred_mode="max", tool_schemas=tools,
         reasoning_effort=effort, route_resolver=lambda *_a, **_kw: (
@@ -538,7 +539,7 @@ def test_the_gate_s_shortest_telling_by_kind_sums_to_its_figure_and_rides_the_fa
     held = _fact(_start(core, 2_000_000, monkeypatch))
     plan = _start(core, _crowded_window(held), monkeypatch)
     fact = _fact(plan)
-    parts = telling_parts(mv.snapshot_from_json(core.memory_view_json), fact["telling"])
+    parts = telling_parts(core.memory_view, fact["telling"])
     assert sum(tokens for _kind, tokens in parts) == fact["telling"] and all(tokens > 0 for _kind, tokens in parts)
     assert {"pages whole", "the floor note"} <= {kind for kind, _tokens in parts}  # named as drawn, no assumed reason
     assert "telling_parts" not in fact and "telling_parts" not in held
@@ -550,7 +551,7 @@ def test_the_gate_s_shortest_telling_by_kind_sums_to_its_figure_and_rides_the_fa
     shown = plan.low_projection.system_content_json
     assert f"my memory at the gate's level {fact['telling']:,}; what the request" in shown and kinds not in shown
     assert not _VERDICTS.search(line.split(" | ")[0])
-    inactive = dataclasses.replace(mv.snapshot_from_json(core.memory_view_json), store_status={"state": "importing"})
+    inactive = dataclasses.replace(core.memory_view, store_status={"state": "importing"})
     assert telling_parts(inactive, fact["telling"]) == []  # an inactive memory prints no composition
 
 

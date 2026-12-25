@@ -43,6 +43,11 @@ class ChatInbound(TypedDict):
     # itself, and refuses the frame (``reason_code: model_choice_changed``) when that choice is no longer the one
     # named; the accepted row keeps what it assigned, and a repeat of its id takes that. Never a model of its own.
     new_work: NotRequired[str]
+    # With attachments: the model the room's capsule showed when Send was pressed (``{model, use_local, witness}``),
+    # before any upload; ``witness`` is the state body's ``media_recipients`` word for that route. A video, audio or
+    # PDF original goes natively only when the acceptance reads that same model and recipient as the room's
+    # (``composer_cognition.accepted_web_choices``); otherwise the message is kept and its original withheld.
+    attachment_recipient: NotRequired[dict]
 
 
 class ConnectionProfileOutbound(TypedDict):
@@ -63,9 +68,12 @@ class ChatReplyReference(TypedDict, total=False):
     chat_id: int
     role: Literal["user", "assistant", "system"]
     quote_role: Literal["user"]  # ink of the owner's recorded card answer on its System row
+    quiz_id: str  # with task_id identifies the exact referenced question or answer at acceptance
     author_label: str
+    author_default: Literal[True]  # the role's default word, localizable even when it reads like a name
     kind: str
     program_source: Literal["agent_note", "late_result", "place_machine"]  # recorded source kind, not permission
+    project_notice: Literal[True]  # a saved Project note reference; its stored snippet is a receipt
     excerpt: ReplyExcerpt
     attachment_failures: list[dict[str, Any]]  # pathless facts from the exact source row
     snippet: str
@@ -86,6 +94,7 @@ class ChatReferenceFields(TypedDict, total=False):
     row_address: str
     row_client_message_id: str  # a row's own saved name (outgoing or host-fact ingress); never the owner's submission id
     reply_author_label: str  # whom a Reply to this row names: You, Ouroboros, System or the recorded speaker
+    reply_author_default: Literal[True]  # host-derived role label; an equal supplied name is literal
     reply_to: ChatReplyReference
     relay: dict[str, Any]
     reply_to_relay: str
@@ -98,6 +107,19 @@ class SharedRowFrame(TypedDict, total=False):
     also_rooms: list[int]  # a live chat frame of a row other Projects show too: those rooms (``room_appearances.frame_rooms``)
 
 
+class HostNoticeTerm(TypedDict):
+    """The label of a closed choice, separate from the literal audit value."""
+    text: str
+    scope: NotRequired[str]
+    code: NotRequired[str]
+
+
+class HostNoticePart(TypedDict):
+    template: str
+    values: dict[str, str]
+    terms: NotRequired[dict[str, HostNoticeTerm]]
+
+
 class HostNotice(TypedDict, total=False):
     """A host notice on a System row (``ouroboros/host_notice.py``): the row's ``text`` is its one phrase."""
     code: str  # the notice's stable code
@@ -105,8 +127,11 @@ class HostNotice(TypedDict, total=False):
     details: str  # the raw facts behind Details
     instruction: str  # one line the owner acts on, as written (a Git command); a reader without Details says it under the line
     template: str  # a variable phrase's constant English with {name} slots; the template is what gets translated
-    values: dict[str, str]  # the words that fill the template's slots, inserted as written, never translated
-    line: str  # phrase + step in the install's language, added when the row is sent or read; Telegram and Copy say it
+    values: dict[str, str]  # literal values for template slots (n is a decimal string for plural selection)
+    terms: dict[str, HostNoticeTerm]  # only these named slots use a translated selector label
+    parts: list[HostNoticePart]  # multiple clauses in one row, instead of top-level template/values/terms
+    step_text: str  # English fallback from host_notice.STEPS, never stored
+    line: str  # host projection for this language; the window re-renders on dictionary changes
     phrase: str  # that line's phrase alone, sent beside it; a reader that sets the step under the phrase reads it
 
 

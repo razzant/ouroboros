@@ -125,24 +125,50 @@ def register_catalog(prefix: str, table: CatalogTable, note: str) -> None:
 
 def _core_catalogs() -> Dict[str, Tuple[Dict[str, str], str]]:
     from ouroboros import project_dialogue as pd
+    from ouroboros.consciousness_view import SWITCH_PREVIEW_COPY
     from ouroboros.host_notice import step_catalog
 
     return {
+        # This message first appears *during* a dictionary repaint, when lookups are passive.
+        "chat.find": ({"translations_changed": "Translations changed. Search again for current results.",
+                       "retry": "Try again"},
+                      "Find in chat: the old results refer to wording that has changed"),
+        "consciousness.preview": (SWITCH_PREVIEW_COPY,
+                                  "Consciousness switch consequences; names are supplied as written; n is a count"),
         "notice.step": (step_catalog(), "the next step said after a System notice: a control or a place in the interface"),
         "task.headline": ({**pd.OUTCOME_PHASE_HEADLINE, "quiet": pd.QUIET_RUN_HEADLINE},
                           "the one-word status headline of a task card (Working, Done, Failed…)"),
-        "task.cause": (pd.TASK_CAUSE_PHRASES,
+        # The historical translation key names a registry read failure, not a generic unknown delivery.
+        "task.cause": ({**pd.TASK_CAUSE_PHRASES,
+                        "terminal_delivery_unknown": pd.TERMINAL_DELIVERY_REGISTRY_UNREADABLE},
                        "one sentence under a finished task explaining why its answer was or was not signed off"),
+        "task.delivery": ({"unconfirmed": pd.TASK_CAUSE_PHRASES["terminal_delivery_unknown"]},
+                          "delivery of a final answer is unconfirmed, with no established cause"),
         "question.status": (pd.QUESTION_STATUS,
                             "the status line of a question Ouroboros asked its human"),
         "routing.refusal": (pd.ROUTING_REFUSAL_CAUSES,
-                            "the clause after 'Not started:' / 'Not moved:' when a message could not be routed"),
+                            "the clause after 'Not started:' / 'Not moved:' / 'Not answered:' under a message"),
     }
 
 
 def catalog_entries() -> Dict[str, Dict[str, Any]]:
-    """``{"code:<table>.<key>": {"text": English, "context": {...}}}`` for every host table."""
-    out: Dict[str, Dict[str, Any]] = {}
+    """Host code tables plus text keys for passive notice producers that never offer misses."""
+    from ouroboros.composer_cognition import MODEL_CHOICE_NOTICE_TEMPLATES
+    from ouroboros.gateway.owner_settings import settings_notice_catalog
+    from ouroboros.gateway.ws import WS_NOTICE_TEMPLATES
+    from ouroboros.host_notice import HISTORY_TEMPLATES, legacy_fixed_sources
+    from ouroboros.server_liveness import BOOT_NOTICE_TEMPLATES
+
+    out = {memory.key_text(text): {"text": text, "context": {"table": prefix, "role": "host-text", "note": note}}
+           for prefix, templates, note in (
+               ("notice.history", HISTORY_TEMPLATES.values(), "Archived project openings and retained skills"),
+               ("notice.fixed", sorted(legacy_fixed_sources()), "Fixed System notices"),
+               ("notice.ws", (*WS_NOTICE_TEMPLATES.values(), *MODEL_CHOICE_NOTICE_TEMPLATES.values()), "Chat connection and composer notices"),
+               ("notice.boot", BOOT_NOTICE_TEMPLATES.values(), "Startup and recovery notices"),
+               ("notice.reconnect", ("Restart complete",), "First chat connection after an update"),
+           ) for text in templates}
+    out.update({key: {"text": text, "context": {"table": "notice.settings", "role": "host-text", "note": note}}
+                for key, (text, note) in settings_notice_catalog().items()})
     tables: Dict[str, Tuple[Any, str]] = dict(_core_catalogs())
     for prefix, (table, note) in _EXTRA_CATALOGS.items():
         tables[prefix] = (table, note)
@@ -160,27 +186,44 @@ def catalog_source_hashes() -> Dict[str, str]:
     return {key: memory.source_hash(item["text"]) for key, item in catalog_entries().items()}
 
 
-def enqueue_catalog(drive_root: pathlib.Path, tag: str, *, prefixes: Optional[Tuple[str, ...]] = None) -> int:
-    """Queue every catalog code the memory lacks, and every generated one whose English
-    moved. Owner pins and imported entries are never queued. ``prefixes`` narrows the pass to
-    the tables named (a late registration). Returns the count queued."""
-    doc = memory.cached_memory(drive_root, tag)
-    entries = (doc or {}).get("entries", {})
-    items: List[Dict[str, Any]] = []
+def _catalog_offers(entries: dict, prefixes: Optional[Tuple[str, ...]] = None) -> dict[str, dict]:
+    """Talk only about missing or stale catalog keys; owner pins and imports are already answered."""
+    items: dict[str, dict] = {}
     for key, item in catalog_entries().items():
         if prefixes is not None and item["context"].get("table") not in prefixes:
             continue
         current = entries.get(key)
         if current is None:
-            items.append({"key": key, "context": {"source": item["text"], **item["context"]}})
+            items[key] = {"key": key, "context": {"source": item["text"], **item["context"]}}
             continue
         if current.get("provenance") != "generated":
             continue
         if current.get("source_hash") and current["source_hash"] != memory.source_hash(item["text"]):
-            items.append({"key": key, "context": {"source": item["text"], **item["context"], "stale": True}})
+            items[key] = {"key": key, "context": {"source": item["text"], **item["context"], "stale": True}}
+    return items
+
+
+def enqueue_catalog(drive_root: pathlib.Path, tag: str, *, prefixes: Optional[Tuple[str, ...]] = None) -> int:
+    """Queue changed or missing keys, optionally from only the named table(s) on late registration."""
+    doc = memory.cached_memory(drive_root, tag) or {}
+    items = _catalog_offers(doc.get("entries", {}), prefixes)
+    return memory.record_missing(drive_root, tag, items.values())["accepted"] if items else 0
+
+
+def requeue_regenerated(drive_root: pathlib.Path, tag: str, host_templates: list[dict]) -> int:
+    """One off-loop offer after reset, retaining provenance and letting the current catalog own shared keys."""
+    doc = memory.cached_memory(drive_root, tag) or {}
+    entries = doc.get("entries", {})
+    templates = {item["key"]: item for item in host_templates if item["key"] not in entries}
+    items = {**templates, **_catalog_offers(entries)}
     if not items:
         return 0
-    return memory.record_missing(drive_root, tag, items)["accepted"]
+    try:
+        return memory.record_missing(drive_root, tag, items.values(), once=True,
+                                     host_template_keys=frozenset(templates), wait_for_lock=True)["dropped"]
+    except (OSError, TimeoutError):
+        log.warning("generated translations reset; translation requests could not be requeued", exc_info=True)
+        return len(items)
 
 
 # ---------------------------------------------------------------------------
@@ -210,12 +253,11 @@ def _timeout_sec() -> float:
 
 
 def _usage_scope(drive_root: pathlib.Path):
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    """No copy of the total budget: each reservation resolves the live limit (``usage_accounting._global_limit``)."""
     from ouroboros.usage_accounting import UsageScope
 
     return UsageScope(drive_root=drive_root, task_id=SYSTEM_TASK_ID, root_task_id=SYSTEM_TASK_ID,
-                      category=USAGE_CATEGORY, source=USAGE_CATEGORY, non_task_operation=True,
-                      global_limit_usd=resolve_total_budget_usd())
+                      category=USAGE_CATEGORY, source=USAGE_CATEGORY, non_task_operation=True)
 
 
 def _finish_label(usage: Any, msg: Any) -> str:
@@ -355,9 +397,18 @@ def _profile_prefix(doc: Optional[Dict[str, Any]], tag: str) -> str:
 
 def _batch_request(batch: List[Dict[str, Any]]) -> str:
     rows = [{"id": item["id"], "text": item["text"], "plural": item["plural"],
-             "placeholders": sorted(memory.placeholders(item["text"])), "context": item["context"]}
+             "placeholders": sorted(_batch_placeholders(item)), "context": item["context"]}
             for item in batch]
     return "Translate these interface strings:\n" + json.dumps(rows, ensure_ascii=False, indent=1)
+
+
+def _batch_placeholders(item: Dict[str, Any]) -> set:
+    from ouroboros.host_notice import host_slot_fields
+
+    text = item["text"]
+    original = memory.placeholders(text)
+    slots = host_slot_fields(text) if (item.get("queued") or {}).get("host_template") else None
+    return original if slots is None else {"{" + slot + "}" for slot in slots} | {p for p in original if p.startswith("<")}
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +451,8 @@ def _validate_answer(item: Dict[str, Any], answer: Dict[str, Any], categories: L
     """``{"text"}`` or ``{"forms"}`` for a well-formed answer, else ``None``: the SAME placeholders
     as the source (specs included), no markup the source lacks, balanced inline slots, and for a
     plural key one form per recorded category."""
+    from ouroboros.host_notice import interpolation_compatible
+
     allowed = memory.placeholders(item["text"])
     source_markup = memory.markup_tokens(item["text"])
 
@@ -408,7 +461,9 @@ def _validate_answer(item: Dict[str, Any], answer: Dict[str, Any], categories: L
             return False
         if memory.markup_tokens(value) - source_markup:  # no markup the source did not have
             return False
-        return memory.placeholders(value) == allowed and memory.inline_slots_balanced(value)
+        return (memory.placeholders(value) == allowed and memory.inline_slots_balanced(value)
+                and interpolation_compatible(item["text"], value,
+                                             host_template=bool((item.get("queued") or {}).get("host_template"))))
 
     forms = answer.get("forms")
     if item["plural"]:
@@ -539,8 +594,8 @@ def _translate_taken(drive_root: pathlib.Path, tag: str, taken: List[Tuple[str, 
             facts["satisfied"] = facts.get("satisfied", 0) + 1  # already in the memory: nothing to buy
             continue
         context.pop("source", None)
-        batch.append({"id": index, "key": key, "text": text, "plural": "{n}" in text,
-                      "context": context, "queued": queued})
+        item = {"id": index, "key": key, "text": text, "context": context, "queued": queued}
+        batch.append({**item, "plural": "{n}" in _batch_placeholders(item) if queued.get("host_template") else "{n}" in text})
     if named:
         _name_sources(drive_root, tag, named, facts, panel=only is not None)
     if not batch:
@@ -608,7 +663,8 @@ def _translate_taken(drive_root: pathlib.Path, tag: str, taken: List[Tuple[str, 
         if value is None:
             rejected.append(item)
         else:
-            accepted[item["key"]] = value
+            accepted[item["key"]] = ({**value, "context": memory.HOST_TEMPLATE_CONTEXT}
+                                     if item["queued"].get("host_template") else value)
     if rejected:
         _requeue(rejected, error="no valid answer in the batch")
         memory.requeue_pending(drive_root, tag, back)
@@ -788,11 +844,11 @@ def set_client_factory(factory: Optional[Callable[[], Any]]) -> None:
 
 
 def on_language_event(event: str, drive_root: pathlib.Path, tag: str) -> None:
-    """The gateway hook (``register_language_hook``): a chosen, regenerated or imported
-    language queues its catalog; every event wakes the worker."""
+    """A chosen or imported language queues its catalog. Regenerate already queued it in its receipt's pass.
+    Every event wakes the worker."""
     if not tag or is_english(tag):
         return
-    if event in ("language_set", "regenerate", "imported"):
+    if event in ("language_set", "imported"):
         try:
             enqueue_catalog(pathlib.Path(drive_root), tag)
         except Exception:

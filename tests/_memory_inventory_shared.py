@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+from contextlib import contextmanager
 from typing import Any, Dict, List
 
 from ouroboros.chronicle_store import ChronicleStore
@@ -140,3 +141,35 @@ def cold(root: pathlib.Path, min_pos: int):
     from ouroboros.memory_inventory import row_meta
 
     return [(address, row_meta(row), pos) for address, row, pos in chat_chain.iter_rows(root) if pos >= min_pos]
+
+
+@contextmanager
+def capture_attempts(monkeypatch: Any):
+    """The view's top-level captures, each by whether it asked for heads, and its counted head-proof misses, recorded
+    as the qualification hooks record them (``scripts/qa-history-3179/p2_hooks.py``)."""
+    from ouroboros import memory_view
+
+    attempts, unproven, depth = [], [], 0
+    raw_capture, raw_count = memory_view.capture, memory_view.counted
+
+    @contextmanager
+    def capture(*args, **kwargs):
+        nonlocal depth
+        if not depth:
+            attempts.append(getattr(kwargs.get("view_plan"), "heads", None))
+        depth += 1  # the story's capture borrows the snapshot of the capture around it
+        try:
+            with raw_capture(*args, **kwargs) as memo:
+                yield memo
+        finally:
+            depth -= 1
+
+    def counted(verb, *args, **kwargs):
+        if verb == "heads_unproven":
+            unproven.append(verb)
+        return raw_count(verb, *args, **kwargs)
+
+    with monkeypatch.context() as watch:
+        watch.setattr(memory_view, "capture", capture)
+        watch.setattr(memory_view, "counted", counted)
+        yield attempts, unproven

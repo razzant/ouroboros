@@ -137,7 +137,11 @@ def test_import_export_and_regenerate_keep_owner_pins(tmp_path, monkeypatch):
 
 def test_the_counts_a_person_reads_leave_out_a_telegram_panels_own_row_and_keep_it_queued(tmp_path, monkeypatch):
     """A panel's own request waits for its next press, an older bridge's sentence is let go unbought: the status, the
-    language list and the Import and Regenerate replies count what waits for every window; the queue keeps all three."""
+    language list and replies count only work for all windows. Regenerate also asks for the missing catalog key."""
+    from ouroboros import ui_translation
+
+    # Freeze the catalog apart from the panel: a real catalog entry for Paused would promote its request to ordinary.
+    monkeypatch.setattr(ui_translation, 'catalog_entries', lambda: {'System': {'text': 'System', 'context': {}}})
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
     memory.update_memory(tmp_path, "ru", lambda d: None, create=True)
     memory.record_missing(tmp_path, "ru", [{"key": "Settings", "context": {"role": "nav"}},
@@ -149,8 +153,12 @@ def test_the_counts_a_person_reads_leave_out_a_telegram_panels_own_row_and_keep_
         assert body["stats"]["pending"] == 1 and [row["pending"] for row in body["languages"]] == [1]
         imported = client.post("/api/ui/i18n/import", json={"language": "ru", "entries": {"Skills": {"text": "Навыки"}}})
         regenerated = client.post("/api/ui/i18n/regenerate", json={})
-        assert imported.json()["stats"]["pending"] == regenerated.json()["stats"]["pending"] == 1
-    assert memory.pending_count(tmp_path, "ru") == 3
+        assert imported.json()["stats"]["pending"] == 1
+        assert regenerated.json()["stats"]["pending"] == 2
+        assert client.get('/api/ui/i18n').json()['stats']['pending'] == 2
+    assert memory.pending_count(tmp_path, "ru") == 4
+    assert {key for key, _ in memory.take_pending(tmp_path, 'ru', 10)} == {'Settings', 'System'}
+    assert memory.pending_count(tmp_path, 'ru') == 1
 
 
 def test_a_window_does_not_read_an_older_rows_words_for_another_english_and_the_file_keeps_them(tmp_path, monkeypatch):

@@ -22,9 +22,11 @@ import os
 from pathlib import Path
 
 import pytest
+from tests._cancel_intents_shared import qenv as _qenv
 from tests.settings_browser_helpers import open_settings
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, PROFILE_FRAME, capture, subscription_ui as _subscription_ui
 
+qenv = _qenv
 subscription_ui = _subscription_ui  # re-exported pytest fixture (requested by name below)
 
 pytestmark = [pytest.mark.ui_browser]
@@ -40,6 +42,7 @@ class RecordingNotification {
         this.title = title;
         this.options = options || {};
         window.__notifications.push({ title, options: this.options, node: this });
+        if (window.__declineBanner) throw new Error("Synthetic banner unavailable");
     }
     close() { this.closed = true; }
 }
@@ -222,7 +225,16 @@ def test_a_child_conclusion_stays_with_its_parent(subscription_ui):
     assert titles(page) == ['Task finished']
 
 
-def test_an_unopened_project_room_notifies_and_machine_traffic_does_not(subscription_ui):
+@pytest.fixture(params=["chromium", "webkit"])
+def project_notification_ui(request, monkeypatch, tmp_path):
+    engine = request.param
+    evidence = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR") or tmp_path) / engine
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    monkeypatch.setenv("OUROBOROS_UI_EVIDENCE_DIR", str(evidence))
+    return request.getfixturevalue("subscription_ui")
+
+
+def test_an_unopened_project_room_notifies_and_machine_traffic_does_not(project_notification_ui, qenv, monkeypatch):
     """The room gate is app.js's own project set, and no panel is involved.
 
     The unit suite proves `attach()` itself for a room with no chat instance
@@ -230,7 +242,13 @@ def test_an_unopened_project_room_notifies_and_machine_traffic_does_not(subscrip
     the gate app.js passes really does admit a Project room the owner never
     opened, and really does refuse machine partitions.
     """
-    ui = subscription_ui
+    from types import SimpleNamespace
+    from playwright.sync_api import expect
+    from supervisor import events
+    from tests.test_chat_history_paging_browser import _QUOTA_TASK, _TERMINAL_CASES, _seed_project_terminal_history
+    from tests.test_design_system_gate_browser import open_nav
+
+    ui = project_notification_ui
     page = ui['page']
     boot(page, ui)
     enable(page)
@@ -278,6 +296,81 @@ def test_an_unopened_project_room_notifies_and_machine_traffic_does_not(subscrip
     page.evaluate('window.__notifications.at(-1).node.onclick()')
     page.wait_for_selector('#page-chat.active')
     capture(page, 'notifications-click-to-source')
+
+    # Feed the supervisor's task_done facts through the same socket. Declining the
+    # recording browser banner exposes the client's own visible fallback for capture.
+    open_notifications(page)
+    set_pref(page, 'show_text', True)
+    page.wait_for_function(SHOW_TEXT_SAVED)
+    set_pref(page, 'sound', False)
+    page.evaluate('window.__declineBanner = true')
+    tasks = _seed_project_terminal_history(qenv.drive)
+    published = []
+    outcomes = {}
+    monkeypatch.setattr(events, '_finish_task_done_dispatch',
+                        lambda *_a, **kw: published.append(kw['task_done_event']))
+    host = SimpleNamespace(DRIVE_ROOT=qenv.drive, RUNNING={}, WORKERS={})
+    for tid, phase, reason, _ in _TERMINAL_CASES:
+        chat = tasks[tid]['chat_id']
+        count = len(recorded(page))
+        events._handle_task_done({'type': 'task_done', 'task_id': tid, 'chat_id': chat, 'status': 'failed'}, host)
+        [event] = published
+        published.clear()
+        assert event['task_id'] == tid
+        deliver_together(page, [{'type': 'projects_changed', 'chat_id': chat},
+                                {'type': 'log', 'chat_id': chat, 'data': event}])
+        label = event.get('target_label')
+        body = (f'{label} · ' if label else '') + f'{phase}: {reason}'
+        if len(body) > 140:
+            body = body[:139] + '…'
+        toast = page.locator('.toast-info').filter(has=page.get_by_text('Task finished: ' + body, exact=True))
+        expect(toast.locator('.toast-words')).to_have_text('Task finished: ' + body)
+        expect(toast.get_by_role('button', name='Open', exact=True)).to_be_visible()
+        [note] = recorded(page)[count:]
+        assert (note['title'], note['options']['body']) == ('Task finished', body)
+        capture_block(toast, f'notifications-{tid}')
+        toast.locator('.toast-dismiss').click()
+        code = 'resource_refusal_no_resend' if tid == _QUOTA_TASK else 'finalization_incomplete'
+        assert event['reason_code'] == code
+        outcomes[tid] = (phase, code)
+
+    # These events came in on the socket. The fixture has no older Logs entries.
+    page.route('**/api/logs/*', lambda route: route.fulfill(json={'entries': []}))
+    open_nav(page, 'dashboard')
+    page.locator('[data-dashboard-tab="logs"]').click()
+    logs = page.locator('#page-logs #log-entries')
+    expect(logs).to_be_visible()
+    expect(page.locator('#page-logs .logs-history-status')).to_be_hidden()
+    shown = []
+    for tid, (phase, code) in outcomes.items():
+        group = logs.locator(f'details.log-task-card[data-task-group="{tid}"]')
+        head = group.locator(':scope > summary')
+        status = head.locator('.log-words' if phase == 'Done' else '.log-failure-word')
+        expect(status).to_be_visible()
+        expect(status).to_have_text(phase)
+        head.click()
+        event_row = group.locator('.log-task-event')
+        event_head = event_row.locator(':scope > summary')
+        expect(event_head.locator('.log-name')).to_have_text(phase)
+        event_head.click()
+        facts = event_row.locator(':scope > .log-facts')
+        expect(facts).to_be_visible()
+        assert code in facts.inner_text().split(' · ')
+        shown.extend((status, facts))
+    # The opened records vary in height. Keep all three actual disclosures in the same frame.
+    cards = logs.locator('details.log-task-card[data-task-group^="trail-map-"]')
+    expect(cards).to_have_count(len(outcomes))
+    height = cards.evaluate_all("""cards => {
+        const boxes = cards.map(card => card.getBoundingClientRect());
+        const span = Math.max(...boxes.map(box => box.bottom)) - Math.min(...boxes.map(box => box.top));
+        const panel = cards[0].closest('#page-logs');
+        return Math.ceil(innerHeight - panel.clientHeight + span + 32);
+    }""")
+    page.set_viewport_size({'width': 1360, 'height': max(900, height)})
+    cards.first.evaluate("card => card.scrollIntoView({block: 'start', behavior: 'instant'})")
+    for part in shown:
+        expect(part).to_be_in_viewport(ratio=1)
+    capture(page, 'logs-project-outcomes')
 
 
 def test_choices_survive_reload_and_reload_itself_never_notifies(subscription_ui):

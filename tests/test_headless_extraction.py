@@ -5,10 +5,10 @@ from __future__ import annotations
 import ast
 import pathlib
 
-from ouroboros import headless, headless_status, workspace_file_outputs, workspace_patch_capture
+from ouroboros import drive_pruning, headless, headless_status, workspace_file_outputs, workspace_patch_capture
 
 
-_LEAVES = (headless_status, workspace_patch_capture, workspace_file_outputs)
+_LEAVES = (headless_status, workspace_patch_capture, workspace_file_outputs, drive_pruning)
 
 _MOVED_OWNERS = {
     "_directory_direct_artifacts": workspace_file_outputs,
@@ -32,7 +32,6 @@ _MOVED_OWNERS = {
     "_git_empty_tree_oid": workspace_patch_capture,
     "_git_path_list": workspace_patch_capture,
     "_git_stdout": workspace_patch_capture,
-    "_head_reflog_exists": workspace_patch_capture,
     "_looks_like_git_oid": workspace_patch_capture,
     "_preflight_head_from_task": workspace_patch_capture,
     "_preflight_head_present": workspace_patch_capture,
@@ -42,6 +41,14 @@ _MOVED_OWNERS = {
     "build_workspace_patch": workspace_patch_capture,
     "untracked_capture_veto_reason": workspace_patch_capture,
     "write_workspace_patch_artifacts": workspace_patch_capture,
+    "DRIVE_SETTLEMENTS_PER_PASS": drive_pruning,
+    "HEADLESS_TASKS_DIR": drive_pruning,
+    "TASK_DRIVES_DIR": drive_pruning,
+    "drive_candidates": drive_pruning,
+    "prune_headless_task_drives": drive_pruning,
+    "prune_task_drives": drive_pruning,
+    "prune_task_trees": drive_pruning,
+    "remove_subagent_task_drive": drive_pruning,
 }
 
 
@@ -126,7 +133,6 @@ def test_terminal_file_helper_preserves_legacy_ready_without_finalized_timestamp
 def test_current_metadata_race_reuses_unchanged_manifest_publication(tmp_path, monkeypatch):
     import gzip
     import json
-    from collections import Counter
     from ouroboros import observability
     from ouroboros.task_results import write_task_result
     from tests.test_copyback_terminal_files import _child, _call, _review, _store
@@ -134,21 +140,26 @@ def test_current_metadata_race_reuses_unchanged_manifest_publication(tmp_path, m
     parent, child, task = _child(tmp_path)
     ref = _call(child)["manifest_ref"]
     payload = json.loads(pathlib.Path(ref["path"]).read_text(encoding="utf-8"))["full_payload_ref"]
-    source_blob = pathlib.Path(payload["path"]).resolve()
-    target_blob = (parent / "observability" / "blobs" / source_blob.name).resolve()
+    assert payload["compressed_size"] == 0  # this fixture writes a real task's SQLite row
     review = _review(ref)
     _store(child, task["id"], ref, review_projection=review)
     write_task_result(parent, task["id"], "completed", review_projection=review)
-    reads, writes = Counter(), []
+    gzip_reads, body_reads, writes = [], [], []
     original_open = gzip.open
+    original_body = observability.container_blob_bytes
     original_write = observability.write_call_manifest
     original_rewrite = observability._rewrite_child_ref_tree
     changed = []
 
     def counted_open(path, mode="rb", *args, **kwargs):
         if "r" in mode:
-            reads[str(pathlib.Path(path).resolve())] += 1
+            gzip_reads.append(path)
         return original_open(path, mode, *args, **kwargs)
+
+    def observed_body(root, body_ref, **kwargs):
+        raw = original_body(root, body_ref, **kwargs)
+        body_reads.append((pathlib.Path(root).resolve(), body_ref["sha256"], raw))
+        return raw
 
     def counted_write(*args, **kwargs):
         writes.append(kwargs["call_id"])
@@ -164,17 +175,23 @@ def test_current_metadata_race_reuses_unchanged_manifest_publication(tmp_path, m
         return original_rewrite(value, *args, **kwargs)
 
     monkeypatch.setattr(gzip, "open", counted_open)
+    monkeypatch.setattr(observability, "container_blob_bytes", observed_body)
     monkeypatch.setattr(observability, "write_call_manifest", counted_write)
     monkeypatch.setattr(observability, "_rewrite_child_ref_tree", concurrent_metadata)
-    copied = headless.copy_child_task_result(parent, task)
-    assert not changed and not reads and not writes, "adoption does not replay history"
+    headless.copy_child_task_result(parent, task)
+    assert not (changed or gzip_reads or body_reads or writes), "adoption does not replay history"
     copied = headless.retry_child_task_refs(parent, child, task["id"])
+    assert changed == [True]
+    assert copied["child_ref_promotion"]["status"] == "complete"
     assert copied["accounted_upper_bound_usd"] == 42
     assert copied["review_projection"]["panels"][0]["headline"] == "CURRENT metadata"
     assert writes == ["call"]
     # A changed CURRENT basis is revalidated without retaining decoded payloads.
-    # Source and destination verification still run; identical manifest bytes do not republish.
-    assert {path for path in reads if path.endswith(".json.gz")} == {str(source_blob), str(target_blob)}
+    # Count only successful verification of the exact body, not container probes that miss.
+    assert {(root, raw) for root, digest, raw in body_reads if digest == payload["sha256"] and raw is not None} == {
+        (child.resolve(), b'{"answer": "exact answer"}'),
+        (parent.resolve(), b'{"answer": "exact answer"}'),
+    }
 
 
 def test_fork_memory_copy_preserves_identity_and_gives_a_project_no_global_knowledge(tmp_path):

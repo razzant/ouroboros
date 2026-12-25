@@ -276,6 +276,32 @@ def _supervisor_ctx(root, forwarded):
                            bridge=SimpleNamespace(push_log=forwarded.append))
 
 
+def test_an_addressed_quiet_review_wait_can_be_verified_without_an_attention_offer(env):
+    from ouroboros.gateway.main_decisions import owner_actions
+    from ouroboros.gateway.tasks import _task_get_response
+
+    f = env
+    with _parent(f, chat_id=1):
+        run_review_request(_request(), slots=[_slot()], drive_root=f.root, usage_ctx=f.ctx, llm=f.model)
+        row = until(lambda: _settled_rows(f.root))[0]
+    write_task_result(f.root, TASK, "completed", chat_id=1, result="answer")
+    wait_id = row["wait_id"]
+    assert row["requires_owner_action"] is False and row["auto_continue"] is True
+    assert owner_actions({"task_attempt": 1, "model_waits": {wait_id: row}})[0] == {}
+
+    request = SimpleNamespace(path_params={"task_id": TASK}, query_params={"review_wait": wait_id},
+                              app=SimpleNamespace(state=SimpleNamespace(drive_root=f.root)))
+    response = _task_get_response(request)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert json.loads(response.body) == {
+        "review_wait": {"task_id": TASK, "chat_id": 1, "project_id": "", "wait": row},
+    }
+    operation = review_operation._LIVE[row["model_wait_owner_id"]]
+    f.model.ready.set()
+    until(lambda: operation.closed)
+    assert json.loads(_task_get_response(request).body) == {"review_wait": None}
+
+
 def test_owner_controls_reach_the_exact_live_operation_after_author_end(env, monkeypatch):
     from ouroboros.gateway import task_model_wait as gateway
     from supervisor import queue as task_queue
@@ -366,6 +392,7 @@ from types import SimpleNamespace
 import multiprocessing
 multiprocessing.parent_process = lambda: SimpleNamespace(pid=int(sys.argv[5]))
 root, session, task, surface = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+main_auth = len(sys.argv) > 6 and sys.argv[6] == "main-auth"
 from ouroboros import config, model_wait, process_custody, review_operation
 from ouroboros.llm_claudexor import ClaudexorModelError
 from ouroboros.model_wait import model_waitable
@@ -385,7 +412,7 @@ class Model:
         subject = json.dumps(messages)
         if subject not in self.refused:
             self.refused.add(subject)
-            error = ClaudexorModelError({"code": "subscription_window_exhausted", "message": "quota",
+            error = ClaudexorModelError({"code": "auth_required" if main_auth else "subscription_window_exhausted", "message": "refusal",
                                          "context": {}}, model_role=model_role)
             error.physical_attempt_capture = SimpleNamespace(state="released", attempt_id="",
                                                              provider_status_code=None)
@@ -401,7 +428,7 @@ class Model:
 model = Model()
 ctx = SimpleNamespace(task_id=task, task_attempt=1, drive_root=root, budget_drive_root=root, task_metadata={},
                       pending_events=[], event_queue=None)
-with model_wait.task_model_wait_scope(task={"id": task, "chat_id": 7, "_attempt": 1}, drive_root=root,
+with model_wait.task_model_wait_scope(task={"id": task, "chat_id": 1 if main_auth else 7, "_attempt": 1}, drive_root=root,
                                       event_queue=None, worker_slot_held=False):
     run_review_request(ReviewRequest(surface=surface, task_id=task, goal="goal", subject="answer",
                                      evidence={"requirement": "exact"}, retry_key="remote-wave",
@@ -514,10 +541,11 @@ def _forge(root, wait_id, row, pointer=None, *, remove=False):
     patch_document(root, TASK, change)
 
 
-@pytest.mark.parametrize("surface", ["result", "plan_review"])
+@pytest.mark.parametrize("surface,main_auth", [("result", False), ("plan_review", False), ("result", True)])
 def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is_never_told_202(
-        env, monkeypatch, record_property, capsys, surface):
+        env, monkeypatch, record_property, capsys, surface, main_auth):
     from ouroboros.gateway import task_model_wait as gateway
+    from ouroboros.gateway.tasks import _task_get_response
     from ouroboros.owner_mailbox import KIND_MODEL_WAIT, drain_owner_entries
     from ouroboros.platform_layer import collect_descendant_pids, process_start_time
     from ouroboros.process_custody import current_custody_session_id
@@ -527,9 +555,20 @@ def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is
 
     f = env
     monkeypatch.setattr(task_queue, "RUNNING", {})
-    child = subprocess.Popen([sys.executable, "-c", _REMOTE_OPERATION, str(f.root), current_custody_session_id(), TASK,
-                              surface, str(os.getpid())],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=os.getcwd())
+    room = 1 if main_auth else 7
+
+    def get_wait(wait_id):
+        response = _task_get_response(SimpleNamespace(path_params={"task_id": TASK}, query_params={"review_wait": wait_id},
+            app=SimpleNamespace(state=SimpleNamespace(drive_root=f.root))))
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert set(payload := json.loads(response.body)) == {"review_wait"}, "no task detail or history in this read"
+        return payload["review_wait"]
+
+    argv = [sys.executable, "-c", _REMOTE_OPERATION, str(f.root), current_custody_session_id(), TASK, surface,
+            str(os.getpid())]
+    if main_auth:
+        argv.append("main-auth")
+    child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=os.getcwd())
     out, reader = _lines(child.stdout)
     executing = {}
     topology = {"launched": {"pid": child.pid, "birth": process_start_time(child.pid), "argv0": sys.executable},
@@ -545,7 +584,9 @@ def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is
         # The live row once the operation published its credential harness (its last
         # revision while it waits for the owner).
         row = until(lambda: [r for r in _rows(f.root) if r.get("credential_harness")], timeout=30)[0]
-        write_task_result(f.root, TASK, "completed", result="answer")  # the author ended
+        if main_auth:
+            assert row["reason"] == "auth" and row["requires_owner_action"] is True
+        write_task_result(f.root, TASK, "completed", result="answer", chat_id=room)  # the author ended
         block = row["review_operation"]
         assert block["controller"] == {"pid": executing["pid"], "birth": executing["birth"],
                                        "kernel_birth": process_kernel_birth(executing["pid"]) or "",
@@ -557,7 +598,10 @@ def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is
         # The supervisor publishes the live operation's waiting row although the author ended.
         forwarded = []
         handle_task_model_wait({"type": "task_model_wait", "task_id": TASK, **row}, _supervisor_ctx(f.root, forwarded))
-        assert len(forwarded) == 1 and forwarded[0]["chat_id"] == 7
+        assert len(forwarded) == 1 and forwarded[0]["chat_id"] == room
+        if main_auth:
+            assert get_wait(row["wait_id"]) == {"task_id": TASK, "chat_id": 1, "project_id": "", "wait": row}
+            assert get_wait("other-wait") is None
         stale = gateway._decide(f.root, {**_decision(row, "stale"), "revision": row["revision"] + 5})
         assert stale.status_code == 409 and json.loads(stale.body)["reason_code"] == "stale_model_wait"
         # Rows naming the same process but another birth (a reused pid: another spelling and
@@ -584,6 +628,8 @@ def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is
                     assert (opened is not None) is (own_pointer is not None)
                     refused = gateway._decide(f.root, _decision(forged, f"forged-{wait_id}"))
                     assert refused.status_code == 409 and json.loads(refused.body)["reason_code"] == "task_not_live"
+                    if main_auth:
+                        assert get_wait(wait_id) is None, "a stale birth or session cannot vouch for the editor either"
                     assert "pending_action" not in load_task_result(f.root, TASK)["model_waits"][wait_id]
                 finally:
                     _forge(f.root, wait_id, forged, own_pointer, remove=True)
@@ -608,6 +654,8 @@ def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is
         assert child.poll() is None
         lingering = {**row, "wait_id": "after-close"}
         model_wait.mutate_wait(f.root, TASK, "after-close", lambda _previous: lingering)
+        if main_auth:
+            assert get_wait(lingering["wait_id"]) is None, "the retained row is not a live wait"
         late = gateway._decide(f.root, _decision(lingering, "after-close"))
         assert late.status_code == 409 and json.loads(late.body)["reason_code"] == "task_not_live"
         forwarded.clear()
@@ -631,6 +679,86 @@ def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is
     assert dead.status_code == 409
 
 
+@pytest.mark.parametrize("off_at", ["source", "catalog"])
+def test_a_sibling_disabling_auto_continue_keeps_the_reviewer_waiting(env, monkeypatch, off_at):
+    """Another seat can drain this reviewer's command before or during an availability read."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    wait = review_operation._OperationWait(task={"id": TASK, "model_wait_owner_id": "panel"},
+        drive_root=env.root, event_queue=env.events, worker_slot_held=False)
+    role = "reviewer:one"
+    requests = []
+    put, catalog = env.events.put, env.model.claudexor_model_catalog
+    env.model.ready.set()
+
+    def turn_off():
+        [wait_id] = wait.waits
+        action = {"action": "auto_continue", "auto_continue": False, "request_id": "off"}
+        wait.mutate_row(wait_id, lambda row: {**row, "pending_action": action})
+        sibling.submit(wait._drain_controls).result(timeout=10)
+        assert wait.read_rows()[wait_id]["applied_request_id"] == "off"
+
+    def report(event):
+        put(event)
+        if off_at == "source" and event.get("credential_harness") and event.get("state") == "waiting" and event["auto_continue"]:
+            turn_off()
+
+    def observe(*args, **kwargs):
+        requests.append(args)
+        if off_at == "catalog":
+            turn_off()
+        return catalog(*args, **kwargs)
+
+    class StopAfterOnePoll(threading.Event):
+        def wait(self, timeout=None):
+            self.set()  # reaching the idle wait means no retry was dispatched
+
+    monkeypatch.setattr(env.events, "put", report)
+    monkeypatch.setattr(env.model, "claudexor_model_catalog", observe)
+    with ThreadPoolExecutor(max_workers=1) as sibling, pytest.raises(model_wait.ModelWaitInterrupted) as stopped:
+        wait.wait(env.model, _quota_error(role), {"model": MODEL, "model_role": role}, StopAfterOnePoll())
+    assert stopped.value.control_reason == "caller_cancelled"
+    assert len(requests) == (1 if off_at == "catalog" else 0)
+    [stored] = wait.read_rows().values()
+    assert stored["resolution"] == "caller_cancelled" and stored["auto_continue"] is False
+    assert stored["applied_request_id"] == "off"
+
+
+@pytest.mark.parametrize("initial", [False, True])
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_a_review_toggle_takes_effect_only_with_its_own_receipt(env, monkeypatch, initial, withdrawn):
+    """The controller can hold an earlier copy when the gateway retires the claim."""
+    wait = review_operation._OperationWait(task={"id": TASK, "model_wait_owner_id": "panel"},
+        drive_root=env.root, event_queue=env.events, worker_slot_held=False)
+    role = "reviewer:one"
+    row = {"wait_id": "toggle", "revision": 1, "state": "waiting", "task_attempt": 1, "role": role,
+           "model_wait_owner_id": wait.owner_id, "auto_continue": initial, "source": "codex"}
+    action = {"action": "auto_continue", "auto_continue": not initial, "request_id": "change"}
+    wait.waits["toggle"] = row
+    wait.auto_continue[role] = initial
+    wait.mutate_row("toggle", lambda _: {**row, "pending_action": action})
+    read = wait.read_rows
+
+    def interleaved():
+        snapshot = read()
+        if withdrawn:
+            wait.mutate_row("toggle", lambda _: {**row, "revision": 2})
+        return snapshot
+
+    monkeypatch.setattr(wait, "read_rows", interleaved)
+    wait._drain_controls()
+    stored = read()["toggle"]
+    expected = initial if withdrawn else not initial
+    assert row["auto_continue"] is wait.auto_continue[role] is stored["auto_continue"] is expected
+    assert stored.get("applied_request_id") == (None if withdrawn else "change")
+    assert env.events.qsize() == (0 if withdrawn else 1)
+    if withdrawn:
+        assert "_check_now" not in row
+    else:
+        assert row["_check_now"] is expected
+        assert stored["requires_owner_action"] is not expected
+
+
 @pytest.mark.parametrize("surface", ["task_acceptance", "plan_review"])
 def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_its_own_receipt(
         env, monkeypatch, surface):
@@ -650,12 +778,19 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
     canonical = lambda wait_id: (load_task_result(f.root, TASK).get("model_waits") or {}).get(wait_id) or {}  # noqa: E731
     between_reads = {}
     closed = review_operation._RemoteOperationController.closed
+    from supervisor import message_bus
+    forwarded = []
+    monkeypatch.setattr(message_bus, "try_get_bridge", lambda: SimpleNamespace(push_log=forwarded.append))
 
     def racing(controller):
         # Only the post-claim read meets a pending action; the earlier liveness read has none.
         request_id = (canonical(controller.wait_id).get("pending_action") or {}).get("request_id")
         if request_id in between_reads:
             between_reads.pop(request_id)(controller.wait_id)
+            if request_id == "probe-gap":
+                with monkeypatch.context() as gap:
+                    gap.setattr(review_operation, "operation_stop_state", lambda *_: "unknown")
+                    return closed.fget(controller)
         return closed.fget(controller)
 
     monkeypatch.setattr(review_operation._RemoteOperationController, "closed", property(racing))
@@ -684,7 +819,8 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
 
         # Rows of the same LIVE controller under their own open pointers: a closure
         # between the reads that did not apply this claim is still task_not_live.
-        for wait_id, close in (("ended-between", end_without_applying), ("applied-another", apply_another)):
+        for wait_id, close in (("ended-between", end_without_applying), ("applied-another", apply_another),
+                               ("probe-gap", lambda _: None)):
             owner_id = f"forged-{wait_id}"
             forged = {**row, "wait_id": wait_id, "model_wait_owner_id": owner_id,
                       "review_operation": {**block, "owner_id": owner_id}}
@@ -692,10 +828,24 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
             try:
                 between_reads[wait_id] = close
                 refused = gateway._decide(f.root, _decision(forged, wait_id))
-                assert refused.status_code == 409 and json.loads(refused.body)["reason_code"] == "task_not_live"
+                answer = json.loads(refused.body)
+                assert refused.status_code == 409 and answer["reason_code"] == "task_not_live"
                 assert wait_id not in between_reads, "the closure happened between the gateway's reads"
-                assert "pending_action" not in canonical(wait_id)
-                assert canonical(wait_id).get("applied_request_id") != wait_id
+                assert answer["applied"] is False and "pending_action" not in answer["wait"]
+                current = canonical(wait_id)
+                assert "pending_action" not in current and current.get("applied_request_id") != wait_id
+                if wait_id in ("ended-between", "probe-gap"):
+                    assert answer["wait"]["revision"] == current["revision"] == forged["revision"] + 1
+                    [event] = [event for event in forwarded if event.get("wait_id") == wait_id]
+                    for final in (event, answer["wait"], current):
+                        assert "pending_action" not in final
+                        if wait_id == "probe-gap":
+                            assert final["state"] == "waiting"
+                        else:
+                            assert final["state"] == "resolved" and final["resolution"] == "task_ended"
+                            assert final["requires_owner_action"] is False
+                else:
+                    assert answer["wait"]["applied_request_id"] == current["applied_request_id"] == "another-request"
             finally:
                 _forge(f.root, wait_id, forged, dict(pointer), remove=True)
         # The real operation consumes the exact claim between the reads.

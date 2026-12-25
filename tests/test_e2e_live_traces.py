@@ -284,13 +284,26 @@ def test_a_secret_in_a_table_column_or_type_name_is_redacted_before_json_escapes
 def test_a_store_copy_that_keeps_changing_is_refused_not_torn(tmp_path, monkeypatch):
     """A writer still running (a stop that could not be proved) must not yield a main file and WAL from different moments."""
     root = tmp_path / "data"
-    _wal_store(root / "state" / "current.sqlite", tmp_path / "scratch")
-    ticks = iter(range(1000))
-    monkeypatch.setattr(traces, "_stamp", lambda path: next(ticks))
+    source = root / "state" / "current.sqlite"
+    _wal_store(source, tmp_path / "scratch")
+    wal = source.with_name("current.sqlite-wal")
+    copyfile = shutil.copyfile
+
+    def copy_then_grow_wal(src, dst):
+        result = copyfile(src, dst)
+        if src == wal:
+            # Simulate a writer extending the source WAL, independently of timestamp resolution.
+            with wal.open("ab") as stream:
+                stream.write(b"\x00")
+        return result
+
+    monkeypatch.setattr(traces.shutil, "copyfile", copy_then_grow_wal)
     scratch = tmp_path / "work"
     scratch.mkdir()
     exports, gaps = traces._logical_exports(root, scratch, [], {})
-    assert exports == [] and gaps[0]["reason"] == "source_changing" and gaps[0]["rows_exported"] == 0
+    assert exports == []
+    assert [(gap["path"], gap["reason"], gap["rows_exported"]) for gap in gaps] == [
+        ("state/current.sqlite", "source_changing", 0)]
 
 
 def test_an_export_is_never_cut_and_counts_against_the_bound(tmp_path):

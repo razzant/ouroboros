@@ -620,6 +620,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "google/gemini-3.6-flash",
             "cost_final": true,
             "request_wire": {

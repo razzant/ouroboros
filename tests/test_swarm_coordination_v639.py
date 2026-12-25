@@ -132,6 +132,24 @@ def test_mirror_noops_without_project_or_root(monkeypatch):
     assert not called
 
 
+def test_mirror_marks_one_gap_when_the_ledger_cannot_be_read(monkeypatch, tmp_path):
+    import json
+
+    journal = tmp_path / "journal.jsonl"
+    monkeypatch.setattr(pj, "project_journal_path", lambda pid: journal)
+    monkeypatch.setattr("ouroboros.projects_registry.touch_project", lambda *args: None)
+
+    def unreadable(_rid):
+        raise OSError(5, "Synthetic ledger read failure")
+
+    monkeypatch.setattr("ouroboros.task_tree_ledger.tree_ledger_rows", unreadable)
+    pj.mirror_tree_coordination_to_journal("proj1", "root-9", task_id="root-9")
+
+    [row] = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    assert row["kind"] == "note" and row["task_id"] == "root-9"
+    assert "[swarm mirror gap] (root-9)" in row["text"] and "could not be read" in row["text"]
+
+
 # ---------------------------------------- F2 wiring: gated on swarm root (no parent)
 
 
@@ -139,7 +157,7 @@ def test_mirror_noops_without_project_or_root(monkeypatch):
 
 def _capture_journal(monkeypatch, tmp_path):
     captured = []
-    monkeypatch.setattr(pj, "append_jsonl", lambda path, row: captured.append(row))
+    monkeypatch.setattr(pj, "append_jsonl", lambda path, row, **_options: captured.append(row) or True)
     monkeypatch.setattr(pj, "project_journal_path", lambda pid: tmp_path / "journal.jsonl")
     monkeypatch.setattr("ouroboros.projects_registry.touch_project", lambda *a, **k: None)
     return captured

@@ -532,6 +532,43 @@ def returned_owner_turn(env, tid="lane-return"):
     return admitted
 
 
+@pytest.mark.parametrize("already_claimed", [False, True], ids=["same_pass", "previous_pass"])
+def test_detached_turn_blocks_second_writer_in_shared_folder_before_drive_start(env, monkeypatch, already_claimed):
+    from ouroboros import obligations
+    from supervisor.conversation_lane import resumes_on_lane
+    from tests.worker_pool_support import fixed_pool
+
+    fixed_pool(monkeypatch)
+    _, delivered = install_worker(env, monkeypatch)
+    idle = affirm_ready(SimpleNamespace(wid=1, busy_task_id=None,
+                                        in_q=SimpleNamespace(put=lambda row: delivered.append(dict(row)))))
+    first, second = returned_owner_turn(env, "first-writer"), returned_owner_turn(env, "second-writer")
+    for row in (first, second):
+        row.update(detached_at="2026-11-09T00:00:00Z", workspace_root=str(env.source), workspace_mode="external")
+        assert row["_execution_owner"]["lane"] == "conversation" and not resumes_on_lane(row)
+    entered, real = [], obligations.drive_started
+
+    def drive_started(root, row):
+        entered.append(row["id"])
+        return real(root, row)
+
+    monkeypatch.setattr(obligations, "drive_started", drive_started)
+    release = occupy_lane(env.gen)
+    try:
+        if already_claimed:
+            workers.assign_tasks()
+            assert first.get("_launch_claim") and not second.get("_launch_claim")
+        workers.WORKERS[1] = idle
+        workers.assign_tasks()
+        assert first.get("_launch_claim") and not second.get("_launch_claim") and idle.busy_task_id is None
+    finally:
+        release.set()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert entered == ["first-writer"]
+    assert [row["id"] for row in delivered if "id" in row] == entered
+    assert env.pending_ids() == ["second-writer"] and second.get("admitted_dispatch") != "possible"
+
+
 @pytest.mark.parametrize("control", ["none", "stop", "pause"])
 def test_a_returned_owner_turns_lane_launch_keeps_the_reservation_marks_and_revalidation(env, monkeypatch, control):
     """A conversation carrier takes a returned owner turn through queued work's own reservation, marks on the admission

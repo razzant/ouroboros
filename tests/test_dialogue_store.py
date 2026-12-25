@@ -89,7 +89,7 @@ def test_a_page_read_in_one_step_holds_the_rows_and_order_a_plain_select_returns
     assert len(every) == 1_206 and every[-3].dispatch == "pending" and type(every[-1].row).__name__ == "SourceProjection"
     assert list(ds.iter_rows(tmp_path, "chat")) == every  # three pages of 500
     assert list(ds.iter_rows(tmp_path, "chat", lower=seqs[10], upper=seqs[700], batch=97)) == every[10:700]
-    assert ds.rows_between(tmp_path, "chat", seqs[3], seqs[900]) == every[3:900]
+    assert list(ds.iter_rows(tmp_path, "chat", lower=seqs[3], upper=seqs[900])) == every[3:900]
     assert ds.rows_after(tmp_path, "chat", seqs[5], limit=600) == every[6:606]
     assert ds.rows_at(tmp_path, "chat", seqs[::2] + [seqs[-1] + 10**6]) == {row.seq: row for row in every[::2]}
     for (keys, newest), expected in probes.items():
@@ -262,31 +262,85 @@ def test_dispatch_obligation_moves_exactly_once_and_recovery_lists_only_the_pend
 # ---- addressed reads -------------------------------------------------------------------------
 
 def _room_fixture(root, foreign_rooms, rows_per_room=40):
-    """Room 100 (20 own rows, 2 bound tasks) then ``foreign_rooms`` rooms' newer rows."""
-    for n in range(20):
-        ds.append(root, "chat", chat("", f"own {n}", direction="out", chat_id=100, ts=f"2026-10-17T00:00:{n:02d}+00:00"))
-    ds.append(root, "chat", chat("", "task row", direction="out", chat_id=1, task_id="t-bound"))
-    ds.append(root, "chat", chat("", "child row", direction="out", chat_id=1, task_id="t-child", parent_task_id="t-bound", root_task_id="t-bound"))
-    ds.append(root, "chat", chat("origin-1", "owner", chat_id=1))
-    ds.append(root, "chat", chat("", "started", direction="out", chat_id=1, origin_message_ref={"chat_id": 1, "client_message_id": "origin-1"}))
-    for room in range(foreign_rooms):
-        for n in range(rows_per_room):
-            ds.append(root, "chat", chat("", f"foreign {room}-{n}", direction="out", chat_id=1000 + room))
-            ds.append(root, "progress", progress(f"ft-{room}", chat_id=1000 + room))
+    """Room 100 (20 own rows, 2 bound tasks) then ``foreign_rooms`` rooms' newer rows.
+
+    Each row is the writer's own append, one transaction as in the product. Only the flush to disk is skipped
+    (``synchronous = OFF`` on the connections this seeding opens, closed before it returns or raises): with thirty
+    rooms it was some 2,400 flushed commits, and no read below depends on one (#4863)."""
+    real = store.connect
+
+    def unflushed(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        conn.execute("PRAGMA synchronous = OFF")
+        return conn
+
+    store.close_connections()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store, "connect", unflushed)
+        try:
+            for n in range(20):
+                ds.append(root, "chat", chat("", f"own {n}", direction="out", chat_id=100, ts=f"2026-10-17T00:00:{n:02d}+00:00"))
+            ds.append(root, "chat", chat("", "task row", direction="out", chat_id=1, task_id="t-bound"))
+            ds.append(root, "chat", chat("", "child row", direction="out", chat_id=1, task_id="t-child", parent_task_id="t-bound", root_task_id="t-bound"))
+            ds.append(root, "chat", chat("origin-1", "owner", chat_id=1))
+            ds.append(root, "chat", chat("", "started", direction="out", chat_id=1, origin_message_ref={"chat_id": 1, "client_message_id": "origin-1"}))
+            for room in range(foreign_rooms):
+                for n in range(rows_per_room):
+                    ds.append(root, "chat", chat("", f"foreign {room}-{n}", direction="out", chat_id=1000 + room))
+                    ds.append(root, "progress", progress(f"ft-{room}", chat_id=1000 + room))
+        finally:
+            store.close_connections()  # no unflushed connection outlives the seeding, also when an append raised
 
 
-def test_room_candidates_are_the_rooms_own_rows_its_tasks_and_its_origins(tmp_path):
+def test_the_room_seeding_hands_its_root_back_full_with_its_rows_whether_it_returns_or_raises(tmp_path, monkeypatch):
+    """The seeding writes unflushed: the lease that follows its first append is ``synchronous = OFF``, the flush it
+    skips. Right after ``_room_fixture`` returns or an append inside it raises, before anything else closes a handle,
+    the readers' next lease on its root is ``synchronous = FULL`` as the product opens it (an idle seeding handle
+    would be that lease) and the store holds exactly the rows the seeding appended until then (#4863)."""
+    real, appended, unflushed = ds.append, [], []
+
+    def synchronous(root):
+        with ds.transaction(root, write=False) as conn:
+            return conn.execute("PRAGMA synchronous").fetchone()[0]
+
+    def append(root, stream, row, **kwargs):
+        if root.name == "cut" and len(appended) == 30:
+            raise RuntimeError("seeding interrupted")
+        appended.append((stream, real(root, stream, row, **kwargs).seq))
+        if len(appended) == 1:
+            unflushed.append(synchronous(root))
+
+    def handed_back(root):
+        return synchronous(root), [(stream, row.seq) for stream in ds.STREAMS for row in ds.iter_rows(root, stream)]
+
+    monkeypatch.setattr(ds, "append", append)
+    _room_fixture(tmp_path / "whole", 1)
+    assert handed_back(tmp_path / "whole") == (2, sorted(appended)) and len(appended) == 104 and unflushed == [0]
+    appended.clear()
+    with pytest.raises(RuntimeError, match="seeding interrupted"):
+        _room_fixture(tmp_path / "cut", 1)
+    assert handed_back(tmp_path / "cut") == (2, sorted(appended)) and len(appended) == 30 and unflushed == [0, 0]
+
+
+# Room 100's probe as the room rule's candidates take it (``chat_chain.room_keys``): its chat, each bound task by
+# task, parent and root id, and the owner rows a binding names by origin.
+_ROOM_100 = [("chat_id", 100), *((column, "t-bound") for column in ("task_id", "parent_task_id", "root_task_id")),
+             ("origin", "1:origin-1")]
+
+
+def test_a_rooms_probe_is_its_own_rows_its_tasks_and_its_origins(tmp_path):
     _room_fixture(tmp_path, 3)
-    page = ds.room_candidates(tmp_path, "chat", 100, tasks=["t-bound"], origins=["1:origin-1"], limit=10)
+    page = ds.probe_rows(tmp_path, "chat", _ROOM_100, limit=10)
     texts = [row.row["text"] for row in page]
     assert texts[:3] == ["started", "child row", "task row"] and len(page) == 10 and texts[3] == "own 19"
-    older = ds.room_candidates(tmp_path, "chat", 100, before=page[-1].seq, limit=10)
+    older = ds.probe_rows(tmp_path, "chat", [("chat_id", 100)], before=page[-1].seq, limit=10)
     assert [row.row["text"] for row in older] == [f"own {n}" for n in range(12, 2, -1)]
     assert not any("foreign" in row.row["text"] for row in page + older)
     assert [row.row["text"] for row in ds.task_rows(tmp_path, ["t-bound"], stream="chat")] == ["task row", "child row"]
-    main = ds.main_candidates(tmp_path, "chat", exclude_chats={100, 1000, 1001, 1002}, limit=5)
+    main = ds.probe_rows(tmp_path, "chat", chat_chain.main_chat_probes(ds.rooms(tmp_path), {100, 1000, 1001, 1002}),
+                         limit=5)
     assert [row.row["text"] for row in main] == ["started", "owner", "child row", "task row"]
-    replay = ds.rows_between(tmp_path, "chat", page[-1].seq, page[0].seq + 1)
+    replay = list(ds.iter_rows(tmp_path, "chat", lower=page[-1].seq, upper=page[0].seq + 1))
     assert [row.seq for row in replay] == sorted(row.seq for row in replay) and {row.seq for row in page} < {row.seq for row in replay}
     assert [row.row["text"] for row in ds.rows_after(tmp_path, "chat", page[0].seq, limit=2)] == ["foreign 0-0", "foreign 0-1"]
     assert ds.newest(tmp_path, "chat", limit=1)[0].row["text"] == "foreign 2-39"
@@ -315,9 +369,10 @@ def _metered(monkeypatch):
 
 
 @pytest.mark.parametrize("read", [
-    lambda root: ds.room_candidates(root, "chat", 100, tasks=["t-bound"], origins=["1:origin-1"], limit=20),
+    lambda root: ds.probe_rows(root, "chat", _ROOM_100, limit=20),
     lambda root: ds.accepted_row(root, 1, "origin-1"),
-    lambda root: ds.main_candidates(root, "chat", exclude_chats=range(1000, 1030), limit=20),
+    lambda root: ds.probe_rows(root, "chat", chat_chain.main_chat_probes(
+        ds.rooms(root), set(range(1000, 1030))), limit=20),  # Main's page beside 30 Projects
 ])
 def test_a_room_page_costs_the_same_with_one_and_thirty_other_rooms(tmp_path, monkeypatch, read):
     results = {}
@@ -482,7 +537,7 @@ def test_legacy_gen_line_addresses_resolve_to_the_row_the_chain_reader_returned(
                 continue
             found, resolution = chat_chain.resolve_row(tmp_path, chat_chain.row_address(row, gen=gen, line=line_number))
             assert resolution["status"] == "ok" and (resolution["gen"], resolution["line"]) == (gen, line_number)
-            stored = ds.resolve_legacy(tmp_path, gen, line_number)
+            stored = ds.legacy_candidates(tmp_path, gen, line_number)[0]
             assert stored.row == found == row
             assert ds.legacy_address(tmp_path, stored.seq) == (gen, line_number)
             assert row in [entry.row for entry in ds.rows_by_identity(tmp_path, row["chat_id"], row["ts"])]
@@ -490,7 +545,7 @@ def test_legacy_gen_line_addresses_resolve_to_the_row_the_chain_reader_returned(
         assert (generation["name"], generation["size"]) == (path.name, path.stat().st_size)
         offset = len(path.read_text(encoding="utf-8").splitlines(keepends=True)[0].encode("utf-8"))
         assert ds.row_at(tmp_path, "chat", generation["base"] + offset).row == json.loads(path.read_text(encoding="utf-8").splitlines()[1]), "a legacy (gen, byte offset) cursor is base + offset"
-    assert ds.resolve_legacy(tmp_path, "nope", 1) is None and ds.resolve_legacy(tmp_path, gen, 0) is None
+    assert ds.legacy_candidates(tmp_path, "nope", 1) == ds.legacy_candidates(tmp_path, gen, 0) == []
     assert ds.legacy_generation(tmp_path, "nope") is None and ds.legacy_generation(tmp_path, "") is None
 
 

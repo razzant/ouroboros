@@ -51,29 +51,43 @@ export const shortRoom = (el) => {
     return below !== null && below < 164;
 };
 
-// A taller keyboard room is short for a staged reply and staged files when its composer, as laid out, cannot hold them
-// in what it may take there: the room below the bar less the feed's 60px (DESIGN "keeps a line and 60 px of feed"). The
-// field gives way to its one line before the feed does (style.css), so the composer is read with its field at one line:
-// what it then still needs beyond that room is the staged content's, and a field still settling to its cap (the room's
-// chrome not yet measured) cannot mark the room. The short room's composer it then takes (style.css) can no longer show
-// that need, so the room stays short for them while the reply and the files stay, until it has more room below the bar,
-// a wider composer (a split screen widened) or fewer files: then the composer as laid out decides again
-// (`data-short-room="staged"`).
+// A taller keyboard room is short for its staged files (a staged reply with them or not) when its composer, as laid out,
+// cannot hold them in what it may take there: the room below the bar less the feed's 60px (DESIGN "keeps a line and
+// 60 px of feed"). Files alone give way first: their strip keeps to what the bar, the unfolded composer and those 60px
+// leave, down to one row of files (its 60px floor, style.css), so they make the room short only once their strip is at
+// that row; a staged reply has no such give. The field gives way to its one line before the feed does (style.css), so
+// the composer is read with its field at one line: what it then still needs beyond that room is the staged content's,
+// and a field still settling to its cap (the room's chrome not yet measured) cannot mark the room. With no keyboard
+// the field gives way first to what the files lack (filesLack), and the room is short for them once its one line
+// still leaves them lacking. The short room's composer it then takes (style.css) can no longer show that need, so the
+// room stays short for them while the files stay (a reply cancelled meanwhile changes nothing), until it has more room
+// below the bar, a wider composer (a split screen widened) or fewer files: then the composer as laid out decides again
+// (`data-short-room="staged"` while typing, `"rest"` without the keyboard).
 const stagedHolds = new WeakMap();
 const stagedOf = (room) => {
     const area = room.querySelector?.('#chat-input-area, .chat-input-area');
     return { area, strip: area?.querySelector?.('.chat-attachment-preview.visible'),
         reply: area?.querySelector?.('.chat-field > .chat-quote--composer:not([data-motion="shut"])') };
 };
+// At rest, how much the composer lacks to show its staged files' strip at its floor (60px, one row of files; the whole
+// strip where lower) with nothing overflowing its box, less than nothing where the strip stands taller.
+const filesLack = (area) => {
+    const wrap = area.querySelector?.('.chat-input-wrap');
+    const strip = area.querySelector?.('.chat-attachment-preview.visible');
+    const over = wrap ? Math.max(0, (wrap.scrollHeight || 0) - (wrap.clientHeight || 0)) : 0;
+    return over + (strip ? Math.min(strip.scrollHeight || 0, 60) - (strip.getBoundingClientRect?.().height || 0) : 0);
+};
 // What the room had when it became short for them: the height below its bar, its composer's width, its staged files.
 const holdOf = (room, { area, strip }) => ({ below: belowBar(room), width: area.getBoundingClientRect().width || 0,
     files: strip.querySelectorAll?.('.attach-badge')?.length ?? 0 });
-function shortForStaged(room) {
+function shortForStaged(room, typing) {
     const staged = stagedOf(room);
     const { area, strip, reply } = staged;
+    if (!strip) return false;
     const below = belowBar(room);
-    if (!strip || !reply || below === null) return false;
-    if (room.getAttribute('data-short-room') === 'staged') {
+    if (below === null) return false;
+    const kind = room.getAttribute('data-short-room');
+    if (kind === 'staged' || kind === 'rest') {
         const held = stagedHolds.get(room), now = holdOf(room, staged);
         return Boolean(held) && now.below <= held.below + 1 && now.width <= held.width + 1 && now.files >= held.files;
     }
@@ -83,50 +97,121 @@ function shortForStaged(room) {
     const line = style ? parseFloat(style.lineHeight) + px(style.paddingTop) + px(style.paddingBottom)
         + px(style.borderTopWidth) + px(style.borderBottomWidth) : NaN;
     const beyondLine = Number.isFinite(line) ? Math.max(0, (field.offsetHeight || 0) - line) : 0;
-    return area.getBoundingClientRect().height - beyondLine > below - 60 + 1;
+    if (!typing) return filesLack(area) - beyondLine > 0.5;
+    const give = reply ? 0 : Math.max(0, (strip.getBoundingClientRect?.().height || 0) - 60);
+    return area.getBoundingClientRect().height - beyondLine - give > below - 60 + 1;
 }
 
-// What floats above a short room's composer (↓, Back to reading on its baseline, a dictation's offer above it) may have no
-// band between the bar and the composer: where ↓ stands (drawn or not) lies in the bar's band, where a press meets the
-// bar's controls.
-const floatsInBar = (room) => {
-    const down = room.querySelector?.('.chat-scroll-bottom-btn');
-    const bar = (room.closest?.('#page-chat, .project-panel') || room).querySelector?.('.chat-page-header, .project-panel-bar');
-    const top = down?.getBoundingClientRect?.().top, barBottom = bar?.getBoundingClientRect?.().bottom;
-    return Number.isFinite(top) && Number.isFinite(barBottom) && top < barBottom - 0.5;
+// The bottom of the room's bar, which what floats above the composer stays below.
+const barBottomOf = (room) => (room.closest?.('#page-chat, .project-panel') || room)
+    .querySelector?.('.chat-page-header, .project-panel-bar')?.getBoundingClientRect?.().bottom;
+
+// What floats above a composer (↓, Back to reading on its baseline, a dictation's offer above it) needs ↓'s height and
+// --space-2 above the composer's top, whichever box frames it (style.css). A short room, or a taller one whose staged
+// reply takes that band, may leave it in the bar's band, where a press meets the bar's controls: '' then, or 'beside'
+// where ↓ itself stands among a wide docked composer's capsules, below the bar; null while the band holds ↓.
+const floatsInBar = (room, barBottom) => {
+    const wrap = room.querySelector?.('.chat-input-wrap'), down = wrap?.querySelector?.('.chat-scroll-bottom-btn');
+    if (!down || !Number.isFinite(barBottom)) return null;
+    const gap = parseFloat(room.ownerDocument?.defaultView?.getComputedStyle?.(wrap)?.getPropertyValue?.('--space-2'));
+    const own = down.getBoundingClientRect();
+    if (!(wrap.getBoundingClientRect().top - gap - own.height < barBottom - 0.5)) return null;
+    return own.top < barBottom - 0.5 ? '' : 'beside';
 };
 
-// Only a room that follows a soft keyboard (the stack layout, or docked under a finger) is ever keyboard-open. The short
-// room also says when what floats above its composer has no band under the bar (style.css does not show it there, until
-// the room has the band again or the keyboard goes down). Returns whether the short mark moved.
+// A dictation's offer waiting above the composer is read in its ordinary sheet: where that would reach under the bar
+// (the band a short room leaves, a field at its cap, or at rest the band left over staged files: style.css), it keeps
+// to the band from the bar's bottom down to its own baseline, in one row (`data-offer-row` with that band as
+// --float-band: style.css), typing or not. '' while the sheet holds. The sheet stands on the same baseline either way,
+// so its height, read while it is laid out (and kept with the box it was laid out in and that box's width), says where
+// its top would be: the row is laid out as a sheet again only for a new box or width, its words' scroll kept, so typing
+// beside it never moves the place the reader scrolled its words to.
+const sheets = new WeakMap();
+const offerBand = (room, barBottom) => {
+    const offer = room.querySelector?.('.voice-offer');
+    if (!offer || !Number.isFinite(barBottom)) return '';
+    const frame = offer.offsetParent, across = frame?.getBoundingClientRect?.().width || 0;
+    const row = room.hasAttribute?.('data-offer-row');
+    let sheet = sheets.get(offer);
+    if (!row || !sheet || sheet.frame !== frame || Math.abs(sheet.across - across) > 0.5) {
+        const words = row ? offer.querySelector?.('.voice-offer-text') : null, at = words?.scrollTop || 0;
+        if (row) room.removeAttribute('data-offer-row');
+        sheet = { frame, across, height: offer.getBoundingClientRect().height };
+        sheets.set(offer, sheet);
+        if (row) {
+            room.setAttribute('data-offer-row', '');
+            if (words) words.scrollTop = at;
+        }
+    }
+    const { bottom } = offer.getBoundingClientRect();
+    return bottom - sheet.height < barBottom - 0.5 ? `${Math.max(0, Math.floor(bottom - barBottom))}px` : '';
+};
+
+// Only a room that follows a soft keyboard (the stack layout, or docked under a finger) is ever keyboard-open; at rest
+// a room is short only for its staged files, its keyboard's mark let go before its composer is read. A resting room
+// not short says what its composer takes beside its field's text, its files' strip at its floor (--composer-chrome,
+// which its field's cap leaves room for: style.css): the same whichever of the two has the height the other gives, so
+// the cap moves only with what the composer holds; read with no reply's strip in motion and its row unfolded. A typing
+// room, short or not, also says when what floats above its composer has no band under the bar (style.css does not show
+// it there, until the room has the band again or the keyboard goes down); a room, typing or at rest, says where a waiting
+// dictation's offer keeps to its band (its bar read only then). Returns whether the short mark or that chrome moved.
 export const syncShortRoom = (room) => {
     if (!room?.setAttribute) return false;
     const typing = Boolean(room.ownerDocument?.body?.classList?.contains?.('keyboard-open'));
-    const next = !typing ? null : shortRoom(room) ? '' : shortForStaged(room) ? 'staged' : null;
     const now = room.hasAttribute?.('data-short-room') ? room.getAttribute('data-short-room') : null;
-    if (now !== next) {
-        if (next === 'staged') stagedHolds.set(room, holdOf(room, stagedOf(room)));
+    if (!typing && now === '') room.removeAttribute('data-short-room');
+    const next = typing && shortRoom(room) ? '' : shortForStaged(room, typing) ? (typing ? 'staged' : 'rest') : null;
+    let moved = now !== next;
+    if (moved) {
+        if (next && !now) stagedHolds.set(room, holdOf(room, stagedOf(room)));
         if (next === null) room.removeAttribute('data-short-room');
         else room.setAttribute('data-short-room', next);
     }
-    const inBar = next !== null && floatsInBar(room);
-    if (Boolean(room.hasAttribute?.('data-floats-in-bar')) !== inBar) room.toggleAttribute?.('data-floats-in-bar', inBar);
-    return now !== next;
+    const area = !typing && next === null && room.style ? stagedOf(room).area : null;
+    const field = area?.querySelector?.('textarea');
+    if (field && !area.querySelector('[data-motion], [data-fold]')) {
+        const height = (el) => el.getBoundingClientRect().height;
+        const chrome = `${Math.round(height(area) - height(field) + filesLack(area))}px`;
+        if (room.style.getPropertyValue('--composer-chrome') !== chrome) {
+            room.style.setProperty('--composer-chrome', chrome);
+            moved = true;
+        }
+    }
+    const barBottom = typing || room.querySelector?.('.voice-offer') ? barBottomOf(room) : NaN;
+    const inBar = typing ? floatsInBar(room, barBottom) : null;
+    if ((room.hasAttribute?.('data-floats-in-bar') ? room.getAttribute('data-floats-in-bar') : null) !== inBar) {
+        if (inBar === null) room.removeAttribute('data-floats-in-bar');
+        else room.setAttribute('data-floats-in-bar', inBar);
+    }
+    const band = offerBand(room, barBottom);
+    if (room.style && room.style.getPropertyValue('--float-band') !== band) {
+        if (band) room.style.setProperty('--float-band', band);
+        else room.style.removeProperty('--float-band');
+    }
+    const row = Boolean(band);
+    if (Boolean(room.hasAttribute?.('data-offer-row')) !== row) room.toggleAttribute?.('data-offer-row', row);
+    return moved;
 };
 
 // The composer's rounded rest height across a reply strip's open/close motion (chat_reply.js `data-motion`), so the
-// room's reserve moves once at the start of the motion and matches `offsetHeight` when the motion ends.
+// room's reserve moves once at the start of the motion and matches `offsetHeight` when the motion ends. A composer at
+// its cap (style.css), its staged files' strip already giving way, keeps its height: that strip takes the reply's
+// change, and the composer shrinks only by what the strip no longer lacks.
 export function composerHeightAtRest(inputArea) {
     const strips = inputArea?.querySelectorAll?.('.chat-quote--composer[data-motion]');
     if (!strips?.length) return inputArea?.offsetHeight || 0;
-    let height = inputArea.getBoundingClientRect().height;
+    let change = 0;
     for (const strip of strips) {
         const { marginTop, marginBottom } = getComputedStyle(strip);
         const now = strip.getBoundingClientRect().height + (parseFloat(marginTop) || 0) + (parseFloat(marginBottom) || 0);
         const end = strip.dataset.motion === 'open' ? (parseFloat(strip.style.getPropertyValue('--reply-room')) || 0) : 0;
-        height += end - now;
+        change += end - now;
     }
-    return Math.round(height);
+    const files = inputArea.querySelector?.('.chat-attachment-preview.visible');
+    const lacks = files ? Math.min(files.scrollHeight, parseFloat(getComputedStyle(files).maxHeight) || Infinity)
+        - files.clientHeight : 0;
+    if (lacks > 0.5) change = Math.min(0, change + lacks);
+    return Math.round(inputArea.getBoundingClientRect().height + change);
 }
 
 export function createComposerFold({ feed, wrap, row, win = globalThis.window, doc = globalThis.document,
@@ -143,10 +228,13 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
     let releaseTimer = 0;
     let frame = 0;
     let roomFrame = 0;
+    let reserveDue = false;
     // ☰'s way down: the depth of ☰'s centre on the line, measured when the line is first held, and, read at every fold,
     // what lies between the line and the field and how far above the field's bottom its last line runs (the centre of
     // "+", which rides on it; the field holds a staged reply's strip, chat_reply.js).
     let aim = null;
+    const area = wrap.closest?.('#chat-input-area, .chat-input-area');
+    const files = wrap.querySelector?.('.chat-attachment-preview');
     const box = wrap.querySelector?.('.chat-field');
     const plus = wrap.querySelector?.('[data-composer-plus]');
     const field = wrap.querySelector?.('textarea');
@@ -184,10 +272,12 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
     }
 
     function release() {
+        const held = 'fold' in wrap.dataset;
         delete wrap.dataset.fold;
         aim = null;
         wrap.style.removeProperty('--fold-row-h');
         wrap.style.removeProperty('--fold-menu-dy');
+        if (held) onReserve();
     }
 
     function fold(forRoom = false) {
@@ -259,6 +349,10 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
     function sync() {
         roomFrame = 0;
         if (destroyed) return;
+        if (reserveDue) {
+            reserveDue = false;
+            if (!keyboard()) area.dispatchEvent(new win.Event('ouro:composer-reserve'));
+        }
         if (cramped()) fold(true);
         else if (tight) unfold();
         else return;
@@ -269,6 +363,12 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
         if (roomFrame || destroyed) return;
         roomFrame = typeof win?.requestAnimationFrame === 'function' ? win.requestAnimationFrame(sync) : (sync(), 0);
     };
+    // At the resting cap, the row, field and files can trade height without resizing the area or the feed.
+    function onReserve() {
+        if (!area || !files || destroyed || keyboard()) return;
+        reserveDue = true;
+        onRoom();
+    }
     // Focusing the field (the owner is about to write; a folded row means it did not hold the focus) brings the row
     // back, but in a short keyboard room. The focus or press of another control in the composer is that control's own
     // and moves nothing.
@@ -287,12 +387,17 @@ export function createComposerFold({ feed, wrap, row, win = globalThis.window, d
     const resized = typeof win?.ResizeObserver === 'function' ? new win.ResizeObserver((entries) => {
         for (const entry of entries || []) {
             if (entry.target === feed) onRoom();
-            else if (folded && box) aimMenu(box.offsetHeight);
+            else {
+                if (entry.target === box && folded) aimMenu(box.offsetHeight);
+                onReserve();
+            }
         }
     }) : null;
     resized?.observe(feed);
     if (box) resized?.observe(box);
-    // A room short for its staged reply and files says so on the room, its feed's box unchanged.
+    if (files) resized?.observe(files);
+    if (area && files) resized?.observe(row);
+    // A room short for its staged files (and reply) says so on the room, its feed's box unchanged.
     const room = wrap.closest?.('#page-chat, .chat-instance-panel');
     const marked = room && typeof win?.MutationObserver === 'function' ? new win.MutationObserver(onRoom) : null;
     marked?.observe(room, { attributes: true, attributeFilter: ['data-short-room'] });

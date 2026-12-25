@@ -645,16 +645,15 @@ def _stop_entry(root: Any, entry: Dict[str, Any], deadline: float, retained: set
 
 
 def _start(name: str, fn: Callable[[], Any], results: Optional[Dict[str, Any]] = None) -> threading.Thread:
-    """Run ``fn`` on a daemon thread; ``results[name]`` receives its value, or ``failed`` when it raised."""
+    """Publish the owner's outcome and monotonic completion together, before its thread exits."""
     def run() -> None:
         try:
             value = fn()
-            if results is not None:
-                results[name] = value
         except Exception:
             log.warning("Owned-work step %s failed; its records stay", name, exc_info=True)
-            if results is not None:
-                results[name] = {"state": "failed"}
+            value = {"state": "failed"}
+        if results is not None:
+            results[name] = (time.monotonic(), value)
 
     thread = threading.Thread(target=run, name=name, daemon=True)
     thread.start()
@@ -664,20 +663,13 @@ def _start(name: str, fn: Callable[[], Any], results: Optional[Dict[str, Any]] =
 def _stop_records(root: Any, entries: List[Dict[str, Any]], deadline: float, *,
                   owners: Iterable[tuple] = (), skip_paths: frozenset = frozenset(),
                   memory: Optional[Dict[str, Any]] = None) -> List[str]:
-    """Run every owner and record stop in parallel until ``deadline``; return the ids still named.
+    """Run all stops in parallel under one deadline; report remaining record IDs and unconfirmed memory owners."""
+    from ouroboros.process_custody import launch_stop_pass, live_daemon_root_pids
 
-    ``memory`` receives what each in-memory owner left unconfirmed: its own report, ``failed``, or
-    ``unfinished`` when it was still running at the deadline. No record names those handles."""
-    retained: set = set()
-    if any(entry.get("kind") not in _EXECUTOR_KINDS for entry in entries):
-        from ouroboros.process_custody import live_daemon_root_pids
-
-        retained = live_daemon_root_pids(root)
+    retained = live_daemon_root_pids(root) if any(entry.get("kind") not in _EXECUTOR_KINDS for entry in entries) else set()
     results: Dict[str, Any] = {}
     owner_threads = [(name, _start(f"owned-stop-{name}", fn, results)) for name, fn in owners]
     threads = [thread for _name, thread in owner_threads]
-    from ouroboros.process_custody import launch_stop_pass
-
     shared = launch_stop_pass(root, [entry for entry in entries if entry.get("record_path") not in skip_paths], retained)
     if shared is not None:
         threads.append(_start("owned-stop-services", shared["run"]))
@@ -687,10 +679,15 @@ def _stop_records(root: Any, entries: List[Dict[str, Any]], deadline: float, *,
     for thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
     if memory is not None:
+        from ouroboros.tools.shell_process import tracked_commands_quiet_by
+
         for name, thread in owner_threads:
-            report = {"state": "unfinished"} if thread.is_alive() else results.get(thread.name)
-            if report:
-                memory[name] = report
+            at, report = results.get(thread.name, (float("inf"), None))
+            # A timely registry stamp refutes a stale live snapshot, not a failed owner.
+            quiet = name == "commands" and tracked_commands_quiet_by(deadline)
+            superseded = quiet and (report is None or report.get("state") == "unconfirmed")
+            if (report or at > deadline) and not superseded:
+                memory[name] = report or {"state": "unfinished"}
     named = _read_document(root)["records"]
     remaining = sorted(entry["record_id"] for entry in entries if entry["record_id"] in named)
     if remaining:
@@ -898,9 +895,10 @@ def _current_stop_outcome(root: Any, outcome: Dict[str, Any]) -> Dict[str, Any]:
             late = unsettled_tracked_children()
         except Exception:
             late = {"state": "unknown"}
-        if late:  # the stop's own report on its commands, when it has one, stays the more specific fact
-            result.update(state="unconfirmed", memory_unconfirmed={"commands": late,
-                                                                   **result.get("memory_unconfirmed", {})})
+        memory = result.get("memory_unconfirmed", {})
+        commands = memory.get("commands")
+        if late and (not commands or (commands == {"state": "unfinished"} and late.get("state") == "unconfirmed")):
+            result.update(state="unconfirmed", memory_unconfirmed={**memory, "commands": late})
     return result
 
 

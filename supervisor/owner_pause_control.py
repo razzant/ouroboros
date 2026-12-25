@@ -161,6 +161,13 @@ def _late_work_settled(root_drive: Any, root_task_id: str) -> bool:
         return False
 
 
+def _answered(root_drive: Any, root_task_id: str) -> bool:
+    """The root's own stored result is terminal; an unreadable one raises, so its caller's look stays owed."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
+
+    return (load_task_result(root_drive, root_task_id, strict=True) or {}).get("status") in _TRULY_TERMINAL_STATUSES
+
+
 def _running_members_locked(q: Any, root_task_id: str) -> List[Tuple[str, Dict[str, Any]]]:
     members = []
     for task_id, meta in q.RUNNING.items():
@@ -447,6 +454,13 @@ def refresh_owner_pause_tree(root_task_id: str, *, gaps: Optional[List[Dict[str,
     answered = not running_all and not queued and _late_work_settled(root_drive, root_task_id)
     if answered and root_stopped(root_drive, root_task_id):
         return _release_settled_late_work(q, root_drive, root_task_id, fence)
+    from supervisor.restart_retention import settling_pause
+
+    if any(settling_pause(item) for item in parked):
+        # A member whose pause source its archive is still reading is not saved yet; the duty's park moves the
+        # signature this rest keeps (``_tree_signature``), so the tree comes due when it lands.
+        _note_rest(root_task_id, (fence_id, signature))
+        return str(fence.get("state") or "")
     from ouroboros.budget_pause import budget_pause_row
     from ouroboros.owner_pause import SETTLEMENT_EXTERNAL_RUNNING
     from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
@@ -586,17 +600,19 @@ def _announce_finishing_reviews(root_drive: Any, root_task_id: str, before: Any,
     if before == after:
         return
     try:
+        from ouroboros.host_notice import phrase
         from ouroboros.task_results import load_task_result
         from supervisor.message_bus import send_with_budget
 
         chat_id = (load_task_result(pathlib.Path(root_drive), root_task_id) or {}).get("chat_id")
         if chat_id is None:
             return
-        text = ("Paused. Review work is finishing separately; Resume does not wait. Received results "
-                "can be collected after Resume without buying the same review again. Nothing is committed, "
-                "applied or published meanwhile." if after else
-                "The review that was finishing under the Pause has ended; the task stays paused until Resume.")
-        send_with_budget(int(chat_id), text, is_progress=True, task_id=root_task_id, role="system",
+        text, said = phrase("pause_review_finishing" if after else "pause_review_finished",
+                            "Paused. Review work is finishing separately; Resume does not wait. Received results "
+                            "can be collected after Resume without buying the same review again. Nothing is committed, "
+                            "applied or published meanwhile." if after else
+                            "The review that was finishing under the Pause has ended; the task stays paused until Resume.")
+        send_with_budget(int(chat_id), text, is_progress=True, task_id=root_task_id, progress_meta=said, role="system",
                          system_type="owner_pause_notice")
     except Exception:
         log.debug("Finishing-review notice of %s was not sent", root_task_id, exc_info=True)
@@ -830,10 +846,14 @@ _UNWRITTEN_STOPS: Dict[tuple, dict] = {}  # (root, fence id) -> ended members' r
 
 def _tree_signature(running: Iterable[Tuple[str, Dict[str, Any]]], pending: Iterable[Dict[str, Any]],
                     direct: bool) -> tuple:
-    """Which rows a tree holds and how they are parked: what a member's transition changes."""
+    """Which rows a tree holds and how they are parked (a source still being read included): what a member's
+    transition changes."""
+    from supervisor.restart_retention import settling_pause
+
     return (tuple(sorted((str(task_id), warm_paused_member(meta), str(meta.get("attempt")))
                          for task_id, meta in running)),
-            tuple(sorted((str(item.get("id") or ""), bool(pause_marker(item))) for item in pending)), direct)
+            tuple(sorted((str(item.get("id") or ""), bool(pause_marker(item)), bool(settling_pause(item)))
+                         for item in pending)), direct)
 
 
 def _note_rest(root_task_id: str, rest: Optional[tuple], *, looked: bool = True) -> None:
@@ -928,12 +948,19 @@ def settle_requested_owner_pauses(q: Any = None, *, stop_requested: Any = None) 
         changed = _CHANGED | recovered
         _CHANGED.clear()
         _LOOK_OWED[0] = False
-    # A recovered writer can close a fence after task_done removed the last queue carrier.
+    # A recovered writer can close a fence after task_done removed the last queue carrier. An answered root's own
+    # Pause has none either: a crash before any publication held its latch leaves only the fence, relatched where
+    # the restore would keep a saved latch (``owner_latch_holds``), for that same fence (#5136).
     for root_id in recovered:
         try:
+            seen = read_fence(q.DRIVE_ROOT, root_id)
+            own = (fence_closed(seen) and not seen.get("active_delegated_start")
+                   and root_id not in q.BUDGET_ROOT_FENCES and _answered(q.DRIVE_ROOT, root_id)
+                   and owner_latch_holds(q, root_id))
             with q._queue_lock, launch_lock(q.DRIVE_ROOT, root_id, wait=False), acquisition_budget(0):
                 fence = read_fence(q.DRIVE_ROOT, root_id)
-                projected = (fence_closed(fence) and fence.get("active_delegated_start")
+                same = own and fence.get("fence_id") == seen.get("fence_id")
+                projected = (fence_closed(fence) and (fence.get("active_delegated_start") or same)
                              and complete_owner_pause_latch(root_id, fence))
             if projected:
                 q.persist_queue_snapshot(reason="recovered_writer_observed")

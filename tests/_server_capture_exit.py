@@ -111,7 +111,26 @@ def main():
     engine = Engine()
     claudexor_daemon.ensure_owned_gateway = lambda **kw: engine
     claudexor_daemon.read_owned_gateway = lambda **kw: engine
-    server_boot.start_background_services = lambda *a, **kw: None
+    wired_events = []
+
+    def record_services(settings, **kwargs):
+        """The real lifespan's ``services`` step reached on the providerless path: keep what it handed the
+        6 h update check, and start none of the step's threads (the exit tests measure owned children)."""
+        wired = kwargs.get("update_check")
+        wired_events.extend(wired or ())
+        report("update-check-wired", checks=0 if wired is None else len(wired),
+               kinds=[] if wired is None else [type(event).__name__ for event in wired],
+               ids=[] if wired is None else [id(event) for event in wired],
+               set=[] if wired is None else [event.is_set() for event in wired],
+               warm_daemon=kwargs.get("warm_daemon"))
+    server_boot.start_background_services = record_services
+
+    def report_check_at_exit():
+        """Once the lifespan left: the very events it was handed, read again — the body's own stop (first) set
+        by the lifespan on its way out, the same objects and not look-alikes rebuilt for the report."""
+        if wired_events and not (gates / "update-check-at-exit.json").exists():
+            report("update-check-at-exit", ids=[id(event) for event in wired_events],
+                   set=[event.is_set() for event in wired_events], announce=False)
 
     review_checking._git_delta = gate(gates, "review", review_checking._git_delta)
     spawn, captures, readers = process_custody.spawn_supervised, [], []
@@ -190,6 +209,7 @@ def main():
 
     def bus_stopped():
         bus_stop()
+        report_check_at_exit()
         report("lifespan-finished")
 
     server_restart._shutdown_supervisor_event_bus = bus_stopped
@@ -203,6 +223,7 @@ def main():
                 report("early-signal")
             return run(self, *args, **kwargs)
         finally:
+            report_check_at_exit()
             report("server-finished")
 
     server_process._SignalStopServer.run = ran

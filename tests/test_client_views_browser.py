@@ -105,6 +105,68 @@ def _check_geometry(page):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "horizontal overflow"
 
 
+def _one_answer_to(page, session, core, message_id, message_text):
+    """One accepted send and one answer on the live socket, in the DOM and in Main history (#4658)."""
+
+    def for_this_send(row):
+        origin = ((row.get("task") or {}).get("metadata") or {}).get("origin_message_ref") or {}
+        return row.get("type") == "task_received" and origin.get("client_message_id") == message_id
+
+    assert message_id, "the accepted owner row names the send it echoes"
+    task_id = wait_until(lambda: core.task_for_message(message_id), 60,
+                         f"no task received for {message_id}")["id"]
+    # The normal final chat and task_done use the same ordered socket writer.
+    page.wait_for_function("""id => window.__clientChatSockets[0]?.some(
+        f => f.type === 'log' && f.data.task_id === id)""", arg=task_id, timeout=60_000)
+
+    events = core.jsonl("logs/events.jsonl")
+    tasks = [r["task"].get("id") for r in events if for_this_send(r)]
+    meetings = {r["task_id"] for r in events
+                if r.get("type") == "first_meeting" and r.get("outcome") == "admitted"}
+
+    def reply(source_task, text, expected):
+        # A same-text row without provenance is suspect, not an identified greeting.
+        return source_task == task_id or (text == expected and source_task not in meetings)
+
+    response = session.api("GET", "/api/chat/history?chat_id=1")
+    assert response["status"] == 200 and response["json"]["window"]["complete"], response
+    history = response["json"]["messages"]
+    view = page.evaluate("""() => ({sockets: window.__clientChatSockets,
+        rows: [...document.querySelectorAll('#messages li')].map(
+            row => ({...row.dataset, text: row.textContent}))})""")
+    assert len(view["sockets"]) == 1, view
+    frames = view["sockets"][0]
+    main = [f for f in frames if f["type"] == "chat" and f.get("chat_id") in (None, 1)]
+
+    def owner_input(row, field):
+        return row.get("role") == "user" and (
+            row.get("client_message_id") == message_id or row.get(field) == message_text)
+
+    echoes = [f for f in main if owner_input(f, "content") and f.get("ingress_accepted") is True]
+    saved = [m for m in history if owner_input(m, "text") and m.get("ingress_accepted") is True]
+    live = [f for f in main if f.get("role") == "assistant" and not f.get("is_progress")
+            and reply(f.get("task_id"), f.get("content"), "OK")]
+    stored = [m for m in history if m.get("role") == "assistant" and not m.get("is_progress")
+              and reply(m.get("task_id"), m.get("text"), "OK")]
+    rendered = [r for r in view["rows"] if r.get("role") == "assistant"
+                and reply(r.get("taskId"), r["text"], "assistant: OK")]
+    facts = {"client_message_id": message_id, "task_id": task_id, "tasks_received_for_it": tasks,
+             "meeting_ids": sorted(meetings), "socket_frames": frames, "page_rows": view["rows"],
+             "history": history, "model_calls": len(core.model.calls)}
+    assert tasks == [task_id], facts
+    assert [(f.get("client_message_id"), f["content"]) for f in echoes] == [(message_id, message_text)], facts
+    assert [(m.get("client_message_id"), m["text"]) for m in saved] == [(message_id, message_text)], facts
+    assert [(f.get("task_id"), f["content"]) for f in live] == [(task_id, "OK")], facts
+    terminal_at = next(i for i, f in enumerate(frames)
+                       if f["type"] == "log" and f["data"]["task_id"] == task_id)
+    assert frames.index(live[0]) < terminal_at, facts
+    assert [(m.get("task_id"), m["text"]) for m in stored] == [(task_id, "OK")], facts
+    assert stored[0].get("history_id") and stored[0]["history_id"] == live[0].get("stored_history_id"), facts
+    assert [(r.get("taskId"), r["text"]) for r in rendered] == [(task_id, "assistant: OK")], facts
+    answer = page.locator(f'#messages [data-role="assistant"][data-task-id="{task_id}"]')
+    assert answer.is_visible(), facts
+
+
 def _painted_document(document):
     """Wait for the document's real load/style/font work, then a browser paint opportunity.
 
@@ -215,6 +277,24 @@ def test_independent_pages_sign_in_configure_and_use_the_real_core(tmp_path, req
         session = _session(playwright, stack, browser_name)
         page = session.page
         try:
+            page.add_init_script("""
+                window.__clientChatSockets = [];
+                const NativeSocket = window.WebSocket;
+                window.WebSocket = class extends NativeSocket {
+                    constructor(...args) {
+                        super(...args);
+                        if (new URL(this.url).pathname !== '/ws') return;
+                        const frames = [];
+                        window.__clientChatSockets.push(frames);
+                        this.addEventListener('message', event => {
+                            const frame = JSON.parse(event.data);
+                            if (frame.type === 'chat' || (frame.type === 'log' && frame.data?.type === 'task_done')) {
+                                frames.push(frame);
+                            }
+                        });
+                    }
+                };
+            """)
             page.goto(stack.url + "/?entry=custom")
             page.get_by_role("heading", name="Welcome to your client").wait_for()
             assert page.url.startswith(stack.url + "/auth/login?")
@@ -280,10 +360,12 @@ def test_independent_pages_sign_in_configure_and_use_the_real_core(tmp_path, req
             core.wait_ready()
             core.prove_origin()
 
-            page.get_by_label("Message", exact=True).fill("A message from the independent client")
+            message_text = "A message from the independent client"
+            page.get_by_label("Message", exact=True).fill(message_text)
             page.get_by_role("button", name="Send", exact=True).click()
-            page.locator('#messages [data-role="user"][data-accepted="true"]').wait_for(timeout=60_000)
-            page.locator('#messages [data-role="assistant"]').filter(has_text="OK").wait_for(timeout=60_000)
+            sent = page.locator('#messages [data-role="user"][data-accepted="true"]')
+            sent.wait_for(timeout=60_000)
+            _one_answer_to(page, session, core, sent.get_attribute("data-client-message-id"), message_text)
             session.shot("4-custom-main")
             _check_geometry(page)
             assert session.unexpected_errors() == []

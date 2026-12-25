@@ -11,6 +11,7 @@ from ouroboros.reference_books import (
     load_reference_book,
     read_book_section,
 )
+from ouroboros.safety_evidence import GIVEN_ONCE
 
 REPO = pathlib.Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -219,6 +220,10 @@ PROMPT_NON_TOOL_IDENTIFIERS = frozenset({
     "done",
     # runtime-context fact (build_runtime_section -> update_letter.official_update_projection)
     "official_update",
+    # the host's key on a Safety evidence row whose words stand elsewhere in the bundle, by its owner's constant
+    GIVEN_ONCE,
+    # chronicle_write's argument that names what a telling stands in place of
+    "over",
 })
 
 
@@ -446,12 +451,14 @@ SETTINGS_TABLE_ENV_ONLY_ROWS = frozenset({
     "OUROBOROS_OBSERVABILITY_RETENTION_DAYS", "OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC",
     "OUROBOROS_REVIEW_MAX_TOKENS", "OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "OUROBOROS_PREFLIGHT_SERIAL",
     "OUROBOROS_PREFLIGHT_TEST_WORKERS", "OUROBOROS_BUNDLE_DIR", "OUROBOROS_GIT",
-    "OUROBOROS_EXTERNAL_HOST_UPDATE", "OUROBOROS_EXTERNAL_HOST_RESULT",
+    "OUROBOROS_EXTERNAL_HOST_UPDATE", "OUROBOROS_EXTERNAL_HOST_RESULT", "OUROBOROS_HELPER_INPUT_RESERVE_BYTES",
+    "OUROBOROS_MCP_PUBLIC_BASE",
 })
 SETTINGS_TABLE_RETIRED_ROWS = frozenset({
     "OUROBOROS_ACCEPTANCE_MAX_IMPROVEMENT_PASSES",
     "OUROBOROS_REVIEWER_SLOTS", "OUROBOROS_EFFORT_REVIEW", "OUROBOROS_EFFORT_SCOPE_REVIEW",
     "OUROBOROS_EFFORT_DEEP_SELF_REVIEW", "OUROBOROS_MODEL_DEEP_SELF_REVIEW",
+    "OUROBOROS_PROCESSING_PREFERENCE",
 })
 
 

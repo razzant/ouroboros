@@ -95,17 +95,17 @@ def _run_git(root: pathlib.Path, *args: str, timeout: float | None = None) -> st
         ["git", *args],
         cwd=str(root),
         capture_output=True,
-        text=True,
-        encoding="utf-8",  # Git writes paths as UTF-8 bytes, never in the locale's code page (cp1252 on Windows)
-        errors="surrogateescape",
         check=False,
         env=host_git_env(),
         timeout=timeout,
     )
+    # Git writes paths as UTF-8 bytes, never in the locale's code page (cp1252 on Windows); decoded as bytes, since
+    # text mode's newline translation would turn a carriage return inside a name into a line feed.
+    stdout, stderr = (stream.decode("utf-8", "surrogateescape") for stream in (proc.stdout or b"", proc.stderr or b""))
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "git command failed").strip()
+        detail = (stderr or stdout or "git command failed").strip()
         raise RuntimeError(detail)
-    return proc.stdout
+    return stdout
 
 
 _GIT_PROBE_TIMEOUT_SEC = 10.0  # one rev-parse of a surface's HEAD or top level; the status walk keeps no bound
@@ -141,8 +141,8 @@ def _git_basis(root: pathlib.Path) -> dict[str, str]:
 
 
 def _git_status_paths(root: pathlib.Path) -> list[str]:
-    """Return every path named by porcelain-v1, including both rename sides."""
-    raw = _run_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    """Read both rename sides and Gitlink changes, but not dirt inside a submodule."""
+    raw = _run_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty")
     fields = raw.split("\0")
     paths: list[str] = []
     index = 0
@@ -175,6 +175,7 @@ def _git_committed_paths(root: pathlib.Path, base_commit: str, current_head: str
         "--name-only",
         "-z",
         "--no-renames",
+        "--ignore-submodules=none",
         base_commit,
         current_head,
     )
@@ -823,7 +824,7 @@ def attributed_commit_paths(results_drive_root: Any, task_id: str, repo_root: An
         if (isinstance(epoch, dict) and epoch.get("reason") == "attributed_commit" and epoch.get("commit")
                 and any(isinstance(row, dict) and row.get("canonical_root") == str(root) for row in epoch.get("previous") or [])):
             raw = _run_git(root, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "--no-renames",
-                           str(epoch["commit"]))  # --root: an unborn folder's first commit lists its files too
+                           "--ignore-submodules=none", str(epoch["commit"]))  # --root: include the first commit's files
             paths.extend(path for path in raw.split("\0") if path)
     return sorted(dict.fromkeys(paths))
 
@@ -867,7 +868,8 @@ def resolve_attributed_git_paths(
     if implicit_collection:
         try:  # the composition the collected review froze stays its selection
             explicit_paths = [path for path in _run_git(_canonical_root(repo_root), "diff", "--cached",
-                                                        "--no-renames", "--name-only", "-z").split("\0") if path] or None
+                                                        "--ignore-submodules=none", "--no-renames", "--name-only",
+                                                        "-z").split("\0") if path] or None
         except RuntimeError:
             pass  # unreadable: the fresh rules below answer
     copy = evidence.get("copy") if isinstance(evidence.get("copy"), dict) else None

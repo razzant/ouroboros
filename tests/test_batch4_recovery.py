@@ -87,6 +87,6 @@ def test_cold_sleep_retains_unknown_child_start_after_result_collection(tmp_path
                                     invocation_id="uncertain", idempotency_key="key", route="test",
                                     request={"prompt": "work"})
     sleeper = _ctx(tmp_path)
-    sleeper.task_metadata["project_id"] = "room"  # a top-level project sleeper: its cold sleep releases the lane
+    sleeper.workspace_root, sleeper.workspace_mode = str(tmp_path / "room-folder"), "external"  # it releases its folder lane
     with pytest.raises(ValueError, match="member_custody collected-child"):
         request_sleep(sleeper, {"tasks": [], "runs": [], "senders": [], "wake_at": ""}, "cold")

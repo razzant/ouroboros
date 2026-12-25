@@ -22,7 +22,7 @@ from ouroboros.owner_words import (FIELD, OWNER_CARD_INPUT, REPLY_TARGET, cited_
                                    words_block, words_stamp, work_words)
 from ouroboros.project_dialogue import build_owner_message_ref
 from ouroboros.subagent_work_order import (DECLARED_WORDS_FACT, _owner_words_section, assignment_instructions,
-                                          compile_external_work_order, compiled_start_rows, start_words_tail,
+                                          compile_external_work_order, compiled_start_request, start_words_tail,
                                           work_order_versions)
 from ouroboros.tools.registry import ToolContext
 from tests._helper_owner_words_shared import ASKED, _copies, _drain, _one_api_actor, _root, _schedule  # noqa: F401
@@ -493,13 +493,14 @@ def test_compiled_start_needs_the_complete_host_composition_not_its_headers_or_c
     monkeypatch.setattr("ouroboros.owner_words.work_words", lambda _ctx: ([row], "", []))
     fake = f"MY HUMAN'S WORDS\n{words_stamp(row)}\n{words.splitlines()[0]}\n\nEXPECTED OUTPUT\nList"
     prompt = {"full": body, "partial": body, "prefix": body[:body.index("Preserve")], "unknown": fake}[delivery]
-    tail = start_words_tail(ctx, compiled_start_rows(ctx, prompt, digest, delivery))
+    _, rows = compiled_start_request(ctx, prompt, digest, delivery)
+    tail = start_words_tail(ctx, rows)
     assert (words in tail) == (delivery != "full")
 
 
 def _compiled_start(tmp_path, monkeypatch, order_rows, now_rows):
     """A configured first start: the work order compiled from ``order_rows`` as scheduled now, its owner section's capture
-    handed to the start tail (``compiled_start_rows``), the tail reading ``now_rows`` as ``work_words`` returns its
+    handed to the start tail (``compiled_start_request``), the tail reading ``now_rows`` as ``work_words`` returns its
     record's field: rows shaped as that list's reader gives them (``task_governing_words``), its older carrier's Reply
     beside its target read there as it does (``named_by_adjacency``), then one row per identity (``_deduped``, which
     names nothing by order): ``(the order, the tail)``."""
@@ -514,7 +515,9 @@ def _compiled_start(tmp_path, monkeypatch, order_rows, now_rows):
     ctx._configured_actor_bootstrap = {"canonical_work_order": body, "work_order_fingerprint": digest,
                                        "start_owner_rows": evidence}
     monkeypatch.setattr(ow, "work_words", lambda _ctx: (ow._deduped(named_by_adjacency(now_rows)), "", []))
-    return body, start_words_tail(ctx, compiled_start_rows(ctx, body, digest, "full"))
+    prompt, rows = compiled_start_request(ctx, body, digest, "full")
+    assert prompt == body
+    return body, start_words_tail(ctx, rows)
 
 
 @pytest.mark.parametrize("proof, count", [("by_the_delivery", 1), ("by_the_order", 1), ("none", 2)])
@@ -670,6 +673,58 @@ def test_an_inherited_row_keeps_the_whole_message_it_answers_beside_its_live_quo
     assert body.startswith("[the carried line]\nYes, go") and "The plan: north first" in body and target["ref"] in body
     unheld = _pristine_form(ctx, row, {})[1]["_owner_reply_target"]
     assert unheld == {"address": target["ref"]}  # no body held: the address alone, nothing invented
+
+
+@pytest.mark.parametrize("source_kind", ["ordinary-row", "project-card"])
+@pytest.mark.parametrize("available_first", [True, False])
+def test_an_external_frame_completes_an_inherited_reply_from_the_trees_reader(tmp_path, source_kind, available_first):
+    from ouroboros.delegate_message_store import placement_text
+    from ouroboros.delegate_interactions import _owed
+    from ouroboros.owner_relay import _pristine_form, owner_quote
+
+    answer = "North first\n" + "A complete fictional itinerary. " * 280 + "\nSouth last."
+    stored = ({"direction": "system", "type": "project_completion_summary", "text": "Project completed",
+               "completion_answer": answer} if source_kind == "project-card" else {"direction": "out", "text": answer})
+    source = {**stored, "chat_id": 1, "ts": "2026-10-04T05:30:00+00:00", "client_message_id": "tour"}
+    target = format_address(row_address(source))
+
+    def publish():
+        assert format_address(row_address(dialogue_store.append(tmp_path, "chat", source).row)) == target
+
+    address, row = _pristine_form(SimpleNamespace(current_chat_id=1), {
+        **_reply_row("Please print the itinerary", "later", 6), REPLY_ADDRESS: target})
+    quote = owner_quote(tmp_path, row, address=address)
+    assert quote["owner_row"]["_owner_reply_target"] == {"address": target}
+    assert not quote["owner_row"].get("_owner_source_root")
+
+    def frame(current_quote):
+        text, marker = placement_text(current_quote, address, "", tmp_path)
+        shown = json.loads(text.split("context, not the owner's words]\n", 1)[1].split("\n", 1)[0])
+        return text, marker, shown
+
+    if available_first:
+        publish()
+    text, marker, shown = frame(quote)
+    assert "Please print the itinerary" in text
+    if available_first:
+        assert shown == {"address": target, "text": answer, "author": "Ouroboros", "source_available": True}
+        assert "unread" not in marker and "Project completed" not in text
+    else:
+        assert shown == {"address": target, "source_available": False} and marker["unread"] is True
+
+    rows = [(set(), address, quote, "", "", False)]
+    delivered = {"outcome": "delivered", "frame": {"message_id": "first", "owner_words": marker}}
+    assert _owed(tmp_path, "synthetic", [delivered], {}, rows) == []
+    if not available_first:
+        publish()
+        [(_, completion, _)] = _owed(tmp_path, "synthetic", [delivered], {}, rows)
+        text, marker, shown = frame(completion)
+        assert "Please print the itinerary" not in text and "Project completed" not in text
+        assert shown == {"address": target, "text": answer, "author": "Ouroboros", "source_available": True}
+        assert marker["completes"] == "first" and "unread" not in marker
+        settled = {"outcome": "delivered", "frame": {"message_id": "completion", "owner_words": marker}}
+        assert _owed(tmp_path, "synthetic", [delivered, settled], {}, rows) == []
+    assert quote["owner_row"]["_owner_reply_target"] == {"address": target}
 
 
 def test_a_row_stored_before_it_named_its_target_keeps_it_beside_a_later_reply():

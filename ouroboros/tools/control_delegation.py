@@ -721,13 +721,17 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
         if admit and (refusal := admit("")):
             return refusal
         try:
+            from ouroboros.body_candidate import serving_repo_dir_for
             from ouroboros.genesis_project import provision_genesis_project, remove_genesis_project
+            from ouroboros.tool_access_paths import optional_canonical_data_root
 
+            data_dir = optional_canonical_data_root(ctx)
             handle = provision_genesis_project(
-                repo_dir=ctx.repo_dir,
+                repo_dir=serving_repo_dir_for(ctx),
                 task_id=key or uuid.uuid4().hex[:8],
                 parent_task_id=str(getattr(ctx, "task_id", "") or ""),
                 dir_name=f"coop_{key[:12]}" if key else "coop",
+                data_dir=data_dir,
             )
         except Exception as exc:
             return (
@@ -736,7 +740,7 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
             )
         path = str(handle.path)
         if admit and (refusal := admit(path)):
-            remove_genesis_project(path)
+            remove_genesis_project(path, data_dir=data_dir)
             return refusal
         _COOP_SHARED_ROOTS[key] = path
         return path

@@ -91,7 +91,6 @@ def _incidents(root, task_id):
 
 @pytest.mark.parametrize("state", ["witnessed", "absent", "unknown"])
 def test_the_shared_owner_reads_a_presence_witness_in_three_states(doors, state):
-    from ouroboros.gateway.tasks import _cascade_waits_only_on_runs
     from supervisor.queue import task_has_live_ownership
 
     _row(doors.root, "presence-turn", "presence")
@@ -99,9 +98,6 @@ def test_the_shared_owner_reads_a_presence_witness_in_three_states(doors, state)
     # Custody: a witnessed or unknown stack stays owned; only a readable census without it is gone.
     assert task_has_live_ownership("presence-turn") is (state != "absent")
     assert doors.census.reads == 1
-    # The incident: only a witnessed run waits; an unknown census proves nothing.
-    assert _cascade_waits_only_on_runs("presence-turn") is (state == "witnessed")
-    assert doors.census.reads == 2
 
 
 @pytest.mark.parametrize("state", ["witnessed", "unknown"])
@@ -118,6 +114,10 @@ def test_a_stop_on_a_turn_the_census_cannot_rule_out_stays_pending_and_says_why(
     assert tree.status_code == 202, tree.text
     # A witnessed run waits for its runner; an unknown one is never reported as waiting.
     assert _incidents(doors.root, "presence-turn") == ([] if state == "witnessed" else ["task_cancel_cascade_noop"])
+    rows = map(json.loads, (doors.root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines())
+    waits = [(row.get("request_id"), row.get("waiting_for")) for row in rows
+             if row.get("task_id") == "presence-turn" and row.get("event") == "cascade_waiting"]
+    assert waits == ([(tree.json()["request_id"], "inline_presence")] if state == "witnessed" else [])
 
 
 def test_a_presence_row_the_census_readably_lacks_keeps_every_door_closed(doors):
@@ -206,7 +206,6 @@ def test_overlapping_wrap_up_passes_write_one_control_and_one_notice(doors, monk
 def test_an_ordinary_pooled_task_reads_no_census_at_any_door(doors):
     """The positive pooled control: a RUNNING pooled task is owned through its queue row, its
     Wrap up arms through that row, and an unreadable census is never consulted."""
-    from ouroboros.gateway.tasks import _cascade_waits_only_on_runs
     from ouroboros.owner_mailbox import drain_owner_entries
     from supervisor.queue import task_has_live_ownership
 
@@ -220,7 +219,4 @@ def test_an_ordinary_pooled_task_reads_no_census_at_any_door(doors):
     assert doors.queue.RUNNING["pooled-live"]["finalization_control_msg_id"] == (
         f"ownerstop:{ci.active_intent(doors.root, 'pooled-live')['request_id']}")
     assert [entry["kind"] for entry in drain_owner_entries(doors.root, "pooled-live", set())] == ["finalize_now"]
-    # A pooled tree whose cascade cancelled nothing keeps its incident: the census is not its witness.
-    _row(doors.root, "pooled-orphan", "pooled")
-    assert _cascade_waits_only_on_runs("pooled-orphan") is False
     assert doors.census.reads == 0

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -73,17 +74,23 @@ def _route_probe_lock(route_fp: str) -> threading.Lock:
         return lock
 
 
-def reviewer_window_binding(slot: object) -> dict:
+def reviewer_window_binding(slot: object, *, session: Optional[bool] = None) -> dict:
     """Carry a frozen configured/executable row's identity into capacity lookup.
 
     Empty profile is explicit Auto, not permission to read Main's setting.
     This projects row fields only; it never reloads reviewer configuration.
     """
+    from ouroboros.model_slots import reviewer_model_role
+
     value = slot.get if isinstance(slot, dict) else lambda key, default=None: getattr(slot, key, default)
     slot_id = str(value("slot_id", "") or "")
-    return {"model_role": f"reviewer:{slot_id}" if slot_id else "",
+    if session is None:
+        route = value("route", value("kind", ""))
+        session = getattr(route, "value", route) == SESSION_ROUTE_PROVIDER
+    return {"model_role": reviewer_model_role(slot_id, value("subagent_id", "")) if slot_id else "",
             "credential_profile_id": value("session_profile", value("profile_id", "")),
-            "use_local": value("use_local"), "model_route": value("model_route")}
+            "use_local": False if session else value("use_local"), "model_route": value("model_route"),
+            **({"session": True} if session else {})}
 
 
 @dataclass(frozen=True)
@@ -112,6 +119,8 @@ class ReviewerWindow:
     window_record: Optional[WindowRecord] = None
     capability_route: dict = field(default_factory=dict)
     use_local: Optional[bool] = None  # the lane it was resolved for; None: the model's label says
+    density_scope: str = ""
+    session: bool = False
 
     @property
     def sizing_source(self) -> str:
@@ -138,7 +147,8 @@ class ReviewerWindow:
             value = 0  # No made-up provider size for a raw subscription.
         else:
             value = unknown_window
-        return SizedWindow(int(value), self.model_route, self.window_record, self.capability_route)
+        return SizedWindow(int(value), self.model_route, self.window_record, self.capability_route,
+                           density_scope=self.density_scope, use_local=self.use_local, session=self.session)
 
 
 def reviewer_route(model_id: str, *, session: bool = False) -> tuple:
@@ -186,6 +196,7 @@ def resolve_reviewer_window(
     hot-path reading (:func:`capability_evidence.probe`): the evidence already
     held, stale or absent, and never a wait on the network.
 
+    A delegated session never uses the caller's local model. For API rows,
     ``use_local=None`` (the default) derives the EFFECTIVE route from
     ``provider_models.review_model_uses_local`` — the same predicate every review
     dispatch path hands to ``ReviewSlot``. The window is a fact about the route the
@@ -199,19 +210,20 @@ def resolve_reviewer_window(
     Concurrent resolutions of the SAME route serialise on that route's lock,
     sharing remote fetches through the cache."""
     model = str(model_id or "")
+    if session:
+        use_local = False
     try:
-        from ouroboros.capability_evidence import model_account_options, probe, route_fingerprint, with_role_window
+        from ouroboros.capability_evidence import SOURCE_USER_SETTING, model_account_options, probe, route_fingerprint
         from ouroboros.config import DATA_DIR, runtime_settings
         from ouroboros.context_window import resolve_window, route_observation_scope
-        from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
-        from ouroboros.provider_models import capability_base_url, provider_for_model, review_model_uses_local
-
-        # A retrieving row never travels the local lane: its target is a harness
-        # route, so the local-model predicate has nothing to say about it.
-        if use_local is None:
-            use_local = False if session else review_model_uses_local(model)
+        from ouroboros.density_identity import target_scope
         from ouroboros.llm_routing import resolve_target
+        from ouroboros.provider_models import capability_base_url, provider_for_model, review_model_uses_local
+        from ouroboros.response_limits import resolve_role_window
+
         settings = runtime_settings()
+        if use_local is None:
+            use_local = review_model_uses_local(model, settings=settings)
         if session:
             target, identity = None, {"provider": SESSION_ROUTE_PROVIDER, "model": model, "base_url": ""}
         elif use_local:
@@ -225,29 +237,31 @@ def resolve_reviewer_window(
         provider, base_url = identity["provider"], identity["base_url"]
         effective_provider = "local" if use_local else provider
         options = model_account_options(
-            model, role=model_role, credential_profile_id=credential_profile_id,
+            model, role=model_role, settings=settings, credential_profile_id=credential_profile_id,
             model_route=model_route,
         ) if effective_provider == "claudexor" else None
-        asserted_window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, model_role, model=model,
-                                                use_local=bool(use_local)))
         route_fp = route_fingerprint(
             provider=effective_provider, base_url=base_url, model=model,
             options=options,
         )
         # A metadata probe that needs the key (MiniMax's /models is authenticated)
         # reads the route's own connection inside capability_evidence.
-        with _route_probe_lock(route_fp):
+        with _route_probe_lock(route_fp) if allow_fetch else nullcontext():
             ev = probe(
                 DATA_DIR,
                 provider=effective_provider,
                 model=model,
                 base_url=base_url,
                 use_local=use_local,
-                allow_fetch=allow_fetch,
+                allow_fetch=allow_fetch and not session,
                 options=options, target=target,
+                for_dispatch=allow_fetch and effective_provider == "claudexor",
+                refresh_cached_quota=True,
+                **({"include_response_limit": False} if session else {}),
                 **({"api_key": target.get("api_key", "")} if target is not None else {}),
             )
-        ev = with_role_window(ev, asserted_window)
+        ev, _ = resolve_role_window(ev, model=model, role=model_role, use_local=bool(use_local),
+                                    settings=settings, account_pin=credential_profile_id)
         options = {**(options or {}), **{key: getattr(ev, key) for key in (
             "source_id", "credential_profile_id", "account_fingerprint") if getattr(ev, key, "")}}
         scope = (route_fingerprint(provider=effective_provider, model=model, base_url=base_url,
@@ -263,8 +277,9 @@ def resolve_reviewer_window(
             stale=False if limit else bool(getattr(ev, "stale", False)),
             observed_at=limit.observed_at if limit else str(getattr(ev, "ts", "") or ""),
             model=model,
-            asserted_window_tokens=asserted_window,
-            window_record=record, use_local=use_local,
+            asserted_window_tokens=ev.window_tokens if getattr(ev, "source", "") == SOURCE_USER_SETTING else 0,
+            window_record=record, use_local=use_local, session=session,
+            density_scope=getattr(ev, "density_scope", "") if use_local else target_scope(target or {}),
             capability_route=dict(identity) if not use_local and not session else {},
             model_route={
                 "source": str(getattr(ev, "source_id", "") or ""),
@@ -275,7 +290,7 @@ def resolve_reviewer_window(
         )
     except Exception:
         logger.debug("reviewer window evidence probe failed", exc_info=True)
-    return ReviewerWindow(model=model, use_local=use_local)
+    return ReviewerWindow(model=model, use_local=use_local, session=session)
 
 
 class SizedWindow(int):
@@ -286,11 +301,12 @@ class SizedWindow(int):
     int (an older or substituted caller) carries none."""
 
     def __new__(cls, value: int, model_route: Optional[dict] = None, window_record: Optional[WindowRecord] = None,
-                capability_route: Optional[dict] = None):
+                capability_route: Optional[dict] = None, *, density_scope=None, use_local=None, session=False):
         sized = super().__new__(cls, value)
         sized.model_route = dict(model_route or {})
         sized.window_record = window_record
         sized.capability_route = dict(capability_route or {})
+        sized.density_scope, sized.use_local, sized.session = density_scope, use_local, session
         return sized
 
 
@@ -303,9 +319,25 @@ def reviewer_input_limit(window: int, reserve: int) -> int:
             else max(0, int(window) - reserve))
 
 
+def reviewer_tokenizer(model: str, window=None, **binding):
+    """The sizing answer's tokenizer and lane; a caller supplying only a number gets a cached route read."""
+    if binding.get("session") or getattr(window, "session", False):
+        return "", False  # A delegated harness supplies no comparable raw Chat tokenizer witness.
+    if (scope := getattr(window, "density_scope", None)) is not None:
+        local = getattr(window, "use_local", None)
+        explicit = binding.get("use_local")
+        if explicit is None:
+            return scope, local
+        return (scope if local is explicit else ""), explicit
+    resolved = resolve_reviewer_window(model, allow_fetch=False, **binding)
+    return resolved.density_scope, resolved.use_local
+
+
 def observed_binding(window: Any, binding: Optional[dict]) -> dict:
     """``binding`` plus the account route ``window`` was observed on, unless one is already carried."""
     binding = dict(binding or {})
+    if binding.get("use_local") is None and getattr(window, "use_local", None) is not None:
+        binding["use_local"] = window.use_local
     if getattr(window, "capability_route", None):
         binding["capability_route"] = window.capability_route
     if not binding.get("model_route") and getattr(window, "model_route", None):
@@ -318,6 +350,7 @@ def reviewer_context_window(
     *,
     unknown_window: int = REVIEWER_FULL_WINDOW,
     use_local: Optional[bool] = None,
+    session: bool = False,
     model_role: str = "",
     credential_profile_id: Optional[str] = None,
     model_route: Optional[dict] = None,
@@ -335,7 +368,7 @@ def reviewer_context_window(
     on) — a caller that also discloses its provenance takes
     :func:`resolve_reviewer_window` whole."""
     resolved = resolve_reviewer_window(
-        model_id, use_local=use_local, model_role=model_role,
+        model_id, use_local=use_local, session=session, model_role=model_role,
         credential_profile_id=credential_profile_id, model_route=model_route,
         allow_fetch=allow_fetch,
     )
@@ -358,7 +391,7 @@ def window_scaled_reserves(
     tokenizer margin instead. >=1M windows keep the absolute reserves. With
     ``model_id`` the output reserve stays within that route's known maximum
     response, read on the account ``window`` was observed on (:class:`SizedWindow`)."""
-    if model_id:
+    if model_id and not (getattr(window, "session", False) or (binding or {}).get("session")):
         from ouroboros.response_limits import response_allowance
         output_reserve = response_allowance(model_id, output_reserve, **observed_binding(window, binding))
     if int(window) <= 0 or int(window) >= REVIEWER_FULL_WINDOW:

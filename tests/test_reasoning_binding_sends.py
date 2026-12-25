@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import loop, loop_forced_finalization as forced, task_pacing
+from ouroboros.context_budget import MAX_MODE_LIVE_IMAGE_BLOCKS, MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER
 from ouroboros.transcript_prefix import observe_send, retire_unbound_reasoning
 from tests._dialogue import chat_rows, progress_rows
 from tests.test_native_review_context_facts import _executor
@@ -121,7 +122,9 @@ class _ReachedSecondForcedSend(BaseException):
 
 
 @pytest.mark.parametrize("images,incoming_image,remaining,retired", [
-    (10, False, 10, False), (9, True, 10, False), (10, True, 5, True),
+    (MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER, False, MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER, False),
+    (MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER - 1, True, MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER, False),
+    (MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER, True, MAX_MODE_LIVE_IMAGE_BLOCKS, True),
 ])
 def test_forced_owner_refresh_rechecks_reasoning_after_real_image_delivery(
     tmp_path, monkeypatch, images, incoming_image, remaining, retired,

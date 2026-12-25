@@ -437,6 +437,48 @@ def test_doubled_cached_usage_row_is_not_a_density_witness(tmp_path):
     assert abs(cold_hit - 412_884 / 225_177) < 1e-6
 
 
+def test_density_scope_keeps_path_separators_and_ignores_kimi_app_version():
+    from ouroboros.density_identity import target_scope
+    from ouroboros.kimi_code import BASE_URL, PROFILE
+
+    route = {"provider": "openai-compatible", "resolved_model": "fixture", "base_url": "https://example.test/Tenant"}
+    bare = target_scope(route)
+    assert bare and bare == target_scope({**route, "base_url": route["base_url"] + "/"})
+    assert bare != target_scope({**route, "base_url": route["base_url"] + "//"})
+    assert bare != target_scope({**route, "base_url": route["base_url"].lower()})
+    kimi = {**route, "base_url": BASE_URL, "profile": PROFILE}
+    current = {"User-Agent": "Ouroboros/current", "X-Tenant": "one"}
+    before = target_scope({**kimi, "default_headers": current})
+    assert before and before == target_scope({**kimi, "default_headers": {**current, "User-Agent": "Ouroboros/next"}})
+    assert before != target_scope({**kimi, "default_headers": {**current, "X-Tenant": "two"}})
+    assert before != target_scope({**kimi, "profile": "", "default_headers": current})
+
+
+def test_unconfirmed_owned_settlement_cannot_warm_a_window_or_density(tmp_path):
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+    from ouroboros.usage_accounting import AttemptRequest
+
+    local = PhysicalAttemptContext(
+        profile="owner_nano", rendered_mode="nano", measurement_basis="cold_estimate", route_fp="local-fit",
+        round_id="r1", target_total_tokens=None, capacity_total_tokens=80_000,
+        context_target_miss=False, automatic_pass_used=False, view_kind="owner_turn",
+        window_witness_bound=True, window_observation_fp="local-window")
+    tokenizer = "tokenizer-v1:owned:bound-launch"
+    for name, scope, proof, expected in (("unknown", "", True, ""), ("changed", tokenizer, None, ""),
+                                         ("verified", tokenizer, True, tokenizer), ("legacy", None, None, None)):
+        root = tmp_path / name
+        request = AttemptRequest(model="fixture/local-model", provider="local", drive_root=root,
+            density_scope=scope, prompt_tokens_bounded_estimate=20_000, physical_context=local)
+        usage = {"prompt_tokens": 32_000, **({"_density_route_confirmed": proof} if proof is not None else {})}
+        assert ce.observe_token_density(request, usage, drive_root_resolver=lambda root: root) == expected
+        facts = ce._read(root)
+        if expected == "":
+            assert not facts.get("token_density") and not facts.get("main_windows")
+        else:
+            assert len(facts["token_density"]) == 1
+            assert facts["main_windows"]["local-window"]["observations"][-1]["accepted"] == 32_000
+
+
 def test_density_throttle_uses_legacy_list_order_for_equal_clock_ties(tmp_path):
     from ouroboros.capability_evidence import _DENSITY_MEMO, record_token_density
 
@@ -622,14 +664,15 @@ def test_main_density_uses_the_cold_family_until_this_route_has_a_witness(tmp_pa
     assert context_fit._route_calibration_ratio(tmp_path, "openai-fp", "openai/gpt-5.5") == 1.0
     assert context_fit._route_calibration_ratio(tmp_path, "fp", "anthropic/claude-fable-5") == 4 / 2.7
 
-    # Only a MEASURED density for that exact model may raise it.
+    # Only a MEASURED density for that tokenizer route may raise it.
+    tokenizer = "tokenizer-v1:endpoint:fixture"
     record_token_density(
         tmp_path, "anthropic/claude-fable-5", prompt_chars=4_000_000, prompt_tokens=1_580_000,
-        basis=ce.MAIN_DENSITY_BASIS, route_fp="fp",
+        basis=ce.MAIN_DENSITY_BASIS, route_fp="fp", tokenizer=tokenizer,
     )
     assert context_fit._route_calibration_ratio(tmp_path, "openai-fp", "openai/gpt-5.5") == 1.0
     assert context_fit._route_calibration_ratio(
-        tmp_path, "fp", "anthropic/claude-fable-5"
+        tmp_path, "fp", "anthropic/claude-fable-5", tokenizer=tokenizer
     ) > 1.5
 
 
@@ -666,145 +709,97 @@ def test_no_observation_non_claude_main_route_keeps_todays_initial_mode(tmp_path
 def test_first_successful_call_seeds_density_so_the_next_projection_is_measured(
     tmp_path, monkeypatch,
 ):
-    """Bounds the cold-baseline exposure to a SINGLE round (v6.80.0, Д7).
-
-    The main-loop baseline for an unmeasured route is the neutral 1.0, so a cold
-    Claude-family route is no longer proactively demoted max->low. This test verifies
-    the protection comes back by MEASUREMENT rather than by guess: round 1 dispatches
-    at baseline 1.0, the first settled send records this model's density through the
-    real ``execute_physical_attempt`` boundary, and the very next
-    ``build_context_fit_plan`` for the same model already carries a measured baseline.
-
-    Critically, the recorded send carries CACHE tokens — the main loop always marks a
-    stable prefix — on a cache-INCLUSIVE provider (OpenRouter, whose prompt_tokens
-    semantics `pricing.py` already assumes). An over-broad skip-on-any-cache-token
-    rule would make the whole measurement path vacuous and freeze every projection and
-    review pack at the cold density forever, which would be a much wider exposure than
-    one round.
-
-    RESIDUAL EXPOSURE (accepted, disclosed): the only window left open is a FIRST
-    round whose prompt ALREADY exceeds the calibrated window on a fresh evidence
-    store. That round fails ``infra_failed`` with ``context_overflow``; ``loop.py``
-    then reprojects the transcript into task-local Low exactly once and retries. From
-    the next projection onward the density is measured, so the exposure does not
-    recur for that model.
-    """
+    """A cached physical reply warms the next full fit of its own bound route."""
     from types import SimpleNamespace
 
     from ouroboros import context_fit
-    from ouroboros.capability_evidence import _DENSITY_MEMO, get_token_density
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.response_limits import bind_context_route
     from ouroboros.usage_accounting import AttemptRequest, execute_physical_attempt
 
-    _DENSITY_MEMO.clear()
+    monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
     (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("TOTAL_BUDGET", "500")  # the reservation rail is not under test
-    # One observation store: the plan builder reads density from the CANONICAL
-    # evidence root, so bind it to this test's root before seeding witnesses.
+    monkeypatch.setenv("TOTAL_BUDGET", "500")
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
-    model = "anthropic/claude-fable-5"  # Claude-family, routed through OpenRouter
+    model = "anthropic/claude-fable-5"
+    settings = {"OPENROUTER_API_KEY": "fixture-key"}
+    target = resolve_target(model, settings)
+    route = {"provider": "openrouter", "model": model, "use_local": False, "options": {}}
+    bind_context_route(route, settings, target=target)
+    tokenizer = target_scope(target)
+    assert target["base_url"] and tokenizer and route["window_observation_fp"]
+    evidence = SimpleNamespace(
+        route_fp=ce.route_fingerprint(provider=route["provider"], model=model, base_url=route["base_url"]),
+        status="confirmed", stale=False, window_tokens=1_000_000,
+    )
     core = context_fit.ContextCore(
         base_prompt="p", bible_md="b", body_map="a", development_md="d",
-        semi_stable_text="s", dynamic_text="y", user_content_json=json.dumps("u" * 200_000),  # comparable to the 50k send
-        )
+        semi_stable_text="s", dynamic_text="y", user_content_json=json.dumps("u" * 200_000),
+    )
     env = SimpleNamespace(drive_root=str(tmp_path))
     monkeypatch.setattr(context_fit, "reference_doc_sections", lambda *a, **k: ([], ""))
 
     def resolver(task, *, allow_fetch):
-        return (
-            {"provider": "openrouter", "model": model, "base_url": "", "use_local": False},
-            SimpleNamespace(
-                route_fp="fp-cold", status="confirmed", stale=False, window_tokens=1_000_000,
-            ),
-        )
+        return dict(route), evidence
 
     def _plan():
         return context_fit.build_context_fit_plan(
             env, core, {}, preferred_mode="max", route_resolver=resolver,
         )
 
-    # --- Round 1: no observation anywhere -> neutral baseline, NO demotion.
-    assert get_token_density(tmp_path, model) == 0.0
+    assert ce.get_token_density(tmp_path, tokenizer) == 0.0
     first = _plan()
-    assert first.max_projection.calibration_ratio == 4 / 2.7
+    assert first.density_scope == tokenizer
     assert first.initial_mode == "max"
+    assert first.max_projection.calibration_ratio == 4 / 2.7
 
-    # --- The first settled send records the density through the REAL boundary,
-    # cache tokens and all.
-    request = AttemptRequest(
-        model=model,
-        provider="openrouter",
-        prompt_tokens_estimate=50_000,     # == 200,000 prompt chars
-        physical_context=context_fit._physical_context_for_fit(context_fit.measure_main_fit(
-            first, first.messages_for("max"), [], profile="owner_max", rendered_mode="max", round_id="r1")),
-        # The modern producer stamps the fit-estimator basis (no images here,
-        # so it equals the raw estimate); a 0 legacy field records basis="raw",
-        # which the MAIN fit resolver deliberately refuses to calibrate on.
-        prompt_tokens_bounded_estimate=50_000,
-        max_completion_tokens=1024,
-        drive_root=tmp_path,
+    fit = context_fit.measure_main_fit(
+        first, first.messages_for("max"), [], profile="owner_max", rendered_mode="max", round_id="r1",
     )
+    physical = context_fit._physical_context_for_fit(fit, first)
+    assert physical.window_witness_bound and physical.route_fp == evidence.route_fp
     response = SimpleNamespace(usage={
-        "prompt_tokens": 80_000,           # cache-INCLUSIVE (pricing.py's assumption)
+        "prompt_tokens": 80_000,  # inclusive: reads and writes are already part of the total
         "completion_tokens": 10,
-        "cached_tokens": 45_000,           # the stable governance prefix was cached
-        "cache_write_tokens": 600,         # ...and part of it was written this call
+        "cached_tokens": 45_000,
+        "cache_write_tokens": 600,
     })
-    execute_physical_attempt(
-        request,
-        lambda: response,
-        extractor=lambda resp: (dict(resp.usage), 0.0, True),
-    )
 
-    measured = get_token_density(tmp_path, model)
-    assert measured > 1.0, (
-        "a cache-bearing send on a cache-inclusive provider must still be measurable; "
-        f"got {measured}"
-    )
-    assert abs(measured - 1.6) < 1e-6
+    def settle(attempt_target, *, physical_context=None):
+        execute_physical_attempt(
+            AttemptRequest(
+                model=attempt_target["usage_model"],
+                provider=attempt_target["provider"],
+                density_scope=target_scope(attempt_target),
+                prompt_tokens_estimate=50_000,
+                prompt_tokens_bounded_estimate=50_000,
+                max_completion_tokens=1024,
+                physical_context=physical_context,
+                drive_root=tmp_path,
+                reservation_usd=0.0,
+            ),
+            lambda: response,
+            extractor=lambda resp: (dict(resp.usage), 0.0, True),
+        )
 
-    # --- Round 2 for the SAME model: the projection is now measured, not guessed.
+    settle(target, physical_context=physical)
+    assert ce.get_token_density(tmp_path, tokenizer) == 1.6
+
     second = _plan()
-    assert second.max_projection.calibration_ratio > 1.0
-    assert abs(second.max_projection.calibration_ratio - 1.6) < 1e-6
-    assert second.max_projection.calibrated_tokens == int(
-        second.max_projection.estimated_tokens * second.max_projection.calibration_ratio
-    )
+    assert second.initial_mode == "max" and second.density_scope == tokenizer
+    assert second.max_projection.calibration_ratio == 1.6
+    assert second.max_projection.calibrated_tokens == int(second.max_projection.estimated_tokens * 1.6)
 
-    # A route whose prompt_tokens semantics are NOT known cache-inclusive stays
-    # skipped while cache tokens are present (a falsely low density would LOOSEN the
-    # review-pack cap — the only dangerous direction). GigaChat is that route: its
-    # `precached_prompt_tokens` semantics are undocumented.
-    #
-    # This example used to be direct-Anthropic, and that was correct when this test was
-    # written: the path reported bare `input_tokens` then. v6.77.0 made it fold cache
-    # reads and writes into `prompt_tokens`, so the premise expired inside this very
-    # release and the assertion became a pin on a stale world rather than on a contract.
-    _DENSITY_MEMO.clear()
-    execute_physical_attempt(
-        AttemptRequest(
-            model="gigachat-model", provider="gigachat",
-            prompt_tokens_estimate=50_000, max_completion_tokens=1024,
-            drive_root=tmp_path,
-        ),
-        lambda: response,
-        extractor=lambda resp: (dict(resp.usage), 0.0, True),
-    )
-    assert get_token_density(tmp_path, "gigachat-model") == 0.0
-
-    # ...and the direct-Anthropic route, now cache-inclusive, IS measured. Leaving it
-    # out made the measurement vacuous on the main and heavy slots, which are exactly
-    # the routes this machinery exists to calibrate.
-    _DENSITY_MEMO.clear()
-    execute_physical_attempt(
-        AttemptRequest(
-            model="direct-anthropic-model", provider="anthropic",
-            prompt_tokens_estimate=50_000, max_completion_tokens=1024,
-            drive_root=tmp_path,
-        ),
-        lambda: response,
-        extractor=lambda resp: (dict(resp.usage), 0.0, True),
-    )
-    assert abs(get_token_density(tmp_path, "direct-anthropic-model") - 1.6) < 1e-6
+    # The cache-bearing controls both have a real scope. GigaChat must stay
+    # cold because its prompt total is not known to include the cache; direct
+    # Anthropic includes it and must teach, just as OpenRouter did.
+    for model, expected in (("gigachat::GigaChat-2-Max", 0.0), ("anthropic::claude-opus-5-5", 1.6)):
+        other = resolve_target(model, {})
+        other_scope = target_scope(other)
+        assert other_scope and other_scope != tokenizer
+        settle(other)
+        assert ce.get_token_density(tmp_path, other_scope) == expected
 
 
 def test_freshness_is_an_explicit_axis_of_the_owned_predicate(tmp_path, monkeypatch):

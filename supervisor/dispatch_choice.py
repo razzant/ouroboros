@@ -6,13 +6,16 @@ and refused about once a tick for days, three SQLite reads a look and forty look
 
 1. memory (``worker_assignment._candidate_ineligible``, under Q): claims and holds, depth, the root's latch and
    cancellation fence, the direct actor and the Presence carrier, the per-root child limit and the one-writer lane;
-   its stat reads (a moved room's binding before the lane, a copied root's verdict, Off/Panic, the writer gate, the
-   paid route at the limit) only for a row every memory gate before them passed;
-2. store (``_screen``, outside Q): the agent restart's holds, an evolution's campaign authority, a schedule's control
+   its stat reads (a moved room's binding before the lane, a copied root's verdict, Off/Panic, the writer gate) and the
+   paid route at the limit (the tick's answer, read off Q before it) only for a row every memory gate before them passed;
+2. store (``_screen``, outside Q): the agent restart's holds, an evolution's campaign authority, a saved-work
+   successor's answer the outbox holds or cannot read (``working_checkpoint.final_answer_registered``, which its mark
+   refuses too: chosen anyway, it would take the slot every pass), a schedule's control
    (``followup_policy.scheduled_start``), the owner Pause and the row's own sleep (``owner_pause._validate_launch``),
    read in one short transaction per store (``store_hot_facts.read_ahead``) beside the reads only schedules,
    evolution and a restart need; once a move, whether a moved row keeps its own resource
-   (``project_placement.pending_resource``: the copy records), which gives its folder lane under Q in step 3;
+   (``project_placement.pending_resource``: the copy records), which gives its folder lane under Q in step 3; and how
+   the row's folders are spelled and identified (``project_lease``), kept on it under Q in step 3 for its lane;
 3. C2 (``events_budget.budget_resume_dispatch_allowed``), decided under Q from what step 2 read
    (``store_hot_facts.serving``, strict: nothing under Q opens the store).
 
@@ -52,6 +55,7 @@ import json
 import logging
 import os
 import pathlib
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -154,10 +158,11 @@ def _kept(queue: Any, row: Dict[str, Any], index: tuple, memo: Dict[tuple, str])
 def _repairable(row: Dict[str, Any]) -> bool:
     """A selection C2 decides and, when superseded, repairs: no other hold owns the row (the chooser's condition)."""
     from supervisor.events_budget import budget_hold_fact
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 
     return bool(_carrier(row) and not row.get("_owner_hold") and not row.get("_project_admission_restore_hold")
-                and not row.get(_assignment()._LAUNCH_CLAIM) and not isinstance(row.get("_budget_pause"), dict)
-                and budget_hold_fact(row) is None)
+                and not row.get(ADMISSION_RECEIPT_HOLD) and not row.get(_assignment()._LAUNCH_CLAIM)
+                and not isinstance(row.get("_budget_pause"), dict) and budget_hold_fact(row) is None)
 
 
 def _drives(queue: Any) -> Dict[str, Any]:
@@ -194,6 +199,13 @@ def _own_refusal(queue: Any, row: Dict[str, Any], held: Dict[int, bool]) -> str:
     error = _pool()._evolution_assignment_error(row)  # "" for any other row, read only for an evolution
     if error:
         return "evolution_authority:" + error
+    from ouroboros.owner_wait import governing_continuation
+
+    if governing_continuation(row) == "working":  # a saved-work successor: the outbox its mark's write reads too
+        from ouroboros.working_checkpoint import final_answer_registered
+
+        if final_answer_registered(_drive(queue, row), _tid(row)):
+            return "answer_registered"
     if metadata.get("schedule_id"):
         from supervisor.followup_policy import scheduled_start
         from supervisor.queue_schedules import automatic_acquisitions
@@ -221,7 +233,59 @@ def _actor_reads(queue: Any, row: Dict[str, Any], drives: Dict[str, Any],
             actors[key] = actor
     actor = actors[key] if actors is not None else actor
     drives_read = {drive, pathlib.Path(drives.get(actor) or drive)}
+    selector = _app_stop_retry_selector(row)
+    if selector and selector != actor:
+        own.append((pathlib.Path(drives.get(selector) or drive), selector))
     return actor, own + [(where, name) for where in drives_read for name in (actor, root)]
+
+
+def _app_stop_retry_selector(row: Dict[str, Any]) -> str:
+    """Check Stop on the root actor of an app-stop choice, including a retained warm sleep's exact carrier."""
+    from supervisor.events_budget import app_stop_sleep_selector
+
+    handoff = row.get("_budget_pause_resume")
+    if isinstance(handoff, dict):
+        return app_stop_sleep_selector(row, handoff)
+    selection = row.get("_resume_selection")
+    if not isinstance(selection, dict):
+        return ""
+    selected_by = selection.get("selected_by")
+    basis = selection.get("root_resume_basis")
+    if selection.get("prior_app_stop") and isinstance(basis, dict):
+        return str(basis.get("actor_id") or "")  # a grant can let a direct parent choose for this root
+    if (isinstance(selected_by, str) and selected_by and selected_by != _tid(row)
+            and selected_by != _root(row) and not selection.get("root_grant_id")
+            and isinstance(basis, dict) and basis.get("actor_id") == selected_by):
+        return selected_by
+    return ""
+
+
+def _retry_selection_unstopped(queue, row, actor, drives, facts, intents) -> Optional[bool]:
+    """The chooser and put read Stop for the app-stop selection, even when the retry also borrowed a grant."""
+    if not (selector := _app_stop_retry_selector(row)):
+        return True
+    if selector != actor and not (row.get("_resume_selection") or {}).get("prior_app_stop"):
+        return False  # no zero-dispatch app-stop record to put back
+    from ouroboros.cancel_intents import active_intents
+    from ouroboros.store_hot_facts import controls, serving
+
+    drive = _drive(queue, row)
+    actor_drive = pathlib.Path(drives.get(actor) or drive)
+    selector_drive = pathlib.Path(drives.get(selector) or drive)
+    try:
+        for where in dict.fromkeys((pathlib.Path(queue.DRIVE_ROOT), drive, actor_drive, selector_drive)):
+            if where not in intents:
+                intents[where] = active_intents(where, strict=True)
+            if intents[where].keys() & {selector, actor, _root(row), _tid(row)}:
+                return False
+        with serving(facts, strict=True):
+            status = controls(actor_drive, actor).get("status")
+            earlier = controls(selector_drive, selector).get("status") if selector != actor else status
+            child = controls(drive, _tid(row)).get("status")
+        return not {status, earlier, child} & {"cancel_requested", "cancelled"} if status and earlier and child else None
+    except Exception:
+        log.debug("Stop authority of retry %s unreadable; its selection waits", actor, exc_info=True)
+        return None
 
 
 def _screen(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, Any]],
@@ -229,16 +293,18 @@ def _screen(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, An
     """Outside Q: each candidate's store gates, and the facts C2 is decided from under Q for every undecided row."""
     from ouroboros import store_hot_facts
     from ouroboros.owner_pause import OwnerPauseRefused, _validate_launch
-    from ouroboros.project_placement import keeps_own_resource, pending_resource
+    from ouroboros.project_lease import folder_file_ids, read_spellings
+    from ouroboros.project_placement import keeps_own_resource, pending_resource, prepare_moved_workspace
     from ouroboros.store import StoreBusy
 
-    refused, actors, requests, open_rows, held = {}, {}, [], [], {}
+    refused, actors, requests, open_rows, held, selections = {}, {}, [], [], {}, {}
     drives: Optional[Dict[str, Any]] = None
     lineage: Dict[tuple, str] = {}
     for row in undecided:
         try:
             if _restart_holds(row, held):
                 continue  # a row the pending Restart holds is neither decided nor repaired, as the chooser skipped it
+            selections[id(row)] = row.get("_resume_selection")
             drives = _drives(queue) if drives is None else drives
             actors[id(row)], wanted = _actor_reads(queue, row, drives, lineage)
             requests += wanted
@@ -258,7 +324,10 @@ def _screen(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, An
         requests += [(_drive(queue, row), _root(row)), (_drive(queue, row), _tid(row))]
         open_rows.append(row)
     facts = store_hot_facts.read_ahead(requests) if requests else {}
-    placements = {}
+    intents: dict = {}
+    retry_unstopped = {id(row): _retry_selection_unstopped(queue, row, actors[id(row)], drives, facts, intents)
+                       for row in undecided if id(row) in actors}
+    placements, workspace_checks = {}, {}
     for row in open_rows:  # a moved row's own resource: the copy records, read here and never under Q
         basis = pending_resource(row)
         if basis is not None:
@@ -270,6 +339,11 @@ def _screen(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, An
                 _UNREAD_MOVES[_tid(row)] = basis
                 (log.warning if first else log.debug)("Own resource of moved %s unreadable; it waits until it reads",
                                                       row.get("id"), exc_info=True)
+        if "_placement_folder" in row and (basis is None or id(row) in placements and not placements[id(row)][1]):
+            if check := prepare_moved_workspace(queue.DRIVE_ROOT, row, repo_dir=_pool().REPO_DIR):
+                workspace_checks[id(row)] = check
+    spellings = {id(row): read_spellings(row) for row in open_rows}
+    file_ids = folder_file_ids(name for spelled in spellings.values() for name in spelled)
     with store_hot_facts.serving(facts):
         for row in open_rows:
             source = SimpleNamespace(task_id=_tid(row), root_task_id=row.get("root_task_id"),
@@ -281,18 +355,24 @@ def _screen(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, An
             except Exception:
                 log.debug("Launch fences of %s unreadable; it waits this pass", row.get("id"), exc_info=True)
                 refused[id(row)] = "unreadable"
-    return {"refused": refused, "actors": actors, "facts": facts, "placements": placements}
+    return {"refused": refused, "actors": actors, "facts": facts, "placements": placements, "spellings": spellings,
+            "file_ids": file_ids, "workspace_checks": workspace_checks,
+            "retry_unstopped": retry_unstopped, "selections": selections}
 
 
-def _repair(queue: Any, row: Dict[str, Any]) -> None:
-    """Under Q, outside any read-ahead: a selection C2 found stale from a full read goes back to its exact pause or to
-    the root's hold (#1196, Q9), as the chooser always repaired it; nothing else here writes."""
-    from supervisor.events_budget import HOLD_ROOT_FENCE_LIFTED, hold_budget_row
+def _repair(queue: Any, row: Dict[str, Any], prior_app_stop: Optional[dict] = None) -> None:
+    """Under Q after read-ahead: revoke the exact grant or put a non-dispatchable hold back on the row."""
+    from ouroboros.work_stop import declare_stop
+    from supervisor.events_budget import HOLD_ROOT_FENCE_LIFTED, hold_budget_row, project_hold_result
 
     if isinstance(row.get("_budget_pause_resume"), dict):
         from supervisor.budget_resume import revoke_exact_budget_resume
 
         revoke_exact_budget_resume(row, "root_resume_generation_stale")
+    elif prior_app_stop is not None:
+        row.pop("_resume_selection", None)
+        if declare_stop(row, prior_app_stop) is prior_app_stop:
+            project_hold_result(_drive(queue, row), _tid(row), prior_app_stop, existing_result_only=True)
     else:
         from ouroboros.task_results import resolve_task_lineage
 
@@ -306,6 +386,30 @@ def _repair(queue: Any, row: Dict[str, Any]) -> None:
                             extra={"root_task_id": root_id, "fence_id": str(latch.get("fence_id") or "")},
                             result_root=pathlib.Path(row.get("budget_drive_root") or _pool().DRIVE_ROOT))
     queue.persist_queue_snapshot(reason="stale_child_resume_held")
+
+
+def _app_stop_recheck(queue, row, actor: str) -> Optional[dict]:
+    """Under Q with read-ahead: only actor replacement can return a grantless choice to its former app stop."""
+    from ouroboros.server_control import panic_termination_requested
+    from ouroboros.work_stop import app_stop_child_hold, continuation_refusal
+    from supervisor.events_budget import _root_control_holds, _root_resume_state
+
+    selector = _app_stop_retry_selector(row)
+    selection = row.get("_resume_selection") or {}
+    hold = selection.get("prior_app_stop")
+    if (not selector or selector != selection.get("selected_by") or selector == actor
+            or not isinstance(hold, dict) or panic_termination_requested()
+            or continuation_refusal(row)
+            or not app_stop_child_hold({**row, "_budget_pause_hold": hold}, _root(row))):
+        return None
+    try:
+        state = _root_resume_state(queue, _root(row), _drive(queue, row), actor_id=actor)
+        if (state["task"] and not state["latch"] and not _root_control_holds(state)
+                and state["basis"] == {**selection["root_resume_basis"], "actor_id": actor}):
+            return hold
+    except Exception:
+        log.debug("Prior app-stop hold cannot be confirmed for %s", _tid(row), exc_info=True)
+    return None
 
 
 def _root_resume(queue: Any, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -328,7 +432,7 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int, exclude
     each seen by the lanes and child limits of the rows before it and of the rows an earlier walk of this pass chose
     for growth (``carried``), and every row of ``lane`` it passes whose selection C2 must decide (not yet this pass,
     ``decided``, and no admission kept); None when a malformed depth could not be terminalized."""
-    from ouroboros.project_lease import lane_holders, running_project_ids
+    from ouroboros.project_lease import lane_holders
     from supervisor.conversation_lane import resumes_on_lane
 
     wa = _assignment()
@@ -337,8 +441,8 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int, exclude
     plans: Dict[int, Dict[str, Any]] = {}
     with queue._queue_lock:
         started = wa._started_projection()
-        running, chosen = started + [{"task": row} for row in carried], set()
-        leased, holders = running_project_ids(running), lane_holders(running, _pool().PENDING)
+        running, chosen = started + [{"task": row, "lane": lane} for row in carried], set()
+        holders = lane_holders(running, _pool().PENDING)
         index, memo = None, {}
         for row in list(_pool().PENDING):
             if len(picked) >= limit:
@@ -348,11 +452,10 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int, exclude
             if id(row) not in decided and _repairable(row):
                 index = _index(queue) if index is None else index
                 decided.add(id(row))
-                if not _kept(queue, row, index, memo):
+                if _app_stop_retry_selector(row) or not _kept(queue, row, index, memo):
                     undecided.append(row)
             if wa._candidate_ineligible(queue, row, remaining, running, selected=chosen, refused=excluded,
-                                        holders=holders, leased=leased,
-                                        unresolved_invalid_id_set=invalid_ids):
+                                        holders=holders, unresolved_invalid_id_set=invalid_ids):
                 continue
             depth_error = _pool()._normalize_pending_task_depth(row)
             if depth_error:
@@ -365,25 +468,49 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int, exclude
             plans[id(row)] = {"root_resume": _root_resume(queue, row)}
             picked.append(row)
             chosen.add(_tid(row))
-            running.append({"task": row})
-            leased, holders = running_project_ids(running), lane_holders(running, _pool().PENDING)
+            running.append({"task": row, "lane": lane})
+            holders = lane_holders(running, _pool().PENDING)
     return picked, undecided, plans
+
+
+def _refresh_lane_file_ids(queue: Any, remaining: float, invalid_ids: set, excluded: set) -> None:
+    """Re-observe live folder IDs off Q only when the chooser has pooled demand before considering folders."""
+    from ouroboros.project_lease import folder_file_ids, folders_to_refresh, keep_file_ids
+    from supervisor.conversation_lane import resumes_on_lane
+
+    wa = _assignment()
+    with queue._queue_lock:
+        pending = _pool().PENDING
+        started = wa._started_projection()
+        observed = list(folders_to_refresh(started, pending))
+        if not observed:
+            return  # no folder evidence to refresh: only the chooser needs to test the queued rows
+        if not any(not resumes_on_lane(row) and not wa._candidate_ineligible(
+                queue, row, remaining, started, refused=excluded, holders={},
+                unresolved_invalid_id_set=invalid_ids, stat=False) for row in pending):
+            return
+    file_ids = folder_file_ids(name for _, folders in observed for name in folders)
+    with queue._queue_lock:
+        for row, folders in observed:
+            keep_file_ids(row, folders, file_ids)  # lane readers select by the row's current folder, never an old name
 
 
 def _folder_answers(row: Dict[str, Any]) -> bool:
     """Whether the folder ``row``'s lane reads (``project_lease.lane_folder``) still answers for the room memory admitted
-    it to: no admitted room row, an intent that keeps its own folder, or that room's recorded folder. A move gives a
-    queued row its new room at once (``mark_task_project``) and its folder facts only at the chooser's next look."""
-    from ouroboros.project_lease import lane_folder
+    it to: no admitted room row, an intent that keeps its own folder, that room's recorded folder, or the serving
+    checkout body work edits in place, which no room changes. A move gives a queued row its new room at once
+    (``mark_task_project``) and its folder facts only at the chooser's next look."""
+    from ouroboros.project_lease import lane_folder, same_folder, serving_body
 
     project = (row.get("_project_admission") or {}).get("project")
     intent = (row.get("metadata") or {}).get("resource_intent") if isinstance(row.get("metadata"), dict) else None
+    folder = lane_folder(row)
     return (not isinstance(project, dict) or isinstance(intent, dict) and intent.get("kind") == "explicit_resource"
-            or lane_folder(row) == str(project.get("working_dir") or "").strip())
+            or folder == serving_body() or same_folder(row, folder, str(project.get("working_dir") or "").strip()))
 
 
 def lane_waits() -> Dict[str, Dict[str, Any]]:
-    """Under Q: each queued row another tree keeps out of its Project's or folder's lane now, by task id, as
+    """Under Q: each queued row another tree keeps out of its folder's lane now, by task id, as
     ``project_lease.lane_wait`` names the holder. Who holds a lane is what the walk counts before it picks
     (RUNNING with its carriers, plus launches claimed); a returned turn takes no lane, a folder is said only while
     it answers for the row's admitted room (``_folder_answers``), and only a row the chooser's own memory gates
@@ -403,8 +530,8 @@ def lane_waits() -> Dict[str, Dict[str, Any]]:
         waits = {}
         for row in pending if holders else ():
             wait = {} if resumes_on_lane(row) else lane_wait(row, holders, projects)
-            if wait and (wait["lane"] == "project" or _folder_answers(row)) and not wa._candidate_ineligible(
-                    queue, row, float("inf"), started, holders={}, leased=frozenset(), stat=False):
+            if wait and _folder_answers(row) and not wa._candidate_ineligible(
+                    queue, row, float("inf"), started, holders={}, stat=False):
                 waits[_tid(row)] = wait
         return waits
     except Exception as error:
@@ -416,56 +543,72 @@ def lane_waits() -> Dict[str, Dict[str, Any]]:
 
 
 def _decide(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, Any]], screened: Dict[str, Any],
-            remaining: float, invalid_ids: set, carried: Any = ()) -> List[Dict[str, Any]]:
+            remaining: float, invalid_ids: set, carried: Any = (), *, lane: str = LANE_PROJECT) -> List[Dict[str, Any]]:
     """Under Q: C2 for every undecided row, from step 2's read (an admission kept, a superseded selection repaired
     after the read-ahead is left); then the candidates still queued, still admitted by memory, unrefused by step 2
     and admitted by C2. An evolution without its campaign authority is cancelled, as the chooser cancelled it. A moved
-    row's own resource step 2 read gives its folder lane first (``settle_resource``); one still unread waits."""
+    row's own resource step 2 read gives its folder lane first (``settle_resource``); one still unread waits. Each
+    row's folders as step 2 read them spelled are kept on it first (``project_lease.keep_spellings``)."""
     from ouroboros import store_hot_facts
+    from ouroboros.project_lease import keep_file_ids, keep_spellings
     from ouroboros.project_placement import pending_resource, settle_resource
     from supervisor.events_budget import budget_resume_dispatch_allowed
 
     wa = _assignment()
     live, admitted, stale, chosen = {id(item) for item in _pool().PENDING}, [], [], set()
     for row in rows:
+        if id(row) in live and id(row) in screened.get("spellings", {}):
+            spelled = screened["spellings"][id(row)]
+            keep_spellings(row, spelled)
+            keep_file_ids(row, spelled, screened["file_ids"])
+            if check := screened["workspace_checks"].get(id(row)):
+                row["_placement_workspace_check"] = check
+            else:
+                row.pop("_placement_workspace_check", None)
         if id(row) in live and id(row) in screened.get("placements", {}):
             settle_resource(row, *screened["placements"][id(row)])
     index = _index(queue) if undecided or any(_carrier(row) for row in rows) else ({}, {})
     memo: Dict[tuple, str] = {}
-    running = wa._started_projection() + [{"task": row} for row in carried]
+    running = wa._started_projection() + [{"task": row, "lane": lane} for row in carried]
     with store_hot_facts.serving(screened["facts"], strict=True):
         for row in undecided:
             actor = screened["actors"].get(id(row))
-            if id(row) not in live or actor is None or not _repairable(row):
-                continue  # gone, held since, or its lineage unread: decided by a later pass
-            verdict = budget_resume_dispatch_allowed(_narrow(queue, index, row, actor), row, actor_id=actor)
+            if id(row) not in live or not _repairable(row):
+                continue  # gone or held since
+            _ADMITTED.pop(_tid(row), None)
+            if actor is None or row.get("_resume_selection") is not screened["selections"].get(id(row)):
+                continue  # an unread actor or changed selection waits, without reusing the old verdict
+            unstopped = screened["retry_unstopped"][id(row)]
+            narrowed = _narrow(queue, index, row, actor)
+            verdict = budget_resume_dispatch_allowed(narrowed, row, actor_id=actor) if unstopped is True else unstopped
             if verdict is True:
                 _ADMITTED[_tid(row)] = (_identity(queue, row, index, actor, memo), actor)
             elif verdict is False:
-                stale.append((row, ""))
+                prior = _app_stop_recheck(narrowed, row, actor) if unstopped is True else None
+                stale.append((row, "", prior))
         for row in rows:
             reason = screened["refused"].get(id(row), "")
-            if id(row) not in live or any(row is item for item, _why in stale):
+            if id(row) not in live or any(row is item for item, _why, _prior in stale):
                 continue
             if wa._candidate_ineligible(queue, row, remaining, running, selected=chosen,
                                         unresolved_invalid_id_set=invalid_ids, stat=False):
                 continue
             if reason or _carrier(row) and not _kept(queue, row, index, memo):
                 if reason.startswith("evolution_authority:"):
-                    stale.append((row, reason))
+                    stale.append((row, reason, None))
                 continue
             if pending_resource(row) is not None:
                 continue  # its folder lane needs its own resource, unread: a later pass decides it
             admitted.append(row)
             chosen.add(_tid(row))
-            running.append({"task": row})
-    for row, reason in stale:
+            running.append({"task": row, "lane": lane})
+    for row, reason, prior in stale:
         if reason:
             if _pool()._cancel_unauthorized_evolution(row, reason.split(":", 1)[1]):
                 _pool().PENDING[:] = [item for item in _pool().PENDING if item is not row]
                 queue.persist_queue_snapshot(reason="evolution_authority_rejected")
         else:
-            _repair(queue, row)
+            _repair(queue, row, prior)
     return admitted
 
 
@@ -476,9 +619,12 @@ def choose(queue: Any, remaining: float, invalid_ids: Any = (), *, limit: int = 
     not be written). The caller holds no lock."""
     from supervisor.queue import bindings_before_q
 
+    invalid_ids, excluded = set(invalid_ids), set(excluded)
     with bindings_before_q(_pool().DRIVE_ROOT):  # the choice's one read of the task bindings, before Q (its walk's
         # placement reads under Q and the revalidation are served from it)
-        collected = _collect(queue, remaining, set(invalid_ids), limit, set(excluded), set(), lane=lane)
+        if lane == LANE_PROJECT:
+            _refresh_lane_file_ids(queue, remaining, invalid_ids, excluded)
+        collected = _collect(queue, remaining, invalid_ids, limit, excluded, set(), lane=lane)
         if collected is None:
             return None
         rows, undecided, plans = collected
@@ -486,7 +632,7 @@ def choose(queue: Any, remaining: float, invalid_ids: Any = (), *, limit: int = 
             return []
         screened = _screen(queue, rows, undecided, plans)
         with queue._queue_lock:
-            return _decide(queue, rows, undecided, screened, remaining, set(invalid_ids))
+            return _decide(queue, rows, undecided, screened, remaining, invalid_ids, lane=lane)
 
 
 def _capacity(queue: Any, reading: Any) -> Tuple[list, int, int]:
@@ -528,6 +674,7 @@ def run_pass(queue: Any, remaining: float, invalid_ids: Any) -> Optional[Tuple[C
         # capacity: the walk's placement reads under Q, the decisions and the launches are served from it
         wanted: List[Dict[str, Any]] = []
         excluded: set = set()
+        _refresh_lane_file_ids(queue, remaining, invalid_ids, excluded)
         deferred: set = set()
         decided: set = set()
         for _round in range(_ROUNDS):
@@ -542,7 +689,7 @@ def run_pass(queue: Any, remaining: float, invalid_ids: Any) -> Optional[Tuple[C
             if not rows and not undecided:
                 break
             screened = _screen(queue, rows, undecided, plans)
-            with queue._queue_lock:
+            with ExitStack() as off_q, queue._queue_lock:
                 admitted = _decide(queue, rows, undecided, screened, remaining, invalid_ids, wanted)
                 refused = [row for row in rows if not any(row is item for item in admitted)]
                 excluded |= {_tid(row) for row in refused if screened["refused"].get(id(row)) != "deferred"}
@@ -553,7 +700,7 @@ def run_pass(queue: Any, remaining: float, invalid_ids: Any) -> Optional[Tuple[C
                         if len(wanted) < growth_room:
                             wanted.append(row)
                         continue
-                    outcome = wa._claim_worker_launch(queue, row, idle[0], deferred=deferred)
+                    outcome = wa._claim_worker_launch(queue, row, idle[0], deferred=deferred, off_q=off_q)
                     if outcome is False:
                         refused.append(row)
                         if _tid(row) in deferred:
@@ -582,21 +729,38 @@ def run_pass(queue: Any, remaining: float, invalid_ids: Any) -> Optional[Tuple[C
         return residual, reading
 
 
-def resume_read(queue: Any, row: Dict[str, Any]) -> Optional[Tuple[str, Dict[Any, Any]]]:
-    """Outside Q, before a launch's put: the actor and facts C2 reads for a row carrying a selection, else None."""
+def resume_read(queue: Any, row: Dict[str, Any], *, cancel_guard=None) -> Optional[tuple]:
+    """Read C2 for a put. The app-stop door holds the addressed Stop projections through the put, never waiting for Q."""
     from ouroboros import store_hot_facts
 
     if not _carrier(row):
         return None
+    controls = _json(_controls(row)) if cancel_guard is not None else ""
+    version = store_hot_facts.CONTROL_WRITES[0]
+    drives = _drives(queue)
+    if cancel_guard is not None:
+        from ouroboros.store import acquisition_budget
+        from supervisor.followup_policy import launch_cancel_guard
+
+        selector = _app_stop_retry_selector(row)
+        drive = _drive(queue, row)
+        roots = {pathlib.Path(p).resolve() for p in (queue.DRIVE_ROOT, drive, drives.get(selector) or drive)}
+        for root in sorted(roots):
+            cancel_guard.enter_context(launch_cancel_guard(root))
+        cancel_guard.enter_context(acquisition_budget(0))
     try:
-        actor, requests = _actor_reads(queue, row, _drives(queue))
+        actor, requests = _actor_reads(queue, row, drives)
     except Exception:
         log.debug("Retry lineage of %s unreadable at the put", _root(row), exc_info=True)
         return None
-    return actor, store_hot_facts.read_ahead(requests)
+    if cancel_guard is not None and actor != selector:
+        return None  # the chooser repairs the obsolete choice; a new actor needs its own selection
+    facts = store_hot_facts.read_ahead(requests)
+    return ((actor, facts, (controls, version) if cancel_guard is not None else None)
+            if _retry_selection_unstopped(queue, row, actor, drives, facts, {}) is True else None)
 
 
-def resume_admits(queue: Any, row: Dict[str, Any], read: Optional[Tuple[str, Dict[Any, Any]]]) -> bool:
+def resume_admits(queue: Any, row: Dict[str, Any], read: Optional[tuple]) -> bool:
     """Under Q at the put: C2 from ``resume_read``'s facts; a row without a selection passes, one read without fails.
     A refusal forgets the chooser's kept admission: the put saw a write its identity cannot see (another process's),
     so the next pass decides C2 from a full read and repairs the selection instead of choosing it again."""
@@ -606,7 +770,7 @@ def resume_admits(queue: Any, row: Dict[str, Any], read: Optional[Tuple[str, Dic
     if not _carrier(row):
         return True
     admitted = False
-    if read is not None:
+    if read is not None and (read[2] is None or read[2] == (_json(_controls(row)), store_hot_facts.CONTROL_WRITES[0])):
         with store_hot_facts.serving(read[1], strict=True):
             admitted = budget_resume_dispatch_allowed(queue, row, actor_id=read[0]) is True
     if not admitted:

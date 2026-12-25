@@ -1,11 +1,11 @@
-"""Words a place change removes or replaces, kept before the change lands, and read back newest first.
+"""Words a place change proposes to remove or replace, kept before saving, and read back newest first.
 
 ``places._transact``, the one writer of ``state/places.json``, writes through ``keeping``: each change's records
 before and after (``PlaceRecords``) go to ``retain``, and a note, a place's description or a circle's words that does
 not stay exactly as it was (text, author, time) is appended to ``state/place_words_history.jsonl`` before the document
-is replaced, with where it stood, the revisions, the act that removed it, who made the change and the focus that wrote
-it. A row that cannot be written changes nothing (``place_history_unavailable``): the history row comes first, as a
-knowledge note's does.
+is replaced, with where it stood, the revisions, the proposed act, who requested it and the focus that wrote
+it. An unconfirmed history write stops the document change (``place_history_unavailable``), even if
+the capture row is readable. This journal records the words before a proposed change, not its completion.
 
 My human's words (``places.OWNER_VOICE``) leave only by their own act: a change they make or order from their own door,
 or one made in a place focus their own words woke now (``presence_context.focus_owner_now``), in that place or in its
@@ -100,16 +100,16 @@ def retain(drive_root: Any, before: PlaceRecords, after: PlaceRecords, revision:
            **({"owner_speaks_in": owner_speaks_in} if owner_speaks_in else {}),
            **({"writer": dict(writer)} if writer else {}), "words": words}
     if not append_jsonl(journal_path(drive_root), row, ensure_record_boundary=True, require_lock=True):
-        raise PlaceError("place_history_unavailable", "history", "place_history_unavailable: the words this change "
-                         "removes could not be kept in their history, so nothing changed; the same call can be retried.")
+        raise PlaceError("place_history_unavailable", "history", "place_history_unavailable: The edit stopped before "
+                         "saving the place document. The history write was not confirmed; inspect both before trying again.")
 
 
 def earlier(drive_root: Any, place_id: str = "", *, circle_id: str = "") -> list[dict[str, Any]]:
-    """The words that left this place (including its circle then), or the named circle if no place id is given,
-    newest change first (one change's words in the order they stood): each as it stood (kind, exact text, author,
-    time, its note id or circle) with the act that
-    removed or replaced it, when, who made the change and the focus that wrote it. No journal yet: none; an unreadable
-    one is a ``place_history_unreadable`` error, never "none"."""
+    """Words captured before a proposed edit to this place or circle, newest capture first.
+
+    Each row names the intended action and the words as they stood. The capture precedes the document write
+    and cannot establish its outcome. An unreadable journal is a ``place_history_unreadable`` error, never "none".
+    """
     from ouroboros.knowledge_versions import _journal_lines
 
     path = journal_path(drive_root)
@@ -120,10 +120,10 @@ def earlier(drive_root: Any, place_id: str = "", *, circle_id: str = "") -> list
         for _offset, line in _journal_lines(path, json.dumps(place_id or circle_id, ensure_ascii=False).encode("utf-8")):
             try:
                 row = json.loads(line)
-            except ValueError:  # a torn append: its change was refused, so its words still stand
+            except ValueError:  # unreadable bytes cannot establish a document change
                 continue
             change = {key: row[key] for key in ("changed_at", "changed_by", "owner_speaks_in", "writer") if key in row}
-            found += [{**{key: value for key, value in word.items() if key != "places"}, **change}
+            found += [{**{key: value for key, value in word.items() if key != "places"}, **change, "basis": "pre_change_capture"}
                       for word in row.get("words", [])
                       if (place_id in _holders(word) if place_id else word.get("circle_id") == circle_id)]
     except OSError as exc:

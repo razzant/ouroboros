@@ -268,6 +268,61 @@ def test_busy_signature_defers_then_republishes_same_task_once(q, monkeypatch):
     assert [t["id"] for t in q.pending] == [task["id"]]
 
 
+def test_receipt_appearing_after_held_claim_scan_keeps_next_pass_due(q, monkeypatch):
+    import time
+
+    from supervisor import schedule_time
+
+    _row(q, intent={"kind": "system_repo"})
+    row = _rows(q)["s1"]
+    claim = occurrences.claim(row, row["trigger"]["run_at"])
+    occurrences.set_hold(row, "fixture_cooldown", retry_sec=900)
+    _save(q, row)
+    prepared = occurrences.prepare(claim)
+    prepare, transaction = occurrences.prepare_relations, schedules.schedule_transaction
+    before = time.time()
+
+    def after_scan(records, reads):
+        result = prepare(records, reads)
+        with transaction(q.root):
+            # Receipt committed; table write did not land. Keep the old claim and its retry clock.
+            assert occurrences._write_receipt(prepared, row)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(occurrences, "prepare_relations", after_scan)
+        automatic_pass()
+    assert schedule_time.pass_due(q.root, before), "a new receipt must invalidate the quiet observation"
+    occ = claim["occurrence"]
+    assert _rows(q)["s1"]["occurrence"] == occ and not q.pending
+    assert task_results.load_task_result(q.root, occ["task_id"])["schedule_admission"]["token"] == occ["token"]
+
+
+@pytest.mark.parametrize("duty", ["previous-run", "outcome", "legacy-restart-hold"])
+def test_future_retry_does_not_skip_other_schedule_duties(q, duty):
+    _row(q, intent={"kind": "system_repo"})
+    row = _rows(q)["s1"]
+    claim = occurrences.claim(row, row["trigger"]["run_at"])["occurrence"]
+    occurrences.set_hold(row, "fixture_cooldown", retry_sec=900)
+    if duty == "previous-run":
+        row["previous_run_open"] = {"task_id": "older", "since": "then"}
+    elif duty == "outcome":
+        row["last_task_id"] = "older"
+        task_results.write_task_result(q.root, "older", "completed", result="Previous run ended")
+    else:
+        row["followup_hold"] = {"hold_id": "legacy", "reason": "owner_restart", "controls": {"restart": "episode"}}
+    _save(q, row)
+    automatic_pass()
+    saved = _rows(q)["s1"]
+    assert saved["occurrence"] == claim and saved["hold"] == row["hold"] and not q.pending
+    if duty == "previous-run":
+        assert "previous_run_open" not in saved
+    elif duty == "outcome":
+        assert saved["last_outcome"]["line"] == "Previous run ended"
+    else:
+        assert "followup_hold" not in saved
+
+
 def test_admission_uses_committed_document_without_second_body_read(q, monkeypatch):
     _row(q, intent={"kind": "system_repo"})
     written = []
@@ -331,8 +386,9 @@ def test_retention_uses_the_same_strict_receipt_observation(q, monkeypatch, evid
         assert "s1" not in _rows(q)
 
 
-@pytest.mark.parametrize("failure", ["none", "refused", "lost_reply"])
-def test_binding_repair_publishes_committed_receipt_before_queue_binding(world, monkeypatch, failure):
+@pytest.mark.parametrize(("failure", "legacy"), [
+    ("none", False), ("refused", False), ("lost_reply", False), ("none", True), ("cooldown", False)])
+def test_binding_repair_publishes_committed_receipt_before_queue_binding(world, monkeypatch, failure, legacy):
     from ouroboros.store import StoreBusy
     from tests.test_g1_followup_policy import register
 
@@ -341,6 +397,14 @@ def test_binding_repair_publishes_committed_receipt_before_queue_binding(world, 
     automatic_pass()
     [task] = pending
     row = schedules.load_schedule_store(root)["tasks"][0]
+    if legacy or failure == "cooldown":
+        assert row["enabled"] is False
+        if legacy:  # A consumed one-shot may predate the occurrence protocol and still have a pending receipt.
+            row.pop("occurrence")
+        else:
+            occurrences.set_hold(row, "fixture_cooldown", retry_sec=900)
+        with schedules.schedule_table_transaction(root):
+            schedules._write_scheduled_tasks({"tasks": [row]}, root)
     receipt = task_results.load_task_result(root, task["id"])["schedule_admission"]
     frozen = copy.deepcopy(receipt["task"])
     # An older admitted task still carries the relationship which the schedule
@@ -368,7 +432,7 @@ def test_binding_repair_publishes_committed_receipt_before_queue_binding(world, 
     assert attempts == [task["id"]]
     from supervisor.followup_policy import scheduled_start
 
-    if failure != "none":
+    if failure in {"refused", "lost_reply"}:
         assert task["metadata"]["followup_relation"]["kind"] == "unknown"
         with scheduled_start(root, task) as allowed:
             assert allowed is False
@@ -378,6 +442,9 @@ def test_binding_repair_publishes_committed_receipt_before_queue_binding(world, 
     stored = task_results.load_task_result(root, task["id"])
     assert stored["schedule_admission"]["token"] == receipt["token"]
     assert stored["schedule_admission"]["task"]["metadata"] == task["metadata"]
+    if legacy:
+        [repaired_row] = schedules.load_schedule_store(root)["tasks"]
+        assert repaired_row["enabled"] is False and "occurrence" not in repaired_row
     with scheduled_start(root, task) as allowed:
         assert allowed is True
 

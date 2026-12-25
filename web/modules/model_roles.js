@@ -2,56 +2,33 @@
 // the routing authority; account and context choices belong to the exact role.
 // Catalog arrival only enriches choices. It never authors an assignment.
 import { apiClient, fetchJson } from './api_client.js';
-import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
-import { sourcePresentation } from './harness_presentation.js';
 import { bindSourcePickers } from './source_picker.js';
-import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
-import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey, settingsReadMessage, settingsSnapshot, syncSearchKey, truthy, webSearchPreviewWords } from './settings_controls.js';
-import { registerSettingsPage } from './settings_pages.js';
-import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
-import { setResult } from './ui_primitives.js';
+import { accountCatalogRefreshKey, createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from './settings_catalog.js';
+import { setButtonBusy } from './settings_controls.js';
 import { accountRows, bindStatusSurface, claudexorStatus } from './claudexor_status_store.js';
 import { parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
-    profileOptionsFor, routeChoiceGroups, selectHtml, optionsOf, mintStableId, unavailableConnectionState, API_CHOICE_PREFIX,
-    DEFAULT_API_PROVIDER, PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
+    profileOptionsFor, routeChoiceGroups, selectHtml, optionsOf, mintStableId, unavailableConnectionState, sourceChoice,
+    sourceFromChoice, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
     processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick,
-    modelPriceWords, withoutPrice, tierPriced, KEY_PROBLEM_WORDS, PRICE_UNKNOWN, routeKeyProblem, keyProblemLine,
-    apiProviderLabel, isSubscriptionSource, remoteCatalogItems, remoteProfileOptions } from './route_editor_primitives.js';
-import { buildModelIndex, describeRoute, modelContextNote, routeMark, routeNoteInto, routeWords, windowWords } from './chat_model_routes.js';
-import { CONNECTION_CONDITION, dropTransport, modelCatalog, revisionIn, watchModelCatalog } from './model_catalog_store.js';
+    modelPriceWords, withoutPrice, tierPriced, KEY_PROBLEM_WORDS, PRICE_UNKNOWN,
+    isSubscriptionSource, remoteCatalogItems, remoteProfileOptions } from './route_editor_primitives.js';
+import { buildModelIndex, describeRoute, modelContextNote, routeNoteInto, routeWords, windowWords } from './chat_model_routes.js';
+import { dropTransport, modelCatalog, revisionIn } from './model_catalog_store.js';
 import { canChooseTier, confirmMainUltrafast, redundantStandard, routeTiers, tierBinding, tierChoices, tierNamed, tierWord } from './processing_choice.js';
 import { fmt, translateString } from './i18n.js';
 import { revealNewRow } from './ui_helpers.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { catalogPrograms } from './model_program.js';
-import { engineConnectionRows, readRemoteEngines } from './settings_engine_connections.js';
 import { MAC_NAME, mainFallbackWords } from './computers.js';
 import { modelChooserHtml, bindModelChoosers, updateModelChooser } from './model_chooser.js';
 import { SHELL_ICONS } from './page_icons.js';
-import { MAP_KEYS, MODEL_CONTEXT_KEY, bindWindowField, fallbackBody, fallbackEntries, followerOptions, inheritTargetOf, modelRoleLocal,
-    localFallbackValue, modelRoleMap, modelRoleOption, modelRoleRow, modelRoleRows, modelRoleTarget, modelRoleValue, moveRoleOptions,
-    roleBody, safetyChain, tickLocal, usesLocalSuffix, LOCAL_FALLBACK_ONLY_KEY } from './model_role_values.js';
+import { MODEL_CONTEXT_KEY, bindWindowField, fallbackBody, fallbackEntries, followerOptions, inheritTargetOf, modelRoleLocal,
+    localFallbackValue, markChosenTiers, modelRoleMap, modelRoleOption, modelRoleRow, modelRoleRows, modelRoleTarget, modelRoleValue, modelRolesDraft, modelWindowDraft, moveRoleOptions,
+    retainedTierOf, roleBody, roleBreaksFollow, tickLocal, roleFormRoute, roleOptionSource, writeModelKeys } from './model_role_values.js';
+import { writeHtml } from './kept_rows.js';
 
-export { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, inheritTargetOf, modelContextNote, modelRoleMap, roleBody, routeWords, safetyChain, usesLocalSuffix };
-export { resolveModelRoleAssignments } from './model_role_values.js';
-export { parseModelSource, composeModelSource } from './route_editor_primitives.js';
-
-/**
- * The row's stored source spelling (`openrouter`, `openai`, `subscription:x`,
- * `inherit`) as the shared select vocabulary. Mapping happens only here and in
- * `sourceFromChoice`, so the stored model strings never learn a new spelling.
- */
-export function sourceChoice(source) {
-    const raw = String(source || '');
-    if (!raw || raw === 'inherit' || raw.startsWith('subscription:') || raw.startsWith('remote:')) return raw;
-    return `${API_CHOICE_PREFIX}${raw}`;
-}
-
-export function sourceFromChoice(choice) {
-    const raw = String(choice || '');
-    return raw.startsWith(API_CHOICE_PREFIX)
-        ? raw.slice(API_CHOICE_PREFIX.length) || DEFAULT_API_PROVIDER : raw;
-}
+export { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, inheritTargetOf, modelContextNote, modelRoleMap, roleBody, routeWords, writeModelKeys };
+export { parseModelSource, composeModelSource, sourceChoice, sourceFromChoice } from './route_editor_primitives.js';
 
 /**
  * The Models source select. One vocabulary with Agents: the same groups, the
@@ -82,7 +59,8 @@ export function modelRolesHost(id) {
 export const MAIN_FOLLOW_NOTE = 'Running work that follows Main switches at its next call.';
 
 /** In-memory form controller; refreshes have no settings or login side effects. `mainNote`: Settings' Main note.
- *  `only` (`{ slot, index }`) draws one role alone, as a form of labelled fields (a role's page in Settings): its
+ *  `only` (`{ slot, index, actions }`) draws one role alone, as a form of labelled fields (a role's page in Settings)
+ *  with the page's `actions` among them, drawn anew with the form, after which `onDrawn()` lets the page paint them: its
  *  source may always return to the role it follows, and a fallback past the saved ones is a new, unsaved one.
  *  A row's Processing offers what its own route says where it is bound (its source, model and account; DESIGN
  *  "Composer owner controls"); `tierStore` holds a key model's own endpoints, asked for a role's page alone, and
@@ -91,12 +69,13 @@ export const MAIN_FOLLOW_NOTE = 'Running work that follows Main switches at its 
  *  `readHostCatalog({ sources, catalog })` when a row's Read again finds one of them failed. */
 export function createModelRolesEditor({ hostId, store = claudexorStatus,
     doc = () => document, onChange = () => {}, catalogFetch = fetchJson, supportsScopes, legacyCatalog = () => modelCatalog.catalog(), readApiCatalog = null, apiCatalogAllowed = () => true, showContext = true, mainNote = false, only = null,
-    tierStore = modelCatalog, askUltrafast = confirmMainUltrafast, localSlot = () => false, readHostCatalog = null, responseHold = null, onOptionsMoved = () => {} } = {}) {
+    tierStore = modelCatalog, askUltrafast = confirmMainUltrafast, localSlot = () => false, readHostCatalog = null, responseHold = null, onOptionsMoved = () => {}, onDrawn = () => {} } = {}) {
     const getDoc = typeof doc === 'function' ? doc : () => doc;
     let slots = [];
     let offeredSlots = [];  // every slot in contract order; a `managed` one (a deployment's checker) is shown, never a row
     let rows = [];
     let settings = {};
+    let retained = null;  // `_meta.retained_tier`: the old tier a role without its own takes where it serves itself
     let providerProfiles = {};
     let apiProviders = [];
     let connections = [];
@@ -121,7 +100,6 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     }
     let disposeTiers = null;
     let validationAttempted = false;
-    let processingPreference = '', processingTouched = false;
     let sources = null;
     let connectionLists = {};
 
@@ -157,39 +135,14 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     // A row the person adds (or a role's page past the saved fallbacks holds): no route, nor options of its own yet, on its neighbours' lane (alone, unticked).
     const newRow = (slot) => Object.assign(withId(modelRoleRow(settings, slot, '')), { account: '', context: 0, processing_preference: '', local: rows.some((row) => row.slot === slot && row.local) });
 
-    function collect() {
-        if (!loaded) return {};
-        const result = {};
-        const accounts = modelRoleMap(settings[MODEL_ACCOUNTS_KEY]);
-        const windows = modelRoleMap(settings[MODEL_CONTEXT_KEY]);
-        const processing = modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]);
-        for (const slot of slots) {
-            const matching = rows.filter((row) => row.slot.slot === slot.slot);
-            const fallback = slot.slot === 'fallback';
-            const values = matching.map(modelRoleValue);
-            result[slot.settingKey] = fallback ? values.join(', ') : values[0] || '';
-            const pins = matching.map(savedAccount);
-            const contexts = matching.map((row) => Number(row.context || 0));
-            const preferences = matching.map((row) => row.processing_preference);
-            if (pins.some(Boolean) || slot.slot in accounts) accounts[slot.slot] = fallback ? pins : pins[0] || '';
-            if (contexts.some(Boolean) || slot.slot in windows) windows[slot.slot] = fallback ? contexts : contexts[0] || 0;
-            if (preferences.some(Boolean) || slot.slot in processing) processing[slot.slot] = fallback ? preferences : preferences[0] || '';
-            if (slot.settingsToggleId) result[`USE_LOCAL_${slot.slot.toUpperCase()}`] = matching[0]?.local || false;
-        }
-        if (Object.keys(accounts).length) result[MODEL_ACCOUNTS_KEY] = accounts;
-        if (Object.keys(windows).length) result[MODEL_CONTEXT_KEY] = windows;
-        // Wait pickers use showContext:false and author model/account only.
-        if (showContext && Object.keys(processing).length) result[MODEL_PROCESSING_PREFERENCES_KEY] = processing;
-        if (showContext && (processingTouched || PROCESSING_PREFERENCE_KEY in settings)) result[PROCESSING_PREFERENCE_KEY] = processingPreference;
-        return result;
-    }
+    const collect = () => loaded ? modelRolesDraft(settings, slots, rows, savedAccount, showContext) : {};
 
     // `route`: the edit typed, picked, reordered, added or removed a route (an account, window or tier alone is none).
-    function changed(slot = '', route = false) { onChange(collect(), { slot, route }); }
+    function changed(slot = '', route = false, tier = false) { onChange(collect(), { slot, route, tier }); }
     function rowErrors(row) {
         const errors = [];
         if (row.processing_preference && !tierBase(row).includes(row.processing_preference)) errors.push({ field: '[data-model-role-processing]', message: `${row.slot.label}: choose Standard, Fast, Flex or inherited processing.` });
-        if (['main', 'fallback'].includes(row.slot.slot) && !row.model.trim() && !localFallbackValue(row, rows)) {
+        if (['main', 'fallback'].includes(row.slot.slot) && !row.model.trim() && !localFallbackValue(row, rows, connections)) {
             errors.push({ field: '[data-model-role-model]', message: `${row.slot.label}: choose a model${row.slot.slot === 'fallback' ? ' or remove this fallback' : ''}.` });
         }
         const contextInput = getDoc()?.getElementById(`${inputIdFor(row)}-context`);
@@ -198,32 +151,35 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         }
         return errors;
     }
-    function validateAll() { return [
-        ...(processingPreference && !PROCESSING_CHOICES.includes(processingPreference) ? ['Choose Standard, Fast, Flex or route defaults for Processing.'] : []),
-        ...rows.flatMap((row) => rowErrors(row).map(({ message }) => message)),
-    ]; }
+    function validateAll() { return rows.flatMap((row) => rowErrors(row).map(({ message }) => message)); }
     const inheritedRow = (row) => modelRoleTarget(row, rows);
     const inheritName = (row) => {
         const target = slots.find((slot) => slot.slot === inheritTargetOf(row.slot));
         return String(target?.label || 'Main').replace(/ Model$/, '');
     };
-    // An empty role says the route it uses now, as the runtime resolves it: the model, an account and a tier it takes.
+    // An empty role says the route it uses; the line below the field shows the window once read.
     const emptyUsesText = (row) => {
         const used = inheritedRow(row);
         const name = used?.model ? String(used.model).slice(String(used.model).lastIndexOf('/') + 1) : '';
         const account = row.slot.slot === 'safety' && hasAccount(row) ? heldOption(row, 'account') : '';
         const tier = heldOption(row, 'processing_preference');
-        const facts = [heldLocal(row) ? 'local' : '', account && `account ${account}`, tierNamed(tier) ? tierWord(tier) : ''].filter(Boolean);
+        const facts = [heldLocal(row) ? 'local' : '', account && `account ${account}`,
+            tierNamed(tier) ? tierWord(tier) : ''].filter(Boolean);
         const head = inheritTargetOf(row.slot) === 'main' ? 'Empty uses Main' : `Empty uses the ${inheritName(row)} model`;
         return name ? `${head}: ${[name, ...facts].join(' · ')}` : head;
     };
     const modelPlaceholder = (row) => ['main', 'fallback'].includes(row.slot.slot) ? 'Choose a model' : emptyUsesText(row);
     function effectiveSource(row) { return row.source === 'inherit' ? inheritedRow(row)?.source || 'openrouter' : row.source; }
+    // In Settings a refresh may change the route described around a draft, never the source its options were chosen on.
+    const currentOptionSource = (row) => roleOptionSource(row, rows, localSlot);
+    const draftOptionSource = (row) => row.optionSource ?? currentOptionSource(row);
     const following = (edited) => followerOptions(rows, effectiveSource, edited, (entry) => host()?.querySelector(`[data-model-role="${entry.id}"] [data-model-role-context]`), () => getDoc()?.activeElement);
-    const heldOption = (row, field) => modelRoleOption(row, rows, field);
+    const heldOption = (row, field) => modelRoleOption(row, rows, field, localSlot, retained);
+    const tierOf = (row) => row.processing_preference || retainedTierOf(row, rows, retained, localSlot);  // as a Save keeps it
     const heldLocal = (row) => modelRoleLocal(row, rows, localSlot, inheritedRow(row));
     const hasAccount = row => !heldLocal(row) && isSubscriptionSource(effectiveSource(row));
-    const savedAccount = row => heldLocal(row) || hasAccount(row) ? row.account : '';  // a local toggle keeps a dormant choice
+    // The local lane keeps a dormant pin. A saved form judges its pin against the source it was drafted on.
+    const savedAccount = (row) => draftOptionSource(row) === 'local' || isSubscriptionSource(row.accountSource ?? effectiveSource(row)) ? row.account : '';
     // The revision of the API connection the row's route sends to, as this page read it ('' none, null not named).
     const sourceRevision = (row, { model, local } = responseBinding(row)) => revisionIn(settings, { model, use_local: local });
     function responseModel(row) {
@@ -297,10 +253,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 || (scoped && !item.credential_profile_id)));
     }
     // A fallback with no tier of its own keeps its caller's (model_slots.task_processing_preference): Main's or a lead's.
-    const mainTier = () => (rows.find((entry) => entry.slot.slot === 'main')?.processing_preference
-        ?? modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]).main) || processingPreference;
-    const tieredProcessing = (row) => tierPriced(row.processing_preference || processingPreference)
-        || (row.slot.slot === 'fallback' && !row.processing_preference && tierPriced(mainTier()));
+    const mainTier = () => (mainRow() ? tierOf(mainRow()) : modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]).main) || '';
+    const roleTier = (row, held = heldOption(row, 'processing_preference')) => held || (row.slot.slot === 'fallback' ? mainTier() : '');
     // What a row's route says of each tier where it is bound (processing_choice.js `routeTiers`); null for a local
     // role or one without a model. A key's row is told by the general catalog. A subscription row's accounts are told
     // by the read of its own source and account alone, and only while that read is this moment's: it answered, it is
@@ -342,7 +296,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             if (own?.current) index = indexOf(own);
         }
         const said = describeRoute(sourceId(row) ? general : index, route);
-        return { index, route, account, said, ...routeTiers({ index, route, account, detail: tierStore.detail(route), sourceLabel: said.sourceLabel }) };
+        return { index, route, account, said, ...routeTiers({
+            index, route, account, detail: tierStore.detail(route), sourceLabel: said.sourceLabel, media: row.slot.slot === 'vision',
+        }) };
     }
     // What a question about Main's Ultrafast is asked for: the row's route and account, with the store and the
     // account's fingerprint where its read names them.
@@ -352,8 +308,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     };
     const tierIdentity = (row) => JSON.stringify([rowBinding(row), sourceRevision(row)]);
     // Main's page alone offers Ultrafast, beyond one already stored; any other row keeps what it holds.
-    const tierOptions = (row, said = null) => tierChoices(only && row.slot.slot === 'main' ? tierBase(row) : PROCESSING_CHOICES, said, row.processing_preference);
-    const drawnTiers = new WeakMap();  // a Processing select → the options last written into it
+    const tierOptions = (row, said = null) => tierChoices(only && row.slot.slot === 'main' ? tierBase(row) : PROCESSING_CHOICES, said, tierOf(row));
     /** The question before Main's draft takes Ultrafast, for the route it has now. A yes stands only for the binding
      *  it was asked for, and only while the row still has it when the answer comes. */
     async function confirmUltrafast(row, carry = false) {
@@ -389,16 +344,21 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             ? `${hostId}-${row.id}` : row.slot.inputId;
     }
 
+    const mainRow = () => rows.find((entry) => entry.slot.slot === 'main') || null;
+    const inheritedProcessingLabel = (row) => (row.slot.slot === 'fallback' ? 'The work\'s tier'
+        : row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot) ? `Follow ${inheritName(row)}` : 'Route default');
+
     function detailsHtml(row) {
         if (!showContext) return '';
-        return `<details class="model-role-details ui-disclosure"><summary><span>${only ? 'More: processing, context window, max output' : 'Context &amp; processing'} · <span data-processing-summary>${escapeHtml(processingIntentLabel(row.processing_preference, processingPreference))}</span></span></summary>
-            <label class="ui-field" data-processing-field>Processing ${processingSelectHtml(`data-model-role-processing aria-label="${escapeHtml(row.slot.label)} processing" aria-describedby="${escapeHtml(inputIdFor(row))}-processing-note"`, row.processing_preference, { choices: tierOptions(row) })}</label>
+        const effectiveTier = roleTier(row);
+        return `<details class="model-role-details ui-disclosure"><summary><span>${only ? 'More: processing, context window, max output' : 'Context &amp; processing'} · <span data-processing-summary>${escapeHtml(processingIntentLabel(row.processing_preference, effectiveTier))}</span></span></summary>
+            <label class="ui-field" data-processing-field>Processing ${processingSelectHtml(`data-model-role-processing aria-label="${escapeHtml(row.slot.label)} processing" aria-describedby="${escapeHtml(inputIdFor(row))}-processing-note"`, tierOf(row), { inheritedLabel: inheritedProcessingLabel(row), choices: tierOptions(row) })}</label>
             <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.</div>
             <div class="ui-field-help" id="${escapeHtml(inputIdFor(row))}-processing-note" data-processing-capability></div>
             <div class="model-role-context">
                 <label class="ui-field">Context window <input id="${escapeHtml(inputIdFor(row))}-context" class="ui-control" data-model-role-context type="number" min="0" step="1"
                     placeholder="Auto" value="${escapeHtml(row.context || '')}" aria-label="${escapeHtml(row.slot.label)} context window">
-                    <span class="ui-field-help" data-model-context-note>${escapeHtml(modelContextNote(row.windowPreview))}</span></label>
+                    <span class="ui-field-help" id="${escapeHtml(inputIdFor(row))}-window-note" data-model-context-note>${escapeHtml(modelContextNote(row.windowPreview))}</span></label>
                 <button type="button" class="btn btn-default" data-window-clear hidden>Clear confirmation</button>
             </div>
             <div class="model-role-context">
@@ -438,8 +398,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         </div>`;
     }
 
-    // The one row a role's page draws: the slot's own, or the fallback at `only.index`.
-    const soleRow = () => rows.filter((row) => row.slot.slot === only.slot)[only.index || 0] || null;
+    // A draft whose position went away still owns its node and actions, but never becomes a gap in the saved list.
+    let detachedFallback = null;
+    const soleRow = () => rows.filter(row => row.slot.slot === only.slot)[only.index || 0] || detachedFallback;
 
     function groupBodyHtml(slot) {
         const matching = rows.filter((row) => row.slot.slot === slot.slot);
@@ -463,16 +424,11 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (only) {
             const slot = offeredSlots.find((entry) => entry.slot === only.slot);
             const row = slot && !slot.managed ? soleRow() : null;
-            element.innerHTML = slot?.managed ? fixedGroupHtml(slot) : row ? rowHtml(row, only.index || 0, 1) : '';
-        } else element.innerHTML = (showContext ? `<section class="model-role-group"><label class="ui-field">Processing
-            ${processingSelectHtml('data-global-processing aria-label="Global processing"', processingPreference, { global: true })}</label>
-            <p class="model-role-copy">Applies to new tasks. Fast permits accelerated paid service within existing limits. Flex may fall back to the ordinary rate. Model and reasoning effort stay the same.</p>
-            <details class="model-role-details ui-disclosure"><summary>Details</summary><div class="ui-field-help">Keep route defaults preserves existing native choices. Explicit native service choices take precedence; the requested mode is not proof of the mode served.</div></details></section>` : '') + offeredSlots.map(slot => slot.managed ? fixedGroupHtml(slot)
+            element.innerHTML = slot?.managed ? fixedGroupHtml(slot) : row ? rowHtml(row, only.index || 0, 1)
+                : slot && only.slot === 'fallback' ? '<p class="ui-field-help">This fallback is no longer in the list. Go back to Models to add one.</p>' : '';
+        } else element.innerHTML = offeredSlots.map(slot => slot.managed ? fixedGroupHtml(slot)
             : `<section class="model-role-group" data-model-role-group="${escapeHtml(slot.slot)}">${groupBodyHtml(slot)}</section>`).join('');
-        element.querySelector('[data-global-processing]')?.addEventListener('change', (event) => {
-            processingPreference = event.target.value; processingTouched = true; changed(); updateCatalogViews();
-        });
-        if (only) bindRoleControls(element);
+        if (only) { bindRoleControls(element); onDrawn(); }
         else for (const slot of slots) bindGroup(element.querySelector(`[data-model-role-group="${slot.slot}"]`), slot);
         updateCatalogViews();
         for (const row of visibleRows()) void refreshRow(row);
@@ -490,13 +446,19 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             if (!node) continue;
             const binding = responseBinding(row), hold = holdOf(binding);
             const responseIdentity = routeOf(row, binding, hold);
-            const windowIdentity = JSON.stringify([responseIdentity, row.context]);
-            if (row.responseIdentity && row.responseIdentity !== responseIdentity) {
+            const engineSource = sourceId(row), credentialHarness = descriptors().find(entry => entry.id === engineSource)?.credentialHarness || '';
+            const accountRead = showContext && engineSource && !binding.local
+                ? accountCatalogRefreshKey(store, { harness: credentialHarness || engineSource, profile: binding.account }) : undefined;
+            const accountMoved = row.accountRead !== undefined && row.accountRead !== accountRead;
+            row.accountRead = accountRead;
+            const context = modelWindowDraft(row, rows, localSlot);
+            const windowIdentity = JSON.stringify([responseIdentity, context, accountRead]);
+            if (row.responseIdentity && (row.responseIdentity !== responseIdentity || accountMoved)) {
                 row.bindingRevision = (row.bindingRevision || 0) + 1;
                 if (row.ultrafastFor !== tierIdentity(row)) row.ultrafastFor = null;
                 row.responseApplying = 0;  // the previous route's Apply cannot hold this route's read
                 const field = node.querySelector('[data-response-limit]');
-                if (only) delete row.responseEdit;
+                if (only && row.responseIdentity !== responseIdentity) delete row.responseEdit;
                 else if (hold && row.responseEdit) row.responseEdit = { ...row.responseEdit }; // a prior Apply cannot retire the held entry
                 if (field && !row.responseEdit) field.value = '';
                 if (field) responseSaved.delete(field);
@@ -506,10 +468,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             row.responseIdentity = responseIdentity;
             if (row.windowIdentity !== windowIdentity) {
                 row.windowPreview = null;
-                row.windowIdentity = windowIdentity;
+                row.windowIdentity = element.offsetParent === null ? undefined : windowIdentity;
                 if (showContext) {
                     node.querySelector('[data-window-clear]').hidden = true;
-                    void responseLimit(row, node);
+                    if (row.windowIdentity && (!accountMoved || accountRead !== null)) void responseLimit(row, node);
                 }
             }
             const rowCatalog = catalogs.get(catalogKey(row));
@@ -530,41 +492,42 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 sourcesState: sources?.read_state ?? catalog.sources_read_state, accountsKnown: store.accountsKnown,
                 hasConfiguredAccounts: accountRows(store.snapshot || {}).length > 0, retryHere: ownSources || (legacy && general),
             }), sourceChoice(row.source)));
-            if (source.innerHTML !== options) source.innerHTML = options;
+            // Written only when they say something new, never compared with the engine's serialization: a list stays open (#3345).
+            writeHtml(source, options);
             const account = node.querySelector('[data-model-role-account]');
             const remote = remoteOf(row, effectiveSource(row));
             account.hidden = !hasAccount(row);
             const accountField = node.querySelector('[data-model-role-account-field]');
             if (accountField) accountField.hidden = account.hidden;
-            const credentialHarness = descriptors().find((entry) => entry.id === sourceId(row))?.credentialHarness || '';
             // A remote engine's row pins one of that engine's own accounts, never this computer's.
             const remoteHarness = remote ? (remoteEngines.find((entry) => entry.name === remote.engine)?.sources || [])
                 .find((entry) => entry.id === remote.source)?.credentialHarness || '' : '';
             const accountOptions = account.hidden ? '' : optionsOf(selectHtml('', [{ options: remote ? remoteProfileOptions(remoteEngines, remote.engine, remoteHarness, row.account, { labelled: Boolean(only) })
                 : profileOptionsFor(profiles[credentialHarness], row.account, { accountsKnown: store.accountsKnown && Boolean(credentialHarness), labelled: Boolean(only) }) }], row.account));
-            if (account.innerHTML !== accountOptions) account.innerHTML = accountOptions;
+            writeHtml(account, accountOptions);
             const modelInput = node.querySelector('[data-model-role-model]');
             modelInput?.setAttribute('placeholder', modelPlaceholder(row));
+            const heldTier = heldOption(row, 'processing_preference');  // its own or kept old tier, else along ROLE_FOLLOWS
+            const effectiveTier = roleTier(row, heldTier);
             updateModelChooser(modelInput, catalogModelOptions(itemsFor(row).map(item =>
-                catalogRouteModelOption(withoutPrice(item, { tiered: tieredProcessing(row), media: row.slot.slot === 'vision' })))),
-            local ? [] : catalogPrograms(catalogs.get(catalogKey(row)), {source: sourceId(row), profile: row.account, sources: descriptors()}));
+                catalogRouteModelOption(withoutPrice(item, { tiered: tierPriced(effectiveTier), media: row.slot.slot === 'vision' })))),
+            local ? [] : catalogPrograms(rowCatalog, {source: sourceId(row), profile: row.account, sources: descriptors()}));
             if (showContext) node.querySelector('[data-model-context-note]').textContent = modelContextNote(row.windowPreview);
             routeNoteInto(node.querySelector('[data-model-route-note]'), row.windowPreview);  // what its server showed of its template
-            const heldTier = heldOption(row, 'processing_preference');  // a Safety Supervisor's from the role it uses
-            const effectiveTier = row.processing_preference || heldTier || (row.slot.slot === 'fallback' ? mainTier() : processingPreference);
             if (showContext) {
                 const tiers = rowTiers(row);
                 const select = node.querySelector('[data-model-role-processing]');
                 const field = node.querySelector('[data-processing-field]');
-                const inherited = row.slot.slot === 'fallback' ? [effectiveTier, processingPreference] : [effectiveTier];
                 const focused = select === getDoc()?.activeElement;
-                const hidden = Boolean(only && redundantStandard(row.processing_preference, inherited, tiers || undefined));
+                const hidden = Boolean(only && redundantStandard(tierOf(row), [effectiveTier], tiers || undefined));
                 if (hidden && focused) field.closest('details')?.querySelector('summary')?.focus();
                 field.hidden = hidden;
+                // a kept old tier reads as the Models-wide tier it was; the select shows it as the tier a Save keeps
                 node.querySelector('[data-processing-summary]').textContent = processingIntentLabel(row.processing_preference, effectiveTier);
                 // A role's page offers what its route says; the whole list of roles keeps each role's tiers as they are.
-                const options = optionsOf(processingSelectHtml('', row.processing_preference, { choices: tierOptions(row, only ? tiers : null) }));
-                if (drawnTiers.get(select) !== options) { drawnTiers.set(select, options); select.innerHTML = options; }
+                const options = optionsOf(processingSelectHtml('', tierOf(row), { inheritedLabel: inheritedProcessingLabel(row), choices: tierOptions(row, only ? tiers : null) }));
+                writeHtml(select, options);
+                if (!focused) select.value = tierOf(row);  // a kept old tier moves with the route that takes it
                 // The tier the role runs on, its own or the one it inherits, as its route says it (and its price by key).
                 const note = node.querySelector('[data-processing-capability]');
                 note.textContent = field.hidden ? translateString('Standard is the only listed tier for this route.')
@@ -582,36 +545,53 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const choosing = !local && Boolean(choiceNote(row)) && keyNote(row) === choiceNote(row);
             status.classList.toggle('ui-status', choosing);
             if (choosing) status.dataset.tone = 'warn'; else delete status.dataset.tone;
-            const catalogPrice = local || remoteNote(row) || keyNote(row) || note || !row.model || sourceId(row) || tieredProcessing(row) ? ''
-                : modelPriceWords(withoutPrice(currentItem(row), { media: row.slot.slot === 'vision' }), { unit: true });
-            const price = only && catalogPrice && !effectiveTier && effectiveSource(row).split('@')[0] === 'openrouter'
-                ? fmt('Catalog rate · {price}', { price: catalogPrice }) : catalogPrice;
+            const accessNote = remoteNote(row) || keyNote(row);
+            const ownRoute = !local && !accessNote && Boolean(row.model);  // the line is about the model's own route
+            const routed = ownRoute && !note;
+            const subscription = sourceId(row), provider = effectiveSource(row), kind = provider.split('@')[0];
+            const listedPrice = routed && !subscription && !tierPriced(effectiveTier);
+            // Without a listed rate, a ready key's replies can still state a price (`pricing.price_source`: `reported`).
+            let price = ownRoute && !subscription && (listedPrice || apiProviders.some(({ id }) => id === provider))
+                ? modelPriceWords(listedPrice ? withoutPrice(currentItem(row), { media: row.slot.slot === 'vision' }) : null,
+                    { unit: true, kind }) : '';
+            if (showContext && listedPrice && price && !effectiveTier && kind === 'openrouter') price = fmt('Catalog rate · {price}', { price });
             const unlisted = rowCatalog?.read_state === 'ok' && !rowCatalog.items.length;
-            const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows) ? 'Choose a model or remove this fallback.'
-                : local ? 'Uses the local runtime.'
-                : remoteNote(row) || keyNote(row) || note || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : `Uses ${inheritName(row)}.`)
-                    : sourceId(row) ? (unlisted ? 'No models were listed for this source. Your selection is kept.'
+            // A local role may keep a cloud id in its slot: its window is the local model's own row, never that id's.
+            const listed = local ? (catalogs.get('provider_id=local')?.items ?? catalog.items).find(item => item.use_local) : currentItem(row);
+            // A retained suggestion cannot stand in for a subscription preview whose account moved.
+            const previewAccount = row.windowPreview?.window_route?.options?.account_fingerprint;
+            const catalogWindow = accountRead === undefined || (previewAccount && previewAccount === listed?.account_fingerprint)
+                ? listed?.max_context_window || listed?.context_window : 0;
+            const size = !hold && (local || (routed && !(subscription && unlisted))) ? windowWords(row.windowPreview?.window?.tokens
+                || catalogWindow) : '';
+            const sized = size && fmt('{window} window', { window: size });
+            const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
+            const inheritedSize = windowWords(row.windowPreview?.window?.tokens ?? (!hasAccount(row) && context.window));
+            const inheritFacts = sameLaneInherit && (local || (!accessNote && !note))
+                ? [tierNamed(heldTier) ? tierWord(heldTier) : '',
+                   inheritedSize && inheritedSize !== size ? fmt('{window} window', { window: inheritedSize }) : ''].filter(Boolean) : [];
+            const inheritLine = inheritFacts.length ? `${fmt('Uses {name}', { name: inheritName(row) })} · ${inheritFacts.join(' · ')}` : `Uses ${inheritName(row)}.`;
+            const localLine = local && inheritFacts.length ? `Uses the local runtime · ${inheritFacts.join(' · ')}` : 'Uses the local runtime.';
+            const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows, connections) ? 'Choose a model or remove this fallback.'
+                : local ? localLine
+                : accessNote || (note && price ? `${translateString(note)} ${price}` : note) || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : inheritLine)
+                    : subscription ? (unlisted ? 'No models were listed for this source. Your selection is kept.'
                         : 'Uses your subscription. No API key required.') : price || PRICE_UNKNOWN);
             // The model's window beside how it is paid, in the model list's words (DESIGN "Onboarding density"): the
             // window this route is sized with when the server knows one, else the one its catalog publishes; an
             // unknown window is omitted. Where it comes from stays in the fold below.
-            const routed = !local && !remoteNote(row) && !keyNote(row) && !note && Boolean(row.model);  // the line is about the model's own route
-            // A local role may keep a cloud id in its slot: its window is the local model's own row, never that id's.
-            const listed = local ? (catalogs.get('provider_id=local')?.items ?? catalog.items).find(item => item.use_local) : currentItem(row);
-            const size = !hold && (local || (routed && !(sourceId(row) && unlisted))) ? windowWords(row.windowPreview?.window?.tokens
-                || listed?.max_context_window || listed?.context_window) : '';
-            const sized = size && fmt('{window} window', { window: size });
-            const modelFacts = !sized ? plain : routed && !sourceId(row) ? `${price || translateString(PRICE_UNKNOWN)} · ${sized}`
-                : `${translateString(plain)} ${sized}.`;
+            const modelFacts = !sized ? plain : routed && !subscription ? `${price || translateString(PRICE_UNKNOWN)} · ${sized}`
+                : `${translateString(plain)}${local && inheritFacts.length ? ' · ' : ' '}${sized}.`;
             status.textContent = (translateString(sourceIssue.trim()) + ' ' + modelFacts).trim();
             // A price or a window is composed through the translation seam: the overlay leaves such a line alone.
-            if (price || sized) status.dataset.i18nFmt = 'model price'; else delete status.dataset.i18nFmt;
+            if (price || sized || inheritFacts.length) status.dataset.i18nFmt = 'model price'; else delete status.dataset.i18nFmt;
             const errors = validationAttempted ? rowErrors(row) : [];
             const message = node.querySelector('[data-model-role-error]');
             Object.assign(message, { textContent: errors.map((error) => error.message).join(' '), hidden: !errors.length });
             for (const selector of ['[data-model-role-model]', '[data-model-role-context]']) {
                 const field = node.querySelector(selector);
-                field?.setAttribute('aria-describedby', `${status.id} ${message.id}`);
+                const windowNote = selector === '[data-model-role-context]' ? ` ${inputIdFor(row)}-window-note` : '';
+                field?.setAttribute('aria-describedby', `${status.id} ${message.id}${windowNote}`);
                 field?.setAttribute('aria-invalid', String(errors.some((error) => error.field === selector)));
             }
         }
@@ -660,6 +640,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             }
             if (field && field !== writerField && (retired || shown?.fp === fp)) void responseLimit(other, node);
         }
+        if (only) onDrawn();
     }
 
     async function responseLimit(row, node, apply = false) {
@@ -682,7 +663,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             field.setAttribute('aria-invalid', 'true'); return;
         }
         if (!model || model.endsWith('::')) { note.textContent = 'Choose a model to check its max output tokens.'; return; }
-        const identity = routeOf(row, binding, hold), visit = row.bindingRevision, window = row.context;
+        const identity = routeOf(row, binding, hold), visit = row.bindingRevision, windowIdentity = row.windowIdentity;
         const draft = field.value;
         const edit = row.responseEdit;
         const shownBefore = responseSaved.get(field);
@@ -700,17 +681,16 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const holding = write && Boolean(expectedFp);
         if (holding) responseWriting.add(expectedFp);
         const current = () => !destroyed && sequence === row.responseSequence && node.isConnected
-            && identity === routeOf(row) && visit === row.bindingRevision && window === row.context;
+            && identity === routeOf(row) && visit === row.bindingRevision && windowIdentity === row.windowIdentity;
         let saved = false, again = false;
         try {
-            const data = await apiClient.responseLimitPreview({ ...binding, role: row.slot.slot, window: Number(window || 0) });
+            const data = await apiClient.responseLimitPreview({ ...binding, role: row.slot.slot, ...modelWindowDraft(row, rows, localSlot) });
             if (!current()) return;
             if (!data.response_limit || !data.route) throw new Error('Max output tokens are not checked');
             // A read begun before a write of its route landed says the number before it: read again, adopting nothing.
             if (responseLanded.get(data.response_ceiling?.route_fp || data.response_limit.route_fp) >= begun) { again = true; return; }
             row.windowPreview = data;
-            node.querySelector('[data-model-context-note]').textContent = modelContextNote(data);
-            updateCatalogViews();  // the role line says this window
+            updateCatalogViews();  // both the role line and its Details say this window
             node.querySelector('[data-window-clear]').hidden = !data.window_ack;
             let evidence = data.response_limit;
             // The owner's saved number, apart from the effective maximum (smaller metadata may govern the send).
@@ -754,7 +734,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const hint = foreign ? 'Route changed. The number shown was typed for the previous route; edit it to apply it here. '
                 : moved ? 'Route changed. Check the new maximum before applying. '
                 : write && !exact ? 'Check this route before applying. ' : '';
-            const fact = `${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} Context window is separate.${provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;
+            const advice = provider === 'claudexor' ? 'Planning allowance only; the native engine controls its response.'
+                : 'Stay within the server’s output limit.' + (row.slot.slot === 'main' && provider !== 'local'
+                    ? ' Going above the automatic reply cap requires a known context window with room after input.' : '');
+            const fact = `${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} ${advice}`;
             responseSaved.set(field, { value: shown, fp, fact });
             note.textContent = hint + fact;
         } catch (error) {
@@ -770,17 +753,27 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         for (const row of rows) {
             const node = element.querySelector(`[data-model-role="${row.id}"]`);
             if (!node) continue;  // a role's page draws one row
-            if (responseHold) {
+            if (responseHold || row.responseEdit) {
                 row.windowIdentity = null;
                 const field = node.querySelector('[data-response-limit]');
                 if (field && row.responseEdit) field.value = row.responseEdit.value;
-            } else delete row.responseEdit;
+            }
             node.querySelector('[data-model-local]')?.addEventListener('change', (event) => {
+                const before = draftOptionSource(row);
                 tickLocal(rows.filter((entry) => entry.slot === row.slot), event.target.checked);
+                if (only && before !== (row.optionSource = currentOptionSource(row))) {
+                    // A lane toggle is not a choice of another network source or a reset of the stored window.
+                    row.bySource = { ...row.bySource, [before]: [row.account, row.context] };
+                    row.context = row.bySource[row.optionSource]?.[1]
+                        ?? (row.accountSource === row.savedAccountSource ? row.savedContext : 0);
+                    const field = node.querySelector('[data-model-role-context]');
+                    if (field) field.value = row.context || '';
+                }
                 changed(row.slot.slot); updateCatalogViews(); void refreshRow(row);
             });
             node.querySelector('[data-model-role-source]').addEventListener('change', (event) => {
                 const followers = following([row]); row.source = sourceFromChoice(event.target.value); row.model = ''; row.routeValue = ''; row.account = ''; row.context = 0;
+                if (only) Object.assign(row, { optionSource: currentOptionSource(row), accountSource: effectiveSource(row) });
                 followers(); changed(row.slot.slot, true); render();
                 host()?.querySelector(`[data-model-role="${row.id}"] [data-model-role-model]`)?.focus();
             });
@@ -801,18 +794,18 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             node.querySelector('[data-response-apply]')?.addEventListener('click', () => { void responseLimit(row, node, true); });
             const retry = node.querySelector('[data-model-role-retry]');
             retry?.addEventListener('click', () => { void readAgain(row, retry, node); });
-            // A typed maximum is a draft of the route it was typed for until Apply. In the whole list (setup) it is an edit
-            // of its role if the role has a route; under a blank Main it claims nothing, so Main still takes its first proposal.
+            // The maximum is separate from Save. A blank Main in Setup must still take its first proposal.
             node.querySelector('[data-response-limit]')?.addEventListener('input', (event) => {
                 if (event.target.disabled) return;
                 const route = routeOf(row);
                 const fp = row.responseIdentity === route ? responseSaved.get(event.target)?.fp : '';
                 row.responseEdit = { route, fp, visit: row.bindingRevision, value: event.target.value };
-                if (!only && responseModel(row)) changed(row.slot.slot);
+                if (only) onDrawn(); else if (responseModel(row)) changed(row.slot.slot);
             });
             const input = getDoc().getElementById(inputIdFor(row));
             input.addEventListener('input', (event) => {
                 const before = effectiveSource(row), followers = following([row]);  // the empty roles that use this one
+                const previousOptions = only ? draftOptionSource(row) : before;
                 const picked = routeCatalogPick(event, modelRoleValue(row), before, row.savedRouteValue);
                 if (picked === null) return;
                 row.anchor = picked ?? row.anchor ?? modelRoleValue(row);  // its route before the first edit, a pick or a route spelled in full
@@ -836,7 +829,13 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                     if (parsed.valid !== false && parsed.model) row.routeValue = row.anchor = route;
                 }
                 const size = node.querySelector('[data-model-role-context]');
-                if (moveRoleOptions(row, before, effectiveSource(row)) && size) size.value = row.context || '';
+                const nextOptions = only ? (row.optionSource = currentOptionSource(row)) : effectiveSource(row);
+                if (moveRoleOptions(row, previousOptions, nextOptions) && size) size.value = row.context || '';
+                if (only) {
+                    // Local may hide the pin, but it cannot make a different network source own it.
+                    if (previousOptions === nextOptions && row.accountSource !== effectiveSource(row)) row.account = '';
+                    row.accountSource = effectiveSource(row);
+                }
                 followers(); changed(row.slot.slot, true); updateCatalogViews();
                 for (const item of visibleRows()) void refreshRow(item);
             });
@@ -851,15 +850,16 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             node.querySelector('[data-model-role-processing]')?.addEventListener('change', async (event) => {
                 const picked = event.target.value;
                 if (picked && !tierOptions(row, only ? rowTiers(row) : null).some((option) => option.value === picked && !option.disabled)) {
-                    event.target.value = row.processing_preference;
+                    event.target.value = tierOf(row);
                     return;
                 }
                 // Main's Ultrafast asks first; a cancel leaves the draft, and its select, as they were.
                 if (picked === 'ultrafast' && row.slot.slot === 'main' && !(await confirmUltrafast(row))) {
-                    if (!destroyed) event.target.value = row.processing_preference;
+                    if (!destroyed) event.target.value = tierOf(row);
                     return;
                 }
-                row.processing_preference = picked; changed(row.slot.slot); updateCatalogViews();
+                // The owner's pick, Default too: no kept old tier fills this role any more.
+                Object.assign(row, { processing_preference: picked, tierChosen: true }); changed(row.slot.slot, false, true); updateCatalogViews();
             });
             for (const [selector, delta] of [['[data-model-up]', -1], ['[data-model-down]', 1]]) {
                 node.querySelector(selector)?.addEventListener('click', () => {
@@ -897,13 +897,16 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     }
 
     return {
-        // `keep`: a role's page holding typed fields keeps that role as typed; the rest follows the read (keys, Main, processing).
-        load(value, contract = {}, { keep = false } = {}) {
-            const kept = keep && only && loaded ? soleRow() : null;
+        // A role's page keeps the row it drew while typed (`keep`) or while it says what the read stores (then with the read's tier pick), so a read
+        // never takes the caret, a selection, an open Details or list from it (#3345); a Discard (`reset`) draws it anew, holding nothing typed since.
+        load(value, contract = {}, { keep = false, reset = false } = {}) {
+            const drawn = only && loaded && !reset ? soleRow() : null;
             validationAttempted = false;
             settings = { ...value }; offeredSlots = contract.modelSlots || offeredSlots;
+            // A kept old tier fills roles on the routes they get (retainedTierOf): the rows hold the map it fills after.
+            retained = settings._meta?.retained_tier?.tier ? settings._meta.retained_tier : null;
+            if (retained?.launch) settings[MODEL_PROCESSING_PREFERENCES_KEY] = retained.launch;
             slots = offeredSlots.filter((slot) => !slot.managed);
-            processingPreference = String(settings[PROCESSING_PREFERENCE_KEY] || ''); processingTouched = false;
             providerProfiles = contract.providerProfiles || providerProfiles;
             // A connection read anew under another revision: the transport limits held for it are not this one's.
             const revisionsBefore = loaded ? JSON.stringify(settingsRevisions) : null;
@@ -922,7 +925,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             mainChoice = Array.isArray(settings._meta?.main_connection_choice) ? settings._meta.main_connection_choice : [];
             apiProviders = configuredApiProviders(settings, providerProfiles);
             const previous = responseHold ? rows.filter(row => row.slot.slot !== 'fallback' || modelRoleValue(row)) : [];
-            rows = [];
+            rows = []; detachedFallback = null;
             for (const fresh of modelRoleRows(settings, slots)) {
                 const row = withId(fresh), index = previous.findIndex(old => old.slot.slot === row.slot.slot);
                 if (index >= 0) {
@@ -933,14 +936,24 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 }
                 rows.push(row);
             }
-            // A role's page past the saved fallbacks holds a new one, unsaved until its Save.
+            markChosenTiers(rows, retained);
             const fallback = only?.slot === 'fallback' && slots.find((slot) => slot.slot === 'fallback');
-            if (fallback && !soleRow()) rows.push(newRow(fallback));
-            const at = kept ? rows.indexOf(soleRow()) : -1;
-            if (at >= 0) rows[at] = Object.assign(kept, { slot: rows[at].slot, savedRouteValue: rows[at].savedRouteValue });
+            if (fallback && !soleRow()) {
+                if (keep && drawn) rows.push(detachedFallback = drawn);
+                else if (only.index === rows.filter(row => row.slot === fallback).length) rows.push(newRow(fallback));
+            }
+            const current = only && soleRow();
+            const sameResponse = drawn?.responseEdit && current && drawn.responseEdit.route === routeOf(current);
+            if (sameResponse && !keep) Object.assign(current, { responseEdit: drawn.responseEdit, bindingRevision: drawn.bindingRevision });
+            const kept = drawn && current && (keep || roleFormRoute(drawn) === roleFormRoute(current)) ? drawn : null;
+            if (kept) rows[rows.indexOf(current)] = Object.assign(kept, { slot: current.slot }, keep ? {} : { ...current, id: kept.id, anchor: undefined, tierChosen: current.tierChosen });
+            if (!keep && current) Object.assign(kept || current, { optionSource: currentOptionSource(kept || current),
+                accountSource: effectiveSource(kept || current), savedAccountSource: effectiveSource(kept || current), savedContext: current.context });
             loaded = true;
-            // A kept draft includes the browser's unfinished number, selection and open Details, not just row values.
-            if (at >= 0 && host()?.querySelector(`[data-model-role="${kept.id}"]`)) {
+            const node = kept && host()?.querySelector(`[data-model-role="${kept.id}"]`);
+            if (node) {
+                const field = node.querySelector('[data-model-role-context]');
+                if (!keep && field && field.value !== String(kept.context || '')) field.value = kept.context || '';
                 updateCatalogViews();
                 void refreshRow(kept);
             } else render();
@@ -1022,14 +1035,22 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             return true;
         },
         refreshResponseBindings: updateCatalogViews,
+        hasResponseDraft: () => Boolean(only && soleRow()?.responseEdit),
+        savedWindow({ accountSource, context }) {
+            if (only && soleRow()) Object.assign(soleRow(), { savedAccountSource: accountSource, savedContext: context });
+        },
+        retainedTier: () => retained && { tier: retained.tier, launch: retained.launch },  // the kept old tier shown, or null
         collect,
         validateAll,
-        /** The one role of `only` as its Save writes it, its refusals, the slot a deployment fixes, its `localLane` (localFallbackValue). */
+        /** The one role of `only` as its Save writes it, its refusals, the slot a deployment fixes, its `localLane` (localFallbackValue);
+         *  `processing` its own tier, `tier` the one it shows (a kept old tier fills it), `tierChosen` a pick, Default too. */
         entry() {
             const row = only && loaded ? soleRow() : null;
-            return row && { value: modelRoleValue(row), account: savedAccount(row),
-                context: Number(row.context || 0), processing: row.processing_preference, local: Boolean(row.local),
-                errors: rowErrors(row).map(({ message }) => message), slot: row.slot, localLane: Boolean(localFallbackValue(row, rows)),
+            if (!row) return null;
+            const optionSource = draftOptionSource(row);
+            return { value: modelRoleValue(row), account: savedAccount(row), accountSource: row.accountSource, tier: tierOf(row), tierChosen: Boolean(row.tierChosen),
+                context: Number(row.context || 0), processing: row.processing_preference, local: Boolean(row.local), optionSource,
+                errors: rowErrors(row).map(({ message }) => message), slot: row.slot, localLane: Boolean(localFallbackValue(row, rows, connections)),
                 // the revision of the key its route sends to, as this page shows it ('' none, null not named)
                 revision: sourceRevision(row), tierBinding: row.processing_preference === 'ultrafast' ? rowBinding(row) : '' };
         },
@@ -1062,539 +1083,3 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         },
     };
 }
-
-/* ---- Settings › Models (docs/DESIGN.md "Settings") ----------------------------------------------------------------
-   The list (`models`): the Main model, the fallbacks in their order, a line per other role with the route it uses
-   now, then the rows around them and the fold. A role's page (`models/role/<slot>`, `models/role/fallback/<n>`): its
-   form with its own Save. The words of a role are its hand-written row (settings_rows.js). A Save changes the role's
-   own keys on a fresh read: the checker's keys (consciousness_api.js SAFETY_MODEL_KEYS) go through the owner's checker
-   transaction and the rest through the generic save, each with the tokens of that read. */
-
-const ROLE_ORDER = ['light', 'vision', 'consciousness', 'safety'];
-const IMAGES = rowById('OUROBOROS_IMAGE_INPUT_MODE');
-// A key's value as one text: what is sent, and what a read is compared with when an answer never came.
-const canon = (key, value) => JSON.stringify(key.startsWith('USE_LOCAL_') || key === LOCAL_FALLBACK_ONLY_KEY ? truthy(value) : MAP_KEYS.includes(key) ? modelRoleMap(value) : String(value ?? ''));
-CODECS.modelKeys = {
-    read: (settings, row) => (settings ? row.keys.map((key) => canon(key, settings[key])) : undefined),
-    body: (value, row) => Object.fromEntries(row.keys.map((key, i) => [key, JSON.parse(value[i])])),
-};
-const landed = (outcome) => outcome.state === 'saved' || outcome.state === 'saved_then_failed';
-
-/** Write the keys of `body` that differ from the read `fresh`: the checker's first, then the rest. Answers the
- *  Outcome of the last write; `partly` marks a second write that did not land after the first did. `unless` names
- *  keys that are not written and must still be as `fresh` read them (their tokens go as conditions of each write,
- *  ARCHITECTURE §7: a condition is checked per key under the lock): changed meanwhile, the write is refused. `held`
- *  are conditions the page took when it showed the choice (the connection a route was confirmed on), sent as shown. */
-export async function writeModelKeys(id, body, fresh, { ask, unless = [], held = {} } = {}) {
-    const changed = Object.keys(body).filter((key) => canon(key, body[key]) !== canon(key, fresh[key]));
-    const parts = [['checker', changed.filter((key) => SAFETY_MODEL_KEYS.includes(key))], ['generic', changed.filter((key) => !SAFETY_MODEL_KEYS.includes(key))]];
-    let last = null;
-    for (const [writer, keys] of parts) {
-        if (!keys.length) continue;
-        const tokens = Object.fromEntries([...keys, ...unless.filter((key) => !changed.includes(key))]
-            .map((key) => [key, fresh._meta?.tokens?.[key]]).filter(([, token]) => token).concat(Object.entries(held)));
-        const outcome = await commitSetting({ id: `${id}#${writer}`, keys, writer, codec: 'modelKeys', control: { kind: 'custom' } },
-            keys.map((key) => canon(key, body[key])), { ifUnchanged: Object.keys(tokens).length ? tokens : '', ask });
-        if (!landed(outcome)) return last ? { ...outcome, partly: true } : outcome;
-        last = outcome;
-    }
-    return last || { state: 'unchanged', effect: 'now', withheld: '', message: '', code: '' };
-}
-
-// What a Save says (PINS section 5, an editor's line): when it applies, a refusal, another device's change.
-function saveWords(outcome, saved = 'Saved') {
-    if (outcome.state === 'unchanged') return { text: 'Nothing to save.', tone: 'muted' };
-    const line = outcomeLine({ id: 'models', keys: [], control: { kind: 'custom' } }, { ...outcome, old: undefined, withheld: 'structure' });
-    const words = line ? { text: line.note ? `${line.text}. ${line.note}` : line.text, tone: line.tone, details: line.details } : { text: 'Saved', tone: 'ok' };
-    if (outcome.partly) return { ...words, text: `Partly saved. ${words.text}`, tone: 'danger' };
-    return landed(outcome) && saved !== 'Saved' ? { ...words, text: words.text.replace(/^Saved/, saved) } : words;
-}
-
-const slotsOf = (settings) => (Array.isArray(settings?._meta?.setup_contract?.modelSlots) ? settings._meta.setup_contract.modelSlots : []);
-const wordsOf = (id) => HAND_WRITTEN.find((row) => row.id === id) || { id, keys: [], name: id, meta: '' };
-
-const CONTEXT_WORDS = { nano: 'Nano', low: 'Low', max: 'Max' };
-const SEARCH_SOURCES = [['auto', 'Auto'], ['openai', 'OpenAI'], ['openrouter', 'OpenRouter'], ['anthropic', 'Anthropic'],
-    ['ddgs', 'DuckDuckGo'], ['deepseek', 'DeepSeek']];
-
-function mountModels(container, { path, ctx }) {
-    const custom = (row) => `<button type="button" class="btn btn-default btn-sm" id="btn-refresh-model-catalog" data-models-action>${escapeHtml(row.control.label)}</button>`;
-    const doors = [...ROLE_ORDER, 'websearch'].map((slot) => ({ ...wordsOf(`models:${slot}`), control: { kind: 'door', to: `models/role/${slot}` } }));
-    const door = (row) => settingsRow(row).replace('data-setting-door', `data-setting-door data-entry-id="${row.id.split(':')[1]}"`);
-    // How images reach a model stands right under the model that describes them: two rows, one writer each.
-    const roles = doors.map((row) => door(row) + (row.id === 'models:vision' ? settingsRow(IMAGES) : '')).join('');
-    const plain = rowsOf('models', { fold: false }).filter((row) => row !== IMAGES).map((row) => settingsRow(row, { custom })).join('');
-    // The catalogue a model sheet already holds: its descriptors brand the routes they name, and no read of its
-    // own starts for a mark (the home's Models door reads the same held list, settings_home.js).
-    const heldSources = () => {
-        const sources = modelCatalog.catalog()?.model_sources;
-        return Array.isArray(sources) ? sources : [];
-    };
-    // A subscription's name is an authored label (a product's or the owner's); the words around it are chrome.
-    // Two elements, never one text beside a child: a translation may rewrite the words, never the name.
-    // With `live`, the authored span carries the escaped source id and `paintCatalogMeta` fills its text so the
-    // surrounding row markup stays descriptor-independent.
-    const sourceWordsHtml = (words, { live = false } = {}) => (words.label
-        ? `<span data-i18n-authored${live && words.mark ? ` data-source-id="${escapeHtml(words.mark)}"` : ''}>${live && words.mark ? '' : escapeHtml(words.label)}</span><span>${escapeHtml(words.source.slice(words.label.length))}</span>`
-        : escapeHtml(words.source));
-    container.innerHTML = `<section class="ui-card settings-card" data-setting-row="models:main">
-            <h3 class="settings-card-title">${escapeHtml(wordsOf('models:main').name)}</h3>
-            <p class="settings-card-lead">${escapeHtml(wordsOf('models:main').meta)}</p>
-            <div class="settings-rows models-main" data-entry-id="main"></div>
-            <p class="settings-card-note">${escapeHtml(MAIN_FOLLOW_NOTE)}</p>
-        </section>
-        <section class="ui-card settings-card" data-setting-row="models:fallbacks">
-            <div class="settings-card-head"><h3 class="settings-card-title">Fallback models</h3>
-                <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
-                <div class="ui-section-actions"><button type="button" class="btn btn-default btn-sm" data-fallback-add>Add fallback</button></div></div>
-            <p class="settings-card-lead">${escapeHtml(wordsOf('models:fallbacks').meta)}</p>
-            <div class="settings-rows" data-models-fallbacks></div>
-        </section>
-        <section class="ui-card settings-card"><h3 class="settings-card-title">Other roles</h3>
-            <p class="settings-card-lead">Each uses Main until you give it a model of its own.</p>
-            <div class="settings-rows">${roles}</div></section>
-        <section class="ui-card settings-card"><div class="settings-rows">${plain}</div></section>
-        <section class="ui-card settings-card"><details class="ui-disclosure" data-settings-fold>
-            <summary>More: processing, prompt cache, requests at once</summary>
-            <div class="settings-rows" data-models-fold></div></details></section>`;
-    // The catalogue's own result (settings_catalog.js writes it by this id) stands under its row's words and door, as
-    // every row's result does (settings.css "A row's result").
-    container.querySelector('[data-setting-row="models:catalogue"]')
-        ?.appendChild(Object.assign(container.ownerDocument.createElement('span'), { id: 'settings-model-catalog-status', className: 'ui-result settings-row-result' }));
-    const bound = bindSettingRows(container, { rows: doors, ask: ctx.ask, custom, openDoor: (row) => ctx.openSettings(row.control.to) });
-    const foldHost = container.querySelector('[data-models-fold]');
-    const entryResult = container.querySelector('[data-entry-result]');
-    let fold = null;
-    let shown = '', drawnFallbacks = '';   // the fallbacks as drawn: a press acts on these, never on a list that changed meanwhile
-    let mainPainted = null;                // Main's route as last drawn: { value, account, local, note }
-    let mainMetaShown = null;              // the meta line last given to the DOM (a late descriptor compares against it)
-    // A row's value at its end, before its chevron: made once, then only its words change.
-    const say = (id, text, follows = false) => {
-        const node = container.querySelector(`[data-setting-row="${id}"]`);
-        let span = node?.querySelector('[data-row-value]');
-        if (node && !span) {
-            span = Object.assign(container.ownerDocument.createElement('span'), { className: 'settings-row-value' });
-            span.setAttribute('data-row-value', '');
-            const box = node.querySelector('.ui-row-actions');
-            box.insertBefore(span, box.firstChild);
-        }
-        if (span && span.textContent !== text) span.textContent = text;
-        if (span && follows) span.setAttribute('data-follows', ''); else span?.removeAttribute('data-follows');
-    };
-    // A role whose key cannot send says so in its line, in place of its description, until it can again: the door's
-    // own words, so the row painter paints them; the tone is the line's mark.
-    const plainMeta = new Map(doors.map((row) => [row.id, row.meta]));
-    const warn = (id, text) => {
-        const door = doors.find((row) => row.id === id);
-        if (door) door.meta = text || plainMeta.get(id);
-        const meta = container.querySelector(`[data-setting-row="${id}"]`)?.querySelector('[data-setting-meta]');
-        if (text) meta?.setAttribute('data-tone', 'warn'); else meta?.removeAttribute('data-tone');
-    };
-    // Main's two catalogue-decided slots and each fallback's authored source name: only these change when a descriptor
-    // arrives late; an unchanged result writes nothing (and no row or focused button is redrawn for it).
-    const mainMetaHtml = (value, account, local, note, sources = heldSources()) => {
-        if (note) return `<span>${escapeHtml(note)}</span>`;
-        const words = routeWords(value, { account, local, modelSources: sources });
-        return `${routeMark(value, { local, modelSources: sources })}<span>${sourceWordsHtml(words)}</span>`;
-    };
-    function paintCatalogMeta() {
-        const sources = heldSources();
-        if (mainPainted) {
-            const meta = container.querySelector('.models-main-meta');
-            const html = meta ? mainMetaHtml(mainPainted.value, mainPainted.account, mainPainted.local, mainPainted.note, sources) : null;
-            if (meta && html !== mainMetaShown) meta.innerHTML = mainMetaShown = html;
-        }
-        container.querySelector('[data-models-fallbacks]')?.querySelectorAll('[data-source-id]').forEach((node) => {
-            const label = sourcePresentation(node.dataset.sourceId, sources).label;
-            if (node.textContent !== label) node.textContent = label;
-        });
-    }
-    const paint = (settings) => {
-        const slots = Object.fromEntries(slotsOf(settings).map((slot) => [slot.slot, slot]));
-        const accounts = modelRoleMap(settings[MODEL_ACCOUNTS_KEY]);
-        const local = (slot) => (Boolean(slots[slot]?.settingsToggleId) && truthy(settings[`USE_LOCAL_${slot.toUpperCase()}`]))
-            || usesLocalSuffix(slot, settings[slots[slot]?.settingKey]);
-        const engines = engineConnectionRows(settings.OUROBOROS_ENGINE_CONNECTIONS);
-        const route = (slot, follows) => routeWords(settings[slots[slot]?.settingKey], { follows, account: accounts[slot],
-            local: local(slot), modelSources: heldSources(), engines });
-        const profiles = settings._meta?.setup_contract?.providerProfiles || {};
-        const keyWords = (value, onLocal) => {
-            const problem = onLocal ? '' : routeKeyProblem(value, settings, profiles);
-            return problem ? keyProblemLine(problem, apiProviderLabel(parseModelSource(value).source, profiles, apiConnections(settings, profiles))) : '';
-        };
-        const mainValue = String(settings[slots.main?.settingKey] || '');
-        const mainLocal = local('main');
-        // Several keys of Main's provider and no built-in one: Main waits for the owner's choice (#2969), said here too.
-        const choice = !mainLocal && Array.isArray(settings._meta?.main_connection_choice) ? settings._meta.main_connection_choice : [];
-        const labels = choice.length > 1 ? choice.map((id) => apiConnections(settings, profiles).find((entry) => entry.id === id)?.label || id) : [];
-        const main = route('main');
-        // An empty Safety Supervisor names what it checks with now: Light's model, else Main's, with the account and
-        // tier the runtime takes for it along the same chain (Safety → Light → Main).
-        const safetyWords = () => {
-            const valueOf = (slot) => String(settings[slots[slot]?.settingKey] ?? '').trim();
-            if (valueOf('safety')) return route('safety');
-            const chain = ['safety', 'light', 'main'];
-            const at = chain.findIndex((slot) => slot === 'main' || valueOf(slot));
-            const entries = chain.map((slot) => ({ slot, set: Boolean(valueOf(slot)) }));
-            const option = (key) => String(safetyChain(entries, (entry) => modelRoleMap(settings[key])[entry.slot]) || '');
-            // Light's route, its box included; an empty Light's box over a cloud Main puts Main's model on the local model.
-            const targetValue = valueOf(chain[at]);
-            const onLocal = local('light') || (at !== 1 && mainLocal);
-            const words = routeWords(targetValue, { local: onLocal, modelSources: heldSources(), engines });
-            const [account, tier] = [option(MODEL_ACCOUNTS_KEY), option(MODEL_PROCESSING_PREFERENCES_KEY)];
-            return { follows: true, name: [words.name, account && !onLocal && isSubscriptionSource(parseModelSource(targetValue).source)
-                ? `account ${account}` : '', tierNamed(tier) ? tierWord(tier) : '', at === 1 ? 'as Light' : 'as Main, via Light'].filter(Boolean).join(' · ') };
-        };
-        const mainNote = labels.length ? `Choose the key it uses: ${labels.slice(0, -1).join(', ')} or ${labels.at(-1)}.`
-            : keyWords(mainValue, local('main'));
-        mainPainted = { value: mainValue, account: accounts.main || '', local: local('main'), note: mainNote };
-        mainMetaShown = mainMetaHtml(mainPainted.value, mainPainted.account, mainPainted.local, mainPainted.note);
-        // The answer is one row: the model, under it the source with its own mark (or what is wrong with its key), and
-        // the chevron of a row that opens a level. The role's name is the object's title above.
-        container.querySelector('.models-main').innerHTML = `<button type="button" class="ui-row settings-row models-main-row" data-kind="door" data-entry-open${mainNote || main.source ? '' : ' data-no-meta'}>
-            <span class="ui-row-title models-main-name">${escapeHtml(main.follows || labels.length ? 'Not chosen yet' : main.name)}</span>
-            <span class="ui-row-meta models-main-meta"${mainNote ? ' data-tone="warn"' : ''}>${mainMetaShown}</span>
-            <span class="ui-row-actions">${doorSign('models/role/main')}</span></button>`;
-        const list = fallbackEntries(settings);
-        shown = list.map((entry) => entry.value).join(',');
-        const localFallback = truthy(settings.USE_LOCAL_FALLBACK);
-        const fallbackHtml = list.map((entry, index) => {
-            const note = keyWords(entry.value, localFallback);
-            const words = routeWords(entry.value, { account: entry.account, local: localFallback, modelSources: heldSources(), engines });
-            // A lone fallback has no order to change: its head keeps its chevron and Remove (owner decision, 27.11.2026).
-            const order = list.length > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-fallback-move="-1" aria-label="Move fallback ${index + 1} up" ${index ? '' : 'disabled'}>${SHELL_ICONS.orderUp}</button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-fallback-move="1" aria-label="Move fallback ${index + 1} down" ${index < list.length - 1 ? '' : 'disabled'}>${SHELL_ICONS.orderDown}</button>` : '';
-            return `<div class="ui-row settings-head" data-entry-id="fallback/${index + 1}" data-actions>
-                <span class="settings-head-glyph settings-head-order" aria-hidden="true">${index + 1}</span>
-                <button type="button" class="settings-head-open ui-hit-area" data-entry-open><span class="ui-row-title">${escapeHtml(words.name)}</span><span class="ui-row-meta"${note ? ' data-tone="warn"' : ''}>${note ? escapeHtml(note) : sourceWordsHtml(words, { live: true })}</span></button>
-                <div class="ui-row-actions">${order}<button type="button" class="btn btn-danger btn-sm" data-fallback-remove>Remove</button>${doorSign()}</div></div>`;
-        }).join('') || '<p class="settings-card-lead">No fallback yet.</p>';
-        if (fallbackHtml !== drawnFallbacks) container.querySelector('[data-models-fallbacks]').innerHTML = drawnFallbacks = fallbackHtml;
-        paintCatalogMeta();
-        for (const slot of ROLE_ORDER) {
-            const words = slot === 'safety' ? safetyWords() : route(slot, 'Main');
-            say(`models:${slot}`, words.name, words.follows);
-            warn(`models:${slot}`, keyWords(settings[slots[slot]?.settingKey], local(slot)));
-        }
-        say('models:websearch', Object.fromEntries(SEARCH_SOURCES)[settings.OUROBOROS_WEBSEARCH_BACKEND || 'auto'] || String(settings.OUROBOROS_WEBSEARCH_BACKEND));
-        say('models:context', CONTEXT_WORDS[String(settings.OUROBOROS_CONTEXT_MODE || '').toLowerCase()] || String(settings.OUROBOROS_CONTEXT_MODE || ''));
-        // The fold's rows are drawn once their values are read.
-        if (!fold) {
-            const rows = rowsOf('models', { fold: true });
-            foldHost.innerHTML = rows.map((row) => settingsRow(row)).join('');
-            fold = bindSettingRows(foldHost, { rows, ask: ctx.ask });
-        }
-        fold.paint();
-        bound.paint();
-    };
-    const read = async () => { try { paint(await ctx.readSettings()); } catch { /* the page keeps what it shows */ } };
-    // The fallbacks as one write: `change` answers the next list from the fresh one, or null to leave it.
-    const writeFallbacks = async (button, change, saved) => {
-        setResult(entryResult, {});
-        setButtonBusy(button, true);
-        let outcome = { state: 'changed_elsewhere', effect: 'now', withheld: '', message: '', code: '' };
-        try {
-            const fresh = await ctx.readSettings();
-            const list = fallbackEntries(fresh);
-            if (list.map((entry) => entry.value).join(',') === shown) outcome = await writeModelKeys('models:fallbacks', fallbackBody(fresh, change(list)), fresh, { ask: ctx.ask });
-        } catch (error) { outcome = { state: 'refused', effect: 'now', withheld: '', message: error?.message || String(error), code: '' }; }
-        await read();
-        setButtonBusy(button, false);
-        setResult(entryResult, saveWords(outcome, saved));
-    };
-    const onClick = async (event) => {
-        const hit = (selector) => event.target.closest?.(selector);
-        if (hit('[data-models-action]')) { void refreshModelCatalog({ button: hit('[data-models-action]') }); return; }
-        if (hit('[data-fallback-add]')) { ctx.openSettings(`models/role/fallback/${(shown ? shown.split(',').length : 0) + 1}`); return; }
-        const head = hit('[data-entry-id]');
-        const index = head?.dataset.entryId.startsWith('fallback/') ? Number(head.dataset.entryId.split('/')[1]) - 1 : -1;
-        const move = hit('[data-fallback-move]');
-        if (move) {
-            const to = index + Number(move.dataset.fallbackMove);
-            await writeFallbacks(move, (list) => { [list[index], list[to]] = [list[to], list[index]]; return list; }, 'Order saved');
-            container.querySelector(`[data-entry-id="fallback/${to + 1}"] [data-fallback-move="${move.dataset.fallbackMove}"]:not([disabled])`)?.focus?.();
-        } else if (hit('[data-fallback-remove]')) {
-            const name = `fallback ${index + 1}, ${head.querySelector('.ui-row-title')?.textContent || ''}`;
-            if (!(await CONFIRMS.removeEntry({ name }, null, null, ctx.ask))) return;
-            await writeFallbacks(hit('[data-fallback-remove]'), (list) => list.filter((_, i) => i !== index), 'Removed');
-            (container.querySelector(`[data-entry-id="fallback/${index + 1}"] [data-entry-open]`)
-                || [...container.querySelectorAll('[data-entry-id^="fallback/"] [data-entry-open]')].at(-1)
-                || container.querySelector('[data-fallback-add]'))?.focus?.();
-        } else if (head && !hit('[data-setting-door]')) ctx.openSettings(`models/role/${head.dataset.entryId}`);
-    };
-    container.addEventListener('click', onClick);
-    const onShown = (event) => { if (event.detail?.path === path) void read(); };
-    const onSaved = (event) => { if (event.detail?.source === 'settings-row') void read(); };
-    globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
-    globalThis.window?.addEventListener('ouro:settings-updated', onSaved);
-    // A descriptor adopted after the rows were drawn (a model sheet's read, Read again) brands the Main and
-    // fallback routes it names in place: only those meta slots change, keeping buttons and focus intact, and the
-    // routes drawn from the same settings stay the ones compared, so settings changes still arrive through `read`.
-    const offCatalog = watchModelCatalog(paintCatalogMeta);
-    void read();
-    return { unmount() {
-        container.removeEventListener('click', onClick);
-        globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
-        globalThis.window?.removeEventListener('ouro:settings-updated', onSaved);
-        offCatalog();
-        bound.dispose(); fold?.dispose();
-    } };
-}
-
-// Where a settings document has a role bound: each field of the role's form (`entry()`) beside the key that stores
-// it, and that key's stored value for the role.
-const ROUTE_FIELDS = [['value', (slot) => slot.settingKey], ['local', (slot) => `USE_LOCAL_${slot.slot.toUpperCase()}`], ['account', () => MODEL_ACCOUNTS_KEY]];
-const boundRoute = (settings, slot) => ({ value: String(settings[slot.settingKey] ?? ''),
-    local: truthy(settings[`USE_LOCAL_${slot.slot.toUpperCase()}`]), account: String(modelRoleMap(settings[MODEL_ACCOUNTS_KEY])[slot.slot] || '') });
-
-const SAVE_ROW = `<div class="ui-action-row"><button type="button" class="btn btn-save" data-editor-save>Save</button>
-    <button type="button" class="btn btn-default" data-editor-discard hidden>Discard changes</button>
-    <span class="ui-result" data-editor-result role="status" aria-live="polite"></span></div>`;
-let hosts = 0;
-
-/** A role's page: the shared editor drawing that one role, read when the page is shown and whenever it is shown again
- *  without unsaved text; its Save writes the role's keys on a fresh read. */
-function mountRole(container, { path, ctx }, slot, index) {
-    const hostId = `settings-model-role-${++hosts}`;
-    container.innerHTML = `<p class="settings-page-lead">${escapeHtml(wordsOf(`models:${slot === 'fallback' ? 'fallbacks' : slot}`).meta)}</p>
-        <section class="ui-card settings-card models-role">${modelRolesHost(hostId)}</section>`;
-    let dirty = false;
-    let readFallbacks = '';
-    const editor = createModelRolesEditor({ hostId, supportsScopes: doc => doc._meta?.setup_contract?.scopedModelCatalogs === true, readApiCatalog: fetchJson, mainNote: true, only: { slot, index, actions: SAVE_ROW },
-        // The page's own confirming seam (the shared dialog), as its other questions use.
-        askUltrafast: (facts) => confirmMainUltrafast({ ...facts, dialog: ctx.ask ? (question) => ctx.ask(question) : undefined }),
-        onChange: () => { dirty = true; container.querySelector('[data-editor-discard]')?.removeAttribute('hidden'); setResult(container.querySelector('[data-editor-result]'), {}); } });
-    const say = (words) => setResult(container.querySelector('[data-editor-result]'), words);
-    // A typed form keeps its fields while the page around them follows the read (a key added in Accounts, a new Main);
-    // the fallback list a Save checks stays the one the typing began from. Nothing is drawn while the owner is in it.
-    const typing = () => dirty && container.contains(globalThis.document?.activeElement);
-    let asRead = null;  // the role as read when the typing began: a Save writes only what the owner changed from it
-    let readRoute = null;  // and where that read had the role bound (`boundRoute`)
-    let engineReads = 0;  // what the saved remote engines serve, read by this page itself; only the newest answer counts
-    const readEngines = (settings) => {
-        const mine = ++engineReads;
-        void readRemoteEngines({ settings }).then((list) => { if (mine === engineReads) editor.adoptRemoteEngines(list); });
-    };
-    const read = async () => {
-        if (typing()) return;
-        let settings;
-        try { settings = await ctx.readSettings(); } catch { return; }
-        readEngines(settings);
-        if (typing()) return;
-        if (!dirty) readFallbacks = fallbackEntries(settings).map((entry) => entry.value).join(',');
-        editor.load(settings, { ...settings._meta?.setup_contract, modelSlots: slotsOf(settings).map((each) => ({ ...each, inputId: each.settingsInputId })) }, { keep: dirty });
-        if (dirty) container.querySelector('[data-editor-discard]')?.removeAttribute('hidden');  // drawn again, still unsaved
-        else { asRead = editor.entry(); readRoute = asRead && boundRoute(settings, asRead.slot); }
-    };
-    const save = async (button) => {
-        editor.noteSaveAttempt();
-        const entry = editor.entry();
-        if (!entry || !asRead || entry.errors.length) { say({ text: entry?.errors[0] || 'This role is not shown yet.', tone: 'danger' }); return; }
-        // Main's Ultrafast is asked for the route it is saved with: once at its choice, and here only when the model
-        // or the account changed since; one stored and left as read never asks.
-        setButtonBusy(button, true);
-        let outcome = { state: 'changed_elsewhere', effect: 'now', withheld: '', message: '', code: '' };
-        let moved = '';  // why the save was not sent: Main moved under this page (its words)
-        try {
-            if (editor.ultrafastUnasked(asRead)) {
-                const carry = asRead.processing === 'ultrafast';
-                if (carry || editor.ultrafastOffered()) {
-                    if (!(await editor.confirmUltrafast(carry))) {
-                        setButtonBusy(button, false);
-                        say({ text: 'Not saved: Ultrafast was not confirmed.', tone: 'muted' });
-                        return;
-                    }
-                } else {
-                    setButtonBusy(button, false);
-                    say({ text: `Not saved: Ultrafast is not offered for this model here. ${editor.ultrafastWords()} Choose another tier for Main, or Default.`.replace(/\s+/g, ' '), tone: 'warn' });
-                    return;
-                }
-            }
-            const fresh = await ctx.readSettings();
-            // A key the typing left as it was read keeps what is stored now: a Main chosen in the composer meanwhile stays. The Local box is read as stored: a lone new fallback shows none.
-            const mine = roleBody(fresh, entry, index, readFallbacks);
-            const before = mine && asRead ? roleBody(fresh, { ...asRead, local: readRoute.local }, index, readFallbacks) : null;
-            const body = mine && Object.fromEntries(Object.entries(mine).filter(([key, value]) => !before || canon(key, value) !== canon(key, before[key])));
-            // Main's model, Local switch, account and tier are one binding: a save that writes any of them stands on all
-            // of them as this page showed them (its read), and on their tokens under the lock (fresh read), so a tier
-            // or model chosen elsewhere meanwhile is never carried along unasked. Ultrafast binds its connection too.
-            const routeKeys = ROUTE_FIELDS.map(([, keyOf]) => keyOf(entry.slot));
-            const binds = Boolean(body) && slot === 'main' && [...routeKeys, MODEL_PROCESSING_PREFERENCES_KEY].some((key) => key in body);
-            const ultrafast = entry.processing === 'ultrafast';
-            const unless = binds ? [...routeKeys, MODEL_PROCESSING_PREFERENCES_KEY] : [];
-            // The key the Ultrafast was shown and confirmed on: its revision as this page showed it, never the fresh
-            // read's, so a key, base or surface changed since is refused here or under the lock (CONNECTION_CONDITION).
-            const shownSource = binds && ultrafast ? entry.revision : '';
-            if (binds) {
-                const now = boundRoute(fresh, entry.slot);
-                const currentTier = modelRoleMap(fresh[MODEL_PROCESSING_PREFERENCES_KEY]).main || '';
-                const draft = editor.entry();
-                if (currentTier !== asRead.processing && currentTier !== entry.processing) {
-                    moved = `Not saved. Main's processing is ${tierWord(currentTier)} now, set on another device. Check it, then save again.`;
-                } else if (!draft || ROUTE_FIELDS.some(([field]) => draft[field] !== entry[field]
-                        || (now[field] !== readRoute[field] && now[field] !== entry[field]))) {
-                    moved = 'Not saved. Main changed on another device. Check the current model and account, then save again.';
-                } else if (ultrafast && (draft.processing !== entry.processing || draft.tierBinding !== entry.tierBinding || editor.ultrafastUnasked(asRead))) {
-                    moved = 'Not saved. Main changed after confirmation. Check the current model and account, then choose its tier again.';
-                } else if (shownSource === null) {
-                    moved = 'Not saved. The key this model goes through could not be verified. Reopen the page, then save again.';
-                } else if (shownSource && revisionIn(fresh, { model: entry.value, use_local: false }) !== shownSource) {
-                    moved = 'Not saved. The key this model goes through changed on another device. Its tiers are read again: check them, then save again.';
-                }
-                // A field edited here can already equal the fresh GET. It then drops out of the POST body,
-                // but its token must still protect the binding, along with the tokens of the fields we write.
-                if (!moved && !unless.every((key) => fresh._meta?.tokens?.[key])) {
-                    throw new Error('Could not verify Main’s settings. Reopen the page before saving.');
-                }
-            }
-            if (body && !moved) {
-                outcome = await writeModelKeys(`models:${slot}`, body, fresh, { ask: ctx.ask, unless: entry.localLane ? [entry.slot.settingKey] : unless,
-                    held: { ...(shownSource ? { [CONNECTION_CONDITION]: shownSource } : {}),
-                        ...(binds && ultrafast ? { ultrafast: entry.tierBinding } : {}) } });
-                if (binds && ultrafast && entry.account && outcome.state === 'changed_elsewhere') {
-                    editor.invalidateAccountCatalog(entry);
-                    await refreshModelCatalog();  // refreshes the general evidence and tells the role to reread its scope
-                }
-            }
-        } catch (error) { outcome = { state: 'refused', effect: 'now', withheld: '', message: error?.message || String(error), code: '' }; }
-        if (landed(outcome) || outcome.state === 'changed_elsewhere' || outcome.state === 'unchanged') { dirty = false; await read(); }
-        setButtonBusy(button, false);
-        const words = moved ? { text: moved, tone: 'warn' } : saveWords(outcome);
-        say(words);
-    };
-    const onClick = (event) => {
-        const hit = (selector) => event.target.closest?.(selector);
-        if (hit('[data-editor-save]')) void save(hit('[data-editor-save]'));
-        else if (hit('[data-editor-discard]')) { dirty = false; void read(); }
-    };
-    const accountCatalog = watchAccountModelCatalog(({ firstConfirmation }) =>
-        editor.refreshCatalogs({ subscriptionsOnly: true, joinPending: firstConfirmation }));
-    let reading = null, shownOnce = false;
-    // The shell announces the first opening as it mounts. Join that read; on return or reconnect
-    // read settings again even if a catalog from the previous showing is still answering.
-    const catchUp = (force = false) => (reading ||= read().then(() => {
-        accountCatalog.arm();
-        void editor.refreshCatalogs({ force });
-    }).finally(() => { reading = null; }));
-    const onShown = (event) => {
-        if (event.detail?.path !== path) return;
-        void catchUp(shownOnce);
-        shownOnce = true;
-    };
-    container.addEventListener('click', onClick);
-    globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
-    editor.mount();
-    void catchUp();
-    return { unsaved: () => dirty, unmount() {
-        container.removeEventListener('click', onClick);
-        globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
-        accountCatalog.dispose();
-        editor.destroy();
-    } };
-}
-
-/** Web search's page: its source and model with their own Save, and the sources a search would try, in order. */
-function mountWebSearch(container, { path, ctx }) {
-    container.innerHTML = `<p class="settings-page-lead">${escapeHtml(wordsOf('models:websearch').meta)}</p>
-        <section class="ui-card settings-card models-role"><div class="models-form">
-            <label class="ui-field"><span>Source</span><select id="s-websearch-source" class="ui-control">${SEARCH_SOURCES.map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select></label>
-            <label class="ui-field"><span>Model</span><input id="s-websearch-model" class="ui-control" type="text" placeholder="Recommended for each source" autocomplete="off" spellcheck="false">
-                <span class="ui-field-help">Only the built-in web search uses it. Empty follows the model Ouroboros recommends for each source.</span></label>
-            <label class="ui-field" hidden><span>Key</span><select id="s-websearch-key" class="ui-control" hidden></select>
-                <span class="ui-field-help">DeepSeek search takes no model: choose the key it uses.</span></label></div>
-            <div class="ui-field-help" data-websearch-preview role="status"></div>
-            ${SAVE_ROW}</section>`;
-    const [source, model, preview] = ['#s-websearch-source', '#s-websearch-model', '[data-websearch-preview]'].map((selector) => container.querySelector(selector));
-    // DeepSeek takes no model: under it the Key field, with its own help, stands in for Model (owner decision, 11 Nov 2026).
-    const key = container.querySelector('#s-websearch-key');
-    let searchKeys = {};  // the DeepSeek keys of Accounts the Key select offers
-    let dirty = false;
-    let previews = 0;
-    const save = container.querySelector('[data-editor-save]');
-    const discard = container.querySelector('[data-editor-discard]');
-    const formControls = [source, model, key, save, discard].filter(Boolean);
-    const paintReadState = (settings = null) => {
-        const unread = settings ? '' : settingsReadMessage();
-        formControls.forEach((control) => { control.disabled = Boolean(unread); });
-        if (unread && !dirty) preview.textContent = unread;
-    };
-    // An edited native Anthropic id takes the routed spelling, so dispatch recognizes the new intent.
-    const selection = () => {
-        const text = model.value.trim();
-        return { backend: source.value, model: dirty && source.value === 'anthropic' && text && !text.includes('::') && !text.startsWith('anthropic/') ? `anthropic::${text}` : text };
-    };
-    const showPreview = async () => {
-        const mine = ++previews;
-        try {
-            const data = await apiClient.webSearchPreview(dirty ? selection() : {});
-            if (mine !== previews) return;
-            const { main, details } = webSearchPreviewWords(data, (id) => Object.fromEntries(SEARCH_SOURCES)[id] || id);
-            preview.innerHTML = `${escapeHtml(main)}${details ? ` <details class="ui-disclosure"><summary>Details</summary>${escapeHtml(details)}</details>` : ''}`;
-        } catch { if (mine === previews) preview.textContent = 'Search routes could not be checked. Your choices are kept.'; }
-    };
-    let asRead = null;  // the choice as read when the typing began (null before a read): a Save writes only what changed
-    const adopt = (settings) => {
-        if (!settings) { source.value = ''; paintReadState(); return; }
-        // A typed choice stays, one begun while this read was pending too; the routes it would take and the keys of
-        // Accounts (where the Key select's pointer leads) are read again for it. Only the first read fills the fields
-        // under typing, so a Save never writes a Source the owner was not shown.
-        if (!dirty || !asRead) {
-            source.value = settings.OUROBOROS_WEBSEARCH_BACKEND || 'auto';
-            model.value = String(settings.OUROBOROS_WEBSEARCH_MODEL || '');
-            asRead = { OUROBOROS_WEBSEARCH_BACKEND: source.value, OUROBOROS_WEBSEARCH_MODEL: model.value };
-        }
-        const profiles = settings?._meta?.setup_contract?.providerProfiles || {};
-        searchKeys = { connections: apiConnections(settings, profiles), providers: configuredApiProviders(settings, profiles),
-            providerProfiles: profiles };
-        syncSearchKey(source, model, key, searchKeys);
-        paintReadState(settings);
-        void showPreview();
-    };
-    const read = async () => {
-        let settings;
-        try { settings = await ctx.readSettings(); } catch { settings = settingsSnapshot(); }
-        adopt(settings);
-    };
-    const say = (words) => setResult(container.querySelector('[data-editor-result]'), words);
-    const edited = () => { dirty = true; syncSearchKey(source, model, key, searchKeys);
-        container.querySelector('[data-editor-discard]').hidden = false; say({}); void showPreview(); };
-    const onClick = async (event) => {
-        const button = event.target.closest?.('[data-editor-save]');
-        if (event.target.closest?.('[data-editor-discard]')) { dirty = false; container.querySelector('[data-editor-discard]').hidden = true; void read(); return; }
-        if (!button) return;
-        setButtonBusy(button, true);
-        let outcome;
-        try {
-            const fresh = await ctx.readSettings();
-            const wanted = { OUROBOROS_WEBSEARCH_BACKEND: selection().backend, OUROBOROS_WEBSEARCH_MODEL: selection().model };
-            const body = Object.fromEntries(Object.entries(wanted).filter(([key, value]) => value !== asRead?.[key]));
-            outcome = await writeModelKeys('models:websearch', body, fresh, { ask: ctx.ask });
-            if (landed(outcome)) asRead = wanted;  // the new baseline before the reread, for typing that reread keeps
-        } catch (error) { outcome = { state: 'refused', effect: 'now', withheld: '', message: error?.message || String(error), code: '' }; }
-        setButtonBusy(button, false);
-        if (landed(outcome) || outcome.state === 'unchanged') { dirty = false; container.querySelector('[data-editor-discard]').hidden = true; await read(); }
-        say(saveWords(outcome));
-    };
-    const onShown = (event) => { if (event.detail?.path === path) void read(); };
-    // Leaving DeepSeek drops only the key spelling written for it; the Key select spells the chosen one.
-    source.addEventListener('change', () => { model.value = searchModelAfterSourceSwitch(source.value, model.value); edited(); });
-    key?.addEventListener('change', () => { model.value = searchModelForKey(key.value, model.value); edited(); });
-    model.addEventListener('input', edited);
-    container.addEventListener('click', onClick);
-    globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
-    adopt(settingsSnapshot());
-    void read();
-    return { unsaved: () => dirty, unmount() { container.removeEventListener('click', onClick); globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown); } };
-}
-
-registerSettingsPage('models', {
-    title: (path) => {
-        const [, , slot, n] = path.split('/');
-        return !slot ? 'Models' : slot === 'fallback' ? `Fallback model ${n || ''}`.trim() : `${wordsOf(`models:${slot}`).name.replace(/ model$/, '')} model`;
-    },
-    mount: (container, page) => {
-        const [, , slot, n] = page.path.split('/');
-        return !slot ? mountModels(container, page) : slot === 'websearch' ? mountWebSearch(container, page)
-            : mountRole(container, page, slot, slot === 'fallback' ? Math.max(0, Number(n || 1) - 1) : 0);
-    },
-});

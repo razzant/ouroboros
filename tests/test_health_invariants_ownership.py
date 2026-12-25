@@ -8,13 +8,12 @@ only credits the owner. All foreign runs share one line with the authority rule
 and a pointer to the exact owner/run list in the existing source store.
 """
 
-import json
-import re
 import types
 
 import ouroboros.context_health as context_health
 from ouroboros.delegate_custody import RunCustody
 from tests._governance_docs_shared import architecture_text
+from tests._health_custody_source import _foreign_source
 
 
 def _env(tmp_path):
@@ -25,33 +24,24 @@ def _env(tmp_path):
     return env
 
 
+def _custody(monkeypatch, *runs):
+    """Supply selected rows in reader order; the shared predicates decide what to render."""
+    import ouroboros.delegate_custody_current as current
+
+    def visit_runs(root, task_id, visit):
+        for run in sorted(runs, key=lambda run: run.run_id):
+            visit(run.run_id, run)
+        return len(runs)
+
+    monkeypatch.setattr(current, "visit_health_runs", visit_runs)
+
+
 def _foreign_runs(monkeypatch):
-    unread = RunCustody(run_id="run-u", task_id="task-owner")
-    unread.output_artifact = "delegated/run-u.out"
-    patch = RunCustody(run_id="run-p", task_id="task-owner")
-    patch.patch_captured = True
-    patch.target_root = "/tmp/target"
-    monkeypatch.setattr(
-        context_health, "build_health_invariants", context_health.build_health_invariants
-    )
-    import ouroboros.delegate_custody as custody
-
-    monkeypatch.setattr(
-        custody, "settled_unread_outputs", lambda root, state=None: [unread])
-    monkeypatch.setattr(
-        custody, "undisposed_patches", lambda root, state=None: [patch])
-
-
-def _foreign_source(root, text):
-    from ouroboros.tools.query_data import _query_data
-    from ouroboros.tools.registry import ToolContext
-
-    pointer = re.search("query_data\\(op='blob', sha256='([a-f0-9]{64})'\\)", text)
-    assert pointer
-    reply = json.loads(_query_data(ToolContext(repo_dir=root, drive_root=root, task_id="reader"),
-                                  op="blob", sha256=pointer.group(1)))
-    assert reply["status"] == "ok"
-    return reply["data"]
+    unread = RunCustody(run_id="run-u", task_id="task-owner", settled=True,
+                        output_artifact="delegated/run-u.out", output_complete=True)
+    patch = RunCustody(run_id="run-p", task_id="task-owner", settled=True, snapshot_id="snap-p",
+                       patch_captured=True, target_root="/tmp/target")
+    _custody(monkeypatch, patch, unread)
 
 
 def test_foreign_obligations_share_one_line_with_a_readable_exact_list(tmp_path, monkeypatch):
@@ -70,17 +60,12 @@ def test_foreign_obligations_share_one_line_with_a_readable_exact_list(tmp_path,
 
 
 def test_hundreds_of_foreign_owners_still_get_one_line_and_own_runs_stay_full(tmp_path, monkeypatch):
-    import ouroboros.delegate_custody as custody
-    from ouroboros.delegate_custody import RunCustody
-
     def unread(run_id, task):
-        run = RunCustody(run_id=run_id, task_id=task)
-        run.output_artifact = f"delegated/{run_id}.out"
-        return run
+        return RunCustody(run_id=run_id, task_id=task, settled=True,
+                          output_artifact=f"delegated/{run_id}.out", output_complete=True)
 
     runs = [unread(f"run-a{i}", f"task-{i}") for i in range(300)] + [unread("run-own", "me")]
-    monkeypatch.setattr(custody, "settled_unread_outputs", lambda root, state=None: runs)
-    monkeypatch.setattr(custody, "undisposed_patches", lambda root, state=None: [])
+    _custody(monkeypatch, *runs)
     text = context_health.build_health_invariants(_env(tmp_path), task_id="me")
     folded = [line for line in text.splitlines() if "DELEGATED WORK" in line]
     assert len(folded) == 1 and len(folded[0]) < 700 and "INFO:" in folded[0]
@@ -116,17 +101,17 @@ def test_one_custody_read_per_health_invariant_build(tmp_path, monkeypatch):
 
     Reading every custody row per block, and then per build, decoded the whole
     settled history each time; the shared read now selects the rows the lines
-    can name (own, held, maybe-unread) and no full read runs unless it fails.
-    SQL still visits every row, so the read stays O(rows) in the store.
+    can name (own, held, maybe-unread) once per build. Even a failed selection
+    must not trigger replay of every run.
     """
     import ouroboros.delegate_custody as custody
     import ouroboros.delegate_custody_current as current
 
     calls: list = []
     replays: list = []
-    real_select, real_replay = current.health_runs, custody.replay
+    real_select, real_replay = current._health_rows, custody.replay
     monkeypatch.setattr(
-        current, "health_runs",
+        current, "_health_rows",
         lambda root, task_id="": calls.append(root) or real_select(root, task_id),
     )
     monkeypatch.setattr(
@@ -151,13 +136,8 @@ def test_one_custody_read_per_health_invariant_build(tmp_path, monkeypatch):
 
 def _foreign_patch_targeting(monkeypatch, target_root):
     """One FOREIGN undisposed patch recorded against ``target_root``."""
-    patch = RunCustody(run_id="run-p", task_id="task-owner")
-    patch.patch_captured = True
-    patch.target_root = str(target_root)
-    import ouroboros.delegate_custody as custody
-
-    monkeypatch.setattr(custody, "settled_unread_outputs", lambda root, *_a, **_k: [])
-    monkeypatch.setattr(custody, "undisposed_patches", lambda root, *_a, **_k: [patch])
+    _custody(monkeypatch, RunCustody(run_id="run-p", task_id="task-owner", settled=True, snapshot_id="snap-p",
+                                     patch_captured=True, target_root=str(target_root)))
 
 
 def _patch_row(text):

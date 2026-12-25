@@ -7,29 +7,37 @@
   "content_hash": "5fdd6d664940f7112a3c9c4a063fd065cf7524e2252d9098c8593edcebf55ab2",
   "version": "1.0.0"
  },
+ "consilium": {
+  "content_hash": "fa1f377c45464beb4053f06f3b6ccc0bf2e9b85072465185fc9e917c7dc4e60d",
+  "version": "1.0.0"
+ },
+ "desktop_agents": {
+  "content_hash": "4197baadd8e6c3f66c626d70e35726a71f039ef72bc89a498ae054615200e124",
+  "version": "1.0.6"
+ },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
   "version": "1.0.0"
  },
  "gemini_live": {
-  "content_hash": "31d82ab447fc6204935d8a9b99bd03f0114b70814d22941341276920940fa92b",
-  "version": "0.1.27"
+  "content_hash": "1fbf160b0c4fd15d0c13cf2d331c228dc0a2b73cc88458870a2a90c0a6bd036a",
+  "version": "0.1.29"
  },
  "grok_realtime": {
-  "content_hash": "3d159cfd57d87c1e38adb89c321b1577790b8ff11ccec6d989ad8a60fb5e6786",
-  "version": "0.1.21"
+  "content_hash": "923622aee68207610bd36302abdbdc271863412702be92f8368ba64f64204ce7",
+  "version": "0.1.25"
  },
  "live_conversation": {
-  "content_hash": "803a28f06b50692823baedebcffb14d3809b46211f13ce6a0cf84942d7c5e2dc",
-  "version": "0.1.53"
+  "content_hash": "5011ab95622526f313a0a0321d3ee05061fa58b7abd767e51ddfe0ffcf27261f",
+  "version": "0.1.62"
  },
  "openai_realtime": {
-  "content_hash": "a8b65aa2b620ff4a38b486981ef93ebc104a3f4326e0ab90b2d51b7f3c678d42",
-  "version": "0.1.17"
+  "content_hash": "89fb740bdb88cf45ec190adf781594e19e6b80f0073a1b3fa5752b7a9b13a680",
+  "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "c6e79b003b5cad81528cf7f42c00e1f84f4f99611c9f13dd5d9bd385866b4160",
-  "version": "1.6.3"
+  "content_hash": "2a7c479c3c2652200bc8ddbabcd4f7ab019560c0a72d4e39f6923c846c074310",
+  "version": "1.6.10"
  },
  "templates": {
   "content_hash": "618fdf09134e2700d1a7fd2aefe51dde4d23e0c1ec30db7824852bbcb2016f62",
@@ -44,8 +52,8 @@
   "version": "0.1.2"
  },
  "unix_computer_use": {
-  "content_hash": "945a1b42fceef018b01ff900eb17821903a06c2ee82e729d5ab37fdd9c4aa501",
-  "version": "0.9.4"
+  "content_hash": "498d6ac761e9d3c8ca8acf6202c408ff9dbb479fe96defb0badf3dcbec564f2e",
+  "version": "0.9.5"
  },
  "windows_computer_use": {
   "content_hash": "466993c905fd8d40f2984f2df16c07ea22961746c32b5de7c168a3a02cd16fd0",

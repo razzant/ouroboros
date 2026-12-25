@@ -54,6 +54,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from ouroboros.gateways.claudexor_metadata import ACCOUNT_CREDITS_DETAIL
+
 log = logging.getLogger(__name__)
 
 WAIT_MANY_OPERATION = ("POST", "/v2/runs/wait-many")
@@ -146,6 +148,9 @@ PRE_ADMISSION_CONTINUATION_PRODUCERS: frozenset[Tuple[str, str]] = frozenset({
     ("6.4.2", "3b8b87982a9362a27d4731f3e411437c0e63041a"),
     ("6.6.0", "b610ff1ff7be4a09c117913d179b083c07333a67"),
     ("6.6.3", "61f319c73431224c210a4472251395159d9e1e69"),
+    ("6.6.4", "ebd7b77fe14946363a13786070c5209d7274d7a5"),
+    ("6.6.5", "a30d70ac4fa66f610988179533877a8495ec6d46"),
+    ("6.7.0", "2d782c92c866ea97c81f02e1620c2c214a7a689b"),
 })
 
 
@@ -401,7 +406,7 @@ class ClaudexorObservationGateway:
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
         body = self._request("GET", f"/v2/runs/{quote(str(run_id), safe='')}?{EARLIER_OUTPUT_PARAMETER}=true",
-                             timeout_sec=timeout_sec)
+                             timeout_sec=timeout_sec, headers=ACCOUNT_CREDITS_DETAIL)
         if not isinstance(body, dict):
             raise ClaudexorUnavailable("malformed_response", "Claudexor run detail returned no object")
         return body

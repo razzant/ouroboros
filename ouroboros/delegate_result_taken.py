@@ -273,7 +273,7 @@ def _records(root: Any, task_id: str) -> Any:
 
 def _walk(run: Any, visited: Set[str], record: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any], int]:
     """``(tasks left to the ordinary duty, job-row fields, tasks asked)`` for one pass of the walk."""
-    from ouroboros.delegate_custody_current import has_runs, runs
+    from ouroboros.delegate_custody_current import has_runs, historical_runs
     from ouroboros.review_thread_retention import WAIT
 
     handed: List[str] = []
@@ -290,7 +290,7 @@ def _walk(run: Any, visited: Set[str], record: Dict[str, Any]) -> Tuple[List[str
     if run.census() is None or (_unavailable(run) and not _work_takes(run)):  # no proof, or nobody to tell: later
         return handed, {}, 0
     owing: Dict[str, List[str]] = {}
-    for rid, entry in runs(run.root).items():
+    for rid, entry in historical_runs(run.root):
         if entry.task_id and owed(entry):
             owing.setdefault(entry.task_id, []).append(rid)
     owners = _settled(run.root, owing)
@@ -331,7 +331,7 @@ def _walk(run: Any, visited: Set[str], record: Dict[str, Any]) -> Tuple[List[str
     return handed, _over(counts, waiting + left, unknown + unread), asked
 
 
-def _settled(root: Any, owing: Dict[str, List[str]]) -> Set[str]:
+def _settled(root: Any, owing: Iterable[str]) -> Set[str]:
     """The owing tasks the walk asks: a settled row, or an ``interrupted`` one whose retry's effective result is
     settled (the predecessor ``retry_line`` names at that retry's terminal write). An effective result that cannot
     be read is the guarded duty's to answer."""

@@ -38,6 +38,7 @@ def _receipt_args(decision="incomplete"):
 def test_restored_readonly_definite_unrun_can_record_only_its_receipt(
         tmp_path, monkeypatch, carrier, decision, stub_delegate_engines):
     from ouroboros import delegate_custody as custody
+    from ouroboros import safety
     from ouroboros.outcomes import read_verification_receipts
     from ouroboros.tool_policy import initial_tool_schemas
 
@@ -50,23 +51,38 @@ def test_restored_readonly_definite_unrun_can_record_only_its_receipt(
     properties = schemas["verify_and_record"]["parameters"]["properties"]
     assert properties["contract_kind"]["enum"] == ["delegation_zero_run"]
     assert "check" not in properties and "task_id" not in properties
-    for args in ({"contract_kind": "explicit_command", "check": ["must-never-execute"]},
-                 {"contract_kind": "artifact_observation", "artifact_paths": ["foreign/file"]}):
-        result = registry.execute("verify_and_record", args)
-        assert "local_readonly_subagent" in result
+    real_check_safety, safety_calls = safety.check_safety, []
+
+    def recording_check_safety(name, args, **kwargs):
+        safety_calls.append((name, args.get("contract_kind")))
+        return real_check_safety(name, args, **kwargs)
+
+    monkeypatch.setattr(safety, "check_safety", recording_check_safety)
+    for args in (
+        {"contract_kind": "visible_verifier", "check": ["must-never-execute"], "cwd": "foreign"},
+        {"contract_kind": "explicit_command", "check": ["must-never-execute"]},
+        {"contract_kind": "explicit_command"},  # the profile refusal outranks the missing check
+        {"contract_kind": "explicit_metric", "check": ["must-never-execute"], "expected": "1"},
+        {"contract_kind": "explicit_metric", "check": ["must-never-execute"]},
+        {"contract_kind": "artifact_observation", "artifact_paths": ["foreign/file"]},
+        {"contract_kind": "no_visible_machine_contract"},
+    ):
+        refused = registry.execute_result("verify_and_record", args)
+        assert (refused.status, refused.code) == ("blocked", "ACCESS_BLOCKED"), args
+        assert "LOCAL_READONLY_SUBAGENT_BLOCKED" in refused.text and "delegation_zero_run" in refused.text
+        assert "requires `check`" not in refused.text
         assert read_verification_receipts(tmp_path, ctx.task_id) == []
-    missing = registry.execute_result("verify_and_record", {"contract_kind": "explicit_command"})
-    assert (missing.status, missing.code) == ("blocked", "ACCESS_BLOCKED")
-    assert "delegation_zero_run" in missing.text and "requires `check`" not in missing.text
-    assert read_verification_receipts(tmp_path, ctx.task_id) == []
+    assert safety_calls == []
     result = registry.execute("verify_and_record", _receipt_args(decision))
     assert decision.upper() in result and "typed host receipt recorded" in result
+    assert safety_calls == [("verify_and_record", "delegation_zero_run")]
     receipts = read_verification_receipts(tmp_path, task["id"])
     assert len(receipts) == 1 and receipts[0]["zero_run_decision"] == decision
     assert receipts[0]["physical_run_started"] is False
     assert read_verification_receipts(tmp_path, "foreign") == []
     assert registry.get_schema_by_name("verify_and_record") is None
     assert "LOCAL_READONLY_SUBAGENT_BLOCKED" in registry.execute("verify_and_record", _receipt_args())
+    assert read_verification_receipts(tmp_path, task["id"]) == receipts
     assert not stub_delegate_engines
 
 

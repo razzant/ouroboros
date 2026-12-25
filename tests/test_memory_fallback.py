@@ -19,6 +19,7 @@ from ouroboros import memory_fallback as mf
 from ouroboros import memory_inventory as mi
 from ouroboros.chronicle_store import ChronicleStore
 from tests import _memory_inventory_shared as shared
+from tests._source_store_helpers import read_retained_source_bytes
 
 ANSWER = json.dumps({"text": "The owner asked; Ouroboros answered.", "quotes": []})
 
@@ -560,7 +561,7 @@ def test_a_refusal_leaves_a_receipt_that_skips_the_same_input_on_the_same_route(
     assert receipt["light_binding"]["model"] == "test/light"
     if case == "not_json":  # the raw answer is retained and the view's refusal line can read it
         path = receipt["response_ref"]["read"]["arguments"]["path"]
-        assert (tmp_path / path).read_text(encoding="utf-8") == "I cannot answer in JSON."
+        assert path and read_retained_source_bytes(tmp_path, receipt["task_id"], receipt["response_ref"]).decode("utf-8") == "I cannot answer in JSON."
     else:
         assert receipt["response_ref"] is None
     unit = {u.record_id: u for u in mi.legacy_units(ChronicleStore(tmp_path), tmp_path)}[alpha_unit]
@@ -791,7 +792,8 @@ def test_part_keep_original_preserves_source_and_suppresses_same_attempt(tmp_pat
     assert [store.get(i) for i in ids] == originals
     assert not any(r.get("folded_into") for r in store.room_records("1") if r["id"] in ids)
     receipt = _receipts(tmp_path)[run.unit.key]
-    assert (tmp_path / receipt["response_ref"]["read"]["arguments"]["path"]).read_text() == answer
+    assert receipt["response_ref"]["read"]["arguments"]["path"]
+    assert read_retained_source_bytes(tmp_path, receipt["task_id"], receipt["response_ref"]).decode("utf-8") == answer
     again = _Light()
     assert _run(tmp_path, again, direct=True, trace=trace).outcome == "nothing"
     assert again.prompts == []

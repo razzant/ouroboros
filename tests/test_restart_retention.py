@@ -305,7 +305,7 @@ def test_boot_holds_the_restored_queue_before_the_restart_marker_is_consumed(tmp
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": persisted.append(reason) or True)
     worker_chat_lane.auto_resume_after_restart()
     assert persisted == ["owner_restart_holds"] and not flag.exists()
-    assert not (tmp_path / "state" / "panic_stop.flag").exists()
+    assert (tmp_path / "state" / "panic_stop.flag").read_bytes() == b""  # the old byte's file, emptied in place
 
 
 def test_panic_adds_no_prerequisite_before_the_kill(tmp_path, monkeypatch):
@@ -715,7 +715,7 @@ def _planned_restart_door(tmp_path, monkeypatch, *, checkout=(True, "fixture che
                         lambda *_a, **_k: steps.append(("delegate_handoffs",)) or set())
     monkeypatch.setattr(workers, "direct_chat_turns", lambda: [])
     monkeypatch.setattr(queue, "name_queue_returns",
-                        lambda pending, door: steps.append(("read_queue", door)) or pending)
+                        lambda pending, door, *, update_return_id: steps.append(("read_queue", door)) or pending)
     monkeypatch.setattr(restart_retention, "prepare_restart_returns",
                         lambda *_a, transaction_id, **_k: steps.append(("name_returns", transaction_id)))
     monkeypatch.setattr(restart_retention, "name_late_returns",

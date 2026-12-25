@@ -99,9 +99,12 @@ def test_a_refused_paste_chord_posts_nothing_in_the_words_the_receipt_reads(tmp_
     assert denied["log"] == ["WARNING: Accessibility privileges not enabled (no right to post input events); "
                              "the paste chord was not sent"]
     for run, reason in ((turkmen, "untypable_characters"), (unread, "layout_unread"), (denied, "permission_denied")):
-        module, api, state = mac(tmp_path, monkeypatch, chord=(0, "", run["log"][0] + "\n"))
-        out = receipt(api.tools["type_text"](text="x", via="paste"))
-        assert out["ok"] is False and out["reason"] == reason and out["dispatched"] is True and out["clipboard_done"] is True, out
+        _, api, state = mac(tmp_path, monkeypatch, chord=(0, "", run["log"][0] + "\n"))
+        out = receipt(api.tools["type_text"](text="x", via="paste", app="Keynote"))
+        assert out["ok"] is False and out["reason"] == reason and out["dispatched"] is False, out
+        assert out["clipboard_done"] is out["clipboard_replaced"] is out["observed_effect"] is out["activation_done"] is True, out
+        assert out["front"]["app"] == "Keynote" and "delivered_to" not in out and "permissions_available" not in out, out
+        assert state["clipboard"] == "x" and len(state["chords"]) == 1 and not inputs(state), state
         assert "paste chord was not sent" in out["error"] and "paste chord was not sent" in out["note"], "refused, not dropped"
 
 
@@ -309,8 +312,9 @@ def test_an_ssh_shortcut_hands_its_character_to_the_same_program_as_a_separate_w
     out_dir.mkdir()
     (bin_dir / "osascript").write_text('#!/bin/sh\nn=$(ls "$OUT" | wc -l | tr -d " ")\n'
                                        'for a in "$@"; do printf "%s\\000" "$a"; done > "$OUT/$n"\n'
-                                       'case "$*" in *resolve*) echo \'{"layout":"com.apple.keylayout.ABC","post_events":true,"missing":[],"missing_command":[]}\';; esac\n'
-                                       'echo "Command chord: Command + key code 5 (recorded)" >&2\n', encoding="utf-8", newline="\n")
+                                       'case "$a" in *resolve*) echo \'__INPUT_RESULT__ {"layout":"com.apple.keylayout.ABC","post_events":true,"missing":[],"missing_command":[]}\';;\n'
+                                       '*) printf "Command chord: Command + key code 5 (%s under Command in com.apple.keylayout.ABC)\\n" "$a" >&2;; esac\n',
+                                       encoding="utf-8", newline="\n")
     (bin_dir / "lsappinfo").write_text('#!/bin/sh\n[ "$1" = front ] && echo "ASN:0x0-0x1:" || '
                                        'printf \'"pid"=100\\n"CFBundleIdentifier"="com.apple.Safari"\\n"LSDisplayName"="Safari"\\n\'\n',
                                        encoding="utf-8", newline="\n")
@@ -324,7 +328,7 @@ def test_an_ssh_shortcut_hands_its_character_to_the_same_program_as_a_separate_w
     module, api, calls = ssh(tmp_path, monkeypatch, shell)
     chars = ["g", "'", '"', "$", "`", "\\", ";", "ё", "*", "+"]
     out = receipt(api.tools["key"](keys=" ".join(f"cmd+{c}" for c in chars)))
-    assert out["ok"] is True and out["steps"] == len(chars), out
+    assert out["ok"] is True and out["steps"] == len(chars) and out["permissions_available"] == ["post_events"], out
     source = CHORD.read_text(encoding="utf-8")
     recorded = [[a.decode() for a in (out_dir / str(n)).read_bytes().split(b"\0")[:-1]] for n in range(len(list(out_dir.iterdir())))]
     lookups = [argv for argv in recorded if '"op":"resolve"' in argv[-1]]  # the sequence's characters, looked up first
@@ -344,7 +348,8 @@ def test_the_paste_chord_program_compiles_without_running(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32" or not shutil.which("sh"), reason="the remote command is a POSIX shell command")
-def test_ssh_paste_hands_the_exact_text_and_chord_program_through_a_real_shell(tmp_path):
+@pytest.mark.parametrize("copy_rc", [0, 23])
+def test_ssh_paste_hands_the_exact_text_and_chord_program_through_a_real_shell(tmp_path, copy_rc):
     """The remote command as a POSIX shell parses it, with stand-ins for pbcopy and osascript that record what they
     received: the text byte for byte (quotes, $, backticks, Cyrillic), pbcopy told it is UTF-8, and osascript given
     the chord program unchanged. Nothing is posted (osascript here is a recorder)."""
@@ -353,7 +358,7 @@ def test_ssh_paste_hands_the_exact_text_and_chord_program_through_a_real_shell(t
     bin_dir, out_dir = tmp_path / "bin", tmp_path / "out"
     bin_dir.mkdir()
     out_dir.mkdir()
-    (bin_dir / "pbcopy").write_text('#!/bin/sh\nprintf %s "$LC_ALL" > "$OUT/locale"\ncat > "$OUT/clipboard"\n',
+    (bin_dir / "pbcopy").write_text(f'#!/bin/sh\nprintf %s "$LC_ALL" > "$OUT/locale"\ncat > "$OUT/clipboard"\nexit {copy_rc}\n',
                                     encoding="utf-8", newline="\n")
     (bin_dir / "osascript").write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\000" "$a"; done > "$OUT/argv"\n',
                                        encoding="utf-8", newline="\n")
@@ -362,7 +367,11 @@ def test_ssh_paste_hands_the_exact_text_and_chord_program_through_a_real_shell(t
     text = "Привет 'мир' $HOME `id` \\ \"q\" %s"
     done = subprocess.run([shutil.which("sh"), "-c", remote.ssh_paste_command(text)], capture_output=True, text=True, timeout=20,
                           env={"PATH": f"{bin_dir}:/usr/bin:/bin", "OUT": str(out_dir)})
-    assert done.returncode == 0 and done.stdout == "__CLIPBOARD_WRITTEN__\n", done
+    assert done.returncode == copy_rc, done
+    if copy_rc:
+        assert done.stdout == "__CLIPBOARD_FAILED__\n" and not (out_dir / "argv").exists(), done
+        return
+    assert done.stdout == "__CLIPBOARD_WRITTEN__\n", done
     assert (out_dir / "clipboard").read_bytes() == text.encode("utf-8") and (out_dir / "locale").read_text() == "en_US.UTF-8"
     argv = (out_dir / "argv").read_bytes().split(b"\0")[:-1]
     assert [a.decode() for a in argv] == ["-l", "JavaScript", "-e", CHORD.read_text(encoding="utf-8")], "the program, unchanged"

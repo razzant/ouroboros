@@ -122,22 +122,155 @@ def test_same_request_id_is_idempotent_and_different_id_collapses_to_one_latch(t
         retry = client.post("/api/tasks/root-3/hurry", json={"request_id": "req-a"})
         other = client.post("/api/tasks/root-3/hurry", json={"request_id": "req-b"})
     assert first.json()["duplicate"] is False
-    # Same request_id: the existing acknowledgement, and the deliberate
-    # re-append is INVISIBLE to the drain (same msg_id dedupe).
+    # The same request and a different click both share the first effect latch.
     assert retry.json()["duplicate"] is True
-    entries = drain_owner_entries(tmp_path, task_id="root-3")
-    assert len([e for e in entries if e["kind"] == KIND_HURRY]) == 1
-    # Different request_id while a block exists: duplicate acknowledgement, NO
-    # second mailbox CONTROL — the healing append reuses the LATCH's msg_id
-    # (hurry:req-a), so the drain still dedupes to one control while a lost
-    # first append (mailbox write failure + reload) heals instead of a false
-    # "already accepted" ack. Projection stays owned by the first request.
     assert other.json()["duplicate"] is True
-    assert len(_hurry_rows(tmp_path, "root-3")) == 3      # req-a twice + req-b's heal
-    assert all(r["msg_id"] == "hurry:req-a" for r in _hurry_rows(tmp_path, "root-3"))
-    assert len([e for e in drain_owner_entries(tmp_path, task_id="root-3")
-                if e["kind"] == KIND_HURRY]) == 1
+    [row] = _hurry_rows(tmp_path, "root-3")
+    assert row["msg_id"] == "hurry-attempt:1:req-a"
+    assert [e["msg_id"] for e in drain_owner_entries(tmp_path, "root-3") if e["kind"] == KIND_HURRY] == [row["msg_id"]]
     assert load_task_result(tmp_path, "root-3")["owner_hurry"]["request_id"] == "req-a"
+
+
+@pytest.mark.parametrize("row_landed", [False, True])
+def test_hurry_repairs_a_missing_receipt_without_adding_a_second_control(tmp_path, monkeypatch, row_landed):
+    from ouroboros import owner_mailbox as mail
+
+    task = {"id": "root-3", "chat_id": 0, "root_task_id": "root-3"}
+    _isolate_queue(monkeypatch, tmp_path, pending=[task])
+    with _client(tmp_path) as client:
+        with monkeypatch.context() as patch:
+            append = mail.append_jsonl
+
+            def append_unconfirmed(path, row, **kwargs):
+                if row_landed:
+                    assert append(path, row, **kwargs)
+                return False
+
+            patch.setattr(mail, "append_jsonl", append_unconfirmed)
+            first = client.post("/api/tasks/root-3/hurry", json={"request_id": "first"})
+        assert first.status_code == 503 and first.json()["reason_code"] == "mailbox_write_failed"
+        assert len(_hurry_rows(tmp_path, "root-3")) == int(row_landed)
+        # A new click can heal the first request without making another latch.
+        retry = client.post("/api/tasks/root-3/hurry", json={"request_id": "second"})
+        assert retry.status_code == 200 and retry.json()["duplicate"] is True
+    [row] = _hurry_rows(tmp_path, "root-3")
+    assert row["msg_id"] == "hurry-attempt:1:first"
+
+
+def test_mailbox_placement_runs_off_the_http_loop(tmp_path, monkeypatch):
+    """§5: the mailbox placement blocks — a duplicate click's ``admit`` scans the
+    mailbox for a legacy row under the mail lock — so the route hands it to the
+    established offloop primitive instead of running it on the HTTP event loop;
+    its synchronous custody and locking stay intact inside the worker."""
+    import asyncio
+
+    task = {"id": "root-offloop", "chat_id": 0, "root_task_id": "root-offloop", "_attempt": 1}
+    _isolate_queue(monkeypatch, tmp_path, running={"root-offloop": {"task": task, "attempt": 1}})
+    real, on_loop = oh.write_hurry_control, []
+    def placement(drive_root, task_id, block, *, duplicate):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)  # a worker thread: no event loop to block
+        else:
+            on_loop.append(True)   # ON the HTTP loop: the scan would block it
+        return real(drive_root, task_id, block, duplicate=duplicate)
+    monkeypatch.setattr(oh, "write_hurry_control", placement)
+    with _client(tmp_path) as client:
+        first = client.post("/api/tasks/root-offloop/hurry", json={"request_id": "r"})
+        # The duplicate acknowledgement re-checks the mailbox (its scan) off the loop too.
+        retry = client.post("/api/tasks/root-offloop/hurry", json={"request_id": "r"})
+    assert (first.status_code, retry.status_code) == (200, 200), (first.text, retry.text)
+    assert retry.json()["duplicate"] is True
+    assert on_loop == [False, False]  # both placements left the HTTP event loop
+    [row] = _hurry_rows(tmp_path, "root-offloop")
+    assert row["msg_id"] == "hurry-attempt:1:r"
+    assert load_task_result(tmp_path, "root-offloop")["owner_hurry"]["state"] == oh.STATE_REQUESTED
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_hurry_same_client_key_after_reset_reaches_successor_drain(tmp_path, monkeypatch, legacy):
+    import ouroboros.loop as loop
+
+    task_id, request_id = "root-3", "3:req:雪"
+    task = {"id": task_id, "chat_id": 0, "root_task_id": task_id, "_attempt": 2}
+    q = _isolate_queue(monkeypatch, tmp_path, running={task_id: {"task": task, "attempt": 2}})
+    if legacy:
+        # On upgrade a live attempt-2 latch may still use the old protocol.
+        q.ensure_control_task_result(task_id)
+        oh.record_requested(tmp_path, task_id, request_id=request_id, attempt=2)
+        assert write_owner_message(tmp_path, "owner_hurry", task_id, msg_id=f"hurry:{request_id}", kind=KIND_HURRY)
+    with _client(tmp_path) as client:
+        url = f"/api/tasks/{task_id}/hurry"
+        first = client.post(url, json={"request_id": request_id})
+        again = client.post(url, json={"request_id": "different-click"})
+        assert first.status_code == again.status_code == 200, (first.text, again.text)
+        assert first.json()["request_id"] == request_id and first.json()["duplicate"] is legacy
+        assert again.json()["duplicate"] is True
+        [prior] = _hurry_rows(tmp_path, task_id)
+        # A legacy id can look like a scoped id if it shares the legacy namespace.
+        assert write_owner_message(tmp_path, "owner_hurry", task_id,
+                                   msg_id=f"hurry:3:{request_id}", kind=KIND_HURRY)
+        oh.retry_reset(tmp_path, tmp_path, task_id, reason="worker_crash_requeue")
+        q.RUNNING[task_id]["attempt"] = task["_attempt"] = 3
+        ctx = _drain_ctx(tmp_path, task_id=task_id, attempt=3)
+        loop._drain_incoming_messages([], _q.Queue(), tmp_path, task_id, None, set(), owner_ctx=ctx)
+        assert oh.latched(ctx) is None  # reset did not carry an executable latch over
+        second = client.post(url, json={"request_id": request_id})
+        assert second.status_code == 200 and second.json()["duplicate"] is False
+        assert second.json()["request_id"] == request_id and second.json()["attempt_key"] == 3
+    messages = []
+    controls = loop._drain_incoming_messages(messages, _q.Queue(), tmp_path, task_id, None, set(), owner_ctx=ctx)
+    expected = f"hurry-attempt:3:{request_id}"
+    assert controls == {"hurry": expected}
+    assert oh.latched(ctx)["msg_id"] == expected != prior["msg_id"]
+    assert [message["content"] for message in messages] == [oh.HURRY_WORDS]
+    result = load_task_result(tmp_path, task_id)
+    assert result["owner_hurry"]["state"] == oh.STATE_APPLIED
+    assert result["owner_hurry_history"][-1]["attempt_key"] == 2
+
+
+def test_late_hurry_control_from_previous_attempt_cannot_arm_successor(tmp_path):
+    import ouroboros.loop as loop
+
+    # Requeue can finish its revocation scan before an already admitted append.
+    task_id = "root-3"
+    oh.retry_reset(tmp_path, tmp_path, task_id, reason="worker_crash_requeue")
+    assert write_owner_message(tmp_path, "owner_hurry", task_id, msg_id="hurry-attempt:2:late", kind=KIND_HURRY)
+    ctx = _drain_ctx(tmp_path, task_id=task_id, attempt=3)
+    messages = []
+    loop._drain_incoming_messages(messages, _q.Queue(), tmp_path, task_id, None, set(), owner_ctx=ctx)
+    assert oh.latched(ctx) is None and messages == []
+
+
+def test_a_stale_attempt_scoped_hurry_row_wakes_no_successor_and_keeps_history_whole(tmp_path):
+    """A ``hurry-attempt:2`` row that landed after that attempt's retry-reset scan is dead mail
+    for attempt 3: the shared attempt-aware drain filters it before any wake path reads it (a
+    parked successor's peek, sleep readiness, the production drain), exactly as the latch it
+    would arm refuses it. A legacy row and the current attempt's scoped row still deliver, and
+    an unscoped historical read still sees the stale row whole."""
+    from ouroboros.owner_mailbox import OwnerMailboxPeek
+    from ouroboros.owner_wait import _wait_entries, classify_wake
+
+    stale = "root-stale"
+    assert write_owner_message(tmp_path, "owner_hurry", stale, msg_id="hurry-attempt:2:late", kind=KIND_HURRY)
+    ctx = SimpleNamespace(task_id=stale, drive_root=str(tmp_path), budget_drive_root=str(tmp_path), task_attempt=3)
+    assert _wait_entries(ctx) == []  # the drain is the source of every wake path
+    assert OwnerMailboxPeek().pending(pathlib.Path(tmp_path), stale, set(), 3) is False
+    assert classify_wake(_wait_entries(ctx), "") == "unknown"
+    import ouroboros.loop as loop
+
+    controls = loop._drain_incoming_messages([], _q.Queue(), tmp_path, stale, None, set(), owner_ctx=ctx)
+    assert controls == {} and oh.latched(ctx) is None  # it names no hurry and arms no latch
+    # Unscoped history still reads the stale row whole.
+    assert [row["msg_id"] for row in drain_owner_entries(tmp_path, stale)] == ["hurry-attempt:2:late"]
+
+    live = "root-live"
+    assert write_owner_message(tmp_path, "owner_hurry", live, msg_id="hurry-attempt:3:now", kind=KIND_HURRY)
+    assert write_owner_message(tmp_path, "owner_hurry", live, msg_id="hurry:legacy", kind=KIND_HURRY)
+    live_ctx = SimpleNamespace(task_id=live, drive_root=str(tmp_path), budget_drive_root=str(tmp_path), task_attempt=3)
+    assert [row["msg_id"] for row in _wait_entries(live_ctx)] == ["hurry-attempt:3:now", "hurry:legacy"]
+    assert OwnerMailboxPeek().pending(pathlib.Path(tmp_path), live, set(), 3) is True
 
 
 def test_terminal_toctou_reconciles_requested_to_not_applied(tmp_path):

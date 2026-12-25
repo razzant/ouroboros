@@ -938,12 +938,11 @@ def gated_start(lease, argv, env, cwd, *, spawn, confirmed, drive_root, extra, t
     a failure then stops it."""
     from ouroboros import workspace_executor as we
     from ouroboros.owner_pause import OwnerPauseRefused, operation_start
-    from ouroboros.platform_layer import kill_process_tree
     from ouroboros.process_census import LAUNCH_SCOPE_PREFIX, SCOPE_VALUE, birth_text, mint_marker, scope_entries
     from ouroboros.process_scope import record_task_group
     from ouroboros.store import StoreError
     from ouroboros.tool_custody import retain_unconfirmed_host_operation
-    from ouroboros.tools.shell_process import CommandAdmissionClosed, _admit_gate
+    from ouroboros.tools.shell_process import CommandAdmissionClosed, _admit_gate, _kill_process_group
 
     proc = record = None
     released = executed = False
@@ -986,7 +985,10 @@ def gated_start(lease, argv, env, cwd, *, spawn, confirmed, drive_root, extra, t
         return proc, record
     except BaseException as exc:
         if proc is not None:
-            kill_process_tree(proc) if executed or (released and not getattr(exc, "process_not_started", False)) else refuse_gate(proc)
+            if executed or (released and not getattr(exc, "process_not_started", False)):
+                _kill_process_group(proc, deadline=deadline)  # no extra wait when the launch had no named deadline
+            else:
+                refuse_gate(proc)
             if proc.poll() is not None:  # the helper's receipt and custody settle now
                 confirmed()
                 we._forget_process(record)

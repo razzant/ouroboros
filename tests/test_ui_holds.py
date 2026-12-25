@@ -54,7 +54,13 @@ def test_the_found_holds_are_named_once_in_the_chats_that_own_them(tmp_path, cli
     assert set(by_chat) == {7, 1}, "the card in its own chat, the skill's items in Main"
     card_text, card_kw = by_chat[7]
     assert card_text == "In the desktop app, the page stopped while the card «Котокулятор» was starting."
-    assert card_kw == {"role": "system", "system_type": "ui_hold", "require_write": True, "ensure_record_boundary": True}
+    assert card_kw["role"] == "system" and card_kw["system_type"] == "ui_hold"
+    assert card_kw["require_write"] is True and card_kw["ensure_record_boundary"] is True
+    notice = card_kw["progress_meta"]["notice"]
+    assert notice["code"] == "ui_hold"
+    assert notice["parts"] == [{"template": "In {surface}, the page stopped while the card «{title}» was starting.",
+                                 "terms": {"surface": {"text": "the desktop app"}},
+                                 "values": {"surface": "the desktop app", "title": "Котокулятор"}}]
     assert "the calculator widget of kotokulator, the page code of device_voice were starting" in by_chat[1][0]
     again = client.post("/api/ui/holds", json=body)
     assert again.json() == {"ok": True, "named": 0} and len(rows) == 2, "another tab finding the same holds adds no row"

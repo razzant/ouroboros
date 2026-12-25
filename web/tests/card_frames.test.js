@@ -9,6 +9,7 @@ import {
     cardThemeTokens, cardThemeValues, createCardAppBridge, createInlineFit, inlineFrameHeight, mountCardApp,
 } from '../modules/card_frames.js';
 import { WIDGET_FRAME_MAX_HEIGHT } from '../modules/widget_module.js';
+import { applyPayload, currentPayload } from '../modules/i18n.js';
 import { installCardDom } from './helpers/card_dom.js';
 
 const THEME = { name: 'light', css: ':root { color-scheme: light; }' };
@@ -98,6 +99,21 @@ test('Expand shows only while the frame would cut its content and switches the h
     } finally {
         dom.restore();
     }
+});
+
+test('frame refits retain the translated label and expanded dimensions', () => {
+    const dom = installCardDom({ innerHeight: 800 }), prior = currentPayload();
+    const host = document.createElement('div'), toggle = document.createElement('button');
+    applyPayload({ language: 'ru', entries: { Expand: { text: 'Развернуть' }, Collapse: { text: 'Свернуть' } } });
+    const fit = createInlineFit(host, toggle);
+    try {
+        fit.fit(1500);
+        assert.equal(toggle.textContent, 'Развернуть');
+        toggle.click();
+        fit.fit(1600);
+        assert.deepEqual([toggle.textContent, toggle.getAttribute('aria-expanded'), host.style.getPropertyValue('--widget-frame-height')],
+            ['Свернуть', 'true', '1600px']);
+    } finally { fit.dispose(); dom.restore(); applyPayload(prior); }
 });
 
 test('a host that draws its own content fades where its box cuts it; a frame host never does', () => {

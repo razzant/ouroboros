@@ -160,6 +160,13 @@ def protected_bible_history_delete_reason(
 SAFETY_CRITICAL_PATHS = frozenset({
     "BIBLE.md",
     "ouroboros/safety.py",
+    "ouroboros/safety_gates.py",
+    # Leaves carved out of the protected safety.py keep its label (label parity):
+    # the verdict parser and Safety records, and what the Supervisor reads about a
+    # call. safety_config.py stays editable: it came from the editable config.py.
+    "ouroboros/safety_records.py",
+    "ouroboros/safety_evidence.py",
+    "ouroboros/secret_masking.py",
     "ouroboros/runtime_mode_policy.py",
     "ouroboros/tools/extension_dispatch.py",
     "ouroboros/tools/registry.py",
@@ -196,11 +203,10 @@ FROZEN_CONTRACT_PATHS = frozenset({
 # (ouroboros/review.py) only lets shrink and official CI enforces, and the
 # checklist archive is an append-only record whose additions pass commit review.
 
-# The whole git_ops family as ONE derived constant (owner decision, batch 5
-# item 15): the facade plus its G1 leaves. Every protection inventory that
-# covers the parent consumes this set instead of hand-listing the members.
+# The git_ops family covers the facade and its leaves, including the
+# separately named verifier that decides whether rescue may change the tree.
 GIT_OPS_FAMILY_PATHS = frozenset(
-    {"supervisor/git_ops.py"}
+    {"supervisor/git_ops.py", "supervisor/git_ignore_transition.py"}
     | {f"supervisor/git_ops_{leaf}.py" for leaf in ("remotes", "rescue", "reset", "updates")}
 )
 
@@ -239,6 +245,12 @@ RELEASE_INVARIANT_PATHS = frozenset({
     # the F2.4 lane disclosed. Closed additively here (label parity — same
     # rule as the two blocks above; additive-literal precedent D10/#419).
     "supervisor/update_candidate.py",
+    # The owner Restore body and the official update-source selection left the
+    # protected git_ops facade for these leaves (label parity, as above).
+    "supervisor/update_recovery.py",
+    "supervisor/update_source.py",
+    # This reader determines whether Update can hand an answered task to the next body automatically.
+    "supervisor/update_quiz_turn.py",
 })
 
 PROTECTED_RUNTIME_PATH_PREFIXES = FROZEN_CONTRACT_PATH_PREFIXES

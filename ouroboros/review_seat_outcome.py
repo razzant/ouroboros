@@ -2,14 +2,17 @@
 
 The response CAS remains the durable owner. This module finalizes its interpretation
 once, before publication; legacy collection uses the same saved request and parser.
+A seat with no producer outcome to read takes its typed row actor here too (``row_gap_actor``,
+``unread_outcome_actor``).
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 from dataclasses import asdict
-from typing import Any, List, Mapping
+from typing import Any, List, Mapping, Optional
 
 from ouroboros.triad_review import (
     default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape,
@@ -36,6 +39,7 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
     if actor.outcome:
         return actor.outcome
     from ouroboros.review_projection import _review_actor_projection
+    from ouroboros.helper_receipt import service_gap_fact
 
     parts = contract_parts(request, slot)
     policy, usage = request.policy or {}, actor.usage or {}
@@ -72,8 +76,10 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
         actor.reason = next((str(item.get("reason") or "") for item in items if item.get("reason")), actor.reason)
         actor.parse_status = "valid" if usable else "awaiting" if status == "pending" else "malformed"
     else:
-        # Historical object-shaped assessments and prose organs retain their own contract.
-        actor.parsed, findings, actor.signal = parse_review_findings(actor.raw_text)
+        # Plan's own parser reads the retained text. The verdict parser would copy decoded
+        # Plan fields into the producer receipt (an escaped lone surrogate can break that write).
+        if shape != "plan_reply":
+            actor.parsed, findings, actor.signal = parse_review_findings(actor.raw_text)
         status = "responded" if actor.signal in {"PASS", "FAIL"} else "parse_failure"
         if shape in {"report", "plan_reply"} and actor.raw_text.strip():
             actor.parse_status, status = "valid", "responded"
@@ -109,8 +115,77 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
         "usage_ref": {"ledger_attempt_ids": list(usage.get("ledger_attempt_ids") or []),
                       "delegated_run_id": str(usage.get("delegated_run_id") or ""),
                       **({"continuity": usage["review_continuity"]} if usage.get("review_continuity") else {})},
+        # The bare code of the seat's failed scratch/service preparation (``review_checking.session_checking``), said
+        # where the author reads the seat's row; a seat whose preparation held, or none was due, carries no field.
+        **service_gap_fact(usage.get("review_source_delivery")),
     }
     return actor.outcome
+
+
+UNREAD_OUTCOME = "review_outcome_unread"  # saved review bytes that exist but did not read now: a gap, never a loss
+
+
+def read_review_producer_receipt(root: Any, task_id: str, operation_id: str) -> tuple[str, tuple] | None:
+    """A response or error takes precedence over absence; an unreadable source is not absence."""
+    from ouroboros.observability import read_call_payload
+
+    for suffix in ("response", "error"):
+        try:
+            return suffix, read_call_payload(root, task_id=task_id, call_id=f"{operation_id}_{suffix}")
+        except FileNotFoundError as exc:
+            if getattr(exc, "call_manifest_present", False):
+                gap = OSError("The addressed review producer receipt has no readable body")
+                gap._evidence_read_contended = getattr(exc, "_evidence_read_contended", False)
+                raise gap from exc
+            continue
+    return None
+
+
+def raise_review_read_contention(exc: BaseException, *, enabled: bool = True) -> None:
+    """Give an opted-in caller this read's retryable fact, before any seat projection."""
+    from ouroboros.evidence_packs import evidence_read_contended
+
+    if enabled and evidence_read_contended(exc):
+        from ouroboros.store import StoreBusy
+
+        raise StoreBusy("Retained review call temporarily unreadable", reason="contention") from exc
+
+
+def read_gap(exc: BaseException, *, corrupt: bool = False) -> bool:
+    """Saved bytes that exist but did not read now: an ``OSError`` other than a missing file and, for an opted-in
+    reader (``corrupt``), a typed ``EvidenceCorrupt`` verification failure. Never an identity conflict or absence."""
+    from ouroboros.evidence_packs import EvidenceCorrupt
+
+    return (isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError)) or (corrupt and isinstance(exc, EvidenceCorrupt))
+
+
+def unread_outcome_actor(slot: Any, operation_id: str, row: Optional[dict], exc: BaseException) -> Any:
+    """A seat whose saved assignment or producer outcome could not be read now: typed
+    ``UNREAD_OUTCOME``, its answer neither lost nor re-sent, read again at $0 by the next
+    collection (``review_pause._settle_left_record`` leaves its record seat open, a final close too, until it reads)."""
+    actor = row_gap_actor(slot, operation_id, row, state="custody_lost", reason=(
+        f"Its saved review outcome could not be read now ({type(exc).__name__}: {exc}); a later read retries at $0."))
+    actor.failure_code = UNREAD_OUTCOME
+    return actor
+
+
+def row_gap_actor(slot: Any, operation_id: str, row: Optional[dict], *, state: str, reason: str) -> Any:
+    """A seat without a producer outcome: an open or lost read, or a proven zero-send."""
+    from ouroboros.review_dispatch import keep_append_facts
+    from ouroboros.review_records import ReviewActorRecord
+
+    row = row or {}
+    pending = state in {"in_flight", "custody_lost"}
+    usage = copy.deepcopy(dict(row.get("usage") or {}))
+    if pending and row.get("pending_invocation_id"):
+        usage.setdefault("pending_invocation_id", row["pending_invocation_id"])
+    actor = ReviewActorRecord(
+        slot_id=slot.slot_id, model=slot.model, status="not_dispatched" if state == "not_dispatched" else "error", error=reason,
+        failure_code="review_custody_lost" if state == "custody_lost" else "", operation_id=operation_id,
+        operation_state=state, late_result_pending=pending, usage=usage,
+        prompt_ref=dict(row.get("prompt_ref") or {}), response_ref=dict(row.get("response_ref") or {}),
+        recovery_binding=dict(row.get("recovery_binding") or {}))
+    return keep_append_facts(actor, row)
 
 
 def answer_received(usage_ctx: Any, request: Any, slot: Any) -> None:
@@ -120,13 +195,15 @@ def answer_received(usage_ctx: Any, request: Any, slot: Any) -> None:
     emit = getattr(usage_ctx, "emit_progress_fn", None)
     if callable(emit):
         try:
-            emit(review_actor_progress_text(request.surface, "answer_received", slot))
+            emit(review_actor_progress_text(request.reporting_surface, "answer_received", slot))
         except Exception:
             log.debug("review answer progress failed", exc_info=True)
 
 
-def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, *, fallback_root: Any = None) -> None:
-    """A seat publishes its actual execution when it settles, even after its drain left."""
+def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, *, fallback_root: Any = None,
+                           last_execution: bool = True, record_id: str = "") -> None:
+    """A seat publishes its actual execution when it settles, even after its drain left. ``last_execution`` False (an
+    unattended collection of an old wave): Settings' last execution of the catalog seat is not overwritten by it."""
     from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
 
     from ouroboros.subagent_metric_events import review_execution
@@ -135,7 +212,9 @@ def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, 
     except Exception:
         log.debug("review measurement unavailable", exc_info=True)
     try:
-        record_reviewer_slot_executions(request.surface, [actor], {slot.slot_id: slot}, keep_on=usage_ctx)
+        if last_execution:
+            record_reviewer_slot_executions(request.surface, [actor], {slot.slot_id: slot},
+                                            keep_on=usage_ctx, record_id=record_id)
     except Exception:
         log.debug("reviewer-slot last-execution write failed", exc_info=True)
 
@@ -180,24 +259,37 @@ def outcome_identity(record: Mapping[str, Any]) -> List[str]:
     return sorted(identity)
 
 
+def producer_outcome_fields(actor: Any) -> dict:
+    """The actor facts a producer receipt's payload carries. ``producer_outcome`` keeps the keywords an older
+    build rebuilds its actor from, so the newer fact rides beside it, and only when set (#5691)."""
+    apart = {"raw_text", "usage", "prompt_ref", "response_ref", "error_event_unconfirmed"}
+    return {"producer_outcome": {key: value for key, value in asdict(actor).items() if key not in apart},
+            **({"error_event_unconfirmed": True} if actor.error_event_unconfirmed else {})}
+
+
 def retain_collected_outcome(root, request, slot, actor, *, transcript="", transcript_gap="", earlier_assistant_output=None):
     """Cold observation uses the saved contract and the same durable producer receipt (an unreadable
     output's named ``session_transcript_gap`` included)."""
     from ouroboros.observability import persist_call
+    from ouroboros.plan_intention_ledger import persist_plan_producer
     from ouroboros.triad_review import emit_review_run_errors
 
     finalize_seat_outcome(request, slot, actor)
-    emit_review_run_errors(None, request, [actor], drive_root=root)
+    intent = _held_error_append(root, request, actor)
+    if intent is None:
+        return None  # Remain deferred: an append never begins before a durable record that it may have.
+    if intent:  # only the claim's holder ever writes the row
+        emit_review_run_errors(None, request, [actor], drive_root=root)
+        _settle_error_append(root, request, actor)
     suffix = "error" if actor.status == "error" else "response"
     try:
-        actor.response_ref = persist_call(
-            root, task_id=request.task_id or "review", call_id=f"{actor.operation_id}_{suffix}",
+        actor.response_ref = persist_plan_producer(
+            persist_call, root, request, actor, task_id=request.task_id or "review", call_id=f"{actor.operation_id}_{suffix}",
             call_type=f"{request.surface}_review_collected",
             payload={"message": {"content": actor.raw_text, "session_transcript": transcript,
                                  **({"earlier_assistant_output": earlier_assistant_output} if earlier_assistant_output else {}),
                                  **({"session_transcript_gap": transcript_gap} if transcript_gap else {})}, "usage": actor.usage,
-                     "error": actor.error, "producer_outcome": {k: v for k, v in asdict(actor).items()
-                         if k not in {"raw_text", "usage", "prompt_ref", "response_ref"}}},
+                     "error": actor.error, **producer_outcome_fields(actor)},
             manifest={"surface": request.surface, "slot_id": slot.slot_id, "collection": "attach_only_observation",
                       "producer_complete": True, "review_operation_binding": actor.recovery_binding})
     except Exception:
@@ -206,16 +298,155 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
     return actor
 
 
-def ensure_producer_prompt(root, request, slot, actor):
-    """An exception outside slot preparation still retains its exact assignment."""
+def _held_error_append(root, request, actor):
+    """The ``review_model_error`` append of a collected outcome is claimed per operation BEFORE it begins (#5691):
+    its receipt may fail to save after the row is in the log, and two cold readers may collect one operation.
+    The claim is one exclusive create in the canonical owner root (where the row's log lives), so only its
+    holder appends; another reader takes the claim's fact (``keep_append_facts``: its own settled operation only;
+    an unproven claim reads as unconfirmed). True: this reader holds the claim; False: no append from this reader
+    (none owed, another's claim, or no exclusive create on this store: kept without its row); ``None``: nothing
+    was written and the collection stays deferred (no claim made, or one refused us and is gone on reread)."""
+    from ouroboros.observability import CallManifestPublicationUnsupported, write_call_manifest
+    from ouroboros.triad_review import owes_review_error_row
+
+    if not actor.operation_id or not owes_review_error_row(request, actor):
+        return False
+    try:
+        if _read_error_append(root, request, actor):
+            return False
+        write_call_manifest(_claim_root(root), **_error_append_call(request, actor), create_only=True,
+                            manifest=_error_append_manifest(request, actor, unconfirmed=True))
+    except FileExistsError:
+        return False if _read_error_append(root, request, actor, observed=True) else None
+    except CallManifestPublicationUnsupported:
+        log.warning("No exclusive append claim on this store; outcome kept without its error row: %s",
+                    actor.operation_id, exc_info=True)
+        return False
+    except Exception:
+        log.warning("Review error append could not be claimed: %s", actor.operation_id, exc_info=True)
+        return None
+    return True
+
+
+def _claim_root(root):
+    from ouroboros.task_custody import canonical_owner_root
+
+    return canonical_owner_root(str(root))
+
+
+def _read_error_append(root, request, actor, *, observed=False) -> bool:
+    """Whether this operation's claim exists; its facts land on the actor (unreadable: unconfirmed). A failed
+    lookup proves no claim, so the exclusive create decides; only one ``observed`` to exist reads as unconfirmed."""
+    from ouroboros.observability import call_manifest_path
+    from ouroboros.review_dispatch import keep_append_facts
+
+    call = _error_append_call(request, actor)
+    path = call_manifest_path(_claim_root(root), **call)
+    try:
+        claim = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if not observed:
+            return False
+        claim = None
+    except Exception:
+        claim = None
+    if isinstance(claim, dict) and (claim.get("task_id"), claim.get("call_id")) == (call["task_id"], path.stem):
+        keep_append_facts(actor, claim)
+    if not (actor.error_event_logged or actor.error_event_unconfirmed):
+        actor.error_event_unconfirmed = True  # a claim this reader cannot prove settled may have its row
+    return True
+
+
+def _settle_error_append(root, request, actor) -> None:
+    """The claim's holder records a confirmed row; a refusal before writing releases the claim for a later
+    collection. A failed update keeps the claim standing as unconfirmed: the row is never written twice."""
+    from ouroboros.observability import call_manifest_path, write_call_manifest
+
+    if actor.error_event_unconfirmed:
+        return
+    call = _error_append_call(request, actor)
+    try:
+        if actor.error_event_logged:
+            write_call_manifest(_claim_root(root), **call, manifest=_error_append_manifest(request, actor, unconfirmed=False))
+        else:
+            call_manifest_path(_claim_root(root), **call).unlink()
+    except Exception:
+        log.warning("Review error append claim could not be settled: %s", actor.operation_id, exc_info=True)
+
+
+def _error_append_call(request, actor) -> dict:
+    return {"task_id": request.task_id or "review", "call_id": f"{actor.operation_id}_error_append"}
+
+
+def _error_append_manifest(request, actor, *, unconfirmed: bool) -> dict:
+    return {"call_type": f"{request.surface}_review_error_append", "operation_id": actor.operation_id,
+            "operation_state": actor.operation_state, "error_event_unconfirmed": unconfirmed,
+            "error_event_logged": actor.error_event_logged is True and not unconfirmed}
+
+
+def ensure_producer_prompt(root, request, slot, actor, *, original=None, write=None):
+    """A producer's assignment is durable before its outcome counts as saved; a saved prompt is read, never rewritten.
+    ``original`` is the write the route rendered before its send and failed to save (``call_type``/``payload``/
+    ``manifest``): saved now with those same words, never re-rendered from current settings. Without it, an
+    exception outside slot preparation retains its in-memory assignment."""
     from ouroboros.observability import persist_call, read_call_payload
 
     call_id = f"{actor.operation_id}_prompt"
     try:
         return read_call_payload(root, task_id=request.task_id or "review", call_id=call_id)[2]
     except FileNotFoundError:
-        return persist_call(root, task_id=request.task_id or "review", call_id=call_id,
-                            call_type=f"{request.surface}_review_prompt",
-                            payload={"request": asdict(request), "slot": asdict(slot)},
-                            manifest={"surface": request.surface, "slot_id": slot.slot_id,
-                                      "review_operation_binding": actor.recovery_binding})
+        held = original or {"call_type": f"{request.surface}_review_prompt",
+                            "payload": {"request": asdict(request), "slot": asdict(slot)},
+                            "manifest": {"surface": request.surface, "slot_id": slot.slot_id,
+                                         "review_operation_binding": actor.recovery_binding}}
+        return (write or persist_call)(root, task_id=request.task_id or "review", call_id=call_id, **held)
+
+
+def answer_awaits_its_prompt(root: Any, address: Mapping[str, Any], attempt: Any = None) -> bool:
+    """A reader with no registry entry (another process) finds this seat's own complete producer outcome saved
+    before its prompt (``ReviewCoordinator._save_held_prompt`` failed; ``review_wave.hold_unsaved_answer`` keeps the
+    sent words for a save-only retry): while the holding controller is alive or unverifiable that is a pending gap.
+    A dead or absent holder took the only copy of those words: the seat stays lost, its answer stays on disk. A
+    missing, foreign, differently bound or observed (attach-only) outcome changes nothing; unreadable bytes raise.
+    A row still the wave's early reservation (``parallel_review._reserved_actor_row``: its settlement never wrote the
+    roster back) has no binding of its own: the ``attempt`` that reserved this operation on this seat binds it
+    (``review_owner_custody.reservation_stands``), its own live wave included. The words wait for the saved prompt."""
+    from ouroboros.review_dispatch import recorded_binding_conflicts, recorded_invocation_tokens
+    from ouroboros.review_operation import attempt_owner_controller, controller_state
+    from ouroboros.review_owner_custody import reservation_stands
+    from ouroboros.review_state_custody import _attempt_review_roster_rows
+
+    row = address["row"]
+    operation, slot_id = str(row.get("operation_id") or ""), str(row.get("slot_id") or row.get("slot") or "")
+    if not operation or str(row.get("operation_state") or "") not in {"in_flight", "pending_dispatch"}:
+        return False
+    holder = (row.get("usage") or {}).get("review_controller") or attempt_owner_controller(attempt)
+    life = controller_state(holder) if isinstance(holder, dict) else "dead"
+    recorded = row.get("recovery_binding")
+    reserved = not recorded and reservation_stands(attempt, operation, str(address.get("retry_key") or "")) and any(
+        (str(seat.get("operation_id") or ""), str(seat.get("slot_id") or seat.get("slot") or "")) == (operation, slot_id)
+        for seat in _attempt_review_roster_rows(attempt))
+    if life not in {"alive", "unknown"} and not (life == "local" and reserved):
+        return False
+    try:
+        receipt = read_review_producer_receipt(root, address["task_id"] or "review", operation)
+    except (ValueError, KeyError, TypeError):
+        return False
+    if receipt is None:
+        return False
+    _, (manifest, payload, _refs) = receipt
+    outcome = payload.get("producer_outcome") if isinstance(payload, dict) else None
+    binding = manifest.get("review_operation_binding")
+    if (not manifest.get("producer_complete") or manifest.get("collection") == "attach_only_observation"
+            or not isinstance(outcome, dict) or not isinstance(binding, dict) or outcome.get("recovery_binding") != binding):
+        return False
+    bound = {key: value for key, value in binding.items() if key != "pending_invocation_id"}
+    return bool(
+        (outcome.get("operation_id"), outcome.get("slot_id"), bound.get("operation_id"), bound.get("slot_id"),
+         bound.get("task_id"), bound.get("surface")) == (
+            operation, slot_id, operation, slot_id, address["task_id"], address["surface"])
+        and all(not address.get(key) or bound.get(key) == address[key] for key in ("root_task_id", "review_contract"))
+        and (reserved or bool(recorded) and not recorded_binding_conflicts(recorded, bound))
+        and recorded_invocation_tokens(row) in (set(), {str(binding.get("pending_invocation_id") or "")}))

@@ -58,6 +58,7 @@ from ouroboros import dialogue_history_evidence
 from ouroboros import dialogue_store as ds
 from ouroboros import store
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID, is_a2a_chat_id, project_chat_id
+from ouroboros.dialogue_read_budget import TEXT_BODY_BYTES as _BODY_SIZE
 from ouroboros.project_facts import sanitize_project_id
 from ouroboros.project_registry_recovery import history_generation
 from ouroboros.store import StoreError, StoreLost, StoreMigrating
@@ -134,8 +135,6 @@ def _probe(conn: sqlite3.Connection, keys, *, limit: int, before: Optional[int] 
 
 
 _AT_SEQS = "FROM dialogue WHERE stream='chat' AND seq IN (SELECT value FROM json_each(?))"
-# 3.43+ can read a TEXT column's byte count from the record header. Keep the older SQLite floor.
-_BODY_SIZE = "octet_length(body)" if sqlite3.sqlite_version_info >= (3, 43) else "length(CAST(body AS BLOB))"
 
 
 def _body_sizes(conn: sqlite3.Connection, seqs: List[int]) -> Dict[int, int]:

@@ -39,7 +39,28 @@ def test_host_collects_one_renewal_fact_and_keeps_unknown_audio_unknown(host_wor
     assert len(records) == 3
 
 
-def test_driver_records_requested_quiet_ready_audio_once_and_not_initial_open():
+def test_driver_records_requested_quiet_ready_audio_once_and_not_initial_open(monkeypatch):
+    """#4821: the old test made the renewal due right after emitting ``input_started`` and slept 30 ms; a loaded macOS
+    worker then saw ``quiet``. Which of the two the reader handled first was not recorded, so nothing is slept for
+    here: the renewal falls due only once the reader holds the speech (``input_open``), the driver's own refusal to
+    switch is observed (its real ``quiet()`` returning False on ``input_open`` while renewing), the boundaries keep
+    their strict order, and teardown adds none."""
+    renewal = ('ready', 'requested', 'quiet', 'first_audio')
+    from skills.live_conversation import driver
+    calls, verdicts = [], []
+
+    class Observed(driver._Call):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            calls.append(self)
+
+        def quiet(self):
+            verdict = super().quiet()
+            if self.renewing:
+                verdicts.append((verdict, self.quiet_blockers()))
+            return verdict
+    monkeypatch.setattr(driver, '_Call', Observed)
+
     async def scenario():
         host = Host()
         seen = []
@@ -50,15 +71,17 @@ def test_driver_records_requested_quiet_ready_audio_once_and_not_initial_open():
         host.timing_event = record
         host.state['greeted'] = True
         task, first = await started(host)
+        call, = calls
         try:
             first.emit('ready', input_rate=24000, output_rate=24000)
             await until(lambda: 'ready' in seen)
             assert 'requested' not in seen and 'quiet' not in seen
             first.emit('input_started')
+            await until(lambda: call.input_open)  # the reader took the owner's speech before the renewal fell due
             host.due = True
-            await until(lambda: 'requested' in seen)
-            await asyncio.sleep(.03)
-            assert seen.count('requested') == 1 and 'quiet' not in seen
+            await until(lambda: 'requested' in seen and any(
+                not quiet and 'input_open' in blockers for quiet, blockers in verdicts))
+            assert seen.count('requested') == 1 and 'quiet' not in seen and len(host.sessions) == 1, seen
             first.emit('input_done')
             await until(lambda: len(host.sessions) == 2)
             assert seen.count('quiet') == 1
@@ -66,10 +89,12 @@ def test_driver_records_requested_quiet_ready_audio_once_and_not_initial_open():
             second.emit('ready', input_rate=24000, output_rate=24000)
             second.emit('audio', item_id='first-new-audio', rate=24000, pcm=b'\0\0')
             await until(lambda: 'first_audio' in seen)
-            assert seen.index('requested') < seen.index('quiet') < seen.index('first_audio')
+            stages = [phase for phase in seen if phase in renewal]
+            assert stages == ['ready', 'requested', 'quiet', 'ready', 'first_audio'], seen
         finally:
             host.hub.ended_by_owner = True
             await asyncio.wait_for(task, 2)
+        assert [phase for phase in seen if phase in renewal] == stages, seen  # no late boundary after teardown
     asyncio.run(scenario())
 
 

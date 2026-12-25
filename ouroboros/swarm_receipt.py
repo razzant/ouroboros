@@ -132,11 +132,11 @@ def fold_tree(root_task_id, actors, *, edges=(), waits=(), usage=(), coverage=No
             if mind_comparison is not None else {"state": "not_recorded", "author": "mind"}}
 
 
-def publish(root, root_task_id, *, task=None):
+def publish(root, root_task_id, *, task=None, _skip_revision=None):
     """Serialize revisions after producers release their source transactions."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.swarm_receipt_sources import tree_inputs
-    from ouroboros.task_store import patch_document
+    from ouroboros.task_store import patch_document, receipt_anchor
     from ouroboros.utils import utc_now_iso
 
     root = pathlib.Path(root)
@@ -149,6 +149,9 @@ def publish(root, root_task_id, *, task=None):
         log.warning("swarm receipt lock unavailable for %s: %s", root_task_id, outcome)
         return None
     try:
+        # A publisher already holding the lock can still replace the revision seen by the alias.
+        if _skip_revision is not None and receipt_anchor(root, root_task_id) == (root_task_id, True, _skip_revision):
+            return None
         inputs = tree_inputs(root, root_task_id, task=task)
         receipt = fold_tree(root_task_id, **inputs)
 
@@ -173,7 +176,7 @@ def publish(root, root_task_id, *, task=None):
         release_exclusive_file_lock(lock_path, lock)
 
 
-def refresh_for_task(root, task):
+def refresh_for_task(root, task, *, _refreshed=None):
     """Late publications revise an existing receipt; ordinary rounds do no tree scan."""
     from ouroboros.task_results import validate_task_id
     from ouroboros.task_store import receipt_anchor
@@ -189,11 +192,19 @@ def refresh_for_task(root, task):
         if isinstance(task, dict):
             task_id = str(task.get("task_id") or task.get("id") or "")
             root_id = str(task.get("root_task_id") or (task.get("metadata") or {}).get("root_task_id") or task_id)
-            anchor = (root_id, bool(task.get("swarm_receipt"))) if task_id == root_id else receipt_anchor(root, root_id)
+            anchor = (root_id, bool(task.get("swarm_receipt")), None) if task_id == root_id else receipt_anchor(root, root_id)
         else:
-            anchor = receipt_anchor(root, str(task))  # two typed fields, never a parsed task result
-        if anchor and anchor[1]:
-            publish(root, anchor[0])
+            anchor = receipt_anchor(root, str(task))
+        if not anchor or not anchor[1]:
+            return
+        root_id, _, revision = anchor
+        if _refreshed is not None and revision is not None and _refreshed.get(root_id) == revision:
+            published = publish(root, root_id, _skip_revision=revision)
+        else:
+            published = publish(root, root_id)
+        if (_refreshed is not None and published and type(published.get("revision")) is int
+                and published["coverage"]["usage"] == published["coverage"]["tree"] == "complete"):
+            _refreshed[root_id] = published["revision"]  # an unchanged complete read counts
     except Exception as exc:
         # This hook also runs during provider exception handling; its chain may
         # contain credentials, so retain only the local failure type.
@@ -201,8 +212,10 @@ def refresh_for_task(root, task):
 
 
 def usage_changed(root, task_ids):
+    """One committed usage transaction can name a task and its receipt root."""
+    refreshed = {}
     for task_id in task_ids:
-        refresh_for_task(root, task_id)
+        refresh_for_task(root, task_id, _refreshed=refreshed)
 
 
 def retain_comparison(ctx):

@@ -78,7 +78,7 @@ const KNOWN_GLOBALS = new Set([
     'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', 'cancelIdleCallback',
     'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'localStorage', 'sessionStorage',
     'indexedDB', 'crypto', 'Image', 'Audio', 'Notification', 'MediaSource', 'MediaRecorder',
-    'ImageData', 'OffscreenCanvas', 'Path2D', 'DOMRect', 'DOMException', 'getComputedStyle',
+    'ImageData', 'OffscreenCanvas', 'Path2D', 'DOMRect', 'DOMMatrixReadOnly', 'DOMException', 'getComputedStyle',
     'matchMedia', 'atob', 'btoa',
     'CSS', 'ClipboardItem', 'Worker', 'SharedWorker', 'BroadcastChannel', 'MessageChannel',
     'ReadableStream', 'WritableStream', 'TransformStream', 'CompressionStream',

@@ -11,6 +11,7 @@ import sys
 import pytest
 
 from ouroboros.test_evidence import diagnostic_directory
+from tests._shared import suite_python
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -38,7 +39,7 @@ def test_native(tmp_path):
     (evidence_parent / 'probe.py').write_bytes(probe.read_bytes())
     result = subprocess.run([sys.executable, '-I', '-S', str(REPO / 'scripts/safe_test.py'),
         '--temp-parent', '/tmp' if os.name == 'posix' else str(tmp_path),
-        '--evidence-dir', str(evidence_parent), '--', sys.executable, '-m', 'pytest',
+        '--evidence-dir', str(evidence_parent), '--', suite_python(), '-m', 'pytest',
         '-p', 'tests.conftest', '--rootdir', str(tmp_path), '--confcutdir', str(tmp_path),
         '-o', 'addopts=', '-q', '-s', str(probe)], cwd=REPO, capture_output=True, timeout=120)
     (evidence_parent / 'launcher.stdout').write_bytes(result.stdout)

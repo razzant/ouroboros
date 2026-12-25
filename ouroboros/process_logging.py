@@ -72,6 +72,8 @@ LOG_DATEFMT = "%Y-%m-%dT%H:%M:%S"
 SERVER_LOG_MAX_BYTES = 2 * 1024 * 1024
 SERVER_LOG_BACKUP_COUNT = 3
 OUTPUT_CHUNK_BYTES = 64 * 1024
+# The end of one child's output a copy keeps in memory for its caller (the launcher's Startup Failed window).
+OUTPUT_TAIL_BYTES = 8 * 1024
 # Output the relay may hold for a reader that is not reading; beyond it, bytes are dropped and counted.
 OUTPUT_RELAY_MAX_BYTES = 1024 * 1024
 UNCAUGHT_LOGGER_NAME = "ouroboros.uncaught"
@@ -334,7 +336,7 @@ def finish_record_handoffs(deadline: float | None) -> None:
 
 def copy_capped_output(stream: Any, path: pathlib.Path, *, report: logging.Logger,
                        max_bytes: int = SERVER_LOG_MAX_BYTES,
-                       backups: int = SERVER_LOG_BACKUP_COUNT) -> None:
+                       backups: int = SERVER_LOG_BACKUP_COUNT, tail: "bytearray | None" = None) -> None:
     """Drain a child's output pipe into ``path``, continuing after storage errors.
 
     A child whose pipe fills blocks in its next write (a launcher-managed
@@ -358,6 +360,9 @@ def copy_capped_output(stream: Any, path: pathlib.Path, *, report: logging.Logge
     per file generation and its recovery, a gap still open at end of input, and
     a failed read; a failing report never stops the copy. End of input, or a
     failed read of a closed or broken pipe, ends it: nothing retries the input.
+
+    ``tail``, when given, keeps the last ``OUTPUT_TAIL_BYTES`` bytes read, stored or not: what this
+    child's own output ended with, never an earlier child's lines from the shared, rotating file.
     """
     sink = _CappedFile(pathlib.Path(path), max_bytes, backups, report)
     limit = min(OUTPUT_CHUNK_BYTES, max_bytes)
@@ -371,6 +376,9 @@ def copy_capped_output(stream: Any, path: pathlib.Path, *, report: logging.Logge
                 return
             if not chunk:
                 return
+            if tail is not None:
+                tail.extend(chunk)
+                del tail[:-OUTPUT_TAIL_BYTES]
             sink.store(chunk)
     finally:
         sink.close()

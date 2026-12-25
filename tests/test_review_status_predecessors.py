@@ -375,10 +375,11 @@ def _tool_rows(chain, tool):
     return ctx, pred_root
 
 
-@pytest.mark.parametrize("tool", ["review_result", "review_skill"])
+@pytest.mark.parametrize("tool", ["preflight_review", "advisory_review"])
 def test_a_tool_filter_no_commit_attempt_answers_walks_no_chain_and_no_drive(chain, monkeypatch, tool):
-    """A tool filter no commit attempt answers, of another kind of review, reads neither the Continue chain nor a drive
-    and carries no code allowance; the commit filter beside it still names the unreadable predecessor drive."""
+    """A tool filter neither a commit attempt nor a review wave answers (the preflight look, under either name) reads
+    neither the Continue chain nor a drive and carries no code allowance; the commit filter beside it still names the
+    unreadable predecessor drive."""
     import ouroboros.owner_continue as owner_continue
     import ouroboros.source_retention as source_retention
     import ouroboros.task_results as task_results
@@ -394,24 +395,59 @@ def test_a_tool_filter_no_commit_attempt_answers_walks_no_chain_and_no_drive(cha
     assert "code_review_allowance" not in status
 
 
-def test_a_review_change_filter_lists_no_predecessor_attempt_and_carries_the_works_allowance(chain, monkeypatch):
-    """Split from the tool filters above (Carbon 1): no commit attempt answers a review_change filter, so the listing
-    walks no Continue chain and lists no drive; being about the current task's code review, the status carries the
-    work's allowance, whose own walk reads the episode it continues and names that episode's unreadable state."""
+@pytest.mark.parametrize("tool", ["review_result", "review_skill"])
+def test_a_result_or_skill_filter_walks_the_chain_once_and_names_its_unreadable_drive(chain, monkeypatch, tool):
+    """A result or skill wave is a predecessor attempt too: its filter walks the recorded Continue chain once (the two
+    task results it links, the chain, the predecessor's result and its retained drives) and names the predecessor's
+    unreadable drive as a gap. A copy of the predecessor's wave on this task's fork is no source, and another kind of
+    review carries no code allowance."""
+    import ouroboros.owner_continue as owner_continue
+    import ouroboros.source_retention as source_retention
+    import ouroboros.task_results as task_results
+
+    ctx, _pred_root = _tool_rows(chain, tool)
+    _ctx, key, _pred, fork, put = chain
+    put(fork, dataclasses.replace(_row(key, PRED, 2, "2026-11-20T13:00:00+00:00", "fork copy of a wave"),
+                                  tool_name=tool))
+    calls: list = []
+    _recorded(monkeypatch, calls, (task_results, "load_task_result"), (owner_continue, "continuation_chain"),
+              (source_retention, "retained_task_roots"))
+    status = _status(ctx, tool_name=tool)
+    assert calls == ["load_task_result", "load_task_result", "continuation_chain", "load_task_result",
+                     "retained_task_roots"], calls
+    assert _stamps(status) == ["2026-11-21T10:00:00+00:00"], "the fork's copy of the predecessor's wave is no fact"
+    gap = status["predecessor_attempts_gap"]
+    assert "could not be read (JSONDecodeError)" in gap and PRED in gap, gap
+    assert status["selected_commit_attempt"]["commit_message"] == "own review"
+    assert "code_review_allowance" not in status
+
+
+def test_a_review_change_filter_names_the_unreadable_drive_and_carries_the_works_allowance(chain, monkeypatch):
+    """Split from the tool filters above (Carbon 1): a review_change wave is a predecessor attempt, so its filter
+    walks the recorded Continue chain once, lists that episode's admitted drives and names the one it could not read,
+    never a copy on this fork as fact; being about the current task's code review, the status carries the work's
+    allowance, whose own walk reads the episode it continues and names that episode's unreadable state."""
     import pathlib
 
     import ouroboros.owner_continue as owner_continue
     from ouroboros.tools import review_collection
 
     ctx, pred_root = _tool_rows(chain, "review_change")
+    _ctx, key, _pred, fork, put = chain
+    put(fork, dataclasses.replace(_row(key, PRED, 2, "2026-11-20T13:00:00+00:00", "fork copy of a wave"),
+                                  tool_name="review_change"))
     listed: list = []
     real_chain, real_roots = owner_continue.continuation_chain, review_collection.commit_attempt_roots
     monkeypatch.setattr(owner_continue, "continuation_chain", lambda *a, **k: listed.append("chain") or real_chain(*a, **k))
     monkeypatch.setattr(review_collection, "commit_attempt_roots",
                         lambda *a, **k: listed.append("roots") or real_roots(*a, **k))
     status = _status(ctx, tool_name="review_change")
-    assert listed == [] and not status.get("predecessor_attempts_gap"), (listed, status.get("predecessor_attempts_gap"))
-    assert _stamps(status) == ["2026-11-21T10:00:00+00:00"]
+    gap = status.get("predecessor_attempts_gap") or ""
+    assert listed == ["chain", "roots"], (listed, gap)
+    assert gap.startswith("Continue predecessor attempts are not all listed: ") and gap.endswith(
+        "could not be read (JSONDecodeError)."), gap
+    assert PRED in gap, gap
+    assert _stamps(status) == ["2026-11-21T10:00:00+00:00"], "the fork's copy of the predecessor's wave is no fact"
     assert status["selected_commit_attempt"]["commit_message"] == "own review"
     allowance = status["code_review_allowance"]
     assert allowance["continues"] == [PRED] and allowance["floor"] is True, allowance
@@ -487,3 +523,47 @@ def test_unreadable_retry_placement_blocks_stale_canonical_and_preserves_proven_
         mp.setattr(task_store, "read_document", counting_busy_origin)
         other_status = _status(ctx, repo_key=other_key)
     assert "StoreBusy" in other_status["predecessor_attempts_gap"] and str(origin_drive.resolve()) in other_status["predecessor_attempts_gap"]
+
+
+def test_a_busy_retry_drive_hides_no_canonical_wave_row_and_a_commits_retained_first_order_stays(chain, monkeypatch):
+    """#3418 R5: a verified predecessor's wave row is read from canonical custody first, so a busy retry drive neither
+    hides it from review_status nor makes its own reference unreadable; the drive is a named gap, a wave named nowhere
+    else is refused by that name, and a legacy row on the predecessor's own drive is still found. A commit keeps its
+    retained-first order: the busy drive still blocks the stale canonical commit row."""
+    from ouroboros import task_store
+    from ouroboros.tools.review_collection import record_attempt
+
+    ctx, key, pred_root, fork, put = chain
+    canonical = ctx.budget_drive_root
+    origin_drive = canonical / "task_drives" / "retry-origin"
+    origin_drive.mkdir(parents=True, exist_ok=True)
+    patch_document(canonical, PRED, lambda row: {
+        **row, "child_drive_root": str(origin_drive), "metadata": {**(row.get("metadata") or {}), "drive_root": str(origin_drive)},
+    })
+    wave = dataclasses.replace(_row(key, PRED, 1, "2026-11-20T11:00:00+00:00", "pred wave", status="reviewed"),
+                               tool_name="review_change", review_record_id="rl-pred-wave")
+    put(canonical, wave, _row(key, PRED, 2, "2026-11-20T09:00:00+00:00", "stale canonical commit", status="reviewed"))
+    put(fork, dataclasses.replace(_row(key, SUCC, 1, "2026-11-21T10:00:00+00:00", "own", status="reviewed"),
+                                  tool_name="review_change"))
+    real_read = task_store.read_document
+
+    def busy_origin(root, task_id, *args, **kwargs):
+        if task_id == PRED and root.resolve(strict=False) == origin_drive.resolve(strict=False):
+            raise StoreBusy("retry drive busy", reason="contention")
+        return real_read(root, task_id, *args, **kwargs)
+
+    with monkeypatch.context() as busy:
+        busy.setattr(task_store, "read_document", busy_origin)
+        status = _status(ctx, tool_name="review_change")
+        commits = _status(ctx, tool_name="commit_reviewed")
+        root, row = record_attempt(ctx, {"task_id": PRED, "record_id": "rl-pred-wave"})
+        with pytest.raises(ValueError, match=f"attempt state is unreadable on a retained drive of {PRED}"):
+            record_attempt(ctx, {"task_id": PRED, "record_id": "rl-named-nowhere"})
+    assert _tasks(status) == [(PRED, 1), (SUCC, 1)], status
+    gap = status["predecessor_attempts_gap"]
+    assert "StoreBusy" in gap and str(origin_drive.resolve()) in gap, gap
+    assert (PRED, 2) not in _tasks(commits) and "StoreBusy" in commits["predecessor_attempts_gap"], commits
+    assert root.resolve() == canonical.resolve() and (row.task_id, row.commit_message) == (PRED, "pred wave")
+    put(pred_root, dataclasses.replace(wave, attempt=3, review_record_id="rl-legacy", commit_message="legacy wave"))
+    root, row = record_attempt(ctx, {"task_id": PRED, "record_id": "rl-legacy"})  # written before custody moved
+    assert root.resolve() == pred_root.resolve() and row.commit_message == "legacy wave"

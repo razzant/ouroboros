@@ -299,26 +299,32 @@ def test_a_successor_start_is_sent_once_under_its_own_token(stopped_wave, monkey
     assert list(a.engine.keys).count(token) == 1 and len(a.engine.keys) == 2  # one run per token, no new generation
 
 
+def _critical_finding(a, monkeypatch):
+    a.engine.fates["run-1"] = "answer"  # Both counted seats answer; the critical finding then has a verdict.
+    chat = a.reviewer.chat
+
+    def finding(*args, **kwargs):
+        message, usage = chat(*args, **kwargs)
+        answer = json.loads(message["content"])
+        answer.update(change=[{"item": "code_quality", "verdict": "FAIL", "severity": "critical",
+                               "reason": "The reviewed fixture value is wrong."}], change_clean=False)
+        return {**message, "content": json.dumps(answer)}, usage
+    monkeypatch.setattr(a.reviewer, "chat", finding)
+
+
 @pytest.mark.parametrize("same_bytes", [True, False])
 @pytest.mark.parametrize("separate", [True, False])
 def test_author_decides_on_current_bytes(stopped_wave, monkeypatch, same_bytes, separate):  # noqa: F811
     a = stopped_wave
     if not same_bytes:
-        a.engine.fates["run-1"] = "answer"  # Both counted seats answer; the critical finding then has a verdict.
-        chat = a.reviewer.chat
-        def finding(*args, **kwargs):
-            message, usage = chat(*args, **kwargs)
-            answer = json.loads(message["content"])
-            answer.update(change=[{"item": "code_quality", "verdict": "FAIL", "severity": "critical",
-                                   "reason": "The reviewed fixture value is wrong."}], change_clean=False)
-            return {**message, "content": json.dumps(answer)}, usage
-        monkeypatch.setattr(a.reviewer, "chat", finding)
+        _critical_finding(a, monkeypatch)
     canonical, predecessor, root, first = _start(a, "child" if separate else "pooled")
     ref = first["review_reference"]
     before = load_record(canonical, ref["review_record_id"])["verdict"]
     successor_root = _successor(a, canonical, predecessor, root, separate=separate)
     if not same_bytes:
         (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+        _git(a.repo, "add", "change.py")  # #4987: the hand stages the bytes it decides on; the tool keeps them
     landed = _commit_call(a, review_reference=ref, author_disposition={
         "disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."})
     assert _git(a.repo, "show", "HEAD:change.py") == f"value = {2 if same_bytes else 3}", landed
@@ -332,6 +338,43 @@ def test_author_decides_on_current_bytes(stopped_wave, monkeypatch, same_bytes, 
         assert before["aggregate"] == "FAIL" and record["verdict"]["critical_findings"]
     [own] = [row for row in load_state(successor_root).attempts if row.task_id == SUCCESSOR and row.status == "succeeded"]
     assert own.author_disposition["review_reference"]["task_id"] == predecessor
+    assert len(a.engine.posts) == 1
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_a_continuation_over_a_later_disk_edit_is_refused_until_the_working_file_matches_the_staged_bytes(
+        stopped_wave, monkeypatch, separate):  # noqa: F811
+    """#5180 after the owner's decision: the reviewed bytes the hand staged stay staged through the handback, but a later
+    unstaged edit on disk makes the unflagged continuation refuse at $0 (HEAD, index and files unchanged, nothing sent).
+    With the working file back at the reviewed bytes the same continuation lands exactly the reviewed tree and keeps the
+    verdict; the later edit, restored afterwards, stays unstaged."""
+    a = stopped_wave
+    _critical_finding(a, monkeypatch)
+    canonical, predecessor, root, first = _start(a, "child" if separate else "pooled")
+    ref = first["review_reference"]
+    before = load_record(canonical, ref["review_record_id"])["verdict"]
+    _successor(a, canonical, predecessor, root, separate=separate)
+    assert _git(a.repo, "show", ":change.py") == "value = 2", "the handback kept the hand-staged reviewed bytes"
+    head = _git(a.repo, "rev-parse", "HEAD")
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    decision = {"disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."}
+
+    refused = _commit_call(a, review_reference=ref, author_disposition=decision)
+
+    assert "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED" in refused, refused
+    assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "show", ":change.py") == "value = 2", refused
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n", refused
+    (a.repo / "change.py").write_text("value = 2\n", encoding="utf-8")
+
+    landed = _commit_call(a, review_reference=ref, author_disposition=decision)
+
+    assert _git(a.repo, "show", "HEAD:change.py") == "value = 2", landed
+    record = load_record(canonical, ref["review_record_id"])
+    delta = record["author_decision"]["subject_delta"]
+    assert delta["reviewed_tree"] == delta["staged_tree"] == record["subject"]["tree_sha"]
+    assert record["verdict"] == before and before["aggregate"] == "FAIL" and record["verdict"]["critical_findings"]
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    assert _git(a.repo, "show", ":change.py") == "value = 2" and _git(a.repo, "show", "HEAD:change.py") == "value = 2"
     assert len(a.engine.posts) == 1
 
 
@@ -1122,9 +1165,8 @@ def _loan(canonical, root):
 
 
 def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped_wave, monkeypatch):  # noqa: F811
-    """Reading P's review lends nothing. S's explicit selection lends P's drive: settlement retains it at the first
-    gate and, under P's custody lock, inside Phase B, while S lives and after S ends until S's after-end duty is
-    discharged; then the drive retires, its spent loan goes with it, and a later S3 finds the source unavailable."""
+    """Reading P's review lends nothing; the live family keeps P's drive. An explicit selection adds a separate
+    loan: test its in-lock recheck after the family ends, then discharge it and read the refusal from S3."""
     import contextlib
 
     from ouroboros import config, store, task_custody
@@ -1139,22 +1181,17 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
     with _scope(a, SUCCESSOR):
         a.git._commit_reviewed(a.ctx, review_reference=ref)  # a $0 collection: no choice, no loan
     assert _loan(canonical, root) is None and source_lending_hold(canonical, root) == ""
+    live = lambda tid: tid == SUCCESSOR  # noqa: E731
+    assert task_custody.settle_child_drive(canonical, predecessor, root, live=live)["reason"] == "related_work_active"
 
     _detached_continuation(a, ref, offer, "run-2", successor_root)
     assert _loan(canonical, root)["duties"] and source_lending_hold(canonical, successor_root) == ""
-    live = lambda tid: tid == SUCCESSOR  # noqa: E731
     kept = task_custody.settle_child_drive(canonical, predecessor, root, live=live)
     assert kept == {"status": "retained", "reason": "review_custody_active", "published": 0} and root.is_dir()
-    calls, real = [], source_lending_hold
-    monkeypatch.setattr("ouroboros.review_state_custody.source_lending_hold",
-                        lambda c, d, forget=False: calls.append(forget) or (real(c, d, forget=True) if forget else ""))
-    kept_b = task_custody.settle_child_drive(canonical, predecessor, root, live=live, guard=lambda: contextlib.nullcontext(True))
-    monkeypatch.setattr("ouroboros.review_state_custody.source_lending_hold", real)
-    # The first gate, the recheck after Phase A's long work (both without the lock), then Phase B under it.
-    assert calls == [False, False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
 
     # S ended and a live S2 (no selection of its own) lands the settled review: S's owed duty still holds the drive.
-    write_task_result(canonical, SUCCESSOR, "failed", chat_id=7)
+    # S's room is proven (Main), so its mark is placed and its duty discharged; an unproven room keeps it owed.
+    write_task_result(canonical, SUCCESSOR, "failed", chat_id=1)
     s2 = "synthetic-successor-2"
     s2_root = _successor(a, canonical, SUCCESSOR, successor_root, successor=s2)
     config.reset_runtime_mode_baseline_for_tests()
@@ -1165,6 +1202,16 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
             "disposition": "accepted", "rationale": "Landing settled continuation from retained predecessor drive."})
     assert _git(a.repo, "show", "HEAD:change.py") == "value = 2", landed
     assert task_custody.settle_child_drive(canonical, predecessor, root, live=lambda tid: tid == s2)["reason"] == "review_custody_active"
+    write_task_result(canonical, s2, "failed", chat_id=7)
+    live = lambda _tid: False  # noqa: E731 -- the verified family is now over; the loan still has a reader
+    calls = []
+    with monkeypatch.context() as scoped:
+        scoped.setattr("ouroboros.review_state_custody.source_lending_hold", lambda c, d, forget=False:
+                       calls.append(forget) or (source_lending_hold(c, d, forget=True) if forget else ""))
+        kept_b = task_custody.settle_child_drive(canonical, predecessor, root, live=live,
+                                               guard=lambda: contextlib.nullcontext(True))
+    # The two off-lock gates let the fixture reach the real in-lock loan check (it must still hold).
+    assert calls == [False, False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
     assert replay_owed_late_reviews(canonical)["settled"] >= 1
     # The spent loan is deleted under P's lock before the move: a busy store keeps the drive and its loan for the next
     # pass (the retry), which deletes the loan and releases the drive.
@@ -1177,13 +1224,12 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
         return real_delete(txn, set_name, identity)
 
     monkeypatch.setattr(store.Txn, "delete_row", busy_delete)
-    refused = task_custody.settle_child_drive(canonical, predecessor, root, live=lambda tid: tid == s2)
+    refused = task_custody.settle_child_drive(canonical, predecessor, root, live=live)
     monkeypatch.setattr(store.Txn, "delete_row", real_delete)
     assert refused["reason"] == "store_busy" and refused_deletes and root.is_dir() and _loan(canonical, root), refused
-    removed = task_custody.settle_child_drive(canonical, predecessor, root, live=lambda tid: tid == s2)
+    removed = task_custody.settle_child_drive(canonical, predecessor, root, live=live)
     assert removed["status"] == "removed" and not root.exists() and _loan(canonical, root) is None, removed
 
-    write_task_result(canonical, s2, "failed", chat_id=7)
     s3 = "synthetic-successor-3"
     _successor(a, canonical, s2, s2_root, successor=s3)
     posts_now = len(a.engine.posts)
@@ -1194,7 +1240,7 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
 
 @pytest.mark.parametrize("winner", ["selection", "retirement"])
 def test_a_selection_and_its_source_drives_retirement_are_serialised(stopped_wave, monkeypatch, winner):  # noqa: F811
-    """The selection meets the retirement of its source drive in both orders. ``selection``: S selects after
+    """After the family hold ends, the seat choice meets retirement of its source in both orders. ``selection``: S selects after
     retirement's first gate and Phase A, as Phase B's guard is entered and before its custody locks (where a read
     taken before those locks let the drive go); the move then meets the loan and keeps the drive. ``retirement``: the
     drive is moved after S located its attempt and before the choice is recorded; the selection refuses at $0,
@@ -1210,7 +1256,12 @@ def test_a_selection_and_its_source_drives_retirement_are_serialised(stopped_wav
     canonical, predecessor, root, first = _start(a, "child")
     ref, [offer] = first["review_reference"], first["continuable_seats"]
     _successor(a, canonical, predecessor, root)
-    live, box, posts = (lambda tid: tid == SUCCESSOR), {"locked": []}, len(a.engine.posts)
+    assert task_custody.settle_child_drive(canonical, predecessor, root, live=lambda tid: tid == SUCCESSOR)[
+        "reason"] == "related_work_active"
+    # Work's family gate is independent of the after-end review loan. With the family
+    # closed, race the real retained seat selection against the source's move.
+    write_task_result(canonical, SUCCESSOR, "failed", chat_id=7)
+    live, box, posts = (lambda _tid: False), {"locked": []}, len(a.engine.posts)
     lock_file = canonical / "task_results" / f"{predecessor}.custody.lock"
     real_lend, real_hold = review_state_custody.lend_source_drive, review_state_custody.source_lending_hold
 
@@ -1388,7 +1439,7 @@ def test_receptive_wait_and_ack_across_verified_chain_without_preseeded_waiting(
                 detached_text, s_receipt = call_with_receipt(
                     lambda: a.git._commit_reviewed(a.ctx, review_reference=ref, continue_seats=[_choice(offers["second"])]))
             wait_s = a.ctx._left_review_wait
-            assert "Its reviewers are still running" in detached_text
+            assert "Review outcomes are pending" in detached_text
             assert [r["reason"] for r in a.ctx._review_detached_operations] == [review_pause.REVIEW_EVENT]
             assert s_receipt and s_receipt["outcomes"]
         finally:
@@ -1424,3 +1475,46 @@ def test_receptive_wait_and_ack_across_verified_chain_without_preseeded_waiting(
     if initial_wait == "absent":
         # S reading/acking outcomes does NOT mark P as having received an unwaited wave while running.
         assert not received_whole(after, after, task_id=predecessor)
+
+
+def test_a_loan_holds_its_drive_only_while_its_duty_still_collects_from_it(tmp_path, monkeypatch):
+    """A lent drive stays held while the duty collects from it. A published roomless mark releases
+    the loan, keeps its source, and moves to the proven room without a new publication."""
+    from ouroboros import late_review_marks as late
+    from ouroboros import store
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_state_custody import _loan_owed
+    from tests import _memory_inventory_shared as shared
+    from tests._store_shared import seed_result
+    from tests.test_late_review_marks import _late_marks, _record, room_text
+
+    rooms = shared.world(tmp_path)
+    seed_result(tmp_path, "lender", {"status": "completed", "chat_id": 7})
+    record = _record(tmp_path, "lender", 7, "FROZEN-ON-ITS-LOAN")
+    mark_id = late.late_review_mark_id(record["surface"], "lender", record["publication_id"])
+    assert late.owe_after_end(tmp_path, mark_id, {"left_review": {"task_id": "lender", "surface": "change"}})
+
+    def holds():
+        with store.open_store(tmp_path, write=False) as txn:
+            return _loan_owed(txn, {"duties": [mark_id]})
+    assert holds(), "a duty that still collects keeps its lent drive"
+    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: None)
+    assert late.publish_late_review(tmp_path, record) == late.LateReviewMark("saved", mark_id)
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(late.OWED_SET, mark_id) is None
+    assert not holds(), "a published mark reads nothing from the lent drive"
+    roomless, = _late_marks(tmp_path)
+    assert (roomless["id"], roomless["room_id"]) == (mark_id, "")
+    assert "FROZEN-ON-ITS-LOAN" not in roomless["text"]
+    source = read_actor_source_bytes(tmp_path, "lender", roomless["target_ref"])
+    assert b"FROZEN-ON-ITS-LOAN" in source
+
+    room = rooms["alpha"]
+    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: str(room))
+    late.replay_owed_late_reviews(tmp_path)
+    late.replay_owed_late_reviews(tmp_path)
+    placed, = _late_marks(tmp_path)
+    assert (placed["id"], placed["room_id"], placed["target_ref"]) == (mark_id, str(room), roomless["target_ref"])
+    assert read_actor_source_bytes(tmp_path, "lender", placed["target_ref"]) == source
+    assert "FROZEN-ON-ITS-LOAN" in room_text(tmp_path, {"id": "alpha-turn", "chat_id": room})
+    assert not holds()

@@ -31,6 +31,7 @@ could not store has no known time, so it is a gap of every page.
 from __future__ import annotations
 
 from ouroboros import dialogue_store as ds
+from ouroboros.dialogue_read_budget import ReadBudget
 from ouroboros.gateway.history_paging import (
     _CHAIN_WITNESS,
     _PROBE_ROWS,
@@ -91,14 +92,13 @@ class ChronologicalSource(HistorySource):
         time, order, seq = _internal(entry["_chrono_key"])
         self.keys, self._after = {"before": entry["_chrono_key"], "origin": seq}, (time, order, seq + 1)
 
-    def _seek(self, *, below=None, start=None, lower=None, limit, max_bytes=None):
+    def _seek(self, *, below=None, start=None, lower=None, limit, budget=None, keys_only=False):
         """Up to ``limit`` frozen rows of the room as ``(row, key)``: newest first below the exclusive key
         ``below`` (the newest when None) and not below the inclusive key ``lower``, or oldest first from the
         inclusive key ``start`` (keys as the index compares them). The key's own time and order, then its
         time at other orders, then other times: each an index range, so rows sharing a time or an order are
-        read, never stepped through; keys and bodies share one snapshot. With ``max_bytes`` only the rows up
-        to the one whose stored lengths reach it fetch bodies (``ds.within_bytes``); the rest keep their key,
-        their row ``None``."""
+        read, never stepped through; keys and bodies share one snapshot. A byte budget fetches bodies
+        through the crossing row; the rest keep their key and their row is ``None``."""
         frozen = self.upper
         with ds.transaction(self.root, write=False) as conn:
             if start is not None:
@@ -128,9 +128,11 @@ class ChronologicalSource(HistorySource):
             keyed = [(record["seq"], (record["time"], record["ord"], record["seq"])) for record in found]
             if lower is not None:
                 keyed = [(seq, key) for seq, key in keyed if key >= lower]
+            if keys_only:
+                return [(None, key) for _, key in keyed]
             wanted = [seq for seq, _key in keyed]
-            if max_bytes is not None:
-                wanted = ds.within_bytes(conn, "chat", wanted, max_bytes)
+            if budget is not None:
+                wanted = budget.take(conn, "chat", wanted)
             records = {}
             for index in range(0, len(wanted), 900):  # within SQLite's parameter floor
                 batch = wanted[index:index + 900]
@@ -165,30 +167,35 @@ class ChronologicalSource(HistorySource):
 
     def _page(self, top, below, want, counts, ceiling, window=False, *, byte_ceiling=None):
         """Rows below the public key ``below``, newest first, each a step below the one after it from ``top``."""
-        selected, counted, read, seen, coordinate = [], 0, 0, 0, top
+        selected, read, seen, coordinate = [], 0, 0, top
+        self.counted = 0
+        budget = None if byte_ceiling is None else ReadBudget(byte_ceiling)
         self.top_key, self.lower_key = below, below  # an empty page replays nothing
         key = None if below is None else _internal(below)
         while True:
-            batch = self._seek(below=key, limit=_PROBE_ROWS,
-                               max_bytes=None if byte_ceiling is None else byte_ceiling - seen)
+            limit = min(_PROBE_ROWS, ceiling - read)
+            batch = self._seek(below=key, limit=limit, budget=budget)
             labelled = [self._entry(row, found, coordinate - step) for step, (row, found) in enumerate(batch, 1)
                         if row is not None]  # a prefix: the page ends at its last row or before
             coordinate -= len(batch)
             for step, (entry, (row, _key)) in enumerate(zip(self._warmed(labelled), batch), 1):  # newest first
                 selected.append(entry)
-                counted += bool(counts(entry))
+                self.counted += bool(counts(entry))
                 read += 1
-                seen += row.length
+                if window:  # Preserve the newest projection's allocated-span threshold.
+                    seen += row.length
                 windowed = not window or read >= _RECENT_WINDOW_ROWS or seen >= _RECENT_WINDOW_BYTES
-                if (counted >= want and windowed) or read >= ceiling or (
-                        byte_ceiling is not None and seen >= byte_ceiling):
+                if (self.counted >= want and windowed) or read >= ceiling or (
+                        step == len(labelled) and budget is not None and budget.remaining <= 0):
                     self.lower_key = entry["_chrono_key"]
-                    if len(batch) < _PROBE_ROWS and step == len(batch):  # nothing older: the beginning
+                    if step == len(batch) and (len(batch) < limit or (byte_ceiling is not None and not self._seek(
+                        below=_internal(self.lower_key), limit=1, keys_only=True
+                    ))):  # no older frozen key: the beginning
                         return list(reversed(selected)), 0, self.gaps(0, top)
                     return list(reversed(selected)), self.coordinate(entry), self.gaps(self.coordinate(entry), top)
             if selected:
                 self.lower_key = selected[-1]["_chrono_key"]
-            if len(batch) < _PROBE_ROWS:  # the room's frozen rows below are exhausted: its beginning
+            if len(batch) < limit:  # the room's frozen rows below are exhausted: its beginning
                 return list(reversed(selected)), 0, self.gaps(0, top)
             key = _internal(selected[-1]["_chrono_key"])
 

@@ -256,7 +256,7 @@ def test_a_card_says_where_each_session_runs_what_was_sent_what_came_home_and_an
     expect(facts).to_contain_text("Runs on", timeout=20_000)
     expect(facts).to_contain_text("build-box")
     expect(facts).to_contain_text("stops no later than")
-    expect(facts).to_contain_text("A copy of the project folder (2,318 files, 41 MB)")
+    expect(facts).to_contain_text("2,318 files (41 MB)")
     expect(facts).to_contain_text("Ouroboros on MacBook Pro")
     # Each delegated row names the computer its own recorded run names: the server glyph for build-box, the monitor for
     # This Mac.
@@ -314,8 +314,8 @@ def test_two_helpers_on_build_box_keep_their_own_facts_and_an_owed_stop_stays_un
     page, card = _show_card(screens)
     first = card.locator(f'.remote-session-facts[data-remote-session="{INVOCATION}"]')
     second = card.locator(f'.remote-session-facts[data-remote-session="{INVOCATION_2}"]')
-    expect(first).to_contain_text("A copy of the project folder (2,318 files, 41 MB)", timeout=20_000)
-    expect(second).to_contain_text("A copy of the project folder (12 files, 300 KB)", timeout=20_000)
+    expect(first).to_contain_text("2,318 files (41 MB)", timeout=20_000)
+    expect(second).to_contain_text("12 files (300 KB)", timeout=20_000)
     expect(first).not_to_contain_text("12 files")
     expect(second).not_to_contain_text("2,318 files")
     for run_id in (REMOTE_RUN, REMOTE_RUN_2):

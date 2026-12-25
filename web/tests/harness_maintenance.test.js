@@ -362,6 +362,24 @@ test('engine verdict and actions determine buttons for every program', () => {
     }
 });
 
+test('an unchanged program keeps its buttons only for the same operation', () => {
+    const writes = [];
+    const element = { dataset: { familyMaintenance: 'fixture' }, querySelector: () => null, querySelectorAll: () => [],
+        set innerHTML(value) { writes.push(value); } };
+    const state = { entry: entry(), operation: operation() };
+    const controller = createHarnessMaintenanceController({ intents: new Map([['fixture', state]]),
+        host: () => ({ querySelectorAll: () => [element] }) });
+    controller.render();
+    state.operation = operation();
+    controller.render();
+    assert.equal(writes.length, 1);
+    assert.match(writes[0], /data-maintenance-action="cancel"/);
+    state.operation = operation({ id: 'operation-2' });
+    controller.render();
+    assert.deepEqual(writes, [writes[0], writes[0]], 'a different Cancel target still needs a new press');
+    controller.dispose();
+});
+
 test('one maintenance host per family, independent of the account count', () => {
     for (const count of [1, 18]) {
         const group = {

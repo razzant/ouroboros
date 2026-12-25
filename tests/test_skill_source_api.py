@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -39,6 +40,7 @@ def env(tmp_path, monkeypatch):
     (drive / "skills").mkdir(parents=True)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
+    monkeypatch.delenv("OUROBOROS_SKILLS_REPO_NAME", raising=False)
     hub = HubFixture(tmp_path / "remote")
     hub.add_hosted("weather", "0.3.2", official=True, recommended=True)
     hub.add_hosted("notes", category=["writing"])
@@ -107,16 +109,22 @@ def test_a_row_a_build_supplied_keeps_its_managed_mark_through_an_edit(env, monk
 
 
 def test_removing_settings_folder_clears_path_in_the_same_write(env, monkeypatch):
-    import os
-    from ouroboros import skill_loader, skill_sources
+    from ouroboros import config, skill_loader, skill_sources
     from ouroboros.gateway import owner_settings
 
     client, drive, _hub, tmp_path = env
     folder = write_skill(tmp_path / "private", "private_skill").parent
+    rotated = write_skill(tmp_path / "rotated", "rotated_skill").parent
     extra = write_skill(tmp_path / "extra", "extra_skill").parent
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(folder))
     added = client.post("/api/skill-sources", json={"path": str(extra), "name": "Extra", "trust": "review"})
     assert added.status_code == 200
+    renamed = client.post("/api/skill-sources/extra", json={"name": "Other skills"})
+    assert renamed.status_code == 200 and renamed.json()["source"]["name"] == "Other skills"
+    saved = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+    assert skill_sources.FOLDER_SETTING not in saved and str(folder) not in saved[skill_sources.SOURCES_SETTING]
+    monkeypatch.setenv(skill_sources.FOLDER_SETTING, str(rotated))
+    assert skill_sources.source_by_id(skill_sources.load_sources(), skill_sources.LOCAL_ID)["path"] == str(rotated)
     snapshots = []
     original = owner_settings._owner_update_settings
 
@@ -128,7 +136,7 @@ def test_removing_settings_folder_clears_path_in_the_same_write(env, monkeypatch
     monkeypatch.setattr(owner_settings, "_owner_update_settings", write)
     removed_extra = client.post("/api/skill-sources/extra/remove")
     assert removed_extra.status_code == 200
-    assert os.environ["OUROBOROS_SKILLS_REPO_PATH"] == str(folder)
+    assert os.environ[skill_sources.FOLDER_SETTING] == str(rotated)
     # Keep another folder present while removing the Settings-linked row.
     assert client.post("/api/skill-sources", json={"path": str(extra), "name": "Extra", "trust": "review"}).status_code == 200
     snapshots.clear()
@@ -140,8 +148,206 @@ def test_removing_settings_folder_clears_path_in_the_same_write(env, monkeypatch
     assert os.environ["OUROBOROS_SKILLS_REPO_PATH"] == ""
     assert {s.name for s in skill_loader.discover_skills(drive)} == {"extra_skill"}
     # The saved document and the projected list agree after a reload; payloads stay in place.
-    assert skill_sources.source_by_id(skill_sources.load_sources(snapshots[0]), skill_sources.LOCAL_ID) is None
-    assert folder.is_dir() and extra.is_dir()
+    monkeypatch.setenv(skill_sources.FOLDER_SETTING, str(folder))
+    assert config.load_settings()[skill_sources.FOLDER_SETTING] == ""
+    assert skill_sources.source_by_id(skill_sources.load_sources(), skill_sources.LOCAL_ID) is None
+    assert folder.is_dir() and rotated.is_dir() and extra.is_dir()
+
+
+def test_renaming_my_folder_follows_next_launch_without_inheriting_trust(env, monkeypatch):
+    from ouroboros import config, skill_loader, skill_sources
+
+    client, drive, _hub, tmp_path = env
+    first = write_skill(tmp_path / "first", "first_skill").parent
+    second = write_skill(tmp_path / "second", "second_skill").parent
+    folder, label, sources = (skill_sources.FOLDER_SETTING, skill_sources.FOLDER_NAME_SETTING, skill_sources.SOURCES_SETTING)
+    url = "/api/skill-sources/my-folder"
+
+    def listed():
+        response = client.get("/api/skill-sources")
+        assert assert_bound("GET /api/skill-sources", response) == "SkillSourcesResponse"
+        return next(row for row in response.json()["sources"] if row["id"] == "my-folder")
+
+    monkeypatch.setenv(folder, str(first))
+    renamed = client.post(url, json={"name": "Working skills"})
+    assert assert_bound("POST /api/skill-sources/{source_id}", renamed) == "SkillSourceChangeResponse"
+    assert renamed.json()["source"]["name"] == "Working skills"
+    saved = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+    assert saved[label] == "Working skills" and folder not in saved and sources not in saved
+    monkeypatch.setenv(folder, str(second))
+    assert (listed()["name"], listed()["path"]) == ("Working skills", str(second))
+    # Trust is another owner action, and the recorded origin does not pin the Settings path.
+    monkeypatch.setenv(folder, str(first))
+    trusted = client.post(url, json={"trust": "trusted", "confirmed": True})
+    assert trusted.status_code == 200 and listed()["trust"] == "trusted"
+    saved = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+    assert folder not in saved
+    bound = skill_sources.source_by_id(skill_sources.parse_sources(saved[sources]), skill_sources.LOCAL_ID)
+    assert (bound["path"], bound["trust"]) == (str(first.resolve()), "trusted")
+    assert skill_sources.source_key(listed()) == skill_sources.source_key(bound)
+
+    monkeypatch.setenv(folder, str(second))
+    new = listed()
+    assert (new["name"], new["path"], new["trust"]) == ("Working skills", str(second), "review")
+    assert skill_sources.source_key(new) != skill_sources.source_key(bound)
+    assert {s.name for s in skill_loader.discover_skills(drive)} == {"second_skill"}
+    assert json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8")) == saved
+
+
+def test_renaming_saved_my_folder_keeps_its_binding_until_explicit_removal(env, monkeypatch):
+    from ouroboros import config, skill_sources
+
+    client, _drive, hub, tmp_path = env
+    # Seed a direct saved origin, even if the OS put tmp_path under a system symlink.
+    held = write_skill(tmp_path / "saved", "saved_skill").parent.resolve()
+    pending = write_skill(tmp_path / "launch", "launch_skill").parent
+    folder, label, sources = (skill_sources.FOLDER_SETTING, skill_sources.FOLDER_NAME_SETTING, skill_sources.SOURCES_SETTING)
+    row = {"id": "my-folder", "name": "Older name", "kind": "local", "path": str(held), "trust": "trusted", "confirmed": True}
+    stored_rows = json.dumps([*hub.rows(), row])
+    config.SETTINGS_PATH.write_text(json.dumps({folder: str(held), sources: stored_rows}), encoding="utf-8")
+    monkeypatch.setenv(folder, str(pending))
+    url = "/api/skill-sources/my-folder"
+    renamed = client.post(url, json={"name": "New name"})
+    assert renamed.status_code == 200, renamed.text
+    updated = renamed.json()["source"]
+    assert (updated["name"], updated["path"], updated["trust"]) == ("New name", str(held), "trusted")
+    saved = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+    assert (saved[folder], saved[sources], saved[label]) == (str(held), stored_rows, "New name")
+
+    removed = client.post(url + "/remove")
+    assert removed.status_code == 200 and "my-folder" not in {r["id"] for r in removed.json()["sources"]}
+    saved = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+    assert saved[folder] == saved[label] == "" and held.is_dir()
+    monkeypatch.setenv(folder, str(pending))
+    assert skill_sources.source_by_id(skill_sources.load_sources(), skill_sources.LOCAL_ID) is None
+
+
+def test_my_folder_legacy_symlink_needs_explicit_trust_of_current_target(env, monkeypatch):
+    from ouroboros import config, skill_sources
+
+    client, _drive, hub, tmp_path = env
+    first, second = (tmp_path.resolve() / name / "skills" for name in ("first", "second"))
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    link = tmp_path.resolve() / "current"
+    try:
+        link.symlink_to(first.parent, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    shown = str(link / "skills")  # the alias is an ancestor, not the selected folder's leaf
+    folder, label, sources = (skill_sources.FOLDER_SETTING, skill_sources.FOLDER_NAME_SETTING, skill_sources.SOURCES_SETTING)
+    monkeypatch.setenv(folder, shown)
+    legacy = {"id": "my-folder", "name": "Saved label", "kind": "local", "path": shown,
+              "trust": "trusted", "confirmed": True}
+    stored_rows = json.dumps([*hub.rows(), legacy])
+    config.SETTINGS_PATH.write_text(json.dumps({sources: stored_rows}), encoding="utf-8")
+    url = "/api/skill-sources/my-folder"
+
+    def listed():
+        response = client.get("/api/skill-sources")
+        assert assert_bound("GET /api/skill-sources", response) == "SkillSourcesResponse"
+        return next(row for row in response.json()["sources"] if row["id"] == "my-folder")
+
+    link.unlink()
+    link.symlink_to(second.parent, target_is_directory=True)
+    before = config.SETTINGS_PATH.read_bytes()
+    assert listed()["trust"] == "review"
+    assert config.SETTINGS_PATH.read_bytes() == before
+    renamed = client.post(url, json={"name": "New label"})
+    assert renamed.status_code == 200, renamed.text
+    saved = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+    assert saved[sources] == stored_rows and saved[label] == "New label" and folder not in saved
+
+    trusted = client.post(url, json={"trust": "trusted", "confirmed": True})
+    assert trusted.status_code == 200, trusted.text
+    saved = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+    bound = skill_sources.source_by_id(skill_sources.parse_sources(saved[sources]), "my-folder")
+    assert (bound["path"], bound["trust"]) == (str(second), "trusted") and folder not in saved
+    row = listed()
+    assert (row["name"], row["path"], row["trust"]) == ("New label", shown, "trusted")
+    link.unlink()
+    link.symlink_to(first.parent, target_is_directory=True)
+    assert listed()["trust"] == "review"
+    assert json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8")) == saved
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX trailing-space folder names")
+def test_my_folder_round_trips_exact_saved_origin_through_source_edits(env, monkeypatch):
+    from ouroboros import config, skill_sources
+
+    client, _drive, _hub, tmp_path = env
+    root = tmp_path.resolve()
+    chosen, other, link = (root / name for name in ("skills ", "skills", "current"))
+    chosen.mkdir()
+    other.mkdir()
+    try:
+        link.symlink_to(chosen, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    monkeypatch.setenv(skill_sources.FOLDER_SETTING, str(link))
+    url = "/api/skill-sources/my-folder"
+
+    def persisted():
+        settings = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+        assert skill_sources.FOLDER_SETTING not in settings
+        return skill_sources.source_by_id(json.loads(settings[skill_sources.SOURCES_SETTING]), skill_sources.LOCAL_ID)
+
+    def listed():
+        response = client.get("/api/skill-sources")
+        assert response.status_code == 200, response.text
+        return skill_sources.source_by_id(response.json()["sources"], skill_sources.LOCAL_ID)
+
+    trusted = client.post(url, json={"trust": "trusted", "confirmed": True})
+    assert trusted.status_code == 200, trusted.text
+    saved = persisted()
+    assert (saved["path"], saved["trust"]) == (str(chosen), "trusted")
+    live = listed()
+    assert (live["path"], live["trust"]) == (str(link), "trusted")
+    key = skill_sources.source_key(saved)
+    assert key and key == skill_sources.source_key(live)
+
+    renamed = client.post(url, json={"name": "Work skills"})
+    assert renamed.status_code == 200 and listed()["name"] == "Work skills"
+    changed = client.post("/api/skill-sources/builtin", json={"name": "Built-in skills"})
+    assert changed.status_code == 200, changed.text
+    assert persisted() == saved
+
+    link.unlink()
+    link.symlink_to(other, target_is_directory=True)
+    live = listed()
+    assert live["trust"] == "review" and skill_sources.source_key(live) != key
+    assert persisted() == saved
+
+
+def test_my_folder_refuses_unavailable_trust_but_allows_withdrawal_and_removal(env, monkeypatch):
+    from ouroboros import config, skill_sources
+
+    client, _drive, hub, tmp_path = env
+    folder = tmp_path.resolve() / "unavailable"
+    monkeypatch.setenv(skill_sources.FOLDER_SETTING, str(folder))
+    legacy = {"id": "my-folder", "name": "Saved label", "kind": "local", "path": str(folder),
+              "trust": "trusted", "confirmed": True}
+    sources = skill_sources.SOURCES_SETTING
+    config.SETTINGS_PATH.write_text(json.dumps({sources: json.dumps([*hub.rows(), legacy])}), encoding="utf-8")
+    before = config.SETTINGS_PATH.read_bytes()
+    url = "/api/skill-sources/my-folder"
+    listing = client.get("/api/skill-sources")
+    assert listing.status_code == 200, listing.text
+    assert next(row for row in listing.json()["sources"] if row["id"] == "my-folder")["trust"] == "review"
+    refused = client.post(url, json={"trust": "trusted", "confirmed": True})
+    assert refused.status_code == 400 and refused.json()["code"] == "invalid_source"
+    assert "existing directory" in refused.json()["error"] and config.SETTINGS_PATH.read_bytes() == before
+    withdrawn = client.post(url, json={"trust": "review", "confirmed": True})
+    assert withdrawn.status_code == 200, withdrawn.text
+    saved = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+    bound = skill_sources.source_by_id(skill_sources.parse_sources(saved[sources]), "my-folder")
+    assert bound == {**legacy, "trust": "review"}
+    assert skill_sources.FOLDER_SETTING not in saved
+    folder.mkdir()
+    assert skill_sources.source_by_id(skill_sources.load_sources(), "my-folder")["trust"] == "review"
+    folder.rmdir()
+    removed = client.post(url + "/remove")
+    assert removed.status_code == 200 and "my-folder" not in {row["id"] for row in removed.json()["sources"]}
 
 
 def test_catalog_search_and_detail(env):
@@ -547,3 +753,44 @@ def test_the_shape_check_refuses_an_unknown_and_a_missing_required_fixture_field
         _assert_published({**row, "managed_by": "x"}, SkillSourceRow, "row")
     with pytest.raises(AssertionError, match="trust is required"):
         _assert_published({key: value for key, value in row.items() if key != "trust"}, SkillSourceRow, "row")
+
+
+def test_web_search_matches_when_to_use_pitch_and_compounds_and_clawhub_detail_route_works(env, monkeypatch):
+    from ouroboros.marketplace import clawhub
+    from ouroboros.skill_source_catalog import refresh_source
+
+    client, drive, hub, _tmp = env
+    hub.add_hosted("freshdesk", official=True, extra="when_to_use: Manage support tickets and helpdesk queues.\n")
+    hub.entries["freshdesk"].update(title="Freshdesk", pitch="Customer support desk", connects=["Freshdesk"])
+    hub.add_hosted("google-workspace", official=True, extra="when_to_use: Edit Docs and Drive spreadsheets.\n")
+    hub.entries["google-workspace"].update(title="Google Workspace", pitch="Excel and Sheets bridge")
+    hub.commit("discovery fields")
+    assert not refresh_source(drive, hub.rows()[1]).get("error")
+
+    def found(query):
+        resp = client.get("/api/skill-catalog/search", params={"q": query})
+        assert assert_bound("GET /api/skill-catalog/search", resp)
+        return [item["id"] for item in resp.json()["items"]]
+
+    assert found("support tickets") == ["ouroboros/freshdesk"]
+    assert found("fresh desk") == ["ouroboros/freshdesk"]
+    assert found("excel") == ["ouroboros/google-workspace"]
+    assert found("googleworkspace") == ["ouroboros/google-workspace"]
+    assert found("limits weather") == [], "Web search stays strict all-words when unrelated words combine"
+
+    _with_clawhub(hub, monkeypatch)
+    summary = clawhub._summary_from_record({
+        "name": "freshdesk-cli", "displayName": "Freshdesk CLI", "summary": "Helpdesk helper.",
+        "description": "Full ClawHub skill description.", "latestVersion": "2.1.0",
+        "versions": ["2.0.0", "2.1.0"], "homepage": "https://example.test/freshdesk-cli",
+        "readme": "# Freshdesk CLI\nRun tickets.\n",
+    })
+    monkeypatch.setattr(clawhub, "_detail_summary", lambda slug, **_k: (
+        summary if slug == "freshdesk-cli" else (_ for _ in ()).throw(clawhub.ClawHubNotFoundError("gone"))
+    ))
+    detail = client.get("/api/skill-catalog/item/clawhub/freshdesk-cli")
+    assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name}", detail) == "SkillCatalogItemDetailResponse"
+    body = detail.json()
+    assert body["item"]["id"] == "clawhub/freshdesk-cli" and "Run tickets." in body["about"]
+    assert body["links"] == {"homepage": "https://example.test/freshdesk-cli"}
+    assert client.get("/api/skill-catalog/item/clawhub/absent-slug").status_code == 404

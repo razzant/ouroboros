@@ -214,7 +214,7 @@ def _read_inputs(ctx: ToolContext, images: list[dict]) -> list[tuple[bytes, str]
             raise ValueError("Every image input needs a file path and its resource root.")
         root = normalize_root(item.get("root"))
         try:
-            binding = build_resolved_resource_binding(ctx, root=root, path=item["path"], operation="read")
+            binding = build_resolved_resource_binding(ctx, root=root, path=item["path"], operation="read", allow_virtual=False)
         except ValueError as exc:
             raise PermissionError(str(exc)) from exc
         path = binding.target_path

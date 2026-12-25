@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import os
 import pathlib
@@ -12,11 +14,12 @@ import sys
 import time
 from typing import NamedTuple, Optional, Sequence
 
+from ouroboros import preflight_packages
 from ouroboros.preflight_diagnosis import (
     _PYTEST_EXIT_NO_TESTS as _PYTEST_EXIT_NO_TESTS,
     _TIMEOUT_CALLBACK_LINE, _WORKER_CRASH_PATTERNS, _classify_pass_result as _render_pass_result,
     _containment_failed, _diagnosis as _diagnosis, _plugin_missing_remediation, _prepend_reading,
-    _strip_decoration, _with_timeout_excerpt as _with_timeout_excerpt,
+    _strip_decoration, _with_timeout_excerpt as _with_timeout_excerpt, gate_command_timeout,
 )
 from ouroboros.preflight_probe import (  # the gate's plugin in the candidate run and the admission beside it: its public contract
     MIN_PREFLIGHT_WORKERS, WORKER_PROBE_MODULE, allocated_worker_count, install_worker_probe, observed_worker_ids,
@@ -27,7 +30,7 @@ from ouroboros.preflight_probe import (  # the gate's plugin in the candidate ru
 # assembled, as the first consumer of the shared budget): content-keyed on the
 # candidate's web/tests/*.test.js — see ouroboros/preflight_node.py. Imported
 # by name so tests/operators can stub `preflight_runner.run_node_tests`.
-from ouroboros.preflight_node import run_node_tests
+from ouroboros.preflight_node import node_scope_error, run_node_tests
 from ouroboros.test_environment import gate_root
 
 
@@ -409,6 +412,27 @@ def _copy_untracked(repo_dir: pathlib.Path, worktree: pathlib.Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _shared_qa_caches(source=None) -> dict:
+    """The package cache and browser folder every gate run shares instead of filling its own tree.
+
+    The host's own ``UV_CACHE_DIR`` / ``PLAYWRIGHT_BROWSERS_PATH`` when it names an existing directory
+    (Playwright's ``0``, its bundled browsers, passes through as it is), else the data root's
+    ``package-downloads/uv`` and ``playwright-browsers`` (PERSISTENCE). Nothing is created here: uv and
+    Playwright make the folder on first use."""
+    from ouroboros.config import resolve_data_dir
+    from ouroboros.workspace_preflight import package_downloads_root
+
+    source, data = os.environ if source is None else source, resolve_data_dir()
+    fallbacks = {"UV_CACHE_DIR": package_downloads_root(data) / "uv",
+                 "PLAYWRIGHT_BROWSERS_PATH": data / "playwright-browsers"}
+    chosen = {}
+    for key, fallback in fallbacks.items():
+        value = str(source.get(key) or "").strip()
+        bundled = key == "PLAYWRIGHT_BROWSERS_PATH" and value == "0"
+        chosen[key] = value if bundled or (value and os.path.isdir(value)) else str(fallback)
+    return chosen
+
+
 def _preflight_env(temp_root: pathlib.Path, repo_worktree: pathlib.Path, *, create=True, cwd=None,
                    workers: Optional[int] = None, node: Optional[str] = None) -> dict:
     from ouroboros.test_environment import (
@@ -417,16 +441,21 @@ def _preflight_env(temp_root: pathlib.Path, repo_worktree: pathlib.Path, *, crea
     from ouroboros.preflight_node import node_environment
     from ouroboros.test_parallelism import NESTED_WORKERS_ENV
 
+    user_base = preflight_packages.user_base(temp_root)
     temp_root = pathlib.Path(temp_root).resolve(strict=False)
     # The scrub drops settings keys (`test_environment.settings_keys`), secret suffixes,
     # `NODE_OPTIONS`, `VIRTUAL_ENV`, `PLAYWRIGHT_NODEJS_PATH`, OUROBOROS_/GH_/GIT_/PYTEST_/PYTHON/UV_/PIP_
-    # prefixes and launch descriptors; writable paths are re-rooted under `temp_root`.
+    # prefixes and launch descriptors; writable paths are re-rooted under `temp_root`, except the shared
+    # package cache and browser folder (`_shared_qa_caches`).
     env = node_environment(without_launch_descriptors(isolated_environment(  # ``node``: the one the gate's lane ran
         temp_root, repo_worktree, create=create, keep=DIAGNOSTIC_OUTPUT_KEYS)), node)
+    env.update(_shared_qa_caches())
     # PREPENDED, so `-p ouroboros_preflight_probe` resolves to the gate's own
     # worker-count plugin and not to anything the candidate tree or the
     # operator's PYTHONPATH happens to shadow it with.
     env["PYTHONPATH"] = str(probe_dir(temp_root))
+    if user_base:  # a verified copy of the managed packages, read as Python reads them: the user site (empty is unset,
+        env.update(PYTHONUSERBASE=user_base, PYTHONNOUSERSITE="")  # named: tests/conftest.py refills what is absent)
     # Re-injected AFTER the scrub, so `-n auto` resolves to a count this process
     # chose rather than one the operator environment happened to carry. Inert for
     # the serial/legacy passes, which pass no `-n` at all.
@@ -452,11 +481,15 @@ _REQUIRED_PREFLIGHT_PLUGINS = (
     ("pytest_timeout", "pytest-timeout", (2, 1)),
 )
 
-# Runs under `-I` in a non-candidate directory; `sys.argv[1]` carries the spec
-# above as JSON and stdout carries the problem list as JSON. Kept stdlib-only and
-# free of f-strings/interpolation so nothing candidate-controlled can reach it.
+# Runs in the passes' environment (`_verify_preflight_plugins`) from a non-candidate
+# directory, which it takes off its import path before it imports anything startup
+# did not already load; `sys.argv[1]` carries the spec above as JSON and stdout
+# carries the problem list as JSON. Kept stdlib-only and free of
+# f-strings/interpolation so nothing candidate-controlled can reach it.
 _PLUGIN_PROBE_SOURCE = """
-import importlib, json, sys
+import os, sys
+sys.path[:] = [entry for entry in sys.path if os.path.abspath(entry) != os.getcwd()]
+import importlib, json
 try:
     from importlib import metadata as md
 except Exception:
@@ -495,10 +528,10 @@ def _probe_plugins(
     agent_python: str,
     probe_root: pathlib.Path,
     *,
-    isolated: bool,
+    env: dict,
     spec: Optional[Sequence[tuple]] = None,
 ) -> list[str]:
-    """One plugin probe run. Returns the problem list; empty means all present.
+    """One plugin probe run with ``env`` as its whole environment. Returns the problem list; empty means all present.
 
     ``spec`` is resolved at CALL time rather than bound as a default argument, so
     the required-plugin table stays one substitutable module attribute.
@@ -506,10 +539,10 @@ def _probe_plugins(
     if spec is None:
         spec = _REQUIRED_PREFLIGHT_PLUGINS
     payload = json.dumps([[module, dist, list(minimum)] for module, dist, minimum in spec])
-    argv = [agent_python] + (["-I"] if isolated else []) + ["-c", _PLUGIN_PROBE_SOURCE, payload]
+    argv = [agent_python, "-c", _PLUGIN_PROBE_SOURCE, payload]
     try:
         proc = subprocess.run(
-            argv, cwd=str(probe_root), capture_output=True, text=True, timeout=60
+            argv, cwd=str(probe_root), env=env, capture_output=True, text=True, timeout=60
         )
     except FileNotFoundError:
         # The caller already renders a precise "no such interpreter" message.
@@ -537,20 +570,23 @@ def _verify_preflight_plugins(agent_python: str, probe_root: pathlib.Path) -> li
     proving nothing.
 
     The candidate-controlled import surface is the working directory, so the
-    probe runs from ``probe_root`` — the disposable temp root, before the
-    worktree even exists — and never from the diff-applied tree. No candidate
+    probe runs from ``probe_root``, the gate's own temp root: a directory apart
+    from the diff-applied tree beneath it, which it takes off its import path.
+    It runs before any candidate test, usually before the worktree exists; a
+    held proof that no longer holds (``RunPackages.settle``) asks it once the
+    candidate is assembled, still before the warm and the passes. No candidate
     conftest, sitecustomize or plugin can run before the answer is known.
+
+    It imports each plugin once, as the passes will: in their own environment
+    (``_preflight_env``), which reads no operator PYTHONPATH, only the gate's
+    probe folder, and no user site but a gate's verified copy of the managed
+    packages (``preflight_packages.user_base``). A plugin that only the operator's
+    environment reaches is one no pass can load, so it is reported missing.
 
     Returns the list of problems; an empty list means verified.
     """
-    problems = _probe_plugins(agent_python, probe_root, isolated=True)
-    if not problems:
-        return []
-    # `-I` additionally drops PYTHONPATH and the user site directory, which the
-    # real pass DOES honour. Neither is candidate-controlled — both come from the
-    # operator's own environment — so a strict miss is re-confirmed without them
-    # rather than hard-blocking every commit on a legitimate `pip install --user`.
-    return _probe_plugins(agent_python, probe_root, isolated=False)
+    env = _preflight_env(probe_root, probe_root / "repo", create=False, workers=1)  # no pass starts: no admission read
+    return _probe_plugins(agent_python, probe_root, env=env)
 
 
 _DEFAULT_PREFLIGHT_TIMEOUT_SEC = 1800  # a selected run's total; the full suite has none
@@ -891,9 +927,83 @@ def _durations_target(ctx) -> Optional[pathlib.Path]:
     return durations_path(root) if root is not None else None
 
 
-def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unproven: str) -> None:
+def _ready_interpreter(passes, agent_python, temp_root, ctx, evidence, repo, lock, *, max_output) -> tuple[dict, str]:
+    """``(the run's managed packages, "")`` once their copy is verified and, for a parallel pass, its plugins are proven
+    importable with it; ``({}, the block)`` otherwise. Before ANY candidate code runs."""
+    packages, blocked = preflight_packages.prepare(agent_python, temp_root, ctx, evidence, repo, lock, max_output)
+    if blocked or not any(spec.parallel for spec in passes):
+        return packages, blocked
+    if problems := _verify_preflight_plugins(agent_python, temp_root):
+        evidence["block_cause"] = "plugin_missing"
+        return {}, _diagnosis(
+            "⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_PLUGIN_MISSING (hard block): "
+            "interpreter verification",
+            _plugin_missing_remediation(agent_python),
+            "\n".join(problems), max_output,
+        )
+    return packages, ""
+
+
+def _add_hermetic_worktree(repo, worktree, timeout: float = 60) -> tuple[int, str, str]:
+    """``git worktree add --detach worktree HEAD`` (HEAD's LF bytes on Windows too, paired with ``_apply_diff``) as a
+    tracked process group: ``(returncode, stderr, unproven)``. ``retire_tracked``'s measurement decides ``unproven``,
+    never the returncode's sign: an add that exited by itself but whose whole tree that measurement did not find gone
+    is ``unproven`` exactly like one that timed out or died by a signal (``subprocess.run``'s own kill reaches the
+    parent only), and nothing is removed under it.
+    The C locale keeps the add's own lock reason reading ``initializing``, which the release recognises. A top-level
+    gate's owner marker says ``materializing`` before Git starts and until this measurement proves its end, so a
+    sweep after the owner died keeps the whole container meanwhile; no marker written, no Git started."""
+    from ouroboros.git_observation import host_git_env
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
+    from ouroboros.tools.shell_process import (
+        CommandAdmissionClosed, _kill_process_group, contained_popen, retire_tracked, tracked_start)
+    from ouroboros.test_evidence import stamp_preflight_owner
+
+    argv = ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "worktree", "add", "--detach", str(worktree), "HEAD"]
+    container = worktree.parent.parent
+    try:
+        stamp_preflight_owner(container, repo=repo, materializing=True)
+    except (OSError, ValueError, TypeError) as exc:
+        return 127, f"git worktree add did not start: its owner marker could not be written: {exc}", ""
+    try:
+        with tracked_start() as publish:
+            proc = publish(contained_popen(subprocess.Popen, argv, cwd=str(repo), env=host_git_env(),
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           **subprocess_new_group_kwargs()))
+    except (OSError, CommandAdmissionClosed) as exc:
+        with contextlib.suppress(OSError, ValueError, TypeError):  # no child; a failed clear only holds the container
+            stamp_preflight_owner(container, materializing=False)
+        return 127, f"git worktree add did not start: {exc}", ""
+    rc, error, stop_by = None, "", None
+    try:
+        _out, raw = proc.communicate(timeout=timeout)
+        rc, error = int(proc.returncode), (raw or b"").decode("utf-8", "replace").strip()
+    except subprocess.TimeoutExpired:
+        error = f"git worktree add exceeded {timeout:g}s"
+    finally:
+        if rc is None:
+            stop_by = time.monotonic() + 10
+            requested = _kill_process_group(proc, deadline=stop_by)
+            if error:
+                error += "; termination requested" if requested is True else "; termination request unconfirmed"
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                proc.communicate(timeout=seconds_left(stop_by))
+        settled = retire_tracked(proc, deadline=stop_by)
+    if settled:  # only this measurement ends ``materializing``; a failed clear leaves the container held, not removed
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            stamp_preflight_owner(container, materializing=False)
+    unproven = "" if settled else "git worktree add's process tree was not proven gone"
+    if rc is not None and rc >= 0:
+        return rc, error, unproven
+    return 124 if rc is None else rc, error or f"git worktree add ended by signal {-rc}", unproven
+
+
+def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unproven: str) -> tuple[str, bool] | None:
     """Delete the disposable tree, unless a contained lane left its teardown unproven.
 
+    ``worktree_added`` means a ``worktree add`` was attempted, so Git may list this exact path whatever the add
+    returned (``remove_worktree_registration`` asks Git; a path it does not list costs nothing).
     ``unproven`` is armed before each contained lane starts and cleared only by
     that lane's own proven reap, returned or carried by its exception, so a lane
     that RAISED without proof keeps the tree exactly like one whose container
@@ -903,28 +1013,26 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
     The marker is the enclosing layers' retention protocol; this decision does
     not depend on the marker write succeeding. A marker beneath the proven root
     keeps its own folder and everything else goes (``retained_folders``), the
-    worktree's registration with it unless the marker sits in that worktree."""
+    worktree's registration with it unless the marker sits in that worktree.
+    Once its writers are gone, allow ``remove_worktree_registration`` to override
+    a Git-listed ``initializing`` lock on this owned worktree.
+    Return ``(why, marker_published)`` when retaining the whole tree, otherwise None."""
     from ouroboros.test_environment import release_except_retained, retain_tree, retained_folders
     from ouroboros.test_evidence import remove_scratch_tree
     kept = {} if unproven else retained_folders(temp_root)
     if unproven or temp_root in kept:
-        retain_tree(temp_root, f"hermetic preflight: {unproven or 'retention marker or unreadable subtree'}")
-        return
+        why = f"hermetic preflight: {unproven or 'retention marker or unreadable subtree'}"
+        return why, retain_tree(temp_root, why)
     if worktree_added and worktree not in kept:
-        removed = subprocess.run(
-            ["git", "worktree", "remove", "--force", str(worktree)],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if removed.returncode:
-            retain_tree(temp_root, f"git worktree removal failed: {removed.stderr}")
-            return
+        from ouroboros.worktree_removal import remove_worktree_registration
+        if removal := remove_worktree_registration(repo, worktree, override_initializing=True):
+            why = f"git worktree removal failed: {removal}"
+            return why, retain_tree(temp_root, why)
     if kept:
         release_except_retained(temp_root, kept, remove_scratch_tree)
     else:
         remove_scratch_tree(temp_root)
+    return None
 
 
 def _assemble_live_source(repo, worktree, evidence):
@@ -1083,6 +1191,20 @@ def _with_reading(evidence, message, result, label, cause, inventory, max_output
     return _prepend_reading(message, f"Pytest diagnostics unavailable: {gap}", max_output)
 
 
+def _open_preflight_root(evidence, repo, ctx=None) -> pathlib.Path:
+    """Publish the sweep's ownership proof before handing out a fresh workspace."""
+    from ouroboros.install_identity import canonical_root
+    from ouroboros.preflight_receipts import canonical_data_root
+    from ouroboros.session_scratch_removal import preflight_keep_binding
+    from ouroboros.test_evidence import preflight_owner_record
+
+    owner = preflight_owner_record(repo)
+    task_id = str(getattr(ctx, "task_id", "") or "") or None
+    if store := canonical_data_root(ctx) or (canonical_root() if task_id is None else None):
+        owner["task_keep"] = preflight_keep_binding(store, task_id)
+    return gate_root(evidence=evidence, preflight_owner=(json.dumps(owner) + "\n").encode("utf-8"))
+
+
 def _run_hermetic_pytest(
     repo_dir: pathlib.Path | str,
     *,
@@ -1141,7 +1263,7 @@ def _run_hermetic_pytest(
         if evidence is not None:
             evidence["block_cause"] = "source_index"
         return source_index_error
-    temp_root = gate_root(evidence=evidence)
+    temp_root = _open_preflight_root(evidence, repo, ctx)
     worktree = temp_root / "repo"
     worktree_added = False
     unproven_teardown = ""
@@ -1173,29 +1295,28 @@ def _run_hermetic_pytest(
         probe_module = install_worker_probe(temp_root, admitted)
         evidence["workers"] = recorded_admission(temp_root)
         passes = _preflight_pass_specs(pytest_args, probe_module=probe_module)
-        # Before ANY candidate code is on disk, let alone imported.
-        if any(spec.parallel for spec in passes):
-            problems = _verify_preflight_plugins(agent_python, temp_root)
-            if problems:
-                evidence["block_cause"] = "plugin_missing"
-                return _diagnosis(
-                    "⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_PLUGIN_MISSING (hard block): "
-                    "interpreter verification",
-                    _plugin_missing_remediation(agent_python),
-                    "\n".join(problems), max_output,
-                )
+        # The managed packages' copy and, for a parallel pass, the plugin check come before ANY candidate code is on
+        # disk, let alone imported, unless a process proof that tested packages defers them (``RunPackages``).
+        baseline = base or ("HEAD" if phase == PRE_COMMIT_PHASE else "HEAD~1")
+        request = {"base": baseline, "extra_tests": extra_tests, "full_tests": full_tests, "test_reason": test_reason}
+        from ouroboros.commit_admission import PreflightTestProof
+        proof = previous_proof if isinstance(previous_proof, PreflightTestProof) else None
+        packages = preflight_packages.RunPackages(functools.partial(_ready_interpreter, max_output=max_output),
+                                                  agent_python, temp_root, ctx, evidence, repo, baseline, proof,
+                                                  max_output)
+        if not packages.held and (blocked := packages.prepare(passes)):
+            return blocked
 
-        # Preserve HEAD's LF bytes on Windows too, paired with _apply_diff.
-        add = _run_git(
-            repo,
-            ["-c", "core.autocrlf=false", "-c", "core.eol=lf",
-             "worktree", "add", "--detach", str(worktree), "HEAD"],
-            timeout=60,
-        )
-        if add.returncode != 0:
+        worktree_added = True  # from here Git may list this exact path, even when the add never returns
+        unproven_teardown = "git worktree add did not return"  # armed like a lane: only its own answer clears it
+        add_rc, add_error, unproven_teardown = _add_hermetic_worktree(repo, worktree)
+        if add_rc != 0 or unproven_teardown:
+            # No pass starts in a tree whose add's process tree is not proven gone: the release keeps that tree and
+            # its registration, so a process that may still run there never loses the worktree it runs in.
             evidence["block_cause"] = "worktree_create"
-            return f"⚠️ PRE_PUSH_TEST_ERROR: could not create hermetic worktree: {add.stderr.strip()}"
-        worktree_added = True
+            detail = "; ".join(part for part in (add_error if add_rc != 0 else "", unproven_teardown) if part)
+            return _with_retention_notice(f"⚠️ PRE_PUSH_TEST_ERROR: could not create hermetic worktree: {detail}",
+                                          unproven_teardown, worktree, max_output)
 
         if source_index_tree is not None:
             if (source_index_error := _install_source_index_tree(worktree, source_index_tree, max_output)) is not None:
@@ -1223,16 +1344,12 @@ def _run_hermetic_pytest(
                 "error in the body below. This is not a test failure.",
                 str(exc), max_output,
             )
-        from ouroboros.commit_admission import (
-            PreflightTestProof, capture_preflight_test_subject, log_preflight_test_proof,
-            preflight_test_workload_unchanged, selected_workload_unchanged,
-        )
+        from ouroboros.commit_admission import capture_preflight_test_subject, log_preflight_test_proof
         from ouroboros.preflight_receipts import GateReceipt
         from ouroboros.preflight_inventory import launching, selection_passes, read_inventory, inventory_problem
         if selected:
             from ouroboros.test_selection import select_tests
-            selection = select_tests(worktree, base=base or ("HEAD" if phase == PRE_COMMIT_PHASE else "HEAD~1"),
-                                     extra_tests=extra_tests, full_tests=full_tests, test_reason=test_reason)
+            selection = select_tests(worktree, **request)
             if pytest_args is not None:
                 raise ValueError("selected scope cannot be combined with custom pytest arguments")
             passes = selection_passes(selection, probe_module=probe_module, temp_root=temp_root,
@@ -1240,15 +1357,20 @@ def _run_hermetic_pytest(
         # The tier is known only now: a selection may have widened to the whole suite.
         timeout = evidence["budget_seconds"] = _resolve_preflight_timeout(timeout, full=_full_tier(selection, pytest_args))
 
-        subject = capture_preflight_test_subject(
-            worktree, timeout=timeout, pytest_args=pytest_args,
-            passes=passes, agent_python=agent_python, probe_module=probe_module, selection=selection,
-        ) if ctx is not None else None
+        describe = functools.partial(
+            capture_preflight_test_subject, worktree, timeout=timeout, pytest_args=pytest_args, passes=passes,
+            agent_python=agent_python, probe_module=probe_module, selection=selection)
+        subject = describe(packages=packages.identity) if ctx is not None else None
         if selection is not None and ctx is not None and subject is None:
             raise ValueError("selected test subject could not be bound")
-        can_reuse = isinstance(previous_proof, PreflightTestProof) and previous_proof.covers(subject)
+        subject, can_reuse, blocked = packages.settle(passes, subject, describe, worktree)
+        if blocked:
+            return blocked
         receipt = None if can_reuse else GateReceipt.prepare(ctx, subject, passes, probe_module, agent_python, temp_root, worktree)
-        if can_reuse or receipt.covered():
+        reused = can_reuse or receipt.covered()
+        if reused and (blocked := packages.drift("since the run read them")):  # its packages, read where accepted
+            return blocked
+        if reused:
             evidence.update(reuse="process_proof" if can_reuse else "receipt", reused_from=getattr(
                 ctx, "_preflight_previous_evidence", None) if can_reuse else receipt.evidence)
             ctx._preflight_test_proof = previous_proof if can_reuse else subject
@@ -1260,12 +1382,13 @@ def _run_hermetic_pytest(
         started = time.monotonic()
         unproven_teardown = "the node lane did not return, so its teardown is unconfirmed"
         with launching(evidence):
-            node_result = run_node_tests(worktree, temp_root, timeout, max_output)
+            node_result = run_node_tests(worktree, temp_root, timeout, max_output, getattr(selection, "node_tests", None))
         evidence["execution"] = (node_result or {}).get("execution", "not_run")
         unproven_teardown = (node_result or {}).get("reap_error") or ""
         if node_result is not None:
             _record_lane(evidence, "node", node_result, returncode=node_result.get("returncode"), containment_error=unproven_teardown)
-        if node_error := (node_result or {}).get("error"):
+        owed = None if subject is None else subject.workload[4][1] if subject.workload[4] else ()  # web tests bound
+        if node_error := (node_result or {}).get("error") or node_scope_error(node_result, owed):
             evidence["block_cause"] = "node"
             return _with_retention_notice(node_error, unproven_teardown, worktree, max_output)
         carried = [node_result["node"]] if (node_result or {}).get("node") else []  # the passes run the lane's Node
@@ -1348,15 +1471,15 @@ def _run_hermetic_pytest(
             evidence["block_cause"] = "floor_inventory"
             return f"⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_INVENTORY: {problem}"
         if ctx is not None:
+            if blocked := packages.drift():
+                return blocked
             ctx._preflight_tests_passed = True
-            # Missing node-lane execution cannot mint a complete proof. The
-            # normal producer returns rc=0 only after its containment check.
-            if (subject
-                    and (selected_workload_unchanged(subject, worktree, timeout=timeout, selection=selection) if selection
-                         else preflight_test_workload_unchanged(subject, worktree, timeout=timeout, pytest_args=pytest_args))
-                    and (not subject.workload[4] or (node_result or {}).get("returncode") == 0)):
+            # The Node lane proved exactly the web tests the subject owes (``node_scope_error`` above), or none.
+            if subject and packages.unchanged(subject, worktree, timeout=timeout, pytest_args=pytest_args,
+                                              selection=selection):
                 ctx._preflight_test_proof = subject
-                receipt.publish(ctx, temp_root, worktree, agent_python, empty_passes, phase, timings)
+                receipt.publish(ctx, temp_root, worktree, agent_python, empty_passes, phase, timings,
+                                (node_result or {}).get("ran") or ())
                 log_preflight_test_proof(ctx, subject, reused=False, phase=phase, passes=timings, receipt=receipt.disclosure(),
                                          empty_lanes=empty_passes)
             if selection and ctx._preflight_test_proof is None:
@@ -1365,13 +1488,14 @@ def _run_hermetic_pytest(
         return None
     except subprocess.TimeoutExpired as exc:  # a command of the gate's own; the lanes report their budget themselves
         evidence["block_cause"] = "gate_command_timeout"
-        failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest timed out after {exc.timeout:g} seconds"
+        failure = gate_command_timeout(exc)
     except FileNotFoundError:
         evidence["block_cause"] = "unavailable_file"
         failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest not available via interpreter: {agent_python}"
     except Exception as exc:
         failure = f"⚠️ PRE_PUSH_TEST_ERROR: hermetic preflight failed: {exc}"
     finally:
+        preflight_packages.forget(temp_root)
         if lease is not None:
             lease.close()
         evidence["elapsed_seconds"] = round(time.monotonic() - began, 1)
@@ -1393,6 +1517,12 @@ def run_hermetic_pytest(repo_dir, *, timeout=None, pytest_args=None,
     from ouroboros.test_evidence import evidence_directory, finish_gate
 
     repo = pathlib.Path(repo_dir).resolve()
+    try:
+        from ouroboros.preflight_receipts import canonical_data_root
+        from ouroboros.test_evidence import sweep_abandoned_preflight_trees
+        sweep_abandoned_preflight_trees(repo, data_root=canonical_data_root(ctx))
+    except Exception:
+        pass
     try:
         evidence = {"path": evidence_directory(repo, ctx=ctx,
             parent=getattr(ctx, "_preflight_evidence_parent", None))} if (repo / ".git").exists() else None

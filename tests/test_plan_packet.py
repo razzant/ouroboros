@@ -63,7 +63,7 @@ def _content(**over):
                   revision=REVISION, delta=None, cross_talk="", own_objections=[], message="First look.", evidence_section="(nothing attached)\n",
                   first_time=True, snapshot_section="## OWN ROOM SNAPSHOT (this ask)\n\nlocator `chat:1@aaa` · captured T1\n")
     fields.update(over)
-    return plan_packet.build_participant_content(**fields)
+    return plan_packet.participant_layout(**fields)[0]
 
 
 def test_the_cache_stable_prefix_is_byte_identical_across_asks_while_the_plan_and_council_change():
@@ -92,8 +92,42 @@ def test_first_time_content_is_whole_and_ordered():
     positions = [content.index(marker) for marker in order]
     assert positions == sorted(positions)
     assert "You see this plan for the first time" in content and "a five-slide story" in content and "then the story" in content
-    assert "every first answer is blind" in content and "You have no open objection" in content and "First look." in content
+    assert "You have no open objection" in content and "First look." in content
     assert plan_packet.plan_user_stable_len(content) == content.index("## THE PLAN")
+
+
+def _council(content):
+    return content[content.index("## THE COUNCIL SO FAR"):content.index("## YOUR OPEN OBJECTIONS")]
+
+
+def test_a_first_ask_shows_no_answer_and_a_later_one_shows_peers_earlier_answers_never_ones_own():
+    """What a participant is told about the council, exercised rather than pinned by wording: on a first ask no
+    answer is in front of it; on a later one its peers' answers to the earlier ask are, and its own words never."""
+    later = {"first_time": False, "delta": {"first": False, "from": 1, "to": 2}}
+    asks = [{"ask_id": "a1", "revision": 1, "ts": "t", "message": "look", "participants": [
+        {"seat_id": "s1", "model": "m/a", "status": "answered", "reply": {"prose": "S1 WORDS", "objections": [], "withdrawn": []}},
+        {"seat_id": "s2", "model": "m/b", "status": "answered", "reply": {"prose": "S2 WORDS", "objections": [], "withdrawn": []}}]}]
+    first = _council(_content(cross_talk=plan_packet.render_cross_talk([], seat_id="s1")))
+    one = _council(_content(cross_talk=plan_packet.render_cross_talk(asks, seat_id="s1"), **later))
+    two = _council(_content(cross_talk=plan_packet.render_cross_talk(asks, seat_id="s2"), **later))
+    assert "WORDS" not in first and "### Ask" not in first
+    assert "### Ask a1" in one and "S2 WORDS" in one and "S1 WORDS" not in one
+    assert "### Ask a1" in two and "S1 WORDS" in two and "S2 WORDS" not in two
+
+
+def test_the_layout_names_where_it_put_the_room_even_when_the_objective_and_plan_quote_it():
+    """``participant_layout``'s seams are the offsets this assembly gave the room's conversation and the section
+    after the plan; an objective and a plan quoting those very sections leave both seams where the room is."""
+    dialogue = "## OWN ROOM DIALOGUE\n\nrows\n"
+    snapshot = "## OWN ROOM SNAPSHOT (this ask)\n\nlocator `chat:1@aaa` · captured T1\n"
+    fields = dict(objective="OBJ:" + dialogue + snapshot, owner_words="", dialogue_section=dialogue,
+                  revision={**REVISION, "plan": "PLAN:" + dialogue + snapshot + "PLAN-END"}, delta=None, cross_talk="",
+                  own_objections=[], message="look", evidence_section="(nothing attached)\n", first_time=True,
+                  snapshot_section=snapshot)
+    text, (start, end) = plan_packet.participant_layout(**fields)
+    assert text.count(dialogue) == 3
+    assert text.index("OBJ:") < start < text.index("## THE PLAN") < text.index("PLAN-END") < end
+    assert text.startswith(dialogue + "\n## THE PLAN\n\n", start) and text.startswith(snapshot + "\n## THE COUNCIL SO FAR", end)
 
 
 def test_later_content_carries_the_delta_cross_talk_and_own_objections_first():

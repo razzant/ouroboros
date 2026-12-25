@@ -297,23 +297,29 @@ def authored_model_slots(document) -> set[str]:
 
 
 def subscription_slot_defaults(settings: dict) -> dict:
-    """An unauthored Light and Fallbacks on a subscription Main, new or updated install alike: Light stays
-    blank and follows Main, Fallbacks stay empty (the local runtime when its Fallback box is ticked), so a key
-    added for another purpose never becomes a role's paid route. A saved slot, blank included, keeps its value.
+    """An unauthored Light and Fallbacks on a subscription Main (a Claudexor subscription, or a Kimi Code membership
+    key, ``kimi_code``), new or updated install alike: Light stays blank and follows Main, Fallbacks stay empty (the
+    local runtime when its Fallback box is ticked), so a key added for another purpose never becomes a role's paid
+    route. A saved slot, blank included, keeps its value.
 
     Main is read on its own lane, as its send resolves it: one that runs local (USE_LOCAL_MAIN) keeps the other
     proposals.
     """
+    from ouroboros.kimi_code import PROFILE
     from ouroboros.model_slots import local_lane_label
+    from ouroboros.provider_connections import model_connection_profile
     from ouroboros.provider_models import parse_claudexor_model, parse_model_route
 
     main = _setting_text(settings, "OUROBOROS_MODEL")
     route = parse_model_route(main, use_local=_truthy_setting(settings.get("USE_LOCAL_MAIN")))
-    if not route.valid or route.kind != "claudexor":
+    if not route.valid:
         return {}
-    try:
-        parse_claudexor_model(main)
-    except ValueError:
+    if route.kind == "claudexor":
+        try:
+            parse_claudexor_model(main)
+        except ValueError:
+            return {}
+    elif route.kind != "openai-compatible" or model_connection_profile(main, settings, use_local=route.local) != PROFILE:
         return {}
     fallback = local_lane_label(main, True) if _truthy_setting(settings.get("USE_LOCAL_FALLBACK")) else ""
     return {"OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_FALLBACKS": fallback}
@@ -329,7 +335,9 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
     Main) and blank Fallbacks (no cross-model chain until chosen) — matching the setup
     contract's ``direct-multi``, ``openai-compatible`` and ``local`` profiles — except a lane
     routed local while Main is not, whose shipped id is then a route the install runs (for
-    Fallbacks the only chain entry). Otherwise the shipped defaults. Each proposal names its kind's
+    Fallbacks the only chain entry). The same blanks, whatever the access, while Main names a
+    named row that is gone (``_main_row_gone``): its removal recruits no other key. Otherwise
+    the shipped defaults. Each proposal names its kind's
     ``proposal_connection`` (the built-in key first, else the only named one). Several named
     ones and no built-in: the key the owner's Main names; before that choice the shipped
     spelling, which no key here runs, while Settings asks for it (``main_connection_choice``).
@@ -343,18 +351,35 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
         return _serialize_model_list([route_on_connection(model, kind, name or "") for model in _parse_model_list(value)])
 
     subscription = {} if by_key_only else subscription_slot_defaults(settings)
+    gone = _network_lanes_off(settings, local_main=False) if _main_row_gone(settings) else {}
     if provider:  # its connection's own profile: an OpenAI one on Responses proposes that profile
         defaults = direct_provider_defaults(provider, settings, name)
-        return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults} | subscription
+        return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults} | gone | subscription
     proposals = {key: on_connection(_setting_text(SETTINGS_DEFAULTS, key)) for key in _ALL_MODEL_SLOT_KEYS}
     local_only = not has_remote_provider(settings) and bool(_setting_text(settings, "LOCAL_MODEL_SOURCE"))
     kinds = configured_kinds(settings)  # the shipped Light and Fallbacks are OpenRouter ids: none serves, they reach no key
     unrouted = "openrouter" not in kinds and ("openai-compatible" in kinds or len(direct_only_kinds(settings, kinds=kinds)) > 1)
     if local_only or unrouted:
-        local_main = _truthy_setting(settings.get("USE_LOCAL_MAIN"))
-        proposals.update({key: "" for key, flag in _LOCAL_LANE_FLAG_FOR_SLOT.items()
-                          if local_main or not _truthy_setting(settings.get(flag))})
-    return proposals | subscription
+        proposals.update(_network_lanes_off(settings, local_main=_truthy_setting(settings.get("USE_LOCAL_MAIN"))))
+    return proposals | gone | subscription
+
+
+def _network_lanes_off(settings: dict, *, local_main: bool) -> dict:
+    """Blank Light (it follows Main) and Fallbacks (no chain), except a lane ticked local while Main is not."""
+    return {key: "" for key, flag in _LOCAL_LANE_FLAG_FOR_SLOT.items()
+            if local_main or not _truthy_setting(settings.get(flag))}
+
+
+def _main_row_gone(settings: dict) -> bool:
+    """Whether Main, read on its own lane, names a named API row ``settings`` no longer has (Remove). A row
+    turned off is still there; a built-in, local or Claudexor Main names no row."""
+    from ouroboros.provider_connections import find_row, settings_view
+    from ouroboros.provider_models import PROVIDER_KINDS, parse_model_route
+
+    route = parse_model_route(_setting_text(settings, "OUROBOROS_MODEL"),
+                              use_local=_truthy_setting(settings.get("USE_LOCAL_MAIN")))
+    return (route.valid and bool(route.connection) and route.kind in PROVIDER_KINDS
+            and find_row(settings_view(settings)[1], route.kind, route.connection) is None)
 
 
 def _proposal_connection(settings) -> tuple[str, str, str | None]:
@@ -389,8 +414,12 @@ def main_connection_choice(settings: dict, document) -> list[str]:
 
 
 def propose_unauthored_model_slots(settings: dict, authored) -> dict:
-    """Apply the provider proposals in place only to slots outside ``authored`` (saved blanks count)."""
+    """Apply the provider proposals in place only to slots outside ``authored`` (saved blanks count). An unauthored
+    Main takes its proposal first and its siblings follow that Main, not an earlier projection (a replaced row's name)."""
     proposals = provider_slot_proposals(settings)
+    if "OUROBOROS_MODEL" not in authored and _setting_text(settings, "OUROBOROS_MODEL") != proposals["OUROBOROS_MODEL"]:
+        settings["OUROBOROS_MODEL"] = proposals["OUROBOROS_MODEL"]
+        proposals = provider_slot_proposals(settings)
     settings.update({key: proposals[key] for key in _ALL_MODEL_SLOT_KEYS if key not in authored})
     return settings
 

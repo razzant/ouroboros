@@ -1,4 +1,5 @@
 """Selected context facts name their sources without adding advice or another allowance."""
+from ouroboros.memory_view_job import canonical_view
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -7,7 +8,6 @@ import pytest
 from ouroboros import capability_evidence as ce
 from ouroboros.context_window import record_observation, record_refusal, resolve_window
 from ouroboros.context_view_facts import memory_facts, window_fact, window_projection
-from ouroboros import memory_view as mv
 from tests.test_memory_view_lever import plan
 from tests._memory_view_synthetic import conversation
 
@@ -92,9 +92,9 @@ def test_memory_line_names_the_memory_for_every_integrating_focus_and_none_for_h
     assert "; marks in view 0" in line and "Max room" not in line and "drafts awaiting" not in line
     for role in ("child", "nanny"):
         helper = replace(snap, spec=replace(snap.spec, role=role))
-        assert memory_facts(replace(p, core=replace(p.core, memory_view_json=mv.snapshot_json(helper))), "max") == ""
+        assert memory_facts(replace(p, core=replace(p.core, memory_view=canonical_view(helper))), "max") == ""
     wake = replace(snap, spec=replace(snap.spec, role="consciousness"), conversations=(conversation(1),))
-    p = replace(p, core=replace(p.core, memory_view_json=mv.snapshot_json(wake)))
+    p = replace(p, core=replace(p.core, memory_view=canonical_view(wake)))
     assert "drafts awaiting" not in memory_facts(p, "max")
 
 
@@ -130,7 +130,7 @@ def test_memory_line_names_where_unfolded_pages_pile_up_what_is_addressed_and_th
              *moved(1, 100, "4", "Room D"), {**pages(1, 50_000)[0], "id": "told", "told_by": "account-1"}]
     snap = replace(snap, story=tuple(story), marks=tuple(marks(3)))
     facts = {**p.max_projection.memory_facts, "floor": {"steps": {"F1": 2, "F6g": 3, "F6a": 1}}}
-    p = replace(p, core=replace(p.core, memory_view_json=mv.snapshot_json(snap)),
+    p = replace(p, core=replace(p.core, memory_view=canonical_view(snap)),
                 max_projection=replace(p.max_projection, memory_facts=facts))
     line = memory_facts(p, "max")
     assert " (5 pages no part or account holds yet, " in line  # a page an account tells is not unfolded
@@ -163,7 +163,7 @@ def test_memory_facts_appear_once_while_visible_then_after_rebuild_or_change(mon
     assert memory in lm.context_facts_line(ctx, money={}, measured=False, subagents_fact="")
     ctx.messages.append(bound_host_row(lm.CONTEXT_FACTS_NAME, first))
     changed = replace(snap, marks=tuple(marks(1)))
-    ctx.context_fit_plan = replace(p, core=replace(p.core, memory_view_json=mv.snapshot_json(changed)))
+    ctx.context_fit_plan = replace(p, core=replace(p.core, memory_view=canonical_view(changed)))
     assert "; marks in view 1" in lm.context_facts_line(ctx, money={}, measured=False, subagents_fact="")
     # A matching ordinary message cannot suppress the host's facts.
     ctx.messages = [{k: v for k, v in ctx.messages[-1].items() if k != HOST_CONTEXT_KIND_KEY}]

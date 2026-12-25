@@ -78,6 +78,7 @@ class InlineCarrier:
         self._started = False
         self.exitcode: Optional[int] = None
         self.stop_requested = False
+        self.stop_request_failed = False  # diagnostics only; a failed callback keeps the same Stop path
         self._on_stop = on_stop
 
     def start(self) -> None:
@@ -100,6 +101,7 @@ class InlineCarrier:
             try:
                 self._on_stop()
             except Exception:
+                self.stop_request_failed = True
                 log.debug("inline executor stop request failed", exc_info=True)
 
     kill = terminate
@@ -135,6 +137,10 @@ class _UnarmedFrames:
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
+
+    @property
+    def bus_available(self) -> bool:
+        return self._inner is not None
 
     def put(self, item: Any, *args: Any, **kwargs: Any) -> None:
         kind = item.get("type") if isinstance(item, dict) else None
@@ -173,11 +179,11 @@ def _disclose(task: Dict[str, Any], executor: str, reason: str) -> None:
         log.debug("inline executor row not written", exc_info=True)
     if executor == EXECUTOR_INLINE_DEGRADED:
         try:
-            from ouroboros.host_notice import notice
+            from ouroboros.host_notice import fixed_source, notice
 
             _pool().send_with_budget(
                 int(task.get("chat_id") or 0),
-                "No conversation carrier could start, so this turn continues inside the server process.",
+                fixed_source("conversation_degraded_executor"),
                 is_progress=True, task_id=str(task.get("id") or ""),
                 progress_meta={"task_incident": "conversation_degraded_executor",
                                "toast_once": f"{task.get('id')}:conversation_degraded_executor",
@@ -205,19 +211,18 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     from ouroboros.owner_wait import worker_owner_wait
     from supervisor import queue
     from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.conversation_lane import ConversationAdmissionUnconfirmed, armed
 
     pool = _pool()
     task = meta["task"]
     task_id = str(task["id"])
     if meta.get("_unpublished"):  # the row is not on disk yet: no executor may hold the turn (a truthful refusal)
-        raise RuntimeError(f"conversation turn {task_id} was admitted but its row could not be published")
+        raise ConversationAdmissionUnconfirmed()
     if meta.get("worker_id") is not None:
         raise RuntimeError(f"conversation turn {task_id} is already held by carrier {meta['worker_id']}")
     owner = dict(task.get("_execution_owner") or {})
     owner.update(lane=LANE_CONVERSATION, executor=executor)
     task["_execution_owner"] = owner
-    from supervisor.conversation_lane import armed
-
     presence = bool(task.get("_presence_run"))
     # #3149: a Presence body on a host thread takes a NEGATIVE pseudo-slot id, never an
     # address the pool could own; a degraded direct-chat/call executor keeps the base
@@ -244,6 +249,9 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     agent.owner_wait_callback = partial(worker_owner_wait, wid, in_q, out_q)
     if realtime_turn is not None:
         agent._realtime_turn = realtime_turn
+    if task.get("admission_author"):
+        # The direct activity registry may outlive this task's RUNNING row.
+        agent._direct_turn_stamps = {"_task_id": task_id, "admission_author": task["admission_author"]}
     dispatched = {**task, "_phase_generation": str(meta.get("phase_generation") or "")}
     if meta.get("fresh_identity"):
         dispatched["_fresh_identity"] = True
@@ -264,6 +272,7 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
         from supervisor.worker_process import run_worker_task
 
         try:
+            _disclose(task, executor, reason)  # only a thread that actually started can record an execution
             run_worker_task(agent, dispatched, wid=wid, out_q=out_q, repo_dir=str(pool.REPO_DIR),
                             drive_root=str(pool.DRIVE_ROOT), on_failure=on_failure)
             slot.proc.exitcode = 0
@@ -283,14 +292,13 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
     meta["worker_id"] = wid
     meta["dispatched_at"] = time.time()
     meta["executor"] = executor
-    _disclose(task, executor, reason)
     queue.persist_queue_snapshot(reason="conversation_turn_inline")
     try:
         slot.proc.start()
     except RuntimeError as exc:
         # The process can start no thread: nothing ran. The pseudo-slot and the activity entry leave, the
         # row returns to "admitted, awaiting a carrier" (its owner record names the worker executor again),
-        # and the caller learns it by type: the Host answers a typed retry, the tick tries again later.
+        # and the caller learns it by type: the Host can answer a retry; an owner turn stays Preparing.
         registry.unregister(task_id)
         if pool.WORKERS.get(wid) is slot:
             pool.WORKERS.pop(wid)
@@ -305,15 +313,17 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
 
 
 class InlineExecutorUnavailable(RuntimeError):
-    """The inline executor's thread could not start: nothing ran, the admitted row still awaits a carrier."""
+    """The thread could not start: nothing ran. The admitting door owns the remaining row."""
 
 
 def arm_inline_stop(task_id: str) -> None:
     """Write the finalize control of a live inline turn once, quietly (a pool teardown or a managed
-    update stopping the executor's thread); the body reads it at its next control boundary."""
+    update stopping the executor's thread); the body reads it at its next control boundary. The control
+    itself names the host's stop (``owner_stop.HOST_STOP_PREFIX``), which every reader of that frame
+    records as its origin: no one's Stop, and no further call."""
     from supervisor import queue as q
     from supervisor import workers
-    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
+    from supervisor.owner_stop import HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN
     from supervisor.task_reaper import request_finalization_grace
 
     turn = workers.direct_chat_turn(task_id)
@@ -321,7 +331,8 @@ def arm_inline_stop(task_id: str) -> None:
         return
     workers.arm_direct_chat_turn(task_id, lambda live: request_finalization_grace(
         pathlib.Path(q.DRIVE_ROOT), task_id, REASON_OWNER_STOPPED_DIRECT_TURN,
-        chat_id=int(live.get("chat_id") or 0), stamp=int(time.time()), toast_text="", quiet=True))
+        chat_id=int(live.get("chat_id") or 0), stamp=int(time.time()), quiet=True,
+        control_text=f"{REASON_OWNER_STOPPED_DIRECT_TURN}\n{HOST_STOP_PREFIX}server_shutdown"))
 
 
 def refused_carrier_reason() -> str:
@@ -363,13 +374,13 @@ def run_inline_turn(
     from supervisor.active_activity import reply_expected
     from supervisor.conversation_lane import admit_turn, publish_awaiting_rows
     from supervisor.worker_chat_lane import (
-        _announce_turn_start, _client_message_id, _host_operation_failure,
+        _announce_turn_start, _client_message_id, _restart_intake_refusal,
         _report_direct_chat_error, _seed_task, owner_conversation_admitted,
     )
 
     client_msg_id = _client_message_id(task_metadata)
     task = _seed_task(chat_id, text, image_data, task_constraint, task_metadata)
-    agent = None
+    inline_start_withdrawn = False
     try:
         if realtime_turn is not None:
             from ouroboros.live_conversation import LiveConversationTurn
@@ -382,8 +393,8 @@ def run_inline_turn(
             if not owner_conversation_admitted(chat_id, client_msg_id):
                 return None
             if agent_restart_pending() and queue.RETURNS_NAMED:
-                _pool().send_with_budget(chat_id, "Restart intake is closed. This turn was not accepted; send it after Restart.",
-                    **_host_operation_failure(task_metadata), role="system", system_type="task_not_started")
+                text, kwargs = _restart_intake_refusal(task_metadata)
+                _pool().send_with_budget(chat_id, text, **kwargs, role="system", system_type="task_not_started")
                 return None
             # Reserved: the row is this executor's from its admission (the tick's lane pass in the barrier
             # window hands it to no carrier) until ``start_inline_turn`` binds it.
@@ -406,20 +417,21 @@ def run_inline_turn(
                         realtime_turn=realtime_turn,
                         on_failure=lambda runner, error: _inline_failure({**admitted, "agent": runner}, error),
                     )
-            except Exception:
-                # The body never started here and no carrier may take a process-local turn:
-                # the row leaves with the refusal (reported below), never awaiting a carrier.
-                # (A row some executor does hold keeps it: the refusal names it, nothing unseats it.)
+            except Exception as exc:
+                # A process-local turn cannot await another carrier. Withdraw only our own
+                # unbound reservation; neither other failures nor a different row prove nonstart.
                 with queue._queue_lock:
                     if _pool().RUNNING.get(str(task["id"])) is meta and meta.get("worker_id") is None:
                         _pool().RUNNING.pop(str(task["id"]))
+                        inline_start_withdrawn = isinstance(exc, InlineExecutorUnavailable)
                     queue.persist_queue_snapshot(reason="conversation_turn_inline_refused")
                 raise
         _announce_turn_start({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id, "kind": "direct_chat"})
         return meta
     except Exception as e:
         _report_direct_chat_error({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id,
-                                   "task_metadata": task_metadata, "realtime_turn": realtime_turn, "agent": agent}, e)
+                                   "task_metadata": task_metadata, "realtime_turn": realtime_turn, "agent": None}, e,
+                                  inline_start_withdrawn=inline_start_withdrawn)
         return None
 
 
@@ -549,24 +561,35 @@ def stop_direct_chat_turn(task_id: str, turn: Dict[str, Any], *, deliver: bool =
     if turn.get("stop_control_msg_id"):
         return DIRECT_TURN_STOP_LIVE if workers.direct_chat_turn(task_id) is not None else DIRECT_TURN_STOP_ENDED
 
+    armed_here = False
+
     def _write_control(live_turn: Dict[str, Any]) -> str:
+        nonlocal armed_here
+        # A second caller may have captured the old record before the first arm.
+        if live_turn.get("stop_control_msg_id"):
+            return ""
         # The canonical drive: an inline turn runs on the main data root, and
         # its loop drains that root's owner mailbox (the same root custody
         # settles the intent on).
-        return request_finalization_grace(
+        from ouroboros.host_notice import phrase
+        text, said = phrase("finalization_grace", "The owner stopped chat turn {task_id}; it ends at its next "
+                            "step without further work.", task_id=task_id)
+        control_id = request_finalization_grace(
             pathlib.Path(q.DRIVE_ROOT), task_id, REASON_OWNER_STOPPED_DIRECT_TURN,
             chat_id=int(live_turn.get("chat_id") or 0), stamp=int(time.time()),
-            toast_text=(
-                f"⏹ The owner stopped chat turn {task_id}; it ends at its next "
-                "step without further work."
-            ) if deliver else "",
+            control_msg_id=f"inline-stop:{task_id}", once=True,
+            toast=(f"⏹ {text}", said),
             quiet=not deliver,
         )
+        armed_here = bool(control_id)
+        return control_id
 
     # Atomic against the turn's own completion (its admission lock): a turn
     # that ended first gets no control and no toast.
     if workers.arm_direct_chat_turn(task_id, _write_control) is None:
         return DIRECT_TURN_STOP_GONE
+    if not armed_here:
+        return DIRECT_TURN_STOP_LIVE  # a custody sweep can observe exit or retry the same arm
     deadline = time.monotonic() + float(get_direct_turn_stop_wait_sec())
     while workers.direct_chat_turn(task_id) is not None and time.monotonic() < deadline:
         time.sleep(0.1)

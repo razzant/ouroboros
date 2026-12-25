@@ -13,6 +13,7 @@ from typing import Any, Dict
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
 from ouroboros.cost_projection import carry_cost_meta, with_cost_aliases
+from ouroboros.host_notice import phrase
 from ouroboros.outcomes import (
     EXECUTION_DEGRADED,
     EXECUTION_INFRA_FAILED,
@@ -20,8 +21,10 @@ from ouroboros.outcomes import (
     normalize_outcome_axes,
 )
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
-from ouroboros.host_notice import phrase
+from ouroboros.project_completion_facts import recorded_task_name
+from ouroboros.project_naming import summary_name_word
 from ouroboros.subagent_messages import requested_executor_route, subagent_message_meta
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_finalization import quiet_finish, schedule_report_fields, send_provider_death_notice, work_label
 from ouroboros.task_results import (
     STATUS_CANCELLED,
@@ -33,6 +36,7 @@ from ouroboros.task_results import (
     resolve_task_lineage,
     write_task_result,
 )
+from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words as settle_unanswered
 from ouroboros.utils import append_jsonl, truncate_for_log, utc_now_iso
 from supervisor.message_bus import notification_chat_route, row_chat_identity
 
@@ -234,7 +238,7 @@ def _authoritative_terminal_cost(
 
 
 def _terminal_cost_probe(
-    drive_root: pathlib.Path, task_id: str, current: dict,
+    drive_root: pathlib.Path, task_id: str, current: dict, *, store_failures: list | None = None,
 ) -> tuple[str, dict, tuple[bool, str] | None]:
     """Compare one owner's addressed task/root summaries with its stored cost."""
     from ouroboros.task_status import SETTLED_STATUSES
@@ -251,7 +255,8 @@ def _terminal_cost_probe(
     authority = pathlib.Path(current.get("budget_drive_root") or drive_root).resolve()
     from ouroboros.delegate_custody_usage import cost_coverage, cost_snapshot, with_cost_coverage
     custody = cost_snapshot(authority, task_id="" if scopes[0] else task_id,
-                            root_task_id=scopes[1] if scopes[0] else "", custody_root=drive_root)
+                            root_task_id=scopes[1] if scopes[0] else "", custody_root=drive_root,
+                            store_failures=store_failures)
     degraded = usage_store.integrity_degraded(authority)
     with usage_store.read(authority) as txn:
         joined = cost_coverage(custody, txn, authority)
@@ -272,7 +277,7 @@ def _terminal_cost_probe(
 
 
 def _refresh_terminal_task_cost(
-    drive_root: pathlib.Path, task_id: str, *, current: dict | None = None,
+    drive_root: pathlib.Path, task_id: str, *, current: dict | None = None, store_failures: list | None = None,
 ) -> bool:
     """True once available coverage and money agree with the stored projection.
 
@@ -286,7 +291,8 @@ def _refresh_terminal_task_cost(
 
     if current is None:
         current = load_task_result(drive_root, task_id, strict=True) or {}
-    outcome, fields, _ = _terminal_cost_probe(pathlib.Path(drive_root), task_id, current)
+    diagnostics = {} if store_failures is None else {"store_failures": store_failures}
+    outcome, fields, _ = _terminal_cost_probe(pathlib.Path(drive_root), task_id, current, **diagnostics)
     coverage_available = (fields.get("cost_custody") or {}).get("status", "available") == "available"
     if outcome == "equal":
         return coverage_available
@@ -403,12 +409,10 @@ def _stored_child(task_id: Any, result: Dict[str, Any]) -> bool:
 
 
 def _push_terminal_log(ctx: Any, event: dict, result: dict) -> None:
-    from ouroboros.terminal_projection import provider_completion_fields
+    from ouroboros.terminal_projection import live_terminal_event
 
     try:
-        for key, value in provider_completion_fields(result or {}).items():
-            event.setdefault(key, value)
-        ctx.bridge.push_log(event)
+        ctx.bridge.push_log(live_terminal_event(ctx.DRIVE_ROOT, event, result or {}))
     except Exception:
         log.warning("Failed to forward task_done to live logs (card may not finalize)", exc_info=True)
 
@@ -427,6 +431,7 @@ def _finish_task_done_dispatch(
 
     from ouroboros.post_task_checkpoint import settle_terminal_projection
     from ouroboros.project_dialogue import append_terminal_task_projection
+    from ouroboros.terminal_projection import provider_completion_fields
     from supervisor.ended_work_helpers import WORK_FINISHED, stored_helper_lineage
 
     # A helper closed with its ended work left the queue before this event: its card still needs the child's notice.
@@ -505,8 +510,8 @@ def _finish_task_done_dispatch(
                 STATUS_REJECTED_DUPLICATE: ("rejected", "rejected"),
                 STATUS_CANCELLED: (STATUS_CANCELLED, STATUS_CANCELLED),
                 STATUS_INTERRUPTED: (STATUS_INTERRUPTED, STATUS_INTERRUPTED),
-            }.get(status, (status or "done", status or "finished"))
-            subagent_event, verb = status_display
+            }.get(status)
+            subagent_event, verb = status_display or (status or "done", status or "finished")
             if status == STATUS_COMPLETED:
                 # The verb only: `subagent_event` and progress_meta `status` stay the
                 # lifecycle values every card and Telegram consumer keys on.
@@ -580,6 +585,9 @@ def _finish_task_done_dispatch(
                 progress_meta["outcome_axes"] = task_done_event["outcome_axes"]
             if task_done_event.get("reason_code"):
                 progress_meta["reason_code"] = str(task_done_event["reason_code"])
+            incident = provider_completion_fields(effective_result).get("completion_notice", {}).get("provider_incident")
+            if incident:
+                progress_meta["completion_notice"] = {"provider_incident": incident}
             # The row's CURRENT custody debt, an explicit empty list included: a stored stamp must not read as live debt.
             for source in (effective_result, task_done_event):
                 if isinstance(source.get("delegated_runs_unreconciled"), list):
@@ -590,8 +598,11 @@ def _finish_task_done_dispatch(
             if "model_execution" in task_done_event:
                 progress_meta["model_execution"] = task_done_event["model_execution"]
             # Its id is a detail, never its words; its role is put back as written, never translated.
+            slots = {"role": role} if role_suffix else {}
+            if not status_display:  # a newer host's status is data, even when it contains braces
+                slots["status"], verb = verb, "{status}"
             text, said = phrase("subagent_finished", f"Subagent {verb} ({{role}})." if role_suffix else f"Subagent {verb}.",
-                                details=f"task {task_id}", **({"role": role} if role_suffix else {}))
+                                details=f"task {task_id}", **slots)
             progress_meta.update(said)
             ctx.send_with_budget(
                 chat_id,
@@ -605,13 +616,18 @@ def _finish_task_done_dispatch(
     drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
     from ouroboros.model_wait import record_execution_close
     from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.terminal_time import terminal_time_fact
+    from supervisor.events_worker_reports import note_progress
     from supervisor.queue import _queue_lock, clear_acceptance_fence_for_root
 
-    if task_id and task_done_event.get("status") in SETTLED_STATUSES:  # #939: close its clock before the release
+    retired_presence = evt.get("_presence_waiter_retired") is True
+    if task_id and not retired_presence and task_done_event.get("status") in SETTLED_STATUSES:
+        # #939: close its clock before the release
         record_execution_close(ctx.DRIVE_ROOT, str(task_id), task, ctx.RUNNING.get(str(task_id)))
     with _queue_lock:
         if task_id:
-            ctx.RUNNING.pop(str(task_id), None)
+            if not retired_presence:
+                ctx.RUNNING.pop(str(task_id), None)
             # Real child results give the parent time to integrate. Reaper-delivered
             # terminals may have no RUNNING row; the durable result retains the lineage.
             parent_meta = ctx.RUNNING.get(str(
@@ -619,7 +635,10 @@ def _finish_task_done_dispatch(
                 or final_task_result.get("parent_task_id") or ""
             ))
             if isinstance(parent_meta, dict):
-                parent_meta["last_progress_at"] = _events().time.time()
+                # Use the actual result clock first, or the producer's publication stamp (e.g. a reaper
+                # settling a timeout). The projected task_done_event is built at handling time; it dates no work.
+                source = terminal_time_fact(final_task_result)["occurred_at"] or evt.get("ts")
+                note_progress({"ts": source}, parent_meta, clock=_events().time.time)
         if worker_id in ctx.WORKERS and ctx.WORKERS[worker_id].busy_task_id == task_id:
             # A `reaping` slot is OWNED — by the reaper or by an in-flight
             # cancellation custody. Its owner confirms process death and then
@@ -628,9 +647,10 @@ def _finish_task_done_dispatch(
             if not getattr(ctx.WORKERS[worker_id], "reaping", False):
                 ctx.WORKERS[worker_id].busy_task_id = None
     if task_id:
-        from ouroboros.presence_carrier import settle_ended_turn
+        if not retired_presence:
+            from ouroboros.presence_carrier import settle_ended_turn
 
-        settle_ended_turn(str(task_id))  # the row is released: a Host waiter its carrier never settled settles now
+            settle_ended_turn(str(task_id))  # a Host waiter its carrier never settled settles now
         try:
             clear_acceptance_fence_for_root(str(task_id))
         except Exception:
@@ -639,34 +659,7 @@ def _finish_task_done_dispatch(
                 task_id,
                 exc_info=True,
             )
-        tree_root = ""
-        try:
-            from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree
-
-            # Pending-cancel and reaper task_done arrive AFTER the row left
-            # PENDING/RUNNING, so `task` is {} here: the tree identity falls
-            # back to the event stamp, then the durable result.
-            tree_root = str(task.get("root_task_id") or task_done_event.get("root_task_id")
-                            or final_task_result.get("root_task_id") or "")
-            clear_budget_root_fence_for_settled_tree({"id": str(task_id or ""), "root_task_id": tree_root})
-        except Exception:
-            log.warning("Failed to release budget root fence for %s", task_id, exc_info=True)
-        if tree_root:
-            try:
-                from supervisor.owner_pause_control import mark_tree_changed, refresh_owner_pause_tree
-
-                # A member that finished while its tree was pausing may be the
-                # last one the owner's Pause was waiting for — or the last writer
-                # an owner's Continue of that tree was held behind. The root's own
-                # terminal counts too: its late phase ended, or the Pause ended it.
-                # What it left running has no transition of its own: the pass looks.
-                mark_tree_changed(tree_root)
-                refresh_owner_pause_tree(tree_root)
-                from supervisor.continuation_admission import release_settled_continuations
-
-                release_settled_continuations(tree_root)
-            except Exception:
-                log.warning("Owner pause/continue settlement check failed for %s", tree_root, exc_info=True)
+        _settle_terminal_tree_controls(task_id, task, task_done_event, final_task_result)
     ctx.persist_queue_snapshot(reason="task_done")
     _push_terminal_log(ctx, task_done_event, final_task_result)
 
@@ -680,6 +673,8 @@ def _finish_task_done_dispatch(
                 str(task_id or ""),
                 STATUS_FAILED,
                 reason_code="missing_task_result",
+                # A direct owner turn whose row never landed keeps its opening ref (``task_carrier.admitted_opening``).
+                _field_projector=lambda *row: admitted_opening(task or {}, *row),
                 outcome_axes=infra_failed_axes(
                     "missing_task_result", review_trigger="supervisor_fallback"
                 ),
@@ -698,14 +693,62 @@ def _finish_task_done_dispatch(
     except Exception as exc:
         log.warning("Failed to store task result in events: %s", exc)
     if task_id:
-        try:
-            from supervisor.terminal_delivery import cleanup_settled_owner_mailbox
+        _settle_unanswered_owner_mail(ctx, task_id, task)
 
-            # The loop thread copies and hashes nothing: a mailbox with unread inputs to carry
-            # waits for the off-loop mailbox sweep or the drive settlement.
-            cleanup_settled_owner_mailbox(ctx.DRIVE_ROOT, str(task_id), task, carry_inputs=False)
+
+def _settle_terminal_tree_controls(
+    task_id: Any,
+    task: Dict[str, Any],
+    task_done_event: Dict[str, Any],
+    final_task_result: Dict[str, Any],
+) -> None:
+    """Reconcile the tree's budget, Pause and Continue after a member ends."""
+    tree_root = ""
+    try:
+        from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree
+
+        # Pending-cancel and reaper task_done arrive AFTER the row left
+        # PENDING/RUNNING, so `task` is {} here: the tree identity falls
+        # back to the event stamp, then the durable result.
+        tree_root = str(task.get("root_task_id") or task_done_event.get("root_task_id")
+                        or final_task_result.get("root_task_id") or "")
+        clear_budget_root_fence_for_settled_tree({"id": str(task_id or ""), "root_task_id": tree_root})
+    except Exception:
+        log.warning("Failed to release budget root fence for %s", task_id, exc_info=True)
+    if tree_root:
+        try:
+            from supervisor.owner_pause_control import mark_tree_changed, refresh_owner_pause_tree
+
+            # A member that finished while its tree was pausing may be the
+            # last one the owner's Pause was waiting for — or the last writer
+            # an owner's Continue of that tree was held behind. The root's own
+            # terminal counts too: its late phase ended, or the Pause ended it.
+            # What it left running has no transition of its own: the pass looks.
+            mark_tree_changed(tree_root)
+            refresh_owner_pause_tree(tree_root)
+            from supervisor.continuation_admission import release_settled_continuations
+
+            release_settled_continuations(tree_root)
         except Exception:
-            log.warning("Failed to cleanup terminal owner mailbox for %s", task_id, exc_info=True)
+            log.warning("Owner pause/continue settlement check failed for %s", tree_root, exc_info=True)
+
+
+def _settle_unanswered_owner_mail(ctx: Any, task_id: Any, task: Dict[str, Any]) -> None:
+    """Settle the ended turn's unanswered words, then its settled mailbox (the finish path's order). Both run where
+    the turn's own ``send_message`` answers were already dispatched — this IS the lane's FIFO settlement, so the
+    producer needs no liveness proof — but a send the lane put back for a busy room is still outstanding on the bus
+    until its retry's dispatch returns: that one receipt stays owed here and a later pass writes it."""
+    settle_unanswered(ctx.DRIVE_ROOT, str(task_id), bridge=getattr(ctx, "bridge", None), lane=True)  # #5099: FIFO
+    try:
+        from supervisor.terminal_delivery import cleanup_settled_owner_mailbox
+
+        # The loop thread copies and hashes nothing: a mailbox with unread inputs to carry
+        # waits for the off-loop mailbox sweep or the drive settlement. Its live bus reaches
+        # the receipts the settlement moves; the sweeps after it have none.
+        cleanup_settled_owner_mailbox(ctx.DRIVE_ROOT, str(task_id), task, carry_inputs=False,
+                                      bridge=getattr(ctx, "bridge", None), lane=True)
+    except Exception:
+        log.warning("Failed to cleanup terminal owner mailbox for %s", task_id, exc_info=True)
 
 
 def _resolve_lifecycle_fault(
@@ -798,11 +841,11 @@ def _resolve_lifecycle_fault(
                 **axes["execution"], "status": EXECUTION_INFRA_FAILED,
                 "reason_code": "task_done_lifecycle_fault",
             }
-            return {
+            return admitted_opening(task_row, current, {
                 "status": status, "reason_code": "task_done_lifecycle_fault", "outcome_axes": axes,
                 **({"result": detail} if not current.get("result") else {}),
                 **{key: value for key, value in known.items() if value and not current.get(key)},
-            }
+            })
 
         write_task_result(
             ctx.DRIVE_ROOT, task_id, STATUS_FAILED,
@@ -852,8 +895,10 @@ def _resolve_lifecycle_fault(
         ),
         "status": status,
         "wake_silent": stored.get("wake_silent") is True, **report, **work_label(stored, task_row),
-        **{key: stored[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
-           if stored.get(key) and not (report and key == "wake_summary")},
+        **recorded_task_name(stored),
+        **{key: stored[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
+           if stored.get(key) and not (report and key.startswith("wake_summary"))},
+        **({} if report else summary_name_word(stored)),
         "quiet_effective": quiet_finish(stored),
         "reason_code": str(stored.get("reason_code") or ""),
         "outcome_axes": normalize_outcome_axes(stored),
@@ -991,7 +1036,9 @@ def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> boo
 def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
     task_id = evt.get("task_id")
     wid = evt.get("worker_id")
-    meta = ctx.RUNNING.get(str(task_id or ""), {}) if task_id else {}
+    # Stop already took this exact row and told its waiting Host. A late event still
+    # publishes the terminal, but must not treat a later intake of the id as its own.
+    meta = ctx.RUNNING.get(str(task_id or ""), {}) if task_id and not evt.get("_presence_waiter_retired") else {}
     task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else {}
     prepared_attempt = evt.get("_files_prepared_attempt")
     if prepared_attempt is not None and (
@@ -1125,8 +1172,10 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         ),
         "status": str(final_task_result.get("status") or evt.get("status") or ""),
         "wake_silent": known_result.get("wake_silent") is True, **report, **work_label(known_result, task),
-        **{key: known_result[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
-           if known_result.get(key) and not (report and key == "wake_summary")},
+        **recorded_task_name(known_result),
+        **{key: known_result[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
+           if known_result.get(key) and not (report and key.startswith("wake_summary"))},
+        **({} if report else summary_name_word(known_result)),
         "quiet_effective": quiet_finish(known_result),
         # The direct-turn fact rides the rebuilt terminal so the chat block keys
         # its chrome on host truth: the worker frame carries it, the durable
@@ -1144,7 +1193,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         task_done_event["typed_routing_action"] = str(evt.get("typed_routing_action") or "").strip()
     if isinstance(artifact_bundle, dict):
         task_done_event["artifact_bundle"] = artifact_bundle
-    for name in ("cancel_origin", "finalization_recovery"):  # what the status fold reads beside the axes
+    for name in ("cancel_origin", "cancel_observation", "finalization_recovery"):  # stored terminal evidence
         if isinstance(final_task_result.get(name), dict):
             task_done_event[name] = dict(final_task_result[name])
     if final_task_result.get("terminal_origin"):
@@ -1158,7 +1207,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         task_done_event["review_status"] = review_status
     if review_projection := _events()._task_done_review_projection(final_task_result, evt):
         task_done_event["review_projection"] = review_projection
-    model_execution = final_task_result.get("model_execution")
+    model_execution = final_task_result.get("model_execution")  # its Standard retry too (``keep_standard_retry``)
     if isinstance(model_execution, dict):
         task_done_event["model_execution"] = model_execution
     try:

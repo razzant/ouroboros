@@ -18,7 +18,7 @@ from ouroboros.owner_quiz import record_asked, record_publication, reconcile_ter
 from ouroboros.projects_registry import create_project
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor.message_bus import log_chat
-from tests._queue_state import gateway, read_state as _state  # noqa: F401
+from tests._queue_state import gateway, make_queue_ready, read_state as _state  # noqa: F401
 from tests.test_swarm_host_admission import host  # noqa: F401
 
 
@@ -130,6 +130,79 @@ def test_state_carries_current_model_access_and_budget_resume_controls(gateway):
     # Reading controls is not permission to act: queue and result truth remain.
     assert gateway.pending == [parked, own_pause]
     assert load_task_result(gateway.root, "access-task")["model_waits"]["sign-in"] == wait
+
+
+@pytest.mark.parametrize("queue_attempt", [1, None], ids=["observed", "missing"])
+def test_direct_project_wait_keeps_queue_and_physical_attempts_separate(gateway, monkeypatch, queue_attempt):  # noqa: F811
+    from ouroboros.task_status import execution_owner_record
+    from supervisor.conversation_lane import LANE_CONVERSATION
+
+    make_queue_ready(gateway, monkeypatch)
+    project = create_project(gateway.root, "direct-project", name="Direct Project")
+    task_id = "waiting-direct-turn"
+    task = {"id": task_id, "root_task_id": task_id, "_is_direct_chat": True,
+            "project_id": project["id"], "chat_id": project["chat_id"], "budget_drive_root": str(gateway.root)}
+    owner = {**execution_owner_record(gateway.root, task, "direct"), "lane": LANE_CONVERSATION, "executor": "worker"}
+    task["_execution_owner"] = owner
+    write_task_result(gateway.root, task_id, "running", root_task_id=task_id, _is_direct_chat=True,
+                      project_id=project["id"], chat_id=project["chat_id"], execution_owner=owner)
+    wait = {"wait_id": "api-access", "revision": 1, "task_attempt": 1, "state": "waiting",
+            "role": "main", "reason": "auth", "refusal_code": "api_key_auth", "requires_owner_action": True}
+    mutate_wait(gateway.root, task_id, wait["wait_id"], lambda _: wait)
+    # The same entry is read by lane_turn_rows and the work census. The former can display 1 even if
+    # RUNNING did not supply an ordinal; that display default must not become proof in the latter.
+    gateway.running[task_id] = {"task": task, "lane": LANE_CONVERSATION, "worker_id": 2, "started_at": 1.0,
+                                **({"attempt": queue_attempt} if queue_attempt is not None else {})}
+
+    payload = _state(gateway)
+    [attention] = payload["main_attention"]
+    assert payload["supervisor_ready"] is True
+    assert attention["activity_id"] == attention["task_id"] == task_id
+    assert attention["kind"] == "direct_chat" and attention["chat_id"] == project["chat_id"]
+    assert attention["task_attempt"] == 1 and attention["model_waits"] == {wait["wait_id"]: wait}
+    assert attention["cancelable"] is False and attention["can_resume"] is False
+    [work] = payload["works"]
+    assert work["confirmed"] is True and work["room"] == attention["chat_id"]
+    assert work["episode"] == {"task_id": task_id, "live": True}
+    assert {"action": "stop", "target": task_id, "scope": "cascade"} in work["controls"]
+    member = work["members"]["states"][task_id]
+    assert member["confirmed"] is True and member["task_attempt"] == 0
+    if queue_attempt is None:
+        assert "queue_attempt" not in member
+    else:
+        assert member["queue_attempt"] == attention["task_attempt"]
+
+
+@pytest.mark.parametrize("automatic, owner_turn", [(False, True), (True, False), (None, False)],
+                         ids=["safety-write", "automatic-read", "untyped"])
+def test_technical_pause_needs_you_only_for_a_recorded_manual_resume(gateway, automatic, owner_turn):  # noqa: F811
+    from ouroboros.budget_pause import exact_pause_marker, set_budget_pause
+    from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
+
+    project, task = _project_task(gateway, "technical-stop")
+    cause = SAFETY_RECORD_UNWRITABLE if automatic is False else "dispatch_fence_unreadable" if automatic else None
+    pause = {"pause_id": "p", "state": "paused", "reason": "authority", "scope": "task",
+             "task_attempt": 3, **({"cause": cause, "auto_resume": automatic} if cause else {})}
+    set_budget_pause(gateway.root, task["id"], pause)
+    marker = exact_pause_marker(pause)
+    if automatic is None:
+        del marker["auto_resume"]  # before the saved row carried a policy
+    gateway.pending.append({**task, "_budget_pause": marker})
+
+    payload = _state(gateway)
+    [parked] = payload["active_chat_activities"]
+    assert parked["can_resume"] is True  # even an automatic wait can offer the manual door
+    room = payload["rooms"][str(project["chat_id"])]
+    assert room["amber"] is owner_turn
+    if owner_turn:
+        [attention] = payload["main_attention"]
+        assert attention["task_id"] == task["id"] and attention["project_id"] == project["id"]
+        assert attention["attention_reason"] == "resume" and attention["can_resume"] is True
+        assert attention["pause_reason"] == "The task could not save a Safety objection. Use Resume to check again."
+        assert room["turn"] == [{"work_id": task["id"], "kind": "action", "task_id": task["id"],
+                                  "code": "technical_pause"}]
+    else:
+        assert not payload["main_attention"] and not room["turn"]
 
 
 @pytest.mark.parametrize("damage", ["StoreBusy", "StoreMigrating", "StoreLost"])
@@ -284,7 +357,8 @@ def _member_owner(root, monkeypatch):
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
     monkeypatch.setattr(config, "REPO_DIR", root / "repo")
-    state.init(root, total_budget_limit=10.0)
+    state.init(root)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     state.save_state({"owner_id": 1, "current_branch": "fixture", "current_sha": "a" * 40,
                       "bg_consciousness_enabled": False, "evolution_mode_enabled": False})
     usage_store.migrate_from_journal(root)

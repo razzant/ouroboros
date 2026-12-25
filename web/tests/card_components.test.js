@@ -31,8 +31,8 @@ test('a press that got no answer or failed on the server is retried with the sam
     const r = recorder({ status: 0, body: { error: 'Failed to fetch' } }, { status: 503, body: { error: 'disk full' } });
     const presses = createCardPresses({ cardId: 'card_a', post: r.post, newId: r.newId });
     const first = await presses.press('save', { values: { name: 'Ann' } });
-    assert.equal(first.status, 'error');
-    assert.match(first.message, /^Not sent: Failed to fetch\. Press again to retry\.$/);
+    assert.equal(first.status, 'warning');
+    assert.match(first.message, /^Submission not confirmed: Failed to fetch\. Submit the same values you sent before/);
     assert.match((await presses.press('save', { values: { name: 'Ann' } })).message, /disk full/);
     assert.equal((await presses.press('save', { values: { name: 'Ann' } })).message, 'Sent ✓');
     assert.deepEqual(r.sent.map((body) => body.request_id), ['req-1', 'req-1', 'req-1'], 'one submission, retried');
@@ -49,7 +49,7 @@ test('an owed delivery (202) keeps the request id for the next press; a refusal 
     const r = recorder({ status: 202, body: { ok: true, delivery: 'owed' } }, { status: 200, body: { ok: true } },
         { status: 400, body: { error: 'values name fields the form does not have: x', reason_code: 'values_invalid' } });
     const presses = createCardPresses({ cardId: 'card_b', post: r.post, newId: r.newId });
-    assert.deepEqual(await presses.press('go'), { status: 'warning', message: 'Saved, not delivered yet. Press again to retry.' });
+    assert.deepEqual(await presses.press('go'), { status: 'warning', message: 'Saved. Delivery not confirmed. Press again to retry.' });
     assert.equal((await presses.press('go')).message, 'Sent ✓');
     assert.equal((await presses.press('go')).message, 'Not sent: values name fields the form does not have: x');
     await presses.press('go');
@@ -143,7 +143,7 @@ test('a card read again shows its recorded presses; a kept card on Widgets uses 
             { action_id: 'note', label: 'Send note', at: 't', delivery: 'owed' }] });
         assert.equal(mount.querySelector('[data-widget-action]').disabled, true);
         const feedback = mount.querySelectorAll('[data-widget-feedback]').map((node) => node.textContent);
-        assert.deepEqual(feedback, ['Sent ✓', 'Saved, not delivered yet. Press again to retry.']);
+        assert.deepEqual(feedback, ['Sent ✓', 'Delivery of the saved submission is unconfirmed. Submitting again starts a new submission; both could arrive.']);
 
         const sent = [];
         const prior = globalThis.fetch;
@@ -212,10 +212,96 @@ test('a press that waits for its paused task says so until that task reads it, l
     }
 });
 
+test('a reloaded owed form warns before a new POST; a repeatable action and a once form still recover', async () => {
+    const dom = installCardDom();
+    const prior = globalThis.fetch;
+    const sent = [];
+    let mounted;
+    try {
+        globalThis.fetch = async (path, init) => {
+            sent.push([path, init.method, JSON.parse(init.body)]);
+            return { status: 200, json: async () => ({ ok: true }) };
+        };
+        const mount = document.createElement('div');
+        const card = { card_id: 'card_reload', revision: 2, components: [
+            { type: 'form', id: 'repeat', fields: [{ name: 'note' }], submit: { id: 'repeat' } },
+            { type: 'action', id: 'action', label: 'Confirm', submit: { id: 'action' } },
+            { type: 'form', id: 'once', fields: [{ name: 'note' }], submit: { id: 'once', once: true } },
+        ], submissions_summary: ['repeat', 'action', 'once'].map((id) => ({ action_id: id, request_id: `owed-${id}`, delivery: 'owed',
+            reason_code: id === 'action' ? 'mailbox_write_failed' : 'mailbox_write_unconfirmed' })) };
+        mounted = mountCardComponents(mount, card, { presses: createCardPresses({ cardId: card.card_id, newId: () => 'new-press' }) });
+        const labels = () => mount.querySelectorAll('[data-widget-feedback]').map((node) => node.textContent);
+        assert.match(labels()[0], /Submitting again starts a new submission; both could arrive\./);
+        assert.doesNotMatch(labels()[0], /retry/i);
+        assert.deepEqual(labels().slice(1), ['Saved. Delivery not confirmed. Press again to retry.', 'Saved. Delivery not confirmed. Press again to check.']);
+        assert.deepEqual(sent, []);
+        const submit = (index) => {
+            const form = mount.querySelectorAll('[data-widget-form]')[index];
+            form.elements = { namedItem: () => ({ value: 'New note' }) };
+            form.dispatch('submit');
+        };
+        submit(0);
+        await tick();
+        mount.querySelector('[data-widget-action]').click();
+        await tick();
+        submit(1);
+        await tick();
+        assert.deepEqual(sent, [
+            ['/api/decisions', 'POST', { decision_id: 'card:card_reload:repeat', request_id: 'new-press', revision: 2,
+                values: { note: 'New note' }, entered: [] }],
+            ['/api/decisions', 'POST', { decision_id: 'card:card_reload:action', request_id: 'owed-action', recover: true }],
+            ['/api/decisions', 'POST', { decision_id: 'card:card_reload:once', request_id: 'owed-once', recover: true }],
+        ]);
+        assert.deepEqual(labels(), ['Sent ✓', 'Sent ✓', 'Sent ✓']);
+    } finally { mounted?.dispose(); globalThis.fetch = prior; dom.restore(); }
+});
+
+test('a retained owed form explains a changed submission before sending, including after a remount', async () => {
+    const dom = installCardDom();
+    try {
+        const receipt = { action_id: 'note', request_id: 'req-1', delivery: 'owed', reason_code: 'mailbox_write_unconfirmed' };
+        for (const [reopen, next] of [[false, 'lemon'], [true, ''], [true, 'mint']]) {
+            const r = recorder({ status: 202, body: receipt });
+            const mount = document.createElement('div');
+            const presses = createCardPresses({ cardId: CARD.card_id, post: r.post, newId: r.newId });
+            let mounted = mountCardComponents(mount, CARD, { presses });
+            const draft = (value) => {
+                const form = mount.querySelector('[data-widget-form]');
+                const input = form.querySelector('[name="text"]');
+                form.elements = { namedItem: () => input };
+                input.value = value;
+                input.dispatch('input');
+                return form;
+            };
+            draft('mint').dispatch('submit');
+            await tick();
+            const reread = { ...CARD, submissions_summary: [receipt] };
+            if (reopen) {
+                mounted.dispose();
+                mounted = mountCardComponents(mount, reread, { presses });
+            } else {
+                mounted.update(reread);
+            }
+            const form = draft(next);
+            const warning = mount.querySelector('[data-widget-feedback]').textContent;
+            assert.match(warning, /same values you sent before to check or retry it\./);
+            assert.match(warning, /Different values start a new submission; both could arrive\./);
+            assert.equal(r.sent.length, 1, 'reading, reopening and changing the draft never submit it');
+            form.dispatch('submit');
+            await tick();
+            const { request_id, recover, values } = r.sent[1];
+            assert.deepEqual({ request_id, recover, values }, next === 'mint'
+                ? { request_id: 'req-1', recover: true, values: undefined }
+                : { request_id: 'req-2', recover: undefined, values: { text: next } });
+            mounted.dispose();
+        }
+    } finally { dom.restore(); }
+});
+
 test('an owed once press is retried under its recorded id, after a reload too; once delivered it locks', async () => {
     const r = recorder({ status: 202, body: { ok: true, delivery: 'owed' } }, { status: 200, body: { ok: true, delivery: 'forwarded' } });
     const presses = createCardPresses({ cardId: 'card_e', post: r.post, newId: r.newId });
-    assert.equal((await presses.press('pick', { once: true })).message, 'Saved, not delivered yet. Press again to retry.');
+    assert.equal((await presses.press('pick', { once: true })).message, 'Saved. Delivery not confirmed. Press again to retry.');
     // The live card_state that follows a 202 records the press as owed: that must not lock its retry.
     presses.adopt([{ action_id: 'pick', label: 'Pick', at: 't', delivery: 'owed', request_id: 'req-1' }], new Set(['pick']));
     assert.equal(presses.locked('pick'), false, 'owed: the press can still be delivered');
@@ -280,11 +366,43 @@ test('a once press that lost to another press still owed retries that one; a del
     const r = recorder(owedWinner, { status: 200, body: { ok: true, delivery: 'forwarded', duplicate: true } });
     const presses = createCardPresses({ cardId: 'card_f', post: r.post, newId: r.newId });
     const feedback = await presses.press('pick', { once: true, revision: 2 });
-    assert.equal(feedback.message, 'Saved, not delivered yet. Press again to retry.', 'never "Already sent" while the winner is owed');
+    assert.equal(feedback.message, 'Saved. Delivery not confirmed. Press again to retry.', 'never "Already sent" while the winner is owed');
     assert.equal(presses.locked('pick'), false);
     assert.equal((await presses.press('pick', { once: true, revision: 2 })).message, 'Sent ✓');
     assert.deepEqual(r.sent.map((body) => body.request_id), ['req-1', 'first'], 'the second press retries the winner');
     assert.equal(presses.locked('pick'), true);
+});
+
+test('a competing once press stays locked while the winning reader is paused, then shows its read', async () => {
+    const winner = { action_id: 'pick', request_id: 'first', delivery: 'delivered', reason_code: 'awaiting_recipient_read' };
+    const r = recorder({ status: 409, body: { reason_code: 'card_action_once', winner } });
+    const presses = createCardPresses({ cardId: 'card_f', post: r.post, newId: r.newId });
+    assert.match((await presses.press('pick', { once: true })).message, /reads it when it continues/);
+    assert.equal(presses.locked('pick'), true);
+    presses.adopt([{ ...winner, reason_code: '' }], new Set(['pick']));
+    assert.equal((await presses.press('pick', { once: true })).message, 'Sent ✓');
+    assert.equal(r.sent.length, 1);
+});
+
+test('a competing response cannot roll a winner’s read back to waiting', async () => {
+    const read = { action_id: 'pick', request_id: 'first', delivery: 'delivered' };
+    const r = recorder({ status: 409, body: { reason_code: 'card_action_once',
+        winner: { ...read, reason_code: 'awaiting_recipient_read' } } });
+    const presses = createCardPresses({ cardId: 'card_f', post: r.post, newId: r.newId });
+    const pending = presses.press('pick', { once: true });
+    presses.adopt([read], new Set(['pick']));
+    assert.equal((await pending).message, 'Sent ✓');
+    assert.equal(presses.lockedFeedback('pick').message, 'Sent ✓');
+});
+
+test('a competing once press checks the pinned winner instead of promising a retry', async () => {
+    const winner = { request_id: 'first', delivery: 'owed', reason_code: 'mailbox_write_unconfirmed' };
+    const r = recorder({ status: 409, body: { reason_code: 'card_action_once', winner } },
+        { status: 200, body: { ok: true, delivery: 'delivered', duplicate: true } });
+    const presses = createCardPresses({ cardId: 'card_f', post: r.post, newId: r.newId });
+    assert.match((await presses.press('pick', { once: true, revision: 2 })).message, /Press again to check/);
+    assert.equal((await presses.press('pick', { once: true, revision: 2 })).message, 'Sent ✓');
+    assert.equal(r.sent[1].request_id, 'first');
 });
 
 test('a once control has one press: after an unanswered press, an edited form retries that press', async () => {
@@ -437,9 +555,9 @@ test('late receipts update only the matching repeatable form press after HTTP se
         const first = { action_id: 'note', request_id: await send('mint'), delivery: 'delivered' };
         const second = { action_id: 'note', request_id: await send('lemon'), delivery: 'delivered' };
         assert.notEqual(first.request_id, second.request_id);
-        assert.match(status(), /Not sent: second/);
+        assert.match(status(), /Submission not confirmed: second/);
         show(first);
-        assert.match(status(), /Not sent: second/, 'the older receipt cannot settle the new press');
+        assert.match(status(), /Submission not confirmed: second/, 'the older receipt cannot settle the new press');
         show({ ...second, reason_code: 'awaiting_recipient_read' }, first);
         assert.equal(status(), 'Saved · the task reads it when it continues');
         show(first);

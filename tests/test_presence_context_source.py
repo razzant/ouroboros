@@ -14,12 +14,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import chat_chain, dialogue_store as ds, evidence_packer, memory_view
+from ouroboros import chat_chain, dialogue_store as ds, memory_view
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.dialogue_provenance import dialogue_text
 from ouroboros.presence_context import build_presence_context_section
 from ouroboros.presence_runner import PresenceTurnGate, run_presence_turn
 from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests import _legacy_packs as legacy
 from tests.test_presence_cognitive_baseline import _ceiling
 from tests.test_presence_runner import _admission, _event, _terminal
 
@@ -135,8 +136,7 @@ def test_next_presence_reads_the_same_source_through_its_selected_memory_tool(tm
         assert settle_terminal_projection(data, tasks[0]["id"], task=tasks[0]) == SETTLEMENT_SETTLED
         # The context lives in the room row, not in the task's evidence: settling and packing that evidence
         # leaves the row addressable in the store (chat is never rotated) and the read below unchanged.
-        result = evidence_packer.run_pass(data)
-        assert result["faults"] == 0, result
+        legacy.pack_settled(data)
     # Same-id replay neither re-logs nor replaces the frozen context with a new provider observation.
     replay = turn(replace(event, conversation={"title": "Changed provider state"}))
     assert replay.task_id == first.task_id and len(tasks) == 1 and len(_rows(data)) == 1

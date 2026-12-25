@@ -1,5 +1,5 @@
 """A press is an act (core-interpretation repair, Ф2): my human's press of an offered option without words is their
-act on a label the asking task wrote, never their words; words typed beside a press stay theirs, verbatim.
+act on a label the task or program wrote, never their words; words typed beside a press stay theirs, verbatim.
 
 Each test asserts both directions: the press reads as an act (the frame, the card, the corpus, the wake line,
 Continue, a carried quote), and the words beside a press read as their words. A press stays an owner input exactly
@@ -51,8 +51,64 @@ def test_the_quiz_frame_states_the_press_for_its_reader_and_keeps_the_free_answe
     assert "chose option" not in letter + room
     worded = recorded_answer_frame(WORDED, asker="asker", reader="asker")
     assert f"(«Publish it», your text) and wrote: {COMMENT}" in worded and "wrote no words" not in worded
+    ahead = {**WORDED, "assumption": "Prepare a draft only if no answer arrives."}
+    saved = recorded_answer_frame(ahead, asker="asker", reader="asker")
+    live = recorded_answer_frame(ahead, asker="asker", reader="asker", model_input=True)
+    assert "You continued under the assumption: Prepare a draft only if no answer arrives." in saved
+    assert live == saved.replace("your text) and wrote:", "your text, as is its detail «Sends it now») and wrote:")
     free = quiz_answer_frame({**CARD, "comment": "neither"}, None, "neither", asker="asker", reader="asker")
     assert "without choosing an offered option. Verbatim: neither" in free and "pressed" not in free
+
+
+@pytest.mark.parametrize("changed", [
+    {"answered_index": 4},  # invalid choice cannot borrow another detail
+    {"answered_index": True},  # a legacy bool is not a selected integer
+    {"option_details": [None, "Wrong detail"]},
+    {"option_details": ["Wrong detail"]},  # unaligned data has no selected detail
+])
+def test_live_quiz_projection_never_borrows_unbound_option_text(changed):
+    from ouroboros.owner_quiz import recorded_answer_frame
+
+    live = recorded_answer_frame({**WORDED, **changed}, asker="asker", model_input=True)
+    assert live.count(COMMENT) == 1
+    assert "Sends it now" not in live and "Wrong detail" not in live and "detail «None»" not in live
+
+
+def test_the_programs_quiz_is_attributed_from_the_snapshot_not_its_words(tmp_path):
+    from ouroboros.owner_quiz import late_answer_model_text
+
+    block = {**WORDED, "answered_after_terminal": True, "computer_offer": "synthetic-program-fingerprint"}
+    ref = {"task_id": "asker", "quiz_id": "q7", "answer_snapshot": {"task_id": "asker", "quiz": block}}
+    body = late_answer_model_text(tmp_path, ref, COMMENT)
+    assert "the program's text, as is its detail «Sends it now»" in body and "task asker)" not in body
+    assert "synthetic-program-fingerprint" not in body and body.count(COMMENT) == 1
+    same_words = {key: value for key, value in block.items() if key != "computer_offer"}
+    assert "the text of task asker, as is its detail «Sends it now»" in late_answer_model_text(
+        tmp_path, {**ref, "answer_snapshot": {"task_id": "asker", "quiz": same_words}}, COMMENT)
+
+
+def test_protected_form_keeps_its_outcome_separate_from_quiz_options():
+    from ouroboros.consciousness_wake import _answered_card_line
+    from ouroboros.owner_quiz import recorded_answer_frame
+
+    block = {**WORDED, "secret_request": {"plugin_name": "fixture", "fields": []},
+             "secret_outcome": {"event": "secret_filled"}}
+    frame = recorded_answer_frame(block, asker="asker", model_input=True)
+    assert frame == recorded_answer_frame(block, asker="asker")
+    assert "[Owner secret request]" in frame and "Sends it now" not in frame and COMMENT not in frame
+    block.pop("secret_outcome")
+    line = _answered_card_line("asker", "q7", block, now=1_800_000_000)
+    assert "protected form outcome unavailable" in line
+    assert COMMENT not in line and "Sends it now" not in line and "pressed" not in line
+
+
+def test_model_projection_keeps_a_mailbox_letter_with_different_bytes():
+    from ouroboros.owner_quiz import mailbox_answer_model_text, recorded_answer_frame
+
+    letter = recorded_answer_frame(WORDED, asker="asker", reader="asker").replace(COMMENT, "[masked]")
+    entry = {"text": letter, "quiz_delivery": {"task_id": "asker", "quiz_id": "q7", "answer_snapshot": WORDED}}
+    assert mailbox_answer_model_text(entry, "asker") == letter
+    assert COMMENT not in letter and "[masked]" in letter
 
 
 def test_a_card_press_without_values_says_whose_text_its_label_is():
@@ -92,18 +148,24 @@ def test_a_live_answer_stays_an_owner_input_and_only_words_are_their_words(tmp_p
     ctx = SimpleNamespace(task_id="asker")
     letter, messages = _drain_answer(tmp_path, block, ctx)
     [row] = [item for item in ctx._owner_directives if item.get("quiz_id") == "q7"]
+    accepted_at = block["answered_at"]
+    assert row["answer_accepted_at"] == accepted_at
     # Unchanged: counted, owed a reply, delivered to the asker at its next step as a typed row of my human's.
     assert owner_input_revision(ctx) == 1 and owner_reply_owed(ctx)
-    assert messages[-1]["content"] == letter and messages[-1]["_host_context_kind"] == "owner_words"
+    frame = messages[-1]["content"]
+    assert messages[-1]["_host_context_kind"] == "owner_words"
     rendered = ow.render_owner_words(ow.directive_owner_rows(ctx), audience="child")
     if block is WORDED:
+        assert frame.count(COMMENT) == 1 and "as is its detail «Sends it now»" in frame and "Sends it now" not in letter
         assert (row["source"], row["content"]) == ("owner_quiz_answer", COMMENT)
         assert f"\n{COMMENT}\n" in rendered and ow.owner_words_contain(ctx, "but only after lunch")
         assert ow.cited_owner_basis(ctx, "but only after lunch")[0]["content"] == COMMENT
     else:
+        assert frame == letter  # the older frame already puts the detail beside an uncommented press
         assert (row["source"], row["content"]) == ("owner_press", "1. Publish it")
         assert row["source"] in ow.OWNER_SOURCES and row["source"] not in ow.OWNER_WORD_SOURCES
-        assert (" · owner · owner_press of task asker · msg quiz_answer:asker:q7]\n(host record: my human pressed "
+        assert (f" · owner · owner_press of task asker · answer accepted {accepted_at} · msg quiz_answer:asker:q7]\n"
+                "(host record: my human pressed "
                 "«1. Publish it» and wrote no words; the label is the text of task asker)\n") in rendered
         assert not ow.owner_words_contain(ctx, "Publish it")  # the label is never cited or attested as their words
         basis, error = ow.cited_owner_basis(ctx, "Publish it")
@@ -115,23 +177,122 @@ def test_a_live_answer_stays_an_owner_input_and_only_words_are_their_words(tmp_p
 
 
 def test_safety_still_reads_a_press_as_my_humans_answer_to_the_card():
-    """Capability kept: the card check (protected ``safety._owner_yes``) releases a call whose words and destination the
-    answered card holds; a press without words is still such an answer, and a non-owner row carrying the same card
-    is not."""
+    """Capability kept: the card check (protected ``safety._owner_yes``) releases a call whose words the answered card
+    holds once and whose addressee it names on a typed line of its own, outside them (``card_recipient``); a press
+    without words is still such an answer, a non-owner row carrying the same card is not, and a card that only names
+    the person in its sentence answers nothing."""
     from ouroboros import safety
     from ouroboros.safety_evidence import with_author
     from ouroboros.owner_words import answered_card_reply
+    from ouroboros.safety_records import card_recipient
 
-    card = {"quiz_id": "q9", "question": "Send to @alice:\nThanks, taking it up.", "state": "answered",
+    alice = card_recipient("@alice")  # the host's line for an addressee outside every place (``_exit_subject``)
+    card = {"quiz_id": "q9", "question": f"Send this?\n{alice}\nThanks, taking it up.", "state": "answered",
             "options": ["Send it", "Hold"], "answered_index": 0}
     row = {"source": "owner_press", "content": "1. Send it", "quiz_id": "q9", "reply_to": answered_card_reply(card, "a")}
-    subject = lambda: ("Thanks, taking it up.", ["@alice"], False, ["@alice"])  # noqa: E731 - the host's resolved subject
+    subject = lambda: ("Thanks, taking it up.", [alice], False, [alice])  # noqa: E731 - the host's resolved subject
     assert safety._owner_yes(SimpleNamespace(_owner_directives=[row]), subject) == "q9"
     peer = {**row, "source": "principal_task_message"}
     assert safety._owner_yes(SimpleNamespace(_owner_directives=[peer]), subject) == ""
+    # the former card: the person named in a sentence, with no typed line for the addressee
+    said = {**card, "question": "Send to @alice:\nThanks, taking it up."}
+    sentence = {**row, "reply_to": answered_card_reply(said, "a")}
+    assert safety._owner_yes(SimpleNamespace(_owner_directives=[sentence]), subject) == ""
     evidence = with_author(row, {})["author"]
     assert "answer" in evidence and "press" in evidence and "no words of their own" in evidence
     assert "press" not in with_author({**row, "source": "owner_quiz_answer"}, {})["author"]
+
+
+@pytest.mark.parametrize("block", [PRESS, WORDED], ids=["press", "press_with_words"])
+def test_program_choice_reaches_safety_and_an_inherited_corpus(tmp_path, block):
+    from ouroboros import owner_words as ow
+    from ouroboros.answer_facts import continued_card_lines
+    from ouroboros.owner_relay import _pristine_form, _quote_body
+    from ouroboros.safety_evidence import held_owner_source
+
+    marker = "synthetic-program-fingerprint"
+    ctx = SimpleNamespace(task_id="asker", current_chat_id=1)
+    stored, messages = _drain_answer(tmp_path, {**block, "computer_offer": marker}, ctx)
+    assert "your text" in stored and "the program's text" in messages[-1]["content"]
+
+    rows = ow.directive_owner_rows(ctx)
+    [answer] = [row for row in rows if (row.get("answer_input") or {}).get("quiz_id") == "q7"]
+    address, inherited = _pristine_form(ctx, answer, ow._reply_bodies(rows))
+    inherited["_owner_corpus_rebuilt"] = True
+    safety = held_owner_source(address, inherited, tmp_path, {}, carried={"carried": True})
+    assert safety["reply_to"]["author"] == "Host program"
+    assert safety["reply_to"]["address"] == "quiz q7 of task asker"
+    assert "1. Publish it (Sends it now)" in safety["reply_to"]["text"]
+    child = ow.render_owner_words(rows, audience="child")
+    assert "[Host program: the message my human replied to" in child
+    late = _quote_body(inherited, "[Inherited owner input]")
+    if block is WORDED:
+        assert safety["content"] == COMMENT and late.count(COMMENT) == 1
+    else:
+        assert "the label is the program's text" in child and "the label is the program's text" in late
+    assert marker not in child + late + str(safety)
+    # Recovery can get back the accepted block from a mailbox even if it did not yet have a projected Reply.
+    from ouroboros.owner_source import carded
+    recovered = carded({"content": safety["content"], "source": safety["source"]},
+                      {"quiz_delivery": {"task_id": "asker", "answer_snapshot": {**block, "computer_offer": marker}}})
+    assert recovered["reply_to"]["author"] == "Host program"
+    assert "the program's text" in continued_card_lines(recovered)[2] and marker not in str(recovered)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_held_program_choice_can_correct_only_its_own_legacy_signature(tmp_path, changed):
+    from copy import deepcopy
+
+    from ouroboros.owner_relay import owner_row_address
+    from ouroboros.owner_words import answered_card_reply, directive_owner_rows, render_owner_words, safety_sources
+
+    held = {"direction": "system", "type": "quiz_answer", "source": "owner_quiz_answer", "task_id": "asker",
+            "chat_id": 1, "ts": PRESS["answered_at"], "carried": {}, "text": "1. Publish it",
+            "quiz": {**PRESS, "computer_offer": "synthetic-marker"}}
+    key = owner_row_address(held)
+    prior = answered_card_reply(PRESS, "asker")
+    if changed:
+        prior["text"] += "\nA different qualification."
+    recorded = {"source": "owner_press", "source_task_id": "asker", "msg_id": key, "quiz_id": "q7",
+                "content": held["text"], "reply_to": prior, "carried": True}
+    ctx = SimpleNamespace(task_id="reader", drive_root=tmp_path, current_chat_id=7,
+                          _held_owner_messages={key: held}, _owner_directives=[deepcopy(recorded)])
+    child = render_owner_words(directive_owner_rows(ctx), audience="child")
+    assert ("the label is the program's text" in child) is not changed
+    [seen] = safety_sources(ctx)
+    assert seen["reply_to"] == (prior if changed else {**prior, "author": "Host program"})
+    assert ctx._owner_directives == [recorded]
+
+
+@pytest.mark.parametrize("block", [PRESS, WORDED], ids=["press", "with-comment"])
+@pytest.mark.parametrize("change", ["none", "body", "identity", "words"])
+def test_live_program_answer_refreshes_only_its_exact_legacy_reply(tmp_path, block, change):
+    from copy import deepcopy
+
+    from ouroboros.owner_words import answered_card_reply, directive_owner_rows, render_owner_words, safety_sources
+
+    program = {**block, "computer_offer": "synthetic-marker"}
+    held = {"direction": "system", "type": "quiz_answer", "source": "owner_quiz_answer", "task_id": "asker",
+            "chat_id": 1, "ts": block["answered_at"], "client_message_id": "accepted-quiz",
+            "text": block.get("comment", "1. Publish it"), "quiz": program}
+    ctx = SimpleNamespace(task_id="asker", drive_root=tmp_path, current_chat_id=1)
+    _drain_answer(tmp_path, {**program, "delivery": {"answer_row": held}}, ctx)
+    [live] = [row for row in ctx._owner_directives if row.get("quiz_id") == "q7"]
+    assert live.get("row_sha256") and not live.get("carried") and live["msg_id"] == "quiz_answer:asker:q7"
+    live["reply_to"] = answered_card_reply(block, "asker")
+    if change == "body":
+        live["reply_to"]["text"] += "\nDifferent condition."
+    elif change == "identity":
+        live["row_sha256"] = "a" * 64
+    elif change == "words":
+        live["content"] += " changed answer"
+    historical = deepcopy(ctx._owner_directives)
+    expected = (answered_card_reply(program, "asker") if change == "none" else live["reply_to"])
+    [item] = [row for row in safety_sources(ctx) if row.get("quiz_id") == "q7"]
+    assert item["reply_to"] == expected and item["content"] == live["content"]
+    shown = render_owner_words(directive_owner_rows(ctx), audience="child")
+    assert ("[Host program: the message my human replied to" in shown) is (change == "none")
+    assert ctx._owner_directives == historical
 
 
 def test_the_wake_line_reads_a_press_as_an_act_and_words_as_words():
@@ -142,19 +303,49 @@ def test_the_wake_line_reads_a_press_as_an_act_and_words_as_words():
     assert ("The owner pressed option 1 and wrote no words. The label «Publish it» is the text of task asker, as is "
             f"its detail «Sends it now», from when it asked ({ASKED}).") in pressed
     worded = wake._answered_card_line("asker", "q7", WORDED, now=now)
-    assert f"(«Publish it», the text of task asker) and wrote: {COMMENT}; question: " in worded
+    assert (f"(«Publish it», the text of task asker, as is its detail «Sends it now») and wrote: {COMMENT}; "
+            "question: ") in worded
+    assert worded.count(COMMENT) == worded.count("Sends it now") == 1
     assert "wrote no words" not in worded and "chose option" not in pressed + worded
 
 
 def test_continue_reads_a_press_as_an_act_with_its_card_and_without_one():
-    from ouroboros.owner_continue import _card_lines, work_order_text
+    from ouroboros.answer_facts import answered_card, answered_card_reply, continued_card_lines as _card_lines
+    from ouroboros.owner_continue import owner_corpus_rows, work_order_text
+    from ouroboros.owner_words import FIELD, governing_words_for_schedule, render_owner_words
 
-    with_card = _card_lines({"source": "owner_press", "content": "1. Publish it", "source_task_id": "asker",
-                             "quiz_id": "q7", "card": PRESS})
-    assert with_card[2].startswith("  The owner pressed option 1 and wrote no words. The label «Publish it» is the text "
-                                   "of task asker")
-    worded = _card_lines({"source": "owner_quiz_answer", "content": COMMENT, "source_task_id": "asker", "card": WORDED})
-    assert f"(«Publish it», the text of task asker) and wrote: {COMMENT} (answered " in worded[2]
+    # An earlier Continue could keep the selected label and detail without retaining the quiz's type.
+    saved = answered_card({**PRESS, "computer_offer": "synthetic-program-fingerprint"}, "1. Publish it")
+    assert saved and "computer_offer" not in saved
+    flat = {"source": "owner_press", "content": "1. Publish it", "source_task_id": "asker", "quiz_id": "q7",
+            "pressed": "1. Publish it", "answer_accepted_at": PRESS["answered_at"]}
+    compact = {**flat, "card": saved}
+    with_card = _card_lines(compact)
+    assert with_card[0].startswith("- Card q7 of task asker")
+    assert "The label «Publish it» is text from the recorded card, as is its detail «Sends it now»" in with_card[2]
+    for row, author, label_author in (
+        (compact, "an unrecorded author", "text from the recorded card"),
+        ({**compact, "reply_to": answered_card_reply(PRESS, "asker")}, "Ouroboros, task asker", "the text of task asker"),
+        ({**compact, "reply_to": answered_card_reply({**PRESS, "computer_offer": True}, "asker")},
+         "Host program", "the program's text"),
+        (flat, None, "text from the recorded card"),
+    ):
+        corpus = owner_corpus_rows({"later": [row]})
+        [reading] = corpus
+        assert (reading["source"], reading["content"], reading["answer_accepted_at"]) == (
+            "owner_press", "1. Publish it", PRESS["answered_at"])
+        ctx = SimpleNamespace(task_id="successor", _owner_directives=corpus)
+        child = render_owner_words(governing_words_for_schedule(ctx)[FIELD], audience="child")
+        assert f"(host record: my human pressed «1. Publish it» and wrote no words; the label is {label_author})" in child
+        if author is None:
+            assert "reply_to" not in reading and "Sends it now" not in child
+        else:
+            assert reading["reply_to"] == {**answered_card_reply(PRESS, "asker"), "author": author}
+            assert f"[{author}: the message my human replied to" in child
+            assert "1. Publish it (Sends it now)" in child
+    worded = _card_lines({"source": "owner_quiz_answer", "content": COMMENT, "source_task_id": "asker",
+                          "card": answered_card(WORDED, COMMENT)})
+    assert f"(«Publish it», text from the recorded card, as is its detail «Sends it now») and wrote: {COMMENT} (answered " in worded[2]
     # The mail row carries the kind its writer recorded (``owner_text``): that makes it my human's words here, and the
     # same row without one reads neutrally (``tests/test_owner_continue.py``).
     text = work_order_text("pred", "round_limit", {"later": [
@@ -166,19 +357,25 @@ def test_continue_reads_a_press_as_an_act_with_its_card_and_without_one():
 
 
 @pytest.mark.parametrize("block", [PRESS, WORDED], ids=["press", "press_with_words"])
-def test_a_carried_answer_reaches_a_member_as_an_act_or_as_their_words(block):
+@pytest.mark.parametrize("by_program", [False, True], ids=["task-authored", "program-authored"])
+def test_a_carried_answer_reaches_a_member_as_an_act_or_as_their_words(block, by_program):
     from ouroboros.owner_relay import _quote_body
 
-    row = {"type": "quiz_answer", "task_id": "asker", "quiz": block, "direction": "system", "chat_id": 1,
+    fingerprint = "synthetic-program-fingerprint"
+    quiz = {**block, "computer_offer": fingerprint} if by_program else block
+    row = {"type": "quiz_answer", "task_id": "asker", "quiz": quiz, "direction": "system", "chat_id": 1,
            "client_message_id": "quiz_answer:asker:q7", "ts": block["answered_at"]}
     body = _quote_body(row, "[Owner words quoted verbatim; handle h]")
-    words = body.split("\n[Host question frame]\n")[0].split("\n", 1)[1]
+    words = body.split("\n[Host question frame]\n")[0].partition("\n")[2]
     if block is WORDED:
-        assert words == COMMENT
+        assert words == COMMENT and body.count(COMMENT) == 1
+    elif by_program:
+        assert words == ""  # the exact press is in the host frame, outside the owner's words
     else:
         assert words == ("(host record: my human pressed «1. Publish it» and wrote no words; the label is the text of "
                          "task asker)")
-    assert "The label «Publish it» is the text of task asker" in body or "the text of task asker) and wrote" in body
+    author = "the program's text" if by_program else "the text of task asker"
+    assert f"{author}, as is its detail «Sends it now»" in body and fingerprint not in body
 
 
 @pytest.mark.parametrize("door, reference", [

@@ -58,7 +58,7 @@ def room(tmp_path, monkeypatch):
             monkeypatch.setattr(module, name, getattr(module, name))
     state.init(tmp_path)
     queue.init(tmp_path)
-    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter: None)
+    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter, _data_dir: None)
     chat_id = int(create_project(tmp_path, "racer")["chat_id"])
     frames = []
     bridge = message_bus.LocalChatBridge({})
@@ -144,7 +144,15 @@ def test_a_routing_notice_borrows_nothing_from_the_task_it_refused(room, target,
     page = room.read()
     unknown, notice = [row for row in page["messages"] if row.get("system_type") == "steer_not_delivered"]
     assert (unknown["task_id"], notice["task_id"]) == ("gone-1", target)
-    identity = {"text", "ts", "task_id", "history_id", "history_position", "row_address"}
+    # The cause belongs to the refused act. Its translation fields must name no other task facts.
+    for row in (unknown, notice):
+        cause = ("a subagent of another task" if row is notice and target == "kid-1" else "no longer running")
+        template = "{title} · Not delivered: that task is " + cause
+        phrase = template.format(title="Task")
+        assert row["notice"] == {"code": "routing_refusal", "template": template, "values": {"title": "Task"},
+                                 "line": phrase, "phrase": phrase}
+        assert phrase in row["text"]
+    identity = {"text", "notice", "ts", "task_id", "history_id", "history_position", "row_address"}
     assert {k: v for k, v in notice.items() if k not in identity} == \
         {k: v for k, v in unknown.items() if k not in identity}
     assert page["window"]["latest_message"] == {"history_id": notice["history_id"], "out_of_order": False}

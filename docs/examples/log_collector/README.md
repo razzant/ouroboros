@@ -35,10 +35,10 @@ passport). The collector follows it:
   this example assumes) generations are not compressed.
 - `state/headless_tasks/*/data/logs/events.jsonl`: the model rounds and task starts of subagents and
   forked-memory tasks are written there, not to the main `events.jsonl`; their model errors reach both, and
-  `ouroboros_api_error_once` keeps one copy of each. These drives are deleted once the task is finished and
-  older than `OUROBOROS_GC_RETENTION_DAYS` (default 7), at once for a cancelled subagent, or when the owner
-  frees them from the storage page, so the collector must be running to keep them. Their `tools.jsonl` is
-  skipped on purpose: the main `tools.jsonl` holds the same rows.
+  `ouroboros_api_error_once` keeps one copy of each. Drives stay until related work ends and custody clears.
+  Automatic removal checks retention (`OUROBOROS_GC_RETENTION_DAYS`, default 7 days); a cancelled subagent
+  with no related work can be freed earlier. The owner can free eligible drives in Storage. Keep the collector
+  running to retain these rows. It skips child `tools.jsonl`: the main file holds the same rows.
 
 ## What it forwards
 

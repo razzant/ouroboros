@@ -2,7 +2,7 @@
 
 Owner Main/room turns, consciousness wakes, Presence bodies and the auto-resume
 turn execute in worker processes like any task, but they are admitted by routing
-(never through PENDING), hold no project lease and sit outside the owner's cap
+(never through PENDING), hold no folder lane and sit outside the owner's cap
 (``OUROBOROS_MAX_WORKERS``), the memory admission of project processes and the
 readiness-exhaustion fence. Their slots live in the same ``WORKERS``
 table as project workers with ``lane="conversation"``, so health, custody, Panic
@@ -43,11 +43,12 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import sys
 import threading
 import time
 import uuid
 from contextlib import nullcontext
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.platform_layer import IS_MACOS
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION
@@ -106,6 +107,13 @@ def awaiting_presence_row(meta: Any) -> bool:
             and execution_owner(meta.get("task")).get("kind") == "presence")
 
 
+def failed_boot_presence_intake(meta: Any) -> bool:
+    """Under Q: a first Host turn still without a carrier after pool startup failed."""
+    return (not armed() and bool(spawn_refusal()) and awaiting_presence_row(meta)
+            and meta.get("attempt") == 1 and not meta.get("_inline_bind")
+            and bool((meta["task"].get("_presence_run") or {}).get("request_waits")))
+
+
 def lane_carriers(pool: Any = None) -> list:
     """Every conversation carrier that is a custodied worker process."""
     from supervisor.worker_pool_lifecycle import is_worker_slot, lane_slots
@@ -124,14 +132,18 @@ def idle_carriers() -> list:
 
 def carrier_rss() -> Dict[str, Any]:
     """In a carrier: its own resident size now, measured in-process (``update_generation_facts._rss``:
-    psutil's current figure where it ships, else the lifetime peak, labelled); {} when unobserved."""
+    psutil's current figure where it ships, else the lifetime peak, labelled); {} when unobserved. With it, the size its
+    last memory-view job measured of itself (``memory_view_job.LAST_JOB``; none before one ran): that job is gone by
+    now, so no process's size holds what a start takes while it reads (``pool_admission.view_job_size``)."""
     try:
         from ouroboros.update_generation_facts import _rss
 
         rss, measure = _rss()
     except Exception:
         return {}
-    return {"rss_bytes": int(rss), "rss_measure": measure} if rss is not None else {}
+    job = getattr(sys.modules.get("ouroboros.memory_view_job"), "LAST_JOB", {}).get("peak_bytes")
+    return {"rss_bytes": int(rss), "rss_measure": measure,
+            **({"view_job_bytes": job} if type(job) is int else {})} if rss is not None else {}
 
 
 _READING_LOCK = threading.Lock()  # a worker's own size readings, one at a time (``_reading``)
@@ -182,6 +194,7 @@ def note_carrier_rss(slot: Any, sample: Any, task_id: str = "", at: Any = None, 
               "task_id": str(task_id or ""), "at": at if type(at) in (int, float) else None}
     if "pid" not in sample:
         slot.rss = report
+        _note_view_job(slot, sample)
         return
     from supervisor.pool_admission import note_beat
 
@@ -189,6 +202,17 @@ def note_carrier_rss(slot: Any, sample: Any, task_id: str = "", at: Any = None, 
     if (_holds(slot, sample, report["task_id"]) and sample.get("phase_generation") == generation
             and type(sample.get("at")) in (int, float)):
         note_beat(slot, {**report, "pid": sample["pid"], "phase_generation": generation, "at": sample["at"]})
+        _note_view_job(slot, sample)
+
+
+def _note_view_job(slot: Any, sample: Dict[str, Any]) -> None:
+    """Under the checks of the reading it rode (its process, task and handoff): keep what this process's last
+    memory-view job measured of itself, by the read's own time, so a late delivery never replaces a later job's."""
+    size, at, prior = sample.get("view_job_bytes"), sample.get("at"), getattr(slot, "view_job", None)
+    if type(size) is not int or (prior and prior["pid"] == sample.get("pid") and type(at) in (int, float)
+                                 and type(prior["at"]) in (int, float) and at <= prior["at"]):
+        return
+    slot.view_job = {"bytes": size, "pid": sample.get("pid"), "at": at}
 
 
 def note_loaded_rss(slot: Any, sample: Any, task_id: str = "", generation: Any = "") -> None:
@@ -204,6 +228,7 @@ def note_loaded_rss(slot: Any, sample: Any, task_id: str = "", generation: Any =
     slot.loaded_rss = {"rss_bytes": sample["rss_bytes"], "rss_measure": str(sample.get("rss_measure") or ""),
                        "pid": sample["pid"], "task_id": str(task_id or ""), "phase_generation": str(generation or ""),
                        "at": sample["at"]}
+    _note_view_job(slot, sample)  # the first reading after a build is the first to carry that build's job
 
 
 def carrier_vitals() -> Dict[str, Any]:
@@ -248,14 +273,36 @@ def awaiting_turns() -> List[Dict[str, Any]]:
     hands it out, counts it as wanting a carrier or starts the degraded executor for it."""
     rows = [meta for meta in _pool().RUNNING.values()
             if conversation_row(meta) and meta.get("worker_id") is None and not meta.get("_inline_bind")
+            and not meta.get("presence_handoff_refusal")
             and not isinstance(meta.get("_terminal_file_recovery"), dict)]
     return sorted(rows, key=lambda meta: float(meta.get("started_at") or 0.0))
 
 
-_STOPS_READ: Dict[str, Any] = {"identity": None, "read": ({}, [])}
+def _placement_waiting(meta: Dict[str, Any]) -> bool:
+    """Under Q: a Preparing turn whose binding or execution tuple cannot be handed off yet."""
+    from ouroboros.project_placement import placement_blocked
+
+    return bool(meta.get("_placement_retry") or placement_blocked(_pool().DRIVE_ROOT, meta["task"]))
 
 
-def _held_by_a_stop(rows: List[Dict[str, Any]]) -> set:
+_STOPS_READ: tuple = (None, ({}, []))
+_STOP_PROJECTION_UNREADABLE = object()
+
+
+def _stop_projection_identity() -> tuple:
+    from ouroboros.cancel_intents import _intents_path_read
+    from ouroboros.utils import file_identity
+
+    path = _intents_path_read(_pool().DRIVE_ROOT)
+    try:
+        return path, file_identity(path.stat())
+    except FileNotFoundError:
+        return path, None
+    except OSError:
+        return path, _STOP_PROJECTION_UNREADABLE  # the canonical reader discloses the failure
+
+
+def _held_by_a_stop(rows: List[Dict[str, Any]], *, projection: tuple | None = None) -> set:
     """The awaiting rows a Stop owns (custody settles them), read only while turns await a carrier.
 
     The cancel-intent projection is read as every behaviour read is (the watchdog's enforcement read): fail-soft
@@ -263,23 +310,24 @@ def _held_by_a_stop(rows: List[Dict[str, Any]]) -> set:
     no Stop can be minted into, holds none and is disclosed (``disclose_corruption``, and a warning here) rather
     than holding every turn silently until someone repairs it. Parsed once per file identity: a quiet pass stats.
     """
+    global _STOPS_READ
     ids = {str(meta["task"].get("id") or "") for meta in rows}
     if not ids:
         return set()
-    from ouroboros.cancel_intents import _intents_path_read, read_active_intents
-    from ouroboros.utils import file_identity
+    from ouroboros.cancel_intents import read_active_intents
 
-    path = _intents_path_read(_pool().DRIVE_ROOT)
-    try:
-        identity = (str(path), file_identity(path.stat()))
-    except OSError:
-        identity = (str(path), None)  # absent: no intent, nothing read
-    if _STOPS_READ["identity"] != identity:
+    identity = _stop_projection_identity() if projection is None else projection
+    if projection is None and identity[1] is None:
+        # The tick already proved absence; do not open a missing projection under Q.
+        _STOPS_READ = (None, ({}, []))
+        return set()
+    cached_identity, read = _STOPS_READ
+    if cached_identity != identity or identity[1] is _STOP_PROJECTION_UNREADABLE:
         read = read_active_intents(_pool().DRIVE_ROOT, disclose_corruption=True)
         if read[1] is None:
             log.warning("cancel intents unreadable: awaiting conversation turns start without the Stops it held")
-        _STOPS_READ.update(identity=identity, read=read)
-    intents, unseen = _STOPS_READ["read"]
+        _STOPS_READ = identity, read
+    intents, unseen = read
     return ids & (set(intents) | set(unseen or ()))
 
 
@@ -289,50 +337,174 @@ def _unpublished(rows: List[Dict[str, Any]]) -> set:
     return {str(meta["task"].get("id") or "") for meta in rows if meta.get("_unpublished")}
 
 
-def publish_awaiting_rows() -> bool:
-    """Outside Q: one admission barrier for every lane row not on disk yet (a carrier awaited, or its own
-    executor's bind); True when none stays unpublished.
+def publish_awaiting_rows() -> bool | None:
+    """Outside Q: publish the lane rows awaiting their first carrier.
 
-    The capture happens under Q inside the barrier and covers every row marked before it, so only the rows
-    collected before the barrier lose their mark; a row admitted meanwhile keeps it for the next pass.
-    A failed barrier (False: the documents on disk are the previous generation's) keeps them all held.
+    Only True clears their marks. False means a failed write; None preserves a prior queue or names no queue.
+    A moved crash retry publishes its readmitted tuple, not the obsolete tuple its dead actor held.
+    The capture covers rows collected before the barrier, never a newer placement or row admitted meanwhile.
     """
+    from ouroboros.project_placement import applied_placement, submit_preparing_placement_retry
     from supervisor import queue
 
     with _queue_lock:
-        pending = [meta for meta in _pool().RUNNING.values() if conversation_row(meta) and meta.get("_unpublished")]
+        pending = [(meta, applied_placement(meta["task"])) for meta in _pool().RUNNING.values()
+                   if conversation_row(meta) and meta.get("_unpublished")
+                   and (int(meta.get("attempt") or 1) == 1 or not _placement_waiting(meta))]
+        moved = [meta for meta in _pool().RUNNING.values() if meta.get("_placement_retry")]
+    for meta in moved:
+        submit_preparing_placement_retry(_pool().DRIVE_ROOT, _pool().RUNNING, meta)
     if not pending:
         return True
-    if queue.publish_queue_snapshot(reason="conversation_turn_admitted") is False:
-        log.warning("Conversation turns %s admitted but their rows are not on disk yet: no carrier holds them",
-                    [str(meta["task"].get("id") or "") for meta in pending])
-        return False
+    published = queue.publish_queue_snapshot(reason="conversation_turn_admitted")
+    if published is not True:
+        log.warning("Conversation turns %s have no confirmed queue publication: no carrier holds them",
+                    [str(meta["task"].get("id") or "") for meta, _ in pending])
+        return published
     with _queue_lock:
-        for meta in pending:
-            meta.pop("_unpublished", None)
+        for meta, stamp in pending:
+            if applied_placement(meta["task"]) == stamp:
+                meta.pop("_unpublished", None)
     return True
+
+
+class ConversationAdmissionUnconfirmed(RuntimeError):
+    """A first intake did not start; an exact Presence resend may first need to check its withdrawal."""
+
+    def __init__(self, message: str | None = None, *, template: str = ""):
+        from ouroboros.host_notice import phrase
+        self.notice = {}
+        if message is None:
+            message, self.notice = phrase("conversation_admission_unconfirmed", template or
+                                          "The queue write could not be confirmed; the turn did not start.")
+        super().__init__(message)
+
+
+def _still_awaits_dispatch(task_id: str, meta: Dict[str, Any]) -> bool:
+    """Under Q: this exact row still awaits a carrier, with no inline reservation."""
+    return (_pool().RUNNING.get(task_id) is meta and meta.get("worker_id") is None and not meta.get("_inline_bind"))
 
 
 def dispatch_admitted_turn(meta: Dict[str, Any]) -> None:
     """Outside Q, once the admission transaction released it: the barrier, then this turn's carrier.
 
     Under Q again the row takes a ready idle carrier, else the disclosed degraded executor on a physical
-    fact (``worker_chat_lane._degrade_if_no_carrier_can_start``; ``InlineExecutorUnavailable`` propagates
-    to the caller when its thread cannot start); a row a Stop took meanwhile, one already held or reserved for
-    its own executor, or one whose barrier failed is left as it is (the lane's next pass looks again).
+    fact (``worker_chat_lane._degrade_if_no_carrier_can_start``); a failed boot's first Presence intake
+    withdraws here on thread refusal, while other ``InlineExecutorUnavailable`` errors propagate.
+    A row a Stop took, one already held or reserved for its own executor is left in place.
+    An armed lane retries a failed write; first intake reports a refusal
+    when the saved queue must be kept or, without a retrying lane, the write or Stop check cannot be confirmed.
+    An already owned crash retry is retained.
     """
+    from supervisor import queue
+    from supervisor.inline_carrier import InlineExecutorUnavailable
+    from supervisor.queue_publication import mark_dirty_locked
     from supervisor.worker_chat_lane import _degrade_if_no_carrier_can_start
 
-    publish_awaiting_rows()
+    published = publish_awaiting_rows()
     task_id = str(meta["task"].get("id") or "")
     with _queue_lock:
-        if (_pool().RUNNING.get(task_id) is not meta or meta.get("worker_id") is not None
-                or meta.get("_unpublished") or meta.get("_inline_bind")):
+        if not _still_awaits_dispatch(task_id, meta) or meta.get("presence_handoff_refusal"):
             return
-        slot = ready_idle_carrier(for_owner=owner_turn(meta["task"]))
-        if slot is not None and hand_to_carrier(meta, slot):
+        if meta.get("_unpublished") and (int(meta.get("attempt") or 1) > 1 or (armed() and published is not None)):
             return
-        _degrade_if_no_carrier_can_start(meta)
+
+    # Read Stop rows off Q (including a previously absent file); recheck only the stamp under Q.
+    # An armed lane can revisit a changed stamp. A first intake with no such lane
+    # rereads once instead: the change may belong to an unrelated task.
+    for _ in range(2):
+        projection = _stop_projection_identity()
+        if task_id in _held_by_a_stop([meta], projection=projection):
+            return
+        with _queue_lock:
+            if not _still_awaits_dispatch(task_id, meta):
+                return
+            retry_owned = int(meta.get("attempt") or 1) > 1
+            if _stop_projection_identity() != projection:
+                if retry_owned or armed():
+                    return
+                continue
+            if meta.get("_unpublished"):
+                if retry_owned or (armed() and published is not None):
+                    return
+                if failed_boot_presence_intake(meta):
+                    meta["presence_handoff_refusal"] = "conversation_turn_unpublished"
+                    break
+                _pool().RUNNING.pop(task_id)
+                mark_dirty_locked("conversation_turn_unpublished")
+                raise ConversationAdmissionUnconfirmed()
+            if _placement_waiting(meta):
+                return  # still Preparing: this actor has not entered a carrier or the inline fallback
+            slot = ready_idle_carrier(for_owner=owner_turn(meta["task"]))
+            if slot is None or not hand_to_carrier(meta, slot):
+                try:
+                    _degrade_if_no_carrier_can_start(meta)
+                except InlineExecutorUnavailable:
+                    if not failed_boot_presence_intake(meta):
+                        raise
+                    meta["presence_handoff_refusal"] = "presence_turn_not_started"
+                    break
+            return
+    else:
+        reason = "conversation_turn_stop_projection_changed"
+        if task_id in _held_by_a_stop([meta]):
+            return
+        with _queue_lock:
+            if not _still_awaits_dispatch(task_id, meta) or armed() or int(meta.get("attempt") or 1) > 1:
+                return
+            if not failed_boot_presence_intake(meta):
+                _pool().RUNNING.pop(task_id)
+                mark_dirty_locked(reason)
+            else:
+                meta["presence_handoff_refusal"] = reason
+                reason = ""
+        if reason:
+            if published is True and queue.owns_live_queue(_pool().DRIVE_ROOT):
+                queue.publish_queue_snapshot(reason=reason)
+            raise ConversationAdmissionUnconfirmed(template="Stops changed during admission; the turn did not start.")
+    withdraw_refused_presence_intake(meta)
+
+
+def withdraw_refused_presence_intake(meta: dict) -> None:
+    """An exact first intake which cannot launch: a saved Stop wins, otherwise release it for a same-event retry.
+
+    Only try Q under the sidecar, and read the projection before taking Q. A miss keeps this row
+    stoppable and unlaunchable; the next request for the same event rechecks only its withdrawal.
+    """
+    from ouroboros.cancel_intents import cancellation_projection_lock, read_active_intents
+    from supervisor import queue
+    from supervisor.queue_publication import mark_dirty_locked
+
+    task_id = str(meta["task"]["id"])
+    root = _pool().DRIVE_ROOT
+    reason = meta["presence_handoff_refusal"]
+    for _ in range(2):
+        try:
+            with cancellation_projection_lock(root, wait=False):
+                intents, unseen = read_active_intents(root, disclose_corruption=True)
+                if task_id in intents:
+                    break  # only the existing cancellation owner may retire it
+                if unseen is None or task_id in unseen:
+                    raise ConversationAdmissionUnconfirmed("Stop could not be checked; the turn did not start. Retry the same event.")
+                if not _queue_lock.acquire(blocking=False):
+                    continue
+                try:
+                    if not _still_awaits_dispatch(task_id, meta):
+                        break  # a concurrent Stop took the exact row; observe it below
+                    _pool().RUNNING.pop(task_id)
+                    mark_dirty_locked(reason)
+                finally:
+                    _queue_lock.release()
+            if not meta.get("_unpublished") and queue.owns_live_queue(root):
+                queue.publish_queue_snapshot(reason=reason)
+            raise ConversationAdmissionUnconfirmed("The turn did not start; retry the same event.")
+        except OSError as exc:
+            raise ConversationAdmissionUnconfirmed("The unstarted turn is still held; retry the same event.") from exc
+    else:
+        raise ConversationAdmissionUnconfirmed("The unstarted turn is still held; retry the same event.")
+    if queue.owns_live_queue(root):
+        queue.drive_cancel_intent_scope(task_id)  # if present, the saved intent is the only authority to settle
+    raise ConversationAdmissionUnconfirmed("The unstarted turn's custody is unresolved; retry the same event.")
 
 
 def take_awaiting_turn(task_id: str) -> Any:
@@ -365,7 +537,8 @@ def live_turn_count() -> int:
 # ---------------------------------------------------------------------------
 
 def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "", quiet: bool = False,
-               reply_expected: bool = False, reserved: bool = False) -> Dict[str, Any]:
+               reply_expected: bool = False, reserved: bool = False, standalone_host: bool = False,
+               claim: Optional[Callable[[Callable[[], dict]], dict | None]] = None) -> Dict[str, Any] | None:
     """Under Q and the repo-writer gate lock (the caller's): the RUNNING row, marked, awaiting its barrier.
 
     Durable intent before effects: the row is written here and published by ``dispatch_admitted_turn``
@@ -377,32 +550,44 @@ def admit_turn(task: Dict[str, Any], *, chat_id: int, client_message_id: str = "
     ``reserved``: the caller binds the turn to its own inline executor (``inline_carrier.start_inline_turn``,
     which clears the mark); until then the row is ``_inline_bind``, awaiting no carrier, so the tick's lane
     pass in the barrier window hands it to none.
+    A standalone Host keeps source custody in its own store, not a supervisor snapshot.
+    ``claim``, for the own clock, guards just the prepared row's insertion and mark under Q; None refuses both.
     """
-    from ouroboros.task_status import execution_owner_record
-    from supervisor import queue
+    from supervisor.queue_publication import mark_dirty_locked
 
     pool = _pool()
-    now = time.time()
     task_id = str(task["id"])
-    task.setdefault("root_task_id", task_id)
-    origin = "presence" if task.get("_presence_turn") else "direct"
-    task["_execution_owner"] = {**execution_owner_record(task.get("drive_root") or pool.DRIVE_ROOT, task, origin),
-                                "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}
-    task[PREPARE_KEY] = {
-        "admitted_at": now, "quiet": bool(quiet), "reply_expected": bool(reply_expected),
-        "client_message_id": str(client_message_id or ""),
-        "census": {"direct_turns_at_entry": live_turn_count()},
-    }
+    stamp_conversation_seed(task, client_message_id, quiet=quiet, reply_expected=reply_expected,
+                            census={"direct_turns_at_entry": live_turn_count()})
     # The host-only fresh-identity mark rides the dispatched copy, never the published row.
     row_task = {key: value for key, value in task.items() if key != "_fresh_identity"}
     meta = _awaiting_row(row_task, attempt=1, client_message_id=client_message_id, reply_expected=reply_expected,
                          fresh_identity=task.get("_fresh_identity"))
-    meta["_unpublished"] = True  # on disk only once its barrier lands (``dispatch_admitted_turn``, outside Q)
+    if not standalone_host:
+        meta["_unpublished"] = True
     if reserved:
         meta["_inline_bind"] = True
-    pool.RUNNING[task_id] = meta
-    queue.persist_queue_snapshot(reason="conversation_turn_admitted")  # a mark under Q; the barrier follows outside it
-    return meta
+
+    def publish():
+        pool.RUNNING[task_id] = meta
+        if not standalone_host:
+            mark_dirty_locked("conversation_turn_admitted")  # barrier follows outside Q even without a tick
+        return meta
+
+    return publish() if claim is None else claim(publish)
+
+
+def stamp_conversation_seed(task: dict, client_message_id: str, *, quiet: bool, reply_expected: bool,
+                            census: dict) -> None:
+    """The same first-step seed for a new carrier and for a proven-unstarted turn queued during Apply."""
+    from ouroboros.task_status import execution_owner_record
+
+    task.setdefault("root_task_id", str(task["id"]))
+    origin = "presence" if task.get("_presence_turn") else "direct"
+    task["_execution_owner"] = {**execution_owner_record(task.get("drive_root") or _pool().DRIVE_ROOT, task, origin),
+                                "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER}
+    task[PREPARE_KEY] = {"admitted_at": time.time(), "quiet": bool(quiet), "reply_expected": bool(reply_expected),
+                         "client_message_id": str(client_message_id or ""), "census": census}
 
 
 def _awaiting_row(task: Dict[str, Any], *, attempt: int, client_message_id: Any, reply_expected: Any,
@@ -418,7 +603,7 @@ def _awaiting_row(task: Dict[str, Any], *, attempt: int, client_message_id: Any,
             "fresh_identity": bool(fresh_identity), "phase_generation": uuid.uuid4().hex}
 
 
-def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str, Any]:
+def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any], *, placement: dict | None = None) -> Dict[str, Any]:
     """Under Q: a dead carrier's retry (the same id, its next attempt, saved work attached) returns to the lane.
 
     Never PENDING: the conversation's recovery is independent of the project pool's capacity and crash
@@ -426,9 +611,10 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str
     published by the caller outside Q (``dispatch_admitted_turn``: a ready idle carrier takes it then, the
     disclosed degraded executor on a physical fact, otherwise the lane's reconcile hands it the next carrier,
     the dead slot's replacement among them). Until that barrier lands the retry is visibly unstarted, held
-    from every carrier, as an admission's (``admit_turn``).
+    from every carrier, as an admission's (``admit_turn``). An unapplied move, read ahead by the reaper, additionally
+    holds that Preparing row for the same off-Q readmission as a moved first turn.
     """
-    from supervisor import queue
+    from supervisor.queue_publication import mark_dirty_locked
 
     # The retry is the attempt its owner names from here, as every assignment binds it: its first frame
     # (``task_started``), its addressed frames and a host terminal never claim the dead attempt's number.
@@ -437,8 +623,10 @@ def readmit_after_crash(task: Dict[str, Any], prior: Dict[str, Any]) -> Dict[str
     meta = _awaiting_row(task, attempt=int(task.get("_attempt") or 1), client_message_id=prior.get("client_message_id"),
                          reply_expected=prior.get("reply_expected"), fresh_identity=prior.get("fresh_identity"))
     meta["_unpublished"] = True
+    if placement:
+        meta["_placement_retry"] = placement["bound_at"]
     _pool().RUNNING[str(task["id"])] = meta
-    queue.persist_queue_snapshot(reason="conversation_turn_retried")
+    mark_dirty_locked("conversation_turn_retried")
     return meta
 
 
@@ -533,6 +721,8 @@ def hand_to_carrier(meta: Dict[str, Any], slot: Any) -> bool:
     from supervisor import queue
 
     task = meta["task"]
+    if _placement_waiting(meta):
+        return False
     dispatched = dict(task)
     # Attempt and worker slot can both be reused by a supported Resume.  A
     # buffered phase frame from the previous physical dispatch must not claim
@@ -574,12 +764,13 @@ def dispatch_awaiting_turns() -> int:
     held = _held_by_a_stop(waiting) | _unpublished(waiting)
     moved = 0
     for meta in waiting:  # a wake waiting for the spare never holds up the owner's turn behind it
-        if str(meta["task"].get("id") or "") in held:
+        if str(meta["task"].get("id") or "") in held or _placement_waiting(meta):
             continue
         slot = ready_idle_carrier(for_owner=owner_turn(meta["task"]))
         if slot is not None and hand_to_carrier(meta, slot):
             moved += 1
-    waiting = [meta for meta in awaiting_turns() if str(meta["task"].get("id") or "") not in held]
+    waiting = [meta for meta in awaiting_turns() if str(meta["task"].get("id") or "") not in held
+               and not _placement_waiting(meta)]
     if waiting and not any(w.booting and w.busy_task_id is None for w in lane_carriers()):
         reason = refused_carrier_reason()
         if reason:
@@ -629,7 +820,7 @@ def reconcile_conversation_lane() -> None:
         idle = [w for w in carriers if w.busy_task_id is None and worker_ready(w) and not w.retiring]
         booting = [w for w in carriers if w.busy_task_id is None and w.booting and not w.retiring]
         # The reserved spare, plus one carrier per turn still waiting: admitted, or returned and dispatchable.
-        wanted = 1 + len(awaiting_turns()) + _RETURNS_WAITING[0]
+        wanted = 1 + sum(not _placement_waiting(meta) for meta in awaiting_turns()) + _RETURNS_WAITING[0]
         missing = max(0, wanted - len(idle) - len(booting))
         if len(idle) > 1:
             # Ask every idle carrier: a resident with late duties is not the spare. Only
@@ -674,15 +865,12 @@ def replenish_after_claim() -> None:
         _WORKER_LIFECYCLE_LOCK.release()
 
 
-def reconcile_under_project_fence() -> None:
-    """Reconcile the lane while the project pool is fenced: the crash fuse that fences project slots does
-    not fence the conversation lane, and the fenced ``assign_tasks`` returns before ``reconcile_worker_capacity``,
-    the lane's other caller. A waiting turn is dispatched, a refused spawn noticed, the degraded executor
-    started. Lifecycle serializer held by the caller."""
+def reconcile_without_project_assignment() -> None:
+    """Reconcile the conversation on a project-only fence; an indeterminate tick runs neither lane."""
     try:
         reconcile_conversation_lane()
     except Exception:
-        log.exception("Conversation lane reconcile under the project fence failed")
+        log.exception("Conversation lane reconcile without project assignment failed")
 
 
 def lane_turn_rows(*, queue_held: bool = False) -> List[Dict[str, Any]]:
@@ -806,7 +994,8 @@ def handle_direct_turn_bound(evt: Dict[str, Any], ctx: Any) -> None:
         if (lead := lead_snapshot(facts.get(LEAD_KEY))) and LEAD_KEY not in held:
             meta["task"]["metadata"] = {**held, LEAD_KEY: lead}
         stamp = facts.get(STARTED_KEY)  # host first-step frame for this physical attempt; keep an admitted stamp
-        if (STARTED_KEY not in held and isinstance(stamp, dict) and stamp.get("task_id") == task_id
+        if (STARTED_KEY not in held and not meta["task"].get("owner_model")
+                and isinstance(stamp, dict) and stamp.get("task_id") == task_id
                 and stamp.get("purpose") == "work" and isinstance(stamp.get("room"), str) and complete(stamp)):
             meta["task"]["metadata"] = {**(meta["task"].get("metadata") or {}), STARTED_KEY: dict(stamp)}
         if meta["task"].get("_project_admission") is not None:
@@ -843,6 +1032,9 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
     task_id, name = str(evt.get("task_id") or ""), str(evt.get("suggested_name") or "")
     if not task_id or not name:
         return
+    announced, coined = name, evt.get("model_coined") is True
+    title = str(evt.get("title") or "")
+    own_time_title = evt.get("own_time_title") is True and not title
     with _queue_lock:
         row = _queue_row(ctx, task_id)
         named = isinstance(row, dict) and bool(row.get("suggested_name"))
@@ -855,9 +1047,14 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
                 record = load_task_result(canonical, task_id, strict=True) or {}
                 if execution != canonical and "suggested_name" not in canonical_name_fields(record):
                     record = load_task_result(execution, task_id, strict=True) or {}
-                chosen = str(record.get("suggested_name") or "") or name
+                if saved_name := str(record.get("suggested_name") or ""):
+                    name = saved_name
+                    title = str(record.get("title") or "")
+                    own_time_title = record.get("own_time_title") is True and not title
+                chosen = name
+                coined = coined and chosen == record.get("suggested_name") == record.get("model_coined_name")
         except Exception as exc:
-            chosen = ""
+            chosen, coined, title, own_time_title = "", False, "", False
             log.warning("task_named %r for %s not applied: its result could not be read (%r); "
                         "the queue row keeps its name", name, task_id, exc)
         with _queue_lock:
@@ -869,6 +1066,9 @@ def handle_task_named(evt: Dict[str, Any], ctx: Any) -> None:
                 chosen = row["suggested_name"]
         name = chosen or name
     try:
-        ctx.bridge.broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name})
+        ctx.bridge.broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name,
+                              **({"model_coined": True} if coined and name == announced else {}),
+                              **({"title": title} if title and title == name else {}),
+                              **({"own_time_title": True} if own_time_title else {})})
     except Exception:
         log.debug("task_named broadcast failed for %s", task_id, exc_info=True)

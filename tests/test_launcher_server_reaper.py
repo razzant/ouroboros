@@ -21,12 +21,14 @@ DATA = os.path.normpath("/opt/Ouroboros/data")
 OURS = f"{os.path.normpath('/opt/Ouroboros/python/bin/python3')} {os.path.join(REPO, 'server.py')}"
 
 
-def _install_fakes(monkeypatch, pids, commands, env_states, groups=None):
-    """Fake the three live-state readers the finder uses.
+def _install_fakes(monkeypatch, pids, commands, env_states, groups=None, proc=True):
+    """Fake the three live-state readers the finder uses, on a host with (``proc``) or without a byte-exact
+    environment source: the test host's own /proc decides nothing.
 
     ``env_states`` maps pid -> {(key, value): state}; a missing entry answers
     ABSENT, which (like UNREADABLE) is not a proof.
     """
+    monkeypatch.setattr(reaper, "_env_proof_available", lambda: proc)
     monkeypatch.setattr(
         reaper, "_candidate_commands", lambda: {pid: commands.get(pid, "") for pid in pids},
     )
@@ -185,20 +187,23 @@ def test_a_missing_ps_is_enumeration_failure_not_a_clean_answer(monkeypatch):
     assert reaper._candidate_commands() is None
 
 
-def test_reap_names_an_enumeration_failure_instead_of_reading_clean(monkeypatch, caplog):
+@pytest.mark.parametrize("proc", [True, False])
+def test_reap_names_an_enumeration_failure_instead_of_reading_clean(monkeypatch, caplog, proc):
+    """With /proc or without it: a sweep that did not look says so at every call."""
     monkeypatch.setattr("ouroboros.platform_layer.IS_WINDOWS", False)
-    monkeypatch.setattr(reaper, "_env_proof_available", lambda: True)
+    monkeypatch.setattr(reaper, "_env_proof_available", lambda: proc)
     monkeypatch.setattr(reaper, "_candidate_commands", lambda: None)
     with caplog.at_level(logging.WARNING, logger=reaper.log.name):
         assert reaper.reap_same_install_strays(REPO, DATA) == []
     assert any("could not enumerate" in r.getMessage() for r in caplog.records)
 
 
-def test_a_whitespace_repo_path_disables_the_sweep_with_one_named_warning(monkeypatch, caplog):
+@pytest.mark.parametrize("proc", [True, False])
+def test_a_whitespace_repo_path_disables_the_sweep_with_one_named_warning(monkeypatch, caplog, proc):
     """The exact-token proof cannot represent a whitespace path; silence would
     hide that such an install is never swept."""
     monkeypatch.setattr("ouroboros.platform_layer.IS_WINDOWS", False)
-    monkeypatch.setattr(reaper, "_env_proof_available", lambda: True)
+    monkeypatch.setattr(reaper, "_env_proof_available", lambda: proc)
     with caplog.at_level(logging.WARNING, logger=reaper.log.name):
         assert reaper.reap_same_install_strays("/opt/Our Oboros/repo", DATA) == []
     assert any("whitespace" in r.getMessage() for r in caplog.records)
@@ -503,14 +508,45 @@ def test_a_signalled_pid_still_alive_is_a_survivor_not_a_kill(monkeypatch, caplo
     assert not any("Reaped" in r.getMessage() for r in caplog.records)
 
 
-def test_without_proc_the_sweep_is_report_only_with_a_named_warning(monkeypatch, caplog):
-    """ps -E mixes argv into the environment column, so a KEY=value argv token
-    reads as an assignment — argv must never authorize a kill."""
-    monkeypatch.setattr("ouroboros.platform_layer.IS_WINDOWS", False)
-    monkeypatch.setattr(reaper, "_env_proof_available", lambda: False)
-    with caplog.at_level(logging.WARNING, logger=reaper.log.name):
-        assert reaper.reap_same_install_strays(REPO, DATA) == []
-    assert any("report-only" in r.getMessage() for r in caplog.records)
+def _without_proc(monkeypatch, commands):
+    """A /proc-less POSIX host (macOS). ps -E mixes argv into the environment column, so a KEY=value argv token
+    reads as an assignment: no environment is read at all, and every road to a signal is a failure here."""
+    signalled, listings = [], []
+    _install_fakes(monkeypatch, pids=list(commands), commands=commands, env_states={}, proc=False)
+    listed = reaper._candidate_commands
+    monkeypatch.setattr(reaper, "_candidate_commands", lambda: listings.append("ps") or listed())
+    monkeypatch.setattr(reaper, "pid_environment_assignment_state",
+                        lambda *a: pytest.fail("a ps environment read is no proof: none is made"))
+    monkeypatch.setattr(reaper, "_revalidate_and_kill", lambda *a, **kw: pytest.fail("no kill path without /proc"))
+    monkeypatch.setattr(reaper, "_signal_pid", signalled.append)
+    return signalled, listings
+
+
+def _two_sweeps(caplog):
+    """Two sweeps against one root, as two launchers (or generations) run them: the second says what the first did."""
+    said = []
+    for _ in range(2):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=reaper.log.name):
+            assert reaper.reap_same_install_strays(REPO, DATA, "startup") == []
+        said.append([record.getMessage() for record in caplog.records])
+    assert said[0] == said[1], "no state: every sweep answers alike"
+    return said[0]
+
+
+def test_without_proc_a_clean_host_says_nothing_and_signals_nothing(monkeypatch, caplog):
+    """The Mac line: written at every start before, even with nothing to report; now only a candidate is news."""
+    signalled, listings = _without_proc(monkeypatch, {
+        9991001: f"/usr/bin/python3 {os.path.normpath('/elsewhere/repo/server.py')}", 9991002: f"vim {REPO}/server.py"})
+    assert _two_sweeps(caplog) == []
+    assert signalled == [] and listings == ["ps", "ps"], "one listing per sweep"
+
+
+def test_without_proc_a_same_install_candidate_is_named_and_never_signalled(monkeypatch, caplog):
+    signalled, listings = _without_proc(monkeypatch, {9991101: OURS})
+    said = _two_sweeps(caplog)
+    assert len(said) == 1 and "9991101" in said[0] and "no byte-exact environment source (/proc)" in said[0]
+    assert signalled == [] and listings == ["ps", "ps"], "nothing proven: no second pass lists again"
 
 
 def test_descendants_are_captured_before_the_root_signal(monkeypatch):
@@ -526,6 +562,7 @@ def test_descendants_are_captured_before_the_root_signal(monkeypatch):
     monkeypatch.setattr(reaper, "_pid_gone", lambda pid: True)
     monkeypatch.setattr(reaper, "_SETTLE_SEC", 0)
     monkeypatch.setattr(reaper, "_CONFIRM_DEADLINE_SEC", 0)
+    monkeypatch.setattr(reaper, "_env_proof_available", lambda: True)  # a /proc host, whatever this one is
     monkeypatch.setattr(
         "ouroboros.platform_layer.process_command", lambda pid: OURS,
     )

@@ -28,34 +28,46 @@ import httpx
 from ouroboros import llm_ollama_guard as guard
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.llm_ollama_policy import (
-    load_version, record_window, shown_manifest, thinking_mode_from_show, tools_from_show)
+    completed_load as _completed, contradicted_density, density_statement_key, explicit_load_window, fits_load,
+    load_frontier, load_observation, load_statement,
+    local_chat_model, optional_show_record, record_window, reply_context_for_current_server, settled_load, shown_manifest,
+    stamp_refusal_load as _stamp_refusal, thinking_mode_from_show, tools_from_show, withdraw_density)
 from ouroboros.llm_ollama_policy import native_target_key as _identity
 from ouroboros.llm_ollama_wire import (  # noqa: F401 - error classes are this module's public names
-    OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, names_go_template, native_error_body, payload_for)
+    OllamaIntegrityError, OllamaRouteUnsettledError, Reply, image_context, names_go_template, native_error_body, ollama_exposure,
+    payload_for, GUARD_SINCE, _supports_guard, _version_number, update_to)
 from ouroboros.llm_stream import ProviderStreamError
 from ouroboros.local_role_order import (
     OLLAMA, alternating_sent, alternating_sent_async, note_accepted, note_props, ordinary_accepted, role_order_refused,
     template_caution,
 )
-from ouroboros.server_window import _positive, ollama_load, ollama_model_maximum, private_host, server_root
+from ouroboros.net_transport import send_cut_scope
+from ouroboros.server_window import ollama_load, ollama_model_maximum, ollama_proxy_evidence, private_host, server_root
 
 
-def _client_options(target, no_proxy, timeout):
+def _client_options(target, no_proxy, timeout, *, async_client=False):
+    """A client of the connection's own server. Its requests open their own connections, recorded where they open, so
+    a send can be cut (``net_transport.cuttable_transport``; ``model_concurrency``) wherever this process reaches the
+    server directly (``net_transport.reaches_directly``: ``no_proxy``, the one the send's check recorded on the target
+    as ``ollama_probe_no_proxy``, which the queue reads too)."""
     from ouroboros.credential_refusal import require_key
-    from ouroboros.net_transport import verify_kwargs
+    from ouroboros.net_transport import cuttable_transport, model_proxy_required, reaches_directly, verify_kwargs
     require_key(target)
     headers = dict(target.get("default_headers") or {})
     if str(target.get("api_key") or "").strip():
         headers["Authorization"] = "Bearer " + target["api_key"]
-    return dict(headers=headers, trust_env=not no_proxy, follow_redirects=False,
-                timeout=llm_transport_timeout_sec(timeout), **verify_kwargs())
+    trust_env = model_proxy_required() or not no_proxy
+    direct = reaches_directly(target, no_proxy)
+    return dict(headers=headers, trust_env=trust_env, follow_redirects=False, timeout=llm_transport_timeout_sec(timeout),
+                **({"transport": cuttable_transport(async_client, trust_env=trust_env)} if direct else verify_kwargs()))
 
 
 _rejected = OrderedDict()  # identity -> monotonic expiry of a "not Ollama" verdict
 _identity_lock = Lock()
 _REJECTION_TTL_SEC = 600.0
 _REPLACED = {"protocol": "openai-compatible", "replaced": "ollama"}
-_SHOW_FIELDS = {"details": dict, "model_info": dict, "capabilities": list, "modelfile": str, "template": str}
+_SHOW_FIELDS = {"details": dict, "model_info": dict, "capabilities": list, "modelfile": str, "template": str,
+                "remote_host": str, "remote_model": str}
 #: The ``/v1`` verdict a read left for the one physical send that follows it (``limit_compatible_send``).
 _VERDICT = "route_verdict"
 #: The accounting wait generation at preparation; a later wait entry expires the verdict.
@@ -89,18 +101,26 @@ def _remember(target, record):
             _rejected.pop(identity, None)
     target["ollama_record"] = record
     target.pop("route_notice", None)
+    target.pop("replacement_serving_window", None)
 
 
 def _known(target, identity):
     from ouroboros import capability_evidence as ce
-    record = ce._read(ce.canonical_evidence_root()).get("native_protocols", {}).get(identity, {})
+    data = ce._read(ce.canonical_evidence_root())
+    record = data.get("native_protocols", {}).get(identity, {})
     target.pop("ollama_record", None)
+    target.pop("ollama_density_record", None)
+    target.pop("ollama_sizing_record", None)
+    target.pop("ollama_sizing_digest", None)
     target.pop("route_notice", None)
     if record.get("protocol") != "ollama":
         if record.get("replaced") == "ollama":
             target["route_notice"] = _replacement_notice(target)
         return False
     target["ollama_record"] = record
+    withdrawn = (data.get("main_windows", {}).get(identity.removeprefix("ollama:")) or {}).get("ollama_density_withdrawn")
+    if withdrawn and withdrawn == density_statement_key(record):
+        target["ollama_sizing_record"] = {}  # the native policy remains available, only its cached density is cold
     with _identity_lock:
         _rejected.pop(identity, None)
     return True
@@ -210,13 +230,6 @@ def _document(response, method, path):
     return value
 
 
-def _version_number(doc):
-    version = (doc or {}).get("version")
-    if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?", version):
-        return version
-    return ""
-
-
 class OllamaUpgradeRequired(OllamaRouteUnsettledError):
     code, kind, retryable = "ollama_guard_unavailable", "bad_request", False
     route_withheld = True  # nothing was sent: its upgrade sentence is the owner's way out (``loop_transport.note_withheld_route``)
@@ -224,28 +237,6 @@ class OllamaUpgradeRequired(OllamaRouteUnsettledError):
     def __init__(self, message: str):
         super().__init__(message)
         self.route_caution = message
-
-
-# Wire fact (External facts, docs/development/02-naming-and-boundaries.md): the lower bound 0.12.6 comes
-# from ollama/ollama#12582, the release whose /api/chat takes truncate:false and shift:false (sent by us).
-# The dated link, api/types.go at v0.40.16 (https://github.com/ollama/ollama/blob/v0.40.16/api/types.go),
-# read 2026-11-18, is documentation of the wire shape: not a new live observation and not proof for the
-# exact server. Separately, a reply's prompt_eval_cached_count is read and validated when present
-# (llm_ollama_wire.Reply._terminal_usage) but proves nothing about input being kept.
-# Re-check: a native send refreshes version and /api/ps; _load_window re-reads /api/show when the version
-# or digest changed, the digest is unconfirmed or the record is stale. Stale support risks silent input
-# loss or a wrong window/reasoning mode; stale absence can refuse a working server.
-GUARD_SINCE = "0.12.6"  # the first release whose /api/chat takes truncate:false and shift:false
-
-
-def _supports_guard(version):
-    release, since = (tuple(map(int, re.match(r"\d+\.\d+\.\d+", text)[0].split("."))) for text in (version, GUARD_SINCE))
-    return release > since or release == since and "-" not in version.partition("+")[0]
-
-
-def update_to(version):
-    """The release an Ollama version read must reach for that guard: '' when it has it, or is no version."""
-    return "" if not _version_number({"version": version}) or _supports_guard(version) else GUARD_SINCE
 
 
 def _metadata(target, path, body=None):
@@ -270,6 +261,8 @@ def _metadata(target, path, body=None):
             f"Could not read the {path} metadata of {_address(target)} (HTTP {response.status_code}); "
             "model request not sent")
         error.status_code = response.status_code
+        from ouroboros.failure_classification import parse_retry_after_header
+        error.retry_after_sec = parse_retry_after_header(response.headers)
         raise error from None
 
 
@@ -277,13 +270,18 @@ def _model_record(shown, digest, version, model):
     """One record of the model's facts from ``/api/show`` of ``model``. ``template_source``: the template Ollama chose:
     only a GGUF's Jinja one may refuse a turn order (``llm_ollama_wire.GGUF_TEMPLATE``); a Go template joins turns itself.
     ``digest``: the loaded runner's (``/api/ps``), what the record is fresh for; ``selected``: the manifest ``show``
-    selected, the identity of its ``tools`` statement (``llm_ollama_policy.shown_manifest``)."""
+    selected, the identity of its ``tools`` statement (``llm_ollama_policy.shown_manifest``); ``local_model``: a chat
+    model that runs on this server, loaded or not (``llm_ollama_policy.local_chat_model``), the one statement that makes
+    the route a local engine (``model_concurrency.stated_local_engine``); a record saved without it is not current.
+    ``cloud_proxy`` records only affirmative proxy evidence for advice, without retaining its host or model name."""
     from ouroboros.utils import utc_now_iso
     source = {"template_source": shown["template_source"]} if isinstance((shown or {}).get("template_source"), str) else {}
     return {"protocol": "ollama", "version": version, "source": "/api/version+/api/ps+/api/show",
             **({"thinking_mode": thinking_mode_from_show(shown), "maximum": ollama_model_maximum(shown),
                 "tools": tools_from_show(shown, model), "selected": shown_manifest(shown), "digest": digest,
-                "shown_at": utc_now_iso(), **source} if shown is not None else {})}
+                "local_model": local_chat_model(shown, model), "cloud_proxy": ollama_proxy_evidence(shown) is True,
+                "shown_at": utc_now_iso(), **source}
+               if shown is not None else {})}
 
 
 def _missing_model(doc, target):
@@ -304,12 +302,16 @@ def _other_program(target):
     """Another program's own documented metadata names it; an error or a missing path names nothing. Each program read
     passes ``local_role_order.note_props`` (llama.cpp's ``/props``; ``None`` for another program, whose read retires a
     statement it never made); a send's admission reads it anyway, a Settings Test or a lookahead keeps nothing."""
-    from ouroboros.server_window import PROGRAM_DOCUMENTS
+    from ouroboros.server_window import PROGRAM_DOCUMENTS, READERS, wanted_ids
+    target.pop("replacement_serving_window", None)
     for name, path, shaped in PROGRAM_DOCUMENTS:
         status, doc = yield from _metadata(target, path)
         if status == 200 and shaped(doc):
             if not (target.get("settings_test") or target.get("lookahead")):
                 note_props(target, doc if name == "llama.cpp" else None)
+                if target.get("ollama_record") or target.get("route_notice"):
+                    target["replacement_serving_window"] = next(
+                        (read(doc, wanted_ids(target["resolved_model"])) for _, route, read in READERS if route == path), 0)
             return name
     return ""
 
@@ -358,7 +360,9 @@ def _discover(target):
     if not recognized:
         return None
     load = ollama_load(ps, {target["resolved_model"]})
-    _remember(target, _model_record(shown, load.get("digest"), version, target["resolved_model"]))
+    record = _model_record(shown, load.get("digest"), version, target["resolved_model"])
+    _remember(target, record)
+    target["ollama_sizing_record"] = record  # this discovery did read the tag, even if not loaded
     return True
 
 
@@ -392,59 +396,70 @@ def _note_check(target, program, **observed):
             note_props(target, None)
 
 
-def _load_window(target, requested, *, sizing_only=False, leave=False):
-    """Return (bounded num_ctx, observed load). Auto omits num_ctx; a tag can change since discovery. ``leave``: the
-    call may go without its catalogue (``payload_for``), the only call the extra tools read below can change."""
+def _load_window(target, requested, *, sizing_only=False, leave=False, refresh_locality=False):
+    """Return (bounded num_ctx, observed load); only a live read of the tag can permit omission or refresh a cut."""
     from ouroboros.capability_evidence import _CONFIRMED_TTL_SEC
     from ouroboros.context_window import _window_age
     record = target.get("ollama_record") or {}
     version = yield from _current_version(target)
     if not version:
         raise OllamaRouteUnsettledError("Could not confirm the current Ollama version; request not sent")
-    target["ollama_load_version"] = load_version(target)  # what this read may be published over (``_send_load_sequence``)
+    target["ollama_load_frontier"], withdrawn = load_frontier(target)
     _, ps = yield from _metadata(target, "/api/ps")
     if not isinstance((ps or {}).get("models"), list):
         raise OllamaRouteUnsettledError("Could not confirm the current Ollama model list; request not sent")
     _note_check(target, "ollama", version=version)  # this read found Ollama again, also after a check that did not
     same_version = record.get("version") == version
-    load = ollama_load(ps, {target["resolved_model"]})
-    loaded = _loaded_window(ps, target)
+    loaded, digest = load_observation(ps, target)
+    conflict = contradicted_density(target, loaded, digest)
+    if conflict:
+        withdraw_density(target, conflict)
+    retired = conflict or (withdrawn and withdrawn == density_statement_key(record))
+    if sizing_only:
+        target.pop("ollama_density_record", None)
+        target["ollama_sizing_digest"] = digest  # a forecast can reject stale /show facts without another read
+        if retired:
+            target.setdefault("ollama_sizing_record", {})  # a fresh discovery still owns its own /show
+    else:
+        target.pop("ollama_sizing_digest", None)  # the send has read its own load; no earlier sizing observation governs
+        target.pop("ollama_sizing_record", None)
     if sizing_only and not requested and same_version:
         return 0, loaded
-    digest = load.get("digest")
     fresh = bool(record.get("shown_at") and _window_age(record["shown_at"]) < _CONFIRMED_TTL_SEC)
-    current = bool(same_version and digest and record.get("digest") == digest and fresh)
-    # With the leave, a current record that says the model takes no tools, or one kept before tools were read, still
-    # gets this tag's /api/show: a catalogue is withheld only by an answer of now (a tag pulled again selects another
-    # manifest while /api/ps still names the old runner). That extra read is best effort: failed or unsaved, the
-    # record keeps the window and the thinking mode and the tools are unknown, so the catalogue goes; a read the
-    # record itself needs stays a refusal to send. Without the leave it is not made: it could change nothing sent.
-    extra = current and leave and record.get("tools", False) is False
+    current = bool(same_version and digest and record.get("digest") == digest and fresh and "local_model" in record)
+    # Read leave after /ps: the old runner can still be loaded after a tag is repulled or the owner edits Fallback.
+    # A failed optional read proves neither absent tools nor locality; a complete reply can restate the policy.
+    extra = current and ((record.get("tools", False) is False and _leave(leave)) or
+                         (refresh_locality and target.get("ollama_local_model", record.get("local_model")) is True))
+    target["ollama_tools_read"] = False
     if not current or extra:
+        target["ollama_local_model"] = None
         try:
             recognized, shown = yield from _show(target)
             if not recognized and not extra:
                 raise OllamaRouteUnsettledError("Ollama returned invalid model metadata; request not sent")
             updated = _model_record(shown, digest, version, target["resolved_model"]) if recognized else None
-            if extra and recognized:  # read for the tools: the record keeps its window and its freshness, the
-                updated = {**{key: value for key, value in record.items() if key not in ("tools", "selected")},
-                           **({"tools": updated.get("tools"), "selected": updated.get("selected", ""),
-                               "tools_at": updated["shown_at"]} if shown else {})}  # statement its read's date; a
-                # tag Ollama says it lacks (404) leaves the statement due for its next read, the window confirmed
+            target["ollama_local_model"] = (updated or {}).get("local_model")  # this send's own answer, saved or not
+            if extra and recognized:
+                updated = {**optional_show_record(record, updated, shown),
+                           **({"cloud_proxy": updated["cloud_proxy"]} if shown else {})}
             if recognized and record and (any(record.get(key) != updated.get(key) for key in (
-                    "version", "digest", "maximum", "thinking_mode", "template_source", "tools", "selected"))
+                    "version", "digest", "maximum", "thinking_mode", "template_source", "tools", "selected",
+                    "local_model", "cloud_proxy"))
                            or "tools" in updated and "tools" not in record
                            or bool(shown) != bool(record.get("shown_at")) or shown is not None and not fresh):
                 _remember(target, updated)
         except OllamaRouteUnsettledError:
             if not extra:
                 raise
-            recognized = None
+            recognized = False
         if recognized:
-            record = updated
+            record = updated if shown is not None else {**updated, "local_model": None}
+            target["ollama_tools_read"] = True
         else:
-            record = {**record, "tools": None}  # this send knows nothing of the tools: the catalogue goes
-    if requested and not record.get("maximum"):
+            record = {**record, "tools": None, "local_model": None}  # neither omission nor density is confirmed
+    window = explicit_load_window(requested, record.get("maximum"))
+    if window is None:
         error = OllamaRouteUnsettledError(
             "Ollama did not state the selected model's context maximum. Pull the model or use Auto in Settings.")
         error.code, error.kind, error.retryable = "ollama_window_unavailable", "bad_request", False
@@ -452,7 +467,12 @@ def _load_window(target, requested, *, sizing_only=False, leave=False):
         raise error
     target["ollama_thinking_mode"], target["ollama_tools"] = record.get("thinking_mode"), record.get("tools")
     target["ollama_selected"] = record.get("selected", "")
-    window = min(requested, record.get("maximum") or 0)
+    if not sizing_only:
+        # A retired /show can still supply wire policy. Only a new tag read can attest its tokenizer.
+        target["ollama_density_record"] = ({**record, "local_model": None}
+                                           if retired and not target["ollama_tools_read"] else record)
+    elif target["ollama_tools_read"]:
+        target["ollama_sizing_record"] = record
     return window, loaded
 
 
@@ -534,7 +554,7 @@ async def is_ollama_async(target, no_proxy=False, *, before_send=False):
     known = await presend_off_loop(_gate, target, before_send=before_send, no_proxy=no_proxy)
     if known is not None:
         return known
-    async with httpx.AsyncClient(**_client_options(target, no_proxy, 2.0)) as client:
+    async with httpx.AsyncClient(**_client_options(target, no_proxy, 2.0, async_client=True)) as client:
         found = await _drive_async((_admit if before_send else _discover)(target), _metadata_reader(client, target))
     return await presend_off_loop(_discovery_result, target, found)
 
@@ -548,6 +568,7 @@ def _retire(target):
     from ouroboros import capability_evidence as ce
     from ouroboros.llm_ollama_policy import forget_load
     notice = _replacement_notice(target)
+    target.pop("ollama_density_record", None)
     if target.get("settings_test"):
         target.pop("ollama_record", None)
         return notice
@@ -595,44 +616,69 @@ def _http_error(response):
         raise
 
 
-def _loaded_window(ps, target):
-    if not isinstance((ps or {}).get("models"), list):
-        return None
-    if any(not isinstance(row, dict) or not (row.get("name") or row.get("model")) for row in ps["models"]):
-        return None
-    load = ollama_load(ps, {target["resolved_model"]})
-    return (_positive(load.get("context_length")) or None) if load else 0
-
-
-def _read_window(client, target):
+def _read_window(client, target, manual=False):  # no cut: a closing /ps holds no engine
+    if manual:
+        target["ollama_closing_frontier"], _ = load_frontier(target)
     try:
-        response = client.get(_url(target, "/api/ps"), timeout=2.0)
-        return _loaded_window(_document(response, "GET", "/api/ps"), target)
+        with send_cut_scope(None):
+            response = client.get(_url(target, "/api/ps"), timeout=2.0)
+        window, digest = load_observation(_document(response, "GET", "/api/ps"), target)
     except (httpx.HTTPError, ValueError):
         return None
+    if conflict := contradicted_density(target, window, digest):
+        withdraw_density(target, conflict)
+    return window
 
 
-async def _read_window_async(client, target):
+async def _read_window_async(client, target, manual=False):
+    from ouroboros._usage_wait import presend_off_loop
+    if manual:
+        target["ollama_closing_frontier"], _ = await presend_off_loop(load_frontier, target)
     try:
-        response = await client.get(_url(target, "/api/ps"), timeout=2.0)
-        return _loaded_window(_document(response, "GET", "/api/ps"), target)
+        with send_cut_scope(None):
+            response = await client.get(_url(target, "/api/ps"), timeout=2.0)
+        window, digest = load_observation(_document(response, "GET", "/api/ps"), target)
     except (httpx.HTTPError, ValueError):
         return None
+    if conflict := contradicted_density(target, window, digest):
+        await presend_off_loop(withdraw_density, target, conflict)
+    return window
 
 
 def _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream, response_format,
-             window=0, alternating=None, tools_optional=False):
+             window=0, alternating=None, tools_optional=False, *, loaded=None):
     from dataclasses import replace
-    from ouroboros.llm_attempt import _attempt_request, _finalized_physical_candidate
-    from ouroboros.send_clock import alternating_layout, stamp_clock_note
-    image_urls = []
+    from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS
+    from ouroboros.llm_attempt import _attempt_request, _finalized_physical_candidate, bound_reply_allowance
+    from ouroboros.send_clock import alternating_layout, joined_tail_layout, stamp_clock_note
+    from ouroboros.usage_accounting import (
+        bind_physical_attempt_context, current_physical_attempt_context, current_physical_attempt_predicate,
+    )
+
+    context = current_physical_attempt_context()
+    raised = max_tokens > MAIN_REPLY_CEILING_TOKENS and context is not None
+    image_urls = []  # each copy reads the leave as it is built; a statement this call did not read withholds none
+    target.pop("tools_refused", None)
     payload = payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream=stream,
                           response_format=response_format, window=window, image_urls=image_urls, alternating=alternating,
-                          tools_optional=_leave(tools_optional))  # each copy reads the caller's leave as it is built
-    payload = stamp_clock_note(payload, alternating=alternating_layout(target), fresh_source=True)  # a fresh copy
+                          tools_optional=target.get("ollama_tools_read", False) and _leave(tools_optional), defer_reply=raised)
+    payload = stamp_clock_note(payload, alternating=alternating_layout(target), joined=joined_tail_layout(target),
+                               fresh_source=True)  # a fresh copy
+    images = image_context(payload, image_urls)
+    bounded = None
+    if raised:
+        from ouroboros.context_fit import bounded_prompt_tokens_for_payload
+
+        price = {**(images or payload), "max_tokens": max_tokens}
+        bounded = bounded_prompt_tokens_for_payload(price, 0)
+        sizing = reply_context_for_current_server(context, target, serving_window=window or loaded, native=True)
+        with bind_physical_attempt_context(sizing, candidate_predicate=current_physical_attempt_predicate()):
+            payload["options"]["num_predict"] = bound_reply_allowance(
+                target, price, projected_input=True, prompt_tokens_bounded=bounded,
+                serving_window=window or loaded)["max_tokens"]
     payload = _finalized_physical_candidate(target, payload, "ollama/chat")
     target = {**target, "requested_reasoning_effort": reasoning_effort}
-    request = _attempt_request(target, payload, image_context=image_context(payload, image_urls),
+    request = _attempt_request(target, payload, image_context=images, prompt_tokens_bounded=bounded,
                                source="provider_test" if target.get("settings_test") else None)
     # The canonical sealed candidate is native JSON. Accounting still reserves
     # the actual native output allowance instead of interpreting absent max_tokens as zero.
@@ -654,31 +700,39 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
         return None
     with httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
         try:
-            window, _ = _drive(_load_window(target, requested, leave=tools_optional and bool(tools)),
-                               _metadata_reader(client, target))
+            window, loaded = _drive(_load_window(target, requested, leave=tools_optional and bool(tools)),
+                                    _metadata_reader(client, target))
         except OllamaProgramChanged:
             return None
     from dataclasses import replace
     from ouroboros.send_clock import alternating_layout
+    from ouroboros.tools.vision_media import omit_unmapped_originals
+    # The native send's own copy (``_chat_remote``): an original this read found no native form for is priced as its
+    # note, read from the bound target's history as the send reads it; pricing records nothing, the send its own.
+    messages = omit_unmapped_originals(messages, "native Ollama chat", target, record=False)
     args = messages, tools, effort, max_tokens, "auto", None, stream, None, window
-    request = _prepare(target, *args, tools_optional=tools_optional)[1]  # with or without the catalogue, as sent
+    request = _prepare(target, *args, tools_optional=tools_optional, loaded=loaded)[1]  # same catalogue as the send
     if names_go_template(target):  # a named Go template joins turns itself: its ordinary form is the one admitted
         return replace(request, alternate_clock_free_sha256=None)
-    if not request.candidate_image_digests:
+    if not request.candidate_image_digests and "pieces" not in (request.sealed_layout or {}).get("local_notice", {}):
         return request
     # With an image both turn orders are this candidate's forms (the alternating copy pairs each image with the text
-    # before it, which the native rows do not tell apart afterwards): the fresh send's identity may be either
-    other = _prepare(dict(target), *args, alternating=not alternating_layout(target), tools_optional=tools_optional)[1]
+    # before it, which the native rows do not tell apart afterwards), and a paged copy's other form is a strict
+    # template's one notice, made from the messages as that send makes it: the fresh send's identity may be either
+    other = _prepare(dict(target), *args, alternating=not alternating_layout(target), tools_optional=tools_optional,
+                     loaded=loaded)[1]
     return replace(request, alternate_clock_free_sha256=other.candidate_clock_free_sha256 or other.candidate_raw_sha256)
 
 
 def _result(response, target, payload):
     from ouroboros._usage_response import preserve_round_finish
+    from ouroboros._usage_settlement import settled_cost_facts
     from ouroboros.llm_attempt import attach_processing_receipt
     from ouroboros.llm_local import split_message_reasoning
     msg = response["choices"][0]["message"]
     split_message_reasoning(msg)
     usage = dict(response["usage"])
+    usage.pop("_density_route_confirmed", None)  # consumed by physical settlement
     usage.update(response_finish_reason=response["choices"][0]["finish_reason"],
                  cached_tokens=usage.get("prompt_tokens_details", {}).get("cached_tokens"),
                  resolved_model=target.get("usage_model") or target["resolved_model"],
@@ -694,6 +748,7 @@ def _result(response, target, payload):
             usage["route_caution"], usage["route_caution_key"] = template_caution(
                 OLLAMA, target, withheld["digest"] or withheld["model"], history=withheld["tool_history"])
     attach_processing_receipt(target, usage)
+    usage.update(settled_cost_facts(usage))  # the amount its attempt row's pinned tariff settled, as the ledger has it
     preserve_round_finish(usage, msg, value=response.get("done_reason"), present="done_reason" in response)
     ordinary_accepted(target, "ollama/chat", payload, response)  # a strict route's record ends (``local_role_order``)
     return msg, usage
@@ -705,22 +760,26 @@ def _metadata_reader(client, target):
     return read
 
 
-def limit_compatible_send(target, send, resolve=None):
+def limit_compatible_send(target, send, resolve=None, *, request=None):
     """Admit one physical ``/v1`` send to a private compatible connection by its own decision, after its model slot.
 
     The read its call made just before preparing it (``_admit``) decides its first send; a retry and a send whose
     slot waited read again (``_read_verdict``), with the consent its connection holds then: ``resolve``, the
     route's own resolver, reads it again, so a consent withdrawn meanwhile admits nothing. A send whose
     accounting waited (ledger contention, ``_usage_wait``) after the verdict's read re-reads too: the verdict
-    expires with the wait it did not survive. A Settings Test keeps the form it checks. What withholds a send
-    raises before it; what admits it stays with the call (``_admitted``). A connection no read decides (a
-    public one) only takes its slot."""
+    expires with the wait it did not survive. A smaller or first-known replacement buffer must still hold the
+    sealed above-Auto ``request``; an incompatible copy is withheld, never resized here. A Settings Test keeps
+    the form it checks. What withholds a send raises before it; what admits it stays with the call (``_admitted``).
+    A connection no read decides (a public one) only takes its slot."""
     from ouroboros._usage_wait import presend_wait_generation
     from ouroboros.model_concurrency import limit_physical_send
 
     if "ollama_probe_no_proxy" not in target:
         return limit_physical_send(target, send)
+    from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS
     from ouroboros.llm_attempt import require_physical_dispatch_window
+    raised = request is not None and request.max_completion_tokens > MAIN_REPLY_CEILING_TOKENS
+    prepared_window = target.get("replacement_serving_window")
     prepared_generation = target.pop(_VERDICT_WAIT_GENERATION, None)
     prepared = [_pop_verdict(target)]  # made for this send, never for a later one
     waited = []  # this dispatch was decided right after its slot wait
@@ -729,8 +788,16 @@ def limit_compatible_send(target, send, resolve=None):
         verdict, prepared[0] = prepared[0], None
         return verdict if verdict is not None and prepared_generation == presend_wait_generation() else None
 
-    def decide(verdict=None):
-        _admitted(target, verdict if verdict is not None else _read_verdict(target, resolve))
+    def decide(verdict=None):  # a read beside the send's chat: it holds no engine, so the send's cut never reaches it
+        with send_cut_scope(None):
+            if verdict is None:
+                verdict = _read_verdict(target, resolve)
+                window = target.get("replacement_serving_window")
+                if (raised and window and (not prepared_window or window < prepared_window)
+                        and not fits_load(request, window)):
+                    raise OllamaRouteUnsettledError(
+                        f"The server's current {window}-token context window does not fit the prepared request; request not sent")
+            _admitted(target, verdict)
 
     def after_wait():
         prepared[0] = None  # the wait outlived the read made before it
@@ -805,85 +872,107 @@ def _leave(reader):  # the caller's leave (``tools_optional``): a bool, or the l
     return reader() if callable(reader) else bool(reader)
 
 
-def _native_send(target, send, no_proxy, requested, window, previous_load):
+def _native_send(target, send, no_proxy, requested, window, previous_load, request):
+    """The physical sender of one prepared request, ``send(load)`` in its model's queue (``limit_physical_send``),
+    ``load`` the Auto load it goes out under. A queue wait reads the route again and any change holds the request but
+    the one its own attempt made: cold when prepared, the model that attempt loaded before it gave way
+    (``YieldedToOwnerTurn``) goes again under that load if it fits and the same manifest is named again."""
+    from ouroboros.density_identity import target_scope
     from ouroboros.model_concurrency import limit_physical_send
-    thinking, withheld = target.get("ollama_thinking_mode"), "tools_withheld" in (target.get("wire_layout") or {})
+    thinking, manifest = target.get("ollama_thinking_mode"), target.get("ollama_selected", "")
+    prepared_digest = target["ollama_density_record"].get("digest")
+    withheld = "tools_withheld" in (target.get("wire_layout") or {})
+    load, sent = previous_load, False
+    density_confirmed = bool(request.density_scope)
 
-    def confirm():  # the tools statement can change only a request it withheld from; a failed re-read is no change
-        with httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
-            selected, loaded = _drive(_load_window(target, requested, leave=withheld), _metadata_reader(client, target))
-        if (selected != window or target.get("ollama_thinking_mode") != thinking
-                or withheld and target.get("ollama_tools") is True
-                or not window and previous_load != loaded):
+    def confirm():  # /ps can still name the old runner; refresh locality before the queue binds a cut
+        nonlocal load, density_confirmed
+        with send_cut_scope(None), httpx.Client(**_client_options(target, no_proxy, 2.0)) as client:
+            selected, loaded = _drive(_load_window(target, requested, refresh_locality=not withheld), _metadata_reader(client, target))
+        own = sent and load == 0 and loaded and target.get("ollama_selected") == manifest != "" and fits_load(request, loaded)
+        if selected != window or target.get("ollama_thinking_mode") != thinking or not window and load != loaded and not own:
             raise OllamaRouteUnsettledError("The model load changed while waiting; prepared request not sent")
+        load = loaded
+        # A stable window and even a matching selected manifest do not erase a changed loaded digest.
+        current_digest = target["ollama_density_record"].get("digest")
+        density_confirmed = bool(request.density_scope and target_scope(target) == request.density_scope
+                                 and not (prepared_digest and current_digest and prepared_digest != current_digest))
 
-    return limit_physical_send(target, send, after_wait=confirm)
+    def start_send():
+        nonlocal sent
+        sent = True
+        return send(load)
+
+    def observed(response):
+        response["usage"]["_density_route_confirmed"] = density_confirmed
+        return response
+
+    def dispatch():
+        return observed(start_send())
+
+    async def dispatch_async():
+        return observed(await start_send())
+
+    return limit_physical_send(target, dispatch_async if inspect.iscoroutinefunction(send) else dispatch, after_wait=confirm)
 
 
-def _refusal_window(loaded, previous_load, window):
-    if loaded is None and (not window or previous_load == window):
-        loaded = previous_load
-    return min(loaded or 0, window or loaded or 0)
+def _check_leave(leave):
+    if not _leave(leave):
+        raise OllamaRouteUnsettledError("A route changed while waiting; prepared request not sent")
 
 
-def _send_load_sequence(target, requested, window, previous_load):
-    """The order this send is dispatched under. An explicit load is what this request makes the runner hold. In
-    Auto the statement is the ``/api/ps`` answer read before it, published only over the statement that read was
-    made against: one overtaken by a different statement (a reload, an unload) is not written and gives no order."""
+def _send_load_sequence(target, requested, window, previous_load, leave, withheld):
+    """Publish only the observed load, before confirming the exact tag of a withheld copy."""
     from ouroboros.llm_attempt import require_physical_dispatch_window
 
-    read = {} if window else {"read_sequence": target.get("ollama_load_version"), "replay": True}
-    sequence = (None if target.get("settings_test") else
-                record_window(target, window or previous_load, requested=requested, **read))
-    require_physical_dispatch_window()  # publishing may wait for the store lock
+    if withheld:
+        _check_leave(leave)
+    sequence, previous, manual_plan = target["ollama_load_frontier"]
+    if target.get("settings_test"):
+        sequence = None
+    elif not window or window == previous_load:
+        sequence = record_window(target, previous_load, requested=requested, read_sequence=sequence, replay=not requested,
+                                 previous=previous if requested else ..., manual_plan=manual_plan if requested else ...)
+    require_physical_dispatch_window()
     return sequence
 
 
-def _post_load(target, window, previous_load, loaded, sequence):
-    """``(load, order)`` a settled Auto send is bound to. A closing read that first shows another load is
-    published for the next round, only over the statement this send went out under; the answer or refusal
-    stays with that statement and its load. Only a cold send, whose own generation made the load it then
-    reads, takes the new one."""
-    if not window and sequence is not None and loaded is not None and loaded != previous_load:
-        current = record_window(target, loaded, read_sequence=sequence)
-        return (loaded, current) if current is not None and not previous_load else (previous_load, sequence)
-    return loaded, sequence
+class _WithheldCatalogueExpired(OllamaRouteUnsettledError):
+    """This copy never reached /api/chat. A rebuild must earn omission anew from its own fresh evidence."""
+
+    def can_rebuild(self):
+        from ouroboros.transport_custody import single_physical_send_active
+        return not single_physical_send_active() and getattr(getattr(self, "physical_attempt_capture", None), "state", None) == "released"
 
 
-def _load_statement(target, sequence):
-    """The load a settled answer was dispatched under, ``_stamp_refusal``'s pair as a
-    JSON-stable list (usage is persisted and compared after a checkpoint round trip).
+def _confirm_catalogue(target, leave, withheld):
+    """Confirm omission after all writes, off the generation's cut. One failed read can be renewed, never assumed."""
+    from ouroboros.llm_attempt import require_physical_dispatch_window
+    from ouroboros.transport_custody import single_physical_send_active
 
-    A native answer always carries one. ``sequence`` None (a Settings Test, an unpublished
-    scope, a busy store) states no number: like an unnumbered refusal, the acceptance then
-    binds nothing. Only an answer with no statement at all, an ordinary provider's, writes
-    unconditionally (``context_anchor.record_input_anchor``)."""
-    return [_identity(target).removeprefix("ollama:"), sequence]
+    for may_reread in (True, False):
+        try:
+            recognized, shown = yield from _show(target)
+            break
+        except OllamaRouteUnsettledError:
+            if not may_reread or single_physical_send_active():
+                recognized, shown = False, None
+                break
+            require_physical_dispatch_window()
+            _check_leave(leave)
+    require_physical_dispatch_window()
+    _check_leave(leave)
+    digest = shown_manifest(shown) if recognized and tools_from_show(shown, target["resolved_model"]) is False else None
+    if digest is None or digest != withheld["digest"]:
+        raise _WithheldCatalogueExpired("Ollama tool support changed or could not be confirmed; prepared request not sent")
 
 
-def _stamp_refusal(error, target, window, previous_load, loaded, sequence):
-    loaded, sequence = _post_load(target, window, previous_load, loaded, sequence)
-    error.nominal_context_window = _refusal_window(loaded, previous_load, window)
-    error.ollama_load_statement = (_identity(target).removeprefix("ollama:"), sequence)
-    error.route_caution, error.route_caution_key = target.get("tools_refused") or (None, "")  # ``payload_for``
-
-
-def _completed(response, payload, window, statement):
-    response["usage"]["ollama_context"] = {
-        "requested": payload["options"].get("num_ctx"), "loaded": window or None,
-        "read": "answered" if window is not None else "unavailable"}
-    # A success keeps its dispatch load binding too (``context_anchor``): a late
-    # answer from an old load is paid usage, never evidence for the current one.
-    response["usage"]["ollama_load_statement"] = statement
-    # The native guard refuses overflow. Usage counts the rendered template;
-    # a character estimate cannot establish which words were consumed.
-    actual = response["usage"]["prompt_tokens"]
-    bounded = min((n for n in (window, payload["options"].get("num_ctx")) if n), default=0)
-    response["usage"]["capacity_input_tokens"] = min(actual, bounded)
-    excess = response["usage"]["total_tokens"] - bounded
-    if bounded and excess > 0:
-        response["usage"]["ollama_context"]["exceeded_by"] = excess
-    return response
+def _build_copy(target, args, requested, leave, *, alternating=None, full=False):
+    window, load = yield from _load_window(target, requested, leave=leave, refresh_locality=full)
+    if alternating and names_go_template(target):
+        raise OllamaRouteUnsettledError("Ollama's template changed before the alternating repair; request not sent")
+    payload, request = _prepare(target, *args, window, alternating=alternating, tools_optional=leave, loaded=load)
+    return payload, request, window, load
 
 
 def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature=None, *,
@@ -893,20 +982,21 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     from ouroboros.llm_attempt import _candidate_before_dispatch, _execute_candidate
     from ouroboros._usage_wait import close_after_model_send
     client = httpx.Client(**_client_options(target, no_proxy, timeout))
+    read, requested = _metadata_reader(client, target), window
+    args = messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream, response_format
+    leave = tools_optional if tools and tool_choice == "auto" else False
     try:
-        requested, leave = window, _leave(tools_optional) and bool(tools) and tool_choice == "auto"  # read now
-        window, previous_load = _drive(_load_window(target, window, leave=leave),
-                                       _metadata_reader(client, target))
-        payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
-                                    temperature, stream, response_format, window, tools_optional=tools_optional)
-        def send():
+        payload, request, window, previous_load = _drive(_build_copy(target, args, requested, leave), read)
+        def send(load):  # ``load``: the Auto load this attempt goes out under (``_native_send``)
             from ouroboros.deadline_utils import accepted_stream_window, arm_stream_watchdog
             from ouroboros.llm_attempt import PhysicalDispatchInterrupted
 
-            if (withheld := "tools_withheld" in (target.get("wire_layout") or {})) and not _leave(tools_optional):
-                raise OllamaRouteUnsettledError("A route changed while waiting; prepared request not sent")
-            sequence = _send_load_sequence(target, requested, window, previous_load)
-            reply = Reply(withheld=withheld)
+            withheld = (target.get("wire_layout") or {}).get("tools_withheld")
+            sequence = _send_load_sequence(target, requested, window, load, leave, withheld)
+            if withheld:
+                with send_cut_scope(None):
+                    _drive(_confirm_catalogue(target, leave, withheld), read)
+            reply = Reply(withheld=bool(withheld))
             try:
                 with reply.stream(ndjson=stream) as feed:
                     with client.stream("POST", _url(target, "/api/chat"), json=payload,
@@ -932,24 +1022,33 @@ def chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choi
                             cancel_timers()
             except (httpx.HTTPStatusError, ProviderStreamError) as error:
                 if getattr(error, "status_code", None) == 400:
-                    _stamp_refusal(error, target, window, previous_load, _read_window(client, target), sequence)
+                    _stamp_refusal(error, target, requested, window, load, _read_window(client, target, window and window != load and sequence is not None), sequence)
                 raise
-            loaded, current = _post_load(target, window, previous_load, _read_window(client, target), sequence)
-            return _completed(reply.assembled, payload, loaded, _load_statement(target, current))
+            loaded, current = settled_load(target, requested, window, load, _read_window(client, target, window and window != load and sequence is not None), sequence)
+            return _completed(reply.assembled, payload, loaded, load_statement(target, current))
 
-        def execute():
-            sender = _native_send(target, send, no_proxy, requested, window, previous_load)
-            return _execute_candidate(request, sender, _candidate_before_dispatch(payload, request))
+        def dispatch():
+            sender = _native_send(target, send, no_proxy, requested, window, previous_load, request)
+            return _execute_candidate(request, sender, _candidate_before_dispatch(payload, request, exposure=ollama_exposure))
+
+        def execute(alternating=None):
+            nonlocal payload, request, window, previous_load
+            try:
+                return dispatch()
+            except _WithheldCatalogueExpired as exc:
+                if not exc.can_rebuild():
+                    raise
+            payload, request, window, previous_load = _drive(
+                _build_copy(target, args, requested, leave, alternating=alternating, full=True), read)
+            return dispatch()
 
         try:
             response = execute()
         except Exception as error:  # a Jinja template from a GGUF may refuse the turn order (``local_role_order``)
             if names_go_template(target) or not role_order_refused(target, payload, error):
                 raise
-            payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
-                                        temperature, stream, response_format, window, alternating=True,
-                                        tools_optional=tools_optional)
-            response = alternating_sent(target, error, execute, payload)
+            payload, request, window, previous_load = _drive(_build_copy(target, args, requested, leave, alternating=True), read)
+            response = alternating_sent(target, error, lambda: execute(True), payload)
     finally:
         try:
             close_after_model_send(client)
@@ -964,19 +1063,22 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
                             tools_optional=False):
     from ouroboros.deadline_utils import physical_dispatch_timeout
     from ouroboros.llm_attempt import _candidate_before_dispatch, _execute_candidate_async
-    from ouroboros._usage_wait import aclose_after_model_send, presend_off_loop
-    client = httpx.AsyncClient(**_client_options(target, no_proxy, timeout))
+    from ouroboros._usage_wait import aclose_after_model_send, presend_gate, presend_off_loop
+    client = httpx.AsyncClient(**_client_options(target, no_proxy, timeout, async_client=True))
+    read, requested = _metadata_reader(client, target), window
+    args = messages, tools, reasoning_effort, max_tokens, tool_choice, temperature, stream, response_format
+    leave = tools_optional if tools and tool_choice == "auto" else False
     try:
-        requested, leave = window, tools_optional and bool(tools) and tool_choice == "auto"  # all it can withhold
-        window, previous_load = await _drive_async(_load_window(target, window, leave=leave),
-                                                   _metadata_reader(client, target))
-        payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
-                                    temperature, stream, response_format, window, tools_optional=tools_optional)
-        async def send():
+        payload, request, window, previous_load = await _drive_async(_build_copy(target, args, requested, leave), read)
+        async def send(load):  # as ``chat_ollama``
             from ouroboros.deadline_utils import next_stream_chunk_async
 
-            sequence = await presend_off_loop(_send_load_sequence, target, requested, window, previous_load)
-            reply = Reply(withheld="tools_withheld" in (target.get("wire_layout") or {}))
+            withheld = (target.get("wire_layout") or {}).get("tools_withheld")
+            with presend_gate(), send_cut_scope(None):
+                sequence = await presend_off_loop(_send_load_sequence, target, requested, window, load, leave, withheld)
+                if withheld:
+                    await _drive_async(_confirm_catalogue(target, leave, withheld), read)
+            reply = Reply(withheld=bool(withheld))
             try:
                 with reply.stream(ndjson=stream) as feed:
                     async with client.stream("POST", _url(target, "/api/chat"), json=payload,
@@ -991,8 +1093,8 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
                                 break
             except (httpx.HTTPStatusError, ProviderStreamError) as error:
                 if getattr(error, "status_code", None) == 400:
-                    loaded = await _read_window_async(client, target)
-                    await presend_off_loop(_stamp_refusal, error, target, window, previous_load, loaded, sequence)
+                    loaded = await _read_window_async(client, target, window and window != load and sequence is not None)
+                    await presend_off_loop(_stamp_refusal, error, target, requested, window, load, loaded, sequence)
                 raise
             except asyncio.CancelledError:
                 # The caller's cancellation can overtake a complete, valid terminal
@@ -1003,29 +1105,41 @@ async def chat_ollama_async(target, messages, tools, reasoning_effort, max_token
                 # A partial byte prefix stays under unknown-outcome custody.
                 if reply.assembled is None:
                     raise
-                return _completed(reply.assembled, payload, None, _load_statement(target, sequence))
+                current = sequence if not window or window == load else None
+                return _completed(reply.assembled, payload, None, load_statement(target, current))
             try:
-                loaded = await _read_window_async(client, target)
-                loaded, current = await presend_off_loop(_post_load, target, window, previous_load, loaded, sequence)
+                loaded = await _read_window_async(client, target, window and window != load and sequence is not None)
+                loaded, current = await presend_off_loop(settled_load, target, requested, window, load, loaded, sequence)
             except asyncio.CancelledError:
                 # model_send_async still propagates its receiver's cancellation;
                 # the joined sender must return the already completed paid answer.
-                loaded, current = None, sequence
-            return _completed(reply.assembled, payload, loaded, _load_statement(target, current))
+                loaded, current = None, sequence if not window or window == load else None
+            return _completed(reply.assembled, payload, loaded, load_statement(target, current))
 
-        def execute():
-            return _execute_candidate_async(request, _native_send(target, send, no_proxy, requested, window, previous_load),
-                                            _candidate_before_dispatch(payload, request))
+        def dispatch():
+            return _execute_candidate_async(request, _native_send(target, send, no_proxy, requested, window, previous_load,
+                                                                  request),
+                                            _candidate_before_dispatch(payload, request, exposure=ollama_exposure))
+
+        async def execute(alternating=None):
+            nonlocal payload, request, window, previous_load
+            try:
+                return await dispatch()
+            except _WithheldCatalogueExpired as exc:
+                if not exc.can_rebuild():
+                    raise
+            payload, request, window, previous_load = await _drive_async(
+                _build_copy(target, args, requested, leave, alternating=alternating, full=True), read)
+            return await dispatch()
 
         try:
             response = await execute()
         except Exception as error:  # as ``chat_ollama``
             if names_go_template(target) or not role_order_refused(target, payload, error):
                 raise
-            payload, request = _prepare(target, messages, tools, reasoning_effort, max_tokens, tool_choice,
-                                        temperature, stream, response_format, window, alternating=True,
-                                        tools_optional=tools_optional)
-            response = await alternating_sent_async(target, error, execute, payload)
+            payload, request, window, previous_load = await _drive_async(
+                _build_copy(target, args, requested, leave, alternating=True), read)
+            response = await alternating_sent_async(target, error, lambda: execute(True), payload)
     finally:
         try:
             await aclose_after_model_send(client)

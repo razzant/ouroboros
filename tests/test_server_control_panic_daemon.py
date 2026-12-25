@@ -148,7 +148,7 @@ def test_panic_requests_the_held_restart_successor_in_its_request_phase(monkeypa
 
 
 @pytest.mark.parametrize("fault", [
-    "executor-import", "request-thread", "bounded-all", "history-reader",
+    "executor-import", "request-thread", "bounded-all", "history-reader", "input-thread",
 ])
 def test_accepted_panic_completes_despite_early_failure(monkeypatch, tmp_path, fault):
     """An accepted Panic keeps termination, independent requests and bounded writes.
@@ -188,6 +188,9 @@ def test_accepted_panic_completes_despite_early_failure(monkeypatch, tmp_path, f
             racing_exits()
         if thread.name == "panic-bounded-write" and (fault == "bounded-all" or
                                                      fault == "bounded-first" and not failed_writes):
+            failed_writes.append(thread.name)
+            fail()
+        if thread.name == "panic-input" and fault == "input-thread":  # every attempt, the exit's again included
             failed_writes.append(thread.name)
             fail()
         return real_start(thread)
@@ -246,13 +249,15 @@ def test_accepted_panic_completes_despite_early_failure(monkeypatch, tmp_path, f
         assert "successor" in calls and "child" in calls
         if fault != "bounded-all":
             assert calls.index("child") < calls.index("controls")
-    assert (tmp_path / "state/panic_stop.flag").exists() == (fault not in {"bounded-first", "bounded-all"})
+    # The input is saved on its own "panic-input" thread, never a bounded write (#5015); without that thread
+    # there is no input, and the stop still completes.
+    assert (tmp_path / "state/panic_stop.flag").exists() == (fault != "input-thread")
     assert ("controls" in calls) == (fault != "bounded-all")
     if fault.startswith("ingress-"):
         assert calls[:2] == ["watcher-parked", "quit-parked"]
     if fault != "bounded-all":
-        assert diagnostics[0]["flag_written"] is (fault != "bounded-first")
-        assert diagnostics[0]["controls_written"] is True
+        assert diagnostics[0]["flag_written"] is (fault != "input-thread")
+        assert diagnostics[0]["controls_written"] is (fault != "bounded-first")
         if fault != "executor-import":
             assert set(diagnostics[0]["requests"]) == {
                 "local-model", "daemon", "commands", "executors", "services", "companions",

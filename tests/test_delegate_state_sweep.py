@@ -58,10 +58,29 @@ def test_terminal_old_rows_swept_live_rows_kept(tmp_path):
 
 
 def test_transactions_referenced_or_active_survive(tmp_path):
+    from ouroboros.delegate_restart_records import pending_name
+
     _write_row(tmp_path, "delegate_recovery", "t-reserved",
                {"status": "reserved", "restart_transaction_id": "tx-live"})
     live_tx = _write_row(tmp_path, "delegate_recovery_transactions", "tx-live",
-                         {"status": "prepared"})
+                         {"status": "prepared", "carried_from": {"transaction_id": "tx-source"},
+                          "received_from": {"transaction_id": "tx-received"},
+                          "carried_owner_restart": "tx-owner"})
+    incoming = _write_row(tmp_path, "delegate_recovery_transactions", "tx-received",
+                          {"pending_handoffs": [pending_name("tx-question", "waiter")],
+                           "carried_from": {"transaction_id": "tx-applied"}})
+    question = _write_row(tmp_path, "delegate_recovery_transactions", "tx-question",
+                          {"status": "normal_exit_acknowledged"})
+    # The received door's own carried queue, spent by its receiver: it still renews the first locator (#5136).
+    applied = _write_row(tmp_path, "delegate_recovery_transactions", "tx-applied",
+                         {"status": "normal_exit_acknowledged", "returns_restored_at": "applied here",
+                          "pending_handoffs": [pending_name("tx-first", "asker")]})
+    first = _write_row(tmp_path, "delegate_recovery_transactions", "tx-first", {"status": "normal_exit_acknowledged"})
+    source = _write_row(tmp_path, "delegate_recovery_transactions", "tx-source",
+                        {"status": "normal_exit_acknowledged", "carried_from": {"transaction_id": "tx-spent"}})
+    spent = _write_row(tmp_path, "delegate_recovery_transactions", "tx-spent",
+                       {"status": "normal_exit_acknowledged", "returns_restored_at": "already applied"})
+    owner = _write_row(tmp_path, "delegate_recovery_transactions", "tx-owner", {"status": "prepared"})
     orphan_tx = _write_row(tmp_path, "delegate_recovery_transactions", "tx-orphan",
                            {"status": "normal_exit_acknowledged"})
     active = _write_row(tmp_path, "delegate_recovery_transactions", "active",
@@ -69,7 +88,7 @@ def test_transactions_referenced_or_active_survive(tmp_path):
 
     report = sweep_settled_delegate_state(tmp_path)
 
-    assert live_tx.exists() and active.exists()
+    assert all(path.exists() for path in (live_tx, active, source, owner, spent, incoming, question, applied, first))
     assert not orphan_tx.exists()
     assert report["removed"] == ["delegate_recovery_transactions/tx-orphan.json"]
 
@@ -85,6 +104,28 @@ def test_unreadable_recovery_row_keeps_itself_and_all_transactions(tmp_path):
 
     assert broken.exists() and orphan_tx.exists()
     assert report["errors"] and report["skipped"] == "transactions_kept_unreadable_recovery_row"
+
+
+def test_spent_selection_keeps_its_locators_but_no_longer_needs_the_queue_it_carried(tmp_path):
+    from ouroboros.delegate_restart_records import identity, pending_name
+
+    family = "delegate_recovery_transactions"
+    origin = {"transaction_id": "origin", "supervisor_pid": 1, "prepared_at": "1",
+              "status": "return_bound", "exit_code": 42, "task_ids": ["asker"]}
+    intermediate = {"transaction_id": "carried", "supervisor_pid": 2, "prepared_at": "2",
+                    "status": "return_bound", "exit_code": 42, "carried_from": identity(origin)}
+    receipt = {"transaction_id": "applied", "supervisor_pid": 3, "prepared_at": "3",
+               "status": "normal_exit_acknowledged", "exit_code": 42, "returns_restored_at": "applied",
+               "carried_from": identity(intermediate), "pending_handoffs": [pending_name("origin", "asker")]}
+    initial = _write_row(tmp_path, family, "origin", origin)
+    linked = _write_row(tmp_path, family, "carried", intermediate)
+    applied = _write_row(tmp_path, family, "applied", receipt)
+    _write_row(tmp_path, family, "active", identity(receipt))
+
+    report = sweep_settled_delegate_state(tmp_path)
+
+    assert initial.exists() and applied.exists() and not linked.exists()
+    assert report["removed"] == [f"{family}/carried.json"] and not report["skipped"]
 
 
 def test_supervision_swept_only_for_settled_old_tasks(tmp_path):

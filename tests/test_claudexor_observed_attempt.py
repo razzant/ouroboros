@@ -47,7 +47,45 @@ def test_final_attempt_keeps_observed_values_together(tmp_path, harness, request
 
     assert final_attempt_facts(detail, "run-fixture") == {
         "attempt_id": "a02", "harness_id": harness, "model": observed, "profile_id": "final-profile",
+        "requested_model": requested,
     }
+
+
+def _processing(submitted_native):
+    return {"requested": None, "submitted": None, "submittedNative": submitted_native, "observed": "unknown",
+            "observedNative": [], "reason": None, "source": "native_session"}
+
+
+@pytest.mark.parametrize("harness,submitted_native,member", [
+    ("agy", "gemini-4-neon-high", "gemini-4-neon-high"),   # its `--model` argument: the family member sent
+    ("cursor", "grok-4.7-xhigh", "grok-4.7-xhigh"),
+    ("claude", "fast", ""),                                # a processing mode, never a model
+    ("codex", "priority", ""),
+    ("codex", "default", ""),
+    ("agy", "family/gemini-4-neon", ""),                   # a selector is no submitted member
+    ("cursor", " grok-4.7-xhigh", ""),                     # nor is a padded value
+    ("agy", None, ""),                                     # absent stays unknown
+])
+def test_only_an_agy_or_cursor_model_argument_is_read_as_the_submitted_member(tmp_path, harness,
+                                                                                submitted_native, member):
+    detail = _write_telemetry(tmp_path, [
+        {"attempt_id": "a02", "harness_id": harness, "observed_model": "observed", "profile_id": "p",
+         "requested_model": "requested-echo", "processing": _processing(submitted_native)},
+    ])
+    facts = final_attempt_facts(detail, "run-fixture")
+    assert facts.get("submitted_model", "") == member
+    assert facts["model"] == "observed", "the observation stays its own fact"
+    assert facts["requested_model"] == "requested-echo", "what this attempt asked for is its own fact"
+
+
+@pytest.mark.parametrize("requested", [None, "", 12, {"model": "x"}])
+def test_final_attempt_without_a_string_request_records_none(tmp_path, requested):
+    detail = _write_telemetry(tmp_path, [
+        {"attempt_id": "a02", "harness_id": "cursor", "observed_model": "observed", "profile_id": "p",
+         "requested_model": requested, "processing": _processing("grok-4.7-high")},
+    ])
+    facts = final_attempt_facts(detail, "run-fixture")
+    assert "requested_model" not in facts and facts["model"] == "observed"
 
 
 @pytest.mark.parametrize("missing", [None, 12, {"model": "value"}])
@@ -61,6 +99,7 @@ def test_final_attempt_missing_facts_never_borrow_from_earlier_attempt(tmp_path,
 
     assert final_attempt_facts(detail, "run-fixture") == {
         "attempt_id": "a02", "harness_id": "", "model": "", "profile_id": "",
+        "requested_model": "request-echo",  # the final attempt's own request, never an earlier one's
     }
 
 

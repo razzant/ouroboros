@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import test, { mock } from 'node:test';
 import { NodeStub, fixture, frameBubble, turn } from './chat_decision_fixture.js';
 import { fixture as mediaFixture, NodeStub as MediaNode } from './helpers/media_dom.js';
-import { ElementStub, installDom, restoreDom } from './chat_dom_fixture.js';
+import { ElementStub, installDom, restoreDom, PREVIEW_SCOPE } from './chat_dom_fixture.js';
 import { createChatInstance } from '../modules/chat.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
+import { nextRevisionOrder } from '../modules/chat_timeline_order.js';
 import { createMainWaiting } from '../modules/main_waiting.js';
 import { decorateProjectRow } from '../modules/project_answer.js';
 import { syncQuestionMaterials } from '../modules/result_files.js';
@@ -149,7 +150,7 @@ test('the census never mounts a copy: the feed places copies, and the census con
         assert.equal(draft.disabled, true);
         assert.equal(fx.cards()[1].querySelector('.chat-quiz-close').disabled, true, 'an unknown copy keeps its × inert');
         assert.equal(draft.value, 'Keep this unfinished answer');
-        fx.decision.syncCurrentQuestions(rows, true);
+        fx.decision.syncCurrentQuestions(rows, true, Date.now());
         assert.equal(fx.cards()[0].querySelector('.chat-quiz-comment'), draft);
         assert.equal(draft.disabled, false);
         assert.equal(fx.cards()[1].querySelector('.chat-quiz-close').disabled, false, 'the canonical confirmation restores the ×');
@@ -520,7 +521,8 @@ test('a complete read that lands while disconnected restores nothing; only the c
     } finally { main.destroy(); restoreDom(env.prior); }
 });
 
-test('a Main question regains its form only after the reopen: no offline pointer or read crossing the close restores it', async t => {
+test('a Main question regains its form after reopening even while the same index gap repeats', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const original = ElementStub.prototype.querySelector;
     ElementStub.prototype.querySelector = function(selector) {
         return original.call(this, selector) || this.children.map(child => child.querySelector(selector)).find(Boolean) || null;
@@ -536,12 +538,20 @@ test('a Main question regains its form only after the reopen: no offline pointer
         question_rooms: Object.fromEntries([asked, newer].map(row => [row.quiz_id, { state: 'known', chat_id: 12, project_id: 'build' }])),
         owner_quiz: Object.fromEntries(
         [asked, newer].map(row => [row.quiz_id, { ...row, state: 'open', asked_at: row.ts }])) };
-    const reads = [];
+    const reads = [], answers = [];
     let started = 0;
-    const env = installDom(url => String(url) === '/api/tasks/question-task'
-        ? new Promise(resolve => { started += 1; reads.push(() => resolve({ ok: true, json: async () => detail })); })
-        : Promise.resolve({ ok: true, json: async () => (String(url).startsWith('/api/chat/history')
-            ? { messages: [], window: { complete: true } } : {}) }));
+    const env = installDom((url, init) => {
+        if (String(url) === '/api/tasks/question-task') {
+            return new Promise(resolve => { started += 1; reads.push(() => resolve({ ok: true, json: async () => detail })); });
+        }
+        if (String(url) === '/api/decisions' && init?.method === 'POST') {
+            answers.push(JSON.parse(init.body));
+            // A definite refusal keeps the question and draft available for the final census check.
+            return Promise.resolve({ ok: false, status: 422 });
+        }
+        return Promise.resolve({ ok: true, json: async () => (String(url).startsWith('/api/chat/history')
+            ? { profile_scope: PREVIEW_SCOPE, messages: [], window: { complete: true } } : {}) });
+    });
     const handlers = new Map();
     let generation = 0;
     const instance = createChatInstance({
@@ -559,62 +569,81 @@ test('a Main question regains its form only after the reopen: no offline pointer
         while (reads.length && count-- > 0) reads.shift()();
         for (let i = 0; i < 8; i += 1) await turn();
     };
-    // A real waiting Project question: the census names it and its activity carries the pointer (gateway/state.py).
-    const census = (patch = {}) => instance.hydrateStateSnapshot({ current_questions: [asked], current_questions_complete: true,
-        main_attention: [], main_attention_complete: true, active_chat_activities_complete: true,
-        active_chat_activities: [{ activity_id: 'question-task', chat_id: 12, project_id: 'build',
-            required_question: { ...asked, owner_wait_state: 'waiting' } }], ...patch }, Infinity);
+    const census = (patch = {}) => {
+        t.mock.timers.tick(1);  // Run without real sleeps, including on the older wall-clock consumer.
+        instance.hydrateStateSnapshot({ current_questions: [asked], current_questions_complete: true,
+            main_attention: [], main_attention_complete: true, active_chat_activities_complete: true,
+            active_chat_activities: [{ activity_id: 'question-task', chat_id: 12, project_id: 'build',
+                required_question: { ...asked, owner_wait_state: 'waiting' } }], ...patch }, Date.now(), nextRevisionOrder());
+    };
+    // Activity still knows the waiting question; the separate question index cannot confirm it.
+    const gap = () => census({ current_questions: [], current_questions_complete: false,
+        current_questions_gaps: [{ reason: 'question_index_unavailable' }] });
     const card = id => find(env.mount, node => node.classList?.contains('chat-quiz-card') && node.dataset.quizId === id);
     const comment = () => card('cached').querySelector('.chat-quiz-comment');
-    const timeline = [];
-    const view = stage => timeline.push({ stage, state: card('cached').dataset.state, comment: !comment().disabled, reads: started });
+    const option = () => card('cached').querySelector('.chat-quiz-option');
+    const view = (stage, state, reads) => {
+        const open = state === 'open';
+        assert.deepEqual([card('cached').dataset.state, !comment().disabled, !option().disabled, started],
+            [state, open, open, reads], stage);
+    };
     try {
         census();
         await land();
         assert.ok(document.byId.get('chat-messages').contains(card('cached')), 'the copy takes its place in the feed');
-        comment().value = 'Draft kept across the drop';
-        view('census');
+        const draft = 'Draft kept across the drop';
+        comment().value = draft;
+        view('census', 'open', 0);
         emit('close');
-        view('closed');
+        view('closed', 'unknown', 0);
         census();  // HTTP still answers while the socket is down, and its pointer's read too
         await land();
-        view('offline body');
+        view('offline body', 'unknown', 0);
+        option().click();
         emit('open', { previouslyConnected: true });
-        view('reopened, census held');
-        census();
-        view('fresh census');
-        // An incomplete census leaves the copy to its own canonical read, still in flight at the next close.
-        census({ current_questions: [], current_questions_complete: false });
-        await turn();  // its request leaves before the close
-        view('read in flight');
+        view('reopened, census held', 'unknown', 0);
+        census({ active_chat_activities: [] });  // The index can restore the card on its own.
+        await turn();
+        view('fresh named census', 'open', 0);
         emit('close');
         emit('open', { previouslyConnected: true });
-        // Connected again, the copy's next pointer reads anew while the older read is still out.
-        census({ current_questions: [], current_questions_complete: false });
+        gap();
+        await turn();  // its request leaves before the close
+        view('first gap, read in flight', 'unknown', 1);
+        emit('close');
+        emit('open', { previouslyConnected: true });
+        gap();  // Its Activity detail goes on the wire after this epoch's first gap.
         await land(1);
-        view('read begun before the close lands after the reopen');
-        census({ current_questions: [], current_questions_complete: false });
+        view('read begun before the close lands after the reopen', 'unknown', 2);
+        gap();
         await turn();
-        view('a further pointer while the newer read is out');
+        gap();
+        await turn();
+        view('repeats while the post-gap read is out', 'unknown', 2);
+        option().click();
+        await turn();
+        assert.deepEqual(answers, [], 'offline and still-withheld presses send nothing');
         await land();
-        view('the read begun after the reopen gives the form back');
+        view('the exact post-gap read restores the form before the index recovers', 'open', 2);
+        assert.deepEqual(answers, [], 'revalidation alone never sends an answer');
+        option().click();
+        await turn();
+        assert.deepEqual(answers.map(({ decision_id, option_index, comment }) => [decision_id, option_index, comment]),
+            [['quiz:question-task:cached', 0, draft]], 'a deliberate press sends the exact answer and retained draft');
+        assert.ok(answers[0].request_id);
+        assert.equal(comment().value, draft, 'the definite 422 keeps the draft');
+        view('after the refused press', 'open', 2);
         // A pointer arriving on the reopened socket is a live delivery: nothing was forgotten, so its
         // form needs no canonical read.
         emit('chat', { ...newer, type: 'chat', chat_id: 1, role: 'system', system_type: 'project_question_pointer' });
         await land();
         const live = card('newer').dataset.state;
-        census();
-        view('fresh census again');
-        const on = { state: 'open', comment: true }, off = { state: 'unknown', comment: false };
-        assert.deepEqual(timeline, [{ stage: 'census', ...on, reads: 0 }, { stage: 'closed', ...off, reads: 0 },
-            { stage: 'offline body', ...off, reads: 0 }, { stage: 'reopened, census held', ...off, reads: 0 },
-            { stage: 'fresh census', ...on, reads: 0 }, { stage: 'read in flight', ...off, reads: 1 },
-            { stage: 'read begun before the close lands after the reopen', ...off, reads: 2 },
-            { stage: 'a further pointer while the newer read is out', ...off, reads: 2 },
-            { stage: 'the read begun after the reopen gives the form back', ...on, reads: 2 },
-            { stage: 'fresh census again', ...on, reads: 2 }]);
+        census({ current_questions: [asked, newer] });
+        await turn();
+        view('fresh census again', 'open', 2);
         assert.equal(live, 'open', 'a live pointer on the reopened socket mounts its own form');
-        assert.equal(comment().value, 'Draft kept across the drop');
+        assert.equal(comment().value, draft);
+        assert.equal(answers.length, 1);
     } finally { instance.destroy(); restoreDom(env.prior); }
 });
 

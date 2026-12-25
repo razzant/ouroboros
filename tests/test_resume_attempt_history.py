@@ -313,6 +313,8 @@ def test_a_later_money_stop_in_the_same_words_takes_no_refusal_of_the_one_before
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     money = {"left": 0.0}
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: money["left"])
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                        lambda works, **_k: dict.fromkeys(works, True))
     row = {"id": "m1", "type": "task", "chat_id": 7, "root_task_id": "m1", "_attempt": 1, "admitted_dispatch": "none"}
     workers.PENDING.append(row)
     write_task_result(tmp_path, "m1", STATUS_SCHEDULED, root_task_id="m1", chat_id=7)
@@ -331,7 +333,7 @@ def test_a_later_money_stop_in_the_same_words_takes_no_refusal_of_the_one_before
     with monkeypatch.context() as patched:
         patched.setattr(usage_accounting, "usage_breakdown", unreadable)
         status, refusal = _http(api_task_resume, "m1")
-    assert status == 409 and refusal["error"] == "accounting_unavailable", refusal
+    assert status == 503 and refusal["resume_refused"] is True and refusal["error"] == "accounting_unavailable", refusal
     refused = _stored(tmp_path, "m1")
     assert refused["control"]["paused_at"] == first["paused_at"]
     assert _work(tmp_path, "m1")["last_resume"]["error"] == "accounting_unavailable", "the same stop says it"
@@ -359,6 +361,7 @@ def test_an_exact_pause_keeps_its_own_refusal_by_its_pause_id(tmp_path, monkeypa
 
     _queue, state, _workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
     _task, row = _parked(tmp_path, monkeypatch, task_id="exact-1")
     status, refusal = _http(api_task_resume, "exact-1")
     assert status == 409 and refusal["error"] == "budget_still_exhausted", refusal
@@ -505,9 +508,17 @@ def test_a_childs_refused_selection_names_who_selected_it_and_the_owners_selecti
     held = work["members"]["states"]["m1-f2"]
     assert held["activity"] == "paused" and held["last_resume"]["error"] == "root_resume_grant_missing"
     assert held["last_resume"]["by"] == {"actor": "ouroboros"}
+    assert "Use Resume on the main task first." in held["last_resume"]["text"]
     status, selected = _http(api_task_resume, "m1-f2")
     assert status == 200 and selected["ok"] is True, selected
     assert _stored(tmp_path, "m1-f2")["ok"] is True and _stored(tmp_path, "m1-f2")["by"] == {"actor": "owner"}
+
+
+def test_missing_root_grant_points_to_the_helper_card_when_available():
+    from ouroboros.work_stop import resume_outcome
+
+    direct = resume_outcome({"ok": False, "error": "root_resume_grant_missing", "action": "resume_child_directly"})
+    assert "Use Resume on the helper's card if it is available." in direct["message"]
 
 
 def _held_row(task_id, pause_cause, **extra):

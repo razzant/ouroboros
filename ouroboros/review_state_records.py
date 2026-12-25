@@ -81,6 +81,15 @@ _REVIEW_ATTEMPT_TTL_SEC = 1800
 _REVIEW_ATTEMPT_GRACE_SEC = 120
 
 
+_PREPAID_UNSENT = "review_owner_ended_before_paid_start"
+
+
+def _prepaid_credit_token(row: Dict[str, Any]) -> str:
+    """The invocation named by this exact pre-payment checkpoint, not any later start token."""
+    token = str(row.get("pending_invocation_id") or "")
+    return token if token == row.get("prepaid_credit_checkpoint") else ""
+
+
 def _filter_repo_scope(records: List[Any], repo_key: str | None) -> List[Any]:
     if repo_key is None:
         return list(records)
@@ -211,20 +220,21 @@ class CommitAttemptRecord:
     # free text) were compacted because the preserved accounting row fell
     # outside the newest-50 ledger window (see _strip_attempt_heavy_payload).
     raw_stripped: bool = False
+    compacted_non_send_sha256: str = ""
     # Optional canonical author-finish stance for an advisory commit. Raw
     # reviewer evidence remains in the same attempt row beside this record.
     author_disposition: Dict[str, Any] = field(default_factory=dict)
     # Review ledger record this attempt's authoritative wave was written to
     # (``state/review_ledger/<record_id>.json``); "" on rows older than the ledger.
     review_record_id: str = ""
+    # A terminal handback spent this wave's right to restore its carried index, even if cleanup failed.
+    staging_handback_consumed: bool = False
     # Exact preparation inputs (known prior record ids and a retained rebuttal).
     review_input: Dict[str, Any] = field(default_factory=dict)
-    # Canonical reviewer selectors used to recover an adviser-only round after
-    # its roster entries disappear.  This is deliberately separate from
-    # ``review_input``: that mapping is the paid dispute-history binding and
-    # selector metadata must never make an otherwise missing binding look
-    # present.
+    # Kept for history, never proof of roles or effort.
     adviser_selectors: List[str] = field(default_factory=list)
+    # Original change/preflight request and reuse key, separate from admitted seats and dispute history.
+    review_selection: Dict[str, Any] = field(default_factory=dict)
     # The FAIL or no verdict the gate let this attempt go on past (``review_overrides``): what a later continuation
     # of it, in any process, went on over when no review record says more. "" when its review met none.
     review_override_reason: str = ""
@@ -278,17 +288,27 @@ def _normalize_findings(items: List[Any]) -> List[Dict[str, Any]]:
 
 
 def _continued_rows(existing: Any, incoming: Any) -> List[Any]:
-    """The incoming roster, except per slot: a row an explicit continuation reopened keeps its successor against a
-    stale snapshot naming no operation or one it superseded (``review_continuation``), and a settled row keeps its
-    outcome against a late pending snapshot of its operation (``review_state_custody.settled_row_outlives``)."""
+    """Accept the incoming roster without regressing a continued, settled or checkpointed operation."""
     rows = {str(row.get("slot_id") or ""): row for row in existing or [] if isinstance(row, dict)}
 
     def current(row: Any) -> Any:
         old = rows.get(str(row.get("slot_id") or "")) if isinstance(row, dict) else None
         if old is None:
             return row
-        reopened = old.get("superseded_operation_ids") and str(row.get("operation_id") or "") in {"", *old["superseded_operation_ids"]}
-        return old if reopened or _rs().settled_row_outlives(old, row) else row
+        operation = str(row.get("operation_id") or "")
+        if (superseded := old.get("superseded_operation_ids")) and operation in {"", *superseded}:
+            return old  # a continuation keeps its successor over a stale snapshot
+        if _rs().settled_row_outlives(old, row):
+            return old
+        if (operation and operation == old.get("operation_id") and (token := _prepaid_credit_token(old))
+                and (row.get("operation_state") == "pending_dispatch" or _rs()._review_roster_row_is_pending(row))):
+            from ouroboros.review_dispatch import recorded_invocation_tokens
+
+            if recorded_invocation_tokens(row) <= {token}:
+                state = row.get("operation_state") or old.get("operation_state")
+                return {**row, "pending_invocation_id": token, "prepaid_credit_checkpoint": token,
+                        "late_result_pending": True, "operation_state": "in_flight" if state == "pending_dispatch" else state}
+        return row
     return [current(row) for row in incoming or existing or []]
 
 
@@ -323,15 +343,19 @@ def _merge_attempt(existing: CommitAttemptRecord, incoming: CommitAttemptRecord)
             or getattr(existing, "adviser_selectors", None)
             or []
         ),
+        review_selection=existing.review_selection or incoming.review_selection,
         # Once an attempt physically dispatched a paid triad/scope wave the fact is
         # durable: a later terminal update on the same row must never launder it.
         paid=bool(getattr(incoming, "paid", False) or getattr(existing, "paid", False)),
+        staging_handback_consumed=incoming.staging_handback_consumed or existing.staging_handback_consumed,
         review_budget_repo_key=existing.review_budget_repo_key or incoming.review_budget_repo_key,
         review_owner_pid=int(
             getattr(incoming, "review_owner_pid", 0)
             or getattr(existing, "review_owner_pid", 0)
             or 0
         ),
+        compacted_non_send_sha256=(existing.compacted_non_send_sha256 if existing.raw_stripped
+                                   else incoming.compacted_non_send_sha256),
         # The compaction mark is sticky too — an unlikely late merge onto an
         # over-window row must not present a stripped row as a full one.
         raw_stripped=bool(

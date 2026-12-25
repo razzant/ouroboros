@@ -9,10 +9,10 @@ uses, never from the mutable skill folder; the loader's descriptor carries it
 from its handler's own registry read (``bound_declaration``), and the call's
 result keeps it (``retained_declaration``), so a later publication never
 redescribes a bound or executed call. An MCP tool is a declared read
-when the configured server's catalog marks it ``readOnlyHint: true``;
-otherwise it is ``write`` with ``declared=False``. Two widenings follow and
-are disclosed: a server that lies about a write runs it unchecked, and
-Advises may call such tools. A mixed tool (one tool that reads or writes
+when the configured server's catalog marks it ``readOnlyHint: true`` (a server
+annotation the host trusts, not a review); otherwise it is ``write`` with
+``declared=False``. Two widenings follow and are disclosed: a server that lies
+about a write runs it unchecked, and Advises may call such tools. A mixed tool (one tool that reads or writes
 depending on its arguments) is ``write``, unless its row declares which of its
 calls deliver words: ``sends: {when: {<selector>: <value or values>}, target,
 conversation, thread}`` makes a call whose selected arguments all hold a listed
@@ -114,7 +114,8 @@ _MCP_LOCK = threading.Lock()
 
 
 def record_mcp_annotations(server_id: str, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Replace one server's discovery hints; ``readOnlyHint: true`` makes its tool a declared read.
+    """Replace one server's discovery hints; ``readOnlyHint: true`` makes its tool a declared read
+    (the server's own annotation, trusted as configured). ``destructiveHint`` describes writes only.
 
     One small entry per tool, replaced on catalog adoption; process exit removes
     the cache. Only the four protocol booleans are retained. The adopter ignores
@@ -157,6 +158,11 @@ def bound_declaration(ext_tool: Any) -> Mapping[str, Any] | None:
             and isinstance(facts.get("tool"), Mapping)):
         return facts
     return None
+
+
+def bound_tool_installation(ext_tool: Any) -> str:
+    """The installation the host read with this descriptor, if proven at publication."""
+    return str((bound_declaration(ext_tool) or {}).get("installation") or "")
 
 
 # A dispatched call's declaration rides in its result facts (``result_meta``, so its trace row) under this key.
@@ -325,8 +331,11 @@ def effect_of(name: str, *, ext_tool: Any = None, is_mcp: bool = False, ctx: Any
     if is_mcp or name.startswith("mcp_"):
         with _MCP_LOCK:
             hints = next((dict(rows[name]) for rows in _MCP_ANNOTATIONS.values() if name in rows), {})
-        read = hints.get("readOnlyHint") is True
-        return ToolEffect(effect=EFFECT_READ if read else EFFECT_WRITE, declared=read, source="mcp", annotations=hints)
+        # MCP 2025-11-25 ToolAnnotations: readOnlyHint=true declares a read; destructiveHint is
+        # meaningful only when readOnlyHint is false, so a contradictory pair never makes a read a check.
+        if hints.get("readOnlyHint") is True:
+            return ToolEffect(effect=EFFECT_READ, source="mcp", declared=True, annotations=hints)
+        return ToolEffect(effect=EFFECT_WRITE, source="mcp", annotations=hints)
     if ext_tool is None and not parse_extension_surface_name(name):
         return BUILTIN
     row, plugin_api = _published_declaration(name, ext_tool)
@@ -385,6 +394,29 @@ def thread_pairs(conversations: list[str], threads: list[str], *, same_argument:
     return [(value, thread) for value in conversations for thread in (threads or [""])], ""
 
 
+def declared_recipients(targets: Mapping[str, list[str]], conversation: str, thread: str, *,
+                        covered: Any = ()) -> tuple[list[tuple[str, str, str]], str]:
+    """Each recipient one call's declared targets (``target_values``) name, as ``(value, account, thread)``, and why
+    they cannot be told apart (``""`` when they can). A recipient holds only the parts its call names: the one declared
+    ``account_id`` (several name no single sender) and, for a conversation (the ``conversation`` argument's ids, else
+    every target's), its own thread (``thread_pairs``). Only such a pair is covered by a route places answer for
+    (``covered``: its conversation, thread and account), in the recipient's account or, if its call names none, the
+    place's; never its neighbours. Another target beside a declared conversation is an audience without a thread,
+    which an equal conversation id never covers. An account or thread id is no recipient."""
+    accounts = targets.get("account_id", [])
+    audience = [value for key, values in targets.items()
+                if key not in {"account_id", "thread_id", conversation, thread} for value in values]
+    pairs, problem = thread_pairs(targets.get(conversation, []) if conversation else audience,
+                                  targets.get(thread, []) if thread else [],
+                                  same_argument=bool(thread) and thread == conversation)
+    if len(accounts) > 1:
+        problem = problem or f"{len(accounts)} accounts name no single sender for each recipient; name one per call"
+    account = accounts[0] if len(accounts) == 1 else ""
+    named = [(value, account, paired) for value, paired in pairs
+             if not any((value, paired) == route[:2] and account in ("", route[2]) for route in covered)]
+    return list(dict.fromkeys(named + [(value, account, "") for value in audience if conversation])), problem
+
+
 def _lookup(args: Any, selector: str) -> tuple[Any, str]:
     """A group argument by its (possibly dotted) selector: an absent or null step is absence; a supplied step of
     another shape is a problem, so a path that cannot be read never reads as missing."""
@@ -421,17 +453,26 @@ def _one_value(args: Mapping[str, Any], selector: str) -> tuple[str, str]:
     return "", f"{selector!r} holds a {type(raw).__name__}; it names one string id per call"
 
 
+def unread_targets(effect: ToolEffect, args: Any) -> str:
+    """Why a supplied declared target, conversation or thread cannot be read whole (``_address_values``: a string or
+    integer, or a flat list of them), ``""`` when every member can; ``target_values`` drops such a member silently."""
+    source = args if isinstance(args, Mapping) else {}
+    for name in dict.fromkeys((*effect.targets, effect.conversation, effect.thread)):
+        if name and (problem := _address_values(source, name)[1]):
+            return problem
+    return ""
+
+
 def touched_addresses(effect: ToolEffect, args: Any) -> tuple[tuple[TouchAddress, ...], str]:
     """The exact addresses this call reaches through its declared groups, and why they cannot be read (``""``
     when they can). Each conversation id takes the group's one account (default: the call's ``account_id``) and
     its thread: the same argument pairs each id with itself, another argument names one thread for all. Beside
-    groups a supplied declared target, conversation or thread is read as strictly (a row without groups keeps its
-    reading). A call whose addresses cannot be read is refused whole, never partly attributed
+    groups a supplied declared target, conversation or thread is read as strictly (``unread_targets``; a row without
+    groups keeps its reading). A call whose addresses cannot be read is refused whole, never partly attributed
     (``place_guard.dispatch_refusal``)."""
     source = args if isinstance(args, Mapping) else {}
-    for name in dict.fromkeys((*effect.targets, effect.conversation, effect.thread) if effect.touches else ()):
-        if name and (problem := _address_values(source, name)[1]):
-            return (), problem
+    if effect.touches and (problem := unread_targets(effect, source)):
+        return (), problem
     found: list[TouchAddress] = []
     for group in effect.touches:
         conversations, problem = _address_values(source, group.conversation)

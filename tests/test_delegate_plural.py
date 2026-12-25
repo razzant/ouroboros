@@ -319,6 +319,13 @@ def test_initial_receipt_observes_nothing_without_a_root_and_names_a_corrupt_mar
         assert claim_initial_invocation(tmp_path, ctx.task_id, request) == {}
     receipt = initial_receipt(ctx, {})
     assert receipt["invocation_id"] == "inv-initial" and receipt["physical_start"] == "not_repeated"
+    assert "service_gap" not in receipt
+    assert delegate_custody.record_start_requested(
+        tmp_path, run_id="", task_id=ctx.task_id, idempotency_key="inv-initial", max_seconds=60,
+        request={"prompt": "canonical"}, route="codex", service_gap="scratch_unavailable", **request)
+    receipt = initial_receipt(ctx, {})  # requested, bound to no run: the gap is said already
+    assert (receipt["invocation_state"], receipt["retry_of"], receipt["service_gap"]) == (
+        "pending", "inv-initial", "scratch_unavailable"), receipt
     (tmp_path / "state" / "delegate_bootstrap" / "bootstrap-task.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError):
         initial_receipt(ctx, {})

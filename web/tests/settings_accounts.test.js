@@ -4,13 +4,15 @@
 // What must never happen by itself is proved in both directions: showing the list reads no status, starts no daemon
 // and calls no provider, while a provider's page observes accounts/quota independently of full discovery and wake.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { claudexorStatus } from '../modules/claudexor_status_store.js';
+import { LOCATION_REFUSAL_SENTENCE, claudexorStatus } from '../modules/claudexor_status_store.js';
 import { accountGroups, destroyHarnessAccounts, familyAction, harnessFamilyMarkup } from '../modules/harness_accounts.js';
-import { otherKeyRows, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
+import { otherKeyRows, providerLead, providerPending, providerRowFacts, quotaBars, quotaLeft } from '../modules/settings_accounts.js';
 import { editorLine, keyHeads, keyPath, keyTitle, parseKeyPath, referencesLine, setKeyEnabled } from '../modules/settings_connections.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
+import { isQwenCloudUrl, qwenCloudDraftProblem } from '../modules/qwencloud_preset.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from '../modules/settings_provider_cards.js';
 import { HAND_WRITTEN, ROWS, rowById } from '../modules/settings_rows.js';
@@ -32,6 +34,7 @@ NodeStub.prototype.insertAdjacentHTML ??= function insertAdjacentHTML(_where, ht
 const settle = async (rounds = 14) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const MASK = 'sk-…mask';
+const editRevision = (kind, version = 1) => `${kind}#${String(version).padStart(24, '0')}`;
 const LABELS = { openrouter: 'OpenRouter', openai: 'OpenAI', anthropic: 'Anthropic', deepseek: 'DeepSeek', zai: 'Z.ai (GLM)', minimax: 'MiniMax',
     cloudru: 'Cloud.ru Foundation Models', gigachat: 'GigaChat', 'openai-compatible': 'OpenAI-compatible endpoint' };
 const STARTS = ['/api/claudexor/status', '/api/claudexor/wake', '/api/claudexor/maintenance/harnesses', '/api/providers/test',
@@ -63,7 +66,7 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const state = {
-        calls: [], status, wakes: 0, revision: 1, askedTests: [], refuse: null, env,
+        calls: [], status, wakes: 0, revision: 1, bindingVersion: 1, askedTests: [], refuse: null, env,
         values: { OPENROUTER_API_KEY: 'sk-or-real', OPENAI_API_KEY: '', ANTHROPIC_API_KEY: '', OPENAI_BASE_URL: '', GITHUB_TOKEN: 'ghp_real',
             GITHUB_REPO: 'studio/home', TEAM_HOOK: 'https://hook', OUROBOROS_MODEL: 'openrouter::z-ai/glm-5.3',
             OUROBOROS_CONNECTIONS: [{ kind: 'openrouter', name: 'research-credits', label: 'Research credits', api_key: 'sk-or-second' }], ...values },
@@ -75,10 +78,12 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
         const connections = Object.keys(LABELS).flatMap((kind) => {
             const off = rows.some((row) => row.kind === kind && row.name === 'default' && row.enabled === false);
             const configured = Boolean(now[{ openrouter: 'OPENROUTER_API_KEY', openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY' }[kind]]);
-            return [{ kind, name: '', builtin: true, enabled: !off, configured, source: configured ? 'settings' : 'none', id: kind, display: LABELS[kind] },
+            return [{ kind, name: '', builtin: true, enabled: !off, configured, source: configured ? 'settings' : 'none',
+                id: kind, display: LABELS[kind], edit_revision: editRevision(kind, state.bindingVersion + (off ? 1000 : 0)) },
                 ...rows.filter((row) => row.kind === kind && row.name !== 'default').map((row) => ({ kind, name: row.name, label: row.label || '', builtin: false,
                     enabled: row.enabled !== false, configured: Boolean(row.api_key), source: 'settings', id: `${kind}@${row.name}`,
                     display: `${LABELS[kind]} · ${row.label || row.name}`,
+                    edit_revision: editRevision(`${kind}@${row.name}`, state.bindingVersion + (row.enabled === false ? 1000 : 0)),
                     // The server's own reading of a private compatible key: its consent stands for the address it has.
                     ...(state.unidentified ? { unidentified: { ...state.unidentified, admission: row.continue_unconfirmed && row.continue_unconfirmed === row.base_url ? 'consent' : '' } } : {}) }))];
         });
@@ -98,7 +103,8 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
         if (path === '/api/settings') {
             if (state.refuse) { const refusal = state.refuse; state.refuse = null; return response(...refusal); }
             const { if_unchanged: wanted, ...changed } = body;
-            if (wanted?.OUROBOROS_CONNECTIONS && wanted.OUROBOROS_CONNECTIONS !== `list-${state.revision}`) {
+            if ((wanted?.OUROBOROS_CONNECTIONS && wanted.OUROBOROS_CONNECTIONS !== `list-${state.revision}`)
+                    || (wanted?.connection_edit && !state.document()._meta.connections.some((row) => row.edit_revision === wanted.connection_edit))) {
                 return response({ saved: false, code: 'settings_changed_elsewhere', error: 'Changed on another device. Reload the current value before saving.' }, 409);
             }
             const changes = {};
@@ -115,7 +121,11 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
                 }
             }
             // The rows that still name a key which cannot send ride on the answer, as the gateway sends them.
-            return response({ status: 'saved', saved: true, changes, ...(state.references ? { connection_references: state.references } : {}) });
+            const id = wanted?.connection_edit?.split('#')[0];
+            if (state.advanceBuiltinRevision && id && !id.includes('@') && !Object.hasOwn(changed, 'OUROBOROS_CONNECTIONS')) state.bindingVersion += 1;
+            const installed = state.document()._meta.connections.find((row) => row.id === id)?.edit_revision;
+            return response({ status: 'saved', saved: true, changes, ...(installed ? { connection_edit: installed } : {}),
+                ...(state.references ? { connection_references: state.references } : {}) });
         }
         if (path === '/api/settings/github-origin' && state.githubOrigin) return response(await state.githubOrigin(method, body, init.headers));
         if (path === '/api/extensions') return response({ skills, live: { settings_sections: [] } });
@@ -147,7 +157,14 @@ function server(t, { values = {}, status = statusAnswer(), skills = [] } = {}) {
         }
         if (path === '/api/claudexor/login' && method === 'POST') return state.login ? state.login(body) : response({ error: 'refused', code: 'refused' }, 400);
         if (path.startsWith('/api/claudexor/login/') && method === 'GET' && state.job) return response(state.job);
-        if (path === '/api/providers/test') { state.askedTests.push(body); return response(state.testAnswer?.(body) ?? { ok: false, error: 'No credits' }); }
+        if (path === '/api/providers/test') {
+            state.askedTests.push(body);
+            const id = [body.provider_id, body.connection].filter(Boolean).join('@');
+            if (body.connection_edit && !state.document()._meta.connections.some((row) => row.id === id && row.edit_revision === body.connection_edit)) {
+                return response({ error: 'Changed elsewhere', code: 'settings_changed_elsewhere' }, 409);
+            }
+            return response(state.testAnswer?.(body) ?? { ok: false, error: 'No credits' });
+        }
         if (path === '/api/settings/secret') return response({ value: state.values[body.key] });
         throw new Error(`Unexpected request ${method} ${url}`);
     };
@@ -475,6 +492,46 @@ test('an unsettled press of the owner\'s own outranks the newest read of the pro
         { meta: 'Not installed where Claudexor runs', chip: null, action: { label: 'Install & connect', connect: true } });
 });
 
+test('an account Google refuses where it runs takes no turn: the provider\'s head and bars count it apart (#793)', () => {
+    // Claudexor #793, synthetic projections: one account in rotation, one Google refuses where it runs, one switched off.
+    const row = (id, over = {}) => ({ harness: 'agy', profile_id: id, display_name: id, enabled: true, identity: {},
+        status: { availability: 'available', verification: 'passed', verification_source: 'vendor' }, ...over });
+    const abroad = row('abroad', { location_refusal: LOCATION_REFUSAL_SENTENCE, status: { availability: 'available',
+        verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location' } });
+    const rows = [abroad, row('off', { enabled: false }), row('home')];
+    assert.deepEqual(providerRowFacts({ harness: 'agy', rows }), { meta: '1 of 3 in rotation', chip: null, action: null },
+        'no turn, and no sign-in asked');
+    const glance = quotaBars(rows, { quota: [] });
+    assert.deepEqual(glance.bars.map((bar) => bar.state), ['ok', 'away', 'off']);
+    assert.equal(glance.bars[1].left, null, 'its bar draws no height');
+    assert.equal(glance.words, '1 in rotation · 1 unavailable in this location · 1 out of rotation');
+    // Switched off, it is the owner's switch first; unread, a remembered refusal still asks for nothing.
+    assert.deepEqual(quotaBars([{ ...abroad, enabled: false }], { quota: [] }).bars.map((bar) => bar.state), ['off']);
+    assert.deepEqual(quotaBars([abroad], { quota: [] }, { accountsRead: 'failed' }).bars.map((bar) => bar.state), ['away']);
+});
+
+test('a provider page\'s lead promises turns only to accounts that take them, by its head\'s own count (#793)', () => {
+    // Synthetic projections: healthy accounts keep the benefit of taking turns; a switched-off account, one waiting for
+    // a sign-in and one Google refuses where it runs are counted apart, as the head in the list counts them.
+    const row = (harness, id, over = {}) => ({ harness, profile_id: id, display_name: id, enabled: true, identity: {},
+        status: { availability: 'available', verification: 'passed', verification_source: 'vendor' }, ...over });
+    const abroad = row('agy', 'abroad', { location_refusal: LOCATION_REFUSAL_SENTENCE, status: { availability: 'available',
+        verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location' } });
+    const signedOut = row('agy', 'signed-out', { status: { availability: 'available', verification: 'failed',
+        verification_source: 'vendor' } });
+    const off = row('agy', 'off', { enabled: false });
+    assert.equal(providerLead([row('codex', 'work')]), 'One account. Add a second one and they take turns.');
+    assert.equal(providerLead([abroad]), 'One account, not in rotation now.', 'a refused account is offered no turn');
+    assert.equal(providerLead(['a', 'b', 'c'].map((id) => row('codex', id))),
+        '3 accounts take turns, so a spent quota does not stop the work.');
+    assert.equal(providerLead([row('agy', 'home'), row('agy', 'home-2'), abroad, off]),
+        '2 of 4 accounts take turns, so a spent quota does not stop the work.');
+    assert.equal(providerLead([row('agy', 'home'), abroad, signedOut, off]), '4 accounts, 1 in rotation now.');
+    assert.equal(providerLead([abroad, signedOut, off]), '3 accounts, none in rotation now.');
+    assert.equal(providerLead([]), 'No account yet.');
+    assert.equal(providerLead([row('codex', 'work')], false), '', 'accounts not read say nothing');
+});
+
 test('the glance is one bar per account from windows that were read; the accounts that need sign-in stand first on the page', () => {
     const payload = statusAnswer();
     const rows = accountGroups(payload, { accountsRead: 'ok' })[0].rows;
@@ -658,6 +715,8 @@ test('a program the engine reads as absent stands in the list with its one press
     handles.push(settingsPageFor('accounts/agy').mount(page, { path: 'accounts/agy', row: '', ctx: world.ctx }));
     await settle();
     assert.equal(logins().length, before);
+    // Its one account failed its check: the lead promises it no turn, nor one a second account would bring (#793).
+    assert.equal(page.querySelector('[data-provider-lead]').textContent, 'One account, not in rotation now.');
 
     // Install on a program alone runs the program row's Install, once.
     await press('opencode');
@@ -860,7 +919,9 @@ test('the list draws a head per key that exists and a row per provider that has 
     assert.deepEqual(heads().map((head) => head.dataset.entryId), ['openrouter', 'openrouter@research-credits']);
     assert.match(heads()[0].textContent, /OpenRouter · Default\s*Main/);
     assert.match(heads()[1].textContent, /OpenRouter · Research credits\s*No role uses it/);
-    assert.equal(world.find('[data-more-rows]').children.length, 8, 'the providers that have no key yet wait under More providers');
+    const more = world.find('[data-more-rows]');
+    assert.equal(more.children.length, 9, 'More providers holds the eight unconfigured kinds and the subscription-key door');
+    assert.match(more.querySelector('[data-open-path="accounts/key/new/kimi-code"]').textContent, /Kimi Code/);
     assert.equal(world.find('[data-settings-fold]').hidden, false);
     assert.doesNotMatch(world.container.textContent, /sk-or-real|sk-or-second|ghp_real/, 'no key is ever drawn');
     // A head with a switch says where its press leads right after its name, before its chip, and its switch alone ends
@@ -884,7 +945,7 @@ test('the list draws a head per key that exists and a row per provider that has 
     // Off for a built-in key: the secret-free row that names it; on again takes that row away.
     assert.equal((await setKeyEnabled({ kind: 'openrouter' }, false)).state, 'saved');
     assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1), { kind: 'openrouter', name: 'default', enabled: false });
-    assert.equal((await setKeyEnabled({ kind: 'openrouter' }, true)).state, 'saved');
+    assert.equal((await setKeyEnabled({ kind: 'openrouter' }, true, { revision: editRevision('openrouter', 1001) })).state, 'saved');
     assert.ok(!world.posts().at(-1).OUROBOROS_CONNECTIONS.some((row) => row.name === 'default'));
 
     // A list that changed between the read and the write is refused and never retried: one request, and the head
@@ -896,7 +957,8 @@ test('the list draws a head per key that exists and a row per provider that has 
         if ((init.method || 'GET') === 'GET' && String(url) === '/api/settings') world.state.revision += 1;  // another device wrote meanwhile
         return answer;
     };
-    const outcome = await setKeyEnabled({ kind: 'openrouter', name: 'research-credits' }, true);
+    const outcome = await setKeyEnabled({ kind: 'openrouter', name: 'research-credits' }, true,
+        { revision: editRevision('openrouter@research-credits', 1001) });
     globalThis.fetch = realFetch;
     assert.equal(outcome.state, 'changed_elsewhere');
     assert.equal(world.posts().length, before + 1, 'refused once, not retried');
@@ -905,6 +967,115 @@ test('the list draws a head per key that exists and a row per provider that has 
     // A key that is gone is no entry to switch: nothing is sent.
     assert.equal((await setKeyEnabled({ kind: 'openrouter', name: 'nobody' }, false)).state, 'changed_elsewhere');
     assert.equal(world.posts().length, before + 1);
+    list.unmount();
+});
+
+// #3345: a read takes no key's head and no press from it. A refused press is turned back on the switch pressed; a read
+// while a write is in flight draws that switch as pressed and held, never as stored; the caret stays on its switch.
+test('a key\'s switch keeps its head through reads: held while its write is in flight, turned back when refused', async (t) => {
+    const world = server(t);
+    const list = await world.mount('accounts');
+    const heads = () => world.find('[data-key-rows]').children;
+    const [first, second] = heads();
+    const neighbour = first.querySelector('[data-entry-switch]'), input = second.querySelector('[data-entry-switch]');
+    const press = (on) => { input.focus(); input.checked = on; return world.container.fire('change', { target: input }); };
+
+    world.state.refuse = [{ saved: false, code: 'settings_changed_elsewhere', error: 'Changed on another device. Reload the current value before saving.' }, 409];
+    await press(false);
+    await settle();
+    assert.match(world.find('[data-entry-result]').textContent, /Changed on another device/);
+    assert.equal(heads()[1], second, 'the head drawn as before keeps its nodes');
+    assert.equal(second.querySelector('[data-entry-switch]'), input);
+    assert.deepEqual([input.checked, input.disabled, input.hasAttribute('aria-busy')], [true, false, false], 'turned back, pressable again');
+    assert.equal(globalThis.document.activeElement, input);
+
+    const realFetch = globalThis.fetch;
+    let release;
+    const hold = new Promise((resolve) => { release = resolve; });
+    globalThis.fetch = async (url, init = {}) => { if (init.method === 'POST') await hold; return realFetch(url, init); };
+    await press(false);
+    await settle();
+    world.show('accounts');   // shown again: the list reads the settings while the write waits
+    await settle();
+    const pressed = heads()[1].querySelector('[data-entry-switch]');
+    assert.equal(pressed, input, 'the read does not replace the pressed switch');
+    assert.deepEqual([pressed.checked, pressed.disabled, pressed.getAttribute('aria-busy')], [false, true, 'true'],
+        'drawn as pressed and held, not as stored');
+    assert.equal(heads()[0], first);
+    assert.equal(first.querySelector('[data-entry-switch]'), neighbour, 'the neighbour keeps its switch');
+    release();
+    globalThis.fetch = realFetch;
+    await settle();
+    const now = heads()[1].querySelector('[data-entry-switch]');
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].enabled, false, 'the write landed');
+    assert.equal(now, input, 'the successful receipt does not replace it either');
+    assert.deepEqual([now.hasAttribute('checked'), now.disabled, now.hasAttribute('aria-busy')], [false, false, false]);
+    assert.equal(globalThis.document.activeElement, now, 'the caret the press held is on its switch');
+    list.unmount();
+});
+
+test('Turn on requires the revision shown in the Accounts list or editor', async (t) => {
+    for (const inEditor of [false, true]) await t.test(inEditor ? 'editor' : 'list', async (t) => {
+        const kind = 'openai-compatible', id = `${kind}@lab`;
+        const row = { kind, name: 'lab', label: 'Lab', enabled: false, base_url: 'https://before.invalid/v1', api_key: 'synthetic-first' };
+        const world = server(t, { values: { OUROBOROS_CONNECTIONS: [row] } });
+        const page = await world.mount(inEditor ? keyPath(kind, 'lab') : 'accounts');
+        const toggle = () => inEditor ? world.find('[data-key-toggle]')
+            : world.find(`[data-entry-id="${id}"]`).querySelector('[data-entry-switch]');
+        const press = async (on) => {
+            const input = toggle();
+            if (!inEditor) input.checked = on;
+            await world.container.fire(inEditor ? 'click' : 'change', { target: input });
+            await settle();
+        };
+        const label = world.find('[data-connection-label]');
+        if (label) { label.value = 'Later draft'; await world.container.fire('input', { target: label }); }
+        Object.assign(row, { base_url: 'https://new.invalid/v1', api_key: 'synthetic-rotated' });
+        world.state.bindingVersion += 1;
+        world.state.revision += 1;
+        await press(true);
+        assert.deepEqual([row.enabled, world.posts().length], [false, 0]);
+        if (inEditor) {
+            assert.equal(world.find('[data-connection-label]'), label);
+            assert.equal(label.value, 'Later draft');
+            assert.match(world.find('[data-editor-result]').textContent, /^The key was not switched/);
+            await pressOn(world.container, '[data-editor-discard]');
+        } else assert.equal(toggle().checked, false);
+        await press(true);
+        assert.deepEqual(world.posts()[0].if_unchanged, { OUROBOROS_CONNECTIONS: 'list-2', connection_edit: editRevision(id, 1002) });
+        assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].enabled, true);
+        page.unmount();
+    });
+});
+
+// The list renders only the accepted settings snapshot. An older read cannot undo the switch state after a save.
+test('a read out before a key was turned off, answering after the newer read, never turns its switch back on', async (t) => {
+    const world = server(t);
+    const list = await world.mount('accounts');
+    const heads = () => world.find('[data-key-rows]').children;
+    const switchOn = () => heads()[1].querySelector('[data-entry-switch]').hasAttribute('checked');
+    const realFetch = globalThis.fetch;
+    let release, held = 0;
+    const hold = new Promise((resolve) => { release = resolve; });
+    globalThis.fetch = async (url, init = {}) => {
+        if ((init.method || 'GET') !== 'GET' || String(url).split('?')[0] !== '/api/settings' || held++) return realFetch(url, init);
+        const answer = await realFetch(url, init);  // the document as it stands now: the key on
+        await hold;
+        return answer;
+    };
+    world.show('accounts');  // shown again: its read is out
+    await settle();
+    globalThis.fetch = realFetch;
+    assert.equal(held, 1, 'the page\'s read is out, held');
+    const input = heads()[1].querySelector('[data-entry-switch]');
+    input.checked = false;
+    await world.container.fire('change', { target: input });
+    await settle();
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].enabled, false, 'the write landed');
+    assert.equal(switchOn(), false, 'the read after it shows the key off');
+    release();
+    await settle();
+    assert.equal(switchOn(), false, 'the overtaken read paints nothing');
     list.unmount();
 });
 
@@ -926,6 +1097,18 @@ test("a key the organization's checker sends through has no switch and keeps its
     list.unmount();
 });
 
+test('the Accounts section names membership keys separately from API keys', async (t) => {
+    const world = server(t);
+    const plain = world.state.document;
+    world.state.document = () => ({ ...plain(), OUROBOROS_CONNECTIONS: [
+        ...plain().OUROBOROS_CONNECTIONS, { kind: 'openai-compatible', name: 'member', profile: 'kimi-code' }],
+        _meta: { ...plain()._meta, connections: [...plain()._meta.connections,
+            { id: 'openai-compatible@member', kind: 'openai-compatible', name: 'member', configured: true }] } });
+    const list = await world.mount('accounts');
+    assert.match(world.container.textContent, /API and membership keys/);
+    list.unmount();
+});
+
 test('a key\'s page: Save sends only what changed, Test says what the provider said, Remove asks first', async (t) => {
     const world = server(t);
     // The built-in key: its field shows the mask; an untouched Save sends nothing, a replaced key travels alone.
@@ -941,7 +1124,7 @@ test('a key\'s page: Save sends only what changed, Test says what the provider s
     await world.container.fire('input', { target: field() });
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
     await settle();
-    assert.deepEqual(world.posts(), [{ OPENROUTER_API_KEY: 'sk-or-new' }]);
+    assert.deepEqual(world.posts(), [{ OPENROUTER_API_KEY: 'sk-or-new', if_unchanged: { connection_edit: editRevision('openrouter') } }]);
     assert.equal(world.find('[data-editor-result]').textContent, 'Saved · applies to new tasks', 'a secret has no "was" and no Undo');
     assert.equal(world.find('[data-setting-undo]'), null);
     assert.equal(field().value, MASK, 'and is shown back only as its mask');
@@ -949,7 +1132,7 @@ test('a key\'s page: Save sends only what changed, Test says what the provider s
     assert.equal(keyHeads(world.state.document()).keys[0].chip, null);
     await world.container.fire('click', { target: world.find('[data-connection-test]') });
     await settle();
-    assert.deepEqual(world.state.askedTests, [{ provider_id: 'openrouter', overrides: {} }]);
+    assert.deepEqual(world.state.askedTests, [{ provider_id: 'openrouter', overrides: {}, connection_edit: editRevision('openrouter') }]);
     assert.equal(world.find('[data-editor-result]').textContent, 'Not ready — No credits');
     assert.deepEqual(keyHeads(world.state.document()).keys[0].chip, { text: 'Not ready — No credits', tone: 'warn' });
     // Remove asks first; declined, nothing is sent. Confirmed, the built-in key's credential is cleared.
@@ -962,13 +1145,12 @@ test('a key\'s page: Save sends only what changed, Test says what the provider s
     world.state.answer = true;
     await world.container.fire('click', { target: world.find('[data-editor-remove]') });
     await settle();
-    assert.deepEqual(world.posts().at(-1), { OPENROUTER_API_KEY: '' });
+    assert.deepEqual(world.posts().at(-1), { OPENROUTER_API_KEY: '', if_unchanged: { connection_edit: editRevision('openrouter') } });
     assert.deepEqual(world.opened, ['accounts'], 'and the page returns to the list');
     assert.equal(keyHeads(world.state.document()).keys.some((head) => head.id === 'openrouter'), false, 'a removed key has no head; its provider waits under More providers');
     page.unmount();
 
-    // A key added beside it: its row is written from a fresh read, and a row that changed since the form read it is
-    // shown, never written over.
+    // A changed row is neither overwritten nor used to erase the draft. Only Discard adopts it.
     page = await world.mount('accounts/key/openrouter/research-credits');
     assert.equal(world.find('[data-connection-label]').value, 'Research credits');
     world.find('[data-connection-label]').value = 'Research';
@@ -977,7 +1159,14 @@ test('a key\'s page: Save sends only what changed, Test says what the provider s
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
     await settle();
     assert.equal(world.posts().length, sent, 'a form read from an older row writes nothing');
-    assert.equal(world.find('[data-editor-result]').textContent, 'Changed on another device. This is the current value.');
+    assert.match(world.find('[data-editor-result]').textContent, /^Not saved.*Discard changes/);
+    assert.equal(world.find('[data-connection-label]').value, 'Research');
+    assert.equal(world.find('[data-editor-save]').disabled, true);
+    await world.container.fire('click', { target: world.find('[data-editor-save]') });
+    await settle();
+    assert.equal(world.posts().length, sent, 'the conflict did not advance the original baseline');
+    await world.container.fire('click', { target: world.find('[data-editor-discard]') });
+    await settle();
     assert.equal(world.find('[data-connection-label]').value, 'Renamed elsewhere');
     world.find('[data-connection-label]').value = 'Research';
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
@@ -992,6 +1181,637 @@ test('a key\'s page: Save sends only what changed, Test says what the provider s
     await settle();
     assert.match(world.find('[data-editor-result]').textContent, /^Not saved\. OUROBOROS_CONNECTIONS: a key needs its API key\./);
     assert.equal(world.find('[data-connection-label]').value, 'Typed');
+    page.unmount();
+});
+
+test('a confirmed named key switch stays off if the read-back fails', async (t) => {
+    const world = server(t);
+    const list = await world.mount('accounts');
+    const input = () => world.find('[data-key-rows]').children[1].querySelector('[data-entry-switch]');
+    const real = globalThis.fetch;
+    let posted = false;
+    globalThis.fetch = async (url, init = {}) => {
+        if (String(url) !== '/api/settings') return real(url, init);
+        if (init.method === 'POST') { posted = true; return real(url, init); }
+        if (posted) return response({ error: 'Read interrupted' }, 503);
+        return real(url, init);
+    };
+    input().checked = false;
+    await world.container.fire('change', { target: input() });
+    await settle();
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].enabled, false);
+    assert.deepEqual([input().checked, input().hasAttribute('checked'), input().disabled], [false, false, false]);
+    globalThis.fetch = real;
+    world.state.values.OUROBOROS_CONNECTIONS[0].enabled = true;
+    world.show('accounts');
+    await settle();
+    assert.equal(input().hasAttribute('checked'), true, 'an accepted newer document still governs');
+    list.unmount();
+});
+
+test('an overtaken first read opens the key on the last full read and a later answer cannot replace typing', async (t) => {
+    for (const failed of [false, true]) await t.test(failed ? 'newer read fails' : 'newer read arrives', async (t) => {
+        const world = server(t), kind = 'openrouter', name = 'research-credits';
+        // The switch projects its receipt onto the shared cache, but does not read back the full key.
+        assert.equal((await setKeyEnabled({ kind, name }, false)).state, 'saved');
+        const row = world.state.values.OUROBOROS_CONNECTIONS[0];
+        assert.equal(row.enabled, false);
+        row.label = 'Overtaken read';
+        const overtaken = world.state.document();
+        row.label = 'Current key';
+        const real = globalThis.fetch, gets = [];
+        globalThis.fetch = (url, init = {}) => String(url) === '/api/settings' && !init.method
+            ? new Promise((resolve) => gets.push(resolve)) : real(url, init);
+
+        const opening = world.mount(keyPath(kind, name));
+        const newer = readSettings().then(() => true, () => false);
+        assert.equal(gets.length, 2);
+        gets[0](response(overtaken));
+        const page = await opening;
+        const field = () => world.find('[data-connection-label]');
+        const status = () => world.find('[data-editor-result]').textContent;
+        assert.equal(field()?.value, 'Research credits', 'neither the overtaken GET nor a write projection is a full read');
+        assert.equal(world.find('[data-key-toggle]').textContent, 'Turn off', 'the switch is shown as last read as well');
+        assert.match(status(), /as last read/);
+
+        const input = field();
+        input.value = 'Keep this draft';
+        input.focus();
+        await world.container.fire('input', { target: input });
+        gets[1](failed ? response({ error: 'Read interrupted' }, 503) : response(world.state.document()));
+        assert.equal(await newer, !failed);
+        assert.deepEqual([field(), input.value, globalThis.document.activeElement], [input, 'Keep this draft', input]);
+        assert.match(status(), /as last read/);
+        assert.equal(world.posts().length, 1, 'opening, following and typing made no other save');
+        globalThis.fetch = real;
+        await pressOn(world.container, '[data-editor-discard]');
+        assert.equal(field().value, 'Current key');
+        assert.equal(world.find('[data-key-toggle]').textContent, 'Turn on');
+        assert.equal(status(), '');
+        page.unmount();
+    });
+});
+
+test('a built-in key draft is conditional on its original connection; Discard takes a fresh binding', async (t) => {
+    const kind = 'openai-compatible', path = keyPath(kind);
+    const base = 'OPENAI_COMPATIBLE_BASE_URL', secret = 'OPENAI_COMPATIBLE_API_KEY';
+    const world = server(t, { values: { [base]: 'https://first.invalid/v1', [secret]: 'synthetic-from-first' } });
+    const page = await world.mount(path);
+    const type = async (value) => {
+        const input = world.find('[data-connection-field="api_key"]');
+        input.value = value;
+        await world.container.fire('input', { target: input });
+    };
+    await type('synthetic-first-draft');
+    world.state.values[base] = 'https://second.invalid/v1';
+    world.state.values[secret] = 'synthetic-from-second';
+    world.state.bindingVersion += 1;
+    await pressOn(world.container, '[data-editor-save]');
+    assert.equal(world.posts()[0].if_unchanged.connection_edit, editRevision(kind));
+    assert.equal(world.state.values[secret], 'synthetic-from-second');
+    assert.equal(world.find('[data-connection-field="api_key"]').value, 'synthetic-first-draft');
+    assert.match(world.find('[data-editor-result]').textContent, /^Not saved\..*Discard changes/);
+    assert.doesNotMatch(world.find('[data-editor-result]').textContent, /another device/);
+    assert.equal(world.find('[data-editor-save]').disabled, true);
+    assert.equal(world.find('[data-connection-test]').disabled, true);
+    await pressOn(world.container, '[data-connection-test]');
+    assert.deepEqual(world.state.askedTests, [], 'a known conflict cannot start another Test');
+    await pressOn(world.container, '[data-editor-save]');
+    assert.equal(world.posts().length, 1);
+
+    const fetch = globalThis.fetch;
+    globalThis.fetch = (url, init) => String(url) === '/api/settings' && !init?.method
+        ? response({ error: 'Read interrupted' }, 503) : fetch(url, init);
+    await pressOn(world.container, '[data-editor-discard]');
+    const line = () => world.find('[data-editor-result]').textContent;
+    assert.match(line(), /as last read/);
+    world.show(path);
+    await settle();
+    assert.match(line(), /as last read/, 'another failed read cannot clear the warning');
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    globalThis.fetch = async (url, init) => {
+        const reply = await fetch(url, init);
+        if (String(url) === '/api/settings' && !init?.method) await held;
+        return reply;
+    };
+    world.show(path);
+    await settle();
+    await type('synthetic-later-draft');
+    release();
+    await settle();
+    assert.equal(world.find('[data-connection-field="api_key"]').value, 'synthetic-later-draft');
+    assert.match(line(), /as last read/, 'the returned read could not adopt over later typing');
+    globalThis.fetch = fetch;
+    await pressOn(world.container, '[data-editor-discard]');
+    assert.equal(line(), '');
+    assert.equal(world.find('[data-connection-field="base_url"]').value, 'https://second.invalid/v1');
+    await type('synthetic-second-draft');
+    await pressOn(world.container, '[data-connection-test]');
+    assert.equal(world.state.askedTests[0].connection_edit, editRevision(kind, 2));
+    await pressOn(world.container, '[data-editor-save]');
+    assert.deepEqual(world.posts()[1], { [secret]: 'synthetic-second-draft', if_unchanged: { connection_edit: editRevision(kind, 2) } });
+    assert.equal(world.state.values[secret], 'synthetic-second-draft');
+    page.unmount();
+});
+
+test('Remove holds competing actions before confirmation; cancellation and a refused write keep the draft', async (t) => {
+    const world = server(t);
+    const page = await world.mount('accounts/key/openrouter/research-credits');
+    const remove = world.find('[data-editor-remove]');
+    const label = world.find('[data-connection-label]');
+    label.value = 'Another name';
+    await world.container.fire('input', { target: label });
+    let decide, asks = 0;
+    world.ctx.ask = () => { asks += 1; return new Promise((resolve) => { decide = resolve; }); };
+    remove.focus();
+    await world.container.fire('click', { target: remove });
+    for (const selector of ['[data-editor-save]', '[data-editor-discard]', '[data-key-toggle]']) {
+        assert.equal(world.find(selector).disabled, true);
+        await pressOn(world.container, selector);
+    }
+    assert.equal(world.find('.accounts-key-form').hasAttribute('inert'), true);
+    await pressOn(world.container, '[data-editor-remove]');
+    assert.deepEqual([asks, world.posts().length], [1, 0]);
+    decide(false);
+    await settle();
+    assert.equal(world.find('.accounts-key-form').hasAttribute('inert'), false);
+    assert.equal(world.find('[data-editor-discard]').disabled, false);
+    assert.equal(globalThis.document.activeElement, remove);
+
+    await world.container.fire('click', { target: remove });
+    world.state.refuse = [{ saved: false, error: 'Try again later.' }, 409];
+    decide(true);
+    await settle();
+    assert.match(world.find('[data-editor-result]').textContent, /Try again later/);
+    assert.deepEqual([world.posts().length, world.opened.length, label.value], [1, 0, 'Another name']);
+    assert.equal(world.find('[data-editor-remove]'), remove);
+    assert.equal(globalThis.document.activeElement, remove);
+    assert.equal(world.find('[data-editor-save]').disabled, false);
+    await world.container.fire('click', { target: remove });
+    page.unmount();
+    decide(true);
+    await settle();
+    assert.equal(world.posts().length, 1, 'a confirmation answered after unmount starts no write');
+});
+
+test('Accounts keeps typing during Save on its own receipt and leaves untouched row fields unchanged', async (t) => {
+    const world = server(t);
+    const page = await world.mount('accounts/key/openrouter/research-credits');
+    const input = world.find('[data-connection-label]');
+    const type = async (value) => { input.value = value; await world.container.fire('input', { target: input }); };
+    const save = () => world.container.fire('click', { target: world.find('[data-editor-save]') });
+    const real = globalThis.fetch;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    globalThis.fetch = async (url, init = {}) => { if (init.method === 'POST' && String(url) === '/api/settings') await gate; return real(url, init); };
+    await type('First');
+    await save();
+    await settle();
+    input.focus();
+    await type('Second');
+    release();
+    await settle();
+    assert.deepEqual([world.find('[data-connection-label]'), input.value, world.state.values.OUROBOROS_CONNECTIONS[0].label], [input, 'Second', 'First']);
+    assert.equal(globalThis.document.activeElement, input);
+    assert.match(world.find('[data-editor-result]').textContent, /Changes made since are not saved yet/);
+    assert.equal(world.find('[data-editor-discard]').hasAttribute('hidden'), false, 'the rendered Discard is exposed');
+    await save();
+    await settle();
+    assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS[0], { kind: 'openrouter', name: 'research-credits', label: 'Second', api_key: 'sk-or-second' });
+    page.unmount();
+});
+
+/** Pause the first POST reply after its server step, so the tests can introduce actual later inputs and reads. */
+function holdBuiltinReply(t, world, answer = (reply) => reply) {
+    world.state.advanceBuiltinRevision = true;
+    const real = globalThis.fetch;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    t.after(release);
+    globalThis.fetch = async (url, init) => {
+        const reply = await real(url, init);
+        if (String(url) !== '/api/settings' || init?.method !== 'POST' || world.posts().length !== 1) return reply;
+        await gate;
+        return answer(reply);
+    };
+    return release;
+}
+
+test('continuing built-in OpenAI input keeps its field and selection and saves on the installed revision', async (t) => {
+    const world = server(t), kind = 'openai';
+    const page = await world.mount(keyPath(kind));
+    const findKey = () => world.find('[data-connection-field="api_key"]');
+    const input = findKey(), api = apiStrip(world.container);
+    const type = async (value) => { input.value = value; await world.container.fire('input', { target: input }); };
+    const save = () => pressOn(world.container, '[data-editor-save]');
+    // Unlike a browser, the fixture's value setter does not move the selection. Give this field that behavior.
+    const descriptor = Object.getOwnPropertyDescriptor(NodeStub.prototype, 'value');
+    Object.defineProperty(input, 'value', { get: descriptor.get, set(value) {
+        descriptor.set.call(this, value);
+        this.selectionStart = this.selectionEnd = this.value.length;
+        this.selectionDirection = 'none';
+    } });
+    const release = holdBuiltinReply(t, world);
+    await type('fixture-first-key');
+    await save();
+    assert.deepEqual(world.posts(), [{ OPENAI_API_KEY: 'fixture-first-key', OPENAI_API_SURFACE: 'responses',
+        if_unchanged: { connection_edit: editRevision(kind, 1) } }]);
+    await type('fixture-second-key');
+    await api.press('chat_completions');
+    input.focus();
+    Object.assign(input, { selectionStart: 2, selectionEnd: 6, selectionDirection: 'backward' });
+    release();
+    await settle();
+
+    assert.equal(findKey(), input);
+    assert.equal(globalThis.document.activeElement, input);
+    assert.deepEqual([input.value, input.dataset.appliedValue, input.selectionStart, input.selectionEnd, input.selectionDirection],
+        ['fixture-second-key', MASK, 2, 6, 'backward']);
+    assert.deepEqual([api.shown(), api.input().dataset.appliedValue, api.input().dataset.fresh], [['Chat Completions'], 'responses', undefined]);
+    assert.match(world.find('[data-editor-result]').textContent, /Changes made since are not saved yet/);
+    assert.equal(world.find('[data-editor-save]').disabled, false);
+    assert.equal(page.unsaved(), true);
+    await save();
+    assert.deepEqual(world.posts()[1], { OPENAI_API_KEY: 'fixture-second-key', OPENAI_API_SURFACE: 'chat_completions',
+        if_unchanged: { connection_edit: editRevision(kind, 2) } });
+    assert.equal(world.state.values.OPENAI_API_KEY, 'fixture-second-key');
+    assert.equal(page.unsaved(), false);
+    page.unmount();
+});
+
+test('continuing built-in input needs the write receipt and the matching full read', async (t) => {
+    for (const mode of ['missing receipt', 'foreign revision', 'failed read', 'overtaken read', 'observed only', 'checker moved',
+        'refused write', 'failed after saving']) await t.test(mode, async (t) => {
+        const kind = 'zai', world = server(t, { values: { ZAI_PLAN: 'payg', ZAI_API_KEY: 'fixture-base-key' } });
+        const page = await world.mount(keyPath(kind));
+        const field = (name) => world.find(`[data-connection-field="${name}"]`);
+        const type = async (input, value) => { input.value = value; await world.container.fire('input', { target: input }); };
+        const save = () => pressOn(world.container, '[data-editor-save]');
+        const input = field('api_key');
+        if (mode === 'refused write') world.state.refuse = [{ saved: false, error: 'Fixture refused the change.' }, 400];
+        const release = holdBuiltinReply(t, world, async (reply) => {
+            if (mode === 'observed only') return response(...TIMED_OUT);
+            if (mode === 'missing receipt') {
+                const { connection_edit: _edit, ...body } = await reply.json();
+                return response(body); // field receipt is not the connection receipt
+            }
+            if (mode === 'failed after saving') return response({ ...(await reply.json()), saved: true,
+                post_commit_failed: 'fixture follow-up', error: 'Fixture follow-up failed.' }, 500);
+            return reply;
+        });
+        const heldFetch = globalThis.fetch;
+        let finishRead;
+        if (mode === 'failed read' || mode === 'overtaken read') globalThis.fetch = async (url, init) => {
+            const reply = await heldFetch(url, init);
+            if (String(url) !== '/api/settings' || init?.method || !world.posts().length) return reply;
+            if (mode === 'failed read') return response({ error: 'Read interrupted' }, 503);
+            return finishRead ? reply : new Promise((resolve) => { finishRead = () => resolve(reply); });
+        };
+        await type(field('plan'), 'coding');
+        await save();
+        assert.equal(world.posts().length, 1);
+        const ownWrite = mode !== 'refused write';
+        assert.equal(world.state.values.ZAI_PLAN, ownWrite ? 'coding' : 'payg');
+        await type(input, 'fixture-later-key');
+        input.focus();
+        if (mode === 'foreign revision') {
+            world.state.values.ZAI_API_KEY = 'fixture-other-key'; // same mask and same plan as the write
+            world.state.bindingVersion += 1;
+        }
+        if (mode === 'checker moved') {
+            const read = world.state.document;
+            world.state.document = () => {
+                const doc = read();
+                doc._meta.policy_state = { deployment: { checker: { fields: ['ZAI_API_KEY'] } } };
+                return doc;
+            };
+        }
+        release();
+        await settle();
+        if (mode === 'overtaken read') {
+            assert.equal(typeof finishRead, 'function'); // the held reply has the installed revision but has not been accepted
+            world.state.bindingVersion += 1;
+            await readSettings();
+            finishRead();
+            await settle();
+        }
+        assert.deepEqual([field('api_key'), input.value, globalThis.document.activeElement], [input, 'fixture-later-key', input]);
+
+        const line = world.find('[data-editor-result]').textContent;
+        if (mode === 'refused write' || mode === 'failed after saving') {
+            assert.equal(world.find('[data-editor-save]').disabled, false);
+            assert.match(line, mode === 'refused write' ? /Fixture refused/ : /fixture follow-up/);
+            await save();
+            assert.deepEqual(world.posts()[1], { ...(ownWrite ? {} : { ZAI_PLAN: 'coding' }), ZAI_API_KEY: 'fixture-later-key',
+                if_unchanged: { connection_edit: editRevision(kind, ownWrite ? 2 : 1) } });
+        } else {
+            assert.match(line, /Discard changes to read it/);
+            assert.equal(world.find('[data-editor-save]').disabled, true);
+            await save();
+            assert.equal(world.posts().length, 1);
+        }
+        page.unmount();
+    });
+});
+
+test('a late accepted read of the Save receipt recovers built-in input without Discard', async (t) => {
+    for (const typing of [false, true]) await t.test(typing ? 'keeps later typing' : 'retires saved fields', async (t) => {
+        const world = server(t), kind = 'openai';
+        const page = await world.mount(keyPath(kind)), field = () => world.find('[data-connection-field="api_key"]');
+        const input = field(), type = async (value) => { input.value = value; await world.container.fire('input', { target: input }); };
+        const releasePost = holdBuiltinReply(t, world), fetch = globalThis.fetch;
+        const pending = [];
+        globalThis.fetch = async (url, init) => {
+            const answer = await fetch(url, init);
+            if (String(url) !== '/api/settings' || init?.method || !world.posts().length || pending.length >= 2) return answer;
+            return new Promise((resolve) => pending.push(() => resolve(answer)));
+        };
+        t.after(() => pending.forEach((reply) => reply()));
+        await type('fixture-first-key');
+        await pressOn(world.container, '[data-editor-save]');
+        if (typing) { input.focus(); await type('fixture-later-key'); }
+        releasePost();
+        await settle();
+        assert.equal(pending.length, 1);
+        const secondRead = readSettings();
+        await settle();
+        assert.equal(pending.length, 2);
+        pending[0](); // overtaken, not an accepted read
+        await settle();
+        assert.equal(world.find('[data-editor-save]').disabled, true);
+        assert.match(world.find('[data-editor-result]').textContent, /Check the current key/);
+        pending[1]();
+        await secondRead;
+        assert.equal(world.find('[data-editor-save]').disabled, false);
+        assert.equal(page.unsaved(), typing);
+        assert.equal(field().value, typing ? 'fixture-later-key' : MASK);
+        if (typing) {
+            assert.equal(field(), input);
+            assert.equal(globalThis.document.activeElement, input);
+            await pressOn(world.container, '[data-editor-save]');
+            assert.deepEqual(world.posts()[1], { OPENAI_API_KEY: 'fixture-later-key', if_unchanged: { connection_edit: editRevision(kind, 2) } });
+        } else assert.equal(world.posts().length, 1);
+        page.unmount();
+    });
+});
+
+test('cancelling a recipient preview in Accounts keeps the unsaved fields', async (t) => {
+    const world = server(t), page = await world.mount(keyPath('openrouter')), input = world.find('[data-connection-field="api_key"]');
+    input.value = 'synthetic-unsaved';
+    await world.container.fire('input', { target: input });
+    world.state.refuse = [{ saved: false, code: 'remote_recipient_unconfirmed', recipients: { fingerprint: 'fixture' } }, 409];
+    world.state.answer = false;
+    await pressOn(world.container, '[data-editor-save]');
+    assert.equal(world.asked.length, 1);
+    assert.deepEqual([input.value, page.unsaved(), world.state.values.OPENROUTER_API_KEY, world.posts().length],
+        ['synthetic-unsaved', true, 'sk-or-real', 1]);
+    assert.match(world.find('[data-editor-result]').textContent, /Confirmation was cancelled/);
+    page.unmount();
+});
+
+test('a rotated key discards an outstanding Test and does not reacquire its result when it answers', async (t) => {
+    const kind = 'openrouter', world = server(t), page = await world.mount(keyPath(kind));
+    const input = world.find('[data-connection-field="api_key"]'), button = world.find('[data-connection-test]');
+    const press = () => pressOn(world.container, '[data-connection-test]');
+    const result = () => world.find('[data-editor-result]').textContent;
+    world.state.testAnswer = () => ({ ok: true });
+    await press();
+    assert.match(result(), /Works/);
+    assert.match(keyHeads(world.state.document()).keys[0].chip.text, /Works/);
+    const fetch = globalThis.fetch;
+    let answer;
+    globalThis.fetch = async (url, init) => {
+        const reply = await fetch(url, init);
+        return String(url) === '/api/providers/test' ? new Promise((resolve) => { answer = () => resolve(reply); }) : reply;
+    };
+    t.after(() => answer?.());
+    await press();
+    assert.equal(button.disabled, true);
+    world.state.values.OPENROUTER_API_KEY = 'synthetic-rotated';
+    world.state.bindingVersion += 1;
+    await readSettings();
+    assert.deepEqual([input, input.value, button.disabled, result(), keyHeads(world.state.document()).keys[0].chip],
+        [world.find('[data-connection-field="api_key"]'), MASK, false, '', null]);
+    globalThis.fetch = fetch;
+    answer();
+    await settle();
+    assert.equal(result(), '');
+    await press();
+    assert.equal(world.state.askedTests.at(-1).connection_edit, editRevision(kind, 2));
+    assert.match(result(), /Works/);
+    page.unmount();
+});
+
+test('continuing built-in input retires the submitted secret and keeps a later explicit Clear', async (t) => {
+    const kind = 'gigachat', world = server(t, { values: { GIGACHAT_CREDENTIALS: 'fixture-auth', GIGACHAT_PASSWORD: 'fixture-password' } });
+    const page = await world.mount(keyPath(kind));
+    const field = (name) => world.find(`[data-connection-field="${name}"]`);
+    const auth = field('credentials'), pass = field('password');
+    // The browser reflects dataset writes in attribute selectors; NodeStub does not.
+    const hasAttribute = auth.hasAttribute.bind(auth);
+    auth.hasAttribute = (name) => name === 'data-secret-reveal'
+        ? Object.hasOwn(auth.dataset, 'secretReveal') : hasAttribute(name);
+    auth.value = 'fixture-first-auth';
+    await world.container.fire('input', { target: auth });
+    const release = holdBuiltinReply(t, world);
+    const save = () => pressOn(world.container, '[data-editor-save]');
+    await save();
+    const clear = pass.closest('.secret-input-row').querySelector('.secret-clear');
+    await clear.fire('click', { target: clear });
+    await world.container.fire('input', { target: pass }); // the fixture does not bubble the Clear's synthetic input event
+    const show = auth.closest('.secret-input-row').querySelector('.secret-toggle');
+    await show.fire('click', { target: show });
+    const preview = world.find(`#${auth.id}-reveal`);
+    assert.deepEqual([auth.hidden, preview.hidden, preview.textContent], [true, false, 'fixture-first-auth']);
+    release();
+    await settle();
+    assert.deepEqual([field('credentials'), auth.value, auth.dataset.appliedValue, auth.hidden, preview.hidden, preview.textContent],
+        [auth, MASK, MASK, false, true, '']);
+    assert.deepEqual([field('password'), pass.value, pass.dataset.forceClear], [pass, '', '1']);
+    await save();
+    assert.deepEqual(world.posts(), [{ GIGACHAT_CREDENTIALS: 'fixture-first-auth', if_unchanged: { connection_edit: editRevision(kind, 1) } },
+        { GIGACHAT_PASSWORD: '', if_unchanged: { connection_edit: editRevision(kind, 2) } }]);
+    assert.equal(world.state.values.GIGACHAT_PASSWORD, '');
+    page.unmount();
+});
+
+test('continuing built-in input uses the persisted binding even for a pin with no effective change', async (t) => {
+    const kind = 'minimax', world = server(t, { values: { MINIMAX_REGION: 'global_en', MINIMAX_API_KEY: 'fixture-original' } });
+    const page = await world.mount(keyPath(kind));
+    const input = world.find('[data-connection-field="region"]');
+    const save = () => pressOn(world.container, '[data-editor-save]');
+    const release = holdBuiltinReply(t, world, async (reply) => {
+        const { connection_edit } = await reply.json();
+        world.state.values.MINIMAX_REGION = 'global_en'; // the server canonicalizes an explicit empty region
+        return response({ status: 'saved', changes: {}, no_changes: true, connection_edit });
+    });
+    input.value = '';
+    await world.container.fire('input', { target: input });
+    await save();
+    input.value = 'cn_zh';
+    await world.container.fire('input', { target: input });
+    release();
+    await settle();
+    assert.deepEqual([world.find('[data-connection-field="region"]'), input.value, input.dataset.appliedValue], [input, 'cn_zh', 'global_en']);
+    await save();
+    assert.deepEqual(world.posts(), [{ MINIMAX_REGION: '', if_unchanged: { connection_edit: editRevision(kind, 1) } },
+        { MINIMAX_REGION: 'cn_zh', if_unchanged: { connection_edit: editRevision(kind, 2) } }]);
+    page.unmount();
+});
+
+test('continuing built-in compatible input keeps a newer address and checkbox over the saved consent', async (t) => {
+    const kind = 'openai-compatible', base = 'OPENAI_COMPATIBLE_BASE_URL', consent = 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED';
+    const before = 'http://first.lan/v1', later = 'http://second.lan/v1';
+    const world = server(t, { values: { [base]: before, OPENAI_COMPATIBLE_API_KEY: 'fixture-original' } });
+    const read = world.state.document;
+    world.state.document = () => {
+        const doc = read();
+        const entry = doc._meta.connections.find((item) => item.id === kind);
+        entry.unidentified = { checked: { type: 'unknown' }, admission: world.state.values[consent] === world.state.values[base] ? 'consent' : '' };
+        return doc;
+    };
+    const page = await world.mount(keyPath(kind));
+    const address = world.find('[data-connection-field="base_url"]'), box = world.find('[data-connection-consent]');
+    const save = () => pressOn(world.container, '[data-editor-save]');
+    box.checked = true;
+    await world.container.fire('input', { target: box });
+    const release = holdBuiltinReply(t, world);
+    await save();
+    address.value = later;
+    await world.container.fire('input', { target: address }); // moving the address unticks the box
+    release();
+    await settle();
+    assert.deepEqual([address.value, address.dataset.appliedValue, box.checked, box.dataset.applied, box.dataset.appliedUrl],
+        [later, before, false, '1', before]);
+    await save();
+    assert.deepEqual(world.posts(), [{ [consent]: before, if_unchanged: { connection_edit: editRevision(kind, 1) } },
+        { [base]: later, [consent]: '', if_unchanged: { connection_edit: editRevision(kind, 2) } }]);
+    page.unmount();
+});
+
+test('a key’s toggle updates in place and keeps the label draft, with or without its read-back', async (t) => {
+    for (const failed of [false, true]) await t.test(failed ? 'unavailable read-back' : 'answered read-back', async (t) => {
+        const world = server(t);
+        const page = await world.mount('accounts/key/openrouter/research-credits');
+        const label = world.find('[data-connection-label]');
+        label.value = 'New label';
+        label.focus();
+        await world.container.fire('input', { target: label });
+        const real = globalThis.fetch, toggle = world.find('[data-key-toggle]');
+        if (failed) globalThis.fetch = (url, init = {}) => (String(url) === '/api/settings' && !init.method && world.posts().length
+            ? response({ error: 'Read interrupted' }, 503) : real(url, init));
+        await world.container.fire('click', { target: toggle });
+        await settle();
+        globalThis.fetch = real;
+        assert.equal(world.find('[data-key-toggle]'), toggle);
+        assert.deepEqual([toggle.textContent, toggle.disabled, toggle.getAttribute('aria-busy')], ['Turn on', false, null]);
+        assert.match(world.find('[data-key-lead]').textContent, /It is off/);
+        assert.equal(world.find('[data-connection-label]'), label);
+        assert.deepEqual([label.value, globalThis.document.activeElement, world.find('[data-editor-discard]').hasAttribute('hidden')], ['New label', label, false]);
+        assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS[0], { kind: 'openrouter', name: 'research-credits', label: 'Research credits', api_key: 'sk-or-second', enabled: false });
+        await world.container.fire('click', { target: world.find('[data-editor-save]') });
+        await settle();
+        assert.equal(world.posts().length, 2);
+        assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS[0], { kind: 'openrouter', name: 'research-credits', label: 'New label', api_key: 'sk-or-second', enabled: false });
+        assert.equal(world.find('[data-editor-discard]').hasAttribute('hidden'), true);
+        page.unmount();
+    });
+});
+
+test('a built-in key draft follows its own switch receipt, never a concurrent credential change', async (t) => {
+    for (const change of ['read-back', 'unavailable', 'rotated-before', 'rotated-after']) await t.test(change, async (t) => {
+        const world = server(t), kind = 'openrouter';
+        const page = await world.mount(keyPath(kind));
+        const input = world.find('[data-connection-field="api_key"]');
+        input.value = 'fixture-draft-key';
+        await world.container.fire('input', { target: input });
+        input.focus();
+        const real = globalThis.fetch;
+        const rotate = () => { world.state.values.OPENROUTER_API_KEY = 'fixture-other-key'; world.state.bindingVersion += 1; };
+        if (change === 'rotated-before') rotate();
+        globalThis.fetch = async (url, init = {}) => {
+            if (String(url) !== '/api/settings') return real(url, init);
+            if (init.method === 'POST') {
+                const reply = await real(url, init);
+                if (change === 'rotated-after' && world.posts().length === 1) rotate();
+                return reply;
+            }
+            if (change === 'unavailable' && world.posts().length === 1) return response({ error: 'Read interrupted' }, 503);
+            return real(url, init);
+        };
+        await pressOn(world.container, '[data-key-toggle]');
+        globalThis.fetch = real;
+        assert.equal(world.find('[data-key-toggle]').textContent, 'Turn on');
+        assert.equal(world.find('[data-connection-field="api_key"]'), input);
+        assert.equal(globalThis.document.activeElement, input);
+        assert.equal(input.value, 'fixture-draft-key');
+        const bound = editRevision(kind, change === 'rotated-before' ? 1 : 1001);
+        await pressOn(world.container, '[data-connection-test]');
+        assert.equal(world.state.askedTests[0].connection_edit, bound);
+        if (change.startsWith('rotated-')) {
+            assert.match(world.find('[data-editor-result]').textContent, /^Not tested\..*Discard changes/);
+            assert.equal(world.find('[data-editor-save]').disabled, true);
+            assert.equal(world.state.values.OPENROUTER_API_KEY, 'fixture-other-key');
+        } else {
+            await pressOn(world.container, '[data-editor-save]');
+            assert.deepEqual(world.posts()[1], { OPENROUTER_API_KEY: 'fixture-draft-key', if_unchanged: { connection_edit: bound } });
+            assert.equal(world.state.values.OUROBOROS_CONNECTIONS.at(-1).enabled, false);
+            assert.equal(page.unsaved(), false);
+        }
+        page.unmount();
+    });
+});
+
+test('a key’s Save receipt cannot attach later typing to another device’s newer row', async (t) => {
+    const world = server(t);
+    const page = await world.mount('accounts/key/openrouter/research-credits');
+    const label = world.find('[data-connection-label]');
+    const type = async (value) => { label.value = value; await world.container.fire('input', { target: label }); };
+    const press = (selector) => world.container.fire('click', { target: world.find(selector) });
+    const real = globalThis.fetch;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    t.after(() => release());
+    globalThis.fetch = async (url, init = {}) => {
+        const result = await real(url, init);
+        if (String(url) === '/api/settings' && init.method === 'POST') await gate;
+        return result;
+    };
+    await type('First');
+    await press('[data-editor-save]');
+    await settle();
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].label, 'First');
+    await type('Second');
+    world.state.values.OUROBOROS_CONNECTIONS[0].label = 'Another device';
+    world.state.revision += 1;
+    release();
+    await settle();
+    globalThis.fetch = real;
+    assert.equal(world.find('[data-connection-label]'), label);
+    assert.equal(label.value, 'Second');
+    assert.match(world.find('[data-editor-result]').textContent, /Discard changes to read it/);
+    await press('[data-editor-save]');
+    assert.equal(world.posts().length, 1, 'another device’s newer row was not a basis for the draft');
+    await press('[data-editor-discard]');
+    await settle();
+    assert.equal(world.find('[data-connection-label]').value, 'Another device');
+    assert.equal(page.unsaved(), false);
+    page.unmount();
+});
+
+test('a label-only GigaChat edit keeps the boolean spelling of its TLS option', async (t) => {
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: [
+        { kind: 'gigachat', name: 'giga', label: 'Giga', credentials: MASK, verify_ssl_certs: false },
+    ] } });
+    const page = await world.mount('accounts/key/gigachat/giga');
+    const input = world.find('[data-connection-label]');
+    input.value = 'Research';
+    await world.container.fire('input', { target: input });
+    await world.container.fire('click', { target: world.find('[data-editor-save]') });
+    await settle();
+    const [saved] = world.posts().at(-1).OUROBOROS_CONNECTIONS;
+    assert.deepEqual(saved, { kind: 'gigachat', name: 'giga', label: 'Research', credentials: MASK, verify_ssl_certs: false });
     page.unmount();
 });
 
@@ -1052,11 +1872,11 @@ test('a compatible key\'s consent is its own box: it stores the address shown, a
     const stored = () => world.state.values.OUROBOROS_CONNECTIONS[0].continue_unconfirmed;
     assert.equal(box().checked, false);
     assert.match(world.container.textContent, /Continue via the compatible API without confirmation that history is preserved/);
-    assert.match(world.find('[data-connection-unidentified]').textContent, /^Server type not confirmed at the last check.*A request goes to one only with your consent\.$/);
+    assert.match(world.find('[data-connection-unidentified]').textContent, /^Server type not confirmed at the last recorded check.*A request goes to one only with your consent\.$/);
     // Ticked and not saved: Test checks what a save would allow, and nothing is stored.
     await tick(true);
     await press('[data-connection-test]');
-    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', overrides: { continue_unconfirmed: 'http://lab.lan/v1' } });
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', connection_edit: editRevision('openai-compatible@lab'), overrides: { continue_unconfirmed: 'http://lab.lan/v1' } });
     assert.equal(stored(), undefined);
     await press('[data-editor-save]');
     assert.equal(stored(), 'http://lab.lan/v1', 'the consent names the address shown');
@@ -1118,17 +1938,36 @@ test('the consent box is offered only where a consent can matter', async (t) => 
 async function compatiblePage(t, { unidentified, row = { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab' } } = {}) {
     const world = server(t, { values: { OUROBOROS_CONNECTIONS: [row] } });
     world.state.unidentified = unidentified;
-    await world.mount(keyPath('openai-compatible', 'lab'));
+    const mounted = await world.mount(keyPath('openai-compatible', 'lab'));
     const press = async (selector) => { await world.container.fire('click', { target: world.find(selector) }); await settle(); };
     const type = async (name, value) => { const input = world.find(`[data-connection-field="${name}"]`); input.value = value; await world.container.fire('input', { target: input }); };
     const tick = async (on) => { world.find('[data-connection-consent]').checked = on; await world.container.fire('input', { target: world.find('[data-connection-consent]') }); };
     const view = () => ({ offered: !world.find('.accounts-key-consent').hidden, why: world.find('.accounts-key-consent').dataset.consentOffer,
         ticked: world.find('[data-connection-consent]').checked, note: world.find('[data-connection-unidentified]'),
         line: world.find('[data-editor-result]') });
-    return { world, press, type, tick, view };
+    return { world, press, type, tick, view, mounted };
 }
 const REFUSAL = (code, error) => ({ ok: false, code, error });
 const NO_PROGRAM = 'The server at http://lab.lan does not show which program it runs, so Ouroboros cannot confirm that it keeps the whole history; nothing was sent.';
+
+test('Ollama Test works twice across reopening: the seen address warns about a future refusal, not either Test', async (t) => {
+    const { world, press, view, mounted } = await compatiblePage(t, { unidentified: {} });
+    world.state.testAnswer = () => {
+        // Test can record an address sighting, without recording a check for the key or changing its settings.
+        world.state.unidentified = { ollama: { type: 'ollama', version: '0.40.16', observed_at: '2026-11-19T10:00:00Z' } };
+        return { ok: true };
+    };
+    await press('[data-connection-test]');
+    assert.equal(view().line.textContent, 'Works');
+    mounted.unmount();
+    await world.mount(keyPath('openai-compatible', 'lab'));
+    const reopened = view().note.textContent;
+    assert.deepEqual([view().note.hidden, view().note.dataset.serverState, view().offered], [false, 'held', false]);
+    await press('[data-connection-test]');
+    assert.deepEqual([view().line.textContent, view().note.textContent, view().offered], ['Works', reopened, false]);
+    assert.equal(world.state.askedTests.length, 2);
+    assert.equal(world.posts().length, 0);
+});
 
 test('a Test that is refused for want of the consent opens its box unticked, even where the saved key knew a program; Test and Save then carry it', async (t) => {
     // The key was identified at its last check; now the server names nothing.
@@ -1137,7 +1976,7 @@ test('a Test that is refused for want of the consent opens its box unticked, eve
     assert.deepEqual([view().offered, view().note.dataset.serverState], [false, 'identified'], 'a named program needs no consent, so no box yet');
     world.state.testAnswer = () => REFUSAL('ollama_guard_consent', NO_PROGRAM);
     await press('[data-connection-test]');
-    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', overrides: {} }, 'a Test of an untouched form sends nothing of the consent');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', connection_edit: editRevision('openai-compatible@lab'), overrides: {} }, 'a Test of an untouched form sends nothing of the consent');
     assert.deepEqual([view().offered, view().why, view().ticked], [true, 'test', false], 'actionable and unticked');
     assert.equal(view().line.textContent, `Not ready — ${NO_PROGRAM}`);
     assert.deepEqual([view().line.dataset.tone, view().line.dataset.testCode], ['warn', 'ollama_guard_consent']);
@@ -1146,7 +1985,7 @@ test('a Test that is refused for want of the consent opens its box unticked, eve
     assert.deepEqual([view().offered, view().ticked, view().line.textContent, view().line.dataset.testCode], [true, true, '', undefined]);
     world.state.testAnswer = () => ({ ok: true, caution: 'Server type not confirmed: Ouroboros cannot tell whether it keeps the whole history.' });
     await press('[data-connection-test]');
-    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', overrides: { continue_unconfirmed: 'http://lab.lan/v1' } },
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', connection_edit: editRevision('openai-compatible@lab'), overrides: { continue_unconfirmed: 'http://lab.lan/v1' } },
         'the Test checks what a save would allow');
     assert.equal(view().line.dataset.tone, 'warn', 'a pass on a server that named no program is a warning');
     assert.equal(world.state.values.OUROBOROS_CONNECTIONS[0].continue_unconfirmed, undefined, 'a Test saves no consent');
@@ -1191,7 +2030,8 @@ test('a draft whose address is not the saved one leaves the saved facts out, sta
     await type('base_url', 'http://other.lan/v1');
     assert.deepEqual([view().note.dataset.serverState, view().note.dataset.admission, view().ticked, view().offered], ['draft', undefined, false, false],
         'the earlier note is labelled as of the saved address; the consent was not given for this one');
-    assert.match(view().note.textContent, /^This address has not been checked/);
+    const draft = "Server details for the saved address don't apply here.";
+    assert.equal(view().note.textContent, draft);
     await press('[data-connection-test]');
     assert.deepEqual(world.state.askedTests.at(-1).overrides, { base_url: 'http://other.lan/v1', continue_unconfirmed: '' }, 'the draft is tested without the consent the saved address had');
     assert.deepEqual([view().offered, view().why, view().ticked], [true, 'test', false]);
@@ -1199,6 +2039,10 @@ test('a draft whose address is not the saved one leaves the saved facts out, sta
     // Another address typed: what the Test found at the last is gone, and so is the offer.
     await type('base_url', 'https://api.example.com/v1');
     assert.deepEqual([view().offered, view().line.dataset.testCode], [false, undefined]);
+    await type('api_key', 'sk-other-test');
+    world.state.testAnswer = () => ({ ok: true });
+    await press('[data-connection-test]');
+    assert.deepEqual([view().line.textContent, view().note.textContent], ['Works', draft]);
     // The saved address typed back: its facts and its consent stand again.
     await type('base_url', 'http://lab.lan/v1');
     assert.deepEqual([view().note.dataset.serverState, view().ticked, view().offered], ['unconfirmed', true, true]);
@@ -1219,21 +2063,75 @@ test('Default and named keys, fresh or saved, start without a consent and say no
     }
 });
 
-test('Remove on the built-in compatible key clears its address, key and consent; a consent the organization\'s checker reads stays', async (t) => {
-    const saved = { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' };
-    for (const [checker, cleared] of [[null, Object.keys(saved)], [{ fields: ['OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'] }, Object.keys(saved).slice(0, 2)]]) {
+/** The document of `world` with its built-in compatible key saved, its server's `facts`, and what a managed deployment's checker reads. */
+function builtinCompatible(world, { facts, checker } = {}) {
+    const read = world.state.document;
+    world.state.document = () => {
+        const document = read();
+        Object.assign(document._meta.connections.find((row) => row.id === 'openai-compatible'), { configured: true, source: 'settings', ...(facts ? { unidentified: facts } : {}) });
+        if (checker) document._meta.policy_state = { deployment: { checker } };
+        return document;
+    };
+}
+
+test('how long Ollama keeps the model loaded is asked only of a key whose server is Ollama; the choice is tested as shown, saved and read back', async (t) => {
+    const OLLAMA = { type: 'ollama', version: '0.40.16', observed_at: '2026-11-19T10:00:00Z' };
+    const keep = (world) => world.find('[data-connection-field="ollama_keep_alive"]');
+    const offered = (world) => !keep(world).closest('.form-field').hidden;
+    // The key's own last check found Ollama, or none named a program and Ollama was seen at its address: its requests go
+    // to Ollama's own API or nowhere. Another program's, an unnamed and a public server's go elsewhere.
+    for (const [facts, shown] of [[{ checked: OLLAMA }, true], [{ ollama: OLLAMA }, true], [{ ollama: OLLAMA, checked: { type: 'unknown' } }, true],
+        [{ ollama: OLLAMA, checked: { type: 'llama.cpp' } }, false], [{ checked: { type: 'LM Studio' } }, false], [{ checked: { type: 'unknown' } }, false], [{}, false], [null, false]]) {
+        assert.equal(offered((await compatiblePage(t, { unidentified: facts })).world), shown, JSON.stringify(facts));
+    }
+
+    const { world, press, type } = await compatiblePage(t, { unidentified: { checked: OLLAMA } });
+    const stored = () => world.state.values.OUROBOROS_CONNECTIONS[0].ollama_keep_alive;
+    assert.deepEqual(keep(world).querySelectorAll('option').map((option) => option.getAttribute('value')), ['', '15m', '30m']);
+    assert.equal(keep(world).value, '', 'nothing is chosen for the owner');
+    await type('ollama_keep_alive', '30m');
+    await press('[data-connection-test]');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'lab', connection_edit: editRevision('openai-compatible@lab'), overrides: { ollama_keep_alive: '30m' } });
+    assert.equal(stored(), undefined, 'a Test saves nothing of the form');
+    await press('[data-editor-save]');
+    assert.deepEqual([stored(), keep(world).value, offered(world)], ['30m', '30m', true]);
+    await type('ollama_keep_alive', '');
+    await press('[data-editor-save]');
+    assert.deepEqual([stored(), keep(world).value], [undefined, ''], 'given back to the server, and the row keeps no word of it');
+    await type('base_url', 'http://other.lan/v1');
+    assert.equal(offered(world), false, 'what was read at the saved address says nothing of another');
+
+    // A stored word that is none of the options shows as nothing chosen, which is how the send reads it.
+    const other = await compatiblePage(t, { unidentified: { checked: OLLAMA },
+        row: { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab', ollama_keep_alive: '45m' } });
+    assert.equal(keep(other.world).value, '');
+
+    // The built-in key writes its flat setting; one the organization's checker sends through shows it and changes nothing.
+    for (const checker of [null, { connections: ['openai-compatible'], fields: ['OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE'] }]) {
+        const builtin = server(t, { values: { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE: '15m' } });
+        builtinCompatible(builtin, { facts: { checked: OLLAMA }, checker });
+        await builtin.mount(keyPath('openai-compatible'));
+        assert.deepEqual([offered(builtin), keep(builtin).value, Boolean(keep(builtin).disabled)], [true, '15m', Boolean(checker)]);
+        if (checker) continue;
+        keep(builtin).value = '30m';
+        await builtin.container.fire('input', { target: keep(builtin) });
+        await builtin.container.fire('click', { target: builtin.find('[data-editor-save]') });
+        await settle();
+        assert.deepEqual(builtin.posts(), [{ OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE: '30m', if_unchanged: { connection_edit: editRevision('openai-compatible') } }]);
+    }
+});
+
+test('Remove on the built-in compatible key clears its address, key, loaded time and consent; a consent the organization\'s checker reads stays', async (t) => {
+    const saved = { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_API_KEY: 'sk-lab', OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE: '30m',
+        OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' };
+    for (const [checker, cleared] of [[null, Object.keys(saved)], [{ fields: ['OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'] }, Object.keys(saved).slice(0, 3)]]) {
         const world = server(t, { values: { ...saved } });
-        const read = world.state.document;
-        world.state.document = () => {  // the built-in key is saved; a managed deployment names what its checker reads
-            const document = read();
-            Object.assign(document._meta.connections.find((row) => row.id === 'openai-compatible'), { configured: true, source: 'settings' });
-            if (checker) document._meta.policy_state = { deployment: { checker } };
-            return document;
-        };
+        builtinCompatible(world, { checker });
         const page = await world.mount(keyPath('openai-compatible'));
         await world.container.fire('click', { target: world.find('[data-editor-remove]') });
         await settle();
-        assert.deepEqual(world.posts().at(-1), Object.fromEntries(cleared.map((key) => [key, ''])), JSON.stringify(checker));
+        assert.deepEqual(world.posts().at(-1), { ...Object.fromEntries(cleared.map((key) => [key, ''])),
+            if_unchanged: { connection_edit: editRevision('openai-compatible') } }, JSON.stringify(checker));
         assert.deepEqual(world.opened, ['accounts'], 'and the page returns to the list');
         page.unmount();
     }
@@ -1254,7 +2152,9 @@ test('a key\'s switch whose outcome is unknown is not called saved until a read 
 test('a new key needs its name; saved, it takes a stored name from it and the list says so', async (t) => {
     const world = server(t);
     const page = await world.mount('accounts/key/new');
-    assert.equal(world.find('[data-key-kind]').children.length, PROVIDER_CARDS.length, 'the provider is chosen first');
+    // Every provider kind, and QwenCloud right after OpenAI Compatible, the kind its key is saved as.
+    assert.deepEqual(world.find('[data-key-kind]').children.map((option) => option.attrs.value),
+        PROVIDER_CARDS.flatMap((card) => [card.kind, ...(card.kind === 'openai-compatible' ? ['qwencloud'] : [])]), 'the provider is chosen first');
     await world.container.fire('click', { target: world.find('[data-editor-save]') });
     await settle();
     assert.equal(world.posts().length, 0);
@@ -1271,6 +2171,166 @@ test('a new key needs its name; saved, it takes a stored name from it and the li
     assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1), { kind: 'openrouter', name: 'night-batch', label: 'Night batch', api_key: 'sk-or-third' });
     assert.deepEqual(world.opened, ['accounts']);
     page.unmount();
+});
+
+test('QwenCloud on Add key fills an unsaved OpenAI Compatible draft, sends nothing until its region address and key are there, and saves one row with its profile', async (t) => {
+    const world = server(t);
+    const before = structuredClone(world.state.values);
+    const page = await world.mount('accounts/key/new');
+    const field = (name) => world.find(`[data-connection-field="${name}"]`);
+    const press = async (selector) => { await world.container.fire('click', { target: world.find(selector) }); await settle(); };
+    const type = async (name, text) => { field(name).value = text; await world.container.fire('input', { target: field(name) }); };
+    Object.assign(world.find('[data-key-kind]'), { value: 'qwencloud' });
+    await world.container.fire('change', { target: world.find('[data-key-kind]') });
+    assert.equal(world.find('[data-key-kind]').querySelector('[selected]')?.attrs.value, 'qwencloud', 'the choice stays shown');
+    assert.deepEqual([world.find('[data-connection-label]').value, field('base_url').value, field('api_key').value],
+        ['QwenCloud', 'https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1', ''], 'the draft is filled, the key left to the owner');
+    for (const said of ['cn-beijing', 'us-east-1', 'same region', 'Token Plan', 'QwenCloud regions']) {
+        assert.ok(world.find('[data-qwencloud-note]').textContent.includes(said), said);
+    }
+    // One step about the model, beside Test; the regional note does not repeat it.
+    assert.match(world.container.textContent, /Before Test, save this key and enter its model ID, such as .*for a role in Settings › Models: QwenCloud publishes no model list/);
+    assert.doesNotMatch(world.find('[data-qwencloud-note]').textContent, /model/i);
+    assert.doesNotMatch(world.container.textContent, /OpenCode Go/, 'the generic compatible note gives way to QwenCloud\'s');
+    assert.equal(world.calls.filter((call) => call.method === 'POST').length, 0, 'choosing writes and sends nothing');
+    // No key: neither Test nor Save sends anything; QwenCloud has no keyless use.
+    await press('[data-connection-test]');
+    await press('[data-editor-save]');
+    assert.deepEqual([world.state.askedTests.length, world.posts().length], [0, 0]);
+    assert.match(world.find('[data-editor-result]').textContent, /^Not saved\. QwenCloud: enter the API key, created in the same region/);
+    assert.equal(field('api_key').attrs['aria-invalid'], 'true');
+    // A key with an address that is no listed pay-as-you-go region (Token Plan's, a plain HTTP one, another host) is refused too.
+    await type('api_key', 'sk-qwen-synthetic');
+    for (const url of ['https://token-plan.maas.qwencloudapi.com/compatible-mode/v1', 'http://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1',
+        'https://qwen.example/compatible-mode/v1', 'https://eu-central-1.maas.qwencloudapi.com/v1', 'not a url']) {
+        await type('base_url', url);
+        await press('[data-connection-test]');
+        assert.match(world.find('[data-editor-result]').textContent, /^Not tested\. QwenCloud: enter a pay-as-you-go Base URL/, url);
+    }
+    assert.deepEqual([world.state.askedTests.length, world.posts().length], [0, 0]);
+    // Another listed region, typed loosely: its Test goes as a QwenCloud draft, and a refused key gets the region hint.
+    await type('base_url', ' HTTPS://EU-CENTRAL-1.maas.qwencloudapi.com/compatible-mode/v1/ ');
+    world.state.testAnswer = () => ({ ok: false, error: 'Invalid key' });
+    await press('[data-connection-test]');
+    assert.deepEqual(world.state.askedTests, [{ provider_id: 'openai-compatible', connection: 'qwencloud',
+        draft_only: true, overrides: { base_url: 'HTTPS://EU-CENTRAL-1.maas.qwencloudapi.com/compatible-mode/v1/', api_key: 'sk-qwen-synthetic', profile: 'qwencloud' } }]);
+    assert.equal(world.find('[data-editor-result]').textContent,
+        'Not ready — Invalid key. A QwenCloud key works only in the region it was created in: check that the Base URL names that region.');
+    await press('[data-editor-save]');
+    assert.deepEqual(world.posts().map(Object.keys), [['OUROBOROS_CONNECTIONS', 'if_unchanged']], 'one write of the list, nothing else');
+    assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS, [...before.OUROBOROS_CONNECTIONS, { kind: 'openai-compatible', name: 'qwencloud',
+        label: 'QwenCloud', base_url: 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1', api_key: 'sk-qwen-synthetic', profile: 'qwencloud' }],
+    'one row added, at its endpoint\'s one spelling (the server\'s canonical_row); the existing ones as they were');
+    const { OUROBOROS_CONNECTIONS: _rows, ...rest } = world.state.values;
+    const { OUROBOROS_CONNECTIONS: _old, ...restBefore } = before;
+    assert.deepEqual(rest, restBefore, 'no default, flat key or role changes');
+    assert.deepEqual(world.opened, ['accounts']);
+    page.unmount();
+    // The saved key's own page keeps QwenCloud's words because of its profile.
+    const saved = await world.mount(keyPath('openai-compatible', 'qwencloud'));
+    assert.equal(world.find('[data-key-kind]'), null);
+    assert.match(world.find('[data-qwencloud-note]').textContent, /same region/);
+    saved.unmount();
+    // A plain compatible key, a local keyless server included, is no QwenCloud: no profile, no QwenCloud check or words.
+    const local = await world.mount('accounts/key/new');
+    Object.assign(world.find('[data-key-kind]'), { value: 'openai-compatible' });
+    await world.container.fire('change', { target: world.find('[data-key-kind]') });
+    world.find('[data-connection-label]').value = 'Lab';
+    await type('base_url', 'http://127.0.0.1:8080/v1');
+    world.state.testAnswer = () => ({ ok: false, error: 'Invalid key' });
+    await press('[data-connection-test]');
+    assert.equal(world.find('[data-editor-result]').textContent, 'Not ready — Invalid key');
+    assert.equal(world.find('[data-qwencloud-note]'), null);
+    await press('[data-editor-save]');
+    assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1), { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://127.0.0.1:8080/v1' });
+    local.unmount();
+    // QwenCloud's address typed into a plain compatible key marks nothing: it saves as typed, with no key, as before.
+    const typedHere = await world.mount('accounts/key/new');
+    Object.assign(world.find('[data-key-kind]'), { value: 'openai-compatible' });
+    await world.container.fire('change', { target: world.find('[data-key-kind]') });
+    world.find('[data-connection-label]').value = 'Typed';
+    await type('base_url', 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1');
+    assert.equal(world.find('[data-qwencloud-note]'), null);
+    await press('[data-editor-save]');
+    assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.at(-1),
+        { kind: 'openai-compatible', name: 'typed', label: 'Typed', base_url: 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1' });
+    typedHere.unmount();
+});
+
+test('the page knows QwenCloud by the one exact spelling set the server does (fixtures/qwencloud_urls.json)', () => {
+    const cases = JSON.parse(readFileSync(new URL('./fixtures/qwencloud_urls.json', import.meta.url), 'utf8'));
+    assert.deepEqual(cases.accepted.filter((url) => !isQwenCloudUrl(url)), []);
+    assert.deepEqual(cases.rejected.filter((url) => isQwenCloudUrl(url)), []);
+    // A key without the profile is never held as QwenCloud's, whatever its address: it moves with its kept key.
+    for (const url of [...cases.accepted, ...cases.rejected]) {
+        assert.equal(qwenCloudDraftProblem({ kept: true, before: 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1', after: url }), null, url);
+    }
+    // One endpoint identity on both sides (compatible_profiles.key_move_profile): a QwenCloud key's kept key stays at its endpoint.
+    for (const [before, after, moves] of cases.key_moves) {
+        const apiKey = 'sk-q...saved';  // the masked stored key the field shows
+        assert.equal(qwenCloudDraftProblem({ profile: true, kept: true, before, after, apiKey }) !== null, moves, `${before} -> ${after}`);
+        assert.equal(qwenCloudDraftProblem({ profile: true, kept: false, before, after, apiKey: 'sk-qwen-typed' }), null, 'a fresh key goes where it is typed');
+    }
+});
+
+test('a saved QwenCloud key moves to another address only with its key typed again; a key without the profile moves as before', async (t) => {
+    const singapore = 'https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1';
+    const frankfurt = 'https://eu-central-1.maas.qwencloudapi.com/compatible-mode/v1';
+    const rows = [{ kind: 'openai-compatible', name: 'qwencloud', label: 'QwenCloud', base_url: singapore, api_key: 'sk-qwen-saved', profile: 'qwencloud' },
+        { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://127.0.0.1:8080/v1' },
+        { kind: 'openai-compatible', name: 'manual', label: 'Manual', base_url: singapore, api_key: 'sk-manual-saved' }];
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: rows } });
+    const field = (name) => world.find(`[data-connection-field="${name}"]`);
+    const press = async (selector) => { await world.container.fire('click', { target: world.find(selector) }); await settle(); };
+    const type = async (name, text) => { field(name).value = text; await world.container.fire('input', { target: field(name) }); };
+    const page = await world.mount(keyPath('openai-compatible', 'qwencloud'));
+    // Another region with the saved key kept: the kept key would follow the address on Save, so nothing goes.
+    await type('base_url', frankfurt);
+    await press('[data-editor-save]');
+    assert.equal(world.posts().length, 0);
+    assert.equal(world.find('[data-editor-result]').textContent,
+        'Not saved. QwenCloud: a key works only in the region it was created in. Enter the key for the new Base URL.');
+    assert.equal(field('api_key').attrs['aria-invalid'], 'true');
+    await press('[data-connection-test]');
+    assert.deepEqual([world.state.askedTests.length, world.posts().length], [0, 0], 'Test of the moved draft is held as well');
+    // Another host is no address a QwenCloud key may have.
+    await type('base_url', 'https://elsewhere.example/v1');
+    await press('[data-editor-save]');
+    assert.equal(world.posts().length, 0);
+    assert.match(world.find('[data-editor-result]').textContent, /^Not saved\. QwenCloud: enter a pay-as-you-go Base URL/);
+    // The address as saved, or the new region with its own key typed: Save goes.
+    await type('base_url', frankfurt);
+    await type('api_key', 'sk-qwen-frankfurt');
+    await press('[data-editor-save]');
+    assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS, [{ ...rows[0], base_url: frankfurt, api_key: 'sk-qwen-frankfurt' }, rows[1], rows[2]]);
+    page.unmount();
+    // Without a chosen model the server sends nothing and says what to choose (gateway QWENCLOUD_NO_MODEL); no hint is added.
+    const again = await world.mount(keyPath('openai-compatible', 'qwencloud'));
+    const unchosen = 'No model chosen: QwenCloud publishes no model list. In Models, choose this key and enter a model ID such as qwen3.8-flash, then Test again';
+    world.state.testAnswer = () => ({ ok: false, error: unchosen });
+    await press('[data-connection-test]');
+    assert.equal(world.find('[data-editor-result]').textContent, `Not ready — ${unchosen}`);
+    again.unmount();
+    // Token Plan's host is another product: a key there is a plain compatible key, moving freely, with no QwenCloud words.
+    const plan = await world.mount(keyPath('openai-compatible', 'lab'));
+    await type('base_url', 'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1');
+    assert.equal(world.find('[data-qwencloud-note]'), null);
+    await press('[data-editor-save]');
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').base_url, 'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1');
+    plan.unmount();
+    // A key typed at QwenCloud's address without the profile moves with its kept key and says nothing of QwenCloud.
+    const manual = await world.mount(keyPath('openai-compatible', 'manual'));
+    assert.equal(world.find('[data-qwencloud-note]'), null);
+    await type('base_url', frankfurt);
+    await press('[data-editor-save]');
+    assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS.at(-1), { ...rows[2], base_url: frankfurt });
+    manual.unmount();
+    // A key saved without one (a local server) changes its address as it always did.
+    const lab = await world.mount(keyPath('openai-compatible', 'lab'));
+    await type('base_url', 'http://127.0.0.1:9090/v1');
+    await press('[data-editor-save]');
+    assert.deepEqual(world.state.values.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab'), { ...rows[1], base_url: 'http://127.0.0.1:9090/v1' });
+    lab.unmount();
 });
 
 test('a stored key\'s row says only whether a value is saved: no echo, no "was", no Undo; Remove asks first', async (t) => {
@@ -1375,7 +2435,7 @@ test('the wizard\'s provider step renders and collects as before', async (t) => 
 
 test('the wizard\'s compatible rows carry the same consent box: it opens by a Test, rides the Test and the draft, and a new address starts it false', async (t) => {
     const { createConnectionsEditor } = await import('../modules/settings_connections.js');
-    server(t);
+    const world = server(t);
     const element = globalThis.Element;
     globalThis.Element = NodeStub;
     t.after(() => { globalThis.Element = element; });
@@ -1440,7 +2500,22 @@ test('the wizard\'s compatible rows carry the same consent box: it opens by a Te
         const held = mount({ OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1' }, () => REFUSAL(code, 'Ollama 0.12.5 can silently truncate history. Upgrade to 0.12.6 or later.'));
         await held.test(held.row());
         assert.deepEqual([held.view(held.row()).offered, held.view(held.row()).line.dataset.testCode], [false, code]);
+        held.editor.destroy();
     }
+
+    // A later Test that succeeds is shown only as its own result, including after leaving and reopening the step.
+    const address = { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1' };
+    for (let i = 0; i < 2; i += 1) {
+        const opened = mount(address);
+        const row = opened.row();
+        const before = opened.editor.collect();
+        await opened.test(row);
+        assert.deepEqual([opened.view(row).line.textContent, opened.view(row).offered], ['Works', false]);
+        assert.equal(opened.sent.length, 1);
+        assert.deepEqual(opened.editor.collect(), before, 'testing does not change the draft');
+        opened.editor.destroy();
+    }
+    assert.equal(world.posts().length, 0, 'Setup Test saves nothing');
 
     // A draft that already holds a consent (an install's, or the wizard's own after Back): shown ticked, as loaded; withdrawing is an edit.
     const loaded = mount({ OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' });
@@ -1455,6 +2530,95 @@ test('the wizard\'s compatible rows carry the same consent box: it opens by a Te
     // A key that serves no private server has no such box.
     assert.equal(loaded.root.querySelector('[data-connection-row][data-kind="openrouter"] [data-connection-consent]'), null);
     for (const each of [wizard, named, loaded]) each.editor.destroy();
+});
+
+test('setup\'s compatible card adds a Kimi Code key: its fixed address and profile ride the draft; a key not saved yet says why it has no Test, a saved one tests', async (t) => {
+    const { createConnectionsEditor } = await import('../modules/settings_connections.js');
+    const { KIMI_CODE } = await import('../modules/kimi_code_preset.js');
+    server(t);
+    const element = globalThis.Element;
+    globalThis.Element = NodeStub;
+    t.after(() => { globalThis.Element = element; });
+    const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
+    const mount = (rows = [], held = []) => {
+        const root = new Stub('div');
+        root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard({ ...compatible, presets: [KIMI_CODE] })}</div>`;
+        const sent = [];
+        let edits = 0;
+        const editor = createConnectionsEditor({ root, onChange: () => { edits += 1; },
+            test: async (body) => { sent.push(body); return { ok: false, error: 'fixture: the server answers here' }; } });
+        editor.load({ OUROBOROS_CONNECTIONS: rows }, { modelSlots: [], saved: held });
+        const panel = root.querySelector('[data-settings-panel="providers"]');
+        const kimi = () => root.querySelector('[data-connection-row][data-profile="kimi-code"]');
+        const field = (name) => kimi().querySelector(`[data-connection-field="${name}"]`);
+        // What stands for Test: the button, or the card's hint.
+        const offered = () => [kimi().querySelector('[data-connection-test]').hidden, kimi().querySelector('[data-connection-test-hint]').hidden];
+        return { root, editor, panel, sent, kimi, field, offered, edits: () => edits };
+    };
+    const setup = mount();
+    const add = setup.root.querySelector('[data-connection-preset="kimi-code"]');
+    assert.equal(add.dataset.connectionAdd, 'openai-compatible', 'the card\'s own rows take it');
+    assert.equal(setup.kimi(), null, 'nothing before the press');
+    await setup.panel.fire('click', { target: add });
+    const row = setup.kimi();
+    assert.deepEqual([row.dataset.draft, setup.edits()], ['1', 1], 'a draft key, collected with the other answers');
+    assert.deepEqual([row.querySelector('[data-connection-label]').value, setup.field('base_url').value, setup.field('base_url').readOnly],
+        ['Kimi Code', KIMI_CODE.baseUrl, true], 'its name and fixed address stand filled; the address is not edited');
+    assert.equal(setup.field('api_key').getAttribute('aria-label'), 'Kimi Code Membership key');
+    assert.equal(row.querySelector('[data-connection-profile-note]').querySelector('[href]').getAttribute('href'), 'https://www.kimi.com/code/console');
+    // Its Test would need a model saved for a role on this key: the hint stands in its place until it is saved.
+    assert.deepEqual(setup.offered(), [true, false]);
+    assert.equal(row.querySelector('[data-connection-test-hint]').textContent,
+        'Choose its model on the Models step. Test it after Start, in Settings → Accounts and keys.');
+    // No membership key: Continue names it.
+    assert.deepEqual(setup.editor.validate().map((error) => error.message), ['Enter your Kimi Code membership key.']);
+    setup.field('api_key').value = 'fixture-membership-key';
+    await setup.panel.fire('input', { target: setup.field('api_key') });
+    assert.deepEqual(setup.editor.validate(), []);
+    const saved = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', base_url: KIMI_CODE.baseUrl,
+        api_key: 'fixture-membership-key', profile: 'kimi-code' };
+    assert.deepEqual(setup.editor.collect().OUROBOROS_CONNECTIONS, [saved], 'one named row of its profile; no flat key, no other provider');
+    assert.deepEqual([setup.offered(), setup.sent], [[true, false], []]);
+    setup.editor.destroy();
+
+    // Back remounts the draft: the row keeps its profile, its held address, its note and its hint, and collects as it was.
+    const back = mount([saved]);
+    assert.deepEqual([back.kimi().dataset.draft, back.field('base_url').readOnly, back.field('api_key').value], [undefined, true, 'fixture-membership-key']);
+    assert.ok(back.kimi().querySelector('[data-connection-profile-note]'));
+    assert.deepEqual(back.offered(), [true, false], 'still not saved: no Test');
+    assert.deepEqual(back.editor.collect(), {}, 'nothing changed');
+    back.field('api_key').value = '';
+    await back.panel.fire('input', { target: back.field('api_key') });
+    assert.deepEqual(back.editor.validate().map((error) => error.message), ['Enter your Kimi Code membership key.'], 'an emptied key stops Continue too');
+    back.editor.destroy();
+
+    // A saved key has its Test: it travels with its profile and shows the server's words; without the key nothing is sent.
+    const held = mount([saved], [saved]);
+    assert.deepEqual(held.offered(), [false, true]);
+    const test = held.kimi().querySelector('[data-connection-test]');
+    await held.panel.fire('click', { target: test });
+    await settle();
+    assert.deepEqual(held.sent, [{ provider_id: 'openai-compatible', connection: 'kimi-code', overrides: { profile: 'kimi-code' } }],
+        'the untouched key and address are tested as saved');
+    assert.equal(held.kimi().querySelector('[data-connection-test-status]').textContent.includes('fixture: the server answers here'), true,
+        'the server\'s own words, never a success the client supposes');
+    held.field('api_key').value = '';
+    await held.panel.fire('input', { target: held.field('api_key') });
+    await held.panel.fire('click', { target: test });
+    await settle();
+    assert.deepEqual([held.sent.length, held.kimi().querySelector('[data-connection-test-status]').textContent],
+        [1, 'Not tested. Enter your Kimi Code membership key.']);
+    held.editor.destroy();
+
+    // An ordinary compatible key stays as it was: no profile, its address typed.
+    const plain = mount();
+    const addKey = plain.root.querySelectorAll('[data-connection-add="openai-compatible"]').find((button) => !button.dataset.connectionPreset);
+    assert.equal(addKey.textContent.trim(), 'Add key');
+    await plain.panel.fire('click', { target: addKey });
+    const typed = plain.root.querySelector('[data-connection-row][data-draft="1"]');
+    assert.deepEqual([typed.dataset.profile, typed.querySelector('[data-connection-field="base_url"]').readOnly === true,
+        typed.querySelector('[data-connection-profile-note]'), typed.querySelector('[data-connection-label]').value], [undefined, false, null, '']);
+    plain.editor.destroy();
 });
 
 test('an added key\'s card row draws its API: a new one is saved and tested on Responses, a loaded one keeps what it stored', async (t) => {
@@ -1522,6 +2686,7 @@ test('an OpenAI key saved before the choice keeps Chat Completions; only a press
     const world = server(t, { values: { OPENAI_API_KEY: 'sk-openai-real', OUROBOROS_MODEL: 'openai::gpt-kept' } });
     const page = await world.mount('accounts/key/openai');
     const api = apiStrip(world.container);
+    assert.equal(world.find('[data-settings-fold]').querySelector('[data-setting-control]').readOnly, false);
     assert.deepEqual([api.shown(), api.marked(), api.input().value], [['Chat Completions'], ['Chat Completions'], ''],
         'no stored word reads as Chat Completions, and nothing stands to be sent');
     assert.equal(api.note(), NOTES.chat_completions);
@@ -1531,7 +2696,7 @@ test('an OpenAI key saved before the choice keeps Chat Completions; only a press
     key.value = 'sk-openai-new';
     await world.container.fire('input', { target: key });
     await pressOn(world.container, '[data-editor-save]');
-    assert.deepEqual(world.posts(), [{ OPENAI_API_KEY: 'sk-openai-new' }]);
+    assert.deepEqual(world.posts(), [{ OPENAI_API_KEY: 'sk-openai-new', if_unchanged: { connection_edit: editRevision('openai') } }]);
     assert.equal('OPENAI_API_SURFACE' in world.state.values, false, 'the choice was not written by the way');
     // A press is a draft: it ends what the last Test said of the key as it was, Test asks with it, nothing is saved
     // until Save, and the line says what the option means.
@@ -1543,19 +2708,19 @@ test('an OpenAI key saved before the choice keeps Chat Completions; only a press
     assert.deepEqual([api.shown(), api.input().value, api.note()], [['Responses'], 'responses', NOTES.responses]);
     assert.equal(world.posts().length, 1, 'a press writes nothing');
     await pressOn(world.container, '[data-connection-test]');
-    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', overrides: { OPENAI_API_SURFACE: 'responses' } });
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', connection_edit: editRevision('openai'), overrides: { OPENAI_API_SURFACE: 'responses' } });
     // Pressing the option the key already holds undoes the draft: nothing is left to send, and Test asks the saved key.
     await api.press('chat_completions');
     assert.deepEqual([api.shown(), api.input().value], [['Chat Completions'], '']);
     await pressOn(world.container, '[data-connection-test]');
-    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', overrides: {} });
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', connection_edit: editRevision('openai'), overrides: {} });
     await pressOn(world.container, '[data-editor-save]');
     assert.equal(world.posts().length, 1);
     assert.equal(world.find('[data-editor-result]').textContent, 'Nothing changed.');
     // The deliberate change: one key in the body, and the page shows what is stored after it.
     await api.press('responses');
     await pressOn(world.container, '[data-editor-save]');
-    assert.deepEqual(world.posts().at(-1), { OPENAI_API_SURFACE: 'responses' });
+    assert.deepEqual(world.posts().at(-1), { OPENAI_API_SURFACE: 'responses', if_unchanged: { connection_edit: editRevision('openai') } });
     assert.match(world.find('[data-editor-result]').textContent, /^Saved/);
     assert.deepEqual([apiStrip(world.container).shown(), apiStrip(world.container).input().value], [['Responses'], 'responses']);
     assert.equal(world.state.values.OUROBOROS_MODEL, 'openai::gpt-kept', 'the model a role names is left as it was');
@@ -1563,7 +2728,7 @@ test('an OpenAI key saved before the choice keeps Chat Completions; only a press
     // Back to the earlier API is stored as its own word: the key now has a choice on record.
     await apiStrip(world.container).press('chat_completions');
     await pressOn(world.container, '[data-editor-save]');
-    assert.deepEqual(world.posts().at(-1), { OPENAI_API_SURFACE: 'chat_completions' });
+    assert.deepEqual(world.posts().at(-1), { OPENAI_API_SURFACE: 'chat_completions', if_unchanged: { connection_edit: editRevision('openai') } });
     page.unmount();
 });
 
@@ -1577,12 +2742,13 @@ test('a new OpenAI key starts on Responses and stores it with the key; the propo
     assert.equal(world.posts().length, 0, 'a proposal nobody pressed is stored with the key, never alone');
     assert.equal(world.find('[data-editor-result]').textContent, 'Nothing changed.');
     await pressOn(world.container, '[data-connection-test]');
-    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', overrides: { OPENAI_API_SURFACE: 'responses' } }, 'Test asks through what a save would store');
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', connection_edit: editRevision('openai'), overrides: { OPENAI_API_SURFACE: 'responses' } }, 'Test asks through what a save would store');
     const key = world.find('[data-connection-field="api_key"]');
     key.value = 'sk-openai-first';
     await world.container.fire('input', { target: key });
     await pressOn(world.container, '[data-editor-save]');
-    assert.deepEqual(world.posts(), [{ OPENAI_API_KEY: 'sk-openai-first', OPENAI_API_SURFACE: 'responses' }]);
+    assert.deepEqual(world.posts(), [{ OPENAI_API_KEY: 'sk-openai-first', OPENAI_API_SURFACE: 'responses',
+        if_unchanged: { connection_edit: editRevision('openai') } }]);
     assert.deepEqual(apiStrip(world.container).shown(), ['Responses']);
     page.unmount();
     // A key added beside it, the provider chosen first: its row carries the word.
@@ -1617,7 +2783,8 @@ test('a new OpenAI key starts on Responses and stores it with the key; the propo
     reached.value = 'sk-openai-legacy';
     await older.container.fire('input', { target: reached });
     await pressOn(older.container, '[data-editor-save]');
-    assert.deepEqual(older.posts(), [{ OPENAI_API_KEY: 'sk-openai-legacy', OPENAI_API_SURFACE: 'chat_completions' }]);
+    assert.deepEqual(older.posts(), [{ OPENAI_API_KEY: 'sk-openai-legacy', OPENAI_API_SURFACE: 'chat_completions',
+        if_unchanged: { connection_edit: editRevision('openai') } }]);
     page.unmount();
 });
 
@@ -1639,7 +2806,7 @@ test('named OpenAI keys choose on their own; an unknown stored word is said; the
     assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS[0], { kind: 'openai', name: 'work', label: 'Work', api_key: MASK }, 'renaming it writes no choice');
     await apiStrip(world.container).press('responses');
     await pressOn(world.container, '[data-connection-test]');
-    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', connection: 'work', overrides: { api_surface: 'responses' } });
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai', connection: 'work', connection_edit: editRevision('openai@work'), overrides: { api_surface: 'responses' } });
     await pressOn(world.container, '[data-editor-save]');
     assert.deepEqual(world.posts().at(-1).OUROBOROS_CONNECTIONS.map((row) => row.api_surface), ['responses', 'responses', 'Response']);
     assert.equal(world.state.values.OPENAI_API_SURFACE, 'responses');
@@ -1680,11 +2847,15 @@ test('named OpenAI keys choose on their own; an unknown stored word is said; the
     // The organization's Supervisor sends through the key: the choice is shown, never changed.
     const managed = server(t, { values: { OPENAI_API_KEY: 'sk-openai-real' } });
     const plain = managed.state.document;
-    managed.state.document = () => ({ ...plain(), _meta: { ...plain()._meta, policy_state: { deployment: { checker: { connections: ['openai'], fields: [] } } } } });
+    managed.state.document = () => ({ ...plain(), _meta: { ...plain()._meta, policy_state: { deployment: {
+        checker: { connections: ['openai'], fields: ['OPENAI_BASE_URL'] } } } } });
     page = await managed.mount('accounts/key/openai');
     api = apiStrip(managed.container);
     assert.deepEqual([api.shown(), api.held()], [['Chat Completions'], [true, true]]);
     assert.equal(managed.find('[data-editor-save]'), null);
+    const legacy = managed.find('[data-settings-fold]');
+    assert.equal(legacy.querySelector('[data-setting-control]').readOnly, true);
+    assert.match(legacy.textContent, /Legacy OpenAI Base URL: set by your organization/);
     page.unmount();
 });
 
@@ -1895,17 +3066,20 @@ test('the list\'s own read is the way back: it lists a program the refused inven
     const original = NodeStub.prototype.focus;
     NodeStub.prototype.focus = function focusThrough(options) { focused.push(options); original.call(this); };
     t.after(() => { NodeStub.prototype.focus = original; });
-    const held = heads().find((node) => node.dataset.entryId === 'codex').querySelector('[data-entry-open]');
+    const before = [...heads()];
+    const held = before.find((node) => node.dataset.entryId === 'codex').querySelector('[data-entry-open]');
     held.focus();
     world.state.inventoryRefused = false;   // the engine answers now: the same read lists what it had hidden
     world.state.inventory = [absent('opencode')];
     world.container.fire('click', { target: world.find('[data-accounts-check]') });
     await settle();
     assert.deepEqual(heads().map((node) => node.dataset.entryId), ['codex', 'claude', 'cursor', 'agy', 'opencode']);
-    const again = heads().find((node) => node.dataset.entryId === 'codex').querySelector('[data-entry-open]');
-    assert.notEqual(again, held, 'the heads were written again around the new row');
-    assert.equal(globalThis.document.activeElement, again, 'the same provider\'s control takes focus back');
-    assert.deepEqual(focused.at(-1), { preventScroll: true }, 'restored without scrolling to it');
+    // Each head keeps its nodes around the new row, its words said again in place (#3345): the focused control is the
+    // one the reader is on, and nothing was taken from it to be given back.
+    assert.ok(before.every((node, at) => heads()[at] === node), 'each head keeps its node');
+    assert.equal(heads()[0].querySelector('[data-entry-open]'), held);
+    assert.equal(globalThis.document.activeElement, held, 'the focused head keeps focus');
+    assert.equal(focused.length, 1, 'no focus was moved');
     list.unmount();
 });
 
@@ -2096,4 +3270,215 @@ test('a refusal of a row the newest answered inventory left out is not the secti
     assert.doesNotMatch(world.container.textContent, /Program inspection unavailable/);
     assert.equal(world.find('[data-accounts-check]').hidden, true, 'and the list has nothing left to read again');
     list.unmount();
+});
+
+// ── R4: a Kimi Code key's Test, a key the launch holds, and the membership wording ─────────────────────────────
+const KIMI_ROW = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', base_url: 'https://api.kimi.ai/coding/v1',
+    api_key: 'fixture-membership-key', profile: 'kimi-code' };
+const PLAIN_ROW = { kind: 'openai-compatible', name: 'plain', label: 'Plain', base_url: 'https://compatible.example/v1', api_key: 'fixture-plain-key' };
+
+/** A server whose read marks the named keys `launch_backed`, as the settings read does for a key the launch holds. */
+function launchServer(t, rows, launched = []) {
+    const world = server(t, { values: { OUROBOROS_CONNECTIONS: rows } });
+    const plain = world.state.document;
+    world.state.launched = new Set(launched);
+    world.state.document = () => {
+        const doc = plain();
+        return { ...doc, _meta: { ...doc._meta, connections: doc._meta.connections.map((entry) =>
+            (world.state.launched.has(entry.id) ? { ...entry, launch_backed: true } : entry)) } };
+    };
+    return world;
+}
+
+test('a saved Kimi Code key\'s Test carries the profile of the form and shows the model the server says it asked, only when it says so', async (t) => {
+    const world = launchServer(t, [KIMI_ROW]);
+    const page = await world.mount('accounts/key/openai-compatible/kimi-code');
+    const press = async () => {
+        await world.container.fire('click', { target: world.find('[data-connection-test]') });
+        await settle();
+        return world.find('[data-editor-result]').textContent;
+    };
+    // The server names the provider-native model it probed: the line says it, after the verdict.
+    world.state.testAnswer = () => ({ ok: true, model: 'k3.1-pro' });
+    const said = await press();
+    assert.deepEqual(world.state.askedTests.at(-1), { provider_id: 'openai-compatible', connection: 'kimi-code', connection_edit: editRevision('openai-compatible@kimi-code'), overrides: { profile: 'kimi-code' } },
+        'a saved Kimi row is tested as the profile the form shows, with no other change sent');
+    assert.match(said, /^Works.*· model tested: k3\.1-pro$/, said);
+    // No model in the answer (an older server, or a refusal before any request): nothing is supposed.
+    world.state.testAnswer = () => ({ ok: true });
+    const bare = await press();
+    assert.doesNotMatch(bare, /model tested/);
+    assert.match(bare, /^Works/);
+    world.state.testAnswer = () => ({ ok: false, error: 'No credits', model: '   ' });
+    assert.doesNotMatch(await press(), /model tested/, 'a blank model is no model');
+    // A typed key and address edit still travel with the profile.
+    world.find('[data-connection-field="api_key"]').value = 'fixture-new-key';
+    await world.container.fire('input', { target: world.find('[data-connection-field="api_key"]') });
+    world.state.testAnswer = () => ({ ok: true, model: 'k3.1-pro' });
+    await press();
+    assert.equal(world.state.askedTests.at(-1).overrides.profile, 'kimi-code');
+    assert.equal(world.state.askedTests.at(-1).overrides.api_key, 'fixture-new-key');
+    page.unmount();
+
+    // An ordinary compatible key is not reclassified: no profile, and a model in the answer is not drawn.
+    const plain = launchServer(t, [PLAIN_ROW]);
+    const other = await plain.mount('accounts/key/openai-compatible/plain');
+    plain.state.testAnswer = () => ({ ok: true, model: 'some-model' });
+    await plain.container.fire('click', { target: plain.find('[data-connection-test]') });
+    await settle();
+    assert.deepEqual(plain.state.askedTests, [{ provider_id: 'openai-compatible', connection: 'plain', connection_edit: editRevision('openai-compatible@plain'), overrides: {} }]);
+    assert.doesNotMatch(plain.find('[data-editor-result]').textContent, /model tested/);
+    other.unmount();
+});
+
+test('a key the launch holds has no Remove, says why and keeps Turn off; a normal key and a new draft keep Remove; a stale form removes nothing', async (t) => {
+    const { LAUNCH_KEY_NOTE } = await import('../modules/settings_connections.js');
+    const rows = [KIMI_ROW, PLAIN_ROW];
+    const world = launchServer(t, rows, ['openai-compatible@kimi-code']);
+    // The launch-backed named key: no Remove, the reason on the page, Turn off stays.
+    let page = await world.mount('accounts/key/openai-compatible/kimi-code');
+    assert.equal(world.find('[data-editor-remove]'), null);
+    assert.equal(world.find('[data-key-launch]').textContent, LAUNCH_KEY_NOTE);
+    assert.doesNotMatch(LAUNCH_KEY_NOTE, /can be (removed|deleted)|delete/i, 'the reason never offers what is not there');
+    assert.ok(world.find('[data-key-toggle]'));
+    page.unmount();
+    // A normal named key keeps Remove and has no such note.
+    page = await world.mount('accounts/key/openai-compatible/plain');
+    assert.ok(world.find('[data-editor-remove]'));
+    assert.equal(world.find('[data-key-launch]'), null);
+    page.unmount();
+    // A new draft (nothing saved) keeps its way out, whatever the launch holds under that name.
+    page = await world.mount('accounts/key/new/kimi-code');
+    assert.equal(world.find('[data-key-launch]'), null);
+    page.unmount();
+
+    // The form was drawn before the launch marked this key: the fresh read decides, nothing is written, the page is redrawn.
+    world.state.launched = new Set();
+    page = await world.mount('accounts/key/openai-compatible/plain');
+    assert.ok(world.find('[data-editor-remove]'));
+    world.state.launched = new Set(['openai-compatible@plain']);
+    const written = world.posts().length;
+    world.state.answer = true;
+    await world.container.fire('click', { target: world.find('[data-editor-remove]') });
+    await settle();
+    assert.equal(world.posts().length, written, 'no write for a key the launch holds');
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS.some((row) => row.name === 'plain'), true);
+    assert.match(world.find('[data-editor-result]').textContent, /^Not removed\. This key comes from how Ouroboros was launched/);
+    assert.equal(world.find('[data-editor-remove]'), null, 'and the redrawn page no longer offers it');
+    assert.deepEqual(world.opened, [], 'the page stays; it did not report a removal');
+    page.unmount();
+
+    // A normal key removes as before.
+    world.state.launched = new Set();
+    page = await world.mount('accounts/key/openai-compatible/plain');
+    await world.container.fire('click', { target: world.find('[data-editor-remove]') });
+    await settle();
+    assert.equal(world.state.values.OUROBOROS_CONNECTIONS.some((row) => row.name === 'plain'), false);
+    page.unmount();
+});
+
+test('setup\'s key rows: a named key the launch holds has no Remove and says why; a draft, a key only this setup saved and an unmarked key keep it', async (t) => {
+    const { createConnectionsEditor, LAUNCH_KEY_NOTE } = await import('../modules/settings_connections.js');
+    const { KIMI_CODE } = await import('../modules/kimi_code_preset.js');
+    server(t);
+    const element = globalThis.Element;
+    globalThis.Element = NodeStub;
+    t.after(() => { globalThis.Element = element; });
+    const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
+    const mount = (rows, held, launchBacked, answer) => {
+        const root = new Stub('div');
+        root.innerHTML = `<div data-settings-panel="providers">${providerSettingsCard({ ...compatible, presets: [KIMI_CODE] })}</div>`;
+        const sent = [];
+        const editor = createConnectionsEditor({ root, test: async (body) => { sent.push(body); return answer; } });
+        editor.load({ OUROBOROS_CONNECTIONS: rows }, { modelSlots: [], saved: held, launchBacked });
+        const rowOf = (name) => root.querySelectorAll('[data-connection-row]').find((row) => row.dataset.name === name);
+        return { root, editor, sent, rowOf, panel: root.querySelector('[data-settings-panel="providers"]') };
+    };
+    const rows = [KIMI_ROW, PLAIN_ROW];
+    const launched = mount(rows, rows, ['openai-compatible@kimi-code']);
+    const kimi = launched.rowOf('kimi-code');
+    const plain = launched.rowOf('plain');
+    assert.equal(kimi.querySelector('[data-connection-remove]').hidden, true);
+    assert.equal(kimi.querySelector('[data-connection-launch]').textContent, LAUNCH_KEY_NOTE);
+    assert.equal(kimi.querySelector('[data-connection-launch]').hidden, false);
+    assert.ok(kimi.querySelector('[data-connection-toggle]'), 'Disable stays');
+    assert.equal(kimi.querySelector('.secret-clear').hasAttribute('hidden'), true, 'no Clear on the one key the row cannot go on without');
+    assert.equal(plain.querySelector('.secret-clear').hasAttribute('hidden'), false, 'another key keeps Clear');
+    assert.equal(kimi.querySelector('[data-connection-keep-saved]')?.hidden, true, 'Keep saved key waits for an edit of the held key');
+    assert.equal(plain.querySelector('[data-connection-keep-saved]'), null, 'an unprofiled key has none');
+    const heldKey = kimi.querySelector('[data-connection-field="api_key"]');
+    const kept = heldKey.value;
+    Object.assign(heldKey, { value: '' });
+    await launched.panel.fire('input', { target: heldKey });
+    assert.equal(kimi.querySelector('[data-connection-keep-saved]').hidden, false, 'an erased held key can be dropped explicitly');
+    await launched.panel.fire('click', { target: kimi.querySelector('[data-connection-keep-saved]') });
+    assert.equal(heldKey.value, kept);
+    await launched.panel.fire('input', { target: heldKey });  // the stub's dispatchEvent does not bubble; a browser's does
+    assert.equal(kimi.querySelector('[data-connection-keep-saved]').hidden, true);
+    assert.equal(plain.querySelector('[data-connection-remove]').hidden, false, 'an unmarked saved key keeps Remove');
+    assert.equal(plain.querySelector('[data-connection-launch]').hidden, true);
+    // A draft added in this setup keeps Remove (Discard), even beside a launch-held name.
+    await launched.panel.fire('click', { target: launched.root.querySelectorAll('[data-connection-add="openai-compatible"]').find((button) => !button.dataset.connectionPreset) });
+    const draft = launched.root.querySelector('[data-connection-row][data-draft="1"]');
+    assert.equal(draft.querySelector('[data-connection-remove]').hidden, false);
+    assert.equal(draft.querySelector('[data-connection-launch]').hidden, true);
+    launched.editor.destroy();
+    // A key typed in this setup and not among the saved rows is no launch key either.
+    const unsaved = mount(rows, [PLAIN_ROW], ['openai-compatible@kimi-code']);
+    assert.equal(unsaved.rowOf('kimi-code').querySelector('[data-connection-remove]').hidden, false);
+    unsaved.editor.destroy();
+    // Nothing marked, as before the seam existed: Remove stays.
+    const none = mount(rows, rows, []);
+    assert.equal(none.rowOf('kimi-code').querySelector('[data-connection-remove]').hidden, false);
+    none.editor.destroy();
+
+    // The setup Test result names the model the server says it asked, and nothing when it says none.
+    for (const [answer, shown] of [[{ ok: true, model: 'k3.1-pro' }, /· model tested: k3\.1-pro$/], [{ ok: true }, null]]) {
+        const world = mount(rows, rows, [], answer);
+        await world.panel.fire('click', { target: world.rowOf('kimi-code').querySelector('[data-connection-test]') });
+        await settle();
+        const line = world.rowOf('kimi-code').querySelector('[data-connection-test-status]').textContent;
+        if (shown) assert.match(line, shown, line); else assert.doesNotMatch(line, /model tested/, line);
+        assert.deepEqual(world.sent.at(-1), { provider_id: 'openai-compatible', connection: 'kimi-code', overrides: { profile: 'kimi-code' } });
+        world.editor.destroy();
+    }
+});
+
+test('the Accounts section never titles paid APIs "Membership keys": membership keys change the lead and count, paid-only keeps its own', async (t) => {
+    const world = server(t);
+    const base = world.state.document;
+    const withKimi = (on) => { world.state.document = () => {
+        const doc = base();
+        if (!on) return doc;
+        return { ...doc, OUROBOROS_CONNECTIONS: [...doc.OUROBOROS_CONNECTIONS, { kind: 'openai-compatible', name: 'member', profile: 'kimi-code', api_key: MASK }],
+            _meta: { ...doc._meta, connections: [...doc._meta.connections,
+                { id: 'openai-compatible@member', kind: 'openai-compatible', name: 'member', configured: true, enabled: true }] } };
+    }; };
+    withKimi(false);
+    let list = await world.mount('accounts');
+    const title = () => world.find('[data-model-keys-title]').textContent;
+    const lead = () => world.find('[data-model-keys-lead]').textContent;
+    assert.equal(title(), 'API keys');
+    assert.equal(lead(), 'Paid by use. A role or an agent names the key it uses.', 'paid keys alone keep the pay cue');
+    list.unmount();
+    withKimi(true);
+    list = await world.mount('accounts');
+    assert.equal(title(), 'API and membership keys', 'paid APIs offered beside a membership are not titled as membership keys');
+    assert.notEqual(title(), 'Membership keys');
+    assert.match(lead(), /API keys are billed by use; a membership key uses your plan\./);
+    assert.match(lead(), /a Fallback you chose is tried first; with none, the work waits until you try again after the reset/);
+    list.unmount();
+});
+
+test('links in the key page\'s note and in setup\'s note take the theme ink, not the browser\'s blue, in both themes', async () => {
+    const { readFileSync } = await import('node:fs');
+    const css = readFileSync(new URL('../settings.css', import.meta.url), 'utf8');
+    const rule = css.match(/:is\(\.connection-note, \.settings-card-note\) a:not\(\.btn\) \{([^}]*)\}/)?.[1] || '';
+    assert.match(rule, /color: var\(--text-primary\)/, 'one token for both themes: dark text on light, light on dark');
+    assert.match(rule, /font-weight: 600/);
+    assert.match(css, /:is\(\.connection-note, \.settings-card-note\) a:not\(\.btn\):focus-visible \{[^}]*outline: 2px solid var\(--focus-accent-border\)/);
+    assert.doesNotMatch(rule, /#[0-9a-f]{3,8}\b|rgb\(/i, 'no literal colour that could fail in one theme');
+    const { KIMI_CODE } = await import('../modules/kimi_code_preset.js');
+    const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
+    assert.ok(providerSettingsCard({ ...compatible, presets: [KIMI_CODE] }).includes('connection-note'), 'setup\'s card draws its note in the container the rule names');
 });

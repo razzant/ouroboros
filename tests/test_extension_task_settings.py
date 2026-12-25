@@ -379,8 +379,8 @@ def test_a_key_cleared_between_two_tasks_of_one_process_stays_cleared_for_the_sk
     with config.task_settings_scope(second):
         assert world.call("reader")["DEEPSEEK_API_KEY"] == ""
         assert "DEEPSEEK_API_KEY" not in _script_env(world, "reader")
-        # The start's loader still mirrors the first projection into its capture; a route read never uses it.
-        assert second.settings["DEEPSEEK_API_KEY"] == "test-deepseek"
+        # The second task discards the first task's mirror at admission, before even the live route read.
+        assert second.settings["DEEPSEEK_API_KEY"] == "" and "DEEPSEEK_API_KEY" not in second.environ
         assert config.runtime_settings()["DEEPSEEK_API_KEY"] == "" and config.runtime_setting("DEEPSEEK_API_KEY") is None
         # A context handed to another thread and a child environment carry the same answer.
         seen, context = [], contextvars.copy_context()

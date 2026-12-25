@@ -99,11 +99,13 @@ def retry_terminal_result(ctx: ToolContext, run_id: str, *, gateway: Any = None)
         if can_deliver.denied:
             return answer(None)
         try:  # the run's own engine unless a caller lends its transport
-            from ouroboros.execution_domain import run_gateway
+            from ouroboros.execution_domain import run_gateway, run_store_refusal
             gateway = gateway if borrowed else run_gateway(entry, read_owned_gateway)
             bound = float(window_within_deadline(ctx, int(_READ_TIMEOUT_SEC)))
             if not getattr(gateway, "engine_version", ""):
                 gateway.handshake(timeout_sec=bound)
+            if refusal := run_store_refusal(gateway, entry):
+                raise refusal
             detail = gateway.get_run(run_id, timeout_sec=bound)
             state = str(custody.summary_of(detail).get("state") or "")
             if state not in custody.TERMINAL_STATES or state != expected_state:
@@ -322,6 +324,7 @@ def _terminal_payload(run_id: str, detail: Dict[str, Any],
     from ouroboros.effort_evidence import terminal_prompt_cache_ttl
     from ouroboros.execution_domain import is_peer_ref
     from ouroboros.gateways.claudexor import final_attempt_facts
+    from ouroboros.persistent_reasoning import persistent_receipt
 
     summary = _delegate().custody.summary_of(detail)
     observed = final_attempt_facts(detail, run_id)
@@ -368,6 +371,8 @@ def _terminal_payload(run_id: str, detail: Dict[str, Any],
         )
     if ttl_facts is not None or "prompt_cache_ttl" in observed:
         payload["prompt_cache_ttl"] = ttl_facts
+    if (persistent := persistent_receipt(entry.request_event if entry is not None else None, observed)) is not None:
+        payload["persistent"] = persistent  # what the native turn says of the mode this run sent
     from ouroboros.delegate_continuation import terminal_continuity
 
     # The engine's own continuation facts: `resumable` (why the work stopped, its
@@ -627,16 +632,20 @@ def resolved_terminal_payload(run_id, detail, authority, entry=None, gateway=Non
             full["promotion"] = dict(entry.promotion)
         if entry.superseded_by:  # its snapshot and work belong to that continuation's one capture now
             full["superseded_by"] = entry.superseded_by
-    # Requested-vs-applied model, the review lane's own record (``model_identity_delta``,
-    # AgentSessionReviewExecutor's too): compared only when BOTH are non-empty —
-    # the engine writes aliases ('sonnet' beside 'claude-opus-5'), so a
-    # mismatch is an advisory disclosure, never a failure of the run.
-    requested_model = str(getattr(entry, "model", "") or "") if entry is not None else ""
-    applied_model = str(full.get("model") or "")
-    if requested_model and applied_model and requested_model != applied_model:
-        from ouroboros.delegate_custody_usage import model_identity_delta
+    # Requested-vs-applied model, the review lane's own record (``session_model_delta``,
+    # AgentSessionReviewExecutor's too): compared only when BOTH are known — the engine writes
+    # aliases ('sonnet' beside 'claude-opus-5'), so a mismatch is an advisory disclosure, never a
+    # failure of the run. A family or context selector stays the request beside what was sent and the observation.
+    from ouroboros.delegate_custody_usage import session_model_delta
+    from ouroboros.route_spec import is_engine_model_selector
 
-        full["capability_delta"] = [model_identity_delta(requested_model, applied_model)]
+    requested_model = str(getattr(entry, "model", "") or "") if entry is not None else ""
+    requested_route = str(getattr(entry, "route_id", "") or "")  # the route it asked for, never a fallback's
+    if is_engine_model_selector(requested_route, requested_model):
+        full["requested_model"] = requested_model
+    if (delta := session_model_delta(requested_model, {**(full.get("observed_attempt") or {}), "model": full.get("model")},
+                                     exact=True, harness=requested_route)):
+        full["capability_delta"] = [delta]
     withheld = str(_delegate().custody.summary_of(detail).get("contentWithheld") or "")
     if withheld:
         full["primary_output"] = None

@@ -478,6 +478,166 @@ def test_new_host_payload_captures_before_attention(focus, monkeypatch, state, f
         assert lookup.status_code == 200 and lookup.json()["place_id"] == place.place_id
 
 
+# --- the total budget at the place door (owner 2A, BIBLE P8: the limit refuses new paid admission) ------------------
+
+
+def _spend(monkeypatch, model, spent, local=""):
+    """The focus's route (the consciousness slot) and the total budget the door's one question reads
+    (``usage_admission.global_limit_refuses``): True spent (the live limit reached: a zero allowance), False room,
+    None a ledger that cannot be read. The tariff catalog is a fresh process's, counted, never the network
+    (``vendor/free-model`` bills $0 at every length)."""
+    from ouroboros.usage_ledger import UsageLedgerCorrupt
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    def unreadable(*_args, **_kwargs):
+        raise UsageLedgerCorrupt("the usage ledger cannot be read")
+
+    monkeypatch.setenv("OUROBOROS_MODEL_CONSCIOUSNESS", model)
+    monkeypatch.setenv("USE_LOCAL_CONSCIOUSNESS", local)
+    if spent is None:
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", unreadable)
+    elif spent:
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+    return fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+
+
+def _place_attention(root):
+    """Each captured arrival's recorded attention on its room row, by source event id (None: not settled heard)."""
+    from ouroboros import dialogue_store
+
+    with dialogue_store.transaction(root, write=False) as conn:
+        rows = conn.execute("SELECT client_message_id, dispatch_input FROM dialogue WHERE stream='chat'").fetchall()
+    return {row["client_message_id"]: json.loads(row["dispatch_input"] or "{}").get("place_attention") for row in rows}
+
+
+@pytest.mark.parametrize("model,local,spent,expected", [
+    ("openai/gpt-5.2", "", True, "heard"),  # an API focus at a spent budget (no tariff answers): heard, final
+    ("vendor/free-model", "", True, "message"),  # a $0 tariff, read once at the door: it starts at the limit
+    ("claudexor::codex=gpt-6-astra", "", True, "message"),  # a subscription focus still starts
+    ("local-model", "true", True, "message"),  # so does one on the local lane
+    ("openai/gpt-5.2", "", False, "message"),  # room left: the paid focus starts as before, no tariff read
+    ("openai/gpt-5.2", "", None, "retry"),  # unknown is no answer: a typed retry, never heard, never a start
+])
+@pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
+def test_a_spent_total_budget_hears_a_paid_wake_and_starts_a_free_one(focus, monkeypatch, model, local, spent,
+                                                                     expected):
+    """A wake whose focus needs paid admission is heard at a spent total budget, with no task document, and its resend
+    replays that answer; a subscription or local focus starts as before. An unreadable ledger is a typed retry."""
+    from starlette.testclient import TestClient
+    from ouroboros.gateway import host_service
+    from ouroboros.presence_runner import presence_turn_task_id
+    from ouroboros.task_results import load_task_result
+    root, _place, admission, event = focus
+    tariffs = _spend(monkeypatch, model, spent, local)
+    async def authenticated(*_args):
+        return "bridge", {}
+    monkeypatch.setattr(host_service, "_authenticated", authenticated)
+    calls = []
+    def run(**kw):
+        calls.append(kw)
+        return SimpleNamespace(outcome="message", text="Hello", task_id="focus", work_ref="")
+    body = {"event": {k: v for k, v in event.__dict__.items() if k not in {"delivery_reporting_version", "continuation_version", "identity"}}}
+    body["event"]["facts"] = list(event.facts)
+    with TestClient(host_service.create_host_service_app(root, presence_runner=run)) as client:
+        answers = [client.post("/presence/turn", json=body) for _ in range(2 if expected == "heard" else 1)]
+    attention = _place_attention(root)
+    assert list(attention) == [event.source_event_id], "captured once, before any money question"
+    if expected == "retry":
+        assert answers[0].status_code == 503, answers[0].text
+        assert answers[0].json()["code"] == "cost_accounting_unavailable"
+        assert answers[0].json()["disposition"] == "retry" and answers[0].json()["retry_after"] == 60
+        assert attention[event.source_event_id] is None and not calls
+    elif expected == "heard":
+        assert [answer.json()["outcome"] for answer in answers] == ["silent", "silent"], answers[-1].text
+        assert attention[event.source_event_id]["reason"] == "budget_exhausted" and not calls
+        assert load_task_result(root, presence_turn_task_id(admission.binding_id, event.source_event_id)) is None
+    else:
+        assert answers[0].status_code == 200 and answers[0].json()["outcome"] == "message", answers[0].text
+        assert len(calls) == 1 and attention[event.source_event_id] is None
+    # The door reads a tariff only at a spent budget, only for a route a catalog prices, once a process.
+    assert [read[0] for read in tariffs.reads] == ([model] if spent and "/" in model and "::" not in model else [])
+
+
+@pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
+def test_at_a_spent_total_budget_a_routed_arrival_is_heard_and_a_live_author_still_hears_it(focus, monkeypatch):
+    """The door asks the same question when it chose the mind for a follow-up no wake matched: heard, never dispatched.
+    A spent budget stops new paid work, not running work hearing its own conversation: a wake still goes to the
+    conversation's live author."""
+    from starlette.testclient import TestClient
+    from ouroboros import place_intake
+    from ouroboros.gateway import host_service
+    root, _place, _admission, event = focus
+    _spend(monkeypatch, "openai/gpt-5.2", True)
+    offers = []
+    def offer(_root, _captured, arrival, *, wake):
+        offers.append((arrival.source_event_id, wake))
+        if arrival.source_event_id == "routed":  # several readers, or living work not reading now: the mind's
+            return place_intake.ROUTE_TO_MIND, ""
+        return place_intake.HANDED_TO_AUTHOR, "author-1"
+    monkeypatch.setattr(place_intake, "offer_arrival", offer)
+    async def authenticated(*_args):
+        return "bridge", {}
+    monkeypatch.setattr(host_service, "_authenticated", authenticated)
+    calls = []
+    def run(**kw):
+        calls.append(kw)
+        return SimpleNamespace(outcome="message", text="Hello", task_id="focus", work_ref="")
+    def body(source_event_id, facts):
+        wire = {k: v for k, v in replace(event, source_event_id=source_event_id).__dict__.items()
+                if k not in {"delivery_reporting_version", "continuation_version", "identity"}}
+        return {"event": {**wire, "facts": facts}}
+    with TestClient(host_service.create_host_service_app(root, presence_runner=run)) as client:
+        routed = client.post("/presence/turn", json=body("routed", ["direct_message"]))  # a follow-up, no wake match
+        authored = client.post("/presence/turn", json=body("mention", ["mention"]))
+    assert routed.json()["outcome"] == authored.json()["outcome"] == "silent", (routed.text, authored.text)
+    assert offers == [("routed", True), ("mention", True)] and not calls
+    attention = _place_attention(root)
+    assert attention["routed"]["reason"] == "budget_exhausted"
+    assert (attention["mention"]["reason"], attention["mention"]["recipient"]) == ("current_author", "author-1")
+
+
+@pytest.mark.parametrize("model,spent,expected", [
+    ("openai/gpt-5.2", True, "silent"),
+    ("claudexor::codex=gpt-6-astra", True, "started"),
+    ("openai/gpt-5.2", None, "cost_accounting_unavailable"),
+])
+def test_the_carrier_asks_the_total_budget_again_before_its_start(focus, monkeypatch, model, spent, expected):
+    """The turn's own re-read before its RUNNING write, in whichever process carries it, asks the same question: heard
+    at a spent budget for a paid focus (no agent, no task document), started for a free one, a retry when the ledger
+    cannot be read."""
+    from ouroboros.gateway.host_service_places import _presence_exception
+    from ouroboros.presence_runner import PresenceTurnError, PresenceTurnGate, run_presence_turn
+    from ouroboros.task_results import load_task_result
+    root, _place, admission, event = focus
+    _spend(monkeypatch, model, spent)
+    started = []
+
+    class Started(Exception):
+        """The turn passed its re-read and reached its agent; nothing past that runs here."""
+
+    def agent(**_kwargs):
+        started.append(True)
+        raise Started
+
+    captured = capture_presence_event(admission, event, drive_root=root)  # heard first, as both doors do
+    def run():
+        return run_presence_turn(admission=admission, event=event, repo_dir=root, drive_root=root, agent_factory=agent,
+                                 gate=PresenceTurnGate(2, state_root=root / "state"))
+    if expected == "started":
+        with pytest.raises(Started):
+            run()
+    elif expected == "silent":
+        assert run().outcome == "silent" and not started
+        assert load_task_result(root, captured["id"]) is None
+    else:
+        with pytest.raises(PresenceTurnError) as refused:
+            run()
+        assert (refused.value.code, refused.value.disposition, refused.value.retry_after) == (expected, "retry", 60)
+        assert not started
+        answer = _presence_exception(refused.value, 409)  # what /presence/turn answers: the door's own 503 retry
+        assert answer.status_code == 503 and json.loads(answer.body)["disposition"] == "retry"
+
+
 @pytest.mark.usefixtures("lone_host_world")  # its Host serves alone over the focus root
 def test_off_retry_keeps_unknown_attempt_custody(focus, monkeypatch):
     from starlette.testclient import TestClient
@@ -819,6 +979,45 @@ def test_focus_frame_folds_the_allowance_to_counts_behind_an_exact_reader(focus,
     assert task["metadata"]["focus_allowance"]["roots"] == allowance["roots"]
 
 
+def _allowance_row(focus, allowance):
+    """The FOCUS frame's allowance line for a focus admitted with this allowance window."""
+    from ouroboros.presence_context import frame_focus_content
+    root, _place, admission, event = focus
+    task = _build_task(replace(admission, allowance=allowance), event, drive_root=root, staged_files=())
+    return next(line for line in frame_focus_content(task, "hello").splitlines()
+                if line.startswith("- allowance (last 24 h): "))
+
+
+def test_focus_allowance_line_says_the_known_spend_is_a_floor_beside_unpriced_calls(focus):
+    """Calls recorded without a price (the window's ``unknown_unmetered``) make the known spend a floor: the line says
+    "at least" and their count where the bare number stood (BIBLE P8: unknown cost is shown as unknown), and the other
+    counts stay. A window without one keeps the line byte for byte."""
+    window = {"status": "available", "limit_usd": 300.0, "settled_usd": 0.0, "remaining_usd": 300.0,
+              "resets_at": "2026-12-08T10:00:00+00:00"}
+    quiet = ('- allowance (last 24 h): {"status": "available", "limit_usd": 300.0, "settled_usd": 0.0, '
+             '"remaining_usd": 300.0, "resets_at": "2026-12-08T10:00:00+00:00"}')
+    assert _allowance_row(focus, window) == _allowance_row(focus, {**window, "unknown_unmetered": 0}) == quiet
+    assert _allowance_row(focus, {**window, "unknown_unmetered": 2400}) == quiet.replace(
+        '"settled_usd": 0.0', '"settled_usd": "at least $0.00 (2400 unmetered calls)"')
+
+
+def test_focus_allowance_line_and_the_own_wake_word_unpriced_calls_alike(focus):
+    """One wording, so the two cannot drift: a place focus's allowance line says the known spend and the calls without a
+    price exactly as the own wake's spend by cause says them (``consciousness_view.known_spend_text``)."""
+    from pathlib import Path
+    from ouroboros.consciousness_view import cause_views, known_spend_text
+    from ouroboros.consciousness_wake import render_wake_message
+    window = {"status": "available", "limit_usd": 20.0, "settled_usd": 2.5, "remaining_usd": 17.5,
+              "unknown_unmetered": 7}
+    said = json.loads(_allowance_row(focus, window).split(": ", 1)[1])["settled_usd"]
+    wake = render_wake_message(Path(__file__).resolve().parents[1], drive_root=focus[0], reason="heartbeat",
+                               last_wake_at=0, now=0, level="act", disabled_tools=[], spent_usd=2.5, daily_usd=20.0,
+                               running=0, max_tasks=2, interval=900, events="nothing new", spent_is_floor=True,
+                               spend_by_cause=cause_views([{"cause": "own", "usd": 2.5, "unmetered_calls": 7}], []))
+    words = known_spend_text(2.5, 7)
+    assert said == words and f"own thoughts: {words}" in wake
+
+
 def _publish_bridge_tools(monkeypatch, *declarations, plugin_api=None):
     """The focus's own connector ``bridge`` with these declared tools, in its registration order, as the dispatcher's
     published registry holds them (``plugin_api``: its manifest's declared minimum); their surface names."""
@@ -999,7 +1198,8 @@ def test_a_handed_off_or_scheduled_roots_finish_follows_its_connectors_declarati
     for _ in range(2):
         assert prepare_focus_reply(held, "Hello") == (True, "")
     rows = [entry.row for entry in dialogue_store.iter_rows(root, "chat") if entry.row.get("held")]
-    assert [row["held_text"] for row in rows] == ["Hello"] and held._presence_completion["outcome"] == "silent"
+    assert [row["text"] for row in rows] == ["Reply held."] and held._presence_completion["outcome"] == "silent"
+    assert all("held_text" not in row for row in rows)
     assert checks == ([] if door else ["place_reply"]), "a held reply buys no check"
 
 
@@ -1063,7 +1263,7 @@ def test_a_place_reactivated_during_a_selection_keeps_its_read_and_never_turns_a
     assert place_reply.prepare_focus_reply(ctx, "Hello") == (True, "")
     assert p.get_place(root, place.place_id).state == "active", "the owner reactivated the place before the hold"
     held = [entry.row for entry in dialogue_store.iter_rows(root, "chat") if entry.row.get("held")]
-    assert [row["held_text"] for row in held] == ["Hello"] and held[0]["text"] == "Reply held: chat is Silent"
+    assert [row["text"] for row in held] == ["Reply held."] and "held_text" not in held[0]
     assert ctx._presence_completion["outcome"] == "silent" and checks == [], "a held draft buys no check"
     event = build_presence_result_event({**task, "metadata": task["metadata"]}, "Hello", ctx, terminal_origin="model_final")
     assert (event["outcome"], event["text"]) == (("silent", "") if door else ("message", "Hello"))
@@ -1530,43 +1730,102 @@ def test_a_routed_focus_says_why_on_every_root_child_and_continue_that_inherits_
     assert "routed" not in plain["focus"] and "routed" not in place_origin(plain)
 
 
-def test_a_place_focus_keeps_its_inherited_silence_when_its_human_writes(focus, monkeypatch):
+def test_a_place_focus_keeps_its_inherited_silence_when_its_human_writes(focus, monkeypatch, tmp_path_factory):
     """A place-bound run's final is speech to its place, not a message to its human: a focus turn that selected silence,
     met the one-shot facts and then read its human's words keeps the silence its prose inherits (outcome "silent"), as
-    on the base; only a run with no place binding turns that prose into a visible answer (``loop_delivery``)."""
+    on the base; only a run with no place binding turns that prose into a visible answer (``loop_delivery``).
+
+    #5157: the words join the hold of that very selection, the pre-delivery notice of its one unexamined write, under
+    conditions this test sets before the task reads them: its own user-files home and Deliverables beside the drive,
+    Act, review Off and no time budget."""
     import queue
 
     import ouroboros.loop as loop
+    from ouroboros import loop_delivery
+    from ouroboros.config import explicit_execution_timeout_sec, get_task_review_mode
+    from ouroboros.deadline_utils import review_deadline_reserve_exhausted
+    from ouroboros.outcomes import result_unexamined, reviewable_effect_projection
     from ouroboros.owner_mailbox import write_owner_message
     from ouroboros.presence_runner import build_presence_result_event
     from ouroboros.tools.registry import ToolRegistry
     from tests.test_finish_silent_wake import call, finish
 
+    home = tmp_path_factory.mktemp("user_files")  # beside tmp_path, which is the focus's drive and repo
+    for key, value in {"OUROBOROS_USER_FILES_ROOT": str(home), "OUROBOROS_DELIVERABLES_ROOT": str(home / "Deliverables"),
+                       "OUROBOROS_CONSCIOUSNESS_AUTONOMY": "act", "OUROBOROS_TASK_REVIEW_MODE": "off"}.items():
+        monkeypatch.setenv(key, value)
     root = focus[0]
     task = task_for(focus)
+    meta, contract = task["metadata"], task["task_contract"]
     registry = ToolRegistry(repo_dir=root, drive_root=root)
-    registry._ctx.task_metadata, registry._ctx.task_contract = task["metadata"], task["task_contract"]
+    registry._ctx.task_metadata, registry._ctx.task_contract = meta, contract
     registry._ctx.is_direct_chat = True
-    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    assert (meta["consciousness_autonomy"], get_task_review_mode()) == ("act", "off")
+    assert not any(part.get("deadline_at") for part in (task, meta, contract)) and explicit_execution_timeout_sec(task) is None
+    assert review_deadline_reserve_exhausted(registry._ctx) is None, "a time budget would skip the notice"
     monkeypatch.setattr("ouroboros.presence_context.confirmed_delivery_receipts", lambda _ctx: frozenset())
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_kw: (True, ""))
-    actual, steered = loop._maybe_inject_finalization_nudges, []
+    words, notice = "What about the appendix?", ("selection", "finalization_nudge", "pre_delivery_notice")
+    observed, inputs, holds, steered = loop_delivery.observe_completion_hold, [], [], []
 
-    def steer(*args, **kwargs):
-        held = actual(*args, **kwargs)
-        if held and not steered:
-            steered.append(write_owner_message(root, "What about the appendix?", task["id"], msg_id="m3"))
-        return held
-    monkeypatch.setattr(loop, "_maybe_inject_finalization_nudges", steer)
+    def observe(tools, ctx, origin, reason, subreason=""):
+        observed(tools, ctx, origin, reason, subreason)
+        facts = getattr(ctx, "llm_trace", None) or {}
+        hold = {"hold": (origin, reason, subreason), "calls": len(inputs),
+                "quiet": getattr(getattr(tools._ctx, "_delivery_candidate", None), "quiet", None),
+                "noticed": getattr(tools._ctx, "_pre_delivery_noticed", False), "unexamined": result_unexamined(facts),
+                "effects": [(effect["tool"], effect["args"].get("root")) for effect in reviewable_effect_projection(facts)]}
+        holds.append(hold)
+        # The notice's own latch: a changed skill's note holds under the same cause without it (``loop_nudges``).
+        if not steered and (hold["hold"], hold["quiet"], hold["noticed"]) == (notice, True, True):
+            # Keep the text this gate actually injected, without betting on its wording or position on the wire.
+            earlier = [row.get("content") for row in json.loads(inputs[-1]) if row.get("role") == "user"]
+            hold["reminder"], = [row["content"] for row in ctx.messages if row.get("role") == "user"
+                                 and isinstance(row.get("content"), str) and row["content"].startswith("[SYSTEM REMINDER]\n")
+                                 and row["content"] not in earlier]
+            write_owner_message(root, words, task["id"], msg_id="m3")
+            steered.append(hold)
+    monkeypatch.setattr(loop_delivery, "observe_completion_hold", observe)
     responses = iter([call("write_file", {"path": "report.md", "content": "Report", "root": "user_files"}),
                       finish("INTERNAL: a private note.", silent=True),
                       {"role": "assistant", "content": "The appendix is attached."},
                       finish("Fallback."), finish("Fallback.")])
-    monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_a, **_kw: (next(responses), 0.0))
-    text, usage, _trace = loop.run_llm_loop([{"role": "user", "content": "Hello"}], registry,
-                                            SimpleNamespace(default_model=lambda: "test-model"), root / "logs",
-                                            lambda *_a, **_k: None, queue.Queue(), task_id=task["id"], drive_root=root)
+
+    def respond(_llm, messages, *_a, **_kw):
+        inputs.append(json.dumps(messages, default=str))
+        return next(responses), 0.0
+    monkeypatch.setattr(loop, "call_llm_with_retry", respond)
+    text, usage, trace = loop.run_llm_loop([{"role": "user", "content": "Hello"}], registry,
+                                           SimpleNamespace(default_model=lambda: "test-model"), root / "logs",
+                                           lambda *_a, **_k: None, queue.Queue(), task_id=task["id"], drive_root=root)
     result = build_presence_result_event(task, text, registry._ctx, terminal_origin=usage.get("terminal_origin"),
                                          silent=usage.get("wake_silent") is True)
-    assert steered, "my human wrote while the facts held the silent selection"
+    writes = [(row.get("is_error"), (row.get("args") or {}).get("root"))
+              for row in trace.get("tool_calls") or [] if row.get("tool") == "write_file"]
+    assert writes == [(False, "user_files")], writes
+    assert (home / "Deliverables" / "report.md").read_text(encoding="utf-8") == "Report"
+    assert steered, f"my human wrote while the facts held the silent selection; holds: {holds}"
+    [hold] = steered
+    assert (hold["calls"], hold["unexamined"], hold["effects"]) == (2, True, [("write_file", "user_files")]), hold
+    assert len(inputs) > hold["calls"], "the hold requested another model round"
+    next_words = [row["content"] for row in json.loads(inputs[hold["calls"]])
+                  if row.get("role") == "user" and isinstance(row.get("content"), str)]
+    assert any(words in text for text in next_words), "my human's words reached the next round"
+    assert any(hold["reminder"] in text for text in next_words), "the same round received the hold's notice"
     assert usage.get("wake_silent") is True and result.get("outcome") == "silent", result
+    assert result["text"] == result["message"] == "", "neither reply is published to the place"
+
+
+@pytest.mark.parametrize("forced", [False, True], ids=["model_final", "failed_or_forced"])
+def test_a_failed_or_forced_finish_reaches_the_check_as_the_hosts(focus, monkeypatch, forced):
+    from ouroboros.presence_runner import build_presence_result_event
+
+    root = focus[0]
+    task = task_for(focus)
+    checks = []
+    monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: root)
+    monkeypatch.setattr("ouroboros.safety.check_safety",
+                        lambda name, _args, **kw: checks.append((name, kw.get("host_final", False))) or (True, ""))
+    ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
+    build_presence_result_event(task, "Hello", ctx, terminal_origin="model_final", retain_scheduled_handoff=forced)
+    assert checks == [("place_reply", forced)]

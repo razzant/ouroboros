@@ -15,14 +15,21 @@ import json
 import logging
 import os
 import pathlib
+import threading
 import uuid
-from contextlib import contextmanager
 from dataclasses import asdict
 from typing import Any, Mapping, Optional
 
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_recovery_holders as holders
+from ouroboros import delegate_restart_records as records
 from ouroboros import delegate_supervision_state as checkpoints
+from ouroboros.delegate_restart_records import EXIT_ACK as _EXIT_ACK, RETURN_BOUND as _RETURN_BOUND
+from ouroboros.delegate_restart_records import direct_restart_transaction
+from ouroboros.delegate_restart_records import matches as _restart_matches
+from ouroboros.delegate_restart_records import read as _read_restart_transaction
+from ouroboros.delegate_restart_records import transaction_path as _restart_transaction_path
+from ouroboros.delegate_restart_records import write as _write_restart_transaction
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.subagent_work_order import work_order_fingerprint
 from ouroboros.utils import atomic_write_json, utc_now_iso
@@ -36,11 +43,12 @@ NO_RESUME_CAUSES = (
     "owner_restart", "panic", "external_signal", "worker_signal",
     "deadline", "timeout", "explicit_cancellation", "abrupt_whole_app_loss",
 )
-PLANNED_RESTART_TRANSACTION_ENV = "OUROBOROS_PLANNED_RESTART_TRANSACTION_ID"
+PLANNED_RESTART_TRANSACTION_ENV = records.TRANSFER_ENV
 PLANNED_RESTART_PARENT_ENV = "OUROBOROS_PLANNED_RESTART_PARENT_HANDLE"
 PLANNED_RESTART_BINDING_ENV = "OUROBOROS_PLANNED_RESTART_BINDING_HANDLE"
 WINDOWS_PARENT_ACK = "windows_direct_parent_handle"
 _restart_parent: Optional[dict[str, Any]] = None  # this process's one observation of an inherited parent
+_restart_ack_lock = threading.Lock()  # a reader cannot mistake an in-flight one-shot ACK for an unacknowledged exit
 
 
 def _canonical_hash(value: Any) -> str:
@@ -96,12 +104,14 @@ def _path(drive_root: Any, task_id: str) -> pathlib.Path:
 
 
 def _read(drive_root: Any, task_id: str, *, strict: bool = False) -> dict[str, Any]:
+    path = _path(drive_root, task_id)
     try:
-        data = json.loads(_path(drive_root, task_id).read_text(encoding="utf-8"))
-        if not isinstance(data, dict) and strict:
-            raise ValueError("delegate handoff is not an object")
-        return holders.read_view(data)
+        return holders.read_view(json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
+        if strict:
+            from ouroboros.installation_stop import confirm_absent
+
+            confirm_absent(path)
         return {}
     except (OSError, ValueError):
         if strict:
@@ -117,111 +127,258 @@ def _write(drive_root: Any, row: dict[str, Any]) -> None:
     artifact_changed(drive_root)
 
 
-def _restart_transaction_path(drive_root: Any, transaction_id: str) -> pathlib.Path:
-    return (
-        pathlib.Path(drive_root) / "state" / "delegate_recovery_transactions"
-        / f"{transaction_id}.json"
-    )
-
-
-def _active_restart_transaction_path(drive_root: Any) -> pathlib.Path:
-    return pathlib.Path(drive_root) / "state" / "delegate_recovery_transactions" / "active.json"
-
-
 _PROCESS_GENERATION = uuid.uuid4().hex
 _LEGACY_RESTART_FLAG = "owner_restart_no_resume.flag"
 _LEGACY_RESTART_BYTE = "owner_restart_no_resume"
 
 
 def active_restart_transaction(root: Any) -> dict:
-    active = _read_restart_transaction(root, "active")
-    return _read_restart_transaction(root, str(active.get("transaction_id") or "")) if active else {}
-
-
-def prepare_owner_restart(root: Any, *, legacy: bool = False) -> dict:
-    """Publish the door before stopping work; restore the prior pointer on failure."""
-    path = _active_restart_transaction_path(root)
-    previous = path.read_bytes() if path.exists() else None
-    row = {"schema": 1, "transaction_id": uuid.uuid4().hex, "door": "owner_restart",
-           "status": "prepared", "supervisor_pid": os.getpid(),
-           "generation": "legacy" if legacy else _PROCESS_GENERATION,
-           "door_applied_at": "", "task_ids": [], "prepared_at": utc_now_iso(), "expected_exit_code": 42}
     try:
-        _write_restart_transaction(root, row)
-        atomic_write_json(path, {key: row[key] for key in ("transaction_id", "supervisor_pid", "prepared_at")})
-    except Exception:
-        from ouroboros.utils import write_bytes_atomic
-
-        if previous is None:
-            path.unlink(missing_ok=True)
-        else:
-            write_bytes_atomic(path, previous)
-        _restart_transaction_path(root, row["transaction_id"]).unlink(missing_ok=True)
-        raise
-    return row
+        return records.RestartLook(root).active
+    except (OSError, ValueError):  # observation, not a receipt mutation or a grant
+        return {}
 
 
-def import_legacy_restart(root: Any) -> None:
-    """Translate old flags once at boot, never from a work decision."""
-    row = active_restart_transaction(root)
-    state = pathlib.Path(root) / "state"
-    old_flag = state / _LEGACY_RESTART_FLAG
-    compat = state / "panic_stop.flag"
+_RECEIVER_ENV = records.RECEIVER_ENV
+_HELD_RESTRICTIONS: dict[str, dict] = {}  # per drive root: the owner door this process's restore held, until spent
+
+
+def _preparing_here(row: dict) -> bool:
+    return row.get("status") == "prepared" and (row.get("generation"), row.get("supervisor_pid")) == _receiver()
+
+
+def _receiver() -> tuple[str, int]:
+    from multiprocessing import parent_process
+
+    parent = parent_process()
+    return (os.environ.get(_RECEIVER_ENV, ""), parent.pid) if parent is not None else (_PROCESS_GENERATION, os.getpid())
+
+
+def _received_here(row: Mapping[str, Any]) -> bool:
+    return not records.receiver_revoked() and (row.get("return_generation") or None, row.get("return_pid")) == _receiver()
+
+
+def _mark_received(root: Any, row: dict) -> None:
+    # Admission precedes store publication. An already active record needs no GC notification.
+    row.update(status=_RETURN_BOUND, return_generation=_PROCESS_GENERATION,
+               return_pid=os.getpid(), updated_at=utc_now_iso())
+    atomic_write_json(_restart_transaction_path(root, row["transaction_id"]), row, fsync=True)
+
+
+def receive_restart_return(root: Any) -> None:
+    """After the old Panic's saved identities are retried and before serving, receive the exit proof, even without a
+    provider or readable queue.
+
+    Keep the original ACK fields and names. This receipt is no longer an offer to some later boot (including an
+    older body reached by Restore); only a new proved returning door can carry it beyond this process. A record it
+    cannot read refuses to serve (``OSError``, its path named); a malformed one proves no return and is admitted:
+    the restore holds what it may have restricted (``restart_receipt``)."""
+    os.environ[_RECEIVER_ENV] = _PROCESS_GENERATION  # the spawned pool reads the owning server's binding
+    if os.environ.get(PLANNED_RESTART_TRANSACTION_ENV):
+        _ack_direct_exec_successor(root, receiving=True)
+        return  # the direct token never licenses an unrelated active launcher receipt
     try:
-        old_byte = compat.read_text(encoding="utf-8").strip() == _LEGACY_RESTART_BYTE
-    except FileNotFoundError:
-        old_byte = False
-    if old_flag.exists() or old_byte:
-        if row.get("door") != "owner_restart" or row.get("door_applied_at"):
-            # Preserve an unconsumed transaction and its ACK. A legacy flag has
-            # no transaction identity and cannot rename an active update's door.
-            if not row or row.get("returns_restored_at") or row.get("door_applied_at"):
-                row = prepare_owner_restart(root, legacy=True)
-        old_flag.unlink(missing_ok=True)
-        if old_byte:
-            compat.unlink(missing_ok=True)
+        row = records.RestartLook(root).active
+    except ValueError as exc:
+        log.warning("Restart record malformed, nothing returns by it: %s", exc)
+        return
+    if ((row.get("status"), row.get("exit_code")) == (_EXIT_ACK, 42)
+            and not row.get("returns_restored_at") and spawned_successor_is_current(row)):
+        _mark_received(root, row)
 
 
-def boot_door(root) -> str:
-    """Translate unconsumed installation inputs at snapshot restoration only."""
-    from ouroboros.installation_stop import installation_panic
-
-    import_legacy_restart(root)
-
-    if installation_panic(root):
-        return "panic"
-    return "owner_restart" if pending_owner_restart(root) else ""
+def received_restart_door(look: records.RestartLook) -> dict:
+    """The received door is still this generation's while its outgoing door is only prepared."""
+    row = look.decision()
+    incoming = look.carried(row, "received_from") if _preparing_here(row) else row
+    return incoming if records.acknowledged(incoming) and _received_here(incoming) else {}
 
 
-def remote_engines_named(root: Any = None) -> bool:
-    """Whether this installation has remote engine work to attend to: a connection the raw setting names, else (a
-    removed last connection leaves its recorded work behind) current custody at ``root`` still holding a remote run,
-    start or model operation (``remote_stops.remote_holdings``; unreadable custody counts as holding one, unless the
-    installation never reached a remote engine: then nothing is read). A Panic boot of an installation with neither
-    opens nothing remote and reads no further than that."""
-    from ouroboros.settings_integrity import runtime_setting
+def restart_handoff_source(root: Any, row: dict, *, look: records.RestartLook | None = None, naming: bool = False,
+                           require_legacy_successor: bool = False, task_id: str = "") -> dict:
+    """Resolve a locator against this receiver's effective selection, not the origin's spend history."""
+    legacy = row.get("status") == _EXIT_ACK and not (row.get("return_generation") or row.get("returns_restored_at"))
+    if records.receiver_revoked() or not (records.acknowledged(row) or legacy and not naming):
+        return {}
+    look = look if look is not None else records.RestartLook(root)
+    active = look.decision()
+    if not naming and legacy and (not active or _restart_matches(row, active)):
+        if task_id and task_id not in look.names(row, "task_ids"):
+            return {}
+        return row if not require_legacy_successor or spawned_successor_is_current(row) else {}
+    selected, incoming = (row, received_restart_door(look)) if row.get("returns_restored_at") and _received_here(row) else _handoff_basis(look)
+    # Keep the locator for the native question. It cannot lend a pre-Restart physical run after the
+    # manual restriction is spent, including when Apply was the door that received its choices.
+    manual = bool(incoming.get("door") == "owner_restart"
+                  or incoming.get("carried_owner_restart") and not _restart_matches(row, incoming))
+    return records.selected_handoff(look, row, selected, manual=manual, task_id=task_id)
 
-    raw = runtime_setting("OUROBOROS_ENGINE_CONNECTIONS", None)
-    if bool(raw) and str(raw).strip() not in ("[]", "null"):
-        return True
-    if root is None:
+
+def _handoff_basis(look: records.RestartLook) -> tuple[dict, dict]:
+    if look.handoff_basis is None:
+        incoming = received_restart_door(look)
+        # A forwarding door may have applied its carried receipt instead of itself. The applier kept its choices.
+        carried = look.carried(incoming) if not incoming.get("returns_restored_at") else {}
+        selected = incoming if incoming.get("returns_restored_at") else (
+            carried if carried.get("returns_restored_at") and _received_here(carried) else _queue_source(look, active=incoming or look.decision()))
+        look.handoff_basis = selected, incoming
+    return look.handoff_basis
+
+
+def _queue_source(look: records.RestartLook, *, as_link: bool = False, active: dict | None = None) -> dict:
+    """The door's own proved return or its carried queue; as_link also preserves an unreadable address."""
+    row = look.decision() if active is None else active
+    if records.receiver_revoked() or not row or row.get("returns_restored_at"):
+        return {}
+    ack = records.acknowledged(row) and (
+        _received_here(row) if row.get("status") == _RETURN_BOUND or row.get("return_generation")
+        else spawned_successor_is_current(row))
+    if "carried_from" in row and (ack or _preparing_here(row)):
+        row = look.forwarded(row, has_ack=ack, as_link=as_link)
+    elif not ack:
+        return {}
+    return records.identity(row) if as_link and row else row
+
+
+def restart_queue_source(root: Any) -> dict:
+    """Passive observation. Neither first acquisition nor replay spends an exit token here."""
+    try:
+        return _queue_source(records.RestartLook(root))
+    except (OSError, ValueError):
+        return {}
+
+
+def _prepared_owner_restart(*, legacy=False, carried=None) -> dict:
+    return {"schema": 1, "transaction_id": uuid.uuid4().hex, "door": "owner_restart",
+            "status": "prepared", "supervisor_pid": 0 if legacy else os.getpid(),
+            "generation": "legacy" if legacy else _PROCESS_GENERATION,
+            "door_applied_at": "", "task_ids": [], "prepared_at": utc_now_iso(), "expected_exit_code": 42,
+            **(carried or {})}
+
+
+def prepare_owner_restart(root: Any, *, legacy: bool = False, carried: Optional[dict] = None,
+                          look: records.RestartLook | None = None) -> dict:
+    """Publish the new door before stopping work. A legacy restriction has no exiting supervisor to ACK."""
+    with records.transition:
+        look = look if look is not None else records.RestartLook(root)
+        row = _prepared_owner_restart(legacy=legacy, carried=carried)
+        records.publish(root, row, previous=look.previous_pointer())
+        return row
+
+
+def _legacy_look(path: pathlib.Path, look: Any) -> Any:
+    """``look(path)``: ``None`` for a file confirmed absent, ``False`` for one it cannot look at, which is unknown,
+    never absent (#5015)."""
+    from ouroboros.installation_stop import confirm_absent
+
+    try:
+        try:
+            return look(path)
+        except FileNotFoundError:
+            return confirm_absent(path)
+    except OSError:
         return False
-    from ouroboros.remote_stops import remote_holdings
-
-    try:
-        return remote_holdings(root)
-    except Exception:  # unknown is not "none": a stop Emergency Stop may owe is never skipped on a guess
-        return True
 
 
-def pending_owner_restart(root: Any) -> dict:
-    """The unconsumed prior-generation door; ACK separately governs returns."""
-    row = active_restart_transaction(root)
+def import_legacy_restart(root: Any, *, look: records.RestartLook | None = None) -> str:
+    """Translate old flags once at boot, never from a work decision. Returns the door that an input this look could not
+    read keeps shut, whatever a later look reads there: ``panic`` for Panic's file (it may hold an old restart's bytes
+    too), ``owner_restart`` for the old flag; ``""`` when it looked at both (#5015)."""
+    from ouroboros.installation_stop import extinguish_input, panic_input_path, read_input
+
+    old_flag = pathlib.Path(root) / "state" / _LEGACY_RESTART_FLAG
+    old = _legacy_look(old_flag, pathlib.Path.lstat)
+    held = _legacy_look(panic_input_path(root), read_input)  # bytes, never waiting: as every reader of that file
+    old_byte = held[1] if held and held[0] == _LEGACY_RESTART_BYTE.encode() else {}
+    if old or old_byte:
+        with records.transition:
+            look = look if look is not None else records.RestartLook(root)
+            try:
+                row = look.decision()
+            except ValueError:
+                row = {}
+            # A legacy flag cannot rename an unconsumed transaction or overwrite an unread one.
+            if not row or row.get("door_applied_at") or (row.get("door") != "owner_restart" and row.get("returns_restored_at")):
+                look.active = prepare_owner_restart(root, legacy=True, look=look)
+        if old:
+            old_flag.unlink(missing_ok=True)
+        if old_byte:  # that very file: a Panic written since is another file at the name (#5015)
+            extinguish_input(root, old_byte)
+    return "panic" if held is False else "owner_restart" if old is False else ""
+
+
+def boot_door(root, seen: Optional[list] = None, receipt: Optional[dict] = None) -> str:
+    """Translate unconsumed installation inputs at snapshot restoration only. ``seen`` receives the Panic input this
+    one look decided on (``installation_stop.door_input``), ``receipt`` its restart record (``restart_receipt``); an old
+    input it could not read restricts unnamed, ``{"old_input": kind}``, until the start's next look translates it."""
+    from ouroboros.installation_stop import door_input
+
+    with records.transition:
+        look = records.RestartLook(root)
+        unread = import_legacy_restart(root, look=look)
+        facts = restart_receipt(root, look=look)
+        look.boot = True  # the finalized names are rechecked under Q when applying them, not by a second disk look
+    held = door_input(root)
+    if seen is not None:
+        seen.append(held)
+    if receipt is not None:
+        receipt.update(facts, look=look, restriction=facts["restriction"] or ({"old_input": unread} if unread else {}))
+    if held != {} or unread == "panic":
+        return "panic"
+    return "owner_restart" if unread or facts["restriction"] else ""
+
+
+def restart_receipt(root: Any, *, look: records.RestartLook | None = None) -> dict:
+    """Proved returns and unconsumed restriction from one strict look. I/O failure waits; malformed bytes prove no
+    return, and a legacy door holds restored sleeps and technical pauses once (#5136)."""
+    with records.transition:
+        look = look if look is not None else records.RestartLook(root)
+        link = None
+        try:
+            link = look.decision().get("carried_from")
+            returns, restriction = _queue_source(look), _owner_restriction(look)
+        except ValueError as exc:
+            log.warning("Restart record malformed: nothing returns by it and restored work is held once: %s", exc)
+            look.active = restriction = prepare_owner_restart(root, legacy=True, look=look)
+            returns = {}
+        look.read_pending_origins(returns)
+        unproved = link.get("transaction_id") if isinstance(link, dict) else None
+        return {"returns": returns, "restriction": restriction,
+                "unproved": unproved if unproved != returns.get("transaction_id") else None}
+
+
+def _owner_restriction(look: records.RestartLook) -> dict:
+    """The unconsumed previous owner door, read strictly. A later door can carry the restriction, independently of
+    return ACK."""
+    row = look.decision()
+    if (_preparing_here(row) or row.get("door") != "owner_restart") and row.get("carried_owner_restart"):
+        owner_id = str(row["carried_owner_restart"])
+        row = look.read(owner_id)
+        if (row.get("transaction_id"), row.get("door")) != (owner_id, "owner_restart"):
+            raise ValueError(f"Missing carried owner Restart: {_restart_transaction_path(look.root, owner_id)}")
     if (row.get("door") == "owner_restart" and not row.get("door_applied_at")
-            and row.get("status") in {"prepared", "normal_exit_acknowledged"}
+            and row.get("status") in {"prepared", _EXIT_ACK, _RETURN_BOUND}
             and (row.get("generation") != _PROCESS_GENERATION or row.get("supervisor_pid") != os.getpid())):
         return row
     return {}
+
+
+def pending_owner_restart(root: Any) -> dict:
+    """``_owner_restriction`` for the readers that wait on it: one they cannot read or parse restricts, unnamed, until
+    the restore restates it (``restart_receipt``)."""
+    try:
+        return _owner_restriction(records.RestartLook(root))
+    except (OSError, ValueError) as exc:
+        return {"unread": str(exc)}
+
+
+def owner_restart_held(root: Any, held: Optional[dict] = None) -> dict:
+    """The owner restriction this process's restore held (``restart_receipt``), recorded by that restore as ``held``.
+    Only it is spent (``consume_owner_restart``): a record first read later never lifts holds nobody applied."""
+    key = str(pathlib.Path(root).resolve())
+    if held is not None:
+        _HELD_RESTRICTIONS[key] = dict(held)
+    return _HELD_RESTRICTIONS.get(key, {})
 
 
 def owner_restart_in_progress(root: Any) -> bool:
@@ -240,8 +397,15 @@ def owner_restart_in_progress(root: Any) -> bool:
 
 
 def consume_owner_restart(root: Any, row: dict) -> None:
-    current = _read_restart_transaction(root, row["transaction_id"])
-    _write_restart_transaction(root, {**current, "door_applied_at": utc_now_iso()})
+    """Spend the restriction the restore held, once its holds are durable; one it could not name has no record."""
+    with records.transition:
+        if row.get("transaction_id"):
+            current = _read_restart_transaction(root, row["transaction_id"], strict=True)
+            if not _restart_matches(row, current):
+                raise OSError("The owner Restart this restore held changed before consumption")
+            if not current.get("door_applied_at"):
+                _write_restart_transaction(root, {**current, "door_applied_at": utc_now_iso()})
+        _HELD_RESTRICTIONS.pop(str(pathlib.Path(root).resolve()), None)
 
 
 def arm_active_planned_restart_transaction(drive_root: Any) -> str:
@@ -253,97 +417,55 @@ def arm_active_planned_restart_transaction(drive_root: Any) -> str:
     environment handoff consumed by ``_ack_direct_exec_successor``.
     """
     try:
-        active = json.loads(_active_restart_transaction_path(drive_root).read_text(encoding="utf-8"))
+        row = records.RestartLook(drive_root).active
     except (OSError, ValueError):
         return ""
-    if not isinstance(active, dict):
+    if (row.get("status") != "prepared" or row.get("ack_source") == records.LAUNCHER_ACK
+            or int(row.get("supervisor_pid") or 0) != os.getpid()):
         return ""
-    transaction_id = str(active.get("transaction_id") or "")
-    row = _read_restart_transaction(drive_root, transaction_id) if transaction_id else {}
-    if (
-        not transaction_id
-        or row.get("status") != "prepared"
-        or int(row.get("supervisor_pid") or 0) != os.getpid()
-    ):
-        return ""
-    os.environ[PLANNED_RESTART_TRANSACTION_ENV] = transaction_id
-    return transaction_id
-
-
-def _read_restart_transaction(drive_root: Any, transaction_id: str) -> dict[str, Any]:
-    try:
-        data = json.loads(
-            _restart_transaction_path(drive_root, transaction_id).read_text(encoding="utf-8")
-        )
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _write_restart_transaction(drive_root: Any, row: dict[str, Any]) -> None:
-    path = _restart_transaction_path(drive_root, str(row.get("transaction_id") or ""))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    row["updated_at"] = utc_now_iso()
-    atomic_write_json(path, row)
-    from ouroboros.maintenance_retirement import artifact_changed
-    artifact_changed(drive_root)
+    os.environ[PLANNED_RESTART_TRANSACTION_ENV] = row["transaction_id"]
+    return row["transaction_id"]
 
 
 def acknowledge_observed_restart_exit(
-    drive_root: Any, *, supervisor_pid: int, exit_code: int,
+    drive_root: Any, *, supervisor_pid: int, exit_code: int, bind_successor: bool = False,
 ) -> bool:
     """Launcher-side proof that the exact prepared generation exited with code 42."""
 
     try:
-        active = json.loads(
-            _active_restart_transaction_path(drive_root).read_text(encoding="utf-8")
-        )
+        row = records.RestartLook(drive_root).active
     except (OSError, ValueError):
         return False
-    active = active if isinstance(active, dict) else {}
-    transaction_id = str(active.get("transaction_id") or "")
-    row = _read_restart_transaction(drive_root, transaction_id)
     if (
-        not transaction_id
-        or row.get("status") != "prepared"
+        row.get("status") != "prepared"
+        or row.get("ack_source") == records.LAUNCHER_ACK
         or int(row.get("supervisor_pid") or 0) != int(supervisor_pid)
         or int(exit_code) != 42
     ):
         return False
-    row.update({
-        "status": "normal_exit_acknowledged", "exit_code": 42,
-        "exit_acknowledged_at": utc_now_iso(), "ack_source": "launcher_waitpid",
-    })
-    _write_restart_transaction(drive_root, row)
+    records.record_launcher_exit(drive_root, row, bind_successor=bind_successor)
     custody.emit(drive_root, "delegate_restart_transaction_acknowledged", {
-        "restart_transaction_id": transaction_id,
+        "restart_transaction_id": row["transaction_id"],
         "supervisor_pid": int(supervisor_pid), "exit_code": 42,
-        "task_ids": list(row.get("task_ids") or []), "ack_source": "launcher_waitpid",
+        "task_ids": list(row.get("task_ids") or []), "ack_source": records.LAUNCHER_ACK,
+        "receipt_status": row["status"],
     })
     return True
 
 
-@contextmanager
-def direct_restart_transaction(drive_root: Any, transaction_id: str):
-    """Serialize spawn publication with the child's first read of this exact handoff."""
-    from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+def launcher_acknowledger(repo_dir: pathlib.Path):
+    """The launcher can keep its writer across a downgrade. Use Restore's witness for the target reader."""
+    from functools import partial
 
-    if not transaction_id:
-        yield {}
-        return
-    path = _restart_transaction_path(drive_root, transaction_id).with_suffix(".lock")
-    fd = acquire_exclusive_file_lock(path, timeout_sec=5.0, owner_aware_stale=True)
+    reader = repo_dir / "ouroboros" / "delegate_restart_records.py"
     try:
-        active = _read_restart_transaction(drive_root, "active")
-        row = _read_restart_transaction(drive_root, transaction_id)
-        valid = (fd is not None and row.get("status") == "prepared" and not row.get("returns_restored_at")
-                 and row.get("expected_exit_code") == 42
-                 and all(active.get(key) == row.get(key) for key in
-                         ("transaction_id", "supervisor_pid", "prepared_at"))
-                 and row.get("transaction_id") == transaction_id)
-        yield row if valid else {}
-    finally:
-        release_exclusive_file_lock(path, fd)
+        reader.stat()
+    except FileNotFoundError:
+        from ouroboros.installation_stop import confirm_absent
+
+        confirm_absent(reader)
+        return acknowledge_observed_restart_exit
+    return partial(acknowledge_observed_restart_exit, bind_successor=True)
 
 
 def direct_spawn_successor_matches(row: Mapping[str, Any]) -> bool:
@@ -428,10 +550,13 @@ def _windows_successor_problem(row: Mapping[str, Any], parent: Mapping[str, Any]
 def _transfer_proof(transaction_id: str, row: Mapping[str, Any], parent: Mapping[str, Any]) -> str:
     """This process's acknowledgement source for a valid prepared row, else ``""``.
 
-    POSIX: same-PID exec, or the exact custodied spawn after a failed exec. Windows
+    Launcher: the observing shell offered this exact name to one startup attempt.
+    Direct POSIX: same-PID exec, or the exact custodied spawn after a failed exec. Windows
     accepts neither: only the inherited parent's observed exit 42 and the identities
     that parent bound, read after that wait.
     """
+    if transaction_id.startswith(records.LAUNCHER_OFFER_PREFIX):
+        return records.LAUNCHER_ACK if row.get("exit_code") == 42 else ""
     if IS_WINDOWS:
         if problem := _windows_successor_problem(row, parent):
             log.warning("Restart %s continuation unproven, its handoffs are not resumed: %s", transaction_id, problem)
@@ -444,27 +569,51 @@ def _transfer_proof(transaction_id: str, row: Mapping[str, Any], parent: Mapping
     return "direct_exec_successor" if int(row.get("supervisor_pid") or 0) == os.getpid() else ""
 
 
-def _ack_direct_exec_successor(drive_root: Any) -> None:
-    """A one-shot token plus this platform's transfer proof acknowledges the restart."""
+def _ack_direct_exec_successor(drive_root: Any, *, receiving: bool = False) -> bool:
+    """Consume a named restart at receiving boot; an older direct caller may acknowledge without binding.
 
-    transaction_id = str(os.environ.pop(PLANNED_RESTART_TRANSACTION_ENV, "") or "")
-    if not transaction_id:
-        return
-    parent = observe_restart_parent() if IS_WINDOWS else {}
-    with direct_restart_transaction(drive_root, transaction_id) as row:
-        ack_source = _transfer_proof(transaction_id, row, parent)
+    Spend the handoff name only on a known outcome. A proof still locked or unreadable keeps it and refuses this
+    boot; a write whose outcome is unknown counts only as the row a strict read then finds.
+    """
+    with _restart_ack_lock:
+        transaction_id = os.environ.get(PLANNED_RESTART_TRANSACTION_ENV, "")
+        if not transaction_id or (not receiving and transaction_id.startswith(records.LAUNCHER_OFFER_PREFIX)):
+            return False
+        parent = observe_restart_parent() if IS_WINDOWS else {}
+        try:
+            with direct_restart_transaction(drive_root, transaction_id, strict=True) as row:
+                if ack_source := _transfer_proof(transaction_id, row, parent):
+                    row.update({"status": _EXIT_ACK, "exit_code": 42,
+                                "exit_acknowledged_at": utc_now_iso(), "ack_source": ack_source})
+                    try:
+                        _mark_received(drive_root, row) if receiving else _write_restart_transaction(drive_root, row)
+                    except OSError as write_error:
+                        try:
+                            stored = _read_restart_transaction(drive_root, row["transaction_id"], strict=True)
+                        except (OSError, ValueError) as exc:
+                            raise write_error from exc  # the write is unknown, not a confirmed malformed input
+                        if stored != row:
+                            raise
+        except ValueError as exc:  # malformed: known to prove nothing
+            ack_source = ""
+            log.warning("Restart %s proof malformed, nothing returns by it: %s", transaction_id, exc)
+        except OSError:
+            if receiving:
+                raise
+            log.warning("Restart %s proof not read yet, its token is kept", transaction_id, exc_info=True)
+            return False
+        os.environ.pop(PLANNED_RESTART_TRANSACTION_ENV, None)
         if not ack_source:
-            return
-        row.update({
-            "status": "normal_exit_acknowledged", "exit_code": 42,
-            "exit_acknowledged_at": utc_now_iso(), "ack_source": ack_source,
-        })
-        _write_restart_transaction(drive_root, row)
+            return False
+        if receiving:
+            log.info("Received restart transaction %s via %s", transaction_id, ack_source)
+            return True
     custody.emit(drive_root, "delegate_restart_transaction_acknowledged", {
         "restart_transaction_id": transaction_id,
         "supervisor_pid": row["supervisor_pid"], "exit_code": 42,
         "task_ids": list(row.get("task_ids") or []), "ack_source": ack_source,
     })
+    return True
 
 
 def _selected_session(task: Mapping[str, Any]) -> dict[str, Any]:
@@ -668,14 +817,6 @@ def _holder_value(holder: Any, name: str, *, pending: bool) -> str:
         str(holder.get(name) or "")
         if pending else str(getattr(holder, name, "") or "")
     )
-
-
-def _attach_only():
-    """The fail-soft settlement after a vetoed or unwritable handoff is a release:
-    it attaches to a serving daemon and never starts one or replays a pending start."""
-    from ouroboros.delegate_custody_reconcile import attach_only_gateway
-
-    return attach_only_gateway
 
 
 def _run_probe_error(drive: Any, run: Any, seen: Optional[dict] = None) -> str:
@@ -928,39 +1069,41 @@ def prepare_handoff(
     return holders.read_view(row)
 
 
-def recoverable_task_ids(drive_root: Any) -> set[str]:
+def _recoverable_rows(drive_root: Any, look: records.RestartLook):
     root = pathlib.Path(drive_root) / "state" / "delegate_recovery"
     if not root.exists():
-        return set()
-    task_ids: set[str] = set()
+        return
     for path in root.glob("*.json"):
         row = _read(drive_root, path.stem)
+        if row.get("status") not in {"reserved", "pre_adopted", "deferred"}:
+            continue
         same_generation_crash = (
             row.get("cause") == CAUSE_WORKER_CRASH
             and int(row.get("supervisor_pid") or 0) == os.getpid()
         )
-        planned_restart = (
-            row.get("cause") == CAUSE_PLANNED_SELF_RESTART
-            and (
-                int(row.get("supervisor_pid") or 0) == os.getpid()
-                or (
-                    (tx := _read_restart_transaction(
-                        drive_root, str(row.get("restart_transaction_id") or "")
-                    )).get("status") == "normal_exit_acknowledged"
-                    and str(row.get("task_id") or "") in set(tx.get("task_ids") or [])
-                )
-            )
-        )
-        if row.get("status") in {"reserved", "pre_adopted", "deferred"} and (same_generation_crash or planned_restart):
-            task_ids.add(str(row.get("task_id") or ""))
-    return {task_id for task_id in task_ids if task_id}
+        planned_restart = False
+        if row.get("cause") == CAUSE_PLANNED_SELF_RESTART:
+            tx_id = str(row.get("restart_transaction_id") or "")
+            try:
+                tx = look.read(tx_id) if tx_id else {}
+                planned_restart = _preparing_here(tx) or (not tx and row.get("supervisor_pid") == os.getpid())
+                if not planned_restart:
+                    source = restart_handoff_source(drive_root, tx, look=look, task_id=path.stem)
+                    planned_restart = source.get("door") != "owner_restart" and path.stem in source.get("task_ids", ())
+            except ValueError:
+                pass  # malformed proof grants no return; other holders still have their own facts
+        if (same_generation_crash or planned_restart) and row.get("task_id") == path.stem:
+            yield path.stem, row
 
 
-def recoverable_handles(drive_root: Any) -> set[tuple[str, str, str]]:
+def recoverable_task_ids(drive_root: Any) -> set[str]:
+    return {task_id for task_id, _ in _recoverable_rows(drive_root, records.RestartLook(drive_root))}
+
+
+def recoverable_handles(drive_root: Any, *, look: records.RestartLook | None = None) -> set[tuple[str, str, str]]:
     """Orphan protection is exact custody, never every run sharing a reserved task id."""
     result = set()
-    for task_id in recoverable_task_ids(drive_root):
-        row = _read(drive_root, task_id)
+    for task_id, row in _recoverable_rows(drive_root, look if look is not None else records.RestartLook(drive_root)):
         for holder in row.get("holders", []):
             if holder.get("status") not in {"reserved", "pre_adopted", "deferred"}:
                 continue
@@ -975,24 +1118,35 @@ def recoverable_handles(drive_root: Any) -> set[tuple[str, str, str]]:
     return result
 
 
+def owner_has_reserved_custody(drive_root: Any, task_id: str) -> bool:
+    """An addressed owner in handoff may still act; unlike a sweep inventory, unreadable is not empty."""
+    row = _read(drive_root, task_id, strict=True)
+    reserved = {"reserved", "pre_adopted", "deferred"}
+    return row.get("status") in reserved or any(holder.get("status") in reserved for holder in row.get("holders", ()))
+
+
 def continuation_handles(drive_root: Any, task_ids: set[str]) -> set[tuple[str, str, str]]:
-    """Snapshot the custody of admitted saved continuations, without lending a task-wide exemption."""
+    """An admitted native wait keeps its own custody, except holders the boot actually refused."""
     from ouroboros.delegate_custody_current import task_snapshot
 
     result = set()
     for task_id in task_ids:
         view = task_snapshot(drive_root, task_id)
-        result.update((task_id, run.run_id, run.invocation_id) for run in view["runs"].values() if not run.review_owned)
+        refused = [h for h in _read(drive_root, task_id).get("holders", ())
+                   if h.get("status") == "refused" and h.get("veto_reason") == "startup_work_stopped"]
+        run_ids, invocations = ({h.get(key) for h in refused if h.get(key)}
+                                for key in ("run_id", "pending_invocation_id"))
+        result.update((task_id, run.run_id, run.invocation_id) for run in view["runs"].values()
+                      if not run.review_owned and run.run_id not in run_ids and run.invocation_id not in invocations)
         result.update((task_id, "", str(item["invocation_id"])) for item in view["pending"]
-                      if not custody.review_owned_source(item.get("source")))
+                      if not custody.review_owned_source(item.get("source")) and item["invocation_id"] not in invocations)
     return result
 
 
 def has_planned_restart_handoffs(drive_root: Any) -> bool:
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 
-    active = _read_restart_transaction(drive_root, "active")
-    transaction = _read_restart_transaction(drive_root, str(active.get("transaction_id") or ""))
+    transaction = active_restart_transaction(drive_root)
     if transaction.get("status") == "prepared" and transaction.get("supervisor_pid") == os.getpid():
         for task_id in transaction.get("task_ids", []):
             row = load_task_result(drive_root, task_id, strict=True) or {}
@@ -1015,9 +1169,11 @@ def prepare_planned_restart_handoffs(
     *,
     restart_transaction_id: str = "",
     additional_task_ids: Optional[set[str]] = None,
+    reserve_only: bool = False,
 ) -> set[str]:
     """Reserve only exact tasks with an unacknowledged wake or a deferred holder (``sleeping`` is the retired
     supervising tick's status, read tolerantly; a nanny asleep on its runs returns through its own sleep)."""
+    from ouroboros.working_checkpoint import live_park
 
     transaction_id = str(restart_transaction_id or uuid.uuid4().hex)
     preserved: set[str] = set(additional_task_ids or ())
@@ -1030,6 +1186,13 @@ def prepare_planned_restart_handoffs(
         if not checkpoint or not (checkpoint.get("deferred_holders") or any(
                 (state.get("status") in {"sleeping", "wake_pending"} or state.get("pending_wake")) for state in checkpoint.get("runs", {}).values())):
             continue
+        if task_id not in preserved:
+            try:
+                if live_park(drive_root, task_id, old_attempt) == "owner_wait":
+                    continue  # an unselected native wait owns the next step, not the delegate checkpoint
+            except (OSError, ValueError, TypeError, RuntimeError):
+                log.warning("Restart handoff of %s could not read its park", task_id, exc_info=True)
+                continue
         row = prepare_handoff(
             drive_root,
             task,
@@ -1043,19 +1206,16 @@ def prepare_planned_restart_handoffs(
         if not row or not any(h.get("status") == "reserved" for h in row["holders"]):
             continue
         preserved.add(str(task_id))
-    if preserved:
+    if preserved and not reserve_only:  # normal boot doors publish all their names together in restart_returns
         transaction = {
             "schema": 1, "transaction_id": transaction_id, "status": "prepared",
-            "supervisor_pid": os.getpid(), "task_ids": sorted(preserved),
+            "generation": _PROCESS_GENERATION, "supervisor_pid": os.getpid(), "task_ids": sorted(preserved),
             "prepared_at": utc_now_iso(), "expected_exit_code": 42,
         }
-        _write_restart_transaction(drive_root, transaction)
-        active_path = _active_restart_transaction_path(drive_root)
-        active_path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(active_path, {
-            "transaction_id": transaction_id, "supervisor_pid": os.getpid(),
-            "prepared_at": transaction["prepared_at"],
-        })
+        with records.transition:
+            look = records.RestartLook(drive_root)
+            look.decision()
+            records.publish(drive_root, transaction, previous=look.previous_pointer())
         custody.emit(drive_root, "delegate_restart_transaction_prepared", {
             "restart_transaction_id": transaction_id, "supervisor_pid": os.getpid(),
             "task_ids": sorted(preserved), "expected_exit_code": 42,
@@ -1066,41 +1226,71 @@ def prepare_planned_restart_handoffs(
 def pre_adopt_planned_handoffs(
     drive_root: Any, pending_tasks: list[Mapping[str, Any]],
 ) -> set[str]:
-    """Reserve exact planned-restart custody before startup orphan cleanup."""
-
-    _ack_direct_exec_successor(drive_root)
-    adopted: set[str] = set()
-    pending_tasks_by_id = {
-        str(task.get("id") or ""): task
-        for task in list(pending_tasks or []) if str(task.get("id") or "")
-    }
-    root = pathlib.Path(drive_root) / "state" / "delegate_recovery"
+    """Read named proof before probing or writing any holder; a retry never starts or stops a run here."""
+    from ouroboros.task_results import validate_task_id
     from ouroboros.work_stop import current_stop
-    for path in root.glob("*.json") if root.exists() else ():
-        task_id = path.stem
-        row = _read(drive_root, task_id)
-        if row.get("cause") != CAUSE_PLANNED_SELF_RESTART or row.get("status") not in {
-            "reserved", "pre_adopted",
-        }:
+
+    adopted, proofs, handoffs = set(), {}, {}
+    tasks = {task["id"]: task for task in pending_tasks if task.get("id")}
+    with records.transition:
+        look = records.RestartLook(drive_root)
+        try:
+            restricted = _owner_restriction(look)
+            selected = records.handoff_names(_handoff_basis(look)[0])
+        except ValueError:
+            return adopted  # startup classifies the damaged active receipt; don't settle holders here
+    entries = selected.keys() | tasks.keys()
+    if not look.active:  # legacy receipts lacked the active designator; retire unbound reservations best-effort
+        try:
+            entries.update(path.stem for path in _path(drive_root, "").parent.glob("*.json"))
+        except OSError:
+            pass
+    for task_id in sorted(entries):
+        try:
+            row = _read(drive_root, validate_task_id(task_id), strict=task_id in selected)
+        except (ValueError, TypeError) as exc:
+            log.warning("Planned handoff for %s is malformed: %s", task_id, exc)
             continue
-        task = pending_tasks_by_id.get(task_id)
+        named = str(row.get("restart_transaction_id") or "") in selected.get(task_id, ())
+        if row.get("task_id") == task_id and row.get("cause") == CAUSE_PLANNED_SELF_RESTART and (
+                row.get("status") in {"reserved", "pre_adopted"}
+                or restricted and named and row.get("status") in {"adopted", "deferred"}):
+            handoffs[task_id] = row
+    if not restricted:
+        # The look already pinned the receiving door. An old reservation's unrelated proof must not delay it.
+        for tx_id in {str(row["restart_transaction_id"]) for row in handoffs.values() if row.get("restart_transaction_id")}:
+            try:
+                tx = look.read(tx_id)
+                source = restart_handoff_source(drive_root, tx, look=look, require_legacy_successor=True)
+            except ValueError:
+                log.warning("Cannot pre-adopt work named by malformed restart receipt %s", tx_id)
+                continue
+            except OSError:
+                if any(tx_id in selected.get(task_id, ()) for task_id in handoffs):
+                    raise
+                continue  # no proof: neither grant nor veto this old reservation
+            proofs[tx_id] = tx, set(source.get("task_ids") or []) if source.get("door") != "owner_restart" else set()
+    for task_id, row in handoffs.items():
+        task = tasks.get(task_id)
         old_pid = int(row.get("supervisor_pid") or 0)
         transaction_id = str(row.get("restart_transaction_id") or "")
-        transaction = _read_restart_transaction(drive_root, transaction_id)
+        transaction, names = proofs.get(transaction_id, ({}, ()))
         mismatch = ""
-        if pending_owner_restart(drive_root) or current_stop(task):
+        if restricted or current_stop(task):
             mismatch = "startup_work_stopped"
         elif not transaction_id:
             mismatch = "restart_transaction_missing"
-        elif transaction.get("status") != "normal_exit_acknowledged":
+        elif transaction_id not in proofs:
+            continue  # damaged named history does not cancel this holder or refuse its readable siblings
+        elif transaction.get("transaction_id") != transaction_id or transaction.get("status") not in {_EXIT_ACK, _RETURN_BOUND}:
             mismatch = "restart_normal_exit_unproven"
         elif int(transaction.get("supervisor_pid") or 0) != old_pid:
             mismatch = "restart_transaction_pid_mismatch"
         elif int(transaction.get("exit_code") or 0) != 42:
             mismatch = "restart_transaction_exit_mismatch"
-        elif task_id not in set(transaction.get("task_ids") or []):
+        elif task_id not in records.named_tasks(transaction):
             mismatch = "restart_transaction_task_mismatch"
-        elif not spawned_successor_is_current(transaction):
+        elif task_id not in names:
             mismatch = "restart_successor_generation_mismatch"
         elif task is None:
             mismatch = "startup_restored_task_missing"
@@ -1111,57 +1301,51 @@ def pre_adopt_planned_handoffs(
             mismatch = "previous_supervisor_generation_not_dead"
         elif int(row.get("new_attempt") or 0) != int(task.get("_attempt") or 1):
             mismatch = "startup_attempt_mismatch"
-        if mismatch:
-            veto_handoff(drive_root, task_id, mismatch)
-            continue
-        from ouroboros.owner_wait import governing_continuation
-
-        saved = bool(governing_continuation(task))
-        any_kept = False
-        recovered_proof_owed = False
-        for holder in row["holders"]:
-            if holder.get("status") == "refused":
-                continue
-            scoped = holders.scoped(row, holder)
-            error = _successor_binding_mismatch(scoped, task)
-            run, _, custody_error = _saved_handoff_holder(drive_root, scoped)
-            error = error or custody_error
-            if not error and run is not None and not run.settled and not saved:
-                error = "run_unobserved" if _run_probe_error(drive_root, run) else ""
-            if error:
-                holder.update(status="deferred" if error in {"custody_unreadable", "run_unobserved"} else "refused",
-                              deferred_reason=error)
-                any_kept = any_kept or holder["status"] == "deferred"
-                # A deferred holder blocks admission only while a recovered run's first state (or
-                # the unreadable custody that would name its kind) is unproved: the startup gate
-                # for an unverified RECOVERED start stays shut.
-                recovered_proof_owed = recovered_proof_owed or (holder["status"] == "deferred" and (
-                    error == "custody_unreadable" or getattr(run, "resume_start_state", None) is not None))
-                continue
-            holder.update(status="pre_adopted", pre_adopted_at=utc_now_iso())
-            if run is not None:
-                holder["run_id"] = run.run_id
-            any_kept = True
-            custody.emit(drive_root, "delegate_recovery_pre_adopted", {
-                "task_id": task_id, "run_id": holder.get("run_id", ""),
-                "pending_invocation_id": holder.get("pending_invocation_id", ""),
-                "cause": CAUSE_PLANNED_SELF_RESTART, "phase": "before_startup_orphan_sweep"})
-        # Orphan protection and admission are different facts: a deferred holder keeps its own
-        # protected status either way, while the row releases admission only when nothing kept
-        # still owes a recovered run's first proof. An ordinary run's liveness probe failing once
-        # defers its holder and admits the successor; its worker boot re-probes the physical run
-        # (``_adopt_holder``) instead of stranding the saved work behind a startup probe that may
-        # never come.
-        row["status"] = ("pre_adopted" if any(h["status"] == "pre_adopted" for h in row["holders"])
-                         or (any_kept and not recovered_proof_owed)
-                         else "reserved" if any_kept else "vetoed")
         try:
-            _write(drive_root, row)
-        except Exception:
-            continue
-        if any_kept:
-            adopted.add(task_id)
+            if mismatch:
+                veto_handoff(drive_root, task_id, mismatch, boot_record=row)
+            elif _pre_adopt_holders(drive_root, task, row):
+                adopted.add(task_id)
+        except OSError:
+            if task_id in names or transaction_id in selected.get(task_id, ()):
+                raise
+            log.warning("Old handoff for %s could not be settled", task_id, exc_info=True)
     return adopted
+
+
+def _pre_adopt_holders(drive_root, task, row) -> bool:
+    from ouroboros.owner_wait import governing_continuation
+
+    saved, recovered_proof_owed = bool(governing_continuation(task)), False
+    for holder in row["holders"]:
+        if holder.get("status") == "refused":
+            continue
+        scoped = holders.scoped(row, holder)
+        run, _, error = _saved_handoff_holder(drive_root, scoped)
+        error = _successor_binding_mismatch(scoped, task) or error
+        if not error and run is not None and not run.settled and not saved:
+            error = "run_unobserved" if _run_probe_error(drive_root, run) else ""
+        if error:
+            deferred = error in {"custody_unreadable", "run_unobserved"}
+            holder.update(status="deferred" if deferred else "refused", deferred_reason=error)
+            recovered_proof_owed |= deferred and (error == "custody_unreadable"
+                                                  or getattr(run, "resume_start_state", None) is not None)
+            continue
+        holder.update(status="pre_adopted", pre_adopted_at=utc_now_iso())
+        if run is not None:
+            holder["run_id"] = run.run_id
+    statuses = {h["status"] for h in row["holders"]}
+    # A deferred holder remains protected, but a recovered start's unproved first state blocks admission
+    # unless a sibling proved its own. An ordinary failed probe is asked again at worker adoption instead.
+    row["status"] = ("pre_adopted" if "pre_adopted" in statuses or "deferred" in statuses and not recovered_proof_owed
+                     else "reserved" if "deferred" in statuses else "vetoed")
+    _write(drive_root, row)
+    for holder in (h for h in row["holders"] if h["status"] == "pre_adopted"):
+        custody.emit(drive_root, "delegate_recovery_pre_adopted", {
+            "task_id": task["id"], "run_id": holder.get("run_id", ""),
+            "pending_invocation_id": holder.get("pending_invocation_id", ""),
+            "cause": CAUSE_PLANNED_SELF_RESTART, "phase": "before_startup_orphan_sweep"})
+    return row["status"] != "vetoed"
 
 
 def planned_handoff_matches(row: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
@@ -1173,43 +1357,49 @@ def planned_handoff_matches(row: Mapping[str, Any], task: Mapping[str, Any]) -> 
                 and not _successor_binding_mismatch(row, task))
 
 
-def planned_handoff_resume_allowed(drive_root: Any, task: Mapping[str, Any]) -> bool:
-    """Release no-dispatch custody only for this exact, pre-adopted continuation.
-
-    Startup owns pre-adoption and its physical-run checks. Admission only reads
-    that authority; it must neither adopt a run nor authorize ordinary replay.
-    """
+def planned_handoff_name(drive_root: Any, task: Mapping[str, Any], *, pre_adopted: bool,
+                         look: records.RestartLook | None = None) -> str:
+    """Disclose the exact locator for admission or re-selection; only admission requires pre-adoption."""
     try:
         task_id = str(task.get("id") or "")
         row = _read(drive_root, task_id)
-        if row.get("status") != "pre_adopted" or not planned_handoff_matches(row, task):
-            return False
-        if owner_restart_in_progress(drive_root) or pending_owner_restart(drive_root):
-            return False
+        if not planned_handoff_matches(row, task) or pre_adopted and row.get("status") != "pre_adopted":
+            return ""
+        look = look if look is not None else records.RestartLook(drive_root)
+        if owner_restart_in_progress(drive_root) or _owner_restriction(look):
+            return ""
         transaction_id = str(row.get("restart_transaction_id") or "")
-        transaction = _read_restart_transaction(drive_root, transaction_id)
-        return bool(transaction_id and transaction.get("transaction_id") == transaction_id
-                    and transaction.get("status") == "normal_exit_acknowledged"
-                    and int(transaction.get("supervisor_pid") or 0) == int(row.get("supervisor_pid") or 0)
-                    and int(transaction.get("exit_code") or 0) == 42
-                    and task_id in set(transaction.get("task_ids") or []))
+        transaction = look.read(transaction_id) if transaction_id else {}
+        source = restart_handoff_source(drive_root, transaction, look=look, naming=not pre_adopted, task_id=task_id)
+        if (transaction.get("transaction_id") == transaction_id
+                and int(transaction.get("supervisor_pid") or 0) == int(row.get("supervisor_pid") or 0)
+                and int(transaction.get("exit_code") or 0) == 42 and source.get("door") != "owner_restart"
+                and task_id in source.get("task_ids", ())):
+            return records.pending_name(transaction_id, task_id)
     except (OSError, ValueError, TypeError, RuntimeError):
-        return False
+        pass
+    return ""
 
 
-def veto_handoff(drive_root: Any, task_id: str, reason: str, *, handle: str = "") -> dict[str, Any]:
-    """Refuse only the named holder, or all holders for a task-wide no-resume cause."""
-    row = _read(drive_root, task_id)
+def planned_handoff_resume_allowed(drive_root: Any, task: Mapping[str, Any]) -> bool:
+    return bool(planned_handoff_name(drive_root, task, pre_adopted=True))
+
+
+def veto_handoff(drive_root: Any, task_id: str, reason: str, *, handle: str = "", boot_record=None) -> dict[str, Any]:
+    """Refuse the named holders. At boot use the record already read and leave physical custody to its usual sweep."""
+    row = _read(drive_root, task_id) if boot_record is None else boot_record
     if not row:
         return {}
     for holder in row["holders"]:
         if handle and handle not in {holder.get("run_id"), holder.get("pending_invocation_id")}:
             continue
         holder.update(status="refused", veto_reason=str(reason or "recovery_mismatch"))
+        if boot_record is not None:
+            continue  # no external effect to repeat even if the veto's write outcome is unknown
         # A refusal never replays pending work or cancels a different holder.
         run, _, error = _saved_handoff_holder(drive_root, holders.scoped(row, holder))
         try:
-            custody.reconcile_task_runs(drive_root, task_id, gateway_factory=_attach_only(),
+            custody.reconcile_task_runs(drive_root, task_id,
                                         run_ids={run.run_id} if not error and run is not None else set())
         except Exception:
             log.debug("Refused holder cleanup deferred", exc_info=True)
@@ -1223,38 +1413,42 @@ def _adoption_problem(drive: Any, row: dict, task: Mapping[str, Any]) -> str:
     from ouroboros.work_stop import current_stop
     from ouroboros.cancel_intents import cancel_pending
 
-    if current_stop(task) or cancel_pending(drive, str(task.get("id") or "")) or pending_owner_restart(drive):
+    look = records.RestartLook(drive)
+    if current_stop(task) or cancel_pending(drive, str(task.get("id") or "")) or _owner_restriction(look):
         return "work_stopped"
     if row.get("cause") not in _ALLOWED_CAUSES or int(row.get("new_attempt") or 0) != int(task.get("_attempt") or 1):
         return "successor_binding_mismatch"
     if row.get("cause") == CAUSE_WORKER_CRASH:
         return "" if int(row.get("supervisor_pid") or 0) == os.getpid() else "successor_generation_mismatch"
     tx_id = str(row.get("restart_transaction_id") or "")
-    tx = _read_restart_transaction(drive, tx_id)
     if not tx_id:
         return "restart_transaction_missing"
-    if tx.get("status") != "normal_exit_acknowledged":
+    tx = look.read(tx_id)
+    source = restart_handoff_source(drive, tx, look=look)
+    if tx.get("transaction_id") != tx_id or not source or source.get("door") == "owner_restart":
         return "restart_normal_exit_unproven"
     if int(tx.get("supervisor_pid") or 0) != int(row.get("supervisor_pid") or 0):
         return "restart_transaction_pid_mismatch"
     if int(tx.get("exit_code") or 0) != 42:
         return "restart_transaction_exit_mismatch"
-    if task.get("id") not in set(tx.get("task_ids") or []):
+    if task.get("id") not in source.get("task_ids", ()):
         return "restart_transaction_task_mismatch"
     return ""
 
 
-def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *, saved: bool) -> dict:
+def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, identity: dict, *, saved: bool) -> dict:
     drive = custody.custody_root(ctx)
     scoped = holders.scoped(row, holder)
-    identity = {key: holder.get(key, "") for key in ("run_id", "pending_invocation_id")}
     error = _successor_binding_mismatch(scoped, task)
     run, pending, custody_error = _saved_handoff_holder(drive, scoped)
     error = error or custody_error
     if error:
         return {**identity, "status": "deferred" if error == "custody_unreadable" else "refused", "reason": error}
     from ouroboros.delegate_accepted import APART, saved_start
+    from ouroboros.helper_receipt import recorded_start_metadata
 
+    pending_metadata = recorded_start_metadata(pending)  # a recorded request, not an acceptance observation
+    identity.update(pending_metadata)
     said: dict = {}  # what the start's own answer said beside the binding adopted here: its replay's, else as saved
     replayed = bool(pending) and not saved
     if replayed:
@@ -1290,6 +1484,7 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *,
         if run.run_id in (parsed.get("run_id"), (parsed.get("bound_elsewhere") or {}).get("run_id")):
             said = {key: parsed[key] for key in ("lookup", *APART) if isinstance(parsed.get(key), dict)}
     known = saved_start(drive, run.invocation_id, run.run_id) if run is not None else {}
+    identity.update(recorded_start_metadata(known))  # still available if the adoption probe defers the holder
     apart = {key: known.pop(key) for key in APART if key in known}
     said = said if replayed else apart
     seen: dict = {}  # an end the probe's exact read below saw, for the first receipt (``_run_probe_error``)
@@ -1299,6 +1494,7 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *,
     if run_id:
         _restore_wait_checkpoint(drive, {**scoped, "run_id": run_id})
     holder.update(status="adopted", run_id=run_id, adopted_at=utc_now_iso())
+    identity["run_id"] = run_id
     _write(drive, row)
     custody.emit(drive, "delegate_run_adopted" if run_id else "delegate_recovery_adopted", {
         "task_id": str(task["id"]), "run_id": run_id,
@@ -1310,7 +1506,8 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *,
             **({"liveness": "unobserved"} if saved else {}),
             **({"settled": run.settled, "terminal_state": run.terminal_state,  # the adopted run's own recorded end
                 **known, **seen} if run is not None else
-               {"pending_invocation_id": pending["invocation_id"], "retry_of": pending["invocation_id"]}),
+               {"pending_invocation_id": pending["invocation_id"], "retry_of": pending["invocation_id"],
+                **pending_metadata}),
             **said, **({"wake": wake} if wake else {})}
 
 
@@ -1323,7 +1520,11 @@ def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
         return {"status": "recovery_required", "reason": "handoff_unreadable"}
     if not row or row.get("status") not in {"reserved", "pre_adopted", "adopted", "deferred"}:
         return {"status": "none"}
-    if problem := _adoption_problem(drive, row, task):
+    try:
+        problem = _adoption_problem(drive, row, task)
+    except (OSError, ValueError):
+        return {"status": "recovery_required", "reason": "restart_receipt_unreadable"}
+    if problem:
         veto_handoff(drive, task_id, problem)
         return {"status": "recovery_required", "reason": problem}
     from ouroboros.owner_wait import governing_continuation
@@ -1331,16 +1532,15 @@ def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
     saved = bool(governing_continuation(task))
     receipts = []
     for holder in row["holders"]:
+        identity = {key: holder.get(key, "") for key in ("run_id", "pending_invocation_id")}
         if holder.get("status") == "refused":
-            receipts.append({"status": "refused", "run_id": holder.get("run_id", ""),
-                             "pending_invocation_id": holder.get("pending_invocation_id", ""),
+            receipts.append({**identity, "status": "refused",
                              "reason": holder.get("veto_reason", "holder_refused")})
             continue
         try:
-            receipt = _adopt_holder(ctx, task, row, holder, saved=saved)
+            receipt = _adopt_holder(ctx, task, row, holder, identity, saved=saved)
         except Exception:
-            receipt = {"status": "deferred", "run_id": holder.get("run_id", ""),
-                       "pending_invocation_id": holder.get("pending_invocation_id", ""), "reason": "adoption_record_unwritable"}
+            receipt = {**identity, "status": "deferred", "reason": "adoption_record_unwritable"}
         if len(row["holders"]) == 1 and receipt.get("reason") == "custody_unreadable":
             return {"status": "recovery_required", "reason": "custody_unreadable"}
         holder["status"] = receipt["status"]
@@ -1349,7 +1549,7 @@ def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
         receipts.append(receipt)
         if receipt["status"] == "refused":
             try:
-                custody.reconcile_task_runs(drive, task_id, gateway_factory=_attach_only(), run_ids=set())
+                custody.reconcile_task_runs(drive, task_id, run_ids=set())
             except Exception:
                 pass
     row["status"] = ("adopted" if all(h["status"] == "adopted" for h in row["holders"]) else
@@ -1367,83 +1567,6 @@ def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
             "holders": receipts, "cause": row.get("cause"), "liveness": "unobserved" if saved else "per_holder"}
 
 
-def seen_without_cut_mail(ctx: Any, seen: Any, payload: Any, transcript: Any) -> Any:
-    """``seen`` less the mail of ``payload`` (a pending or recovery re-queued wake) a still-present view showed cut.
-
-    Base 1a0e1e9d counted a spilled wake's cut mail summary as seen and saved it, so narrowing a replay or a
-    startup receipt by that mark would ACK words never shown; the full words travel in that dated wake instead.
-    Positive identity only: the tool row's own record over its current bytes, a complete spilled view of THIS
-    wake (``_cut_view_match``) and, per message id, an exact cut prefix of the canonical text with its omitted
-    count. An unrecorded, folded or rewritten row, or another wake's view, identifies nothing (the disclosed
-    limit: today's narrowing); a later whole direct delivery (a non-carried owner directive with the same id and
-    text) keeps its mail seen; no read counts as whole. Each recovery is a wake-owned diagnostic row."""
-    from ouroboros.tool_result_record import logical_tool_result_text, read_tool_result_record
-
-    events = payload.get("wake_events") if isinstance(payload, dict) else None
-    canonical = {str(event["msg_id"]): str(event.get("text") or "") for event in events or ()
-                 if isinstance(event, dict) and event.get("msg_id") and "text" in event}
-    marked = set(seen or ()) & set(canonical)
-    if not marked or not transcript:
-        return seen
-    marked -= {str(row.get("msg_id")) for row in getattr(ctx, "_owner_directives", None) or ()
-               if isinstance(row, dict) and not row.get("carried")
-               and canonical.get(str(row.get("msg_id"))) == row.get("words", row.get("content"))}
-    if not marked:  # every marked mail was delivered whole: no transcript read
-        return seen
-    cut, views = set(), []
-    for row in transcript:
-        try:
-            if row.get("role") != "tool" or read_tool_result_record(row).get("state") != "recorded":
-                continue
-            # The verified row may trail its JSON envelope with host notes (e.g. anchored marks).
-            view, _end = json.JSONDecoder().raw_decode((logical_tool_result_text(row.get("content")) or "").lstrip())
-            delivery = view.get("wake_delivery")
-        except (AttributeError, TypeError, ValueError):
-            continue
-        if not isinstance(delivery, dict) or delivery.get("complete") is not False:
-            continue
-        shown = {str(event["msg_id"]) for event in view.get("wake_events") or () if isinstance(event, dict)
-                 and str(event.get("msg_id")) in marked and type(event.get("text_omitted_chars")) is int
-                 and event["text_omitted_chars"] > 0 and isinstance(event.get("text"), str)
-                 and canonical[str(event["msg_id"])].startswith(event["text"])
-                 and len(canonical[str(event["msg_id"])]) - len(event["text"]) == event["text_omitted_chars"]}
-        match = _cut_view_match(ctx, payload, view, delivery.get("source")) if shown else ""
-        if match:
-            cut |= shown
-            views.append({"tool_call_id": str(row.get("tool_call_id") or ""), "match": match})
-    if not cut:
-        return seen
-    custody.emit(custody.custody_root(ctx), "delegate_supervision_cut_mail_recovered", {
-        "task_id": str(getattr(ctx, "task_id", "") or ""), "wake_id": str(payload.get("supervision_wake_id") or ""),
-        "msg_ids": sorted(cut), "views": views})
-    return set(seen) - cut
-
-
-def _cut_view_match(ctx: Any, payload: dict, view: dict, ref: Any) -> str:
-    """How a cut view belongs to the selected wake, ``""`` when it does not. A view naming this wake's id is its
-    own; its referenced source then only describes it: ``canonical_bytes`` (the bytes its producer spilled,
-    ``json.dumps(payload, ensure_ascii=False, indent=2)``, proven by size and sha256 without a read),
-    ``source_read`` (read and equal), ``source_unavailable`` or ``source_unequal``. A recovery re-queue
-    (``holders.wait_fields``: ``replayed_after_worker_loss``, a new id) is matched only when that source proves
-    the old canonical wake (its old id back, the marker gone); any other id is another wake's view."""
-    same = view.get("supervision_wake_id") == payload.get("supervision_wake_id")
-    if not same and payload.get("replayed_after_worker_loss") is not True:
-        return ""
-    canonical = dict(payload)
-    if not same:
-        canonical.pop("replayed_after_worker_loss", None)
-        canonical["supervision_wake_id"] = view.get("supervision_wake_id")
-    raw = json.dumps(canonical, ensure_ascii=False, indent=2).encode("utf-8")
-    if isinstance(ref, dict) and ref.get("size") == len(raw) and ref.get("sha256") == hashlib.sha256(raw).hexdigest():
-        return "canonical_bytes"
-    try:
-        from ouroboros.artifacts import read_actor_source_bytes, task_id_for_artifacts
-
-        read = json.loads(read_actor_source_bytes(pathlib.Path(ctx.drive_root), task_id_for_artifacts(ctx), ref))
-    except Exception:
-        return "source_unavailable" if same else ""
-    return "source_read" if read == canonical else ("source_unequal" if same else "")
-
 __all__ = [
     "CAUSE_PLANNED_SELF_RESTART",
     "CAUSE_WORKER_CRASH",
@@ -1451,7 +1574,6 @@ __all__ = [
     "PLANNED_RESTART_PARENT_ENV",
     "PLANNED_RESTART_TRANSACTION_ENV",
     "arm_active_planned_restart_transaction",
-    "seen_without_cut_mail",
     "acknowledge_observed_restart_exit",
     "adopt_handoff",
     "authority_fingerprint_from_context",
@@ -1467,6 +1589,7 @@ __all__ = [
     "reconcile_unrecoverable_task",
     "recoverable_task_ids",
     "recoverable_handles",
+    "restart_queue_source",
     "continuation_handles",
     "unsettled_start_ids",
     "veto_handoff",

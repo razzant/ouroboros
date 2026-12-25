@@ -29,11 +29,15 @@ _ADDRESS_COPY = "ouroboros.result_material._retained_copy"
 _SESSION_WRITER = "ouroboros.review_session_reads._stored_read_history"
 _SESSION_CALL = "ouroboros.review_session_reads.session_read_facts"
 _PRICE_ONLY = {
-    "ouroboros.context_renewal.physical_window_cut",
-    "ouroboros.context_renewal.renewal_view",
+    "ouroboros.context_renewal._prepare_window_cut",
+    "ouroboros.context_renewal._prepare_renewal_view",
     "ouroboros.context_source_view._emergency_host_copies",
     "ouroboros.context_source_view.fresh_room_rows",
+    "ouroboros.context_review_menu.bounded_review_menu",
+    "ouroboros.mermaid_repair._shown",  # reads its done words by their key
+    "ouroboros.plan_intention_ledger.producer_answer",  # rebuilds the saved reply's address from its receipt
     "ouroboros.section_floor.predicted_section",
+    "ouroboros.tool_result_delivery._standin_source_ref",
     "ouroboros.tools.process_facts.check_output_views",
     "ouroboros.tools.review_brief_coupling._diff_page_preview",
     "ouroboros.tools.review_brief_coupling.paged_brief_page",
@@ -63,8 +67,13 @@ _RELAYS = {
 _SINKS = {_WRITE, _STREAM, _ADDRESS}
 _CALLS = _RELAYS | _SINKS
 _WORDS = re.compile(r"\b(?:" + "|".join(sorted({key.rsplit(".", 1)[1] for key in _CALLS | {_SESSION_CALL}})) + r")\b")
-_VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.review_ledger.new_record_id"}
-_COPY_ONLY = {"ouroboros.source_retention.RetentionWalk._source", "ouroboros.review_source_closure.promote_source_payload"}
+_VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.mermaid_repair._source",
+                  "ouroboros.plan_intention_ledger._producer_source_id", "ouroboros.review_ledger.new_record_id"}
+_COPY_ONLY = {
+    "ouroboros.owner_mailbox.promote_owner_attachments",
+    "ouroboros.review_source_closure.promote_source_payload",
+    "ouroboros.source_retention.RetentionWalk._source",
+}
 _FN = (ast.FunctionDef, ast.AsyncFunctionDef)
 _HOLE = "\x01"
 _PARAM = re.compile(r"\x00(\w+)\x00")
@@ -574,14 +583,12 @@ _WRITES = re.compile(r"\bwrites [^:;`]*:((?:`[^`]*`|[^;`.]|\.(?=\S))*)")
 # A fully dynamic first component needs its identity as well as its shape:
 # the cut's digest row is not the compactor's fingerprint or the author's receipt.
 _TYPED_IDS = {
-    "ouroboros.context_renewal.physical_window_cut": ("context_checkpoints", "*-*.json", "digest"),
-    "ouroboros.context_renewal.renewal_view": ("context_checkpoints", "*-*.json", "digest"),
+    "ouroboros.context_renewal._kept_exactly": ("context_checkpoints", "*-*.json", "digest"),
     "ouroboros.context_compaction._persist_reclaim_checkpoint": ("context_checkpoints", "*-*.json", "fingerprint"),
     "ouroboros.loop_round_limits._run_authored_context_view": ("context_checkpoints", "*-*.json", "receipt"),
     "ouroboros.artifacts.materialize_tool_result_source": ("tool_results", "*-*.txt", "call"),
     "ouroboros.tool_result_delivery._accepted_prefix": ("tool_results", "*-*.txt", "call"),
-    "ouroboros.tool_result_delivery._measured_frame": ("tool_results", "*-*.txt", "call"),
-    "ouroboros.tool_result_delivery._measured_frame.render": ("tool_results", "*-*.txt", "call"),
+    "ouroboros.tool_result_delivery._measured_frame.retain": ("tool_results", "*-*.txt", "call"),
 }
 
 # No blanket prefix equivalence: only these existing alternate names can use
@@ -717,13 +724,11 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "legacy_flat-*.md": "chronicle_import._import",
         "memory_fallback_response-*.md": "memory_fallback._refuse",
         "plan-dialogue-*-*.jsonl": "tools.plan_dialogue.attach_own_dialogue",
-        "plan-evidence-*.txt": "tools.plan_evidence.own_source_retention.retain",
         "plan-revision-*-*.json": "plan_record.retain_revision",
         "review-complete-brief-*.txt": "tools.review_brief_coupling._retrieving_brief",
         "{*,review-letter}-*.txt": "tools.review_brief_coupling._history_reader.reader",
         "review-ledger-*-*-{failure,pending,response}{,-*}-*.txt":
             "review_ledger.build_wave_record review_ledger.settle_from_collected._mutate",
-        "review-ledger-*-*-response-intention-*.txt": "tools.plan_ask.record_reply",
         "review-ledger-*-*-response-report-*.txt": "tools.review_change._as_report",
         "review-ledger-*-author-author_decision-*.txt": "review_history.retain_author_decision",
         "review-ledger-{*,preparation}-author-rebuttal-*.txt": "review_history.prepare_history",
@@ -733,7 +738,6 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "review-ledger-rl-*-*-*-{prompt,response}-intention-*.txt": "tools.plan_ask.dispatch_ask",
         "review-preimage-*-*.txt": "tools.review_brief_coupling._retrieving_brief",
         "review-staged-diff-*.txt": "tools.review_brief_coupling._retrieving_brief",
-        "review-turn-*-*.txt": "review_session_preparation.prepare_review_session_request",
         "task_input-*.json": "context_input_selection.task_input_pointer",
         "terminal-delivery-*.json": "supervisor.terminal_delivery._capture_emitted_answer",
         "view-*.json": "tools.compact_context._inspect",
@@ -742,14 +746,11 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "working-a*-s*-*.json": "working_checkpoint.prepare_recovery",
         "working-notes-*-*.json": "main_context_authority.publish_working_notes",
     }),
-    _debt("delegated_activity", {
-        "*-*-*-*.jsonl": "delegate_activity._persist",
-    }),
     _debt("tool_results", {
         "*-tool-*-*-*.*": _NATIVE + "_execute_inspection_call",
         "*.producer-*.txt": "tool_result_delivery.prepare_producer_sources",
         "<call>-*.txt": "artifacts.materialize_tool_result_source tool_result_delivery._accepted_prefix "
-                        "tool_result_delivery._measured_frame tool_result_delivery._measured_frame.render",
+                        "tool_result_delivery._measured_frame.retain",
         "browser_upload-*.*": "mcp_browser_guard.BrowserGuard._file_intake",
         "commit_review-*.txt": "review_evidence.capture_commit_review_evidence",
         "delegate-wake-*-*.json": "delegate_supervision._render_wake_payload",

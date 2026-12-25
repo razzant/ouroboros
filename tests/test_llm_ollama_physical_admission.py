@@ -5,9 +5,11 @@ its caller reports, and a redirect never carries a private chat elsewhere.
 Synthetic transports and fake request dispatch only: no socket, endpoint, key or model is used.
 """
 import asyncio
+import json
 import sys
 import threading
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -259,6 +261,227 @@ def test_a_connections_own_read_records_what_it_found_again(install_http, world)
     with pytest.raises(OllamaUpgradeRequired):
         world()
     assert checked() == ("ollama", "0.12.5") and native.posts == []
+
+
+@pytest.mark.parametrize("basis,asynchronous", [
+    ("native", False), ("native", True), ("already retired", False), ("independent", False),
+    ("manual plan", False), ("manual cap", False), ("smaller owner cap", False),
+    ("fresh compatible", False), ("different alias", False),
+])
+def test_replacing_ollama_retires_only_its_old_reply_room(install_http, world, monkeypatch, basis, asynchronous):
+    from ouroboros import context_fit, llm_attempt, response_limits, usage_accounting as ua
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm import LLMClient
+    from tests._context_fit_fixtures import _proven
+
+    old, asked, prompt = 524_288, 393_216, 30_000
+    native = install_http(OllamaHTTP(window=old))
+    assert world()[0]["content"] == "391"
+    [scope] = _store()["main_windows"]
+    assert _store()["main_windows"][scope]["reads"][0]["tokens"] == old
+
+    manual = basis.startswith("manual")
+    fresh = basis == "fresh compatible"
+    independent = WindowLimit(196_608 if basis == "smaller owner cap" else old, "total", "owner_ack",
+                              acceptance_can_raise=False)
+    total = WindowLimit(262_144 if fresh else old, "total", "user_setting" if manual else "server_metadata")
+    declared = (total, independent) if basis in {"independent", "smaller owner cap"} else (total,)
+    record = WindowRecord(scope, total=total, reserve=MAIN_REPLY_RESERVE_TOKENS, declared=declared,
+                          load=None if fresh else old if manual else 0,
+                          load_cap=independent if basis == "manual cap" else None)
+    context = replace(_proven(total.tokens, window_observation_fp=scope), window_record=record,
+                      capacity_total_tokens=record.admitted_equivalent, requested_load_window=record.load)
+    expected = MAIN_REPLY_RESERVE_TOKENS if basis == "different alias" else 142_032  # 196,608 - 30,000 - 24,576
+    buffer = old if basis == "smaller owner cap" else 196_608
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda _body, _fallback: prompt)
+    monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _target: response_limits.ResponseLimit(
+        asked, "asserted", "owner_ack"))
+
+    cpp, posted = LlamaCppHTTP(), []
+
+    def replacement(request):
+        response = cpp(request)
+        if request.url.path == "/props":
+            data = response.json()
+            data["default_generation_settings"]["n_ctx"] = buffer
+            data["model_alias"] = "different-model" if basis == "different alias" else "mock-model"
+            return httpx.Response(200, json=data)
+        if request.method == "POST":
+            posted.append(json.loads(request.content))
+            assert posted[-1]["max_tokens"] + prompt <= buffer
+        return response
+
+    install_http(replacement)
+    already_retired = fresh or basis == "already retired"
+    if already_retired:
+        assert world()[0]["content"] == "from llama.cpp"
+        cpp.paths.clear()
+        posted.clear()
+
+    client = LLMClient()
+    target = client._resolve_remote_target(MODEL)
+    assert llm_attempt.recipient_scope(target) == scope
+    with ua.bind_physical_attempt_context(context):
+        if asynchronous:
+            message, usage = asyncio.run(client.chat_async(MESSAGES, model=MODEL, max_tokens=asked))
+        else:
+            message, usage = client.chat(MESSAGES, model=MODEL, max_tokens=asked)
+        assert ua.current_physical_attempt_context() is context and context.window_record is record
+    assert message["content"] == "from llama.cpp" and "no longer answers as Ollama" in usage["route_notice"]
+    assert len(native.posts) == len(posted) == 1 and posted[0]["max_tokens"] == expected
+    assert not _store()["main_windows"][scope].get("reads"), "the replacement's reply bound is not a saved load"
+    reads = [path for method, path in cpp.paths if method == "GET"]
+    assert reads == (["/api/version", "/props"] if already_retired else ["/api/version", "/api/ps", "/props"])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("boundary,initial,current,raised,withheld", [
+    pytest.param("slot", 524_288, 196_608, True, True, id="slot-shrinks"),
+    pytest.param("ledger", 524_288, 196_608, True, True, id="ledger-shrinks"),
+    pytest.param("ledger", 0, 196_608, True, True, id="ledger-first-window"),
+    pytest.param("retry", 524_288, 196_608, True, True, id="retry-shrinks"),
+    pytest.param("slot", 524_288, 524_288, True, False, id="unchanged"),
+    pytest.param("slot", 524_288, 450_000, True, False, id="smaller-but-fits"),
+    pytest.param("slot", 524_288, 131_072, False, False, id="ordinary-cap"),
+])
+def test_replacement_window_revalidates_the_sealed_chat(
+        install_http, world, root, monkeypatch, asynchronous, boundary, initial, current, raised, withheld):
+    """The slot, accounting wait or wire retry re-reads an Ollama replacement after it sealed a candidate."""
+    from pathlib import Path
+
+    from ouroboros import _usage_wait, context_fit, llm_attempt, llm_ollama, model_concurrency, response_limits
+    from ouroboros import usage_accounting as ua
+    from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm import LLMClient
+    from tests._context_fit_fixtures import _proven
+
+    large, reply = 524_288, 393_216 if raised else MAIN_REPLY_CEILING_TOKENS
+    client = LLMClient()
+    target = client._resolve_remote_target(MODEL)
+    assert (scope := llm_attempt.recipient_scope(target))
+    install_http(OllamaHTTP(window=large))
+    assert llm_ollama.is_ollama(target, before_send=True)  # a saved native identity, with no chat attempt yet
+
+    total = WindowLimit(large, "total", "server_metadata")
+    independent = WindowLimit(large, "total", "owner_ack", acceptance_can_raise=False)
+    record = WindowRecord(scope, total=total, reserve=MAIN_REPLY_RESERVE_TOKENS, load=0,
+                          declared=(total,) if initial else (total, independent))
+    context = replace(_proven(large, window_observation_fp=scope), window_record=record, requested_load_window=0)
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda _body, _fallback: 30_000)
+    monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _target: response_limits.ResponseLimit(
+        reply, "asserted", "owner_ack"))
+
+    cpp, windows, posted = LlamaCppHTTP(), [], []
+    late = False
+
+    def change():
+        nonlocal late
+        late = True
+
+    def replacement(request):
+        response = cpp(request)
+        if request.url.path == "/props":
+            windows.append(current if late else initial)
+            data = response.json()
+            data["default_generation_settings"]["n_ctx"] = windows[-1] or large
+            data["model_alias"] = "mock-model" if windows[-1] else "other-model"
+            return httpx.Response(200, json=data)
+        if request.url.path == "/v1/chat/completions":
+            posted.append(json.loads(request.content))
+            if boundary == "retry" and len(posted) == 1:
+                assert posted[0]["temperature"] == 0.37
+                change()
+                return httpx.Response(400, json={"error": {"message": "Unsupported parameter: temperature",
+                                                          "param": "temperature"}})
+        return response
+
+    install_http(replacement)
+    if boundary == "slot":
+        _queue_once(monkeypatch, root, change)
+    else:  # neither ledger-only nor wire repair needs a slot
+        monkeypatch.setattr(model_concurrency, "enabled", lambda _engine: False)
+    if boundary == "ledger":
+        mark = ua.mark_dispatched
+
+        def mark_after_wait(*args, **kwargs):
+            # The generation changes as on contention, without a real wait or competing writer.
+            _usage_wait._note_presend_wait()
+            change()
+            return mark(*args, **kwargs)
+
+        monkeypatch.setattr(ua, "mark_dispatched", mark_after_wait)
+
+    def call():
+        kwargs = dict(messages=MESSAGES, model=MODEL, max_tokens=reply, stream=False,
+                      temperature=0.37 if boundary == "retry" else None)
+        return asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+
+    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="replacement", root_task_id="replacement")), \
+            ua.bind_physical_attempt_context(context):
+        if withheld:
+            with pytest.raises(llm_ollama.OllamaRouteUnsettledError) as refused:
+                call()
+            assert refused.value.code == "ollama_route_unsettled" and str(current) in str(refused.value)
+            capture = refused.value.physical_attempt_capture
+        else:
+            assert call()[0]["content"] == "from llama.cpp"
+        assert ua.current_physical_attempt_context() is context and context.window_record is record
+
+    *earlier, row = attempt_rows_in_start_order(root)
+    assert len(earlier) == (boundary == "retry") and windows == [initial, current]
+    manifest = json.loads(Path(row["candidate_manifest_ref"]["path"]).read_text())
+    assert row["attempt_id"] == manifest["call_id"]
+    assert row["candidate_raw_sha256"] == manifest["candidate_raw_sha256"]
+    if withheld:
+        assert len(posted) == len(earlier), "no POST of the withheld copy"
+        assert row["state"] == capture.state == "released" and row.get("cost_usd") is None
+        assert row["attempt_id"] == capture.attempt_id and capture.max_completion_tokens == reply
+        assert row["candidate_raw_sha256"] == capture.candidate_raw_sha256
+    else:
+        sent, = posted
+        assert row["state"] == "settled" and sent["max_tokens"] == reply and sent["messages"] == MESSAGES
+
+
+@pytest.mark.parametrize("basis,asynchronous", [
+    ("cold", False), ("cold", True), ("loaded", False), ("independent", False),
+])
+def test_replacing_compatible_with_ollama_retires_only_its_old_reply_room(
+        install_http, world, monkeypatch, basis, asynchronous):
+    from ouroboros import context_fit, llm_attempt, response_limits, usage_accounting as ua
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm import LLMClient
+    from tests._context_fit_fixtures import _proven
+
+    old, asked, current = 524_288, 393_216, 196_608
+    client = LLMClient()
+    scope = llm_attempt.recipient_scope(client._resolve_remote_target(MODEL))
+    assert scope
+    total = WindowLimit(old, "total", "server_metadata")
+    owner = WindowLimit(current, "total", "owner_ack", acceptance_can_raise=False)
+    declared = (total, owner) if basis == "independent" else (total,)
+    # A compatible fit survives the program change at the same address, with no native load marker.
+    record = WindowRecord(scope, total=total, reserve=MAIN_REPLY_RESERVE_TOKENS, declared=declared)
+    context = replace(_proven(old, window_observation_fp=scope), window_record=record,
+                      capacity_total_tokens=record.admitted_equivalent)
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda _body, _fallback: 30_000)
+    monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _target: response_limits.ResponseLimit(
+        asked, "asserted", "owner_ack"))
+    native = install_http(OllamaHTTP(window=current, loaded=basis == "loaded"))
+    with ua.bind_physical_attempt_context(context):
+        if asynchronous:
+            message, _usage = asyncio.run(client.chat_async(MESSAGES, model=MODEL, max_tokens=asked))
+        else:
+            message, _usage = client.chat(MESSAGES, model=MODEL, max_tokens=asked)
+        assert ua.current_physical_attempt_context() is context and context.window_record is record
+    assert message["content"] == "391" and len(native.posts) == 1
+    sent = native.posts[0]
+    expected = MAIN_REPLY_RESERVE_TOKENS if basis == "cold" else 142_032
+    assert sent["options"]["num_predict"] == expected and "num_ctx" not in sent["options"]
+    assert sent["messages"] == MESSAGES and sent["truncate"] is False and sent["shift"] is False
+    assert native.gets == ["/api/version", "/api/ps", "/api/version", "/api/ps", "/api/ps"]
 
 
 def test_a_route_switch_to_an_old_ollama_leaves_the_refusal_to_its_send(monkeypatch):

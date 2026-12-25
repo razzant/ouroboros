@@ -62,6 +62,35 @@ def test_absent_lock_is_observed_without_creating_one(tmp_path, monkeypatch):
     assert not (repo / ".git" / "index.lock").exists()
 
 
+@pytest.mark.parametrize("door", ["ui_rollback", "vcs_rollback"])
+def test_restore_refuses_to_use_an_enclosing_checkout(tmp_path, monkeypatch, door):
+    from ouroboros.store_switch import read_switch_intent
+
+    outer = _repo(tmp_path)
+    repo = outer / "source-archive"
+    repo.mkdir()
+    local, outer_file = repo / "local.txt", outer / "seed.txt"
+    local.write_text("archive edits\n")
+    outer_file.write_text("outer edits\n")
+    before = [_git(outer, "show-ref"), (outer / ".git" / "index").read_bytes()]
+    drive = tmp_path / "data"
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", drive)
+    assert control._index_lock_precondition() is None  # Git's normal walk reached the outer index.
+
+    def must_not_start(*_args, **_kwargs):
+        pytest.fail("unverified Restore must not acquire mutation custody, stop work or restart")
+
+    monkeypatch.setattr(control, "_acquire_repo_mutation_lock", must_not_start)
+    monkeypatch.setattr(control, "_quiesce_repo_writers", must_not_start)
+    status, body = control.rollback_through_door("HEAD", door=door, request_restart=must_not_start)
+    assert (status, body["reason"], body["outcome"]) == (409, "git_checkout_unverified", "not_applied")
+    assert "No work was stopped" in body["error"]
+    assert [_git(outer, "show-ref"), (outer / ".git" / "index").read_bytes()] == before
+    assert outer_file.read_text() == "outer edits\n" and local.read_text() == "archive edits\n"
+    assert not (repo / ".git").exists() and read_switch_intent(drive) is None
+
+
 @pytest.mark.parametrize("door", ["smart", "replace", "ui_rollback"])
 def test_failed_git_observation_is_not_applied_before_any_stop(tmp_path, monkeypatch, door):
     from supervisor import update_merge

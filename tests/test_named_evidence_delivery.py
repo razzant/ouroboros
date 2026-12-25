@@ -7,6 +7,8 @@ task exactly as the patch's and the manifest's are.
 from __future__ import annotations
 
 import json
+import os
+from hashlib import sha256
 
 import pytest
 
@@ -145,6 +147,44 @@ def test_only_installation_settings_with_keys_are_excluded_from_evidence(tmp_pat
         {"path": path.relative_to(copy).as_posix(), "reason": "installation_settings", "size": path.stat().st_size}
         for path in (quoted, private)
     ]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse allocation")
+def test_named_evidence_keeps_sparse_bytes_and_still_excludes_installation_settings(tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros.delegate_named_evidence import retain_workspace_evidence
+    from tests._sparse_files import assert_sparse_like_native
+
+    settings = {"OPENROUTER_API_KEY": "fixture-private"}
+    monkeypatch.setattr(config, "load_settings", lambda **kw: settings)
+    copy = tmp_path / "copy"
+    declared = copy / ".review-evidence"
+    declared.mkdir(parents=True)
+    size = (2 << 20) + 17
+    source = declared / "sparse.bin"
+    with source.open("xb") as handle:
+        handle.write(b"first block")
+        handle.truncate(size)
+
+    settings_copy = declared / "private.bin"
+    private_bytes = json.dumps(settings).encode()
+    with settings_copy.open("xb") as handle:
+        handle.seek((1 << 20) - 10)
+        handle.write(private_bytes)  # split the settings across input chunks
+    retained = tmp_path / "saved"
+    summary = retain_workspace_evidence(copy, retained)
+    assert summary["status"] == "retained", summary
+    assert summary["gaps"] == [{"path": ".review-evidence/private.bin", "reason": "installation_settings",
+                                "size": settings_copy.stat().st_size}]
+    assert not (retained / "files" / ".review-evidence/private.bin").exists()
+    assert len(summary["files"]) == 1
+    row, = summary["files"]
+    saved = retained / "files" / row["path"]
+    assert row["path"] == ".review-evidence/sparse.bin"
+    assert row["sha256"] == sha256(source.read_bytes()).hexdigest()
+    assert saved.read_bytes() == source.read_bytes()
+    assert saved.stat().st_size == row["size"] == size
+    assert_sparse_like_native(saved, size, [(0, b"first block")])
 
 
 def test_private_settings_do_not_enter_the_fallback_workspace_patch(tmp_path, monkeypatch):

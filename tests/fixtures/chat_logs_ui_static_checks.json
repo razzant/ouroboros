@@ -45,7 +45,13 @@
     "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "<span class=\"chat-live-toggle\" data-live-toggle>Details</span>"
+    "value": "<span class=\"chat-live-toggle\" data-live-toggle></span>"
+  },
+  {
+    "id": "test_live_card_details_reads_its_localized_word",
+    "path": "web/modules/chat_render_batch.js",
+    "kind": "contains",
+    "value": "tr('chat.live.details', 'Details')"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
@@ -91,21 +97,15 @@
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
-    "path": "web/modules/chat.js",
+    "path": "web/modules/chat_status.js",
     "kind": "contains",
-    "value": "return roomStatusView(workState, { connected: ws.isConnected ? ws.isConnected() : true,\n            serverAnswers: ws.serverAnswersWhileDown?.() === true, catchingUp: catchUp.active,\n            ready: hostStart.ready(),"
+    "value": "const socket = ws.socket ?? ws;\n        return roomStatusView(state, { connected: socket.isConnected ? socket.isConnected() : true,\n            serverAnswers: socket.serverAnswersWhileDown?.() === true, catchingUp: catchingUp(),\n            ready: hostStart.ready(),"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/app.js",
     "kind": "contains",
     "value": "if (state.activePage === 'chat' && !document.hidden) refreshProjectsNav(false);"
-  },
-  {
-    "id": "test_chat_progress_updates_route_into_live_card",
-    "path": "web/modules/chat_reading_position.js",
-    "kind": "contains",
-    "value": "nearBottom: (threshold = 48) => feed.scrollHeight - feed.scrollTop - feed.clientHeight <= threshold"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
@@ -121,15 +121,15 @@
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
-    "path": "web/modules/chat.js",
+    "path": "web/modules/task_episodes.js",
     "kind": "contains",
-    "value": "            || record.items.some((item) => !item.receipt && (item.fullField === 'schedule_report'\n                || !String(item.dedupeKey || '').startsWith('task_done|')))\n            || record.toolErrors > 0;"
+    "value": "|| record.items?.some((item) => !item.receipt && (item.fullField === 'schedule_report'\n        || !String(item.dedupeKey || '').startsWith('task_done|')));"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "        if (blockVisible(record)) insertMessageNode(record.root, { reorderExisting });\n        else if (record.root.parentNode === messagesDiv) record.root.remove();"
+    "value": "episodes.sync(record, () => (blockVisible(record) ? insertMessageNode(record.root, { reorderExisting, predecessor: record.episodeAnchor })\n            : record.root.parentNode === messagesDiv && record.root.remove()));"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
@@ -489,25 +489,25 @@
     "id": "test_live_card_timeline_body_renders_markdown",
     "path": "web/modules/chat_activity.js",
     "kind": "contains",
-    "value": "renderMarkdown(displayBody, { inlineHeadingBreaks: true })"
+    "value": "const html = renderMarkdown(text, { inlineHeadingBreaks: true });"
   },
   {
     "id": "test_live_card_timeline_body_renders_markdown",
     "path": "web/modules/chat_activity.js",
     "kind": "regex",
-    "value": "plainBody\\s*\\?\\s*escapeHtml\\(displayBody\\)\\s*:\\s*renderMarkdown\\(displayBody, \\{ inlineHeadingBreaks: true \\}\\)"
+    "value": "plainBody\\s*\\?\\s*escapeHtml\\(displayBody\\)\\s*:\\s*markdownPart\\(item, 'body', displayBody\\)"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
     "path": "web/modules/chat_activity.js",
     "kind": "contains",
-    "value": "isProgressLine"
+    "value": "const richTitle = !item.hostProjection && !delegated"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
     "path": "web/modules/chat_activity.js",
     "kind": "contains",
-    "value": "isProgressLine && !delegated ? renderMarkdown(displayHeadline, { inlineHeadingBreaks: true })"
+    "value": "richTitle ? markdownPart(item, 'title', displayHeadline) : escapeHtml(displayHeadline)"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
@@ -603,7 +603,7 @@
     "id": "test_costs_uses_css_classes_not_inline",
     "path": "web/modules/costs.js",
     "kind": "contains",
-    "value": "cell('cost-cell-name', shown"
+    "value": "['cost-cell-name', 'cost-cell-right', 'cost-cell-right']"
   },
   {
     "id": "test_costs_uses_css_classes_not_inline",
@@ -621,7 +621,7 @@
     "id": "test_costs_uses_css_classes_not_inline",
     "path": "web/modules/costs.js",
     "kind": "contains",
-    "value": "td.textContent = text"
+    "value": "const named = write(name, row.name);"
   },
   {
     "id": "test_costs_uses_css_classes_not_inline",
@@ -721,7 +721,7 @@
   },
   {
     "id": "test_sync_history_shows_typing_for_ongoing_tasks",
-    "path": "web/modules/chat.js",
+    "path": "web/modules/chat_status.js",
     "kind": "contains",
     "value": "function deriveChatStatus() {"
   },
@@ -777,7 +777,7 @@
     "id": "test_skill_review_click_guard_prevents_duplicate_posts",
     "path": "web/modules/skills.js",
     "kind": "contains",
-    "value": "if (reviewingSkills.has(name)) return null;"
+    "value": "if (reviewingSkills.has(key)) return null;"
   },
   {
     "id": "test_skill_review_click_guard_prevents_duplicate_posts",
@@ -789,7 +789,13 @@
     "id": "test_skill_review_click_guard_prevents_duplicate_posts",
     "path": "web/modules/skills.js",
     "kind": "contains",
-    "value": "reviewingSkills.add(name);"
+    "value": "reviewingSkills.add(key);"
+  },
+  {
+    "id": "test_skill_review_click_guard_prevents_duplicate_posts",
+    "path": "web/modules/skills.js",
+    "kind": "contains",
+    "value": "const key = skillReviewRequestKey(name, body.review_reference?.content_hash || shownSkill(name)?.content_hash);"
   },
   {
     "id": "test_one_shot_swarm_pill_is_gone",
@@ -915,7 +921,7 @@
     "id": "test_sync_history_sweep_rederives_block_presence",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "                function mountReplayedCard(rec) {\n                    if (rec?._anchorOrderDirty && !liveCardRecords.has(rec.parentGroupId) && rec.root?.isConnected) {\n                        insertMessageNode(rec.root, { reorderExisting: true });\n                        rec._anchorOrderDirty = false;\n                    }\n                    ensureLiveCardVisible(rec);\n                }"
+    "value": "ensureLiveCardVisible(rec, { reorderExisting: rec?._anchorOrderDirty });\n                    if (rec) rec._anchorOrderDirty = false;"
   },
   {
     "id": "test_sync_history_sweep_rederives_block_presence",
@@ -991,15 +997,15 @@
   },
   {
     "id": "test_chat_drag_drop_stages_attachments",
-    "path": "web/modules/chat_media.js",
+    "path": "web/modules/window_file_drop.js",
     "kind": "contains",
-    "value": "page.addEventListener('drop'"
+    "value": "room?.stage(event.dataTransfer?.files || [])"
   },
   {
     "id": "test_chat_drag_drop_stages_attachments",
     "path": "web/style.css",
     "kind": "contains",
-    "value": "#chat-input-area.drag-active .chat-input-wrap"
+    "value": ":is(#chat-input-area, .chat-input-area).drag-active .chat-field"
   },
   {
     "id": "test_chat_input_no_long_pill_padding",
@@ -1072,12 +1078,6 @@
     "path": "web/modules/chat.js",
     "kind": "contains",
     "value": "if (finished?.clientMessageId) {"
-  },
-  {
-    "id": "test_inflight_routing_receipt_retires_pending",
-    "path": "web/modules/chat.js",
-    "kind": "contains",
-    "value": "if (own && receiptCid && Number(msg.chat_id ?? 1) === chatId &&\n                (msg.source_row_address ? msg.source_row_address === pendingSubmissions.get(receiptCid)?.rowAddress : msg.source_row_address !== '') &&\n                pendingSubmissions.delete(receiptCid)) {"
   },
   {
     "id": "test_inflight_history_annotation_retires_pending",
@@ -1185,13 +1185,13 @@
     "id": "test_chat_block_chrome_follows_work",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "    function blockHasWork(record) {\n        const id = record.groupId;\n        // Visibility depends on work, never the lane.\n        return record.reviewController?.groups.size > 0"
+    "value": "return hasCardReadingContent(record) || episodes.represents(record)\n            || [...subagentChildParents.values()].some((info) => info.parentId === id)\n            || record.toolErrors > 0;"
   },
   {
     "id": "test_chat_block_chrome_follows_work",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "portals.syncConvert(record, isMain && work && !isPortal(record) && !(window.__ouroTaskBindings || {})[record.groupId]);"
+    "value": "portals.syncConvert(record, work);"
   },
   {
     "id": "test_chat_block_chrome_follows_work",

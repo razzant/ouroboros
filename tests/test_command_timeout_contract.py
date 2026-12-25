@@ -234,7 +234,7 @@ def test_a_bound_that_ends_in_the_final_preparation_starts_no_child(tmp_path, mo
 
     assert len(selected) == 1 and selected[0] < deadline, "every earlier check ran with the deadline ahead"
     assert seen == [], text
-    assert "TASK_DEADLINE_BLOCKED" in text and "no command was started" in text
+    assert f"TASK_DEADLINE_BLOCKED ({tool})" in text and "no command was started" in text  # the calling tool's name
 
 
 SLEEPER = "import time; time.sleep(2); print('child finished')"
@@ -346,30 +346,47 @@ def test_the_named_maximum_is_the_real_limit_of_the_childs_pipe_reader():
 
 
 SLEEP_THEN_PRINT = "import sys, time; time.sleep(float(sys.argv[1])); print('child finished')"
+# Each marker is joined at run time, so only what the child wrote can put it in a result.
+WRITE_SLEEP_PRINT = ("import sys, time; print('OUT' + '_MARK', flush=True); print('ERR' + '_MARK', file=sys.stderr, "
+                     "flush=True); time.sleep(float(sys.argv[1])); print('child finished')")
 
 
-@pytest.mark.parametrize("case,sleep,timeout_sec", [
-    pytest.param("success", "0", 30, id="success"),
-    pytest.param("timeout", "3", 1, id="timeout"),
-    pytest.param("refused", "0", 99999999999, id="refused"),
+@pytest.mark.parametrize("tool", ["run_command", "run_script"])
+@pytest.mark.parametrize("case,program,sleep,timeout_sec", [
+    pytest.param("success", WRITE_SLEEP_PRINT, "0", 30, id="success"),
+    pytest.param("timeout", WRITE_SLEEP_PRINT, "3", 1, id="timeout"),
+    pytest.param("silent-timeout", SLEEP_THEN_PRINT, "3", 1, id="silent-timeout"),
+    pytest.param("refused", WRITE_SLEEP_PRINT, "0", 99999999999, id="refused"),
 ])
-def test_a_real_child_through_the_real_dispatcher_returns_its_own_typed_result(tmp_path, monkeypatch, case, sleep,
-                                                                                timeout_sec):
+def test_a_real_child_through_the_real_dispatcher_returns_its_own_typed_result(tmp_path, monkeypatch, tool, case,
+                                                                                program, sleep, timeout_sec):
     """The reviewed repro through the real dispatcher: every outcome is the call's own result, never an exception out of
-    the executor; a representable timeout is the child's as written, an unrepresentable one starts nothing."""
+    the executor; a representable timeout is the child's as written, an unrepresentable one starts nothing. A timeout
+    is the calling tool's typed TOOL_TIMEOUT with each stream the child wrote, once; a silent child's streams were
+    read and are empty, never called unknown."""
     _settings(monkeypatch, 600)
     registry = _dispatch_registry(tmp_path, monkeypatch)
-    args = {"cmd": [sys.executable, "-c", SLEEP_THEN_PRINT, sleep], "timeout_sec": timeout_sec}
-    call = {"id": f"call-{case}", "function": {"name": "run_command", "arguments": json.dumps(args)}}
+    args = ({"cmd": [sys.executable, "-c", program, sleep]} if tool == "run_command"
+            else {"script": program, "interpreter": sys.executable, "args": [sleep]})
+    args["timeout_sec"] = timeout_sec
+    call = {"id": f"call-{case}", "function": {"name": tool, "arguments": json.dumps(args)}}
 
     result = lte._execute_with_timeout(registry, call, registry._ctx.drive_root / "logs",
-                                       lte._get_tool_timeout(registry, "run_command", args), task_id="timeout-contract")
+                                       lte._get_tool_timeout(registry, tool, args), task_id="timeout-contract")
 
-    text = result["result"]
-    if case == "success":
-        assert "child finished" in text, text
-    elif case == "timeout":
-        assert "TOOL_TIMEOUT (run_command): command exceeded the per-command timeout of 1s" in text, text
-    else:
-        assert text.startswith(f"⚠️ TOOL_ARG_ERROR (run_command): timeout_sec={timeout_sec} seconds"), text
+    text, typed = result["result"], result["tool_result"]
+    if case == "refused":
+        assert text.startswith(f"⚠️ TOOL_ARG_ERROR ({tool}): timeout_sec={timeout_sec} seconds"), text
         assert "child finished" not in text
+        return
+    if case == "success":
+        assert typed.status == "ok" and "child finished" in text, text
+    else:
+        assert (typed.status, typed.code) == ("timeout", "TOOL_TIMEOUT"), text
+        assert text.startswith(f"⚠️ TOOL_TIMEOUT ({tool}): command exceeded the per-command timeout of 1s"), text
+        assert "child finished" not in text and "whether it wrote any is unknown" not in text, text
+    if case == "silent-timeout":
+        assert "STDOUT:\n(empty)" in text and "_MARK" not in text, text
+    else:
+        assert (text.count("OUT_MARK"), text.count("ERR_MARK")) == (1, 1), text
+        assert "STDOUT:\nOUT_MARK\n" in text and "STDERR:\nERR_MARK\n" in text, text

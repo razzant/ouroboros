@@ -7,9 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from ouroboros.project_lease import spell_folders
 from ouroboros.project_placement import (
     append_placement_notice, move_task_to_project, placement_basis,
-    readmit_placement, refresh_pending_placement,
+    prepare_moved_workspace, readmit_placement, refresh_pending_placement,
 )
 from ouroboros.projects_registry import (
     bind_task_to_project, create_project, get_project, project_binding_for_task, update_project,
@@ -123,11 +124,18 @@ def test_running_move_waits_for_boundary_and_destination_lease(runtime, tmp_path
     if preselect:
         assert refresh_pending_placement(root, work)
         assert work["project_id"] == "room" and work["workspace_root"] == str(repo)
-    workers.RUNNING["other"] = {"task": {"id": "other", "project_id": "room"}}
-    assert not readmit_placement(root, work, repo_dir=repo, running=workers.RUNNING, pending=workers.PENDING)
+    workers.RUNNING["other"] = {"task": {"id": "other", "project_id": "room", "workspace_root": str(current_folder),
+                                         "workspace_mode": "external"}}  # the room's work in the folder it selects
+    assert not readmit_placement(root, work, running=workers.RUNNING, pending=workers.PENDING)
     assert work["workspace_root"] == str(repo)
-    workers.RUNNING.clear()
-    assert readmit_placement(root, work, repo_dir=repo, running=workers.RUNNING, pending=workers.PENDING)
+    workers.RUNNING["other"] = {"task": {"id": "other", "project_id": "room"}}  # the room's work, with no folder
+    assert not readmit_placement(root, work, running=workers.RUNNING, pending=workers.PENDING), \
+        "#5153: a folder no off-Q reading of this row holds is never bound"
+    spell_folders([work])  # alias evidence alone does not validate a workspace
+    assert not readmit_placement(root, work, running=workers.RUNNING, pending=workers.PENDING)
+    work["_placement_workspace_check"] = prepare_moved_workspace(root, work, repo_dir=repo)
+    assert readmit_placement(root, work, running=workers.RUNNING, pending=workers.PENDING), \
+        "#4538: a work of the room that shares no folder keeps nothing out"
     assert work["workspace_root"] == str(current_folder) and work["workspace_mode"] == "external"
     assert work["_project_admission"]["project"]["routing_generation"] == get_project(root, "room")["routing_generation"]
 
@@ -170,10 +178,46 @@ def test_a_move_into_a_folder_another_room_holds_waits_before_selection_and_chan
         assert dispatch_choice.lane_waits() == {}
     assert dispatch_choice.choose(queue, 5.0, ()) == [work], "nothing else held it"
     claimed = [{"task": holder}]  # that work's launch is claimed on the admission lane and not RUNNING yet
-    assert not readmit_placement(data, work, repo_dir=repo, running=claimed, pending=workers.PENDING)
+    assert not readmit_placement(data, work, running=claimed, pending=workers.PENDING)
     assert work["workspace_root"] == str(old) and "placement_applied_at" not in work, "a refusal changes nothing"
-    assert readmit_placement(data, work, repo_dir=repo, running=[], pending=workers.PENDING)
+    assert readmit_placement(data, work, running=[], pending=workers.PENDING)
     assert work["workspace_root"] == str(shared) and "_placement_folder" not in work
+
+
+@pytest.mark.parametrize("mode", ["external", "External"])
+def test_a_moved_work_that_keeps_its_own_folder_waits_for_it_whatever_its_mode_string(tmp_path, monkeypatch, mode):
+    """A pending move of work that keeps its own folder (an explicit resource) waits for that folder's lane, read as the
+    lane reads a top-level row: any mode beside a root (``/api/tasks`` takes a free mode string), at the chooser and at
+    readmission, which keeps the folder and its mode; with the folder free it starts."""
+    from supervisor import dispatch_choice, evolution_lifecycle, state
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    data = tmp_path / "data"
+    data.mkdir()
+    queue, _state, workers = _install_queue(data, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 100)
+    monkeypatch.setattr(evolution_lifecycle, "evolution_block_reason", lambda: "")
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda frame: None))
+    kept, room_folder, repo = ((tmp_path / name).resolve() for name in ("kept", "room-folder", "repo"))
+    for folder in (kept, room_folder, repo):
+        folder.mkdir()
+    create_project(data, "room")
+    update_project(data, "room", working_dir=str(room_folder))
+    work = {"id": "one", "type": "task", "chat_id": 0, "_attempt": 1, "project_id": "", "root_task_id": "one",
+            "workspace_root": str(kept), "workspace_mode": mode,
+            "metadata": {"resource_intent": {"kind": "explicit_resource", "root": str(kept)}}}
+    workers.PENDING.append(work)
+    place(data, "one", "room", workers)
+    workers.RUNNING["other"] = {"task": {"id": "other", "type": "task", "project_id": "elsewhere",
+                                         "root_task_id": "other", "workspace_root": str(kept),
+                                         "workspace_mode": "external"}, "worker_id": 0}
+    assert dispatch_choice.choose(queue, 5.0, ()) == [] and work["_placement_folder"] == str(kept)
+    assert not readmit_placement(data, work, running=workers.RUNNING, pending=workers.PENDING)
+    assert "placement_applied_at" not in work, "a refusal changes nothing"
+    del workers.RUNNING["other"]
+    assert dispatch_choice.choose(queue, 5.0, ()) == [work], "nothing else holds its folder"
+    assert readmit_placement(data, work, running=[], pending=workers.PENDING)
+    assert (work["workspace_root"], work["workspace_mode"], work["project_id"]) == (str(kept), mode, "room")
 
 
 @pytest.mark.parametrize("own_body", [True, False])
@@ -209,7 +253,7 @@ def test_a_moved_body_work_keeps_its_own_resource_and_never_waits_for_the_rooms_
     started = list(workers.RUNNING.values())
     assert [row["id"] for row in dispatch_choice.choose(queue, 5.0, ())] == (["one"] if own_body else [])
     assert work["_placement_folder"] == ("" if own_body else str(shared))
-    assert readmit_placement(data, work, repo_dir=repo, running=started, pending=workers.PENDING) is own_body
+    assert readmit_placement(data, work, running=started, pending=workers.PENDING) is own_body
     if own_body:  # readmitted beside the busy folder: it stays on the body, recorded where every resolver reads it
         assert (work["workspace_root"], work["metadata"]["resource_intent"]) == ("", {"kind": "system_repo"})
         assert work["project_id"] == "room" and "_placement_folder" not in work
@@ -222,7 +266,7 @@ def test_the_chooser_reads_a_moved_works_copy_records_once_and_its_launch_reads_
     reads it once per move, off Q (``dispatch_choice._screen``), and carries it, never reading it under Q; the
     launch's readmission reads it under Q once, as before the folder lane. A candidate retired meanwhile moves the
     lane at once: the launch refuses beside the busy folder, and the next walks wait for it without reading."""
-    from ouroboros import subagent_worktrees as sw
+    from ouroboros import subagent_worktrees as sw, workspace_admission
     from supervisor import dispatch_choice, evolution_lifecycle, state
     from tests._budget_pause_exact_helpers import _install_queue
 
@@ -248,16 +292,25 @@ def test_the_chooser_reads_a_moved_works_copy_records_once_and_its_launch_reads_
                                          "workspace_mode": "external"}, "worker_id": 0}
     reads, real = [], sw._records
     monkeypatch.setattr(sw, "_records", lambda *a, **kw: reads.append(queue._queue_lock._is_owned()) or real(*a, **kw))
+    checks, validate = [], workspace_admission.validate_workspace_root
+    monkeypatch.setattr(workspace_admission, "validate_workspace_root", lambda *a, **kw: checks.append(
+        queue._queue_lock._is_owned()) or validate(*a, **kw))
     walks = [[row["id"] for row in dispatch_choice.choose(queue, 100.0, ())] for _ in range(4)]
     assert walks == [["one"]] * 4 and reads == [False], "body work never waits for the busy folder; one read off Q"
     sw._drop_record(str(body), data)  # its candidate is retired before the launch
     with queue._queue_lock:
-        assert not readmit_placement(data, work, repo_dir=repo, running=workers.RUNNING, pending=workers.PENDING)
+        assert not readmit_placement(data, work, running=workers.RUNNING, pending=workers.PENDING)
+    assert not checks, "losing the body's resource must not trigger a Git probe under Q"
     assert reads == [False, True] and (work["workspace_root"], work["_placement_folder"]) == ("", str(shared))
     assert [dispatch_choice.choose(queue, 100.0, ()) for _ in range(3)] == [[]] * 3 and len(reads) == 2
     with queue._queue_lock:
         assert dispatch_choice.lane_waits() == {"one": {"lane": "folder", "task_id": "other", "project_id": "elsewhere",
                                                         "folder": str(shared)}}
+    del workers.RUNNING["other"]
+    assert dispatch_choice.choose(queue, 100.0, ()) == [work] and checks == [False]
+    with queue._queue_lock:
+        assert readmit_placement(data, work, running=workers.RUNNING, pending=workers.PENDING)
+    assert work["workspace_root"] == str(shared) and checks == [False]
 
 
 def test_bind_failure_never_changes_pending_or_running(runtime, monkeypatch):
@@ -320,7 +373,8 @@ def test_real_assignment_acquires_destination_before_changing_folder(host, tmp_p
                          basis=placement_basis(host.root, "one", "room"),
                          running=workers.RUNNING, pending=host.pending)
     sent = worker(host, monkeypatch)
-    workers.RUNNING["occupant"] = {"task": {"id": "occupant", "project_id": "room"}}
+    workers.RUNNING["occupant"] = {"task": {"id": "occupant", "project_id": "room", "workspace_root": str(folder),
+                                            "workspace_mode": "external"}}
     workers.assign_tasks()
     assert not sent and task.get("workspace_root") == before
     workers.RUNNING.clear()
@@ -362,10 +416,21 @@ def test_restore_of_old_execution_scope_readmits_committed_move(host, tmp_path, 
     folder = tmp_path / "destination"
     folder.mkdir()
     create_project(host.root, "room", working_dir=str(folder))
+    real_publish, attempted = queue.persist_queue_snapshot, []
+
+    def failed_placement(**kwargs):
+        if kwargs.get("reason") == "project_placement":
+            assert not queue._queue_lock._is_owned()
+            attempted.append(True)
+            raise OSError("failed placement projection")
+        return real_publish(**kwargs)
+
+    monkeypatch.setattr(queue, "persist_queue_snapshot", failed_placement)
     move_task_to_project(host.root, "one", "room", origin=ORIGIN,
                          basis=placement_basis(host.root, "one", "room"),
                          running=workers.RUNNING, pending=host.pending)
-    queue.QUEUE_SNAPSHOT_PATH.write_bytes(saved)
+    assert attempted == [True] and queue.QUEUE_SNAPSHOT_PATH.read_bytes() == saved
+    assert project_binding_for_task(host.root, "one")["project_id"] == "room"
     host.pending.clear()
     reads, real = [], sw._records  # the copy records: whether a read held Q
     monkeypatch.setattr(sw, "_records", lambda *a, **kw: reads.append(queue._queue_lock._is_owned()) or real(*a, **kw))
@@ -379,6 +444,256 @@ def test_restore_of_old_execution_scope_readmits_committed_move(host, tmp_path, 
     assert sent[0]["workspace_root"] == str(folder) and sent[0]["project_id"] == "room"
     # Restore and the passes read no copy record under Q: the chooser once off Q, the launch's readmission as before.
     assert reads == [False, True]
+
+
+@pytest.mark.parametrize("reopen_failure", [False, True])
+def test_preparing_turn_moves_before_carrier_ownership(runtime, tmp_path, monkeypatch, reopen_failure):
+    from ouroboros import projects_registry as registry
+    from supervisor import conversation_lane, queue
+
+    root, _repo, workers = runtime
+    folder = tmp_path / "destination"
+    folder.mkdir()
+    room = create_project(root, "room", working_dir=str(folder))
+    if reopen_failure:
+        update_project(root, room["id"], closed={"at": "2026-01-01T00:00:00Z", "by": "owner", "note": "older"})
+        real_save = registry._save
+
+        def fail_reopen(drive, data, *, cell=None):
+            if cell is None and any(row["id"] == room["id"] and "closed" not in row for row in data["projects"]):
+                raise OSError("reopen write failed after bind")
+            return real_save(drive, data, cell=cell)
+
+        monkeypatch.setattr(registry, "_save", fail_reopen)
+    task = {"id": "one", "type": "task", "chat_id": 1, "text": "owner input", "_project_scope_none": True}
+    with queue._queue_lock:
+        seed = conversation_lane.admit_turn(task, chat_id=1, standalone_host=True)
+    assert seed["worker_id"] is None
+    moved = place(root, "one", room["id"], workers)
+    out = []
+    with queue._queue_lock:
+        assert conversation_lane.hand_to_carrier(seed, SimpleNamespace(wid=9, in_q=SimpleNamespace(put=out.append)))
+    [dispatched] = out
+    assert dispatched["text"] == task["text"] and dispatched["id"] == "one"
+    assert (dispatched["project_id"], dispatched["chat_id"]) == (room["id"], room["chat_id"])
+    assert dispatched["workspace_root"] == str(folder) and dispatched["workspace_mode"] == "external"
+    assert dispatched["placement_applied_at"] == moved["binding"]["bound_at"] and "_project_scope_none" not in dispatched
+    assert ("closed" in get_project(root, room["id"])) == reopen_failure
+
+
+@pytest.mark.parametrize("interleaving", ["created_during_bind", "replaced_during_folder_read", "folder_during_touch"])
+@pytest.mark.parametrize("executor", ["carrier", "inline"])
+def test_placement_rechecks_the_preparing_row_at_real_handoff(runtime, tmp_path, monkeypatch, interleaving, executor):
+    from ouroboros import project_placement as placement, projects_registry as registry
+    from supervisor import conversation_lane as lane, inline_carrier, queue
+
+    root, _repo, workers = runtime
+    folder, explicit = tmp_path / "destination", tmp_path / "explicit"
+    folder.mkdir()
+    explicit.mkdir()
+    current = folder
+    room = create_project(root, "room", working_dir=str(folder))
+    packets, latest = [], []
+
+    def admit(text, owned_resource=False):
+        task = {"id": "one", "type": "task", "chat_id": 1, "text": text, "_project_scope_none": True,
+                "workspace_root": str(explicit), "workspace_mode": "external", "task_contract": {"objective": text},
+                "metadata": {"resource_intent": {"kind": "explicit_resource"} if owned_resource else {"kind": "room_default"}}}
+        with queue._queue_lock:
+            meta = lane.admit_turn(task, chat_id=1, standalone_host=True)
+        return meta
+
+    def replace_seed():
+        latest.append(admit("current seed", owned_resource=interleaving == "replaced_during_folder_read"))
+        with queue._queue_lock:
+            assert not lane.hand_to_carrier(latest[0], SimpleNamespace(wid=9, in_q=SimpleNamespace(put=packets.append)))
+
+    if interleaving == "created_during_bind":
+        bind = registry.bind_task_to_project
+
+        def during_bind(*args, **kwargs):
+            replace_seed()
+            return bind(*args, **kwargs)
+
+        monkeypatch.setattr(registry, "bind_task_to_project", during_bind)
+    elif interleaving == "folder_during_touch":
+        current = tmp_path / "current-destination"
+        current.mkdir()
+        touch = registry.touch_project
+
+        def after_binding(*args, **kwargs):
+            # The binding has committed, but _place has not returned its earlier Project row.
+            assert project_binding_for_task(root, "one")["project_id"] == room["id"]
+            replace_seed()
+            update_project(root, room["id"], working_dir=str(current))
+            return touch(*args, **kwargs)
+
+        monkeypatch.setattr(registry, "touch_project", after_binding)
+    else:
+        admit("obsolete seed")
+        prepare = placement._prepare_moved_turn
+
+        def during_folder_read(*args, **kwargs):
+            if not latest:
+                replace_seed()
+            return prepare(*args, **kwargs)
+
+        monkeypatch.setattr(placement, "_prepare_moved_turn", during_folder_read)
+    moved = place(root, "one", room["id"], workers)
+    [meta] = latest
+    assert not packets
+    if executor == "carrier":
+        with queue._queue_lock:
+            assert lane.hand_to_carrier(meta, SimpleNamespace(wid=9, in_q=SimpleNamespace(put=packets.append)))
+    else:
+        monkeypatch.setattr(workers, "get_event_q", lambda *a, **kw: None)
+        monkeypatch.setattr(inline_carrier, "_disclose", lambda *a: None)
+        monkeypatch.setattr("supervisor.worker_process.run_worker_task", lambda _agent, task, **kw: packets.append(task))
+        with queue._queue_lock:
+            slot = inline_carrier.start_inline_turn(meta, executor=inline_carrier.EXECUTOR_INLINE_DEGRADED,
+                                                    reason="no_carrier", agent=SimpleNamespace())
+        slot.proc.join(5)
+        assert not slot.proc.is_alive()
+    [sent] = packets
+    workspace = {"root": str(explicit if interleaving == "replaced_during_folder_read" else current), "mode": "external"}
+    assert sent["text"] == "current seed" and (sent["project_id"], sent["chat_id"]) == (room["id"], room["chat_id"])
+    assert sent["task_contract"]["workspace"] == workspace
+    assert (sent["workspace_root"], sent["workspace_mode"]) == (workspace["root"], workspace["mode"])
+    assert sent["placement_applied_at"] == sent["metadata"]["placement_applied_at"] == moved["binding"]["bound_at"]
+    assert sent["_project_admission"]["project"]["working_dir"] == str(current)
+
+
+def test_preparing_placement_retries_after_destination_temporarily_disappears(runtime, tmp_path, monkeypatch):
+    from ouroboros import project_placement as placement, projects_registry as registry
+    from ouroboros.gateway.state import _chat_activities_snapshot_safe
+    from ouroboros.gateway.work_status import classify_member
+    from supervisor import conversation_lane as lane, queue
+
+    root, _repo, workers = runtime
+    monkeypatch.setattr(queue, "RUNNING", workers.RUNNING)  # init_queue_refs: census and lane share this row
+    folder, offline = tmp_path / "destination", tmp_path / "offline"
+    folder.mkdir()
+    room = create_project(root, "room", working_dir=str(folder))
+    bind = registry.bind_task_to_project
+
+    def bind_then_lose_folder(*args, **kwargs):
+        result = bind(*args, **kwargs)
+        folder.rename(offline)  # real validation after the durable move now meets a missing folder
+        return result
+
+    monkeypatch.setattr(registry, "bind_task_to_project", bind_then_lose_folder)
+    clock, jobs, packets, writes, probes = [10.0], [], [], [], []
+    monkeypatch.setattr(placement, "monotonic", lambda: clock[0], raising=False)
+    monkeypatch.setattr(placement, "submit_project_write", lambda job, **_kw: jobs.append(job) or True)
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **kw: writes.append(kw["reason"]) or True)
+    monkeypatch.setattr(queue, "publish_queue_snapshot", queue.persist_queue_snapshot)
+    carriers = [SimpleNamespace(wid=wid, busy_task_id=None, in_q=SimpleNamespace(put=packets.append)) for wid in (9, 10)]
+    monkeypatch.setattr(lane, "ready_idle_carrier", lambda **_kw: next(c for c in carriers if c.busy_task_id is None))
+    prepare = placement._prepare_moved_turn
+
+    def probe(*args):
+        probes.append(args[1]["id"])
+        return prepare(*args)
+
+    monkeypatch.setattr(placement, "_prepare_moved_turn", probe)
+    with queue._queue_lock:
+        meta = lane.admit_turn({"id": "one", "type": "task", "chat_id": 1, "text": "owner input",
+                               "task_contract": {"objective": "owner input"}, "_project_scope_none": True},
+                               chat_id=1)
+
+    moved = place(root, "one", room["id"], workers)
+    assert moved["status"] == "delivered" and not folder.exists()
+    binding = project_binding_for_task(root, "one")
+    assert binding["project_id"] == room["id"] and meta["task"]["chat_id"] == 1
+    assert meta["_placement_retry"] == binding["bound_at"]
+
+    def activity():
+        bindings = {"one": {"project_id": binding["project_id"], "chat_id": binding["project_chat_id"]}}
+        rows = _chat_activities_snapshot_safe(root, bindings, question_details=False)
+        return next(row for row in rows if row["activity_id"] == "one")
+
+    def tick():
+        assert lane.publish_awaiting_rows() is True
+        with queue._queue_lock:
+            return lane.dispatch_awaiting_turns()
+
+    row = activity()
+    assert row["chat_id"] == room["chat_id"] and row["phase"] == "preparing"
+    assert row["project_admission_hold"]["reason"] == "project_folder_unavailable"
+    status = classify_member(row)
+    assert (status["activity"], status["release"], status["reasons"][0]["code"]) == ("waiting", "self", "project_admission")
+    assert "folder" in status["reasons"][0]["text"]
+
+    lane.dispatch_admitted_turn(meta)
+    assert "_unpublished" not in meta and not packets and tick() == 0  # first publication but no carrier put
+    with queue._queue_lock:
+        lane.admit_turn({"id": "next", "type": "task", "chat_id": 1, "text": "independent Main input"}, chat_id=1)
+    assert tick() == 1
+    [next_turn] = packets
+    assert next_turn["id"] == "next" and next_turn["text"] == "independent Main input"
+    assert meta["worker_id"] is None and not jobs and probes == ["one"]
+
+    writes_before_retry = list(writes)
+    clock[0] += placement._PREPARING_RETRY_SEC
+    assert tick() == tick() == 0  # a queued probe is single-flight even when multiple ticks are already due
+    assert len(jobs) == 1
+    jobs.pop()()
+    assert tick() == tick() == 0 and not jobs
+    assert writes == writes_before_retry and probes == ["one", "one"]
+    assert activity()["project_admission_hold"] == row["project_admission_hold"]
+
+    offline.rename(folder)
+    clock[0] += placement._PREPARING_RETRY_SEC
+    assert tick() == 0 and len(jobs) == 1
+    jobs.pop()()
+    assert len(packets) == 1 and "_placement_retry" not in meta
+    assert "project_admission_hold" not in activity()
+    assert project_binding_for_task(root, "one") == binding  # the retry only updates the carrier, never binds again
+
+    assert tick() == 1 and tick() == 0
+    _, sent = packets  # no second put and no further probes after the original id was readmitted
+    assert not jobs and probes == ["one", "one", "one"]
+    workspace = {"root": str(folder.resolve()), "mode": "external"}
+    assert (sent["id"], sent["text"], sent["project_id"], sent["chat_id"]) == ("one", "owner input", "room", room["chat_id"])
+    assert sent["task_contract"]["workspace"] == workspace
+    assert (sent["workspace_root"], sent["workspace_mode"]) == (workspace["root"], workspace["mode"])
+    assert sent["placement_applied_at"] == sent["metadata"]["placement_applied_at"] == binding["bound_at"]
+
+
+def test_repeated_conversion_of_placed_preparing_turn_never_rearms_folder_retry(runtime, tmp_path, monkeypatch):
+    from ouroboros.gateway.projects import api_project_from_task
+    from supervisor import conversation_lane as lane, queue
+    from tests.conversation_carrier_support import dispatched_tasks, install_lane_spare
+    from tests.test_project_lease_ui_conversion import _request
+
+    root, _, workers = runtime
+    folder, offline = tmp_path / "destination", tmp_path / "offline"
+    folder.mkdir()
+    room = create_project(root, "room", working_dir=str(folder))
+    monkeypatch.setattr(workers, "WORKERS", {})
+    spare = install_lane_spare(workers)
+    with queue._queue_lock:
+        meta = lane.admit_turn({"id": "repeat-placement", "type": "task", "text": "owner input", "chat_id": 1,
+                               "task_contract": {"objective": "owner input"}}, chat_id=1, standalone_host=True)
+
+    def convert():
+        response = asyncio.run(api_project_from_task(_request(root, {"task_id": "repeat-placement", "id": room["id"]})))
+        assert response.status_code == 200, response.body
+        return json.loads(response.body)["binding"]
+
+    first = convert()
+    admitted = copy.deepcopy(meta["task"])
+    assert admitted["placement_applied_at"] == first["bound_at"] and not spare.in_q
+    folder.rename(offline)
+    assert convert() == first  # the repeated owner request uses exactly the original stamp
+    assert meta["task"] == admitted and "_placement_retry" not in meta
+    offline.rename(folder)
+    lane.dispatch_admitted_turn(meta)
+    lane.dispatch_admitted_turn(meta)
+    [sent] = dispatched_tasks(spare)
+    assert sent["id"] == admitted["id"] and sent["_phase_generation"] == meta["phase_generation"]
+    for key in ("project_id", "chat_id", "_project_admission", "placement_applied_at", "workspace_root", "task_contract"):
+        assert sent[key] == admitted[key]
 
 
 def test_a_lane_wait_names_only_work_holding_the_folder_now_never_a_row_a_walk_picked(tmp_path, monkeypatch):
@@ -426,6 +741,200 @@ def test_a_lane_wait_names_only_work_holding_the_folder_now_never_a_row_a_walk_p
     # publication for it (the old ``folder_wait`` reason included).
     assert {row["id"]: set(row) for row in (first, second)} == fields
     assert not {"folder_wait", "lane_wait"} & set(marks), marks
+
+
+@pytest.mark.parametrize("insensitive", [True, False], ids=["case-insensitive", "case-sensitive"])
+def test_the_chooser_reads_a_folders_spelling_off_q_and_keeps_one_folder_one_lane(tmp_path, monkeypatch, insensitive):
+    """#5153 at the chooser: running work holds a folder a queued root records in another spelling. The chooser reads
+    the row's spelling once, off Q (``dispatch_choice._screen``, ``project_lease.read_spellings``), and keeps it on
+    the row under Q. Where the volume reads both spellings as one folder the row then waits, at the decisive gate
+    first and by memory alone after, and its wait names the holder and the row's own string; where the volume keeps
+    two folders the row is chosen. The volume is simulated (``workspace_admission.kept_path``), alike everywhere."""
+    from ouroboros import project_lease, workspace_admission
+    from supervisor import dispatch_choice, evolution_lifecycle, state
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    data = tmp_path / "data"
+    data.mkdir()
+    queue, _state, workers = _install_queue(data, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 100)
+    monkeypatch.setattr(evolution_lifecycle, "evolution_block_reason", lambda: "")
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda frame: None))
+    held, variant = tmp_path / "Shared", str(tmp_path / "sHARED")  # unmade: only the simulated volume speaks
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: held
+                        if insensitive and str(path).casefold() == str(held).casefold() else path)
+    reads, real = [], project_lease.folder_spellings
+    monkeypatch.setattr(project_lease, "folder_spellings",
+                        lambda folders: reads.append(queue._queue_lock._is_owned()) or real(folders))
+    workers.RUNNING["other"] = {"task": {"id": "other", "type": "task", "project_id": "elsewhere",
+                                         "root_task_id": "other", "workspace_root": str(held),
+                                         "workspace_mode": "external"}, "worker_id": 0}
+    work = {"id": "one", "type": "task", "chat_id": 0, "_attempt": 1, "project_id": "", "root_task_id": "one",
+            "text": "work", "workspace_root": variant, "workspace_mode": "external", "metadata": {}}
+    workers.PENDING.append(work)
+    walks = [[row["id"] for row in dispatch_choice.choose(queue, 100.0, ())] for _ in range(2)]
+    if not insensitive:
+        assert walks == [["one"]] * 2 and reads == [False, False] and "_folder_spellings" not in work
+        return
+    assert walks == [[], []] and reads == [False], "read once, off Q; the next walk waits by memory alone"
+    assert work["workspace_root"] == variant and work["_folder_spellings"] == {variant: str(held)}
+    with queue._queue_lock:
+        assert dispatch_choice.lane_waits() == {"one": {"lane": "folder", "task_id": "other",
+                                                        "project_id": "elsewhere", "folder": variant}}
+
+
+def test_live_lane_compares_file_ids_without_kept_spelling_and_rechecks_reused_ids(tmp_path, monkeypatch):
+    from ouroboros import workspace_admission
+    from supervisor import dispatch_choice, evolution_lifecycle
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    queue, _, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(evolution_lifecycle, "evolution_block_reason", lambda: "")
+    held, variant = map(str, (tmp_path.resolve() / "Shared", tmp_path.resolve() / "sHARED"))
+    identities = {held: (2, 9), variant: (2, 9)}
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+
+    reads = []
+
+    def file_id(path):
+        assert not queue._queue_lock._is_owned()
+        reads.append(str(path))
+        return identities.get(str(path))
+
+    monkeypatch.setattr(workspace_admission, "directory_file_id", file_id)
+    writer = {"id": "other", "type": "task", "project_id": "holder", "root_task_id": "other",
+              "workspace_root": held, "workspace_mode": "external"}
+    workers.RUNNING["other"] = {"task": writer, "worker_id": 0}
+    work = {"id": "one", "type": "task", "chat_id": 0, "_attempt": 1, "project_id": "", "root_task_id": "one",
+            "text": "work", "workspace_root": variant, "workspace_mode": "external", "metadata": {}}
+    for fields in ({"_budget_pause": {"reason": "sleep"}}, {"_budget_pause_hold": {"reason": "panic_hold"}},
+                   {"_owner_hold": {"reason": "owner"}}):
+        workers.PENDING.append({**work, "id": "held", "root_task_id": "held", **fields})
+        assert dispatch_choice.choose(queue, 100.0) == [] and reads == [], "a held queue never probes the volumes"
+        workers.PENDING.pop()
+    workers.PENDING.append(work)
+    assert dispatch_choice.choose(queue, 100.0) == []
+    with queue._queue_lock:
+        assert dispatch_choice.lane_waits() == {"one": {"lane": "folder", "task_id": "other",
+                                                       "project_id": "holder", "folder": variant}}
+    identities[held] = (2, 10)  # the old number now belongs to a replacement at the candidate's path
+    assert dispatch_choice.choose(queue, 100.0) == [work]
+
+
+def test_a_moved_git_root_is_admitted_from_its_off_q_file_identity_read(tmp_path, monkeypatch, runtime):
+    from ouroboros import workspace_admission
+    from supervisor import dispatch_choice, evolution_lifecycle, queue
+
+    data, repo, workers = runtime
+    git_root, alias = tmp_path.resolve() / "GitRoot", tmp_path.resolve() / "VolumeAlias"
+    git_root.mkdir()
+    alias.mkdir()
+    monkeypatch.setattr(evolution_lifecycle, "evolution_block_reason", lambda: "")
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+    original = workspace_admission.subprocess.run
+
+    def git(args, **options):
+        if args == ["git", "rev-parse", "--is-bare-repository", "--show-toplevel"]:
+            assert not queue._queue_lock._is_owned()
+            assert options["cwd"] == str(alias)
+            return workspace_admission.subprocess.CompletedProcess(args, 0, f"false\n{git_root}\n".encode(), b"")
+        return original(args, **options)
+
+    monkeypatch.setattr(workspace_admission.subprocess, "run", git)
+    identities = {str(git_root): (3, 11), str(alias): (3, 11)}
+    monkeypatch.setattr(workspace_admission, "directory_file_id", lambda path: identities.get(str(path)))
+    create_project(data, "room", working_dir=str(alias))
+    row = {"id": "one", "type": "task", "chat_id": 0, "_attempt": 1, "project_id": "", "root_task_id": "one",
+           "text": "work", "workspace_root": "", "workspace_mode": "", "metadata": {}}
+    workers.PENDING.append(row)
+    place(data, "one", "room", workers)
+    assert dispatch_choice.choose(queue, 100.0) == [row]
+    with queue._queue_lock:
+        assert readmit_placement(data, row, running=[], pending=[row])
+    assert row["workspace_root"] == str(alias) and row["workspace_mode"] == "external"
+
+
+@pytest.mark.parametrize("insensitive", [True, False], ids=["case-insensitive", "case-sensitive"])
+def test_a_room_rebound_between_the_read_and_the_claim_binds_nothing_the_pass_did_not_read(tmp_path, monkeypatch,
+                                                                                            insensitive):
+    """#5153's counterexample on the production pass (``dispatch_choice.run_pass``): the chooser read a queued move's
+    folders off Q while its room recorded ``Original``; before the claim the owner rebinds the room to ``sHARED``, and
+    another tree runs in ``Shared``. The claim's readmission, under Q, meets a folder no off-Q reading of the row holds:
+    it binds nothing and reads nothing for it, and the row keeps its folder, its move and its place for the next pass to
+    read. There, on a case-insensitive volume ``sHARED`` is ``Shared``: the row waits for that tree, its wait naming the
+    row's own string, and its claim would wait too. On a case-sensitive one it is a folder of its own and the row starts
+    in it, as spelled. Both kept spellings and directory IDs follow the simulated volume."""
+    import pathlib
+
+    from ouroboros import project_lease, workspace_admission
+    from supervisor import dispatch_choice, evolution_lifecycle, state
+    from tests._budget_pause_exact_helpers import _idle_worker, _install_queue
+
+    data = tmp_path / "data"
+    data.mkdir()
+    queue, _state, workers = _install_queue(data, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 100)
+    monkeypatch.setattr(evolution_lifecycle, "evolution_block_reason", lambda: "")
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda frame: None))
+    original, held, variant, repo = (tmp_path.resolve() / name for name in ("Original", "Shared", "sHARED", "repo"))
+    for folder in (original, held, variant, repo):
+        folder.mkdir(exist_ok=True)  # where this volume reads sHARED as Shared, it is that folder again
+    resolve = pathlib.Path.resolve
+    monkeypatch.setattr(pathlib.Path, "resolve", lambda path, *args, **kwargs:
+                        path if str(path) == str(variant) else resolve(path, *args, **kwargs))
+    monkeypatch.setattr(workers, "REPO_DIR", repo)
+    looks, reads, real = [], [], project_lease.folder_spellings
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: looks.append(
+        (queue._queue_lock._is_owned(), str(path).casefold())) or (
+            held if insensitive and str(path).casefold() == str(held).casefold() else path))
+    ids = {str(original): (2, 1), str(held): (2, 2), str(variant): (2, 2 if insensitive else 3)}
+
+    def file_id(path):
+        assert not queue._queue_lock._is_owned()
+        return ids.get(str(path))
+
+    monkeypatch.setattr(workspace_admission, "directory_file_id", file_id)
+    monkeypatch.setattr(project_lease, "folder_spellings",
+                        lambda folders: reads.append(queue._queue_lock._is_owned()) or real(folders))
+    create_project(data, "room")
+    update_project(data, "room", working_dir=str(original))
+    work = {"id": "one", "type": "task", "chat_id": 0, "_attempt": 1, "project_id": "", "root_task_id": "one",
+            "text": "work", "workspace_root": "", "workspace_mode": "", "metadata": {}}
+    workers.PENDING.append(work)
+    place(data, "one", "room", workers)
+    workers.RUNNING["other"] = {"task": {"id": "other", "type": "task", "project_id": "elsewhere",
+                                         "root_task_id": "other", "workspace_root": str(held),
+                                         "workspace_mode": "external"}, "worker_id": 1}
+    sent, screen, rebound = [], dispatch_choice._screen, []
+    _idle_worker(workers, sent)
+
+    def screen_then_rebind(*args, **kwargs):  # the owner rebinds the room once the pass has read the row's folders
+        screened = screen(*args, **kwargs)
+        if not rebound:
+            rebound.append(update_project(data, "room", working_dir=str(variant)))
+        return screened
+
+    monkeypatch.setattr(dispatch_choice, "_screen", screen_then_rebind)
+    assert dispatch_choice.run_pass(queue, 100.0, ()) is not None and rebound
+    assert sent == [] and any(row is work for row in workers.PENDING), "nothing started; the row keeps its place"
+    assert (work["workspace_root"], work["workspace_mode"], work["_placement_folder"]) == ("", "", str(variant))
+    assert "placement_applied_at" not in work and "placement_applied_at" not in work["metadata"]
+    assert project_binding_for_task(data, "one")["project_id"] == "room", "its move stays, unconsumed"
+    assert reads == [False] and (True, str(held).casefold()) not in looks, "nothing read for the new folder under Q"
+    walk = [row["id"] for row in dispatch_choice.choose(queue, 100.0, ())]
+    assert reads == ([False] if insensitive else [False, False]), \
+        "same directory ID blocks earlier; a different directory still gets its off-Q spelling check"
+    with queue._queue_lock:
+        waits = dispatch_choice.lane_waits()
+        started = readmit_placement(data, work, running=workers.RUNNING, pending=workers.PENDING)
+    if insensitive:
+        assert walk == [] and not started and work["workspace_root"] == ""
+        assert waits == {"one": {"lane": "folder", "task_id": "other", "project_id": "elsewhere",
+                                 "folder": str(variant)}}
+        return
+    assert walk == ["one"] and waits == {} and started
+    assert (work["workspace_root"], work["workspace_mode"]) == (str(variant), "external")
+    assert "_folder_spellings" not in work and "_placement_folder" not in work
 
 
 def test_a_moved_rows_unreadable_own_resource_is_said_once_a_move_and_the_row_waits(tmp_path, monkeypatch, caplog):
@@ -477,9 +986,11 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     shared = str((tmp_path / "shared").resolve())
 
-    def root(tid, project="p", **fields):
+    def root(tid, project="p", **fields):  # every work here records the shared folder unless it says otherwise
+        writes = {"task_constraint": {"mode": "acting_subagent", "surface": "external_workspace", "write_root": shared}}
         return {"id": tid, "type": "task", "chat_id": 0, "_attempt": 1, "project_id": project, "root_task_id": tid,
-                "metadata": {}, **fields}
+                "metadata": {}, "workspace_root": shared, "workspace_mode": "external",
+                **(writes if fields.get("delegation_role") == "subagent" else {}), **fields}  # a helper here writes
 
     def waits(running=(), pending=()):
         workers.RUNNING.clear()
@@ -489,7 +1000,7 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
             return dispatch_choice.lane_waits()
 
     queued, holder = root("q"), root("x")
-    behind_x = {"lane": "project", "task_id": "x", "project_id": "p"}
+    behind_x = {"lane": "folder", "task_id": "x", "project_id": "p", "folder": shared}
     assert waits([{"task": holder}], [queued]) == {"q": behind_x}, "the pool is full and nothing walked: it is said"
     for reason in ("owner", "budget"):  # the owner's Pause or the spending limit gives the lane back
         assert waits([], [root("x", _budget_pause={"reason": reason}), queued]) == {}, reason
@@ -500,18 +1011,19 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     assert waits([member], [asleep, queued]) == {"q": behind_x}, "a sleeping tree with a running member keeps it"
     assert waits([{"task": holder, "lane": "conversation"}], [queued]) == {}, "a conversation turn holds no lane"
     assert waits([], [root("x", _launch_claim={"token": "t"}), queued]) == {"q": behind_x}, "a claimed launch holds"
-    for row in (root("q-kid", delegation_role="subagent", root_task_id="y"), root("q", project="")):
-        assert waits([{"task": holder}], [row]) == {}, row
+    assert waits([{"task": holder}], [root("q-kid", delegation_role="subagent", root_task_id="y")]) == {}, "a helper"
+    assert waits([{"task": holder}], [root("q", project="")]) == {"q": behind_x}, "whatever the waiting row's scope"
+    assert waits([{"task": holder}], [root("q", workspace_root="", workspace_mode="")]) == {}, "no folder: no wait"
     monkeypatch.setattr(conversation_lane, "resumes_on_lane", lambda row: row.get("id") == "q")
-    assert waits([{"task": holder}], [queued]) == {}, "a returned turn takes no project lane"
+    assert waits([{"task": holder}], [queued]) == {}, "a returned turn takes no folder lane"
     monkeypatch.undo()
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
-    # Folder lane: another Project's tree in the recorded folder; the Project's lane wins when both hold.
+    # Another Project's tree in the recorded folder; of two acting in it, the first in sorted order is named.
     folder = {"workspace_root": shared, "workspace_mode": "external"}
     other = {"task": root("o", project="other", **folder)}
     assert waits([other], [root("q", **folder)]) == {"q": {"lane": "folder", "task_id": "o", "project_id": "other",
                                                            "folder": shared}}
-    assert waits([other, {"task": root("x", **folder)}], [root("q", **folder)]) == {"q": behind_x}
+    assert waits([other, {"task": root("x", **folder)}], [root("q", **folder)])["q"]["task_id"] == "o"
     # A sleeper granted back to a folder it already holds waits only for those acting in it (one still parked waits
     # for its sleep, below).
     sleeper = root("s", project="s", _budget_pause_resume={"pause": {"reason": "sleep"}}, **folder)
@@ -522,13 +1034,14 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     # Two exclusively cold trees in one folder never wait for each other; once the second root acts, the first does.
     other_sleeper = root("t", project="t", _budget_pause={"reason": "sleep"}, **folder)
     other_kid = {"task": root("t-kid", project="t", delegation_role="subagent", root_task_id="t")}
-    assert waits([kid, other_kid], [sleeper, other_sleeper]) == {}
+    copies = [{"task": {**member["task"], "workspace_mode": "self_worktree"}} for member in (kid, other_kid)]
+    assert waits(copies, [sleeper, other_sleeper]) == {}
     woken = {"task": root("t", project="t", **folder)}
     assert waits([kid, woken], [sleeper]) == {"s": {"lane": "folder", "task_id": "t", "project_id": "t",
                                                     "folder": shared}}
-    # A moved row whose own resource is unread keeps its Project's answer; its folder lane reads none meanwhile.
+    # A moved row whose own resource is unread reads no folder meanwhile: it names nobody.
     unread = {_OWN: {"bound_at": "2026-11-21T00:00:00Z", "kind": "move"}, "_placement_folder": ""}
-    assert waits([{"task": root("x")}], [root("q", **unread)]) == {"q": behind_x}
+    assert waits([{"task": root("x")}], [root("q", **unread)]) == {}
     assert waits([other], [root("q", **folder, **unread)]) == {}
     # A folder is said while it answers for the room memory admitted the row to: that room's recorded folder, or an
     # intent that keeps its own; a row whose room changed and whose folder facts did not yet says none of it.
@@ -540,7 +1053,7 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     assert waits([other], [root("q", **folder, **admitted(shared))]) == by_folder
     assert waits([other], [root("q", **folder, **admitted("/elsewhere", "explicit_resource"))]) == by_folder
     assert waits([other], [root("q", **folder, **admitted("/elsewhere"))]) == {}
-    assert waits([other, {"task": root("x")}], [root("q", **folder, **admitted("/elsewhere"))]) == {"q": behind_x}
+    assert waits([other, {"task": root("x")}], [root("q", **folder, **admitted("/elsewhere"))]) == {}
     # Only a row the chooser's own memory gates would admit waits for its lane (``_candidate_ineligible`` with no
     # lanes and no stat reads): its pause, sleep, hold, the owner's hold, a launch claim or its root's fence first.
     running = [{"task": root("x")}]
@@ -557,13 +1070,23 @@ def test_a_queued_roots_lane_wait_is_what_holds_its_lane_now_whatever_the_choose
     queue.BUDGET_ROOT_FENCES.clear()
     resumed = root("q", _budget_pause_resume={"pause_id": "pz", "grant_id": "g1", "authority": "explicit_resume"})
     assert waits(running, [resumed]) == {"q": behind_x}, "Astra B3: its Resume was granted"
+    # The serving checkout body work edits in place (#4538) answers in any room: its wait is said whatever the
+    # admitted room's folder.
+    from ouroboros import project_lease
+
+    monkeypatch.setattr(project_lease, "_SERVING_BODY", ["/srv/body"])
+    body = {"workspace_root": "", "workspace_mode": "", "metadata": {"resource_intent": {"kind": "system_repo"}}}
+    in_room = {"_project_admission": {"project_id": "p", "project": {"id": "p", "working_dir": "/elsewhere"}}}
+    assert waits([{"task": root("b", **body)}], [root("q", **body, **in_room)]) == {
+        "q": {"lane": "folder", "task_id": "b", "project_id": "p", "folder": "/srv/body"}}
 
 
 def test_a_moved_row_names_no_holder_of_the_folder_it_left_until_the_chooser_reads_its_new_one(tmp_path, monkeypatch):
     """Review round 3 (Astra B1) and round 4: a move gives a queued row its new room at once and its folder facts
     only at the chooser's next look (``project_placement`` writes no lane fact), so meanwhile its folder is said
     only while it answers for that room (``dispatch_choice._folder_answers``): it names no holder of the folder it
-    left, its Project's answer stays, and after the chooser's look it names the holder of its new room's folder."""
+    left, nor its new room's work without a folder (#4538), and after the chooser's look it names the holder of its
+    new room's folder."""
     from supervisor import dispatch_choice, evolution_lifecycle, state
     from tests._budget_pause_exact_helpers import _install_queue
 
@@ -596,7 +1119,7 @@ def test_a_moved_row_names_no_holder_of_the_folder_it_left_until_the_chooser_rea
     place(data, "q", "dest", workers)
     assert said() == {}, "right after the move it names no holder of the folder it left"
     holder("z", "dest")
-    assert said() == {"q": {"lane": "project", "task_id": "z", "project_id": "dest"}}, "its Project's answer stays"
+    assert said() == {}, "its new room's work without a folder keeps nothing from it"
     del workers.RUNNING["z"], workers.RUNNING["x"]
     holder("y", "other", new)
     assert dispatch_choice.choose(queue, 100.0, ()) == [], "the chooser's look: its new room's folder is held"
@@ -632,6 +1155,77 @@ def test_a_moved_sleeping_root_keeps_its_helpers_folder_from_the_chooser(tmp_pat
                         for tid, folder in (("old-writer", old), ("new-writer", new))]
     place(data, "x", "dest", workers)
     assert [row["id"] for row in dispatch_choice.choose(queue, 100, (), limit=1)] == ["new-writer"]
+
+
+@pytest.mark.parametrize("same_volume_folder", [True, False], ids=["alias", "distinct"])
+def test_rebound_sleepers_rejected_and_successful_readmission_keep_the_live_writers_folder(
+        tmp_path, monkeypatch, same_volume_folder):
+    """A rejected move may change the next target but cannot trade away a live child's lease."""
+    import pathlib
+
+    from ouroboros import workspace_admission
+    from supervisor import dispatch_choice, evolution_lifecycle
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests.test_sleep_tree_lease import _run, _task, cold_park
+
+    old, alias, new, repo, data = (tmp_path.resolve() / name for name in ("Shared", "sHARED", "New", "repo", "data"))
+    for folder in (old, new, repo, data):
+        folder.mkdir()
+    resolve = pathlib.Path.resolve
+    monkeypatch.setattr(pathlib.Path, "resolve", lambda path, *args, **kwargs:
+                        path if str(path) == str(alias) else resolve(path, *args, **kwargs))
+    queue, _, workers = _install_queue(data, monkeypatch)
+    monkeypatch.setattr(workers, "REPO_DIR", repo)
+    monkeypatch.setattr(evolution_lifecycle, "evolution_block_reason", lambda: "")
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda frame: None))
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+    ids = {str(old): (2, 1), str(alias): (2, 1 if same_volume_folder else 2), str(new): (2, 3)}
+
+    def file_id(path):
+        assert not queue._queue_lock._is_owned()
+        return ids.get(str(path))
+
+    monkeypatch.setattr(workspace_admission, "directory_file_id", file_id)
+    create_project(data, "dest", working_dir=str(old))
+    _run(workers, {**_task(data, "root", project="prior"), "workspace_root": str(old),
+                   "metadata": {"resource_intent": {"kind": "room_default", "project_id": "prior"}}})
+    child = _task(data, "kid", tree="root", project="prior", launch_handoffs={"op": {"tool": "write_file"}})
+    _run(workers, {**child, "workspace_root": str(old), "task_constraint": {
+        **child["task_constraint"], "write_root": str(old)}})
+    cold_park(data, monkeypatch, workers, queue, "root", tasks=["kid"])
+    work = next(row for row in workers.PENDING if row["id"] == "root")
+    place(data, "root", "dest", workers)
+
+    def prepared():
+        with queue._queue_lock:
+            assert refresh_pending_placement(data, work, lane=True)
+        spell_folders([work])
+        work["_placement_workspace_check"] = prepare_moved_workspace(data, work, repo_dir=repo)
+
+    prepared()  # simulate the exact off-Q folder evidence the chooser would carry into the claim
+    update_project(data, "dest", working_dir=str(new))
+    with queue._queue_lock:
+        assert not readmit_placement(data, work, running=workers.RUNNING, pending=workers.PENDING)
+    assert work["workspace_root"] == str(old) and work["_placement_folder"] == str(new)
+    competing = [{"id": name, "type": "task", "chat_id": 1, "_attempt": 1, "root_task_id": name,
+                  "metadata": {}, "workspace_root": str(folder), "workspace_mode": "external"}
+                 for name, folder in (("old-alias", alias), ("new", new))]
+    workers.PENDING.extend(competing)
+
+    def picks():
+        return {row["id"] for row in dispatch_choice.choose(queue, 100, limit=2)}
+
+    old_available = set() if same_volume_folder else {"old-alias"}
+    assert picks() == old_available | {"new"}, "a refused move reserves no destination; the old writer is still there"
+    prepared()
+    with queue._queue_lock:
+        assert readmit_placement(data, work, running=workers.RUNNING, pending=workers.PENDING)
+        workers.PENDING.remove(work)
+        _run(workers, work)
+    assert work["workspace_root"] == str(new)
+    assert picks() == old_available, "now the root holds New and its child still holds Shared for the same tree"
+    workers.RUNNING.pop("kid")
+    assert picks() == {"old-alias"}, "the old lane is released only after its writer leaves"
 
 
 def test_a_failed_lane_wait_reads_as_none_and_is_warned_once_per_distinct_error(tmp_path, monkeypatch, caplog):

@@ -49,7 +49,7 @@ def test_classify_review_block_verdict_vs_infra():
         scope_blocked=False,
     ) == "verdict"
     # Triad fit/quorum/transport = infra.
-    for reason in ("fixed_overflow", "review_quorum", "infra_failure", "parse_failure"):
+    for reason in ("fixed_overflow", "review_quorum", "infra_failure"):
         assert classify_review_block(
             triad_blocked=True, triad_block_reason=reason, scope_blocked=False,
         ) == "infra"
@@ -575,12 +575,16 @@ def test_a_paid_commit_wave_on_a_tasks_own_drive_stays_counted_after_that_drive_
     write_task_result(canonical, "first", "failed", root_task_id="first", reason_code="llm_api_error", memory_mode="empty",
                       headless_child_drive_root=str(drive), budget_drive_root=str(canonical))
     write_task_result(canonical, "second", "running")
-    binding = {"successor_task_id": "second"}
+    binding = {"successor_task_id": "second", "predecessor_task_id": "first", "action_nonce": "review-continue"}
     patch_document(canonical, "second", lambda row: {**row, "metadata": {"continuation": {"predecessor_task_id": "first"}}})
     patch_document(canonical, "first", lambda row: {**row, "continued_by": {
-        "successor_task_id": "second", "binding": binding, "binding_sha256": binding_sha(binding), "state": "admitted"}})
+        "successor_task_id": "second", "action_nonce": binding["action_nonce"], "binding": binding,
+        "binding_sha256": binding_sha(binding), "state": "admitted"}})
     second = ctx("second", prepare_task_drive(canonical, "second", "empty"))
     assert paid(second) == 1
+    held = settle_child_drive(canonical, "first", drive, live=lambda _task: False)
+    assert held["reason"] == "related_work_active" and drive.is_dir(), held
+    write_task_result(canonical, "second", "completed")
     assert settle_child_drive(canonical, "first", drive, live=lambda _task: False)["status"] == "removed"
     assert not drive.exists() and paid(second) == 1, "the wave outlives the drive it was bought on"
 

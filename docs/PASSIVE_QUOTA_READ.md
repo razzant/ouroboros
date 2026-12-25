@@ -13,15 +13,15 @@ independent copy per caller; `_quota_payload(join=False)` starts a fresh read),
 discovers that home's loopback descriptor and issues exactly two concurrent
 reads, with bearer/protocol headers kept server-side:
 
-- `GET /v2/credential-profiles` for the account roster.
+- `GET /v2/credential-profiles` for the account roster, asking for typed status
+  reasons (`X-Claudexor-Profile-Reasons: 1`; an older engine ignores it).
 - `GET /v2/quota?view=resources_freshness&requestKind=text` for one quota/resource
   envelope with per-constraint freshness and an explicit availability scope.
 
-No handshake, catalog, doctor, status builder, provider refresh, runtime
-preparation, daemon startup, settings write or account mutation is requested.
-`claudexor_observations.read_quota` also serves full Accounts, delegated route
-health and the primary-route observation: the readers share engine facts, not
-separate resource/quota interpretations.
+No handshake, catalog, doctor, status builder, provider refresh, runtime preparation,
+daemon start or write. Full Accounts, delegated health and primary-route observation
+share `claudexor_observations.read_quota`. Only dispatch preflight can consider
+credits (§6.2); balances and consent never turn exhausted quota into available quota.
 Full Accounts retains its existing operations read and diagnostics. If that catalog
 advertises resources, an HTTP 400 or an ignored rich selector (neither resources nor scope)
 uses one `GET /v2/quota?view=resources`; the complete fallback replaces the first
@@ -77,7 +77,14 @@ under one mutation lock. Reads never take that lock or run network work under th
 status-memory lock. A read crossing confirmation omits its old account answer
 (`reads.accounts=not_read`, `unified_accounts=false`), without discarding quota.
 Full status may serve its corrected held roster as stale; passive status keeps
-its existing empty/unread shape. The fence runs after shared-Future consumption
+its existing empty/unread shape. A sign-in job seen settled (its snapshot, input,
+cancel, reconcile or create answer) moves the same revision without editing the
+held roster: nothing was written, yet the engine's word on that account may have
+changed (Google refusing it where it runs, Claudexor #793). A read asked after it,
+from any window, never joins an earlier flight. Unlike a confirmed write it asks no
+census pass: a census read it crosses is discarded, claiming no sign-in or access,
+and the census waits for its cadence or another request, as after a failed read.
+The fence runs after shared-Future consumption
 and again after the HTTP handler's thread await. Its ordering counters are private
 to the serving process: no browser revision persists across a server restart.
 
@@ -113,8 +120,9 @@ errors change and otherwise once a minute (the dated sample `engine_facts` reads
 
 ## Exact configured actor
 
-`inspect_subagent(subagent_id, request_kind='text'|'image')` resolves the CURRENT
-TASK settings snapshot, not today's edited Settings. It returns configured
+`inspect_route(route, subagent_id, role, period='24h', refresh_catalog=False)` (with
+passive hidden alias `inspect_subagent(subagent_id, request_kind='text'|'image')`) resolves
+the CURRENT TASK settings snapshot, not today's edited Settings. It returns configured
 route/model/account/access/enablement, what an ordinary start gets (`start`,
 `remote_placement.row_runs_on`) and independently dated cached observations
 apart. Disabled configuration is not unknown live health; positive quota
@@ -126,25 +134,30 @@ The tool works without any quota skill and never selects or starts an actor.
 Resolution uses the offered catalog's reachable Main fallback, retaining disabled
 saved rows; model-named effort is reported by the same owner as dispatch.
 
-Managed routes send the literal model/kind to the same passive reader and filter
-subjects locally. A strict account pin, `<harness>-default` included, matches only
-its exact subject: never a healthy sibling or an unprofiled null window, which
-Auto still sees. The engine owns applicability,
-constraint freshness and `quota_block`; the host neither matches model names
-fuzzily nor derives availability from ratios or money. Missing scope, stale or
-incomplete facts stay unknown.
-Rows and absences group by full subject (harness, credential route, subject id).
-One subject's simultaneous rows are constraints, never alternatives: an engine
-exhausted/cooldown verdict whose `resets_at` is a valid, still-future instant wins
-beside stale, free or absent rows (a stale row too: the engine keeps such caps in
-its admission ledger); a malformed, out-of-range (Feb 30, 24:00, +05:60) or passed
-reset is no live block, read alike by both readers. A subject is
-available only when every row is fresh and engine-available, it has no absence,
-and one window is measured (finite `used_ratio`) for every model (no model ids or
-prefixes) and the requested kind; model-scoped-only or other-kind evidence stays
-unknown. Observed subjects (absence-only included) are alternatives: one available
-suffices, one unknown prevents all-blocked, else the earliest reset is a recheck,
-not readiness. The read roster is not the engine's enabled, ready pool.
+A local native session served by a deployment's work engine has unknown availability
+(`work_engine_unobserved`): the service engine cannot speak for it even if both
+have the same account ID. After settings load, a policy error while checking
+the execution domain also leaves availability unknown. A failure to load
+settings can stop inspection earlier. For owned routes, inspection sends the literal model/kind to
+its passive reader and filters subjects locally. A strict account pin, `<harness>-default` included, matches only
+its exact subject: never a healthy sibling or an unprofiled null window, which Auto
+still sees. Only the engine judges applicability, freshness and `quota_block`;
+the host matches no model aliases and infers no verdict from ratios or money.
+Group rows and absences by (harness, credential route, subject id). A future
+engine exhausted/cooldown reset wins even on a stale row, or beside free or
+absent rows. Invalid (Feb 30, 24:00, +05:60) or passed resets do not block.
+Undated exhaustion in exact text scope requires a fresh named Codex subscription
+row with `exhausted` and `resets_at: null`: `blocking_constraints` names either
+`codex:ordinary_usage_denied` or one id matching that same row's fresh, applicable
+general 100% window without a live reset or cooldown. Join by id, not window
+order: Claudexor can name `codex:primary` or `codex:secondary`. The 100% window
+alone contradicts an older `available` verdict, even beside a lower counter for
+that subject. Availability stays unknown; counters and dates are unchanged.
+Otherwise available needs all rows fresh and engine-available, no absence, and a
+finite window for the requested kind and every model (no model ids or prefixes).
+In Auto one available subject suffices; one unknown prevents all-blocked. If all
+are blocked, an undated refusal gives exhaustion without a timer or approval;
+otherwise the earliest reset is a recheck. The engine owns admission.
 `tests/fixtures/quota_subject_matrix` (engine-computed rows) binds the Python and
 card readers. Migration: legacy engines without scope no longer
 certify host-side quota exhaustion from raw ratios; the guard proceeds as unknown
@@ -171,7 +184,9 @@ queue), and a restart never answers an answered request again; an engine never p
 family it counts the enabled named profiles of a subscription credential kind
 (`gateway/onboarding._SUBSCRIPTION_CREDENTIAL_KINDS`), each judged by the shared `quota_availability` on its
 subscription-route rows and absences alone (`vendor_native`; a paid key's rows of the same id stay out):
-verification failed first (the Accounts rule), then the engine's at-limit and with-room verdicts, then its unknowns
+verification failed first (the engine's verification read literally: neither `passed` nor `not_run`, so it never
+counts with room; it is not the Accounts page's sign-in rule, which shows an account Google refuses where it runs,
+Claudexor #793, as signed in and warns), then the engine's at-limit and with-room verdicts, then its unknowns
 by cause (no measured general window, no quota source, not freshly read). Profiles with room add each window
 length's highest fresh measured share (least and greatest over profiles, cut to two decimals, with their coverage,
 or that no fresh window measured them); model-scoped blocks still ahead count once per profile and model list (the

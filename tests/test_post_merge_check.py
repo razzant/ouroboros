@@ -21,6 +21,7 @@ import pytest
 from scripts import post_merge_check as pmc
 from scripts.post_merge_bisect import PROTECTED
 from ouroboros.update_qualification import CONTINUOUS_STEP, MEASURED_STEP, RANGE_TITLE
+from tests.ci_verdicts import write_json
 
 REPO = Path(__file__).resolve().parents[1]
 HEAD = "f" * 40
@@ -32,8 +33,6 @@ def _row(nodeid, outcome="passed", phase="call"):
 
 def _results(directory, reports, *, exit_code=None, collection=(), selected=None, skips=None, github=None,
              collected=None):
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
     failed = any(row["outcome"] == "failed" for row in reports) or collection
     result = {
         "format": 1, "session_exit_code": (1 if failed else 0) if exit_code is None else exit_code,
@@ -48,7 +47,7 @@ def _results(directory, reports, *, exit_code=None, collection=(), selected=None
         result["collection_skips"] = list(skips)
     if github is not None:
         result["github"] = github
-    (directory / "results.json").write_text(json.dumps(result), encoding="utf-8")
+    write_json(Path(directory) / "results.json", result)
     return result["session_exit_code"]
 
 
@@ -722,6 +721,29 @@ def test_one_retry_separates_failed_from_flaky(tmp_path):
     assert record["failed"][0]["pass"] == "serial" and record["problems"] == []
 
 
+def test_a_crashed_worker_stays_failed_when_its_retry_passes(tmp_path, monkeypatch):
+    """A test whose worker crashed (a timeout's kill among them) is handed over though its one retry passes: the row
+    keeps that pass as its retry, attribution bisects nothing that did not repeat, and the summary stays RED. A failed
+    call whose retry passes is still FLAKY (#4863)."""
+    crashed, flaky = "tests/t.py::test_crashed", "tests/t.py::test_flaky"
+    crash = {**_row(crashed, "failed", "crash"), "error_type": "WorkerCrash", "worker": "gw1", "timeout_callback_seconds": 300.0}
+    _selection(tmp_path, parallel="failure", reports={"parallel": [
+        _row(crashed, phase="setup"), crash, *_whole(flaky, _row(flaky, "failed")), *_whole("tests/t.py::test_fine")]})
+    record = pmc.classify(tmp_path, run=lambda ids, directory: _results(directory, [*_whole(crashed), *_whole(flaky)]),
+                          node=lambda: 0)
+    assert [(row["id"], row["why"], row["retry"]) for row in record["failed"]] == [(crashed, "its worker crashed", "passed")]
+    assert [(row["id"], row["retry"]) for row in record["flaky"]] == [(flaky, "passed")]
+    assert record["complete"] and not record["selection_executed"]  # the pass a worker died in measured nothing
+    (tmp_path / "classification.json").write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(pmc, "first_parent_chain", lambda *_: pytest.fail("a red that did not repeat is not bisected"))
+    assert pmc.main(["attribute", "--evidence-dir", str(tmp_path), "--base", "b" * 40, "--head", HEAD]) == 0
+    assert json.loads((tmp_path / "attribution.json").read_text(encoding="utf-8"))["verdicts"] == [
+        {"id": crashed, "verdict": "unattributed", "why": "retry: passed"}]
+    text, red = pmc.render_summary(tmp_path, system="windows")
+    flaky_section = text.split("### Flaky (1)")[1]
+    assert red and "its worker crashed (retry: passed)" in text and flaky in flaky_section and crashed not in flaky_section
+
+
 def test_a_module_that_does_not_collect_again_leaves_the_retry_complete_and_the_other_outcomes_kept(tmp_path):
     """The retry runs on past a module that does not import (--continue-on-collection-errors, exit 1): that module
     is FAILED and goes to bisection, while a red that ran whole and passed on the same retry is FLAKY."""
@@ -1363,6 +1385,16 @@ def test_distinct_inventory_ids_can_share_a_redacted_id_in_the_public_reports(tm
     assert record["selection_executed"] and record["selection"]["calls"] == {"parallel": 0, "serial": 2}
     _results(tmp_path / "serial", [*_whole(masked), *_whole(masked)], selected=[masked, "tests/t.py::other"])
     assert not pmc.classify(tmp_path)["selection_executed"]
+
+
+def test_the_classification_keeps_which_web_tests_the_node_lane_ran(tmp_path):
+    """#5253: routing reads from here whether the Node lane was a floor (`node_tests`); without it, every web test."""
+    _selection(tmp_path)
+    assert pmc.classify(tmp_path)["selection"]["node_tests"] is None
+    selection = json.loads((tmp_path / "selection.json").read_text(encoding="utf-8"))
+    selection["node_tests"] = ["tests/chat_preview.test.js"]
+    (tmp_path / "selection.json").write_text(json.dumps(selection), encoding="utf-8")
+    assert pmc.classify(tmp_path)["selection"]["node_tests"] == ["tests/chat_preview.test.js"]
 
 
 @pytest.fixture

@@ -1,11 +1,11 @@
 """The isolated review's paid OpenRouter key probe is an attempt of the run's own ledger.
 
-``_prepare_review_configuration`` reaches the wrapper's one-token completion probe
-before any review gate. Each probe runs here in a real child process through the
+The fresh-wave scope reaches the wrapper's one-token completion probe before a
+reviewer reservation. Each probe runs here in a real child process through the
 real isolation, pinned settings, panel resolution and key pool, against a
 synthetic key endpoint, pricing catalog and provider transport (no provider is
 contacted): every send is admitted against the review drive's cumulative run cap,
-settled or held there before any later preflight step, keeps its exact key and
+settled or held there before any reviewer is sent, keeps its exact key and
 payload, and is never retried; an exhausted drive sends nothing.
 """
 from __future__ import annotations
@@ -55,9 +55,13 @@ wrapper._contributor_proposal = lambda *_args: {"base_sha": "b" * 40}
 args = SimpleNamespace(contributor=True, base_ref="base", head_ref="head", drive_root=drive,
                        run_cap_usd="1", attach_host_engine=attach)
 try:
-    wrapper._prepare_review_configuration(args)
-    result = "prepared"
+    _, config, view, operator_env = wrapper._prepare_review_configuration(args)
+    assert not sends, "configuration reads must not send a paid probe"
+    with wrapper._contributor_fresh_wave(view, operator_env, wrapper._configured_openrouter_models(config)):
+        result = "prepared"
 except Exception as exc:
+    if isinstance(exc, wrapper._ContributorKeyProbeFailure):
+        exc = exc.__cause__
     result = f"{type(exc).__name__}: {exc}"
 from ouroboros import usage_store
 rows = [{key: row.get(key) for key in ("model", "state", "cost_usd", "cost_final", "task_id", "category", "physical_failure")}
@@ -104,14 +108,14 @@ def _pool(*routes: dict) -> str:
 
 
 _OPENROUTER_PANEL = {
-    "OPENROUTER_API_KEY": "probe-key-1",
     "OUROBOROS_SUBAGENTS": _pool({"kind": "api_model", "target_id": f"openrouter::{_ONE}"},
                                  {"kind": "api_model", "target_id": f"openrouter::{_TWO}"}),
 }
 
 
 def test_isolated_key_probes_are_attempts_of_the_runs_own_ledger(tmp_path):
-    run = _host(tmp_path, _OPENROUTER_PANEL, pool=("probe-key-2", "probe-key-3", "probe-key-4", "probe-key-5"))
+    # The external pool is eligible only when the saved connection does not name its own key.
+    run = _host(tmp_path, _OPENROUTER_PANEL, pool=tuple(f"probe-key-{n}" for n in range(1, 6)))
     drive = tmp_path / "drive"
 
     # Five keys, each probed once (no retry), the healthy one on every reviewer model.

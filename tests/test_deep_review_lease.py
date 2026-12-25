@@ -61,6 +61,14 @@ class _Supervisor:
         self.running = {task["id"]: self.meta}
         self.ctx = SimpleNamespace(RUNNING=self.running, DRIVE_ROOT=tmp_path, append_jsonl=lambda *_a, **_k: None)
         monkeypatch.setattr(cognitive_operations, "time", SimpleNamespace(time=lambda: self.now))
+        # The producer's UTC clock follows the moved clock too: the lease-close stamp the
+        # supervisor measures is the frame's own source time (``utils.utc_now_iso`` at emission,
+        # read by note_progress), so the +2000 s delivery end is dated when it ended on the
+        # test's clock, not by the real wall clock the test thread happens to run at.
+        from ouroboros import utils
+
+        monkeypatch.setattr(utils, "utc_now_iso",
+                            lambda: datetime.fromtimestamp(self.now, timezone.utc).isoformat())
         for name, value in (("DRIVE_ROOT", tmp_path), ("RUNNING", self.running), ("PENDING", []),
                             ("FINALIZATION_GRACE_SEC", 300), ("get_task_idle_timeout_sec", lambda: 900),
                             ("get_task_abs_ceiling_sec", lambda: None)):

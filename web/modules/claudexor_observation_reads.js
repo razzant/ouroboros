@@ -38,7 +38,10 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
     let served = null, servedSince = 0, passiveStamp = 0, lifecycle = null, lifecycleSince = 0, lifecycleStamp = 0;
     const actions = new Map();
     const keyFor = (harness, profile) => JSON.stringify([harness, profile]);
-    let roster = null, projected = null, loginPolicy, policyStamp = 0, accountRead;
+    let roster = null, projected = null, loginPolicy, policyStamp = 0, accountRead, rosterAnswered = false;
+    // A receipt can speak for one binding before this window has ever read the roster successfully.
+    const accountEdits = new Map();
+    const hasAccountRoster = () => rosterAnswered && loginPolicy !== undefined;
     // Model marks exist only in full reads; they keep their own order like the policy.
     const markFields = ['routing_evidence', 'routing_evidence_read'];
     let marks, marksStamp = 0;
@@ -139,7 +142,10 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
                 if (field in payload) out[field] = payload[field];
                 else delete out[field];
             }
-            if (name === 'accounts') roster = out.profiles;
+            if (name === 'accounts') {
+                roster = out.profiles;
+                rosterAnswered = state === 'ok' || (!payload.reads && lifecycle === true);
+            }
         }
         // Resources keep their own order, decided here alone. An explicit list (empty too) observes
         // them, and so does the absence a full answer negotiated from a read operations catalog. A
@@ -167,6 +173,7 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
             ...(loginPolicy !== undefined ? { login_capable_harnesses: loginPolicy } : {}) } : roster;
         // Raw membership before the first full read cannot offer login actions.
         if (accountRead) out.reads.accounts = loginPolicy === undefined && accountRead === 'ok' ? 'not_read' : accountRead;
+        if (hasAccountRoster()) accountEdits.clear();
         if (!passive && !payload.reads && !held?.reads) delete out.reads;
         if (!Object.keys(out.facets).length && !payload.facets && !held?.facets) delete out.facets;
         return out;
@@ -210,19 +217,26 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
     const refused = response => response.status >= 400 && response.status < 500;
     // Every confirmed row write (Enabled, Remove) fences the reads begun before it and edits
     // the held row at its confirmation; do not wait for a catalog.
-    async function rowWrite(harness, profile, send, edit, settled = () => {}) {
+    async function rowWrite(harness, profile, send, membership, settled = () => {}) {
         marksStamp = fences.accounts = ticket();
         changed();
         try {
             const receipt = await send();
             if (disposed) return receipt;
+            const key = keyFor(harness, profile);
+            // An Enabled receipt can arrive after Remove, but cannot recreate the binding.
+            if (membership !== 'removed' && accountEdits.get(key) === 'removed') return receipt;
             const held = getSnapshot();
+            if (!hasAccountRoster()) accountEdits.set(key, membership);
             marks = {};
             if (held?.profiles?.profiles) commit({ ...held, profiles: { ...held.profiles,
                 // Pool routing and marks were observed before this mutation.
                 accountPools: [], routing_evidence: undefined, routing_evidence_read: undefined,
-                profiles: held.profiles.profiles.flatMap(wrapper => wrapper.profile?.harness_id === harness
-                    && wrapper.profile?.profile_id === profile ? edit(wrapper) : [wrapper]) } });
+                profiles: held.profiles.profiles.flatMap(wrapper => {
+                    const row = wrapper.profile;
+                    if (row?.harness_id !== harness || row.profile_id !== profile) return [wrapper];
+                    return membership === 'removed' ? [] : [{ ...wrapper, profile: { ...row, enabled: membership === 'enabled' } }];
+                }) } });
             return receipt;
         } finally {
             marksStamp = fences.accounts = ticket();
@@ -248,7 +262,7 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
                     throw new Error('The answer did not match the request');
                 }
                 return receipt;
-            }, wrapper => [{ ...wrapper, profile: { ...wrapper.profile, enabled } }], () => { action.busy = false; });
+            }, enabled ? 'enabled' : 'disabled', () => { action.busy = false; });
         } catch (error) {
             action.error = String(error?.message || error);
             return null;
@@ -269,13 +283,17 @@ export function createObservationReads({ fetchImpl = apiFetch, getSnapshot, comm
                 throw Object.assign(new Error('The answer did not match the request'), { refused: false });
             }
             return receipt;
-        }, () => []);
+        }, 'removed');
     }
     return { ticket, merge, observe, setEnabled, remove,
         /** A read that answered this facet began after `stamp`. */
         newer: (name, stamp) => observed[name] > stamp,
         /** A raw roster held back until a full read supplies the login policy. */
         awaitingPolicy: () => loginPolicy === undefined && accountRead === 'ok',
+        /** Membership survives a failed read and incorporates confirmed row writes without redating the read. */
+        hasAccountRoster,
+        /** Confirmed edit for just this binding, until an answered roster supersedes it; no sign-in evidence. */
+        accountRosterEdit: (harness, profile) => accountEdits.get(keyFor(harness, profile)),
         /** A passive answer newer than the held lifecycle read disagrees with it: 'passive' when the passive
          *  verdict changed after that read, 'lifecycle' when that read's own verdict just changed. One read
          *  answers each; a disagreement that outlives it is a steady state. */

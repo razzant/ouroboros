@@ -122,6 +122,13 @@ def _decided(tmp_path: Path, *, surface: str = "", child_report: bool = True, di
 def _retained(data: Path, drive: Path, ctx: SimpleNamespace):
     """Ordinary deferred history retention, then the child-drive custody pass."""
     headless.retry_child_task_refs(data, drive, CHILD)
+    child = load_task_result(data, CHILD) or {}
+    parent = load_task_result(data, PARENT)
+    if child.get("parent_task_id") == PARENT and (parent is None or parent["status"] == "running"):
+        held = task_custody.settle_child_drive(data, CHILD, drive, live=lambda _tid: False)
+        reason = "related_work_unreadable" if parent is None else "related_work_active"
+        assert held["reason"] == reason and drive.is_dir(), held
+        write_task_result(data, PARENT, "completed")
     settled = task_custody.settle_child_drive(data, CHILD, drive, live=lambda _tid: False)
     after, after_hash, text = _shown(ctx, data)
     return after, after_hash, text, settled

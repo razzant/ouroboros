@@ -28,11 +28,9 @@ from ouroboros.skill_uninstall_state import (
     sweep_uninstalled_skill_state,
     write_uninstall_tombstone,
 )
+from tests._skill_removal_fixtures import MANIFEST as _MANIFEST
+from tests._skill_removal_fixtures import hub_install as _hub_install
 
-_MANIFEST = (
-    "---\nname: demo\ndescription: Retention fixture\nversion: \"1.0.0\"\n"
-    "type: script\nruntime: python3\nscripts:\n  - name: check.py\n    description: Fixture\n---\n# Fixture\n"
-)
 _RECEIPT = {
     "slug": "demo", "version": "1.0.0", "content_hash": "a" * 64,
     "repository": "razzant/OuroborosHub", "pr_number": 60,
@@ -72,20 +70,6 @@ def test_sweep_clears_dead_state_but_keeps_grants(tmp_path, monkeypatch):
     assert sorted(p.name for p in state.iterdir()) == ["grants.json", UNINSTALL_TOMBSTONE_FILENAME]
     # An unmarked dir is never touched — the tombstone is the only authority.
     assert (untouched / "review.json").exists() and (untouched / "review_dispatch").is_dir()
-
-
-def _hub_install(monkeypatch, data_root):
-    """A payload installed from a hub source: its files in the hub bucket plus its install record."""
-    from ouroboros.skill_install_record import write_install_record
-
-    payload = data_root / "skills" / "ouroboroshub" / "demo"
-    (payload / "scripts").mkdir(parents=True, exist_ok=True)
-    (payload / "SKILL.md").write_text(_MANIFEST, encoding="utf-8")
-    (payload / "scripts" / "check.py").write_text("print('fixture')\n", encoding="utf-8")
-    write_install_record(data_root, "demo", {
-        "source": {"id": "ouroboros-community", "kind": "hub", "name": "Ouroboros Community"},
-        "release": {"version": "1.0.0", "digest": "0" * 64}, "basis": "review"})
-    assert skill_loader.find_skill(data_root, "demo") is not None
 
 
 def _seed_receipt(data_root):

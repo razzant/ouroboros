@@ -402,7 +402,7 @@ def test_tell_task_reaches_any_local_accepting_author_and_refuses_the_rest_truth
             seen["control"] = _tell(root, control.task_id, "control")
         finally:
             control.close()
-        # place_guard's advice names this author from the conversation it holds (place_guard.py:134-137).
+        # place_guard names the lease holder; tell_task independently checks its reach.
         seen["guard_names"] = live_author(_event().conversation_key, drive_root=root) == tid
         seen["unmoved"] = _tell(root, tid, "unmoved")
         seen["same_binding"] = _tell(root, tid, "same-binding", presence_binding_id="1" * 32)

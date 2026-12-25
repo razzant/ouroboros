@@ -221,7 +221,12 @@ def test_an_around_page_is_not_the_present(tmp_path, monkeypatch):
 
     _history(tmp_path)
     lifecycle = {"ts": _ts(999), "role": "system", "text": "Restarting…", "system_type": "lifecycle"}
-    monkeypatch.setattr(history, "_active_lifecycle_row", lambda matches: dict(lifecycle))
+
+    def current_lifecycle(_matches, data_dir):
+        assert data_dir == tmp_path
+        return dict(lifecycle)
+
+    monkeypatch.setattr(history, "_active_lifecycle_row", current_lifecycle)
     assert "Restarting…" in _texts(_read(tmp_path)[1])
     status, page = _read(tmp_path, around="task:t-old")
     assert status == 200 and "Restarting…" not in _texts(page)

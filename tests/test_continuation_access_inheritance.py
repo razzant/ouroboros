@@ -21,6 +21,7 @@ from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transpo
     _owned_gateway_uses_each_test_transport,
     _transport_snapshot,
 )
+from tests._private_scratch import assert_synthetic_scratch_sent, use_synthetic_temp_parent
 
 TASK = "t-nanny"
 
@@ -108,8 +109,10 @@ def test_a_lowered_writer_stays_lowered_in_its_own_snapshot(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("today", ["workspace_write", "readonly"])
 def test_authority_lowered_since_the_run_is_never_widened_back(tmp_path, monkeypatch, today):
+    use_synthetic_temp_parent(tmp_path, monkeypatch)
     first, _payload = _start(tmp_path, monkeypatch, run_id="run-full", captured="full")
     assert first["access"] == "full"
+    assert_synthetic_scratch_sent(tmp_path, first)
     _settle(tmp_path, "run-full")
 
     # The owner has since lowered the configured row: today's narrower profile wins.

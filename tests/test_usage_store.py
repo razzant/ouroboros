@@ -767,9 +767,9 @@ def test_ordinary_money_paths_never_read_every_attempt(root, monkeypatch):
         assert str(where).strip() != "1", "an ordinary path scanned every attempt"
         return scan(txn, where, params)
 
-    def forbidden_captured_scan(txn, where="1", params=()):
+    def forbidden_captured_scan(txn, where="1", params=(), **kwargs):
         assert str(where).strip() != "1", "an ordinary path captured every attempt"
-        return captured_scan(txn, where, params)
+        return captured_scan(txn, where, params, **kwargs)
 
     monkeypatch.setattr(usage_store, "read_usage_records", lambda *_a, **_k: pytest.fail("bulk read"))
     monkeypatch.setattr(usage_store.Txn, "attempts", forbidden_scan)
@@ -852,7 +852,7 @@ def _api_state(root, monkeypatch):
     from ouroboros.gateway.state import api_state
     from supervisor import queue, state, workers
 
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 100.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "100")
     monkeypatch.setattr(state, "DRIVE_ROOT", str(root))
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     for module in (workers, queue):

@@ -106,7 +106,7 @@ def test_deterministic_refusal_reaches_every_seat_without_starting_tests(
     assert review_ledger.load_record(ctx.drive_root, reference["review_record_id"])["preflight_execution"] == exhibit
 
 
-@pytest.mark.parametrize("outcome", ["green", "failed", "managed_unbound"])
+@pytest.mark.parametrize("outcome", ["green_worktree", "skip", "failed", "failed_before_edit", "managed_unbound"])
 def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch, outcome):
     from ouroboros import commit_admission, preflight_runner
     from ouroboros.tools import commit_gate, git
@@ -115,9 +115,20 @@ def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch
     # This fixture reaches the real runner; release policy is exercised separately.
     monkeypatch.setattr(commit_admission, "release_metadata_diagnostics", lambda *a, **kw: {
         "status": "not_applicable", "findings": [], "unavailable": []})
-    if outcome == "failed":
-        (repo / "tests" / "test_parallel.py").write_text("def test_red():\n    assert False\n", encoding="utf-8")
-        _git(repo, "add", "-A")
+    failed = outcome.startswith("failed")
+    if outcome == "green_worktree" or failed:
+        imported = repo / "proof_import.py"
+        imported.write_text("VALUE = 'staged'\n", encoding="utf-8")
+        _git(repo, "add", "proof_import.py")
+        _git(repo, "commit", "-qm", "Commit the import that the proposal will leave out of its diff")
+        expected = "staged" if outcome == "failed" else "worktree"
+        (repo / "tests" / "test_parallel.py").write_text(
+            f"from proof_import import VALUE\n\ndef test_red():\n"
+            f"    if VALUE != {expected!r}:\n"
+            "        raise AssertionError(f'proof_import.VALUE: {VALUE}')\n", encoding="utf-8")
+        _git(repo, "add", "tests/test_parallel.py")
+        if outcome != "failed_before_edit":
+            imported.write_text("VALUE = 'worktree'\n", encoding="utf-8")
     if outcome.endswith("unbound"):  # real green lanes whose tested checkout cannot be bound mint no proof
         monkeypatch.setattr(commit_admission, "capture_preflight_test_subject", lambda *_args, **_kwargs: None)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
@@ -134,40 +145,112 @@ def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch
     ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "gate-drive")
     if outcome == "managed_unbound":
         monkeypatch.setattr(git, "_managed_candidate_needs_proof", lambda _ctx: True)
-    for skip_tests in ([False] if outcome.startswith("skip_after") else []) + [outcome.startswith(("skip", "managed"))]:
+    head, index = _git(repo, "rev-parse", "HEAD"), _git(repo, "write-tree")
+    staged = {"binding": {"parents": [head], "tree_sha": index}}
+
+    def gate(skip_tests=False):
         assert git._preflight_and_tests_gate(ctx, "candidate", time.time(),
-                                             classification_paths=["tests/test_parallel.py"], skip_tests=skip_tests) is None
-    assert len(lanes) == {"green": 2, "skip": 0, "failed": 1, "skip_after_green": 2, "unbound": 2,
-                          "skip_after_unbound": 2, "managed_unbound": 2}[outcome]
-    tests = commit_gate._review_tests_facts(ctx, getattr(ctx, "_preflight_tests_passed", None))
-    if outcome in ("green", "skip_after_green"):  # a skip still shows a kept proof of this candidate
-        assert ctx._preflight_execution["status"] == "passed"
-        assert ctx._preflight_execution["lanes"] == ["parallel", "serial"]
-        assert tests == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+                                             classification_paths=["tests/test_parallel.py"], staged=staged,
+                                             skip_tests=skip_tests) is None
+        return commit_gate._review_ledger_facts(
+            ctx, "candidate", goal="", scope="", pre_fingerprint=staged, blocked=False, block_reason="",
+            combined_findings=None, dispatch_refusal=None, pending=False)["tests"]
+
+    tests = gate(skip_tests=outcome in ("skip", "managed_unbound"))
+    assert len(lanes) == (1 if failed else {"green_worktree": 2, "skip": 0, "managed_unbound": 2}[outcome])
+    if outcome == "green_worktree":
+        exhibit = ctx._preflight_execution
+        assert exhibit["status"] == "passed" and exhibit["lanes"] == ["parallel", "serial"]
+        tested = exhibit["tested"]
+        assert tested == {"head": head, "tree": ctx._preflight_test_proof.tree, "index_tree": index,
+                          "file_surface": "worktree", "worktree_vs_index": "different_git_tree",
+                          "worktree_vs_subject": "different_git_inputs"}
+        assert tested["tree"] != index and _git(repo, "show", ":proof_import.py") == "VALUE = 'staged'"
+        assert tests == {"policy": "run", "result": "passed", "proof": "candidate_bound", "tested": tested}
+        for compact in (False, True):
+            text = receipts.execution_section(exhibit, compact=compact)
+            assert f"working-tree Git tree {tested['tree']}, index {index}" in text
+            assert "differs from the index's Git tree" in text and "does not attest exact on-disk bytes" in text
+        assert exhibit["evidence"] == "executed"
+        assert gate() == tests and ctx._preflight_execution["evidence"] == "process_proof"
+        assert "identical tested checkout and workload" in receipts.execution_section(ctx._preflight_execution)
+        assert gate(skip_tests=True) == tests and ctx._preflight_execution["evidence"] == "process_proof"
+        assert len(lanes) == 2 and ctx._commit_tests_this_call == "skipped by the author"
+        current = ctx._preflight_test_disclosure
+        counterfeit = {"status": "reused", "key": "other", "origin": {"task_id": "other"}}
+        for key in ("workload_fingerprint", "evidence"):
+            ctx._preflight_test_disclosure = {**current, key: "other", "receipt": counterfeit}
+            assert gate(skip_tests=True) == tests
+            readback = ctx._preflight_execution
+            assert readback["evidence"] == "undisclosed" and readback["tested"] == tested
+            assert not {"receipt", "receipt_origin"} & readback.keys()
+        # The runner itself must not copy the neighbouring evidence into a fresh, otherwise matching event.
+        assert gate() == tests and ctx._preflight_execution["evidence"] == "process_proof"
+        assert not {"receipt", "receipt_origin"} & ctx._preflight_execution.keys()
+        assert len(lanes) == 2
     else:  # the author's skip outranks a completed run that minted no proof
-        reason = {"failed": "tests preflight did not pass",
-                  "unbound": "the run completed but minted no proof of the tested subject",
+        reason = {"unbound": "the run completed but minted no proof of the tested subject",
                   "managed_unbound": "the run completed but minted no proof of the tested subject"}.get(
-            outcome, "skipped by the author (skip_tests)")
+            outcome, "tests preflight did not pass" if failed else "skipped by the author (skip_tests)")
         exhibit = dict(ctx._preflight_execution)
         observed = exhibit.pop("observed", [])
+        # The author's request is kept beside the gate's fact, all defaults included (a managed run ignores a skip).
+        assert exhibit.pop("author_request", None) == {"skip_tests": outcome in ("skip", "managed_unbound"), "extra_tests": [],
+                                                       "full_tests": False, "test_reason": ""}
         assert exhibit == {"status": "not_run", "reason": reason}
-        assert tests == {"policy": "NOT_RUN", "result": "unknown", **(
-            {"reason": "tests_proof_not_for_this_candidate"} if outcome.endswith("unbound") else {})}
-        section = receipts.execution_section(ctx._preflight_execution)
-        if outcome != "failed":  # nothing ran red: the compatible NOT_RUN line stays the whole fact
-            assert not observed and section.endswith(
+        if not failed:  # nothing ran red: the compatible NOT_RUN line stays the whole fact
+            assert tests == {"policy": "NOT_RUN", "result": "unknown", **(
+                {"reason": "tests_proof_not_for_this_candidate"} if outcome.endswith("unbound") else {})}
+            section = receipts.execution_section(ctx._preflight_execution)
+            assert not observed and section.splitlines()[1] == (
                 f"NOT_RUN: {reason}. No passing test result is claimed for this candidate.")
+            if outcome == "managed_unbound":
+                monkeypatch.setattr(git, "_managed_candidate_needs_proof", lambda _ctx: False)
+                gate(skip_tests=True)
+                assert len(lanes) == 2 and ctx._preflight_execution["status"] == "not_run"
+                assert ctx._preflight_execution["reason"] == "skipped by the author (skip_tests)"
             return
-        # The red run reaches every seat as what it was, on these bytes, never as "not run".
+        # The same recorded red lane is distinct from green proof; Git comparisons name their targets.
         [run] = observed
-        assert (run["outcome"], run["relation"], run["tested"]["head"]) == (
-            "failed", "same_bytes", _git(repo, "rev-parse", "HEAD"))
+        tested = run["tested"]
+        same = outcome == "failed_before_edit"
+        assert (run["outcome"], run["relation"], run["compared_with"]) == ("failed", "same_bytes", "the live checkout")
+        assert tested == {"head": head, "tree": tested["tree"], "index_tree": index, "file_surface": "worktree",
+                          "worktree_vs_index": "same_git_tree" if same else "different_git_tree",
+                          "worktree_vs_subject": "same_git_inputs" if same else "different_git_inputs"}
+        assert tested["tree"] and (tested["tree"] == index) is same
+        assert tests == {"policy": "run", "result": "failed", "reason": "tests_preflight_blocked", "tested": tested,
+                         "relation": "same_bytes", "compared_with": "the live checkout", "differs": []}
         assert run["evidence"] == ctx._preflight_test_evidence and run["terminal"] == "read"
-        assert "test_red" in run["diagnosis"] and "assert False" in run["diagnosis"]
-        assert "FAILED: a lane exited red, on the bytes of this candidate" in section
-        assert "NOT_RUN names the missing proof only; the runs and checks below did happen." in section
+        actual = "staged" if same else "worktree"
+        assert "test_red" in run["diagnosis"] and f"proof_import.VALUE: {actual}" in run["diagnosis"]
+        if same:
+            imported.write_text("VALUE = 'later-unselected-edit'\n", encoding="utf-8")
+            assert gate(skip_tests=True) == {"policy": "NOT_RUN", "result": "unknown"} and len(lanes) == 1
+            [earlier] = ctx._preflight_execution["observed"]
+            assert earlier["tested"] == tested and earlier["relation"] == "other_bytes" and earlier["differs"] == ["tree"]
+        handback = receipts.exhibit_handback({"preflight_execution": ctx._preflight_execution}, ctx)
+        [reported] = handback["tests_exhibit"]["observed"]
+        assert reported == {"source": "hermetic_tests", "outcome": "failed", "tested": tested,
+                            "relation": "other_bytes" if same else "same_bytes", "compared_with": "the live checkout",
+                            "differs": ["tree"] if same else []}
+        assert ("test_run_this_call" not in handback) is same
+        section = receipts.execution_section(ctx._preflight_execution)
+        assert "FAILED: a lane exited red" in section
+        assert f"recorded Git inputs {'differ from' if same else 'match'} the live checkout" in section
+        assert ("matches the review checkout's starting HEAD and Git tree" if same else
+                "differs from the review checkout's starting HEAD or Git tree") in section
+        assert "NOT_RUN names the missing proof only; the runs and checks below were recorded." in section
         assert "test_red" in section and "never proof" in section
+
+
+def test_legacy_test_identity_does_not_supply_an_execution_surface(tmp_path, monkeypatch):
+    _ctx, _project, old_exhibit = _foreign_review(tmp_path, monkeypatch)
+    frozen = SimpleNamespace(parent_sha=old_exhibit["tested"]["head"], tree_sha=old_exhibit["tested"]["tree"])
+    rebound = receipts.bind_execution_exhibit(old_exhibit, frozen)
+    assert rebound == old_exhibit
+    assert "Test file surface and its relation to the index are unrecorded" in receipts.execution_section(rebound)
+    assert receipts.exhibit_summary(rebound)["tested"] == old_exhibit["tested"]
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["original-exhibit", "legacy-absent"])
@@ -203,7 +286,9 @@ def test_crash_before_first_ledger_write_rejoins_the_original_request_exhibit(tm
             review_change.run_review_change(ctx, **ask, _preflight_execution=None if legacy else original)
 
     [paid] = _paid_rows(ctx.drive_root, project)
-    assert not review_ledger.load_record(ctx.drive_root, paid.review_record_id)
+    # The reservation opened its address before any send; the crash left it untouched, never settled.
+    reserved = review_ledger.load_record(ctx.drive_root, paid.review_record_id)
+    assert (reserved["revision"], reserved["state"]) == (0, "pending")
     assert len(sends) == 3 and len(starts) == 1
     assert all(row.get("operation_id") and not row.get("prompt_ref") for row in paid.triad_raw_results)
     collector = SimpleNamespace(**vars(ctx))

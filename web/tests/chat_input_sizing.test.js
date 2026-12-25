@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { attachChatInputSizing, caretRowShown, chatInputSizingMode } from '../modules/chat_input_sizing.js';
+import { attachChatInputSizing, caretRowShown, chatInputSizingMode, revealCaret } from '../modules/chat_input_sizing.js';
 
 const LINE = 23.2;
 const CHAR = 8;
@@ -591,6 +591,43 @@ test('a fold narrowing the field around a middle caret lays out once a frame, an
     assert.deepEqual(perFrame, [2, 1, 1, 1, 1, 1, 1], 'the old width\'s line is the frame before\'s measurement, a correction\'s own scroll or not');
     assert.ok(laid.every((length) => length === lineEnd), 'the text through the caret\'s line, not the whole draft');
     sizing.dispose();
+});
+
+test('a program giving the field its focus back shows the caret\'s line once; a later read stays the reader\'s (#4636)', (t) => {
+    const engine = installEngine();
+    t.after(engine.restore);
+    const doc = globalThis.document;
+    const heard = new Map();
+    const field = Object.assign(new Field({ style: { lineHeight: `${LINE}px` } }),
+        { ownerDocument: doc, addEventListener: (type, fn) => heard.set(type, fn), removeEventListener: (type) => heard.delete(type) });
+    const sizing = attachChatInputSizing(field, { followCaret: true });
+    field.type('A draft\nwith a second line\nand a third');
+    sizing.sync();  // read back: the field unfocused, its three lines whole under the resting cap
+    const tailShown = () => field.scrollTop + field.clientHeight >= field.scrollHeight - 5 - 1;
+    // Reply's focus comes back as the typing room caps the field, and WebKit announces no caret for it: the frame
+    // alone leaves the field at its first line.
+    doc.activeElement = field;
+    field.computed.maxHeight = '33px';
+    engine.report();
+    engine.flush();
+    assert.deepEqual([field.dataset.sizing, field.scrollTop, tailShown()], ['capped', 0, false]);
+    revealCaret(field);
+    engine.flush();
+    assert.ok(tailShown(), 'the caret\'s line in sight once the program asks');
+    // The reader then reads the draft's first line: later frames leave the field where they put it.
+    field.scrollTop = 0;
+    heard.get('scroll')();
+    engine.report();
+    engine.flush();
+    assert.equal(field.scrollTop, 0, 'no snap back to the caret');
+    // A field without the focus, and a disposed one, ask nothing.
+    doc.activeElement = null;
+    revealCaret(field);
+    engine.flush();
+    assert.equal(field.scrollTop, 0);
+    sizing.dispose();
+    revealCaret(field);
+    assert.equal(engine.pending(), 0);
 });
 
 test('the caret\'s line is shown while half of its line box is inside the field', () => {

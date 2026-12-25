@@ -133,14 +133,18 @@ function orderedItems(container, config) {
         .map((entry) => entry.item);
 }
 
+// Returns the width it laid out at, 0 when it measured none.
 function layout(container, config) {
+    // A board out of sight is not measured: reading it would lay out what its hidden page skips. Shown again, it is
+    // laid out at once (widgets.js `render`).
+    if (container.checkVisibility?.() === false) return 0;
     const items = orderedItems(container, config);
     if (!items.length) {
         container.style.removeProperty('--masonry-h');
-        return;
+        return 0;
     }
     const width = container.clientWidth;
-    if (!width) return;
+    if (!width) return 0;
     const spanClass = config.spanClass || 'widgets-card-span-2';
     const keys = items.map((item) => config.keyOf(item));
     const itemSpecs = items.map((item, idx) => ({
@@ -165,6 +169,7 @@ function layout(container, config) {
     config.onLayout?.(plan, items, (index, owner) => planMasonryLayout(
         width, itemSpecs.map((spec, i) => (i === index ? { ...spec, owner } : spec)), config,
     ), (order) => planMasonryLayout(width, order.map((key) => specOf.get(key)).filter(Boolean), config));
+    return width;
 }
 
 /**
@@ -174,7 +179,16 @@ function layout(container, config) {
  * none: its position is the caller's), with `options.onLayout` the callback that
  * receives each plan, its items, `replan(index, owner)` and `planOrder(keys)`,
  * and relayouts; every call returns the same idempotent disposer, which
- * disconnects the three observers, cancels a pending frame and forgets the container.
+ * disconnects the observers, cancels a pending frame and forgets the container.
+ * `options.now` lays out within the call (the board shown again: its first paint
+ * has its widths). `options.followWidthOf`, given when binding, is the box the
+ * board takes its width from and whose size its own layout never changes (its
+ * scroller): a new width is laid out when a ResizeObserver reports that box, after
+ * layout and before paint, so no frame paints the cards at the old widths, whatever
+ * moved it (a window resize, a page zoom, the shell's layout switch, the sidebar);
+ * until then a script reading the layout, or a snapshot drawn outside a frame, still
+ * finds them.
+ * Otherwise one layout runs per frame, after the change that asked for it was painted.
  */
 export function applyMasonry(container, options = {}) {
     if (!container) return () => {};
@@ -184,7 +198,7 @@ export function applyMasonry(container, options = {}) {
         if (options.spans) existing.config.spans = { ...options.spans };
         if (typeof options.held === 'string') existing.config.held = options.held;
         if (options.onLayout) existing.config.onLayout = options.onLayout;
-        existing.run();
+        existing.run(options.now === true);
         return existing.dispose;
     }
     const config = {
@@ -198,17 +212,24 @@ export function applyMasonry(container, options = {}) {
         held: typeof options.held === 'string' ? options.held : '',
         onLayout: options.onLayout || null,
     };
-    // One layout per frame however many triggers land before it.
+    // One layout per frame however many triggers land before it, or one at once (`now`).
     let frame = 0;
-    const run = () => {
+    // The width the board was last laid out at.
+    let laidOut = 0;
+    const run = (now = false) => {
         if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        if (now) {
+            laidOut = layout(container, config);
+            return;
+        }
         frame = requestAnimationFrame(() => {
             frame = 0;
-            layout(container, config);
+            laidOut = layout(container, config);
         });
     };
     const observedItems = new Set();
-    const itemResizeObserver = new ResizeObserver(run);
+    const itemResizeObserver = new ResizeObserver(() => run());
     const observeItems = () => {
         Array.from(observedItems).forEach((item) => {
             if (container.contains(item)) return;
@@ -221,8 +242,14 @@ export function applyMasonry(container, options = {}) {
             itemResizeObserver.observe(item);
         });
     };
-    const resizeObserver = new ResizeObserver(run);
+    const resizeObserver = new ResizeObserver(() => run());
     resizeObserver.observe(container);
+    // Its border box: a scroll bar coming or going there, or the board's own height, is no new width for it, so laying
+    // out within its report asks nothing more of it in that frame (no observer loop).
+    const widthObserver = options.followWidthOf ? new ResizeObserver(() => {
+        if (container.checkVisibility?.() !== false && container.clientWidth !== laidOut) run(true);
+    }) : null;
+    widthObserver?.observe(options.followWidthOf, { box: 'border-box' });
     const mutationObserver = new MutationObserver(() => {
         observeItems();
         run();
@@ -238,9 +265,10 @@ export function applyMasonry(container, options = {}) {
         itemResizeObserver.disconnect();
         mutationObserver.disconnect();
         observedItems.clear();
+        widthObserver?.disconnect();
     };
     bound.set(container, entry);
     observeItems();
-    run();
+    run(options.now === true);
     return entry.dispose;
 }

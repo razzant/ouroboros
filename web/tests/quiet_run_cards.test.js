@@ -39,7 +39,18 @@ const cases = [
     'Done with warnings', NOTICE],
     ['ordinary', { wake_silent: false, quiet_effective: false }, 'Done', ''],
     ['legacy', {}, 'Done', ''],
+    // "Done · no message" names a clean quiet finish only: a quiet run that ended otherwise keeps its word and cause.
+    ['quiet with warnings', { wake_silent: true, quiet_effective: true, reason_code: 'tool_failure',
+        outcome_axes: { execution: { status: 'degraded', reason_code: 'tool_failure' } } }, 'Done with warnings', NOTICE],
+    ['quiet failure', { wake_silent: true, quiet_effective: true, status: 'failed', reason_code: 'provider_unavailable',
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'failed', reason_code: 'provider_unavailable' } } },
+    'Failed', TASK_CAUSE_PHRASES.provider_unavailable],
+    ['quiet own stop', { wake_silent: true, quiet_effective: true, reason_code: 'final_message', outcome_axes: {
+        execution: { status: 'ok', reason_code: 'final_message', task_completion: { action: 'stop', rationale: 'Nothing left.' } },
+        objective: { status: 'fail', source: 'task_completion', reason: 'author_stop' } } },
+    'Stopped', TASK_CAUSE_PHRASES.author_stop.replace(/\.$/, '')],
 ];
+const PHASES = { Done: 'done', 'Done · no message': 'done', 'Done with warnings': 'warn', Failed: 'error', Stopped: 'cancelled' };
 const terminal = (flags) => ({ task_id: 'check', status: 'completed', outcome_final: true, ts: TS, ...flags });
 
 for (const [name, flags, headline, notice] of cases) {
@@ -48,7 +59,8 @@ for (const [name, flags, headline, notice] of cases) {
         const summary = taskTerminalSummary(row);
         assert.equal(summary.headline, headline);
         assert.equal(summary.terminal, true);
-        if (notice) assert.ok(summary.body.includes(notice));
+        assert.equal(summary.phase, PHASES[headline]);
+        if (notice) assert.ok(summary.body.includes(notice) && summary.activityPreview.includes(notice), 'the cause, on the collapsed line too');
         else assert.equal(summary.body, '');
         assert.equal(summarizeLogEvent({ ...row, type: 'task_done' }).headline, headline);
         assert.equal(desiredLiveCardPhase({ finished: true, quietEffective: flags.quiet_effective }, summary.phase).text, headline);
@@ -64,7 +76,7 @@ for (const [name, flags, headline, notice] of cases) {
         const summaryRow = { ...terminal(flags), role: 'system', system_type: 'task_summary',
             text: headline, history_id: 'terminal-check' };
         if (via === 'pruned') {
-            progress.historical_terminal = { ...flags, status: 'completed', phase: notice ? 'warn' : 'done',
+            progress.historical_terminal = { ...flags, status: flags.status || 'completed', phase: PHASES[headline],
                 ts: TS, provenance: 'canonical_task_result_after_finalization' };
             delete summaryRow.wake_silent;
             delete summaryRow.quiet_effective;

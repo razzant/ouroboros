@@ -13,7 +13,7 @@
 // request a card states across frames and attempts is executor_card_facts.js's.
 
 import { escapeHtmlAttr as escapeHtml, escapeHtmlText } from './utils.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 
 export const HARNESS_MARKS = Object.freeze({
     codex: Object.freeze({
@@ -53,7 +53,7 @@ const GENERIC_LABELS = Object.freeze({ copilot: 'GitHub Copilot' });
 // does not describe one, e.g. GigaChat). The contract's label wins wherever it exists.
 export const API_PROVIDER_LABELS = Object.freeze({
     openrouter: 'OpenRouter', openai: 'OpenAI', anthropic: 'Anthropic', deepseek: 'DeepSeek',
-    zai: 'Z.ai (GLM)', minimax: 'MiniMax', cloudru: 'Cloud.ru Foundation Models', gigachat: 'GigaChat',
+    zai: 'Z.ai (GLM)', minimax: 'MiniMax', aimlapi: 'AI/ML API', cloudru: 'Cloud.ru Foundation Models', gigachat: 'GigaChat',
     'openai-compatible': 'OpenAI-compatible endpoint',
 });
 
@@ -367,10 +367,15 @@ export function executorIdentityMarkup(chip, { model = '' } = {}) {
     return joinMetaParts([identity, words ? `<span class="chat-live-meta-text">${escapeHtmlText(words)}</span>` : '']);
 }
 
-/** An executor's detail sentence in the reader's language where its record types one: a selection that ended before any
- *  dispatch (log_events' `undispatched`) is worded at paint from its recorded harness and request, with any report it kept;
- *  every other sentence stays as recorded. */
+/** An executor's typed selection or dispatch detail is worded at paint. Other sentences stay as recorded. */
 export function executorTitle(chip) {
+    if (chip?.dispatchTitle) {
+        const { routed, model, receipt } = chip.dispatchTitle, name = harnessPresentation(chip.harness).label;
+        const request = model ? fmt(', model {model} (requested)', { model }) : '';
+        const words = fmt(routed ? 'Dispatched to {name}{request}' : 'Selected {name}{request}', { name, request })
+            + (receipt ? ` — ${tx('run evidence arrives with the terminal receipt')}` : '');
+        return chip.lastUpdate ? `${words}. ${chip.lastUpdate}` : words;
+    }
     if (!chip?.undispatched) return chip?.title || '';
     const name = harnessPresentation(chip.harness).label, model = chip.undispatched.model;
     const words = model ? fmt('Selected {name}, model {model} (requested); no dispatch was recorded before it ended', { name, model })
@@ -384,6 +389,16 @@ export function executorTitle(chip) {
 export function modelWords(fact) {
     if (typeof fact !== 'object' || !fact) return String(fact || '');
     return fact.requested ? fmt('requested {model}', { model: fact.model }) : String(fact.model || '');
+}
+
+/** A model identifier beside its executor's mark: less a first word the mark's own name already says (`claude-opus-5-5`
+ *  beside Claude Code reads `opus-5-5`, beside Cursor stays whole), never cut; a bracketed tag and `(local)` ride along.
+ *  No family is renamed, so a future identifier reads the same way; the whole identifier stays the card line's, an
+ *  accessible name's and a list's. */
+export function markedModel(model, markLabel = '') {
+    const id = String(model || '').trim(), word = String(markLabel || '').trim().split(/\s+/)[0].toLowerCase();
+    const lead = id.match(/^([a-z][a-z0-9]*)-(?=[a-z])/i);
+    return lead && word && lead[1].toLowerCase() === word ? id.slice(lead[0].length) : id;
 }
 
 /** A task attempt as cards compare it (`task_attempt`: a frame's integer, an observation's decimal string), or null. */

@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import json
 import re
+from math import ceil
 
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests._phone_room_shared import VIEWPORT
+from tests._phone_room_shared import VIEWPORT, history
 from tests.settings_browser_helpers import open_settings
 from tests.test_design_system_gate_browser import PROJECTS, rest, save_evidence, seed_page, settle
+from tests.test_update_toast_delivery_browser import RECORD, WRITE_RECORD
 from tests.ui_clipboard_sink import INSTALL, recorded
 
 subscription_ui = setup_browser.subscription_ui
@@ -119,6 +121,77 @@ def test_a_dismissed_toast_leaves_and_the_one_below_glides_into_its_place(toast_
             assert abs(at['top'] - (tops[-1] + motion['from'] * (1 - at['progress']))) <= 0.5, ('held, it stands on its curve', at, facts)
         assert facts['ended'] == 'finished', ('the glide runs to its end', facts)
 
+# Two kept notices on the page's stack or in a modal dialog's own (toast.js `host`): the first one's arrival frame by
+# frame, then its close pressed: what the leaving one is, what a press on the sibling where it now stands reaches (a
+# dialog's stack is anchored at its foot, so the leaving one, pinned where it stood, drops onto that place) and where
+# the sibling stands at once, then frame by frame (the leaving one's paint, the sibling's place) until it is removed.
+ARRIVE_AND_LEAVE = """async (where) => {
+    const { showToast } = await import('/static/modules/toast.js');
+    const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+    let host = null;
+    if (where === 'dialog') {
+        host = document.createElement('dialog');
+        Object.assign(host.style, { width: '640px', height: '420px' });
+        document.body.append(host);
+        host.showModal();
+    }
+    const show = (text) => showToast(text, 'info', { ttl: 0, haptic: false, host });
+    const first = show('The notice that leaves.'), second = show('The notice that stays.');
+    const entering = getComputedStyle(first).animationName;
+    const arrival = [];
+    for (let i = 0; i < 12; i += 1) { arrival.push(first.getBoundingClientRect().top); await frame(); }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const place = first.getBoundingClientRect().toJSON();
+    first.querySelector('.toast-dismiss').click();
+    const style = getComputedStyle(first);
+    const stands = second.getBoundingClientRect();
+    const at = document.elementFromPoint(stands.left + stands.width / 2, stands.top + stands.height / 2);
+    const leaving = { name: style.animationName, visibility: style.visibility, top: first.getBoundingClientRect().top,
+        pressed: first.contains(at), sibling_pressed: second.contains(at), sibling_top: stands.top };
+    const departure = [];
+    while (first.isConnected && departure.length < 60) {
+        departure.push({ visibility: getComputedStyle(first).visibility, sibling_top: second.getBoundingClientRect().top });
+        await frame();
+    }
+    return { entering, arrival, place, leaving, departure, rest: second.getBoundingClientRect().top, gone: !first.isConnected,
+        stack: first.closest('.toast-stack')?.className || second.parentElement.className };
+}"""
+
+
+@pytest.mark.parametrize('where', ['page', 'dialog'])
+@pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
+def test_under_reduced_motion_a_notice_appears_and_leaves_at_once(toast_ui, tmp_path, reduce, where):
+    """Under reduced motion a notice neither rises nor sinks: it is there, and once closed it neither shows nor takes a
+    press while it waits to be removed, its sibling in its place at once (DESIGN "Motion"). Ordinary motion keeps the
+    arrival and the fade."""
+    # Measure the sibling's motion in an unobstructed corner, with no history warning to reposition the column.
+    page = _room(toast_ui, *WIDE, saved=history([]), touch=False)
+    if reduce:
+        page.emulate_media(reduced_motion='reduce')
+    facts = {'engine': toast_ui['engine'], 'reduce': reduce, 'where': where}
+    try:
+        facts.update(page.evaluate(ARRIVE_AND_LEAVE, where))
+    finally:
+        save_evidence(tmp_path, f'toast-motion-{toast_ui["engine"]}-{where}-{"reduced" if reduce else "motion"}', facts)
+        page.close()
+    leaving, place = facts['leaving'], facts['place']
+    assert facts['gone'], ('removed after its short interval', facts)
+    assert ('toast-stack--room' in facts['stack']) == (where == 'dialog'), ('the case: the stack under study', facts)
+    if reduce:
+        assert facts['entering'] == 'none' and leaving['name'] == 'none', ('no arrival and no fade', facts)
+        assert max(facts['arrival']) - min(facts['arrival']) < 0.5, ('it does not move as it appears', facts)
+        assert leaving['visibility'] == 'hidden', ('closed, it does not show', facts)
+        assert leaving['sibling_pressed'] and not leaving['pressed'], ('a press on the sibling is the sibling\'s', facts)
+        assert all(step['visibility'] == 'hidden' for step in facts['departure']), ('nor while it awaits removal', facts)
+        assert all(abs(step['sibling_top'] - facts['rest']) < 0.5 for step in facts['departure']), ('its sibling at once', facts)
+        if where == 'page':
+            assert abs(facts['rest'] - place['top']) < 0.5, ('in its place', facts)
+    else:
+        assert facts['entering'] == 'toast-in' and leaving['name'] == 'toast-out', facts
+        assert max(facts['arrival']) - min(facts['arrival']) > 1, ('the case: it rises as it appears', facts)
+        assert leaving['visibility'] == 'visible', ('it fades where it stood', facts)
+
+
 STACK = '#toast-stack'
 CLOSE = f'{STACK} .toast-dismiss'
 PHONE = (320, 568)
@@ -199,7 +272,7 @@ def _wait_edge(page, end):
 
 
 def _two_kept_warnings(page):
-    # Two actual Resume results; only their server answers are supplied. The transient "Resuming" toasts expire.
+    # Two actual Resume results; only their server answers are supplied.
     page.evaluate("""async () => {
         const { resumeTaskAction } = await import('/static/modules/task_control_menu.js');
         for (const id of ['gap-a', 'gap-b']) {
@@ -210,14 +283,17 @@ def _two_kept_warnings(page):
     }""")
     page.wait_for_function("""() => {
         const toasts = [...document.querySelectorAll('#toast-stack .toast')];
+        // Read each "Resuming" in turn. Below a long warning its time waits until it shows whole.
+        toasts.find(el => el.classList.contains('toast-info'))?.scrollIntoView({ block: 'nearest', behavior: 'instant' });
         return toasts.length === 2 && toasts.every(el => el.classList.contains('toast-warn'));
     }""", timeout=15_000)
+    _scroll(page, 0)
     rest(page)
 
 
 @pytest.mark.parametrize('width,height', [PHONE, WIDE], ids=['phone', 'wide'])
 def test_two_kept_warnings_are_reached_whole_by_wheel_and_keyboard(toast_ui, tmp_path, width, height):
-    page = _open(toast_ui, width, height, touch=True)
+    page = _room(toast_ui, width, height, saved=history([]), touch=True)
     name = f'toast-reach-{toast_ui["engine"]}-{width}x{height}'
     facts = {}
     try:
@@ -382,7 +458,10 @@ def test_a_timed_hurry_refusal_fades_only_where_its_words_are_cut(toast_ui, tmp_
     facts = {}
     reason = 'The task has not confirmed its current action. ' * 36 + 'Try again after confirmation.'
     try:
-        page.route('**/api/tasks/timed-hurry/hurry', lambda route: route.fulfill(json={'ok': False, 'error': reason}))
+        # A refusal as the gateway answers one (task_hurry.py): 409, its words and reason code. A 200 without `ok: true`
+        # reads as an unconfirmed acknowledgement (task_control_menu.js hurryTaskAction).
+        page.route('**/api/tasks/timed-hurry/hurry', lambda route: route.fulfill(
+            status=409, json={'error': reason, 'task_id': 'timed-hurry', 'reason_code': 'cancel_pending'}))
         assert page.evaluate("""async () => {
             const { hurryTaskAction } = await import('/static/modules/task_control_menu.js');
             return hurryTaskAction('timed-hurry');
@@ -396,8 +475,16 @@ def test_a_timed_hurry_refusal_fades_only_where_its_words_are_cut(toast_ui, tmp_
         _assert_edges(cut, BELOW)
         assert cut['role'] == 'region' and cut['toasts'][0]['words']['bottom'] > cut['bottom'], cut
         assert _shown(cut['toasts'][0]['close'], cut), cut
+        # The refusal has no time running while cut. Give the same notice room to be read before it expires.
+        page.set_viewport_size({'width': 2560, 'height': 1440})
+        rest(page)
+        facts['whole'] = whole = _read(page)
+        _assert_edges(whole, CLEAR)
+        assert _shown(whole['toasts'][0]['words'], whole), whole
         toast.wait_for(state='detached', timeout=8000)
-        assert not page.locator(STACK).get_attribute('role'), 'expiry releases the scroll region'
+        page.set_viewport_size(dict(zip(('width', 'height'), PHONE)))
+        settle(page)
+        assert not page.locator(STACK).get_attribute('role'), 'no scroll region remains after expiry'
         page.evaluate("""async () => (await import('/static/modules/toast.js')).showToast('Saved.', 'ok') && true""")
         rest(page)
         facts['short'] = short = _read(page)
@@ -411,6 +498,86 @@ def test_a_timed_hurry_refusal_fades_only_where_its_words_are_cut(toast_ui, tmp_
         assert facts['after_words_press'] == [{'hiding': False, 'text': 'Saved.'}], 'a press on the words leaves the notice'
         toast.get_by_role('button', name='Dismiss notice').click()
         toast.wait_for(state='detached')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+
+
+def test_update_arrival_waits_out_an_overflowing_toast_stack_without_claiming_or_scrolling(toast_ui, tmp_path):
+    """Astra 4 / C4: when a retained notice already fills #toast-stack so an arriving update toast would lie wholly
+    outside the visible scrollport, the update toast is removed without claiming the SHA or moving the reader's scroll
+    position, and reconsiders once space opens."""
+    page = _open(toast_ui, *PHONE)
+    name = f'toast-update-overflow-{toast_ui["engine"]}'
+    facts = {}
+    sha_a, sha_b = 'a' * 40, 'b' * 40
+    retained_text = 'The task has not confirmed its current action. ' * 40 + 'Keep reading this notice.'
+    try:
+        page.evaluate(WRITE_RECORD, None)
+        facts['step1'] = page.evaluate("""async ([text, shaA]) => {
+            const { showToast } = await import('/static/modules/toast.js');
+            const { createUpdateAnnouncement } = await import('/static/modules/update_announcement.js');
+            window.__testAnnounce = createUpdateAnnouncement({ openUpdates() { window.__openedUpdates = true; } });
+            const retained = showToast(text, 'warn', { ttl: 0, haptic: false });
+            const stack = document.getElementById('toast-stack');
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            stack.scrollTop = 40;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const scrollBefore = stack.scrollTop;
+            window.__testAnnounce.sync(shaA, { channel: 'development' });
+            await new Promise((r) => setTimeout(r, 80));
+            const toasts = [...stack.querySelectorAll('.toast:not(.is-hiding)')];
+            return {
+                scrollBefore,
+                scrollAfter: stack.scrollTop,
+                clientHeight: stack.clientHeight,
+                retainedHeight: retained.offsetHeight,
+                toastCount: toasts.length,
+                hasUpdateToast: toasts.some((n) => n.textContent.includes('An update to Ouroboros is available')),
+            };
+        }""", [retained_text, sha_a])
+        facts['step1']['seenRaw'] = page.evaluate(RECORD)
+        assert facts['step1']['retainedHeight'] > facts['step1']['clientHeight'], facts
+        assert facts['step1']['toastCount'] == 1 and not facts['step1']['hasUpdateToast'], facts
+        assert facts['step1']['seenRaw'] == '', 'overflowing stack must not claim the SHA'
+        assert facts['step1']['scrollAfter'] == facts['step1']['scrollBefore'] == 40, 'must never move reader scrollTop'
+
+        # Dismissing the retained notice opens space: the deferred update toast mounts visibly and claims sha_a.
+        page.locator(f'{STACK} .toast').first.get_by_role('button', name='Dismiss notice').click()
+        update_toast = page.locator(f'{STACK} .toast:not(.is-hiding)', has_text='An update to Ouroboros is available')
+        update_toast.wait_for(state='visible', timeout=3000)
+        rest(page)
+        facts['after_dismiss'] = page.evaluate("""async () => {
+            const stack = document.getElementById('toast-stack');
+            const toast = [...stack.querySelectorAll('.toast:not(.is-hiding)')]
+                .find((n) => n.textContent.includes('An update to Ouroboros is available'));
+            const s = stack.getBoundingClientRect(), t = toast.getBoundingClientRect();
+            return {
+                visibleInStack: t.top >= s.top - 1 && t.bottom <= s.bottom + 1,
+            };
+        }""")
+        facts['after_dismiss']['seen'] = json.loads(page.evaluate(RECORD) or '{}')
+        assert facts['after_dismiss']['visibleInStack'] is True, facts
+        assert sha_a in facts['after_dismiss']['seen'].get('seen', []), facts
+        update_toast.get_by_role('button', name='Dismiss notice').click()
+        update_toast.wait_for(state='detached')
+
+        # Second build under overflow: an unobstructed peer claims sha_b first; once space opens here, nothing shows.
+        page.evaluate("""async ([text, shaB]) => {
+            const { showToast } = await import('/static/modules/toast.js');
+            showToast(text, 'warn', { ttl: 0, haptic: false });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            window.__testAnnounce.sync(shaB, { channel: 'development' });
+            await new Promise((r) => setTimeout(r, 80));
+        }""", [retained_text, sha_b])
+        facts['peer_overflow'] = {'unclaimed': sha_b not in page.evaluate(RECORD)}
+        page.evaluate(WRITE_RECORD, {'seen': [sha_a, sha_b], 'channels': {'development': sha_b}})
+        assert facts['peer_overflow']['unclaimed'] is True, facts
+        page.locator(f'{STACK} .toast').first.get_by_role('button', name='Dismiss notice').click()
+        page.locator(f'{STACK} .toast').wait_for(state='detached')
+        page.wait_for_timeout(150)
+        assert page.locator(f'{STACK} .toast').count() == 0, 'peer-claimed SHA must stay silent once space opens'
+        page.evaluate("() => window.__testAnnounce?.dispose?.()")
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
@@ -2128,11 +2295,16 @@ def test_the_pages_hold_and_the_rooms_withdrawal_do_not_fight(toast_ui, tmp_path
         page.close()
 
 
-# The room's search sheet, the composer's field (the column's edges) and the page's stack, as laid out.
+# The ordinary browser fixture has no host top inset: the unshifted CSS corner is 76px (style.css .toast-stack).
+BROWSER_CORNER = 76
+
+# The search sheet, the composer's field (the column's edges), the page's stack and the separate in-feed gap.
 SEARCH_AND_STACK = """() => { const box = (el) => (el && !el.hidden && el.getClientRects().length ? el.getBoundingClientRect().toJSON() : null);
     const stack = document.getElementById('toast-stack');
+    const gap = document.querySelector('#chat-messages .chat-load-older > .chat-history-gap:not([hidden])'), g = box(gap);
     return { sheet: box(document.querySelector('#page-chat .chat-find')), field: box(document.querySelector('#chat-input-area .chat-field')),
-             stack: box(stack?.firstElementChild ? stack : null),
+             stack: box(stack?.firstElementChild ? stack : null), gap: g && {box: g, words: gap.textContent,
+                 reached: gap.contains(document.elementFromPoint(g.left + g.width / 2, g.top + g.height / 2))},
              notices: [...document.querySelectorAll('#toast-stack .toast:not(.is-hiding)')].map((t) => t.textContent.trim()) }; }"""
 
 
@@ -2158,15 +2330,24 @@ def test_page_notices_stand_below_an_open_search_and_the_rooms_news_waits_under_
         page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
             showToast('A page notice.', 'info', { ttl: 0, haptic: false }); }""")
         rest(page)
-        facts['own'] = page.evaluate(SEARCH_AND_STACK)
-        page.keyboard.press('ControlOrMeta+f')
-        page.wait_for_selector('#page-chat .chat-find:not([hidden])')
+        facts['with_news'] = page.evaluate(SEARCH_AND_STACK)
+        _search(page)
         news.wait_for(state='detached')
-        page.wait_for_function("""() => { const s = document.querySelector('#page-chat .chat-find');
-            return document.getElementById('toast-stack').getBoundingClientRect().top >= s.getBoundingClientRect().bottom; }""")
+        rest(page)
+        facts['without_news'] = page.evaluate(SEARCH_AND_STACK)
+        page.keyboard.press('Escape')
+        page.wait_for_selector('#page-chat .chat-find', state='hidden')
+        rest(page)
+        # Compare one notice on both sides. With Search closed, the in-feed failure and gap still reserve room.
+        facts['own'] = page.evaluate(SEARCH_AND_STACK)
+        page.locator('#chat-messages').get_by_role('button', name='Retry loading messages').wait_for()
+        setup_browser.capture(page, f'{name}-docked-retry')
+        _search(page)
+        rest(page)
         facts['open'] = page.evaluate(SEARCH_AND_STACK)
         setup_browser.capture(page, name)
         page.keyboard.press('Escape')
+        page.wait_for_selector('#page-chat .chat-find', state='hidden')
         page.wait_for_function("(top) => Math.abs(document.getElementById('toast-stack').getBoundingClientRect().top - top) < 1",
                                arg=facts['own']['stack']['top'])
         facts['closed'] = page.evaluate(SEARCH_AND_STACK)
@@ -2176,9 +2357,16 @@ def test_page_notices_stand_below_an_open_search_and_the_rooms_news_waits_under_
     own, sheet, field = facts['own']['stack'], facts['open']['sheet'], facts['open']['field']
     trailing = (sheet['right'] - field['right']) if direction == 'ltr' else (sheet['left'] - field['left'])
     assert abs(trailing) <= 1, ('the sheet at the trailing end of the column', direction, facts)
-    assert (own['left'] < sheet['right'] and sheet['left'] < own['right'] and own['top'] < sheet['bottom']
-            and sheet['top'] < own['bottom']), ('at its own place the stack would cross the sheet', facts)
-    assert facts['open']['stack']['top'] >= sheet['bottom'] and facts['open']['notices'] == ['A page notice.'], facts
+    natural = {**own, 'top': BROWSER_CORNER, 'bottom': BROWSER_CORNER + own['height']}
+    assert _crosses(natural, sheet), ('the unshifted column would cross Search', facts)
+    assert 'Some saved history could not be loaded.' in facts['with_news']['notices'], facts
+    for shown in (facts['without_news'], facts['open']):
+        assert shown['stack']['top'] >= shown['sheet']['bottom'] and shown['notices'] == ['A page notice.'], facts
+    for shown in (facts['own'], facts['open'], facts['closed']):
+        gap = shown['gap']
+        assert gap and gap['words'] == HISTORY_GAP and gap['box']['height'] > 0 and gap['reached'], ('NOTICE_DOCKED_GAP', facts)
+        assert not _crosses(shown['stack'], gap['box']), ('NOTICE_DOCKED_GAP', facts)
+    assert facts['own']['notices'] == facts['closed']['notices'] == ['A page notice.'], facts
     assert facts['closed']['stack']['top'] == pytest.approx(own['top'], abs=1), facts
 
 
@@ -2204,12 +2392,14 @@ PLACED = """() => {
 FRAMES = '() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))'
 
 
-def _room(toast_ui, width, height, *scripts, search=None, touch=None):
+def _room(toast_ui, width, height, *scripts, search=None, saved=None, touch=None):
     page = seed_page(toast_ui, width, height, touch=touch)
     for script in scripts:
         page.add_init_script(script)
     if search:
         page.route('**/api/chat/search?*', lambda route: route.fulfill(json=search))
+    if saved:
+        page.route('**/api/chat/history**', lambda route: route.fulfill(json=saved))
     page.goto(toast_ui['url'] + '/')
     page.wait_for_selector('#chat-input', state='attached')
     settle(page)
@@ -2359,7 +2549,9 @@ def test_a_notice_waits_while_an_open_sheet_owns_a_short_screen(toast_ui, tmp_pa
 
 # The column scrolled so that its last notice ends at the column's end: where a reader finds it.
 TO_LAST = """() => { const stack = document.getElementById('toast-stack'), last = stack.querySelector('.toast:last-child');
-    stack.scrollTop = last.offsetTop + last.offsetHeight - stack.clientHeight; }"""
+    const remaining = last.getBoundingClientRect().bottom - stack.getBoundingClientRect().bottom;
+    // Round toward showing the whole notice, without scrolling to the end of the shadow padding.
+    stack.scrollTop = Math.ceil(stack.scrollTop + remaining); }"""
 
 
 def test_a_column_below_an_open_search_ends_at_its_composer(toast_ui, tmp_path):
@@ -2367,7 +2559,7 @@ def test_a_column_below_an_open_search_ends_at_its_composer(toast_ui, tmp_path):
     composer (owner 30.11.2026: a notice leaves other available controls reachable): the first stands whole below the
     sheet, the later ones scroll in the column, a region once cut, the last of them reached whole there with its Open
     and close, and the field and Send take their presses throughout (toast.js placeStack, style.css --toast-lift)."""
-    page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS)
+    page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS, saved=history([]))
     name = f'toast-column-ends-at-composer-{toast_ui["engine"]}'
     facts = {}
     try:
@@ -2407,7 +2599,7 @@ def test_a_notice_below_an_open_search_waits_while_a_draft_raises_the_composer(t
     their presses; as the draft shrinks back it shows again, whole above the composer, though no box but the
     composer's changed (toast.js watches the composer of a room whose sheet the stack stands below). Reduced motion:
     no motion's end places the stack by chance."""
-    page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS)
+    page = _room(toast_ui, 375, 667, VIEWPORT, search=REEDS, saved=history([]))
     page.emulate_media(reduced_motion='reduce')
     name = f'toast-draft-raises-composer-{toast_ui["engine"]}'
     facts = {}
@@ -2450,20 +2642,33 @@ DOWN = """() => { const el = document.querySelector('#page-chat .chat-scroll-bot
     const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     return { box: r.toJSON(), shown: el.classList.contains('visible'), label: el.getAttribute('aria-label'),
         reached: Boolean(at) && el.contains(at) }; }"""
+EDGE_RETRY = """el => {
+    const hit = (n, r) => n.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    const note = el.parentElement.querySelector('.chat-load-older-note');
+    const gap = el.parentElement.querySelector('.chat-history-gap:not([hidden])');
+    const r = el.getBoundingClientRect(), n = note.getBoundingClientRect();
+    const g = gap?.getBoundingClientRect();
+    return { box: r.toJSON(), end: Math.max(r.bottom, n.bottom, g?.bottom || 0),
+        gap: g?.toJSON(), reached: hit(el, r) && n.height > 0 && hit(note, n) && (!g || hit(gap, g)) }; }"""
+
+
+def _crosses(a, b):
+    return a['left'] < b['right'] and b['left'] < a['right'] and a['top'] < b['bottom'] and b['top'] < a['bottom']
 
 
 def test_a_column_below_an_open_search_leaves_retry_above_the_composer_its_press(toast_ui, tmp_path):
     """On a phone ↓ stands on the composer's capsule row and rises above the composer's top, and once a read of the
-    latest messages failed it is Retry. Page notices below an open search end above it as above the composer (a notice
-    leaves other available controls reachable), and a finger on Retry reads the latest messages again instead of closing
-    a notice (toast.js keeps ↓'s place)."""
+    latest messages failed it is Retry. The same failure has an in-feed Retry below the open Search. A short notice
+    clears both Search and the in-feed Retry; a longer column ends above ↓. Each button takes a real tap and retries
+    the read without dismissing a notice."""
     reads = []
 
     def offline(route):
         reads.append(route.request.url)
         route.fulfill(status=503, json={'error': 'offline'})
 
-    page = seed_page(toast_ui, 375, 667, touch=True)
+    # A true coverage warning is below the Retry explanation. Keep enough height for the first short notice there.
+    page = seed_page(toast_ui, 375, 707, touch=True)
     page.route('**/api/chat/history?*', offline)
     page.route('**/api/chat/search?*', lambda route: route.fulfill(json=REEDS))
     name = f'toast-column-leaves-retry-{toast_ui["engine"]}'
@@ -2472,13 +2677,41 @@ def test_a_column_below_an_open_search_leaves_retry_above_the_composer_its_press
         page.goto(toast_ui['url'] + '/')
         settle(page)
         _settle_room(page)
+        facts['corner_top'], facts['gap'] = page.locator(STACK).evaluate("""el => [el.getBoundingClientRect().top,
+            parseFloat(getComputedStyle(el).getPropertyValue('--space-2'))]""")
         _search(page, 'reeds')
+        retry = page.locator('#chat-messages').get_by_role('button', name='Retry loading messages')
+        retry.wait_for()
         page.wait_for_selector('#page-chat .chat-scroll-bottom-btn.visible')
-        for i in range(3):
-            _notice(page, f'{NEWS["plain"][0]} ({i + 1} of 3)', action=True)
+
+        _notice(page, NEWS['short'][0])
+        rest(page)
+        facts['short'] = short = {**page.evaluate(PLACED), 'edge': retry.evaluate(EDGE_RETRY), 'waits': page.evaluate(WAITS)}
+        setup_browser.capture(page, f'{name}-plain-phone-short')
+        notice, sheet, edge = short['notices'][0]['box'], short['sheet'], short['edge']['box']
+        # Use the same short notice's dimensions at the empty stack's corner and just past Search.
+        top = facts['corner_top']
+        natural = {**notice, 'top': top, 'bottom': top + notice['height']}
+        sheet_top = ceil(sheet['bottom']) + facts['gap']
+        after_sheet = {**notice, 'top': sheet_top, 'bottom': sheet_top + notice['height']}
+        assert _crosses(natural, sheet) and not _crosses(natural, edge), ('the short notice only crosses Search at first', facts)
+        assert _crosses(after_sheet, edge), ('clearing Search alone would cover the in-feed Retry', facts)
+        assert short['edge']['gap'] and short['edge']['gap']['height'] > 0, ('the failure has a separate visible gap', facts)
+        assert not short['waits'] and notice['top'] >= short['edge']['end'] and short['edge']['reached'], facts
+        before = len(reads)
+        with page.expect_request('**/api/chat/history?*'):
+            page.touchscreen.tap(edge['x'] + edge['width'] / 2, edge['y'] + edge['height'] / 2)
+        retry.wait_for()  # the stub fails again, leaving both inputs to Retry available
+        assert len(reads) == before + 1 and page.locator('#toast-stack .toast').filter(has_text=NEWS['short'][0]).is_visible(), facts
+        page.locator('#toast-stack .toast').evaluate('toast => toast.dispose()')
+
+        # The first notice must fit between Retry's explanation and ↓; the other two still carry an action.
+        _notice(page, 'The document is ready.')
+        for i in (2, 3):
+            _notice(page, f'{NEWS["plain"][0]} ({i} of 3)', action=True)
         page.evaluate(FRAMES)
         facts['shown'] = {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS), 'down': page.evaluate(DOWN),
-                          'composer_top': page.evaluate(COMPOSER_TOP), 'reads': len(reads)}
+                          'edge': retry.evaluate(EDGE_RETRY), 'composer_top': page.evaluate(COMPOSER_TOP), 'reads': len(reads)}
         setup_browser.capture(page, name)
         down = facts['shown']['down']['box']
         with page.expect_request('**/api/chat/history?*'):
@@ -2492,9 +2725,179 @@ def test_a_column_below_an_open_search_leaves_retry_above_the_composer_its_press
     assert down['shown'] and 'Retry' in (down['label'] or ''), ('the case: Retry shown above the composer', facts)
     assert down['box']['top'] < shown['composer_top'] - 0.5, ('the case: it rises above the composer', facts)
     assert not shown['waits'] and shown['stack']['top'] >= shown['sheet']['bottom'], ('the case: below the search', facts)
+    assert shown['stack']['top'] >= shown['edge']['end'] and shown['edge']['reached'], ('the in-feed Retry and note', facts)
     assert shown['stack']['bottom'] <= down['box']['top'] + 0.5, ('the column ends above Retry', facts)
+    assert shown['notices'][0]['box']['bottom'] <= shown['stack']['bottom'] + 0.5, ('the first notice is whole', facts)
+    assert shown['notices'][-1]['box']['bottom'] > down['box']['top'], ('the case: the later notices need the scroll', facts)
     assert down['reached'], ('a press on Retry reaches Retry', facts)
     assert facts['tapped'] == {'reads': shown['reads'] + 1, 'notices': 3}, ('Retry reads again; no notice closes', facts)
+
+
+HISTORY_GAP = 'Some saved history is not loaded. Shown messages may have gaps.'
+HISTORY_EDGE = """() => {
+    const feed = document.getElementById('chat-messages'), edge = feed.querySelector('.chat-load-older');
+    const button = edge.querySelector('button'), note = edge.querySelector('.chat-load-older-note');
+    const r = note.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+    const target = document.elementFromPoint(x, y);
+    return { scroll: feed.scrollTop, range: feed.scrollHeight - feed.clientHeight, note: r.toJSON(),
+        feedTop: feed.getBoundingClientRect().top,
+        button: button.hidden ? null : button.getBoundingClientRect().toJSON(), reached: note.contains(target),
+        bySearch: Boolean(target?.closest('.chat-find')) };
+}"""
+
+
+@pytest.mark.parametrize('missing', [True, False], ids=['gap', 'beginning'])
+def test_a_sparse_history_note_reserves_only_a_real_gap(toast_ui, tmp_path, missing):
+    saved = history(['One saved message in a short conversation.'])
+    if missing:
+        saved['coverage']['spans']['chat']['gaps'] = ['archive_unreadable']
+    page = _room(toast_ui, 375, 667, saved=saved)
+    note = page.locator('#chat-messages .chat-load-older-note')
+    note.wait_for()
+    assert note.inner_text() == (HISTORY_GAP if missing else 'Beginning of saved history')
+    corner = BROWSER_CORNER  # no stack yet; the beginning control measures this corner after show
+    _notice(page, NEWS['short'][0])
+    rest(page)
+    layout = {**page.evaluate(PLACED), 'edge': page.evaluate(HISTORY_EDGE), 'corner': corner}
+    name = f'toast-sparse-history-{toast_ui["engine"]}-{"gap" if missing else "beginning"}'
+    setup_browser.capture(page, name)
+    save_evidence(tmp_path, name, layout)
+    edge = layout['edge']
+    assert edge['button'] is None and edge['scroll'] == 0 and edge['range'] <= 1, layout
+    shown = layout['notices'][0]['box']
+    if missing:
+        natural = {**shown, 'top': corner, 'bottom': corner + shown['height']}
+        assert _crosses(natural, edge['note']), ('NOTICE_SPARSE_GAP_CONTROL', layout)
+        assert shown['top'] >= edge['note']['bottom'] - 0.5 and edge['reached'], ('NOTICE_SPARSE_GAP', layout)
+    else:
+        assert shown['top'] == pytest.approx(corner, abs=1), ('NOTICE_BEGINNING_DOES_NOT_RESERVE', layout)
+    _whole_on_screen(layout)
+    page.close()
+
+
+@pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
+def test_dismissing_the_widest_notice_gives_back_the_corner_in_one_move(toast_ui, tmp_path, reduce):
+    saved = history([])
+    saved['coverage']['spans']['chat']['gaps'] = ['archive_unreadable']
+    page = _room(toast_ui, *WIDE, saved=saved, touch=False)
+    page.emulate_media(reduced_motion='reduce' if reduce else 'no-preference')
+    name = f'toast-glide-from-history-gap-{toast_ui["engine"]}-{"reduced" if reduce else "motion"}'
+    facts = {}
+    try:
+        note = page.locator('#chat-messages .chat-load-older-note')
+        note.wait_for()
+        assert note.inner_text() == HISTORY_GAP
+        wide = 'The saved conversation is ready to read.'
+        _notice(page, ' '.join([wide] * 8))
+        _notice(page, 'Done')
+        rest(page)
+        facts['edge'] = page.evaluate(HISTORY_EDGE)
+        facts['before'] = _read(page)
+        facts['during'] = page.locator(STACK).evaluate("""async stack => {
+            const [first, second] = stack.querySelectorAll('.toast');
+            const top = () => second.getBoundingClientRect().top;
+            first.querySelector('.toast-dismiss').click();
+            const tops = [top()];
+            const starts = second.getAnimations().filter(a => a.transitionProperty === 'transform')
+                .map(a => new DOMMatrixReadOnly(a.effect.getKeyframes()[0].transform).m42);
+            for (let i = 0; i < 4; i += 1) {
+                await new Promise(requestAnimationFrame);
+                tops.push(top());
+            }
+            return {tops, starts};
+        }""")
+        page.locator(STACK).get_by_text(wide, exact=False).wait_for(state='detached')
+        rest(page)
+        facts['after'] = _read(page)
+        assert note.inner_text() == HISTORY_GAP
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    edge, before, after = facts['edge'], facts['before'], facts['after']
+    natural = {**before, 'top': BROWSER_CORNER, 'bottom': BROWSER_CORNER + before['height']}
+    assert edge['reached'] and _crosses(natural, edge['note']), ('the wide column needs the gap', facts)
+    assert before['top'] >= edge['note']['bottom'] - 0.5 and before['top'] > BROWSER_CORNER + 1, facts
+    assert len(after['toasts']) == 1 and after['left'] >= edge['note']['right'], ('the narrower column clears it', facts)
+    final = after['toasts'][0]['top']
+    assert final == pytest.approx(BROWSER_CORNER, abs=1), facts
+    tops, starts = facts['during']['tops'], facts['during']['starts']
+    if reduce:
+        assert not starts and tops == pytest.approx([final] * len(tops), abs=0.5), ('NOTICE_GAP_DISMISS_AT_ONCE', facts)
+    else:
+        travel = before['toasts'][1]['top'] - final
+        assert starts == pytest.approx([travel], abs=0.5), ('NOTICE_GAP_DISMISS_GLIDE', facts)
+
+
+@pytest.mark.parametrize('direction', ['ltr', 'rtl'])
+def test_a_scrolled_history_gap_does_not_claim_the_column_below_search(toast_ui, tmp_path, direction):
+    saved = history([f'Saved message {n} in the scrollable conversation.' for n in range(20)])
+    saved['coverage']['spans']['chat']['gaps'] = ['archive_unreadable']
+    saved.update(has_more=True, next_cursor='before:search')
+    page = _room(toast_ui, 375, 667, saved=saved, search=REEDS)
+    page.evaluate('dir => { document.documentElement.dir = dir; }', direction)
+    feed = page.locator('#chat-messages')
+    note = feed.locator('.chat-load-older-note')
+    note.wait_for(state='attached')
+    assert note.inner_text() == HISTORY_GAP
+    feed.evaluate('el => { el.scrollTop = 0; }')
+    rest(page)
+    _notice(page, 'The November conversation is ready to read.', action=True)
+    rest(page)
+    name = f'toast-search-history-scroll-{direction}-{toast_ui["engine"]}'
+    corner = BROWSER_CORNER  # before either Search or the in-feed gap lowers it
+    measured = {'corner': corner}
+    _search(page, 'reeds')
+
+    def measure(label, pos):
+        feed.evaluate('(el, pos) => { el.scrollTop = pos; }', pos)
+        rest(page)
+        measured[label] = {**page.evaluate(PLACED), 'edge': page.evaluate(HISTORY_EDGE), 'held': page.evaluate(WAITS)}
+        setup_browser.capture(page, f'{name}-{label}')
+
+    measure('open', 0)
+    initial = measured['open']
+    edge, sheet = initial['edge'], initial['sheet']
+    # Both rows must slip behind Search, while the button is still exposed by the old floor.
+    hide_at = max(edge['button']['bottom'], edge['note']['bottom']) - sheet['bottom']
+    old_exit_at = edge['button']['bottom'] - max(corner, edge['feedTop'])
+    away_at = ceil((max(0, hide_at) + min(old_exit_at, edge['range'])) / 2)
+    assert edge['scroll'] == 0 and max(0, hide_at) < away_at < min(old_exit_at, edge['range']), (
+        'NOTICE_SEARCH_SCROLL_CONTROL', measured, hide_at, old_exit_at, away_at)
+    measure('away', away_at)
+    # Cross the sheet's edge gradually; the final step need not wake the observer.
+    feed.evaluate('''async el => {
+        for (let y = el.scrollTop - 5; y > 0; y -= 5) { el.scrollTop = y; await new Promise(requestAnimationFrame); }
+    }''')
+    measure('returned', 0)
+    save_evidence(tmp_path, name, measured)
+    away, back = measured['away'], measured['returned']
+    edge, sheet = away['edge'], away['sheet']
+    scroll, button = edge['scroll'], edge['button']
+    assert scroll == pytest.approx(away_at, abs=1), ('NOTICE_SEARCH_SCROLL_CONTROL', measured)
+    assert max(corner, edge['feedTop']) < button['bottom'] < sheet['bottom'] and edge['note']['bottom'] < sheet['bottom'], (
+        'NOTICE_SEARCH_SCROLL_CONTROL', measured)
+    gap = page.locator(STACK).evaluate("el => parseFloat(getComputedStyle(el).getPropertyValue('--space-2'))")
+    sheet_top = ceil(sheet['bottom']) + gap
+    drawn = away['notices'][0]['box']
+    just_below_search = {**away['stack'], 'top': sheet_top, 'bottom': sheet_top + drawn['height']}
+    projected = {**button, 'top': button['top'] + scroll, 'bottom': button['bottom'] + scroll}
+    assert _crosses(just_below_search, projected), ('NOTICE_SEARCH_SCROLL_PROJECTION', measured)
+    # First test the obsolete column offset; the old guard still reserves the projected button under Search.
+    assert away['stack']['top'] == pytest.approx(sheet_top, abs=1), ('NOTICE_SEARCH_SCROLL', measured)
+    assert not away['held'] and edge['bySearch'], away
+    _whole_on_screen(away)
+    for layout in (initial, away, back):
+        assert len(layout['notices']) == 1, layout
+        assert layout['close']['hit'] and layout['stack']['top'] >= layout['sheet']['bottom'] - 0.5, layout
+    # Only after the history edge slips behind Search is there room for the whole notice above ↓.
+    for layout in (initial, back):
+        assert layout['held'] and layout['edge']['reached'], ('NOTICE_SEARCH_EDGE_VISIBLE', layout)
+        assert layout['stack']['height'] < layout['notices'][0]['box']['height'], layout
+    assert back['edge']['scroll'] == 0 and back['edge']['note']['height'] > 0, back
+    assert back['edge']['reached'] and back['stack']['top'] == pytest.approx(initial['stack']['top'], abs=1), measured
+    assert back['stack']['top'] > away['stack']['top'] + 1, ('NOTICE_SEARCH_RETURN_RESERVES_EDGE', measured)
+    assert not _crosses(back['edge']['note'], back['notices'][0]['box']), ('NOTICE_SEARCH_RETURN_GAP', measured)
+    page.close()
 
 
 # The column, where it must end (the composer, or ↓'s place above it) and what a press just inside that end reaches at
@@ -2564,7 +2967,7 @@ def test_a_notice_let_go_below_an_open_search_reads_whole(toast_ui, tmp_path):
     grows and it fits, in a column tighter than its shadow room: it shows whole, its words wearing no edge of the column
     it waited in, and a lone notice that fits is no scroll region or Tab stop (toast.js measures the cut where it places
     the column)."""
-    page = _room(toast_ui, 375, 466, search=REEDS, touch=True)
+    page = _room(toast_ui, 375, 466, search=REEDS, saved=history([]), touch=True)
     name = f'toast-let-go-below-search-{toast_ui["engine"]}'
     facts = {}
     try:
@@ -2691,23 +3094,33 @@ REGION = """() => { const stack = document.getElementById('toast-stack'), toast 
 
 
 def test_one_whole_notice_in_a_tight_column_is_no_scroll_region(toast_ui, tmp_path):
-    """A column whose notices all stand whole on the screen is no scroll region: no Tab stop, and its empty shadow room
-    takes no press, also where the screen leaves the column only a little more than its one notice, as a phone held
-    sideways with its keyboard up does (toast.js `markCut`: the padding below the last notice is its shadow's room, not
-    words to scroll to). The notice stands at its own place here, no sheet open, so the screen alone ends its column."""
+    """A column whose notices all stand whole is no scroll region: no Tab stop, and its empty shadow room takes no press,
+    also where the room left above the typing composer is only a little more than its one notice, as on a phone held
+    sideways with its keyboard up (toast.js `markCut`: the padding below the last notice is its shadow's room, not words
+    to scroll to). The notice stands at its own place here, no sheet open, and the composer ends its column (toast.js
+    `placeStack`)."""
     page = _room(toast_ui, 667, 375, VIEWPORT, touch=True)  # a phone held sideways
     name = f'toast-no-region-{toast_ui["engine"]}'
-    facts = {}
+    facts = {'screens': []}
     try:
         _notice(page, 'A page notice.')
         page.evaluate(FRAMES)
         facts['room'] = page.evaluate(PLACED)
         top, height = facts['room']['stack']['top'], facts['room']['notices'][0]['box']['height']
-        # A keyboard (for the field) that leaves the notice 24 px more than its own height below its place: less than its
-        # shadow's room.
+        # A keyboard (for the field) that leaves the column above the typing composer more than the notice's height and
+        # less than its shadow's room, found by where that composer then begins (first guessed 60 px tall).
         page.locator('#chat-input').focus()
-        _screen(page, int(top + height + 18 + 24))
-        facts['tight'] = {**page.evaluate(PLACED), 'region': page.evaluate(REGION), 'waits': page.evaluate(WAITS)}
+        screen = int(top + height + 31 + 60)
+        for _ in range(4):
+            _screen(page, screen)
+            rest(page)  # past the composer's folds
+            room = page.evaluate(COMPOSER_TOP) - top
+            facts['screens'].append([screen, room])
+            if height + 0.5 < room < height + 61.5:
+                break
+            screen += round(height + 31 - room)
+        facts['tight'] = {**page.evaluate(PLACED), 'region': page.evaluate(REGION), 'waits': page.evaluate(WAITS),
+                          'composer_top': page.evaluate(COMPOSER_TOP)}
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
@@ -2715,6 +3128,8 @@ def test_one_whole_notice_in_a_tight_column_is_no_scroll_region(toast_ui, tmp_pa
     assert not tight['waits'] and tight['stack']['top'] == pytest.approx(facts['room']['stack']['top'], abs=0.5), (
         'the case: whole at its own place', facts)
     assert tight['stack']['height'] < tight['notices'][0]['box']['height'] + 62, ('the case: tighter than its shadow room', facts)
+    assert tight['notices'][0]['box']['bottom'] <= tight['stack']['bottom'] + 0.5, ('the case: the notice whole in it', facts)
+    assert tight['stack']['bottom'] <= tight['composer_top'] + 0.5, ('the composer ends the column', facts)
     _whole_on_screen(tight)
     region = tight['region']
     assert region['tabindex'] is None and region['role'] is None, ('one whole notice is no Tab stop', facts)
@@ -2745,14 +3160,47 @@ def _finger(page, x, y, rise=38):
         session.send('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': [] if kind == 'touchEnd' else [{'x': x, 'y': y + dy}]})
 
 
+# The page's first notice as its column shows it: its close (and whether a press at its centre reaches it), where its
+# first and its last line end, its lines, and the column's box, scroll region, offset and the offset of its very end.
+LINES = """() => { const stack = document.getElementById('toast-stack'), toast = stack.querySelector('.toast:not(.is-hiding)');
+    const words = toast.querySelector('.toast-words'), close = toast.querySelector('.toast-dismiss'), style = getComputedStyle(words);
+    const line = style.lineHeight.endsWith('px') ? parseFloat(style.lineHeight) : parseFloat(style.lineHeight) * parseFloat(style.fontSize);
+    const w = words.getBoundingClientRect(), c = close.getBoundingClientRect(), pad = parseFloat(style.paddingTop);
+    const at = document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2);
+    return { close: c.toJSON(), hit: Boolean(at) && close.contains(at), first: w.top + pad + line, last: w.bottom - pad,
+        lines: Math.round((w.height - 2 * pad) / line), column: stack.getBoundingClientRect().toJSON(),
+        region: stack.getAttribute('role'), scroll: stack.scrollTop, end: stack.scrollHeight - stack.clientHeight }; }"""
+# Whether the page's column is scrolled to its very end.
+AT_END = "() => { const s = document.getElementById('toast-stack'); return s.scrollTop >= s.scrollHeight - s.clientHeight - 1; }"
+# A point inside the column's window over its first notice's words: where a wheel or a finger meets the column.
+IN_COLUMN = """() => { const s = document.getElementById('toast-stack').getBoundingClientRect();
+    const w = document.querySelector('#toast-stack .toast-words').getBoundingClientRect();
+    return [w.left + w.width / 2, Math.max(s.top, w.top) + 8]; }"""
+# The first notice's × under a finger: whether a press 1 px inside each edge of its touch minimum, from its centre,
+# reaches it (ui.css reach: the column must clip none of it), and whether a press on the words beside it, at its
+# height and 2 px inside the words' own edge, stays on the words; its centre and half reach, for a real tap.
+CLOSE_REACH = """() => { const toast = document.querySelector('#toast-stack .toast:not(.is-hiding)');
+    const close = toast.querySelector('.toast-dismiss'), c = close.getBoundingClientRect();
+    const w = toast.querySelector('.toast-words').getBoundingClientRect(), rtl = getComputedStyle(toast).direction === 'rtl';
+    const half = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')) / 2;
+    const x = c.left + c.width / 2, y = c.top + c.height / 2, at = (px, py) => document.elementFromPoint(px, py);
+    const hit = (px, py) => at(px, py)?.closest('.toast-dismiss') === close;
+    return { half, x, y, edges: [hit(x, y - half + 1), hit(x, y + half - 1), hit(x - half + 1, y), hit(x + half - 1, y)],
+        words: Boolean(at(rtl ? w.left + 2 : w.right - 2, y)?.closest('.toast-words')) }; }"""
+
+
 @pytest.mark.parametrize('direction', ['ltr', 'rtl'])
 def test_a_notice_in_a_short_room_leaves_send_and_the_field_reachable(toast_ui, tmp_path, direction):
-    """A phone held sideways with its keyboard up leaves the room 180 px of the screen: a page notice (the composer's own
-    offline-attachment error) stands whole above the field, and a press at the centre of Send and of the field reaches
-    them, in either writing direction (owner 30.11.2026: a notice leaves other available controls reachable), also after
-    a wheel or a finger over the notice (a column whose notices fit does not scroll into its shadow's room) and after a
-    cut pair of notices, which scrolls, shrinks back to one (its offset back at the start). toast.js `markCut`."""
-    page = _room(toast_ui, 667, 375, VIEWPORT, touch=True)
+    """A phone held sideways with its keyboard up leaves the room 180 px of the screen. A synthetic error notice
+    long enough to require scrolling shows at once in a column above the typing composer (owner 30.11.2026: a notice
+    leaves other available controls reachable): its close and first line stand in it, its later words scroll there with
+    the close kept in reach, and a press at the centre of Send and of the field reaches them, in either writing
+    direction. A wheel to the column's very end shows its last line and its close there, not only the shadow's room;
+    there as at its start the close's whole touch reach (44 px) stands in the column beside the words, and a real tap
+    at its edge toward the column's start closes the notice. A one-line notice that fits is no scroll region: a wheel or
+    a finger over it moves nothing (a column whose notices fit does not scroll into its shadow's room), and a cut pair of
+    notices, which scrolls, shrinks back to one at its start. toast.js `placeStack`, `markCut`, `firstReach`."""
+    page = _room(toast_ui, 667, 375, VIEWPORT, saved=history([]), touch=True)
     name = f'toast-short-room-{direction}-{toast_ui["engine"]}'
     facts = {}
     try:
@@ -2763,12 +3211,29 @@ def test_a_notice_in_a_short_room_leaves_send_and_the_field_reachable(toast_ui, 
         field.fill('A draft\nwith a second line\nand a third')
         field.focus()
         _screen(page, 180)  # the keyboard up over a phone held sideways
-        page.evaluate("""async () => { const { showToast } = await import('/static/modules/toast.js');
-            showToast('Cannot attach file while offline. Reconnect and try again.', 'error', { ttl: 0, haptic: false }); }""")
-        page.evaluate(FRAMES)
-        facts['shown'] = {**page.evaluate(PLACED), 'reach': page.evaluate(COMPOSER_REACH), 'waits': page.evaluate(WAITS),
-                          'region': page.evaluate("() => document.getElementById('toast-stack').getAttribute('role')")}
+        rest(page)  # past the composer's folds
+        failure = (
+            'Connection lost before send. Reconnect and try again. '
+            'The connection closed before the room could accept this message. Your draft is still in the field. '
+            'If you selected files, check that they are still attached before pressing Send. '
+            'If the room stays offline, copy the draft before closing the window so you can finish it later.'
+        )
+        page.evaluate("""async text => { const { showToast } = await import('/static/modules/toast.js');
+            window.__failure = showToast(text, 'error', { ttl: 0, haptic: false }); }""", failure)
+        rest(page)  # past its arrival
+        facts['shown'] = {**page.evaluate(LINES), 'reach': page.evaluate(COMPOSER_REACH), 'waits': page.evaluate(WAITS),
+                          'composer_top': page.evaluate(COMPOSER_TOP), 'finger': page.evaluate(CLOSE_REACH)}
         setup_browser.capture(page, name)
+        page.mouse.move(*page.evaluate(IN_COLUMN))
+        page.mouse.wheel(0, 2000)  # past where its last line ends: to the column's very end
+        page.wait_for_function(AT_END, timeout=3000)  # an engine that scrolls smoothly gets there in its own time
+        page.evaluate(FRAMES)
+        facts['read'] = {**page.evaluate(LINES), 'reach': page.evaluate(COMPOSER_REACH), 'finger': page.evaluate(CLOSE_REACH)}
+        setup_browser.capture(page, f'{name}-end')
+        page.evaluate('() => window.__failure.dispose()')
+        _notice(page, 'Cannot attach file while offline.')
+        rest(page)
+        facts['whole'] = {**page.evaluate(LINES), 'reach': page.evaluate(COMPOSER_REACH), 'composer_top': page.evaluate(COMPOSER_TOP)}
         x, y = _over_notice(page)
         page.mouse.move(x, y)
         page.mouse.wheel(0, 80)
@@ -2787,13 +3252,44 @@ def test_a_notice_in_a_short_room_leaves_send_and_the_field_reachable(toast_ui, 
         page.evaluate("() => document.querySelector('#toast-stack .toast:last-child').dispose()")
         page.evaluate(FRAMES)
         facts['back'] = {**page.evaluate(COLUMN), 'reach': page.evaluate(COMPOSER_REACH)}
+        # Last, as it may take the field's focus: the long notice alone again, read to the column's end, and a real
+        # finger at the edge of its stuck ×'s reach toward the column's start.
+        page.evaluate("() => document.querySelectorAll('#toast-stack .toast').forEach((toast) => toast.dispose())")
+        page.evaluate("""async text => { const { showToast } = await import('/static/modules/toast.js');
+            window.__failure = showToast(text, 'error', { ttl: 0, haptic: false }); }""", failure)
+        rest(page)
+        page.mouse.move(*page.evaluate(IN_COLUMN))
+        page.mouse.wheel(0, 2000)
+        page.wait_for_function(AT_END, timeout=3000)
+        page.evaluate(FRAMES)
+        facts['stuck'] = stuck = page.evaluate(CLOSE_REACH)
+        page.touchscreen.tap(stuck['x'], stuck['y'] - stuck['half'] + 1)
+        page.wait_for_timeout(400)  # past the 180 ms a dismissed notice takes to leave
+        facts['tapped'] = page.evaluate('() => !window.__failure.isConnected')
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()
-    shown = facts['shown']
-    assert not shown['waits'], ('no sheet is open: the notice shows', facts)
-    _whole_on_screen(shown)
+    shown, read, whole = facts['shown'], facts['read'], facts['whole']
+    assert not shown['waits'], ('no sheet is open: the failure shows at once', facts)
+    assert shown['lines'] >= 2 and shown['last'] > shown['column']['bottom'] + 0.5, ('the case: its words run past the column', facts)
+    assert shown['column']['bottom'] <= shown['composer_top'] + 0.5, ('the column ends above the typing composer', facts)
+    assert shown['hit'] and shown['close']['bottom'] <= shown['column']['bottom'] + 0.5, ('its close stands in it, pressed', facts)
+    assert shown['first'] <= shown['column']['bottom'] + 0.5, ('its first line is read there', facts)
+    assert shown['region'] == 'region', ('the rest of its words scroll in the column', facts)
     assert all(control['reached'] for control in shown['reach']), ('Send and the field take their presses', facts)
+    assert read['scroll'] > 0 and read['scroll'] >= read['end'] - 1, ('the case: the wheel took the column to its end', facts)
+    assert read['column']['top'] - 0.5 <= read['last'] <= read['column']['bottom'] + 0.5, (
+        'scrolled to its end, its last line is read in the column', facts)
+    assert read['hit'], ('and its close is still pressed', facts)
+    assert all(control['reached'] for control in read['reach']), ('Send and the field still answer', facts)
+    for state, finger in (('shown', shown['finger']), ('read', read['finger']), ('stuck', facts['stuck'])):
+        assert finger['half'] == 22 and finger['edges'] == [True, True, True, True], (
+            'a finger reaches the × 22 px from its centre each way: the column clips none of its reach', state, facts)
+        assert finger['words'], ('a press on the words beside it stays on the words', state, facts)
+    assert facts['tapped'], ('a real tap at the edge of the stuck ×\'s reach closes the notice', facts)
+    assert whole['region'] is None and whole['last'] <= whole['column']['bottom'] + 0.5, ('the case: one line, whole', facts)
+    assert whole['column']['bottom'] <= whole['composer_top'] + 0.5 and whole['hit'], ('above the composer, its close pressed', facts)
+    assert all(control['reached'] for control in whole['reach']), ('Send and the field take their presses', facts)
     for gesture in ('wheeled', 'swiped'):
         if gesture in facts:
             moved = facts[gesture]
@@ -2803,6 +3299,520 @@ def test_a_notice_in_a_short_room_leaves_send_and_the_field_reachable(toast_ui, 
     back = facts['back']
     assert back['notices'] == 1 and back['scroll'] == 0 and back['region'] is None, ('one whole notice again: at its start', facts)
     assert all(control['reached'] for control in back['reach']), ('Send and the field answer again', facts)
+
+
+# A timed page notice (1.5 s, which TIMERS counts), kept as `window.__timed`.
+TIMED = """async (text) => { const { showToast } = await import('/static/modules/toast.js');
+    window.__timed = showToast(text, 'info', { ttl: 1500, haptic: false }); }"""
+# The timed notice against the page's column: whether it is mounted, and whether it shows whole in the column's window
+# (its top and its words inside the column's box: what toast.js counts as shown).
+TIMED_SEEN = """() => { const toast = window.__timed, stack = document.getElementById('toast-stack');
+    if (!toast?.isConnected) return { mounted: false, whole: false };
+    const s = stack.getBoundingClientRect(), t = toast.getBoundingClientRect();
+    const w = toast.querySelector('.toast-words').getBoundingClientRect();
+    return { mounted: true, whole: t.top >= s.top - 0.5 && w.bottom <= s.bottom + 0.5 }; }"""
+
+
+@pytest.mark.parametrize('how', ['scroll', 'room'])
+def test_a_timed_notice_cut_below_a_kept_one_keeps_its_time_until_it_shows(toast_ui, tmp_path, how):
+    """A phone held sideways with its keyboard up (240 px of the screen): a kept notice (no time of its own, as an
+    Update's) fills the page's column above the typing composer, and a timed one that comes next lands below it, cut
+    by the column's end. Its time does not run while it cannot be read or its close reached, so it never goes unseen
+    (#4796; toast.js `keepTime`). Brought whole into the column by its reader's scroll, or by the room the keyboard gives
+    back as it goes down, it shows, and only then its time starts: it leaves by itself, the kept one staying. Timers are
+    counted, not raced."""
+    page = _room(toast_ui, 667, 375, VIEWPORT, touch=True)
+    name = f'toast-cut-time-{how}-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        page.evaluate(TIMERS)
+        field = page.locator('#chat-input')
+        field.fill('A draft')
+        field.focus()
+        _screen(page, 240)  # the keyboard up over a phone held sideways
+        rest(page)  # past the composer's folds
+        # Two or three lines: past the room's 59 px column, both fit the column the keyboard's going down leaves.
+        _notice(page, 'An update is ready to install. ' * 3)
+        page.evaluate(TIMED, 'A timed notice below the kept one.')
+        rest(page)  # past their arrival
+        facts['cut'] = {**page.evaluate(COLUMN), 'waits': page.evaluate(WAITS), 'timed': page.evaluate(TIMED_SEEN),
+                        'counting': page.evaluate('window.__ttl.size')}
+        if how == 'scroll':
+            page.evaluate(TO_LAST)  # its reader scrolls the column to it
+        else:
+            _screen(page, 375)  # the keyboard goes down: the column has its room back
+        page.wait_for_function('() => window.__ttl.size === 1', timeout=5000)  # its time starts once it shows
+        facts['shown'] = {**page.evaluate(COLUMN), 'timed': page.evaluate(TIMED_SEEN)}
+        page.wait_for_function('() => !window.__timed.isConnected', timeout=5000)  # its own 1.5 s
+        facts['after'] = page.evaluate(COLUMN)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    cut, shown = facts['cut'], facts['shown']
+    assert not cut['waits'] and cut['notices'] == 2 and cut['region'] == 'region', ('the case: a cut column', facts)
+    assert cut['timed']['mounted'] and not cut['timed']['whole'], ('the case: the timed notice cut below', facts)
+    assert cut['counting'] == 0, ('cut, its time does not run', facts)
+    assert shown['timed']['mounted'] and shown['timed']['whole'], ('its time starts once it shows whole', facts)
+    assert facts['after']['notices'] == 1, ('it left by itself; the kept notice stays', facts)
+
+
+# Main's field, "+" and Send: the centre of each and what a press there reaches.
+COMPOSER_PRESSES = """() => ['chat-input', 'chat-plus', 'chat-send'].map((id) => { const el = document.getElementById(id);
+    const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, at = document.elementFromPoint(x, y);
+    return { name: id, x, y, reached: Boolean(at) && el.contains(at) }; })"""
+# The presses that reach the composer's controls, as they arrive (before a control or a notice acts); Send's is kept
+# from sending.
+PRESS_TRAP = """() => { window.__pressed = [];
+    document.addEventListener('click', (event) => { const el = event.target.closest?.('#chat-input, #chat-plus, #chat-send');
+        if (!el) return;
+        window.__pressed.push(el.id);
+        if (el.id === 'chat-send') { event.preventDefault(); event.stopPropagation(); } }, true); }"""
+LONG_NOTICE = 'A notice long enough to wrap its words inside the room, so that its width is its own and not its words.'
+PLUS_OPEN = "() => document.getElementById('chat-plus').getAttribute('aria-expanded')"
+
+
+def _edges(box):
+    return box['left'], box['top'], box['right'], box['bottom']
+
+
+@pytest.mark.parametrize('width,height,touch,count', [
+    (390, 844, True, 8), (844, 390, True, 8), (820, 1180, True, 8), (1280, 800, False, 8), (844, 390, True, 2),
+], ids=['phone', 'sideways', 'tablet', 'desk', 'sideways-wide-sidebar-two'])
+def test_page_notices_end_above_the_composer_and_leave_its_presses_and_their_own(
+        toast_ui, tmp_path, width, height, touch, count):
+    """With no sheet open the page's notices end above Main's composer on every screen (owner 30.11.2026: a notice
+    leaves other available controls reachable): a press on the field, "+" and Send reaches each, "+" opening its menu;
+    in a cut column, the last notice scrolled to has its Retry and × reached, Retry running once, and back at
+    the start the first notice's × closes it alone. This includes two kept notices beside a wide sidebar in landscape.
+    On the desk a notice keeps its own 420 px. A phone keyboard that
+    leaves the column no room above the composer for a notice's close holds the column, as a modal would, with the field
+    and Send taking their presses; once the keyboard goes down every notice shows again (toast.js placeStack)."""
+    page = _room(toast_ui, width, height, VIEWPORT, touch=touch)
+    name = f'toast-above-composer-{width}x{height}-{toast_ui["engine"]}{"-wide-sidebar-two" if count == 2 else ""}'
+    facts = {'presses': []}
+    try:
+        if count == 2:
+            page.evaluate(SIDEBAR, '500px')
+            page.locator('#chat-input').fill('A draft')
+        for i in range(count):
+            action = 'Start it' if count == 2 and i == 0 else 'Retry'
+            _notice(page, f'{LONG_NOTICE} ({i + 1} of {count})', action=action)
+        rest(page)  # past their arrival
+        facts['shown'] = {**page.evaluate(PLACED), 'column': page.evaluate(COLUMN), 'composer_top': page.evaluate(COMPOSER_TOP)}
+        if count == 2:
+            facts['sidebar'] = page.evaluate("""() => ({layout: document.documentElement.dataset.layout,
+                right: document.getElementById('primary-sidebar').getBoundingClientRect().right,
+                labels: Array.from(document.querySelectorAll('#toast-stack .toast-action'), el => el.textContent)})""")
+        setup_browser.capture(page, name)
+        page.evaluate(PRESS_TRAP)
+        for control in ('chat-input', 'chat-plus', 'chat-send'):  # each read where it stands as it is pressed
+            press = next(each for each in page.evaluate(COMPOSER_PRESSES) if each['name'] == control)
+            facts['presses'].append(press)
+            _press_at(page, (press['x'], press['y'], press['x'], press['y']), touch)
+            if control == 'chat-plus':
+                facts['plus'] = page.evaluate(PLUS_OPEN)
+                page.keyboard.press('Escape')
+                page.wait_for_function(f"() => ({PLUS_OPEN})() === 'false'")
+                rest(page)
+        facts['pressed'] = page.evaluate('() => window.__pressed')
+        page.evaluate(TO_LAST)
+        rest(page)
+        facts['last'] = {**page.evaluate(PLACED), 'column': page.evaluate(COLUMN), 'composer_top': page.evaluate(COMPOSER_TOP)}
+        retry, close = facts['last']['notices'][-1]['parts']
+        _press_at(page, _edges(retry['box']), touch)
+        page.wait_for_timeout(200)  # past the notice's leaving
+        facts['retried'] = {**page.evaluate(COLUMN), 'acted': page.evaluate('() => window.__acted || 0')}
+        page.evaluate("() => { document.getElementById('toast-stack').scrollTop = 0; }")
+        rest(page)
+        facts['start'] = page.evaluate(PLACED)
+        if count == 2:
+            facts['remaining_action'] = page.locator('#toast-stack .toast-action').all_text_contents()
+        _press_at(page, _edges(facts['start']['notices'][0]['parts'][1]['box']), touch)
+        page.wait_for_timeout(200)
+        facts['closed'] = {**page.evaluate(COLUMN), 'acted': page.evaluate('() => window.__acted || 0')}
+        if width < 720:  # a phone: its keyboard comes up over the field
+            page.locator('#chat-input').focus()
+            _screen(page, 120)
+            rest(page)
+            facts['no_room'] = {**page.evaluate(COLUMN), 'waits': page.evaluate(WAITS), 'reach': page.evaluate(COMPOSER_REACH),
+                                'composer_top': page.evaluate(COMPOSER_TOP)}
+            _screen(page, height)
+            rest(page)
+            facts['room_again'] = {**page.evaluate(PLACED), 'column': page.evaluate(COLUMN), 'waits': page.evaluate(WAITS),
+                                   'composer_top': page.evaluate(COMPOSER_TOP)}
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    shown, last = facts['shown'], facts['last']
+    assert shown['column']['notices'] == count, ('the case: both kept notices or all eight', facts)
+    if count == 2:
+        assert facts['sidebar']['layout'] == 'docked' and shown['stack']['left'] >= facts['sidebar']['right'] - 0.5, facts
+        assert facts['sidebar']['labels'] == ['Start it', 'Retry'] and facts['remaining_action'] == ['Start it'], facts
+        assert all(part['hit'] for part in facts['start']['notices'][0]['parts']), ('Start it and its × are reachable', facts)
+    else:
+        assert shown['column']['region'] == 'region', ('the case: a cut column of eight', facts)
+    assert shown['stack']['bottom'] <= shown['composer_top'] + 0.5, ('the column ends above the composer', facts)
+    assert all(press['reached'] for press in facts['presses']), ('the field, "+" and Send are what a press there meets', facts)
+    assert facts['pressed'] == ['chat-input', 'chat-plus', 'chat-send'], ('each press reached its own control', facts)
+    assert facts['plus'] == 'true', ('"+" opened its menu', facts)
+    end = last['notices'][-1]
+    if count == 8:
+        assert last['column']['scroll'] > 0, ('the case: the column scrolled to its last notice', facts)
+    assert end['box']['bottom'] <= last['stack']['bottom'] + 0.5, ('the last notice fits after scrolling', facts)
+    assert last['stack']['bottom'] <= last['composer_top'] + 0.5, ('still above the composer', facts)
+    assert retry['hit'] and close['hit'], ('its Retry and × take their presses', facts)
+    assert facts['retried']['acted'] == 1 and facts['retried']['notices'] == count - 1, ('Retry ran once; its notice left', facts)
+    assert facts['closed']['acted'] == 1 and facts['closed']['notices'] == count - 2, ('the first × closed its notice alone', facts)
+    if not touch:
+        assert all(abs(notice['box']['width'] - 420) < 0.5 for notice in shown['notices']), ('its own 420 px', facts)
+    if width < 720:
+        no_room, again = facts['no_room'], facts['room_again']
+        reach = shown['notices'][0]['parts'][1]['box']['bottom'] - shown['stack']['top']  # the first notice's close
+        assert no_room['composer_top'] < shown['stack']['top'] + reach, ('the case: no room for a close above it', facts)
+        assert no_room['waits'] and no_room['notices'] == 6, ('the column waits, its notices kept', facts)
+        assert all(control['reached'] for control in no_room['reach']), ('the field and Send take their presses', facts)
+        assert not again['waits'] and again['column']['notices'] == 6, ('the keyboard down: every notice shows again', facts)
+        assert again['stack']['bottom'] <= again['composer_top'] + 0.5, ('above the composer', facts)
+
+
+# Main's saved conversation on a desk: thirty replies, each wrapping across the feed's measure with its words in another
+# order (so their starts fall all along a line), each with its saved address, so a selection in it offers Reply to quote.
+TIDE = ('harbour lantern swung above quay while gulls circled nets ropes ferries tide tables weather notes mooring lists '
+        'filled ledger page after page until evening watch began quietly').split()
+
+
+def _addressed(data):
+    """Each saved reply with its address in Main, as saved rows carry it (Reply to quote needs one)."""
+    for n, row in enumerate(data['messages']):
+        row['row_address'] = f"row:1@{row['ts']}#{n:012x}"
+    return data
+
+
+QUOTED = _addressed(history([f'Saved reply {i}. ' + ' '.join(TIDE[i % len(TIDE):] + TIDE[:i % len(TIDE)]) + '.'
+                             for i in range(30)]))
+# The words of Main's saved replies that a press reaches at their middle (above the composer, outside the page's
+# column), each with its box: where the mouse selects one.
+WORDS = """() => { const column = document.getElementById('toast-stack').getBoundingClientRect();
+    const end = document.querySelector('#page-chat #chat-input-area').getBoundingClientRect().top - 24, out = [];
+    for (const body of document.querySelectorAll('#chat-messages .chat-bubble[data-row-address^="row:"] .message[data-reply-body]')) {
+        const walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+            for (const m of node.data.matchAll(/\\b[a-z]{4,}\\b/g)) {
+                const range = document.createRange(); range.setStart(node, m.index); range.setEnd(node, m.index + m[0].length);
+                const rects = range.getClientRects(); if (rects.length !== 1) continue;
+                const r = rects[0], x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+                if (r.top < 0 || r.bottom > end || (x > column.left && x < column.right && y > column.top && y < column.bottom)) continue;
+                const at = document.elementFromPoint(x, y);
+                if (at && body.contains(at)) out.push({ word: m[0], left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+            } } }
+    return out; }"""
+# The point toast.js tests to know Main's composer is shown (composersAcross: the middle of where the page's column and
+# the composer cross, at the composer's middle height) and the first thing there outside the column ('quote' for a
+# selection's Reply to quote), with the selection, its first box and the button's box.
+AIM = """() => { const stack = document.getElementById('toast-stack'), at = stack.getBoundingClientRect();
+    const box = document.querySelector('#page-chat .chat-input-wrap').getBoundingClientRect();
+    const x = (Math.max(box.left, at.left) + Math.min(box.right, at.right)) / 2, y = box.top + box.height / 2;
+    const over = document.elementsFromPoint(x, y).find((node) => !stack.contains(node) && !node.closest('.ui-popup'));
+    const button = document.querySelector('.chat-reply-selection-action'), selection = getSelection();
+    const word = selection.rangeCount ? selection.getRangeAt(0).getClientRects()[0] : null;
+    return { x, y, over: !over ? null : over.closest('.chat-reply-selection-action') ? 'quote' : over.id || String(over.className),
+        selected: selection.toString().trim(), word: word ? word.toJSON() : null, button: button ? button.getBoundingClientRect().toJSON() : null }; }"""
+# Five frames in a row without the selection's first box or its Reply to quote moving: a wheel's scroll has ended.
+SETTLED = """() => new Promise((done) => { let last = null, same = 0;
+    const read = () => { const s = getSelection(), b = document.querySelector('.chat-reply-selection-action');
+        const r = s.rangeCount ? s.getRangeAt(0).getClientRects()[0] : null;
+        return JSON.stringify([r && r.top, b && b.getBoundingClientRect().top]); };
+    const tick = () => { const now = read(); same = now === last ? same + 1 : 0; last = now;
+        if (same >= 5) done(); else requestAnimationFrame(tick); };
+    requestAnimationFrame(tick); })"""
+# Whether the selection's first box has left `top`: the wheel's scroll has begun.
+MOVED = """(top) => { const s = getSelection(), r = s.rangeCount ? s.getRangeAt(0).getClientRects()[0] : null;
+    return Boolean(r) && Math.abs(r.top - top) > 0.5; }"""
+
+
+def _select_word(page, word):
+    """The mouse pressed at a word's start and released at its end: the engine's own selection of that word."""
+    y = (word['top'] + word['bottom']) / 2
+    page.mouse.move(word['left'] + 0.5, y)
+    page.mouse.down()
+    page.mouse.move(word['right'] - 0.5, y, steps=8)
+    page.mouse.up()
+    page.wait_for_function('(w) => getSelection().toString().trim() === w', arg=word['word'])
+    page.evaluate(SETTLED)
+
+
+def test_a_selections_reply_to_quote_over_the_composer_leaves_the_column_ending_above_it(toast_ui, tmp_path):
+    """A desk conversation of saved replies (each offers Reply to quote). A word selected with the mouse, then the
+    feed wheeled back until the selection's Reply to quote (a floating command over the feed: DESIGN §10, it leaves other
+    available controls reachable) stands where toast.js tests whether the page's column crosses Main's composer. Seven
+    more notices then end their column above the composer, the field and Send taking their presses. Before, that button
+    read as something covering the composer: the column ran on over it and Send (review M1; toast.js composersAcross)."""
+    page = _room(toast_ui, 1280, 640, saved=QUOTED)
+    name = f'toast-quote-over-composer-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        page.locator('#chat-messages [data-history-id="chat:29"]').wait_for()
+        _notice(page, f'{LONG_NOTICE} (1 of 8)', action='Retry')
+        rest(page)  # past its arrival: the column's box
+        words = facts['words'] = page.evaluate(WORDS)
+        assert words, ('the case: saved replies a press reaches', facts)
+        _select_word(page, min(words, key=lambda word: word['left']))  # the button's size, read far from the point
+        aim = facts['first'] = page.evaluate(AIM)
+        assert aim['button'], ('the case: a selected word offers Reply to quote', facts)
+        width, height = aim['button']['width'], aim['button']['height']
+        # A word whose Reply to quote, standing at its start, spans the point across (6 px either side)...
+        target = facts['target'] = next((word for word in page.evaluate(WORDS)
+                                         if aim['x'] - width + 6 <= word['left'] <= aim['x'] - 6), None)
+        assert target, ('the case: a word whose Reply to quote spans the point across', facts)
+        _select_word(page, target)
+        # ...wheeled down under the composer until the button's middle meets the composer's middle (its top `height` + 4
+        # above the word: toast.js reads there).
+        goal = aim['y'] + 4 + height / 2
+        feed = page.locator('#chat-messages').bounding_box()
+        page.mouse.move(feed['x'] + 40, feed['y'] + 160)  # over the feed's rows, clear of the column and the composer
+        facts['wheels'] = []
+        for _ in range(3):
+            now = page.evaluate(AIM)
+            delta = now['word']['top'] - goal if now['word'] else 0
+            if now['over'] == 'quote' or abs(delta) < 1:
+                break
+            facts['wheels'].append(delta)
+            page.mouse.wheel(0, delta)  # back toward older replies: the word moves down by as much
+            page.wait_for_function(MOVED, arg=now['word']['top'])
+            page.evaluate(SETTLED)
+        facts['quote'] = page.evaluate(AIM)
+        assert facts['quote']['over'] == 'quote' and facts['quote']['selected'] == target['word'], (
+            'the case: the selection\'s Reply to quote stands at the point toast.js tests', facts)
+        for i in range(1, 8):
+            _notice(page, f'{LONG_NOTICE} ({i + 1} of 8)', action='Retry')
+        rest(page)  # past their arrival
+        facts['after'] = {**page.evaluate(PLACED), 'column': page.evaluate(COLUMN), 'composer_top': page.evaluate(COMPOSER_TOP),
+                          'reach': page.evaluate(COMPOSER_REACH), 'aim': page.evaluate(AIM)}
+        setup_browser.capture(page, name)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    after = facts['after']
+    assert after['aim']['over'] == 'quote' and after['column']['notices'] == 8, ('the case held as they came', facts)
+    assert after['stack']['bottom'] <= after['composer_top'] + 0.5, ('the column ends above the composer', facts)
+    assert all(control['reached'] for control in after['reach']), ('the field and Send take their presses', facts)
+
+
+# Main's saved conversation, long enough on a phone to read back through: forty-four replies of a few lines each.
+SAVED = history([f'Saved reply {i}. A saved conversation line that wraps across the narrow phone column, twice over.'
+                 for i in range(44)])
+FEED_BACK = 'f => { f.scrollTop = Math.max(0, f.scrollHeight - f.clientHeight - 440); }'  # 440 px back from the latest
+FEED_END = 'f => { f.scrollTop = f.scrollHeight; }'
+DOWN_SHOWN = '#page-chat .chat-scroll-bottom-btn.visible'
+# Every frame from the next one until they are read (DOWN_FRAMES_READ): whether Main's ↓ is shown and at what opacity,
+# whether a press at its centre reaches it, and how far above its top the page's column ends.
+DOWN_FRAMES = """() => { const down = document.querySelector('#page-chat .chat-scroll-bottom-btn');
+    const stack = document.getElementById('toast-stack'), frames = window.__downFrames = [];
+    const count = () => {
+        if (window.__downFrames !== frames || frames.length >= 600) return;
+        const r = down.getBoundingClientRect();
+        const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        // rAF can see the new viewport before ResizeObserver delivers its layout. For an already visible button,
+        // distinguish that pre-delivery measurement from a frame that had the new composer geometry reported.
+        const reported = window.__downComposerResize;
+        const area = down.closest('#chat-input-area');
+        const composerReported = reported?.viewport === innerWidth
+            && Math.abs(area.offsetWidth - reported.box.inlineSize) <= 0.5
+            && Math.abs(area.offsetHeight - reported.box.blockSize) <= 0.5;
+        frames.push({ shown: down.classList.contains('visible'), opacity: getComputedStyle(down).opacity,
+            reached: Boolean(at) && down.contains(at), gap: r.top - stack.getBoundingClientRect().bottom,
+            viewport: innerWidth, composerReported });
+        requestAnimationFrame(count);
+    };
+    requestAnimationFrame(count); }"""
+DOWN_FRAMES_READ = '() => { const frames = window.__downFrames; window.__downFrames = null; return frames; }'
+# How toast.js answers ↓ shown or hidden (`downMoved`, its class watch, known by its name): how often it answered, the
+# boxes it read and the points it tested meanwhile, and the points toast.js tested from anywhere (its placements), each
+# counted since the last read of them (DOWN_READ).
+DOWN_READS = """(() => { const Native = window.MutationObserver;
+    const seen = window.__downReads = { calls: 0, reads: 0, hits: 0 };
+    let inside = 0;
+    if (Native) window.MutationObserver = class extends Native {
+        constructor(deliver) {
+            super(deliver.name !== 'downMoved' ? deliver : function (...args) {
+                seen.calls += 1;
+                inside += 1;
+                try { return deliver.apply(this, args); } finally { inside -= 1; }
+            });
+        }
+    };
+    const count = (proto, name, placing) => { const native = proto[name];
+        proto[name] = function (...args) {
+            if (inside) seen.reads += 1;
+            if (placing && String(new Error().stack).includes('/toast.js')) seen.hits += 1;
+            return native.apply(this, args);
+        }; };
+    count(Element.prototype, 'getBoundingClientRect', false);
+    count(Document.prototype, 'elementFromPoint', false);
+    count(Document.prototype, 'elementsFromPoint', true); })()"""
+DOWN_READ = """() => { const seen = { ...window.__downReads };
+    Object.assign(window.__downReads, { calls: 0, reads: 0, hits: 0 }); return seen; }"""
+
+
+@pytest.mark.parametrize('reduce', [False, True], ids=['motion', 'reduced'])
+def test_down_shown_over_settled_notices_is_never_drawn_under_their_column(toast_ui, tmp_path, reduce):
+    """A phone conversation with a draft and eight settled notices, their column ending at the composer across where ↓
+    stands. Reading back shows ↓ by its class alone (at once under reduced motion): no box resizes and, without a
+    motion, none ends. Every frame it is shown, from the first, the column ends above it and a press at its centre
+    reaches it; back at the latest ↓ leaves and the column reaches its settled end again, on a second pass too. The
+    feed shows and hides ↓ as it scrolls, so toast.js answers that without reading a box or testing a point: where ↓
+    would end the column was measured when it was placed (#4796; toast.js `downMoved`, `placeStack`)."""
+    page = _room(toast_ui, 390, 844, DOWN_READS, saved=SAVED, touch=True)
+    if reduce:
+        page.emulate_media(reduced_motion='reduce')
+    name = f'toast-down-over-settled-notices-{toast_ui["engine"]}-{"reduced" if reduce else "motion"}'
+    feed = page.locator('#chat-messages')
+    facts = {'engine': toast_ui['engine'], 'reduce': reduce, 'passes': []}
+    try:
+        page.locator('#chat-messages [data-history-id="chat:43"]').wait_for()
+        page.locator('#chat-input').fill('A draft I still want to send.')
+        feed.evaluate(FEED_END)
+        page.wait_for_selector(DOWN_SHOWN, state='detached')
+        for i in range(8):
+            _notice(page, f'{LONG_NOTICE} ({i + 1} of 8)', action='Retry')
+        rest(page)  # the notices settled
+        facts['settled'] = {**page.evaluate(PLACED), 'down': page.evaluate(DOWN), 'column': page.evaluate(COLUMN),
+                            'composer_top': page.evaluate(COMPOSER_TOP)}
+        for _ in range(2):
+            page.evaluate(DOWN_READ)  # counted from this pass on
+            page.evaluate(DOWN_FRAMES)
+            feed.evaluate(FEED_BACK)
+            page.wait_for_selector(DOWN_SHOWN, state='attached')
+            rest(page)  # ↓ shown, at rest
+            back = {'down': page.evaluate(DOWN), 'waits': page.evaluate(WAITS), 'column': page.evaluate(COLUMN),
+                    'frames': page.evaluate(DOWN_FRAMES_READ)}
+            if not facts['passes']:
+                setup_browser.capture(page, name)
+            feed.evaluate(FEED_END)
+            page.wait_for_selector(DOWN_SHOWN, state='detached')
+            rest(page)
+            facts['passes'].append({'back': back, 'latest': {**page.evaluate(PLACED), 'waits': page.evaluate(WAITS)},
+                                    'reads': page.evaluate(DOWN_READ)})
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    settled = facts['settled']
+    down, stack = settled['down']['box'], settled['stack']
+    assert settled['column']['notices'] == 8 and settled['column']['region'] == 'region', (
+        'the case: a cut column of eight', facts)
+    assert not settled['down']['shown'] and stack['bottom'] <= settled['composer_top'] + 0.5, (
+        'the case: at the latest the column ends at the composer', facts)
+    assert stack['bottom'] > down['top'] + 0.5 and down['left'] < stack['right'] and stack['left'] < down['right'], (
+        'the case: where ↓ stands lies inside that column', facts)
+    for each in facts['passes']:
+        back, latest = each['back'], each['latest']
+        shown = [frame for frame in back['frames'] if frame['shown']]
+        assert shown and back['down']['shown'] and back['down']['reached'], (
+            'reading back shows ↓ and a press reaches it', facts)
+        assert all(frame['reached'] and frame['gap'] >= -0.5 for frame in shown), (
+            'every frame ↓ is shown the column ends above it and a press at its centre reaches it', facts)
+        assert not back['waits'] and back['column']['notices'] == 8, ('every notice still shows', facts)
+        assert not latest['waits'] and abs(latest['stack']['bottom'] - stack['bottom']) <= 0.5, (
+            'back at the latest the column reaches its settled end again', facts)
+        assert each['reads']['calls'] >= 2 and each['reads']['reads'] == 0, (
+            'shown and hidden as the feed scrolls, ↓ has toast.js read no box and test no point', facts)
+
+
+# The page's resize-loop errors, the delivered border box of Main's composer, and how often a native ResizeObserver
+# delivery shows Main's ↓. Deliveries are passed on unchanged.
+DOWN_IN_RESIZE = """(() => { const Native = window.ResizeObserver, errors = window.__pageErrors = [];
+    window.__downShownInResize = 0;
+    addEventListener('error', (event) => errors.push(String(event.message)));
+    const down = () => Boolean(document.querySelector('#page-chat .chat-scroll-bottom-btn')
+        ?.classList.contains('visible'));
+    if (Native) window.ResizeObserver = class extends Native {
+        constructor(deliver) {
+            super(function (entries, observer) {
+                const before = down();
+                try { deliver.call(this, entries, observer); }
+                finally {
+                    if (!before && down()) window.__downShownInResize += 1;
+                    const box = entries.find(({ target }) => target.id === 'chat-input-area')?.borderBoxSize?.[0];
+                    if (box) window.__downComposerResize = { viewport: innerWidth, box };
+                }
+            });
+        }
+    }; })()"""
+FEED_NEAR = 'f => { f.scrollTop = f.scrollHeight - f.clientHeight - 40; }'  # 40 px from the latest, not following it
+DOWN_FADED = "() => getComputedStyle(document.querySelector('#page-chat .chat-scroll-bottom-btn')).opacity === '0'"
+FEED_AT_LATEST = """() => { const f = document.getElementById('chat-messages');
+    return f.scrollHeight - f.clientHeight - f.scrollTop <= 2; }"""
+
+
+@pytest.mark.parametrize('initially_shown', [False, True], ids=['appears-on-resize', 'already-visible'])
+def test_down_shown_by_a_narrowing_window_is_reached_over_settled_notices_without_a_resize_loop(
+        toast_ui, tmp_path, initially_shown):
+    """Eight settled notices and a window narrowing from 390 to 320 px. Near the latest the rewrapped rows make ↓
+    appear in the feed's own resize delivery (chat_row_sleep.js; WebKit 26.5 trace, 13.12.2026). Further back, ↓ is
+    already shown and moves without a class change. In both cases the first frame with the new placement leaves ↓
+    reachable, nothing reports a resize loop, and a press brings the latest back without touching a notice."""
+    page = _room(toast_ui, 390, 844, DOWN_IN_RESIZE, saved=SAVED, touch=True)
+    feed = page.locator('#chat-messages')
+    name = f'toast-down-in-narrowing-window-{toast_ui["engine"]}{"-already-visible" if initially_shown else ""}'
+    facts = {'engine': toast_ui['engine'], 'initially_shown': initially_shown}
+    try:
+        page.locator('#chat-messages [data-history-id="chat:43"]').wait_for()
+        page.locator('#chat-input').fill('A draft I still want to send.')
+        feed.evaluate(FEED_END)
+        page.wait_for_selector(DOWN_SHOWN, state='detached')
+        for i in range(8):
+            _notice(page, f'{LONG_NOTICE} ({i + 1} of 8)', action='Retry')
+        feed.evaluate(FEED_BACK)  # past the reach of following: it ends
+        page.wait_for_selector(DOWN_SHOWN, state='attached')
+        rest(page)
+        if not initially_shown:
+            feed.evaluate(FEED_NEAR)  # a scroll of the page's own, which does not take following up again
+            page.wait_for_selector(DOWN_SHOWN, state='detached')
+            rest(page)
+            page.wait_for_function(DOWN_FADED)
+        facts['before'] = {'down': page.evaluate(DOWN), 'column': page.evaluate(COLUMN),
+                           'stack': page.evaluate(PLACED)['stack']}
+        page.evaluate(DOWN_FRAMES)
+        page.set_viewport_size({'width': 320, 'height': 844})
+        page.wait_for_selector(DOWN_SHOWN, state='attached')
+        rest(page)
+        facts['frames'] = page.evaluate(DOWN_FRAMES_READ)
+        facts['after'] = {'down': page.evaluate(DOWN), 'column': page.evaluate(COLUMN), 'waits': page.evaluate(WAITS),
+                          'shown_in_resize': page.evaluate('() => window.__downShownInResize')}
+        down = facts['after']['down']['box']
+        page.mouse.click(down['x'] + down['width'] / 2, down['y'] + down['height'] / 2)
+        page.wait_for_selector(DOWN_SHOWN, state='detached')
+        page.wait_for_function(FEED_AT_LATEST)
+        facts['pressed'] = {'acted': page.evaluate('() => window.__acted || 0'), 'column': page.evaluate(COLUMN)}
+        facts['errors'] = page.evaluate('() => window.__pageErrors')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    before, after = facts['before'], facts['after']
+    down, stack = before['down']['box'], before['stack']
+    assert before['column']['notices'] == 8 and before['column']['region'] == 'region', ('the case: cut, eight', facts)
+    if initially_shown:
+        assert before['down']['shown'] and before['down']['reached'] and stack['bottom'] <= down['top'] + 0.5, (
+            'the case: ↓ already shows and the column leaves it reachable', facts)
+    else:
+        assert not before['down']['shown'], ('the case: ↓ not shown 40 px from the latest', facts)
+        assert stack['bottom'] > down['top'] + 0.5 and down['left'] < stack['right'] and stack['left'] < down['right'], (
+            'the case: where ↓ stands lies inside that column', facts)
+    if toast_ui['engine'] == 'webkit':
+        assert after['down']['box']['top'] < down['top'] - 0.5, ('the case: narrowing raises ↓', facts)
+        if not initially_shown:
+            assert after['shown_in_resize'] >= 1, ('the case: a ResizeObserver delivery shows ↓, as traced', facts)
+    shown = [frame for frame in facts['frames'] if frame['shown']]
+    if initially_shown:
+        shown = [frame for frame in shown if frame['viewport'] == 320 and frame['composerReported']]
+    assert shown and after['down']['shown'] and after['down']['reached'], (
+        'the narrower window shows ↓ and a press reaches it', facts)
+    assert all(frame['reached'] and frame['gap'] >= -0.5 for frame in shown), (
+        'every frame ↓ is shown the column ends above it and a press at its centre reaches it', facts)
+    assert not after['waits'] and after['column']['notices'] == 8, ('every notice still shows', facts)
+    assert not [error for error in facts['errors'] if 'ResizeObserver loop' in error], ('no resize loop', facts)
+    assert facts['pressed']['acted'] == 0 and facts['pressed']['column']['notices'] == 8, (
+        'the press brought the latest back and ran no notice\'s action', facts)
 
 
 def test_an_arriving_notice_keeps_the_readers_place_in_a_lowered_column(toast_ui, tmp_path):
@@ -2871,10 +3881,219 @@ def test_page_notices_follow_an_open_search_that_moves_with_its_room(toast_ui, t
     assert facts['narrow_again']['stack']['top'] == pytest.approx(own['top'], abs=0.5), ('back at its corner', facts)
 
 
+# A docked page with a wide sidebar (Telegram's host simulated as host_telegram.js publishes it: its mode on the root and
+# asymmetric side insets), one long notice with its action or eight of them cut into a scrolling column read to its
+# end. `unbound` lifts the docked bound, so the same page shows the case it guards. Sides are the sidebar's end and the
+# column's start: physical right and left in a left-to-right interface, mirrored otherwise.
+BESIDE_SIDEBAR = """async ({ dir, host, count, unbound }) => {
+    const root = document.documentElement;
+    root.dir = dir;
+    for (const [side, px] of [['left', '12px'], ['right', '24px']]) {
+        if (host) root.style.setProperty(`--tg-safe-area-inset-${side}`, px);
+        else root.style.removeProperty(`--tg-safe-area-inset-${side}`);
+    }
+    if (host) root.dataset.telegramFullscreen = host; else delete root.dataset.telegramFullscreen;
+    let lift = document.getElementById('lift-docked-bound');
+    if (!lift) { lift = document.createElement('style'); lift.id = 'lift-docked-bound'; document.head.append(lift); }
+    lift.textContent = unbound ? 'html[data-layout="docked"] #toast-stack { max-inline-size: none; }' : '';
+    const stack = document.getElementById('toast-stack');
+    stack?.querySelectorAll('.toast').forEach((toast) => toast.dispose());
+    const { showToast } = await import('/static/modules/toast.js');
+    for (let i = 0; i < count; i += 1) {
+        showToast('A long notice that wraps its words inside the room. '.repeat(count > 1 ? 4 : 2), 'info',
+            { ttl: 0, haptic: false, action: { label: 'Retry', run() { window.__retried = (window.__retried || 0) + 1; } } });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const column = document.getElementById('toast-stack');
+    column.scrollTop = column.scrollHeight;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const box = (el) => el.getBoundingClientRect().toJSON();
+    const sidebar = box(document.getElementById('primary-sidebar')), border = box(column);
+    const rtl = dir === 'rtl';
+    const clear = (r) => (rtl ? sidebar.left - r.right : r.left - sidebar.right);
+    const notices = [...column.querySelectorAll('.toast:not(.is-hiding)')].map(box);
+    // A press on the sidebar just inside its end, level with the column's middle, reaches the sidebar.
+    const x = rtl ? sidebar.left + 2 : sidebar.right - 2, y = (border.top + border.bottom) / 2;
+    const at = document.elementFromPoint(x, y);
+    return { layout: root.dataset.layout, sidebar: sidebar.width, border, cut: column.hasAttribute('tabindex'),
+        scrolled: column.scrollTop, scrollbar: column.offsetWidth - column.clientWidth, column_clear: clear(border),
+        notices: notices.map((r) => ({ width: r.width, clear: clear(r) })),
+        sidebar_takes_press: Boolean(at?.closest('#primary-sidebar')) };
+}"""
+
+
+# The column read to its end, a finger's tap on the last notice's Retry, then on the × of the notice that is last after
+# it: what ran, what is left, and whether each control stood on the screen where it was tapped.
+TAPPED = """() => { const column = document.getElementById('toast-stack'); column.scrollTop = column.scrollHeight;
+    const notices = [...column.querySelectorAll('.toast:not(.is-hiding)')], last = notices[notices.length - 1];
+    // Each notice by its own name, so what a tap removed is known by node, not by count.
+    notices.forEach((toast) => { toast.dataset.probe ||= String((window.__probed = (window.__probed || 0) + 1)); });
+    return { count: notices.length, ids: notices.map((toast) => toast.dataset.probe), last: last?.dataset.probe,
+        retried: window.__retried || 0,
+        retry: last?.querySelector('.toast-action')?.getBoundingClientRect().toJSON(),
+        close: last?.querySelector('.toast-dismiss')?.getBoundingClientRect().toJSON(), screen: innerHeight }; }"""
+
+
+def _tap_middle(page, box):
+    page.touchscreen.tap(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.wait_for_timeout(400)  # past the notice's leaving
+
+
+def _assert_beside(fact):
+    """The bound column and its notices stand clear of the sidebar (a sub-pixel), on the sidebar's side in either
+    direction, and the sidebar's own edge takes its press; lifted, the same column crosses it and takes that press."""
+    bound, unbound = fact['bound'], fact['unbound']
+    assert unbound['column_clear'] < -0.5 and not unbound['sidebar_takes_press'], (
+        'the case: unbounded, the column crosses the sidebar', fact)
+    assert bound['column_clear'] >= -0.5, ('the column clears the sidebar', fact)
+    assert all(notice['clear'] >= -0.5 for notice in bound['notices']), ('every notice clears it', fact)
+    assert bound['sidebar_takes_press'], ("the sidebar's edge is its own", fact)
+
+
+@pytest.mark.parametrize('width,height,touch', [(820, 1180, True), (844, 390, True), (1230, 838, False)],
+                         ids=['tablet', 'landscape', 'wide'])
+def test_a_docked_page_notice_and_its_column_clear_the_sidebar(toast_ui, tmp_path, width, height, touch):
+    """Docked, the page's notice column is the room's (DESIGN "Notices"): with the sidebar dragged wide, neither a
+    notice nor the column's border box (its shadow room and, once cut, its scrollbar) reaches over the sidebar, in
+    either direction, on Telegram's expanded and fullscreen hosts; a press on the sidebar's edge stays the sidebar's.
+    A tablet and a phone held sideways are pressed by a finger: in the cut column Retry runs once and a × closes its
+    own notice. In a wide window, by a mouse, the notice keeps its own width."""
+    page = _room(toast_ui, width, height, touch=touch)
+    name = f'toast-beside-sidebar-{toast_ui["engine"]}-{width}x{height}'
+    facts = {'cases': []}
+    try:
+        page.evaluate(SIDEBAR, '500px')
+        for direction in ('ltr', 'rtl'):
+            for host in ('', 'expanded', 'active'):
+                for count in (1, 8):
+                    case = {'dir': direction, 'host': host, 'count': count}
+                    facts['cases'].append({**case, 'bound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': False}),
+                                           'unbound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': True})})
+        page.evaluate(BESIDE_SIDEBAR, {'dir': 'ltr', 'host': '', 'count': 8, 'unbound': False})
+        setup_browser.capture(page, name)
+        if touch:
+            facts['before'] = page.evaluate(TAPPED)
+            _tap_middle(page, facts['before']['retry'])
+            facts['retried'] = page.evaluate(TAPPED)
+            _tap_middle(page, facts['retried']['close'])
+            facts['closed'] = page.evaluate(TAPPED)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    for fact in facts['cases']:
+        bound, unbound = fact['bound'], fact['unbound']
+        assert bound['layout'] == 'docked', fact
+        if fact['count'] > 1:
+            assert bound['cut'] and bound['scrolled'] > 0, ('the case: a cut column read to its end', fact)
+        if width == 1230:
+            assert bound['notices'] == unbound['notices'] and bound['border'] == unbound['border'], ('as before', fact)
+            assert all(abs(notice['width'] - 420) < 0.5 for notice in bound['notices']), ('its own width', fact)
+            continue
+        _assert_beside(fact)
+    if touch:
+        before, retried, closed = facts['before'], facts['retried'], facts['closed']
+        assert before['count'] == 8 and before['retry']['bottom'] <= before['screen'], ('the case: Retry on screen', facts)
+        gone = lambda earlier, later: [each for each in earlier['ids'] if each != earlier['last']] == later['ids']  # noqa: E731
+        assert retried['retried'] == 1 and gone(before, retried), ('a tap on Retry runs it once and its own notice goes', facts)
+        assert closed['retried'] == 1 and gone(retried, closed), ('a tap on another × closes that notice alone', facts)
+
+
+def test_a_docked_column_clears_the_sidebar_at_another_interface_size(toast_ui, tmp_path):
+    """At an Interface size other than 100 % (the product's own viewport scale, as a phone or tablet applies it) the
+    page is laid out wider than the box a fixed element spans, and a WebKit column keeps a real scrollbar: the bound is
+    a share of that box, so the cut column still stands clear of the sidebar and its edge takes the sidebar's press."""
+    mobile = {**toast_ui, 'new_page': lambda **options: toast_ui['new_page'](**options, is_mobile=True)}
+    page = _room(mobile, 900, 750, touch=True)
+    name = f'toast-beside-sidebar-scaled-{toast_ui["engine"]}'
+    facts = {}
+    try:
+        facts['scale'] = page.evaluate('v => window.ouroViewportScale.set(v)', 110)
+        page.wait_for_function('() => window.ouroViewportScale.percent === 110')
+        page.evaluate(FRAMES)
+        page.evaluate(SIDEBAR, '560px')
+        case = {'dir': 'ltr', 'host': '', 'count': 8}
+        facts['case'] = {**case, 'bound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': False}),
+                         'unbound': page.evaluate(BESIDE_SIDEBAR, {**case, 'unbound': True})}
+        facts['layout'] = page.evaluate('() => ({ inner: innerWidth, fixed: visualViewport.width })')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+    assert facts['scale'] == 'active' and facts['case']['bound']['layout'] == 'docked', facts
+    assert facts['case']['bound']['cut'], ('the case: a cut column', facts)
+    _assert_beside(facts['case'])
+
+
+SETUP_NOTICE = """async () => { const { showToast } = await import('/onboarding/static/modules/toast.js');
+    showToast('Imported 42 new and replaced 18 translations from your pack into this installation.', 'info',
+        { ttl: 0, haptic: false });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const toast = document.querySelector('#toast-stack .toast');
+    return { layout: document.documentElement.dataset.layout, sidebar: Boolean(document.getElementById('primary-sidebar')),
+        width: toast?.getBoundingClientRect().width }; }"""
+
+
+@pytest.mark.parametrize('width', [720, 768])
+def test_a_docked_page_without_a_sidebar_keeps_its_notices_width(toast_ui, width):
+    """First-run setup has no sidebar, though from 720 px its layout is docked: its notices keep their own 420 px; the
+    docked bound is the sidebar's (DESIGN "Notices")."""
+    page = toast_ui['new_page'](viewport={'width': width, 'height': 900})
+    try:
+        page.goto(toast_ui['url'] + '/onboarding')
+        page.wait_for_function("() => document.documentElement.dataset.layout === 'docked'")
+        facts = page.evaluate(SETUP_NOTICE)
+    finally:
+        page.close()
+    assert facts['layout'] == 'docked' and not facts['sidebar'], ('the case: a docked page with no sidebar', facts)
+    assert facts['width'] == pytest.approx(420, abs=0.5), ('its own width', facts)
+
+
+def test_a_dragged_sidebar_leaves_the_docked_notice_beside_it(toast_ui, tmp_path):
+    """The sidebar's handle dragged wider and back: once the drag ends the notice and its column stand beside the
+    sidebar, and back narrow the notice takes its own width again. While the drag runs the column follows the width the
+    drag ends on (panel_widths.js writes it then), which the evidence records."""
+    page = _room(toast_ui, 820, 1180)
+    name = f'toast-sidebar-drag-{toast_ui["engine"]}'
+    facts = {}
+    case = {'dir': 'ltr', 'host': '', 'count': 1, 'unbound': False}
+    try:
+        page.evaluate(SIDEBAR, '280px')
+        facts['narrow'] = page.evaluate(BESIDE_SIDEBAR, case)
+        handle = page.locator('#primary-sidebar .resize-handle').bounding_box()
+        x, y = handle['x'] + handle['width'] / 2, handle['y'] + handle['height'] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x + 100, y, steps=5)
+        page.mouse.move(x + 200, y, steps=5)
+        page.evaluate(FRAMES)
+        facts['during'] = page.evaluate(BESIDE_SIDEBAR, case)
+        page.mouse.up()
+        page.evaluate(FRAMES)
+        facts['wide'] = page.evaluate(BESIDE_SIDEBAR, case)
+        handle = page.locator('#primary-sidebar .resize-handle').bounding_box()
+        page.mouse.move(handle['x'] + handle['width'] / 2, y)
+        page.mouse.down()
+        page.mouse.move(x, y, steps=10)
+        page.mouse.up()
+        page.evaluate(FRAMES)
+        facts['back'] = page.evaluate(BESIDE_SIDEBAR, case)
+    finally:
+        save_evidence(tmp_path, name, facts)
+        print(json.dumps(facts))
+        page.close()
+    assert facts['wide']['sidebar'] > facts['narrow']['sidebar'] + 150, ('the case: the drag widened the sidebar', facts)
+    wide = facts['wide']
+    assert wide['column_clear'] >= -0.5 and all(notice['clear'] >= -0.5 for notice in wide['notices']), (
+        'the column and its notice clear the sidebar', facts)
+    assert wide['sidebar_takes_press'], ("the sidebar's edge is its own", facts)
+    assert facts['wide']['notices'][0]['width'] < 420, ('the case: the notice narrowed beside it', facts)
+    assert abs(facts['back']['sidebar'] - facts['narrow']['sidebar']) < 4, ('the case: dragged back narrow', facts)
+    assert abs(facts['back']['notices'][0]['width'] - 420) < 0.5 and facts['back']['column_clear'] >= -0.5, facts
+
+
 def test_a_search_covered_by_a_project_holds_no_notice(toast_ui, tmp_path):
     """Main's open search holds the stack below it only while it is what is seen there: a Project laid over Main beside
     it covers the search, and the notice stands at its own corner until the Project closes (toast.js)."""
-    page = _room(toast_ui, 1920, 900)
+    page = _room(toast_ui, 1920, 900, saved=history([]))
     name = f'toast-search-covered-{toast_ui["engine"]}'
     facts = {}
     try:
@@ -2926,7 +4145,7 @@ def test_a_notice_that_came_behind_the_drawer_stands_below_the_search_after_back
     """A notice that arrives while the phone's drawer (or any modal layer) makes the room inert stands at its corner;
     once Back returns the room, it stands below the room's open search, whose close it never covers (toast.js re-reads
     a layer's inert, the one sign of the room's return where nothing slides)."""
-    page = _room(toast_ui, 390, 844)
+    page = _room(toast_ui, 390, 844, saved=history([]))
     name = f'toast-after-drawer-{layer}-{toast_ui["engine"]}'
     facts = {}
     try:

@@ -62,6 +62,7 @@ from devtools.benchmarks.common.model_slots import (
     single_model_subagents_setting,
 )
 from ouroboros.context_mode_compat import normalize_context_mode_compat
+from ouroboros.provider_models import CONNECTIONS_KEY
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 HERE = pathlib.Path(__file__).resolve().parent
@@ -117,11 +118,11 @@ def render_run_settings(base_path: pathlib.Path, run_dir: pathlib.Path, *, solve
                         evolution: bool, total_budget: float | None) -> dict:
     """Render the per-run settings template into ``<run>/_run_settings.json``.
 
-    The on-disk copy has every secret-shaped value blanked (house rule: live keys
-    enter only through the child environment, never through committed/persisted
-    files). The rendered dict is the run's DECLARED Ouroboros configuration; see
-    the manifest ``fidelity`` block for which keys the pinned external adapter
-    actually enforces.
+    The on-disk copy blanks every secret-shaped value and the added keys' rows, whose
+    fields carry their keys (house rule: live keys enter only through the child
+    environment, never through committed/persisted files). The rendered dict is the
+    run's DECLARED Ouroboros configuration; see the manifest ``fidelity`` block for
+    which keys the pinned external adapter actually enforces.
     """
     settings = json.loads(pathlib.Path(base_path).expanduser().read_text(encoding="utf-8"))
     if ("OUROBOROS_CONTEXT_MODE" in settings
@@ -148,7 +149,8 @@ def render_run_settings(base_path: pathlib.Path, run_dir: pathlib.Path, *, solve
     if total_budget is not None:
         settings["TOTAL_BUDGET"] = float(total_budget)
     for key in list(settings):
-        if any(token in key.upper() for token in ("API_KEY", "TOKEN", "PASSWORD", "SECRET", "CREDENTIALS")):
+        if key == CONNECTIONS_KEY or any(
+                token in key.upper() for token in ("API_KEY", "TOKEN", "PASSWORD", "SECRET", "CREDENTIALS")):
             settings[key] = ""
     write_json(run_dir / "_run_settings.json", settings)
     return settings

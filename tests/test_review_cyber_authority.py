@@ -120,6 +120,8 @@ def test_failed_review_returns_before_git_and_cyber_continues_explicitly(candida
     monkeypatch.setattr(git, "_run_parallel_review",
                         lambda *a, **k: (not_performed, result, "coupling_not_performed", []))
     git._reset_commit_review_state(candidate)
+    index_before = [git.run_cmd(["git", *args], cwd=candidate.repo_dir)
+                    for args in (("rev-parse", "HEAD"), ("ls-files", "-s"), ("write-tree",))]
     outcome = git_review_cycle._run_reviewed_stage_cycle(
         candidate, "candidate", 0, paths=["change.py"], require_release_tag=False,
     )
@@ -128,7 +130,9 @@ def test_failed_review_returns_before_git_and_cyber_continues_explicitly(candida
     assert "Review outcome returned before commit" in outcome["message"]
     reference = _json.loads(outcome["message"].split("\n", 1)[1])["review_reference"]
     assert reference == outcome["review_reference"] and reference["surface"] == "commit"
-    assert "value = 2" not in git.run_cmd(["git", "diff", "--cached"], cwd=candidate.repo_dir), "nothing stays staged"
+    assert [git.run_cmd(["git", *args], cwd=candidate.repo_dir)
+            for args in (("rev-parse", "HEAD"), ("ls-files", "-s"), ("write-tree",))] == index_before, \
+        "#4987: the handback leaves HEAD and the author's own index exactly as they were"
     monkeypatch.setattr(git, "_run_parallel_review", lambda *a, **k: pytest.fail("continuation buys no reviewer"))
     git._reset_commit_review_state(candidate)
     assert commit_gate.prepare_author_commit_request(candidate, reference, {

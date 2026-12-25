@@ -24,13 +24,15 @@ from ouroboros.tools import chronicle
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, page_covers
 from ouroboros.tools.registry import ToolContext
 from tests import _memory_inventory_shared as shared
+from tests._chronicle_pages import read_everything
 
 LIGHT = {"kind": "helper", "writer": "fallback_page", "route": {"model": "configured-light"},
          "attribution": "helper draft, not lived"}
 
 
 def ctx_for(root: pathlib.Path, task_id: str = "root0001") -> ToolContext:
-    return ToolContext(repo_dir=root, drive_root=root, task_id=task_id, current_chat_id=1)
+    # The read floor is not these tests' subject: their integrating mind read what it writes over.
+    return read_everything(ToolContext(repo_dir=root, drive_root=root, task_id=task_id, current_chat_id=1))
 
 
 def ts(n: int) -> str:

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Keyless context PR gate; the same file list and retry policy run locally and in CI.
 
-``context-gate.yml`` selects request/tool/prompt/book changes and their test owners.
+``context-gate.yml`` selects request/tool/prompt/book changes and their test owners; a job of its own runs
+``nano_reference_capacity.py``, the Nano capacity lane on pinned public tokenizers (its docstring).
 No model calls or provider secrets are needed. TESTS accepts modules and node IDs:
 provider refusals, serving windows, authority histories, whole-input and recovery
 contracts, helper/reviewer budgets, first contact, and inventory source checks.
 The CLI acquires ``safe_test`` before importing pytest; ``ci_retry`` owns retries and
-outcome evidence. CI uses ``--workers 2`` (xdist loadgroup) inside its 12-minute job;
+outcome evidence. CI uses ``--workers 2`` (xdist loadgroup) for the context job;
 local callers may select 0–6 workers and a fresh ``--evidence-dir`` outside Git.
 """
 from __future__ import annotations
@@ -22,6 +23,8 @@ from pathlib import Path
 TESTS = (
     "tests/test_llm_extraction.py",
     "tests/test_nano_local_exact.py",
+    "tests/test_nano_reference_capacity.py",
+    "tests/test_context_local_density.py",
     "tests/test_local_context_evidence.py",
     "tests/test_llm_provider_golden.py",
     "tests/test_size_refusal.py",
@@ -30,6 +33,9 @@ TESTS = (
     "tests/test_window_authority.py",
     "tests/test_context_window.py",
     "tests/test_window_projection.py",
+    "tests/test_max_return.py::test_my_ask_decides_the_next_request_and_without_it_the_low_and_its_room_stay",
+    "tests/test_max_return.py::test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view",
+    "tests/test_stream_timeout_recovery.py::test_a_max_repeat_after_an_ordinary_pause_goes_only_unchanged_to_its_recipient",
     "tests/test_required_development_book.py",
     "tests/test_context_economy_window.py::test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engine_refusal",
     "tests/test_context_economy_window.py::test_an_account_reprepare_that_selects_nano_narrows_the_shown_low_view_and_keeps_its_provenance",
@@ -49,7 +55,9 @@ TESTS = (
     "tests/test_gemini_live_window_refusal.py",
     "tests/test_live_window_observations.py",
     "tests/test_context_start_bound.py",
+    "tests/test_context_start_advice.py",
     "tests/test_context_minimum_view_unfit.py",
+    "tests/test_context_retry_facts.py",
     "tests/test_context_view_tool.py",
     "tests/test_live_works_line_form.py",
     "tests/test_installed_skills_manifest_syntax.py",
@@ -99,7 +107,11 @@ def main(argv=None) -> int:
                         help="xdist workers (0 runs serially, at most 6)")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
-    evidence = (args.evidence_dir or Path(tempfile.mkdtemp(prefix="ouroboros-context-gate-"))).resolve()
+    # Unselected, the report goes beside its safe_test owner's evidence, outside the scratch it releases, so the
+    # printed path still reads after the run; without that owner, a fresh temp directory as before.
+    owner = os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT") or None
+    evidence = (args.evidence_dir or Path(tempfile.mkdtemp(prefix="context-gate-" if owner else "ouroboros-context-gate-",
+                                                          dir=owner))).resolve()
     print(f"Context gate evidence: {evidence}", flush=True)
     return subprocess.call(command(root, evidence, args.workers), cwd=root)
 

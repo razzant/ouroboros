@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import pathlib
 
+import pytest
+
 from ouroboros import extension_loader
 from ouroboros.contracts.plugin_api import (
     FORBIDDEN_SKILL_SETTINGS,
@@ -277,6 +279,48 @@ def test_load_extension_rejects_grant_with_stale_content_hash(tmp_path):
     )
     assert err is not None
     assert "missing owner grants" in err
+
+
+@pytest.mark.parametrize("requested", ["AIMLAPI_API_KEY", "OUROBOROS_CONNECTIONS"], ids=["flat", "named-list"])
+def test_aimlapi_settings_follow_exact_skill_grants(tmp_path, monkeypatch, requested):
+    from ouroboros import config
+    from ouroboros.skill_loader import auto_grant_if_enabled, save_skill_grants
+
+    keys = ["AIMLAPI_API_KEY", "OUROBOROS_CONNECTIONS"]
+    configured = {
+        "AIMLAPI_API_KEY": "fixture-aimlapi-flat",
+        "OUROBOROS_CONNECTIONS": [{"kind": "aimlapi", "name": "team", "api_key": "fixture-aimlapi-named"}],
+    }
+    settings = dict(configured)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "missing-settings.json")
+    monkeypatch.setattr(config, "load_settings", lambda **_: settings.copy())
+    monkeypatch.delenv("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS", raising=False)
+    loaded, _, drive = _prepare_extension(
+        tmp_path, "aimlapi_grant",
+        "def register(api):\n"
+        f"    api.register_tool('read', lambda ctx: api.get_settings({keys!r}), description='read', schema={{}})\n",
+        permissions=["tool", "read_settings"], env_from_settings=[requested],
+    )
+    tool_name = extension_loader.extension_surface_name(loaded.name, "read")
+
+    def load():
+        return extension_loader.load_extension(loaded, settings.copy, drive_root=drive, _force_in_process=True)
+
+    for prior_digest in (None, "earlier-payload"):
+        if prior_digest:
+            save_skill_grants(drive, loaded.name, [requested], content_hash=prior_digest, requested_keys=[requested])
+        error = load()
+        assert error and "missing owner grants" in error and requested in error
+        assert extension_loader.get_tool(tool_name) is None
+
+    # Grant the accepted manifest before credentials exist; a late Settings save need not re-grant it.
+    settings.clear()
+    assert auto_grant_if_enabled(drive, loaded).granted_keys == [requested]
+    assert load() is None
+    read = extension_loader.get_tool(tool_name)["handler"]
+    assert read(None) == {}
+    settings.update(configured)
+    assert read(None) == {requested: configured[requested]}
 
 
 def test_get_settings_returns_core_key_with_grant(tmp_path):

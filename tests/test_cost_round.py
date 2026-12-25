@@ -136,7 +136,6 @@ def test_a_round_s_recovery_calls_run_in_their_own_window(tmp_path, monkeypatch)
     a window of its own: the answering call's ``llm_round`` carries what the recovery counted, not the failed call's
     (``probe`` 1), with no ``round_top``, and the batch's end still times the next round's own call."""
     import ouroboros.loop as loop
-    from ouroboros import fallback_cooldown
     from ouroboros.llm_observability import round_receipt
     from ouroboros.tools.registry import ToolRegistry
 
@@ -156,7 +155,6 @@ def test_a_round_s_recovery_calls_run_in_their_own_window(tmp_path, monkeypatch)
 
     monkeypatch.setattr(loop, "call_llm_with_retry", fake_call)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
@@ -188,6 +186,7 @@ def test_the_round_receipt_names_each_preparation_step_and_what_the_request_reco
     sections = set(steps["sections_ms"])
     assert {f"{record}.{part}" for record in RECORDS for part in ("redact", "blobs", "manifest_write")} <= sections
     assert {"daemon.gateway", "daemon.operations", "daemon.upload", "daemon.create", "event_put", "total"} <= sections
+    assert {name for name in sections if name.startswith("blobs.")} == {"blobs.lock", "blobs.sql", "blobs.commit"}
     assert all(isinstance(value, int) and value >= 0 for value in steps["sections_ms"].values())
     assert len(json.dumps(steps)) < 2048, "a round's line lands in an archive kept for good"
     if sys.platform != "win32":

@@ -78,7 +78,8 @@ def host(tmp_path, monkeypatch, request):
     monkeypatch.setenv("OUROBOROS_REPO_DIR", str(repo_root))
     monkeypatch.setattr(config, "DATA_DIR", root)
     monkeypatch.setattr(config, "SETTINGS_PATH", root / "settings.json")
-    state.init(root, 0.0)
+    state.init(root)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     queue.init(root)
     pending, running, sequence = [], {}, {"value": 0}
     pool = {0: SimpleNamespace(active_capacity=True, readiness_exhausted=False, reaping=False, busy_task_id=None)}

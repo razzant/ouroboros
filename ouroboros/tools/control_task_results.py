@@ -18,6 +18,7 @@ from ouroboros.child_result_handoff import whole_child_id
 from ouroboros.model_sleep import HOLD_NOTE, IN_SLOT_HOLD_NOTE, hold_notice, in_slot_wait, unshown_holds
 from ouroboros.outcomes import normalize_outcome_axes, verification_ledger_view
 from ouroboros.runtime_limits import IDLE_LEASE_MAX_SEC, NESTED_SETTLEMENT_MARGIN_SEC
+from ouroboros.start_lease import COLD_WAKE_WORDS
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -31,7 +32,9 @@ from ouroboros.task_status import (
 )
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import json_dumps_utf8, truncate_review_artifact
-from ouroboros.work_stop import stop_for_reader, task_current_stop
+from ouroboros.task_carrier import reader_dispatch
+from ouroboros.project_admission import holds_for_reader
+from ouroboros.work_stop import task_current_stop
 from ouroboros.cost_projection import current_cost, current_costs
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read, publish_no_effect
 
@@ -81,21 +84,21 @@ def _handoff_disclosures(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _subtask_outcome_summary(data: Dict[str, Any], receipts: list | None = None, reader: str = "",
-                             task_id: str = "") -> str:
+                             task_id: str = "", *, dispatch: dict | None = None) -> str:
     from ouroboros.delegate_output import project_task_output_readers
     from ouroboros.owner_continue import offer_view
 
     offer = offer_view(data, task_id) if task_id else None  # the short views' offer, from the whole row
     data = project_task_output_readers(data)
-    summary: Dict[str, Any] = {
-        "outcome_axes": normalize_outcome_axes(data),
-        # an adopted answer's custody beside its failed axes: delivered, owed, given up or unreadable
-        **({"finalization_recovery": dict(data["finalization_recovery"])} if isinstance(data.get("finalization_recovery"), dict) else {}),
-    }
+    summary: Dict[str, Any] = {"outcome_axes": normalize_outcome_axes(data)}
+    if isinstance(recovery := data.get("finalization_recovery"), dict):
+        from ouroboros.project_dialogue import outcome_phase
+
+        # Preserve historical axes; the same current ending as the card travels beside them.
+        summary.update(finalization_recovery=dict(recovery), outcome_phase=outcome_phase(data, {}))
     if isinstance(data.get("execution_observation"), dict):
         summary["execution_observation"] = dict(data["execution_observation"])
-    if stop := stop_for_reader(data.get("current_stop") or {}, data, reader):
-        summary["current_stop"] = stop  # what holds it now, beside the historical axes
+    summary.update(holds_for_reader(data, reader, reader_dispatch=dispatch))
     if offer is not None:  # a root's Continue, read afresh like current_stop; a child names none
         summary["continuation_offer"] = offer
     if isinstance(data.get("swarm_receipt"), dict):
@@ -252,7 +255,7 @@ def get_task_result_entry() -> ToolEntry:
             "known_result_sha256": {"type": "string", "description": "Conditional child_result_sha256 identity in every view; summary/evidence still refresh dynamic facts."},
             "view": {"type": "string", "enum": ["answer", "summary", "evidence", "full"], "description": "Omitted/full preserves the legacy response exactly. Short views retain answer identity, terminal origin, outcome, host notice, and capability facts; summary adds current cost/custody/retry; evidence adds only authorized current-projection recipes."},
             "include_authority": {"type": "boolean", "default": False, "description": "Return the exact selected result with its task_contract, origin fields, artifact references and current plan_review_state; authority_fields=[] lists this record's exact field names."},
-            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Explicit exact top-level keys of the same current authority projection; [] returns the full per-field index. A name this record does not carry comes back in absent_fields. Selected values are whole; every omitted field is listed by exact name, size and sha256, with one common reread recipe (omitted_fields_source) pinning the same task, projection digest and presence scope. Among them, when the record carries them: governing_owner_words, my human's words for this tree; held_owner_messages, what reached the task since; work_order_room_words, a session task's work-order room rows. Not a full-authority source even with include_authority. Omit for legacy behavior."},
+            "authority_fields": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Select exact current-authority top-level keys. [] gives the full field index; absent_fields names missing keys. Selected values are whole. Omitted names, sizes and sha256 share one omitted_fields_source reread for the same task, digest and presence scope. Where present: governing_owner_words (human's words for this tree), held_owner_messages (later arrivals), work_order_room_words (session work-order room rows). Even with include_authority this is a selection. Omit for legacy behavior."},
             "source_only": {"type": "boolean", "default": False, "description": "Explicitly omit the authority body from a source read. With authority_fields (or include_authority), return selection metadata, then use source_start_char/source_end_char over that selection's exact JSON. Existing source calls without this flag keep their legacy combined response."},
             "authority_projection_sha256": {"type": "string", "default": "", "description": "Expected current authority-projection digest from this reader's explicit fields/source-only response, NOT the continuation envelope's authority_sha256 or child_result_sha256. Drift returns authority_identity_mismatch without values/text; rereads are immutable=false."},
             "include_work_order_source": {"type": "boolean", "default": False, "description": "Return the canonical work-order source projection."},
@@ -263,11 +266,11 @@ def get_task_result_entry() -> ToolEntry:
             "review_source_sha256": {"type": "string", "default": "", "description": "Root turns: read only the exact acceptance-review source named by a late-evidence digest, pinned to the physical task_id even after a retry. Works across forked/empty drives. Does not include authority."},
             "delegated_output_sha256": {"type": "string", "default": "", "description": "Read a retained full delegated output that this PHYSICAL task_id's own receipts publish, pinned even after a retry: call exactly the source_read of a staged_output/other_staged_outputs or terminal_observation/other_terminal_observations ref (unordered; each says complete; an observation is the exact engine read-back, not proof of full output) named in public summary delegated_custody.terminal_runs or predecessor_terminal_runs (it names the publishing task; the ref's task_id is only the staging store). Works across forked/empty drives and after drive cleanup. Never marks the run's result as read; does not include authority."},
             "presence_reentry_sha256": {"type": "string", "default": "", "description": "Read the exact Presence reentry observation checkpoint named in a resumed-conversation note. Includes full observed messages and transport facts plus coverage gaps. Uses the existing task scope."},
-            "presence_reentry_offset": {"type": "integer", "description": "With presence_reentry_sha256: scan the frozen canonical interval of that checkpoint's own conversation, including rows beyond its initial scan budget. Start at history_start and follow next_offset until interval_exhausted. Small pages return complete rows and explicit gaps. Oversized pages return complete_chars/hash; use source_start_char/source_end_char with the same offset to reconstruct that page's exact JSON before advancing."},
+            "presence_reentry_offset": {"type": "integer", "description": "With presence_reentry_sha256, page that conversation's frozen canonical interval beyond its initial scan. Follow history_start then next_offset until interval_exhausted. Small pages keep whole rows and explicit gaps. Oversized pages return complete_chars/hash. Reconstruct their exact JSON at the same offset with source_start_char/source_end_char before advancing."},
             "source_start_char": {"type": "integer", "description": "Inclusive character offset for the requested canonical source range. With neither bound, a retained call, work-order, completion, focus, review, delegated-output or Presence reentry checkpoint source returns only complete_chars/hash; with both, that exact text."},
-            "source_end_char": {"type": "integer", "description": "Exclusive character offset for the requested canonical source range, in characters (a receipt's size counts bytes). An end past the source reads to its end, and the answer names the range received and the range delivered. A start at or past the source's end, or an end not after the start, returns no text: the answer names complete_chars and the range received, and is an argument error."},
+            "source_end_char": {"type": "integer", "description": 'Exclusive character offset (receipt sizes are bytes). Past end reads to end. Report requested and delivered ranges. Start at/past end or end <= start returns an argument error with no text, complete_chars and requested range.'},
             "presence_scope": {"type": "string", "enum": ["own_binding"], "description": "Presence tasks only: read just independent work started from this Presence binding (any of its conversations), the owner's work begun by answering one of its questions, or this task's own tree."},
-            "view_head_chars": {"type": "integer", "minimum": 0, "description": "Chars of this answer's head to show in this turn when the complete answer cannot be delivered whole (pair with view_tail_chars). The complete answer is kept as an exact, readable source either way; this only shapes the first view and never changes source_start_char/source_end_char selection."},
+            "view_head_chars": {"type": "integer", "minimum": 0, "description": 'First-view head chars if the complete answer will not fit. Pair with view_tail_chars. Exact answer remains readable and source_start_char/source_end_char selection is independent.'},
             "view_tail_chars": {"type": "integer", "minimum": 0, "description": "Chars of this answer's tail to show in this turn (see view_head_chars)."},
         }},
     }, _get_task_result)
@@ -494,7 +497,8 @@ def _get_task_result(
     except Exception:
         receipts = []
     reader = str(getattr(ctx, "task_id", "") or "")
-    outcome_summary = _subtask_outcome_summary(data, receipts=receipts, reader=reader, task_id=str(task_id))
+    dispatch = reader_dispatch(ctx)
+    outcome_summary = _subtask_outcome_summary(data, receipts=receipts, reader=reader, task_id=str(task_id), dispatch=dispatch)
     from ouroboros.tools.join_ledger import _child_result_sha256
 
     child_result_sha256 = _child_result_sha256(data)
@@ -517,7 +521,7 @@ def _get_task_result(
             outcome_summary=outcome_summary,
             capability_delta=disclosable_capability_delta(data),
             effort=disclosable_effort_fact(data), presence_scope=str(presence_scope or ""),
-            current_stop=stop_for_reader(data.get("current_stop") or {}, data, reader),
+            holds=holds_for_reader(data, reader, reader_dispatch=dispatch),
         )
         if physical_child and selected_view == "answer":
             return _publish_whole_child(ctx, text, physical_child, child_result_sha256)
@@ -757,14 +761,15 @@ def _single_wait_result(ctx: Any, tid: str, waited: Dict[str, Any], *, view: str
             "wait_tasks(any_terminal) to absorb whichever finishes first instead of waiting one at a time."
         )
     if held:
-        extra += (f"\n\n[ADVISORY] {len(held)} other child(ren) held by a current stop ({', '.join(held)}): "
-                  "none reaches a terminal state until its stop is released; get_task_result shows its current_stop.")
+        extra += (f"\n\n[ADVISORY] Other held children ({len(held)}): {', '.join(held)}. "
+                  "get_task_result shows which current_stop or project_admission_hold remains.")
     if window:
         extra += f"\n\n[WAIT_WINDOW] {json.dumps(window)}"
     tasks = waited.get("tasks") if isinstance(waited.get("tasks"), dict) else {}
     result = body or _unsettled_wait_body(
         status_drive_root, tid, tasks.get(tid),
         known if view in {"", "full"} else "", reader=str(getattr(ctx, "task_id", "") or ""),
+        dispatch=reader_dispatch(ctx),
     )
     meta = {}
     if not result:
@@ -776,7 +781,8 @@ def _single_wait_result(ctx: Any, tid: str, waited: Dict[str, Any], *, view: str
     return f"{header} after {waited.get('elapsed_sec', 0):.1f}s.{extra}\n\n{result}", meta
 
 
-def _unsettled_wait_body(drive_root: Path, tid: str, data: Any, known_result_sha256: str, *, reader: str = "") -> str:
+def _unsettled_wait_body(drive_root: Path, tid: str, data: Any, known_result_sha256: str, *, reader: str = "",
+                         dispatch: dict | None = None) -> str:
     """The compact body of a wait_task that returned BEFORE the child settled
     (timeout, mailbox interrupt, attention beacon), or ``""`` when the full
     single-child handoff is due: a settled child, an unknown or admission-pending
@@ -794,8 +800,8 @@ def _unsettled_wait_body(drive_root: Path, tid: str, data: Any, known_result_sha
     sha = _child_result_sha256(data)
     if known_result_sha256 and known_result_sha256 != sha:
         return ""
-    projection = _compact_child_projection(tid, current_cost(data, drive_root), known_result_sha256 or None)
-    _reader_stop(projection, data, reader)
+    projection = _compact_child_projection(tid, current_cost(data, drive_root), known_result_sha256 or None,
+                                           reader=reader, dispatch=dispatch)
     projection["delegated_runs"] = _delegated_run_facts(drive_root, projection["task_id"])
     return (
         f"Task {tid} [{status}]\nchild_result_sha256={sha}\n\n[CHILD_PROJECTION]\n"
@@ -920,7 +926,8 @@ def _await_messages(ctx: ToolContext, timeout_sec: Optional[int] = None, mode: A
     acknowledgement, exactly as after a wait_task early return. The mailbox is one Stop rail's carrier: Wrap
     up and a direct turn's Stop end the wait like any message; Stop now of an in-process Presence turn writes
     none, so each poll also reads the turn's open intent (``owner_stop.in_process_stop_now``), an unreadable
-    one recorded as unknown; a pooled worker's Stop kills the process. ``_wait_window`` bounds it.
+    one recorded as unknown; a pooled worker's Stop kills the process. ``_wait_window`` bounds it. ``senders``,
+    no longer in the schema, is an older call's list: ``model_sleep.selectors`` reads it into ``tasks``.
 
     Idle rail, honestly: the supervisor stamps ``last_progress_at`` on completed model rounds, on narration
     and, when a tool's typed lease closes, on the completed tool call (``supervisor/cognitive_operations``);
@@ -999,7 +1006,7 @@ def _await_as_sleep(ctx: ToolContext, mode: str, **chosen: Any) -> str:
     try:
         owned = callable(getattr(ctx, "owner_wait_callback", None))  # with no owner nothing sleeps, in any mode
         if not owned or mode not in (model_sleep.MODE_WARM, model_sleep.MODE_COLD, "default"):
-            raise ValueError("senders/tasks/runs/services/wake_at/wake_after_sec select a sleep: in_slot takes only timeout_sec, and a task with no continuation owner cannot sleep" if owned else
+            raise ValueError("tasks/runs/services/wake_at/wake_after_sec select a sleep: in_slot takes only timeout_sec, and a task with no continuation owner cannot sleep" if owned else
                              "this task has no continuation owner to sleep under" + ('; await_messages(mode="in_slot", timeout_sec=…) waits here for any mail, without selectors' if repair_call_available(ctx, "await_messages") else ""))
         if conflict := armed_conflict(ctx):  # an owed native task wait is never overwritten
             raise ValueError(conflict)
@@ -1017,6 +1024,7 @@ def _await_as_sleep(ctx: ToolContext, mode: str, **chosen: Any) -> str:
     held, withdrawn = hold_notice(ctx, outcome["held"]) if outcome.get("held") else ({}, "")
     if withdrawn:
         outcome["note"] += withdrawn
+    outcome.update({"senders": "read as tasks: one list of named tasks"} if chosen.get("senders") else {})  # legacy
     return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=json.dumps(outcome, ensure_ascii=False),
                                                 meta={"sleep_question_notice": bool(outcome.get("questions")), **held}))
 
@@ -1025,27 +1033,29 @@ def await_messages_entry() -> ToolEntry:
     """The await_messages catalog entry, owned beside its handler. Its in-slot window is the
     requested time, narrowed by a task bound (``_wait_window``), and an owner Stop ends it (its
     mail, or an in-process turn's open intent), so the entry keeps no outer window of its own (``ToolEntry.timeout_sec=None``):
-    the executor's deadline clamp is the only kill timer."""
+    the executor's deadline clamp is the only kill timer. An older call's ``senders`` reaches the handler outside the schema."""
+    _await_messages._hidden_legacy_params = ("senders",)  # ``tool_resolution``: read as tasks, named in the result
     return ToolEntry("await_messages", {
         "name": "await_messages",
         "description": (
             "Wait without model rounds for this task's mail or for what you select. With no mode named it SLEEPS: no "
             "slot is held and your process is released once nothing live in it keeps it (what does is named and it "
             "stays). Without selectors any addressed mail wakes you; timeout_sec (or wake_at/wake_after_sec) adds a "
-            "wake time. Selectors narrow it: mail from `senders`, the terminal of `tasks` you can read or the host's "
-            "silence notice about one of them or its subtree, the terminal of delegated `runs` you own, the exit of "
+            "wake time. Selectors narrow it: the letters and end of readable `tasks` (one already ended is listed under "
+            "ended, not awaited) or the host's silence notice about one of them or its subtree, the terminal of delegated "
+            "`runs` you own, the exit of "
             "your own `services` (warm only: the start each has now; a replaced, stopped or lost one wakes you as "
             "unknown, never as success). A place event the host marks as a wake wakes any wait past its selectors; one "
             "marked as context ends none and stays unread for your next round. The owner's messages, controls and "
-            "typed descendant escalations always wake you; other unselected mail waits unread. A new question from any "
-            "ordinary run you own also wakes you, even if not selected. Selecting a reviewer run refuses the whole wait "
+            "typed descendant escalations always wake you; other mail waits unread. A new question from any "
+            "ordinary run you own also wakes you. Selecting a reviewer run refuses the whole wait "
             "and points to its review surface. Question "
             "sources are delivered, not answered. mode=warm keeps your process and browser; mode=cold saves your "
             "continuation and releases the process only after the body accepts custody of your bound external runs "
-            "(its wake re-reads everything past the leading system items; local services need warm). Retained "
-            "external runs and live children keep your tree's project lane. A source already ready answers at once; "
-            "so does a selected task or sender held by a current stop you have not yet been shown (dependency_held, "
-            "with its current_stop): the same request then sleeps. Sleep is not execution time; an explicit deadline "
+            f"({COLD_WAKE_WORDS}; local services need warm). Retained "
+            "external runs and live children keep your tree's folder lane. A source already ready answers at once; "
+            "so does a named task, unseen by you, held by a stop or a lasting Project "
+            "hold (dependency_held, naming it): the same request then sleeps. Sleep is not execution time; an explicit deadline "
             "still applies. A settled task is not a successful one: read its result when you wake. mode=in_slot (and "
             "a zero timeout_sec, a peek) keeps your process but yields acting capacity until this task has unread mail or the window "
             "elapses, narrowed only by your deadline or execution budget (the result names the bound), and delivers "
@@ -1057,17 +1067,12 @@ def await_messages_entry() -> ToolEntry:
         ),
         "parameters": {"type": "object", "properties": {
             "timeout_sec": {"type": "integer", "description": "Seconds: a sleep's wake time, or the in_slot window."},
-            "mode": {"type": "string", "enum": ["in_slot", "warm", "cold"], "description":
-                     "Omitted: sleep, releasing the process when saved. in_slot keeps it while yielding acting capacity."},
-            "senders": {"type": "array", "items": {"type": "string"},
-                        "description": "Sleep: task ids whose ordinary mail wakes you."},
-            "tasks": {"type": "array", "items": {"type": "string"},
-                      "description": "Sleep: task ids whose terminal (any settled status), "
-                                     "or a host silence notice about them or a descendant, wakes you."},
+            "mode": {"type": "string", "enum": ["in_slot", "warm", "cold"], "description": "Omitted: sleep."},
+            "tasks": {"type": "array", "items": {"type": "string"}, "description": "Sleep: task ids to wake on."},
             "runs": {"type": "array", "items": {"type": "string"},
-                     "description": "Sleep: ordinary delegated run ids you own; reviewer runs do not belong here."},
+                     "description": "Sleep: ordinary delegated run ids you own."},
             "services": {"type": "array", "items": {"type": "string"},
-                         "description": "Warm sleep: names of your own running services whose exit wakes you."},
+                         "description": "Warm sleep: names of your own running services."},
             "wake_at": {"type": "string", "description": "Sleep: an absolute ISO-8601 wake time (with timezone). A time your human names for this work's return belongs here."},
             "wake_after_sec": {"type": "integer", "description": "Sleep: wake after this many seconds."},
         }},
@@ -1081,8 +1086,8 @@ def _count_live_sibling_children(ctx: ToolContext, status_drive_root: Path, *, e
 
     Select indexed, stored row facts in any role, without decoding task bodies.
     The typed parent identity applies even when its body is padded or unreadable.
-    ``held`` receives those a current stop holds (``work_stop.task_current_stop``: the
-    queue snapshot and control facts).
+    ``held`` receives those a current stop (``work_stop.task_current_stop``: the queue
+    snapshot and control facts) or a Project hold (``project_hold_fact``) keeps.
     """
     parent_id = str(getattr(ctx, "task_id", "") or "").strip()
     if not parent_id:
@@ -1099,11 +1104,12 @@ def _count_live_sibling_children(ctx: ToolContext, status_drive_root: Path, *, e
             status_drive_root, where="parent_task_id=? AND task_id<>? AND status IN (?,?,?)",
             params=(parent_id, exclude_task_id, STATUS_RUNNING, STATUS_SCHEDULED, STATUS_REQUESTED))
         if held is not None and rows:
-            from ouroboros.task_status import _load_queue_snapshot
+            from ouroboros.project_admission import project_hold_fact
+            from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
 
             snapshot = _load_queue_snapshot(status_drive_root)
-            held.extend(tid for tid in sorted(rows) if task_current_stop(
-                status_drive_root, snapshot, tid).get("state") == "held")
+            held.extend(tid for tid in sorted(rows) if task_current_stop(status_drive_root, snapshot, tid).get(
+                "state") == "held" or project_hold_fact(_queue_task_status(snapshot, tid)[1]))
         return len(rows)
     except Exception:
         return 0
@@ -1117,62 +1123,53 @@ _WAIT_TASK_CLAMP_SEC = 3600
 _WAIT_TASKS_CLAMP_SEC = 7200
 
 
-def _unminted_wait_ids(ctx: ToolContext, status_drive_root: Path, task_ids: List[str]) -> List[str]:
-    """Ids with no trace on ANY surface this tree mints ids through: no task
-    result, no queue-snapshot row, and no tree-ledger row naming them (v6.91).
+def _unminted_wait_probe(ctx: ToolContext, status_drive_root: Path, task_ids: List[str]) -> tuple[List[str], List[str]]:
+    """Split unregistered IDs into proven absences and ledger-unvalidated IDs.
 
-    wave2's root blocked 900s slices on three hallucinated ids that wait_tasks
-    silently polled as 'unknown' — while the real lead was missing from the wait
-    set. The typed marker (plus the actual children roster) lets the parent
-    repair its wait set instead of starving on phantoms. Fail-soft per probe: an
-    unreadable surface treats the id as KNOWN — a real child must never be
-    branded unknown on an I/O error."""
+    A result or queue row confirms an ID. If either source fails, keep waiting.
+    The repair roster helps callers recover from waiting on IDs never minted.
+    """
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
 
     try:
         snapshot = _load_queue_snapshot(status_drive_root)
     except Exception:
         snapshot = {"_snapshot_invalid": True}
-    ledger_ids: set = set()
     try:
         from ouroboros.task_tree_ledger import tree_ledger_rows
         from ouroboros.tools.task_tree import tree_root_id
 
-        for row in tree_ledger_rows(tree_root_id(ctx)):
-            for key in ("task_id", "child_task_id", "parent_task_id"):
-                value = str(row.get(key) or "").strip()
-                if value:
-                    ledger_ids.add(value)
+        ledger_ids = {value for row in tree_ledger_rows(tree_root_id(ctx))
+                      for key in ("task_id", "child_task_id", "parent_task_id")
+                      if (value := str(row.get(key) or "").strip())}
     except Exception:
-        pass
-    unknown: List[str] = []
+        ledger_ids = None
+    missing = []
     for tid in task_ids:
         try:
             if load_effective_task_result(status_drive_root, tid):
                 continue
             queue_status, _ = _queue_task_status(snapshot, tid)
-            if queue_status:  # running/scheduled row, or "unknown" on a missing snapshot (fail-soft)
-                continue
-            if tid in ledger_ids:
+            if queue_status or tid in (ledger_ids or ()):  # a missing snapshot is itself inconclusive
                 continue
         except Exception:
-            continue  # unreadable surface: treat as known
-        unknown.append(tid)
-    return unknown
+            continue
+        missing.append(tid)
+    return ([], missing) if ledger_ids is None else (missing, [])
+
+
+def _unminted_wait_ids(ctx: ToolContext, status_drive_root: Path, task_ids: List[str]) -> List[str]:
+    """Only proven absences can refuse a sleeping wait as unminted."""
+    return _unminted_wait_probe(ctx, status_drive_root, task_ids)[0]
 
 
 def _children_roster_projection(
     ctx: ToolContext, status_drive_root: Path, *, limit: int = 30,
 ) -> Dict[str, Any]:
-    """This parent's DIRECT children in the v6.71.2 compact field set (task_id/
-    status/accounted_upper_bound_usd/sha/outcome_axes, ABI-3 honest name) —
-    never result envelopes; missing
-    accounting projects null, never a confirmed-looking $0. The bound is
-    DISCLOSED through the shared ``disclosed_list_projection`` (BIBLE P1): the
-    payload carries ``children_roster`` plus ``children_roster_omitted``, the
-    exact count of real children the cap hid — a silent ``[:limit]`` here could
-    hide the very replacement id this repair surface exists to show. Fail-soft:
-    an empty roster with omitted=0."""
+    """Compact direct children, null for missing cost, exact omitted count.
+
+    This repair roster omits envelopes; unreadable sources return an empty roster.
+    """
     from ouroboros._outcome_receipts import disclosed_list_projection
     from ouroboros.task_status import find_child_tasks
     from ouroboros.tools.join_ledger import _child_result_sha256
@@ -1195,7 +1192,6 @@ def _children_roster_projection(
         if not isinstance(row, dict):
             continue
         _cost = cost_projection(row)
-        stop = stop_for_reader(row.get("current_stop") or {}, row, my_id)
         roster.append({
             "task_id": str(row.get("task_id") or row.get("id") or ""),
             "status": row.get("status"),
@@ -1204,14 +1200,15 @@ def _children_roster_projection(
             "outcome_axes": normalize_outcome_axes(row),
             **({"execution_observation": dict(row["execution_observation"])}
                if isinstance(row.get("execution_observation"), dict) else {}),
-            **({"current_stop": stop} if stop else {}),
+            **holds_for_reader(row, my_id, reader_dispatch=reader_dispatch(ctx)),
         })
     return disclosed_list_projection(
         roster, key="children_roster", limit=max(1, int(limit)), item=lambda entry: entry,
     )
 
 
-def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any) -> Dict[str, Any]:
+def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any, *, reader: str = "",
+                              dispatch: dict | None = None) -> Dict[str, Any]:
     """ONE compact per-child field list, shared by the batch wait and an unsettled
     single wait: the semantic handoff, never the forensics of the full envelope."""
     from ouroboros.cost_projection import cost_projection
@@ -1233,8 +1230,7 @@ def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any) -
     }
     if isinstance(data.get("execution_observation"), dict):
         projected["execution_observation"] = dict(data["execution_observation"])
-    if isinstance(data.get("current_stop"), dict) and data["current_stop"]:
-        projected["current_stop"] = dict(data["current_stop"])  # a current fact: it outlives result suppression
+    projected.update(holds_for_reader(data, reader, reader_dispatch=dispatch))
     # The result hash binds this limitation too; keep its host authorship
     # separate from the unchanged model answer, including an empty answer.
     from ouroboros.task_finalization import terminal_host_notice_text
@@ -1300,12 +1296,6 @@ def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any) -
     return projected
 
 
-def _reader_stop(projected: Dict[str, Any], data: Any, reader: str) -> None:
-    """The projection's ``current_stop`` as this reader may act on it (``work_stop.stop_for_reader``)."""
-    if projected.get("current_stop") and isinstance(data, dict):
-        projected["current_stop"] = stop_for_reader(projected["current_stop"], data, reader)
-
-
 def _held_return(ctx: ToolContext, early: Any) -> tuple:
     """A task wait that returned to show a held dependency: the identities its delivery records and the words for
     a sleep of this batch it withdrew (``model_sleep.hold_notice``); ``({}, "")`` for any other return."""
@@ -1329,11 +1319,10 @@ def _wait_for_tasks(
     """Wait for multiple subtasks and return a compact structural projection per child (settled ones in
     ``view`` when one is chosen); an omitted window is 600 s.
 
-    A wait set whose ids were ALL unminted at entry ends after the registration
-    grace instead of the full requested window (disclosed as
-    ``wait_short_circuited``); any id that turns real during the grace makes it
-    an ordinary wait again, with the remaining window intact; that is the named
-    in_slot wait. Otherwise it sleeps and refuses unminted ids (``native_task_wait``)."""
+    In-slot waits on an entirely unregistered set re-probe after a registration grace.
+    A confirmed ID gets the remaining window; otherwise reuse the grace decision and
+    disclose ``wait_short_circuited``.
+    Sleeping waits refuse proven unminted IDs in ``native_task_wait``."""
     if not isinstance(task_ids, list) or not task_ids:
         return _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR",
@@ -1391,91 +1380,76 @@ def _wait_for_tasks(
     timeout, bound = _wait_window(ctx, int(requested_timeout), clamp=_WAIT_TASKS_CLAMP_SEC, minimum=0,
                                   margin=NESTED_SETTLEMENT_MARGIN_SEC)
     status_drive_root = _status_root(ctx)
-    # Typed unknown-id detection (v6.91): flagged ids KEEP polling — "not YET
-    # registered" is a real state for a just-scheduled child — but a phantom id
-    # is disclosed instead of silently starving the wait (wave2: three
-    # hallucinated ids blocked 900s slices while the real lead went unwaited).
-    entry_unknown_ids = _unminted_wait_ids(ctx, status_drive_root, normalized_ids)
-    # One beacon cursor for the whole wait, so a two-phase window cannot skip an
-    # attention beacon emitted during its first phase.
-    _wait_since = ""
-    # A wait set in which EVERY id is unminted cannot be satisfied by waiting —
-    # nothing was ever scheduled to terminate. Spend only the registration-race
-    # grace on it (wave1's root blocked its whole window on three hallucinated
-    # ids), then re-probe; the moment any id turns real this becomes an ordinary
-    # wait and gets the rest of the requested window.
-    _phantom_only = bool(entry_unknown_ids) and len(entry_unknown_ids) == len(normalized_ids)
-    first_window = min(float(timeout), _UNMINTED_WAIT_GRACE_SEC) if _phantom_only else float(timeout)
-    with in_slot_wait(ctx, first_window, "tasks", task_ids=normalized_ids):
-        waited = wait_for_effective_tasks(
-            status_drive_root, normalized_ids, timeout_sec=first_window, mode=normalized_mode,
-            terminal_probe=_terminal_probe(ctx, normalized_ids),
-            on_poll=_wait_attention_poll(ctx, _wait_since, normalized_ids), poll_interval_sec=2.0,
-        )
-    if _phantom_only and first_window < float(timeout) and waited.get("early_return") is None:
-        entry_unknown_ids = _unminted_wait_ids(ctx, status_drive_root, normalized_ids)
-        if len(entry_unknown_ids) < len(normalized_ids):
-            elapsed = float(waited.get("elapsed_sec") or 0.0)
-            with in_slot_wait(ctx, max(0.0, float(timeout) - elapsed), "tasks", task_ids=normalized_ids):
-                resumed = wait_for_effective_tasks(
-                    status_drive_root, normalized_ids,
-                    terminal_probe=_terminal_probe(ctx, normalized_ids),
-                    timeout_sec=max(0.0, float(timeout) - elapsed), mode=normalized_mode,
-                    on_poll=_wait_attention_poll(ctx, _wait_since, normalized_ids), poll_interval_sec=2.0,
-                )
-            resumed["elapsed_sec"] = float(resumed.get("elapsed_sec") or 0.0) + elapsed
-            resumed["timeout_sec"] = float(timeout)
-            waited = resumed
+
+    def wait(window: float) -> dict:
+        with in_slot_wait(ctx, window, "tasks", task_ids=normalized_ids):
+            return wait_for_effective_tasks(
+                status_drive_root, normalized_ids, timeout_sec=window, mode=normalized_mode,
+                terminal_probe=_terminal_probe(ctx, normalized_ids),
+                on_poll=_wait_attention_poll(ctx, "", normalized_ids), poll_interval_sec=2.0,
+            )
+
+    unknown_ids, unvalidated_ids = _unminted_wait_probe(ctx, status_drive_root, normalized_ids)
+    needs_grace = len(unknown_ids) + len(unvalidated_ids) == len(normalized_ids)
+    first_window = min(float(timeout), _UNMINTED_WAIT_GRACE_SEC) if needs_grace else float(timeout)
+    waited = wait(first_window)
+    if first_window < timeout and waited.get("timed_out") and waited.get("early_return") is None:
+        unknown_ids, unvalidated_ids = _unminted_wait_probe(ctx, status_drive_root, normalized_ids)
+        elapsed = float(waited.get("elapsed_sec") or 0.0)
+        if len(unknown_ids) + len(unvalidated_ids) < len(normalized_ids):
+            waited = wait(max(0.0, float(timeout) - elapsed))
+            waited["elapsed_sec"] = float(waited.get("elapsed_sec") or 0.0) + elapsed
+            waited["timeout_sec"] = float(timeout)
         else:
-            # Disclosed, not silent: the wait ended early and says why.
             waited["wait_short_circuited"] = {
-                "reason": "all_task_ids_unminted",
+                "reason": "all_task_ids_unvalidated" if unvalidated_ids else "all_task_ids_unminted",
                 "requested_timeout_sec": float(timeout),
-                "waited_sec": round(float(waited.get("elapsed_sec") or 0.0), 1),
-                "note": (
-                    "Every requested task_id was unminted at entry and still unminted after "
-                    f"the {int(_UNMINTED_WAIT_GRACE_SEC)}s registration grace, so the wait "
-                    "returned instead of blocking for the full timeout. Fix the wait set from "
-                    "children_roster / your schedule_subagent results, then wait again."
-                ),
+                "waited_sec": round(elapsed, 1),
+                "note": (f"Wait ended after the {int(_UNMINTED_WAIT_GRACE_SEC)}s registration grace. "
+                         + ("The tree ledger could not be read to verify these IDs; retry once readable."
+                            if unvalidated_ids else
+                            "No requested ID is registered. Check children_roster or schedule results.")),
             }
     from ouroboros.child_result_handoff import whole_batch_meta
 
     hold_meta, withdrawn = _held_return(ctx, waited.get("early_return"))
     complete: set[str] = set()
-    _batch_wait_payload(ctx, waited, normalized_ids, known_result_sha256_by_task, entry_unknown_ids, view=selected_view,
+    _batch_wait_payload(ctx, waited, normalized_ids, known_result_sha256_by_task, unknown_ids,
+                        entry_unvalidated_ids=unvalidated_ids, view=selected_view,
                         withdrawn=withdrawn, expiry=(requested_timeout, float(timeout), bound), complete=complete)
     return _with_held(ctx, json_dumps_utf8(waited, ensure_ascii=False, indent=2),
                       {**hold_meta, **whole_batch_meta(waited, complete)})
 
 
 def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[str], known_result_sha256_by_task: Any,
-                        entry_unknown_ids: List[str], *, view: str = "", withdrawn: str = "",
+                        entry_unknown_ids: List[str], *, entry_unvalidated_ids: List[str] | None = None,
+                        view: str = "", withdrawn: str = "",
                         expiry: Optional[tuple] = None, complete: set[str] | None = None) -> Dict[str, Any]:
     """Project one batch observation in place: each child compact (a settled one in ``view`` when
     chosen), unknown ids with the roster repair surface, an in-slot window's expiry facts (``expiry``:
     requested, window, bound; a sleep had no window and passes none), notes. The in-slot batch wait
     and a sleeping one (``native_task_wait``) share it."""
+    from ouroboros.cost_projection import cost_projection
+
     status_drive_root = _status_root(ctx)
     tasks = waited.get("tasks")
     if isinstance(tasks, dict):
-        # Re-probe the entry-time unknowns once: an id minted mid-wait (queue
-        # row or result appeared) is a real child, not a phantom.
-        unknown_ids = [tid for tid in entry_unknown_ids if not tasks.get(tid)]
-        if unknown_ids:
-            unknown_ids = _unminted_wait_ids(ctx, status_drive_root, unknown_ids)
+        live = waited.get("live_child_status")
+        live = live if isinstance(live, dict) else {}
+        unknown_ids = [tid for tid in entry_unknown_ids if not tasks.get(tid) and live.get(tid) in (None, "unknown")]
+        unvalidated_ids = [tid for tid in entry_unvalidated_ids or ()
+                           if not tasks.get(tid) and live.get(tid) in (None, "unknown")]
+        if (unknown_ids or unvalidated_ids) and not waited.get("wait_short_circuited"):
+            # A mixed wait can outlast an absence or a read failure; refresh both groups together.
+            # A short-circuited wait already has a fresh post-grace observation for this reply.
+            unknown_ids, unvalidated_ids = _unminted_wait_probe(
+                ctx, status_drive_root, unknown_ids + unvalidated_ids,
+            )
 
-        # Compact STRUCTURAL projection (v6.71.2): the full public_task_result
-        # envelope duplicated forensics (trace_refs, loop_outcome internals,
-        # verification_ledger) into the parent context on every batch absorb.
-        # The parent decision needs the semantic handoff only; the full envelope
-        # stays in the current task store, addressable by
-        # child_result_sha256 (the join-ledger SSOT hash), and is fetched with
-        # get_task_result — a DISCLOSED omission (BIBLE P1), not silent
-        # truncation. get_task_result and a SETTLED wait_task stay full; an
-        # unsettled wait_task returns this same projection.
+        # Batch and early single waits project structure; get_task_result and settled single waits keep the envelope.
         public_tasks: Dict[str, Any] = {}
         reader = str(getattr(ctx, "task_id", "") or "")
+        dispatch = reader_dispatch(ctx)
         for tid, data in zip(tasks, current_costs(tasks.values(), status_drive_root)):
             if str(tid) in unknown_ids:
                 public_tasks[str(tid)] = {
@@ -1494,13 +1468,24 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
             if not isinstance(data, dict):
                 public_tasks[str(tid)] = data
                 continue
+            if not data:
+                # Only queue proof can call an absent result live. Never invent a
+                # result hash; project cost uncertainty like any compact child.
+                _cost = cost_projection(data)
+                public_tasks[str(tid)] = {
+                    "task_id": str(tid),
+                    "status": live.get(str(tid)) or "unknown",
+                    "accounted_upper_bound_usd": _cost["accounted_upper_bound_usd"],
+                    "cost_final": _cost["cost_final"],
+                }
+                continue
             known = (known_result_sha256_by_task.get(str(tid))
                      if isinstance(known_result_sha256_by_task, dict) else None)
             if view and str(data.get("status") or "").strip().lower() in SETTLED_STATUSES:
                 public_tasks[str(tid)] = _settled_child_view(ctx, str(tid), data, view, known, complete=complete)
                 continue
-            row = public_tasks[str(tid)] = _compact_child_projection(str(tid), data, known)
-            _reader_stop(row, data, reader)
+            row = public_tasks[str(tid)] = _compact_child_projection(str(tid), data, known,
+                                                                    reader=reader, dispatch=dispatch)
             if (complete is not None and (physical := whole_child_id(data, str(tid), reader, body=row.get("result")))
                     and row.get("task_id") == physical):
                 complete.add(str(tid))
@@ -1515,25 +1500,17 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
         )
         if unknown_ids:
             waited["unknown_task_ids"] = unknown_ids
-            # The repair surface: the ACTUAL direct children, compact v6.71.2
-            # field set only (never envelopes), so the parent can fix its wait
-            # set instead of re-polling phantoms. Carries children_roster plus
-            # the disclosed children_roster_omitted count (never a silent cap).
             waited.update(_children_roster_projection(ctx, status_drive_root))
-    # Disclosed, not silent: the window ended while children were still live.
-    # FACTS only, and deliberately no advisory note — how wide a window to ask
-    # for next is the mind's call (unlike the short-circuit above, whose note
-    # names a broken wait SET); the long-term orientation lives in the schema
-    # description the model reads BEFORE it chooses a window. An id this tree
-    # never minted is disclosed as unknown, never counted as a live child.
+        if unvalidated_ids:
+            waited["unvalidated_task_ids"] = unvalidated_ids
+    # Expiry reports only observed live children. The next window is the caller's choice.
     projected = waited.get("tasks")
     if (expiry is not None and waited.get("timed_out") and not waited.get("all_terminal")
             and isinstance(projected, dict) and projected):
         live_ids = [
             tid for tid in normalized_ids
-            if not (projected.get(tid) or {}).get("unknown_task_id")
-            and str((projected.get(tid) or {}).get("status") or "").strip().lower()
-            not in SETTLED_STATUSES
+            if not (proj := projected.get(tid) or {}).get("unknown_task_id")
+            and str(proj.get("status") or "").strip().lower() not in SETTLED_STATUSES | {"unknown", ""}
         ]
         if live_ids:
             waited["wait_expired_with_live_children"] = {

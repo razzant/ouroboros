@@ -212,7 +212,7 @@ def test_mail_into_running_work_keeps_the_message_it_replies_to(tmp_path, select
 
 def test_a_relayed_quote_keeps_the_message_it_replies_to(tmp_path):
     from ouroboros.owner_relay import inject_relay
-    from tests.test_owner_relay import context
+    from tests._owner_relay_shared import context
 
     reference = _proposal(tmp_path)
     quoted = {"chat_id": 1, "direction": "in", "ts": "2026-11-04T10:00:00Z", "text": "Do it as proposed.",
@@ -232,7 +232,7 @@ def test_a_relayed_selection_keeps_the_source_it_carries_when_history_cannot_be_
     from ouroboros.owner_relay import inject_relay
     from ouroboros.owner_words import reply_target
     from ouroboros.store import StoreError
-    from tests.test_owner_relay import context
+    from tests._owner_relay_shared import context
 
     full = "Map: **North trail**. Return at dawn."
     files = [{"name": "map.pdf", "mime": "application/pdf", "size": 55}]
@@ -261,13 +261,15 @@ def test_a_relayed_selection_keeps_the_source_it_carries_when_history_cannot_be_
     [row] = receiver._owner_directives
     assert row["content"] == "Which trail?" and full not in row["content"], "the quoted source is never a new command"
     assert (row["reply_to"]["text"], row["reply_to"]["attachments"]) == (full, files)
-    frame = frames[0]["content"]
-    assert full in frame and "map.pdf" in frame and f"Sender-selected passage of Ouroboros at {address}" in frame
+    source, quote = (frame["content"] for frame in frames[:2])  # the passage's source in its own row, then the quote
+    assert source.startswith(f"[Full source from Ouroboros at {address}]\n{full}\n") and "map.pdf" in source
+    assert f"Sender-selected passage of Ouroboros at {address}" in quote and full not in quote
 
 
 def test_selected_replies_to_one_source_keep_each_citation_and_hold_the_source_once(tmp_path):
     from ouroboros.chat_references import ingress_reply
-    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_CITATION_KIND
+    from ouroboros.context_budget import (HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_CITATION_KIND,
+                                          REPLY_SOURCE_SHA_KEY)
     from ouroboros.loop_round_limits import _drain_incoming_messages
     from ouroboros.projects_registry import create_project
     from ouroboros.server_owner_routing import _route_project_chat_to_running_task
@@ -290,22 +292,23 @@ def test_selected_replies_to_one_source_keep_each_citation_and_hold_the_source_o
     messages = []
     _drain_incoming_messages(messages, queue.Queue(), tmp_path, "work-root", None, set(), owner_ctx=reader)
     cited = [m for m in messages if m.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND]
-    bound = [m for m in cited if HOST_TEXT_SHA_KEY in m]
-    frames = [m["content"] for m in cited if HOST_TEXT_SHA_KEY not in m]
+    [held] = [m for m in cited if REPLY_SOURCE_SHA_KEY not in m]
+    frames = [m for m in cited if REPLY_SOURCE_SHA_KEY in m]  # each selection bound to its words and to the source
     assert len(frames) == 3, "every selected passage keeps its own citation"
     for pick, frame in zip(picks, frames):
-        assert f'"{pick["text"]}"' in frame and f"UTF-16 offset {pick['start_utf16']}" in frame
-        assert address in frame, "each names the source it selects from"
-    [full] = [m["content"] for m in bound]
+        assert f'"{pick["text"]}"' in frame["content"] and f"UTF-16 offset {pick['start_utf16']}" in frame["content"]
+        assert address in frame["content"] and frame[REPLY_SOURCE_SHA_KEY] == held[HOST_TEXT_SHA_KEY]
+    full = held["content"]
     assert source in full and "Ouroboros" in full and address in full, "the source's words stand once, under its author"
-    assert cited[0] is bound[0], "the source leads the first selection"
+    assert cited[0] is held, "the source leads the first selection"
 
 
 def test_a_source_known_with_more_is_shown_whole_again_never_hidden_behind_an_earlier_reading():
     """One address, several readings: only a host row bound to the very same text (address, author, words, files)
     stands in for the source. A file known later, a changed row and a look-alike no host bound each show it again."""
-    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_CITATION_KIND
-    from ouroboros.loop_round_limits import _append_reply_context
+    from ouroboros.context_budget import (HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_CITATION_KIND,
+                                          REPLY_SOURCE_SHA_KEY)
+    from ouroboros.reply_source import append_reply_source
 
     address = "row:1@2026-11-04T09:00:00+00:00#0123456789ab"
     files = [{"name": "map.pdf", "mime": "application/pdf", "size": 55}]
@@ -314,26 +317,26 @@ def test_a_source_known_with_more_is_shown_whole_again_never_hidden_behind_an_ea
     def pick(word, **more):
         return {**first, **more, "excerpt": {"text": word, "start_utf16": first["text"].index(word)}}
 
-    def sources(rows):
-        return [row for row in rows if HOST_TEXT_SHA_KEY in row]
+    def sources(rows):  # a selection is bound to its own words too, and names its source
+        return [row for row in rows if HOST_TEXT_SHA_KEY in row and REPLY_SOURCE_SHA_KEY not in row]
 
     messages = []
     for target in (pick("Map"), pick("North")):
-        _append_reply_context(messages, target, None)
+        append_reply_source(messages, None, target)
     assert len(sources(messages)) == 1 and len(messages) == 3, "the same reading is held once, each selection kept"
     assert messages[0][HOST_CONTEXT_KIND_KEY] == REPLY_CITATION_KIND and "map.pdf" not in messages[0]["content"]
 
-    _append_reply_context(messages, pick("trail", attachments=files), None)  # its files were unknown at the first reading
+    append_reply_source(messages, None, pick("trail", attachments=files))  # its files were unknown at the first reading
     assert [("map.pdf" in row["content"]) for row in sources(messages)] == [False, True], "the file is not lost"
-    _append_reply_context(messages, pick("Map", attachments=files), None)
+    append_reply_source(messages, None, pick("Map", attachments=files))
     assert len(sources(messages)) == 2, "and now held in full, once"
 
     messages[0]["content"] += " (trimmed)"  # a row changed since the host produced it proves nothing
-    _append_reply_context(messages, pick("North"), None)
+    append_reply_source(messages, None, pick("North"))
     assert len(sources(messages)) == 3 and sources(messages)[-1]["content"] == sources(messages)[0]["content"][:-len(" (trimmed)")]
 
     lookalike = [{"role": "user", HOST_CONTEXT_KIND_KEY: REPLY_CITATION_KIND, "content": sources(messages)[-1]["content"]}]
-    _append_reply_context(lookalike, pick("North"), None)  # the same words, but no host binding
+    append_reply_source(lookalike, None, pick("North"))  # the same words, but no host binding
     assert len(sources(lookalike)) == 1 and lookalike[0] is not sources(lookalike)[0], "text alone is no identity"
 
 
@@ -431,6 +434,56 @@ def test_whole_reply_and_selected_passage_keep_their_own_source_in_a_helper(tmp_
                 if quote["text"] == "About the north trail."]
     assert (carried["address"], carried["author"], carried["text"], carried["excerpt"]) == (address, author, body, excerpt)
     assert carried.get("role") == (None if source_read == "unresolved" else "assistant"), "the host's role rides on"
+
+
+@pytest.mark.parametrize("replied", ["project-card", "ordinary-row"])
+def test_a_by_value_row_replying_to_a_project_card_frames_the_answer_my_human_saw_from_its_trees_reader(
+        tmp_path, monkeypatch, replied):
+    """A helper's row of my human's words rebuilt from the corpus by value (``owner_relay._pristine_form``) names no
+    source root of its own; its whole Reply to a Project lifecycle card is shown in a live frame as my human saw it,
+    its authored answer under Ouroboros, read from the tree's reader its placer took the row from (``_owed``'s root,
+    which ``_place_into_run`` hands on). The held row is not changed and the reference the checks read keeps the stored
+    notice; without that reader the frame gives the address and the gap, not an unproved body."""
+    import copy
+    import json
+
+    from ouroboros import delegate_interactions
+    from ouroboros.chat_references import reply_target
+    from ouroboros.delegate_message_store import placement_text
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.owner_relay import _rows_to_carry
+    from tests.test_owner_words_carried import _owner_root
+
+    parent = _owner_root(tmp_path)
+    root = parent.drive_root
+    answer = "Map: **North trail**. Return at dawn."
+    stored = ({"direction": "system", "type": "project_completion_summary", "text": "Project completed",
+               "completion_answer": answer} if replied == "project-card" else {"direction": "out", "text": answer})
+    saved = dialogue_store.append(root, "chat", {**stored, "chat_id": 1, "ts": "2026-11-04T09:00:00+00:00"}).row
+    whole = reply_target(root, {"address": format_address(row_address(saved))})
+    _record_owner_directive(parent, source="owner_mailbox", msg_id="owner-0", content="Print it.", reply_to=whole)
+    child = _owner_root(tmp_path, governing_words_for_schedule(parent))
+    [(address, quote)] = [(address, quote) for _ids, address, quote, *_rest in _rows_to_carry(child, root)
+                          if quote["text"] == "Print it."]
+    held = copy.deepcopy(quote["owner_row"])
+    assert held.get("_owner_corpus_rebuilt") is True and not held.get("_owner_source_root"), held
+    framed, _marker = placement_text(quote, address, "", root)
+    unread, _marker = placement_text(quote, address, "")
+    assert quote["owner_row"] == held and whole["text"] == stored["text"]
+    shown = json.loads(framed.split("context, not the owner's words]\n", 1)[1].split("\n", 1)[0])
+    assert (shown["address"], shown["text"]) == (whole["address"], answer)
+    assert shown.get("author") == ("Ouroboros" if replied == "project-card" else whole["author"])
+    assert "Project completed" not in framed + unread and '"source_available": false' in unread
+
+    def unreachable(*_args, **_kwargs):
+        raise ClaudexorUnavailable("unavailable", "a fictional engine outage")
+    placed = []
+    monkeypatch.setattr("ouroboros.execution_domain.run_gateway", unreachable)
+    monkeypatch.setattr("ouroboros.delegate_message_store.place_frame",
+                        lambda ctx, run, text, owner_words, host=False: placed.append(text))
+    run = SimpleNamespace(run_id="run-1", route_id="codex", engine_ref={})
+    delegate_interactions._place_into_run(SimpleNamespace(), run, [(address, quote, "")], host=True, root=root)
+    assert placed == [framed] and quote["owner_row"] == held  # the host's frame waits with the answer it shows
 
 
 def test_a_place_reply_names_honestly_what_the_host_cannot_read():
@@ -560,7 +613,7 @@ def test_held_owner_row_carries_the_captured_source_without_rewriting_its_addres
     from ouroboros.owner_relay import _rows_to_carry, inject_relay, owner_row_address, owner_source_row, quote_rows
     from ouroboros.owner_words import reply_target
     from ouroboros.store import StoreError
-    from tests.test_owner_relay import context
+    from tests._owner_relay_shared import context
 
     full = "Map: **North trail**. Return at dawn. " * 12
     files = [{"name": "trail.pdf", "mime": "application/pdf", "size": 55}]
@@ -609,10 +662,63 @@ def test_held_owner_row_carries_the_captured_source_without_rewriting_its_addres
         assert receiver._owner_directives[0]["reply_to"] == captured
 
 
+@pytest.mark.parametrize("case", ["short", "native", "session", "other-room", "elsewhere", "unreadable", "unavailable"])
+def test_a_context_carriage_bounds_its_passage_source_only_where_this_model_reads_that_row(tmp_path, case):
+    """Past the cap a carried passage's source leaves its middle out only where this model's own read returns that
+    row: from the room the Reply was written in, else the room its address names (``reply_source.source_reader``).
+    An external session, a model without ``memory_read`` and a store without the row get the source by value."""
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.dialogue_provenance import excerpt_citation
+    from ouroboros.owner_relay import SOURCE_AVAILABLE, inject_relay, owner_row_address, quote_rows
+    from ouroboros.owner_words import reply_target
+    from ouroboros.tools.chronicle import _memory_read
+    from tests._owner_relay_shared import context
+
+    full = ("Map: North trail. Return at dawn. " * (4 if case == "short" else 300)) + "The end."
+    reference = {**_proposal(tmp_path, full), "excerpt": {"text": "North trail", "start_utf16": 5}}
+    owner = {"chat_id": 2 if case == "other-room" else 1, "direction": "in", "source": "web", "user_id": 1,
+             "ts": "2026-11-04T09:01:00Z", "client_message_id": "owner-held", "text": "Which trail?",
+             "reply_to": reference}
+    parent = context(tmp_path)
+    parent._held_owner_messages = {owner_row_address(owner): owner}
+    _record_owner_directive(parent, source="owner_mailbox", content=owner["text"], msg_id="owner-held",
+                            origin={"chat_id": 1, "client_message_id": "owner-held"},
+                            reply_to=reply_target(tmp_path, reference))
+    [quote], _ = quote_rows(parent, [owner_row_address(owner)])
+    if case == "unavailable":  # the read found no source: the quote keeps its reference and claims no words
+        quote["owner_row"]["_owner_reply_target"] = {**reference, SOURCE_AVAILABLE: False}
+    (tmp_path / "elsewhere").mkdir()  # another installation's store, without this row
+    receiver = context(tmp_path / "elsewhere" if case == "elsewhere" else tmp_path)
+    receiver.task_id = "receiver"
+    # Its request left the chronicle active (``memory_view.capture_memory_view``): memory_read reads rows only then.
+    assert ChronicleStore(receiver.drive_root).ensure_activated()["kind"] == "activation"
+    if case == "session":
+        receiver._configured_subagent_route_kind = "agent_session"
+    if case == "unreadable":
+        receiver.task_contract = {"disabled_tools": ["memory_read"]}
+    frames = []
+    entry = {"owner_rows": [quote["owner_row"]], "source_task_id": "teller", "text": "note",
+             "relay": {"relay_id": "passive", "quotes": [quote]}, "host_carried": {"went_to": "other"}}  # context only
+    inject_relay(receiver, entry, frames)
+    [body] = [frame["content"] for frame in frames if "Which trail?" in frame["content"]]
+    address = reference["address"]
+    assert excerpt_citation(reference) in body and "Which trail?" in body, "the passage and the words stand whole"
+    if case in ("native", "other-room"):  # Main, where its address names it, shows the row its Reply in room 2 cites
+        read = f"memory_read(room_id='1', rows=true, from='{address}', to='{address}')"
+        assert (f" at {address}; {len(full)} chars, its middle {len(full) - 6144} omitted "
+                f"here, whole: {read}]\n{full[:2048]}\n[…]\n{full[-4096:]}") in body and full not in body
+        assert "\n[Full source from " in body, "one canonical frame: reply_source_text's"
+        assert full[2048:-4096] in _memory_read(receiver, room_id="1", rows=True, **{"from": address, "to": address})
+    elif case == "unavailable":
+        assert "Full source" not in body and "North trail. Return" not in body
+    else:  # short, an external session, a model without the read, a store without the row: by value
+        assert full in body and "omitted here" not in body
+
+
 @pytest.mark.parametrize("capture", ["absent", "other-owner", "other-source", "other-selection", "other-role"])
 def test_explicit_quote_never_borrows_a_source_not_captured_for_its_owner_selection(tmp_path, monkeypatch, capture):
     from ouroboros.owner_relay import owner_row_address, quote_rows
-    from tests.test_owner_relay import context
+    from tests._owner_relay_shared import context
 
     reference = {"address": "row:1@source#0123456789ab", "author_label": "Mira", "role": "user",
                  "snippet": "North…", "excerpt": {"text": "North", "start_utf16": 0}}

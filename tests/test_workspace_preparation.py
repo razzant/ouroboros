@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import store
+from ouroboros import genesis_project, store
 from ouroboros import subagent_worktrees as trees
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
 from ouroboros.task_results import STATUS_REQUESTED, STATUS_SCHEDULED, load_task_result, write_task_result
@@ -160,6 +160,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("OUROBOROS_BOOT_RUNTIME_MODE", raising=False)
     monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "")
     monkeypatch.setattr(queue, "DRIVE_ROOT", data)
+    # Publication writes the saved queue, queue.alive and the dispatch file beside this path: this data's
+    # state, never the session's, where a later test's Stop or context build would read a running row.
+    monkeypatch.setattr(queue, "QUEUE_SNAPSHOT_PATH", data / "state" / "queue_snapshot.json")
+    monkeypatch.setattr(queue, "QUEUE_PUBLICATION", None)
     monkeypatch.setattr(queue, "PENDING", [])
     monkeypatch.setattr(queue, "RUNNING", {})
     monkeypatch.setattr(queue, "ADMISSION_RESERVATIONS", {})
@@ -434,7 +438,7 @@ def test_disposal_removes_only_the_exact_recorded_copy(env):
     own = {**recorded, "created_at": successor.created_at, "branch": successor.branch}
     assert prep._dispose_resource("exact1", own) == "removed"
     assert not pathlib.Path(successor.path).exists() and trees.list_worktrees() == []
-    genesis = trees.provision_genesis_project(repo_dir=env.system, task_id="gen1")
+    genesis = genesis_project.provision_genesis_project(repo_dir=env.system, task_id="gen1")
     project = pathlib.Path(genesis.path)
     (project / "work.txt").write_bytes(b"child work\n")
     git(project, "add", "work.txt")
@@ -538,11 +542,126 @@ def test_crash_after_admission_entry_stays_unresolved_and_is_never_refused(env):
     assert report["uncertain"] == ["crash2"] and report["settled"] == []
     row = env.row("crash2")
     assert row["status"] == STATUS_REQUESTED and "admission_outcome" not in row  # absence of PENDING proves nothing
-    assert obligations.members(env.data, "unknowns")["task:crash2"]["reason"] == prep.ADMISSION_UNCERTAIN
+    assert obligations.members(env.data, "unknowns")["workspace-admission:crash2"]["reason"] == prep.ADMISSION_UNCERTAIN
     assert pathlib.Path(left["resource"]["path"]).is_dir() and env.pending_ids() == []
     write_task_result(env.data, "crash2", "cancelled", result="owner Stop settled it")
     prep.recover_interrupted_preparations(env.data)
-    assert "task:crash2" not in obligations.members(env.data, "unknowns")
+    assert "workspace-admission:crash2" not in obligations.members(env.data, "unknowns")
+
+
+@pytest.mark.parametrize("evidence", ["missing", "quarantined", "interrupted-same", "interrupted-cleared",
+                                     "interrupted-changed", "running", "terminal", "new-claim-race"])
+def test_workspace_admission_gap_requires_a_current_positive_witness(tmp_path, monkeypatch, evidence):
+    from ouroboros import obligations, store_import
+    from tests._store_shared import seed_result
+
+    tid, key = "preparing", "workspace-admission:preparing"
+    old_marker = {"token": "a" * 32, "phase": "admitting"}
+    seed_result(tmp_path, tid, {"status": STATUS_REQUESTED, prep.MARKER: old_marker})
+    obligations.record_gap(tmp_path, key, task_id=tid, reason=prep.ADMISSION_UNCERTAIN,
+                           phase="admitting", preparation_token=old_marker["token"])
+    obligations.record_gap(tmp_path, f"result-read:{tid}", task_id=tid, reason="StoreBusy")
+    before = obligations.members(tmp_path, "unknowns")
+    if evidence in {"missing", "quarantined"}:
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.delete_task(tid)
+            if evidence == "quarantined":
+                txn.set_meta(store_import.OCCUPIED, {tid: "quarantined_before_import"})
+        assert obligations.read_gap_task(tmp_path, tid) == (None, None)
+    else:
+        status = "interrupted" if evidence.startswith("interrupted") else "running" if evidence == "running" else "completed"
+        marker = {**old_marker, "token": "different-admission"} if evidence == "interrupted-changed" else old_marker
+        seed_result(tmp_path, tid, {"status": status, **({} if evidence == "interrupted-cleared" else {prep.MARKER: marker})})
+
+    if evidence == "new-claim-race":
+        retire = obligations.retire_gaps
+
+        def replace_claim(root, proofs):
+            assert [proof[0] for proof in proofs] == [key]  # there really was a candidate retirement
+            obligations.record_gap(root, key, task_id=tid, reason=prep.ADMISSION_UNCERTAIN,
+                                   phase="admitting", preparation_token=old_marker["token"])
+            return retire(root, proofs)
+
+        monkeypatch.setattr(obligations, "retire_gaps", replace_claim)
+
+    prep._retire_resolved_gaps(tmp_path)
+    after = obligations.members(tmp_path, "unknowns")
+    assert after[f"result-read:{tid}"] == before[f"result-read:{tid}"]  # same task, different owner and cause
+    if evidence in {"missing", "interrupted-changed", "running", "terminal"}:
+        assert key not in after
+    elif evidence == "new-claim-race":
+        assert after[key]["claim"] != before[key]["claim"]
+    else:
+        assert after[key] == before[key]
+
+
+@pytest.mark.parametrize("refusal", ["initial-read-error", "body-missing", "index-missing", "bad-body", "bad-id", "trimmed-id",
+                                    "bad-token", "bad-phase", "new-without-claim", "legacy-bad-claim"])
+def test_workspace_admission_absence_keeps_inconclusive_proof(tmp_path, monkeypatch, refusal):
+    from ouroboros import obligations
+    from tests._store_shared import seed_result, unreadable_result
+
+    tid = {"bad-id": "bad/id", "trimmed-id": " preparing "}.get(refusal, "preparing")
+    key = f"{'task' if refusal == 'legacy-bad-claim' else 'workspace-admission'}:{tid}"
+    facts = {"task_id": tid, "reason": prep.ADMISSION_UNCERTAIN,
+             "phase": prep.COPYING if refusal == "bad-phase" else prep.ADMITTING,
+             "preparation_token": ["not a nonce"] if refusal == "bad-token" else "a" * 32}
+    if refusal == "new-without-claim":
+        obligations.add(tmp_path, "unknowns", key, facts)
+    elif refusal == "legacy-bad-claim":
+        obligations.add(tmp_path, "unknowns", key, {**facts, "claim": None})
+    else:
+        obligations.record_gap(tmp_path, key, **facts)
+    before = obligations.members(tmp_path, "unknowns")
+    if refusal in {"body-missing", "index-missing", "bad-body"}:
+        seed_result(tmp_path, tid, {"status": "completed"})
+        with store.open_store(tmp_path, write=True) as txn:
+            if refusal == "body-missing":
+                txn.conn.execute("DELETE FROM task_bodies WHERE task_id=?", (tid,))
+            elif refusal == "index-missing":
+                txn.conn.execute("DELETE FROM tasks WHERE task_id=?", (tid,))
+            else:
+                txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id=?", ('{"not_task_data":true}', tid))
+    elif refusal == "initial-read-error":
+        unreadable_result(monkeypatch, tid, root=tmp_path)  # no row, but the initial strict read fails
+
+    prep._retire_resolved_gaps(tmp_path)
+    assert obligations.members(tmp_path, "unknowns") == before
+
+
+@pytest.mark.parametrize("arrival", ["new-claim", "index-only", "body-only", "occupied"])
+def test_workspace_admission_absence_is_rechecked_with_the_claim(tmp_path, monkeypatch, arrival):
+    from ouroboros import obligations, store_import
+    from tests._store_shared import seed_result
+
+    tid, key = "preparing", "workspace-admission:preparing"
+    facts = {"task_id": tid, "reason": prep.ADMISSION_UNCERTAIN, "phase": prep.ADMITTED, "preparation_token": "a" * 32}
+    obligations.record_gap(tmp_path, key, **facts)
+    before = obligations.members(tmp_path, "unknowns")[key]
+    retire = obligations.retire_workspace_admission_gaps
+    observations = []
+
+    def arrive(root, proofs, **kwargs):
+        observations.extend(proofs)
+        if arrival == "new-claim":
+            obligations.record_gap(root, key, **facts)
+        else:
+            if arrival in {"index-only", "body-only"}:
+                seed_result(root, tid, {"status": "interrupted", prep.MARKER: {"token": "b" * 32}})
+            with store.open_store(root, write=True) as txn:
+                if arrival == "occupied":
+                    txn.set_meta(store_import.OCCUPIED, {tid: "quarantined_before_import"})
+                elif arrival == "index-only":
+                    txn.conn.execute("DELETE FROM task_bodies WHERE task_id=?", (tid,))
+                else:
+                    txn.conn.execute("DELETE FROM tasks WHERE task_id=?", (tid,))
+        return retire(root, proofs, **kwargs)
+
+    monkeypatch.setattr(obligations, "retire_workspace_admission_gaps", arrive)
+    prep._retire_resolved_gaps(tmp_path)
+    assert observations == [(key, before, obligations.ABSENT_GAP_TASK)]
+    after = obligations.members(tmp_path, "unknowns")[key]
+    assert (after != before) is (arrival == "new-claim")
 
 
 def test_recovery_leaves_a_live_preparation_alone(env):
@@ -598,6 +717,11 @@ def test_current_generation_job_that_could_not_record_its_outcome_is_recovered_t
         assert env.gen.wait_idle(_WAIT_SEC)
     assert env.row("unw1")["status"] == STATUS_REQUESTED and env.phase("unw1") == "ready"
     assert "unw1" not in env.pending_ids()
+    (text, meta), = [(text, kw["progress_meta"]) for _, text, kw in env.ctx.sent
+                     if kw.get("progress_meta", {}).get("subagent_task_id") == "unw1"]
+    assert "admission boundary" in text and "recovery keeps the request" in text
+    assert text == "⚠️ " + meta["error"] and "scheduled_result_authority_unknown" not in text
+    assert meta["notice"]["details"] == "scheduled_result_authority_unknown"
     report = prep.recover_interrupted_preparations(env.data)
     assert report["settled"] == ["unw1"], report
     assert env.row("unw1")["reason_code"] == "preparation_marker_unwritable"
@@ -636,7 +760,7 @@ def test_unreadable_receipt_keeps_queue_custody_and_recovery_never_refuses_it(en
         queue.PENDING.clear()  # a restart that never persisted the row: still not proof it was unsent
     report = prep.recover_interrupted_preparations(env.data)
     assert report["uncertain"] == ["unc1"] and "admission_outcome" not in env.row("unc1")
-    assert "task:unc1" in obligations.members(env.data, "unknowns")
+    assert "workspace-admission:unc1" in obligations.members(env.data, "unknowns")
 
 
 def test_restart_without_preparation_markers_changes_nothing(env):
@@ -733,6 +857,7 @@ def test_entry_claim_and_marker_never_wait_for_storage_on_the_event_loop(env, mo
 @pytest.mark.parametrize("busy", ["marker", "marker_and_refusal"])
 def test_busy_store_at_entry_is_typed_and_starts_no_preparation(env, monkeypatch, busy):
     from ouroboros import headless
+    from ouroboros.host_notice import mind_text, stored
     from ouroboros.store import StoreBusy
     from supervisor import task_admission
     from tests._store_shared import result_signature
@@ -754,14 +879,25 @@ def test_busy_store_at_entry_is_typed_and_starts_no_preparation(env, monkeypatch
     assert env.gen.wait_idle(_WAIT_SEC)
     assert calls == [] and env.pending_ids() == [] and queue.ADMISSION_RESERVATIONS == {}
     row = env.row("busy1")
-    texts = [text for _chat, text, _kw in env.ctx.sent]
+    (text, meta), = [(text, kw["progress_meta"]) for _chat, text, kw in env.ctx.sent
+                     if (kw.get("progress_meta") or {}).get("subagent_task_id") == "busy1"]
+    assert meta["subagent_event"] == "rejected" and meta["notice"]["code"] == "task_schedule_refused"
+    assert meta["error"] == meta["notice"]["template"]
+    assert text == "⚠️ " + meta["error"] and "scheduled_result_authority_unknown" not in text
+    notice = stored(meta)
+    recovery = "The refusal was not recorded; recovery keeps the request."
     if busy == "marker":
+        assert recovery not in text
+        assert "details" not in notice
+        assert mind_text({"notice": notice}) == ""
         assert row["status"] == "failed" and row["reason_code"] == "preparation_marker_unwritable"
         assert row["admission_outcome"] == "never_admitted" and row["artifact_status"] == "failed"
         assert drive_cleanup == ["workspace-preparation"]  # refusal cleanup left the event thread
     else:
         assert result_signature(env.data, "busy1") == before and "workspace_preparation" not in row
-        assert any("scheduled_result_authority_unknown" in text or "unreadable" in text for text in texts)
+        assert text.endswith(recovery)
+        assert notice.get("details") == "scheduled_result_authority_unknown"
+        assert mind_text({"notice": notice}) == "\n[Details: scheduled_result_authority_unknown]"
         assert drive_cleanup == []
 
 

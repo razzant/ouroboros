@@ -565,4 +565,13 @@ def test_other_lanes_never_reallocate_system_context_cache_markers(monkeypatch, 
     assert _payload(lane, messages, monkeypatch) == before
     declared = [_system(False, whole_story=False, common="runtime "), {"role": "user", "content": "task"}]
     seal_task_transcript(declared)
-    assert _payload(lane, declared, monkeypatch) == before, "no declaration reaches another wire"
+    sent = _payload(lane, declared, monkeypatch)
+    if lane in {"openai", "claudexor"}:
+        # An item-end cache without marks is sent resident memory's declared head as an item of its own
+        # (``llm_messages._item_blocks``): one more item boundary, no text, order or mark of the request changed.
+        rows = before["messages"]
+        at = next(i for i, row in enumerate(rows) if row["role"] == "system" and row["content"][0]["text"] == "identity and story")
+        cut = [{**rows[at], "content": [{**rows[at]["content"][0], "text": text}]} for text in ("identity and ", "story")]
+        assert sent == {**before, "messages": [*rows[:at], *cut, *rows[at + 1:]]}
+    else:
+        assert sent == before, "no declaration reaches another wire"

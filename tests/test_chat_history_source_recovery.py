@@ -30,7 +30,7 @@ def isolated_runtime(tmp_path, monkeypatch):
     state.init(tmp_path)
     queue.init(tmp_path)
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter: None)
+    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter, _data_dir: None)
     assert state.DRIVE_ROOT == queue.DRIVE_ROOT == tmp_path
 
 

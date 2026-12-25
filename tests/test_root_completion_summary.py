@@ -116,3 +116,38 @@ def test_first_whole_sentence_ends_only_where_a_sentence_ends_and_never_keeps_le
 
     assert first_whole_sentence(text) == whole
     assert whole.startswith(first_sentence(text))
+
+
+_COMPLETION_OPENINGS = [
+    # An abbreviation does not cut the line. A lowercase
+    # continuation may lengthen it; the rule is the abbreviation's shape, never a list of abbreviations.
+    ("Проверил оба формата, в т. ч. таблицы. Ошибок нет.", "Проверил оба формата, в т. ч. таблицы."),
+    ("Проверил оба формата, в т. ч. CSV. Ошибок нет.", "Проверил оба формата, в т. ч. CSV."),
+    ("Shipped the fix, e.g. Unicode stops. Tests pass.", "Shipped the fix, e.g. Unicode stops."),
+    ("Подписал А. С. Пушкин. Дальше.", "Подписал А. С. Пушкин."),
+    ("См. п. 3 инструкции. Дальше всё.", "См. п. 3 инструкции."),
+    ("готово. осталось проверить на телефоне.", "готово. осталось проверить на телефоне."),
+    # A heading before its sentence stays; the next paragraph never joins, however it starts.
+    ("Итог\n\nПроверил оба формата, в т. ч. таблицы. Ошибок нет.", "Итог\n\nПроверил оба формата, в т. ч. таблицы."),
+    ("Итог\n\n1. Починил экспорт. 2. Добавил тесты.", "Итог\n\n1. Починил экспорт."),
+    ("Проверка завершена.\r\n \r\nзаметки останутся здесь.", "Проверка завершена."),
+    ("Проверка завершена.\n\n42 строки в /tmp/result.csv.", "Проверка завершена."),
+    ("Title\n\nBody without a stop", "Title\n\nBody without a stop"),
+    # A sentence ending on a number, or followed by one, ends there; so does a lone letter before a capital.
+    ("Verified on Windows 11. Deployment is still pending.", "Verified on Windows 11."),
+    ("Done. 42 rows in /tmp/r.csv. The owner checks next.", "Done."),
+    ("Released v7.13. Next steps.", "Released v7.13."),
+    ("Plan B. 42 rows remain. Next steps follow.", "Plan B."),  # a capital letter before a number is no ``п. 3``
+    pytest.param(_INITIAL_RUN + "End. Next.", _INITIAL_RUN + "End.", id="a-long-run-of-initials"),
+]
+
+
+@pytest.mark.parametrize("text,opening", _COMPLETION_OPENINGS)
+def test_completion_opening_reads_its_sentence_whole_within_its_paragraph(text, opening):
+    """The finished work's line: a prefix of the text with the text's own ``first_sentence``, so a second projection
+    (a nested ending, a repaired page) keeps it as it is."""
+    from ouroboros.text_sentences import completion_opening, first_sentence
+
+    assert completion_opening(text) == opening
+    assert text.startswith(opening) and first_sentence(opening) == first_sentence(text)
+    assert completion_opening(opening) == opening

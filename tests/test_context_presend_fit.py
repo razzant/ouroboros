@@ -172,6 +172,59 @@ def _counted_provider(gateway, monkeypatch, admitted):
     monkeypatch.setattr(llm_attempt, "main_context_fit_refusal", measured)
 
 
+@pytest.mark.parametrize("store_unavailable", [False, True], ids=["settled", "both-writes-fail"])
+def test_main_keeps_the_accepted_floor_without_learning_from_the_planned_tokenizer(main_call, monkeypatch,
+                                                                                  store_unavailable):
+    from functools import partial
+
+    from ouroboros import capability_evidence as ce, usage_accounting as ua
+    from ouroboros.context_anchor import main_input_anchor
+    from ouroboros.context_fit import bounded_prompt_tokens_for_payload
+    from ouroboros.context_window import observed_plan
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
+    from tests._native_model_testing import MODEL
+    from tests._usage_store_testing import ledger_rows
+
+    ctx, gateway, *_ = main_call
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: ctx.drive_root)
+    tokenizer = target_scope(resolve_target(MODEL))
+    assert tokenizer
+    plan = replace(ctx.context_fit_plan, window_tokens=200_000, density_scope=tokenizer)
+    ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = plan
+    ctx.messages.append({"role": "user", "content": "word " * 12_000})
+    admitted, writes = [], []
+    _counted_provider(gateway, monkeypatch, admitted)
+
+    def refuse(operation, *_args, **_kwargs):
+        writes.append(operation)
+        raise RuntimeError("fixture: usage store unavailable after reply")
+
+    if store_unavailable:
+        for operation in ("settle_attempt", "mark_unresolved"):
+            monkeypatch.setattr(ua, operation, partial(refuse, operation))
+
+    fit = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
+    answer, _ = loop._dispatch_round_model(ctx, fit, attempt_cap=1)
+    assert answer["content"] == gateway.results[0]["message"]["content"] and len(gateway.creates) == 1
+    [row], [estimate] = ledger_rows(ctx.drive_root), admitted
+    capture = ua.last_physical_attempt_capture()
+    count = bounded_prompt_tokens_for_payload(gateway.uploads[0][0], 0)
+    assert ce._density_of(4 * estimate, count) > 0  # the failed branch could have taught a witness
+    assert capture.attempt_id == row["attempt_id"]
+    assert capture.state == row["state"] == ("dispatched" if store_unavailable else "settled")
+    assert writes == (["settle_attempt", "mark_unresolved"] if store_unavailable else [])
+    plan = observed_plan(ctx.context_fit_plan, ctx.accumulated_usage, capture)
+    anchor, floor = main_input_anchor(ctx.accumulated_usage, plan)
+    assert floor == count  # dropping the answer's candidate because its bill is still open is wrong too
+    _, basis = ce.resolve_main_token_density(ctx.drive_root, plan.route_fp, plan.model, estimate_tokens=estimate,
+                                             view_kind=plan.view_kind, tokenizer=tokenizer)
+    if store_unavailable:
+        assert anchor is None and basis == "cold_estimate" and not capture.density_scope
+    else:
+        assert anchor.input_tokens == count and basis == "fresh_route_usage" and capture.density_scope == tokenizer
+
+
 @pytest.mark.parametrize("captioned", [False, True])
 def test_an_answer_teaches_the_density_of_the_bytes_it_was_sent(main_call, monkeypatch, captioned):
     """Two rounds on one 200K window (3 Nov 2026 witness): the anchor learned on the pre-caption estimate
@@ -279,11 +332,13 @@ def test_the_anchor_binds_the_answered_attempt_across_retry_and_reprepare(main_c
 @pytest.mark.parametrize("predecessor", ["none", "memo", "persisted"])
 def test_new_size_density_witness_reaches_real_admission(main_call, monkeypatch, predecessor):
     from ouroboros import capability_evidence as ce
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
     from tests.test_llm_claudexor import MODEL
 
     ctx, gateway, *_ = main_call
     monkeypatch.setattr(ce, "_DENSITY_MEMO", {})
-    plan = replace(ctx.context_fit_plan, window_tokens=800_000)
+    plan = replace(ctx.context_fit_plan, window_tokens=800_000, density_scope=target_scope(resolve_target(MODEL)))
     ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = plan
     ctx.messages[:] = plan.messages_for("max")
     ctx.messages[1]["content"] = "word " * 720_000
@@ -291,7 +346,8 @@ def test_new_size_density_witness_reaches_real_admission(main_call, monkeypatch,
 
     def record(raw):
         ce.record_token_density(root, model, prompt_chars=raw * 4, prompt_tokens=int(raw * 0.8),
-                                route_fp=plan.route_fp, basis=ce.MAIN_DENSITY_BASIS)
+                                route_fp=plan.route_fp, basis=ce.MAIN_DENSITY_BASIS, tokenizer=plan.density_scope,
+                                view_kind=plan.view_kind)
 
     if predecessor != "none":
         record(97_000)
@@ -299,7 +355,7 @@ def test_new_size_density_witness_reaches_real_admission(main_call, monkeypatch,
         ce._DENSITY_MEMO.clear()
     record(600_000)
     record(600_000)  # an unchanged comparable sample still throttles
-    pairs = ce._load(root)["token_density"][model]["pairs"]
+    pairs = ce._load(root)["token_density"][plan.density_scope]["pairs"]
     assert len(pairs) == (1 if predecessor == "none" else 2) <= ce._TOKEN_DENSITY_MAX_PAIRS
     fit = loop._measure_round_main_fit(ctx, automatic_pass_used=False).measurement
     assert fit.measurement_density == 0.8 and 900_000 <= fit.raw_input_tokens < 910_000

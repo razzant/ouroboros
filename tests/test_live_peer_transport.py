@@ -75,9 +75,12 @@ def test_long_queued_captions_survive_flush_and_close_and_reach_the_peer_whole(r
         assert hub.epoch == barge_in + 1, "closing flushes again, over the same queue"
         last_flush = max(i for i, m in enumerate(socket.sent) if m["type"] == "flush")
         assert socket.sent[last_flush]["epoch"] == hub.epoch
-        assert [(m["speaker"], m["text"], m["final"], m["item_id"]) for m in socket.sent[last_flush + 1:]
-                if m["type"] == "caption"] == [("ouroboros", LONG_WORDS, False, "answer"), ("owner", monologue, True, "words"),
-                                               ("ouroboros", LONG_WORDS + "!", True, "answer")]
+        captions = [(m["speaker"], m["text"], m["final"], m["item_id"], m["replace"]) for m in socket.sent[last_flush + 1:]
+                    if m["type"] == "caption"]
+        # hub.play names its item with one empty, non-final binding caption before any words of that item
+        assert captions[0] == ("ouroboros", "", False, "answer", False)
+        assert captions[1:] == [("ouroboros", LONG_WORDS, False, "answer", False), ("owner", monologue, True, "words", False),
+                                ("ouroboros", LONG_WORDS + "!", True, "answer", True)]
         assert socket.sent[-1]["type"] == "state" and socket.sent[-1]["state"] == cp.STATE_CLOSED
         assert socket.closed[0] == {"code": 1000, "reason": "call_closed"}
     asyncio.run(scenario())
@@ -102,7 +105,9 @@ def test_ended_call_names_its_close_even_when_the_peer_misses_the_final_state(mo
 
             monkeypatch.setattr(hub, "next_outgoing", close_after_empty_read)
         await asyncio.wait_for(serve_peer(socket, hub, role=cp.PEER_OWNER), 5)
-        assert not any(m.get("state") == cp.STATE_CLOSED for m in socket.sent)
+        # A peer still before hello is not sent the call's state; one already attached is sent it first.
+        final = [m for m in socket.sent if m.get("state") == cp.STATE_CLOSED]
+        assert bool(final) is (timing == "after_empty_read") and socket.sent[-len(final):] == final
         assert socket.closed[0] == {"code": 1000, "reason": "call_closed"}
 
     asyncio.run(scenario())
@@ -446,8 +451,67 @@ def test_shared_socket_parser_refuses_only_peer_role_escalation(claimed_role):
     else:
         assert isinstance(hub.next_event(0), cp.PeerJoined)
         assert isinstance(hub.next_event(0), cp.PeerLeft)
-        assert socket.closed == [{"code": 1000}]
+        assert socket.closed == [{"code": 1000, "reason": ""}]  # the door's default close, reason empty
     assert not hub.peers() and not hub.ended_by_owner
+    hub.close("fixture_cleanup")
+
+
+def test_a_sender_that_times_out_while_the_input_queue_stays_full_still_closes_the_peer():
+    """The sender can end while this door's microphone frame waits on a full call input. Nothing else woke that
+    retry, so an ordinary stalled peer kept its socket past the send deadline until the call itself ended."""
+    from ouroboros.call_peers import CallPeerError
+
+    pcm = b"\x01\x00" * 480  # one 20 ms frame at 24 kHz
+    frames = [cp.encode_frame(cp.AudioFrame(cp.FRAME_AUDIO_IN, 0, seq, 24000, 0, pcm)) for seq in (0, 1, 2)]
+
+    class StalledSocket(PeerSocket):
+        """Its first send waits on the test, then answers as a socket past its send deadline."""
+
+        def __init__(self):
+            super().__init__(hello())
+            for frame in frames:
+                self.incoming.put_nowait({"type": "websocket.receive", "bytes": frame})
+            self.stalled = asyncio.Event()
+
+        async def send_text(self, text):
+            await self.stalled.wait()
+            raise asyncio.TimeoutError
+
+    async def scenario():
+        # One queued frame fills the call's input: the next one is retained by the door and refused.
+        hub = LiveCallHub(cp.CallSpec("synthetic-stalled-peer", 1, "synthetic", "synthetic"), audio_queue_frames=1)
+        read, accepted, refused, leave = hub.receive_audio, [], [], hub.leave
+
+        def counted(peer_id, frame):
+            try:
+                accepted.append(read(peer_id, frame))  # the hub's own bound, unaltered
+            except CallPeerError as exc:
+                refused.append(exc.code)
+                raise
+
+        def left(peer_id, reason):
+            with pytest.raises(CallPeerError, match="input_backpressure"):  # still full when the peer leaves
+                hub.receive_audio(peer_id, cp.decode_frame(frames[2]))
+            leave(peer_id, reason)
+
+        hub.receive_audio, hub.leave = counted, left
+        socket = StalledSocket()
+        door = asyncio.create_task(serve_peer(socket, hub, role=cp.PEER_OWNER))
+        deadline = asyncio.get_running_loop().time() + 5
+        while len(refused) < 2 and asyncio.get_running_loop().time() < deadline:  # held, then retried once
+            await asyncio.sleep(.005)
+        assert accepted == [True]
+        socket.stalled.set()
+        await asyncio.wait_for(door, 5)
+        assert len(refused) >= 2 and set(refused) == {"input_backpressure"}, "never taken while it waited"
+        return socket, hub, len(refused)
+
+    socket, hub, retries = asyncio.run(scenario())
+    assert not socket.sent, "the stalled send delivered nothing"
+    assert socket.closed == [{"code": 1008, "reason": "peer_send_timeout"}], "closed once, by the sender's end"
+    events = [hub.next_event(0), hub.next_event(0)]
+    assert isinstance(events[0], cp.PeerJoined) and isinstance(events[1], cp.PeerLeft)
+    assert events[1].reason == "disconnected" and not hub.peers()
     hub.close("fixture_cleanup")
 
 
@@ -579,5 +643,82 @@ def test_presence_caption_requires_storage_for_calls_but_keeps_text_reply_best_e
     monkeypatch.setattr(dialogue_store, "append", unavailable)
     monkeypatch.setattr(dialogue_store, "append_quietly", lambda *args: quiet.append(args))
     best_effort = direction == "out" and not live
-    assert record_call_utterance(tmp_path, task, direction=direction, text="Caption", utterance_id="one") is best_effort
+    name = record_call_utterance(tmp_path, task, direction=direction, text="Caption", utterance_id="one")
+    assert name == ("join:spoken:one" if best_effort else "")  # the retained row's name, or "" for none
     assert bool(quiet) is best_effort
+
+
+def test_offered_samples_count_only_an_items_whole_audio_the_page_credits_to_it():
+    """A page's exact playback proof is checked against what the hub sent that connection for the item: from the item's
+    first chunk (no late join, no record a long call evicted and the item then resumed), with no flush between chunks
+    and with the page binding that item. A first whole 1,000 ms item at 24 -> 48 kHz is 47,999 samples."""
+    from ouroboros.call_peers import OFFERED_ITEMS
+    from ouroboros.gateway.call_ws import CallPeerError, _control
+    hub = LiveCallHub(cp.CallSpec("offered", 1, "test", "test"), rates=(24000, 24000))
+    page = lambda peer_id: hub.join(cp.PeerInfo(peer_id, cp.PEER_OWNER, True, True), 48000)
+    bind = lambda item: hub.send_caption("ouroboros", "", False, item)
+    half = b"\0" * 24000  # 500 ms at 24 kHz
+    page("page")
+    bind("one")
+    hub.play(half, "one")
+    page("late")
+    hub.play(half, "one")
+    assert hub.offered_samples("page", "one", 24000) == 47999
+    assert hub.offered_samples("page", "one", 12000) is None  # not all the item's audio
+    assert hub.offered_samples("late", "one", 24000) is None  # joined after its first chunk
+    bind("two")
+    hub.play(half, "two")
+    hub.flush()
+    hub.play(half, "two")  # its late tail, named again by the hub alone
+    assert hub.offered_samples("page", "two", 24000) is None  # a flush fell between its chunks
+    for index in range(OFFERED_ITEMS + 1):
+        bind(f"other-{index}")
+        hub.play(half, f"other-{index}")
+    bind("one")
+    hub.play(half, "one")  # its record was evicted: only the resumed suffix is counted
+    assert hub.offered_samples("page", "one", 36000) is None
+    assert _control(json.dumps({"type": "played", "item_id": "one", "played_ms": 999, "played_samples": 47999})) == {
+        "type": "played", "item_id": "one", "played_ms": 999, "played_samples": 47999}
+    with pytest.raises(CallPeerError):
+        _control(json.dumps({"type": "played", "item_id": "one", "played_ms": 999, "played_samples": -1}))
+    hub.close("finished")
+
+
+def test_an_answers_tail_after_the_next_answers_partial_words_stays_credited_to_its_own_item():
+    """The engine streams the next answer's first words before the last audio of the answer still playing. The page
+    credits audio to the item its latest partial caption named (call.js), so the hub names the playing item again before
+    that tail: each of two equally long answers is credited only its own samples, and both stay provable whole."""
+    hub = LiveCallHub(cp.CallSpec("reordered", 1, "test", "test"), rates=(24000, 24000))
+    hub.join(cp.PeerInfo("page", cp.PEER_OWNER, True, True), 48000)
+    half = b"\0" * 24000  # 500 ms at 24 kHz
+    hub.send_caption("ouroboros", "", False, "first")  # the driver names an item at its first audio
+    hub.play(half, "first")
+    hub.send_caption("ouroboros", "Next", False, "second")  # the next answer's words, ahead of the first's tail
+    hub.play(half, "first")
+    hub.send_caption("ouroboros", "", False, "second")
+    hub.play(half + half, "second")
+    credited, page = {}, {"bound": ""}
+
+    def read():  # in order, as the page does: a flush forgets the stream's item, audio without one is an error
+        while (message := hub.next_outgoing("page")) is not None:
+            if isinstance(message, bytes):
+                assert page["bound"], "Playback arrived without its speech item."
+                credited[page["bound"]] = credited.get(page["bound"], 0) + len(cp.decode_frame(message).pcm) // 2
+            elif (control := json.loads(message))["type"] == "flush":
+                page["bound"] = ""
+            elif control["type"] == "caption" and control["speaker"] == "ouroboros" and control["item_id"] \
+                    and not control["final"]:
+                page["bound"] = control["item_id"]
+    read()
+    assert credited == {"first": 47999, "second": 48000}
+    assert hub.offered_samples("page", "first", 24000) == credited["first"]
+    assert hub.offered_samples("page", "second", 24000) == credited["second"]
+    hub.flush()  # barge-in or a rate change; the engine still sends a late tail of the same item, with no caption
+    hub.play(half, "second")
+    hub.send_caption("ouroboros", "", False, "third")
+    hub.play(half + half, "third")
+    read()
+    assert credited["second"] == 48000 + 23999  # the tail is credited to its own item, never to none
+    assert hub.offered_samples("page", "second", 36000) is None  # a flush fell between its chunks: never whole
+    assert credited["third"] == 48000 and hub.offered_samples("page", "third", 24000) == 48000  # a new answer proves
+    hub.close("finished")

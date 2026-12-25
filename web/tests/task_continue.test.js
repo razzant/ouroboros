@@ -80,6 +80,12 @@ test('the card offers Continue only as the server says, and otherwise points to 
         { kind: 'offer', cause: 'owner_restart' });
     assert.deepEqual(continueOfferView({ continuation_offer: { eligible: false, refusal: 'stopped_by_owner' } }),
         { kind: 'none' });
+    assert.deepEqual(continueOfferView({ continuation_offer: { eligible: true, cause: 'subscription_window_exhausted' } }),
+        { kind: 'offer', cause: 'subscription_window_exhausted' });
+    assert.deepEqual(continueOfferView({ continuation_offer: { eligible: false, cause: 'resource_refusal_no_resend',
+        refusal: 'resource_refusal_continue_unconfirmed' } }), { kind: 'none' });
+    assert.deepEqual(continueOfferView({ continuation_offer: { eligible: false, cause: 'finalization_incomplete_delivered',
+        refusal: 'final_answer_delivered' } }), { kind: 'none' });
     assert.deepEqual(continueOfferView({ continuation_offer: { eligible: false, successor_task_id: 's-1' } }),
         { kind: 'successor', successorId: 's-1' });
     assert.deepEqual(continueOfferView({}), { kind: 'none' });
@@ -159,6 +165,16 @@ test('a replayed row keeps every terminal fact it froze, the current outcome\'s 
         quiet_effective: true, wake_summary: 'Filed the report.', suggested_name: 'Look at the export report',
         schedule_name: 'Daily check', place_origin: origin });
     assert.equal(historicalTerminalFacts({ ...row, current_outcome: undefined }).phase, 'warn', 'no current outcome: the durable phase');
+    const stamped = { ...row.historical_terminal, task_attempt: 1, suggested_name: 'Own time', own_time_title: true };
+    const renamed = { task_attempt: 1, historical_terminal: stamped, suggested_name: 'Own time' };
+    for (const extra of [{}, { own_time_title: false }]) {
+        const facts = historicalTerminalFacts({ ...renamed, ...extra });
+        assert.equal(facts.suggested_name, 'Own time');
+        assert.equal(Object.hasOwn(facts, 'own_time_title'), false, 'the replacement did not earn the clock stamp');
+    }
+    assert.equal(historicalTerminalFacts({ ...renamed, own_time_title: true }).own_time_title, true);
+    assert.equal(historicalTerminalFacts({ ...renamed, task_attempt: 2, suggested_name: 'New attempt' }).own_time_title, true,
+        'an unrelated attempt did not replace the frozen title');
 });
 
 function settledRootCard(taskId, { isSubagent = false } = {}) {
@@ -578,7 +594,7 @@ test('an accepted Continue names the records its census did not wait for in its 
         assert.equal(words, 'Continue did not wait for 1 saved task record that could not be read and that nothing '
             + 'ties to this task (stray-1); whether it belongs here is unknown.');
         assert.equal(tone, 'warn');
-        assert.deepEqual(options, { ttl: 0, dismissLabel: 'Dismiss notice' }, 'kept until the owner dismisses it');
+        assert.deepEqual(options, { ttl: 0, dismissLabel: 'Dismiss notice', translate: false }, 'keep the composed warning until dismissed');
         assert.doesNotMatch(words, /another task|other task|belongs to/);
         // A replay of the same admission answers the same gap.
         assert.equal(await continueTaskAction('gap-root', { storage: memoryStorage(), toast }), 'gap-root-c1');

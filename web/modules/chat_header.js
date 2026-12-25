@@ -27,7 +27,7 @@ export function mainHeaderActionsHtml() {
                         <div class="chat-budget-bar-fill" id="chat-budget-bar-fill"></div>
                     </div>
                 </button>
-                <span id="chat-status" class="status-badge offline">Connecting…</span>
+                <span id="chat-status" class="status-badge offline" title="">Connecting…</span>
             `;
 }
 
@@ -35,7 +35,7 @@ export function mainHeaderActionsHtml() {
  * from app.js (page_header.js), so its instance seeds only its status badge. */
 export function roomBarHtml({ asPanel, title }) {
     return asPanel
-        ? `<div class="chat-panel-statusbar"><span id="chat-status" class="status-badge offline">Connecting…</span></div>`
+        ? `<div class="chat-panel-statusbar"><span id="chat-status" class="status-badge offline" title="">Connecting…</span></div>`
         : renderPageHeader({
             title,
             variant: 'overlay',

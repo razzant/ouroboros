@@ -7,6 +7,7 @@ before, byte for byte."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.metadata
 import json
@@ -20,6 +21,7 @@ import sys
 import sysconfig
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
 from typing import Any, Dict, List
@@ -248,6 +250,7 @@ def _pipe_tail(pipe: Any, out: Dict[str, bytes], key: str, max_bytes: int) -> No
 def _run(cmd: List[str], *, cwd: pathlib.Path, env: Dict[str, str], timeout_sec: int) -> Dict[str, Any]:
     from subprocess import Popen
     from ouroboros.platform_layer import merge_hidden_kwargs, subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
     from ouroboros.tools.shell import _kill_process_group
     from ouroboros.execution_domain import attached_launch
     from ouroboros.tools.shell_process import contained_popen, retire_tracked, tracked_start
@@ -274,24 +277,28 @@ def _run(cmd: List[str], *, cwd: pathlib.Path, env: Dict[str, str], timeout_sec:
         if launch is not None and proc is None:
             launch.abandon()  # the CLI never started: nothing ran in the container
         raise
-    stderr_thread = None
+    stderr_thread, stop_by = None, None
     try:
         if getattr(proc, "stderr", None) is not None:
-            stderr_thread = threading.Thread(
+            reader = threading.Thread(
                 target=_pipe_tail,
                 args=(proc.stderr, stderr_tail, "stderr", _INSTALLER_STDERR_TAIL_BYTES),
                 daemon=True,
             )
-            stderr_thread.start()
+            reader.start()
+            stderr_thread = reader
         proc.wait(timeout=timeout_sec)
     except BaseException:  # the deadline or a reader that could not start: never an untracked live child
-        _kill_process_group(proc)
+        stop_by = time.monotonic() + 1  # same cleanup allowance even if the pipe reader never started
+        _kill_process_group(proc, deadline=stop_by)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=seconds_left(stop_by))  # the tree proof requires a root exit first
         raise
     finally:
-        retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+        retire_tracked(proc, deadline=stop_by)  # a live or unknown tree stays named
         settled = launch is None or launch.settle()  # the CLI's end is not the build's: its group is confirmed ended
         if stderr_thread is not None:
-            stderr_thread.join(timeout=1)
+            stderr_thread.join(timeout=1 if stop_by is None else seconds_left(stop_by))
     if not settled:  # its record stays for settlement; the build's outcome is unknown, never a success
         raise work_domain.WorkDomainUnsettled(f"the build {shown[:2]} ended (exit {proc.returncode}) without the "
                                               "container confirming its process group ended")

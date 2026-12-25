@@ -57,7 +57,7 @@ def test_revision_roundtrip_preserves_spans_counts_and_multiple_batches(tmp_path
         with ds.transaction(tmp_path, write=False) as conn:
             gen = conn.execute('SELECT gen FROM import_ledger WHERE name=?', (report[stream]['rotated'],)).fetchone()['gen']
         for number, row in enumerate(selected, 1):
-            assert ds.resolve_legacy(tmp_path, gen, number).seq == row.seq
+            assert ds.legacy_candidates(tmp_path, gen, number)[0].seq == row.seq
             assert dp.generation_row(tmp_path, gen, number - 1).seq == row.seq
     assert di.export_for_older_body(tmp_path)[str(tmp_path)][stream]['rows'] == 0
     # The physical chain and the store now have different ends. A later round trip

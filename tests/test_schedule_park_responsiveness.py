@@ -427,6 +427,69 @@ def test_park_journal_distinguishes_repark_grant_and_source_in_rotated_history(t
     assert journal.contains(path, new, not_before="20261201T025959")
 
 
+@pytest.mark.parametrize("meeting", ["kept_listing", "fresh_listing", "new_journal"])
+def test_park_journal_scans_a_closed_segment_once_across_a_same_bytes_replacement(tmp_path, monkeypatch, meeting):
+    """Compression replaces a closed segment by a same-name, same-bytes file with a new inode, and the chain's listing
+    keeps the stat of a name's first listing. Whichever of the two the journal met first (its own index or the
+    listing's stat, old or new), a lookup that reaches that member scans its content at most once more and the next
+    one opens nothing. The other direction: a member whose bytes changed is scanned again and its new row found."""
+    import json
+    import os
+    import pathlib
+
+    from ouroboros import utils
+
+    path = tmp_path / "logs" / "events.jsonl"
+    path.parent.mkdir()
+    archive = tmp_path / "archive"
+    archive.mkdir()
+
+    def event(task):
+        return {"type": "budget_scope_paused", "task_id": task, "pause_id": "own-pause",
+                "pause_source": "worker_event", "park_grant_id": "",
+                "event_id": f"budget_scope_paused:{task}:own-pause::worker_event"}
+
+    old, middle, newest = (archive / f"events_2026120{n}T000000.jsonl" for n in (1, 2, 3))
+    for segment, task in ((old, "old"), (middle, "middle"), (newest, "newest")):
+        segment.write_text(json.dumps(event(task)) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(event("live")) + "\n", encoding="utf-8")
+    scans, opens = [], []
+    scan, real_open = park_confirmation.ParkJournal._scan, pathlib.Path.open
+
+    def observed_scan(handle, *args, **kwargs):
+        scans.append(pathlib.Path(handle.name).name)
+        return scan(handle, *args, **kwargs)
+
+    def observed_open(self, *args, **kwargs):
+        opens.append(self.name)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(park_confirmation.ParkJournal, "_scan", staticmethod(observed_scan))
+    monkeypatch.setattr(pathlib.Path, "open", observed_open)
+    journal = park_confirmation.ParkJournal()
+    assert journal.contains(path, event("old")) and scans.count(old.name) == 1  # warmed: the listing and the index
+
+    before, copy = old.stat().st_ino, tmp_path / "compressed"
+    copy.write_bytes(old.read_bytes())
+    os.replace(copy, old)
+    assert old.stat().st_ino != before
+    if meeting == "fresh_listing":  # the listing has the new stat, the journal's index the old revision
+        utils._CLOSED_SEGMENTS.clear()
+    elif meeting == "new_journal":  # the listing keeps the old stat, this journal indexes the new revision
+        journal = park_confirmation.ParkJournal()
+    scans.clear()
+    assert journal.contains(path, event("old"))
+    assert scans.count(old.name) <= 1
+    opens.clear()
+    assert journal.contains(path, event("old")) and not journal.contains(path, event("absent"))
+    assert scans.count(old.name) <= 1 and old.name not in opens, "the second lookup opens nothing of that member"
+
+    scans.clear()
+    with real_open(newest, "a", encoding="utf-8") as handle:  # its bytes really changed: another revision
+        handle.write(json.dumps(event("late")) + "\n")
+    assert journal.contains(path, event("late")) and scans.count(newest.name) == 1
+
+
 def test_writer_retains_recovery_index_while_one_activity_receipt_retries(tmp_path, monkeypatch):
     from ouroboros.utils import append_jsonl
     from tests.test_model_sleep import _cold_park, _result

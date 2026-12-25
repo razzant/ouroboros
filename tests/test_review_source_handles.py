@@ -125,7 +125,9 @@ def test_source_download_is_bound_and_distinct_from_same_named_user_file(tmp_pat
         assert hashlib.sha256(source.content).hexdigest() == ref["sha256"]
         assert len(json.loads(source.content)["actors"][0]["parsed"]["findings"]) == 80
         assert client.get(url, params={"source": "source_handles/context_checkpoints/not-published.json"}).status_code == 404
-        (artifacts.task_artifact_dir_path(tmp_path, "applied") / ref["path"]).write_bytes(b"corrupt")
+        from tests._source_store_helpers import corrupt_retained_source
+
+        corrupt_retained_source(tmp_path, "applied", ref, b"corrupt")
         assert client.get(url, params={"source": ref["path"]}).status_code == 404
 
 
@@ -530,23 +532,27 @@ def test_plan_dialogue_promotion_never_reads_a_foreign_source(tmp_path, monkeypa
 
 @pytest.mark.parametrize("missing", [False, True])
 def test_submitted_plan_source_survives_promotion_and_gates_child_cleanup(tmp_path, missing):
+    from pathlib import PurePosixPath
     from ouroboros.task_results import load_plan_review_state
     from ouroboros.tools.plan_author_history import current_submitted_plan
     from tests import _legacy_plan_shared as legacy
+    from tests._source_store_helpers import delete_retained_source, read_retained_source_bytes
+
     parent = tmp_path / "canonical"
     child = prepare_task_drive(parent, "submitted", "empty")
     proposed = {"spec": {"goal": "Keep exact submitted material"}, "plan_prose": "Current unreviewed proposal"}
     state = legacy.seed_submitted_subject(child, "submitted", fingerprint="b" * 64, **proposed)
     ref = state["current_attempt"]["submitted_subject"]
-    path = artifacts.task_artifact_dir_path(child, "submitted") / ref["path"]
-    raw = path.read_bytes()
+    raw = read_retained_source_bytes(child, "submitted", ref)
     write_task_result(child, "submitted", "completed", result="No reviewer was dispatched")
     if missing:
-        path.unlink()
+        delete_retained_source(child, "submitted", ref)
         copy_child_task_result(parent, {"id": "submitted", "drive_root": str(child)})
         assert not remove_subagent_task_drive(parent, "submitted", live=lambda _: False)
         assert child.exists()
-        path.write_bytes(raw)
+        rel = PurePosixPath(ref["path"])
+        sid, ext = rel.name.rsplit(f"-{ref['sha256']}.", 1)
+        artifacts.store_actor_source_bytes(child, "submitted", category=rel.parts[1], source_id=sid, data=raw, extension=ext)
     copy_child_task_result(parent, {"id": "submitted", "drive_root": str(child)})
     promoted = retry_child_task_refs(parent, child, "submitted")
     assert promoted["child_ref_promotion"]["status"] == "complete"

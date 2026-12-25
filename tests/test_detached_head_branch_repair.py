@@ -776,7 +776,7 @@ def test_source_bootstrap_reaches_real_pull_and_adoption_consumers(monkeypatch, 
     monkeypatch.setattr(server, "setup_remote_if_configured", lambda *a, **k: None)
     monkeypatch.setattr(git_ops, "sync_runtime_dependencies", lambda **k: (True, "test: no pip"))
     monkeypatch.setattr(git_ops, "import_test", lambda: {"ok": True})
-    monkeypatch.setattr(git_ops, "_ensure_local_version_tag", lambda: None)
+    monkeypatch.setattr(git_ops, "_ensure_local_version_tag", lambda **_: None)
     before = _preserved(repo)
 
     assert server._bootstrap_supervisor_repo({}, git_ops) == (True, "OK: local-dev bootstrap")

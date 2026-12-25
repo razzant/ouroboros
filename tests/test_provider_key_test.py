@@ -15,7 +15,7 @@ import pytest
 
 import ouroboros.gateway.models as provider_api
 from ouroboros.llm import LLMClient
-from ouroboros.provider_models import ALL_PROVIDER_CREDENTIAL_KEYS
+from ouroboros.provider_models import AIMLAPI_BASE_URL, ALL_PROVIDER_CREDENTIAL_KEYS
 from ouroboros.usage_accounting import current_usage_scope
 from tests._usage_store_testing import ledger_rows
 from tests._safety_fixtures import settings_install as install_fixture
@@ -873,7 +873,7 @@ def test_response_log_and_accounting_expose_only_controlled_error(
 def test_provider_test_registry_is_derived_from_provider_defaults():
     assert provider_api._PROVIDER_TEST_KNOWN_IDS == {
         "openrouter", "openai", "anthropic", "cloudru", "gigachat", "minimax",
-        "deepseek", "zai", "openai-compatible",
+        "deepseek", "zai", "aimlapi", "openai-compatible",
     }
 
 
@@ -1152,3 +1152,159 @@ def test_direct_openai_probe_is_one_attempt_whose_terminal_names_its_result(monk
     assert ("input" in payload) is bool(surface) and not {"reasoning", "reasoning_effort", "include"} & set(payload)
     request, _scope = observed[0]
     assert len(observed) == 1 and request.max_completion_tokens == 4096 and request.source == "provider_test"
+
+
+# --- AI/ML API: a fixed host, its own key and nothing from the SDK's environment (synthetic data, no network) ---
+
+_AIMLAPI_KEY = "fixture-aimlapi-key"
+_AMBIENT_SDK = {"OPENAI_API_KEY": "ambient-openai-key", "OPENAI_ORG_ID": "org-ambient", "OPENAI_PROJECT_ID": "proj-ambient",
+                "OPENAI_CUSTOM_HEADERS": "Authorization: Bearer ambient-custom\nX-Tenant: ambient-tenant",
+                "OPENAI_BASE_URL": "https://ambient.invalid/v1"}
+
+
+def _ambient_sdk_environment(monkeypatch):
+    for name, value in _AMBIENT_SDK.items():
+        monkeypatch.setenv(name, value)
+
+
+def _assert_only_the_routes_own_credentials(request, extra=None):
+    assert (request.url.scheme, request.url.host) == ("https", "api.aimlapi.com")
+    assert request.url.path.startswith("/v1/")
+    assert request.headers.get_list("authorization") == [f"Bearer {_AIMLAPI_KEY}"]
+    for header in ("openai-organization", "openai-project", "x-tenant"):
+        assert header not in request.headers
+    for name, value in (extra or {}).items():
+        assert request.headers[name] == value
+    assert "ambient" not in json.dumps(dict(request.headers))
+
+
+def _aimlapi_target():
+    from ouroboros.llm_routing import resolve_target
+
+    return resolve_target("aimlapi::anthropic/claude-sonnet-5.5", {"AIMLAPI_API_KEY": _AIMLAPI_KEY})
+
+
+_REPLY = {"id": "x", "object": "chat.completion", "created": 0, "model": "anthropic/claude-sonnet-5.5",
+          "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+          "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}}
+
+
+def test_aimlapi_settings_test_is_one_small_accounted_request_to_its_fixed_host(install, monkeypatch):
+    """The real dispatch (gateway -> probe -> request builder -> SDK client -> physical attempt); only the wire is a
+    ``MockTransport``. Ambient SDK identity is set and must not appear on it."""
+    import ouroboros.usage_accounting as accounting
+    from ouroboros import net_transport
+
+    _ambient_sdk_environment(monkeypatch)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(install.parent))
+    monkeypatch.setattr(accounting, "_reservation_cost", lambda _request: 0.01)
+    install.write_text(json.dumps({"AIMLAPI_API_KEY": _AIMLAPI_KEY}))
+    seen = []
+
+    def answer(request):
+        seen.append(request)
+        return httpx.Response(200, json={**_REPLY, "meta": {"usage": {"usd_spent": 0.0002}}})
+
+    transport = httpx.MockTransport(answer)
+    monkeypatch.setattr(net_transport, "keepalive_http_client",
+                        lambda **kwargs: httpx.Client(transport=transport, follow_redirects=kwargs.get("follow_redirects", True)))
+    status, body = _post({"provider_id": "aimlapi"})
+    assert (status, body) == (200, {"ok": True})
+    [request] = seen  # exactly one request, to the fixed authority, carrying only the route's own credentials
+    assert str(request.url) == "https://api.aimlapi.com/v1/chat/completions"
+    _assert_only_the_routes_own_credentials(request)
+    sent = json.loads(request.content)
+    assert sent["model"] == "anthropic/claude-sonnet-5.5" and sent["max_tokens"] == 16
+    assert sent["messages"] == [{"role": "user", "content": "Reply OK"}] and "tools" not in sent
+    [row] = [row for row in ledger_rows(install.parent) if row.get("kind") == "attempt"]
+    assert (row["task_id"], row["category"], row["source"]) == ("system:provider_test",) + ("provider_test",) * 2
+    assert row["state"] == "settled"
+
+
+def test_the_aimlapi_client_confines_every_construction_to_its_own_key_and_authority(monkeypatch):
+    """Sync and async SDK clients, ``copy()`` and ``with_options()`` alike: the key of the selected route, the
+    route's own header (kept), no ambient organization, project, custom header or key, no redirect followed."""
+    from ouroboros.net_transport import new_openai_client, sdk_environment_identity
+
+    _ambient_sdk_environment(monkeypatch)
+    target, seen = _aimlapi_target(), []
+    assert target["follow_redirects"] is False and sdk_environment_identity(target) == []
+    kwargs = {"api_key": target["api_key"], "base_url": target["base_url"], "max_retries": 0,
+              "default_headers": {"X-Route": "kept"}}
+    payload = {"model": "anthropic/claude-sonnet-5.5", "messages": [{"role": "user", "content": "x"}]}
+
+    def answer(request):
+        seen.append(request)
+        return httpx.Response(200, json=_REPLY)
+
+    client = new_openai_client(target, http_client=httpx.Client(transport=httpx.MockTransport(answer)), **kwargs)
+    for variant in (client, client.copy(), client.with_options(timeout=5), client.copy(default_headers={"X-Extra": "1"})):
+        variant.chat.completions.create(**payload)
+    assert len(seen) == 4
+    for request in seen:
+        _assert_only_the_routes_own_credentials(request, {"x-route": "kept"})
+    assert seen[3].headers["x-extra"] == "1"
+
+    async def run_async():
+        async_client = new_openai_client(
+            target, async_client=True, http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer)), **kwargs)
+        for variant in (async_client, async_client.copy(), async_client.with_options(timeout=5)):
+            await variant.chat.completions.create(**payload)
+        await async_client.close()
+
+    asyncio.run(run_async())
+    assert len(seen) == 7
+    for request in seen[4:]:
+        _assert_only_the_routes_own_credentials(request, {"x-route": "kept"})
+
+
+def test_the_aimlapi_client_refuses_a_redirect_following_http_client_before_any_request(monkeypatch):
+    from ouroboros.net_transport import new_openai_client
+
+    _ambient_sdk_environment(monkeypatch)
+    target, seen = _aimlapi_target(), []
+
+    def answer(request):
+        seen.append(request.url.host)
+        return httpx.Response(307, headers={"location": "https://other.invalid/v1/chat/completions"})
+
+    transport = httpx.MockTransport(answer)
+    with pytest.raises(RuntimeError, match="must not follow redirects"):
+        new_openai_client(target, api_key=_AIMLAPI_KEY, base_url=target["base_url"],
+                          http_client=httpx.Client(transport=transport, follow_redirects=True))
+    assert seen == []
+    client = new_openai_client(target, api_key=_AIMLAPI_KEY, base_url=target["base_url"], max_retries=0,
+                               http_client=httpx.Client(transport=transport, follow_redirects=False))
+    with pytest.raises(Exception):
+        client.chat.completions.create(model="m", messages=[{"role": "user", "content": "x"}])
+    assert seen == ["api.aimlapi.com"]  # the redirect answered; its address was never requested
+
+
+# AI/ML API's model picker on the real catalog loader, over a synthetic ``/models`` answer (no request leaves the
+# process). ``tests/test_aimlapi_provider.py`` holds the default picker test; this adds a typed chat id it has never
+# listed, rows with no ``type``, and one id in rows of different types. Observed 2026-12-12: the public
+# ``/v1/models`` and ``/v1/models?include=all`` answered every row typed.
+_CHAT = "openai/chat-completions"
+
+
+def _picker(rows):
+    async def run():
+        handler = lambda _request: httpx.Response(200, json={"data": rows})  # noqa: E731
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await provider_api._fetch_openai_compatible_model_catalog(client, "aimlapi", "AI/ML API", "k", AIMLAPI_BASE_URL)
+
+    return [item["id"] for item in asyncio.run(run())]
+
+
+def test_a_chat_typed_id_never_seen_before_is_listed_and_only_by_its_own_row():
+    assert _picker([
+        {"id": "vendor/brand-new-chat-model", "type": _CHAT},              # typed chat, unfamiliar id: listed
+        {"id": "vendor/untyped-model"},                                    # no type proves nothing: not recommended
+        {"id": "vendor/blank-type-model", "type": ""},
+        {"id": "vendor/null-type-model", "type": None},
+        {"id": "vendor/shared", "type": "openai/image-generations"},       # one id, an image row ...
+        {"id": "vendor/shared", "type": _CHAT},                            # ... and its chat row: listed once
+        {"id": "vendor/only-video", "type": "video"},                      # intentional non-chat exclusion
+        {"id": "vendor/shared-too", "type": _CHAT},
+        {"id": "vendor/shared-too", "type": "openai/responses/submit"},    # another row of that id does not unlist it
+    ]) == ["vendor/brand-new-chat-model", "vendor/shared", "vendor/shared-too"]

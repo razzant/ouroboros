@@ -6,6 +6,7 @@ import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { bindRenderedMarkdown, mountChatMarkdown, destroyChatMarkdown } from './chat_markdown.js';
 import { fmt, tr } from './i18n.js';
 import { sendsAsHtml, signalLabels, heardFactWord, noKindChecked } from './consciousness_words.js';
+import { saysStandardRetry } from './standard_retry.js';
 
 export const INDEX_NOTE = 'The list finds conversations with saved incoming Place events. Older records and conversations where it only wrote may not be listed.';
 const LOCAL_NOTE = 'Only records saved by Ouroboros are shown. Some events may never have reached it. Attention and delivery appear only when recorded; a saved reply alone does not confirm delivery.';
@@ -58,7 +59,7 @@ export function nonTextFacts(row) {
 
 /** A heard arrival's words, one per reason a heard settlement records (`place_intake.HEARD_REASONS`). */
 export const HEARD_WORDS = { paused: 'Heard while Paused', off: 'Heard while consciousness was off',
-    no_wake_match: 'Heard; no wake matched', reaction_context_only: 'Heard as context', current_author: 'Passed to the current author', disconnected: 'Heard after disconnection',
+    budget_exhausted: 'Heard; the total budget was spent', no_wake_match: 'Heard; no wake matched', reaction_context_only: 'Heard as context', current_author: 'Passed to the current author', disconnected: 'Heard after disconnection',
     own_account: 'Heard; written by the account it sends as', change_actor_unknown: 'Heard as background; who made this change is unknown',
     conversation_work: 'Passed to work in this conversation', silent: 'Heard while Silent; no call opened',
     advises: 'Heard while consciousness advises; no call opened', heard: 'Heard' };
@@ -66,7 +67,11 @@ export const HEARD_WORDS = { paused: 'Heard while Paused', off: 'Heard while con
 export function historyFactWords(row) {
     const facts = row.place_history || {};
     const attention = facts.attention;
-    return [facts.actor_origin === 'machine' ? tr('places.history.actor_program', 'Program') : '',
+    // The one anchor of a repeat is the incoming event whose work ran again on Standard (strict `true`); Ouroboros's own
+    // replies and receipts say none of it. The fact names who retried, since the row is someone else's: the owner's local
+    // reading, never the sender's words and never a message sent to the place.
+    return [row.role === 'user' && saysStandardRetry(row.model_execution) ? tr('places.history.retried_standard', 'Ouroboros retried on Standard') : '',
+        facts.actor_origin === 'machine' ? tr('places.history.actor_program', 'Program') : '',
         attention?.decision === 'focus_started' ? 'Focus started' : attention?.decision === 'heard'
         ? (attention.reason === 'conversation_work' && attention.recipient ? `Passed to work ${attention.recipient}` : HEARD_WORDS[attention.reason] || 'Heard') : '',
     { authored: 'Delivery not confirmed', accepted: 'Accepted by service; delivery not confirmed',
@@ -186,6 +191,27 @@ function messageNode(row, markdown, place) {
     return article;
 }
 
+// Ranges are stored oldest first. Equal times in each stream already follow the server's
+// cursor order, including imports whose provider order is not their storage position.
+function* readingRows(pages, shownRow) {
+    for (let start = 0; start < pages.length;) {
+        let end = start + 1;
+        while (pages[end]?.page.continues_page === true) end += 1;
+        if (end === start + 1) yield* pages[start].page.messages.filter(shownRow);
+        else {
+            const rows = pages.slice(start, end).flatMap(({ page }) => page.messages.filter(shownRow)).map(row => ({
+                row, time: row.reading_at ?? row.ts ?? '',
+                progress: (row.history_position?.source || row.history_id || '').startsWith('progress'),
+            }));
+            // The server sorts these strings, then keeps chat before progress at a tie. Within a stream
+            // keep its original order, including provider-order ties; shownTime is only for the time label.
+            rows.sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : a.progress - b.progress);
+            for (const { row } of rows) yield row;
+        }
+        start = end;
+    }
+}
+
 /** One selected room; Back/Close dispose requests and Markdown before the sheet changes view. */
 export function mountPlaceHistory(host, place, room, { onBack, readHistory = apiClient.chatHistory } = {}) {
     host.innerHTML = `<section class="place-sheet-section place-convo">
@@ -206,6 +232,13 @@ export function mountPlaceHistory(host, place, room, { onBack, readHistory = api
     // read beside the place's speech, and one line says whose work it is. No other room changes what it shows.
     const work = room?.work?.taskId ? room.work : null;
     const ownWork = (row) => Boolean(work) && row.task_id === work.taskId && !isReplayEvidenceRow(row) && row.system_type !== 'task_model_wait';
+    // What this sheet can show of a row: one of the opened work's own letters — even on a progress row — or an
+    // ordinary saved place row that is not progress. A page holding none of these shows nothing at all, however
+    // many rows it carries; #5517's bounded portions can be exactly such a page.
+    const letterRow = (row) => ownWork(row) && row.peer_letter_card;
+    const shownRow = (row) => letterRow(row)
+        || (Boolean(row.place_history || ownWork(row)) && !row.is_progress && !isReplayEvidenceRow(row)
+            && ['user', 'assistant', 'system'].includes(row.role));
     if (work) {
         const line = find('[data-history-work]');
         line.textContent = fmt('Work from {name}: {title}', { name: work.from || place?.label || 'Ouroboros', title: work.title || work.taskId });
@@ -214,30 +247,53 @@ export function mountPlaceHistory(host, place, room, { onBack, readHistory = api
     }
     let closed = false, busy = false, generation = 0, controller = null, retry = null;
     const pages = [], markdown = new Set();
-    const clear = () => { markdown.forEach(destroyChatMarkdown); markdown.clear(); find('[data-history-messages]').replaceChildren(); };
+    const nodes = new Map(), key = (row) => row.row_address || row.history_id;
+    const feed = find('[data-history-messages]'), scroller = host.closest('[data-place-body]') || host;
+    const clear = () => { markdown.forEach(destroyChatMarkdown); markdown.clear(); nodes.clear(); feed.replaceChildren(); };
     const paint = () => {
         clear();
-        const seen = new Set();
-        for (const { page } of pages) for (const row of page.messages) {
-            if (ownWork(row) && row.peer_letter_card) {  // the work's own letters, before ordinary progress is filtered
-                const id = row.row_address || row.history_id;
-                if (id && seen.has(id)) continue;
-                if (id) seen.add(id);
-                find('[data-history-messages]').append(letterArticle(row));
-                continue;
-            }
-            if (!(row.place_history || ownWork(row)) || row.is_progress || !['user', 'assistant', 'system'].includes(row.role)) continue;
-            const id = row.row_address || row.history_id;
-            if (id && seen.has(id)) continue;
-            if (id) seen.add(id);
-            find('[data-history-messages]').append(messageNode(row, markdown, place));
+        for (const row of readingRows(pages, shownRow)) {
+            const id = key(row);
+            if (id && nodes.has(id)) continue;
+            const node = letterRow(row) ? letterArticle(row) : messageNode(row, markdown, place);
+            if (id) nodes.set(id, node);
+            feed.append(node);
         }
         find('[data-history-coverage]').innerHTML = pages.map(({ page }, index) => `<div class="place-convo-edge">
             <p class="place-sheet-note">${escapeHtml(capturedWindowNote(page))}</p>${windowIssues(page).retry
                 ? `<button type="button" class="btn btn-default btn-sm" data-history-range="${index}">Retry this range</button>` : ''}</div>`)
             .filter((_, index) => index === 0 || windowIssues(pages[index].page).retry).join('');
         find('[data-history-older]').hidden = pages[0]?.page.has_more !== true;
-        find('[data-history-status]').textContent = find('[data-history-messages]').childElementCount ? '' : 'No stored messages in these returned ranges.';
+        find('[data-history-status]').textContent = feed.childElementCount ? '' : 'No stored messages in these returned ranges.';
+    };
+    const viewport = () => {
+        const rect = scroller.getBoundingClientRect();
+        const scale = scroller.offsetHeight && rect.height / scroller.offsetHeight || 1;
+        const top = rect.top + scroller.clientTop * scale;
+        return { top, bottom: top + scroller.clientHeight * scale, scale };
+    };
+    // Sample immediately before each write: the reader may scroll while the request is pending. A row
+    // already partly visible at the top is an anchor too. Never assume new height arrived above it.
+    const keepReadingPlace = (write) => {
+        if (!nodes.size || !scroller.clientHeight) return write();
+        const before = viewport(), rows = [...nodes], anchors = [];
+        let lo = 0, hi = rows.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (rows[mid][1].getBoundingClientRect().bottom <= before.top) lo = mid + 1; else hi = mid;
+        }
+        for (let i = lo; i < rows.length; i++) {
+            const [id, node] = rows[i], rect = node.getBoundingClientRect();
+            if (rect.top >= before.bottom) break;
+            anchors.push([id, (rect.top - before.top) / before.scale]);
+        }
+        write();
+        const anchor = anchors.find(([id]) => nodes.has(id));
+        if (anchor) {
+            const [id, offset] = anchor, after = viewport();
+            const shift = (nodes.get(id).getBoundingClientRect().top - after.top) / after.scale - offset;
+            if (shift) scroller.scrollBy(0, shift);
+        }
     };
     // `replacing`: a loaded range's index, or a newest page that replaces every range once it arrives:
     // 'chain' (Refresh history) or 'changed' (the shown chain's view changed). `reason`: why, which the server counts.
@@ -245,44 +301,61 @@ export function mountPlaceHistory(host, place, room, { onBack, readHistory = api
         if (closed || busy) return;
         controller?.abort(); controller = new AbortController(); const version = ++generation;
         const focused = host.contains(document.activeElement) ? document.activeElement : null;
-        busy = true; retry = null; find('[data-history-retry]').hidden = true;
-        find('[data-history-status]').textContent = 'Reading captured history…';
-        find('[data-history-status]').dataset.tone = 'muted';
-        find('[data-history-older]').disabled = true; find('[data-history-refresh]').disabled = true;
         let cursor = askedCursor, target = replacing;
+        const display = (write) => typeof target !== 'string' ? keepReadingPlace(write) : write();
+        busy = true; retry = null;
+        display(() => {
+            find('[data-history-retry]').hidden = true;
+            find('[data-history-status]').textContent = 'Reading captured history…';
+            find('[data-history-status]').dataset.tone = 'muted';
+        });
+        find('[data-history-older]').disabled = true; find('[data-history-refresh]').disabled = true;
         const mode = cursor === null ? 'newest' : target === null ? 'older' : 'page';
-        try {
-            let page;
-            try {
-                page = await readHistory({ chatId: room.room_chat_id, cursor, signal: controller.signal, tags: { reason, mode } });
-            } catch (error) {
-                // A changed view (such as the room's first imported history) refuses every cursor of the shown
-                // chain, so the newest page is read afresh; the shown ranges stay until it arrives.
-                if (cursor === null || error?.body?.reason_code !== 'history_view_changed' || closed || version !== generation) throw error;
-                cursor = null; target = 'changed';
-                page = await readHistory({ chatId: room.room_chat_id, cursor, signal: controller.signal,
-                    tags: { reason, mode: 'newest', decision: 'view_changed' } });
-            }
-            if (closed || version !== generation) return;
-            if (!Array.isArray(page?.messages) || page.messages.some((row) => typeof row?.text !== 'string')
-                || (page.has_more === true && (typeof page.next_cursor !== 'string' || !page.next_cursor || page.next_cursor === cursor))) {
+        const read = (askCursor, readMode, decision = null) => readHistory({ chatId: room.room_chat_id, cursor: askCursor,
+            signal: controller.signal, tags: decision ? { reason, mode: readMode, decision } : { reason, mode: readMode } });
+        // A page must be whole and continue somewhere new, or nothing was skipped and nothing is pretended.
+        const check = (value, asked) => {
+            if (!Array.isArray(value?.messages) || value.messages.some((row) => typeof row?.text !== 'string')
+                || (value.has_more === true && (typeof value.next_cursor !== 'string' || !value.next_cursor || value.next_cursor === asked))) {
                 throw new Error('Captured history page is invalid; no page was skipped.');
             }
-            const scroller = host.closest('[data-place-body]') || host;
-            const beforeHeight = scroller.scrollHeight, beforeTop = scroller.scrollTop;
-            const hadRows = pages.length > 0;
-            const saved = { page, askedCursor: page.page_cursor || cursor };
-            if (target === 'chain' || target === 'changed') pages.splice(0, pages.length, saved);
-            else if (target !== null) pages[target] = saved; else pages.unshift(saved);
-            paint();
+        };
+        const walked = new Set();
+        let landed = false;
+        try {
+            while (!closed && version === generation) {
+                let page;
+                try {
+                    page = await read(cursor, mode);
+                } catch (error) {
+                    // A first import can invalidate the whole chain between any two reads.
+                    if (cursor === null || error?.body?.reason_code !== 'history_view_changed' || closed || version !== generation) throw error;
+                    cursor = null; target = 'changed';
+                    page = await read(null, 'newest', 'view_changed');
+                }
+                if (closed || version !== generation) return;
+                check(page, cursor);
+                if (page.has_more && walked.has(page.next_cursor)) throw new Error('Captured history repeated a cursor.');
+                const saved = { page, askedCursor: page.page_cursor || cursor };
+                if (target === 'chain' || target === 'changed') pages.splice(0, pages.length, saved);
+                else if (target !== null) pages[target] = saved; else pages.unshift(saved);
+                // Keep the range and its retry handle, even if this portion contains only hidden steps.
+                if (target !== null || mode !== 'older' || !page.has_more
+                    || page.messages.some(row => shownRow(row) && !nodes.has(key(row)))) break;
+                landed = true; walked.add(cursor); cursor = page.next_cursor;
+            }
+            landed = false;
+            display(paint);
             if (target === 'changed') find('[data-history-status]').textContent = 'Saved history changed, so it was read again from the newest messages.';
-            if (hadRows && target === null) scroller.scrollTop = beforeTop + scroller.scrollHeight - beforeHeight;
         } catch (error) {
             if (closed || version !== generation) return;
             previewsRefused(error);  // a current refusal takes this browser's saved conversation text (chat_preview.js)
-            find('[data-history-status]').textContent = failureText(error);
-            find('[data-history-status]').dataset.tone = 'error';
-            retry = () => loadPage(cursor, target, 'retry'); find('[data-history-retry]').hidden = false;
+            display(() => {
+                if (landed) paint();
+                find('[data-history-status]').textContent = failureText(error);
+                find('[data-history-status]').dataset.tone = 'error';
+                retry = () => loadPage(cursor, target, 'retry'); find('[data-history-retry]').hidden = false;
+            });
         } finally {
             if (!closed && version === generation) {
                 busy = false; find('[data-history-older]').disabled = false; find('[data-history-refresh]').disabled = false;

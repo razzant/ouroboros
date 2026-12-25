@@ -86,15 +86,31 @@ def test_catalog_id_main_is_a_distinct_send_role_from_the_builtin_main_reviewer(
 
 
 def test_triad_cold_probe_is_sent_as_its_own_seat(tmp_path, monkeypatch):
-    from ouroboros import remote_recipients as recipients
+    from ouroboros import config, remote_recipients as recipients
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.remote_engines import DEFAULT_ENGINE_HOME
+    from ouroboros.reviewer_window import SizedWindow
     from ouroboros.tools import review, review_admission
-    from tests.test_remote_recipients import HERE, THERE, _admitted, _settings
+    from tests.test_remote_recipients import ENGINE, HERE, THERE, _admitted, _settings
 
     sends = []
-    monkeypatch.setattr(recipients, "_live_settings", lambda: _settings(HERE))
+    settings = _settings(HERE)  # Trusted SSH principal and engine store, but no Main send grant.
+    next(row for row in settings["OUROBOROS_ENGINE_CONNECTIONS"] if row["name"] == ENGINE)["engine_home"] = DEFAULT_ENGINE_HOME
+    monkeypatch.setattr(recipients, "_live_settings", lambda: settings)
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(review, "LLMClient", object)
-    monkeypatch.setattr(review, "reviewer_context_window", lambda *_a, **_kw: 40_000)
-    monkeypatch.setattr(review, "window_scaled_reserves", lambda *_a, **_kw: (1_000, 1_000))
+
+    def small_window(model, **binding):
+        assert binding["model_role"] == "reviewer:catalog:main"
+        target = resolve_target(model, config.runtime_settings())
+        density_scope = target_scope(target)
+        assert density_scope  # A seat-denial test cannot pass by preventing the probe from binding any recipient.
+        return SizedWindow(40_000, capability_route=target["capability_route"], density_scope=density_scope,
+                           use_local=False)
+
+    monkeypatch.setattr(review, "reviewer_context_window", small_window)
     monkeypatch.setattr("ouroboros.llm_observability.chat_observed", lambda _llm, **kw: (
         sends.append((kw["model_role"], _admitted(kw["model"], kw["model_role"]))) or {"content": "OK"}, {}))
     review_admission.fit_triad_prompt(
@@ -303,10 +319,10 @@ def test_retrieving_seat_sends_under_the_row_plan_profile_not_the_original_slot(
 
     root, gateway, client = setup
     monkeypatch.setattr(config, "DATA_DIR", root)
-    catalog_profiles = []
+    catalog_reads = []
 
-    def catalog(source, profile=None, *, requested_model=None):
-        catalog_profiles.append(profile)
+    def catalog(source, profile=None, *, requested_model=None, for_dispatch=False):
+        catalog_reads.append((source, profile, requested_model, for_dispatch))
         return {"source": source, "credentialProfileId": profile, "accountFingerprint": "fingerprint-b",
                 "observedAt": ce.utc_now_iso(), "provenance": "fixture",
                 "models": [{"id": "exact-model", "contextWindow": 200_000 if profile == "account-b" else 800_000}]}
@@ -330,7 +346,7 @@ def test_retrieving_seat_sends_under_the_row_plan_profile_not_the_original_slot(
     # its row was PREPARED with, and that account's profile is what gets pinned.
     assert "error" not in payload and payload["choices"][0]["message"]["content"]
     assert gateway.uploads[0][0]["account"] == {"mode": "pin", "profileId": "account-b"}
-    assert catalog_profiles and set(catalog_profiles) == {"account-b"}
+    assert set(catalog_reads) == {("codex", "account-b", "exact-model", True)}
     assert payload["usage"]["prompt_tokens"] == 20 and ledger(root)[-1]["state"] == "settled"
     assert payload["prompt_ref"]  # The real substrate persisted its actual request.
     # Every seat of the one wave reserves the one review output budget

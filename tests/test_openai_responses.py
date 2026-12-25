@@ -380,6 +380,382 @@ def test_a_completed_turn_replays_whole_on_its_exact_route_only():
         assert input_items(other, history)[1] == {"role": "assistant", "content": "Reading."}
 
 
+@pytest.mark.parametrize("case", ["exact", "other-connection", "no-stamp", "changed-item", "changed-result"])
+def test_consumed_turn_separates_this_sends_native_replay_and_visible_exchange(tmp_path, monkeypatch, case):
+    from ouroboros.context_compaction import context_units
+    from ouroboros.model_send_seal import persist_physical_candidate, read_context_exposure
+    from ouroboros.context_source_view import restore_context_exposure
+    from ouroboros.openai_responses_custody import mark_consumed
+
+    texts = [_message("Part one.", "commentary")]
+    if case != "no-stamp":
+        texts.append(_message("Part two.", "commentary", ident="msg_2"))
+    first, _ = _normalize(_body(REASONING, *texts, _call()))
+    rows = [_assistant(first), {"role": "tool", "tool_call_id": "call_1", "content": "ok"}]
+    target = _target()
+    input_items(target, rows)
+    rows.append(mark_consumed({"role": "assistant", "content": "Ready."}, target))
+    if case == "other-connection":
+        target["connection"] = "other"
+    candidate = json.loads(json.dumps({"input": input_items(target, rows)}, sort_keys=True))
+    if case == "changed-item":
+        candidate["input"][1]["phase"] = "final_answer"
+    if case == "changed-result":
+        next(item for item in candidate["input"] if item.get("type") == "function_call_output")["output"] = "no"
+    # An old row-only manifest has no replay witness, even on the right connection.
+    def capture(payload, _request, *, exposure=None):
+        return exposure(payload) if exposure else None
+    monkeypatch.setattr(llm_fallback, "_candidate_before_dispatch", capture)
+    facts = {} if case == "no-stamp" else {"exposure_facts": llm_fallback._before_dispatch(target, candidate, None)}
+    saved = persist_physical_candidate(tmp_path, task_id="proof", attempt_id="wire", candidate=candidate, candidate_facts=facts)
+    unit, plain = context_units(rows, scope="dialogue")
+    _, exposed = read_context_exposure(tmp_path, saved["manifest_ref"], task_id="proof", messages=rows)
+    # A different connection keeps the complete visible exchange, but cannot attest the native receipt.
+    complete = case in {"exact", "other-connection"}
+    assert [row["unit_id"] for row in exposed] == ([unit.unit_id, plain.unit_id] if complete else [plain.unit_id])
+    if complete:
+        assert exposed[0].get("replay_field") == ("omitted" if case == "other-connection" else None)
+    if case == "no-stamp":
+        view = {"revision": "old", "messages": rows, "physical_source_ref": saved["manifest_ref"], "exposure_version": 2,
+                "exposed_units": [{"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256}]}
+        ctx = SimpleNamespace(_last_context_observation=view, task_id="proof", drive_root=tmp_path)
+        restore_context_exposure(ctx, rows)
+        assert view["exposed_units"] == list(exposed)
+
+
+@pytest.mark.parametrize(("route", "damage"), [
+    ("other", "none"), ("other", "short"), ("other", "swapped"), ("other", "rebound"),
+    ("exact", "none"), ("exact", "swapped"), ("legacy", "none"), ("legacy", "swapped"),
+    ("active", "none"), ("chat", "none"), ("chat", "rebound"),
+])
+def test_an_answered_responses_exchange_proves_order_on_its_actual_shape(tmp_path, monkeypatch, route, damage):
+    from ouroboros.context_compaction import context_units
+    from ouroboros.model_send_seal import EXPOSURE_ATOMS_BASIS, persist_physical_candidate
+    from ouroboros.openai_responses_custody import mark_consumed
+    from ouroboros.tools.compact_context import record_context_view
+
+    first, _ = _normalize(_body(REASONING, _message("Part one."), _message("Part two.", ident="msg_2"),
+                                _call(), _call("call_2")))
+    rows = [{"role": "user", "content": "Compare two paint samples."}, _assistant(first),
+            {"role": "tool", "tool_call_id": "call_1", "content": "the first sample is purple"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "the second sample is orange"}]
+    target = _target()
+    input_items(target, rows)
+    if route != "active":
+        rows.append(mark_consumed({"role": "assistant", "content": "Ready."}, target))
+    expected_units = context_units(rows, scope="dialogue")
+    target = _target(connection="other") if route in {"other", "legacy", "active"} else _target()
+    if route == "chat":
+        candidate = {"messages": [{"role": "user", "content": rows[0]["content"]},
+            {"role": "assistant", "content": first["content"], "tool_calls": copy.deepcopy(first["tool_calls"])},
+            *copy.deepcopy(rows[2:4]), {"role": "assistant", "content": "Ready."}]}
+        output_positions = (2, 3)
+    else:
+        candidate = {"input": input_items(target, rows)}
+        output_positions = tuple(i for i, item in enumerate(candidate["input"]) if item.get("type") == "function_call_output")
+    physical = candidate.get("input", candidate.get("messages"))
+    left, right = output_positions
+    if damage == "short":
+        physical[left]["output"] = "the first sample"
+    elif damage == "swapped":
+        physical[left], physical[right] = physical[right], physical[left]
+    elif damage == "rebound":
+        # Same tool, arguments, result and order: only the call and result's shared identity differs.
+        if route == "chat":
+            physical[1]["tool_calls"][0]["id"] = physical[left]["tool_call_id"] = "fresh_call"
+        else:
+            call = next(item for item in physical if item.get("type") == "function_call")
+            call["call_id"] = physical[left]["call_id"] = "fresh_call"
+
+    monkeypatch.setattr(llm_fallback, "_candidate_before_dispatch",
+                        lambda payload, _request, *, exposure=None: exposure(payload) if exposure else None)
+    facts = llm_fallback._before_dispatch(target, candidate, None) if route != "chat" else None
+    if route == "legacy":
+        from ouroboros.context_source_view import ordered_wire_exchanges
+
+        # Only an old observation reconstructs the span; a new writer's empty
+        # verified map says no span was bound, and must not get a second interpretation.
+        assert ordered_wire_exchanges(candidate) and ordered_wire_exchanges(candidate, responses_spans={}) == {}
+        facts = {"exposure_atoms_basis": EXPOSURE_ATOMS_BASIS, "exposure_atoms": facts["exposure_atoms"]}
+    saved = persist_physical_candidate(tmp_path, task_id="proof", attempt_id="wire", candidate=candidate,
+                                      candidate_facts={"exposure_facts": facts})
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="proof")
+    record_context_view(ctx, rows, [], physical_capture=SimpleNamespace(candidate_manifest_ref=saved["manifest_ref"], attempt_id="wire"))
+    shown = ctx._last_context_observation["exposed_units"]
+    if route == "active":
+        assert not expected_units and not shown
+        return
+    unit, plain = expected_units
+    assert any(ref["unit_id"] == plain.unit_id for ref in shown)
+    exchange = [ref for ref in shown if ref["unit_id"] == unit.unit_id]
+    if damage != "none":
+        assert exchange == []
+    else:
+        [ref] = exchange
+        assert ref["raw_sha256"] == unit.raw_sha256
+        assert ref.get("replay_field") == {"exact": None, "legacy": "unknown"}.get(route, "omitted")
+
+
+@pytest.mark.parametrize("items", ["message_then_call", "message_around_call", "call_then_message"])
+@pytest.mark.parametrize("route", ["exact", "other", "chat"])
+def test_a_responses_message_after_a_call_is_order_only_its_exact_items_prove(tmp_path, monkeypatch, route, items):
+    """A Responses reply (synthetic) whose message follows its call has a canonical row of the same words and call,
+    text first. Its exact items prove the turn; the flat copy on another connection or a Chat lane says another order and
+    proves nothing. A reply that showed its message first is proven by either copy; the plain answer always is."""
+    from ouroboros.context_compaction import context_units
+    from ouroboros.model_send_seal import persist_physical_candidate
+    from ouroboros.openai_responses_custody import mark_consumed
+    from ouroboros.tools.compact_context import record_context_view
+
+    shown = {"message_then_call": [_message("Part one."), _call()],
+             "message_around_call": [_message("Part one."), _call(), _message("Part two.", ident="msg_2")],
+             "call_then_message": [_call(), _message("Part two.", ident="msg_2")]}[items]
+    first, _ = _normalize(_body(REASONING, *shown))
+    assert first["content"] == {"call_then_message": "Part two."}.get(items, "Part one.\n\nPart two."
+                                                                      if items == "message_around_call" else "Part one.")
+    rows = [{"role": "user", "content": "Compare the paint sample."}, _assistant(first),
+            {"role": "tool", "tool_call_id": "call_1", "content": "the sample is purple"}]
+    target = _target()
+    input_items(target, rows)
+    rows.append(mark_consumed({"role": "assistant", "content": "Ready."}, target))
+    unit, plain = context_units(rows, scope="dialogue")
+    if route == "chat":
+        candidate = {"messages": [{"role": "user", "content": rows[0]["content"]}, {
+            "role": "assistant", "content": first["content"], "tool_calls": copy.deepcopy(first["tool_calls"])},
+            copy.deepcopy(rows[2]), {"role": "assistant", "content": "Ready."}]}
+        facts = None
+    else:
+        sending = _target(connection="other") if route == "other" else target
+        candidate = {"input": input_items(sending, rows)}
+        monkeypatch.setattr(llm_fallback, "_candidate_before_dispatch",
+                            lambda payload, _request, *, exposure=None: exposure(payload) if exposure else None)
+        facts = llm_fallback._before_dispatch(sending, candidate, None)
+    saved = persist_physical_candidate(tmp_path, task_id="proof", attempt_id="wire", candidate=candidate,
+                                       candidate_facts={"exposure_facts": facts})
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="proof")
+    record_context_view(ctx, rows, [], physical_capture=SimpleNamespace(candidate_manifest_ref=saved["manifest_ref"],
+                                                                         attempt_id="wire"))
+    shown_refs = ctx._last_context_observation["exposed_units"]
+    assert any(ref["unit_id"] == plain.unit_id for ref in shown_refs)
+    exchange = [ref for ref in shown_refs if ref["unit_id"] == unit.unit_id]
+    if route == "exact" or items == "message_then_call":
+        [ref] = exchange
+        assert ref["raw_sha256"] == unit.raw_sha256
+        assert ref.get("replay_field") == (None if route == "exact" else "omitted")
+    else:
+        assert exchange == []
+
+
+@pytest.mark.parametrize(("route", "status", "case"), [
+    ("exact", "completed", "whole"), ("model", "completed", "whole"), ("endpoint", "completed", "whole"),
+    ("chat", "completed", "whole"), ("exact", "incomplete", "whole"), ("chat", "incomplete", "whole"),
+    ("chat", "completed", "short"), ("chat", "incomplete", "short"), ("model", "incomplete", "damaged"),
+    ("chat", "completed", "one-of-two"), ("exact", "completed", "both"),
+])
+def test_receipt_bearing_prose_needs_one_whole_visible_copy(tmp_path, monkeypatch, route, status, case):
+    from ouroboros.context_compaction import context_units
+    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.loop_output_exhaustion import kept_assistant_fields
+    from ouroboros.model_send_seal import persist_physical_candidate, read_context_exposure
+    from ouroboros.openai_responses_custody import mark_consumed
+    import ouroboros.observability as observability
+
+    items = [REASONING, _message("The first swatch is teal.", "commentary"),
+             _message("The second is coral.", status=status, ident="msg_2")]
+    if status == "incomplete":
+        items.append(_call(status="incomplete"))  # the adapter keeps words, never the unfinished call
+    normalized, _ = _normalize(_body(*items, status=status, reason="max_output_tokens"))
+    text = "The first swatch is teal.\n\nThe second is coral."
+    assert normalized["content"] == text and not normalized.get("tool_calls")
+    source = {"role": "assistant", "content": text, **kept_assistant_fields(normalized)}
+    user = {"role": "user", "content": "Compare two swatches."}
+    origin = _target()
+    input_items(origin, [user, source])
+    assert (REPLAYED_TARGET_KEY in origin) is (status == "completed")
+    later = mark_consumed({"role": "assistant", "content": "Ready."}, origin)
+    if case == "damaged":
+        source[RESPONSES_RECEIPT_KEY]["items_sha256"] = "0" * 64
+    twins = [{"role": "assistant", "content": text}] if case in {"one-of-two", "both"} else []
+    rows = [user, source, *twins, later]
+    sent = [user, source, later] if case == "one-of-two" else rows
+    if route == "chat":
+        physical = project_wire_messages(scrub_native_custody(sent))
+        if case == "short":
+            physical[1]["content"] = text[:-8]
+        candidate, facts = {"messages": physical}, None
+    else:
+        target = _target(**{"model": {"resolved_model": "example-other"},
+                             "endpoint": {"base_url": "https://other.example/v1"}}.get(route, {}))
+        candidate = {"input": input_items(target, sent)}
+        monkeypatch.setattr(llm_fallback, "_candidate_before_dispatch",
+                            lambda payload, _request, *, exposure=None: exposure(payload))
+        facts = llm_fallback._before_dispatch(target, candidate, None)
+    saved = persist_physical_candidate(tmp_path, task_id="proof", attempt_id="wire", candidate=candidate,
+                                       candidate_facts={"exposure_facts": facts})
+
+    def no_payload_read(*_args, **_kwargs):
+        pytest.fail("a modern sealed exchange must not reread the wire payload")
+
+    monkeypatch.setattr(observability, "read_blob_ref", no_payload_read)
+    before, *extra, last = context_units(rows, scope="dialogue")
+    _, exposed = read_context_exposure(tmp_path, saved["manifest_ref"], task_id="proof", messages=rows)
+    expected = [{"unit_id": last.unit_id, "raw_sha256": last.raw_sha256}]
+    if case in {"whole", "both"}:
+        native = route == "exact" and status == "completed"
+        expected[0:0] = [{"unit_id": before.unit_id, "raw_sha256": before.raw_sha256,
+                         **({} if native else {"replay_field": "omitted"})},
+                        *({"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256} for unit in extra)]
+    assert list(exposed) == expected
+
+
+@pytest.mark.parametrize("consumed", [False, True], ids=["active", "consumed"])
+def test_a_flat_carrier_on_a_replayed_turn_is_named_and_never_costs_its_proof(tmp_path, monkeypatch, consumed):
+    """The exact items replay whole and prove the unit with its result; the row's flat reasoning (synthetic label M)
+    is no Responses input and is named omitted. An active turn still stays out of every selection."""
+    from ouroboros.context_compaction import context_units
+    from ouroboros.model_send_seal import persist_physical_candidate, read_context_exposure
+    from ouroboros.openai_responses_custody import mark_consumed
+
+    first, _ = _normalize(_body(REASONING, _message("Reading.", "commentary"), _call()))
+    rows = [{**_assistant(first), "reasoning": "Synthetic label M."},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}]
+    target = _target()
+    input_items(target, rows)
+    if consumed:
+        rows.append(mark_consumed({"role": "assistant", "content": "Ready."}, target))
+    candidate = json.loads(json.dumps({"input": input_items(target, rows)}, sort_keys=True))
+    assert "Synthetic label M." not in json.dumps(candidate)
+    monkeypatch.setattr(llm_fallback, "_candidate_before_dispatch",
+                        lambda payload, _request, *, exposure=None: exposure(payload) if exposure else None)
+    saved = persist_physical_candidate(tmp_path, task_id="proof", attempt_id="wire", candidate=candidate,
+                                       candidate_facts={"exposure_facts": llm_fallback._before_dispatch(target, candidate, None)})
+    units = context_units(rows, scope="dialogue")
+    _, exposed = read_context_exposure(tmp_path, saved["manifest_ref"], task_id="proof", messages=rows)
+    assert responses_tool_unit_active(rows, 0, 1) is not consumed
+    if not consumed:  # an active native turn is no unit at all: nothing to prove, name or select
+        assert not units and exposed == ()
+        return
+    assert exposed[0] == {"unit_id": units[0].unit_id, "raw_sha256": units[0].raw_sha256, "replay_field": "omitted"}
+
+
+@pytest.mark.parametrize("damage", ["none", "short_result"])
+def test_a_consumed_turn_shows_its_canonical_exchange_on_the_native_anthropic_lane(damage):
+    """The direct Anthropic lane sends a consumed Responses turn as its canonical text, call and result, in order: that
+    proves the unit (its native items, never on this lane, are named omitted); a shortened result proves nothing."""
+    from ouroboros.anthropic_native_custody import anthropic_replay_scope
+    from ouroboros.context_compaction import context_units
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_anthropic import anthropic_exposed_units, anthropic_wire_exposure
+    from ouroboros.openai_responses_custody import mark_consumed
+
+    first, _ = _normalize(_body(REASONING, _message("Part one.", "commentary"), _call()))
+    rows = [{"role": "user", "content": "go"}, _assistant(first), {"role": "tool", "tool_call_id": "call_1", "content": "ok"}]
+    target = _target()
+    input_items(target, rows)
+    rows.append(mark_consumed({"role": "assistant", "content": "Ready."}, target))
+    unit, plain = context_units(rows, scope="dialogue")
+    with anthropic_replay_scope():
+        _system, physical = LLMClient.__new__(LLMClient)._build_anthropic_messages(rows, None)
+    assert "encrypted_content" not in json.dumps(physical)
+    if damage == "short_result":
+        result = next(block for row in physical for block in row["content"] if block["type"] == "tool_result")
+        result["content"] = "o"
+    shown = [{"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256, "replay_field": "omitted"}] if damage == "none" else []
+    assert list(anthropic_exposed_units(rows, anthropic_wire_exposure(physical))) == [
+        *shown, {"unit_id": plain.unit_id, "raw_sha256": plain.raw_sha256}]
+
+
+def _reply(shown, text, *calls):
+    """A normalized reply (synthetic) of reasoning, text and calls, with what ``shown`` adds to what its row holds."""
+    said = _message(text, "commentary" if calls else None)
+    if shown == "annotation":
+        said["content"][0]["annotations"] = [{"type": "url_citation", "url": "https://swatch.example/teal",
+                                              "title": "Teal swatch", "start_index": 0, "end_index": 4}]
+    searched = [{"id": "ws_1", "type": "web_search_call", "status": "completed"}] if shown == "server_item" else []
+    return _normalize(_body(REASONING, *searched, said, *calls))[0]
+
+
+@pytest.mark.parametrize("shown", ["its_row", "annotation", "server_item"])
+@pytest.mark.parametrize("route", ["exact", "other", "chat", "anthropic", "live"])
+def test_a_consumed_reply_is_proven_by_its_replay_or_by_a_row_that_holds_it_whole(tmp_path, monkeypatch, route, shown):
+    """Off its own route a consumed reply (synthetic) travels as its row's text and call. That copy proves the finished
+    unit when the row holds all the reply showed; an annotation or a server item is shown content only the exact replay
+    carries. The plain answer after it is proven in every case."""
+    from ouroboros.anthropic_native_custody import anthropic_replay_scope
+    from ouroboros.context_compaction import context_units, exposed_context_units
+    from ouroboros.llm_anthropic import anthropic_exposed_units, anthropic_wire_exposure
+    from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.model_send_seal import persist_physical_candidate, read_context_exposure
+    from ouroboros.openai_responses_custody import mark_consumed
+
+    rows = [{"role": "user", "content": "go"}, _assistant(_reply(shown, "Teal, as the page says.", _call())),
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}]
+    origin = _target()
+    input_items(origin, rows)
+    rows.append(mark_consumed({"role": "assistant", "content": "Ready."}, origin))
+    unit, plain = context_units(rows, scope="dialogue")
+    if route == "live":
+        exposed = exposed_context_units(rows, copy.deepcopy(rows))
+    elif route == "anthropic":
+        with anthropic_replay_scope():
+            _system, physical = LLMClient.__new__(LLMClient)._build_anthropic_messages(rows, None)
+        exposed = anthropic_exposed_units(rows, anthropic_wire_exposure(physical))
+    else:
+        target, facts = _target(connection="" if route == "exact" else "other"), None
+        candidate = {"messages": project_wire_messages(scrub_native_custody(rows))}
+        if route != "chat":
+            candidate = {"input": input_items(target, rows)}
+            monkeypatch.setattr(llm_fallback, "_candidate_before_dispatch",
+                                lambda payload, _request, *, exposure=None: exposure(payload))
+            facts = llm_fallback._before_dispatch(target, candidate, None)
+        saved = persist_physical_candidate(tmp_path, task_id="proof", attempt_id="wire", candidate=candidate,
+                                           candidate_facts={"exposure_facts": facts})
+        _, exposed = read_context_exposure(tmp_path, saved["manifest_ref"], task_id="proof", messages=rows)
+    field = {} if route in {"exact", "live"} else {"replay_field": "omitted"}
+    proven = [{"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256, **field}] if (
+        shown == "its_row" or route == "exact") else []
+    assert list(exposed) == [*proven, {"unit_id": plain.unit_id, "raw_sha256": plain.raw_sha256}]
+
+
+@pytest.mark.parametrize("shown", ["its_row", "annotation", "server_item"])
+def test_a_reply_back_on_its_own_route_is_proven_only_where_its_row_held_it_whole(tmp_path, monkeypatch, shown):
+    """A route change discards every receipt, and the return replays nothing: a finished call turn and a plain answer
+    (synthetic) travel home as text and call. Each is proven only where its row held all the reply showed; a later row
+    of the same words is proven by a copy of its own alone."""
+    from ouroboros.context_compaction import context_units
+    from ouroboros.loop_output_exhaustion import kept_assistant_fields
+    from ouroboros.loop_routes import working_messages_on_model_switch
+    from ouroboros.model_send_seal import persist_physical_candidate, read_context_exposure
+    from ouroboros.openai_responses_custody import mark_consumed
+
+    home, away, origin = f"openai::{MODEL}", "openrouter::other/fixture", _target()
+    answer = _reply(shown, "Done: teal.")
+    view = [{"role": "user", "content": "go"}, _assistant(_reply(shown, "Teal, as the page says.", _call())),
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}]
+    input_items(origin, view)
+    view += [mark_consumed({"role": "assistant", "content": answer["content"], **kept_assistant_fields(answer)}, origin),
+             {"role": "assistant", "content": answer["content"]}]
+    saved = json.dumps(working_messages_on_model_switch(view, home, away))
+    rows = working_messages_on_model_switch(json.loads(saved), away, home)
+    monkeypatch.setattr(llm_fallback, "_candidate_before_dispatch",
+                        lambda payload, _request, *, exposure=None: exposure(payload))
+
+    def proven(name, sent):
+        target, root = _target(), tmp_path / name
+        candidate = {"input": input_items(target, sent)}
+        assert REPLAYED_TARGET_KEY not in target
+        facts = llm_fallback._before_dispatch(target, candidate, None)
+        kept = persist_physical_candidate(root, task_id="proof", attempt_id="wire", candidate=candidate,
+                                          candidate_facts={"exposure_facts": facts})
+        return list(read_context_exposure(root, kept["manifest_ref"], task_id="proof", messages=rows)[1])
+
+    turn, said, plain = ({"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256}
+                         for unit in context_units(rows, scope="dialogue"))
+    whole = shown == "its_row"
+    assert proven("both", rows) == [*([turn, said] if whole else []), plain]
+    assert proven("one", rows[:-1]) == ([turn] if whole else [])
+
+
 def test_an_edited_or_partly_answered_turn_projects_canonically_without_item_ids():
     message, _usage = _normalize(_body(REASONING, _message("Reading.", "commentary"), _call()))
     edited = {**_assistant(message), "content": "Reading (folded)."}
@@ -414,8 +790,28 @@ def test_a_replayed_turn_stays_active_until_an_answered_request_consumed_it():
     target = _target()
     input_items(target, history)
     answer, _usage = _normalize(_body(_message("Done.", "final_answer", ident="msg_2")), target)
-    assert answer[RESPONSES_CONSUMED_KEY] == target[REPLAYED_TARGET_KEY]
+    assert answer[RESPONSES_CONSUMED_KEY] == [first[RESPONSES_RECEIPT_KEY]["items_sha256"]]
     assert not responses_tool_unit_active([*history, _assistant(answer)], 0, 1)
+
+
+def test_a_long_transcript_is_read_in_place_for_each_turn():
+    """A turn's replay reads its own results, and the active check stops at the answer that consumed it: no more reads
+    than rows. A copy of the rest of the transcript for every turn would read four hundred rows here."""
+    class Rows(list):
+        reads = 0
+
+        def __getitem__(self, index):
+            self.reads += len(range(*index.indices(len(self)))) if isinstance(index, slice) else 1
+            return super().__getitem__(index)
+
+    first, _usage = _normalize(_body(REASONING, _message("Reading.", "commentary"), _call()))
+    answered = {**_assistant(first), RESPONSES_CONSUMED_KEY: [first[RESPONSES_RECEIPT_KEY]["items_sha256"]]}
+    rows, target = Rows([answered, {"role": "tool", "tool_call_id": "call_1", "content": "b"}] * 20), _target()
+    input_items(target, rows)
+    assert len(target[REPLAYED_TARGET_KEY]) == 20 and rows.reads <= len(rows)
+    rows.reads = 0
+    active = [responses_tool_unit_active(rows, start, start + 1) for start in range(0, len(rows), 2)]
+    assert active == [False] * 19 + [True] and rows.reads <= len(rows)
 
 
 # --- stream ----------------------------------------------------------------------------------------------
@@ -516,7 +912,259 @@ def _sse(*events):
     return b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
 
 
+@pytest.mark.parametrize("ending, public", [
+    pytest.param("failed-snapshot", False, id="failed-snapshot-private"),
+    pytest.param("failed-snapshot", True, id="failed-snapshot-public"),
+    pytest.param("raised-frame", False, id="raised-frame"),
+    pytest.param("field-refusal", False, id="field-refusal"),
+])
+@pytest.mark.parametrize("before, visible, work", [
+    pytest.param((), False, False, id="clean-refusal"),
+    pytest.param(({"type": "response.output_text.delta", "delta": "partial"},), True, True, id="delta"),
+    pytest.param(({"type": "response.in_progress", "response": _body(_message("partial"), status="in_progress", usage=None)},),
+                 True, True, id="output-snapshot"),
+    pytest.param(({"type": "response.in_progress", "response": _body(status="in_progress", usage=None)},),
+                 False, True, id="in-progress-without-output"),
+    pytest.param(({"type": "response.queued", "response": _body(status="queued", usage={"input_tokens": 10, "output_tokens": 0})},),
+                 False, True, id="usage-without-output"),
+    pytest.param(({"type": "response.queued", "response": _body(status="queued", usage=None, total_cost_usd=0.01)},),
+                 False, True, id="bill-without-output"),
+])
+def test_failed_terminal_does_not_erase_stream_work_for_recovery_or_accounts(
+    tmp_path, monkeypatch, ending, public, before, visible, work,
+):
+    import httpx
+    from openai import OpenAI
+
+    from ouroboros import usage_accounting as ua
+    from ouroboros.failure_classification import confirmed_api_key_refusal
+    from ouroboros.llm_observability import SendRefusals
+    from ouroboros.route_health import API_KEY_BILLING, active_connection_refusal, live_connection_revision_key
+    from ouroboros.transport_custody import track_physical_attempts
+    from tests._shared import saved_settings
+    from tests._usage_store_testing import ledger_rows
+
+    model = "openai::fixture"
+    raised, field = ending == "raised-frame", ending == "field-refusal"
+    error = ({"code": 400, "param": "temperature", "message": "Unsupported parameter: temperature is not supported."}
+             if field else {"code": "insufficient_quota", "message": "Fixture credit refusal"})
+    terminal = ({"type": "error", **error} if raised else
+                {"type": "response.failed", "response": _body(status="failed", error=error, usage=(
+                    {"input_tokens": 0, "output_tokens": 0} if ending == "failed-snapshot" else None))})
+    # Even a later snapshot that removes the only non-output clue cannot erase it before an error frame.
+    replacement = ({"type": "response.queued", "response": _body(status="queued", usage=None)},) if before else ()
+    posts = []
+
+    saved_settings(monkeypatch, tmp_path, TOTAL_BUDGET=100, OPENAI_API_KEY="synthetic")
+    revision = live_connection_revision_key(model)
+    assert revision
+    target = _target(resolved_model="fixture", usage_model=model, dispatch_account=revision)
+    if not public:
+        target["base_url"] = "https://responses.invalid/v1"
+
+    def serve(request):
+        assert (request.method, str(request.url)) == ("POST", f"{target['base_url']}/responses")
+        posts.append(json.loads(request.content))
+        events = (({"type": "response.completed", "response": _body(_message("recovered"))},) if len(posts) > 1
+                  else (*before, *replacement, terminal))
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_sse(*events))
+
+    client = LLMClient(api_key="synthetic")
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    tracker = SendRefusals(None, tmp_path / "logs", None, {})
+    with (track_physical_attempts(tracker), httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http,
+          ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="response-fixture", root_task_id="response-fixture"))):
+        sdk = OpenAI(api_key="synthetic", base_url=target["base_url"], http_client=http, max_retries=0)
+
+        def send():
+            return client._create_chat_completion_with_retries(sdk.responses.create, {
+                "model": "fixture", "input": [{"role": "user", "content": "go"}], "stream": True,
+                **({"temperature": 0.3} if field else {})}, target)
+
+        if raised:
+            with pytest.raises(ProviderStreamError) as failure:
+                send()
+            attempt = failure.value.physical_attempt_capture.attempt_id
+            receipt, key_refusal = failure.value.stream_receipt, failure.value
+        else:
+            result = send()
+            if field and not work:  # a real rider: the uncontradicted field rejection repairs and sends once more
+                assert len(posts) == 2 and posts[0]["temperature"] == 0.3 and "temperature" not in posts[1]
+                assert result.body["status"] == "completed"
+                return
+            attempt = ua.last_physical_attempt_capture().attempt_id
+            assert result.body["output"] == []
+            receipt = result.body["_stream_receipt"]
+            key_refusal = tracker.api_key_refusal(usage={"ledger_attempt_ids": [attempt]})
+    assert len(posts) == 1
+    assert receipt["attempt_id"] == attempt and receipt["model_output_received"] is visible
+    if not visible:
+        assert receipt["refusal_prior_work"] is work
+    episode = active_connection_refusal(tmp_path, "openai", current_revision=revision)
+    billed_before = bool(before and before[0].get("response", {}).get("total_cost_usd") == .01)
+    if billed_before or ending == "failed-snapshot":
+        row, = ledger_rows(tmp_path)
+        assert row["attempt_id"] == attempt
+        # Relocated endpoints require a reported price. Even on the public endpoint, counters on a
+        # refusal do not settle a zero if the same send already produced evidence of work.
+        amount = .01 if billed_before else 0.0 if public and not work else None
+        unresolved = work and amount is None
+        assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+            "unresolved" if unresolved else "settled", amount, amount is not None)
+        assert ua.usage_projection(tmp_path)["unresolved_upper_bound_usd"] == (1.0 if amount is None else 0.0)
+    if work:
+        assert episode is None
+        if raised:
+            assert not confirmed_api_key_refusal(key_refusal, model=model, use_local=False)
+        else:
+            assert key_refusal is None
+    else:
+        assert confirmed_api_key_refusal(key_refusal, model=model, use_local=False) == API_KEY_BILLING
+        assert (episode["status_code"], episode["code"]) == (None, "insufficient_quota")
+
+
 _CREATED = {"type": "response.created", "response": {"id": "resp_1", "status": "in_progress", "output": []}}
+
+
+@pytest.mark.parametrize("ending, amounts, reported, expected", [
+    pytest.param("failed", (.01,), {"usage": {"cost": 0}}, None, id="failed-contradicted-zero"),
+    pytest.param("failed", (.01, .02), {"usage": {"cost": .03}}, .03, id="failed-cumulative-total"),
+    pytest.param("error", (.01,), {"usage": {"cost": 0}}, None, id="raised-contradicted-zero"),
+    pytest.param("error", (.01,), {"total_cost_usd": .03}, .03, id="raised-final-envelope"),
+    pytest.param("eof", (.01, .02), {}, .02, id="eof-after-replacement"),
+    pytest.param("eof", (.02, .01), {}, None, id="eof-conflicting-history"),
+    pytest.param("read", (.01,), {}, .01, id="read-error-after-replacement"),
+    pytest.param("completed", (0,), {"usage": {"cost": 0}}, 0, id="completed-free"),
+    pytest.param("completed", (0,), {"usage": USAGE}, None, id="completed-provisional-zero"),
+    pytest.param("incomplete", (0,), {"usage": USAGE}, None, id="output-limit-provisional-zero"),
+    pytest.param("eof", (0,), {}, None, id="eof-provisional-zero-before-delta"),
+    pytest.param("read", (0,), {}, None, id="read-provisional-zero-before-delta"),
+    pytest.param("error", (0,), {}, None, id="raised-provisional-zero-before-delta"),
+])
+def test_replaced_responses_bill_flows_through_the_actual_client(tmp_path, monkeypatch, ending, amounts, reported, expected):
+    import httpx
+    from openai import OpenAI
+
+    from ouroboros import usage_accounting as ua
+    from tests._shared import saved_settings
+    from tests._usage_store_testing import ledger_rows
+
+    saved_settings(monkeypatch, tmp_path, TOTAL_BUDGET=100, OPENAI_API_KEY="synthetic")
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    model = "openai::fixture"
+    route = _target(resolved_model="fixture", usage_model=model, base_url="https://responses.invalid/v1")
+    events = [{"type": "response.queued", "response": _body(status="queued", usage={"cost": 0})
+               if cost == 0 and expected is None
+               else _body(status="queued", usage=None, total_cost_usd=cost)}
+              for cost in amounts]
+    events.append({"type": "response.queued", "response": _body(status="queued", usage=None)})
+    if amounts == (0,):
+        events.append({"type": "response.output_text.delta", "delta": "generated after the zero"})
+    refusal = {"code": "insufficient_quota", "message": "Fixture credit refusal"}
+    if ending == "error":
+        events.append({"type": "error", **refusal, **reported})
+    elif ending in {"failed", "completed", "incomplete"}:
+        items = (_message("ok", status=ending),) if ending != "failed" else ()
+        terminal = _body(*items, status=ending, reason="max_output_tokens", usage=None,
+                         **({"error": refusal} if not items else {}))
+        terminal.update(reported)
+        events.append({"type": f"response.{ending}", "response": terminal})
+    posts = []
+
+    class BrokenBody(httpx.SyncByteStream):
+        def __iter__(self):
+            yield _sse(*events)
+            raise httpx.ReadError("synthetic disconnection")
+
+    def serve(request):
+        assert (request.method, request.url.path) == ("POST", "/v1/responses")
+        posts.append(request)
+        body = {"stream": BrokenBody()} if ending == "read" else {"content": _sse(*events)}
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, **body)
+
+    client = LLMClient(api_key="synthetic")
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda _: {**route, "api_key": "synthetic"})
+    with (httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http,
+          ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="bill-fixture", root_task_id="bill-fixture"))):
+        sdk = OpenAI(api_key="synthetic", base_url=route["base_url"], http_client=http, max_retries=0)
+        monkeypatch.setattr(client, "_get_remote_client", lambda _: sdk)
+        failure_type = {"error": ProviderStreamError, "eof": IncompleteProviderStream, "read": httpx.ReadError}
+        kwargs = {"model": model, "messages": [{"role": "user", "content": "go"}], "tools": [_tool()], "stream": True}
+        if ending in failure_type:
+            with pytest.raises(failure_type[ending]):
+                client.chat(**kwargs)
+        else:
+            _, usage = client.chat(**kwargs)
+            assert usage.get("cost") == expected and usage["cost_final"] is (expected is not None)
+            assert usage["response_status"] == ending
+    row, = ledger_rows(tmp_path)
+    assert len(posts) == 1
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+        "settled" if expected is not None else "unresolved", expected, expected is not None)
+    assert ua.usage_projection(tmp_path)["unresolved_upper_bound_usd"] == (0 if expected is not None else 1)
+
+
+@pytest.mark.parametrize("async_send", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("before, amount", [
+    pytest.param((), None, id="clean-tier-refusal"),
+    pytest.param(({"type": "response.output_text.delta", "delta": "partial"},), None, id="earlier-delta"),
+    pytest.param(({"type": "response.queued", "response": _body(status="queued", usage={"cost": .03})},),
+                 .03, id="earlier-bill"),
+])
+def test_responses_standard_retry_needs_its_assemblys_no_work(tmp_path, monkeypatch, async_send, before, amount):
+    import asyncio
+
+    import httpx
+    from openai import AsyncOpenAI, OpenAI
+
+    from ouroboros import usage_accounting as ua
+    from tests._shared import saved_settings
+    from tests._usage_store_testing import ledger_rows
+
+    saved_settings(monkeypatch, tmp_path, TOTAL_BUDGET=100, OPENAI_API_KEY="synthetic")
+    monkeypatch.setattr(ua, "_reservation_cost", lambda _: 1.0)
+    client = LLMClient(api_key="synthetic")
+    route = _target(resolved_model="fixture", usage_model="openai::fixture", base_url="https://responses.invalid/v1",
+                    processing_preference="fast", processing_native_origin="preference")
+    kwargs = {"model": "fixture", "input": [{"role": "user", "content": "go"}], "stream": True, "service_tier": "priority"}
+    refusal = {"status_code": 400, "code": "unsupported_value", "param": "service_tier"}
+    terminal = _body(status="failed", usage=None, error=refusal,
+                     _stream_receipt={"refusal_prior_work": not before, "model_output_received": not before})
+    posts = []
+
+    def serve(request):
+        assert (request.method, request.url.path) == ("POST", "/v1/responses")
+        posts.append(json.loads(request.content))
+        events = (*before, {"type": "response.failed", "response": terminal}) if len(posts) == 1 else (
+            {"type": "response.completed", "response": _body(_message("ok"), usage={"cost": 0})},)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=_sse(*events))
+
+    async def send_async():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve), trust_env=False) as http:
+            sdk = AsyncOpenAI(api_key="synthetic", base_url=route["base_url"], http_client=http, max_retries=0)
+            return await client._create_chat_completion_with_retries_async(sdk.responses.create, kwargs, route)
+
+    def send():
+        if async_send:
+            return asyncio.run(send_async())
+        with httpx.Client(transport=httpx.MockTransport(serve), trust_env=False) as http:
+            sdk = OpenAI(api_key="synthetic", base_url=route["base_url"], http_client=http, max_retries=0)
+            return client._create_chat_completion_with_retries(sdk.responses.create, kwargs, route)
+
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="tier-fixture", root_task_id="tier-fixture")):
+        if before:
+            with pytest.raises(RuntimeError) as denied:
+                send()
+            assert denied.value.processing_refusal_conflict is True
+        else:
+            assert send().body["status"] == "completed"
+    first, *rest = ledger_rows(tmp_path)
+    assert [post["service_tier"] for post in posts] == (["priority"] if before else ["priority", "default"])
+    assert (first["state"], first.get("cost_usd"), bool(first.get("cost_final"))) == (
+        "unresolved" if before and amount is None else "settled", amount, amount is not None)
+    if not before:
+        [second] = rest
+        assert first["settle_reason"] == "processing_not_started" and second["cost_usd"] == 0
 
 
 @pytest.mark.parametrize(("events", "outcome"), [

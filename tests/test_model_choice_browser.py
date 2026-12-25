@@ -168,8 +168,11 @@ _ROW = """() => {
         neighbours: [...row.querySelectorAll('.chat-capsule:not(.chat-model-mode)')].map((el) => shown(el.querySelector('.chat-capsule-value, .chat-subagents-value'))),
         wide: document.documentElement.scrollWidth - window.innerWidth,
         out: [...row.querySelectorAll('.chat-capsule')].filter((el) => el.getClientRects().length && el.getBoundingClientRect().right > window.innerWidth + 0.5).map((el) => el.className),
-        rows: rows.length, first: rows.slice(0, 2).map((node) => node.dataset.row),
-        top: rows[0] ? [rows[0].querySelector('.chat-model-row-id')?.textContent, rows[0].querySelector('.chat-model-row-tag')?.textContent || ''] : null,
+        rows: rows.length, first: rows.slice(0, 3).map((node) => node.dataset.row),
+        top: rows.slice(0, 2).map((node) => [node.querySelector('.chat-model-row-id')?.textContent,
+            node.querySelector('.chat-model-row-tag')?.textContent || '', node.querySelector('.chat-model-row-facts')?.textContent,
+            node.getAttribute('aria-selected')]),
+        chosen: rows.filter((node) => node.getAttribute('aria-selected') === 'true').map((node) => node.dataset.row),
         fold: fold ? { expanded: fold.getAttribute('aria-expanded'), names: fold.querySelector('.chat-model-row-facts').textContent } : null,
         sources: sheet ? sheet.querySelectorAll('.chat-model-source').length : 0,
         factsOver: sheet ? [...sheet.querySelectorAll('.chat-model-row-facts')]
@@ -212,9 +215,11 @@ def _capsule_walk(page, tag: str, *, finger: bool = False) -> None:
     still(opened, closed, "the sheet open")
     placed(opened, "the sheet open")
     assert opened["inField"] is not finger, (tag, "a mouse starts in the field; a finger's press raises no keyboard", opened)
-    # DESIGN "Composer owner controls": no row follows Main; the chat's model now (Main's, which it follows) is a route.
-    assert opened["first"] == [f"route|{ASTRA}", "sources"] and opened["top"] == ["gpt-6-astra", ""], \
-        (tag, "the chat's model now, then the sources it can lead through, folded", opened)
+    assert opened["first"] == ["main", f"route|{ASTRA}", "sources"] and opened["chosen"] == ["main"], \
+        (tag, "Main follows live; its same-named route is separate; sources start folded", opened)
+    main, recent = opened["top"]
+    assert main == ["Main", "", "Follows Settings › Models · gpt-6-astra", "true"], (tag, main)
+    assert recent[:2] == ["gpt-6-astra", ""] and "Codex" in recent[2] and recent[3] == "false", (tag, recent)
     assert opened["fold"]["expanded"] == "false" and " + " in opened["fold"]["names"], (tag, opened)
 
     press(".ui-popup.model-sheet .chat-model-sources .chat-model-cell")
@@ -346,7 +351,9 @@ def test_model_choice_on_the_real_server(direct_server_with_data, monkeypatch, t
     server["stop_server"]()
     settings_path = server["data_dir"] / "settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    # The loopback provider identifies as one local engine. This walk holds two calls on that same server.
     settings.update(OUROBOROS_MODEL=MAIN, OUROBOROS_MODEL_LIGHT=f"{SOURCE}::mock-light", OUROBOROS_MODEL_FALLBACKS=FALLBACK,
+                    OUROBOROS_MODEL_MAX_CONCURRENCY=2,
                     OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_SAFETY_MODE="off", OUROBOROS_MAX_WORKERS=2,
                     OUROBOROS_SUBAGENTS=json.dumps({"enabled": False, "items": []}))
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
@@ -479,15 +486,33 @@ def test_model_choice_on_the_real_server(direct_server_with_data, monkeypatch, t
             open_sheet(desk)
             sheet = desk.evaluate(_SHEET)
             seen["main_sheet"] = sheet
-            assert not [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"], ("no row follows Main", sheet)
-            # The chat's model now (Main's, which it follows) stands first among the recent ones, chosen.
-            assert sheet["headings"][0] == "Recent" and [(row["id"], row["selected"]) for row in sheet["groups"][1]["rows"]] == \
-                [("mock-main", True), ("mock-picked", False)], ("a room's pick is a recent model everywhere", sheet)
+            main_row, = sheet["groups"][0]["rows"]
+            assert (main_row["row"], main_row["id"], main_row["facts"], main_row["pinned"]) == \
+                ("main", "Main", "Follows Settings › Models · mock-main", None), sheet
+            assert sheet["headings"][0] == "Recent" and [(row["row"], row["id"], row["selected"]) for row in sheet["groups"][1]["rows"]] == \
+                [(f"route|{MAIN}", "mock-main", False), (f"route|{PICKED}", "mock-picked", False)], sheet
+            assert _chosen(sheet) == ["main"], ("one chosen row", sheet)
             catalog = desk.evaluate("async () => (await fetch('/api/model-catalog', { cache: 'no-store' })).json()")
             assert next(row for row in catalog["items"] if row["value"] == MAIN)["processing_transport"] == ["standard"]
             assert sheet["offered"] == [] and sheet["stop"] == [] and sheet["chosen"] == "" and not sheet["reset"], \
                 ("a known Standard-only connection with no saved choice has no tier controls", sheet)
             assert sheet["scope"].startswith("Default · for new work here and its new subagents without a tier of their own"), sheet
+            # The identical model name denotes two different saved choices. Use both actual sheet controls.
+            role = {"model": MAIN, "use_local": False}
+            for selector, choice, selected in (
+                (_row(MAIN), {"kind": "model", **role}, f"route|{MAIN}"),
+                ('.ui-popup.model-sheet .chat-model-row[data-row="main"]', {"kind": "main"}, "main"),
+            ):
+                with desk.expect_response(lambda r: r.url.endswith("/api/owner/chat-model") and r.request.method == "POST") as saved:
+                    desk.click(f"{selector} .chat-model-cell")
+                assert saved.value.ok and saved.value.json()["model_choice"] == choice
+                desk.wait_for_selector(".ui-popup.model-sheet", state="detached")
+                desk.wait_for_function("(own) => document.querySelector('#chat-model-mode').dataset.own === own",
+                                       arg=str(choice["kind"] == "model").lower(), timeout=20_000)
+                state = _state(desk)
+                assert state["main_chat"]["model_choice"] == choice and state["main_route"] == role
+                open_sheet(desk)
+                assert _chosen(desk.evaluate(_SHEET)) == [selected]
             close_capsule(desk)
 
             def search(page) -> None:
@@ -591,7 +616,22 @@ def test_model_choice_on_the_real_server(direct_server_with_data, monkeypatch, t
             assert lead["primary"] == {"model": BROKEN, "use_local": False, "basis": "owner"} and lead["cause"] and "T" in lead["since"], lead
             fell = fact_of(desk, falling)
             seen["fallback"] = fell
-            assert fell["fact"].startswith("fallback from Settings · mock-fallback · since ") and fell["why"] == "left mock-broken", fell
+            # The amber line is wrapping prose now (card_model.js: the origin, the model and the fallback's own time
+            # are joined by spaces, the source's label leading the model word), so each is asserted in its own words
+            # instead of one overbroad dotted string. The face's control and its three exits (the acts below) stay.
+            assert fell["tag"] == "BUTTON" and fell["basis"] == "fallback", fell
+            words = fell["fact"].rsplit(" since ", 1)
+            assert len(words) == 2 and words[0].startswith("fallback from Settings") and words[0].endswith("mock-fallback"), fell
+            # Compare the face with the actual published instant in the viewer's clock, including a date at midnight.
+            face_clock = desk.evaluate("""async ({card, since}) => {
+                const { clockTime } = await import('/static/modules/utils.js');
+                const fact = document.querySelector(card + ' .card-model-fact');
+                const text = (fact?.innerText || '').replace(/\\s+/g, ' ').trim();
+                const cut = text.lastIndexOf(' since ');
+                return {said: cut < 0 ? '' : text.slice(cut + ' since '.length), clock: clockTime(since)};
+            }""", {"card": _card(falling), "since": lead["since"]})
+            assert face_clock["clock"] and face_clock["said"] == face_clock["clock"], (face_clock, fell, lead)
+            assert fell["why"] == "left mock-broken", fell
 
             def exits(page) -> None:
                 page.wait_for_function("(sel) => Boolean(document.querySelector(sel + ' .card-model-fact.model-fallback'))", arg=_card(falling), timeout=60_000)

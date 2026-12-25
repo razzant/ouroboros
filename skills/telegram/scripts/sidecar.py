@@ -42,6 +42,10 @@ SESSION_COOKIE = "__Host-ouroboros-telegram"
 GATEWAY_MARKER_HEADER = "X-Ouroboros-Telegram-Gateway"
 MINIAPP_REQUEST_MARKER_HEADER = "X-Ouroboros-Telegram-MiniApp"
 _MINIAPP_REQUEST_MARKER = MINIAPP_REQUEST_MARKER_HEADER.lower().encode("ascii")
+# This bridge's word that it keeps the core's versioned builtin value (ouroboros/server_web.py
+# TELEGRAM_STATIC_VERSIONS_HEADER): only then does the core name the files of the index it serves here by version.
+STATIC_VERSIONS_REQUEST_HEADER = "X-Ouroboros-Telegram-Static-Versions"
+_STATIC_VERSIONS_MARKER = STATIC_VERSIONS_REQUEST_HEADER.lower().encode("ascii")
 
 _MAX_AUTH_BODY_BYTES = 16 * 1024
 _MAX_INIT_DATA_BYTES = 12 * 1024
@@ -74,6 +78,7 @@ _REQUEST_BLOCKED_HEADERS = _HOP_BY_HOP_HEADERS | {
     b"true-client-ip",
     b"x-client-ip",
     _MINIAPP_REQUEST_MARKER,
+    _STATIC_VERSIONS_MARKER,
     b"x-ouroboros-password",
     b"x-real-ip",
 }
@@ -101,8 +106,10 @@ _RESPONSE_BLOCKED_HEADERS = _HOP_BY_HOP_HEADERS | {
     b"surrogate-control",
 }
 
-# The core's own mark on its builtin /static files (ouroboros/server_web.py BUILTIN_STATIC_CACHE).
+# The core's own marks on its builtin /static files (ouroboros/server_web.py BUILTIN_STATIC_CACHE and
+# BUILTIN_VERSIONED_CACHE): revalidated, or kept at an address that names the file's version.
 _BUILTIN_STATIC_CACHE = b"private, no-cache, must-revalidate"
+_BUILTIN_VERSIONED_CACHE = b"private, max-age=31536000, immutable"
 
 _BOOTSTRAP_HTML = """<!doctype html>
 <html lang="en">
@@ -410,6 +417,7 @@ def _request_headers(scope: dict[str, Any]) -> list[tuple[bytes, bytes]]:
         # The body is relayed raw: the phone's own choice reaches the core, never httpx's default.
         output.append((b"accept-encoding", b"identity"))
     output.append((_MINIAPP_REQUEST_MARKER, b"1"))
+    output.append((_STATIC_VERSIONS_MARKER, b"1"))
     return output
 
 
@@ -420,11 +428,14 @@ def _response_headers(
     public_origin: str,
     revalidated_static: bool = False,
 ) -> list[tuple[bytes, bytes]]:
-    """Every answer is ``no-store`` except an owner's GET of a builtin ``/static`` file that the core marks
-    ``_BUILTIN_STATIC_CACHE``: that one keeps its revalidation (ETag, 304) and no shared cache may hold it."""
+    """Every answer is ``no-store`` except an owner's GET of a builtin ``/static`` file that the core marks with
+    one of its two values, kept exactly: ``_BUILTIN_STATIC_CACHE`` revalidates (ETag, 304) and
+    ``_BUILTIN_VERSIONED_CACHE`` (an address naming the file's version) is reused without asking. No shared
+    cache may hold either."""
     raw_headers = list(headers)
     blocked = _RESPONSE_BLOCKED_HEADERS | _connection_tokens(raw_headers)
-    keep = revalidated_static and (b"cache-control", _BUILTIN_STATIC_CACHE) in ((n.lower(), v) for n, v in raw_headers)
+    keep = revalidated_static and next((value for name, value in raw_headers if name.lower() == b"cache-control"
+                                        and value in (_BUILTIN_STATIC_CACHE, _BUILTIN_VERSIONED_CACHE)), None)
     output: list[tuple[bytes, bytes]] = []
     for raw_name, raw_value in raw_headers:
         name = raw_name.lower()
@@ -441,7 +452,7 @@ def _response_headers(
                 value = location.encode("latin-1")
         output.append((name, value))
     if keep:
-        return [*output, (b"cache-control", _BUILTIN_STATIC_CACHE), (b"cdn-cache-control", b"no-store")]
+        return [*output, (b"cache-control", keep), (b"cdn-cache-control", b"no-store")]
     return [*output, (b"cache-control", b"private, no-store"), (b"pragma", b"no-cache"), (b"expires", b"0")]
 
 

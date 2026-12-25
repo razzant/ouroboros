@@ -90,6 +90,10 @@ EXPLANATION_IN_VIEW = """menu => {
     });
 }"""
 
+# A menu at rest: two frames drawn, then any motion of its own (its entrance) finished.
+SETTLED = """menu => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
+    .then(() => Promise.all(menu.getAnimations({ subtree: true }).map((motion) => motion.finished)))"""
+
 
 @pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
 def test_a_press_on_a_locked_publish_brings_its_reason_into_a_short_menus_view(skills_browser, browser_name):
@@ -104,11 +108,22 @@ def test_a_press_on_a_locked_publish_brings_its_reason_into_a_short_menus_view(s
         page.goto(URL, wait_until="domcontentloaded")
         page.locator('.skills-card[data-skill="weather"] [data-skill-menu-trigger]').click()
         menu = page.locator("body > .skills-card-menu-dialog:not([data-leaving])")
-        menu.evaluate("menu => Promise.all(menu.getAnimations({ subtree: true }).map((motion) => motion.finished))")  # grown in
+        menu.evaluate(SETTLED)  # grown in
+        opened, view = menu.bounding_box(), page.viewport_size
+        assert opened["y"] >= 0 and opened["y"] + opened["height"] <= view["height"], ("the short menu opens whole in the window", opened)
+        assert opened["x"] >= 0 and opened["x"] + opened["width"] <= view["width"], ("the short menu opens within the window's width", opened)
         assert menu.evaluate(EXPLANATION_IN_VIEW) != [True, True], "the short menu opens with the explanation cut"
         menu.locator(".skills-submit-hub").click(force=True)
         assert menu.is_visible() and page.locator(".toast").count() == 0
         assert menu.evaluate(EXPLANATION_IN_VIEW) == [True, True], "the press brings the reason and Open Settings into view"
+        # It scrolls the menu's rows, never the menu: the whole menu stays where it opened, in the window.
+        menu.evaluate(SETTLED)
+        pressed = menu.bounding_box()
+        assert pressed["y"] >= 0 and pressed["y"] + pressed["height"] <= view["height"], ("the menu stays whole in the window", pressed)
+        assert pressed["x"] >= 0 and pressed["x"] + pressed["width"] <= view["width"], ("the menu stays within the window's width", pressed)
+        assert abs(pressed["y"] - opened["y"]) <= 1 and abs(pressed["height"] - opened["height"]) <= 1, (opened, pressed)
+        assert abs(pressed["x"] - opened["x"]) <= 1 and abs(pressed["width"] - opened["width"]) <= 1, (opened, pressed)
+        assert menu.evaluate(EXPLANATION_IN_VIEW) == [True, True], "the reason and Open Settings stay in view at rest"
         # Pressed again with the explanation in view, the menu stays where it is (a dispatched press: the driver's own
         # scroll-into-view would move the menu for it).
         offset = menu.evaluate("menu => menu.querySelector('.ui-popup-body').scrollTop")

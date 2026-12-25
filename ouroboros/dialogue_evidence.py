@@ -42,10 +42,12 @@ def _chat_id(row: dict) -> int:
 def _row_projection(row: dict, stream: str, ordinal: int, root: Any = None, *, pos: int | None = None,
                     lineage: dict | None = None) -> dict:
     from ouroboros.dialogue_provenance import reaction_fact, reaction_note, row_author
+    from ouroboros.host_notice import project_notice_skill, project_notice_words
 
     result = {key: row[key] for key in _ROW_FACTS if key in row}
     result.update(stream=stream, source_ordinal=ordinal)
-    result["text"] = str(row.get("content", row.get("text", "")) or "")
+    result["text"] = (project_notice_words(row) if project_notice_skill(row)
+                      else str(row.get("content", row.get("text", "")) or ""))
     transport = row.get("transport") if isinstance(row.get("transport"), dict) else {}
     if fact := reaction_fact(transport.get("message")):
         # A typed reaction keeps its exact fact, who acted and a receipt's state beside the row's own words
@@ -123,6 +125,13 @@ def _physical_key(ref: dict) -> tuple:
     return ref["chat_id"], ref["ts"], ref["row_sha256"]
 
 
+def _attachment_receipt_id(row: dict) -> str:
+    if row.get("direction") != "in" or row.get("attachment_manifest") or row.get("attachment_manifest_ref"):
+        return ""
+    value = row.get("client_message_id")
+    return "" if value is None else str(value)  # the receipt key, not a rewrite of the original id
+
+
 def _quiz_answer_key(row: dict, chat_id: int) -> tuple | None:
     """Only a canonical accepted quiz answer may have several physical history writes for one decision."""
     if row.get("type") != "quiz_answer" or row.get("source") != "owner_quiz_answer" or row.get("direction") != "system":
@@ -140,12 +149,14 @@ def _quiz_answer_key(row: dict, chat_id: int) -> tuple | None:
 
 
 def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
-                     mailbox_root: Any = None) -> dict | None:
+                     mailbox_root: Any = None, with_rows: bool = True) -> dict | None:
     """Capture all retained room rows, independent of consolidation cursors.
 
-    Every output line is one JSON record. Escaped newlines preserve verbatim
-    message text while making line ranges stable within the captured bytes.
+    Each JSON record occupies one line even for readers that split on Unicode
+    line endings. Decoding it recovers the original text.
     Missing generations remain explicit coverage facts, never invented history.
+    ``with_rows=False`` (a Plan capture, which reads the text and its facts) skips
+    decoding the text back into ``rows``, which then stays the header's count.
     """
     from ouroboros.memory import Memory, _history_timestamp
 
@@ -159,7 +170,9 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
     if chat_id not in projects and chat_id not in {0, 1} and not rows and not coverage["gaps"]:
         return None
     from ouroboros.chat_annotations import addressed_chat_annotations
-    annotations = addressed_chat_annotations(root)
+    # Only rows needing the attachment fallback can use these receipts.
+    annotations = addressed_chat_annotations(root, message_ids={_attachment_receipt_id(row) for row in rows} - {""},
+                                             placement_gaps=coverage["gaps"])
     from ouroboros.chat_chain import format_address, row_address, iter_room_rows  # D06->D15 is lazy-only
     from ouroboros.chronicle_import import row_lineage
     from ouroboros.store import StoreError
@@ -190,12 +203,11 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
                 continue  # the canonical history still retains each physical write
             quiz_answers.add(answer)
         pos = positions.get(address["row_sha256"]) if positions else None
-        message = row.get("client_message_id")
         display_address = format_address(address)
-        annotation = annotations.get((address["chat_id"], message, display_address), {}) if message else {}
-        if (row.get("direction") == "in" and not row.get("attachment_manifest")
-                and not row.get("attachment_manifest_ref") and isinstance(annotation.get("attachment_manifest"), list)):
-            row = {**row, "attachment_manifest": annotation["attachment_manifest"]}
+        if receipt_id := _attachment_receipt_id(row):
+            annotation = annotations.get((address["chat_id"], receipt_id, display_address), {})
+            if isinstance(annotation.get("attachment_manifest"), list):
+                row = {**row, "attachment_manifest": annotation["attachment_manifest"]}
         fields = _row_projection(row, "chat", len(source_rows) + 1, root, pos=pos, lineage=lineage)
         fields["row_address"] = display_address
         projected = projected_reply_fields(root, chat_id, row, fields, visibility=visibility)
@@ -354,9 +366,13 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
         for name, section in source_coverage.items()
     }
     header = {"chat_id": chat_id, "label": label, "rows": len(unique), "coverage": source_header_coverage}
-    text = "\n".join(json.dumps(row, ensure_ascii=False, default=str) for row in [header, *unique]) + "\n"
-    return {**header, "coverage": source_coverage, "captured_at": utc_now_iso(), "rows": [json.loads(line) for line in text.split("\n")[1:-1]], "text": text,
-            "sha256": sha256(text.encode()).hexdigest(), "bytes": len(text.encode())}
+    from ouroboros.tools.plan_evidence import json_record
+
+    text = "\n".join(map(json_record, [header, *unique])) + "\n"
+    encoded = text.encode()
+    decoded = {"rows": [json.loads(line) for line in text.split("\n")[1:-1]]} if with_rows else {}
+    return {**header, "coverage": source_coverage, "captured_at": utc_now_iso(), **decoded, "text": text,
+            "sha256": sha256(encoded).hexdigest(), "bytes": len(encoded)}
 
 
 def chat_evidence_reader(drive_root: Any):

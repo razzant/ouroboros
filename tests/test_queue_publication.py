@@ -33,6 +33,70 @@ def _read(root, name):
     return json.loads((root / "state" / name).read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("case", ("granted", "question", "new_stop", "wrong_grant", "old_attempt", "revoked",
+                                  "consumed", "wrong_pause", "wrong_generation", "owner_wait_carrier",
+                                  "missing_attempt", "wrong_handoff_attempt"))
+def test_work_list_projects_the_current_resume_not_its_old_pause(published, monkeypatch, case):
+    from ouroboros.peer_roster import independent_roots
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.work_stop import current_stop
+    from supervisor import workers
+
+    root, _now = published
+    monkeypatch.setattr(workers, "PENDING", queue.PENDING)
+    monkeypatch.setattr(workers, "RUNNING", queue.RUNNING)
+    shared = {"workspace_root": "/work/shared", "workspace_mode": "external"}  # the folder whose lane x holds
+    holder = {"id": "x", "root_task_id": "x", "type": "task", "project_id": "p", "title": "Holding work", **shared}
+    queue.RUNNING["x"] = {"task": holder, "worker_id": 0, "started_at": 1.0}
+    handoff = {"pause_id": "saved", "pause_generation": 2, "grant_id": "granted", "grant_generation": 3,
+               "task_attempt": 2}
+    task = {"id": "q", "root_task_id": "q", "type": "task", "project_id": "p", "_attempt": 2,
+            "_budget_pause_resume": handoff, **shared}
+    pause = {"state": "resume_granted", "reason": "budget", "rail": "global", "scope": "task", "pause_id": "saved",
+             "pause_generation": 2, "task_attempt": 2, "grant": {"grant_id": "granted", "generation": 3}}
+    facts = {"budget_pause": pause}
+    if case == "question":
+        facts["owner_wait"] = {"state": "waiting", "reason": "quiz", "task_attempt": 2, "quiz_id": "question"}
+    elif case == "new_stop":
+        facts["owner_pause"] = {"state": "paused", "fence_id": "new", "by": {"actor": "owner"}}
+    elif case == "wrong_grant":
+        handoff["grant_id"] = "different"
+    elif case == "old_attempt":
+        task["_attempt"] = 3
+    elif case in {"revoked", "consumed"}:
+        pause["grant"][case + "_at"] = "2026-11-29T00:00:00Z"
+    elif case == "wrong_pause":
+        handoff["pause_id"] = "another"
+    elif case == "wrong_generation":
+        handoff["pause_generation"] = 1
+    elif case == "owner_wait_carrier":
+        task["_owner_wait_resume"] = {"wait_id": "newer"}
+    elif case == "missing_attempt":
+        # An older carrier may omit this redundant stamp; the queued attempt,
+        # stored pause and its live exact grant still identify the same return.
+        handoff.pop("task_attempt")
+    elif case == "wrong_handoff_attempt":
+        handoff["task_attempt"] = 1
+
+    write_task_result(root, "q", "scheduled", **facts)
+    queue.PENDING.append(task)
+    assert queue.persist_queue_snapshot(reason="test")
+    stored_before = load_task_result(root, "q")["budget_pause"]
+    row = next(row for row in independent_roots(root)["roots"] if row["task_id"] == "q")
+    assert load_task_result(root, "q")["budget_pause"] == stored_before
+    assert current_stop({"id": "q", "_budget_pause": pause})["cause"] == "money"
+    if case in {"granted", "question", "missing_attempt"}:
+        assert row["lane_wait"] == {"lane": "folder", "task_id": "x", "project_id": "p", "folder": "/work/shared"}
+        assert not row.get("stop") and row.get("release") != "resume", row
+        assert not any(fact["kind"] == "budget" for fact in row.get("waiting", []))
+        if case == "question":
+            assert row["waiting"][0]["quiz_id"] == "question"
+    elif case == "new_stop":
+        assert row["stop"]["fence_id"] == "new" and row["stop"]["cause"] == "pause"
+    else:
+        assert row["stop"]["cause"] == "money" and row["release"] == "resume"
+
+
 def test_ticks_only_write_liveness_and_derive_durations_on_read(published, monkeypatch):
     root, now = published
     queue.RUNNING["task"] = {"task": {"id": "task", "text": "large task " * 10_000},
@@ -108,6 +172,47 @@ def test_failed_publish_never_refreshes_liveness_and_retries(published, monkeypa
     generation = _read(root, "queue.alive")["generation"]
     assert all(_read(root, name)["generation"] == generation for name in ("queue_snapshot.json", "queue_dispatch.json"))
     assert task_status.task_has_live_queue_ownership(root, "missing") is False
+
+
+@pytest.mark.parametrize("format", ["legacy", "later_compatible", "later_lanes", "later_stop"])
+def test_live_ownership_needs_a_readable_queue_even_with_a_fresh_certificate(published, format):
+    root, now = published
+    body = {"generation": "same", "pending": [], "running": []}
+    if format == "later_lanes":
+        body = {"generation": "same", "_schema_version": 9, "rows": [{"id": "unread"}]}
+    elif format == "later_stop":
+        body.update(work_stop_format=3)
+    elif format == "later_compatible":
+        body.update(_schema_version=9, work_stop_format=1)
+    atomic_write_json(root / "state/queue_snapshot.json", body)
+    atomic_write_json(root / "state/queue.alive", {
+        "generation": "same", "ts": datetime.fromtimestamp(now[0], timezone.utc).isoformat()})
+    uncertain = format in {"later_lanes", "later_stop"}
+    assert task_status.task_has_live_queue_ownership(root, "missing") is uncertain
+    assert task_status.queue_snapshot_observation(queue_observation.load_queue_document(root))["fresh"] is not uncertain
+
+
+def test_passive_queue_read_uses_confirmed_absence_not_a_failing_stat(tmp_path, monkeypatch):
+    path = tmp_path / "state/queue_snapshot.json"
+    assert queue_observation.load_queue_document(tmp_path) == {"_snapshot_missing": True}
+    atomic_write_json(path, {"pending": [], "running": []})
+    read_text, stat = Path.read_text, Path.stat
+
+    def stale_read(candidate, *args, **kw):
+        if candidate == path:
+            raise FileNotFoundError("the open missed a file that is still there")
+        return read_text(candidate, *args, **kw)
+
+    monkeypatch.setattr(Path, "read_text", stale_read)
+    assert queue_observation.load_queue_document(tmp_path) == {"_snapshot_invalid": True}
+
+    def refused_stat(candidate, *args, **kw):
+        if candidate == path:
+            raise PermissionError("metadata temporarily inaccessible")
+        return stat(candidate, *args, **kw)
+
+    monkeypatch.setattr(Path, "stat", refused_stat)
+    assert queue_observation.load_queue_document(tmp_path) == {"_snapshot_invalid": True}
 
 
 @pytest.mark.parametrize("busy_attempts", [0, 1, 3])
@@ -260,12 +365,14 @@ def test_a_pending_rows_lane_wait_is_published_beside_its_task_and_never_restore
     root, _now = published
     monkeypatch.setattr(workers, "PENDING", queue.PENDING)
     monkeypatch.setattr(workers, "RUNNING", queue.RUNNING)
-    behind = {"lane": "project", "task_id": "x", "project_id": "p"}
-    holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support"}
+    shared = {"workspace_root": "/work/shared", "workspace_mode": "external"}  # the folder whose lane x holds
+    behind = {"lane": "folder", "task_id": "x", "project_id": "p", "folder": "/work/shared"}
+    holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support",
+              **shared}
     queue.RUNNING["x"] = {"task": holder, "worker_id": 0, "started_at": 1.0}
     queue.PENDING.extend([{"id": "q", "type": "task", "project_id": "p", "root_task_id": "q", "title": "Check CI",
-                           "_folder_wait": {"task_id": "gone"}},
-                          {"id": "free", "type": "task", "title": "Other"}])
+                           "_folder_wait": {"task_id": "gone"}, **shared},
+                          {"id": "free", "type": "task", "project_id": "p", "title": "Other"}])
     assert queue.persist_queue_snapshot(reason="test")
     rows = {row["id"]: row for row in _read(root, "queue_snapshot.json")["pending"]}
     assert rows["q"]["lane_wait"] == behind and "lane_wait" not in rows["free"]
@@ -317,10 +424,10 @@ def test_a_wait_that_changes_without_a_transition_reaches_both_publications_at_t
     external = {"workspace_root": str(shared), "workspace_mode": "external"}
     holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support"}
     queued = {"id": "q", "type": "task", "project_id": "p", "root_task_id": "q", "title": "CI", "metadata": {}}
-    if change.startswith("claim"):
-        queue.PENDING.extend([{**holder, **({"_launch_claim": {"token": "t", "wid": 0}} if change == "claim_released"
-                                            else {})}, queued])
-        expected = {"lane": "project", "task_id": "x", "project_id": "p"}
+    if change.startswith("claim"):  # #4538: the claimed holder and the queued root share one folder
+        queue.PENDING.extend([{**holder, **external, **({"_launch_claim": {"token": "t", "wid": 0}}
+                                                        if change == "claim_released" else {})}, {**queued, **external}])
+        expected = {"lane": "folder", "task_id": "x", "project_id": "p", "folder": str(shared)}
     else:
         queue.RUNNING["x"] = {"task": {**holder, "project_id": "other", **external}, "worker_id": 0}
         intent = {"kind": "room_default", "project_id": "dest"} if change == "room_folder_refreshed" else None
@@ -378,15 +485,19 @@ def test_a_claim_between_two_ticks_never_leaves_a_card_body_built_from_waits_the
     monkeypatch.setattr(queue, "INITIALIZED", True, raising=False)
     monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda frame: None))
     claim = {"token": "t", "wid": 0}
-    holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support"}
+    shared = root.parent / f"shared-{order}"  # #4538: the holder and the queued root share one folder
+    shared.mkdir()
+    external = {"workspace_root": str(shared), "workspace_mode": "external"}
+    holder = {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", "title": "Add Ollama support",
+              **external}
     queue.PENDING.extend([{**holder, **({"_launch_claim": claim} if order == "released_then_taken" else {})},
                           {"id": "q", "type": "task", "project_id": "p", "root_task_id": "q", "title": "CI",
-                           "metadata": {}}])
+                           "metadata": {}, **external}])
     queue_publication.publish_queue_changes()
     publisher = Publisher(str(root))
 
     def card():
-        body = json.loads(publisher.refresh(lambda _direct, _checkout: {"fields": state_fields(root, {}, direct_turns=[]),
+        body = json.loads(publisher.refresh(lambda *_observed: {"fields": state_fields(root, {}, direct_turns=[]),
                                                             "task_bindings": {}}).body)
         return [reason.get("behind", {}).get("task_id") for work in body["works"] if work["work_id"] == "q"
                 for reason in work["because"]]
@@ -436,8 +547,9 @@ def test_the_ticks_wait_mark_keeps_a_pending_reason_and_a_barrier_records_the_wa
     def reason():
         return _read(root, "queue_snapshot.json")["reason"]
 
-    holder = {"task": {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x"}, "worker_id": 0}
-    queue.PENDING.append({"id": "q", "type": "task", "project_id": "p", "root_task_id": "q"})
+    external = {"workspace_root": str(root.parent / "shared"), "workspace_mode": "external"}  # #4538: one folder
+    holder = {"task": {"id": "x", "type": "task", "project_id": "p", "root_task_id": "x", **external}, "worker_id": 0}
+    queue.PENDING.append({"id": "q", "type": "task", "project_id": "p", "root_task_id": "q", **external})
     with queue._queue_lock:
         queue.RUNNING["x"] = holder
         queue_publication.mark_dirty_locked("pre_restart_exit")

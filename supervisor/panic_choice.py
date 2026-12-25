@@ -380,6 +380,12 @@ def bind_launcher_start(handler: Any) -> None:
             _PENDING_PIPE.clear()
 
 
+def bound_clock():
+    """Observe the existing server clock binding without taking any control/queue lock."""
+    getter = _START_HANDLER[0]
+    return getter() if callable(getter) else getter
+
+
 def _run_launcher_start(basis: str, epoch: int) -> None:
     from ouroboros.consciousness import OWNER_STOP, owner_chat_of
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID

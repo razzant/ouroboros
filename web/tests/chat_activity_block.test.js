@@ -158,10 +158,10 @@ test('empty incomplete tool evidence stays visible and never reads as zero calls
 });
 
 test('a bounded physical window still settles all identified calls of a known task total', () => {
-    const record = {};
-    const view = noteToolHostMetrics(record, { calls: 1, errors: 1, evidence: { observations: [
-        { key: 'one', tool: 'read_file', fact: 'wait_ended', status: 'unknown' },
-        { key: 'one', tool: 'read_file', fact: 'settled', status: 'ok' },
+    const record = { groupId: 't' };
+    const view = noteToolHostMetrics(record, { calls: 1, errors: 1, waits: ['one'], evidence: { observations: [
+        { key: 'tool:t:one', tool: 'read_file', fact: 'wait_ended', status: 'unknown' },
+        { key: 'tool:t:one', tool: 'read_file', fact: 'settled', status: 'ok' },
     ], coverage: { live_size: 1000, live_window: 500, source: 'logs/tools.jsonl' } } });
     assert.equal(view.errors, 0, 'verified late settlement retires the provisional wait error');
     assert.match(view.headline, /wait ended/);
@@ -169,6 +169,54 @@ test('a bounded physical window still settles all identified calls of a known ta
     assert.match(view.fullBody, /Only recent tool history was read/);
     assert.doesNotMatch(view.headline, /outcome unknown/);
     assert.equal(record.toolFold.coverage.live_window, 500, 'physical read bounds remain separate raw evidence');
+});
+
+// Only a wait the host counted and named (`wait_ended_invocation_ids`) retires, on its own invocation's settlement
+// without an error: no other call, count, tool or time stands in for that identity.
+test('a frozen error survives every tie the host did not name as its own settled wait', () => {
+    const call = (id, ...facts) => facts.map(fact => ({ key: `tool:t:${id}`, tool: 'read_file', fact,
+        status: fact !== 'settled' ? 'unknown' : id.startsWith('fail') ? 'error' : 'ok' }));
+    const errors = (host, observations, coverage, legacy) => noteToolHostMetrics({ groupId: 't' },
+        { calls: 2, errors: 1, ...host, evidence: { observations, coverage, legacy } }).errors;
+    const settled = call('w', 'started', 'wait_ended', 'settled');
+    assert.equal(errors({ waits: ['w'] }, settled), 0, 'its own named wait settled');
+    assert.equal(errors({}, settled), 1, 'old summary with an incomplete journal');
+    assert.equal(errors({ calls: 1 }, settled), 0, 'old summary with all calls settled');
+    assert.equal(errors({ calls: 1, waits: [] }, settled), 1, 'the counted error was not a wait');
+    const onlySuccess = call('w', 'settled');
+    for (const waits of [['w'], ['foreign'], []]) {
+        const view = noteToolHostMetrics({ groupId: 't' }, { calls: 1, errors: 1, waits, evidence: { observations: onlySuccess } });
+        assert.equal(view.errors, waits.includes('w') ? 0 : 1);
+        assert.equal(view.headline.includes('wait ended'), waits.length > 0);
+    }
+    assert.equal(errors({ waits: ['mine'] }, [...settled, ...call('mine', 'started', 'wait_ended')]), 1,
+        'another attempt\'s settled wait never stands in for the named one');
+    assert.equal(errors({ waits: ['w'] }, settled.map(row => ({ ...row, key: 'tool:kid:w' }))), 1,
+        'a member\'s invocation is keyed by its own task');
+    for (const coverage of [{ matched: 9, shown: 4 }, { gaps: ['torn_archive_line'] }]) {
+        assert.equal(errors({ waits: ['w'] }, call('w', 'started', 'wait_ended'), coverage), 1, JSON.stringify(coverage));
+    }
+    assert.equal(errors({ waits: ['w'] }, [], undefined, { calls: 2, errors: 0, wait_ended: true }), 1, 'legacy rows never join');
+    assert.equal(errors({ errors: 2, waits: ['w'] }, settled), 1, 'a separate admission error stays');
+    assert.equal(errors({ waits: ['fail'] }, call('fail', 'started', 'wait_ended', 'settled')), 1, 'a late failure counts once');
+    const stopped = settled.map(row => (row.fact === 'settled' ? { ...row, status: 'interrupted' } : row));
+    assert.equal(errors({ waits: ['w'] }, stopped), 1, 'a control ending the call is no success');
+    // One invocation retires once, by its name or by the superseded host error; that fallback needs complete evidence.
+    const superseded = settled.map(row => (row.fact === 'settled' ? { ...row, hadHostError: true } : row));
+    assert.equal(errors({ calls: 1, errors: 2, waits: ['w'] }, superseded), 1);
+    assert.equal(errors({ calls: 1 }, superseded), 0);
+    assert.equal(errors({ calls: 1 }, superseded, { matched: 3, shown: 1 }), 1);
+});
+
+// The names pair with the count that states them: a later count without names names none; a carrier stating
+// no count keeps the pair it had.
+test('a counted wait\'s name follows the count that states it', () => {
+    const record = { groupId: 't' };
+    const settled = ['wait_ended', 'settled'].map(fact => ({ key: 'tool:t:w', tool: 'read_file', fact,
+        status: fact === 'settled' ? 'ok' : 'unknown' }));
+    assert.equal(noteToolHostMetrics(record, { calls: 1, errors: 1, waits: ['w'], evidence: { observations: settled } }).errors, 0);
+    assert.equal(noteToolHostMetrics(record, { calls: 1 }).errors, 0, 'no count stated: the pair stands');
+    assert.equal(noteToolHostMetrics(record, { calls: 1, errors: 1, waits: [] }).errors, 1, 'a new count names none');
 });
 
 for (const archives of [0, 3, 4, 12]) test(`global tool read bounds preserve settled outcomes and receipt-only visibility: archives=${archives}`, async () => {
@@ -388,6 +436,27 @@ test('a wait with zero tools opens a block with the controls and leaves with the
         assert.equal(f.card(), null, 'a done zero-tool turn keeps no block');
     } finally { f.close(); }
 });
+
+for (const delivery of ['live', 'history']) {
+    test(`a ${delivery} wait card replaces Main's preceding System editor without a second state application`, async () => {
+        const frame = wait({ requires_owner_action: true, ts: TS });
+        const f = fixture(delivery === 'history' ? [frame] : []);
+        try {
+            const attention = { ...direct()[0], task_id: TASK, attention_reason: 'model_access',
+                model_waits: { 'wait-main': { ...frame, role: 'main' } } };
+            f.instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities: [],
+                main_attention: [attention], main_attention_complete: true });
+            const copy = f.messages.children.find(node => node.dataset?.ownerAction === TASK);
+            assert.ok(copy?.querySelector('[data-wait-id="wait-main"]'));
+            assert.equal(f.card(), null);
+            if (delivery === 'live') f.emit('chat', frame);
+            else await f.instance.refreshHistory({ revision: 1 });
+            assert.equal(copy.isConnected, false);
+            const own = f.card()?.querySelector('[data-wait-id="wait-main"]');
+            assert.ok(own?.isConnected && !own.hidden && !own.inert);
+        } finally { f.close(); }
+    });
+}
 
 test('a tool frame mints the task card before any census lists the turn: a tool row is content', () => {
     const f = fixture();
@@ -1435,27 +1504,128 @@ test('a terminal child drops a late non-tool frame while its late tool fact stil
     } finally { f.close(); }
 });
 
-for (const child of [false, true]) test(`cold Chat merges canonical settlement with persisted metrics: child=${child}`, async () => {
-    const id = child ? CHILD : TASK;
-    const base = { key: `tool:${id}:real-i`, tool: 'read_file', receipt: false, live: false };
-    const lineage = child ? { delegation_role: 'subagent', parent_task_id: TASK, root_task_id: TASK,
-        subagent_task_id: CHILD, subagent_role: 'scout' } : {};
-    const f = fixture([{ ...final, ...lineage, task_id: id, role: 'system', system_type: 'task_summary', text: 'Done',
-        ts: TS, chat_id: 1, tool_calls: 1, tool_errors: 1, tool_call_counts: { read_file: 1 },
-        tool_evidence: { observations: [
-            { ...base, fact: 'started', status: 'unknown' },
-            { ...base, fact: 'wait_ended', status: 'unknown' },
-            { ...base, fact: 'settled', status: 'ok' },
-        ] } }]);
+// Done with warnings for the counted timeout: the host's warning and phase, which no later settlement changes.
+const warnedTimeout = { outcome_axes: { execution: { status: 'ok', unresolved_tool_errors: [{ tool: 'journal_write',
+    status: 'timeout', exit_code: null, signal: null }] }, objective: { status: 'not_evaluated', warning: 'residual_tool_errors_without_review' } } };
+const kidLineage = { delegation_role: 'subagent', parent_task_id: TASK, root_task_id: TASK, subagent_task_id: CHILD, subagent_role: 'scout' };
+// One invocation's facts as a history read keeps them (tool_call_log.replay_evidence): [fact, status].
+const journal = (id, key, tool, ...facts) => facts.map(([fact, status = 'unknown']) =>
+    ({ key: `tool:${id}:${key}`, tool, receipt: false, live: false, fact, status }));
+const errorWords = /\b\d+ errors?\b/;
+
+test('a card adopting its first attempt keeps a legacy discount on the row alone', () => {
+    const f = fixture();
     try {
-        await f.instance.refreshHistory({ revision: 1 });
-        if (child) f.card(id).querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
-        const rows = f.rows(id).map(row => row.innerHTML).join(' ');
-        assert.match(rows, /1 tool call.*wait ended/);
-        assert.doesNotMatch(rows, /1 error|operation may still settle/);
-        assert.doesNotMatch(f.meta(id), /1 error/);
+        f.emit('chat', { task_id: TASK, role: 'assistant', is_progress: true, narration: true, content: 'Working' });
+        f.census([{ activity_id: TASK, chat_id: 1, kind: 'managed_task', phase: 'working', processing: { task_attempt: 2 } }]);
+        const waited = { task_id: TASK, tool: 'journal_write', invocation_id: 'old-wait' };
+        f.log({ ...waited, type: 'tool_call_timeout' });
+        f.log({ ...waited, type: 'tool_call', status: 'ok' });
+        f.log({ ...final, ...warnedTimeout, type: 'task_done', status: 'completed', task_attempt: 2,
+            tool_calls: 1, tool_errors: 1, _is_direct_chat: true });
+        assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'warn');
+        assert.match(f.meta(), /\b1 error\b/);
+        assert.match(f.rows().map(row => row.innerHTML).join(' '), /1 tool call · wait ended/);
     } finally { f.close(); }
 });
+
+// The summary names which of the errors it counted were waits (`wait_ended_invocation_ids`): that invocation's own
+// late success retires its count on the evidence row and, under Done with warnings, on the compact line, in either
+// order; the calls, the wait and the warning stay (the batch1 browser reload). Attempt 2 stands for a Resume whose
+// trace carried the wait from attempt 1: its name retires it, not the attempt it started in.
+for (const child of [false, true]) for (const attempt of [undefined, 2]) for (const missing of [false, true]) {
+    test(`cold Chat retires the named wait its own settlement ended: child=${child}, attempt=${attempt}, missing wait=${missing}`, async () => {
+        const id = child ? CHILD : TASK;
+        const late = missing ? [['settled', 'ok']] : [['started'], ['wait_ended'], ['settled', 'ok']];
+        const f = fixture([{ ...final, ...(child && kidLineage), ...(attempt && { task_attempt: attempt, ...warnedTimeout }),
+            task_id: id, role: 'system', system_type: 'task_summary', text: 'Done', ts: TS, chat_id: 1, tool_calls: 3,
+            tool_errors: 1, tool_call_counts: { read_file: 2, journal_write: 1 }, wait_ended_invocation_ids: ['real-i'],
+            tool_evidence: { observations: [...journal(id, 'one', 'read_file', ['started'], ['settled', 'ok']),
+                ...journal(id, 'two', 'read_file', ['started'], ['settled', 'ok']),
+                ...journal(id, 'real-i', 'journal_write', ...late)] } }]);
+        try {
+            await f.instance.refreshHistory({ revision: 1 });
+            if (child) f.card(id).querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+            const rows = f.rows(id).map(row => row.innerHTML).join(' ');
+            assert.match(rows, /3 tool calls · wait ended/);
+            assert.doesNotMatch(rows, /operation may still settle/);
+            assert.doesNotMatch(rows, errorWords);
+            if (attempt) assert.equal(f.card(id).querySelector('[data-live-phase]').dataset.phase, 'warn');
+            assert.match(f.meta(id), /3 tool calls/);
+            assert.doesNotMatch(f.meta(id), errorWords);
+        } finally { f.close(); }
+    });
+}
+
+// What the summary did not name as its own settled wait keeps its count on the row and the compact line.
+for (const [name, named, observations, extra = []] of [
+    ['a summary naming no wait (written before the name existed)', {},
+        journal(TASK, 'w', 'journal_write', ['started'], ['wait_ended'], ['settled', 'ok'])],
+    ['another attempt\'s settled wait beside its own other error', { wait_ended_invocation_ids: [] }, [
+        ...journal(TASK, 'earlier', 'read_file', ['started'], ['wait_ended'], ['settled', 'ok']),
+        ...journal(TASK, 'own', 'read_file', ['started'], ['settled', 'ok'])]],
+    ['its named wait still unsettled while another settled', { wait_ended_invocation_ids: ['own'] }, [
+        ...journal(TASK, 'earlier', 'read_file', ['started'], ['wait_ended'], ['settled', 'ok']),
+        ...journal(TASK, 'own', 'journal_write', ['started'], ['wait_ended'])]],
+    ['a name that is a member\'s own invocation', { wait_ended_invocation_ids: ['kid-call'] },
+        journal(TASK, 'own', 'read_file', ['started'], ['settled', 'ok']),
+        [{ ...kidLineage, task_id: CHILD, role: 'system', system_type: 'task_evidence', text: '', ts: TS, narration: false,
+            tool_evidence: { observations: journal(CHILD, 'kid-call', 'read_file', ['started'], ['wait_ended'], ['settled', 'ok']) } }]],
+    ['a separate admission error', { tool_errors: 2, wait_ended_invocation_ids: ['w'] },
+        journal(TASK, 'w', 'journal_write', ['started'], ['wait_ended'], ['settled', 'ok'])],
+    ['a late failure, counted once', { wait_ended_invocation_ids: ['w'] },
+        journal(TASK, 'w', 'journal_write', ['started'], ['wait_ended'], ['settled', 'error'])],
+]) test(`a numbered attempt keeps its recorded error: ${name}`, async () => {
+    const f = fixture([...extra, { ...final, ...warnedTimeout, task_id: TASK, role: 'system', system_type: 'task_summary',
+        text: 'Done', ts: TS, chat_id: 1, task_attempt: 1, tool_calls: 2, tool_errors: 1, ...named, tool_evidence: { observations } }]);
+    try {
+        await f.instance.refreshHistory({ revision: 1 });
+        assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'warn');
+        assert.match(f.meta(), /\b1 error\b/);
+        assert.match(f.rows().map(row => row.innerHTML).join(' '), /tool calls · 1 error\b/);
+    } finally { f.close(); }
+});
+
+// Live, the same identity: the metrics name the counted wait, and its own settlement retires it before or after
+// the ending (a late callback); a late failure keeps its one error. Attempt 2's Resume trace carried the wait from
+// attempt 1, whose frames still say attempt 1.
+for (const child of [false, true]) for (const late of [false, true]) for (const failed of [false, true]) {
+    test(`live Chat retires a named wait only on its own success: child=${child}, ${late ? 'after' : 'before'} the ending, ${failed ? 'failure' : 'success'}`, () => {
+        const f = fixture();
+        const id = child ? CHILD : TASK;
+        const lineage = child ? { ...kidLineage, task_id: TASK, subagent_role: 'researcher' } : {};
+        try {
+            if (child) f.emit('chat', { role: 'assistant', is_progress: true, content: 'Child working', subagent_event: 'scheduled', ...lineage });
+            for (const invocation_id of ['one', 'two']) {
+                f.log({ type: 'tool_call_started', task_id: id, task_attempt: 2, tool: 'read_file', invocation_id });
+                f.log({ type: 'tool_call', task_id: id, task_attempt: 2, tool: 'read_file', invocation_id, status: 'ok', is_error: false });
+            }
+            const waited = { task_id: id, task_attempt: 1, tool: 'journal_write', invocation_id: 'w' };
+            f.log({ type: 'tool_call_timeout', ...waited });
+            const settle = () => f.log({ type: 'tool_call', ...waited, status: failed ? 'error' : 'ok', is_error: failed });
+            if (!late) settle();
+            f.log({ type: 'task_metrics_event', task_id: id, task_attempt: 2, tool_calls: 3, tool_errors: 1,
+                tool_call_counts: { read_file: 2, journal_write: 1 }, wait_ended_invocation_ids: ['w'] });
+            if (child) f.emit('chat', { role: 'assistant', is_progress: true, content: 'Child finished', subagent_event: 'completed_warn',
+                task_attempt: 2, ...warnedTimeout, ...lineage });
+            else f.log({ ...final, ...warnedTimeout, type: 'task_done', status: 'completed', task_attempt: 2, _is_direct_chat: true });
+            if (late) {
+                assert.match(f.meta(id), /\b1 error\b/, 'the counted wait stands until its own settlement');
+                settle();
+            }
+            assert.equal(f.card(id).querySelector('[data-live-phase]').dataset.phase, 'warn', 'the host\'s warning stays');
+            assert.equal((f.meta(id).match(errorWords) || [''])[0], failed ? '1 error' : '');
+            assert.match(f.meta(id), /3 tool calls/);
+            if (late || !failed) assert.doesNotMatch(f.rows(id).map(row => row.innerHTML).join(' '), /operation may still settle/);
+            if (!child) return;  // a root's row is patched in place, which the stub cannot repaint; the unit cases above hold it
+            f.card(id).querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+            const rows = f.rows(id).map(row => row.innerHTML).join(' ');
+            assert.match(rows, /3 tool calls[^<]* · wait ended/);
+            assert.equal((rows.match(errorWords) || [''])[0], failed ? '1 error' : '', 'a late failure counts once');
+            assert.doesNotMatch(rows, /2 errors|operation may still settle/);
+        } finally { f.close(); }
+    });
+}
 
 for (const legacy of [false, true]) test(`Chat history keeps a known error when ${legacy ? 'legacy start' : 'partial replay'} lacks settlement`, async () => {
     const id = TASK;

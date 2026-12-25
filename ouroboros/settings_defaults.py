@@ -77,6 +77,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # The owner's consent to send to a private compatible server that names no program: a write saves the id of
     # the endpoint it covers, a base URL given at launch is read as that id (``llm_ollama_guard.consent_token``).
     "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED": "",
+    # How long an Ollama behind the built-in compatible connection keeps the model loaded after a reply: "" (the
+    # server's own setting decides), "15m" or "30m" (``provider_models.ollama_keep_alive``).
+    "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE": "",
     "CLOUDRU_FOUNDATION_MODELS_API_KEY": "",
     "CLOUDRU_FOUNDATION_MODELS_BASE_URL": "https://foundation-models.api.cloud.ru/v1",
     "GIGACHAT_CREDENTIALS": "",
@@ -94,6 +97,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "MINIMAX_REGION": "",
     "DEEPSEEK_API_KEY": "",
     "ZAI_API_KEY": "",
+    "AIMLAPI_API_KEY": "",
     "ZAI_PLAN": "",
     "OUROBOROS_CONNECTIONS": [],  # extra keys/endpoints per kind, one row each (provider_connections)
     "OUROBOROS_ENGINE_CONNECTIONS": [],  # named remote Claudexor engines over SSH, one row each (remote_engines)
@@ -118,7 +122,6 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # Role-owned choices; empty account and zero window mean Auto, not healthy/known.
     "OUROBOROS_MODEL_ACCOUNTS": "{}",
     "OUROBOROS_MODEL_CONTEXT_WINDOWS": "{}",
-    "OUROBOROS_PROCESSING_PREFERENCE": "",
     "OUROBOROS_MODEL_PROCESSING_PREFERENCES": "{}",
     # The Main chat's own model and tier for new work there, which a new room starts on once (composer_cognition).
     # Blank follows Main / is Default. Never a role's key: no role's model, account, window or tier moves with them.
@@ -161,6 +164,10 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_RUB_USD_RATE": "",
     # Live-pricing (OpenRouter + cloud.ru catalog) refetch interval; prices/FX drift.
     "OUROBOROS_PRICING_TTL_SEC": 21600,
+    # Owner-set tariffs for routes no catalog prices (JSON object keyed by kind@name::model, kind::model
+    # or a full model id: {"input", "cache_read", "output", optional "cache_write"}, USD per 1M tokens;
+    # ``manual_pricing``). Accounting prices only; unknown stays unknown, never zero.
+    "OUROBOROS_MANUAL_PRICING": "",
     # Optional main-loop round limit: a positive int or "unlimited" (legacy: settings_scales).
     "OUROBOROS_MAX_ROUNDS": "unlimited",
     # Same-model attempt budget for TRANSIENT provider failure classes
@@ -285,10 +292,11 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_STANDING_TOOLS": "",
     # Optional extra user-managed skills checkout; Ouroboros never clones/pulls it.
     "OUROBOROS_SKILLS_REPO_PATH": "",
+    "OUROBOROS_SKILLS_REPO_NAME": "",  # display name only; never selects or trusts a folder
     "OUROBOROS_CLAWHUB_REGISTRY_URL": "https://clawhub.ai/api/v1",
     "OUROBOROS_HUB_CATALOG_URL": "https://raw.githubusercontent.com/razzant/OuroborosHub/main/catalog.json",
     # JSON source rows: {id, name, kind, url|path, ref|commit, part, trust, confirmed}; builds may add managed: true.
-    # Blank: skill_sources.derived_sources uses the three keys above and OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS.
+    # Blank: skill_sources.derived_sources uses the keys above and OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS.
     "OUROBOROS_SKILL_SOURCES": "",
     "OUROBOROS_SKILL_SOURCE_SUGGESTIONS": "",  # a build's Add source offers: [{name, url, ref|commit, path, about}]
     # Starter catalog ids install once; absent/"" uses recommended built-in/Official (skill_starter.default_starter_ids).
@@ -300,15 +308,19 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "MCP_TOOL_TIMEOUT_SEC": 60,
     "OUROBOROS_TASK_REVIEW_MODE": "auto",
     # LLM safety-supervisor coverage (owner-only, like runtime/context mode):
-    #   full  (shipped default; fail-closed fallbacks land here; a FRESH wizard authors
-    #          "light") — LLM check on POLICY_CHECK + conditional shell.
-    #   light — LLM check ONLY on POLICY_CHECK integration tools; POLICY_CHECK_CONDITIONAL
-    #           shell/verify fall to the deterministic whitelist + registry guards (no LLM).
+    #   full  — LLM check on POLICY_CHECK + conditional shell. An existing settings.json without the key keeps it
+    #           (settings_scales.EXISTING_DOCUMENT_DEFAULTS); a text outside the three words reads it too.
+    #   light (shipped for a new install's owner work; my own life ships full) — LLM check ONLY on POLICY_CHECK
+    #           integration tools; POLICY_CHECK_CONDITIONAL shell/verify fall to the deterministic whitelist +
+    #           registry guards (no LLM).
     #   off   — no LLM safety calls at all; the deterministic registry sandbox, protected-path
     #           policy and light-mode guards STAY ON. Every non-full mode audits durably.
-    "OUROBOROS_SAFETY_MODE": "full",
+    "OUROBOROS_SAFETY_MODE": "light",
     "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
     "OUROBOROS_MODEL_SAFETY": "",
+    "OUROBOROS_MODEL_SAFETY_RECHECK": "",
+    "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "",
+    "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "",
     "OUROBOROS_SAFETY_OWNER_RULES": "",
     # Safety-supervisor LLM call shaping (v6.54.3 parse-bug fix): a tight output
     # budget + no reasoning keeps the light model from spending its whole budget on
@@ -356,10 +368,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "USE_LOCAL_CONSCIOUSNESS": False,
     "USE_LOCAL_FALLBACK": False,
     "OUROBOROS_FILE_BROWSER_DEFAULT": "",
-    # 429-aware cross-model fallback: process-local cooldown for transiently failing
-    # models (429/5xx/overloaded), passive heal-back. Owner-tunable; default-on, fail-soft.
-    "OUROBOROS_FALLBACK_COOLDOWN_ENABLED": True,
-    "OUROBOROS_FALLBACK_COOLDOWN_SEC": 120,
+    # Attempt ceiling (1..2) for each candidate in the cross-model fallback walk.
     "OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL": 1,
     # Delegated subagents. NARROW key, read ONLY by the subagent scheduler; deliberately absent from
     # provider_models.MODEL_SETTING_KEYS (see ARCHITECTURE "Delegated subagents"). Empty = delegation off AND
@@ -376,6 +385,10 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
 # an owner customization — which would otherwise leave a removed key living in data/settings.json
 # forever, still served by GET /api/settings. Retiring a key is a decision; its ghost is not.
 RETIRED_SETTING_KEYS: tuple[str, ...] = (
+    # Retired with ouroboros/fallback_cooldown.py (owner 2026-12-10 3A): vendor Retry-After
+    # and Claudexor's AccountObservationLedger replace the worker-local 120s cooldown timer.
+    "OUROBOROS_FALLBACK_COOLDOWN_ENABLED",
+    "OUROBOROS_FALLBACK_COOLDOWN_SEC",
     "OUROBOROS_GENERATIVE_PROBE",
     "OUROBOROS_GENERATIVE_PROBE_CHARS",
     # v6.87.7: the depth cap conflated how DEEP delegation nests with how STRONG a descendant is.
@@ -451,6 +464,9 @@ RETIRED_SETTING_KEYS: tuple[str, ...] = (
     # pool-capacity WP5: delegate_wait is a sleep on runs (the body observes them); no window holds a slot.
     "OUROBOROS_DELEGATE_WAIT_SEC", "OUROBOROS_DELEGATE_WAIT_MAX_SEC",
     "OUROBOROS_MODEL_SLOT_MAX_WAIT_SEC",  # owner 13 Nov: a send waits in the install's own queue with no clock of its own
+    # Retired global processing tier (owner 8 Dec 2026): Main's tier is the root for following roles; a valid value
+    # fills only the per-role tiers the role map leaves blank (model_slots.migrate_retired_processing_preference).
+    "OUROBOROS_PROCESSING_PREFERENCE",
 )
 
 
@@ -516,6 +532,7 @@ RETIRED_SETTING_SUCCESSORS: dict[str, tuple[str, ...]] = {
     # Evolution tasks and consciousness wakes start at the top of the owner's effort range.
     **{key: ("OUROBOROS_EFFORT_MAX",) for key in EFFORT_RANGE_RETIRED_SETTING_KEYS},
     "OUROBOROS_PER_CALL_TIMEOUT_CEILING_SEC": ("OUROBOROS_TOOL_TIMEOUT_SEC", "OUROBOROS_TASK_IDLE_TIMEOUT_SEC"),
+    "OUROBOROS_PROCESSING_PREFERENCE": ("OUROBOROS_MODEL_PROCESSING_PREFERENCES",),
 }
 
 
@@ -530,23 +547,31 @@ def retired_setting_keys_notice(dropped: tuple[str, ...]) -> str:
     migration notice says which rows run), the successor map by its named settings, and
     the rest as removed without a successor.
     """
+    return " ".join(part["template"].format(**part["values"]) for part in retired_setting_keys_parts(dropped))
+
+
+def retired_setting_keys_parts(dropped: tuple[str, ...]) -> list[dict]:
+    """The settings log and the owner's notice share these words; names of keys are literal."""
     comma = [k for k in dropped if k in RETIRED_COMMA_LIST_SETTING_KEYS]
-    clauses = []
+    clauses: list[tuple[str, dict]] = []
     if comma:
-        clauses.append(
-            "the reviewer comma-lists (%s) are replaced by the review pool — the rows of the "
+        clauses.append((
+            "the reviewer comma-lists ({keys}) are replaced by the review pool — the rows of the "
             "subagent catalog marked Reviewer (OUROBOROS_SUBAGENTS, Settings → Agents); an install "
-            "that carried only the comma keys runs the shipped default reviewer rows" % ", ".join(comma))
+            "that carried only the comma keys runs the shipped default reviewer rows", {"keys": ", ".join(comma)}))
     if named := [k for k in dropped if k in RETIRED_SETTING_SUCCESSORS]:
-        clauses.append("the retirement table names a successor setting: %s" % "; ".join(
-            "%s -> %s" % (k, ", ".join(RETIRED_SETTING_SUCCESSORS[k])) for k in named))
+        clauses.append(("the retirement table names a successor setting: {keys}", {"keys": "; ".join(
+            "%s -> %s" % (k, ", ".join(RETIRED_SETTING_SUCCESSORS[k])) for k in named)}))
     if rest := [k for k in dropped if k not in comma and k not in named]:
-        clauses.append(
-            "the retirement table names no successor setting for %s: they are "
+        clauses.append((
+            "the retirement table names no successor setting for {keys}: they are "
             "removed, not honored — see the release notes for what, if anything, "
-            "replaced them" % ", ".join(rest))
-    return "retired key(s) %s are present in the settings document and are NOT honored; %s" % (
-        ", ".join(dropped), "; ".join(clauses))
+            "replaced them", {"keys": ", ".join(rest)}))
+    head = "retired key(s) {keys} are present in the settings document and are NOT honored;"
+    return [{"template": head if clauses else head + " ", "values": {"keys": ", ".join(dropped)}}, *(
+        {"template": text + (";" if i + 1 < len(clauses) else ""), "values": values}
+        for i, (text, values) in enumerate(clauses)
+    )]
 
 
 # The same keys from the other side: load_settings overlays env onto disk-ABSENT keys, so without this an
@@ -555,7 +580,9 @@ def retired_setting_keys_notice(dropped: tuple[str, ...]) -> str:
 # write BOTH disk and env, so the owner path is unaffected. Keep-running is consent: absent means not asked yet.
 _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUTO_LOW", "OUROBOROS_SAFETY_MODE",
                           "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES",
-                          "OUROBOROS_MODEL_SAFETY", "OUROBOROS_DESKTOP_KEEP_RUNNING")
+                          "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_SAFETY_RECHECK",
+                          "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT", "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING",
+                          "OUROBOROS_DESKTOP_KEEP_RUNNING")
 
 # ENDPOINT-AUTHORED, DISK-ONLY: install-time facts POST /api/onboarding/complete alone writes, and the Main chat's own
 # model and tier, which its composer's writers alone save. The ratchets above are
@@ -602,6 +629,28 @@ SETTINGS_KEYS_NOT_EXPORTED_TO_ENV = frozenset({
 }) | ENDPOINT_AUTHORED_SETTINGS  # disk-only in BOTH directions (never read from env, never exported to it)
 
 GITHUB_LOCAL_REVISION = "_github_local_revision"  # a new decision even when automatic pushes are already off
+
+# These explicit clears differ from legacy whole-form blanks that inherit launch input.
+EXPLICIT_BLANKS_KEY = "_explicit_blank_settings"
+EXPLICIT_BLANK_KEYS = frozenset({"OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE", "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE",
+                                 "OPENAI_BASE_URL", "OUROBOROS_WEBSEARCH_MODEL", "OUROBOROS_STANDING_TOOLS",
+                                 "OUROBOROS_EXTRA_CA_BUNDLE", "LOCAL_MODEL_CHAT_FORMAT",
+                                 "OUROBOROS_SKILLS_REPO_PATH", "OUROBOROS_SKILLS_REPO_NAME",
+                                 "OUROBOROS_SUBAGENT_WORKTREE_ROOT", "OUROBOROS_SUBAGENT_PROJECTS_ROOT"})
+
+
+def explicit_blank_choices(document: dict) -> set[str]:
+    """Ignore unknown markers and choices with no matching blank in the document."""
+    saved = document.get(EXPLICIT_BLANKS_KEY)
+    return {key for key in EXPLICIT_BLANK_KEYS if key in saved and document.get(key) == ""} if isinstance(saved, list) else set()
+
+
+def store_explicit_blanks(document: dict, choices: set[str]) -> None:
+    if choices:
+        document[EXPLICIT_BLANKS_KEY] = sorted(choices)
+    else:
+        document.pop(EXPLICIT_BLANKS_KEY, None)
+
 
 # A SAVED value of these keys, blank included, is the owner's choice and wins over the environment; an
 # ABSENT key leaves the choice to the environment (a deployment's OUROBOROS_UI_DIR=none). A merged write

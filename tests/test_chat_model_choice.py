@@ -20,7 +20,8 @@ from ouroboros.composer_cognition import (
 )
 from ouroboros.gateway.owner_effort import _write_main_route, api_owner_chat_model
 from ouroboros.model_slots import (
-    MODEL_CONTEXT_WINDOWS_KEY, model_role_option, task_model_binding, task_processing_preference,
+    MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, model_role_option, task_model_binding,
+    task_processing_preference,
 )
 from ouroboros import route_choice
 from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401 -- the shared isolated root
@@ -159,15 +160,16 @@ def test_the_main_chats_text_refuses_a_network_id_ending_in_its_local_label_and_
 
 def test_a_new_room_starts_with_the_model_new_work_in_main_would_run_on(room):
     root, client = room
-    # The Main chat follows Main: the room starts with Main's route by name, and never with the tier Main runs it on.
+    # The Main chat follows Main: the room starts with Main's route by name AND copies Main's visible ordinary tier once (2A).
     projects.create_project(root, "from-main", origin="owner_ui")
     row = _registry_row(root, "from-main")
-    assert (row["model_choice"], row["model_choice_copied"]) == (FIRST, True) and "processing_choice" not in row
-    # The Main chat's own tier comes with it.
-    save_owner({**OWNER, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"})
+    assert (row["model_choice"], row["model_choice_copied"]) == (FIRST, True)
+    assert (row["processing_choice"], row["processing_choice_copied"]) == ("fast", True)
+    # The Main chat's own tier overrides Main's when set.
+    save_owner({**OWNER, "OUROBOROS_MAIN_CHAT_PROCESSING": "economy"})
     projects.create_project(root, "tiered", origin="owner_ui")
     row = _registry_row(root, "tiered")
-    assert (row["model_choice"], row["model_choice_copied"], row["processing_choice"]) == (FIRST, True, "fast")
+    assert (row["model_choice"], row["model_choice_copied"], row["processing_choice"]) == (FIRST, True, "economy")
     # A model saved for the Main chat itself is what new work there runs on; the rooms that exist keep theirs.
     save_owner({**OWNER, "OUROBOROS_MAIN_CHAT_MODEL": "local-model (local)", "OUROBOROS_MAIN_CHAT_PROCESSING": "economy"})
     projects.create_project(root, "copied", origin="owner_ui")
@@ -213,13 +215,13 @@ def test_a_room_keeps_the_model_it_started_with_until_its_owner_follows_main_the
     save_owner({**OWNER, "OUROBOROS_MODEL": OPUS})
     after = {"id": "after", "project_id": "orchard"}
     route_choice.capture_lead(after, root)
-    for task in (admitted, after):  # the room's own route: Auto, its own window and no tier of Main's
+    for task in (admitted, after):  # the room's own route: Auto, its own window, and the ordinary tier copied once at creation
         assert task["metadata"]["lead"] == FIRST_LEAD
         assert task_model_binding({"task_metadata": task["metadata"]}) == ("lead", "")
-        assert task_processing_preference({"task_metadata": task["metadata"]}, model_role="lead") == ""
-    # Following Main is the owner's choice there; from then on the room's new work moves with Main again.
+        assert task_processing_preference({"task_metadata": task["metadata"]}, model_role="lead") == "fast"
+    # Following Main is the owner's choice there; the copied tier drops in one tap and new work moves with Main again.
     assert client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "orchard"}).status_code == 200
-    assert not {"model_choice", "model_choice_copied"} & set(_registry_row(root, "orchard"))
+    assert not {"model_choice", "model_choice_copied", "processing_choice", "processing_choice_copied"} & set(_registry_row(root, "orchard"))
     follower = {"id": "follower", "project_id": "orchard"}
     route_choice.capture_lead(follower, root)
     assert follower["metadata"]["lead"] == {"source": "main"}
@@ -237,8 +239,8 @@ def test_a_room_keeps_the_model_it_started_with_until_its_owner_follows_main_the
 
 
 def test_a_room_started_on_mains_model_takes_none_of_mains_binding_until_it_follows_main(room):
-    """Main's pinned account, manual window and tier stay Main's: the same model in a new room runs on Auto, its own
-    window and the default tier, so a window Main's pin is known by is not the room's."""
+    """Main's pinned account and manual window stay Main's (Auto + own window in the room), while Main's visible
+    ordinary tier is copied once at creation (2A) and does not move with Main until the room follows Main."""
     from ouroboros.context_fit import _context_route
 
     root, client = room
@@ -252,7 +254,10 @@ def test_a_room_started_on_mains_model_takes_none_of_mains_binding_until_it_foll
                 task_processing_preference({"task_metadata": task["metadata"]}, model_role=route["model_role"]))
 
     assert binding("") == (SOL, "acc-main", 123456, "fast")
-    assert binding("alpha") == (SOL, "", 0, "")
+    assert binding("alpha") == (SOL, "", 0, "fast")
+    save_owner({**OWNER, MODEL_PROCESSING_PREFERENCES_KEY: json.dumps({"main": "economy"})})
+    assert binding("") == (SOL, "acc-main", 123456, "economy")
+    assert binding("alpha") == (SOL, "", 0, "fast")  # frozen copy stays independent of Main
     client.post("/api/owner/chat-model", json={"kind": "main", "project_id": "alpha"})
     assert binding("alpha") == binding("")
 
@@ -293,7 +298,9 @@ def test_a_new_room_names_mains_effective_route(room, main, choice):
 
 @pytest.mark.parametrize("model", ["claudexor::codex", "vendor/a\nb"])
 def test_a_main_whose_route_is_no_model_choice_leaves_a_new_room_following_it(model):
-    assert new_room_choice({"OUROBOROS_MODEL": model, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == {"processing_choice": "fast"}
+    assert new_room_choice({"OUROBOROS_MODEL": model, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == {
+        "processing_choice": "fast", "processing_choice_copied": True,
+    }
 
 
 def test_a_room_made_while_main_runs_locally_keeps_that_model_when_mains_local_box_is_cleared(room):
@@ -398,12 +405,12 @@ def test_an_unreadable_settings_document_refuses_a_cloned_room_before_its_clone(
         "name": "Orchard", "git_url": "https://example.com/orchard.git"}
     saved = config.SETTINGS_PATH.read_bytes()
     config.SETTINGS_PATH.write_text("{not json", encoding="utf-8")
-    refusals = [post(orchard), post({"name": "Plain"})]
+    refusals = [post(orchard), post({"name": "Plain"}), post({"name": "New folder", "with_workspace": True})]
     meadow = resolve_promote_source(ctx, "https://example.com/meadow.git", "meadow")
     assert not cloned.exists() or not any(cloned.iterdir()), "no clone outlives a refusal"
-    assert [(status, body["error_code"]) for status, body in refusals] == [(409, "settings_unreadable")] * 2
+    assert [(status, body["error_code"]) for status, body in refusals] == [(409, "settings_unreadable")] * 3
     assert meadow[2].startswith("register: SettingsDocumentUnknown: ") and meadow[4] is False
-    assert [projects.get_project(root, pid) for pid in ("orchard", "plain", "meadow")] == [None] * 3
+    assert [projects.get_project(root, pid) for pid in ("orchard", "plain", "new-folder", "meadow")] == [None] * 4
     assert post({"id": "alpha"})[0] == 200, "a room that exists replays without its settings"
     config.SETTINGS_PATH.write_bytes(saved)
     assert post(orchard)[0] == 200
@@ -740,6 +747,30 @@ def test_a_chosen_route_runs_on_auto_and_route_defaults_from_its_first_plan(room
         assert (ctx.task_route_source == "room") is presence
     assert task_model_binding({"task_metadata": {**metadata, "delegation_role": "subagent"}})[0] == "main"
 
+    # The first fit reads the full child record, with delegation_role at the top level.
+    child = {"model": SOL, "delegation_role": "subagent", "metadata": metadata}
+    child_route, _ = _context_route(child)
+    assert (child_route["model_role"], child_route["account_pin"]) == ("main", "acc-main")
+
+
+def test_a_place_following_main_keeps_its_effort_role_and_uses_mains_current_account(room):
+    from ouroboros.agent_dispatch import _initial_effort_for
+    from ouroboros.context_fit import _context_route
+
+    metadata = {"source": "presence", "model_role": "consciousness", "lead": {"source": "main"}}
+    task = {"metadata": metadata, "_presence_turn": True}
+    ctx = _ctx(metadata)
+    route_choice.bind_task_route(ctx, metadata, presence=True)
+    for main, account in ((SOL, "first"), (LUNA, "next")):
+        save_owner({**OWNER, "OUROBOROS_MODEL": main,
+                    "OUROBOROS_MODEL_CONSCIOUSNESS": "claudexor::cursor=other-model-low",
+                    "OUROBOROS_MODEL_ACCOUNTS": {"main": account, "consciousness": "own"},
+                    "OUROBOROS_EFFORT_TASK": "medium", "OUROBOROS_EFFORT_MAX": "high"})
+        route, _ = _context_route(task)
+        assert route_choice.open_route(ctx, None) == (main, False, route_choice.following("main"))
+        assert (route["model"], route["model_role"], route["account_pin"]) == (main, "main", account)
+        assert _initial_effort_for(task, "presence") == "high"
+
 
 def test_a_connected_direct_openai_route_chosen_in_a_room_runs_through_the_openai_connection(room):
     # The picker offers OpenAI only when its key lists models (owner 30.10: connected sources only); once chosen, the
@@ -879,7 +910,9 @@ def test_schedule_api_refuses_a_carrier_and_an_ordinary_occurrence_takes_its_roo
         for carrier in ({"lead": LEAD}, {"room_choice": {"model_choice": CHOSEN}}):
             body["task"]["metadata"] = carrier
             refused = schedules.post("/api/schedules", json=body)
-            assert refused.status_code == 400 and "reserved" in refused.text
+            assert refused.status_code == 400, refused.text
+            field, = carrier
+            assert refused.json()["error"].endswith(f"metadata contains host-owned fields: {field}")
         body["task"]["metadata"] = {}
         accepted = schedules.post("/api/schedules", json=body)
     assert accepted.status_code == 200, accepted.text

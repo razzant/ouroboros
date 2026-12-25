@@ -129,8 +129,9 @@ def test_registry_concurrent_operations():
 def test_a_turn_execution_moves_forward_only_and_ends_with_its_entry(monkeypatch):
     from ouroboros import update_generation_facts
 
-    dispatches = []  # the after-update facts get the first model dispatch of each turn, once
-    monkeypatch.setattr(update_generation_facts, "observe_direct_dispatch", lambda **kw: dispatches.append(kw))
+    # The after-update facts take a first dispatch only from the server's record of the turn's receipt
+    # (tests/test_update_generation_facts.py): the turn's own thread writes none.
+    monkeypatch.setattr(update_generation_facts, "_direct", None)
     registry = DirectActivityRegistry()
     execution = registry.begin_execution(4, client_message_id="m-4")
     assert execution.phase == "accepted" and registry.executions() == [execution]
@@ -147,18 +148,22 @@ def test_a_turn_execution_moves_forward_only_and_ends_with_its_entry(monkeypatch
     execution.observe("main_llm_call_state", {**call, "phase": "started"})
     assert registry.snapshot()[0]["turn_phase"] == "requested"
     # The engine preparing the request and its queue are no dispatch: the first observation of it going out is.
-    for activity in ({"phase": "preparing"}, {"phase": "queued", "blockers": [{"kind": "thread_busy"}]}):
-        execution.observe("main_llm_call_state", {**call, "phase": "observed", "model_activity": activity})
-    assert execution.phase == "requested" and dispatches == [], "no dispatch fact before the request goes out"
+    for activity in ({"phase": "preparing"}, {"phase": "queued", "blockers": [{"kind": "thread_busy"}]},
+                     {"phase": "dispatching"}, {"phase": "awaiting_response"}):
+        frame = {**call, "phase": "observed", "model_activity": activity}
+        execution.observe("main_llm_call_state", frame)
+        assert "direct_turn" not in frame
+    assert execution.phase == "requested" and execution.dispatch == "", "no dispatch fact before the request goes out"
     requested_at = execution.marks[-1][1]
     while time.monotonic() - requested_at < 0.01:  # a coarse monotonic clock (Windows: 15.6 ms ticks) must move first
         time.sleep(0.005)
-    execution.observe("main_llm_call_state", {**call, "phase": "observed", "model_activity": {"phase": "dispatching"}})
-    assert registry.snapshot()[0]["turn_phase"] == "dispatched"
-    assert [(d["task_id"], d["accepted_at"] <= d["dispatched_at"]) for d in dispatches] == [("act-4", True)]
-    assert dispatches[0]["accepted_at"] == execution.marks[0][1]
-    assert dispatches[0]["dispatched_at"] - execution.marks[-2][1] >= 0.01, "the observation's instant, not the start's"
-    assert dispatches[0]["attempt_id"] == execution.execution_id
+    sent = {**call, "phase": "observed", "model_activity": {"phase": "awaiting_response"}, "dispatch_evidence": "started"}
+    execution.observe("main_llm_call_state", sent)
+    assert registry.snapshot()[0]["turn_phase"] == "dispatched" and execution.dispatch == "engine_dispatch_observed"
+    assert execution.marks[-1][1] - execution.marks[-2][1] >= 0.01, "the observation's instant, not the start's"
+    receipt = sent["direct_turn"]  # the owner turn's receipt rides this frame to the supervisor, by value
+    assert (receipt["task_id"], receipt["execution_id"], receipt["dispatch"]) == (
+        "act-4", execution.execution_id, "engine_dispatch_observed")
     # A late or repeated fact never moves it back; other frames move nothing.
     assert execution.advance("context_built") is False
     execution.observe("log_event", {"type": "context_building_finished"})
@@ -167,7 +172,10 @@ def test_a_turn_execution_moves_forward_only_and_ends_with_its_entry(monkeypatch
     execution.observe("log_event", {"type": "task_started"})
     assert [phase for phase, _ in execution.marks] == [
         "accepted", "admitted", "context_building", "requested", "dispatched"]
-    assert len(dispatches) == 1, "a repeated dispatch frame reports nothing again"
+    again = {**call, "phase": "observed", "model_activity": {"phase": "dispatching"}}
+    execution.observe("main_llm_call_state", again)
+    assert "direct_turn" not in again, "a repeated dispatch frame reports nothing again"
+    assert update_generation_facts._direct is None
     stamps = [at for _, at in execution.marks]
     assert stamps == sorted(stamps)
     registry.unregister("act-4")
@@ -178,13 +186,10 @@ def test_a_turn_execution_moves_forward_only_and_ends_with_its_entry(monkeypatch
 
 
 def test_a_call_its_route_never_observes_is_dispatched_at_its_start_once_it_finished(monkeypatch):
-    from ouroboros import update_generation_facts
     from supervisor import active_activity
 
     now = 100.0
     monkeypatch.setattr(active_activity, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
-    dispatches = []
-    monkeypatch.setattr(update_generation_facts, "observe_direct_dispatch", lambda **kw: dispatches.append(kw))
     registry = DirectActivityRegistry()
     # A route without the engine observes nothing between a call's start and its end; a failed call proves no send.
     execution = registry.register("act-6", 6, reply_expected=True).execution
@@ -198,17 +203,30 @@ def test_a_call_its_route_never_observes_is_dispatched_at_its_start_once_it_fini
     assert second_start == now
     now += 1  # Finishing proves the send, but the dispatch stamp belongs to the second start.
     execution.observe("main_llm_call_state", {"llm_call_id": "llm-other", "phase": "finished"})  # not this call
-    assert execution.phase == "requested" and dispatches == []
-    execution.observe("main_llm_call_state", {"llm_call_id": "llm-2", "phase": "finished"})
+    assert execution.phase == "requested" and execution.dispatch == ""
+    finished = {"llm_call_id": "llm-2", "phase": "finished"}
+    execution.observe("main_llm_call_state", finished)
     assert execution.marks[-2:] == [("requested", first_start), ("dispatched", second_start)]
-    assert [d["dispatched_at"] for d in dispatches] == [second_start] and second_start > first_start
-    # A call its route did observe is dispatched only by its own observation, never at its start.
-    observed = registry.register("act-7", 7, reply_expected=True).execution
-    observed.observe("main_llm_call_state", {"llm_call_id": "llm-3", "phase": "started"})
-    observed.observe("main_llm_call_state", {"llm_call_id": "llm-3", "phase": "observed",
-                                             "model_activity": {"phase": "queued"}})
-    observed.observe("main_llm_call_state", {"llm_call_id": "llm-3", "phase": "finished"})
-    assert observed.phase == "requested" and len(dispatches) == 1
+    assert second_start > first_start and finished["direct_turn"]["dispatch"] == "unobserved_call_start"
+    assert finished["direct_turn"]["handler_wait_sec"] == second_start - execution.marks[0][1]
+
+
+def test_a_retried_physical_route_keeps_its_first_empty_answer_without_backdating():
+    from supervisor.active_activity import TurnExecution, dispatch_basis
+
+    execution = TurnExecution(chat_id=1, task_id="owner", owner_turn=True)
+    frames = [
+        {"phase": "started"}, {"phase": "dispatched", "context_attempt": {"attempt_id": "one"}},
+        {"phase": "dispatched", "context_attempt": {"attempt_id": "two"}},
+        {"phase": "failed"}, {"phase": "failed", "processing_last": None},
+        {"phase": "started", "llm_call_id": "another"}, {"phase": "finished", "llm_call_id": "another"},
+    ]
+    rows = [{"llm_call_id": "call", **frame} for frame in frames]
+    for row in rows:
+        execution.observe("main_llm_call_state", row)
+    [first] = [row for row in rows if "direct_turn" in row]
+    assert first is rows[4] and dispatch_basis(first["phase"], first) == "response_only"
+    assert "observed_at" in first["direct_turn"] and "handler_wait_sec" not in first["direct_turn"]
 
 
 def test_a_registered_turn_without_a_begun_execution_gets_one_and_a_replacement_drops_it():
@@ -242,20 +260,20 @@ def test_the_turn_queue_shows_its_own_frames_to_its_observer_only():
     assert inner.get_nowait()["type"] == "main_llm_call_state"  # a failing observer never costs the frame
 
 
-def test_only_an_owner_turn_reports_its_first_dispatch(monkeypatch):
-    from ouroboros import update_generation_facts
-
-    dispatches = []
-    monkeypatch.setattr(update_generation_facts, "observe_direct_dispatch", lambda **kw: dispatches.append(kw))
+def test_only_an_owner_turn_reports_its_first_dispatch():
     registry = DirectActivityRegistry()
     # A consciousness wake or an auto-resume after restart runs as a direct turn the owner did not send.
     wake = registry.register("wake-1", 4).execution
-    for phase in ("started", "finished"):
-        wake.observe("main_llm_call_state", {"phase": phase})
-    assert wake.phase == "dispatched" and dispatches == []
+    frames = [{"phase": phase} for phase in ("started", "finished")]
+    for frame in frames:
+        wake.observe("main_llm_call_state", frame)
+    assert wake.phase == "dispatched" and not any("direct_turn" in frame for frame in frames)
     registry.unregister("wake-1")
     owner = registry.register("owner-1", 4, reply_expected=True).execution
-    for phase in ("started", "finished", "started", "finished"):
-        owner.observe("main_llm_call_state", {"phase": phase})
-    assert [(d["task_id"], d["attempt_id"]) for d in dispatches] == [("owner-1", owner.execution_id)]
+    frames = [{"phase": phase} for phase in ("started", "finished", "started", "finished")]
+    for frame in frames:
+        owner.observe("main_llm_call_state", frame)
+    # Its first dispatch's frame carries its receipt, once: the server's record of it is what the facts observe.
+    assert [(frame["direct_turn"]["task_id"], frame["direct_turn"]["execution_id"]) for frame in frames
+            if "direct_turn" in frame] == [("owner-1", owner.execution_id)]
     registry.unregister("owner-1")

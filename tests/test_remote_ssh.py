@@ -81,7 +81,7 @@ def _gateways(monkeypatch, answers):
     class Gateway:
         def __init__(self, facts):
             self.tunnel, self.closed, self.asked = dict(facts), False, []
-            self.engine_ref, self.store_identity = {"principal": facts.get("principal")}, "s1"
+            self.engine_ref, self.store_identity = {**REF, "principal": facts.get("principal")}, "s1"
             made.append(self)
 
         def handshake(self, **kwargs):
@@ -218,12 +218,44 @@ def test_a_forward_is_renewed_only_when_the_live_session_reads_a_rotated_descrip
             with pytest.raises(ClaudexorUnavailable) as refused:
                 remote_ssh.renew_forward(ROW, before)
             assert refused.value.code == "remote_engine_changed"
+            from ouroboros.execution_domain import engine_key
+
+            assert refused.value.store_refusal_route == (engine_key(remote_engines.remote_ref(before))[0]
+                                                        if label == "store" else None)
         assert live["vps"] == before and asked == expected
         assert not (folder / "token-5").exists() and (folder / "token").read_text() == "old-token"
     live, asked, folder = _session(tmp_path / "cancel", monkeypatch, refuse={("cancel", OLD)})
     renewed = remote_ssh.renew_forward(ROW, dict(live["vps"]))  # committed: an unconfirmed retirement keeps it
     assert renewed == live["vps"] and renewed["port"] == 5 and asked == [("forward", NEW), ("cancel", OLD)]
     assert (folder / "token-5").read_text() == "new-token"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX token file modes")
+def test_sweep_forward_renewal_rechecks_admission_after_the_attach_lock(tmp_path, monkeypatch):
+    from ouroboros import execution_domain, owned_shutdown
+
+    live, asked, folder = _session(tmp_path, monkeypatch)
+    before = dict(live['vps'])
+    monkeypatch.setattr(remote_engines, 'engine_connection', lambda *_a, **_k: dict(ROW))
+    _gateways(monkeypatch, {1: _left()})
+    opens = execution_domain.engine_factory(REF, lambda: pytest.fail('not the owned engine'),
+                                            attach=lambda: not owned_shutdown.stop_begun())
+
+    def stop_waiting_for_lock(path, **_kwargs):
+        assert path == folder / 'attach.lock'
+        monkeypatch.setattr(owned_shutdown._GENERATION_STOP, 'deadline', 1.0)
+        return 3
+
+    with monkeypatch.context() as race:
+        race.setattr(platform_layer, 'acquire_exclusive_file_lock', stop_waiting_for_lock)
+        with pytest.raises(ClaudexorUnavailable) as kept:
+            opens()
+        assert kept.value.code == 'daemon_unreachable' and owned_shutdown.stop_begun()
+    assert live['vps'] == before and not asked and not (folder / 'token-5').exists()
+
+    monkeypatch.setattr(owned_shutdown, '_GENERATION_STOP', owned_shutdown._Stop())
+    opens().close()
+    assert asked == [('forward', NEW), ('cancel', OLD)] and live['vps']['port'] == 5
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a POSIX home folder and its owner")

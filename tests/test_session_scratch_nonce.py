@@ -215,7 +215,7 @@ def test_legacy_same_key_never_upgrades_even_when_matching_and_mismatch_never_re
     before = _stamps(record)
     assert _prepare(tmp_path, _Catalog(GRANTED)).scratch == str(legacy) and _stamps(record) == before
     row = json.loads(record.read_text(encoding="utf-8"))
-    row["identity"][0] += 1
+    row["identity"][1] += 1
     record.write_text(json.dumps(row), encoding="utf-8")
     before, names = _stamps(record), sorted(legacy.parent.iterdir())
     assert _prepare(tmp_path, _Catalog(GRANTED)).roots == ()
@@ -501,8 +501,8 @@ def _file_work_transport(tmp_path, monkeypatch, *, phase="", settled=True):
     monkeypatch.setattr(tool_custody, "external_handoff", lambda _kind: lambda: None)
     monkeypatch.setattr(shell_process, "tracked_start", tracked)
     monkeypatch.setattr(shell_process, "contained_popen", popen)
-    monkeypatch.setattr(shell_process, "_kill_process_group", lambda proc: setattr(proc, "returncode", -9))
-    monkeypatch.setattr(shell_process, "retire_tracked", lambda proc: reaped.append(proc))
+    monkeypatch.setattr(shell_process, "_kill_process_group", lambda proc, **_kw: setattr(proc, "returncode", -9))
+    monkeypatch.setattr(shell_process, "retire_tracked", lambda proc, **_kw: reaped.append(proc) or proc.poll() is not None)
     return work, calls, launches, reaped
 
 
@@ -526,7 +526,7 @@ def test_a_real_timeout_exception_keeps_the_writer_uncertainty_through_effect_an
         assert observed.backend_settled is False and observed.timed_out is True
         assert observed.stdout == b"partial writer" and observed.stderr == b"deadline"
         assert isinstance(raised.value.__cause__, subprocess.TimeoutExpired)
-        assert "without the container confirming" in str(raised.value)
+        assert "container process group" in str(raised.value) and "unconfirmed" in str(raised.value)
         assert not any(words[0] in {"rm", "rmdir"} for words in calls), "unknown writers are never rolled back"
         assert len(list((work / "scratch").iterdir())) == 1, "an unconfirmed allocation is never retried"
     elif phase != "container":

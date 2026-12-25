@@ -51,7 +51,7 @@ def agent(monkeypatch, tmp_path):
         "_load_settings": lambda: {}, "_apply_settings_to_env": lambda settings: None,
         "_shell_facts": lambda: {"bundle_version": ""},  # the loaded checkout's facts read Git, unrelated here
         "_shutdown_event": shutdown, "_agent_proc": None, "_agent_job": None, "_agent_start": None,
-        "_retained_shared_daemon_pids": lambda: set(),
+        "_retained_shared_daemon_pids": lambda bounded=False: set(),
     }.items():
         monkeypatch.setattr(launcher, name, value)
     return SimpleNamespace(launcher=launcher, shutdown=shutdown, data=tmp_path / "data")

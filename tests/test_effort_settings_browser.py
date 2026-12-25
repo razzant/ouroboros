@@ -31,7 +31,7 @@ def test_reviewer_effort_auto_caption_and_saved_preference(role_ui, tmp_path, wi
     # The Reviewer mark is a switch: a hand presses its track (the input lies under it).
     reviewer.locator("xpath=..").click()
     assert not reviewer.is_checked()
-    expect(facts).to_have_text("Auto (chat range)")  # an unmarked agent runs inside the chat range
+    expect(facts).to_have_text("Auto (work’s effort)")  # an unmarked agent takes the asking work's effort
     reviewer.locator("xpath=..").click()
     assert reviewer.is_checked()
     expect(facts).to_have_text("Auto (reviews at the top of the chat range)")

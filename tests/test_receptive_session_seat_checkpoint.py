@@ -33,18 +33,21 @@ _PAST = "2000-01-01T00:00:00Z"  # a wake time already reached when the wait star
 
 
 @pytest.fixture
-def session_wave(author, fake_route, monkeypatch):
+def session_wave(author, fake_route, monkeypatch, request):
     """review_change over [API seat m1, delegated seat 'second'], the delegated seat held
     before its START_REQUESTED until ``release`` is set."""
     from ouroboros.tools.scope_review_contract import SCOPE_REQUIRED_ITEMS
 
     from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.reviewer_slot_config import commit_triad_delivery
     from ouroboros.tools import review
+    from ouroboros.tools.review_admission import seat_vectors
     from ouroboros.triad_review import REVIEW_TWO_PART_OBJECT_CONTRACT
 
     a = author
+    adviser = getattr(request, "param", None) == "adviser"
     set_review_pool(monkeypatch, pool_roster(pool_seat("first", "test/m1", delivery="native"),
-                                             pool_seat("second", "fake-review=fake-small", kind="agent_session")))
+        pool_seat("second", "fake-review=fake-small", kind="agent_session", access="readonly", marked=not adviser)))
     routes = [ReviewRouteKind.API_CHAT, ReviewRouteKind.AGENT_SESSION]
     plan = {"models": ["m1", "fake-review=fake-small"], "routes": routes, "efforts": ["high"] * 2,
             "slot_ids": ["first", "second"], "use_local": [False] * 2, "subagent_ids": ["", ""],
@@ -56,11 +59,26 @@ def session_wave(author, fake_route, monkeypatch):
 
     def prepared(ctx, commit_message, review_rebuttal="", repo_dir=None, goal="", scope="", subject=None):
         root = subject.review_root if subject is not None else ctx.repo_dir
+        if adviser:
+            # The tool's real composition owns every seat and role. Only brief text is synthetic here.
+            delivery = seat_vectors(commit_triad_delivery())
+            briefs = {key: plan[key] for key in ("session_tasks", "session_policies", "brief_shas")}
+            return ({"prompt": "Review this candidate.", "stable_prefix_len": 0, "target_repo": root,
+                     "models": delivery["models"], "routes": delivery["routes"], "row_plan": {**delivery, **briefs},
+                     "layer": "core", "brief_texts": {"brief-sha": "Review this candidate."}}, None, False)
         return ({"prompt": "Review this candidate.", "models": list(plan["models"]), "stable_prefix_len": 0,
                  "routes": list(routes), "session_task": "", "target_repo": root,
                  "row_plan": json.loads(json.dumps(plan, default=str)) | {"routes": list(routes)},
                  "layer": "core", "brief_texts": {"brief-sha": "Review this candidate."}}, None, False)
     monkeypatch.setattr(review, "_prepare_unified_review", prepared)
+    if adviser:
+        chat = a.reviewer.chat
+
+        def fixture_chat(messages, model, *args, **kwargs):
+            a.roots["m1"] = a.roots[model]  # route the configured native model to the scripted transport
+            return chat(messages, "m1", *args, **kwargs)
+
+        monkeypatch.setattr(a.reviewer, "chat", fixture_chat)
     answer = {"change": [], "change_clean": True, "coupling": [
         {"item": item, "verdict": "PASS", "severity": "advisory", "reason": SESSION_ANSWER}
         for item in sorted(SCOPE_REQUIRED_ITEMS)]}

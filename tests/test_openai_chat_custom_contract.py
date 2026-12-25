@@ -904,22 +904,29 @@ def test_knowledge_tools_project_whole_where_parameter_prose_does_not_arrive(nam
 
 _DELEGATION_LEAD_WORDS = {
     # Runtime data as a write_surface is SYSTEM's, resident in every mode (tests/test_tool_description_schemas.py).
-    "schedule_subagent": ["knowledge_notes", "knowledge_read", "whole", "even declared", "addresses", "reselect",
-                          "none", "READ-ONLY", "self_worktree", "external_workspace", "genesis",
+    "schedule_subagent": ["whole knowledge_notes even declared", "knowledge_read addresses", "Reselect; []/omit for none",
+                          "Owner picks computer", "READ-ONLY", "self_worktree", "external_workspace", "genesis",
                           "integrate_subagent_patch", "integrate_delegated_patch",
-                          "Omit input_sources: normally shares room context, inherits declared",
-                          "deliberate blind starts only",
-                          "access='readonly'", "prefix write", "continue_from", "subagent_id", "input_files",
-                          "first session start", "message any task in their tree", "interim reports", "when to stop"],
+                          "Omit input_sources: shared room or inherited declared", "blind only",
+                          "sessions/Continue may carry whole eligible linked rows",
+                          "Shared: inherited_attachment_paths=[] skips opening copies",
+                          "First session start: persistent=owner's verbatim opt-in",
+                          "access='readonly'", "prefix write", "continue_from", "subagent_id", "input_files", "[staged]",
+                          "message any task in-tree", "interim reports", "when to stop"],
     "delegate_start": ["knowledge_notes", "knowledge_read", "whole", "declared", "reselect",
                        "retry_of without selectors", "look up or replay the saved request and receipt",
                        "reselect or send none", "does not erase history",
                        "Read-only", "PRIVATE SNAPSHOT", "in_place", "integrate_delegated_patch",
+                       "directory_strategy=direct (default", "edits land there", "no full rollback",
+                       "copy with nonempty scope_paths", "No folder: scope_paths names staged paths",
+                       "fresh outputs", "copy source files with input_files",
                        "workspace_capture", "Only integrate_delegated_patch applies copies", "reject there too",
                        "continue_from", "subagent_id", "Subscription is requested",
                        "skill_payload", "may not see owner sessions", "attempts a start before the first round",
                        "read its receipt",
-                       "fallback may bill", "zero, billed, estimated, undisclosed", "host verification receipts are yours"],
+                       "fallback may bill", "zero, billed, estimated, undisclosed", "host verification receipts are yours",
+                       "[staged]", "Fresh direct start: persistent needs my human's verbatim opt-in",
+                       "For Persistent, use one concrete Auto-effort model (ask/agent); omit effort. No fallback"],
 }
 
 

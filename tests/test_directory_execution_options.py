@@ -155,6 +155,32 @@ def test_a_read_only_child_naming_the_default_still_schedules(tmp_path, monkeypa
     assert {key: event[key] for key in ("directory_strategy", "scope_paths") if key in event} == options
 
 
+@pytest.mark.parametrize("read_only", [
+    pytest.param({"mode": "ask"}, id="ask"),
+    pytest.param({"mode": "plan"}, id="plan"),
+    pytest.param({"access": "readonly"}, id="readonly-access"),
+])
+@pytest.mark.parametrize("options, accepted", [
+    pytest.param({"directory_strategy": "copy", "scope_paths": ["draft.txt"]}, False, id="copy"),
+    pytest.param({}, True, id="omitted"),
+    pytest.param({"directory_strategy": "direct", "scope_paths": []}, True, id="explicit-defaults"),
+])
+def test_scheduling_read_only_session_on_acting_surface_checks_geometry(tmp_path, monkeypatch, read_only, options, accepted):
+    ctx, events, response = _schedule(tmp_path, monkeypatch, kind="agent_session", options={**read_only, **options})
+    if not accepted:
+        assert "TOOL_ARG_ERROR (schedule_subagent)" in response and "omit directory_strategy and scope_paths" in response
+        assert events.empty() and not list((ctx.drive_root / "task_results").glob("*.json"))
+        return
+    assert "Subagent request queued" in response, response
+    event = events.get_nowait()
+    assert event["write_surface"] == "external_workspace"
+    if "mode" in read_only:
+        assert event["delegated_mode"] == read_only["mode"]
+    else:
+        assert event["configured_subagent"]["access"] == "readonly"
+    assert {key: event[key] for key in ("directory_strategy", "scope_paths") if key in event} == options
+
+
 def test_a_read_only_native_child_may_no_longer_name_a_capture_footprint(tmp_path, monkeypatch):
     """The one capability this change narrows, pinned so it cannot drift unnoticed.
 

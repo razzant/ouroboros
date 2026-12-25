@@ -295,7 +295,7 @@ def test_admission_transactions_read_the_store_before_taking_the_queue_lock(tmp_
     from ouroboros import usage_store
     from supervisor import queue
     from supervisor.continuation_admission import admit_continuation
-    from supervisor.task_admission import enqueue_with_admission_receipt
+    from supervisor.queue import enqueue_with_admission_receipt
     from tests._budget_pause_exact_helpers import _install_queue
     from tests.test_owner_continue import NONCE, _interrupted
 

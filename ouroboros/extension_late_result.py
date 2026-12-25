@@ -22,6 +22,7 @@ _ID = re.compile(r"late-result-[0-9a-f]{64}")
 _LETTER_ID = re.compile(r"[A-Za-z0-9_.:@+\-]{1,256}")
 _CALL_REF: ContextVar[list | None] = ContextVar("extension_call_ref", default=None)
 _SHARED_EXECUTION = "late_result_execution"
+_NOT_OPEN = "source room is not open"  # its Project is proved not open now: closed, deleting or gone, or another's
 
 
 class LateResultUnavailable(ValueError):
@@ -52,22 +53,26 @@ def with_call_ref(ctx: Any):
         _CALL_REF.reset(token)
 
 
-def bind_call_ref(ctx: Any, name: str, descriptor: dict, args: dict) -> None:
+def bind_call_ref(ctx: Any, name: str, descriptor: dict, args: dict, *, proven: bool = False) -> None:
     """Only the bound invocation's context, including its async handoff, can see this value."""
-    bound = _CALL_REF.get()
-    if bound is not None and bound[0] is ctx and eligible(name, descriptor, args):
+    bound = _CALL_REF.get()  # ``proven``: the caller has just asked ``eligible`` for this same call
+    if bound is not None and bound[0] is ctx and (proven or eligible(name, descriptor, args)):
         bound[1] = mint(ctx, descriptor, await_tool_result=True)
 
 
 def eligible(name: str, descriptor: dict, args: dict) -> bool:
-    """A generation-bound reviewed connector declares this exact sending tool (not a read or a gesture)."""
+    """A generation-bound reviewed row declares this exact message tool ``late_result: true``, and its publication is
+    a connector (it provides a Place) or the app's own unmodified release, proved for the payload this host loaded."""
+    from ouroboros.skill_builtin import app_release
     from ouroboros.tool_effects import EFFECT_MESSAGE, bound_declaration, effect_of
 
     declaration = bound_declaration(descriptor)
-    if not (declaration and declaration.get("provides_place") and declaration["tool"].get("late_result") is True):
+    if not (declaration and declaration["tool"].get("late_result") is True):
         return False
     effect = effect_of(name, ext_tool=descriptor, args=args)
-    return effect.declared and effect.effect == EFFECT_MESSAGE and not effect.problem
+    if not (effect.declared and effect.effect == EFFECT_MESSAGE and not effect.problem):  # a write row never does
+        return False
+    return bool(declaration.get("provides_place")) or app_release(descriptor.get("skill"), declaration.get("payload"))
 
 
 def _panic_identity(root: pathlib.Path) -> dict:
@@ -101,6 +106,7 @@ def _address(root: pathlib.Path, root_id: str, work: dict) -> tuple[int, str, st
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.dialogue_provenance import is_presence_task, run_origin
     from ouroboros.project_admission import reserved_project_for_chat
+    from ouroboros.project_closure import return_identity
     from ouroboros.projects_registry import PROJECT_ACTIVE, project_binding_for_task
 
     meta = work.get("metadata") or {}
@@ -109,16 +115,12 @@ def _address(root: pathlib.Path, root_id: str, work: dict) -> tuple[int, str, st
     binding = project_binding_for_task(root, root_id, strict=True) or {}
     pid = str(binding.get("project_id") or work.get("project_id") or "")
     chat = binding.get("project_chat_id") if binding else work.get("chat_id")
-    if type(chat) is not int or chat <= 0:
-        raise LateResultUnavailable("source room unknown")
+    if type(chat) is not int or chat <= 0:  # a bound room that cannot be named is unproved; unbound, a mere scope
+        raise (LateResultWaiting if binding else LateResultUnavailable)("source room unknown")
     incarnation = ""
     if pid:
-        room = reserved_project_for_chat(root, chat)
-        if room.get("id") != pid or room.get("lifecycle") != PROJECT_ACTIVE or "closed" in room:
-            raise LateResultUnavailable("source room is not open")
-        incarnation = str(room.get("routing_incarnation") or room.get("created_at") or "")
-        if not incarnation:
-            raise LateResultUnavailable("source room identity unavailable")
+        if not (incarnation := return_identity(reserved_project_for_chat(root, chat), pid, PROJECT_ACTIVE)):
+            raise (LateResultUnavailable if incarnation == "" else LateResultWaiting)(_NOT_OPEN)  # None: unproved
     elif chat != WEB_UI_CHAT_ID:
         raise LateResultUnavailable("source room unknown")
     return chat, pid, incarnation
@@ -207,7 +209,7 @@ def _source_rows(root: pathlib.Path, binding: dict) -> dict[str, dict]:
     return seen
 
 
-def current_source(root: pathlib.Path, binding: dict) -> tuple[str, dict[str, dict]]:
+def current_source(root: pathlib.Path, binding: dict, *, addressed: bool = True) -> tuple[str, dict[str, dict]]:
     """The live originating root or ordinary completion; holds never authorize a new turn."""
     from ouroboros.budget_pause import budget_pause_row, LIVE_PAUSE_STATES
     from ouroboros.cancel_intents import cancel_pending
@@ -220,15 +222,16 @@ def current_source(root: pathlib.Path, binding: dict) -> tuple[str, dict[str, di
 
     root_id = binding["root_task_id"]
     rows = _source_rows(root, binding)
-    check_address(root, binding, rows[root_id])
+    if addressed:  # a work with no return address (``letter_source_state``) skips the room and Place checks
+        check_address(root, binding, rows[root_id])
     _deadline(binding)
     if fence_closed(read_fence(root, root_id)):
         raise LateResultWaiting("source is held")
     for tid, row in rows.items():
         status = row.get("status")
         meta = row.get("metadata") or {}
-        if (is_presence_task(row) or meta.get("execution_transport") is not None or owner_stopped(row)
-                or row.get("followup_stop") or row.get("cancel_origin")
+        if ((addressed and (is_presence_task(row) or meta.get("execution_transport") is not None))
+                or owner_stopped(row) or row.get("followup_stop") or row.get("cancel_origin")
                 or status in {"cancelled", "cancel_requested", "failed", "interrupted"}
                 or cancel_pending(root, tid, strict=True, propagate_busy=True)):
             raise LateResultUnavailable("source no longer admits consideration")
@@ -263,6 +266,35 @@ def _deadline(row: dict) -> str:
 
 def current_target(root: pathlib.Path, binding: dict) -> str:
     return current_source(root, binding)[0]
+
+
+def letter_source_state(root: pathlib.Path, ref: str = "", task_id: str = "") -> str:
+    """Would the work that sent a letter still take its answer, as ``POST /late_result`` reads it: ``""`` while it
+    runs or after its ordinary end; ``"held"`` (Pause, another hold, anything unreadable, a missing work row included:
+    the letter is neither handed over nor dropped); ``"gone"`` (Stop, failure, interruption, a passed deadline, and
+    for a call reference Panic or a closed or changed room). ``ref`` is that send's call reference, else ``task_id``."""
+    try:
+        if ref:
+            current_source(root, binding_for_report(root, _report_id(ref)))
+        elif task_id:
+            root_id = str(_read_work(root, task_id).get("root_task_id") or task_id)
+            current_source(root, {"task_id": task_id, "root_task_id": root_id}, addressed=False)
+    except Exception as exc:  # noqa: BLE001 - unreadable controls keep the letter
+        return "gone" if isinstance(exc, LateResultUnavailable) else "held"
+    return ""
+
+
+def letter_room(root: pathlib.Path, task_id: str) -> dict:
+    """The local room a work lives in now, as a late result is addressed (``chat_id``, ``project_id``, ``incarnation``;
+    ``{}`` for none: hidden, unknown, a Place; ``{"unavailable": why}``: a Project proved not open). Raises when
+    unreadable or unproved: that is never Main, nor no room."""
+    work = _read_work(root, task_id)
+    root_id = str(work.get("root_task_id") or task_id)
+    try:
+        address = _address(root, root_id, work if root_id == task_id else _read_work(root, root_id))
+    except LateResultUnavailable as exc:
+        return {"unavailable": _NOT_OPEN} if str(exc) == _NOT_OPEN else {}
+    return dict(zip(("chat_id", "project_id", "incarnation"), address))
 
 
 def _route_processing(source: Any) -> str | None:

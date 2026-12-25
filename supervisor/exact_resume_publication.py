@@ -76,8 +76,29 @@ def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed
     return held, rebound, released_hold, undo
 
 
+def report_resume(q, root, task, prior_owner, handoff, grant, automatic, after, event):
+    """Project the installed grant's card, then journal ``event``.
+
+    A manual Resume releases Q and the selection locks before reporting through ``after``, before its reply.
+    Another grant can still contend for the same SQLite writer. A wake reports at once, already off Q."""
+
+    def report():
+        project_resume(root, task, prior_owner, handoff, grant, automatic)
+        try:
+            q.append_jsonl(q.DRIVE_ROOT / "logs" / "events.jsonl", event)
+        except Exception:
+            log.warning("Could not journal installed Resume for %s", task["id"], exc_info=True)
+
+    if after is None:
+        report()
+    else:
+        after.callback(report)
+
+
 def project_resume(root, task, prior_owner, handoff, grant, automatic):
-    """Project a queued grant only while its durable row still belongs to this Resume."""
+    """Project a queued grant only while its durable row still belongs to this Resume.
+
+    The card lands off Q, so a revoked grant, a terminal row or an assignment's RUNNING mirror wins over it."""
     from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED, _TRULY_TERMINAL_STATUSES, write_task_result
 
     def project(current, fields):
@@ -86,8 +107,8 @@ def project_resume(root, task, prior_owner, handoff, grant, automatic):
                 or pause.get("pause_id") != grant["pause_id"]
                 or (pause.get("grant") or {}).get("grant_id") != grant["grant_id"]):
             return None
-        if automatic and current.get("status") == STATUS_RUNNING and task.get("_execution_owner") is not prior_owner:
-            return None  # this wake's carrier has already taken the turn
+        if current.get("status") == STATUS_RUNNING and task.get("_execution_owner") is not prior_owner:
+            return None  # a wake's carrier or an assignment already took the turn
         return fields
 
     try:

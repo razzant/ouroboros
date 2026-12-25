@@ -127,15 +127,21 @@ def _source(root, db, budget):
             raise
     else:
         from ouroboros import evidence_packs
-        # The cache's one lock is held through the SQL read; one awaiting the packing pass's rebuild is
+        # The cache's one lock is held through the SQL read; one awaiting the index job's rebuild is
         # refused (``EvidenceUnavailable``), never rebuilt here.
-        with evidence_packs.open_index(root, wait_sec=budget.remaining()):
-            budget.remaining()
-            try:
-                yield evidence_packs.index_tier(root)
-            except ValueError as exc:  # the SQL's error (``_connection``): SQLite's verdict on the file still marks it
-                evidence_packs.mark_if_damaged(root, exc.__cause__)
-                raise
+        try:
+            with evidence_packs.open_index(root, wait_sec=budget.remaining()):
+                budget.remaining()
+                try:
+                    yield evidence_packs.index_tier(root)
+                except ValueError as exc:  # the SQL's error (``_connection``): SQLite's verdict on the file marks it
+                    evidence_packs.mark_if_damaged(root, exc.__cause__)
+                    raise
+        except ValueError as exc:
+            if evidence_packs._damaged(exc.__cause__):  # past the index lock, as ``open_index``'s own reads
+                from ouroboros.evidence_index_retry import enroll_observed
+                enroll_observed(root)
+            raise
     budget.remaining()
 
 
@@ -308,7 +314,7 @@ def _communicate(proc, scratch, seconds, *, source_seconds=None):
             pass
 
 
-def _interpreter(env):
+def child_interpreter(env):
     """The interpreter the child runs as ITSELF, so the deadline's kill and reap reach the reader.
 
     A Windows venv's ``python.exe`` is a redirector that runs the base interpreter as its child: reaped,
@@ -334,7 +340,7 @@ def run_sql(ctx, root, *, db, query, max_rows, max_bytes, snapshot, timeout_sec)
            or key.startswith(CONTAINMENT_ENV_PREFIX)}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(repo),
                OUROBOROS_DATA_DIR=str(root), OUROBOROS_REPO_DIR=str(repo), **lifeline_parent_env())
-    python = _interpreter(env)
+    python = child_interpreter(env)
     with tempfile.TemporaryDirectory(prefix="query-data-") as scratch:
         request = dict(root=str(root), db=db, query=query, max_rows=max_rows, max_bytes=max_bytes,
                        snapshot=snapshot, timeout_sec=timeout_sec, scratch=scratch, supervised=True)

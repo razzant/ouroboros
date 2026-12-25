@@ -1,13 +1,16 @@
 """Physical-attempt and processing-tier facts for a resolved target. The strict one-send scope also carries an
 old round's explicit Resume claim: it is persisted before dispatch, reusable only on that attempt's release, and
-cleared on a usable reply. Nothing here resolves a route or sends; sharing this code keeps llm_routing and llm_attempt from importing each other."""
+cleared on a usable reply. A timeout repeat granted over my Max ask passes its wire only as the exact request that
+timed out (``exact_repeat_admission``). Nothing here resolves a route or sends; sharing this code keeps llm_routing and llm_attempt from importing each other."""
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
 from dataclasses import dataclass
+import hashlib
 import ipaddress
+import json
 import logging
 import socket
 from typing import Any, Dict, Mapping
@@ -56,12 +59,111 @@ def physical_attempt_tracker() -> Any:
     return _ATTEMPT_TRACKER.get()
 
 
+# A work's "Retried on Standard" mark has one source: the host's own Standard resend after a typed refusal before
+# generation (``ProcessingNotStarted``), once its provider answered that send: its stream opened (``stream_answered``),
+# its reply or refusal came (``provider_answered``) or Claudexor's engine said ``response_received``, whatever the body.
+# Its sender marks the sends (``standard_retry_send``, or Claudexor's and web_search's ``_processing_submission``);
+# only the solve send and its built-in web_search bind where the fact goes (``standard_retry_sink``), so Safety,
+# reviews, a Vision caption and other nested calls never mark it, nor a one-send substitution.
+_STANDARD_RETRY = contextvars.ContextVar("standard_retry_send", default=False)
+_STANDARD_RETRY_SINK = contextvars.ContextVar("standard_retry_sink", default=None)
+
+
+@contextlib.contextmanager
+def standard_retry_send(active: bool = True):
+    token = _STANDARD_RETRY.set(bool(active) or _STANDARD_RETRY.get())
+    try:
+        yield
+    finally:
+        _STANDARD_RETRY.reset(token)
+
+
+@contextlib.contextmanager
+def standard_retry_sink(sink):
+    token = _STANDARD_RETRY_SINK.set(sink)
+    try:
+        yield
+    finally:
+        _STANDARD_RETRY_SINK.reset(token)
+
+
+def _http_answer(response: Any) -> bool | None:
+    """Whether ``response`` is a real HTTP answer (an SDK's ``httpx`` or a lane's ``requests`` response with a valid
+    status); None when it is no such response at all: a ``status_code`` without a response is not one."""
+    import httpx
+    import requests
+
+    if isinstance(response, (httpx.Response, requests.Response)) and type(response.status_code) is int:
+        return 100 <= response.status_code < 600
+    return None
+
+
+def http_response_on_chain(error: Any) -> bool:
+    """A real HTTP answer on the error's chain, a refusal too."""
+    seen: set[int] = set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        seen.add(id(error))
+        if (answer := _http_answer(getattr(error, "response", None))) is not None:
+            return answer
+        error = transport_exception_cause(error)
+    return False
+
+
+def answer_on_chain(error: Any) -> bool:
+    """Typed proof on a failed send's chain that its provider answered it: its HTTP answer (a refusal too), the start
+    of its stream or Claudexor's ``response_received``. A receipt is none: its ``observed`` may say unknown."""
+    if not isinstance(error, BaseException):
+        return False
+    seen: set[int] = set()
+    current: Any = error
+    while isinstance(current, BaseException) and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "provider_response_received", False) is True:
+            return True
+        current = transport_exception_cause(current)
+    return http_response_on_chain(error) or stream_incomplete_on_chain(error)
+
+
+def provider_answered(capture: Any, error: Any) -> bool:
+    """Positive evidence that the provider answered this physical send: its response, an HTTP refusal too, or the
+    start of its stream. A dispatch, a count, preparation, an unresolved timeout or a local deadline is not."""
+    if capture is None or getattr(capture, "state", "") in {"reserved", "released"}:
+        return False
+    return error is None or answer_on_chain(error)
+
+
+def stream_answered(stream: Any) -> Any:
+    """``stream`` unchanged, once its consumer has it: a Standard retry whose stream opened on a real HTTP answer (a
+    native ``requests`` response, an SDK stream's ``httpx`` one) is answered now, before its first delta and whatever
+    ends it. A non-stream answer and an HTTP refusal are noted at the attempt's end (``report_attempt_end``)."""
+    if _STANDARD_RETRY.get() and (_http_answer(stream) or _http_answer(getattr(stream, "response", None))):
+        note_standard_retry_answer()
+    return stream
+
+
+def standard_retry_attempt() -> Any:
+    """The work attempt a bound sink marks (its loop's ``_task_attempt``; a first stored 0 too), else None."""
+    attempt = getattr(_STANDARD_RETRY_SINK.get(), "task_attempt", None)
+    return attempt if type(attempt) is int and attempt >= 0 else None
+
+
+def note_standard_retry_answer() -> None:
+    """The provider answered this work's Standard retry: its bound sink records it once. Never raises."""
+    if (sink := _STANDARD_RETRY_SINK.get()) is not None:
+        try:
+            sink()
+        except Exception:
+            log.debug("Could not record the Standard retry mark; the send goes on", exc_info=True)
+
+
 def report_attempt_end(capture: Any, error: Any, response_payload: Any = None) -> None:
     """Report one attempt's end; a reserved capture without error is not an end.
 
     Its optional observer sees the already retained wire dict, before another send can replace this capture.
     Neither the existing tracker's claim nor the attempt's settlement depends on that observation.
     """
+    if _STANDARD_RETRY.get() and provider_answered(capture, error):
+        note_standard_retry_answer()  # also from the sender's own thread when its answer comes late (``model_send``)
     tracker = _ATTEMPT_TRACKER.get()
     if tracker is not None and (error is not None or capture.state != "reserved"):
         tracker.attempt_ended(capture, error)
@@ -87,6 +189,20 @@ class ProcessingNotStarted(RuntimeError):
                      "_chat_usage_receipt"):
             if hasattr(error, name):
                 setattr(self, name, getattr(error, name))
+
+
+class YieldedToOwnerTurn(RuntimeError):
+    """The host closed this send's connection itself, to give a local engine to a turn the owner awaits
+    (``model_concurrency``): sent, its work stopped at the model's next batch, no answer. A known outcome, never a
+    provider failure, an unknown outcome or a control stop; the same prepared request goes again behind that turn.
+    Raised without a cause: the cut send's own error (a stream cut after output among them) is not this outcome's
+    fact, only its type name stays for diagnostics (``cut_error``)."""
+
+    code = "yielded_to_owner_turn"
+
+    def __init__(self, message: str = "", *, cut_error: str = ""):
+        super().__init__(message)
+        self.cut_error = cut_error
 
 
 def is_processing_refusal(error: Any) -> bool:
@@ -236,6 +352,12 @@ def stream_incomplete_on_chain(error: BaseException, *, exclude_rejected: bool =
     return False
 
 
+def stream_rejected_on_chain(error: BaseException) -> bool:
+    """Whether the chain's stream fact is a terminal local rejection (``RejectedProviderStream``, a provider frame
+    without a status): complete wire judged unusable, a known unsuccessful end, never an interruption."""
+    return stream_incomplete_on_chain(error) and not stream_incomplete_on_chain(error, exclude_rejected=True)
+
+
 def outcome_unknown_on_chain(error: BaseException) -> bool:
     """Whether the response is incomplete or has no terminal provider fact.
 
@@ -267,6 +389,48 @@ def attempt_end_known(capture: Any, error: BaseException | None) -> bool:
         return False
     status = capture.provider_status_code
     return capture.state == "settled" or (type(status) is int and status >= 400)
+
+
+_REFUSAL_STREAM_BINDING_CONFLICTS = ("generation_conflict", "generation_binding_error")
+
+
+def returned_refusal_conflicts(capture: Any, body: Any, status: int | None) -> bool:
+    """A terminal body cannot erase contrary work or framing in its own assembly receipt."""
+    from ouroboros._usage_response import refusal_body_conflicts
+
+    receipt = body.get("_stream_receipt") if isinstance(body, dict) else None
+    if isinstance(receipt, dict) and (receipt.get("attempt_id") != getattr(capture, "attempt_id", "")
+            or receipt.get("complete") is not True or receipt.get("model_output_received") is True
+            or receipt.get("refusal_prior_work") or any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)):
+        return True
+    return refusal_body_conflicts(body, status)
+
+
+def stream_refusal_pre_output(capture: Any, error: Any, *, verdict_body: Any = None) -> bool:
+    """A provider error frame and its attempt's receipt agree that no work began. Only the router re-ask passes
+    a verdict body without its routing receipt; the original frame and all earlier work reports stay intact."""
+    from ouroboros._usage_response import refusal_body_conflicts
+
+    attempt_id = getattr(capture, "attempt_id", "")
+    receipt = getattr(error, "stream_receipt", None)
+    return bool(attempt_id and isinstance(receipt, dict) and receipt.get("attempt_id") == attempt_id
+                and receipt.get("model_output_received") is False and receipt.get("refusal_prior_work") is False
+                and not any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)
+                and not (getattr(error, "receiver_abandoned", False) or error.explicit_timeout)
+                and not refusal_body_conflicts(error.body if verdict_body is None else verdict_body,
+                                               None if error.stream_rejected else error.status_code)
+                and not any(refusal_body_conflicts(report) for report in error.stream_prior_usage or ()))
+
+
+def quiet_stream_verdict(capture: Any, error: BaseException | None) -> bool:
+    """The provider's own terminal stream frame without an HTTP-shaped status (its 200 sentinel), read before any
+    model output of this very attempt: its request ended whatever its bill, which an unpriced frame leaves
+    ``unresolved``. Only key recovery reads it (``SendRefusals``, ``confirmed_api_key_refusal``)."""
+    receipt = getattr(error, "stream_receipt", None)
+    return bool(capture is not None and capture.state in {"settled", "unresolved"}
+                and getattr(error, "stream_rejected", False) is True and isinstance(receipt, dict)
+                and receipt.get("attempt_id") == capture.attempt_id and receipt.get("model_output_received") is False
+                and not (getattr(error, "receiver_abandoned", False) or getattr(error, "explicit_timeout", False)))
 
 
 def _requests_protocol_death(exc: BaseException) -> Any:
@@ -405,6 +569,7 @@ class LegacyResumeSend:
     task_id: str
     round_id: str
     auth_reissue: bool = True
+    prefer_alternating: bool = False  # explicit ordinary Resume only; no change to the claim or its recovery
 
     def __call__(self, reservation: Any) -> None:
         claim_legacy_resume_send(self.record, self.task_id, self.round_id, reservation)
@@ -414,14 +579,113 @@ class LegacyResumeSend:
                     and getattr(capture, "attempt_id", None) == self.record.get("attempt_id") == attempt_id)
 
 
+# A round's timeout repeat ({"round_id", "first": the timed-out attempt's failure row, "budget_spent"}), written when
+# it is planned or refused: while it stands the round makes no call but that repeat; only a usable response clears it.
+TIMEOUT_REPEAT_KEY = "_llm_timeout_repeat"
+
+
+def timeout_repeat_blocked(usage: Dict[str, Any]) -> bool:
+    """A restored dispatch has no answer receipt; neither a new ID nor round renews it. A restored grant whose timed-out
+    attempt carried my Max ask (``max_ask``) sends nothing either and stays as restored: a restore prepares that ask
+    anew and keeps no exact bytes to resend. Other grants keep their repeat."""
+    record = usage.get(TIMEOUT_REPEAT_KEY) or {}
+    state = record.get("state")
+    if state not in {"dispatched", "spent"} and not (state == "granted" and record.get("recovered") and record.get("max_ask")):
+        return False
+    failure = record.get("repeat") or (dict(record.get("first") or {}) if state == "granted" else {})
+    if record["state"] == "dispatched":
+        failure = {**failure, "failure_code": "provider_outcome_unknown",
+                   "error": "Repeat dispatch was recorded; its provider outcome is UNKNOWN."}
+        record["repeat"] = failure
+    usage.update(execution_status="infra_failed", reason_code="provider_unavailable",
+                 _last_llm_failure=failure, _last_llm_error_kind=failure.get("failure_code", "provider_unavailable"),
+                 _last_llm_error=failure.get("error", ""))
+    return True
+
+
+def claim_timeout_repeat(usage: Dict[str, Any], call_ids: Dict[str, Any], reservation: Any) -> None:
+    """Consume the grant before dispatch; the reservation is not a wire receipt."""
+    from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
+    from ouroboros.working_checkpoint import save_model_call
+
+    record = usage[TIMEOUT_REPEAT_KEY]
+    if record.get("state") != "granted":
+        raise PhysicalAttemptPreconditionFailed("timeout repeat already dispatched")
+    record.update(state="dispatched", repeat={**call_ids, "physical_attempt_id": reservation.attempt_id,
+                                              "attempt_custody_state": "reserved"})
+    save_model_call()
+
+
+# A same-model repeat granted over my Max ask (``TIMEOUT_REPEAT_KEY`` with ``max_ask``) pays for one
+# exact resend: the candidate its seam admitted, rendered in Max, to the recipient its timed-out attempt was bound for.
+REPEAT_CHANGED = "timeout_repeat_changed"  # the spent repeat's failure code where its seam refused anything else
+WITHHELD_REPEAT = "it held rows of a linked conversation this work may not show now"  # ``withheld`` below
+
+
+def exact_repeat_grant(asked: Any, sent: Any, attempt_id: Any) -> Dict[str, Any]:
+    """A repeat over my Max ask binds the admitted digest and its timed-out attempt's recipient."""
+    own = sent if attempt_id and getattr(sent, "attempt_id", None) == attempt_id else None
+    return {"max_ask": asked, "recipient": _recipient_digest(own)} if asked else {}
+
+
+def _recipient_digest(attempt: Any) -> str:
+    """One digest of ``compact_context.bound_for`` (provider, model, account, opaque target binding); "" binds none."""
+    from ouroboros.tools.compact_context import bound_for
+
+    bound = bound_for(attempt)
+    return hashlib.sha256(json.dumps(bound, separators=(",", ":")).encode("utf-8")).hexdigest() if bound else ""
+
+
+def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None, *, withheld: bool = False) -> Any:
+    """The final wire copy's admission while ``record`` is a repeat granted over my Max ask: its request goes only as
+    the candidate that timed out, rendered in Max, bound for the same recipient. Any other is never sent: the grant is
+    spent and saved before the seam releases its reservation, and the refusal hands the round over
+    (``changed_repeat_handover``). ``withheld``: the repeat's own bytes hold a row of a linked conversation this work
+    may not show now (``held_note_relay.revalidate_acting``); any granted repeat is refused so. ``then``, the
+    caller's own admission, follows it; with no such grant it is returned as the whole admission, unchanged."""
+    if not isinstance(record, dict) or not (record.get("max_ask") or withheld):
+        return then
+
+    def admit(request: Any, candidate: Any, reservation: Any) -> None:
+        rendered = getattr(getattr(request, "physical_context", None), "rendered_mode", "")
+        why = (WITHHELD_REPEAT if withheld else "it was no longer prepared in Max" if rendered != "max"
+               else "its prepared request was no longer the one that timed out"
+               if request.candidate_raw_sha256 != record["max_ask"]
+               else "it was not bound for the recipient that timed out"
+               if not record.get("recipient") or _recipient_digest(request) != record["recipient"] else "")
+        if why:
+            from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
+            from ouroboros.working_checkpoint import save_model_call
+
+            record.update(state="spent", repeat={**(call_ids or {}), "physical_attempt_id": reservation.attempt_id,
+                                                 "failure_code": REPEAT_CHANGED, "error": why})
+            save_model_call()  # before the seam's release: no restart reads this grant as still open
+            refusal = PhysicalAttemptPreconditionFailed(why, attempt_id=reservation.attempt_id)
+            refusal.timeout_repeat_changed = True
+            raise refusal
+        if then is not None:
+            then(request, candidate, reservation)
+
+    return admit
+
+
+def changed_repeat_handover(error: BaseException, blocked: Any) -> Any:
+    """Where a send rail ends its call: re-raised (a money or ledger rail is no provider failure), except the refusal
+    of ``exact_repeat_admission``. Nothing more is sent for it: once ``blocked()``, the record owner's terminal facts,
+    holds, the call returns no answer, ``(None, None)``, and its round hands its parent the timeout."""
+    if getattr(error, "timeout_repeat_changed", False) and blocked():
+        return None, None
+    raise error
+
+
 def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None) -> bool:
-    """Release a marked attempt only after a typed pre-dispatch transport fact."""
+    """Release on typed no-dispatch proof; a lost CAS is not success unless already released."""
     if not is_pre_dispatch_transport_failure(exc):
         return False
     from ouroboros.usage_accounting import _transition
 
     try:
-        _transition(
+        row = _transition(
             reservation,
             "released",
             _allow_dispatched_release=True,
@@ -431,7 +695,7 @@ def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expect
     except Exception:
         log.exception("Failed to release pre-dispatch physical attempt")
         return False
-    return True
+    return row["state"] == "released"
 
 
 def _provider_error_type(error: BaseException, capture: Any) -> str:
@@ -514,7 +778,7 @@ def processing_transport_modes(target: Mapping[str, Any]) -> tuple[str, ...] | N
     provider = target.get("provider")
     surface = target.get("api_surface")
     chat = surface in (None, "", "chat_completions", "chat.completions")
-    if chat and provider in {"local", "deepseek", "minimax", "zai", "cloudru", "gigachat", "openai-compatible"}:
+    if chat and provider in {"local", "deepseek", "minimax", "zai", "aimlapi", "cloudru", "gigachat", "openai-compatible"}:
         # These host adapters offer ordinary service without a native preference field.
         return ("standard",)
     if provider_reported_cost_only(target):
@@ -532,7 +796,8 @@ def processing_transport_modes(target: Mapping[str, Any]) -> tuple[str, ...] | N
 
 
 def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
-    """A compatible endpoint does not share the public provider's tariff or prompt cache."""
+    """A compatible endpoint does not share the public provider's tariff or prompt cache. AI/ML API has no tariff here:
+    only an amount its reply reports prices it, so its error body with zero counts is no free rejection (07)."""
     provider = target.get("provider")
     if provider == "openrouter":
         return not is_public_openrouter_api(target.get("base_url"))
@@ -540,7 +805,7 @@ def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
         "openai": "https://api.openai.com/v1",
         "anthropic": "https://api.anthropic.com/v1", "cloudru": "https://foundation-models.api.cloud.ru/v1",
     }.get(provider)
-    return provider == "openai-compatible" or (
+    return provider in ("openai-compatible", "aimlapi") or (
         public_base is not None and str(target.get("base_url") or "").rstrip("/") != public_base)
 
 
@@ -565,37 +830,128 @@ def sealed_provider_routing(payload: Mapping[str, Any]) -> Any:
     return extra["provider"] if isinstance(extra, dict) and "provider" in extra else payload.get("provider")
 
 
+# Parts billed as text tokens: plain text, a refusal, and Messages' own tool calls and thinking.
+_TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text", "refusal", "tool_use", "thinking",
+                                 "redacted_thinking"})
+_NESTED_TOOL_RESULT_TYPES = frozenset({"tool_result", "function_call_output"})
+_NONTEXT_CONTENT_KEYS = frozenset({"image_url", "image", "input_audio", "audio", "video_url", "video", "file", "source"})
+
+
+def _has_nontext_content(value: Any) -> bool:
+    """Fail-closed check for any non-text media block inside message or tool-result content."""
+    if not isinstance(value, list):
+        return False
+    for item in value:
+        if isinstance(item, list):
+            if _has_nontext_content(item):
+                return True
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        part_type = item.get("type")
+        if part_type is not None:
+            norm = str(part_type).strip().lower()
+            if norm not in _TEXT_CONTENT_TYPES:
+                if norm in _NESTED_TOOL_RESULT_TYPES and "content" in item:
+                    if _has_nontext_content(item.get("content")):
+                        return True
+                    continue
+                return True
+        elif any(key in item for key in _NONTEXT_CONTENT_KEYS):
+            return True
+        if _has_nontext_content(item.get("content")):
+            return True
+    return False
+
+
+def carries_nontext_output(payload: Mapping[str, Any]) -> bool:
+    """Whether this candidate requests non-text output modalities (image/audio generation)."""
+    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
+    for carrier in (payload, extra):
+        if "modalities" in carrier and carrier["modalities"] is not None:
+            modalities = carrier["modalities"]
+            if not isinstance(modalities, (list, tuple)) or any(
+                    not isinstance(mode, str) or mode.strip().lower() != "text" for mode in modalities):
+                return True
+        for key in ("audio", "image_config"):
+            if key in carrier and carrier[key] is not None and carrier[key] is not False:
+                return True
+    return False
+
+
+def carries_nontext_input(payload: Mapping[str, Any]) -> bool:
+    """Whether this candidate carries non-text media input blocks (image/audio/video/file, an Ollama message's
+    ``images``)."""
+    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
+    for carrier in (payload, extra):
+        for seq in (carrier.get("messages"), carrier.get("input")):
+            if not isinstance(seq, list):
+                continue
+            for item in seq:
+                if not isinstance(item, Mapping):
+                    continue
+                if (item.get("images") or _has_nontext_content(item.get("content"))
+                        or _has_nontext_content(item.get("output"))):
+                    return True
+                item_type = str(item.get("type") or "").strip().lower()
+                if item_type and item_type not in ("message", "function_call", "function_call_output", "reasoning",
+                                                   "item_reference", *_TEXT_CONTENT_TYPES):
+                    return True
+    return False
+
+
+def carries_nontext_modality(payload: Mapping[str, Any]) -> bool:
+    """Whether this candidate carries non-text input blocks or requests non-text output modalities."""
+    return carries_nontext_output(payload) or carries_nontext_input(payload)
+
+
 def carries_add_on_charge(payload: Mapping[str, Any]) -> bool:
     """Whether this candidate asks an OpenRouter server-side add-on billed per use beside its tokens: a server tool
-    (``openrouter:web_search``), a plugin, ``web_search_options`` or the ``:online`` model shortcut. No token tariff
-    bounds that charge; reading one more carrier as an add-on only leaves a price unknown, never narrows a request."""
-    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
-    tools = payload.get("tools")
-    return (any(value and value != list(CONTEXT_COMPRESSION_OFF) for carrier in (payload, extra)
-                for value in (carrier.get("plugins"), carrier.get("web_search_options")))
-            or str(payload.get("model") or "").endswith(":online")
-            or any(isinstance(tool, dict) and str(tool.get("type") or "").startswith("openrouter:")
-                   for tool in (tools if isinstance(tools, list) else ())))
+    (``openrouter:web_search``), a plugin, ``web_search_options`` (even ``{}``) or the ``:online`` model shortcut.
+    No token tariff bounds that charge; reading one more carrier as an add-on only leaves a price unknown,
+    never narrows a request."""
+    extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
+    for carrier in (payload, extra):
+        plugins = carrier.get("plugins")
+        if plugins and plugins != list(CONTEXT_COMPRESSION_OFF):
+            return True
+        if ("web_search_options" in carrier and carrier["web_search_options"] is not None
+                and carrier["web_search_options"] is not False):
+            return True
+        tools = carrier.get("tools")
+        if isinstance(tools, list) and any(
+                isinstance(tool, Mapping) and str(tool.get("type") or "").startswith("openrouter:") for tool in tools):
+            return True
+    return str(payload.get("model") or "").endswith(":online")
 
 
 def attempt_pricing_fields(target: dict, payload: dict) -> dict:
     """Price the final carrier as sent. Only a genuine omission on public OpenRouter selects the whole pool; a tier
     pool admits what this payload's own routing admits (a recovery rung's ``only`` included), never a later setting;
-    an add-on charge (``carries_add_on_charge``) leaves the price unknown."""
+    an add-on charge or non-text modality leaves the price unknown. The owner's tariff for a route no catalog prices is
+    pinned beside these facts (``manual_pricing.attempt_fields``), never changing them."""
+    from ouroboros.manual_pricing import attempt_fields
+
+    owned = attempt_fields(target, payload)
     if provider_reported_cost_only(target):
-        return {"provider_reported_cost_only": True}
+        return {"provider_reported_cost_only": True, **owned}
+    if target.get("provider") == "cloudru":
+        from ouroboros.llm_pricing import cloudru_attempt_catalog
+
+        return {"cloudru_catalog": cloudru_attempt_catalog(target), "has_nontext_input": carries_nontext_modality(payload)}
     if target.get("provider") != "openrouter":
-        return {}
-    if carries_add_on_charge(payload):
+        return owned
+    if carries_add_on_charge(payload) or carries_nontext_output(payload):
         return {"force_unknown_reservation": True, "unpriced_add_on": True}
+    nontext = {"has_nontext_input": True} if carries_nontext_input(payload) else {}
     extra = payload.get("extra_body")
     carrier = extra if isinstance(extra, dict) and "service_tier" in extra else payload
     if "service_tier" not in carrier:
-        return {"estimate_ordinary_pool": True}
+        return {**nontext, "estimate_ordinary_pool": True}
     if carrier["service_tier"] not in ("default", "flex", "priority", "ultrafast"):
-        return {"force_unknown_reservation": True}
-    return {"provider_routing_pinned": routing_admits_any_endpoint(sealed_provider_routing(payload),
-                                                                   flex=carrier["service_tier"] == "flex")}
+        return {**nontext, "force_unknown_reservation": True}
+    return {**nontext, "provider_routing_pinned": routing_admits_any_endpoint(
+        sealed_provider_routing(payload), flex=carrier["service_tier"] == "flex")}
 
 
 def submitted_processing_mode(target: Dict[str, Any], payload: Dict[str, Any]) -> str:

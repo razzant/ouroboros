@@ -78,9 +78,10 @@ def test_pre_adoption_accepts_the_proved_parent_although_its_number_now_names_an
     windows_successor_of(case, monkeypatch)
     probed = []
     monkeypatch.setattr(recovery, "_pid_alive", lambda pid: probed.append(pid) or True)
+    recovery.receive_restart_return(case.root)
     assert recovery.pre_adopt_planned_handoffs(case.root, [case.successor_task]) == {"child1"}
     transaction = recovery._read_restart_transaction(case.root, case.transaction_id)
-    assert transaction["status"] == "normal_exit_acknowledged" and transaction["ack_source"] == HANDLE_SOURCE
+    assert transaction["status"] == "return_bound" and transaction["ack_source"] == HANDLE_SOURCE
     assert transaction["supervisor_pid"] == case.parent_pid  # the old generation keeps its own number
     assert transaction["successor_pid"] == case.parent_pid + 100_000
     assert probed == []  # the handle already observed that exact exit; a reused number proves nothing
@@ -88,6 +89,8 @@ def test_pre_adoption_accepts_the_proved_parent_although_its_number_now_names_an
 
 
 def test_worker_adoption_keeps_its_checks_and_never_requires_the_successor_pid(planned_session, monkeypatch):
+    import multiprocessing
+
     import ouroboros.tools.delegate as delegate
     from ouroboros.contracts.task_constraint import normalize_task_constraint
     from ouroboros.tools.registry import ToolContext
@@ -95,8 +98,13 @@ def test_worker_adoption_keeps_its_checks_and_never_requires_the_successor_pid(p
     case = planned_session
     windows_successor_of(case, monkeypatch)
     monkeypatch.setattr(recovery, "_pid_alive", lambda pid: False)
+    recovery.receive_restart_return(case.root)
     assert recovery.pre_adopt_planned_handoffs(case.root, [case.successor_task]) == {"child1"}
+    from supervisor.restart_returns import consume_return_transaction
+
+    consume_return_transaction(case.root, recovery.restart_queue_source(case.root))  # the named handover landed
     monkeypatch.setattr(recovery.os, "getpid", lambda: case.parent_pid + 200_000)  # a worker process
+    monkeypatch.setattr(multiprocessing, "parent_process", lambda: SimpleNamespace(pid=case.parent_pid + 100_000))
     monkeypatch.setattr(delegate, "exact_start", lambda *_a, **_k: pytest.fail("a planned handoff adopts, never POSTs"))
     ctx = ToolContext(repo_dir=case.root, drive_root=case.root, task_id="child1",
                       task_metadata={"drive_root": str(case.root)}, task_constraint=normalize_task_constraint({}),
@@ -105,6 +113,30 @@ def test_worker_adoption_keeps_its_checks_and_never_requires_the_successor_pid(p
     stale = {**case.successor_task, "_attempt": 3}
     recovery._write(case.root, {**recovery._read(case.root, "child1"), "status": "pre_adopted"})
     assert recovery.adopt_handoff(ctx, stale)["status"] == "recovery_required"  # attempt checks still apply
+
+
+def test_a_spent_windows_receipt_keeps_its_named_handoff_not_fresh_queue_returns(planned_session, monkeypatch):
+    from supervisor.restart_returns import consume_return_transaction
+
+    case = planned_session
+    windows_successor_of(case, monkeypatch)
+    monkeypatch.setenv(recovery._RECEIVER_ENV, "")
+    monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "receiving")
+    recovery.receive_restart_return(case.root)
+    bound = recovery.restart_queue_source(case.root)
+    assert bound["status"] == "return_bound" and bound["ack_source"] == HANDLE_SOURCE
+    consume_return_transaction(case.root, bound)
+    receipt = recovery._read_restart_transaction(case.root, case.transaction_id)
+    assert receipt["status"] == "normal_exit_acknowledged" and receipt["returns_restored_at"]
+    assert receipt["exit_acknowledged_at"] == bound["exit_acknowledged_at"]
+
+    assert recovery.restart_queue_source(case.root) == {}
+    # The queue has already admitted this exact attempt; it still has to prove its named leaf.
+    assert recovery.pre_adopt_planned_handoffs(case.root, [case.successor_task]) == {"child1"}
+    assert recovery.planned_handoff_resume_allowed(case.root, case.successor_task)
+    monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "later-server")  # same PID, a distinct generation
+    assert not recovery.planned_handoff_resume_allowed(case.root, case.successor_task)
+    assert recovery.pre_adopt_planned_handoffs(case.root, [case.successor_task]) == set()
 
 
 @pytest.mark.parametrize("fault", [
@@ -136,6 +168,7 @@ def test_pre_adoption_vetoes_every_unproven_windows_successor(planned_session, m
         monkeypatch.delenv(recovery.PLANNED_RESTART_PARENT_ENV)
     if fault == "transaction_replaced":  # a reader that is not the bound successor never re-acknowledges
         monkeypatch.setattr(recovery, "_pid_alive", lambda pid: True)
+    recovery.receive_restart_return(case.root)
     assert recovery.pre_adopt_planned_handoffs(case.root, [case.successor_task]) == set()
     expected = "previous_supervisor_generation_not_dead" if fault == "transaction_replaced" else (
         "restart_normal_exit_unproven")
@@ -213,7 +246,7 @@ class FakeHandle(int):
 def windows_transfer(monkeypatch, tmp_path, *, token="tx-1", base=r"C:\Python\python.exe", handle_error=None,
                      spawn_error=None, bind_error=None):
     """Run restart_current_process as a Windows direct parent with fake handle, spawn and binding."""
-    from ouroboros import config, process_custody
+    from ouroboros import config, process_custody, settings_integrity
 
     from supervisor.restart_retention import prepare_restart_returns
 
@@ -251,6 +284,7 @@ def windows_transfer(monkeypatch, tmp_path, *, token="tx-1", base=r"C:\Python\py
     monkeypatch.setattr(server_control, "os", SimpleNamespace(
         name="nt", environ=environment, getpid=os.getpid,
         execvpe=lambda *a: pytest.fail("Windows never enters CRT exec")))
+    monkeypatch.setattr(settings_integrity, "os", server_control.os)  # one parent environment for the handoff
     monkeypatch.setattr(server_control, "sys", SimpleNamespace(
         executable=r"C:\venv\Scripts\python.exe", _base_executable=base, argv=["server.py"]))
     monkeypatch.setattr(config, "load_settings", lambda: {})

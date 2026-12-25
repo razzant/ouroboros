@@ -1,10 +1,13 @@
 /** Settings › Models › Local model (docs/DESIGN.md "Settings"): what Start launches, as rows that save themselves, and
  *  the local model's own Start, Stop, Test and Install, which is also the update of a runtime that could not read the
- *  model file; the status says on every answer whether this server installs it (`runtime_install`). A saved change
+ *  model file; the status says on every answer whether this server installs it (`runtime_install`). A first install
+ *  takes the version Ouroboros is verified with; where a runtime is installed (`runtime_package_version`) the same press
+ *  updates it to the newest release, and asks first (`UPDATE_QUESTION`). A saved change
  *  applies when the local model is stopped and started again (its row says so); nothing here asks for a restart of
  *  Ouroboros. The status is read while this page is on screen. The server owns any start requested with the install. */
 import { apiFetch, fetchJson } from './api_client.js';
-import { bindSettingRows, exactInteger, setButtonBusy, settingsRow } from './settings_controls.js';
+import { openConfirmDialog } from './confirm_dialog.js';
+import { bindSettingRows, exactInteger, paintWithRow, setButtonBusy, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { checkerUses, deploymentOf } from './settings_policy.js';
 import { rowsOf } from './settings_rows.js';
@@ -15,6 +18,12 @@ const PAGE = 'models/local';
 const POLL_MS = 3000;
 // The fields a deployment's checker binds when it answers from this model (`deployment_policy.local_launch_refusal`).
 const FIXED_KEYS = ['LOCAL_MODEL_SOURCE', 'LOCAL_MODEL_FILENAME', 'LOCAL_MODEL_PORT', 'LOCAL_MODEL_CHAT_FORMAT'];
+
+// Asked before an install that updates an installed runtime: pip then takes the newest llama-cpp-python release. That
+// may be the verified one itself (`runtime_verified_version`, which Ouroboros's checks run against); only a newer
+// one is unchecked, so the question says what follows in that case and claims nothing of the release it cannot see.
+const UPDATE_QUESTION = { title: 'Update the local runtime?', confirmLabel: 'Update',
+    body: 'This installs the newest llama-cpp-python release pip finds. Installed now: {installed}. Verified with Ouroboros: {verified}. If it is newer than {verified}, Ouroboros has not checked it, and checks that depend on the version (the tool test’s reading in Setup, the loaded-model status) may be unavailable until an Ouroboros release names it.' };
 
 /** A deployment checker answering locally binds this server's identity: those fields read only, its note shown
  *  (the Start endpoint refuses any other launch). */
@@ -86,6 +95,7 @@ function mountLocalModel(container, { path, ctx }) {
     let reads = 0;  // every status read's number: the newest answer that arrives is shown, an older one never
     let shown = 0;
     let refused = null;  // a Start's 412: its pip line, for the first status read begun after it (`readStatus`)
+    let versions = { installed: '', verified: '' };  // the last status read's `runtime_package_version` and `runtime_verified_version`
     const onScreen = () => alive && ctx.state?.activePage === 'settings' && ctx.state?.settingsPath === path && !globalThis.document?.hidden;
     // What Start launches: the fields as they stand now (a field commits when it is left, so these are the saved ones).
     const typed = (key) => String(container.querySelector(`[data-setting-row="${key}"] [data-setting-control]`)?.value ?? '').trim();
@@ -133,6 +143,7 @@ function mountLocalModel(container, { path, ctx }) {
         // (`runtime_check_error`) is checked again by Start, never upgraded on a guess.
         const runtime = d.runtime_status;
         const offer = d.runtime_install;
+        versions = { installed: d.runtime_package_version || '', verified: d.runtime_verified_version || '' };
         const refusal = localModelRefusal(d);
         showNote(refusal);
         installWord(runtime === 'missing' && d.runtime_load_error ? 'unloadable' : runtime);
@@ -226,6 +237,9 @@ function mountLocalModel(container, { path, ctx }) {
         } catch (e) { action('Test failed.', 'danger', e.message); }
     });
     install.addEventListener('click', async () => {
+        // A runtime is installed: this install updates it past the verified version, so the person is asked first.
+        if (versions.installed && !(await (ctx.ask || openConfirmDialog)({ ...UPDATE_QUESTION, bodyParams: { ...versions } }))) return;
+        if (!alive) return;
         const body = launchBody();  // what Start would launch now: nothing without a source
         installPending = install.disabled = start.disabled = true;
         sequence += 1;  // a status read begun before the press answers for the state before it
@@ -252,20 +266,22 @@ function mountLocalModel(container, { path, ctx }) {
         void readStatus();
     });
 
+    // What a deployment fixes follows the last read, whoever made it; a failed read leaves it as the last one said.
+    const policy = () => { const settings = settingsSnapshot(); if (settings) applyLocalModelPolicy(container, checkerUses(deploymentOf(settings._meta), 'local')); };
     const read = async () => {
-        try {
-            const settings = await ctx.readSettings();
-            if (alive) applyLocalModelPolicy(container, checkerUses(deploymentOf(settings?._meta), 'local'));
-        } catch { /* the rows keep what they show */ }
-        if (alive) bound.paint();
+        await ctx.readSettings().catch(() => null);  // the rows keep what they show
+        if (alive) { policy(); bound.paint(); }
         void readStatus();
     };
     const onShown = (event) => { if (event.detail?.path === path) void read(); };
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
+    policy();
+    const offRead = paintWithRow(PAGE, policy);
     void read();
     const interval = setInterval(readStatus, POLL_MS);
     return { unmount() {
         alive = false;
+        offRead();
         clearInterval(interval);
         globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
         bound.dispose();

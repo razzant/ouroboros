@@ -8,7 +8,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { createClaudexorStatusStore, familyLabel } from '../modules/claudexor_status_store.js';
-import { compatibleEndpoint, configuredApiProviders } from '../modules/route_editor_primitives.js';
+import { compatibleEndpoint, configuredApiProviders, MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
+import { setupTiers, tierMapKey } from '../modules/model_role_values.js';
 import { PROVIDER_CARDS } from '../modules/settings_provider_cards.js';
 import {
     AGENT_FAMILIES,
@@ -25,12 +26,14 @@ import {
     familyListHtml,
     familyStatusText,
     followKeptFallback,
+    heldModelPreview,
     keptLocalFallback,
     ladderHtml,
     mainSourceReason,
     onboardingSettingsDraft,
     readCompletionAnswer,
     rotationDiagramSvg,
+    setupMainBinding,
     subscriptionDeclaration,
     subagentPreviewStatusSignature,
 } from '../modules/onboarding_agents_step.js';
@@ -244,6 +247,31 @@ test('a switched-off account is listed disabled, never reused, and Add another s
     assert.doesNotMatch(substituted, /data-agent-profile=/, 'the sole survivor is not remembered into the press');
     assert.match(substituted, /<option value="" disabled selected>Account…<\/option>/,
         'the row asks for the answer it does not have');
+});
+
+// Claudexor #793, synthetic: Google refuses a signed-in Antigravity account where the engine runs, typed on its status.
+const refusedRow = (profileId) => ({
+    profile: { harness_id: 'agy', profile_id: profileId, enabled: true, credential_kind: 'config_dir_login' },
+    status: { harness_id: 'agy', profile_id: profileId, availability: 'available', verification: 'failed',
+        verification_source: 'vendor', verification_reason: 'unsupported_location' },
+});
+const agyFamilyRow = (html) => html.slice(html.indexOf('data-agent-family="agy"')).split('data-agent-family=')[1];
+
+test('an account Google refuses where it runs is listed unavailable, never the press\'s default; Add another stays the way in (#793)', () => {
+    // Alone, with the program installed: never signed in again from the press, and the ordinary Add another is the way on.
+    const sole = agyFamilyRow(familyListHtml(roster([refusedRow('abroad')])));
+    assert.doesNotMatch(sole, /data-agent-profile=/);
+    assert.match(sole, /<option value="abroad" disabled>abroad · unavailable in this location<\/option>/);
+    assert.match(sole, /data-agent-connect="agy" data-agent-new>\s*Add another\s*</);
+    // Beside a usable account: a remembered pick of it is dropped, never substituted, and the usable one stays pickable.
+    const mixed = roster([refusedRow('abroad'), savedRow('agy', 'home')]);
+    const dropped = agyFamilyRow(familyListHtml(mixed, { chosen: { agy: 'abroad' } }));
+    assert.match(dropped, /<option value="" disabled selected>Account…<\/option>/);
+    assert.match(dropped, /<option value="home">home<\/option>/);
+    assert.match(dropped, /disabled data-agent-connect="agy">/, 'a refused pick leaves the press waiting');
+    assert.match(agyFamilyRow(familyListHtml(mixed, { chosen: { agy: 'home' } })), /<option value="home" selected>/);
+    // A refusal is no connected family: nothing is auto-connected from it.
+    assert.deepEqual(connectedHarnesses(roster([refusedRow('abroad')])), []);
 });
 
 // ---------------------------------------------------------------------------
@@ -1617,7 +1645,7 @@ test('preview status exposes the typed cause and explicit recovery replacement l
             return response;
         },
         onPreviewStatus: () => notices.push({ pending: step.previewPending, error: step.previewError }),
-        onSetupPreview: (_, options) => calls.push(options),
+        onSetupPreview: (_, { replaceReviewers }) => calls.push(replaceReviewers),
     });
     assert.equal(await step.refreshSubagentsPreview(), false);
     assert.deepEqual(step.previewFailure, { code: 'models_unavailable', canSkip: true,
@@ -1626,7 +1654,7 @@ test('preview status exposes the typed cause and explicit recovery replacement l
     fail = false;
     assert.equal(await step.setSkipPresets(true, { replaceReviewers: true }), true);
     assert.equal(await step.refreshSubagentsPreview({ force: true }), true);
-    assert.deepEqual(calls, [{ replaceReviewers: true }, { replaceReviewers: false }]);
+    assert.deepEqual(calls, [true, false]);
     step.detach();
 });
 
@@ -1747,6 +1775,44 @@ test('a held ask gives the roster, a stale one is asked again, and an engine tha
     step.detach();
 });
 
+// The scout is asked with the proposed routes blank, so a kept old tier fills no role there; Start sends the map on the
+// routes the proposals leave, where it fills a Light proposed onto a model of its own (model_role_values.retainedTierOf).
+// A map that differs so is a held draft too: asked once more, the tiers Start will send in it.
+test('a held ask follows the tier map Start sends on the proposed routes beside a kept old tier', () => {
+    const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
+    const TIERS = MODEL_PROCESSING_PREFERENCES_KEY;
+    const retained = { tier: 'fast', launch: { main: 'standard' } };
+    const picked = { main: 'standard', vision: 'economy' };  // the roles editor's map: a Vision tier picked, nothing filled
+    const sent = (kept) => (draft) => setupTiers({ ...draft, [TIERS]: picked }, contract.modelSlots, null,
+        { token: 'tiers-read', base: tierMapKey(retained.launch), retained: kept, chosen: ['vision'] });
+    const send = sent(retained);
+    const held = { OUROBOROS_MODEL: 'claudexor::codex=main', OUROBOROS_MODEL_LIGHT: '' };
+    const mayPropose = new Set(['OUROBOROS_MODEL_LIGHT']);
+    const request = send(held);
+    assert.deepEqual(request[TIERS], picked, 'Light blank in the scout follows Main: nothing filled there');
+    const own = { model_settings: { OUROBOROS_MODEL_LIGHT: 'claudexor::codex=light' } };
+    const again = heldModelPreview(request, own, held, mayPropose, [], send);
+    assert.deepEqual(again[TIERS], { ...picked, light: 'fast' }, 'the Light proposed onto its own model keeps the old Fast');
+    assert.deepEqual([again.OUROBOROS_MODEL_LIGHT, again.role_tiers_if_unchanged], ['claudexor::codex=light', 'tiers-read']);
+    assert.equal(heldModelPreview(request, { model_settings: { OUROBOROS_MODEL_LIGHT: '' } }, held, mayPropose, [], send), null,
+        'a Light left following Main changes no tier: the answer stands');
+    assert.equal(heldModelPreview(sent(null)(held), own, held, mayPropose, [], sent(null)), null, 'no kept old tier, nothing filled');
+});
+
+// Summary says Main changed after Skip agent defaults when this binding moved since (onboarding_summary.js `recoveryMain`).
+test('Main\'s binding holds the kept old tier it runs on until a tier is picked for Main, Default too', () => {
+    const state = { mainModel: 'claudexor::codex=main', modelAccounts: {}, modelProcessingPreferences: {}, tierChoices: [],
+        retainedTier: { tier: 'fast', launch: {} } };
+    const prepared = setupMainBinding(state);
+    assert.equal(prepared, JSON.stringify(['claudexor::codex=main', '', 'fast']));
+    state.tierChoices.push('vision');
+    assert.equal(setupMainBinding(state), prepared, 'a tier picked for another role leaves Main as prepared');
+    state.tierChoices.push('main');  // Default picked for Main: the old tier no longer fills it
+    assert.equal(setupMainBinding(state), JSON.stringify(['claudexor::codex=main', '', '']));
+    assert.equal(setupMainBinding({ ...state, tierChoices: [], modelProcessingPreferences: { main: 'standard' } }),
+        JSON.stringify(['claudexor::codex=main', '', 'standard']), 'the launch map first');
+});
+
 test('the wizard roster offers the providers whose keys the owner has typed so far', async () => {
     // docs/DESIGN.md §7: a source is CHOSEN. The wizard's keys are typed on the
     // Accounts step, so the provider list is derived from the CURRENT draft on
@@ -1762,7 +1828,7 @@ test('the wizard roster offers the providers whose keys the owner has typed so f
     const step = createAgentsStep({
         doc: dom.doc,
         store,
-        providerProfiles: { openai: { label: 'OpenAI' } },
+        setupContract: { providerProfiles: { openai: { label: 'OpenAI' } } },
         previewPayload: () => ({ ...draft }),
         previewTransport: async () => ({
             source: 'onboarding_default',

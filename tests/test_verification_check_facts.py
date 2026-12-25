@@ -50,6 +50,56 @@ def _legacy(text):
     return typed.status, typed.code
 
 
+@pytest.mark.parametrize("kind", ["artifact_observation", "no_visible_machine_contract"])
+def test_refused_room_verification_without_command_uses_only_its_own_resources(process_context, kind):
+    registry, ctx, _, data = process_context
+    ctx.workspace_root, ctx.workspace_mode, ctx.is_direct_chat = None, "", True
+    ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
+    artifact = ctx.task_drive_root() / "proof.txt"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("evidence", encoding="utf-8")
+    (ctx.repo_dir / "proof.txt").write_text("body fixture", encoding="utf-8")
+
+    args = {"contract_kind": kind}
+    if kind == "artifact_observation":
+        args["artifact_paths"] = [str(artifact)]
+    result = registry.execute_result("verify_and_record", args)
+    assert result.status == "ok", result.text
+    expected = "observed" if kind == "artifact_observation" else "declared"
+    assert _receipts(data, ctx.task_id)[-1]["status"] == expected
+    if kind == "artifact_observation":
+        for path in (artifact.name, str(ctx.repo_dir / artifact.name)):
+            result = registry.execute_result("verify_and_record", {**args, "artifact_paths": [path]})
+            assert "REFUSED_OUT_OF_SCOPE" in result.text
+            assert _receipts(data, ctx.task_id)[-1]["status"] == "refused_out_of_scope"
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_refused_room_bytes_equal_checks_the_explicit_cwd(process_context, monkeypatch, absolute):
+    registry, ctx, _, data = process_context
+    ctx.workspace_root, ctx.workspace_mode, ctx.is_direct_chat = None, "", True
+    ctx.task_metadata = {"_project_room_note": "The project folder was refused"}
+    cwd = ctx.task_drive_root()
+    cwd.mkdir(parents=True, exist_ok=True)
+    for name in ("a.bin", "b.bin"):
+        (cwd / name).write_bytes(b"fixture bytes")
+    paths = [str(cwd / name) if absolute else name for name in ("a.bin", "b.bin")]
+    args = {"contract_kind": "explicit_metric", "check": ["true"],
+            "expected_match": "bytes_equal", "artifact_paths": paths}
+    execute = Mock(return_value=subprocess.CompletedProcess(["true"], 0, "", ""))
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", execute)
+
+    result = registry.execute_result("verify_and_record", args)
+    assert "CWD_BLOCKED" in result.text
+    execute.assert_not_called()
+    assert not _receipts(data, ctx.task_id)
+
+    result = registry.execute_result("verify_and_record", {**args, "cwd": "task_drive"})
+    assert result.meta["verification"]["status"] == "pass", result.text
+    assert execute.call_args.kwargs["cwd"] == str(cwd)
+    assert _receipts(data, ctx.task_id)[-1]["matched"] is True
+
+
 @pytest.fixture
 def holding_safety(process_context, monkeypatch):
     registry, _, _, _ = process_context
@@ -219,6 +269,8 @@ def test_timeout_records_no_comparison_in_receipt_and_published_fact(process_con
     receipt = _receipts(data, ctx.task_id)[-1]
     fact = result.meta["verification"]
     assert receipt["matched"] is None and receipt["returncode"] is None
+    assert "check_unconfirmed" not in receipt and "check_unconfirmed" not in fact
+    assert "operation_outcome" not in result.meta  # the primary wait's legacy quota semantics stand
     from ouroboros._outcome_receipts import verification_receipt_ledger_row
     assert verification_receipt_ledger_row(receipt)["matched"] is None
     # Historical receipts are not rewritten by this new producer convention.
@@ -348,7 +400,8 @@ def test_failed_check_reaches_every_consumer_as_one_completed_call(process_conte
     assert process_tool_results([exec_result], messages, llm_trace, lambda _m: None) == 0
     facts = messages[-1][TOOL_RESULT_RECORD_KEY]["facts"]
     assert facts["verification"] == {"status": "fail", "contract_kind": "explicit_command",
-                                     "expected_match": "substring", "matched": False, "criterion_id": "C1"}
+                                     "expected_match": "substring", "matched": False, "criterion_id": "C1",
+                                     "criterion_source": "agent_defined"}
     assert (facts["status"], facts["is_error"], facts["exit_code"]) == ("ok", False, 0)
     [row] = llm_trace["tool_calls"]
     assert row["verification"] == verdict and row["status"] == "ok"
@@ -362,6 +415,203 @@ def test_failed_check_reaches_every_consumer_as_one_completed_call(process_conte
     assert observation["result_preview"] == finished["result_preview"]
     assert observation["key"] == f"tool:{ctx.task_id}:{finished['invocation_id']}"
     assert observation["ts"] == settled["ts"] and observation["exit_code"] == 0
+
+
+def test_cmp_timeout_reaches_compact_call_facts_and_history_without_a_primary_timeout(process_context, monkeypatch):
+    from ouroboros.loop_tool_execution import process_tool_results
+    from ouroboros.task_finalization import _prior_tools_allow_quota_continue
+    from ouroboros.tool_call_log import replay_evidence
+    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
+    from ouroboros.workspace_executor import ExecutorResult
+
+    call, frames, logs, ctx, data = _loop(process_context)
+    paths = ["a.bin", "b.bin"]
+    for name in paths:
+        (ctx.workspace_root / name).write_bytes(b"x")
+    commands = []
+
+    def execute(_ctx, cmd, _cwd, timeout, **_kwargs):
+        commands.append(cmd)
+        if cmd[0] == "cmp":
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if cmd == ["true"]:
+            return ExecutorResult(0, operation_outcome="completed")
+        return ExecutorResult(1, operation_outcome="unknown")  # CLI exit, not the file probe's
+
+    monkeypatch.setattr("ouroboros.tools.shell._executor_can_run_cwd", lambda *_a, **_k: True)
+    monkeypatch.setattr("ouroboros.workspace_executor.execute", execute)
+    # A selected Settings value must not erase the same word when it is host vocabulary.
+    monkeypatch.setattr("ouroboros.config.load_settings", lambda: {"FIXTURE_KEY": "timeout", "PROBE_KEY": "unavailable"})
+    result = call(check=["true"], expected_match="bytes_equal", artifact_paths=paths,
+                  env_from_settings={"VALUE": "FIXTURE_KEY", "PROBE": "PROBE_KEY"})
+    [receipt] = _receipts(data, ctx.task_id)
+    [finished] = [f for f in frames if f.get("type") == "tool_call_finished"]
+    [seen] = [o for o in replay_evidence(data, ctx.task_id)["observations"] if o["fact"] == "settled"]
+    row = _tool_rows(logs)[-1]
+    fact = result["result_meta"]["verification"]
+    assert commands == [["true"], ["cmp", "--", *paths],
+                        *(["sh", "-c", 'test -e "$1"', "_", path] for path in paths)]
+    assert receipt["comparison_cause"] == fact["comparison_cause"] == "timeout" and receipt["matched"] is None
+    assert receipt["artifact_lifecycle"] == [
+        {"path": path, "exists_after": None, "check_surface": "unavailable"} for path in paths]
+    assert "artifacts_missing_after" not in receipt and "absent after check:" not in result["result"]
+    assert "matched" not in fact and not {"timed_out", "check_unconfirmed"}.intersection(receipt) and not result["is_error"]
+    assert row["tool_result_meta"]["verification"] == finished["verification"] == seen["verification"] == fact
+    assert all(r["exit_code"] == 0 and "timed_out" not in r for r in (row, finished, seen))
+    messages, trace = [], {"tool_calls": []}
+    assert process_tool_results([result], messages, trace, lambda _m: None) == 0
+    assert messages[-1][TOOL_RESULT_RECORD_KEY]["facts"]["verification"]["comparison_cause"] == "timeout"
+    assert row["tool_result_meta"]["operation_outcome"] == "unknown"
+    assert not _prior_tools_allow_quota_continue(trace["tool_calls"])
+
+
+@pytest.mark.parametrize("outcome,cmp_exit,matched,written", [
+    pytest.param("completed", 0, True, True, id="confirmed-equal"),
+    pytest.param("completed", 1, False, True, id="confirmed-different"),
+    pytest.param("unknown", 0, None, True, id="unknown-cli-zero"),
+    pytest.param("unknown", 1, None, True, id="unknown-cli-one"),
+    pytest.param("not_started", None, None, True, id="cmp-start-refused"),
+    pytest.param("not_started", None, None, False, id="cmp-start-refused-write-failed"),
+    pytest.param("unknown", 0, None, False, id="cmp-unconfirmed-write-failed"),
+    pytest.param("timeout", None, None, False, id="cmp-timeout-write-failed"),
+])
+def test_cmp_completion_fact_reaches_quota_continue(process_context, monkeypatch, outcome, cmp_exit, matched, written):
+    from ouroboros.loop_tool_execution import process_tool_results
+    from ouroboros.task_finalization import _prior_tools_allow_quota_continue
+    from ouroboros.workspace_executor import ExecutorResult
+
+    call, _, logs, ctx, data = _loop(process_context)
+    paths = ["a.bin", "b.bin"]
+    for i, name in enumerate(paths):
+        (ctx.workspace_root / name).write_bytes(b"y" if i and cmp_exit else b"x")
+
+    def execute(_ctx, cmd, _cwd, timeout, **_kwargs):
+        if cmd == ["cmp", "--", *paths]:
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if outcome == "not_started":
+                refused = FileNotFoundError("cmp fixture")
+                refused.process_not_started = True
+                raise refused
+            return ExecutorResult(cmp_exit, operation_outcome=outcome)
+        return ExecutorResult(0, operation_outcome="completed")
+
+    monkeypatch.setattr("ouroboros.tools.shell._executor_can_run_cwd", lambda *_a, **_k: True)
+    monkeypatch.setattr("ouroboros.workspace_executor.execute", execute)
+    # The selected Settings value is secret text, not the typed outcome of the invocation.
+    monkeypatch.setattr("ouroboros.config.load_settings", lambda: {"FIXTURE_KEY": "unknown"})
+    if not written:
+        monkeypatch.setattr("ouroboros.tools.verify.append_verification_receipt", lambda *_a, **_k: False)
+    result = call(check=["true"], expected_match="bytes_equal", artifact_paths=paths,
+                  env_from_settings={"VALUE": "FIXTURE_KEY"})
+    unsettled = outcome in ("unknown", "timeout")
+    trace = {"tool_calls": []}
+    assert process_tool_results([result], [], trace, lambda _m: None) == (0 if written else 1)
+    [row] = trace["tool_calls"]
+    meta = row["tool_result_meta"]
+    assert _tool_rows(logs)[-1]["tool_result_meta"] == meta
+    assert meta.get("operation_outcome") == ("unknown" if unsettled else None)
+    assert _prior_tools_allow_quota_continue(trace["tool_calls"]) is (written and not unsettled)
+    if not written:
+        assert (row["tool_result_status"], row["tool_result_code"]) == ("error", "TOOL_ERROR")
+        assert "verification" not in meta and not _receipts(data, ctx.task_id)
+        assert "receipt_custody_failed" in result["result"]
+        assert ("inspect the executor's state" in result["result"]) is unsettled
+        assert "check the receipt log" in result["result"]
+        return
+    [receipt] = _receipts(data, ctx.task_id)
+    assert receipt["matched"] is matched and receipt["returncode"] == 0
+    assert receipt["status"] == ("pass" if matched is True else "fail")
+    assert not {"operation_outcome", "timed_out", "check_unconfirmed"}.intersection(receipt)
+    assert (row["status"], row["tool_result_status"], row["tool_result_code"], row["exit_code"]) == ("ok", "ok", "OK", 0)
+    if matched is None:
+        assert "matched" not in meta["verification"] and "operation_outcome" not in meta["verification"]
+        assert meta["verification"]["comparison_cause"] == receipt["comparison_cause"] == (
+            "unconfirmed" if outcome == "unknown" else outcome)
+    else:
+        assert "operation_outcome" not in meta
+        assert meta["verification"]["matched"] is matched and "comparison_cause" not in receipt
+
+
+@pytest.mark.parametrize("cli_exit,match_args", [
+    pytest.param(0, {"expected": "marker"}, id="cli-zero-with-matching-output"),
+    pytest.param(1, {"expected_match": "bytes_equal", "artifact_paths": ["a.bin", "b.bin"]}, id="cli-one-before-cmp"),
+])
+def test_unconfirmed_primary_records_no_exit_or_match(process_context, monkeypatch, cli_exit, match_args):
+    from ouroboros._outcome_receipts import red_check_fact, verification_receipt_ledger_row
+    from ouroboros.loop_tool_execution import process_tool_results
+    from ouroboros.task_finalization import _prior_tools_allow_quota_continue
+    from ouroboros.tool_call_log import replay_evidence
+    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
+    from ouroboros.workspace_executor import ExecutorResult
+
+    call, frames, logs, ctx, data = _loop(process_context)
+    argv = ["fixture-check", "one argument"]
+    output = "marker\nunknown"
+    if paths := match_args.get("artifact_paths"):
+        for path in paths:
+            (ctx.workspace_root / path).write_bytes(b"same bytes from before the check")
+        output += "\n" + "x" * 5000
+    execute = Mock(return_value=ExecutorResult(cli_exit, output, operation_outcome="unknown"))
+    monkeypatch.setattr("ouroboros.tools.shell._executor_can_run_cwd", lambda *_a, **_k: True)
+    monkeypatch.setattr("ouroboros.workspace_executor.execute", execute)
+    # The same spelling is a selected secret in stdout and an executor fact in metadata.
+    monkeypatch.setattr("ouroboros.config.load_settings", lambda: {"FIXTURE_KEY": "unknown"})
+    result = call(check=argv, env_from_settings={"VALUE": "FIXTURE_KEY"}, **match_args)
+    execute.assert_called_once()  # no second command for cmp or artifact probes
+    assert execute.call_args.args[1] == argv
+    [receipt] = _receipts(data, ctx.task_id)
+    why = "the executor did not confirm that the check finished"
+    assert receipt["status"] == "fail" and receipt["returncode"] is None and receipt["matched"] is None
+    assert receipt["check"] == "fixture-check 'one argument'" and "check_rendering" in receipt
+    assert why in receipt["summary"] and why in result["result"]
+    for text in (receipt["summary"], result["result"]):
+        assert "Captured masked output:" in text and "marker" in text and "unknown" not in text
+    if paths:
+        assert receipt["output_source"]["size"] > 5000
+    assert not {"timed_out", "signal", "comparison_cause", "comparison_detail",
+                "artifact_lifecycle", "artifacts_missing_after"}.intersection(receipt)
+    ledger = verification_receipt_ledger_row(receipt)
+    red = red_check_fact([receipt])
+    assert receipt["check_unconfirmed"] is ledger["check_unconfirmed"] is red["check_unconfirmed"] is True
+    assert ledger["returncode"] is red["exit_code"] is None
+    assert (result["tool_result"].status, result["tool_result"].code, result["is_error"]) == ("ok", "OK", False)
+    fact = result["result_meta"]["verification"]
+    assert fact["status"] == "fail" and why in fact["detail"] and fact["check_unconfirmed"] is True
+    assert not {"matched", "comparison_cause", "operation_outcome"}.intersection(fact)
+    [finished] = [frame for frame in frames if frame.get("type") == "tool_call_finished"]
+    [seen] = [o for o in replay_evidence(data, ctx.task_id)["observations"] if o["fact"] == "settled"]
+    row = _tool_rows(logs)[-1]
+    assert row["tool_result_meta"]["verification"] == finished["verification"] == seen["verification"] == fact
+    assert row["tool_result_meta"]["operation_outcome"] == "unknown"
+    for evidence in (row, finished, seen):
+        assert not {"exit_code", "signal", "timed_out"}.intersection(evidence)
+    messages, trace = [], {"tool_calls": []}
+    assert process_tool_results([result], messages, trace, lambda _m: None) == 0
+    assert messages[-1][TOOL_RESULT_RECORD_KEY]["facts"]["verification"]["check_unconfirmed"] is True
+    assert not _prior_tools_allow_quota_continue(trace["tool_calls"])
+
+
+@pytest.mark.parametrize("outcome", ["completed", "unknown"])
+def test_receipt_custody_failure_does_not_reparse_masked_text(process_context, monkeypatch, outcome):
+    from ouroboros.workspace_executor import ExecutorResult
+
+    registry, ctx, workspace, data = process_context
+    monkeypatch.setattr("ouroboros.config.load_settings", lambda: {"FIXTURE_KEY": "ERROR"})
+    monkeypatch.setattr("ouroboros.tools.shell._executor_can_run_cwd", lambda *_a, **_k: True)
+    monkeypatch.setattr("ouroboros.workspace_executor.execute",
+                        Mock(return_value=ExecutorResult(0, "sample ERROR", operation_outcome=outcome)))
+    monkeypatch.setattr("ouroboros.tools.verify.append_verification_receipt", lambda *_a, **_k: False)
+    result = _verify(registry, workspace, check=["fixture-check"], env_from_settings={"VALUE": "FIXTURE_KEY"})
+    unsettled = outcome == "unknown"
+    assert (result.status, result.code) == ("error", "TOOL_ERROR")
+    assert result.meta.get("operation_outcome") == ("unknown" if unsettled else None)
+    assert "verification" not in result.meta
+    assert "receipt_custody_failed" in result.text and "ERROR" not in result.text
+    assert ("did not confirm that the check finished" in result.text) is unsettled
+    assert ("inspect the executor's state" in result.text) is unsettled
+    assert "check the receipt log" in result.text
+    assert _receipts(data, ctx.task_id) == []
 
 
 def test_failed_then_passing_check_keeps_both_verdicts_and_counts_no_error(process_context):

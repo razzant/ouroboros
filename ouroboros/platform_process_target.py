@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from time import monotonic
 
 
 def capture_process_stop_target(pid: int) -> dict:
@@ -53,7 +54,8 @@ def observe_child_exit(pid: int, flags: int = 0) -> tuple[int, int]:
 
 
 def retained_child_group(proc, *, release: bool = False, kill: bool = False, wait: float = 0.0,
-                         measured: bool = False, busy: list | None = None) -> bool:
+                         measured: bool = False, busy: list | None = None,
+                         kill_before: float | None = None) -> bool:
     """Use a retained, waitable session leader, never a saved numeric group alone.
 
     Nobody waits for the handle's lock unless it brings ``wait`` seconds of its
@@ -70,9 +72,16 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False, wai
     nothing) leaves False, the same as a witness that was lost: unknown.
     ``busy`` (a list) is told when the answer False is the lock's alone, another
     owner being on the handle: every other False was given inside the lock.
+    An ordinary caller retrying a busy kill supplies its absolute ``kill_before``:
+    both its requested ``wait`` and the identity check spend that same budget.
+    Once the bound has passed this call sends no signal, even if the lock opened.
     """
     from ouroboros import platform_layer as platform
 
+    if kill_before is not None:
+        if (left := kill_before - monotonic()) <= 0:
+            return False
+        wait = min(wait, left)
     lock = proc._ouroboros_group_lock
     if not (lock.acquire(timeout=wait) if wait > 0 else lock.acquire(blocking=False)):
         if busy is not None:
@@ -97,7 +106,7 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False, wai
                 # Consumed, under this lock: a reader beside a measured retirement meets its proof, never a gap.
                 proc._ouroboros_group_held = None if measured else False
             elif kill:
-                return platform.kill_process_group_id(proc.pid)
+                return (kill_before is None or monotonic() < kill_before) and platform.kill_process_group_id(proc.pid)
             return True
         except ChildProcessError:
             proc._ouroboros_group_held = False

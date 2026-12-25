@@ -13,10 +13,13 @@ import zipfile
 import pytest
 
 import tests.test_skill_smoke_official as smoke
+from ouroboros import review_ledger, skill_review_runner
+from ouroboros.platform_layer import pid_is_alive
 from ouroboros.skill_loader import find_skill
-from tests.skill_smoke_author import run_author_review
+from tests.skill_smoke_author import SmokeAuthorServer, run_author_review
 from tests.system_e2e.harness import (
-    LANE_MOCK, MOCK_SLUG, ScriptedStubModel, classify_call, require_lane, skill_review_clean_text,
+    LANE_MOCK, MOCK_SLUG, ModelGate, ScriptedStubModel, classify_call, message_text, require_lane,
+    skill_review_clean_text,
 )
 
 pytestmark = [pytest.mark.integration]
@@ -42,10 +45,15 @@ def verdict(red=False, *, real_bug=False):
 
 
 class AuthorModel(ScriptedStubModel):
-    def __init__(self, script, verdicts):
-        super().__init__(script=script)
+    def __init__(self, script, verdicts, *, gate=None):
+        super().__init__(script=script, gate=gate)
         self.verdicts = list(verdicts)
         self.review_calls = []
+
+    def __exit__(self, *_exc):
+        if self.gate is not None:
+            self.gate.release.set()
+        super().__exit__(*_exc)
 
     def _answer(self, body, seq):
         if classify_call(body) == "skill_review":
@@ -84,14 +92,18 @@ def assert_not_imported(payload):
     assert not (payload / "imported.marker").exists(), "payload was imported in the key-bearing server"
 
 
-def consume(tmp_path, source, script, verdicts, *, error="", dependency=False):
+def consume(tmp_path, source, script, verdicts, *, error="", dependency=False, gate=None):
     """Invoke the SAME CI test entry; replace only catalog input and model transport."""
     result = {}
-    with AuthorModel(script, verdicts) as model:
+    # The stub states itself a one-slot local engine (harness ``/props``), whose queue every model on it shares
+    # (``model_concurrency``): a held reviewer send would hold the author's only slot. The paid route keeps no
+    # host queue, so a held review gets the author a second slot, as in CI.
+    slots = {"OUROBOROS_MODEL_MAX_CONCURRENCY": 2} if gate is not None else {}
+    with AuthorModel(script, verdicts, gate=gate) as model:
         def transport(**kwargs):
             kwargs.update(model=MOCK_SLUG, timeout_sec=600,
                           credential=("OPENAI_COMPATIBLE_API_KEY", "stub-key-not-a-credential"),
-                          settings_extra={"OPENAI_COMPATIBLE_BASE_URL": model.base_url})
+                          settings_extra={"OPENAI_COMPATIBLE_BASE_URL": model.base_url, **slots})
             result.update(run_author_review(**kwargs))
             return result
         with patch.object(smoke, "DATA_DIR", source), patch.object(smoke, "_REVIEW_MODEL", MOCK_SLUG), \
@@ -114,6 +126,80 @@ def test_s41_clean_review_runs_in_ordinary_task_and_stops_before_enable(tmp_path
     result, model = consume(tmp_path, source, [call()], [verdict()])
     assert result["server_stopped"] and result["review"]["status"] == "clean"
     assert len(model.review_calls) == 1
+
+
+@pytest.mark.parametrize("red", [False, True], ids=["clean", "blocker"])
+def test_s41_review_outlives_author_but_settles_before_teardown(tmp_path, source, monkeypatch, red):
+    gate = ModelGate(lambda body: classify_call(body) == "skill_review")
+    wait_task, stop, read_job = SmokeAuthorServer.wait_task, SmokeAuthorServer.stop, skill_review_runner.read_review_job
+    observed, order = {}, []
+    answer = verdict(red, real_bug=red)
+
+    def finish_on_pending(body):
+        # The author's own explicit completion, chosen only after its tool reported the wave still running. Final
+        # prose without a choice would wait for the review it left (``owner_wait.park_for_left_review``).
+        tool = next(message_text(m) for m in reversed(body["messages"]) if m.get("role") == "tool")
+        assert "The review is still running" in tool and "Review reference:" in tool, tool[-800:]
+        # The author leaves its wait about a second into the wave, possibly while the retained worker is still
+        # preparing the first send (``pending_dispatch``): give that one POST a bounded time to arrive.
+        assert gate.arrived.wait(60) and not (gate.release.is_set() or gate.timed_out), (
+            "the author must finish while the review is held")
+        order.append("author finishes on a pending receipt")
+        return {"tool": "finish_task", "arguments": {"action": "finish", "answer": (
+            "The skill review is still running. Its persisted record, not this answer, decides.")}}
+
+    def author_finished(server, task_id, **kwargs):
+        result = wait_task(server, task_id, **kwargs)
+        assert result["status"] == "completed", result
+        job = read_job(server.data_root, NAME)
+        assert job["task_id"] == task_id and job["status"] == "running" and job["wave_pending"], job
+        assert job["pid"] != server.proc.pid and pid_is_alive(job["pid"]), job
+        assert gate.arrived.is_set() and not gate.release.is_set()
+        record = review_ledger.load_record(server.data_root, job["record_id"])
+        assert record["state"] == "pending" and not (server.data_root / "state/skills" / NAME / "review.json").exists()
+        observed["early"] = job
+        order.append("author task completed")
+        print(f"author completed; live review owner PID={job['pid']}, gate held, record={job['record_id']}")
+        return result
+
+    def release_after_observation(data, name, *, job_id=""):
+        job = read_job(data, name, job_id=job_id)
+        # A response becomes available on the caller's first observation of the live job following the
+        # author's final. The real HTTP request, owner process and storage are otherwise untouched.
+        if observed.get("early") and job.get("record_id") == observed["early"]["record_id"] and not gate.release.is_set():
+            order.append("reviewer answer released")
+            gate.release.set()
+        return job
+
+    def observe_before_stop(server):
+        try:
+            observed["before_stop"] = read_job(server.data_root, NAME)
+            order.append(f"teardown after job {observed['before_stop'].get('status')}")
+            print(f"entering teardown: job={observed['before_stop'].get('status')}, response released={gate.release.is_set()}")
+        finally:
+            stop(server)
+
+    monkeypatch.setattr(SmokeAuthorServer, "wait_task", author_finished)
+    monkeypatch.setattr(SmokeAuthorServer, "stop", observe_before_stop)
+    monkeypatch.setattr(skill_review_runner, "read_review_job", release_after_observation)
+    try:
+        _, model = consume(tmp_path, source, [call(), finish_on_pending], [answer], gate=gate,
+                           error="criticism remains unresolved" if red else "")
+    finally:
+        print("S41 order: " + " -> ".join(order))
+
+    assert order == ["author finishes on a pending receipt", "author task completed", "reviewer answer released",
+                     "teardown after job completed"] and not gate.timed_out
+    early, terminal = observed["early"], observed["before_stop"]
+    evidence = json.loads((tmp_path / "author/author-evidence.json").read_text())
+    paid, = [wave for wave in evidence["review_history"] if wave["paid"]]
+    seat, = paid["raw_actor_records"]
+    assert terminal["status"] == "completed" and terminal["finished_at"] and not terminal["wave_pending"]
+    assert terminal["job_id"] == early["job_id"]
+    assert evidence["review"]["record_id"] == paid["record_id"] == early["record_id"] == terminal["record_id"]
+    assert evidence["review"]["content_hash"] == paid["content_hash"] == early["content_hash"] == terminal["content_hash"]
+    assert seat["operation_state"] == "late_settled" and seat["raw_text"] == answer
+    assert evidence["server_stopped"] and gate.matched == len(model.review_calls) == 1
 
 
 def test_s41_declared_local_wheel_installs_only_after_review(tmp_path, source):

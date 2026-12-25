@@ -17,7 +17,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.utils import truncate_review_artifact
 
@@ -570,23 +570,27 @@ def executor_observation(
     return executor_observation_meta(observation, task_id=task_id, task_attempt=attempt)
 
 
-def _hand_over(ctx: Any, frames: Any, what: str, meta: Any = dict) -> None:
+def _hand_over(ctx: Any, frames: Any, what: str, meta: Any = dict, *, emit_fn: Any = None) -> bool:
     """Hand each frame of ``frames`` (a ``delegate_activity`` reader, not started yet) to the task's progress
     channel with ``meta()``, committing it only once handed over. Without a channel nothing is read, so retained
-    frames stay pending for a delivery that has one (the body's feed always binds it). A broken channel never
-    aborts the caller or advances the cursor."""
+    frames stay pending for a delivery that has one (the body's feed always binds it). A broken channel, or one that
+    answers False (it took nothing; None is a legacy acceptance), never aborts the caller or advances the cursor.
+    True only when the reader ended with every frame it made handed over and committed."""
     from ouroboros import delegate_activity
 
-    fn = getattr(ctx, "emit_progress_fn", None)
+    fn = emit_fn if emit_fn is not None else getattr(ctx, "emit_progress_fn", None)
     if not callable(fn):
-        return
+        return False
     try:
         metadata = meta()
         for activity, commit in frames:
-            fn(delegate_activity.progress_text(activity), **metadata, delegated_activity=activity)
+            if fn(delegate_activity.progress_text(activity), **metadata, delegated_activity=activity) is False:
+                return False
             commit()
+        return True
     except Exception:
         log.debug("delegated %s emit failed", what, exc_info=True)
+        return False
 
 
 def emit(ctx: Any, run_id: str, advance: _Advance, *,
@@ -605,18 +609,90 @@ def emit(ctx: Any, run_id: str, advance: _Advance, *,
                observed)
 
 
-def emit_stream(ctx: Any, run_id: str, read: Any, *, after_seq: int) -> None:
-    """Push the events of one journal read the body made (``delegate_feed``) to the live progress surface."""
+def emit_stream(ctx: Any, run_id: str, read: Any, *, after_seq: int) -> bool:
+    """Push the events of one journal read the body made (``delegate_feed``) to the live progress surface; True
+    when the whole read was handed over (``_hand_over``)."""
     from ouroboros import delegate_activity
 
-    _hand_over(ctx, delegate_activity.stream_observations(ctx, run_id, read, after=after_seq), "stream")
+    return _hand_over(ctx, delegate_activity.stream_observations(ctx, run_id, read, after=after_seq), "stream")
 
 
 def emit_retained(ctx: Any, run_id: str) -> None:
-    """Retry local activity delivery without delaying a ready result on transport."""
+    """Recover only what neither the bus nor history carried. If a newer put wins, retry framing the remaining
+    retained ranges from their sources, outside the queue mutex; never trim the preview. An unreadable bus keeps
+    the existing memo/cursor fallback, with no claim of global deduplication."""
     from ouroboros import delegate_activity
+    from supervisor.event_observation import RetainedActivityPut, activity_spans, minus_spans, retained_activity_put
 
-    _hand_over(ctx, delegate_activity.retained_observations(ctx, run_id), "retained")
+    fn = getattr(ctx, "emit_progress_fn", None)
+    if not callable(fn):
+        return
+    snapshot, sampled, cuts = None, False, []
+    raced = False
+
+    def uncovered(task_id, spans):
+        nonlocal snapshot, sampled
+        if not sampled:
+            snapshot, sampled = _uncarried(ctx, task_id, run_id, spans), True
+        return None if snapshot is None else minus_spans(snapshot, cuts) if cuts else snapshot
+
+    def deliver(text, *, delegated_activity):
+        nonlocal raced
+        source = delegated_activity["source"]
+        if snapshot is None or source.get("kind") != "run_events" or not source.get("ref"):
+            return fn(text, delegated_activity=delegated_activity)  # pending window or no source to re-frame
+        offer = RetainedActivityPut((delegated_activity["task_id"], run_id))
+        token = retained_activity_put.set(offer)
+        try:
+            accepted = fn(text, delegated_activity=delegated_activity)
+        finally:
+            retained_activity_put.reset(token)
+        if offer.result is False or (offer.result is None and accepted is False):
+            return False
+        if offer.result:
+            cuts.extend(offer.result)  # a conflict adds at least one seq that was in this candidate
+            raced = True
+            return False
+        cuts.extend(activity_spans(delegated_activity))
+        return True
+
+    while True:
+        _hand_over(ctx, delegate_activity.retained_observations(ctx, run_id, uncovered), "retained", emit_fn=deliver)
+        if not raced:
+            return
+        raced = False
+
+
+def _uncarried(ctx: Any, task_id: str, run_id: str, spans: List[Tuple[int, int]]) -> Optional[List[Tuple[int, int]]]:
+    """The seqs of ``spans`` no frame of TASK's RUN carried: those the bus did not take, less those this task's own
+    stored rows show (indexed, newest first, until none is left), or None when the bus cannot answer. Each row is
+    decoded whole, a packed one too, and only its typed ``delegated_activity`` record names what it showed: its
+    display text is never parsed for that. The rows are read only from the store as it is now: without waiting
+    (``acquisition_budget(0)``) and never cutting one over (``existing_only``); a store not read proves nothing, so
+    the rest replays."""
+    from supervisor.event_observation import activity_spans, delivered_activity, minus_spans
+
+    carried = delivered_activity(getattr(ctx, "event_queue", None), task_id, run_id)
+    if carried is None:
+        return None
+    missing = minus_spans(spans, carried)  # the retained ranges joined once; a stored row only shrinks what is left
+    if not missing:
+        return missing
+    try:
+        from ouroboros import dialogue_store, store
+        from ouroboros.delegate_custody import custody_root
+
+        with store.acquisition_budget(0):
+            for entry in dialogue_store.iter_probes(custody_root(ctx), "progress", (("task_id", task_id),),
+                                                    newest_first=True, existing_only=True):
+                record = entry.row.get("delegated_activity")
+                if isinstance(record, dict) and record.get("task_id") == task_id and record.get("run_id") == run_id:
+                    missing = minus_spans(missing, activity_spans(record))
+                    if not missing:
+                        break
+    except Exception:
+        log.debug("stored activity of %s could not be read", run_id, exc_info=True)
+    return missing
 
 
 def paused_note(pending_interactions: Optional[List[Dict[str, Any]]], async_only: bool = False) -> str:

@@ -39,15 +39,19 @@ test('two invocations sharing a provider id stay two rows and never inherit a st
 });
 
 
+// The host names which of its counted errors were waits (`wait_ended_invocation_ids`, kept as fold keys): only
+// such a wait retires, once its own invocation settles, whatever order the two facts arrive in.
 test('independent wait end and durable settlement converge in both orders', () => {
     const row = type => summarizeChatLiveEvent({ type, task_id: 't', tool: 'read_file', invocation_id: 'i' });
     for (const order of [['tool_call_timeout', 'tool_call'], ['tool_call', 'tool_call_timeout']]) {
-        const record = {};
-        for (const type of order) noteToolCall(record, row(type).toolCall);
-        record.toolFold.host = { calls: 1, errors: 1 };
-        const view = toolEvidenceView(record.toolFold);
-        assert.equal(view.errors, 0);
-        assert.match(view.headline, /wait ended/);
+        for (const [waits, errors] of [[new Set(['tool:t:i']), 0], [new Set(), 1], [undefined, 0]]) {
+            const record = {};
+            for (const type of order) noteToolCall(record, row(type).toolCall);
+            record.toolFold.host = { calls: 1, errors: 1, waits };
+            const view = toolEvidenceView(record.toolFold);
+            assert.equal(view.errors, errors, 'old summaries use complete evidence; new summaries use names');
+            assert.match(view.headline, /wait ended/);
+        }
     }
 });
 

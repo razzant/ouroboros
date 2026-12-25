@@ -11,12 +11,15 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from queue import Queue
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import config, model_wait
 from ouroboros.task_results import load_task_result, write_task_result
+from tests._native_model_testing import live_wait as live_wait, setup as setup
 from tests.test_review_operation_lifetime import (
     MODEL, OTHER_MODEL, TASK, _REMOTE_OPERATION, _decision, _forge, _lines,
     _rows, _stop_remote, until,
@@ -47,7 +50,7 @@ def _record_stop(root, kind, monkeypatch):
 
 
 @contextlib.contextmanager
-def _persist_remote(f, monkeypatch, surface, *, launcher=False):
+def _persist_remote(f, monkeypatch, surface, *, launcher=False, defer_application=False):
     """A real remote review controller parked on its reviewer wait, its seat saved in Settings,
     and the real decision ingress; ``post`` answers while a concurrent Settings Save holds the lock."""
     from starlette.applications import Starlette
@@ -122,7 +125,21 @@ def _persist_remote(f, monkeypatch, surface, *, launcher=False):
 
     r.post, r.claimed_then, r.applied_then, r.forge = post, claimed_then, applied_then, forge
     r.unforge = lambda wait_id, forged: _forge(f.root, wait_id, forged, dict(r.pointer), remove=True)
-    command = [sys.executable, "-c", _REMOTE_OPERATION, str(f.root), current_custody_session_id(), TASK,
+    program = _REMOTE_OPERATION
+    if defer_application:
+        gate = f.root / "apply-review-choice"
+        r.allow_application = gate.touch
+        anchor = "model = Model()"
+        assert program.count(anchor) == 1
+        program = program.replace(anchor, f"""
+from pathlib import Path
+drain = review_operation._OperationWait._drain_controls
+def drain_when_allowed(self):
+    if Path({str(gate)!r}).exists():
+        drain(self)
+review_operation._OperationWait._drain_controls = drain_when_allowed
+{anchor}""")
+    command = [sys.executable, "-c", program, str(f.root), current_custody_session_id(), TASK,
                surface, str(os.getpid())]
     if launcher:  # Exercise Windows venv topology on every host: the interpreter is a grandchild.
         command = [sys.executable, "-c",
@@ -304,3 +321,284 @@ def test_a_role_save_whose_settings_lock_times_out_still_reports_its_applied_cla
         assert r.saved_target() == MODEL and "saved_request_id" not in r.canonical(r.row["wait_id"])
         assert json.loads(r.out.get(timeout=60)) == {"operation": "closed", "calls": [MODEL, OTHER_MODEL]}
         assert drain_owner_entries(f.root, TASK, set(), kinds={KIND_MODEL_WAIT}) == []
+
+
+@pytest.mark.parametrize("applied", [pytest.param(True, id="applied"), pytest.param(False, id="pending")])
+def test_direct_reviewer_repeat_cannot_refuse_the_original_settings_save(env, monkeypatch, applied):
+    """A competing POST cannot tell whether the claimed Settings write will land."""
+    from starlette.testclient import TestClient
+    from ouroboros.gateway import onboarding_host, owner_settings
+    from ouroboros.gateway.host_service import create_host_service_app
+    from ouroboros.owner_mailbox import KIND_MODEL_WAIT, drain_owner_entries
+    from tests._host_service_shared import _seed_token
+
+    _seed_token(env.root, permissions=["inject_chat"])
+    with _persist_remote(env, monkeypatch, "task_acceptance") as r, TestClient(
+            create_host_service_app(env.root), headers={"x-skill-token": "token"}) as host:
+        row = r.row if applied else r.forge("still-waiting")
+        assert row["role"] == "reviewer:one"
+        body = _decision(row, "persist-reviewer", **_PERSIST)
+        writes, repeats = [], []
+        write = owner_settings.write_text_atomic
+
+        def record_write(path, text):
+            write(path, text)
+            if path == r.path:
+                writes.append(r.saved_target())
+
+        def refuse_busy():
+            # The real document lock is held. Fail only this repeat, without waiting on the clock.
+            raise owner_settings.SettingsDocumentBusy("fixture busy while the original POST waits")
+
+        def repeat_while_locked(*_):
+            with monkeypatch.context() as fault:
+                if not applied:
+                    fault.setattr(owner_settings, "settings_document_mutation", refuse_busy)
+                repeats.append(host.post("/chat/decision", json=body))
+            with monkeypatch.context() as fault:
+                fault.setattr(onboarding_host, "_reset_interrupted_response", lambda *args, **kwargs:
+                              owner_settings.unsaved_error("fixture interrupted Reset", 409, reason_code="reset_interrupted"))
+                repeats.append(host.post("/chat/decision", json=body))
+            assert writes == [] and r.saved_target() == MODEL
+
+        monkeypatch.setattr(owner_settings, "write_text_atomic", record_write)
+        try:
+            observe = r.applied_then if applied else r.claimed_then
+            first = r.post(body, observe(repeat_while_locked))
+            assert first.status_code == 202, first.json()
+            assert (first.json()["applied"], first.json()["saved"]) == (applied, True), first.json()
+            late = host.post("/chat/decision", json=body)
+            assert late.status_code == (409 if applied else 200) and late.json()["saved"] is True, late.json()
+            assert r.canonical(row["wait_id"])["saved_request_id"] == body["request_id"]
+            assert writes == [MODEL, OTHER_MODEL] and r.saved_target() == OTHER_MODEL  # unrelated Save, then role save
+            assert json.loads(r.path.read_text())["OUROBOROS_TOOL_TIMEOUT_SEC"] == 77
+            assert [(reply.status_code, reply.json()["reason_code"], reply.json()["saved"]) for reply in repeats] == [
+                (409, "task_not_live", None) if applied else (503, "model_wait_decision_failed", None),
+                (409, "reset_interrupted", None),
+            ]
+        finally:
+            if not applied:
+                r.unforge(row["wait_id"], row)
+                finish = r.client.post("/api/decisions", json=_decision(r.row, "finish", **{**_PERSIST, "persist_role": False}))
+                assert finish.status_code == 202, finish.json()
+        assert json.loads(r.out.get(timeout=60)) == {"operation": "closed", "calls": [MODEL, OTHER_MODEL]}
+        assert drain_owner_entries(env.root, TASK, set(), kinds={KIND_MODEL_WAIT}) == []
+
+
+@contextlib.contextmanager
+def _posts_at_settings(monkeypatch, *senders):
+    """Park real handlers after admission. Each gate opens or refuses only its own Settings entry."""
+    from ouroboros.gateway import owner_settings
+
+    waiting = Queue()
+    acquire = owner_settings.settings_document_mutation
+    monkeypatch.setenv("OUROBOROS_SETTINGS_DOCUMENT_LOCK_TIMEOUT_SEC", "30")
+
+    @contextlib.contextmanager
+    def enter():
+        permit = Future()
+        waiting.put(permit)
+        permit.result(timeout=30)
+        with acquire():
+            yield
+
+    admitted = []
+    with monkeypatch.context() as fault, ThreadPoolExecutor(max_workers=len(senders)) as pool:
+        fault.setattr(owner_settings, "settings_document_mutation", enter)
+        try:
+            for send in senders:
+                response = pool.submit(send)
+                admitted.append(SimpleNamespace(response=response, permit=waiting.get(timeout=20)))
+            yield admitted
+        finally:
+            for post in admitted:
+                if not post.permit.done():
+                    post.permit.set_exception(owner_settings.SettingsDocumentBusy("fixture cleanup"))
+
+
+def test_direct_reviewer_original_timeout_does_not_disprove_admitted_repeat(env, monkeypatch):
+    from starlette.testclient import TestClient
+    from ouroboros.gateway import owner_settings
+    from ouroboros.gateway.host_service import create_host_service_app
+    from ouroboros.owner_mailbox import KIND_MODEL_WAIT, drain_owner_entries
+    from tests._host_service_shared import _seed_token
+
+    _seed_token(env.root, permissions=["inject_chat"])
+    with _persist_remote(env, monkeypatch, "task_acceptance", defer_application=True) as r, TestClient(
+            create_host_service_app(env.root), headers={"x-skill-token": "token"}) as host:
+        wait_id, request_id = r.row["wait_id"], "two-writers"
+        assert r.row["role"] == "reviewer:one"
+        body = _decision(r.row, request_id, **_PERSIST)
+        write, writes = owner_settings.write_text_atomic, []
+        document_lock = owner_settings.settings_document_mutation
+
+        def record_write(path, text):
+            write(path, text)
+            if path == r.path:
+                writes.append(r.saved_target())
+
+        monkeypatch.setattr(owner_settings, "write_text_atomic", record_write)
+        with _posts_at_settings(monkeypatch, lambda: r.client.post("/api/decisions", json=body),
+                                lambda: host.post("/chat/decision", json=body)) as (original, replay):
+            with document_lock():
+                waiting = r.canonical(wait_id)
+                assert waiting["state"] == "waiting" and waiting["pending_action"]["request_id"] == request_id
+                r.allow_application()
+                applied = until(lambda: r.canonical(wait_id).get("applied_request_id") == request_id, timeout=15)
+                assert applied
+                original.permit.set_exception(owner_settings.SettingsDocumentBusy("fixture: only Web timed out"))
+                first = original.response.result(timeout=15)
+                assert not replay.response.done() and writes == [] and r.saved_target() == MODEL
+            replay.permit.set_result(None)
+            second = replay.response.result(timeout=15)
+
+        failed, kept = first.json(), second.json()
+        assert first.status_code == 503 and failed["reason_code"] == "model_wait_decision_failed", failed
+        assert (failed["applied"], failed["saved"], failed["wait"]["state"]) == (True, None, "resolved"), failed
+        assert not any(key.startswith("_") for key in failed["wait"])
+        assert second.status_code == 200 and (kept["duplicate"], kept["applied"], kept["saved"]) == (True, True, True), kept
+        settled = r.canonical(wait_id)
+        assert settled["saved_request_id"] == settled["applied_request_id"] == request_id
+        assert settled["revision"] == failed["wait"]["revision"] and writes == [OTHER_MODEL]
+        assert json.loads(r.out.get(timeout=60)) == {"operation": "closed", "calls": [MODEL, OTHER_MODEL]}
+        assert drain_owner_entries(env.root, TASK, set(), kinds={KIND_MODEL_WAIT}) == []
+
+
+@pytest.mark.parametrize("failure", ["file-lock-with-admitted-repeat", "document-lock-then-repeat"])
+def test_mail_wait_settings_refusal_without_retirement_keeps_exact_repeat(live_wait, monkeypatch, failure):
+    from ouroboros import owner_mailbox as mailbox
+    from ouroboros.gateway import owner_settings
+    from ouroboros.task_custody import task_mail_lock
+    from tests.test_model_wait import _decision_clients, _light_wait, _switch
+
+    root, *_ = live_wait
+    path = _light_wait(live_wait, monkeypatch)
+    before = path.read_bytes()
+    row = {"wait_id": "wait-one", "revision": 1, "task_attempt": 1, "state": "waiting", "role": "light"}
+    model_wait.mutate_wait(root, "task-one", "wait-one", lambda _: row)
+    body = _switch({**row, "task_id": "task-one"})
+
+    with _decision_clients(root) as clients:
+        def send():
+            return clients["web"](body)
+
+        def retry():
+            return clients["host"](body)
+
+        if failure == "file-lock-with-admitted-repeat":
+            with _posts_at_settings(monkeypatch, send, retry) as (original, replay):
+                with task_mail_lock(root, "task-one", timeout_sec=0) as locked, monkeypatch.context() as fault:
+                    assert locked  # the first writer cannot prove absence and fence the shared claim
+                    fault.setattr(config, "_acquire_settings_lock", lambda: None)
+                    original.permit.set_result(None)
+                    first = original.response.result(timeout=15)
+                    assert not replay.response.done() and path.read_bytes() == before
+                replay.permit.set_result(None)
+                second = replay.response.result(timeout=15)
+        else:
+            with _posts_at_settings(monkeypatch, send) as (original,):
+                original.permit.set_exception(owner_settings.SettingsDocumentBusy("fixture: Web timed out"))
+                first = original.response.result(timeout=15)
+                assert path.read_bytes() == before
+            second = retry()
+
+    failed, kept = first.json(), second.json()
+    assert first.status_code == 503 and (failed["applied"], failed["saved"]) == (False, None), failed
+    assert failed["wait"]["pending_action"]["request_id"] == body["request_id"]
+    assert not any(key.startswith("_") for key in failed["wait"])
+    assert second.status_code == 200 and (kept["duplicate"], kept["applied"], kept["saved"]) == (True, False, True), kept
+    assert json.loads(json.loads(path.read_bytes())["OUROBOROS_MODEL_ACCOUNTS"])["light"] == "account-b"
+    [letter] = mailbox.mail_records(mailbox._mailbox_path(root, "task-one"))
+    assert letter["msg_id"] == f"model_wait:wait-one:{body['request_id']}"
+
+
+@pytest.mark.parametrize("case", ["first-rollback", "repeat-rollback", "ordinary", "legacy"])
+def test_direct_reviewer_settings_replay_across_ingresses(env, monkeypatch, case):
+    """The exact press uses one Settings write even when Web and Host handlers overlap."""
+    import sqlite3
+
+    from starlette.testclient import TestClient
+    from ouroboros import store
+    from ouroboros.gateway import owner_settings
+    from ouroboros.gateway.host_service import create_host_service_app
+    from ouroboros.model_slots import apply_model_role_override
+    from ouroboros.owner_mailbox import KIND_MODEL_WAIT, drain_owner_entries
+    from tests._host_service_shared import _seed_token
+
+    _seed_token(env.root, permissions=["inject_chat"])
+    with _persist_remote(env, monkeypatch, "task_acceptance") as r, TestClient(
+            create_host_service_app(env.root), headers={"x-skill-token": "token"}) as host:
+        wait_id, request_id = "settings-replay", "persist-reviewer"
+        row = r.forge(wait_id)  # keep the real controller alive without consuming this row
+        assert row["role"] == "reviewer:one"
+        body = _decision(row, request_id, **_PERSIST)
+        expected = {key: value for key, value in body.items() if key != "decision_id"}
+        writes, repeats = [], []
+        put, write = store.Txn.put_handoff, owner_settings.write_text_atomic
+        document_lock = owner_settings.settings_document_mutation
+
+        def repeat():
+            return host.post("/chat/decision", json=body)
+
+        def rollback(txn, task_id, kind, op_id, facts):
+            put(txn, task_id, kind, op_id, facts)
+            if (task_id, kind, op_id) == (TASK, "model_waits", wait_id) and facts.get("saved_request_id") == request_id:
+                assert r.saved_target() == OTHER_MODEL  # both the original receipt and any repair roll back
+                raise sqlite3.OperationalError("fixture rolled back reviewer save receipt")
+
+        def write_settings(path, text):
+            write(path, text)
+            writes.append(r.saved_target())
+
+        @contextlib.contextmanager
+        def repeat_before_first_writer():
+            if not repeats:
+                repeats.append(None)  # Web claimed; Host reaches the Settings writer first
+                repeats[0] = repeat()
+                if case == "repeat-rollback":  # this refusal says nothing about the other POST
+                    fault.setattr(config, "_acquire_settings_lock", lambda: None)
+            with document_lock():
+                yield
+
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(owner_settings, "write_text_atomic", write_settings)
+                if case.endswith("rollback"):
+                    fault.setattr(store.Txn, "put_handoff", rollback)
+                if case in ("repeat-rollback", "ordinary"):
+                    fault.setattr(owner_settings, "settings_document_mutation", repeat_before_first_writer)
+                if case == "legacy":
+                    model_wait.mutate_wait(env.root, TASK, wait_id, lambda previous: {
+                        **previous, "pending_action": expected})  # the old direct writer recorded no proof
+                else:
+                    first = r.client.post("/api/decisions", json=body)
+                    assert first.status_code == (202 if case == "ordinary" else 503), first.json()
+                    assert first.json()["saved"] is (None if case == "repeat-rollback" else True), first.json()
+                    assert first.json()["applied"] is False and writes == [OTHER_MODEL]
+                if case in ("first-rollback", "legacy"):
+                    if case == "first-rollback":
+                        owner_settings._owner_update_settings(lambda settings: apply_model_role_override(
+                            settings, role="reviewer:one", model=MODEL, credential_profile_id="", use_local=False))
+                    newer = r.path.read_bytes()
+                    writes.clear()
+                    retried = repeat()
+                    assert r.path.read_bytes() == newer and writes == []
+                    assert retried.status_code == 503, retried.json()
+                    reply = retried.json()
+                    assert (reply["reason_code"], reply["saved"], reply["applied"]) == (
+                        "model_wait_settings_unconfirmed", None, False), reply
+                else:
+                    [retried] = repeats
+                    assert retried.status_code == (200 if case == "ordinary" else 503), retried.json()
+                    assert (retried.json()["saved"], retried.json()["applied"]) == (True, False)
+                    if case == "ordinary":
+                        assert retried.json()["duplicate"] is True and first.json()["duplicate"] is False
+                current = r.canonical(wait_id)
+                assert current["pending_action"] == expected and current["revision"] == row["revision"]
+                assert current.get("saved_request_id") == (request_id if case == "ordinary" else None)
+        finally:
+            r.unforge(wait_id, row)
+            finish = r.client.post("/api/decisions", json=_decision(r.row, "finish", **{**_PERSIST, "persist_role": False}))
+            assert finish.status_code == 202, finish.json()
+            assert json.loads(r.out.get(timeout=60)) == {"operation": "closed", "calls": [MODEL, OTHER_MODEL]}
+        assert drain_owner_entries(env.root, TASK, set(), kinds={KIND_MODEL_WAIT}) == []

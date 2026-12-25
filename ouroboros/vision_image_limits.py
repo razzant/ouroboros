@@ -4,11 +4,13 @@ This is not a model-name capability table. Only the direct, fixed Anthropic API
 endpoint below has a verified bound here. Compatible gateways, relays and native
 subscription routes keep unknown limits unknown.
 
-Source (checked 2026-10-09): https://platform.claude.com/docs/en/build-with-claude/vision
-The direct API accepts JPEG/PNG/GIF/WebP, up to 10 MB base64 per image and 8000 pixels per side.
-The host keeps 7.5 MB raw, and the existing live-image budget keeps Main below the
-many-image threshold. A known unsupported format without local conversion becomes an
-explicit ``IMAGE_ROUTE_FORMAT_UNSUPPORTED`` route note.
+Source (checked 2026-10-09, updated 2026-12-18 for >20-image requests):
+https://platform.claude.com/docs/en/build-with-claude/vision
+The direct API accepts JPEG/PNG/GIF/WebP, up to 10 MB base64 per image, 8000 pixels per side
+for <=20 images per request, and 2000 pixels per side when a request carries >20 images.
+The host keeps 7.5 MB raw and applies the 2000 px cap automatically whenever a direct Anthropic
+request exceeds 20 images (e.g. Max mode's 25-image high-water mark). A known unsupported format
+without local conversion becomes an explicit ``IMAGE_ROUTE_FORMAT_UNSUPPORTED`` route note.
 
 Limits apply to the send copy before image hashing. A derivative carries
 ``_original_image_url`` (stripped before the wire): the refused-image set, caption memo
@@ -18,7 +20,8 @@ registers its canonical preparation around the waitable send, so a wait/switch r
 pixels and caption memo/refusal identity for the actual route. A caption or VLM
 candidate whose known limits cannot carry the image is passed over with that reason;
 one block's preparation failure stays that block's caption failure or note. No tiling
-is added; a provider may still resize internally.
+is added; a provider may still resize internally. ``own_lane_without_media`` names our own
+lanes that cannot carry a video, audio or PDF original: a limit of our adapters, not a model's.
 """
 from __future__ import annotations
 
@@ -28,7 +31,12 @@ from typing import Any
 from ouroboros.image_preparation import prepare_image_bytes
 
 
-def prepare_image_block_for_route(block: dict, model: str) -> tuple[dict, str]:
+_DIRECT_ANTHROPIC_MANY_IMAGES_THRESHOLD = 20
+_DIRECT_ANTHROPIC_MAX_SIDE = 8000
+_DIRECT_ANTHROPIC_MANY_IMAGES_MAX_SIDE = 2000
+
+
+def prepare_image_block_for_route(block: dict, model: str, *, many_images: bool = False) -> tuple[dict, str]:
     from ouroboros.llm import LLMClient
     from ouroboros.vision_routing import _image_url_from_block
 
@@ -46,8 +54,10 @@ def prepare_image_block_for_route(block: dict, model: str) -> tuple[dict, str]:
     if not original_url.startswith("data:") or ";base64," not in original_url:
         return source, ""  # URL/file-id image bytes remain owned by that remote source.
     raw = base64.b64decode(original_url.split(";base64,", 1)[1], validate=True)
-    prepared = prepare_image_bytes(raw, max_bytes=7_500_000, max_side=8000,
-                                   reason="the direct Anthropic API image limit")
+    max_side = _DIRECT_ANTHROPIC_MANY_IMAGES_MAX_SIDE if many_images else _DIRECT_ANTHROPIC_MAX_SIDE
+    reason = ("the direct Anthropic API >20-image dimension limit" if many_images
+              else "the direct Anthropic API image limit")
+    prepared = prepare_image_bytes(raw, max_bytes=7_500_000, max_side=max_side, reason=reason)
     if prepared.mime not in {"image/jpeg", "image/png", "image/gif", "image/webp"}:
         raise ValueError(f"IMAGE_ROUTE_FORMAT_UNSUPPORTED: the direct Anthropic API requires JPEG, PNG, GIF "
                          f"or WebP; {prepared.mime} could not be converted locally. {prepared.note} Original retained.")
@@ -60,9 +70,19 @@ def prepare_image_block_for_route(block: dict, model: str) -> tuple[dict, str]:
     return changed, prepared.note
 
 
-def prepare_route_images(messages: list[dict], model: str) -> list[dict]:
+def prepare_route_images(
+    messages: list[dict], model: str, *, many_images_override: bool | None = None,
+) -> list[dict]:
     from ouroboros.vision_routing import _is_image
 
+    if many_images_override is None:
+        total_images = sum(
+            1 for message in messages if isinstance(message.get("content"), list)
+            for block in message["content"] if _is_image(block)
+        )
+        many_images = total_images > _DIRECT_ANTHROPIC_MANY_IMAGES_THRESHOLD
+    else:
+        many_images = bool(many_images_override)
     result = []
     changed = False
     for message in messages:
@@ -76,7 +96,10 @@ def prepare_route_images(messages: list[dict], model: str) -> list[dict]:
                 parts.append(block)
                 continue
             try:
-                prepared, note = prepare_image_block_for_route(block, model)
+                prepared, note = (
+                    prepare_image_block_for_route(block, model, many_images=True)
+                    if many_images else prepare_image_block_for_route(block, model)
+                )
             except (OSError, ValueError) as exc:
                 prepared, note = {"type": "text", "text": f"[image pixels unavailable: {exc}]"}, ""
                 if block.get("_source_path"):
@@ -93,8 +116,10 @@ def prepare_route_images(messages: list[dict], model: str) -> list[dict]:
 def prepare_query_images(images: Any, model: str) -> list[dict]:
     from ouroboros.vision_routing import _image_url_from_block
 
+    img_list = list(images)
+    many_images = len(img_list) > _DIRECT_ANTHROPIC_MANY_IMAGES_THRESHOLD
     result = []
-    for image in images:
+    for image in img_list:
         if image.get("url"):
             url = image["url"]
         else:
@@ -102,7 +127,7 @@ def prepare_query_images(images: Any, model: str) -> list[dict]:
         source = {"type": "image_url", "image_url": {"url": url}}
         if image.get("_original_image_url"):
             source["_original_image_url"] = image["_original_image_url"]
-        prepared, note = prepare_image_block_for_route(source, model)
+        prepared, note = prepare_image_block_for_route(source, model, many_images=many_images)
         prepared_url = _image_url_from_block(prepared)
         result.append(dict(image) if prepared_url == url else {
             "url": prepared_url, "_original_image_url": image.get("_original_image_url") or url,
@@ -137,8 +162,9 @@ def sent_caption_identity(usage: Any, model: str, key: str, note: str) -> tuple[
     return model, f"{digests[0]}|{model}|v1" if len(digests) == 1 else "", str(receipt.get("note") or "")
 
 
-def query_image_messages(prompt: str, images: list[dict]) -> list[dict]:
-    """Preserve the original input across a VLM wait that selects a new route."""
+def query_image_messages(prompt: str, images: list[dict], media: Any = ()) -> list[dict]:
+    """Preserve the original input across a VLM wait that selects a new route; ``media`` parts
+    (``tools/vision_media``: a video, audio or PDF original) follow the images unchanged."""
     from ouroboros.vision_routing import query_image_url
 
     content = [{"type": "text", "text": prompt}]
@@ -151,7 +177,21 @@ def query_image_messages(prompt: str, images: list[dict]) -> list[dict]:
         if image.get("_original_image_url"):
             block["_original_image_url"] = image["_original_image_url"]
         content.append(block)
+    content.extend(dict(part) for part in media or ())
     return [{"role": "user", "content": content}]
+
+
+# Our own lanes whose wire flattens, drops or does not map a video, audio or document part: the limit is
+# ours, not evidence about a model. An OpenAI-compatible Chat route carries the part as given.
+_OWN_LANES_WITHOUT_MEDIA = {"local": "local llama.cpp", "gigachat": "GigaChat",
+                            "anthropic": "Anthropic Messages", "claudexor": "Claudexor"}
+
+
+def own_lane_without_media(model: str, use_local: Any = None) -> str:
+    """Our own lane that cannot carry a media part, named; "" when the route's wire carries it."""
+    from ouroboros.provider_models import provider_for_model
+
+    return _OWN_LANES_WITHOUT_MEDIA.get(provider_for_model(model, use_local=use_local), "")
 
 
 def prepare_caption_image(block: dict, ctx: Any, llm: Any, usage: dict) -> tuple[str, str, str, str, str]:

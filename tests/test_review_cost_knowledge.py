@@ -67,7 +67,10 @@ def test_missing_amount_changes_cost_knowledge_not_verdict_or_free_reuse(tmp_pat
     written = review_ledger.write_record(tmp_path, review_ledger.ReviewLedgerRecord.from_dict(record))
     assert review_ledger.load_record(tmp_path, record["record_id"])["cost"] == record["cost"]
     assert review_ledger.recent_records(tmp_path, "task-1", 1)[0]["cost"] == record["cost"]
-    assert review_result(written, reused=True)["cost"] == {"usd": 0.0, "unknown": False}
+    free = review_result(written, reused=True)
+    assert free["cost"] == {"usd": 0.0, "unknown": False}
+    # The free read still names the purchase it read and that purchase's retained bill, its gap kept unknown.
+    assert (free["review_wave_id"], free["wave_cost"]) == ("wave-1", {"usd": 1.25, "unknown": True})
 
 
 @pytest.mark.parametrize("first_final", [True, False])
@@ -383,6 +386,7 @@ def test_single_exact_review_reply_keeps_the_no_read_fast_path(monkeypatch):
     reply = {**legacy, "ledger_attempt_ids": ["ordinary"], "cost_final": True}
     costs.observe(reply, emitted.append)
     assert emitted == [reply]
+    costs.failed({"ordinary": {"state": "settled"}})  # the same id, observed late without its bill
     assert costs.project(reply) == {**reply, "cost_partial": False, "cost_estimated": False}
 
 

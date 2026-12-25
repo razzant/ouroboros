@@ -10,7 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import cancel_intents, peer_channel, peer_channel_queue as delivery, peer_letters, peer_links, peer_replies
+from ouroboros import (
+    cancel_intents, peer_channel, peer_channel_queue as delivery, peer_letters, peer_link_store, peer_replies,
+)
 from ouroboros.gateways.peer import PeerGateway, _unavailable
 from ouroboros.install_identity import acting_as
 from ouroboros.task_results import STATUS_CANCELLED, STATUS_COMPLETED, STATUS_RUNNING, write_task_result
@@ -49,7 +51,7 @@ def test_channel_retry_of_after_deadline_wakes_idle_delivery(tmp_path, monkeypat
                               drive_root=ch.root_a, budget_drive_root=ch.root_a)
         lid, words = "msg-" + "2" * 32, "Past due letter"
         with acting_as(ch.root_a):
-            account = peer_links.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
+            account = peer_link_store.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
             delivery.record_queued_message(
                 ch.root_a, ch.link_id, lid, place_id=ch.place_a, account_id=account, text=words, reply_to="",
                 origin={"kind": "tool", "task_id": ctx.task_id},
@@ -70,7 +72,7 @@ def test_confirmed_worker_exit_after_commit_before_wake_delivers_once(tmp_path, 
         lid = peer_replies.message_letter_id(ch.link_id, tid, "", text)
         marker = tmp_path / "intent-durable"
         with acting_as(ch.root_a):
-            account = peer_links.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
+            account = peer_link_store.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
             basis = peer_letters.speech_basis(ch.root_a, ch.place_a, kind="owner")
         script = f"""
 import pathlib, threading
@@ -128,7 +130,7 @@ def test_later_tree_stop_does_not_poison_adopted_approved_automatic_reply(tmp_pa
             tool = json.loads(_message_ouroboros(ctx, place_id=ch.place_a, text=words).text)
             assert tool["status"] == "queued" and tool["reason"] == "channel_unconfirmed", tool
             assert tool["letter_id"] == peer_replies.message_letter_id(lid, tid, "input-1", words)
-            peer_links.record_owed(root, lid, tid, place_id=ch.place_a)
+            peer_link_store.record_owed(root, lid, tid, place_id=ch.place_a)
             _approve(SimpleNamespace(root_b=root, place_b=ch.place_a, link_id=lid), tid, words, {"presence": meta})
             write_task_result(root, tid, STATUS_COMPLETED, result=words, terminal_origin="model_final", chat_id=1,
                               source="presence", parent_task_id=ancestor, metadata={"presence": meta})
@@ -142,6 +144,6 @@ def test_later_tree_stop_does_not_poison_adopted_approved_automatic_reply(tmp_pa
         ch.fwd_a_to_b.set_mode("forward")
         with acting_as(root):
             delivery.flush_link_sync(root, lid)  # queued tool hold is handled before the approved owed reply
-            assert peer_links.owed_refs(root, lid) == []
+            assert peer_link_store.owed_refs(root, lid) == []
         _poll_until(_flush_threads_idle, timeout=8)
         assert _incoming_message_ids(ch.root_b, lid) == [tool["letter_id"]]

@@ -1,6 +1,6 @@
 """Remote start outcomes with in-memory records and inert stand-ins for all transport/effects."""
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -36,7 +36,9 @@ def test_remote_start_keeps_permission_and_copy_unless_nonstart_is_proven(monkey
     monkeypatch.setattr(deadline, 'stop_wanted', lambda *_: case == 'local_stop')
     monkeypatch.setattr(remote_engines, 'admit_new_work', lambda *a, **k: effects.append('admit'))
     monkeypatch.setattr(gateway, '_record_phase', lambda _, phase: effects.append(phase))
-    monkeypatch.setattr(gateway, '_prepare_start', lambda *_: {'_staged_folder': {'created': True, 'folder': 'fixture'}})
+    monkeypatch.setattr(gateway, '_prepare_start', lambda _request, _key, *, prepared_transfer=None: {
+        '_staged_folder': {'created': True, 'folder': 'fixture'},
+    })
     monkeypatch.setattr(remote_workspace, 'remove_unstarted_folder', lambda *_: effects.append('release') or ' released')
 
     def post(_self, _request, *, idempotency_key):
@@ -50,7 +52,7 @@ def test_remote_start_keeps_permission_and_copy_unless_nonstart_is_proven(monkey
 
     monkeypatch.setattr(ClaudexorGateway, 'start_run', post)
     if case == 'competing_mark':
-        def other_posting_mark(*_):
+        def other_posting_mark(*_, **_kw):
             records['inv']['posted'] = 200
             raise deadline._unsent('remote_start_stopped', 'this call did not POST', posted=100)
         monkeypatch.setattr(deadline, 'note_posting', other_posting_mark)
@@ -188,14 +190,23 @@ def _fresh_gateway(monkeypatch, records, effects):
     monkeypatch.setattr(deadline, '_held', lambda *a, **k: nullcontext())
     monkeypatch.setattr(deadline, '_load', lambda key, root=None: (
         ('ok', dict(records[key])) if key in records else ('absent', None)))
-    monkeypatch.setattr(deadline, '_write', lambda row, root=None: records.update({row['invocation_id']: dict(row)}))
+
+    def write(row, root=None, *, admitted=None):
+        if admitted is not None and not admitted():
+            return False
+        records[row['invocation_id']] = dict(row)
+        return True
+
+    monkeypatch.setattr(deadline, '_write', write)
     monkeypatch.setattr(deadline, 'settled_problem', lambda *_: ('', ''))
     monkeypatch.setattr(deadline, '_stopped', lambda *_: False)
     monkeypatch.setattr(deadline, 'stop_wanted', lambda *_: False)
     monkeypatch.setattr(remote_identity, 'installation_id', lambda: 'fixture-install')
     monkeypatch.setattr(model_wait, 'current_model_wait', lambda: None)
     monkeypatch.setattr(remote_engines, 'admit_new_work', lambda *a, **k: effects.append('admit'))
-    monkeypatch.setattr(gateway, '_prepare_start', lambda *_: {'_staged_folder': {'created': True, 'folder': 'fixture'}})
+    monkeypatch.setattr(gateway, '_prepare_start', lambda _request, _key, *, prepared_transfer=None: {
+        '_staged_folder': {'created': True, 'folder': 'fixture'},
+    })
     monkeypatch.setattr(remote_workspace, 'remove_unstarted_folder', lambda *_: effects.append('release') or ' released')
 
     def post(_self, _request, *, idempotency_key):
@@ -311,6 +322,572 @@ def test_a_sweep_that_closed_staging_first_leaves_the_post_lookup_only(monkeypat
     assert [event['type'] for event in emitted].count(delegate_custody.START_FAILED) == 1
 
 
+def test_recovered_remote_start_rechecks_pending_input_authority_after_staging(monkeypatch):
+    from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED
+    from ouroboros.delegate_resume import StartHeld
+
+    records, effects, emitted = {}, [], []
+    gateway = _fresh_gateway(monkeypatch, records, effects)
+    _custody_store(monkeypatch, _requested_rows(), emitted,
+                   on_staging=lambda: effects.append('staging'))
+    # The recovered invocation in the delegate tool has already proved its current inputs.
+    # Here we model the source being withdrawn during remote preparation.
+    monkeypatch.setattr(deadline, 'check_start', lambda *args, **kwargs: True)
+
+    def current_at_post():
+        assert 'staging' in effects
+        raise StartHeld(RETRY_INPUTS_UNVERIFIED)
+
+    with pytest.raises(StartHeld, match=RETRY_INPUTS_UNVERIFIED):
+        gateway.start_run({}, idempotency_key='inv', recovering=True, before_post=current_at_post)
+    assert 'post' not in effects and 'release' not in effects
+    assert records['inv']['state'] == 'unconfirmed'
+    assert not any(event.get('phase') == 'posting' for event in emitted)
+
+
+def test_fresh_remote_start_withdrawn_after_staging_retires_its_copy_and_permission(monkeypatch):
+    """Gateway level (the low-level eligibility fixtures, not the fresh row's unproven-store gate): a fresh start whose
+    linked inputs fail the check after staging is a local no-send that closes exactly like any other."""
+    from ouroboros import delegate_custody, delegate_pending
+    from ouroboros.delegate_resume import StartHeld
+
+    records, effects, emitted = {}, [], []
+    gateway = _fresh_gateway(monkeypatch, records, effects)
+    _custody_store(monkeypatch, _requested_rows(), emitted, on_staging=lambda: effects.append('staging'))
+
+    def withdrawn(*_args):
+        assert 'staging' in effects
+        raise StartHeld(delegate_pending.RETRY_INPUTS_UNVERIFIED)
+
+    monkeypatch.setattr(delegate_pending, 'check_replay_inputs', withdrawn)
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        gateway.start_run({}, idempotency_key='inv', before_post=lambda: delegate_pending.withdrawn_before_post(None, {}))
+    failure = caught.value
+    assert failure.code == 'linked_inputs_withdrawn' and failure.unsent is True and deadline.start_proven_unrun(failure)
+    assert not deadline.start_proven_unrun(failure, recovering=True)  # a retry's earlier unknown is never closed by it
+    assert 'post' not in effects and 'release' in effects and records['inv']['state'] == 'terminal'
+    assert not any(event.get('phase') == 'posting' for event in emitted)
+    assert [event['type'] for event in emitted].count(delegate_custody.START_FAILED) == 0  # the caller's settlement closes it
+
+
+@pytest.mark.parametrize('race', ['none', 'posting', 'filled'])
+def test_claimed_input_withdrawal_closes_only_proven_staging(tmp_path, monkeypatch, race):
+    from ouroboros import delegate_custody as custody, delegate_invocation as inv, remote_retirement as retirement
+    from ouroboros.gateways.claudexor_start_claims import RUN, routing
+
+    records, effects = {}, []
+    gateway = _fresh_gateway(monkeypatch, records, effects)
+    gateway.custody_root = tmp_path
+    gateway.engine_ref = {**_REF, 'remote_root': '/copies'}
+    assert custody.emit(tmp_path, custody.START_REQUESTED, {
+        **_REQUEST, 'run_id': '', 'root_task_id': 'task', 'request': {'prompt': 'p'},
+        'engine_ref': gateway.engine_ref, 'daemon_store_id': 'store', inv.MODE: True,
+    })
+
+    def withdraw():
+        if race == 'posting':
+            gateway._record_phase('inv', 'posting', expected_phase='staging')
+        if race == 'filled':
+            assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {**_REQUEST, 'run_id': '', inv.CLAIM: {
+                'claim_id': 'sc-' + 'a' * 32, 'store_id': 'store', 'operation': RUN, 'thread_id': None,
+                'request_digest': 'sha256:' + 'b' * 64,
+            }})
+        raise ClaudexorUnavailable('linked_inputs_withdrawn', 'the selected source was withdrawn')
+
+    with routing('inv', lambda *_a, **_k: pytest.fail('claim issue must not send')):
+        with pytest.raises(ClaudexorUnavailable, match='source was withdrawn') as exc:
+            gateway.start_run({}, idempotency_key='inv', before_post=withdraw)
+    assert exc.value.engine_claim == ('unsent' if race == 'none' else 'unknown')
+    assert records['inv']['state'] == 'unconfirmed' and effects == ['admit']
+    with store.open_store(tmp_path, write=False) as txn:
+        duty = txn.get_row(retirement.RUNLESS_DUTIES, 'inv')
+        refusal = txn.get_row('custody_refused', 'inv')
+        if race == 'none':
+            assert duty['staged'] is True and refusal['failure']['reason'] == 'linked_inputs_withdrawn'
+            assert refusal['failure']['event_id'] == duty['closure_event_id']
+        else:
+            assert duty is None and refusal is None
+
+
+def test_claimed_panic_staging_can_close_offline_but_cannot_create_or_clean_now(tmp_path, monkeypatch):
+    from ouroboros import delegate_custody as custody, delegate_invocation as inv, owner_keep, remote_retirement as retirement
+    from ouroboros import review_operation
+    from ouroboros.gateways.claudexor_start_claims import routing
+
+    records, effects, removals = {}, [], []
+    gateway = _fresh_gateway(monkeypatch, records, effects)
+    ref = {**_REF, 'remote_root': '/copies'}
+    gateway.custody_root, gateway.engine_ref = tmp_path, ref
+    sender = {'pid': 101, 'birth': 'fixture'}
+    monkeypatch.setattr(review_operation, 'controller_identity', lambda: sender)
+    monkeypatch.setattr(review_operation, 'controller_state', lambda *_a: 'alive')
+    monkeypatch.setattr(owner_keep, 'gate', lambda *_a: nullcontext(''))
+    monkeypatch.setattr(retirement, 'retire_staged', lambda ref, key, *, runless, admitted:
+                        removals.append((ref, key, runless, admitted())) or True)
+    assert custody.emit(tmp_path, custody.START_REQUESTED, {
+        **_REQUEST, 'run_id': '', 'root_task_id': 'task', 'request': {'prompt': 'p'},
+        'engine_ref': ref, 'daemon_store_id': 'store', inv.MODE: True, inv.CLAIM_SENDER: sender,
+    })
+
+    def stop_during_stage(*_args, prepared_transfer=None):
+        assert prepared_transfer is None
+        assert custody.emit(tmp_path, custody.CONTAINMENT_FAULT, {**_REQUEST, 'run_id': '',
+            'reason': remote_stops.PANIC_STOP_UNCONFIRMED, 'detail': 'stop requested', 'engine_ref': ref})
+        [closed] = custody.reconcile_orphaned_runs(tmp_path, set(), attach_remote=False,
+            gateway_factory=lambda: pytest.fail('staging Stop must not contact an engine'))
+        assert closed['action'] == 'invocation_closed_unsent'
+        assert retirement.retire_runless(tmp_path, lambda: True) == [] and not removals  # still in the staging call
+        return {'_staged_folder': {'created': True, 'folder': 'fixture'}}
+
+    monkeypatch.setattr(gateway, '_prepare_start', stop_during_stage)
+    with routing('inv', lambda *_a, **_k: pytest.fail('claim issue must not send')):
+        with pytest.raises(ClaudexorUnavailable) as exc:
+            gateway.start_run({}, idempotency_key='inv')
+    assert exc.value.code == 'remote_start_not_replayed' and effects == ['admit'] and not removals
+    with store.open_store(tmp_path, write=False) as txn:
+        duty = txn.get_row(retirement.RUNLESS_DUTIES, 'inv')
+        assert duty['staged'] is True and duty['sender_returned'] is True
+        assert txn.get_row('custody_refused', 'inv')['failure']['reason'] == 'remote_start_not_sent'
+    stopped = False
+    eligible = retirement._runless_current
+
+    def stop_after_proof(*args):
+        nonlocal stopped
+        proof = eligible(*args)
+        assert proof is not None
+        stopped = True
+        return proof
+
+    def sweep():
+        return custody.reconcile_orphaned_runs(tmp_path, set(),
+            gateway_factory=lambda: pytest.fail('runless retirement does not need an engine gateway'),
+            observe_pending=lambda: not stopped, replay_pending=lambda: not stopped,
+            attach_remote=lambda: not stopped)
+
+    with monkeypatch.context() as stop:
+        stop.setattr(retirement, '_runless_current', stop_after_proof)
+        assert sweep() == [] and stopped
+    assert records['inv']['state'] == 'unconfirmed' and not removals
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(retirement.RUNLESS_DUTIES, 'inv') == duty
+    stopped = False
+    [removed] = sweep()
+    assert removed['action'] == retirement.RUNLESS_RETIRED and removals == [(ref, 'inv', True, True)]
+
+
+@pytest.mark.parametrize('proof', ['returned', 'dead', 'unknown', 'filled', 'damaged'])
+def test_posting_stop_closes_only_an_empty_exact_slot_after_the_checked_sender_is_over(tmp_path, monkeypatch, proof):
+    from ouroboros import delegate_custody as custody, delegate_invocation as inv
+    from ouroboros import execution_domain, owner_keep, review_operation
+    from ouroboros import remote_retirement as retirement
+    from ouroboros.delegate_resume import StartHeld, checked_start
+    from ouroboros.gateways.claudexor_start_claims import RUN, routed
+    from ouroboros.owner_pause import run_operation
+
+    records, effects, removals = {}, [], []
+    gateway = _fresh_gateway(monkeypatch, records, effects)
+    ref = {**_REF, 'remote_root': '/copies'}
+    gateway.custody_root, gateway.engine_ref = tmp_path, ref
+    sender = {'pid': 101, 'birth': 'fixture'}
+    monkeypatch.setattr(review_operation, 'controller_identity', lambda: sender)
+    monkeypatch.setattr(review_operation, 'controller_state', lambda _: 'alive')
+    monkeypatch.setattr(remote_stops, '_LOOKED_UP', {})
+    monkeypatch.setattr(retirement, '_RETIRE_DUE', {})
+    monkeypatch.setattr(owner_keep, 'gate', lambda *_a: nullcontext(''))
+    monkeypatch.setattr(retirement, 'retire_staged', lambda ref, key, *, runless, admitted:
+                        removals.append((ref, key, runless, admitted())) or True)
+
+    def offline():
+        raise ClaudexorUnavailable('remote_unreachable', 'no tunnel in this fixture')
+
+    monkeypatch.setattr(execution_domain, 'engine_factory', lambda *_a, **_kw: offline)
+    monkeypatch.setattr(ClaudexorGateway, 'start_run', lambda client, request, *, idempotency_key:
+                       routed(idempotency_key)(client, RUN, None, request))
+    monkeypatch.setattr(gateway, '_request', lambda *_a, **_kw: pytest.fail('must not issue or create'))
+    assert custody.emit(tmp_path, custody.START_REQUESTED, {
+        **_REQUEST, 'run_id': '', 'root_task_id': 'task', 'request': {'prompt': 'p'},
+        'engine_ref': ref, 'daemon_store_id': 'store', inv.MODE: True, inv.CLAIM_SENDER: sender,
+    })
+
+    def sweep():
+        return custody.reconcile_orphaned_runs(tmp_path, set(), attach_remote=False, gateway_factory=offline)
+
+    phase = gateway._record_phase
+
+    def stop_at_posting(key, name, **expected):
+        phase(key, name, **expected)
+        effects.append(name)
+        if name != 'posting':
+            return
+        if proof == 'filled':
+            assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {**_REQUEST, inv.CLAIM: {
+                'claim_id': 'sc-' + 'a' * 32, 'store_id': 'store', 'operation': RUN, 'thread_id': None,
+                'request_digest': 'sha256:' + 'b' * 64}, inv.CLAIM_SENDER: sender})
+        assert custody.emit(tmp_path, custody.CONTAINMENT_FAULT, {**_REQUEST, 'run_id': '',
+            'reason': remote_stops.PANIC_STOP_UNCONFIRMED, 'engine_ref': ref})
+        sweep()
+        assert custody.invocation_record(tmp_path, key)['state'] == 'pending'  # sender is still inside the lease
+
+    monkeypatch.setattr(gateway, '_record_phase', stop_at_posting)
+    real_emit = custody.emit
+    with monkeypatch.context() as fault:
+        if proof in {'dead', 'unknown'}:
+            fault.setattr(custody, 'emit', lambda root, kind, payload, **kw: (
+                kind != custody.ENGINE_CLAIM_RETURNED and real_emit(root, kind, payload, **kw)))
+        with pytest.raises(StartHeld, match='delegated_start_custody_changed'):
+            run_operation(SimpleNamespace(drive_root=tmp_path, task_id='task', root_task_id='task'),
+                          checked_start(tmp_path, 'task', 'inv', lambda: gateway.start_run({}, idempotency_key='inv'),
+                                        first=True, claimed=True))
+    # Admission first checks the staging recipient and then rechecks it before claim issue.
+    # Both are local reads; the transport sentinel above forbids either POST and no cleanup ran.
+    assert effects == ['admit', 'staging', 'posting', 'admit'] and not removals
+    assert records['inv']['state'] == 'unconfirmed'
+    before = custody.invocation_record(tmp_path, 'inv')
+    assert before.get(inv.CLAIM_RETURNED, False) is (proof in {'returned', 'damaged'})
+    if proof in {'dead', 'unknown'}:
+        monkeypatch.setattr(review_operation, 'controller_state', lambda _: proof)
+    if proof == 'damaged':
+        with store.open_store(tmp_path, write=True) as txn:
+            opened = txn.get_row('custody_open', 'invocation:inv')
+            opened.pop(inv.CLAIM)
+            txn.put_row('custody_open', 'invocation:inv', opened)
+    outcomes = sweep()
+    closed = proof in {'returned', 'dead'}
+    assert any(row['action'] == 'invocation_closed_unsent' for row in outcomes) is closed
+    assert custody.invocation_record(tmp_path, 'inv')['state'] == ('failed_definite' if closed else 'pending')
+    assert records['inv']['state'] == 'unconfirmed' and not removals
+    with store.open_store(tmp_path, write=False) as txn:
+        duty = txn.get_row(retirement.RUNLESS_DUTIES, 'inv')
+        refused = txn.get_row('custody_refused', 'inv')
+        assert bool(duty) is closed
+        if closed:
+            refusal = refused['failure']
+            assert duty['staged'] and refusal['expected_phase'] == 'posting' and refusal['stop_intent_id']
+            assert refusal[inv.CLAIM_SENDER] == sender and duty['closure_event_id'] == refusal['event_id']
+            assert inv.CLAIM_RETURNED not in refusal  # the sweep never manufactures a sender's return
+        else:
+            assert refused is None
+    retired = retirement.retire_runless(tmp_path, lambda: True)
+    assert [row['action'] for row in retired] == ([retirement.RUNLESS_RETIRED] if closed else [])
+    assert records['inv']['state'] == ('terminal' if closed else 'unconfirmed')
+    assert retirement.retire_runless(tmp_path, lambda: True) == []
+    assert removals == ([(ref, 'inv', True, True)] if closed else [])
+
+
+def _panic_before_staging(root, monkeypatch, *, reserved=False, claimed=True, with_sender=True):
+    """Publish the original invocation, then record Panic's debt before the remote gateway starts preparing it."""
+    from ouroboros import delegate_custody as custody, delegate_invocation as inv
+    from ouroboros import review_operation
+    from ouroboros.task_results import write_task_result
+
+    sender, ref = {'pid': 101, 'birth': 'fixture'}, {**_REF, 'remote_root': '/copies'}
+    monkeypatch.setattr(review_operation, 'controller_state', lambda identity: 'dead' if identity == sender else 'unknown')
+    monkeypatch.setattr(deadline, 'mark_owed', lambda *_: None)
+    monkeypatch.setattr(remote_stops, '_LOOKED_UP', {})
+    write_task_result(root, 'task', 'running', root_task_id='task')
+    assert custody.record_start_requested(root, **_REQUEST, run_id='', root_task_id='task', request={'prompt': 'p'},
+        engine_ref=ref, daemon_store_id='store', idempotency_key=custody.idempotency_key('probe'),
+        **({inv.MODE: True} if claimed else {}), **({inv.CLAIM_SENDER: sender} if with_sender else {}),
+        **({'source': 'review_substrate:seat', 'handoff': inv.HANDOFF_UNSENT} if reserved else {}))
+    [before] = custody.pending_invocations(root)
+    assert 'remote_start_phase' not in before and not remote_stops.owed(before)
+    stop = remote_stops.record_owed_stops(root, runs=[])
+    assert stop == {'runs': 0, 'starts': 1}
+    [owed] = custody.pending_invocations(root)
+    assert remote_stops.owed(owed)
+    return before, owed, sender
+
+
+@pytest.mark.parametrize('case', ['offline', 'online', 'alive', 'unknown', 'legacy', 'no-sender', 'damaged',
+                                 'bad-phase', 'filled', 'foreign-store', 'changed-stop', 'changed-phase', 'lookup-only'])
+def test_panic_owed_remote_start_before_staging_closes_without_asking_engine(tmp_path, monkeypatch, case):
+    from ouroboros import delegate_custody as custody, delegate_invocation as inv, delegate_resume, execution_domain, owner_keep
+    from ouroboros import remote_retirement as retirement, review_operation
+
+    before, owed, sender = _panic_before_staging(tmp_path, monkeypatch, claimed=case != 'legacy',
+                                                 with_sender=case != 'no-sender')
+    monkeypatch.setattr(retirement, '_RETIRE_DUE', {})
+    opened, raced = [], []
+
+    def engine():
+        opened.append(True)
+        if case == 'online':
+            return SimpleNamespace(handshake=lambda: None, close=lambda: None, store_identity='store',
+                                   engine_ref=before['engine_ref'])
+        raise ClaudexorUnavailable('remote_unreachable', 'test transport is offline')
+
+    monkeypatch.setattr(execution_domain, 'engine_factory', lambda *_a, **_k: engine)
+    if case in {'alive', 'unknown'}:
+        monkeypatch.setattr(review_operation, 'controller_state', lambda _: case)
+    if case in {'damaged', 'bad-phase'}:
+        with store.open_store(tmp_path, write=True) as txn:
+            row = txn.get_row('custody_open', 'invocation:inv')
+            if case == 'damaged':
+                del row[inv.CLAIM]
+            else:
+                row['remote_start_phase'] = None  # no writer encodes absence as an explicit phase
+            txn.put_row('custody_open', 'invocation:inv', row)
+    if case == 'filled':
+        # A recorded claim stands even if the phase record is missing. No group miss can erase it.
+        with store.open_store(tmp_path, write=True) as txn:
+            raw = txn.get_row(inv.INVOCATIONS, 'inv')
+            opened_row = txn.get_row('custody_open', 'invocation:inv')
+            claim = {'claim_id': 'sc-' + 'a' * 32, 'store_id': 'store', 'operation': 'run.create',
+                     'thread_id': None, 'request_digest': 'sha256:' + 'b' * 64}
+            txn.put_row(inv.INVOCATIONS, 'inv', {**raw, inv.CLAIM: claim})
+            txn.put_row('custody_open', 'invocation:inv', {**opened_row, inv.CLAIM: claim})
+    if case == 'foreign-store':
+        # The sweep enumerated a stale/foreign engine address for the same local id.
+        read = custody.pending_invocations
+        monkeypatch.setattr(custody, 'pending_invocations', lambda *a, **k: [
+            {**row, 'engine_ref': {**row['engine_ref'], 'store': 'foreign'}} for row in read(*a, **k)])
+    if case in {'changed-stop', 'changed-phase', 'lookup-only'}:
+        emit = custody.emit
+
+        def race(root, kind, payload, **kwargs):
+            if kind == custody.START_FAILED and payload.get('stop_intent_id'):
+                raced.append(kind)
+                if case == 'changed-stop':
+                    remote_stops.record_owed_stops(root, runs=[], starts=[before])  # another recorder's earlier read
+                elif case == 'changed-phase':
+                    assert emit(root, custody.REMOTE_START_PHASE, {**_REQUEST, 'phase': 'staging'})
+                else:
+                    start = delegate_resume.address(before)
+                    assert delegate_resume._record(root, start, 'task', {'actor': 'owner'}, 'keep the unknown')
+            return emit(root, kind, payload, **kwargs)
+
+        monkeypatch.setattr(custody, 'emit', race)
+
+    outcomes = custody.reconcile_orphaned_runs(tmp_path, set(), attach_remote=False, gateway_factory=engine)
+    with store.open_store(tmp_path, write=False) as txn:
+        closed = txn.get_row('custody_refused', 'inv')
+        duty = txn.get_row(retirement.RUNLESS_DUTIES, 'inv')
+    if case not in {'offline', 'online'}:
+        assert custody.invocation_record(tmp_path, 'inv')['state'] == 'pending'
+        assert closed is None and duty is None and remote_stops.owed_stop_counts(tmp_path)['fixture']['starts'] == 1
+        if case in {'changed-stop', 'changed-phase', 'lookup-only'}:
+            assert raced == [custody.START_FAILED]
+        return
+
+    assert len(outcomes) == 1 and outcomes[0]['action'] == 'invocation_closed_unsent' and not opened
+    assert custody.invocation_record(tmp_path, 'inv')['state'] == 'failed_definite'
+    assert not remote_stops.owed_stop_counts(tmp_path)
+    failure = closed['failure']
+    assert failure['stop_intent_id'] == owed['containment_fault']['event_id']
+    assert failure['request_event_id'] == closed['request']['event_id']
+    assert failure['expected_phase'] is None and failure[inv.CLAIM_SENDER] == sender
+    assert not failure.get('start_sent') and inv.CLAIM_RETURNED not in failure and 'remote_folder' not in failure
+    assert duty == {'closure_event_id': failure['event_id'], 'staged': False}
+    monkeypatch.setattr(owner_keep, 'gate', lambda *_: nullcontext(''))
+    monkeypatch.setattr(deadline, '_held', lambda: nullcontext())
+    monkeypatch.setattr(deadline, '_load', lambda _: ('absent', None))
+    monkeypatch.setattr(retirement, 'retire_staged', lambda *_a, **_k: pytest.fail('nothing was staged'))
+    [retired] = retirement.retire_runless(tmp_path, lambda: True)
+    assert retired['action'] == retirement.RUNLESS_RETIRED
+    assert not custody.reconcile_orphaned_runs(tmp_path, set(), attach_remote=False, gateway_factory=engine)
+
+
+@pytest.mark.parametrize('edge', ['permission-read', 'write-reread', 'marker-read', 'unstaged', 'sealed-turn',
+                                  'ssh-binding-read', 'ssh-completed', 'restart-permission-read',
+                                  'panic-permission-read', 'restart-attach-lock'])
+def test_runless_retirement_rechecks_stop_before_each_new_effect(tmp_path, monkeypatch, edge):
+    from ouroboros import config, delegate_custody as custody, delegate_invocation as inv, owned_shutdown, platform_layer
+    from ouroboros import remote_retirement as retirement, server_control, server_maintenance as maintenance
+    from ouroboros import claudexor_daemon
+    from ouroboros.gateways import claudexor_start_claims as wire
+    from supervisor import queue
+
+    monkeypatch.setattr(config, 'DATA_DIR', tmp_path)
+    monkeypatch.setattr(remote_identity, 'installation_id', lambda: 'fixture-install')
+    monkeypatch.setattr(retirement, '_RETIRE_DUE', {})
+    key, ref = 'inv', {**_REF, 'remote_root': '/copies'}
+    fails_if_opened = lambda: pytest.fail('runless retirement must not open an engine gateway')  # noqa: E731
+    if edge == 'unstaged':
+        _panic_before_staging(tmp_path, monkeypatch)
+        [closed] = custody.reconcile_orphaned_runs(tmp_path, set(), attach_remote=False, gateway_factory=fails_if_opened)
+        assert closed['action'] == 'invocation_closed_unsent'
+    else:
+        sealed = edge == 'sealed-turn'
+        payload = {**_REQUEST, 'run_id': ''}
+        claim = {'claim_id': 'sc-' + 'b' * 32, 'store_id': ref['store'], 'request_digest': 'sha256:' + 'a' * 64,
+                 'operation': wire.TURN if sealed else wire.RUN, 'thread_id': 'thread-1' if sealed else None}
+        at = '2026-12-14T00:00:00Z'
+        receipt = {**claim, 'status': 'turn_sealed' if sealed else 'refused', 'decided_at': at}
+        if sealed:
+            receipt.update(turn_id='turn-1', sealed_at=at)
+        assert custody.emit(tmp_path, custody.START_REQUESTED, {**payload, inv.MODE: True, 'engine_ref': ref,
+            'daemon_store_id': ref['store'], 'request': {'prompt': 'p'}, 'root_task_id': 'task'})
+        for phase in ('staging', 'posting'):
+            assert custody.emit(tmp_path, custody.REMOTE_START_PHASE, {**payload, 'phase': phase, 'connection': 'fixture'})
+        assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {**payload, inv.CLAIM: claim})
+        assert custody.emit(tmp_path, custody.START_FAILED, {**payload, 'definite': True, inv.RECEIPT: receipt})
+        with deadline._held():
+            deadline._write({**payload, 'state': 'terminal' if edge == 'marker-read' else 'unconfirmed',
+                             'engine_ref': ref, 'installation_id': 'fixture-install'})
+
+    marker = deadline._marker(None, key)
+    if edge == 'marker-read':  # the previous terminal write landed but marker removal did not
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    with store.open_store(tmp_path, write=False) as txn:
+        duty = txn.get_row(retirement.RUNLESS_DUTIES, key)
+    assert duty['staged'] is (edge != 'unstaged')
+    stopped, removals, reads = False, [], 0
+    bindings, tunnel_effects = [], []
+    host = {'connection': 'fixture', 'ssh_host': 'fixture', 'remote_root': '/copies', 'control_path': ''}
+    held, load = deadline._held, deadline._load
+    generation_edge = edge.startswith(('restart-', 'panic-'))
+
+    @contextmanager
+    def held_until_stop(*args, **kwargs):
+        nonlocal stopped
+        with held(*args, **kwargs):
+            yield
+        if edge in {'unstaged', 'sealed-turn'}:
+            stopped = True  # permission check completed; no SSH is needed
+
+    def load_until_stop(iid, root=None):
+        nonlocal stopped, reads
+        if iid != key:
+            return load(iid, root)
+        reads += 1
+        if edge == 'write-reread' and reads == 2:
+            deadline._mark(root, key, 'owed')  # a lockless stop intent arrived after the first read
+        evidence = load(iid, root)
+        if reads == {'permission-read': 1, 'marker-read': 1, 'write-reread': 2,
+                     'restart-permission-read': 1, 'panic-permission-read': 1}.get(edge):
+            stopped = True
+            if edge == 'restart-permission-read':
+                monkeypatch.setattr(owned_shutdown._GENERATION_STOP, 'deadline', 1.0)
+            if edge == 'panic-permission-read':
+                monkeypatch.setattr(server_control, '_restart_stop_requested', True)
+        return evidence
+
+    def bound_host(given, **_kwargs):
+        nonlocal stopped
+        assert given == ref
+        if edge == 'ssh-binding-read' and not bindings:
+            stopped = True  # sweep closed during proof, before the SSH child admission door
+        bindings.append(given)
+        return host
+
+    def remove(given, script, **kwargs):
+        nonlocal stopped
+        assert given == host and '/.incoming-*' in script
+        assert script.endswith(f'rm -rf /copies/fixture-install/{key}')
+        removals.append(key)
+        if edge == 'ssh-completed':
+            stopped = True
+
+    def sweep():
+        if generation_edge:
+            return maintenance._reconcile_delegated_runs(lambda: set())
+
+        def running():
+            return not stopped
+
+        return custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=fails_if_opened,
+            observe_pending=running, replay_pending=running, attach_remote=running)
+
+    if generation_edge:
+        monkeypatch.setattr(maintenance, 'DATA_DIR', tmp_path)
+        monkeypatch.setattr(queue, 'PENDING', [])
+        monkeypatch.setattr(claudexor_daemon, 'read_owned_gateway', fails_if_opened)
+        monkeypatch.setattr(claudexor_daemon, 'ensure_owned_gateway', lambda **_: fails_if_opened())
+        assert not maintenance._stop_requested()  # neither late event has arrived
+
+    if edge == 'restart-attach-lock':
+        facts = {**ref, 'transport_uid': 1000, 'engine_owner_uid': 1000}
+        attach_lock = remote_engines._tunnel_dir(ref['connection']) / 'attach.lock'
+        take, release = platform_layer.acquire_exclusive_file_lock, platform_layer.release_exclusive_file_lock
+
+        def lock(path, **_kwargs):
+            nonlocal stopped
+            if path != attach_lock:
+                return take(path, **_kwargs)
+            if not bindings:
+                stopped = True
+                bindings.append(ref)  # first attempt reached the actual attach path
+                monkeypatch.setattr(owned_shutdown._GENERATION_STOP, 'deadline', 1.0)
+            return 3
+
+        monkeypatch.setattr(platform_layer, 'acquire_exclusive_file_lock', lock)
+        monkeypatch.setattr(platform_layer, 'release_exclusive_file_lock',
+                            lambda path, fd: release(path, fd) if path != attach_lock else None)
+        monkeypatch.setattr(remote_engines, 'engine_connection', lambda name, *a, **k: {**ref, 'name': name})
+        monkeypatch.setattr(remote_engines, 'published', lambda *_: None)
+        monkeypatch.setattr(remote_engines, '_stop_tunnel', lambda *_: (
+            tunnel_effects.append('stop') or {'stopped': [], 'unconfirmed': []}))
+        monkeypatch.setattr(remote_engines, '_unpublish', lambda *_: tunnel_effects.append('unpublish'))
+        monkeypatch.setattr(remote_engines, '_note', lambda *_a, **_k: None)
+        monkeypatch.setattr(remote_engines, '_open_tunnel', lambda *_: tunnel_effects.append('open') or facts)
+        monkeypatch.setattr(remote_engines, 'RemoteEngineGateway', lambda candidate: SimpleNamespace(
+            tunnel=dict(candidate), engine_ref=dict(ref), store_identity=ref['store'], handshake=lambda: None,
+            close=lambda: None))
+    else:
+        monkeypatch.setattr(remote_workspace, '_bound_host', bound_host)
+    monkeypatch.setattr(remote_engines, 'run_ssh', remove)
+    with monkeypatch.context() as race:
+        race.setattr(deadline, '_held', held_until_stop)
+        race.setattr(deadline, '_load', load_until_stop)
+        first = sweep()
+    assert stopped
+    committed = edge == 'ssh-completed'
+    if not generation_edge:
+        assert [row['action'] for row in first] == ([retirement.RUNLESS_RETIRED] if committed else [])
+    assert removals == ([key] if committed else [])
+    assert not tunnel_effects
+    assert bindings == ([ref] if committed or edge in {'ssh-binding-read', 'restart-attach-lock'} else [])
+    if edge in {'permission-read', 'write-reread', 'marker-read', 'restart-permission-read', 'panic-permission-read'}:
+        assert deadline.read(key)['state'] == ('terminal' if edge == 'marker-read' else 'unconfirmed')
+        assert marker.exists()
+    if edge in {'ssh-binding-read', 'restart-attach-lock'}:
+        assert deadline.read(key)['state'] == 'terminal' and not marker.exists()
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(retirement.RUNLESS_DUTIES, key) == (None if committed else duty)
+
+    stopped = False
+    if generation_edge:  # the next open server generation serves the same durable duty
+        monkeypatch.setattr(owned_shutdown, '_GENERATION_STOP', owned_shutdown._Stop())
+        monkeypatch.setattr(server_control, '_restart_stop_requested', False)
+        sweep()
+    else:
+        assert [row['action'] for row in sweep()] == ([] if committed else [retirement.RUNLESS_RETIRED])
+    assert not marker.exists() and removals == ([] if edge in {'unstaged', 'sealed-turn'} else [key])
+    if edge == 'restart-attach-lock':
+        assert tunnel_effects == ['stop', 'unpublish', 'open']
+    if edge == 'write-reread':
+        assert deadline.read(key)['owed_stop'] is True  # preserved in the record after the live marker was removed
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(retirement.RUNLESS_DUTIES, key) is None
+
+
+def test_post_stop_reset_releases_only_the_dead_controllers_remote_unsent_reservation(tmp_path, monkeypatch):
+    from ouroboros import delegate_custody as custody, delegate_invocation as inv, execution_domain, review_operation
+    from supervisor.state_initialization import _delegated_run_blockers
+
+    _, owed, sender = _panic_before_staging(tmp_path, monkeypatch, reserved=True)
+    measured = review_operation.controller_state
+
+    def offline():
+        raise ClaudexorUnavailable('remote_unreachable', 'no attached engine')
+
+    monkeypatch.setattr(execution_domain, 'engine_factory', lambda *_a, **_k: offline)
+    monkeypatch.setattr(review_operation, 'controller_state', lambda _: 'alive')
+    assert _delegated_run_blockers(tmp_path, cleared=False) == ['delegated_starts_unknown:1']
+    monkeypatch.setattr(review_operation, 'controller_state', measured)
+    # Only the Reset's explicit reservation check may retire a first handoff, not the ordinary sweep.
+    custody.reconcile_orphaned_runs(tmp_path, set(), attach_remote=False, gateway_factory=offline)
+    assert custody.invocation_record(tmp_path, 'inv')['state'] == 'pending'
+    assert _delegated_run_blockers(tmp_path, cleared=False) == []
+    assert custody.invocation_record(tmp_path, 'inv')['state'] == 'failed_definite'
+    with store.open_store(tmp_path, write=False) as txn:
+        failure = txn.get_row('custody_refused', 'inv')['failure']
+    assert failure['stop_intent_id'] == owed['containment_fault']['event_id']
+    assert failure['handoff'] == inv.HANDOFF_UNSENT and failure[inv.CLAIM_SENDER] == sender
+    assert failure['expected_phase'] is None and not failure.get('start_sent')
+
+
 def test_a_post_that_recorded_posting_first_keeps_a_stale_sweep_from_closing_it(monkeypatch):
     from ouroboros import delegate_custody
     from ouroboros.delegate_invocation import INVOCATIONS
@@ -385,7 +962,7 @@ def test_a_sent_refusal_closes_as_sent_only_under_its_own_admission(monkeypatch,
 def test_review_token_goes_only_with_its_own_recorded_fate(monkeypatch, remote_unrun, closure, raises, released):
     from ouroboros import delegate_custody, review_session_custody
 
-    calls, state = [], {'pending_invocation_id': 'inv'}
+    calls, state = [], {'pending_invocation_id': 'inv', 'service_gap': 'scratch_unavailable'}
     facts = dict(reason='run_deadline_passed', task_id='task', surface='review', slot_id='seat', start_sent=True)
     own = {'type': delegate_custody.START_FAILED, 'definite': True, 'run_id': '', 'invocation_id': 'inv', **facts}
     failure = {'own': own, 'pending': None, 'sweep': {**own, 'reason': 'remote_start_not_sent', 'surface': '',
@@ -403,7 +980,7 @@ def test_review_token_goes_only_with_its_own_recorded_fate(monkeypatch, remote_u
     assert review_session_custody.settle_unbound_review_start(
         custody, 'fixture-drive', state, 'inv', definite=True, remote_unrun=remote_unrun, retire=retire, **facts) is released
     assert calls == [{'definite_refusal': True, 'invocation_id': 'inv', **facts}]
-    assert ('pending_invocation_id' in state) is not released
+    assert ('pending_invocation_id' in state, 'service_gap' in state) == (not released, not released)
 
 
 def test_a_review_seat_sent_refusal_says_it_was_sent():

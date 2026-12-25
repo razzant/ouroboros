@@ -222,6 +222,7 @@ export const PERMISSION_WORDS = Object.freeze({
     inject_chat: 'Writes into your chat — with your permission',
     presence: 'Lives in a place for you: hears, speaks and acts there, with your permission',
     notify_owner: 'Sends you short notices — with your permission',
+    project_notice: 'Leaves notes in your Projects — with your permission',
 });
 
 export function permissionWords(permissions = []) {
@@ -254,17 +255,25 @@ const GRANT_PHRASES = Object.freeze({
     presence: 'live in a place for you: hear, speak and act there',
     inject_chat: 'write into your chat',
     notify_owner: 'send you short notices',
+    project_notice: 'leave notes in your Projects',
     subscribe_event: 'see chat events',
 });
 
 export function grantPhrases(permissions = []) {
     const phrases = [];
     for (const permission of permissions) {
-        const base = String(permission || '').split(':')[0];
-        const phrase = GRANT_PHRASES[base] || String(permission || '');
+        const id = String(permission || '');
+        const base = id.split(':')[0];
+        const phrase = Object.hasOwn(GRANT_PHRASES, base) ? GRANT_PHRASES[base] : id;
         if (phrase && !phrases.includes(phrase)) phrases.push(phrase);
     }
     return phrases;
+}
+
+// The confirming list keeps each exact requested name beside its meaning, unlike the card's summary.
+export function grantItemLabel(id) {
+    const [phrase] = grantPhrases([id]);
+    return phrase && phrase !== id ? `${phrase} (${id})` : id;
 }
 
 /** One popularity fact with its noun; unknown is said, never a bare 0 (UX §2.4). */

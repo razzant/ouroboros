@@ -16,6 +16,7 @@ import contextlib
 import json
 import queue
 import threading
+import time
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -33,6 +34,8 @@ from ouroboros.subagent_messages import delegated_activity_meta, subagent_messag
 from supervisor import events_chat_delivery, message_bus
 
 _STREAM_ROUTE = {"method": "GET", "path": "/v2/runs/:id/events"}
+# Every engine lists its routes; one without the stream lists the run read it does serve (an empty catalog is unread).
+_RUN_ROUTE = {"method": "GET", "path": "/v2/runs/:id"}
 
 
 def _harness(seq, kind, *, text=None, actor=("claude", "a01"), delta=False, tool=None, error=None, ts="2026-09-27T12:00:00Z"):
@@ -67,6 +70,11 @@ class Daemon:
         self.steps, self.stream, self.state_at_end, self.run_id = steps, stream, state_at_end, run_id
         self.revealed, self.requests = 0, []
 
+    @classmethod
+    def for_run(cls, run_id, steps, **kwargs):
+        """Bind synthetic steps to their run. The raw constructor leaves wire identities alone."""
+        return cls([[{**event, "run_id": run_id} for event in step] for step in steps], run_id=run_id, **kwargs)
+
     @property
     def journal(self):
         return [event for step in self.steps[:self.revealed] for event in step]
@@ -78,7 +86,7 @@ class Daemon:
             return httpx.Response(200, json={"compatible": True, "protocolMajor": 3,
                                              "engine": {"version": "3.16.0", "sha": "80ef3839"}})
         if path == "/v2/operations":
-            return httpx.Response(200, json={"operations": [_STREAM_ROUTE] if self.stream else []})
+            return httpx.Response(200, json={"operations": [_RUN_ROUTE, _STREAM_ROUTE] if self.stream else [_RUN_ROUTE]})
         if path == f"/v2/runs/{self.run_id}":
             self.revealed = min(len(self.steps), self.revealed + 1)
             journal = self.journal
@@ -468,18 +476,72 @@ def test_an_engine_without_the_stream_keeps_a_marked_window_with_its_real_counts
 
 # -- the wait loop, the carrier and replay ------------------------------------------------
 
+_CHILD = {"delegation_role": "subagent", "root_task_id": "root", "parent_task_id": "root",
+          "subagent_role": "critic", "model": "coordinator-model", "executor_route": "claude"}
+
+
 def _agent(tool_ctx):
     events = queue.Queue()
     agent = SimpleNamespace(
         _last_progress_ts=None, _event_queue=events, _current_chat_id=1,
         _current_task_id="child", tools=SimpleNamespace(_ctx=tool_ctx),
-        _subagent_progress_meta=lambda event: subagent_message_meta({
-            "delegation_role": "subagent", "root_task_id": "root", "parent_task_id": "root",
-            "subagent_role": "critic", "model": "coordinator-model", "executor_route": "claude",
-        }, task_id="child", event=event),
+        _subagent_progress_meta=lambda event: subagent_message_meta(_CHILD, task_id="child", event=event),
     )
     tool_ctx.emit_progress_fn = partial(OuroborosAgent._emit_progress, agent)
     return agent, events
+
+
+def _worker(root, bus, monkeypatch):
+    """The child's tool context as a worker binds it: its task endpoint over the server's bus (``task_event_queue``)
+    and the Agent's per-task progress binder over ``_emit_progress``, both on that endpoint."""
+    from supervisor import log_addressing
+
+    monkeypatch.setattr(log_addressing, "_TASK_ENDPOINTS", {})
+    endpoint = log_addressing.task_event_queue(bus, {"id": "child", "chat_id": 1, "_attempt": 0})
+    ctx = SimpleNamespace(task_id="child", task_attempt=0, drive_root=root, task_metadata={}, event_queue=endpoint)
+    agent = SimpleNamespace(_last_progress_ts=None, _event_queue=endpoint, _current_chat_id=1,
+                            _current_task_id="child", tools=SimpleNamespace(_ctx=ctx))
+    agent._emit_progress = partial(OuroborosAgent._emit_progress, agent)
+    ctx.emit_progress_fn = OuroborosAgent._bind_task_progress(
+        agent, "child", 1, subagent_message_meta(_CHILD, task_id="child", event="progress"), 0)
+    return ctx
+
+
+def _body(root):
+    """The body's channel for the child's run (``delegate_feed._context``): the production publisher onto the bus."""
+    from ouroboros import delegate_feed
+
+    target = {"chat_id": 1, "meta": subagent_message_meta(_CHILD, task_id="child", event="progress"),
+              "attempt": 0, "direct": False}
+    return delegate_feed._context(root, SimpleNamespace(task_id="child", run_id="run-1"), target, [])
+
+
+def _delivery(tmp_path, monkeypatch):
+    """The supervisor's real send seam for the child's frames into ``tmp_path``'s store: its context and the frames
+    it broadcast live and published outbound. The child and its root run, as when their frames are served."""
+    from supervisor import queue as task_queue
+
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "logs" / "chat.jsonl").touch()
+    live, outbound = [], []
+    bridge = message_bus.LocalChatBridge()
+    bridge._broadcast_fn = live.append
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 1})
+    monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
+    monkeypatch.setattr(message_bus, "publish_event", lambda _topic, event: outbound.append(event))
+    monkeypatch.setattr(events_chat_delivery, "_bound_project_chat_id", lambda *_: 0)
+    task = {"id": "child", "_attempt": 0, "delegation_role": "subagent",
+            "root_task_id": "root", "parent_task_id": "root", "model": "coordinator-model"}
+    delivery = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={"child": {"task": task}},
+                               send_with_budget=message_bus.send_with_budget,
+                               append_jsonl=lambda *_: pytest.fail("delivery raised"))
+    monkeypatch.setattr(task_queue, "RUNNING", {**delivery.RUNNING, "root": {"task": {"id": "root"}}})
+    return delivery, live, outbound
+
+
+def _spans(frames):
+    return [(a["after_seq"], a["through_seq"]) for a in (f["progress_meta"]["delegated_activity"] for f in frames)]
 
 
 @pytest.mark.parametrize("unit,needs_omission", [("\x00", True), ("\\", False), ("🙂", False)])
@@ -535,21 +597,7 @@ def test_the_follow_streams_exact_ranges_and_delivery_replays_the_same_parts(tmp
     assert all(frame["progress_meta"]["narration"] is False and frame["role"] == "system" for frame in frames)
     assert frames[-1]["text"].startswith("💬 🛰 delegated run run-1 @seq 6\nclaude · a01: All done")
 
-    (tmp_path / "logs").mkdir(exist_ok=True)
-    (tmp_path / "logs" / "chat.jsonl").touch()
-    live, outbound = [], []
-    bridge = message_bus.LocalChatBridge()
-    bridge._broadcast_fn = live.append
-    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 1})
-    monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
-    monkeypatch.setattr(message_bus, "publish_event", lambda _topic, event: outbound.append(event))
-    monkeypatch.setattr(events_chat_delivery, "_bound_project_chat_id", lambda *_: 0)
-    task = {"id": "child", "_attempt": 0, "delegation_role": "subagent",
-            "root_task_id": "root", "parent_task_id": "root", "model": "coordinator-model"}
-    delivery = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={"child": {"task": task}},
-                               send_with_budget=message_bus.send_with_budget,
-                               append_jsonl=lambda *_: pytest.fail("delivery raised"))
+    delivery, live, outbound = _delivery(tmp_path, monkeypatch)
     for frame in frames:
         events_chat_delivery._handle_send_message(frame, delivery)
     stored = dialogue_test.log_rows(tmp_path / "logs" / "progress.jsonl")
@@ -599,6 +647,501 @@ def test_a_terminal_delivery_catches_up_what_no_follow_frame_carried(tmp_path, m
     assert [p["text"] for activity in activities for p in activity["parts"]] == ["Working on it.", "Finished."]
     assert json.loads(delegate._read_run(ctx, "run-1", gateway=gateway))["status"] == "terminal"
     assert events.empty(), "only the successful frame commits the local activity cursor"
+
+
+def test_a_terminal_replay_after_a_lost_bus_shows_exactly_the_seqs_no_frame_carried(tmp_path, monkeypatch):
+    """A worker's terminal delivery (``emit_retained``) never saw the body's frames. While the bus that took them
+    lives, its record of them is the whole proof: nothing is shown again, no stored row and no retained body is read.
+    Once that bus is lost with frames in flight, the next server's bus (holding its restarted follow's re-read of the
+    last range) and the task's stored progress rows, one packed, leave exactly the lost frames' noncontiguous seqs:
+    each is replayed once, in order, from its own retained range only, through the Agent's binder and task endpoint."""
+    from ouroboros import artifacts, dialogue_store
+    from tests.test_dialogue_packed_progress import _pack, _stored
+    from tests.test_event_observation import _fresh_bus
+
+    workers, _spawn, bus = _fresh_bus(tmp_path, monkeypatch)
+    daemon = Daemon([[_harness(seq, "message", text=f"Step {seq}.") for seq in (first, first + 1)]
+                     for first in range(1, 12, 2)])
+    gateway, body = _gateway(daemon), _body(tmp_path)
+
+    def beat(step):  # ``delegate_feed.Feed._beat``: read from the follow's cursor, publish, move once handed over
+        daemon.revealed = step
+        after = delegate_activity.shown_cursor(body, "child", "run-1")
+        read = read_run_events(gateway, "run-1", after_seq=after, through_seq=None, timeout_sec=2.0)
+        delegate_progress.emit_stream(body, "run-1", read, after_seq=after)
+
+    reads, probes = [], []
+    real_read, real_probes = artifacts.read_actor_source_bytes, dialogue_store.iter_probes
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes",
+                        lambda root, task_id, ref: reads.append(ref["path"]) or real_read(root, task_id, ref))
+    monkeypatch.setattr(dialogue_store, "iter_probes", lambda *a, **k: probes.append(a[1]) or real_probes(*a, **k))
+    try:
+        for step in range(1, 6):
+            beat(step)
+        sent = [bus.get(timeout=10) for _ in range(5)]
+        assert _spans(sent) == [(0, 2), (2, 4), (4, 6), (6, 8), (8, 10)]
+        delivery, _live, _outbound = _delivery(tmp_path, monkeypatch)
+        for frame in (sent[0], sent[2]):  # stored; the other three were in flight when the server stopped
+            assert events_chat_delivery._handle_send_message(frame, delivery)
+        delegate_activity.reset_process_memo()  # the worker is another process: it saw none of these frames
+        delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
+        assert bus.qsize() == 0 and reads == [] and probes == [], "the live bus proves every frame carried"
+
+        packed = {seq for seq, _length, _kind, text in _stored(tmp_path) if "Step 5." in text}
+        _pack(tmp_path, packed)
+        assert [kind for seq, _length, kind, _text in _stored(tmp_path) if seq in packed] == ["blob"]
+        workers.shutdown_event_q()
+        monkeypatch.setattr(workers, "_EVENT_Q_SHUTDOWN", False)
+        bus = workers.get_event_q()  # the next server's bus
+        delegate_activity.reset_process_memo()  # its follow resumes at the last retained range
+        beat(6)
+        delegate_activity.reset_process_memo()  # the worker that meets the run's terminal state
+        worker = _worker(tmp_path, bus, monkeypatch)
+        delegate_progress.emit_retained(worker, "run-1")
+        replayed = [bus.get(timeout=10) for _ in range(3)]
+        assert _spans(replayed) == [(8, 12), (2, 4), (6, 8)]
+        activities = [frame["progress_meta"]["delegated_activity"] for frame in replayed]
+        assert [[part["text"] for part in activity["parts"]] for activity in activities] == [
+            ["Step 9.", "Step 10.", "Step 11.", "Step 12."], ["Step 3.", "Step 4."], ["Step 7.", "Step 8."]]
+        lost = [frame["progress_meta"]["delegated_activity"]["source"]["ref"] for frame in (sent[1], sent[3])]
+        assert [activity["source"]["ref"] for activity in activities[1:]] == lost and not any(
+            activity.get("gaps") for activity in activities)
+        assert reads == [ref["path"] for ref in lost] and probes == ["progress"], \
+            "only the lost ranges are read, after one pass over the task's stored rows"
+        reads.clear()
+        delegate_progress.emit_retained(worker, "run-1")
+        assert bus.qsize() == 0 and reads == [], "a replayed frame counts as carried: nothing is shown twice"
+    finally:
+        workers.shutdown_event_q()
+
+
+def _drain(bus, delivery):
+    """One pass of the supervisor loop's consumer over the bus (``server_liveness.drain_worker_events``)."""
+    from ouroboros import server_liveness
+
+    return server_liveness.drain_worker_events(bus, delivery, [time.monotonic(), {}, time.thread_time(), None],
+                                               on_restart=lambda *_: pytest.fail("no restart here"))
+
+
+def _busy_rooms(monkeypatch, refusals, observe=lambda _wait: None):
+    """Refuse the first bindings reads; observe each probe's actual acquisition budget."""
+    from ouroboros import store, store_bindings
+
+    real, left = store_bindings._current, [refusals]
+
+    def current(*args, **kwargs):
+        observe(store.bounded_wait(1.0))
+        if left[0]:
+            left[0] -= 1
+            raise store.StoreBusy("database is locked", reason="contention")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store_bindings, "_current", current)
+    return left
+
+
+def _publish(body, *values, after):
+    """The body's follow handing over one journal read of ``values`` (``delegate_progress.emit_stream``)."""
+    from ouroboros.gateways.claudexor_run_events import RunEvent, RunEventsRead
+
+    read = RunEventsRead(events=[RunEvent(v["seq"], v["type"], json.dumps(v), v) for v in values],
+                         through_seq=values[-1]["seq"])
+    delegate_progress.emit_stream(body, "run-1", read, after_seq=after)
+
+
+def _steps(first, last):
+    return [_harness(seq, "message", text=f"Step {seq}.") for seq in range(first, last + 1)]
+
+
+def _shown(rows):
+    return [(row["delegated_activity"]["after_seq"], row["delegated_activity"]["through_seq"]) for row in rows]
+
+
+def _server_bus(monkeypatch):
+    from supervisor import workers
+    from supervisor.event_observation import ObservedEventQueue
+
+    bus = ObservedEventQueue()
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: bus)  # the server's bus, for every handler
+    return bus
+
+
+def test_a_frame_withheld_for_an_unreadable_room_stops_counting_at_once_and_its_seqs_replay(tmp_path, monkeypatch):
+    """The send seam withholds a progress frame whose room it cannot read now, before any row or broadcast. A store
+    that answers it cannot be read is no contention: a typed activity frame is never served again and withdraws what it
+    claimed at once, so the next terminal replay shows its seqs in the task's own room. Any other withholding stays
+    the seam's own answer."""
+    from tests._bindings import break_bindings, heal_bindings
+
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    body = _body(tmp_path)
+    _publish(body, *_steps(1, 2), after=0)
+    _publish(body, *_steps(3, 4), after=2)
+    break_bindings(tmp_path)
+    assert _drain(bus, delivery) is False and bus.qsize() == 0 and live == []
+    assert bus.delivered_activity("child", "run-1") == [], "withheld for good: neither frame counts as carried"
+    heal_bindings(tmp_path)
+    delegate_activity.reset_process_memo()
+    delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
+    assert _drain(bus, delivery) is False and bus.qsize() == 0
+    stored = dialogue_test.log_rows(tmp_path / "logs" / "progress.jsonl")
+    assert [(*shown, row["chat_id"]) for shown, row in zip(_shown(stored), stored)] == [(0, 2, 1), (2, 4, 1)]
+    assert [row["delegated_activity"] for row in live] == [row["delegated_activity"] for row in stored]
+
+    monkeypatch.setattr(delivery, "send_with_budget", lambda *_a, **_k: {"chat_id": 0, "withheld": "another_reason"})
+    _publish(body, *_steps(5, 6), after=4)
+    assert _drain(bus, delivery) is False and bus.qsize() == 0
+    assert bus.delivered_activity("child", "run-1") == [(1, 6)], "another withholding is not this receipt's to retry"
+
+
+def test_a_busy_binding_retries_in_place_ahead_of_later_words_and_completions(tmp_path, monkeypatch):
+    """The consumer doesn't redispatch the frame or its tail. Terminal catch-up during contention sees it in flight."""
+    from ouroboros.store import acquisition_budget
+    from supervisor import events, loop_load
+
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    body, done = _body(tmp_path), []
+    monkeypatch.setitem(events.EVENT_HANDLERS, "task_done", lambda evt, _ctx: done.append((evt["task_id"], len(live))))
+    for seq, text in ((1, "Comparing the"), (2, " two readers.")):
+        said = _harness(seq, "message", text=text, delta=True)
+        said["payload"]["speech"] = {"key": "k1", "op": "fragment"}
+        _publish(body, said, after=seq - 1)
+    for task_id in ("child", "root"):
+        bus.put({"type": "task_done", "task_id": task_id})
+    waits, handled = [], []
+    worker = _worker(tmp_path, bus, monkeypatch)
+
+    def during_read(wait):
+        waits.append(wait)
+        if wait > 0:
+            assert live == done == [] and bus.qsize() == 0
+            assert bus.delivered_activity("child", "run-1") == [(1, 2)]
+            delegate_activity.reset_process_memo()
+            delegate_progress.emit_retained(worker, "run-1")
+            assert bus.qsize() == 0, "nothing is re-enqueued during the retry"
+
+    refusals = _busy_rooms(monkeypatch, 1, during_read)
+    consumer = loop_load.ConsumerWindow()
+    note = consumer.note
+
+    def record(kind, *args):
+        handled.append(kind)
+        note(kind, *args)
+
+    monkeypatch.setattr(consumer, "note", record)
+    monkeypatch.setattr(loop_load, "CONSUMER", consumer)
+    with acquisition_budget(0.125):  # the room retry must not widen its caller's shorter limit
+        assert _drain(bus, delivery) is False and bus.qsize() == 0
+    stored = dialogue_test.log_rows(tmp_path / "logs" / "progress.jsonl")
+    assert _shown(live) == _shown(stored) == [(0, 1), (1, 2)] and done == [("child", 2), ("root", 2)]
+    assert waits == [0, 0.125] and refusals == [0]
+    assert handled == ["send_message", "send_message", "task_done", "task_done"]
+    assert bus.delivered_activity("child", "run-1") == [(1, 2)]
+
+
+@pytest.mark.parametrize("elapsed", [0.1875, 0.25], ids=["narrower_pass", "exhausted_pass"])
+def test_activity_retry_uses_only_the_remaining_consumer_time(tmp_path, monkeypatch, elapsed):
+    from ouroboros import server_liveness
+    from supervisor import event_observation
+
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    _publish(_body(tmp_path), *_steps(1, 2), after=0)
+    clock, waits = [10.0], []
+    fake = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    monkeypatch.setattr(server_liveness, "time", fake)
+    monkeypatch.setattr(event_observation, "time", fake)
+    monkeypatch.setattr(server_liveness, "SUPERVISOR_EVENT_BATCH_MAX_SEC", 0.25)
+
+    def during_read(wait):
+        waits.append(wait)
+        clock[0] = 10.0 + elapsed
+
+    _busy_rooms(monkeypatch, 1, during_read)
+    expired = elapsed == 0.25
+    assert _drain(bus, delivery) is expired and bus.qsize() == 0
+    assert waits == ([0] if expired else [0, 0.0625])
+    assert _shown(live) == ([] if expired else [(0, 2)])
+    assert bus.delivered_activity("child", "run-1") == ([] if expired else [(1, 2)])
+
+
+def test_an_unserved_activity_is_withdrawn_and_counted_once_for_silence(tmp_path, monkeypatch):
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    with monkeypatch.context() as producer:
+        producer.setattr("ouroboros.utils.utc_now_iso", lambda: "1970-01-01T00:20:34Z")
+        _publish(_body(tmp_path), *_steps(1, 2), after=0)
+    assert bus.pending_idle_inputs() == {"child"}
+    monkeypatch.setattr(events_chat_delivery, "time", SimpleNamespace(monotonic=time.monotonic, time=lambda: 4_321.0))
+    refusals = _busy_rooms(monkeypatch, 2)
+    assert _drain(bus, delivery) is False and (bus.qsize(), live, refusals) == (0, [], [0])
+    assert bus.pending_idle_inputs() == set() and bus.delivered_activity("child", "run-1") == []
+    assert delivery.RUNNING["child"]["last_progress_at"] == 1234
+    monkeypatch.setattr(events_chat_delivery, "time", time)
+    delegate_activity.reset_process_memo()
+    delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
+    assert _drain(bus, delivery) is False and _shown(live) == [(0, 2)]
+
+
+def test_lasting_contention_spends_one_slice_for_all_activities_without_holding_the_suffix(tmp_path, monkeypatch):
+    """Await the busy store only once. An unrelated reply and completion run in the same pass."""
+    from supervisor import events
+
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    body, done = _body(tmp_path), []
+    monkeypatch.setitem(events.EVENT_HANDLERS, "task_done", lambda evt, _ctx: done.append(evt["task_id"]))
+    for seq in range(1, 5):
+        _publish(body, *_steps(seq, seq), after=seq - 1)
+    bus.put({"type": "send_message", "chat_id": 8, "text": "An answer in another room."})
+    bus.put({"type": "task_done", "task_id": "other"})
+    waits = []
+    refusals = _busy_rooms(monkeypatch, 5, waits.append)
+    assert _drain(bus, delivery) is False and (done, bus.qsize(), refusals) == (["other"], 0, [0])
+    assert waits == [0, 0.25, 0, 0, 0]
+    assert [(f["chat_id"], f["content"]) for f in live] == [(8, "An answer in another room.")]
+    live.clear()
+    assert bus.delivered_activity("child", "run-1") == []
+    refusals[0] = 0
+    delegate_activity.reset_process_memo()
+    delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
+    assert _drain(bus, delivery) is False and bus.delivered_activity("child", "run-1") == [(1, 4)]
+    shown = _shown(live)
+    assert shown[0][0] == 0 and shown[-1][1] == 4 and all(a[1] == b[0] for a, b in zip(shown, shown[1:]))
+
+
+@pytest.mark.parametrize("fails", ["before_the_seam", "in_transport"])
+def test_a_failed_send_withdraws_its_claim_only_when_it_surely_sent_nothing(tmp_path, monkeypatch, fails):
+    """A frame whose send failed before the send seam's door sent nothing: its claim is withdrawn and a terminal
+    replay shows its seqs. Past the door its row was written or retained and its transport may have begun: the
+    outcome is unknown, so it stays counted and nothing sends it again, neither the bus nor a replay."""
+    from ouroboros import dialogue_store
+
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    errors = []
+    delivery.append_jsonl = lambda _path, row: errors.append(row["type"])
+
+    def boom(*_a, **_k):
+        raise OSError("the connection broke")
+
+    if fails == "before_the_seam":
+        monkeypatch.setattr(events_chat_delivery, "delegated_activity_meta", boom)
+    else:  # its row retained for retry, not stored yet; then the transport breaks
+        monkeypatch.setattr(dialogue_store, "append_quietly", lambda *_a, **_k: None)
+        monkeypatch.setattr(message_bus, "_send_markdown", boom)
+    _publish(_body(tmp_path), *_steps(1, 2), after=0)
+    assert _drain(bus, delivery) is False and (errors, bus.qsize()) == (["send_message_event_error"], 0)
+    assert bus.delivered_activity("child", "run-1") == ([] if fails == "before_the_seam" else [(1, 2)])
+    monkeypatch.setattr(events_chat_delivery, "delegated_activity_meta", delegated_activity_meta)
+    delegate_activity.reset_process_memo()
+    delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
+    if fails == "in_transport":
+        assert bus.qsize() == 0 and live == [], "an unknown outcome is never sent again"
+    else:
+        assert _drain(bus, delivery) is False and _shown(live) == [(0, 2)]
+
+
+def test_a_line_shown_unreadable_is_carried_and_a_journal_hole_is_asked_of_the_store_once(tmp_path, monkeypatch):
+    """A served line the reader could not use is shown as such and counts as carried: a terminal replay neither shows
+    it again nor asks the store. A seq the stream skipped is asked of the task's stored rows once per set of retained
+    ranges in a process, never on every terminal delivery; a later range that serves it is read, and it is shown."""
+    from ouroboros import artifacts, dialogue_store
+    from supervisor.event_observation import revoke_activity
+
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    body = _body(tmp_path)
+    unusable = _harness(2, "message", text="Half a thought.")
+    unusable["payload"]["speech"] = {}  # stated speech naming no utterance: an unreadable event
+    _publish(body, _harness(1, "message", text="Step 1."), unusable, _harness(3, "message", text="Step 3."), after=0)
+    _publish(body, _harness(4, "message", text="Step 4."), _harness(6, "message", text="Step 6."), after=3)  # no 5
+    assert bus.delivered_activity("child", "run-1") == [(1, 4), (6, 6)]
+    assert _drain(bus, delivery) is False and _shown(live) == [(0, 3), (3, 6)]
+    reads, probes = [], []
+    real_read, real_probes = artifacts.read_actor_source_bytes, dialogue_store.iter_probes
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes",
+                        lambda root, task_id, ref: reads.append(ref["path"]) or real_read(root, task_id, ref))
+    monkeypatch.setattr(dialogue_store, "iter_probes", lambda *a, **k: probes.append(a[1]) or real_probes(*a, **k))
+    delegate_activity.reset_process_memo()
+    worker = _worker(tmp_path, bus, monkeypatch)
+    delegate_progress.emit_retained(worker, "run-1")
+    assert bus.qsize() == 0 and probes == ["progress"] and len(reads) == 1, "the hole: asked, read, nothing shown"
+    reads.clear(), probes.clear()
+    delegate_progress.emit_retained(worker, "run-1")
+    assert bus.qsize() == 0 and reads == probes == [], "the same ranges: the hole is not asked again"
+    _publish(body, _harness(5, "message", text="Step 5."), after=4)  # a re-read that serves it, its frame lost
+    revoke_activity(bus, bus.get_nowait())
+    delegate_progress.emit_retained(worker, "run-1")
+    assert probes == ["progress"] and _drain(bus, delivery) is False and _shown(live)[-1] == (4, 5)
+    assert [part["text"] for part in live[-1]["delegated_activity"]["parts"]] == ["Step 5."]
+
+
+def test_an_inline_terminal_replay_leaves_the_feeds_unsent_frame_to_the_feed(tmp_path, monkeypatch):
+    """An inline task shares the body's view of its run: a frame the feed has not handed over is the feed's. A terminal
+    replay the bus can answer leaves that record where it is and shows its seqs from their retained range, once, as a
+    worker process's replay does; without an answer it still sends that record first (the frame reported unsent)."""
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    real_put, refused = bus.put, []
+
+    def put(event):
+        if not refused:
+            refused.append(event)
+            raise BrokenPipeError("the bus went away")
+        real_put(event)
+
+    monkeypatch.setattr(bus, "put", put)
+    _publish(_body(tmp_path), *_steps(1, 2), after=0)
+    pending = delegate_activity._memo("child", "run-1").pending
+    assert refused and pending["source"]["ref"] and bus.qsize() == 0
+    delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
+    assert delegate_activity._memo("child", "run-1").pending is pending, "the replay never commits the feed's record"
+    assert _drain(bus, delivery) is False and _shown(live) == [(0, 2)]
+
+
+def test_a_replay_around_carried_seqs_joins_no_speech_and_recalls_no_words_across_them(tmp_path, monkeypatch):
+    """A terminal replay shows only the spans no frame carried, and assumes nothing about the seqs between them that
+    this process did not show: a complete text after fragments it did not see claims no difference from the part of
+    the draft it saw, and a span without words recalls none from before newer words another frame carried."""
+    from ouroboros.gateways.claudexor_run_events import RunEvent
+    from tests.test_delegated_activity_speech import K1, K2, PARAGRAPH, _said, _stream, _tool
+
+    pieces = [PARAGRAPH[:40], PARAGRAPH[40:80], PARAGRAPH[80:120], PARAGRAPH[120:]]
+    sent = []
+    worker = _worker(tmp_path, SimpleNamespace(put=sent.append, delivered_activity=lambda *_a: [(3, 4), (7, 8)]),
+                     monkeypatch)
+    for values in (_stream(1, pieces[:2], K1, complete=False), _stream(3, pieces[2:], K1, complete=False),
+                   [_said(5, PARAGRAPH, K1, "complete"), _tool(6)],
+                   [_said(7, "Newer words.", K2, "complete"), _tool(8)], [_tool(9), _tool(10, "Edit")]):
+        assert delegate_activity._persist(worker, "child", "run-1",
+                                          [RunEvent(v["seq"], v["type"], json.dumps(v), v) for v in values])
+    delegate_progress.emit_retained(worker, "run-1")
+    assert _spans(sent) == [(0, 2), (4, 6), (8, 10)]
+    _draft, complete, tools = (frame["progress_meta"]["delegated_activity"] for frame in sent)
+    assert complete["parts"][0]["text"] == PARAGRAPH and not {"updated", "carried"} & complete["parts"][0].keys(), \
+        "only part of the draft was shown here: a difference is unknown, never invented"
+    assert "latest_message" not in tools, "newer words were carried between: none from before them is recalled"
+
+
+def test_a_frame_the_agent_reports_unsent_stays_owed_and_goes_first_next_time(tmp_path, monkeypatch):
+    """``Agent._emit_progress`` answers False when it put nothing (its bus refused the put). The per-task binder
+    passes that answer on, so the retained replay keeps the frame pending instead of counting it shown: the next
+    delivery sends it first, then the rest."""
+    from ouroboros.gateways.claudexor_run_events import RunEvent
+
+    sent, open_bus = [], {"open": False}
+
+    def put(event):
+        if not open_bus["open"]:
+            raise BrokenPipeError("the bus went away")
+        sent.append(event)
+
+    worker = _worker(tmp_path, SimpleNamespace(put=put), monkeypatch)
+    for first in (1, 3):
+        values = [_harness(seq, "message", text=f"Step {seq}.") for seq in (first, first + 1)]
+        assert delegate_activity._persist(worker, "child", "run-1",
+                                          [RunEvent(v["seq"], v["type"], json.dumps(v), v) for v in values])
+    delegate_progress.emit_retained(worker, "run-1")
+    assert sent == [] and delegate_activity._memo("child", "run-1").pending["through_seq"] == 2
+    open_bus["open"] = True
+    delegate_progress.emit_retained(worker, "run-1")
+    assert _spans(sent) == [(0, 2), (2, 4)]
+
+
+def test_a_late_range_fills_the_hole_an_earlier_range_left_within_one_replay(tmp_path, monkeypatch):
+    """A retained range keeps only the seqs its read served: a hole inside it (here seq 2, served later in a range of
+    its own) is that record's gap, never a seq it shows. One terminal replay after a lost bus recovers every seq
+    once, each under its own range's ref with that range's gaps and no words joined across the hole, and leaves this
+    process's own view (a live follow's cursor and recap) as it was. A range that is not JSON shows nothing, counts
+    as nothing carried and holds no later range back. Once stored, the next replay finds every seq carried."""
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.gateways.claudexor_run_events import RunEvent
+    from supervisor import workers
+    from supervisor.event_observation import ObservedEventQueue, activity_spans
+
+    bus = ObservedEventQueue()
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: bus)
+    delivery, _live, _outbound = _delivery(tmp_path, monkeypatch)
+    worker = _worker(tmp_path, bus, monkeypatch)
+
+    def keep(*seqs):
+        values = [_harness(seq, "message", text=f"Step {seq}.") for seq in seqs]
+        return delegate_activity._persist(worker, "child", "run-1",
+                                          [RunEvent(v["seq"], v["type"], json.dumps(v), v) for v in values])
+
+    refs = [keep(1, 3), keep(2), keep(6)]
+    store_actor_source_bytes(custody_root(worker), "child", category=delegate_activity.SOURCE_CATEGORY,
+                             source_id=delegate_activity._source_id("run-1", 4, 5), data=b"{not json\n",
+                             extension="jsonl")
+    view = delegate_activity._memo("child", "run-1")  # a live follow of this process has shown through seq 6
+    view.shown_through, view.latest_message = 6, {"seq": 6, "text": "The follow's own words."}
+    delegate_progress.emit_retained(worker, "run-1")
+    frames = [bus.get_nowait() for _ in range(bus.qsize())]
+    activities = [frame["progress_meta"]["delegated_activity"] for frame in frames]
+    assert _spans(frames) == [(0, 3), (1, 2), (5, 6)]
+    assert [[part["text"] for part in activity["parts"]] for activity in activities] == [
+        ["Step 1.", "Step 3."], ["Step 2."], ["Step 6."]]
+    assert [activity["source"]["ref"] for activity in activities] == refs
+    assert [activity.get("gaps") for activity in activities] == [
+        [{"after_seq": 1, "through_seq": 2, "reason": "not_served"}], None, None]
+    assert (view.shown_through, view.latest_message, view.speech_whole, view.pending) == (
+        6, {"seq": 6, "text": "The follow's own words."}, None, None), "the follow's view stays its own"
+    delegate_progress.emit_retained(worker, "run-1")
+    assert bus.qsize() == 0, "the bus carried each recovered seq once; the range that is not JSON stays unshown"
+
+    for frame in frames:
+        assert events_chat_delivery._handle_send_message(frame, delivery)
+    assert sorted(seq for row in dialogue_test.log_rows(tmp_path / "logs" / "progress.jsonl")
+                  for first, last in activity_spans(row["delegated_activity"]) for seq in range(first, last + 1)) == [
+        1, 2, 3, 6]
+    bus = ObservedEventQueue()  # the server restarted: its bus starts empty
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_k: bus)
+    delegate_activity.reset_process_memo()
+    delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
+    assert bus.qsize() == 0, "the stored rows prove every recovered seq carried"
+
+
+def test_a_terminal_replay_reads_stored_rows_only_from_a_store_already_there_and_free(tmp_path, monkeypatch):
+    """The task's stored rows supplement the bus only as the dialogue store is now (``acquisition_budget(0)``,
+    ``existing_only``): a store not there, beside legacy chain files a cutover would import, is never created from
+    here, and one another connection holds is never waited for. Either proves nothing, so the replay shows at once
+    what it would have proved; read freely, the store proves its rows' seqs carried."""
+    import sqlite3
+    import time
+
+    from ouroboros import dialogue_store, store
+    from ouroboros.gateways.claudexor_run_events import RunEvent
+
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "PERSIST")  # a held write lock excludes readers
+    delivery, _live, _outbound = _delivery(tmp_path, monkeypatch)
+    sent = []
+    worker = _worker(tmp_path, SimpleNamespace(put=sent.append, delivered_activity=lambda *_a: []), monkeypatch)
+    for first in (1, 3):
+        values = [_harness(seq, "message", text=f"Step {seq}.") for seq in (first, first + 1)]
+        assert delegate_activity._persist(worker, "child", "run-1",
+                                          [RunEvent(v["seq"], v["type"], json.dumps(v), v) for v in values])
+    legacy = tmp_path / "logs" / "progress.jsonl"
+    legacy.write_text(json.dumps({"ts": "2026-09-27T12:00:00Z", "chat_id": 1, "text": "Earlier."}) + "\n")
+    delegate_progress.emit_retained(worker, "run-1")
+    assert _spans(sent) == [(0, 2), (2, 4)] and not dialogue_store.present(tmp_path), "never a cutover from here"
+
+    legacy.unlink()
+    assert events_chat_delivery._handle_send_message(sent[0], delivery)  # stored: the first frame's seqs
+    sent.clear()
+    with contextlib.closing(sqlite3.connect(dialogue_store.path(tmp_path), isolation_level=None)) as holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        started = time.monotonic()
+        delegate_progress.emit_retained(worker, "run-1")
+        waited = time.monotonic() - started
+        holder.rollback()
+    assert _spans(sent) == [(0, 2), (2, 4)] and waited < store.STORE_WAIT_SEC / 2, waited
+    sent.clear()
+    delegate_progress.emit_retained(worker, "run-1")
+    assert _spans(sent) == [(2, 4)], "a store read freely proves its rows' seqs carried"
 
 
 def test_a_wakes_read_over_a_reclaimed_journal_reads_detail_and_delivers_the_same_result(tmp_path, monkeypatch):
@@ -723,7 +1266,7 @@ def test_permanent_fallback_replays_all_retained_words_after_repeated_emission_f
 def test_permanent_refusal_is_published_even_when_no_unread_tail_remains(tmp_path, monkeypatch):
     from ouroboros.gateways.claudexor_run_events import RunEvent, RunEventsRead
 
-    monkeypatch.setattr(delegate_activity, "_persist", lambda *_a: {})
+    monkeypatch.setattr(delegate_activity, "_persist", lambda *_a, **_kw: {})
     value = _harness(1, "message", text="long words " * 2000)
     read = RunEventsRead(events=[RunEvent(1, value["type"], json.dumps(value), value)], through_seq=1,
                          problem={"code": "run_expired_by_retention", "retryable": False, "required_actions": []})
@@ -734,3 +1277,188 @@ def test_permanent_refusal_is_published_even_when_no_unread_tail_remains(tmp_pat
     assert record["source"]["retained"] is False and record["parts"][0]["truncated"] is True
     assert record["source"]["retryable"] is False and not record.get("gaps")
     assert record["source"]["reason"] == "stream_error:run_expired_by_retention"
+
+
+def test_a_read_with_more_holes_than_one_record_names_is_claimed_whole_and_never_replayed(tmp_path, monkeypatch):
+    """One read whose served seqs alternate with skipped ones past ``_MAX_PARTS`` holes: one record would fold its
+    tail into a ``not_read`` gap, which claims none of the seqs it showed, so every terminal replay would show those
+    words again. Its frames claim every served seq: a terminal replay shows nothing, while they still wait in a
+    backlog and twice after, and a later range that serves a skipped seq still shows it."""
+    from supervisor.event_observation import revoke_activity
+
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    body, served = _body(tmp_path), list(range(2, 201, 2))
+    _publish(body, *(_harness(seq, "message", text=f"Step {seq}.") for seq in served), after=0)
+    backlog = bus.qsize()
+    delegate_activity.reset_process_memo()  # a worker's terminal replay, the frames still queued: 100 disjoint claims
+    delegate_progress.emit_retained(_worker(tmp_path, bus, monkeypatch), "run-1")
+    assert backlog > 1 and bus.qsize() == backlog, "a queued frame's seqs are never shown again"
+    assert _drain(bus, delivery) is False and not any(
+        gap["reason"] == "not_read" for row in live for gap in row["delegated_activity"].get("gaps") or [])
+    assert [seq for row in live for part in row["delegated_activity"]["parts"]
+            for seq in [part["seq"]]] == served, "every served seq shown once, in order"
+    delegate_activity.reset_process_memo()
+    worker = _worker(tmp_path, bus, monkeypatch)
+    for _ in range(2):
+        delegate_progress.emit_retained(worker, "run-1")
+        assert bus.qsize() == 0, "nothing a frame showed is shown again"
+    _publish(body, _harness(101, "message", text="Step 101."), after=100)  # a re-read serves a skipped seq; lost
+    revoke_activity(bus, bus.get_nowait())
+    delegate_progress.emit_retained(worker, "run-1")
+    assert _drain(bus, delivery) is False and [part["text"] for part in live[-1]["delegated_activity"]["parts"]] == [
+        "Step 101."]
+
+
+@pytest.mark.parametrize("served", [(1, 3), (2, *range(10**12, 10**12 + 40, 2))], ids=["hole", "wide-and-sparse"])
+def test_a_replay_after_a_withdrawal_names_a_ranges_holes_again_in_few_records_not_one_put_per_seq(
+        tmp_path, monkeypatch, served):
+    """Learn holes while a queued frame counts as carried. After its binding retry fails, the same worker restores
+    the events and interior gaps in one put without iterating the numeric width."""
+    from ouroboros import artifacts
+
+    def event_sized_range(*args):
+        result = range(*args)
+        assert len(result) <= len(served), "replay may iterate events, not the seq numbers inside a gap"
+        return result
+
+    monkeypatch.setattr(delegate_activity, "range", event_sized_range, raising=False)
+    bus = _server_bus(monkeypatch)
+    delivery, live, _outbound = _delivery(tmp_path, monkeypatch)
+    _publish(_body(tmp_path), *(_harness(seq, "message", text=f"Step {seq}.") for seq in served), after=0)
+    reads, real_read = [], artifacts.read_actor_source_bytes
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes",
+                        lambda root, task_id, ref: reads.append(ref) or real_read(root, task_id, ref))
+    delegate_activity.reset_process_memo()  # this worker did not publish the queued frame
+    worker = _worker(tmp_path, bus, monkeypatch)
+    for _ in range(2):
+        delegate_progress.emit_retained(worker, "run-1")
+        assert (bus.qsize(), len(reads)) == (1, 1), "the queued frame carries the events and its holes are read once"
+    refusals = _busy_rooms(monkeypatch, 2)
+    assert _drain(bus, delivery) is False and (bus.qsize(), live, refusals) == (0, [], [0])
+    assert bus.delivered_activity("child", "run-1") == []
+
+    delegate_progress.emit_retained(worker, "run-1")
+    assert bus.qsize() == 1
+    activity = bus.get_nowait()["progress_meta"]["delegated_activity"]
+    assert reads == [activity["source"]["ref"]] * 2
+    assert (activity["after_seq"], activity["source"]["read_through"]) == (0, served[-1])
+    assert [part["text"] for part in activity["parts"]] == [f"Step {seq}." for seq in served]
+    assert activity["gaps"] == [{"after_seq": lo, "through_seq": hi - 1, "reason": "not_served"}
+                                for lo, hi in zip((0, *served), served) if lo + 1 < hi]
+    assert bus.delivered_activity("child", "run-1") == [(seq, seq) for seq in served]
+
+
+@pytest.mark.parametrize("withdraw_tail", [False, True], ids=["gap-after", "gap-before"])
+def test_a_split_frames_withdrawn_slice_keeps_its_adjacent_gap(tmp_path, monkeypatch, withdraw_tail):
+    from ouroboros import artifacts
+    from supervisor.event_observation import activity_spans, revoke_activity
+
+    bus = _server_bus(monkeypatch)
+    served = range(2, 83, 2)
+    _publish(_body(tmp_path), *(_harness(seq, "message", text=f"Step {seq}.") for seq in served), after=0)
+    delegate_activity.reset_process_memo()
+    worker = _worker(tmp_path, bus, monkeypatch)
+    reads, real_read = [], artifacts.read_actor_source_bytes
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes",
+                        lambda root, task_id, ref: reads.append(ref) or real_read(root, task_id, ref))
+    delegate_progress.emit_retained(worker, "run-1")  # learn the holes before anything is withdrawn
+    first, last = (entry[0] for entry in bus.drain(10))
+    assert _spans([first, last]) == [(0, 80), (80, 82)] and len(reads) == 1
+    revoke_activity(bus, last if withdraw_tail else first)
+    delegate_progress.emit_retained(worker, "run-1")
+    replayed = [entry[0]["progress_meta"]["delegated_activity"] for entry in bus.drain(10)]
+    assert len(reads) == 2 and all(record["source"]["ref"] == reads[0] for record in replayed)
+    recovered = [lo for record in replayed for lo, hi in activity_spans(record) if lo == hi]
+    assert recovered == ([82] if withdraw_tail else list(range(2, 81, 2)))
+    assert replayed[-1]["gaps"][-1] == {"after_seq": 80, "through_seq": 81, "reason": "not_served"}
+    delegate_progress.emit_retained(worker, "run-1")
+    assert bus.qsize() == 0 and len(reads) == 2
+
+
+def test_a_replay_keeps_records_apart_at_a_seq_another_frame_carries_and_shows_a_later_ranges_fill(tmp_path, monkeypatch):
+    """Within one range, missing seqs on both sides of a seq another frame still carries stay two records: that seq is
+    not reported as a gap because it was served elsewhere. A hole a later range filled
+    replays from that range once its own frame is withdrawn."""
+    from supervisor.event_observation import revoke_activity
+
+    bus = _server_bus(monkeypatch)
+    _publish(_body(tmp_path), *(_harness(seq, "message", text=f"Step {seq}.") for seq in (2, 4, 6, 8)), after=0)
+    worker = _worker(tmp_path, bus, monkeypatch)
+    delegate_activity.reset_process_memo()
+    delegate_progress.emit_retained(worker, "run-1")  # holes 3, 5 and 7 learned while the frame is carried
+    _publish(_body(tmp_path), _harness(5, "message", text="Step 5."), after=4)  # a later read served seq 5
+    delegate_progress.emit_retained(worker, "run-1")  # same worker; the changed source set invalidates cached hole 5
+    queued = [bus.get_nowait() for _ in range(bus.qsize())]
+    assert _spans(queued) == [(0, 8), (4, 5)]
+    original, fill = (frame["progress_meta"]["delegated_activity"]["source"]["ref"] for frame in queued)
+    revoke_activity(bus, queued[0])
+    delegate_progress.emit_retained(worker, "run-1")
+    replayed = [bus.get_nowait() for _ in range(bus.qsize())]
+    assert _spans(replayed) == [(0, 4), (5, 8)]
+    activities = [frame["progress_meta"]["delegated_activity"] for frame in replayed]
+    assert [[part["text"] for part in activity["parts"]] for activity in activities] == [
+        ["Step 2.", "Step 4."], ["Step 6.", "Step 8."]]
+    assert [activity["gaps"] for activity in activities] == [
+        [{"after_seq": 0, "through_seq": 1, "reason": "not_served"},
+         {"after_seq": 2, "through_seq": 3, "reason": "not_served"}],
+        [{"after_seq": 6, "through_seq": 7, "reason": "not_served"}]]
+    assert [activity["source"]["ref"] for activity in activities] == [original, original]
+    revoke_activity(bus, queued[1])
+    delegate_progress.emit_retained(worker, "run-1")
+    filled = [bus.get_nowait() for _ in range(bus.qsize())]
+    assert _spans(filled) == [(4, 5)]
+    activity = filled[0]["progress_meta"]["delegated_activity"]
+    assert activity["source"]["ref"] == fill and activity["parts"][0]["text"] == "Step 5."
+
+
+@pytest.mark.parametrize("fault", ["io", "sha256"])
+def test_a_legacy_range_with_unknown_framing_is_asked_once_and_a_failed_read_is_asked_again(
+        tmp_path, monkeypatch, fault):
+    """A verified legacy range with ambiguous framing yields no frame and is not asked for again. Unverified bytes prove
+    nothing missing; the same worker retries that range under the same ref once the read can succeed."""
+    from ouroboros import artifacts, dialogue_store
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.gateways.claudexor_run_events import RunEvent
+
+    bus = _server_bus(monkeypatch)
+    delegate_activity.reset_process_memo()
+    worker = _worker(tmp_path, bus, monkeypatch)
+    refs = []
+    for first in (1, 5, 7):
+        refs.append(delegate_activity._persist(worker, "child", "run-1", [
+            RunEvent(v["seq"], v["type"], json.dumps(v), v) for v in _steps(first, first + 1)]))
+    root = custody_root(worker)
+    malformed = artifacts.store_actor_source_bytes(root, "child", category=delegate_activity.SOURCE_CATEGORY,
+                                                   source_id=delegate_activity._source_id("run-1", 3, 4),
+                                                   data=b"{not json\n", extension="jsonl")
+    path = artifacts.task_artifact_dir_path(root, "child") / refs[-1]["path"]
+    original = path.read_bytes()
+    if fault == "sha256":
+        path.write_bytes(original.replace(b"Step 7.", b"Fake 7."))  # same filename and byte count; fails verification
+    reads, probes, recovered = [], [], False
+    real_read, real_probes = artifacts.read_actor_source_bytes, dialogue_store.iter_probes
+
+    def read(root, task_id, ref):
+        reads.append(ref)
+        if fault == "io" and not recovered and ref == refs[-1]:
+            raise OSError("source temporarily unavailable")
+        return real_read(root, task_id, ref)
+
+    monkeypatch.setattr(artifacts, "read_actor_source_bytes", read)
+    monkeypatch.setattr(dialogue_store, "iter_probes", lambda *a, **k: probes.append(a[1]) or real_probes(*a, **k))
+    delegate_progress.emit_retained(worker, "run-1")
+    read_refs = [refs[0], {key: malformed[key] for key in refs[0]}, refs[1], refs[2]]
+    assert bus.qsize() == 2 and reads == read_refs and probes == ["progress"]
+    assert bus.delivered_activity("child", "run-1") == [(1, 2), (5, 6)]
+    recovered = True
+    if fault == "sha256":
+        path.write_bytes(original)
+    delegate_progress.emit_retained(worker, "run-1")
+    assert bus.qsize() == 3 and reads == [*read_refs, refs[2]] and probes == ["progress"] * 2
+    delegate_progress.emit_retained(worker, "run-1")
+    assert bus.qsize() == 3 and reads == [*read_refs, refs[2]] and probes == ["progress"] * 2, "no more hole reads"
+    shown = [bus.get_nowait() for _ in range(bus.qsize())]
+    assert _spans(shown) == [(0, 2), (4, 6), (6, 8)]
+    activity = shown[-1]["progress_meta"]["delegated_activity"]
+    assert activity["source"]["ref"] == refs[2] and [part["text"] for part in activity["parts"]] == ["Step 7.", "Step 8."]

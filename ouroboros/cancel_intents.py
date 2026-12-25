@@ -27,14 +27,23 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import logging
 import os
 import pathlib
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from ouroboros.cancel_retry_lineage import (
+    CancelIntentLineageIndeterminate as CancelIntentLineageIndeterminate,
+    cancel_target_document as _cancel_target_document,
+    discharged_retry_latch as _discharged_latch,
+    settled_retry_status,
+    validated_retry_chain as _validated_retry_chain,
+    validated_retry_root as _validated_retry_root,
+)
 from ouroboros.utils import append_jsonl, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -49,10 +58,6 @@ class CancelIntentProjectionCorrupt(RuntimeError):
     the caller fails closed (the cancel ingress reports the intent write as
     failed rather than pretending the intent is durable).
     """
-
-
-class CancelIntentLineageIndeterminate(RuntimeError):
-    """A historical id points through an invalid timeout-retry chain."""
 
 
 _SCHEMA_VERSION = 1
@@ -77,11 +82,6 @@ SCOPE_CASCADE = "cascade"
 # request, single kill-owner); graceful can never soften an accepted immediate.
 STOP_POLICY_IMMEDIATE = "immediate"
 STOP_POLICY_FINALIZE = "finalize_then_cancel"
-
-# Integrity bound only: the queue currently permits far fewer physical retry
-# hops, but a corrupted on-disk chain must never make one cancel ingress scan
-# without limit.
-_RETRY_LINEAGE_MAX_HOPS = 32
 
 
 def stop_policy(intent: Any) -> str:
@@ -136,10 +136,22 @@ def _forensic(drive_root: Any, row: Dict[str, Any]) -> None:
     try:
         append_jsonl(
             pathlib.Path(drive_root) / "logs" / "supervisor.jsonl",
-            {"ts": utc_now_iso(), "type": "cancel_intent", **row},
+            {"ts": utc_now_iso(), "type": "cancel_intent", "cancel_record_id": uuid.uuid4().hex, **row},
         )
     except Exception:
         log.debug("cancel-intent forensic append failed", exc_info=True)
+
+
+def _episode(intent: Dict[str, Any]) -> Dict[str, Any]:
+    """The press a Stop's row belongs to: its request, and the control a press minted (one request, several presses)."""
+    stop = intent.get("followup_stop")
+    control = str(stop.get("control_id") or "") if isinstance(stop, dict) else ""
+    return {"request_id": intent.get("request_id"), **({"control_id": control} if control else {})}
+
+
+def _record_press(drive_root: Any, event: str, task_id: str, intent: Dict[str, Any], **fields: Any) -> None:
+    """Bind evidence to the observed intent snapshot, without rereading a possibly newer press."""
+    _forensic(drive_root, {"event": event, "task_id": task_id, **_episode(intent), **fields})
 
 
 def _valid_task_id(task_id: Any) -> str:
@@ -195,6 +207,9 @@ def _load_intents(data: Dict[str, Any], *, strict: bool = False) -> Dict[str, An
 
 
 PARKED_CLOSE_SOURCE = "deadline_close"
+_LATCH_SOURCE = "boot_migration"
+_LATCH_GAP = "cancel-latch"
+_LATCH_FAILURE = "cancel_latch_migration_failed"
 _CLOSE_KEY = "park-close:"
 
 
@@ -255,142 +270,23 @@ def settled_status(drive_root: Any, task_id: str) -> str:
 
 
 def _validated_single_cancel_target(drive_root: Any, task_id: str, *, txn=None) -> str:
-    """Follow reciprocal stored retry links within the caller's control decision. Same-id retries stay exact."""
-    from ouroboros.task_results import _admit_stored, load_task_result, resolve_task_lineage
-
-    def read(tid):
-        if txn is None:
-            return load_task_result(drive_root, tid, strict=True)
-        row = txn.load(tid)
-        if row is not None:
-            _admit_stored(row, tid, strict=True, noun="task result authority")
-        return row
-
-    current_id = _valid_task_id(task_id)
-    seen = {current_id}
-    logical_root = current_id
-    for _hop in range(_RETRY_LINEAGE_MAX_HOPS + 1):
-        try:
-            current = read(current_id) or {}
-        except Exception as exc:
-            raise CancelIntentLineageIndeterminate(
-                f"task-result authority is unreadable for {current_id}"
-            ) from exc
-        if _hop == 0:
-            logical_root = str(current.get("root_task_id") or current_id)
-        superseded_by = str(current.get("superseded_by") or "").strip()
-        retry_task_id = str(current.get("retry_task_id") or "").strip()
-        if not superseded_by and retry_task_id in ("", current_id):
-            return current_id
-        if not superseded_by or superseded_by != retry_task_id:
-            raise CancelIntentLineageIndeterminate(
-                f"timeout retry lineage from {current_id} is not reciprocal"
-            )
-        successor_id = _valid_task_id(superseded_by)
-        if successor_id in seen:
-            raise CancelIntentLineageIndeterminate(
-                f"timeout retry lineage from {task_id} contains a cycle"
-            )
-        if _hop >= _RETRY_LINEAGE_MAX_HOPS:
-            raise CancelIntentLineageIndeterminate(
-                f"timeout retry lineage from {task_id} exceeds the integrity bound"
-            )
-        try:
-            successor = read(successor_id)
-        except Exception as exc:
-            raise CancelIntentLineageIndeterminate(
-                f"task-result authority is unreadable for {successor_id}"
-            ) from exc
-        if not isinstance(successor, dict):
-            raise CancelIntentLineageIndeterminate(
-                f"timeout retry successor {successor_id} has no durable result"
-            )
-        lineage = resolve_task_lineage(
-            successor_id,
-            metadata=successor.get("metadata"),
-            root_task_id=successor.get("root_task_id"),
-            parent_task_id=successor.get("parent_task_id"),
-            delegation_role=successor.get("delegation_role"),
-            original_task_id=successor.get("original_task_id"),
-            timeout_retry_from=successor.get("timeout_retry_from"),
-        )
-        if (
-            str(successor.get("supersedes_task_id") or "") != current_id
-            or str(successor.get("original_task_id") or "") != current_id
-            or str(successor.get("timeout_retry_from") or "") != current_id
-            or not lineage.get("is_retry_root_attempt")
-            or str(lineage.get("root_task_id") or "") != logical_root
-        ):
-            raise CancelIntentLineageIndeterminate(
-                f"timeout retry lineage {current_id} -> {successor_id} is incomplete"
-            )
-        seen.add(successor_id)
-        current_id = successor_id
-    raise CancelIntentLineageIndeterminate(
-        f"timeout retry lineage from {task_id} exceeds the integrity bound"
-    )
+    """The physical target of a single-task control, after the bounded retry walk."""
+    return _validated_retry_chain(drive_root, task_id, txn=txn)[0]
 
 
-def _validated_retry_root_cancel_key(
-    drive_root: Any, task_id: str, *, task_hint: Any = None,
-) -> str:
-    """Return the logical root key for a proven physical root retry leaf.
+def _validated_retry_root_cancel_key(drive_root: Any, task_id: str, *, task_hint: Any = None, txn=None) -> str:
+    """Only the logical cancellation alias; an ordinary or same-id attempt has none."""
+    return _validated_retry_root(drive_root, task_id, task_hint=task_hint, txn=txn)[0]
 
-    Ordinary tasks and same-id retries return ``""``.  A new-id retry is an
-    alias of its logical root only when its durable row has the typed root
-    attempt shape *and* the reciprocal forward chain from that root ends at
-    this exact physical id.  Retry admission uses this while checking cancel
-    authority so a cascade/finalize intent that deliberately remains keyed by
-    the logical root cannot be escaped by a second timeout retry.
-    """
-    from ouroboros.task_results import load_task_result, resolve_task_lineage
 
-    tid = _valid_task_id(task_id)
-    try:
-        current = load_task_result(drive_root, tid, strict=True)
-    except Exception as exc:
-        raise CancelIntentLineageIndeterminate(
-            f"task-result authority is unreadable for {tid}"
-        ) from exc
-    if not isinstance(current, dict):
-        # A first physical attempt (or a same-id descendant retry) can reach
-        # timeout during the narrow spawn->first-result window.  It has no
-        # logical alias to escape, so the live host-owned task row is enough to
-        # classify it as exact.  A new-id root retry is different: its missing
-        # durable reciprocal row destroys the only proof that a logical-root
-        # intent covers this physical id, so admission must fail closed.
-        hint = task_hint if isinstance(task_hint, dict) else {}
-        hinted = resolve_task_lineage(
-            tid,
-            metadata=hint.get("metadata"),
-            root_task_id=hint.get("root_task_id"),
-            parent_task_id=hint.get("parent_task_id"),
-            delegation_role=hint.get("delegation_role"),
-            original_task_id=hint.get("original_task_id"),
-            timeout_retry_from=hint.get("timeout_retry_from"),
-        )
-        if hinted.get("is_retry_root_attempt"):
-            raise CancelIntentLineageIndeterminate(
-                f"task-result authority has no durable row for retry leaf {tid}"
-            )
-        return ""
-    lineage = resolve_task_lineage(
-        tid,
-        metadata=current.get("metadata"),
-        root_task_id=current.get("root_task_id"),
-        parent_task_id=current.get("parent_task_id"),
-        delegation_role=current.get("delegation_role"),
-        original_task_id=current.get("original_task_id"),
-        timeout_retry_from=current.get("timeout_retry_from"),
-    )
-    if not lineage.get("is_retry_root_attempt"):
-        return ""
-    logical_root = _valid_task_id(str(lineage.get("root_task_id") or ""))
-    if _validated_single_cancel_target(drive_root, logical_root) != tid:
-        raise CancelIntentLineageIndeterminate(
-            f"logical retry root {logical_root} does not resolve to {tid}"
-        )
-    return logical_root
+def _requested_event(intent, tid, resolved, observed):
+    target, status = str(resolved.get("task_id") or tid), resolved.get("status")
+    return {"event": "requested", "task_id": target,
+            **({"requested_task_id": tid} if target != tid else {}), **_episode(intent),
+            **{key: intent.get(key) for key in ("source", "requested_by", "scope", "reason")},
+            **({"observation": observed} if observed is not None else {}),
+            **({"stop_policy": intent["stop_policy"]} if intent.get("stop_policy") else {}),
+            **({"settled_target_status": status} if status else {})}
 
 
 def request_cancel(
@@ -406,6 +302,7 @@ def request_cancel(
     observation: Optional[Dict[str, Any]] = None,
     stop_action_id: str = "",
     parked_close: Optional[Dict[str, Any]] = None,
+    latch_cascade_request: str = "",
 ) -> Dict[str, Any]:
     """Record cancel custody, keeping action identity separate from request_id.
 
@@ -417,8 +314,7 @@ def request_cancel(
     settled root may still coordinate live descendants. In-process ingress checks
     task_has_live_ownership; workers read the snapshot. This owner reads no queue.
     Custody can stop that spending without replacing the stored completion; only
-    non-settled results project cancel_state. Cascade scope persists so watchdog
-    replay cannot settle a root while leaving its descendants running.
+    non-settled results project cancel_state. Cascade scope persists on replay.
     """
     tid = _valid_task_id(task_id)
     if not isinstance(stop_action_id, str) or len(stop_action_id) > 200:
@@ -436,19 +332,61 @@ def request_cancel(
     observed = copy.deepcopy(observation) if isinstance(observation, dict) else None
     from supervisor.followup_policy import new_stop_fields
 
+    def _mint(intents, target_id, stop_fields, *, cascade_origin=None):
+        row = {
+            "request_id": f"ci_{uuid.uuid4().hex[:12]}",
+            "task_id": target_id,
+            "state": INTENT_REQUESTED,
+            "reason": reason_text,
+            "source": str(source or ""),
+            "requested_by": str(requested_by or ""),
+            "requested_at": utc_now_iso(),
+            "generation": 0,
+            "scope": scope_text or SCOPE_SINGLE,
+            **stop_fields,
+            **({"observation": observed} if observed is not None else {}),
+            **({"parked_close": copy.deepcopy(parked_close)} if parked_close is not None else {}),
+            **({"cascade_latch": latch_cascade_request, "cascade_origin": cascade_origin} if cascade_origin else {}),
+        }
+        if policy_text == STOP_POLICY_FINALIZE:
+            row["stop_policy"] = STOP_POLICY_FINALIZE
+        intents[target_id] = row
+        minted.update(row, already_requested=False)
+        return _encode_intents(intents)
+
     def _mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         newly_hardened["value"] = False
         intents = _load_intents(current, strict=True)
+        requested_existing = intents.get(tid)
+        if requested_existing is not None and not isinstance(requested_existing, dict):
+            raise ValueError(f"cancel-intent row for {tid} is malformed (not an object)")
+        latch = (requested_existing or {}).get("cascade_latch") if parked_close is None else None
+        txn = None
+        if source == _LATCH_SOURCE or latch:
+            from ouroboros import store
+
+            # Freeze the reciprocal retry proof through the JSON replacement; this never commits SQLite.
+            txn = authority.enter_context(store.open_store(drive_root, write=True, wait_sec=0, barrier=True))
+            if source != _LATCH_SOURCE:
+                requested_existing = _covering_cascade(drive_root, txn, tid, intents, latch)
+            elif latch_cascade_request:
+                witness, origin = _physical_cascade_authority(drive_root, txn, tid, intents, latch_cascade_request)
+                if witness:
+                    minted.update(witness)
+                    return None
+                return _mint(intents, tid, {}, cascade_origin=origin)
+            else:
+                witness, stamp = _legacy_latch_authority(drive_root, txn, tid, intents)
+                minted["latch_signature"] = stamp
+                if witness:
+                    minted.update(witness)
+                    return None
+                return _mint(intents, tid, {})
         # A pre-existing logical-root intent remains its own authority.  New
         # SINGLE requests canonicalize to the physical retry leaf; cascades
         # deliberately stay on the logical root because their subtree owner
         # uses that id for fences, descendant capture, and the one summary.
-        requested_existing = intents.get(tid)
-        if requested_existing is not None and not isinstance(requested_existing, dict):
-            raise ValueError(
-                f"cancel-intent row for {tid} is malformed (not an object)"
-            )
-        target_id = tid
+        target_id = requested_existing["task_id"] if latch else tid
         rekeyed = False
         # A physical timeout-retry leaf may already be governed by a cascade
         # intent that deliberately remains keyed by the stable logical root.
@@ -464,9 +402,7 @@ def request_cancel(
             isinstance(requested_existing, dict)
             and requested_existing.get("request_id")
         ):
-            retry_root_id = _validated_retry_root_cancel_key(
-                drive_root, tid,
-            )
+            retry_root_id = _validated_retry_root_cancel_key(drive_root, tid)
             retry_root_existing = (
                 intents.get(retry_root_id) if retry_root_id else None
             )
@@ -485,15 +421,10 @@ def request_cancel(
             ):
                 target_id = retry_root_id
                 requested_existing = retry_root_existing
-        if parked_close is not None:  # this variant names one physical record and is never redirected
-            pass
-        elif (
-            not (
-                isinstance(requested_existing, dict)
-                and requested_existing.get("request_id")
-            )
-            and scope_text == SCOPE_CASCADE
-        ):
+        # A parked Close names one physical record and is never redirected.
+        redirect = parked_close is None and not (isinstance(requested_existing, dict)
+                                                  and requested_existing.get("request_id"))
+        if redirect and scope_text == SCOPE_CASCADE:
             leaf_id = _validated_single_cancel_target(drive_root, tid)
             leaf_existing = intents.get(leaf_id) if leaf_id != tid else None
             if leaf_existing is not None and not isinstance(leaf_existing, dict):
@@ -513,10 +444,7 @@ def request_cancel(
                 intents.pop(leaf_id, None)
                 intents[tid] = requested_existing
                 rekeyed = True
-        elif not (
-            isinstance(requested_existing, dict)
-            and requested_existing.get("request_id")
-        ):
+        elif redirect:
             target_id = _validated_single_cancel_target(drive_root, tid)
         resolved["task_id"] = target_id
         if observed is not None:
@@ -530,16 +458,20 @@ def request_cancel(
             raise ValueError(
                 f"cancel-intent row for {target_id} is malformed (not an object)"
             )
-        from ouroboros.task_results import load_task_result
         from ouroboros.task_status import SETTLED_STATUSES
 
-        try:
-            target_result = load_task_result(drive_root, target_id, strict=True) or {}
-        except Exception as exc:
-            raise CancelIntentLineageIndeterminate(
-                f"task-result authority is unreadable for {target_id}"
-            ) from exc
+        target_result = _cancel_target_document(drive_root, target_id, txn=txn) or {}
         target_status = str(target_result.get("status") or "")
+        if (redirect and scope_text == SCOPE_CASCADE and not rekeyed and not allow_settled_target
+                and _discharged_latch(target_result)):
+            from ouroboros.store import open_store
+
+            # The logical key is still where a live cascade belongs. Its historic physical
+            # row is interrupted; the retry's real outcome answers the already-settled check.
+            with open_store(drive_root, write=False) as txn:
+                current = _cancel_target_document(drive_root, target_id, txn=txn) or {}
+                if _discharged_latch(current):
+                    target_status = settled_retry_status(drive_root, txn, target_id, intents) or target_status
         if parked_close is not None and not target_result:
             minted.update(task_id=target_id, close_conflict=True)
             return None
@@ -553,14 +485,8 @@ def request_cancel(
                                        "already_settled": bool(resolved["status"]), **stop_fields})
             minted.update(already_requested=True, stop_action_replayed=True)
             return None
-        if (
-            resolved["status"]
-            and not allow_settled_target
-            and not (
-                isinstance(existing, dict)
-                and existing.get("request_id")
-            )
-        ):
+        has_request = bool((existing or {}).get("request_id"))
+        if resolved["status"] and not allow_settled_target and not has_request:
             # An existing intent can still own unfinished coordination (most
             # importantly a settled logical root with live descendants).  The
             # already-settled fast path applies only when there is no durable
@@ -573,7 +499,7 @@ def request_cancel(
                 **({"observation": observed} if observed is not None else {}),
             })
             return None
-        if isinstance(existing, dict) and existing.get("request_id"):
+        if has_request:
             minted.update(existing)
             minted["already_requested"] = True
             updated_row = dict(existing)
@@ -612,33 +538,11 @@ def request_cancel(
                 minted.update(updated_row)
                 return _encode_intents(intents)
             return None
-        row = {
-            "request_id": f"ci_{uuid.uuid4().hex[:12]}",
-            "task_id": target_id,
-            "state": INTENT_REQUESTED,
-            "reason": reason_text,
-            "source": str(source or ""),
-            "requested_by": str(requested_by or ""),
-            "requested_at": utc_now_iso(),
-            "generation": 0,
-            "scope": scope_text or SCOPE_SINGLE,
-            **stop_fields,
-            **({"observation": observed} if observed is not None else {}),
-            **({"parked_close": copy.deepcopy(parked_close)} if parked_close is not None else {}),
-        }
-        if policy_text == STOP_POLICY_FINALIZE:
-            row["stop_policy"] = STOP_POLICY_FINALIZE
-        intents[target_id] = row
-        minted.update(row)
-        minted["already_requested"] = False
-        return _encode_intents(intents)
+        return _mint(intents, target_id, stop_fields)
 
     try:
-        # GR3-9 strict read: a malformed projection file must REFUSE the mutation
-        # loudly instead of collapsing to {} and being overwritten — that write
-        # would silently drop every other active intent. Absent file (first
-        # write) is unaffected.
-        update_json_locked(_intents_path(drive_root), _mutate, strict_existing_dict=True)
+        with ExitStack() as authority:  # a legacy latch keeps its own result stable until publication
+            update_json_locked(_intents_path(drive_root), _mutate, strict_existing_dict=True)
     except CancelIntentLineageIndeterminate as exc:
         _forensic(drive_root, {
             "event": "retry_lineage_refused", "task_id": tid,
@@ -651,6 +555,10 @@ def request_cancel(
         raise
     except ValueError as exc:
         raise _refuse_corrupt(drive_root, tid, "request_cancel", exc) from exc
+    if source == _LATCH_SOURCE and any(minted.get(k) for k in (
+        "already_requested", "already_settled", "latch_discharged", "latch_blocker",
+    )):
+        return minted  # observing a hold or existing authority is not a control event
     if minted.get("already_settled"):
         _forensic(drive_root, {
             "event": "already_settled",
@@ -662,28 +570,13 @@ def request_cancel(
             **({"observation": observed} if observed is not None else {}),
         })
     elif not minted.get("already_requested"):
-        _forensic(drive_root, {
-            "event": "requested", "task_id": str(resolved.get("task_id") or tid),
-            **(
-                {"requested_task_id": tid}
-                if str(resolved.get("task_id") or tid) != tid else {}
-            ),
-            "request_id": minted.get("request_id"),
-            "source": minted.get("source"), "requested_by": minted.get("requested_by"),
-            "scope": minted.get("scope"), "reason": reason_text,
-            **({"observation": minted["observation"]} if "observation" in minted else {}),
-            **({"stop_policy": minted.get("stop_policy")} if minted.get("stop_policy") else {}),
-            **(
-                {"settled_target_status": resolved.get("status")}
-                if resolved.get("status") else {}
-            ),
-        })
+        _forensic(drive_root, _requested_event(minted, tid, resolved, minted.get("observation")))
     elif newly_hardened["value"]:
         _forensic(drive_root, {
             "event": "stop_policy_hardened",
             "task_id": str(resolved.get("task_id") or tid),
             **({"requested_task_id": tid} if str(resolved.get("task_id") or tid) != tid else {}),
-            "request_id": minted.get("request_id"), "stop_policy": STOP_POLICY_IMMEDIATE,
+            **_episode(minted), "stop_policy": STOP_POLICY_IMMEDIATE,
         })
     minted.setdefault("already_settled", False)
     result = dict(minted)
@@ -745,30 +638,23 @@ def mark_finalize_control_drained(
         )
         return False
     if recorded:
-        _forensic(drive_root, {
-            "event": "finalize_control_drained", "task_id": tid,
-            "request_id": recorded.get("request_id"),
-            "control_drained_at": stamp,
-        })
+        _record_press(drive_root, "finalize_control_drained", tid, recorded, control_drained_at=stamp)
     return bool(recorded)
 
 
 def mark_intent_scope(drive_root: Any, task_id: str, scope: str) -> bool:
     """Widen an EXISTING intent's scope; never mints one. Returns whether it changed.
 
-    The ingress owns minting (owner batch-4 1=A); the cascade only records the
-    SHAPE it is running, so a watchdog replay re-runs a cascade as a cascade
-    instead of a single cancel that would settle the root and leave descendants
-    running.
+    The ingress owns minting and scope (owner batch-4 1=A); a watchdog replay
+    reads the recorded shape before custody starts.
 
     WIDEN-ONLY (GR2-1d): ``single`` → ``cascade`` is the one legal transition.
     ``cascade`` → ``single`` is refused as a no-op plus a forensic row — a
     narrowed record would make the watchdog replay the root alone while its
     descendants kept running, exactly the shape the scope exists to prevent.
 
-    A CORRUPT projection raises ``CancelIntentProjectionCorrupt``: the caller
-    (the cascade's scope stamp) already treats a failure here as loud, and
-    "no intent to widen" is not an answer this file can honestly give.
+    A corrupt projection raises ``CancelIntentProjectionCorrupt``; it cannot
+    certify there is no intent to widen.
     """
     try:
         tid = _valid_task_id(task_id)
@@ -777,10 +663,11 @@ def mark_intent_scope(drive_root: Any, task_id: str, scope: str) -> bool:
     scope_text = str(scope or "").strip()
     if not scope_text:
         return False
-    changed = {"value": False}
+    changed: Dict[str, Any] = {}
     narrowed: Dict[str, Any] = {}
 
     def _mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        changed.clear()
         narrowed.clear()
         intents = _load_intents(current, strict=True)
         row = intents.get(tid)
@@ -790,7 +677,7 @@ def mark_intent_scope(drive_root: Any, task_id: str, scope: str) -> bool:
             narrowed.update(row)
             return None
         intents[tid] = {**row, "scope": scope_text}
-        changed["value"] = True
+        changed.update(intents[tid])
         return _encode_intents(intents)
 
     try:
@@ -801,15 +688,12 @@ def mark_intent_scope(drive_root: Any, task_id: str, scope: str) -> bool:
         log.debug("cancel-intent scope update failed for %s", task_id, exc_info=True)
         return False
     if narrowed:
-        _forensic(drive_root, {
-            "event": "scope_narrow_refused", "task_id": tid,
-            "request_id": narrowed.get("request_id"),
-            "scope": SCOPE_CASCADE, "requested_scope": scope_text,
-        })
+        _record_press(drive_root, "scope_narrow_refused", tid, narrowed,
+                      scope=SCOPE_CASCADE, requested_scope=scope_text)
         return False
-    if changed["value"]:
-        _forensic(drive_root, {"event": "scope_recorded", "task_id": tid, "scope": scope_text})
-    return changed["value"]
+    if changed:
+        _record_press(drive_root, "scope_recorded", tid, changed, scope=scope_text)
+    return bool(changed)
 
 
 def active_intents(
@@ -838,16 +722,13 @@ def read_active_intents(
 
     A pending parked Close (``conditional_park_close``) is no Stop: it is read only with ``include_close``
     (its own driver, the watchdog sweep and the deadline reaper), never by a live Stop reader."""
-    path = _intents_path_read(drive_root)
-    if not path.is_file():
-        return {}, []
     try:
-        from ouroboros.utils import read_json_dict
-
-        data = read_json_dict(path)
-        if data is None:
+        data = json.loads(_intents_path_read(drive_root).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
             raise ValueError("projection file is malformed or is not an object")
         intents = _load_intents(data, strict=True)
+    except FileNotFoundError:
+        return {}, []
     except Exception as exc:
         log.error(
             "cancel-intent projection is unreadable/malformed (%s); enforcement "
@@ -1065,20 +946,12 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
         )
         raise CancelIntentProjectionCorrupt(str(exc)) from exc
     if claimed:
-        _forensic(drive_root, {
-            "event": "claimed", "task_id": tid,
-            "request_id": claimed.get("request_id"),
-            "claim_owner": claimed.get("claim_owner"),
-            "generation": claimed.get("generation"),
-        })
+        _record_press(drive_root, "claimed", tid, claimed,
+                      claim_owner=claimed.get("claim_owner"), generation=claimed.get("generation"))
         return dict(claimed)
     if refused:
-        _forensic(drive_root, {
-            "event": "claim_refused", "task_id": tid,
-            "request_id": refused.get("request_id"),
-            "claim_owner": refused.get("claim_owner"),
-            "generation": refused.get("generation"), "owner": str(owner or ""),
-        })
+        _record_press(drive_root, "claim_refused", tid, refused, claim_owner=refused.get("claim_owner"),
+                      generation=refused.get("generation"), owner=str(owner or ""))
         return {**refused, "claim_refused": True}
     return None
 
@@ -1109,7 +982,8 @@ def _generation_mismatch(
 
 def release_claim(
     drive_root: Any, task_id: str, *, error: str = "",
-    expected_generation: Optional[int] = None, request_id: str = "",
+    expected_generation: Optional[int] = None, request_id: str = "", waiting_for: str = "",
+    observed_intent: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Return a claimed intent to ``requested`` after a failed custody attempt.
 
@@ -1117,6 +991,7 @@ def release_claim(
     must never revert the claim of the custody attempt that took over from it.
     Returns ``True`` only when this exact claim was durably reopened; ``False``
     means the row was absent, already changed, or did not match the fence.
+    ``waiting_for`` and ``observed_intent`` describe the wait and the releasing attempt's press in Logs only.
 
     A corrupt projection raises ``CancelIntentProjectionCorrupt``; the caller
     logs it and the intent stays CLAIMED for the watchdog, which is the same
@@ -1153,17 +1028,12 @@ def release_claim(
     except ValueError as exc:
         raise _refuse_corrupt(drive_root, tid, "release_claim", exc) from exc
     if released:
-        _forensic(drive_root, {
-            "event": "claim_released", "task_id": tid,
-            "request_id": released.get("request_id"), "error": str(error or "")[:500],
-        })
+        observed = observed_intent if observed_intent and observed_intent.get("request_id") == released.get("request_id") else released
+        _record_press(drive_root, "claim_released", tid, observed, error=str(error or "")[:500],
+                      **({"waiting_for": waiting_for} if waiting_for else {}))
     elif mismatch:
-        _forensic(drive_root, {
-            "event": "claim_release_refused", "task_id": tid,
-            "request_id": mismatch.get("request_id"),
-            "reason": mismatch.get("_reason"),
-            "expected_generation": expected_generation,
-        })
+        _record_press(drive_root, "claim_release_refused", tid, mismatch,
+                      reason=mismatch.get("_reason"), expected_generation=expected_generation)
     return bool(released)
 
 
@@ -1234,7 +1104,9 @@ def settle_intent(
         if reason:
             mismatch.update({**row, "_reason": reason})
             return None
-        if row.get("followup_stop"):
+        from supervisor.followup_policy import legacy_stop_control
+        explicit_stop = row.get("followup_stop")
+        if stop := explicit_stop or (legacy_stop_control(row) if row.get("task_id") == tid else {}):
             # Transfer before retiring the active intent, under this same cancel
             # lock. Natural completion keeps its status, answer, cost and custody.
             # A failed transfer leaves the intent active for watchdog recovery.
@@ -1245,8 +1117,12 @@ def settle_intent(
                     if outcome == SETTLED_NOT_FOUND:
                         return None
                     raise ValueError("followup_stop_result_missing")
+                if allow_cascade_scope and outcome == SETTLED_NOT_FOUND:
+                    raise RuntimeError("cascade root appeared before Stop settlement")
+                if not explicit_stop and result.get("followup_stop"):
+                    return None  # keep the explicit generation that the schedule already observes
                 require_writable_task_result_schema(result)
-                return {**result, "followup_stop": copy.deepcopy(row["followup_stop"])}
+                return {**result, "followup_stop": copy.deepcopy(stop)}
             patch_document(pathlib.Path(drive_root), tid, retain_stop)
         intents.pop(tid, None)
         settled.update(row)
@@ -1257,29 +1133,23 @@ def settle_intent(
     except ValueError as exc:
         raise _refuse_corrupt(drive_root, tid, "settle_intent", exc) from exc
     if settled:
-        _forensic(drive_root, {
-            "event": "settled", "task_id": tid,
-            "request_id": settled.get("request_id"),
-            "outcome": str(outcome or ""), "detail": str(detail or "")[:500],
-            "generation": settled.get("generation"),
-        })
+        _record_press(drive_root, "settled", tid, settled, outcome=str(outcome or ""),
+                      detail=str(detail or "")[:500], generation=settled.get("generation"))
         return dict(settled)
     if cascade_deferred:
-        _forensic(drive_root, {
-            "event": "cascade_settle_deferred", "task_id": tid,
-            "request_id": cascade_deferred.get("request_id"),
-            "outcome": str(outcome or ""), "detail": str(detail or "")[:500],
-            "claim_released": bool(cascade_deferred.get("_claim_released")),
-        })
+        _record_press(drive_root, "cascade_settle_deferred", tid, cascade_deferred, outcome=str(outcome or ""),
+                      detail=str(detail or "")[:500], claim_released=bool(cascade_deferred.get("_claim_released")))
         return None
     if mismatch:
-        _forensic(drive_root, {
-            "event": "settle_refused", "task_id": tid,
-            "request_id": mismatch.get("request_id"),
-            "outcome": str(outcome or ""), "reason": mismatch.get("_reason"),
-            "expected_generation": expected_generation,
-        })
+        _record_press(drive_root, "settle_refused", tid, mismatch, outcome=str(outcome or ""),
+                      reason=mismatch.get("_reason"), expected_generation=expected_generation)
     return None
+
+
+def record_cascade_wait(drive_root: Any, task_id: str, intent: Dict[str, Any], waiting_for: str, *, reason: str = "") -> None:
+    """A changed pending reason from the cascade's existing reads. Evidence, never state."""
+    _record_press(drive_root, "cascade_waiting", str(task_id), intent,
+                  waiting_for=waiting_for, **({"reason": reason} if reason else {}))
 
 
 def withdraw_intent(
@@ -1314,9 +1184,8 @@ def withdraw_intent(
     if reason:
         raise RuntimeError(f"the intent of {tid} is no longer this claim's ({reason})")
     if withdrawn:
-        _forensic(drive_root, {"event": "settled", "task_id": tid, "request_id": seen.get("request_id"),
-                               "outcome": "withdrawn", "detail": str(detail or "")[:500],
-                               "generation": seen.get("generation")})
+        _record_press(drive_root, "settled", tid, seen, outcome="withdrawn",
+                      detail=str(detail or "")[:500], generation=seen.get("generation"))
     return dict(seen) if seen and not withdrawn else None
 
 
@@ -1395,69 +1264,206 @@ def claim_still_owned(drive_root: Any, task_id: str, claim: Dict[str, Any]) -> b
         return False
 
 
-def migrate_legacy_cancel_latches(drive_root: Any, *, records=None) -> List[str]:
-    """Boot migration: legacy ``cancel_requested`` status files → synthetic intents.
+def _latch_gap_holds(txn, tid, gaps):
+    """Both spellings of this owner's claim must still match the selection."""
+    from ouroboros.obligations import gap_holds, gap_task
 
-    Pre-redesign task results may still sit in the ``cancel_requested`` latch (the
-    incident's wedged shape). Each becomes an ordinary active intent so the
-    supervisor watchdog drives it through custody to a settled outcome. The file
-    itself is left untouched here (legacy read-path; custody writes the terminal).
+    key, legacy = f"{_LATCH_GAP}:{tid}", f"task:{tid}"
+    old = txn.get_row("unknowns", legacy)
+    return (gap_holds(txn, key, gaps.get(key)) and (
+        legacy not in gaps and not gap_task(legacy, old, _LATCH_GAP, {_LATCH_FAILURE})
+        or gap_holds(txn, legacy, gaps.get(legacy))))
 
-    ABI-2 CARVE-OUT (owner 4A) — the ONE exception to the Q8=B wholesale
-    quarantine, and the reason this function opens with a scan of its own. A
-    pre-redesign latch file is by definition UNSTAMPED, so under ABI-2 the first
-    ordinary read moves it byte-unchanged into ``task_results/quarantine/``:
-    the scan below stopped finding wedged tasks, and custody's own fail-soft
-    read then saw no durable result and settled ``not_found`` — the task
-    disappeared without ever reaching a terminal. Boot therefore performs, for
-    the LATCHED rows and nothing else, the same stamp-on-write that a live
-    pre-upgrade task performs on its next lifecycle write (the transition
-    ``require_writable_task_result_schema`` already admits as lawful, and a
-    wedged task has no worker left to make it): same status, same fields, no
-    conversion — not a converter, and deliberately not a general one. The row
-    is then an ordinary latch, this scan adopts it, and custody drives it to
-    the ``cancelled`` terminal. Every other unstamped row still quarantines on
-    the very next read, including the one below. Applying the carve-out is ONE
-    typed durable events row per boot (never one per file), the same log-only
-    visibility owner decision 6.3=B gives the quarantine itself.
-    """
+
+def _discharge_retry_latch(root, tid, stamp, gaps):
+    from ouroboros import obligations, store, task_store
+    from ouroboros.task_results import STATUS_CANCEL_REQUESTED, STATUS_INTERRUPTED
+
+    # The normal store writer never waits for the reverse-order projection lock.
+    # Once both are held, reprove the pair and commit before releasing the projection.
+    with ExitStack() as lock, store.open_store(root, write=True) as txn:
+        lock.enter_context(cancellation_projection_lock(root, wait=False))
+        intents = active_intents(root, strict=True, include_close=True)
+        row = _cancel_target_document(root, tid, txn=txn) or {}
+        if (task_store.signature(root, tid, txn=txn) != stamp or row.get("status") != STATUS_CANCEL_REQUESTED
+                or not settled_retry_status(root, txn, tid, intents)):
+            raise CancelIntentLineageIndeterminate(f"retry latch proof changed: {tid}")
+        if not _latch_gap_holds(txn, tid, gaps):
+            return  # another observation owns this latch now
+        for identity in gaps:
+            txn.delete_row("unknowns", identity)
+        # The reciprocal edge proves that this physical attempt was interrupted for a retry.
+        # Keep the old latch as provenance, not as a running control or a terminal claim.
+        updated = {**row, "status": STATUS_INTERRUPTED, "status_reconciled_from": STATUS_CANCEL_REQUESTED}
+        txn.store_task(updated, pending_drive=obligations.pending_drive_rule(txn, row, updated), current=row)
+
+
+def _covering_cascade(root, txn, tid, intents, request_id):
+    key, _ = _validated_retry_root(root, tid, txn=txn, legacy_pair=True)
+    covering = intents.get(key) or {}
+    if (not key or not isinstance(covering, dict) or covering.get("task_id") != key
+            or covering.get("scope") != SCOPE_CASCADE or covering.get("request_id") != request_id
+            or conditional_park_close(covering)
+            or covering.get("state") not in (INTENT_REQUESTED, INTENT_CLAIMED)):
+        raise CancelIntentLineageIndeterminate(f"no matching cascade Stop for physical retry {tid}")
+    return covering
+
+
+def _physical_cascade_authority(root, txn, tid, intents, request_id):
+    """Derive exact custody from the open Stop and admitted pair, not the queue mirror."""
+    from ouroboros.task_results import STATUS_CANCEL_REQUESTED, STATUS_RUNNING, STATUS_SCHEDULED
+    from ouroboros.task_status import SETTLED_STATUSES
+
+    covering = _covering_cascade(root, txn, tid, intents, request_id)
+    status = txn.row(tid, "status")  # the exact, admitted leaf from that same snapshot
+    if status in SETTLED_STATUSES:
+        return {"task_id": tid, "already_settled": True}, None
+    if status not in {STATUS_CANCEL_REQUESTED, STATUS_RUNNING, STATUS_SCHEDULED}:
+        raise CancelIntentLineageIndeterminate(f"cascade retry has no cancellable admitted attempt: {tid}")
+    if tid in intents:
+        exact = intents[tid]
+        if (exact.get("cascade_latch") == request_id and exact.get("scope") == SCOPE_SINGLE
+                and stop_policy(exact) == STOP_POLICY_IMMEDIATE and not conditional_park_close(exact)):
+            return {**exact, "already_requested": True}, None
+        return {"latch_blocker": True}, None  # independent Close/Stop: leave it to its own driver
+    return None, {k: copy.deepcopy(covering[k]) for k in (
+        "source", "requested_by", "scope", "reason", "requested_at", "request_id", "stop_policy", "observation",
+    ) if k in covering}
+
+
+def claimed_cascade(root, txn, tid, claim):
+    """Reprove the exact claim and its covering Stop under both publication locks."""
+    intents = active_intents(root, strict=True, include_close=True)
+    exact = intents.get(tid) or {}
+    latch = claim["cascade_latch"]
+    if (exact.get("cascade_latch") != latch or exact.get("scope") != SCOPE_SINGLE
+            or conditional_park_close(exact) or exact.get("claim_pid") != os.getpid()
+            or exact.get("state") != INTENT_CLAIMED or exact.get("task_id") != tid
+            or any(exact.get(k) != claim.get(k) for k in ("request_id", "generation"))):
+        raise CancelIntentLineageIndeterminate(f"cascade retry lost its exact claim: {tid}")
+    return _covering_cascade(root, txn, tid, intents, latch)
+
+
+def covering_retry_stop(root, txn, tid, stop):
+    """Attribute a swept physical retry to the Stop that owns its admitted logical pair."""
+    intents = active_intents(root, strict=True, include_close=True)
+    covering = _covering_cascade(root, txn, tid, intents, stop["request_id"])
+    if tid in intents or covering["task_id"] != stop["task_id"]:
+        raise CancelIntentLineageIndeterminate(f"covering retry Stop changed: {tid}")
+    return covering
+
+
+def _legacy_latch_authority(root, txn, tid, intents):
+    """What the exact latch may do under both writer locks. A Close is no Stop."""
     from ouroboros.task_result_schema import task_result_schema_refusal
-    from ouroboros.task_results import STATUS_CANCEL_REQUESTED, write_task_result
-    if records is None:
-        from ouroboros.task_store import list_documents
-        records = [(str(row.get("task_id") or ""), row, "") for row in list_documents(drive_root)]
-    admitted, migrated, failed = [], [], []
-    for tid, row, error in records:
-        if error or not isinstance(row, dict) or row.get("status") != STATUS_CANCEL_REQUESTED:
-            continue
-        refusal = task_result_schema_refusal(row)
-        if str(row.get("task_id") or "") != tid or refusal not in {"", "unstamped_pre_7_0"}:
-            failed.append(tid)
-            continue
+    from ouroboros.task_results import STATUS_CANCEL_REQUESTED
+    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.task_store import signature
+
+    row = _cancel_target_document(root, tid, txn=txn)
+    if task_result_schema_refusal(row) or txn.row(tid, "status") != row.get("status"):
+        raise CancelIntentLineageIndeterminate(f"legacy latch has no admitted result: {tid}")
+    stamp = signature(root, tid, txn=txn)
+    if row["status"] in SETTLED_STATUSES:
+        return {"task_id": tid, "already_settled": True}, stamp
+    if _discharged_latch(row):
+        return {"task_id": tid, "latch_discharged": True}, stamp
+    if row["status"] != STATUS_CANCEL_REQUESTED:
+        raise CancelIntentLineageIndeterminate(f"legacy latch has no settlement proof: {tid}")
+    exact = intents.get(tid)
+    if tid in intents and not isinstance(exact, dict):
+        raise CancelIntentProjectionCorrupt(f"malformed Stop: {tid}")
+    key, covering = tid, exact
+    if exact is None or conditional_park_close(exact):
+        key, _ = _validated_retry_root(root, tid, txn=txn, legacy_pair=True)
+        logical = intents.get(key)
+        if logical is not None and not isinstance(logical, dict):
+            raise CancelIntentProjectionCorrupt(f"malformed logical Stop: {key}")
+        if logical and logical.get("scope") == SCOPE_CASCADE:
+            if task_result_schema_refusal(_cancel_target_document(root, key, txn=txn)):
+                raise CancelIntentLineageIndeterminate(f"legacy latch has no admitted logical root: {key}")
+            covering = logical
+        elif exact is None and logical is None:
+            if not str(row.get("superseded_by") or "").strip():
+                # Also check the other forward key before minting an exact Stop.
+                _validated_single_cancel_target(root, tid, txn=txn)
+                return None, stamp
+            if settled_retry_status(root, txn, tid, intents):
+                return {"task_id": tid, "already_settled": True, "settled_retry": True}, stamp
+        elif conditional_park_close(exact) or (logical and logical.get("scope") == SCOPE_SINGLE
+                and logical.get("task_id") == key and logical.get("request_id")
+                and logical.get("state") in (INTENT_REQUESTED, INTENT_CLAIMED)):
+            return {"latch_blocker": [key, (exact or {}).get("request_id"), (logical or {}).get("request_id")]}, stamp
+    if (not isinstance(covering, dict) or conditional_park_close(covering)
+            or covering.get("task_id") != key or not covering.get("request_id")
+            or covering.get("state") not in (INTENT_REQUESTED, INTENT_CLAIMED)):
+        raise CancelIntentLineageIndeterminate(f"legacy latch has no compatible Stop authority: {tid}")
+    return {**covering, "already_requested": True}, stamp
+
+
+def cancel_latch_candidates(txn) -> dict:
+    """Indexed latches include interrupted imports with no diagnostic row yet."""
+    from ouroboros.obligations import gap_task
+    from ouroboros.task_results import STATUS_CANCEL_REQUESTED
+
+    candidates = {row[0]: {} for row in txn.conn.execute(
+        "SELECT task_id FROM tasks INDEXED BY tasks_status WHERE status=?", (STATUS_CANCEL_REQUESTED,))}
+    for identity, facts in txn.set_rows("unknowns").items():
+        if (tid := gap_task(identity, facts, _LATCH_GAP, {_LATCH_FAILURE})) and facts.get("reason") == _LATCH_FAILURE:
+            candidates.setdefault(tid, {})[identity] = facts
+    return candidates
+
+
+def _record_latch_failure(root, tid, gaps, intent):
+    """An exception from an older attempt cannot create debt after a committed discharge."""
+    from ouroboros import obligations, store, task_store
+    from ouroboros.task_result_schema import task_result_schema_refusal
+    from ouroboros.task_status import SETTLED_STATUSES
+
+    with store.open_store(root, write=True) as txn:
+        if not _latch_gap_holds(txn, tid, gaps):
+            return
         try:
-            if refusal:
-                write_task_result(drive_root, tid, STATUS_CANCEL_REQUESTED)
-                admitted.append(tid)
+            row = _cancel_target_document(root, tid, txn=txn) or {}
+        except CancelIntentLineageIndeterminate:
+            row = {}  # unreadable is a recovery debt, not a discharge
+        status = txn.row(tid, "status")
+        if (not task_result_schema_refusal(row) and status == row.get("status")
+                and (status in SETTLED_STATUSES or _discharged_latch(row))):
+            for identity in gaps:
+                txn.delete_row("unknowns", identity)
+            return
+        stamp = task_store.signature(root, tid, txn=txn)
+        blocker = intent["latch_blocker"] if stamp == intent.get("latch_signature") else None
+        obligations.record_gap_in(txn, f"{_LATCH_GAP}:{tid}", task_id=tid, reason=_LATCH_FAILURE,
+                                  stable_for=stamp, blocker=blocker)
+
+
+def migrate_legacy_cancel_latches(drive_root: Any, *, candidates=None) -> List[str]:
+    """Adopt only indexed latches and retry this owner's gaps; the importer owns unstamped admission."""
+    from ouroboros import obligations, store
+    if candidates is None:
+        with store.open_store(drive_root, write=False) as txn:
+            candidates = cancel_latch_candidates(txn)
+    migrated, proofs = [], []
+    for tid, gaps in candidates.items():
+        intent = {}
+        try:
             intent = request_cancel(pathlib.Path(drive_root), tid,
-                reason="legacy cancel_requested latch migrated at boot", source="boot_migration")
-            if not intent.get("already_requested") and not intent.get("already_settled"):
-                migrated.append(tid)
+                                    reason="legacy cancel_requested latch migrated at boot", source=_LATCH_SOURCE)
+            if intent.get("settled_retry"):
+                _discharge_retry_latch(drive_root, tid, intent["latch_signature"], gaps)
+                continue
         except Exception:
-            failed.append(tid)
             log.warning("legacy cancel-latch migration failed for %s", tid, exc_info=True)
-    if admitted:
-        append_jsonl(pathlib.Path(drive_root) / "logs/events.jsonl", {
-            "ts": utc_now_iso(), "type": "task_result_cancel_latch_admitted",
-            "count": len(admitted), "task_ids": admitted, "reason": "unstamped_pre_7_0"})
-    from ouroboros.obligations import add, members, remove
-    for tid in failed:
-        add(drive_root, "unknowns", f"task:{tid}",
-            {"task_id": tid, "reason": "cancel_latch_migration_failed"})
-    if migrated:  # a rerun (the explicit rebuild) that succeeds retires the gap it recorded
-        gaps = members(drive_root, "unknowns")
-        for tid in migrated:
-            if gaps.get(f"task:{tid}", {}).get("reason") == "cancel_latch_migration_failed":
-                remove(drive_root, "unknowns", f"task:{tid}")
+            intent["latch_blocker"] = None
+        if "latch_blocker" in intent:
+            _record_latch_failure(drive_root, tid, gaps, intent)
+            continue
+        proofs.extend((identity, facts, intent["latch_signature"]) for identity, facts in gaps.items())
+        if not any(intent.get(key) for key in ("already_requested", "already_settled", "latch_discharged")):
+            migrated.append(tid)
+    obligations.retire_gaps(drive_root, proofs)
     return migrated
 
 
@@ -1482,20 +1488,38 @@ def cancel_state_fields(drive_root: Any, task_id: str, *, intents: Optional[Dict
     return fields
 
 
-def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propagate_busy: bool = False) -> bool:
+def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propagate_busy: bool = False,
+                   also_intent_for: str = "", tree_root_id: str = "") -> bool:
     """Both cancel-pending carriers in ONE predicate — fail-soft.
 
-    The durable intent projection is the live authority; the legacy
-    ``cancel_requested`` STATUS latch covers pre-redesign result files that boot
-    migration has not converted yet. Steering-refusal call sites must consult
-    both, or a task wedged in the old shape still accepts new owner messages
-    while the supervisor is tearing it down.
+    The durable intent projection is the live authority; a legacy
+    ``cancel_requested`` status still holds until reconciled. This fallback never
+    grants custody. ``also_intent_for`` includes a retry; ``tree_root_id`` includes immediate ancestor cascades.
     """
+    return _pending_cancel(drive_root, task_id, strict=strict, propagate_busy=propagate_busy,
+                           also_intent_for=also_intent_for, tree_root_id=tree_root_id) is not None
+
+
+def _pending_cancel(drive_root: Any, task_id: str, *, strict: bool, propagate_busy: bool,
+                    also_intent_for: str = "", tree_root_id: str = "") -> Optional[Dict[str, Any]]:
+    """``cancel_pending``'s one read: the active intent row, ``{}`` for the legacy latch alone, None for neither."""
     from ouroboros.store import StoreBusy
 
     try:
-        if has_active_intent(drive_root, task_id, strict=strict):
-            return True
+        if also_intent_for or tree_root_id:
+            intents, unseen = read_active_intents(drive_root, strict=strict)
+            tid = _valid_task_id(task_id)
+            row = intents.get(tid, intents.get(_valid_task_id(also_intent_for)) if also_intent_for else None)
+            if row is None and tree_root_id and _ancestor_immediate_stop(drive_root, tid, tree_root_id, intents, unseen):
+                return {}
+        else:
+            row = active_intent(drive_root, task_id, strict=strict)
+        if row is not None:
+            return row
+    except StoreBusy:
+        if strict or propagate_busy:
+            raise
+        log.debug("cancel-pending intent read busy for %s", task_id, exc_info=True)
     except Exception:
         if strict:
             raise
@@ -1509,17 +1533,31 @@ def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propa
             from ouroboros.task_store import task_facts
             tid = validate_task_id(task_id)
             result = task_facts(drive_root, where="task_id=?", params=(tid,)).get(tid, {})
-        status = str(result.get("status") or "")
-        return status == STATUS_CANCEL_REQUESTED
+        if result.get("status") != STATUS_CANCEL_REQUESTED:
+            return None
     except StoreBusy:
         if strict or propagate_busy:
             raise
-        return False
+        return None
     except Exception:
         if strict:
             raise
         log.debug("cancel-pending legacy latch read failed for %s", task_id, exc_info=True)
-        return False
+        return None
+    return {}  # known legacy latch, with no durable discharge
+
+
+def immediate_stop(drive_root: Any, task_id: str) -> Optional[Dict[str, str]]:
+    """The own immediate Stop ``immediate_stop_pending`` finds, None for none: from that one read, its intent's
+    recorded ``source`` and ``stop_policy`` (``{}`` for the legacy latch alone), which a turn it ends before its body
+    records as its origin (``worker_chat_lane.conversation_exception_terminal``): a Restart's is the host's. The exact
+    row read decides its own policy, as ``resolve_owner_stop_intent`` would from it; only the legacy latch, which has
+    no row, asks that lineage lookup for a graceful cascade keyed by its logical root."""
+    row = _pending_cancel(pathlib.Path(drive_root), task_id, strict=False, propagate_busy=True)
+    if row is None or (stop_policy(row) == STOP_POLICY_FINALIZE if row else
+                       resolve_owner_stop_intent(drive_root, task_id, propagate_busy=True)[1]):
+        return None
+    return {"source": str(row["source"]), "stop_policy": stop_policy(row)} if row.get("source") else {}
 
 
 def immediate_stop_pending(drive_root: Any, task_id: str, *, tree_root_id: str = "") -> bool:
@@ -1529,12 +1567,14 @@ def immediate_stop_pending(drive_root: Any, task_id: str, *, tree_root_id: str =
     host-written parent chain, one strict row read per hop, read only while such a cascade is open for another
     task. Unknown authority is never "no Stop": an unreadable projection or intent row, an absent, unbindable or
     cyclic lineage link, or a contended store raises."""
-    if cancel_pending(pathlib.Path(drive_root), task_id, propagate_busy=True) and not resolve_owner_stop_intent(
-            drive_root, task_id, propagate_busy=True)[1]:
+    if immediate_stop(drive_root, task_id) is not None:
         return True
     if not tree_root_id:
         return False
-    intents, unseen = read_active_intents(drive_root)
+    return _ancestor_immediate_stop(drive_root, task_id, tree_root_id, *read_active_intents(drive_root))
+
+
+def _ancestor_immediate_stop(drive_root, task_id, tree_root_id, intents, unseen):
     if unseen is None or task_id in unseen:
         raise CancelIntentProjectionCorrupt(f"the cancel intent of {task_id} is unreadable")
     governing = {tid for tid, row in intents.items()

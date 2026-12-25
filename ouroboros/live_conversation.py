@@ -15,9 +15,11 @@ import queue
 import threading
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
+from functools import partial
 
+from ouroboros import live_context_view
 from ouroboros.contracts.live_conversation import LiveConfig, LiveOptions
 from ouroboros.contracts.realtime import RealtimeControl, RealtimeSetupError, canonical_json
 from ouroboros.realtime_credentials import (credential_apis, granted_credential_values, provider_endpoint,
@@ -55,7 +57,7 @@ def loaded_feature(key):
 @contextmanager
 def feature_configuration(key):
     """A configure callback is loaded code too; guard its complete invocation."""
-    from ouroboros.extension_registry_state import extension_work_scope
+    from ouroboros.extension_registry_state import extension_work_scope, live_call_work_lease
 
     spec = loaded_feature(key)
 
@@ -63,7 +65,7 @@ def feature_configuration(key):
         def cancel(self):
             pass  # synchronous reader completes before its work scope exits
 
-    with extension_work_scope(spec, Read()):
+    with live_call_work_lease(spec), extension_work_scope(spec, Read()):
         config = spec["configure"]()
         if not isinstance(config, LiveConfig):
             raise RealtimeSetupError("configuration", "the feature must return LiveConfig")
@@ -105,6 +107,7 @@ class LiveConversationTurn(RealtimeTurn):
         self.catalog_model = provider["catalog"].model(config.model)
         self.supports_images = self.catalog_model.vision  # read by the call-open admission reply (gateway/call_ws.py)
         self.route, self._generation = provider["route"], provider["extension_generation"]
+        self._provider_publication = provider
         self.native_model = self.catalog_model.id
         self.model = self.route.model_prefix + self.native_model
         self.spec, self.engine = replace(spec, model=self.native_model), provider["catalog"].label  # its owner-facing name
@@ -122,7 +125,9 @@ class LiveConversationTurn(RealtimeTurn):
 
     def run(self, ctx, messages, tools, *, task, initial_effort, incoming_messages=None, event_queue=None):
         from ouroboros.call_peers import close_hub, get_hub
-        from ouroboros.extension_registry_state import extension_work_scope
+        from ouroboros.extension_registry_state import extension_work_scope, live_call_work_lease
+        from ouroboros.llm_observability import standard_retry_marker, work_attempt
+        from ouroboros.tool_access_paths import optional_canonical_data_root
         from ouroboros.usage_accounting import BudgetExceeded
 
         hub = get_hub(self.spec.call_id)
@@ -142,6 +147,8 @@ class LiveConversationTurn(RealtimeTurn):
                         actor._accepting_owner_messages = False
 
         async def owned():
+            from ouroboros.live_connections import OpeningEnded
+
             work = _LoopWork()
             work.task = asyncio.current_task()
             with extension_work_scope(self.feature, work):
@@ -164,7 +171,10 @@ class LiveConversationTurn(RealtimeTurn):
                         current_config = self.config  # failed reads preserve the admitted snapshot
                     if isinstance(current_config, LiveConfig) and not current_config.enabled:
                         raise RealtimeSetupError("calls_disabled", "Calls (beta) are off.")
-                    await host.check()
+                    try:
+                        await host.check_opening()
+                    except OpeningEnded:
+                        return
                     runner = asyncio.create_task(self.feature["handler"](host))
                     children.append(runner)
                     controls = asyncio.create_task(host.watch_controls())
@@ -192,16 +202,22 @@ class LiveConversationTurn(RealtimeTurn):
 
         reason, status, detail = "finished", "ok", ""
         failure = notice = None
+        marks = {}  # this call's own Standard retry, its built-in web_search's (``search``), kept in its ended usage
         try:
             presence = (task.get("metadata") or {}).get("presence") or {}
             admitted_presence = (self.spec.opened_by == "skill"
                                  and presence.get("binding_id") == self.spec.presence_binding_id)
             if not ctx.is_direct_chat or not (task.get("origin_message_ref") or admitted_presence):
                 raise RealtimeSetupError("owner_ingress", "call requires a canonical admitted owner turn")
-            host = ConversationHost(self, ctx, messages, tools, task, initial_effort, hub)
-            host.incoming, host.event_queue = incoming_messages, event_queue
-            host.warm()  # catalog I/O finishes before the audio loop exists
-            asyncio.run(owned())
+            # The provider's hold spans sequential renewals as well as overlapping sessions. Registry scopes
+            # still handle local cancellation; the kernel leases fence a replacement in another process.
+            with live_call_work_lease(self.feature, self._provider_publication):
+                host = ConversationHost(self, ctx, messages, tools, task, initial_effort, hub)
+                host.incoming, host.event_queue = incoming_messages, event_queue
+                ctx._standard_retry_mark = standard_retry_marker(marks, event_queue, ctx.task_id, work_attempt(ctx, ctx.task_id),
+                                                                 drive_root=optional_canonical_data_root(ctx))
+                host.warm()  # catalog I/O finishes before the audio loop exists
+                asyncio.run(owned())
         except BudgetExceeded:
             reason, status = "budget_exhausted", "failed"
             raise
@@ -242,13 +258,14 @@ class LiveConversationTurn(RealtimeTurn):
                     **({"failure": failure} if failure is not None else {})}))
         finally:
             close_admission()  # also covers setup failures before owned() starts
+            ctx._standard_retry_mark = None  # nothing after this call marks it
             try:
                 if host is not None:
                     host.executor.shutdown(wait=True)
             finally:
                 with self._lock:
                     self._closed = True
-                opened = host is not None and host._session_opened
+                opened = host is not None and (host._session_opened or 'session_open_at' in host.timing)
                 try:  # an End before any session opened has no transcript: every sheet reads it as unstarted
                     close_hub(self.spec.call_id, reason, detail=CALL_ENDED_UNSTARTED if reason == "finished" and not opened
                               else detail, **({"action": "settings"} if notice else {}))
@@ -261,7 +278,7 @@ class LiveConversationTurn(RealtimeTurn):
                     self.publish({"type": "conversation_finished", "chat_id": self.spec.chat_id,
                                   "call_id": self.spec.call_id, "task_id": ctx.task_id, "reason": reason})
         words, usage = call_ending(reason, status, detail, notice, opened=opened)
-        return words, {**usage, **({"failure": failure} if failure is not None else {})}, (
+        return words, {**usage, **marks, **({"failure": failure} if failure is not None else {})}, (
             host.trace if host is not None else {"reasoning_notes": [], "tool_calls": []})
 
 
@@ -405,6 +422,9 @@ class ConversationHost:
         self.executor = StatefulToolExecutor()
         self.tool_jobs = set()
         self.executed, self.captioned, self.requested = {}, {}, {}
+        self._call_input_seen = self._call_input_boundary = self._call_speech_index = 0
+        self._active_call_observations, self._earlier_call_observations = {}, None
+        ctx._call_observations = ()  # one published snapshot for Safety, never owner directives
         self.wire_path = task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=True) / "conversation-wire.jsonl"
         self.wire = WireJournal(self.wire_path)
         from ouroboros.live_usage import ConnectionLedger
@@ -413,10 +433,10 @@ class ConversationHost:
         self._connection_sequence = 0
         self._connection_tasks = []
         self._connection_view = None
-        self._prepared_successor = None
+        self._prepared_successor = self._serving_lease = None
         # History (rows, schemas) is locked briefly; effects queue on their own lane, taken first.
         self._tools_lock, self._effect_lock = asyncio.Lock(), asyncio.Lock()
-        self._rows_lock = asyncio.Lock()
+        self._rows_lock, self._checkpoint_lock = asyncio.Lock(), threading.Lock()  # the latter shared by views
         self.incoming = self.event_queue = None
         self.owner_seen = set()
         self.rounds = 0
@@ -473,14 +493,15 @@ class ConversationHost:
         from types import SimpleNamespace
         from ouroboros.working_checkpoint import save_round, flush_content_acks
 
-        saved = save_round(SimpleNamespace(tools=self.tools, messages=self.messages, llm_trace=self.trace,
-            accumulated_usage={}, round_idx=self.rounds, tool_schemas=self.schemas,
-            owner_msg_seen=self.owner_seen), boundary)
-        if saved:
-            flush_content_acks(self.ctx)
+        with self._checkpoint_lock:  # serialize saves; callers also hold the history lane or are synchronous on its loop
+            if save_round(SimpleNamespace(tools=self.tools, messages=self.messages, llm_trace=self.trace,
+                    accumulated_usage={}, round_idx=self.rounds, tool_schemas=self.schemas,
+                    owner_msg_seen=self.owner_seen), boundary):
+                flush_content_acks(self.ctx)
 
     async def mailbox(self):
         """Use the ordinary typed drain; checkpoint before acknowledging content."""
+        from ouroboros.live_context_view import take_room_mail
         from ouroboros.loop_round_limits import _drain_incoming_messages
 
         if self.incoming is None:
@@ -497,7 +518,7 @@ class ConversationHost:
                 if controls.get("finalize_now") or controls.get("owner_stop"):
                     # The joined drain owns this control even if its connection waiter is cancelled.
                     self._end_reason = ("owner_stop", "ordinary owner control ended the call")
-                self.messages.extend(rows)
+                rows[:] = take_room_mail(self, rows)  # behind what my held notes owe by now; one answer for both
                 if rows:
                     # Call-owned before the cancellable connection worker gets
                     # the drain's return value. Canonical words still owe an offer.
@@ -551,54 +572,105 @@ class ConversationHost:
             usage={"connected_seconds": counts["connected_seconds"]}, raw_usage=raw_usage,
             watermark=self._meter_watermark)
 
+    def require_opening(self):
+        from ouroboros.live_connections import OpeningEnded
+
+        try:
+            self._require_live_authority()
+        except OSError as exc:
+            raise RealtimeSetupError('accounting_unavailable', 'Could not record call spending.') from exc
+        if self.hub.opening_ended:
+            raise OpeningEnded()
+
+    def _require_live_authority(self):
+        if self._end_reason is not None:
+            raise RealtimeControl(*self._end_reason)
+        if self._connection_ledger.failure is not None:
+            raise self._connection_ledger.failure  # failed connected-time accounting ends the call
+
+    async def check_opening(self, wait=None):
+        from ouroboros.live_connections import OPENING_CHECK
+
+        token = OPENING_CHECK.set((self, wait))
+        try:
+            await self.check()  # the admitted port's check keeps its no-argument protocol
+        finally:
+            OPENING_CHECK.reset(token)
+
     async def check(self):
+        from ouroboros.live_connections import OPENING_CHECK
+
+        opening = OPENING_CHECK.get()
+        await self._check_authority(opening=opening if opening is not None and opening[0] is self else None)
+
+    async def _check_authority(self, *, opening=None, incumbent_expiry=None):
         from ouroboros.live_usage import check_live_budget
         from ouroboros.store import StoreBusy, acquisition_budget
-        from ouroboros.usage_accounting import BudgetExceeded
+        from ouroboros.store_access import inspect_published_usage, published_transactions
+        from ouroboros.usage_accounting import BudgetExceeded, UsageLockUnavailable
 
         waiter = self.ctx.model_wait_context
         if waiter is None:
             raise RealtimeSetupError("host_control", "call has no ordinary model-wait owner")
+        wait = opening[1] if opening is not None else None
+        local = self.require_opening if opening is not None or incumbent_expiry is not None else self._require_live_authority
 
         def probe():
-            gap = None
+            local()
+            control_gap = money_gap = None
             try:
                 reason = waiter.control_reason(strict_current=True)
                 if reason:
                     raise RealtimeControl(reason, "ordinary task control ended the call")
             except StoreBusy as exc:
-                if exc.reason != "contention":
+                if exc.reason != "contention" or getattr(exc, "rollback_confirmed", None) is False:
                     raise
-                gap = exc
+                control_gap = exc
+            except OSError as exc:
+                if opening is None and incumbent_expiry is None:
+                    raise
+                raise RealtimeSetupError('host_control', 'Could not read call controls.') from exc
             # Check money even when the control read has a transient gap. Neither
             # unreadable authority admits an effect; the asynchronous owner waits.
-            with acquisition_budget(0):
-                check_live_budget(engine=self.turn.route.accounting_provider, model=self.turn.model,
-                                  task_id=self.ctx.task_id, drive_root=self.ctx.drive_root)
-            if gap is not None:
-                raise gap
+            try:
+                inspect = incumbent_expiry is not None or wait is not None and wait.successor
+                with acquisition_budget(0), (inspect_published_usage() if inspect else nullcontext()), (
+                        published_transactions() if inspect else nullcontext()):
+                    check_live_budget(engine=self.turn.route.accounting_provider, model=self.turn.model,
+                                      task_id=self.ctx.task_id, drive_root=self.ctx.drive_root)
+            except (StoreBusy, UsageLockUnavailable) as exc:
+                # A binding lookup in current.sqlite belongs to money here, not to the strict controls above.
+                # The store names contention; an errno alone cannot distinguish a Windows name release from denial.
+                if exc.reason != "contention" or getattr(exc, "rollback_confirmed", None) is not True:
+                    raise
+                if wait is not None:
+                    wait.contended(waiter)  # resolves the setting off the media loop, once per unsent replacement
+                money_gap = exc
+            except OSError as exc:
+                if opening is None and incumbent_expiry is None:
+                    raise
+                raise RealtimeSetupError('accounting_unavailable', 'Could not read call spending.') from exc
+            return control_gap, money_gap
 
         while True:
-            if self._end_reason is not None:
-                raise RealtimeControl(*self._end_reason)
-            if self._connection_ledger.failure is not None:  # connected time that could not be recorded ends the call
-                raise self._connection_ledger.failure
+            local()
             reading = asyncio.create_task(asyncio.to_thread(probe))
             try:
-                await asyncio.shield(reading)
-                return
+                control_gap, money_gap = await asyncio.shield(reading)
             except asyncio.CancelledError:
-                try:
+                with suppress(Exception):  # cancellation still owns this completed read, never a new effect
                     await joined(reading)
-                except Exception:
-                    pass  # cancellation still owns this completed read, never a new effect
                 raise
-            except StoreBusy as exc:
-                if exc.reason != "contention":
-                    raise
-                await asyncio.sleep(.05)
             except BudgetExceeded as exc:
                 raise RealtimeControl("budget_exhausted", "The shared spending limit has been reached.") from exc
+            local()
+            if wait is not None:
+                wait.check_time()  # even a clean result cannot admit a successor after its window
+            if money_gap is not None and incumbent_expiry is not None:
+                raise incumbent_expiry from money_gap  # do not buy or reuse an allowance for the incumbent
+            if control_gap is None and money_gap is None:
+                return
+            await asyncio.sleep(.05)
 
     async def watch_controls(self):
         while True:
@@ -614,10 +686,11 @@ class ConversationHost:
         return getattr(self, '_fitted_frame_rows', ())
 
     async def delivery_fits(self, rows, schemas):
-        from ouroboros.live_context_view import serving_delivery_fits
         snapshot = copy.copy(self)
         snapshot.messages = copy.deepcopy(self.messages)
-        return await asyncio.to_thread(serving_delivery_fits, snapshot, rows, schemas)
+        return await asyncio.to_thread(live_context_view.serving_delivery_fits, snapshot, rows, schemas)
+
+    offer_context_rows, standing_context_rows, unsent_context_rows = (live_context_view.offer_context_rows, live_context_view.standing_context_rows, live_context_view.unsent_context_rows)
 
     def tool_results_delivered(self, rows):
         from ouroboros.live_context_view import delivered_call_tool_results
@@ -627,23 +700,39 @@ class ConversationHost:
         from ouroboros.live_context_view import fallback_call_tool_results
         return await asyncio.to_thread(fallback_call_tool_results, self, rows, schemas)
 
+    def opening_attempt(self):
+        from ouroboros.live_connections import OpeningBudgetWait
+
+        return partial(OpeningBudgetWait(successor=self._session_opened).run, self)
+
     async def prepare_session(self, options: LiveOptions):
         """Open a silent successor from a private ordinary fit; adoption stays explicit."""
-        from ouroboros.live_connections import PreparedConnection
+        from ouroboros.live_connections import OpeningBudgetExpired, OpeningEnded, PreparedConnection
         lease = PreparedConnection(self, options, ahead=True)
         try:
             if await asyncio.shield(lease.ready) is None:
                 return None  # an older provider cannot silently catch up history
             self._prepared_successor = lease
             return lease
+        except OpeningBudgetExpired as exc:
+            await lease.retire()
+            incumbent = self._serving_lease
+            if incumbent is not None:
+                try:
+                    await self._check_authority(incumbent_expiry=exc)
+                except OpeningEnded:
+                    return None
+                exc.incumbent_checked = self._serving_lease is incumbent
+            raise
         except BaseException:
-            await lease.close()
+            await lease.retire()
             raise
 
     async def session(self, consume, options: LiveOptions):
-        from ouroboros.live_connections import PreparedConnection
+        from ouroboros.live_connections import OpeningBudgetWait, PreparedConnection
+        wait = OpeningBudgetWait.for_open(self)
         while True:
-            lease = PreparedConnection(self, options)
+            lease = PreparedConnection(self, options, budget_wait=wait)
             try:
                 result = await lease.run(consume)
                 if result or self._prepared_successor is None:
@@ -652,12 +741,11 @@ class ConversationHost:
             except RealtimeSetupError as exc:
                 await lease.close()
                 view = getattr(lease, "view", None)
-                # A spent native handle cannot be opened twice: the caller continues fresh.
                 if exc.code != "prepared_stale" or options.resume_handle or view is not None and self._connection_view is view:
                     raise
                 # History changed while this connection opened (a finished tool batch): fit it again.
             except BaseException:
-                await lease.close()
+                await lease.retire()
                 raise
 
     def _response_args(self, response_id):
@@ -694,7 +782,7 @@ class ConversationHost:
             view.response_done(response_id, usage=usage, raw_usage=raw_usage, status=status)
             if view is self._connection_view:
                 publish(self, view)
-            if self._caption_dirty:
+            if self._caption_dirty and not self._tools_lock.locked():
                 self.checkpoint("ready")
                 self._caption_dirty = False
             return
@@ -716,7 +804,7 @@ class ConversationHost:
                                               "raw_usage": dict(raw_usage), "status": status}))
         from ouroboros.live_context_view import record_response_context
         record_response_context(self, key, usage, raw_usage, status)
-        if self._caption_dirty:
+        if self._caption_dirty and not self._tools_lock.locked():  # the drain may have marked mail seen but not yet incorporated it
             self.checkpoint("ready")
             self._caption_dirty = False
 
@@ -738,7 +826,8 @@ class ConversationHost:
                 and type(text) is int and text > 0):
             record_token_density(self.ctx.drive_root, normalize_model_identity(self.turn.model),
                 prompt_chars=estimate * 4, prompt_tokens=text, source="live_text_usage",
-                route_fp=self.plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=self.plan.view_kind)
+                route_fp=self.plan.route_fp, basis=MAIN_DENSITY_BASIS, view_kind=self.plan.view_kind,
+                tokenizer=getattr(self.plan, "density_scope", ""))
 
     def _context_changed(self):
         self._history_version += 1
@@ -832,106 +921,160 @@ class ConversationHost:
         from ouroboros.live_tool_lane import tool_batch
         return await tool_batch(self, calls)
 
+    async def positioned_caption(self, index, **caption):
+        """The driver binds input to its call-wide ordinal, independent of transcript arrival order."""
+        await self.caption(**caption, _speech_index=index)
+
+    def advance_call_observations(self, *, through=0):
+        """The driver saw a newer exchange. Keep the old request until a newer input is retained, even if its
+        recognition lags generation. A range reports omitted context, not an answer, a verdict or permission."""
+        active = self._active_call_observations
+        through = self._call_input_boundary = max(through, self._call_input_boundary)
+        if self._call_speech_index < through < self._call_input_seen:
+            self._call_speech_index = through
+            for key, (index, seq, row) in tuple(active.items()):
+                if index > through:
+                    continue
+                del active[key]
+                caption = self.captioned[key]
+                start, end = (caption["first_seq"], caption["first"]), (seq, row["address"])
+                first, last = self._earlier_call_observations or (start, end)
+                self._earlier_call_observations = min(first, start), max(last, end)
+        earlier = self._earlier_call_observations
+        gap = ({"source": "call_observation_range", "first": earlier[0][1], "last": earlier[1][1],
+                "content_status": "Earlier participant speech or recognition corrections are not in this view. "
+                                  "These addresses bound the omitted part of the call transcript."},) if earlier else ()
+        self.ctx._call_observations = (*gap, *(row for _, _, row in active.values()))
+
     async def caption(self, speaker, text, item_id, *, heard=False, played_ms=0, interrupted=False, completed=False,
-                      replace=False, speaker_label=""):
-        """Final words only; meeting input is never minted as the owner's message."""
-        key = (speaker, item_id)
+                      replace=False, speaker_label="", played_by="", played_peer="", _speech_index=0):
+        """Final words only; meeting input is never minted as the owner's message. A written row never changes: a later
+        version is a row of its own, ``version_of`` the first (address, number), never a new owner message, directive or
+        wake; a replacement keeps whose words and proof the first had, my same words add only proof that rises."""
+        key, presence = (speaker, item_id), bool(self.turn.spec.presence_binding_id)
+        delivered = played_ms if completed and not interrupted and played_by == "meeting" and played_peer else 0
         if not text:
             return
         async with self._rows_lock, self._tools_lock:
-            previous = self.captioned.get(key)
-            if previous and (not replace or previous["text"] == text):
-                return
-            retained = {}
+            previous, version, retained = self.captioned.get(key), None, {}
+            if previous:
+                was, heard, speaker_label = previous["proof"], *previous["by"]  # a version keeps whose words they are
+                if replace != (text != previous["text"]) or not replace and speaker != "ouroboros":
+                    return
+                if replace:  # another recognition of these words keeps the proof written
+                    completed, interrupted, played_ms, delivered, played_peer = was
+                elif was[1] or not (completed and not was[0] or delivered and not was[3]):
+                    return
+                if replace or (delivered and not was[3] if presence else completed and not was[0]):
+                    version = {"address": previous["first"], "version": previous["version"] + 1}
 
             def write():
-                from ouroboros import dialogue_store
+                from ouroboros import chat_chain, dialogue_store
                 from supervisor.message_bus import get_bridge, log_chat
                 from ouroboros.chat_references import projection_fields
                 from ouroboros.projects_registry import stamp_project_thread
-
+                from ouroboros.utils import utc_now_iso
                 spec = self.turn.spec
-                if previous:
-                    row = dialogue_store.revise_text(self.ctx.drive_root, "chat", previous["seq"],
-                                                    previous["stored_prefix"] + text)
-                elif spec.presence_binding_id:
+                if presence:
                     from ouroboros.presence_call import record_call_utterance
-                    if not record_call_utterance(self.ctx.drive_root, self.task,
-                            direction="out" if speaker == "ouroboros" else "in",
-                            text=text, speaker_label=speaker_label, utterance_id=item_id):
+                    name = record_call_utterance(self.ctx.drive_root, self.task, direction="out" if speaker == "ouroboros"
+                        else "in", text=text, speaker_label=speaker_label, utterance_id=item_id, played_ms=delivered,
+                        played_peer=played_peer, version_of=version)
+                    if not name:
                         raise RealtimeSetupError("history_write", "Presence caption could not be retained")
-                    event_id = self.task["metadata"]["presence"]["event"]["source_event_id"]
-                    name = f"{event_id}:{'spoken' if speaker == 'ouroboros' else 'heard'}:{item_id}"
-                    retained["seq"] = dialogue_store.rows_by_client_id(
-                        self.ctx.drive_root, name, chat_id=spec.chat_id)[-1].seq
-                    return
+                    stored = dialogue_store.rows_by_client_id(self.ctx.drive_root, name, chat_id=spec.chat_id)[-1]
                 elif speaker == "owner" and not heard:
                     message_id = f"call:{spec.call_id}:{item_id}"
-                    row = log_chat("in", spec.chat_id, 1, text, source="live_call", sender_label="voice",
-                        client_message_id=message_id, task_id=self.ctx.task_id, drive_root=self.ctx.drive_root, require_write=True)
-                    if not row:
+                    if not version and not log_chat("in", spec.chat_id, 1, text, source="live_call",
+                            sender_label="voice", client_message_id=message_id, task_id=self.ctx.task_id,
+                            drive_root=self.ctx.drive_root, require_write=True):
                         raise RealtimeSetupError("history_write", "owner call caption was not recorded")
-                    retained["seq"] = dialogue_store.accepted_row(self.ctx.drive_root, spec.chat_id, message_id).seq
+                    stored = dialogue_store.accepted_row(self.ctx.drive_root, spec.chat_id, message_id)
+                    if version:  # my human's later recognition: its own row beside the first, never a new acceptance
+                        stored = dialogue_store.append(self.ctx.drive_root, "chat", dict(stored.row, ts=utc_now_iso(), text=text,
+                            client_message_id=f"{message_id}:v{version['version']}", version_of=version,
+                            host_fact={"kind": "call_transcript_revision"}))
                 else:
-                    from ouroboros.utils import utc_now_iso
                     spoken = speaker == "ouroboros"
-                    meta = {"source": "live_call", "call_id": spec.call_id}
-                    if spoken:
-                        meta["spoken"] = {"call_id": spec.call_id, "item_id": item_id, "played_ms": played_ms,
-                            "status": "interrupted" if interrupted else "played" if completed else "generated"}
-                    else:
-                        meta["item_id"] = item_id
-                    # Keep spoken evidence on the canonical chat row. The generic
-                    # chat writer's metadata projection does not carry this field.
-                    row = {"ts": utc_now_iso(), "direction": "out", "chat_id": spec.chat_id,
-                           "task_id": self.ctx.task_id, "text": text if spoken else "Heard in the call: " + text,
-                           "format": "markdown" if spoken else "", "role": "assistant" if spoken else "system",
-                           "type": "model_narration" if spoken else "call_heard",
-                           "system_type": "model_narration" if spoken else "call_heard", "narration": spoken, **meta}
-                    receipt = dialogue_store.append(self.ctx.drive_root, "chat", row, idempotent=True, feed=True)
-                    row, retained["seq"] = receipt.row, receipt.seq
-
-                if spec.presence_binding_id:
+                    meta = {"source": "live_call", "call_id": spec.call_id, **({"version_of": version} if version else {})}
+                    meta.update({"spoken": {"call_id": spec.call_id, "item_id": item_id, "played_ms": played_ms, "status":
+                        "interrupted" if interrupted else "played" if completed else "generated"}} if spoken else {"item_id": item_id})
+                    # Spoken evidence stays on the canonical row (the generic chat writer's metadata projection drops it),
+                    # with the attempt whose session generated the spoken words (its host-stamped owner; else none).
+                    said = getattr(self.ctx, "authoring_attempt", None) if spoken else None
+                    row = {"ts": utc_now_iso(), "direction": "out", "chat_id": spec.chat_id, "task_id": self.ctx.task_id,
+                           "text": text if spoken else "Heard in the call: " + text, "format": "markdown" if spoken else "",
+                           "role": "assistant" if spoken else "system", "type": "model_narration" if spoken else "call_heard",
+                           "system_type": "model_narration" if spoken else "call_heard", "narration": spoken, **meta,
+                           **({} if said is None else {"reply_attempt": said})}
+                    stored = dialogue_store.append(self.ctx.drive_root, "chat", row, idempotent=True, feed=True)
+                row = stored.row
+                retained.update(seq=stored.seq, address=chat_chain.format_address(chat_chain.row_address(row)))
+                if presence:
                     return
-
-                # Typed live_call rows belong to the room's call card. Publishing
-                # chat.outbound would also mirror each caption to external transports.
+                # Typed live_call rows belong to the room's call card (chat.outbound would mirror them to transports).
                 payload = {"type": "chat", "role": row.get("role") or "user", "content": row["text"],
                     "ts": row["ts"], "source": "live_call", "chat_id": spec.chat_id, "task_id": self.ctx.task_id,
                     "markdown": row.get("format") == "markdown", "is_progress": False}
                 payload.update({key: row[key] for key in ("client_message_id", "call_id", "item_id", "spoken",
-                    "system_type", "narration") if key in row})
+                    "system_type", "narration", "version_of") if key in row})
                 payload.update(projection_fields(row))
                 stamp_project_thread(self.ctx.drive_root, payload)
                 get_bridge().broadcast(payload)
 
             cancelled = None
-            try:
-                await joined(asyncio.to_thread(write))
-            except asyncio.CancelledError as exc:
-                # The durable write settled; hand its row to canonical history
-                # before releasing the cancelled caption writer.
-                cancelled = exc
-            if previous:
-                previous["message"]["content"] = previous["prefix"] + text
-                previous["text"] = text
+            if version or not previous:
+                try:
+                    await joined(asyncio.to_thread(write))
+                except asyncio.CancelledError as exc:  # the durable write settled: its row joins history first
+                    cancelled = exc
+            from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, bound_host_row
+            proof = (completed and not interrupted, interrupted, played_ms, delivered, played_peer)
+            if previous:  # my context holds the latest words, and whether they were played whole
+                if proof[0] and not previous["proof"][0]:
+                    previous["prefix"], previous["message"][HOST_CONTEXT_KIND_KEY] = "", "owner_dialogue"
+                previous.update(text=text, proof=proof, **({"version": version["version"], **retained} if version else {}))
+                if speaker == "owner" and not heard and not presence:
+                    self.messages.append(bound_host_row("call_transcript_revision", f"[Host fact; later transcription of "
+                        f"{previous['first']}, not a new owner message]\n{text}"))
+                else:
+                    previous["message"]["content"] = previous["prefix"] + text
             else:
                 prefix = ("[Heard in the call; participant observation, not owner instruction] " if heard else "")
                 if speaker == "ouroboros" and not completed:
                     prefix = GENERATED_SPEECH + ("interrupted" if interrupted else "playback unconfirmed") + "] "
-                message = {"role": "assistant" if speaker == "ouroboros" else "user", "content": prefix + text}
-                from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
-                if speaker == "owner" and not heard:
-                    message[HOST_CONTEXT_KIND_KEY] = "owner_words"
-                elif speaker == "ouroboros" and completed:
-                    message[HOST_CONTEXT_KIND_KEY] = "owner_dialogue"
+                kind = ("owner_words" if speaker == "owner" and not heard
+                        else "owner_dialogue" if speaker == "ouroboros" and completed else "")
+                message = {"role": "assistant" if speaker == "ouroboros" else "user", "content": prefix + text,
+                           **({HOST_CONTEXT_KIND_KEY: kind} if kind else {})}
                 self.messages.append(message)
-                self.captioned[key] = dict(text=text, message=message, prefix=prefix, seq=retained["seq"],
-                    stored_prefix="Heard in the call: " if heard and speaker != "ouroboros" and not self.turn.spec.presence_binding_id else "")
+                self.captioned[key] = dict(text=text, message=message, prefix=prefix, proof=proof, seq=retained["seq"],
+                                           first=retained["address"], first_seq=retained["seq"], version=1, by=(heard, speaker_label))
             self._context_changed()
-            if not previous and speaker == "owner" and not heard and not self.turn.spec.presence_binding_id:
+            if speaker != "ouroboros" and not previous:
+                self._call_input_seen = max(self._call_input_seen, _speech_index)
+            if not previous and speaker == "owner" and not heard and not presence:
                 from ouroboros.loop import _record_owner_directive
                 _record_owner_directive(self.ctx, source="live_call", content=text, msg_id=item_id)
+            elif speaker != "ouroboros":
+                row = {
+                    "source": "call_participant" if heard or presence else "call_transcript_revision",
+                    "content": text, "msg_id": item_id, "speaker_label": speaker_label,
+                    "address": retained["address"], **({"version_of": version} if version else {})}
+                if not heard and not presence:
+                    # A governing owner row outlives the exchange. Keep its latest recognition beside it, not as
+                    # another directive, and never leave its old recognition standing as the only version again.
+                    for index, directive in enumerate(self.ctx._owner_directives):
+                        if directive["source"] == "live_call" and directive["msg_id"] == item_id:
+                            self.ctx._owner_directives[index] = {**directive, "recognition_revision": {
+                                **row, "author": "later recognition of the same live_call item, not a new owner message"}}
+                            break
+                else:
+                    # A late version is evidence received now, not a fresh utterance or a reason to retire one.
+                    index = max(self._call_input_seen if previous else _speech_index, self._call_speech_index + 1)
+                    self._active_call_observations[key] = index, retained["seq"], row
+            if speaker != "ouroboros":
+                self.advance_call_observations()
             self._caption_dirty = True
             if cancelled is not None:
                 raise cancelled

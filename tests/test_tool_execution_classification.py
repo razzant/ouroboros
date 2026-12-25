@@ -384,6 +384,9 @@ def test_loop_keeps_legacy_process_status_and_error_buckets(
             def execute_result(self, _name, _args):
                 return typed
 
+            def get_schema_by_name(self, _name):
+                return None
+
         row = execution._execute_single_tool(
             FakeRegistry(),
             {
@@ -484,6 +487,7 @@ def test_live_tool_log_payload_includes_structured_result_metadata(tmp_path, mon
         CODE_TOOLS={"fake_code_tool"},
         _ctx=SimpleNamespace(event_queue=SimpleNamespace(put_nowait=put_nowait)),
         execute_result=execute_result,
+        get_schema_by_name=lambda _name: None,
     )
     result = _execute_with_timeout(
         tools,

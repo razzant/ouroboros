@@ -263,6 +263,26 @@ def test_a_paused_line_sends_only_the_8_kib_probe_and_only_on_its_slots_whatever
     asyncio.run(scenario())
 
 
+def test_a_still_screen_that_pauses_after_a_retry_keeps_its_slots():
+    now = [0.0]
+
+    async def scenario():
+        attention, session = await held_line(now, 'stream')()
+        now[0] = 1.0
+        await attention.tend(session)
+        assert len(shown(session)) == 2
+        answered(attention, allowance=0, bound=True)
+        # One reduced retry already went at 1s. The probes are due two and four seconds later.
+        for at, count in ((2.5, 2), (3, 3), (6.5, 3), (7, 4)):
+            now[0] = at
+            await attention.tend(session)
+            assert len(shown(session)) == count
+            if attention.uplink.flying:
+                assert price(shown(session)[-1].data, deflate=False) <= PROBE_BYTES
+                answered(attention)
+    asyncio.run(scenario())
+
+
 # -- 7. what replaces or ends a debt ------------------------------------------------------------------
 def test_a_newer_frame_replaces_the_owed_picture_and_goes_at_once_with_its_slots_started_over():
     now = [0.0]

@@ -167,7 +167,9 @@ def test_gr5_5_mid_tree_live_ancestor_covers_its_branch(tmp_path, monkeypatch):
     ])
     monkeypatch.setattr(q, "RUNNING", {}, raising=False)
 
-    assert set(qt._live_project_task_ids(tmp_path, "p5m", roots_only=True)) == {"mid"}
+    rows, members = qt._live_project_tasks(tmp_path, "p5m")
+    assert members == {"mid", "leaf"}
+    assert {tid for tid in members if not qt._has_live_ancestor_in_set(rows, tid, members)} == {"mid"}
 
 
 # --------------------------------------------------------------------------

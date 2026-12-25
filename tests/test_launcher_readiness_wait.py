@@ -67,6 +67,73 @@ def test_the_ui_wait_fails_at_once_when_the_child_exits_before_it_served(launche
     assert clock.sleeps == 0, "no polling after the exit: the failure is immediate"
 
 
+@pytest.mark.parametrize("ending", ["serving", "fuse", "abort"])
+def test_setup_handoff_waits_past_a_retired_listener_and_failed_retry(launcher, monkeypatch, ending):
+    """The old process can outlive its listener; a failed retry is not the lifecycle's terminal outcome."""
+    shutdown, lifecycle = threading.Event(), SimpleNamespace(is_alive=lambda: True)
+    old, new = (SimpleNamespace(poll=lambda: None) for _ in range(2))
+    retired, serving = {"port": 8124}, {"port": 8125}
+    reads, steps = [], []
+    for name, value in {"_shutdown_event": shutdown, "_agent_proc": old, "_generation_port": 8124,
+                        "_generation_binding": (old, retired), "_agent_stopping": None, "_agent_start": None,
+                        "binding_is_current": lambda _root, binding: reads.append(binding) or binding is serving}.items():
+        monkeypatch.setattr(launcher, name, value)
+
+    def advance(delay):
+        steps.append(delay)
+        if len(steps) == 1:
+            launcher._generation_port = None
+            launcher._agent_exit_before_ready.set()
+        elif ending == "abort":
+            shutdown.set()
+        elif ending == "fuse":
+            lifecycle.is_alive = lambda: False
+        else:
+            launcher._agent_proc, launcher._generation_port = new, 8125
+            launcher._generation_binding = (new, serving)
+
+    monkeypatch.setattr(launcher, "time", SimpleNamespace(sleep=advance))
+    observed = launcher._await_server_ready(1, shutdown, lifecycle, after_setup=True)
+    assert steps == [0.1, 0.1]
+    assert observed == ((True, 8125) if ending == "serving" else (False, 1))
+    assert reads == ([retired, serving] if ending == "serving" else [retired])
+
+
+def test_generation_publication_retains_a_proven_binding_but_not_a_legacy_port_file(launcher, monkeypatch):
+    from ouroboros import server_process
+
+    child = SimpleNamespace(pid=42, poll=lambda: None)
+    exact = {"pid": 42, "port": 8124, "fingerprint": {"start_time": "current"}}
+    monkeypatch.setattr(launcher, "_generation_binding", None)
+    monkeypatch.setattr(server_process, "service_binding_is_live", lambda row: row is exact)
+    monkeypatch.setattr(server_process, "read_service_bindings", lambda _root: {"main": exact})
+    monkeypatch.setattr(launcher, "_read_port_file", lambda **kw: 8123)
+    assert launcher._await_generation_endpoint(child, port_file_cleared=True) == 8124
+    assert launcher._generation_binding == (child, exact)
+
+    monkeypatch.setattr(server_process, "read_service_bindings", lambda _root: {})
+    assert launcher._await_generation_endpoint(child, port_file_cleared=True) == 8123
+    assert launcher._generation_binding is None
+
+
+def test_port_published_during_the_wait_retains_its_binding(monkeypatch):
+    """The server publishes the binding just before the port. Keep it to detect listener retirement."""
+    from ouroboros import server_process
+    from ouroboros.launcher_readiness import wait_for_generation_endpoint
+
+    child = SimpleNamespace(pid=42, poll=lambda: None)
+    exact = {"pid": 42, "port": 8124, "fingerprint": {"start_time": "current"}}
+    bindings = {}
+    monkeypatch.setattr(server_process, "read_service_bindings", lambda _root: dict(bindings))
+    monkeypatch.setattr(server_process, "service_binding_is_live", lambda row: row is exact)
+
+    def port_after_binding():
+        bindings["main"] = exact
+        return 8124
+
+    assert wait_for_generation_endpoint("root", child, port_after_binding, None, sleep=pytest.fail) == (8124, exact)
+
+
 def test_the_lifecycle_loop_marks_an_exit_before_readiness_but_not_a_restart_or_a_proven_one(launcher, monkeypatch):
     """The event behind the immediate failure: set by a crash before the port was proven; never by
     an exit-42 restart, a launcher-requested recycle or a crash of a generation that already served."""

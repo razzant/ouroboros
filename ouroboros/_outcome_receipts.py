@@ -11,7 +11,7 @@ import json
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional, cast, get_args
 
 from ouroboros.shell_parse import canonical_command_text, verify_run_kind
 from ouroboros.tool_capabilities import INERT_READ_TOOLS
@@ -138,17 +138,22 @@ def review_run_ledger_status(
     return ("superseded" if superseded else ("failed" if failed else "ok")), superseded
 
 
+def _check_fact(call: Dict[str, Any]) -> Dict[str, Any]:
+    meta = call.get("tool_result_meta")
+    verdict = meta.get("verification") if isinstance(meta, dict) else None
+    return verdict if isinstance(verdict, dict) else {}
+
+
 def executed_check(call: Dict[str, Any]) -> bool:
-    """A ``verify_and_record`` of a run kind that ran, any verdict: its author saw the outcome."""
+    """A run-kind check, excluding explicit uncertainty about the primary check. Legacy rows still count."""
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
-    return not call.get("is_error") and call.get("tool") == "verify_and_record" and bool(verify_run_kind(args))
+    return (not call.get("is_error") and call.get("tool") == "verify_and_record" and bool(verify_run_kind(args))
+            and _check_fact(call).get("check_unconfirmed") is not True)
 
 
 def _passed_check(call: Dict[str, Any]) -> bool:
     """An executed check whose own published verdict passed (``tool_result_meta.verification``)."""
-    meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
-    verdict = meta.get("verification") if isinstance(meta.get("verification"), dict) else {}
-    return executed_check(call) and str(verdict.get("status") or "") == "pass"
+    return executed_check(call) and str(_check_fact(call).get("status") or "") == "pass"
 
 
 def result_changes(calls: List[Any], effects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -189,6 +194,24 @@ def plan_review_awaiting(*records: Any) -> bool:
         if isinstance(execution, dict) and execution.get("plan_review") == AWAITING_PROJECTION:
             return True
     return False
+
+
+def author_finish_over(run: Dict[str, Any]) -> Dict[str, Any]:
+    """What an author's finish went over, as it received it (``outcomes._review_axis``): no verdict yet, an earlier
+    version's verdict beside a revised answer, or this answer's (a PASS or FAIL its run already holds stays that, even
+    when a continued seat is still pending); a later verdict is no choice, and receipts own delivery. ``unsent`` only
+    when the bound wave was proven to send nothing (``review_result._unsent``), beside its verdict."""
+    judged = str(run.get("aggregate_signal") or "").upper() in {"PASS", "FAIL"}
+    kind = ("before_verdict" if run.get("pending_finish") and not judged else
+            "earlier_version" if run.get("earlier_revision") else "same_answer")
+    return {"kind": kind, "verdict": str(run.get("aggregate") or ""), **({"unsent": True} if run.get("unsent") is True else {})}
+
+
+def required_not_sent(review: Dict[str, Any]) -> str:
+    """The objective warning of a result review Required owed and never sent, by the delivery's recorded trigger
+    (``review_result``), else "": no run is bound to it."""
+    return "" if review.get("run_count") else {"deadline_reserve": "review_skipped_deadline_reserve",
+                                               "not_dispatched": "result_review_not_dispatched"}.get(str(review.get("trigger")), "")
 
 
 def review_runs_only_awaited(runs: List[Dict[str, Any]]) -> bool:
@@ -689,6 +712,27 @@ def receipt_identity_projection(
     }
 
 
+ComparisonCause = Literal["timeout", "not_started", "unconfirmed"]
+
+
+def receipt_comparison_cause(receipt: Dict[str, Any]) -> ComparisonCause | None:
+    """A recorded second-stage cause without a byte verdict; never infer it from the diagnostic text."""
+    cause = receipt.get("comparison_cause")
+    if (receipt.get("expected_match") == "bytes_equal" and receipt.get("matched") is None
+            and isinstance(cause, str) and cause in get_args(ComparisonCause)):
+        return cast(ComparisonCause, cause)
+    return None
+
+
+def receipt_inconclusive_facts(receipt: Dict[str, Any]) -> Dict[str, Any]:
+    """Project a typed primary or secondary gap without deriving one from missing fields or prose."""
+    if receipt.get("check_unconfirmed") is True:
+        return {"check_unconfirmed": True}
+    if cause := receipt_comparison_cause(receipt):
+        return {"comparison_cause": cause}
+    return {}
+
+
 def verification_receipt_ledger_row(receipt: Dict[str, Any]) -> Dict[str, Any]:
     """FIXED ledger projection of one host-attested verify_and_record receipt.
 
@@ -711,17 +755,21 @@ def verification_receipt_ledger_row(receipt: Dict[str, Any]) -> Dict[str, Any]:
         "expected_match": str(receipt.get("expected_match") or "substring"),
         "matched": receipt.get("matched"),
         "returncode": receipt.get("returncode"),
+        **receipt_inconclusive_facts(receipt),
         # Disclosure keys (node-runtime sprint, D6/R4) — carried ONLY when the
         # receipt has them, so historical rows and non-run kinds stay
         # byte-identical. `duration_ms`: how long the check's process lived.
         # `signal`: POSIX signal name of a killed check (returncode < 0) —
-        # a 9ms SIGKILL is distinguishable from an honest red. `resolved_runtime`:
-        # the physical executable that ran when the interpreter resolver
+        # a 9ms SIGKILL is distinguishable from an honest red. `timed_out`: only
+        # `true` when the wait expired and no comparison ran. Normal returns,
+        # Stop now and receipts from before this field omit the marker.
+        # `resolved_runtime`: the physical executable that ran when the interpreter resolver
         # substituted one; ABSENT means the recorded `check` argv executed as
         # written. Disclosure only — receipt identity/reconciliation (the shared
         # `receipt_identity_projection` above) reads none of these.
         **({"duration_ms": receipt.get("duration_ms")} if receipt.get("duration_ms") is not None else {}),
         **({"signal": str(receipt.get("signal") or "")} if receipt.get("signal") else {}),
+        **({"timed_out": True} if receipt.get("timed_out") is True else {}),
         **({"resolved_runtime": truncate_review_artifact(receipt.get("resolved_runtime"), limit=300)} if receipt.get("resolved_runtime") else {}),
         # `memory_oom`: the kernel's OOM counts for the check's memory group (typed booleans/integers from
         # `command_memory.outcome`), carried as recorded; absent = nothing happened or no memory group.
@@ -757,9 +805,11 @@ def verification_receipt_ledger_row(receipt: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def read_receipts(path: Path) -> List[Dict[str, Any]]:
-    """Read valid object rows from an append-only verification receipt file."""
+    """Read valid object rows from an append-only verification receipt file. A row ends at LF alone, as
+    ``append_jsonl`` writes it: JSON keeps U+0085, U+2028 and U+2029 raw inside a value (``expected``, ``check``),
+    and ``str.splitlines`` would cut that row into fragments that parse as nothing."""
     out: List[Dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -880,8 +930,9 @@ def red_check_fact(receipts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     finish-door notice and the owner's detail sentence read (P7), or ``None``. ``passed_after`` counts later receipts
     of ANY check that passed or observed their paths: an unrelated pass clears no failure, so the fact stays, and 0
     says the last recorded verdict is this failure. ``more`` counts the other checks still red. The typed fields are
-    the receipt's own (the words of the card's "Check did not pass" row read the same names); ``check`` is for the
-    notice alone: the command that ran, or what the host found where it ran none (``missing: <paths>``)."""
+    the receipt's own (the card's "Check did not pass" row reads the same names). ``timed_out`` is carried only
+    as ``True``: the wait expired and no comparison ran. ``check`` names the command or, for a file observation,
+    what the host found (``missing: <paths>``), for the notice alone."""
     valid = [receipt for receipt in receipts if isinstance(receipt, dict)]
     reds = unreconciled_failed(valid)
     if not reds:
@@ -894,9 +945,11 @@ def red_check_fact(receipts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return {
         "kind": kind,
         "exit_code": code if isinstance(code, int) and not isinstance(code, bool) else None,
+        **({"timed_out": True} if red.get("timed_out") is True else {}),
         "signal": str(red.get("signal") or ""),
         "matched": matched if isinstance(matched, bool) else None,
         "expected_match": str(red.get("expected_match") or ""),
+        **receipt_inconclusive_facts(red),
         **({"paths_named": len(red.get("paths") or [])} if observed else {}),
         "passed_after": sum(1 for receipt in later if str(receipt.get("status") or "") in RED_RECONCILING_STATUSES),
         "more": len(reds) - 1,

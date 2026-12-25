@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import '../modules/settings_models.js';
 import { MAIN_FOLLOW_NOTE, composeModelSource, createModelRolesEditor, inheritTargetOf, modelContextNote,
     modelSourceGroups, parseModelSource, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { configuredApiProviders, routeChoiceGroups } from '../modules/route_editor_primitives.js';
+import { markChosenTiers, modelRoleRows as roleRows, resolveModelRoleAssignments, retainedTierOf, roleBody, setupTiers,
+    tierMapKey } from '../modules/model_role_values.js';
 import { settingsTitle } from '../modules/settings_home.js';
 import { toneOf } from './helpers/button_html.js';
 
@@ -134,6 +137,117 @@ test('a proposal lands only in the named slots and keeps every other row as draf
     assert.equal(after.OUROBOROS_MODEL_FALLBACKS, before.OUROBOROS_MODEL_FALLBACKS, 'the fallback list being built stays');
     assert.equal(editor.adoptProposal({}), false, 'nothing named changes nothing');
     editor.destroy();
+});
+
+// Beside a kept old tier (setup's `retainedTier`, Settings' `_meta.retained_tier`) every role shows the launch map's
+// tier, then the old one on Main and on a role that serves itself, at once and as its reader fills it after a Save
+// (model_role_values.retainedTierOf). The roles without a new tier choice keep the old tier where it applied.
+const TIERS = 'OUROBOROS_MODEL_PROCESSING_PREFERENCES';
+const keptTier = (chosen = []) => ({ tier: 'fast', chosen });
+const draftOf = (light, tiers = { main: 'standard' }, more = {}) => ({ OUROBOROS_MODEL: 'openai::main', OUROBOROS_MODEL_LIGHT: light,
+    OUROBOROS_MODEL_FALLBACKS: '', [TIERS]: tiers, ...more });
+
+test('a kept old tier fills Main and a role that serves itself at once, never a role picked since or a Fallback', () => {
+    const tierOf = (draft, slot, chosen = []) => {
+        const rows = markChosenTiers(roleRows(draft, contract.modelSlots), keptTier(chosen));
+        return retainedTierOf(rows.find((row) => row.slot.slot === slot), rows, keptTier(chosen));
+    };
+    assert.equal(tierOf(draftOf('', {}), 'main'), 'fast', 'a Main the launch map leaves blank takes it');
+    assert.equal(tierOf(draftOf(''), 'main'), '', 'the launch map comes first');
+    assert.equal(tierOf(draftOf(''), 'light'), '', 'a Light following Main takes Main\'s');
+    assert.equal(tierOf(draftOf('openai::own'), 'light'), 'fast', 'on its own model, before any preview answers');
+    assert.equal(tierOf(draftOf('openai::own', { main: 'standard', light: '' }), 'light', ['light']), '', 'Default picked there stays');
+    assert.equal(tierOf(draftOf('', {}, { OUROBOROS_MODEL_FALLBACKS: 'openai::spare' }), 'fallback'), '');
+    // Summary reads the draft the same way, so it shows the tier Start keeps.
+    const light = (draft, chosen = []) => resolveModelRoleAssignments(draft, contract.modelSlots, null, keptTier(chosen))
+        .find((role) => role.slot === 'light');
+    assert.equal(light(draftOf('openai::own')).inheritedProcessing, 'fast');
+    assert.equal(light(draftOf('')).inheritedProcessing, 'standard');
+    assert.equal(light(draftOf('openai::own', { main: 'standard', light: '' }), ['light']).inheritedProcessing, '');
+});
+
+// A checker a deployment manages (setup contract `managed`) keeps its policy's entry: a map holding another one there is
+// refused (deployment_policy._keep_raw_entry), so no reader of the kept old tier puts it there.
+test('a kept old tier never fills a checker a deployment manages: not in Summary, Start or a Settings Save', () => {
+    const managed = contract.modelSlots.map((slot) => (slot.slot === 'safety' ? { ...slot, managed: true } : slot));
+    const draft = draftOf('', { main: 'standard' }, { OUROBOROS_MODEL_SAFETY: 'openai::checker' });
+    const shown = (slots) => resolveModelRoleAssignments(draft, slots, null, keptTier()).find((role) => role.slot === 'safety');
+    assert.equal(shown(contract.modelSlots).inheritedProcessing, 'fast', 'a checker on a model the owner set serves itself');
+    assert.equal(shown(managed).inheritedProcessing, '', 'a managed one shows no tier its policy does not hold');
+    const retained = { tier: 'fast', launch: { main: 'standard' } };
+    const start = (slots) => setupTiers(draft, slots, null, { token: 'tiers-read', base: tierMapKey(retained.launch), retained, chosen: ['main'] })[TIERS];
+    assert.deepEqual(start(contract.modelSlots), { main: 'standard', safety: 'fast' });
+    assert.deepEqual(start(managed), { main: 'standard' });
+    // Settings: Main's pick from the read whose contract marks the checker.
+    const main = contract.modelSlots.find((slot) => slot.slot === 'main');
+    const pick = { slot: main, value: 'openai::main', account: '', context: 0, processing: 'economy', local: false, tierChosen: true };
+    const save = (slots) => roleBody({ ...draft, _meta: { retained_tier: retained, setup_contract: { modelSlots: slots } } }, pick)[TIERS];
+    assert.deepEqual(save(contract.modelSlots), { main: 'economy', safety: 'fast' });
+    assert.deepEqual(save(managed), { main: 'economy' });
+});
+
+test('setup sends a tier map only once the owner chose one, always beside the read its roles were drawn from', () => {
+    const token = 'tiers-read', base = tierMapKey({ main: 'standard', light: 'fast' });
+    const retained = { tier: 'fast', launch: { main: 'standard' } };
+    const send = (draft, chosen = [], kept = null) => setupTiers(draft, contract.modelSlots, null, { token, base, retained: kept, chosen });
+    // The blanks added fallbacks pad the list with, in any order, are no choice: the map stays out, the read goes.
+    const padded = draftOf('openai::own', { light: 'fast', main: 'standard', vision: '', fallback: ['', ''] });
+    const { [TIERS]: _padding, ...rest } = padded;
+    assert.deepEqual(send(padded), { ...rest, role_tiers_if_unchanged: token });
+    // A tier a fallback carries, moved or removed with it, is one.
+    const carried = tierMapKey({ main: 'standard', light: 'fast', fallback: ['fast', ''] });
+    assert.notEqual(carried, tierMapKey({ main: 'standard', light: 'fast', fallback: ['', 'fast'] }));
+    assert.notEqual(carried, base);
+    assert.deepEqual(send(draftOf('openai::own', { main: 'standard', light: 'fast', fallback: ['fast'] }))[TIERS].fallback, ['fast']);
+    // A pick, Default too, sends the map even where it equals the read. Beside a kept old tier the roles it fills
+    // hold it in that map, so they keep it once the old tier retires.
+    const mainPicked = send(draftOf('openai::own'), ['main'], retained);
+    assert.deepEqual([mainPicked[TIERS], mainPicked.role_tiers_if_unchanged], [{ main: 'standard', light: 'fast' }, token]);
+    assert.deepEqual(send(draftOf('openai::own', { main: 'standard', light: '' }), ['light'], retained)[TIERS], { main: 'standard', light: '' });
+    // A bootstrap without the read (an older core): the draft goes as drafted.
+    assert.deepEqual(setupTiers(padded, contract.modelSlots, null, { token: undefined, base }), padded);
+});
+
+test('a role\'s Save writes the tier map for a pick, Default too, and never for a tier it only shows', () => {
+    const fresh = draftOf('openai::own', { main: 'standard', light: 'fast' });  // the reader's map: the old tier filled
+    const light = contract.modelSlots.find((slot) => slot.slot === 'light');
+    const entry = (changes = {}) => ({ slot: light, value: 'openai::own', account: '', context: 0, processing: '', local: false, ...changes });
+    assert.deepEqual(roleBody(fresh, entry({ tierChosen: true }))[TIERS], { main: 'standard', light: '' });
+    const unfilled = { ...fresh, [TIERS]: { main: 'standard' } };
+    assert.deepEqual(roleBody(unfilled, entry({ tierChosen: true }))[TIERS], { main: 'standard', light: '' },
+        'Default picked where the read holds no tier of the role');
+    assert.ok(!(TIERS in roleBody(unfilled, entry())), 'a tier only shown writes no map');
+});
+
+test('a role over a kept old tier shows the tier its route takes before Save, both ways; a pick there, Default too, is the owner\'s', async (t) => {
+    const retained = { tier: 'fast', launch: { main: 'standard' } };
+    // Settings' read: the reader's map with the old tier filled in, and the kept tier beside it.
+    const read = (light) => ({ OUROBOROS_MODEL: 'zai::example', OUROBOROS_MODEL_LIGHT: light,
+        [TIERS]: { main: 'standard', ...(light ? { light: 'fast' } : {}) }, _meta: { retained_tier: retained } });
+    const typing = async (page, text) => {
+        const model = page.host.querySelector('[data-model-role-model]');
+        model.disabled = true; model.value = text; await model.fire('input', { target: model }); await page.settle();
+    };
+    const shown = (page) => [page.editor.entry().tier, page.select().value];
+    const summary = (page) => page.host.querySelector('[data-processing-summary]').textContent;
+    const blank = await rolePage(t, 'light', read(''));
+    assert.deepEqual(blank.editor.retainedTier(), retained);
+    assert.deepEqual(shown(blank), ['', '']);
+    assert.match(summary(blank), /Standard/);
+    await typing(blank, 'own');  // its own model: the old Fast there, with that tier's price, before any Save
+    assert.deepEqual(shown(blank), ['fast', 'fast']);
+    assert.match(summary(blank), /Fast/);
+    assert.deepEqual([blank.editor.entry().processing, blank.editor.entry().tierChosen], ['', false], 'shown, not chosen');
+    assert.deepEqual(blank.editor.collect()[TIERS], { main: 'standard' }, 'the draft holds no tier the owner did not pick');
+    await blank.tier('');  // Default where the old tier showed and the role holds none of its own: a pick all the same
+    assert.deepEqual([...shown(blank), blank.editor.entry().tierChosen], ['', '', true]);
+    assert.match(summary(blank), /Route default/);
+    const own = await rolePage(t, 'light', read('zai::own'));
+    assert.deepEqual(shown(own), ['fast', 'fast']);
+    await typing(own, '');  // cleared: it follows Main's Standard at once
+    assert.deepEqual(shown(own), ['', '']);
+    assert.match(summary(own), /Standard/);
+    assert.equal(own.editor.entry().tierChosen, false);
 });
 
 // The consumer half of #3833: on the mounted whole-list editor, a proposal for Main and Light repaints only those
@@ -343,6 +457,7 @@ async function maximumProposalScene(t, only = null, responseHold = only ? null :
     assert.equal(field.value, responseHold?.({ model: a }, settings) ? '' : '2048');
     return Object.assign(scene, {
         field, row, refresh: editor.refreshResponseBindings, settle, note: () => row.querySelector('[data-response-note]').textContent,
+        readWindow(context) { editor.load({ ...settings, OUROBOROS_MODEL_CONTEXT_WINDOWS: { safety: context } }, contract); },
         async type(value) { field.value = value; await field.fire('input', { target: field }); },
         async apply() { await row.querySelector('[data-response-apply]').fire('click'); await settle(); },
         async remountFallbacks() {
@@ -368,6 +483,23 @@ async function maximumProposalScene(t, only = null, responseHold = only ? null :
         },
     });
 }
+
+test('Settings keeps a typed maximum when a clean context window changes underneath it', async (t) => {
+    const scene = await maximumProposalScene(t, { slot: 'safety' });
+    scene.row.querySelector('.model-role-details').open = true;
+    await scene.type('8192');
+    scene.field.focus();
+    scene.readWindow(72000);
+    await scene.settle();
+    assert.equal(scene.row.querySelector('[data-response-limit]'), scene.field);
+    assert.equal(scene.field.value, '8192');
+    assert.equal(scene.field.ownerDocument.activeElement, scene.field);
+    assert.equal(scene.row.querySelector('.model-role-details').open, true);
+    assert.equal(String(scene.row.querySelector('[data-model-role-context]').value), '72000');
+    assert.deepEqual(scene.writes, [], 'nothing confirmed by the settings read');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 8192]]);
+});
 
 test('setup waits for the selected source before reading, applying or clearing a capability', async t => {
     let hold = 'The selected file is still loading.';
@@ -466,6 +598,24 @@ for (const [name, retype] of [
         assert.deepEqual(reopened.map(role => role.field.value), ['8192', retype ? '8192' : '12288']);
     });
 }
+
+test('a saved maximum above every catalogue still reads as a limit after Apply, a read and reopening', async (t) => {
+    const scene = await maximumProposalScene(t, null, undefined, { OUROBOROS_MODEL: 'fixture/route-a' });
+    const main = scene.role('main');
+    const windowRequirement = /known context window.*room after input/i;
+    assert.match(scene.note(), /2,048 tokens.*your maximum/);
+    await scene.type('393216');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 393216]]);
+    assert.match(scene.note(), /393,216 tokens.*your maximum/);
+    assert.match(scene.note(), /server[’']s output limit/i);
+    assert.doesNotMatch(scene.note(), windowRequirement, 'Safety shares the route, not the Main hint');
+    assert.equal(main.field.value, '393216');
+    assert.match(main.note(), windowRequirement);
+    const [, reopened] = await scene.remountFallbacks();
+    assert.equal(reopened.field.value, '393216');
+    assert.match(reopened.note(), /393,216 tokens.*your maximum/);
+});
 
 test('a confirmed wizard maximum is not carried to a new inherited model', async (t) => {
     const scene = await maximumProposalScene(t);
@@ -769,6 +919,66 @@ test('an inherited Safety cap and pending Apply belong to the effective account,
     assert.deepEqual(editor.collect().OUROBOROS_MODEL_ACCOUNTS, { light: 'work' }, 'an inherited read never authors Safety\'s own pin');
 });
 
+for (const account of ['work', '']) test(`account reconnect refreshes only affected role previews (${account || 'Auto'})`, async (t) => {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const host = new Stub(); host.id = 'account-window'; env.document.body.append(host);
+    const model = 'claudexor::codex=gpt-test';
+    let listener, oldGate, nextGate, freeOld, freeNext, version = 1;
+    const profiles = ['work', 'personal'].map(profile_id => ({ profile: { harness_id: 'codex', profile_id, enabled: true },
+        status: { verification: 'passed', last_verified_at: '2026-12-13T10:00:00Z' } }));
+    const store = { reads: { accounts: 'ok' }, snapshot: { profiles: { profiles } }, accountsKnown: true,
+        subscribe: (next) => { listener = next; return () => { listener = null; }; } };
+    const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck], reads = [], writes = [];
+    apiClient.responseLimitPreview = async ({ role, account: pin }) => {
+        const n = pin === 'personal' ? 1 : version;
+        reads.push([role, pin, n]);
+        if (pin !== 'personal') await (n === 1 ? oldGate : nextGate);
+        const options = { source_id: 'codex', credential_profile_id: pin || 'work', account_fingerprint: `identity-${n}` };
+        const fp = `fp-${pin}-${n}`;
+        return { route: { provider: 'claudexor', model, options }, window: { tokens: n === 1 ? 500000 : 300000, source: 'owner_ack' },
+            window_ack: n === 1, window_route: { provider: 'claudexor', model, options, route_fp: fp },
+            response_limit: { route_fp: fp, source: 'owner_ack', max_output_tokens: n === 1 ? 4096 : 2048 } };
+    };
+    apiClient.ownerCapabilityAck = async (body) => { writes.push(body); return { ok: true }; };
+    const editor = createModelRolesEditor({ hostId: host.id, doc: env.document, store,
+        catalogFetch: async () => ({ items: [], model_sources: [{ id: 'codex', credentialHarness: 'codex' }] }) });
+    t.after(() => { freeOld?.(); freeNext?.(); editor.destroy(); host.remove(); [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; });
+    editor.mount();
+    editor.load({ OUROBOROS_MODEL: model, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_ACCOUNTS: { main: 'personal', light: account } },
+        { ...contract, modelSlots: contract.modelSlots.filter(slot => ['main', 'light'].includes(slot.slot)) });
+    await settle();
+    const row = host.querySelector('[data-model-role="light"]'), note = row.querySelector('[data-model-context-note]');
+    const field = row.querySelector('[data-response-limit]'), clear = row.querySelector('[data-window-clear]');
+    assert.match(note.textContent, /Window 500k/);
+    assert.equal(clear.hidden, false);
+    field.value = '8192'; field.validity = { badInput: false };
+    await field.fire('input', { target: field });
+    oldGate = new Promise(resolve => { freeOld = resolve; });
+    await row.querySelector('[data-response-apply]').fire('click');
+    const before = reads.length;
+    version = 2; nextGate = new Promise(resolve => { freeNext = resolve; });
+    profiles[0].status.last_verified_at = '2026-12-13T10:01:00Z';
+    listener(store);
+    await settle();
+    assert.equal(note.textContent, 'Context limit not known for this route.');
+    assert.equal(clear.hidden, true);
+    assert.deepEqual(reads.slice(before), [['light', account, 2]]);
+    listener(store);
+    freeNext();
+    await settle();
+    assert.deepEqual(reads.slice(before), [['light', account, 2]], 'an identical poll does not request a preview');
+    assert.match(note.textContent, /Window 300k/);
+    freeOld();
+    await settle();
+    assert.match(note.textContent, /Window 300k/, 'an earlier answer arriving last cannot repaint the account');
+    assert.equal(clear.hidden, true);
+    assert.equal(row.querySelector('[data-response-limit]'), field);
+    assert.equal(field.value, '8192');
+    assert.deepEqual(writes, [], 'the late Apply cannot confirm the old account or adopt the draft on the new one');
+});
+
 test('image generation has no settings default or chat model role', () => {
     const editor = createModelRolesEditor({ hostId: 'test', doc: () => null });
     editor.load({ OUROBOROS_MODEL: 'openai::model', OUROBOROS_MODEL_IMAGE: 'legacy' }, contract);
@@ -948,8 +1158,8 @@ test('a kept fallback preserves its unfinished field while source choices follow
         assert.match(editor.entry().errors[0], /context window must be a positive whole number/);
         assert.ok(choices().includes('api:openai'), 'the newly added account still reaches the kept form');
         assert.equal(editor.collect().OUROBOROS_MODEL, 'owner/new-main');
-        // Discarding the draft still takes the stored field anew, including a new numeric value.
-        editor.load({ ...settings, OUROBOROS_MODEL_CONTEXT_WINDOWS: { fallback: [0, 0, 32768] } }, contract);
+        // Discard uses reset, unlike a clean read on the same route. It drops the native invalid edit.
+        editor.load({ ...settings, OUROBOROS_MODEL_CONTEXT_WINDOWS: { fallback: [0, 0, 32768] } }, contract, { reset: true });
         assert.notEqual(host.querySelector('[data-model-role-context]'), field);
         assert.equal(editor.entry().context, 32768);
         assert.deepEqual(editor.entry().errors, []);
@@ -1099,12 +1309,14 @@ test('the role page hides redundant Standard processing without hiding a reset o
         assert.equal(page.editor.entry().processing, '');
         assert.equal(page.field().hidden, true);
     }
-    page.editor.load({ ...settings, OUROBOROS_PROCESSING_PREFERENCE: 'fast' }, contract);
-    assert.equal(page.field().hidden, false, 'inherited Fast remains visible and overridable');
-    assert.match(page.host.querySelector('[data-processing-summary]').textContent, /Fast/);
-    assert.ok(page.options().some(([tier]) => tier === 'standard'));
-    await page.tier('standard');
-    assert.equal(page.editor.entry().processing, 'standard');
+    // An empty following role inheriting Main's Fast keeps the field visible and overridable.
+    const lightPage = await rolePage(t, 'light', { ...settings, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'fast' } });
+    lightPage.editor.adoptCatalog({ items: [{ id: 'example', value: settings.OUROBOROS_MODEL, processing_transport: ['standard'] }] });
+    assert.equal(lightPage.field().hidden, false, 'inherited Fast remains visible and overridable');
+    assert.match(lightPage.host.querySelector('[data-processing-summary]').textContent, /Fast/);
+    assert.ok(lightPage.options().some(([tier]) => tier === 'standard'));
+    await lightPage.tier('standard');
+    assert.equal(lightPage.editor.entry().processing, 'standard');
 });
 
 test('a Standard-only endpoint list does not erase the OpenRouter workspace override', async (t) => {
@@ -1115,13 +1327,30 @@ test('a Standard-only endpoint list does not erase the OpenRouter workspace over
     assert.equal(page.field().hidden, false);
     assert.match(page.note(), /OpenRouter may apply a workspace default/);
     assert.deepEqual(page.options().map(([tier]) => tier), ['', 'standard']);
-    page.editor.load({ ...settings, OUROBOROS_PROCESSING_PREFERENCE: 'standard' }, contract);
-    assert.equal(page.field().hidden, true, 'inheriting explicit Standard already requests the same mode');
+    // An empty follower inheriting Main's explicit Standard already requests Standard, so redundant Standard hides.
+    const lightPage = await rolePage(t, 'light', { ...settings, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'standard' } },
+        { detail: () => ({ state: 'ok', complete: true, modes: new Set(['standard']), endpoints: [] }) });
+    lightPage.editor.adoptCatalog({ items: [{ id: settings.OUROBOROS_MODEL, value: settings.OUROBOROS_MODEL, provider_id: 'openrouter',
+        processing_transport: ['standard', 'fast', 'economy', 'ultrafast'] }] });
+    assert.equal(lightPage.field().hidden, true, 'inheriting explicit Standard already requests the same mode');
+});
+
+// A kept old Standard is the tier a Save keeps on Main (model_roles `tierOf`), as a saved one is: Default there omits it
+// and takes OpenRouter's own default, so the choice stays in view.
+test('a kept old Standard on a Standard-only OpenRouter route stays a choice between it and Default', async (t) => {
+    const settings = { OUROBOROS_MODEL: 'vendor/example', [TIERS]: { main: 'standard' }, _meta: { retained_tier: { tier: 'standard', launch: {} } } };
+    const page = await rolePage(t, 'main', settings, { detail: () => ({ state: 'ok', complete: true, modes: new Set(['standard']), endpoints: [] }) });
+    page.editor.adoptCatalog({ items: [{ id: settings.OUROBOROS_MODEL, value: settings.OUROBOROS_MODEL, provider_id: 'openrouter',
+        processing_transport: ['standard', 'fast', 'economy', 'ultrafast'] }] });
+    assert.equal(page.field().hidden, false, 'never hidden as a redundant Standard');
+    assert.deepEqual([page.select().value, page.options().map(([tier]) => tier)], ['standard', ['', 'standard']]);
+    await page.tier('');
+    assert.deepEqual([page.editor.entry().tierChosen, page.select().value, page.field().hidden], [true, '', false]);
 });
 
 test('a role\'s page offers the tiers its own route lists for its own account; another account of the same model is another word', async (t) => {
     const page = await rolePage(t, 'main', MAIN_ON_CODEX);
-    assert.deepEqual(page.options(), [['', 'Use global setting'], ['standard', 'Standard'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast · not confirmed']],
+    assert.deepEqual(page.options(), [['', 'Route default'], ['standard', 'Standard'], ['fast', 'Fast'], ['ultrafast', 'Ultrafast · not confirmed']],
         'pinned to the account that does not list Ultrafast: never confirmed on the other account\'s word (its transport carries it, so Main may try it); Flex is beyond the transport');
     assert.equal(page.note(), '', 'the ordinary service needs no note');
     assert.deepEqual(page.seen.endpoints, ['claudexor::codex=gpt-6-astra'], 'the page\'s own model is asked for once, however often it repaints');
@@ -1864,4 +2093,67 @@ test('a window being typed when the source it follows moves keeps its text, and 
     assert.deepEqual([field.value, row.context, row.typedFor], ['1000', '65536', 'remote:studio:codex'], 'that edit stays its source\'s too');
     assert.equal(move('remote:studio:codex'), 1);
     assert.deepEqual([field.value, row.context, row.typedFor], ['1000', '1000', undefined], 'back there it is the row\'s own again');
+});
+
+test('roleSummaryWords shows Main manual window on All-models-local and hides it on cloud-Main local-Light break', async () => {
+    const { roleSummaryWords, modelRoleRows, roleBreaksFollow } = await import('../modules/model_role_values.js');
+    const { routeWords, windowWords } = await import('../modules/chat_model_routes.js');
+    const { tierNamed, tierWord } = await import('../modules/processing_choice.js');
+    const slots = {
+        main: { slot: 'main', settingKey: 'OUROBOROS_MODEL', settingsToggleId: 'use-local-main' },
+        light: { slot: 'light', settingKey: 'OUROBOROS_MODEL_LIGHT', settingsToggleId: 'use-local-light' },
+        safety: { slot: 'safety', settingKey: 'OUROBOROS_MODEL_SAFETY' },
+    };
+    const allLocal = {
+        OUROBOROS_MODEL: 'qwen', USE_LOCAL_MAIN: 'true',
+        OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: 'true',
+        OUROBOROS_MODEL_SAFETY: '',
+        OUROBOROS_MODEL_CONTEXT_WINDOWS: JSON.stringify({ main: 131072 }),
+    };
+    const localFn = (slot) => slot === 'main' || slot === 'light';
+    const pageRows = modelRoleRows(allLocal, Object.values(slots));
+    const route = (slot, follows) => routeWords(allLocal[slots[slot].settingKey], { follows, local: localFn(slot) });
+    const lightWords = roleSummaryWords('light', {
+        settings: allLocal, slots, pageRows, local: localFn, mainLocal: true,
+        route, routeWords, tierNamed, tierWord, windowWords, sources: [], engines: [],
+    });
+    assert.match(lightWords.name, /131K window/, 'same-lane local Light shows inherited Main manual window');
+    // Reverse: cloud Main + local Light breaks follow.
+    const mixed = { ...allLocal, USE_LOCAL_MAIN: 'false' };
+    const mixedRows = modelRoleRows(mixed, Object.values(slots));
+    const lightRow = mixedRows.find((r) => r.slot.slot === 'light');
+    const mainRow = mixedRows.find((r) => r.slot.slot === 'main');
+    assert.equal(roleBreaksFollow(lightRow, mainRow, (s) => s === 'light'), true);
+});
+
+test('local follower subpage does not duplicate window text when both inherited and local windows are present', async (t) => {
+    const page = await readsPage(t, {
+        OUROBOROS_MODEL: 'fixture-local.gguf', USE_LOCAL_MAIN: 'true',
+        OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: 'true',
+        OUROBOROS_MODEL_CONTEXT_WINDOWS: JSON.stringify({ main: 131072 }),
+    }, {
+        only: false, slots: ['main', 'light'],
+        localSlot: (slot) => slot === 'main' || slot === 'light',
+        answer: (url) => (url.includes('provider_id=local')
+            ? { items: [{ use_local: true, value: 'fixture-local.gguf', max_context_window: 131072 }], read_state: 'ok' }
+            : { items: [], model_sources: [], read_state: 'ok' }),
+    });
+    const statuses = page.host.querySelectorAll('[data-model-role-status]');
+    assert.equal(statuses.length, 2);
+    const lightStatus = statuses[1].textContent;
+    assert.equal((lightStatus.match(/131K window/g) || []).length, 1, `expected single window label, got: ${lightStatus}`);
+    // Reverse: unequal inherited manual window (33K) beside a 131K local catalog window stays visible.
+    const unequal = await readsPage(t, {
+        OUROBOROS_MODEL: 'fixture-local.gguf', USE_LOCAL_MAIN: 'true',
+        OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: 'true',
+        OUROBOROS_MODEL_CONTEXT_WINDOWS: JSON.stringify({ main: 32768 }),
+    }, {
+        only: false, slots: ['main', 'light'],
+        localSlot: (slot) => slot === 'main' || slot === 'light',
+        answer: (url) => (url.includes('provider_id=local')
+            ? { items: [{ use_local: true, value: 'fixture-local.gguf', max_context_window: 131072 }], read_state: 'ok' }
+            : { items: [], model_sources: [], read_state: 'ok' }),
+    });
+    const unequalStatus = unequal.host.querySelectorAll('[data-model-role-status]')[1].textContent;
+    assert.match(unequalStatus, /33K window/, `unequal inherited window must stay visible, got: ${unequalStatus}`);
 });

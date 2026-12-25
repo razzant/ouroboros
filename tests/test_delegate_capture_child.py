@@ -246,12 +246,28 @@ def test_transient_waits_for_another_child_generation_without_spawning_it(tmp_pa
 
 
 def test_continuation_between_child_return_and_server_acceptance_keeps_its_snapshot(tmp_path, monkeypatch):
+    from ouroboros import headless, task_custody
+    from ouroboros.retention import task_result_timestamp
+    from ouroboros.task_results import write_task_result
+
     root, entry, area = _queued(tmp_path, monkeypatch)
     _child(root)
+    target = "finished-consumer"
+    drive = root / "task_drives" / target
+    drive.mkdir(parents=True)
+    write_task_result(root, entry.task_id, "completed", finished_at="2026-12-12T00:00:00Z")
+    write_task_result(root, target, "completed", parent_task_id=entry.task_id, root_task_id=entry.task_id,
+                      finished_at="2026-12-01T00:00:00Z")
+
+    def hold():
+        outcome = task_custody.settle_child_drive(root, target, drive, live=lambda _: False)
+        assert outcome["reason"] == "related_work_active" and drive.is_dir(), outcome
+
+    hold()  # the original still owes its prepared capture
     successor = custody.RunCustody(run_id="continued", task_id=entry.task_id, invocation_id="next-invocation",
         snapshot_id=entry.snapshot_id, execution_root=entry.execution_root, baseline_sha=entry.baseline_sha,
         target_root=entry.target_root, authority_source=entry.authority_source, mode="agent",
-        continuation_of=entry.run_id, capture_id="next-invocation")
+        root_task_id=entry.root_task_id, continuation_of=entry.run_id, capture_id="next-invocation")
     assert custody.record_started(root, successor)
     body.collect_terminal(root, entry.run_id, background=True)
     stale = current.run(root, entry.run_id)
@@ -259,6 +275,21 @@ def test_continuation_between_child_return_and_server_acceptance_keeps_its_snaps
     assert not stale.named_evidence and area.is_dir()
     assert stale.capture_job["state"] == "ready", "a superseded result was never accepted"
     assert not current.run(root, successor.run_id).settled
+    hold()  # the successor's execution is now the owner of this duty
+    edge = {"run_id": successor.run_id, "task_id": successor.task_id}
+    assert custody.emit(root, custody.SETTLED, {**edge, "state": "succeeded"})
+    for state, expected in (("pending", ""), ("ready", "next-capture"), ("consumed", "next-capture")):
+        assert custody.emit(root, custody.CAPTURE_JOB_CHANGED, {
+            **edge, "expected_id": expected, "outcome": {"id": "next-capture", "state": state}})
+        if state != "consumed":
+            hold()  # a terminal successor still owes its own pending/ready capture
+
+    end = task_result_timestamp({"finished_at": "2026-12-12T00:00:00Z"})
+    young = headless.prune_task_drives(root, retention_days=1, now=end + 3600, live=lambda _: False)
+    assert young["skipped"] == [{"task_id": target, "reason": "younger_than_retention"}] and drive.is_dir()
+    old = headless.prune_task_drives(root, retention_days=1, now=end + 86401, live=lambda _: False)
+    assert [row["task_id"] for row in old["pruned"]] == [target] and not drive.exists()
+    assert current.run(root, entry.run_id).capture_job == stale.capture_job  # do not consume or rewrite the old receipt
 
 
 def test_a_child_contending_with_the_disposition_owner_does_not_capture(tmp_path, monkeypatch):

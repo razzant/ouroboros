@@ -15,7 +15,7 @@ import pathlib
 import pytest
 
 import ouroboros.config as config
-from ouroboros import fallback_cooldown as fcd
+from ouroboros import failure_classification as fc
 from ouroboros import subagents
 from tests._shared import saved_settings
 from tests._store_shared import read_result
@@ -158,44 +158,15 @@ def test_colab_settings_migrate_legacy_drive_keys():
     assert "OUROBOROS_MODEL_FALLBACK" not in out
 
 
-# ---------------------------------------------------------------- cooldown
-
-def test_cooldown_marks_and_heals(monkeypatch):
-    fcd.reset_for_tests()
-    monkeypatch.delenv("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", raising=False)
-    monkeypatch.setenv("OUROBOROS_FALLBACK_COOLDOWN_SEC", "120")
-    assert fcd.is_cooling_down("m1") is False
-    fcd.mark_cooldown("m1")
-    assert fcd.is_cooling_down("m1") is True
-    # A zero-length window heals immediately on the next read (passive heal).
-    monkeypatch.setenv("OUROBOROS_FALLBACK_COOLDOWN_SEC", "0")
-    fcd.mark_cooldown("m2")
-    assert fcd.is_cooling_down("m2") is False
-
-
-def test_cooldown_disabled_is_noop(monkeypatch):
-    fcd.reset_for_tests()
-    monkeypatch.setenv("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", "false")
-    fcd.mark_cooldown("m1")
-    assert fcd.is_cooling_down("m1") is False
-
-
-def test_cooldown_local_and_remote_are_distinct(monkeypatch):
-    fcd.reset_for_tests()
-    monkeypatch.delenv("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", raising=False)
-    monkeypatch.setenv("OUROBOROS_FALLBACK_COOLDOWN_SEC", "120")
-    fcd.mark_cooldown("m1", use_local=True)
-    assert fcd.is_cooling_down("m1", use_local=True) is True
-    assert fcd.is_cooling_down("m1", use_local=False) is False
-
+# ---------------------------------------------------------------- attempts per model
 
 def test_attempts_per_model_is_bounded(monkeypatch):
     monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "9")
-    assert fcd.attempts_per_model() == 2
+    assert fc.attempts_per_model() == 2
     monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "0")
-    assert fcd.attempts_per_model() == 1
+    assert fc.attempts_per_model() == 1
     monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "nonsense")
-    assert fcd.attempts_per_model() == 1
+    assert fc.attempts_per_model() == 1
 
 
 # ------------------------------------------------------------ lane resolver

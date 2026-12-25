@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from contextlib import nullcontext
 from typing import Any, Dict, Mapping
 
@@ -14,7 +13,8 @@ from starlette.routing import Route
 from ouroboros.composer_cognition import (
     MAIN_CHAT_MODEL_KEY, MAIN_CHAT_PROCESSING_KEY, chat_consent_word, main_chat_choice, main_chat_saved,
     main_chat_route_setting, main_cognition, model_choice_token, normalize_model_choice,
-    request_project_id, update_project_cognition, update_project_model_choice, update_project_processing_choice,
+    request_project_id, update_project_cognition, update_project_model_choice_with_processing,
+    update_project_processing_choice,
 )
 from ouroboros.gateway._helpers import request_drive_root, request_json_or
 from ouroboros.gateway.owner_settings import (
@@ -77,6 +77,8 @@ async def api_owner_effort_range(request: Request) -> JSONResponse:
 
 
 def _api_owner_effort_range_sync(request: Request, body: Any) -> JSONResponse:
+    from ouroboros.config import apply_settings_to_env
+
     refusal = effort_range_refusal(body)
     if refusal:
         return unsaved_error(refusal, 400, code="effort_range_invalid")
@@ -103,8 +105,7 @@ def _api_owner_effort_range_sync(request: Request, body: Any) -> JSONResponse:
             previous = main_cognition()["effort_range"]
             digest = settings_document_digest()
             _owner_update_settings(_set_range, digest, authored_keys=EFFORT_RANGE_KEYS)
-            for key, value in values.items():
-                os.environ[key] = value
+            apply_settings_to_env(values, keys=values)
             cognition = main_cognition()
     _owner_audit(request, "effort_range", {"project_id": project_id, "effort_range": current, "previous_effort_range": previous})
     return JSONResponse({"ok": True, "project_id": project_id, "effort_range": current, "cognition": cognition})
@@ -118,7 +119,7 @@ async def api_owner_subagents_mode(request: Request) -> JSONResponse:
 
 
 def _api_owner_subagents_mode_sync(request: Request, body: Any) -> JSONResponse:
-    from ouroboros.config import VALID_SUBAGENTS_MODES
+    from ouroboros.config import VALID_SUBAGENTS_MODES, apply_settings_to_env
 
     mode = str(body.get("mode") or "").strip().lower() if isinstance(body, dict) else ""
     if mode not in VALID_SUBAGENTS_MODES:
@@ -136,9 +137,9 @@ def _api_owner_subagents_mode_sync(request: Request, body: Any) -> JSONResponse:
             previous = old["subagents_mode"]
         else:
             previous = main_cognition()["subagents_mode"]
-            _owner_update_settings(lambda current: {**current, "OUROBOROS_SUBAGENTS_MODE": mode},
-                                   settings_document_digest(), authored_keys=("OUROBOROS_SUBAGENTS_MODE",))
-            os.environ["OUROBOROS_SUBAGENTS_MODE"] = mode
+            values = {"OUROBOROS_SUBAGENTS_MODE": mode}
+            _owner_update_settings(lambda current: {**current, **values}, settings_document_digest(), authored_keys=tuple(values))
+            apply_settings_to_env(values, keys=values)
             cognition = main_cognition()
     _owner_audit(request, "subagents_mode", {"project_id": project_id, "subagents_mode": mode, "previous_subagents_mode": previous})
     return JSONResponse({"ok": True, "project_id": project_id, "subagents_mode": mode, "cognition": cognition})
@@ -299,15 +300,18 @@ def _api_owner_chat_model_sync(request: Request, body: Any) -> JSONResponse:
         except ValueError as exc:
             return unsaved_error(str(exc), 400, code="chat_model_invalid")
     with settings_document_mutation():
+        extra_processing: dict = {}
         if project_id:
             try:  # its own model on a server engine: the owner's consent lands in this same room write
-                previous, choice = update_project_model_choice(request_drive_root(request), project_id, choice)
+                previous, choice, room_tier, room_tier_copied = update_project_model_choice_with_processing(
+                    request_drive_root(request), project_id, choice)
             except ValueError as exc:
                 return unsaved_error(str(exc), 404, code="project_unavailable")
+            extra_processing = {"processing_choice": room_tier, "processing_choice_copied": room_tier_copied}
         else:
             previous, choice = write_main_chat_model(request, choice)
         result = {"ok": True, "project_id": project_id, "model_choice": choice, "previous_model_choice": previous,
-                  "choice_token": model_choice_token(project_id, choice)}
+                  "choice_token": model_choice_token(project_id, choice), **extra_processing}
         if choice["kind"] == "model":
             from ouroboros.gateway.ui_preferences import record_model_recent
             from ouroboros.gateway.owner_settings import CommitBoundary, post_commit_failure_response
@@ -566,7 +570,8 @@ def _write_main_route(request: Request | None, choice: dict, *, origin: dict | N
         return updated
 
     record_settings_change(request, _owner_update_settings(
-        transform, settings_document_digest(), authored_keys=("OUROBOROS_MODEL", "USE_LOCAL_MAIN")), origin=origin)
+        transform, settings_document_digest(), authored_keys=("OUROBOROS_MODEL", "USE_LOCAL_MAIN"),
+        role_options="main"), origin=origin)
     return result
 
 

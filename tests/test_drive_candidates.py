@@ -52,6 +52,31 @@ def test_candidates_carry_the_cheap_facts_in_name_order_and_say_who_is_inside_th
 
 
 @pytest.mark.parametrize("kind", ["headless", "direct"])
+def test_an_only_pass_reads_facts_for_the_named_drives_alone(tmp_path, kind, monkeypatch):
+    from ouroboros import drive_pruning, task_store
+
+    root = tmp_path / "data"
+    _world(root, kind, extra=(("outside", "completed", OLD),))
+    prune = headless.prune_headless_task_drives if kind == "headless" else headless.prune_task_drives
+    listed, fact_names = [], []
+    real_names, real_facts = drive_pruning._drive_names, task_store.drive_retention_facts
+
+    def names(base):
+        listed.append(base)
+        return real_names(base)
+
+    def facts(parent, batch, **kwargs):
+        fact_names.extend(batch)
+        return real_facts(parent, batch, **kwargs)
+
+    monkeypatch.setattr(drive_pruning, "_drive_names", names)
+    monkeypatch.setattr(task_store, "drive_retention_facts", facts)
+    report = prune(root, retention_days=0, now=NOW, live=lambda _task: False, only=["running", "absent"])
+    assert not report["pruned"] and report["scanned"] == 1
+    assert fact_names == ["running"] and len(listed) == 1
+
+
+@pytest.mark.parametrize("kind", ["headless", "direct"])
 def test_only_settles_exactly_the_named_folders_and_progress_sees_each_attempt(tmp_path, kind):
     root = tmp_path / "data"
     base = _world(root, kind, extra=(("other-done", "completed", OLD),))

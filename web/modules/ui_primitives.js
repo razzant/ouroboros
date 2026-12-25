@@ -149,12 +149,18 @@ export function rawDetails(doc, raw, label = 'Details') {
 
 /** Write a result into `node`: its words, its tone, the raw text behind one Details disclosure; `ends` lets a plain
  * acknowledgement clear itself after SAVE_ACK_MS. An empty result clears the node. */
-export function setResult(node, { text = '', tone = 'muted', details = '', ends = false } = {}) {
+export function setResult(node, { text = '', tone = 'muted', details = '', ends = false, authored = false } = {}) {
     if (!node) return;
     stopResultTimer(node);
     const words = String(text ?? '');
     const raw = String(details ?? '');
-    node.textContent = words;
+    node.textContent = authored ? '' : words;
+    if (authored && words) {
+        const message = node.ownerDocument.createElement('span');
+        message.dataset.i18nAuthored = '';
+        message.textContent = words;
+        node.append(message);
+    }
     if (raw) node.append(rawDetails(node.ownerDocument, raw));
     if (!words && !raw) {
         delete node.dataset.tone;
@@ -232,7 +238,7 @@ function serverSentence(body) {
  * reason; generic words, keyed on typed fields only (a TypeError without a response, `err.status`,
  * `err.body.reason_code`), when it could not be reached or answered without one; never words read out of an error's
  * own message. The raw text comes back as `details`. */
-export function errorWords(err) {
+export function errorWords(err, { authored = false } = {}) {
     const status = Number(err?.status);
     const code = err?.body?.reason_code;
     const said = serverSentence(err?.body);
@@ -245,5 +251,5 @@ export function errorWords(err) {
     else if (status === 404) text = "Ouroboros couldn't find this.";
     else if (status >= 400) text = "Ouroboros didn't accept this.";
     else text = "Didn't work.";
-    return { text, tone: 'danger', details: rawErrorText(err) };
+    return { text, tone: 'danger', details: rawErrorText(err), ...(authored && said && text === said && { authored: true }) };
 }

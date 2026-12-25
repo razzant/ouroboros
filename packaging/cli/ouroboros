@@ -47,8 +47,11 @@ PYTHON_CACHE_ROOT="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/ouroboros/pycache.noi
 PYTHONPYCACHEPREFIX="$PYTHON_CACHE_ROOT"
 mkdir -p "$PYTHONPYCACHEPREFIX" 2>/dev/null || true
 
+# Not ``-m``: that puts the caller's folder first on sys.path, so an ``ouroboros`` package there would run instead of
+# the app's. ``-P`` would avoid it but needs Python 3.11, and older apps ship 3.10. ``-c`` adds the same folder as an
+# empty first entry, dropped here; the caller's folder stays the working directory and the arguments stay as given.
 PYTHONDONTWRITEBYTECODE=1 \
 PYTHONPYCACHEPREFIX="$PYTHONPYCACHEPREFIX" \
 PYTHONPATH="$BUNDLE_ROOT" \
 OUROBOROS_PACKAGED_BUNDLE_ROOT="$BUNDLE_ROOT" \
-exec "$PY" -m ouroboros.packaged_cli "$@"
+exec "$PY" -c 'import sys; sys.path[:1] == [""] and sys.path.pop(0); import runpy; runpy.run_module("ouroboros.packaged_cli", run_name="__main__", alter_sys=True)' "$@"

@@ -65,8 +65,10 @@ def test_exact_review_reader_keeps_physical_identity_and_restrictions(tmp_path):
         ctx.task_metadata = {'budget_drive_root': str(canonical), **actor}
         refused = tools.execute_result('get_task_result', args)
         assert refused.status != 'ok' and ref['sha256'] not in refused.text
+    from tests._source_store_helpers import corrupt_retained_source, read_retained_source_bytes
+
     ctx.task_metadata = {'budget_drive_root': str(canonical)}
-    path = artifacts.task_artifact_dir_path(canonical, 'author') / ref['path']
-    path.write_bytes(path.read_bytes().replace(b'answer A', b'answer B'))
+    raw_bytes = read_retained_source_bytes(canonical, 'author', ref)
+    corrupt_retained_source(canonical, 'author', ref, raw_bytes.replace(b'answer A', b'answer B'))
     corrupt = tools.execute_result('get_task_result', args)
     assert json.loads(corrupt.text)['review_source']['reason'] == 'source_identity_mismatch'

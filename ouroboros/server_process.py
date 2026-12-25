@@ -13,10 +13,11 @@ At server start ``raise_open_file_limit`` raises the open-file limit (platform r
 from __future__ import annotations
 # Imported with this generation's own code: Restore and vcs_pull_ff change the files on disk before it ends, and
 # the check before the next generation must be this body's (``remote_engines.check_next_generation``).
-from ouroboros import remote_deadline, remote_engines, remote_placement, remote_returns  # noqa: F401,E402
+from ouroboros import host_notice, remote_deadline, remote_engines, remote_placement, remote_returns  # noqa: F401,E402
 
 import functools
 import ipaddress
+import json
 import logging
 import os
 import pathlib
@@ -31,7 +32,8 @@ from typing import Any, Callable, Dict, List, Optional
 import uvicorn
 
 from ouroboros.launch_roots import data_dir as _configured_data_dir
-from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso
+from ouroboros.peer_link_store import update_owner_only_json
+from ouroboros.utils import read_json_dict, utc_now_iso
 
 
 DATA_DIR = _configured_data_dir()  # config's root; a direct entry has already settled and exported it (launch_roots)
@@ -105,13 +107,15 @@ def server_source_baseline() -> str:
         return _source_baseline or ""
 
 
-def restart_gate_line(repo_dir: Any, data_dir: Any) -> str:
-    """A restart notice's own line: the commits since this body started that Git recorded over a review FAIL or no
-    verdict, deployment unconfirmed (``review_overrides.landed_line``); "" when there is none."""
-    from ouroboros.review_overrides import landed_line
+def restart_notice(repo_dir: Any, data_dir: Any, code: str = "restarting", template: str = "Restarting.",
+                   **values: Any) -> tuple[str, dict]:
+    """The restart's phrase and optional review disclosure. Only ledger facts and agent words stay literal."""
+    from ouroboros.host_notice import phrase
+    from ouroboros.review_overrides import landed_line_words
 
-    line = landed_line(repo_dir, data_dir, base=server_source_baseline(), target="HEAD", running=False)
-    return f"\n{line}" if line else ""
+    gate, commits = landed_line_words(repo_dir, data_dir, base=server_source_baseline(), target="HEAD", running=False)
+    text, meta = phrase(code, template + ("\n" + gate if gate else ""), **values, **commits)
+    return f"♻️ {text}", meta
 
 
 def record_applied_restart_settings(values: dict, *, server_host_source: str | None = None) -> None:
@@ -243,9 +247,7 @@ def record_service_binding(drive_root: pathlib.Path, service: str, host: str, po
         current[service] = binding
         return current
 
-    path = _service_bindings_path(drive_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    update_json_locked(path, publish, strict_existing_dict=True)
+    update_owner_only_json(_service_bindings_path(drive_root), publish)  # its lock makes the folder
     return binding
 
 
@@ -257,7 +259,7 @@ def clear_service_binding(drive_root: pathlib.Path, service: str, binding: dict)
         current.pop(service, None)
         return current
 
-    update_json_locked(_service_bindings_path(drive_root), retire, strict_existing_dict=True)
+    update_owner_only_json(_service_bindings_path(drive_root), retire)
 
 
 def read_service_bindings(drive_root: pathlib.Path) -> dict:
@@ -286,6 +288,27 @@ def service_binding_is_live(binding: dict) -> bool:
         # binding or a PID-only match. Other service ports do not pay this probe.
         return _windows_service_creation_time(binding["pid"]) == fingerprint.get("creation_time")
     return os.name != "nt" and _fingerprint_matches(binding, require_measured=True)
+
+
+def read_verified_service_binding(drive_root: pathlib.Path, service: str = "main") -> dict:
+    """The recorded binding of ``service`` a client may connect to: read from the record's own regular file (never
+    through a link), on Windows only from a handle this account owns and no other account may open, and only while
+    its process is the recorded live one. Anything else is the CLI's unreachable server (``cli.ConnectionCLIError``)."""
+    from ouroboros import confined_files, platform_layer
+    from ouroboros.cli import ConnectionCLIError
+
+    path = _service_bindings_path(drive_root)
+    try:
+        handle, _ = confined_files.open_regular_file(path.parent, path.name)
+        with handle:
+            if platform_layer.IS_WINDOWS:
+                platform_layer.windows_tcp_owner.verify_windows_private_handle(handle.fileno())
+            binding = json.loads(handle.read()).get(service)
+        if not service_binding_is_live(binding):
+            raise ValueError(f"no live {service} process is recorded")
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise ConnectionCLIError(f"the recorded {service} server binding cannot be used: {exc}") from exc
+    return binding
 
 
 def _port_file_value(drive_root: pathlib.Path) -> int | None:
@@ -436,7 +459,7 @@ def server_stop_cause(restart_requested: bool | None = None) -> str:
     return "restart_requested" if restart else _stop_source
 
 
-def _consume_launcher_pipe(private: Any, on_panic_start: Callable[[str], Any]) -> str:
+def _consume_launcher_pipe(private: Any, on_panic_start: Callable[[str], Any], on_hosting: Any = None) -> str:
     """Read lines from the private launcher control pipe until ``quit\\n``, EOF or pipe failure."""
     source = "launcher_gone"
     with private:
@@ -453,6 +476,8 @@ def _consume_launcher_pipe(private: Any, on_panic_start: Callable[[str], Any]) -
                     parts = line.decode("ascii", "ignore").split()
                     if len(parts) == 2:
                         on_panic_start(parts[1])
+                if line.startswith(b"hosting_approve ") and on_hosting is not None:
+                    on_hosting(*line.decode("ascii", "ignore").split()[1:])
         except (OSError, ValueError):
             log.warning("Launcher stop pipe failed; treating it as the launcher's end", exc_info=True)
     return source
@@ -528,9 +553,10 @@ class _SignalStopServer(uvicorn.Server):
             raise
 
         def receive() -> None:
+            from ouroboros.win_hosting_consent import receive_pipe_approval
             from supervisor.panic_choice import receive_launcher_start
 
-            source = _consume_launcher_pipe(private, receive_launcher_start)
+            source = _consume_launcher_pipe(private, receive_launcher_start, receive_pipe_approval)
             self.request_shutdown(source)
             _arm_stop_backstop(source)
 
@@ -632,7 +658,11 @@ def end_generation_on_fault(cause: str, *, exitcode: Any = None, error: Optional
     try:
         st = load_state()
         if st.get("owner_chat_id"):
-            send_with_budget(int(st["owner_chat_id"]), fault_row_text(cause), role="system", system_type="supervisor_failure")
+            # The stored line keeps its mark; the notice's template is the same phrase without it.
+            text = fault_row_text(cause)
+            _, said = host_notice.phrase("supervisor_generation_fault", text.removeprefix("🛑 "))
+            send_with_budget(int(st["owner_chat_id"]), text, role="system", system_type="supervisor_failure",
+                             progress_meta=said)
     except Exception:
         log.debug("Failed to notify the owner about the generation's end", exc_info=True)
     latch_fault_stop(cause)
@@ -733,21 +763,27 @@ def _fault_cause_words(cause: str) -> str:
 
 def previous_fault_sentence(held: int) -> str:
     """The startup notice's clause after a fault exit: the cause and the held count, in owner words."""
+    return " ".join(part["template"].format(**part.get("values", {})) for part in previous_fault_parts(held))
+
+
+def previous_fault_parts(held: int) -> list[dict]:
     previous = previous_fault_entry()
     if not previous:
-        return ""
-    kept = (" No task holds saved work." if held <= 0 else " 1 task keeps its saved work." if held == 1
-            else f" {held} tasks keep their saved work.")
-    return f"The server restarted itself after {_fault_cause_words(str(previous['cause']))}.{kept}"
+        return []
+    kept = ("No task holds saved work." if held <= 0 else "{n} task keeps its saved work." if held == 1
+            else "{n} tasks keep their saved work.")
+    return [{"template": "The server restarted itself after " + _fault_cause_words(str(previous["cause"])) + "."},
+            {"template": kept, "values": {"n": held} if held > 0 else {}}]
 
 
-def restored_queue_sentence(restored: int, pending: Any, drive_root: Any) -> str:
+def restored_queue_parts(restored: int, pending: Any, drive_root: Any) -> list[dict]:
     """The startup notice's restored-queue clause: the count taken at restore, then what the queue's rows need now
-    (``work_stop.restored_rows_text``: empty when a row cannot be read, and not bound to sum to that count)."""
-    from ouroboros.work_stop import restored_rows_text
+    (``work_stop.restored_rows_parts``: empty when a row cannot be read, and not bound to sum to that count)."""
+    from ouroboros.work_stop import restored_rows_parts
     from supervisor.queue import BUDGET_ROOT_FENCES as fences
 
-    return f"Restored pending queue: {restored} tasks. {restored_rows_text(drive_root, pending, fences)}".rstrip()
+    return [{"template": "Restored pending queue: {n} tasks.", "values": {"n": restored}},
+            *restored_rows_parts(drive_root, pending, fences)] if restored > 0 else []
 
 
 def held_saved_work_ids(pending: Any, since: str) -> List[str]:
@@ -861,8 +897,10 @@ def core_loss_recovery_turn(root: Any, chat_id: int, pending: Any, *, admit: Cal
     task_id = str(((meta or {}).get("task") or {}).get("id") or "") if isinstance(meta, dict) else ""
     if not task_id:
         try:
-            send_with_budget(int(chat_id), recovery_refused_row(held),
-                             role="system", system_type="startup_notice")
+            text = recovery_refused_row(held)
+            _, said = host_notice.phrase("recovery_turn_refused", text.removeprefix("♻️ "))
+            send_with_budget(int(chat_id), text,
+                             role="system", system_type="startup_notice", progress_meta=said)
         except Exception:
             log.warning("The refused recovery turn's row could not be posted in Main", exc_info=True)
         append_jsonl(journal, {"ts": utc_now_iso(), "type": "auto_resume_skipped", "trigger": RECOVERY_TRIGGER,

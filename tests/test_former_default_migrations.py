@@ -137,6 +137,7 @@ _DIRECT_PROVIDER_CREDENTIALS = {
     "minimax": {"MINIMAX_API_KEY": "minimax-key"},
     "deepseek": {"DEEPSEEK_API_KEY": "deepseek-key"},
     "zai": {"ZAI_API_KEY": "zai-key"},
+    "aimlapi": {"AIMLAPI_API_KEY": "aimlapi-key"},
 }
 _LOCAL_ONLY = {"LOCAL_MODEL_SOURCE": "repo/model.gguf", "USE_LOCAL_MAIN": True}
 # Our shipped Main/Code/Light default from v5.31.0-rc.1 to v5.32.0-rc.1 (Code is Heavy now).

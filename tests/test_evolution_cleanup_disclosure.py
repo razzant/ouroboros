@@ -16,6 +16,7 @@ import shlex
 import shutil
 import subprocess
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -61,7 +62,8 @@ def cycle(tmp_path, monkeypatch):
     repo, data = tmp_path / "repo  with  spaces", tmp_path / "data"
     repo.mkdir()
     git(repo, "init", "-q", "-b", "ouroboros")
-    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    # Keep the base blob at LF even before a test enables Git text normalization.
+    (repo / "tracked.txt").write_bytes(b"base\n")
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "base")
     base = git(repo, "rev-parse", "HEAD")
@@ -296,6 +298,47 @@ def test_no_op_cycle_row_names_the_exact_stash_and_branch_through_reload(cycle):
     assert git(cycle.repo, "show", f"{recorded['cleanup_preserved_ref']}:wip.txt") == "unreviewed"
 
 
+@pytest.mark.parametrize("keep_rule", [False, True], ids=["sole_rule_removed", "rule_kept"])
+def test_cleanup_checks_stash_advice_on_the_checkout_it_leaves(cycle, keep_rule):
+    from supervisor import evolution_lifecycle
+
+    root_rule = cycle.repo / ".gitignore"
+    root_rule.write_bytes(b"d/private.txt\n")
+    git(cycle.repo, "add", ".gitignore")
+    git(cycle.repo, "commit", "-qm", "starting commit hides the draft")
+    base = git(cycle.repo, "rev-parse", "HEAD")
+    assert evolution_lifecycle.update_evolution_transaction(TASK, base_head=base)
+    folder = cycle.repo / "d"
+    folder.mkdir()
+    (folder / ".gitignore").write_bytes(b"private.txt\n")
+    git(cycle.repo, "add", "d/.gitignore")
+    git(cycle.repo, "commit", "-qm", "cycle commit adds redundant protection")
+    draft = folder / "private.txt"
+    secret = b"local draft\x00\r\n"
+    draft.write_bytes(secret)
+    root_rule.write_bytes(b"# edited during cycle\n" + (b"d/private.txt\n" if keep_rule else b""))
+    dirty(cycle)
+
+    recorded = cycle.end(transaction={**cycle.tx, "base_head": base})["transaction"]
+    cycle.deliver()
+
+    [oid] = recorded["cleanup_stash_oids"]
+    [row] = rows(cycle)
+    text = row["text"]
+    assert recorded["cleanup_status"] == "reset_to_base" and git(cycle.repo, "rev-parse", "HEAD") == base
+    assert oid in text and not (folder / ".gitignore").exists()
+    assert draft.read_bytes() == secret and git(cycle.repo, "check-ignore", "--", "d/private.txt") == "d/private.txt"
+    raw = Path(recorded["cleanup_rescue_path"]) / "untracked"
+    assert str(raw) in text and (raw / "untracked.txt").is_file() and not (raw / "d" / "private.txt").exists()
+    if keep_rule:
+        run_printed(printed_restore_command(text), check=True)
+        assert (cycle.repo / "untracked.txt").read_bytes() == (raw / "untracked.txt").read_bytes()
+        assert draft.read_bytes() == secret and git(cycle.repo, "check-ignore", "--", "d/private.txt") == "d/private.txt"
+    else:
+        assert "d/private.txt" in text and "recover needed files outside this checkout" in text
+        assert "stash apply" not in text and "restore --source=" not in text
+
+
 @pytest.mark.parametrize("mirror", ["off", "on"])
 def test_telegram_gets_the_row_whatever_its_progress_toggle_says(cycle, monkeypatch, tmp_path, mirror):
     """The real outbound event reaches the real plugin: this row is typed as retained work, never progress."""
@@ -321,15 +364,128 @@ def test_telegram_gets_the_row_whatever_its_progress_toggle_says(cycle, monkeypa
 
 
 def test_dirty_checkout_at_base_says_only_the_stash_happened(cycle):
-    dirty(cycle)
+    (cycle.repo / "tracked.txt").write_bytes(b"tracked-only edit\n")
 
     recorded = cycle.end()["transaction"]
     cycle.deliver()
 
     assert recorded["cleanup_status"] == "stashed_dirty" and not recorded.get("cleanup_preserved_ref")
+    assert not recorded.get("cleanup_rescue_path")
+    assert git(cycle.repo, "show", f"{recorded['cleanup_stash_oids'][0]}:tracked.txt") == "tracked-only edit"
     [row] = rows(cycle)
     assert git(cycle.repo, "rev-parse", "refs/stash") in row["text"] and "branch" not in row["text"].lower()
     assert "reset" not in row["text"].lower().splitlines()[0]
+
+
+def test_cleanup_leaves_an_untracked_rule_and_its_ignored_file_at_base(cycle):
+    git(cycle.repo, "config", "status.showUntrackedFiles", "no")
+    folder = cycle.repo / "d"
+    folder.mkdir()
+    rule, private = folder / ".gitignore", folder / "private.txt"
+    rule.write_bytes(b"private.txt\n")
+    private.write_bytes(b"local draft\x00\r\n")
+    assert git(cycle.repo, "check-ignore", "--", "d/private.txt") == "d/private.txt"
+    assert git(cycle.repo, "status", "--porcelain") == ""
+    assert git(cycle.repo, "status", "--porcelain", "--untracked-files=all") == "?? d/.gitignore"
+
+    recorded = cycle.end()["transaction"]
+    cycle.deliver()
+
+    assert recorded["cleanup_status"] == "skipped_ignored_files"
+    assert "Git stash was not attempted" in recorded["recovery_hint"] and "d/private.txt" in recorded["cleanup_error"]
+    assert rule.read_bytes() == b"private.txt\n" and private.read_bytes() == b"local draft\x00\r\n"
+    assert git(cycle.repo, "rev-parse", "HEAD") == cycle.base
+    assert not stash_oids(cycle) and not recorded.get("cleanup_rescue_path") and rows(cycle) == []
+
+
+@pytest.mark.parametrize(("name", "tracked_edit"), [
+    pytest.param("draft.txt", False, id="untracked_only"),
+    pytest.param("draft.txt", True, id="also_tracked_edit"),
+    pytest.param("\u3000", False, id="unicode_whitespace_only"),
+])
+def test_cleanup_archives_raw_bytes_before_git_normalizes_the_untracked_stash(cycle, name, tracked_edit):
+    info = cycle.repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_bytes(b"* text eol=lf\n")
+    git(cycle.repo, "config", "core.autocrlf", "false")
+    git(cycle.repo, "config", "core.quotePath", "false")
+    git(cycle.repo, "config", "status.showUntrackedFiles", "no")
+    draft = cycle.repo / name
+    draft.write_bytes(b"line one\r\nline two\r\n")
+    if tracked_edit:
+        (cycle.repo / "tracked.txt").write_bytes(b"safe to stash\n")
+    # Git's ordinary status omits the draft even while a tracked edit is shown.
+    assert git(cycle.repo, "status", "--porcelain") == ("M tracked.txt" if tracked_edit else "")
+
+    recorded = cycle.end()["transaction"]
+
+    assert recorded["cleanup_status"] == "stashed_dirty" and not draft.exists()
+    [oid] = recorded["cleanup_stash_oids"]
+    raw = Path(recorded["cleanup_rescue_path"]) / "untracked" / draft.name
+    assert raw.read_bytes() == b"line one\r\nline two\r\n"
+    stored = subprocess.run([*GIT, "show", f"{oid}^3:{name}"], cwd=cycle.repo, check=True, capture_output=True)
+    assert stored.stdout == b"line one\nline two\n"
+
+    from ouroboros.task_results import load_task_result
+
+    cycle.deliver()
+    [row] = rows(cycle)
+    fact = load_task_result(cycle.data, TASK)["outcome_axes"]["execution"]["evolution_cleanup"]
+    assert (str(raw.parent) in row["text"], fact.get("rescue_path")) == (
+        True, recorded["cleanup_rescue_path"],
+    )
+    assert "normalize" in row["text"] and "original bytes" in row["text"]
+
+
+def test_cleanup_does_not_stash_when_the_raw_copy_is_incomplete(cycle, monkeypatch):
+    from supervisor import git_ops_rescue
+
+    draft = cycle.repo / "draft.txt"
+    draft.write_bytes(b"line one\r\n")
+    monkeypatch.setattr(git_ops_rescue, "_verify_rescue_batch", lambda *_a: "source changed during copy")
+
+    recorded = cycle.end()["transaction"]
+    cycle.deliver()
+
+    assert recorded["cleanup_status"] == "skipped_rescue_incomplete"
+    assert "source changed during copy" in recorded["recovery_hint"]
+    assert draft.read_bytes() == b"line one\r\n" and not stash_oids(cycle) and rows(cycle) == []
+
+
+@pytest.mark.parametrize("stash", [False, True])
+def test_cleanup_checks_the_real_old_base_before_resetting_over_ignored_work(cycle, stash):
+    from supervisor import evolution_lifecycle
+
+    draft = cycle.repo / "draft.txt"
+    draft.write_bytes(b"old tracked content\n")
+    git(cycle.repo, "add", "draft.txt")
+    git(cycle.repo, "commit", "-qm", "starting commit tracks the path")
+    base = git(cycle.repo, "rev-parse", "HEAD")
+    assert evolution_lifecycle.update_evolution_transaction(TASK, base_head=base)
+    git(cycle.repo, "rm", "-q", "draft.txt")
+    (cycle.repo / ".gitignore").write_bytes(b"draft.txt\n")
+    git(cycle.repo, "add", ".gitignore")
+    git(cycle.repo, "commit", "-qm", "later commit excludes the path")
+    head = git(cycle.repo, "rev-parse", "HEAD")
+    draft.write_bytes(b"local draft\x00\r\n")
+    assert git(cycle.repo, "check-ignore", "--", draft.name) == draft.name
+    if stash:
+        (cycle.repo / "tracked.txt").write_bytes(b"safe to stash\n")
+
+    recorded = cycle.end(transaction={**cycle.tx, "base_head": base})["transaction"]
+    cycle.deliver()
+
+    assert recorded["cleanup_status"] == "skipped_ignored_files"
+    assert "Reset to the cycle's starting commit was not attempted" in recorded["recovery_hint"]
+    assert draft.name in recorded["cleanup_error"] and not recorded.get("cleanup_preserved_ref")
+    assert git(cycle.repo, "rev-parse", "HEAD") == head and draft.read_bytes() == b"local draft\x00\r\n"
+    assert bool(stash_oids(cycle)) is stash
+    if stash:
+        [row] = rows(cycle)
+        assert "moved local changes to a Git stash" in row["text"].splitlines()[0]
+        assert "reset the checkout" not in row["text"].splitlines()[0]
+    else:
+        assert rows(cycle) == []
 
 
 def test_abandoned_cycle_keeps_its_report_and_its_row_is_separate(cycle, monkeypatch):
@@ -835,6 +991,10 @@ def test_lost_evidence_write_replays_without_a_second_stash_or_row(cycle, monkey
     status = "reset_to_base" if commits else "stashed_dirty"
     assert cycle.campaign()["history"][-1]["transaction"]["cleanup_status"] == status
     assert len(stash_oids(cycle)) == 1 and len(rows(cycle)) == 1
+    from ouroboros.task_results import load_task_result
+
+    fact = load_task_result(cycle.data, TASK)["outcome_axes"]["execution"]["evolution_cleanup"]
+    assert fact["rescue_path"] == first["cleanup_rescue_path"]
     if commits:  # the same one branch, found again from Git alone: the lost write left no record of it
         kept = first["cleanup_preserved_ref"]
         assert replay["transaction"]["cleanup_preserved_ref"] == kept
@@ -843,17 +1003,21 @@ def test_lost_evidence_write_replays_without_a_second_stash_or_row(cycle, monkey
         assert f"- Branch: `{kept}` at `{leftover}`" in rows(cycle)[0]["text"]
 
 
-def test_duplicate_terminal_after_delivery_adds_no_second_row(cycle):
+def test_duplicate_terminal_after_delivery_adds_no_second_row(cycle, monkeypatch):
     dirty(cycle)
     first = cycle.end()["transaction"]
     cycle.deliver()
     before = len(cycle.frames)
+    [row] = rows(cycle)
+    assert "stash apply" in row["text"]
+    monkeypatch.setattr("supervisor.evolution_cleanup._check_stash_recovery",
+                        lambda *_a: pytest.fail("replayed disclosure rechecked the checkout"))
 
     replay = cycle.end()
     assert cycle.deliver() == []
 
     assert replay["replay"] is True and replay["transaction"]["cleanup_stash_oids"] == first["cleanup_stash_oids"]
-    assert len(cycle.frames) == before and len(rows(cycle)) == 1
+    assert len(cycle.frames) == before and rows(cycle) == [row]
 
 
 def test_a_lost_live_send_is_owed_and_replayed(cycle, monkeypatch):

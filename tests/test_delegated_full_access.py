@@ -5,7 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ouroboros import delegate_custody as custody, subagents
+from ouroboros import delegate_custody as custody, delegate_start_instructions, subagents
 from ouroboros.delegate_registration_policy import persistent_registration, record_persistent
 from ouroboros.tools import delegate
 from ouroboros.delegate_shared import delegate_payload
@@ -14,6 +14,7 @@ from tests._delegated_transport_shared import (
     _delegating_ctx, _gateway,
     _owned_gateway_uses_each_test_transport,  # noqa: F401
 )
+from tests._private_scratch import use_synthetic_temp_parent
 
 
 
@@ -42,6 +43,7 @@ def full_run(tmp_path, monkeypatch):
     from ouroboros import claudexor_daemon
     from ouroboros.gateways import claudexor_run_events
 
+    use_synthetic_temp_parent(tmp_path, monkeypatch)
     monkeypatch.setattr(claudexor_run_events, '_SUPPORT', {})
     monkeypatch.setenv('OUROBOROS_SUBAGENT_HARNESS', 'some-route=selected-model:max')
     monkeypatch.setenv('OUROBOROS_DATA_DIR', str(tmp_path / 'data'))
@@ -113,11 +115,13 @@ def full_run(tmp_path, monkeypatch):
     return ctx, target, facts
 
 
-def test_full_start_http_contract_and_real_snapshot_capture(full_run):
-    from ouroboros import claudexor_daemon
+def test_full_start_http_contract_and_real_snapshot_capture(full_run, tmp_path):
+    from ouroboros import claudexor_daemon, session_scratch, test_environment
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
+    from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME
 
     ctx, target, facts = full_run
+    assert test_environment.session_scratch_parent() == tmp_path / "temp"  # stop before an unisolated allocation
     result = delegate_payload(delegate._delegate_start(ctx, 'Implement the fixture.'))
     assert result['status'] == 'started', result
     request, key = facts['requests'][0]
@@ -138,6 +142,10 @@ def test_full_start_http_contract_and_real_snapshot_capture(full_run):
     assert request['instructions'].count('this line governs native process access') == 1
     assert 'OS-enforced boundary' not in result['note']
     assert facts['trust_posts'] == [{'repoRoot': target, 'allowFullAccess': True}]
+    owner = Path(ctx.drive_root) / "task_drives" / ctx.task_id / SESSION_SCRATCH_DIRNAME / key
+    scratch = session_scratch.recorded_scratch(owner / "scratch.json")
+    assert scratch.parent == (tmp_path / "temp").resolve() and (scratch / "w").is_dir()
+    assert str(scratch / "w") in request["instructions"] and 'auxiliaryWritableRoots' not in request['execution']
     snapshot = Path(result['execution_root'])
     assert snapshot != Path(target) and (snapshot / 'README.md').read_text(encoding='utf-8') == 'seed\n'
     (snapshot / 'native-result.py').write_text('result = 42\n', encoding='utf-8')
@@ -328,8 +336,8 @@ def test_retry_preserves_recorded_binding_evidence(full_run, monkeypatch, histor
     facts["lost_start"] = True
     with monkeypatch.context() as prior:
         if historical:
-            prior.setattr(delegate, "execution_binding_fingerprint", lambda *args: "")
-            prior.setattr(delegate, "execution_binding_text", lambda *args, **kwargs: "")
+            prior.setattr(delegate_start_instructions, "execution_binding_fingerprint", lambda *args: "")
+            prior.setattr(delegate_start_instructions, "execution_binding_text", lambda *args, **kwargs: "")
         initial = delegate_payload(delegate._delegate_start(ctx, "Exact original assignment."))
     invocation = initial["pending_invocation_id"]
     drive = custody.custody_root(ctx)

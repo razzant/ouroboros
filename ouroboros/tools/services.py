@@ -50,6 +50,7 @@ from ouroboros.tool_access import (
     canonical_data_root,
     shell_cwd_block_message,
 )
+from ouroboros.tool_access_roots import refuse_unusable_launch_folder
 from ouroboros.launch_custody import (
     _ordinary,
     local_service_log_stamp as _log_stamp,
@@ -65,7 +66,7 @@ from ouroboros.tools.kept_service_outputs import (
     retire_kept_declarations,
 )
 from ouroboros.workspace_executor import executor_ref_from_ctx
-from ouroboros.workspace_executor import overlay_env, resolve_process_env, service_env, validate_process_env
+from ouroboros.workspace_executor import overlay_env, resolve_process_env, service_env
 from ouroboros.workspace_executor import kill_all_services as executor_kill_all_services
 from ouroboros.workspace_executor import _read_local_service_marker
 from ouroboros.workspace_executor import service_execution_facts as executor_service_execution_facts
@@ -415,8 +416,8 @@ def _preserve_service_log(owner, path, stamp, *, event_type) -> tuple[pathlib.Pa
     if not append_jsonl(owner / "logs" / "events.jsonl", {
         "ts": utc_now_iso(), "type": event_type, "task_id": path.parent.name,
         "name": name, "launch_id": launch_id, "private_log": measured,
-    }):
-        raise OSError("service log transfer receipt was not recorded")
+    }, ensure_record_boundary=True, require_lock=True, record_integrity=True):
+        raise OSError("service log transfer receipt could not be confirmed")
     return copy, copied
 
 
@@ -604,17 +605,12 @@ def _start_service(
     if refusal := start_service_command_refusal(cmd):
         return _publish_tool_result(ctx, refusal)
     proposed_env = dict(env or {})
-    try:
-        refs = validate_process_env(env_from_settings)
-        if refs:
-            from ouroboros.tools.process_facts import settings_environment_allowed
+    from ouroboros.tools.process_facts import settings_reference_refusal
 
-            if not settings_environment_allowed(ctx):
-                return _publish_tool_result(ctx, ToolResult(
-                    status="blocked", code="ACCESS_BLOCKED",
-                    text="⚠️ SERVICE_ENV_REFERENCE_BLOCKED: this task cannot select settings-backed service environment. A root task can start the service; existing literal environment and configured MCP access remain available.",
-                    meta={"operation_outcome": "completed_no_effect"},
-                ))
+    if (refusal := settings_reference_refusal(ctx, "start_service", {"env_from_settings": env_from_settings})) is not None:
+        return _publish_tool_result(ctx, refusal)
+    refs = dict(env_from_settings or {})
+    try:
         env, secret_values = resolve_process_env(env, refs, settings=selection_settings(settings_reader=load_settings) if refs else None)
     except ValueError as exc:
         return _refused_before_start(ctx, f"⚠️ TOOL_ARG_ERROR (start_service): {exc}")
@@ -663,6 +659,11 @@ def _start_service(
     declared_outputs = [str(item) for item in (outputs or []) if str(item or "").strip()]
     from ouroboros.tools.shell_outputs import _declared_output_baseline, _declared_output_refusal, _prepare_declared_output_context
 
+    if declared_outputs:  # Output preflight may inspect the selected cwd before the executor sees it.
+        try:
+            refuse_unusable_launch_folder(ctx, workdir)
+        except (OSError, ValueError) as exc:
+            return _refused_before_start(ctx, shell_cwd_block_message(ctx, cwd, operation="service", error=exc))
     # A known refusal stops the start; only a baseline that could not be taken lets it proceed, disclosed.
     output_context, output_error = _prepare_declared_output_context(ctx, declared_outputs, workdir)
     if output_error is not None:
@@ -697,11 +698,11 @@ def _start_service(
             cause = ("processes of its previous start are not confirmed ended, so nothing new starts beside them; "
                      "stop_service retries their stop" if owed
                      else "another call still holds this name (a stop finishing its log and outputs, or a newer start)")
-            # Only that no new process started is claimed: the retire above may already have signalled processes,
-            # so no operation_outcome says the call changed nothing.
+            # No new start proves nothing about signals the retire already sent.
+            outcome = "unknown" if owed else "completed" if retired.outcome == STOP_CONFIRMED else "completed_no_effect"
             detail = json.dumps(retired.payload, ensure_ascii=False, indent=2) if retired.payload is not None else ""
             return _publish_tool_result(ctx, ToolResult(
-                status="blocked", code="LEGACY_BLOCKED", meta={"process_not_started": True},
+                status="blocked", code="LEGACY_BLOCKED", meta={"process_not_started": True, "operation_outcome": outcome},
                 text=f"⚠️ SERVICE_ALREADY_RUNNING: {service_name}: {cause}.\n\n{detail}"))
     from ouroboros import body_candidate
 

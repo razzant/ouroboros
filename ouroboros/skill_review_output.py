@@ -112,6 +112,7 @@ def render_skill_review_block(
     outcome: Any,
     *,
     attempt_idx: int = 1,
+    detached: bool = False,
 ) -> str:
     """Render skill-review markdown for the foreground agent."""
     def _field(name: str, *, alt_dict_key: str = "") -> Any:
@@ -154,6 +155,13 @@ def render_skill_review_block(
     record_id = str(_field("record_id") or "")
     if record_id:
         lines.append(f"Review record: {record_id}" + (" (reused, $0)" if _field("reused") else ""))
+    if ("total_usd" in outcome if isinstance(outcome, dict) else hasattr(outcome, "total_usd")):
+        from ouroboros.cost_projection import usd_text
+
+        tokens, usd = _field("total_tokens"), _field("total_usd")
+        token_text = "token count unknown" if tokens is None else f"{tokens:,} tokens"
+        cost_text = "cost unknown" if usd is None else usd_text(usd)
+        lines.append(f"Review usage: {token_text}, {cost_text}")
     if review_profile:
         lines.append(f"Review profile: {review_profile}")
     if auto_granted_keys or auto_granted_permissions:
@@ -179,7 +187,12 @@ def render_skill_review_block(
             lines.append(
                 f"Advisory pre-review contract warning: {advisory_result.get('contract_warning')}"
             )
-    if error:
+    from ouroboros.helper_receipt import service_gap_fact, service_gaps
+
+    for actor in raw_actor_records:  # a seat's failed host preparation, by its bare code: beside its verdict, never one
+        if said := service_gaps(service_gap_fact(actor).get("service_gap")):  # a saved odd value says nothing
+            lines.append(f"Reviewer seat {actor.get('slot_id') or '?'}: {said[0]}")
+    if error and not _field("pending"):
         lines.append(f"Error: {error}")
     lines.append("")
 
@@ -216,8 +229,12 @@ def render_skill_review_block(
                     label = f"[{verdict or '?'}]"
                 lines.append(f"- {label} {item}: {reason}")
             lines.append("")
-    else:
-        lines.append("(no parsed findings — see Error above or check review.json)")
+    elif not _field("pending"):
+        if detached:
+            address = f"review record {record_id}" if record_id else "the error above"
+            lines.append(f"(no parsed findings — see {address})")
+        else:
+            lines.append("(no parsed findings — see Error above or check review.json)")
         lines.append("")
 
     degraded_records = [

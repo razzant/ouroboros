@@ -115,19 +115,26 @@ def residual_tool_errors_phrase(execution: Any) -> str:
 # Why a check did not pass, in the words of the card's "Check did not pass" row (verification_presentation.js).
 _MISSED_MATCH = {"substring": "expected text not found", "exact": "output did not match exactly",
                  "exact_line": "no output line matched exactly", "json_equals": "JSON output not equal"}
+_COMPARISON_CAUSES = {"timeout": "file comparison timed out", "not_started": "file comparison did not start",
+                      "unconfirmed": "file comparison outcome not confirmed"}
 
 
 def check_cause(fact: Dict[str, Any]) -> str:
     code, mode, matched = _int(fact.get("exit_code")), str(fact.get("expected_match") or ""), fact.get("matched")
     if fact.get("kind") == "artifact_observation":  # the host looked for the named files and ran no command
         return "a named file was not found" if fact.get("paths_named") else "no files were named"
+    if fact.get("timed_out") is True:  # The wait expired and no comparison ran.
+        return "timed out"
     if fact.get("signal"):
         return f"killed by {fact['signal']}"
-    if code is None:  # a timeout and a stopped check record none; the receipt does not say which
-        return "no exit code"
+    if code is None:  # Stop now and legacy timeout receipts have no exit code.
+        return "check completion not confirmed" if fact.get("check_unconfirmed") is True else "no exit code"
     if code != 0:
         return f"exit code {code}"
     if mode == "bytes_equal":  # the process exited 0: its comparison is what did not pass
+        cause = fact.get("comparison_cause")
+        if matched is None and isinstance(cause, str) and cause in _COMPARISON_CAUSES:
+            return "exit code 0; " + _COMPARISON_CAUSES[cause]
         return "exit code 0; " + ("files not byte-equal" if matched is False else "comparison not confirmed")
     return "exit code 0; " + (_MISSED_MATCH.get(mode, _MISSED_MATCH["substring"]) if matched is False
                               else "criterion not confirmed")

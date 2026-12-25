@@ -46,6 +46,11 @@ class Form:
 
 #: The sentences that name a size refusal, newest servers first. Order matters only where two forms overlap.
 FORMS: Tuple[Form, ...] = (
+    # Kimi Code error-reference.html (2026-12-10, docs only; recheck actual wire on first live refusal).
+    Form("kimi/token-limit", rf"^(?:Invalid request: )?Your request exceeded model token limit: {_N}\b(?: \(requested: {_N}\))?\.?$",
+         ("window", "requested"), "total"),
+    Form("kimi/body-limit", rf"^total message size {_N} exceeds limit (2097152)\.?$",
+         ("requested", "window"), "total", units="bytes"),
     # llama.cpp b12421 / v1.0.0, server-context.cpp:4016 (stand body d-over-context) and :4005 (the !can_split branch).
     Form("llama.cpp/request-exceeds", rf"request \({_N} tokens\) exceeds (?:the )?available context size \({_N} tokens\)",
          ("requested", "window"), "total"),
@@ -86,6 +91,10 @@ FORMS: Tuple[Form, ...] = (
     Form("zai/prompt-too-long", r"^prompt too long\.?$", (), "unknown"),
 )
 _COMPILED = tuple((form, re.compile(form.pattern, re.I)) for form in FORMS)
+
+
+def kimi_size_wording(text: str) -> bool:
+    return any(form.id.startswith("kimi/") and pattern.fullmatch(text.strip()) for form, pattern in _COMPILED)
 
 #: Z.ai's documented 1261 prompt-length refusal (#3858): code "1261" beside "Prompt too long" (or a continuation
 #: stating a context limit) on one current, non-inline object.
@@ -265,7 +274,7 @@ def form_numbers(text: str) -> Optional[SizeRefusal]:
         match = pattern.search(text)
         if match is None:
             continue
-        numbers = {name: int(value.replace(",", "")) for name, value in zip(form.groups, match.groups())}
+        numbers = {name: int(value.replace(",", "")) for name, value in zip(form.groups, match.groups()) if value is not None}
         if (form.meaning == "input_plus_reply" and form.id != "vllm/max-tokens-beside-input"
                 and numbers.get("reply", 0) >= numbers.get("window", 0) > 0):
             return None  # output-only forms; vLLM explicitly states the input + reply equation
@@ -537,7 +546,8 @@ def given_counts(fact: SizeRefusal) -> Dict[str, Any]:
     with ``input_given`` -- ``stated``, ``at_least`` (a lower bound), ``parts`` (the sum of its stated shares, quoted in
     ``input_parts``) or ``total_less_reply`` (the host's arithmetic on a stated total and reply, only where it states
     no input) --, a ``total`` (``total_about`` where it said "about"), the ``reply`` and the ``window``; a bound in no
-    stated unit is ``bound``. A count the answer did not give is absent: no ``input`` means none was established."""
+    stated unit is ``bound``, and a byte bound states its ``units`` beside the refused ``request``'s size. A count the
+    answer did not give is absent: no ``input`` means none was established."""
     from ouroboros.capability_evidence import (
         _CTX_INPUT_PART,
         _CTX_INPUT_PATTERNS,
@@ -545,6 +555,8 @@ def given_counts(fact: SizeRefusal) -> Dict[str, Any]:
         _CTX_TOTAL_PATTERN,
     )
 
+    if fact.units == "bytes":  # a byte form states both numbers (``Form.units``); neither is a token count
+        return {"units": "bytes", "request": fact.requested, "bound": fact.window}
     if fact.units != "tokens":
         return {"bound": fact.window} if fact.window else {}
     text = " ".join(str(fact.upstream or "").split())
@@ -557,7 +569,7 @@ def given_counts(fact: SizeRefusal) -> Dict[str, Any]:
     form, match = next(((candidate, found) for candidate, pattern in _COMPILED
                         if fact.source == f"text:{candidate.id}" and (found := pattern.search(text))), (None, None))
     if form is not None:
-        numbers = {name: int(value.replace(",", "")) for name, value in zip(form.groups, match.groups())}
+        numbers = {name: int(value.replace(",", "")) for name, value in zip(form.groups, match.groups()) if value is not None}
         given.update({key: numbers[key] for key in ("reply", "window") if key in numbers})
         if "requested" in numbers:
             given.update(input=numbers["requested"],
@@ -784,7 +796,9 @@ def counts_text(row: Dict[str, Any]) -> str:
     if "total" in given:
         words.append(f"total {'about ' if given.get('total_about') else ''}{given['total']:,}")
     words += [f"{key} {given[key]:,}" for key in ("reply", "window") if key in given]
-    words += [f"a bound of {given['bound']:,} in no stated unit"] if "bound" in given else []
+    unit = given.get("units") or "in no stated unit"
+    words += [f"request {given['request']:,} {unit}"] if "request" in given else []
+    words += [f"a bound of {given['bound']:,} {unit}"] if "bound" in given else []
     notes = f" ({', '.join(row['notes'])})" if row.get("notes") else ""
     attempt = row.get("physical_attempt_id")
     return (f"Refused send {attempt if attempt else '(attempt not observed)'}: {mine}; "
@@ -795,6 +809,59 @@ def counts_text(row: Dict[str, Any]) -> str:
 UNREPAIRABLE_FIELD_CODES = frozenset({"unsupported_parameter", "unsupported_value", "invalid_parameter", "invalid_value"})
 _STATUSLESS_FORMAT_CODE = "invalid_request_error"
 _OUTPUT_FIELDS = ("max_completion_tokens", "max_tokens", "max_output_tokens")
+
+_OUTPUT_FIELD = rf"(?P<field>{'|'.join(_OUTPUT_FIELDS)})"
+_OUTPUT_UPPER_FORMS = tuple(re.compile(form, re.I) for form in (
+    # 2026-12-15: synthetic controls in tests/test_context_budget_ssot.py cover all three forms (range,
+    # echoed request, explicit output maximum); its GMICloud fixture provides the second form's earlier wording.
+    # ctl-max-tokens-cap.body.json names a model in the third form; no free-text suffix is evidence.
+    rf"Invalid {_OUTPUT_FIELD} value, the valid range of (?P=field) is \[1,\s*(?P<upper>\d{{1,10}})\]\.?",
+    rf"{_OUTPUT_FIELD} is too large: (?P<sent>\d{{1,10}})\. This model supports at most (?P<upper>\d{{1,10}}) "
+    r"(?:completion|output) tokens, whereas you provided (?P=sent)\.?",
+    rf"{_OUTPUT_FIELD}: (?P<sent>\d{{1,10}}) > (?P<upper>\d{{1,10}}), "
+    r"which is the maximum allowed number of output tokens for (?:this model|[a-z0-9](?:[a-z0-9._:/@-]*[a-z0-9])?)\.?",
+))
+
+
+def stated_output_bound(text: str, field: str, sent: int) -> int:
+    """An exact positive output upper bound below the request, irrespective of the caller's reply reserve."""
+    for form in _OUTPUT_UPPER_FORMS:
+        match = form.fullmatch(" ".join(text.split()))
+        if match and match["field"].lower() == field:
+            asked, upper = match.groupdict().get("sent"), int(match["upper"])
+            return upper if (asked is None or int(asked) == sent) and 0 < upper < sent else 0
+    return 0
+
+
+def output_refusal_bound(error: BaseException, field: str, sent: int, status: int) -> int:
+    """The bound on the received rejection, direct or strictly forwarded; earlier attempts supply no repair."""
+    from ouroboros._usage_response import provider_answer, refusal_conflicts, refusal_failure_payload, typed_values
+    from ouroboros.context_budget import size_refusal
+
+    payload = refusal_failure_payload(error)
+    answer = provider_answer(payload)
+    kinds = {"invalid_request_error", "invalid_value", "invalid_parameter"}
+    if (not answer.walk_complete or size_refusal(answer, status, typed_values(error, answer))
+            or set(answer.own_codes()) - (kinds | {str(status), "error"})):
+        return 0
+    current_errors = [obj.value for i, obj in enumerate(answer.objects) if answer.direct_error(i)]
+    bound = 0
+
+    def validate_rejection(observed_status, native):
+        nonlocal bound
+        codes = {str(native.get(key) or "") for key in ("code", "type")}
+        text = native.get("message")
+        if (observed_status != status or native not in current_errors or not codes & kinds
+                or native.get("param") not in (None, "", field)
+                or not isinstance(text, str)):
+            return False
+        upper = stated_output_bound(text, field, sent)
+        if not upper or (bound and upper != bound):
+            return False
+        bound = upper
+        return True
+
+    return 0 if refusal_conflicts(error, retained_payload=payload, validate_rejection=validate_rejection) else bound
 
 
 def request_parameter_refusal(error: Any) -> tuple[str, str]:

@@ -105,13 +105,12 @@ def report_session(core, tools, *, root, scratch, window, reserve, mode, provide
     from ouroboros.context_fit import build_context_fit_plan, MinimumViewUnfit
     from ouroboros.contracts.live_conversation import LiveConfig
     from ouroboros.live_conversation import ConversationHost
-    from ouroboros.memory_view import snapshot_from_json
     from ouroboros.tool_policy import initial_tool_schemas
     from skills.live_conversation.call_setup import INITIAL_TOOLS, call_tools, session_options
 
     transport, model, route, output, factory = session_inputs(provider, window, reserve, root)
     evidence = declared_evidence(window, reserve, asdict(model.facts), output)
-    task = task or dict(id=core.section_task_id, chat_id=int(snapshot_from_json(core.memory_view_json).spec.room_id),
+    task = task or dict(id=core.section_task_id, chat_id=int(core.memory_view.spec.room_id),
                         _is_direct_chat=True, type='task')
     schemas = initial_tool_schemas(tools, context_mode=mode) if schemas is None else schemas
     with cold_density():

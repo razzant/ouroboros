@@ -87,7 +87,7 @@ def test_larger_or_fitting_route_keeps_bytes_and_smaller_route_uses_same_snapsho
     assert enlarged.initial_mode == narrow.initial_mode
     assert enlarged.projection(enlarged.initial_mode).system_content_json == shown.system_content_json
     assert narrow.core_sha256 == plan.core_sha256
-    assert narrow.core.memory_view_json == plan.core.memory_view_json
+    assert narrow.core.memory_view is plan.core.memory_view
 
 
 def test_a_narrowing_keeps_what_the_starts_request_took_with_no_memory(tmp_path, monkeypatch):
@@ -117,7 +117,7 @@ def test_smaller_route_addresses_memory_only_when_the_compact_request_exceeds_it
     narrow = _on_route(plan, 65_537)
     shown = narrow.projection(narrow.initial_mode)
     floor = shown.memory_facts["floor"]
-    snapshot = mv.snapshot_from_json(core.memory_view_json)
+    snapshot = core.memory_view
     whole_memory = mf.view_tokens(mv.render_story(snapshot)) + mf.view_tokens(mv.render_room(snapshot))
     assert whole_memory > floor["physical_allowance_tokens"]
     assert narrow.initial_mode == "nano" and floor["steps"]["F5l"] == 1
@@ -130,7 +130,7 @@ def test_smaller_route_addresses_memory_only_when_the_compact_request_exceeds_it
     assert enlarged.initial_mode == narrow.initial_mode
     assert enlarged.projection(enlarged.initial_mode).system_content_json == shown.system_content_json
     assert narrow.core_sha256 == plan.core_sha256
-    assert narrow.core.memory_view_json == plan.core.memory_view_json
+    assert narrow.core.memory_view is plan.core.memory_view
 
 
 def test_start_uses_one_floor_walk_and_calibrates_before_book_choice(tmp_path, monkeypatch):

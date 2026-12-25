@@ -31,6 +31,7 @@ from typing import Any, Callable
 
 from ouroboros import config
 from ouroboros.mcp_schema import redact_metadata, wrap_schema_text
+from ouroboros.tool_policy import miss_label
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.utils import atomic_write_json, json_snapshot, read_json_dict
 
@@ -47,12 +48,12 @@ def identity(cfg: Any) -> str:
 
     Call-lifetime choices (``task_session``, ``browser_policy``) never change a listing:
     discovery starts its own process either way, so toggling them keeps the catalog. A
-    skill-bound server is identified by its skill, payload revision and the digest of the
-    settings its start receives (``skill_mcp.bind_config``): an accepted update or a
-    changed granted value is listed anew, while a relocated
-    runtime binary, the derived command and the refusal text are not part of it."""
+    skill-bound server is identified by its installation, payload revision and the digest of the
+    settings its start receives (``skill_mcp.bind_config``). A new installation or grant value
+    is listed anew; the derived command, runtime location and refusal text are not part of it."""
     fields = asdict(cfg)
-    derived = ("command", "args", "cwd") if fields.get("skill") else ("skill", "skill_revision", "skill_settings")
+    derived = (("command", "args", "cwd") if fields.get("skill")
+               else ("skill", "skill_revision", "skill_settings", "skill_installation"))
     for key in ("enabled", "allowed_tools", "name", "configuration_warnings", "secret_values", "schemas_at_start",
                 "task_session", "browser_policy", "skill_error", *derived):
         fields.pop(key, None)
@@ -551,17 +552,17 @@ class MCPNameResolution:
         if self.status == "not_found":
             where = (f"the current tool catalog of MCP server {server!r}" if server
                      else "the tool catalog of any configured MCP server")
-            text = f"⚠️ MCP_TOOL_NOT_FOUND: {name!r} is {self.detail or 'not in ' + where}. Nothing was executed."
+            text = f"⚠️ MCP_TOOL_NOT_FOUND: {miss_label(name)} is {self.detail or 'not in ' + where}. Nothing was executed."
             return ToolResult(status="error", code="UNKNOWN_TOOL", text=text)
         if self.status == "mcp_disabled":
             text = "⚠️ MCP_DISABLED: enable MCP in Extensions → MCP servers to use this tool."
         elif self.status == "server_disabled":
             text = (f"⚠️ MCP_DISABLED: MCP server {server!r} is disabled in Extensions → "
-                    f"MCP servers; {name!r} was not executed.")
+                    f"MCP servers; {miss_label(name)} was not executed.")
         elif self.status == "skill_unavailable":  # the binding's own refusal (skill_mcp.bind_config)
             text = f"⚠️ {self.detail}"
         else:
             text = (f"⚠️ MCP_CATALOG_UNAVAILABLE: MCP server {server!r} has incomplete discovery evidence "
-                    f"({self.detail}); whether {name!r} exists is "
+                    f"({self.detail}); whether {miss_label(name)} exists is "
                     "unknown. Nothing was executed.")
         return ToolResult(status="unavailable", code="MCP_CATALOG_UNAVAILABLE" if self.status == "catalog_unavailable" else "MCP_UNAVAILABLE", text=text)

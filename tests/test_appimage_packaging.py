@@ -575,14 +575,17 @@ def test_cli_and_signin_resolve_public_entry_and_refuse_only_internal_binary(tmp
         return proc
 
     monkeypatch.setattr(packaged_cli.subprocess, 'Popen', capture)
-    runtime = SimpleNamespace(bundle_root=payload / '_internal')
+    bundle = payload / '_internal'
+    runtime = packaged_cli.PackagedRuntime(
+        bundle_root=bundle, embedded_python=bundle / 'python-standalone/bin/python3', app_root=tmp_path,
+        repo_dir=tmp_path / 'repo', data_dir=tmp_path / 'data', app_version='7.7.1')
     packaged_cli._launch_desktop_app(runtime)
     assert len(children) == 1
     assert children[0].wait(timeout=10) == 0
     assert json.loads(output.read_text())['argv'] == [str(payload / 'Ouroboros.bin')]
     import launcher
     from ouroboros import launcher_bootstrap, platform_layer
-    plain_python = payload / '_internal/python-standalone/bin/python3'
+    plain_python = runtime.embedded_python
     plain_python.parent.mkdir(parents=True)
     plain_python.touch()
     monkeypatch.setattr(launcher, 'sys', SimpleNamespace(

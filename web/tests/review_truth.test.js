@@ -750,13 +750,23 @@ test('a run\'s last report stays with its own attempt: another known attempt, or
     assert.equal(bare(2).title, 'Selected Codex, model gpt-5.5 (requested); no dispatch was recorded before it ended');
     // Its recorded request is worded at paint, so the Executor fact follows the reader's language; the record stays English.
     assert.equal(executorTitle(bare(2)), bare(2).title);
+    const liveDispatch = executorChip({ ...selection, executor_route: 'codex=gpt-5.5', status: 'running' });
+    assert.equal(executorTitle(liveDispatch), liveDispatch.title);
+    const englishDispatch = liveDispatch.title;
     setMissTransport(() => Promise.resolve(null));
     const priorPayload = currentPayload();
     try {
-        applyPayload({ language: 'ru', english: false, entries: { 'Selected {name}, model {model} (requested); no dispatch was recorded before it ended': {
-            text: 'Выбран {name}, модель {model} (запрошена); до конца запуск не записан' } } });
+        applyPayload({ language: 'ru', english: false, entries: {
+            'Selected {name}, model {model} (requested); no dispatch was recorded before it ended': {
+                text: 'Выбран {name}, модель {model} (запрошена); до конца запуск не записан' },
+            'Dispatched to {name}{request}': { text: 'Отправлено в {name}{request}' },
+            ', model {model} (requested)': { text: ', запрошена модель {model}' },
+            'run evidence arrives with the terminal receipt': { text: 'сведения о запуске придут с итогом' },
+        } });
         assert.equal(executorTitle(bare(2)), 'Выбран Codex, модель gpt-5.5 (запрошена); до конца запуск не записан');
         assert.equal(bare(2).title, 'Selected Codex, model gpt-5.5 (requested); no dispatch was recorded before it ended');
+        assert.equal(executorTitle(liveDispatch), 'Отправлено в Codex, запрошена модель gpt-5.5 — сведения о запуске придут с итогом');
+        assert.equal(liveDispatch.title, englishDispatch);
     } finally { applyPayload(priorPayload || { language: '', english: true, entries: {} }); }
     assert.match(bare(1).title, /run outcome is unknown\. Latest observed activity: .*run old-run/);
     // History carried forward keeps its attempt: a later attempt's receipt does not inherit it, the same attempt's does.

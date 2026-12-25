@@ -70,7 +70,7 @@ class TestHostNoteVoice:
             ("assistant", True), ("system", False), ("assistant", True),
         ]
         assert resolve_progress_row(tmp_path, meta.pop("row_address")) == rows[-1]
-        assert meta == {"narration": True, "card_row": "timeline", "reply_author_label": "Ouroboros"}
+        assert meta == {"narration": True, "card_row": "timeline", "reply_author_label": "Ouroboros", "reply_author_default": True}
 
     def test_markdown_and_the_callers_other_meta_are_untouched(self, tmp_path, monkeypatch):
         mb, sent = self._bus(tmp_path, monkeypatch)
@@ -86,7 +86,7 @@ class TestHostNoteVoice:
         assert captured[-1][0] == (1, "**bold**") and stored["format"] == "markdown"
         # The omitted narration defaults to false; it doesn't override the message's role.
         assert stored["role"] == "assistant" and stored["narration"] is False
-        assert meta == {"card_row": "timeline", "narration": False, "reply_author_label": "Ouroboros"}
+        assert meta == {"card_row": "timeline", "narration": False, "reply_author_label": "Ouroboros", "reply_author_default": True}
 
     def test_the_legacy_read_is_unchanged(self):
         # ABSENT still means narration for every row written before the fact —

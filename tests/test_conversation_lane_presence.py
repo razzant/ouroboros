@@ -241,7 +241,10 @@ def test_a_host_serving_alone_runs_the_turn_on_the_disclosed_degraded_executor(p
 
 
 @pytest.mark.parametrize("saved", [False, True], ids=["empty_saved_queue", "saved_queue_not_restored"])
-def test_a_server_before_its_pool_arms_refuses_the_turn_typed_and_touches_no_saved_queue(pool, monkeypatch, saved):
+@pytest.mark.parametrize("initialized", [False, True], ids=["before_queue_init", "after_queue_init"])
+def test_a_server_before_its_pool_arms_refuses_the_turn_typed_and_touches_no_saved_queue(
+    pool, monkeypatch, saved, initialized,
+):
     """S9: in the server process (it owns the live queue of this root) a Presence event that arrives before the
     pool arms (the boot's window between ``queue.init`` and ``spawn_workers``, or after a whole-table stop) is not
     started: ``PresenceTurnNotStarted``, the typed 503 ``presence_turn_not_started`` retry the connector already
@@ -254,9 +257,9 @@ def test_a_server_before_its_pool_arms_refuses_the_turn_typed_and_touches_no_sav
     from supervisor.inline_carrier import inline_vitals
 
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)
-    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "INITIALIZED", initialized)
     monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
-    assert queue.owns_live_queue(pool.root)
+    assert queue.owns_live_queue(pool.root) is initialized
     path = queue.QUEUE_SNAPSHOT_PATH
     if saved:  # the previous generation's queue, not restored by this one yet
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,13 +275,405 @@ def test_a_server_before_its_pool_arms_refuses_the_turn_typed_and_touches_no_sav
     with pytest.raises(presence_runner.PresenceTurnNotStarted):
         dispatch_presence_turn(SimpleNamespace(turn_id=turn_id), drive_root=pool.root, skill_name="telegram-bot",
                                admission=admission, event=event, event_payload=_payload(event), staged_files=[],
-                               gate_wait=True)
+                               gate_wait=True, managed_queue=True)
     assert turn_id not in workers.RUNNING and registry.find(turn_id) is None
     assert inline_vitals()["degraded_total"] == degraded_before, "nothing ran on a server thread"
     if saved:
         assert path.read_bytes() == before, "the saved queue is untouched"
     else:
         assert not path.exists()
+
+
+@pytest.mark.parametrize("publication", [False, None])
+def test_an_embedded_host_without_a_retrying_lane_refuses_unconfirmed_admission(pool, monkeypatch, publication):
+    import os
+
+    from ouroboros import presence_admission
+    from supervisor import inline_carrier, queue
+
+    monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **kw: None)
+    monkeypatch.setattr(queue, "publish_queue_snapshot", lambda **kw: publication)
+    monkeypatch.setattr(inline_carrier, "start_inline_turn", lambda *a, **kw: pytest.fail("turn started"))
+    admission, event = _admission(), _event()
+    monkeypatch.setattr(presence_admission, "admit_presence_turn", lambda **kw: admission)
+    turn_id = presence_runner.presence_turn_task_id(admission.binding_id, event.source_event_id)
+    with pytest.raises(presence_runner.PresenceTurnNotStarted, match="turn did not start"):
+        dispatch_presence_turn(SimpleNamespace(turn_id=turn_id), drive_root=pool.root, skill_name="telegram-bot",
+                               admission=admission, event=event, event_payload=_payload(event), staged_files=[],
+                               gate_wait=True, managed_queue=True)
+    assert turn_id not in workers.RUNNING
+
+
+@pytest.mark.parametrize("changes, armed, busy", [
+    (("other1",), False, ""), (("turn",), False, ""), (("other1", "turn"), False, ""),
+    (("other1", "other2"), False, ""), (("other1", "other2", "turn"), False, ""),
+    (("other1", "other2", ("other3", "other4")), False, "queue"),
+    (("other1", "other2", ("other3", "other4")), False, "sidecar"), (("turn",), True, ""),
+], ids=["unrelated-stop", "stop-for-this-turn", "late-stop-for-this-turn", "repeated-unrelated-changes",
+        "stop-during-withdrawal", "queue-busy-twice", "sidecar-unavailable", "armed-lane"])
+def test_a_stop_projection_change_during_first_presence_handoff(pool, monkeypatch, changes, armed, busy):
+    import os
+    from dataclasses import replace
+
+    from ouroboros import cancel_intents
+    from ouroboros.presence_executions import PresenceTurnInterrupted
+    from ouroboros.task_results import load_task_result
+    from ouroboros.utils import append_jsonl
+    from supervisor import events, inline_carrier, queue
+
+    # A real server whose boot spawn failed can admit via inline but no tick can take an awaiting row.
+    monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(workers.WORKERS) if armed else None)
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["" if armed else "carrier_spawn_refused:OSError"])
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
+    # Each parameter is a different Host. It must own a different event id:
+    # registries stay discoverable while an earlier mocked carrier is alive.
+    source_id = f"handoff:{'armed' if armed else 'unarmed'}:{busy}:{len(changes)}:{changes[-1]}"
+    admission, event = _admission(), replace(_event(), source_event_id=source_id)
+    tid = presence_runner.presence_turn_task_id(admission.binding_id, event.source_event_id)
+    identity = presence_runner.presence_event_identity(admission.binding_id, event)
+    registry = PresenceTurnExecutions()
+    handed, publications, released, reads = [], [], [], []
+    real_read = cancel_intents.read_active_intents
+    bus = stdqueue.Queue()
+
+    def publish(*, reason):
+        assert not queue._queue_lock._is_owned()
+        publications.append((reason, tid in workers.RUNNING))
+        return True
+
+    def read(root, **kwargs):
+        assert not queue._queue_lock._is_owned()
+        result = real_read(root, **kwargs)
+        meta = workers.RUNNING.get(tid)
+        if meta is None or meta.get("presence_handoff_refusal"):
+            return result  # preflight and the locked withdrawal read must not mint a second Stop
+        if len(reads) < len(changes):
+            change = changes[len(reads)]
+            for target in change if isinstance(change, tuple) else (change,):
+                cancel_intents.request_cancel(root, tid if target == "turn" else target, source="owner")
+        reads.append(set(result[0]))
+        return result
+
+    monkeypatch.setattr(queue, "publish_queue_snapshot", publish)
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **kw: None)
+    monkeypatch.setattr(cancel_intents, "read_active_intents", read)
+    monkeypatch.setattr(inline_carrier, "start_inline_turn", lambda meta, **kw: handed.append((meta, kw)))
+    monkeypatch.setattr(workers, "get_event_q", lambda: bus)
+    acquisitions = []
+    if busy == "queue":
+        acquire = queue._queue_lock.acquire
+
+        def busy_twice_per_request(*, blocking):
+            assert blocking is False
+            granted = len(acquisitions) >= 4 and acquire(blocking=False)
+            acquisitions.append(granted)
+            return granted
+
+        monkeypatch.setattr(queue._queue_lock, "acquire", busy_twice_per_request)
+    elif busy == "sidecar":
+        lock = cancel_intents.cancellation_projection_lock
+
+        def unavailable_twice(root, *, wait):
+            assert not wait and not queue._queue_lock._is_owned()
+            available = len(acquisitions) >= 2
+            acquisitions.append(available)
+            if not available:
+                raise TimeoutError("cancel-intent projection lock unavailable")
+            return lock(root, wait=wait)
+
+        monkeypatch.setattr(cancel_intents, "cancellation_projection_lock", unavailable_twice)
+
+    def start():
+        return registry.start_or_dispatch(
+            tid, identity=identity, reserve=lambda: True, release=lambda: released.append(tid),
+            dispatch=lambda execution: dispatch_presence_turn(
+                execution, drive_root=pool.root, skill_name="telegram-bot", admission=admission, event=event,
+                event_payload=_payload(event), staged_files=[], gate_wait=True, managed_queue=True))
+
+    if busy:
+        for repeat in range(2):
+            with pytest.raises(presence_runner.PresenceTurnNotStarted, match="retry the same event"):
+                start()
+            row = workers.RUNNING[tid]
+            if repeat == 0:
+                first = row
+            assert row is first and row["worker_id"] is None and not handed
+            assert row not in conversation_lane.awaiting_turns()  # even a now-ready lane cannot launch these facts
+            assert registry.find(tid) is None and released == [tid] * (repeat + 1)
+            assert publications == [("conversation_turn_admitted", True)]
+        with pytest.raises(presence_runner.PresenceTurnNotStarted, match="turn did not start"):
+            start()
+        assert tid not in workers.RUNNING and registry.find(tid) is None and released == [tid] * 3
+        assert acquisitions == ([False, False, False, False, True] if busy == "queue" else [False, False, True])
+        assert publications == [("conversation_turn_admitted", True), ("conversation_turn_stop_projection_changed", False)]
+        execution, started = start()
+        assert started and len(handed) == 1 and handed[0][0] is workers.RUNNING[tid] and handed[0][0] is not first
+        registry.settle_from_frame(execution, result=None)
+    elif changes == ("other1", "other2", "turn"):
+        with pytest.raises(PresenceTurnError) as stopped:
+            start()
+        assert stopped.value.code == "presence_turn_cancelled" and stopped.value.disposition == "retained"
+        assert not handed and tid not in workers.RUNNING and released == [tid] and registry.find(tid) is None
+        assert load_task_result(pool.root, tid, strict=True)["status"] == "cancelled"
+        assert bus.get_nowait()["type"] == "task_done" and bus.empty()
+    elif len(changes) >= 2 and "turn" not in changes:
+        with pytest.raises(presence_runner.PresenceTurnNotStarted, match="turn did not start"):
+            start()
+        assert not handed and tid not in workers.RUNNING and registry.find(tid) is None
+        assert released == [tid]
+        assert publications == [("conversation_turn_admitted", True), ("conversation_turn_stop_projection_changed", False)]
+    else:
+        execution, started = start()
+        assert started and registry.find(tid) is execution and not released
+        assert publications == [("conversation_turn_admitted", True)]
+        if "turn" in changes:
+            assert not handed and workers.RUNNING[tid]["worker_id"] is None
+            assert len(reads) == (1 if armed else len(changes) + 1)
+            monkeypatch.setattr(cancel_intents, "read_active_intents", real_read)
+            assert queue.cancel_task_custody(tid) == "cancelled"
+            assert load_task_result(pool.root, tid, strict=True)["status"] == "cancelled"
+            assert tid not in workers.RUNNING
+            terminal = bus.get_nowait()
+            assert terminal["type"] == "task_done" and terminal["task_id"] == tid and bus.empty()
+            ctx = SimpleNamespace(DRIVE_ROOT=pool.root, RUNNING=workers.RUNNING, WORKERS=workers.WORKERS,
+                                  append_jsonl=append_jsonl, persist_queue_snapshot=lambda **kw: None)
+            if armed:
+                assert not execution.initial.done() and not execution.result.done() and not released
+                events._handle_task_done(terminal, ctx)
+                for future in (execution.initial, execution.result):
+                    with pytest.raises(PresenceTurnInterrupted):
+                        future.result(timeout=0)
+                assert released == [tid] and registry.find(tid) is None
+            else:
+                for future in (execution.initial, execution.result):
+                    with pytest.raises(PresenceTurnError) as stopped:
+                        future.result(timeout=0)
+                    assert stopped.value.code == "presence_turn_cancelled" and stopped.value.disposition == "retained"
+                assert released == [tid] and registry.find(tid) is None
+                # A resend cannot start the degraded carrier. Give the late
+                # observer a different in-memory holder as a separate race probe.
+                with pytest.raises(PresenceTurnError) as resend:
+                    start()
+                assert resend.value.code == "presence_turn_cancelled" and not handed
+                later, _ = registry.start_or_dispatch(
+                    tid, identity=identity, reserve=lambda: True, release=lambda: released.append(tid),
+                    dispatch=lambda execution: None)
+                new_row = {"task": {"id": tid, "type": "presence"}, "lane": LANE_CONVERSATION, "worker_id": None}
+                workers.RUNNING[tid] = new_row
+                events._handle_task_done(terminal, ctx)
+                assert workers.RUNNING[tid] is new_row and registry.find(tid) is later
+                assert not later.initial.done() and not later.result.done() and released == [tid, tid]
+                registry.settle_from_frame(later, result=None)
+            return
+        else:
+            assert handed == [(workers.RUNNING[tid], {"executor": "inline_degraded", "reason": "carrier_spawn_refused:OSError"})]
+            registry.settle_from_frame(execution, result=None)
+    assert len(reads) == (4 if busy else min(3, len(changes) + 1))
+
+
+@pytest.mark.parametrize("door", ["wrap-up", "inline-thread-refused"])
+def test_stop_of_a_workerless_presence_is_durable_before_answering_the_host(pool, monkeypatch, door):
+    import os
+    from dataclasses import replace
+    from threading import Event
+
+    from ouroboros import cancel_intents
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.task_results import load_task_result
+    from supervisor import inline_carrier, owner_stop, queue
+
+    monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **kw: None)
+    bus = stdqueue.Queue()
+    monkeypatch.setattr(workers, "get_event_q", lambda *a, **kw: bus)
+    admission, event = _admission(), replace(_event(), source_event_id=f"failed-boot:{door}")
+    tid = presence_runner.presence_turn_task_id(admission.binding_id, event.source_event_id)
+    identity = presence_runner.presence_event_identity(admission.binding_id, event)
+    registry = PresenceTurnExecutions()
+    released, requests = [], []
+
+    def start():
+        return registry.start_or_dispatch(
+            tid, identity=identity, reserve=lambda: True, release=lambda: released.append(tid),
+            dispatch=lambda execution: dispatch_presence_turn(
+                execution, drive_root=pool.root, skill_name="telegram-bot", admission=admission, event=event,
+                event_payload=_payload(event), staged_files=[], gate_wait=True, managed_queue=True))
+
+    def never_start(*args, **kwargs):
+        pytest.fail("a stopped intake tried to start its body")
+
+    if door == "wrap-up":
+        from starlette.applications import Starlette
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        from ouroboros.gateway.tasks import api_task_cancel
+
+        app = Starlette(routes=[Route("/api/tasks/{task_id}/cancel", api_task_cancel, methods=["POST"])])
+        app.state.drive_root = pool.root
+        acknowledged = Event()
+        begin = owner_stop.begin_graceful_stop
+
+        def observe_begin(task_id):
+            requests.append(cancel_intents.active_intent(pool.root, task_id))
+            try:
+                begin(task_id)
+            finally:
+                acknowledged.set()
+
+        def publish(*, reason):
+            assert not queue._queue_lock._is_owned()
+            assert reason == "conversation_turn_admitted" and workers.RUNNING[tid]["worker_id"] is None
+            with TestClient(app) as client:
+                response = client.post(f"/api/tasks/{tid}/cancel", json={"stop_policy": "finalize_then_cancel"})
+            assert response.status_code == 202 and response.json()["cancel_state"] == "pending", response.text
+            assert acknowledged.wait(5)
+            return True
+
+        monkeypatch.setattr(owner_stop, "begin_graceful_stop", observe_begin)
+        monkeypatch.setattr(inline_carrier, "start_inline_turn", never_start)
+        monkeypatch.setattr(queue, "publish_queue_snapshot", publish)
+        execution, started = start()
+        assert started and requests[0]["stop_policy"] == "finalize_then_cancel"
+        for future in (execution.initial, execution.result):
+            with pytest.raises(PresenceTurnError) as stopped:
+                future.result(timeout=0)
+            assert (stopped.value.code, stopped.value.disposition) == ("presence_turn_cancelled", "retained")
+        assert not [entry for entry in drain_owner_entries(pool.root, tid, set()) if entry["kind"] == "finalize_now"]
+    else:
+        real_lock = cancel_intents.cancellation_projection_lock
+        monkeypatch.setattr(queue, "publish_queue_snapshot", lambda **kw: True)
+
+        def refuse_thread(_carrier):
+            assert queue._queue_lock._is_owned() and workers.RUNNING[tid]["worker_id"] is not None
+            raise RuntimeError("could not start a thread")
+
+        def late_stop(root, *, wait):
+            assert not queue._queue_lock._is_owned()
+            if not requests:
+                assert workers.RUNNING[tid]["worker_id"] is None  # the real inline failure unwound the slot
+                requests.append(cancel_intents.request_cancel(root, tid, source="owner"))
+            return real_lock(root, wait=wait)
+
+        monkeypatch.setattr(inline_carrier.InlineCarrier, "start", refuse_thread)
+        monkeypatch.setattr(cancel_intents, "cancellation_projection_lock", late_stop)
+        with pytest.raises(PresenceTurnError) as stopped:
+            start()
+        assert (stopped.value.code, stopped.value.disposition) == ("presence_turn_cancelled", "retained")
+        assert requests[0]["request_id"]
+
+    assert load_task_result(pool.root, tid, strict=True)["status"] == "cancelled"
+    assert cancel_intents.active_intent(pool.root, tid) is None
+    assert tid not in workers.RUNNING and registry.find(tid) is None and released == [tid]
+    terminal = bus.get_nowait()
+    assert terminal["type"] == "task_done" and terminal["task_id"] == tid and bus.empty()
+    with pytest.raises(PresenceTurnError) as resend:
+        start()
+    assert resend.value.code == "presence_turn_cancelled" and released == [tid, tid]
+
+
+def test_wrap_up_settles_after_a_failed_boot_presence_retry_withdraws_the_row(pool, monkeypatch):
+    import os
+    from dataclasses import replace
+
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import cancel_intents
+    from ouroboros.gateway.tasks import api_task_cancel
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.task_results import load_task_result
+    from supervisor import inline_carrier, owner_stop, queue
+
+    monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", None)
+    monkeypatch.setattr(conversation_lane, "_SPAWN_REFUSED", ["carrier_spawn_refused:OSError"])
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
+    monkeypatch.setattr(queue, "FINALIZATION_GRACE_SEC", 120)
+    monkeypatch.setattr(queue, "publish_queue_snapshot", lambda **kw: True)
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **kw: None)
+    bus = stdqueue.Queue()
+    monkeypatch.setattr(workers, "get_event_q", lambda *args, **kw: bus)
+
+    admission, event = _admission(), replace(_event(), source_event_id="wrap-up-after-retry-withdrawal")
+    tid = presence_runner.presence_turn_task_id(admission.binding_id, event.source_event_id)
+    identity = presence_runner.presence_event_identity(admission.binding_id, event)
+    registry = PresenceTurnExecutions()
+    released, handed = [], []
+
+    def start():
+        return registry.start_or_dispatch(
+            tid, identity=identity, reserve=lambda: True, release=lambda: released.append(tid),
+            dispatch=lambda execution: dispatch_presence_turn(
+                execution, drive_root=pool.root, skill_name="telegram-bot", admission=admission, event=event,
+                event_payload=_payload(event), staged_files=[], gate_wait=True, managed_queue=True))
+
+    def refuse_thread(_carrier):
+        assert workers.RUNNING[tid]["worker_id"] is not None
+        raise RuntimeError("could not start a thread")
+
+    def busy(*, blocking):
+        assert not blocking
+        return False
+
+    with monkeypatch.context() as refusal:
+        refusal.setattr(inline_carrier.InlineCarrier, "start", refuse_thread)
+        refusal.setattr(queue._queue_lock, "acquire", busy)
+        with pytest.raises(presence_runner.PresenceTurnNotStarted, match="still held"):
+            start()
+    refused_row = workers.RUNNING[tid]
+    assert refused_row["presence_handoff_refusal"] and refused_row["worker_id"] is None
+    assert registry.find(tid) is None and released == [tid]
+    monkeypatch.setattr(inline_carrier, "start_inline_turn", lambda meta, **kw: handed.append(meta))
+
+    request_cancel = cancel_intents.request_cancel
+
+    def withdraw_before_intent(root, task_id, **kwargs):
+        # HTTP already proved live ownership of the refused row. Let the exact
+        # resend withdraw it before handing the HTTP request to the real writer.
+        assert task_id == tid and kwargs["allow_settled_target"] is True
+        assert workers.RUNNING[tid] is refused_row and cancel_intents.active_intent(root, tid) is None
+        with pytest.raises(presence_runner.PresenceTurnNotStarted, match="turn did not start"):
+            start()
+        assert tid not in workers.RUNNING and not handed
+        return request_cancel(root, task_id, **kwargs)
+
+    monkeypatch.setattr(cancel_intents, "request_cancel", withdraw_before_intent)
+    begin = owner_stop.begin_graceful_stop
+    ingress = stdqueue.Queue()
+    monkeypatch.setattr(owner_stop, "begin_graceful_stop", ingress.put)  # hold the pass for the pending-state check
+    app = Starlette(routes=[Route("/api/tasks/{task_id}/cancel", api_task_cancel, methods=["POST"])])
+    app.state.drive_root = pool.root
+    with TestClient(app) as client:
+        response = client.post(f"/api/tasks/{tid}/cancel", json={"stop_policy": "finalize_then_cancel"})
+    assert response.status_code == 202 and response.json()["cancel_state"] == "pending", response.text
+    assert ingress.get(timeout=5) == tid
+    intent = cancel_intents.active_intent(pool.root, tid, strict=True)
+    assert intent["source"] == "http_graceful" and intent["stop_policy"] == "finalize_then_cancel"
+    with pytest.raises(presence_runner.PresenceTurnNotStarted, match="Stop custody changed or is pending"):
+        start()
+    assert tid not in workers.RUNNING and not handed and released == [tid] * 3
+
+    begin(tid)  # no supervisor tick: the HTTP kick-off must drive the saved intent
+    assert cancel_intents.active_intent(pool.root, tid, strict=True) is None
+    assert load_task_result(pool.root, tid, strict=True) is None
+    assert bus.empty() and not drain_owner_entries(pool.root, tid, set())
+    events = map(json.loads, (pool.root / "logs" / "supervisor.jsonl").read_text().splitlines())
+    assert [row["outcome"] for row in events if row.get("type") == "cancel_intent"
+            and row.get("event") == "settled" and row.get("request_id") == intent["request_id"]] == ["not_found"]
+    execution, started = start()
+    assert started and handed == [workers.RUNNING[tid]] and handed[0] is not refused_row
+    registry.settle_from_frame(execution, result=None)
+    assert released == [tid] * 4
 
 
 def test_an_owner_turns_intake_follows_its_own_loop_and_never_another_writers(tmp_path):

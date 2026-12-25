@@ -12,9 +12,18 @@
  * card at the room's end, and the row adopts it. Engines send partial captions as additions and the
  * final one whole; a room row for an utterance retires its caption (the chat paints the row first:
  * it subscribed first), so the words never show twice.
+ *
+ * The folded work card's `Retried on Standard` mark would be hidden with it, so the call card says it too:
+ * it reads `data-standard-retry` of its own task's work card and follows that card's `ouro:work-standard-retry`.
+ * A search before the owner's first words stays on the work card, which is not folded until then.
  */
+import { fmt, tx } from '/static/modules/i18n.js';
+
 const CALL_PREFIX = 'call:';
 const NARRATION = 'model_narration';
+// The work card's own statement of its answered Standard retry (chat's standard_retry.js); only the call's built-in
+// web search marks a call's work.
+const RETRY_EVENT = 'ouro:work-standard-retry';
 // How close to the newest message still counts as reading it: the feed then follows the words.
 const FOLLOW_SLACK_PX = 48;
 const KEPT_CALLS = 4;
@@ -50,17 +59,26 @@ export function callMemberOf(node, callTasks, openings = null) {
 }
 
 /** "3 min 30 s", "45 s": how long the call's lines span. */
-export function callSpan(ms) {
+export function callSpan(ms, options) {
     const seconds = Math.max(0, Math.round(Number(ms || 0) / 1000));
     const minutes = Math.floor(seconds / 60);
-    if (!minutes) return `${seconds} s`;
-    return seconds % 60 ? `${minutes} min ${seconds % 60} s` : `${minutes} min`;
+    const template = !minutes ? '{seconds} s' : seconds % 60 ? '{minutes} min {seconds} s' : '{minutes} min';
+    return fmt(template, { minutes, seconds: seconds % 60 }, template, options);
 }
 
 function spokenText(node) {
     const message = node.querySelector?.('.message');
     return String((message || node).textContent || '').trim().replace(/^💬\s*/u, '');
 }
+
+function setWords(node, words) {
+    if (node && node.textContent !== words) node.textContent = words;
+}
+
+// The default author word every chat surface shares (chat_reply_quote.js `authorOf`): the reader's pin of this
+// exact English, else the shared `chat.sender.*` code.
+const who = (owner, options) => owner ? tx('You', 'chat.sender.you', options)
+    : tx('Ouroboros', 'chat.sender.ouroboros', options);
 
 export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, live = () => '', sign = null } = {}) {
     const cards = new Map();        // task id, or `call:<id>` before its task is known → card
@@ -92,19 +110,21 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         const head = element('button', 'call-card-head');
         head.type = 'button';
         const facts = element('span', 'call-card-facts');
-        const title = element('span', 'call-card-title', 'Call');
+        const title = element('span', 'call-card-title');
         // A card that is one notice line reads its phrase as the title and the notice's next step under it.
         const step = element('span', 'call-card-step');
         // The engine line (from the opening row's "Engine:" sentence) reads under the title.
         const engineLine = element('span', 'call-card-engine');
+        // Its search ran again on Standard: said here while the work card that carries the mark is folded.
+        const retry = element('span', 'call-card-retry');
         // The call's own small sign (the visual's, as on Talk) leads the card.
-        head.append(sign?.() || element('span', 'call-entry-mark'), title, facts, step, engineLine);
+        head.append(sign?.() || element('span', 'call-entry-mark'), title, facts, retry, step, engineLine);
         const lines = element('div', 'call-card-lines');
         // A card that is one notice line keeps that notice's Details (its folded row carries them) under the line.
         const details = element('div', 'call-card-details');
         node.append(head, details, lines);
-        const card = { id, task: '', call: '', node, head, title, facts, step, engineLine, lines, details, copies: new Map(),
-            open: null, count: 0, span: 0, engine: '', silent: '', silentStep: '', hasNotice: false };
+        const card = { id, task: '', call: '', node, head, title, facts, retry, step, engineLine, lines, details, copies: new Map(),
+            open: null, count: 0, span: 0, engine: '', silent: '', silentStep: '', notices: [], retried: false };
         head.addEventListener?.('click', () => {
             if (card.silent) return;  // one notice line has nothing to open
             const was = following();
@@ -124,24 +144,35 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         // A call nobody joined (or that ended before a word) is one notice line, not a card of nothing;
         // an ended call with neither words nor notice shows nothing until its rows arrive.
         const kind = liveNow ? 'live' : card.silent ? 'silent'
-            : (!card.count && !card.hasNotice && !card.lines.children?.length ? 'empty' : 'ended');
+            : (!card.count && !card.notices.length && !card.retried && !card.lines.children?.length ? 'empty' : 'ended');
         card.node.dataset.callCard = kind;
         card.node.hidden = kind === 'empty';
         card.node.dataset.callOpen = isOpen(card) ? '1' : '0';
         card.head.setAttribute?.('aria-expanded', isOpen(card) ? 'true' : 'false');
-        const lines = `${card.count} ${card.count === 1 ? 'line' : 'lines'}`;
-        card.title.textContent = card.silent || 'Call';
-        card.facts.textContent = card.silent ? '' : liveNow ? `Live · ${lines}` : (card.span ? `${callSpan(card.span)} · ${lines}` : lines);
-        card.step.textContent = card.silent ? card.silentStep : '';
-        card.step.hidden = !card.step.textContent;
-        card.engineLine.textContent = card.engine;
+        card.retry.hidden = !card.retried;
+        setWords(card.engineLine, card.engine);
         card.engineLine.hidden = !card.engine;
+        paintWords(card);
+    }
+
+    function paintWords(card, options) {
+        setWords(card.title, card.silent || tx('Call', '', options));
+        setWords(card.retry, tx('Web search retried on Standard', '', options));
+        if (card.silent) setWords(card.facts, '');
+        else {
+            const word = card.count === 1 ? '{n} line' : '{n} lines';
+            const lines = fmt(word, { n: card.count }, word, options);
+            setWords(card.facts, isLive(card) ? fmt('Live · {lines}', { lines }, 'Live · {lines}', options)
+                : card.span ? `${callSpan(card.span, options)} · ${lines}` : lines);
+        }
+        setWords(card.step, card.silent ? card.silentStep : '');
+        card.step.hidden = !card.step.textContent;
     }
 
     function line(speaker, text) {
         const node = element('div', `call-line ${speaker}`);
         if (speaker !== 'notice' && speaker !== 'heard') {
-            node.append(element('span', 'call-line-who', speaker === 'owner' ? 'You' : 'Ouroboros'));
+            node.append(element('span', 'call-line-who', who(speaker === 'owner')));
         }
         node.append(element('span', 'call-line-text', text));
         return node;
@@ -221,8 +252,6 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         let first = NaN;
         let last = NaN;
         const notices = [];
-        const noticeTexts = [];
-        const noticeRows = [];
         for (const member of members) {
             member.node.classList.add('call-folded');
             if (member.kind === 'opening') {
@@ -230,7 +259,10 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
                 if (engine) card.engine = engine[1];
                 continue;
             }
-            if (member.kind === 'work') continue;
+            if (member.kind === 'work') {
+                if (member.task === card.task) card.retried = member.node.dataset.standardRetry === '1';
+                continue;
+            }
             const text = spokenText(member.node);
             if (!text) continue;
             // The span runs from the first words to the call's end, its closing notice.
@@ -238,32 +270,29 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
             if (Number.isFinite(ts)) last = Math.max(Number.isFinite(last) ? last : ts, ts);
             // The closing notice says how the call ended; it reads under the words, not as one of them.
             if (member.kind === 'notice') {
-                notices.push(line('notice', text)); noticeTexts.push(text); noticeRows.push(member.node); continue;
+                notices.push({ source: member.node, node: line('notice', text), text });
+                continue;
             }
             spoken.push(line(member.kind, text));
             if (Number.isFinite(ts)) first = Number.isFinite(first) ? Math.min(first, ts) : ts;
         }
         const streaming = [...captions.values()].filter(entry => entry.call === card.call).map(entry => entry.node);
-        card.lines.replaceChildren(...spoken, ...streaming, ...notices);
+        card.lines.replaceChildren(...spoken, ...streaming, ...notices.map(notice => notice.node));
         card.count = spoken.length;
-        card.hasNotice = notices.length > 0;
+        card.notices = notices;
         // Exactly one notice and no words: the call is that line; a second notice keeps an openable card (R15 opus-2).
-        card.silent = !isLive(card) && !spoken.length && !streaming.length && noticeTexts.length === 1 ? noticeTexts[0] : '';
-        // The server sends the line's phrase beside it (host_notice.view): the rest of the line is its next step.
-        const phrase = card.silent ? String(noticeRows[0].dataset?.noticePhrase || '') : '';
-        card.silentStep = phrase && card.silent.startsWith(phrase) ? card.silent.slice(phrase.length).trim() : '';
-        if (card.silentStep) card.silent = phrase;
+        readSilent(card, !isLive(card) && !spoken.length && !streaming.length && notices.length === 1 ? notices[0] : null);
         // A notice's Details (its folded row carries them) are copied once per source row and kept, so a rescan keeps
         // the reader's open Details open: under the head while the card is that one line, else under the notice's own
         // line, where the opened card says how the call ended.
         const copies = new Map();
-        noticeRows.forEach((row, index) => {
-            const source = row.querySelector?.('.ui-disclosure');
-            if (!source?.cloneNode) return;
+        for (const notice of notices) {
+            const source = notice.source.querySelector?.('.ui-disclosure');
+            if (!source?.cloneNode) continue;
             const copy = card.copies.get(source) || source.cloneNode(true);
             copies.set(source, copy);
-            if (!card.silent) notices[index].append(copy);
-        });
+            if (!card.silent) notice.node.append(copy);
+        }
         card.copies = copies;
         const own = card.silent ? [...copies.values()] : [];
         const held = card.details.children || [];
@@ -272,6 +301,42 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         if (Number.isFinite(first)) card.node.dataset.ts = String(first);
         paint(card);
         if (summary && doc.activeElement === doc.body && card.node.contains(summary)) summary.focus({ preventScroll: true });
+    }
+
+    function readSilent(card, notice) {
+        const text = notice?.text || '';
+        // Chat publishes the displayed phrase; the remainder of the notice is its next step.
+        const phrase = notice?.source.dataset?.noticePhrase || '';
+        card.silentStep = phrase && text.startsWith(phrase) ? text.slice(phrase.length).trim() : '';
+        card.silent = card.silentStep ? phrase : text;
+    }
+
+    let languageQueued = false;
+    function onLanguage() {
+        if (languageQueued || !cards.size) return;
+        languageQueued = true;
+        // Let the feed say its mounted notices first. Do not recreate any spoken or Details nodes.
+        queueMicrotask(() => {
+            if (!languageQueued) return;
+            languageQueued = false;
+            const passive = { passive: true };
+            for (const card of cards.values()) {
+                for (const notice of card.notices) {
+                    notice.text = spokenText(notice.source);
+                    setWords(notice.node.querySelector('.call-line-text'), notice.text);
+                }
+                if (card.silent) readSilent(card, card.notices[0]);
+                for (const [source, copy] of card.copies) {
+                    const label = source.querySelector('summary');
+                    if (label) setWords(copy.querySelector('summary'), label.textContent);
+                }
+                for (const node of card.lines.children) {
+                    const label = node.querySelector('.call-line-who');
+                    if (label) setWords(label, who(node.classList.contains('owner'), passive));
+                }
+                paintWords(card, passive);
+            }
+        });
     }
 
     function dropCaption(id) {
@@ -290,7 +355,8 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         const text = String(msg.text || '');
         if (msg.final && !text.trim()) { dropCaption(id); return; }
         let entry = captions.get(id);
-        if (!entry && !text) return;  // an item named before its words: nothing to show yet
+        // An item named before its words (the audio's bind: empty, not final, no replace) shows nothing, and an earlier line keeps its place.
+        if (!text && (!entry || (!msg.final && !msg.replace))) return;
         const was = following();
         const card = cardForCall(call);
         if (!entry) {
@@ -339,6 +405,21 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
         for (const card of cards.values()) paint(card);
     }
 
+    /** The work card's mark changed after it was folded: its own call card follows, the reading place kept. */
+    function onRetry(event) {
+        const node = event.target;
+        const card = node?.classList?.contains('chat-live-card') && cards.get(String(node.dataset?.taskId || ''));
+        if (!card) return;
+        const was = following();
+        const anchor = was ? null : readingAnchor();
+        card.retried = node.dataset.standardRetry === '1';
+        paint(card);
+        if (anchor?.node.isConnected) feed.scrollTop += anchor.node.offsetTop - anchor.top;
+        follow(was);
+    }
+
+    feed?.addEventListener?.(RETRY_EVENT, onRetry);
+    doc?.defaultView?.addEventListener?.('ouro:language-changed', onLanguage);
     const offChat = ws?.on?.('chat', settle);
     const offOpen = ws?.on?.('open', (info) => {
         if (!info?.previouslyConnected) return;
@@ -365,6 +446,9 @@ export function createCallCards({ feed, ws = null, doc = feed?.ownerDocument, li
             offChat?.();
             offOpen?.();
             observer?.disconnect();
+            feed?.removeEventListener?.(RETRY_EVENT, onRetry);
+            doc?.defaultView?.removeEventListener?.('ouro:language-changed', onLanguage);
+            languageQueued = false;
             for (const id of [...captions.keys()]) dropCaption(id);
             for (const card of cards.values()) card.node.remove();
             for (const node of feed ? [...feed.children] : []) node.classList?.remove('call-folded');

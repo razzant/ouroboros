@@ -17,7 +17,6 @@ from tests._queue_state import assignment_with_an_evolution_row, gateway, read_s
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 
-ROOT = Path(__file__).resolve().parents[1]
 STATE = {"sha": "evolution-browser-fixture", "supervisor_ready": True, "active_chat_activities": [], "projects": [], "runtime_mode": "advanced",
          "evolution_enabled": False, "evolution_state": {"status": "disabled", "enabled": False, "detail": "Evolution mode is off."},
          "bg_consciousness_enabled": True, "bg_consciousness_state": {"status": "sleeping", "spent_24h_usd": 1.25, "daily_usd": 10}}
@@ -89,6 +88,7 @@ def test_parked_cycle_shows_budget_until_its_explicit_resume(subscription_ui, ga
     from playwright.sync_api import expect
 
     from supervisor import state
+    from tests._usage_store_testing import fresh_tariff_reads
     from tests.worker_pool_support import fixed_pool
 
     monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
@@ -96,13 +96,17 @@ def test_parked_cycle_shows_budget_until_its_explicit_resume(subscription_ui, ga
     state.save_state({"owner_chat_id": 1, "evolution_mode_enabled": True})
     workers, pending, _ = assignment_with_an_evolution_row(gateway.root, monkeypatch, settle_at=5.0)
     pending[0]["admitted_dispatch"] = "none"
+    tariffs = fresh_tariff_reads(monkeypatch)
+    # At the limit the first pass starts a cold tariff read. The next can decide whether to park the row.
+    workers.assign_tasks()
+    assert tariffs.settled()
     workers.assign_tasks()
     assert pending[0]["_budget_pause"]["status"] == "paused_before_dispatch"
 
     stopped = read_state(gateway)["evolution_state"]
     assert (stopped["queued_task_id"], stopped["status"], stopped["budget_remaining_usd"]) == (
         "evo-1", "budget_stopped", 0.0)
-    state.set_budget_limit(20.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "20")  # the owner raises the budget
     workers.assign_tasks()
     replenished = read_state(gateway)
     evolution = replenished["evolution_state"]
@@ -675,10 +679,11 @@ def test_a_start_the_runtime_applies_late_keeps_pause_and_arrives_with_the_page_
 
 
 def released_history():
-    """The production-shaped history up to 7.7.1, every version this README carries speaking with its real row."""
+    """Keep the two historical rows this chart used before 7.7.1 left the rolling README table."""
     from ouroboros import evolution_history as eh
 
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    # Both rows come from the README at v7.7.1 (fc8cd81466), as Evolution reads a release at its commit.
+    readme = (Path(__file__).with_name("fixtures") / "evolution_7_7_1.md").read_text(encoding="utf-8")
     answer = history()
     end = next(i for i, row in enumerate(answer["versions"]) if row["version"] == "7.7.1")
     answer["versions"] = answer["versions"][:end + 1]

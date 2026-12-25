@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from ouroboros.net_transport import env_proxies_configured, extra_ca_bundle, remote_httpx_transport, verify_kwargs
+from ouroboros.net_transport import env_proxies_configured, remote_httpx_transport, verify_kwargs
 from ouroboros.provider_models import ZAI_PLAN_ENDPOINTS
 from ouroboros.deadline_utils import llm_transport_timeout_sec, physical_dispatch_timeout
 from ouroboros._usage_response import provider_cost_value
@@ -133,11 +133,11 @@ def _provider_error(response: httpx.Response) -> ImageBackendError:
 def _client(timeout: Any, **kwargs: Any) -> httpx.Client:
     """An httpx client on the same substrate as the remote LLM lanes.
 
-    Mirrors ``net_transport.keepalive_http_client``: a proxy-routed install without a
-    trust bundle keeps httpx's env-proxy mounts (an explicit transport would drop
-    them); every other install gets the keepalive/trust transport.
+    Mirrors ``net_transport.keepalive_http_client``: a proxy-routed install keeps httpx's
+    env-proxy mounts (an explicit transport would drop them) and takes the trust bundle as
+    ``verify``, which the mounts share; every other install gets the keepalive/trust transport.
     """
-    if env_proxies_configured() and extra_ca_bundle() is None:
+    if env_proxies_configured():
         return httpx.Client(timeout=timeout, **verify_kwargs(), **kwargs)
     return httpx.Client(timeout=timeout, transport=remote_httpx_transport(), **kwargs)
 

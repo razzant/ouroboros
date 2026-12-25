@@ -438,6 +438,203 @@ test('partial ranges retry their own page token and keep gaps on other loaded ra
     assert.doesNotMatch(f.q('[data-history-coverage]').textContent,/unavailable/); reader.close();
 });
 
+// #5517 bounds an older read by stored rows and bytes, so one physical portion can hold only rows the Place
+// sheet filters (progress, replay evidence, rows without place facts). The gesture that meets such a portion
+// keeps reading inside itself, so a single Load older never looks dead.
+test('one Load older gesture walks a portion of only hidden rows until a shown row lands', async (t) => {
+    const f = fixture(t); const asked = []; const told = [];
+    const reader = mount(f, { readHistory: async ({ cursor, tags }) => {
+        asked.push(cursor); told.push(tags);
+        if (cursor === null) return page([row('new', 'newest')], 'p1');
+        if (cursor === 'p1') return page([{ ...row('step', 'hidden step'), is_progress: true },
+            { history_id: 'evidence', text: 'hidden evidence', role: 'system' }], 'p2');
+        return page([row('old', 'older')]);
+    } });
+    await tick();
+    f.q('[data-history-older]').click(); await tick();
+    assert.deepEqual(asked, [null, 'p1', 'p2'], 'one gesture read both bounded portions');
+    assert.deepEqual(told.map((tags) => tags.mode), ['newest', 'older', 'older']);
+    assert.deepEqual(shownTexts(f), ['older', 'newest']);
+    assert.equal(f.q('[data-history-older]').hidden, true, 'the walk ended where saved history ends');
+    assert.equal(f.q('[data-history-status]').textContent, '');
+    reader.close();
+});
+
+test('a gesture whose every older portion is hidden lands the beginning, not a dead silence', async (t) => {
+    const f = fixture(t); const asked = [];
+    const reader = mount(f, { readHistory: async ({ cursor }) => {
+        asked.push(cursor);
+        if (cursor === null) return page([row('new', 'newest')], 'p1');
+        if (cursor === 'p1') return page([{ ...row('h1'), is_progress: true }], 'p2');
+        return page([{ ...row('h2'), is_progress: true }]);
+    } });
+    await tick();
+    f.q('[data-history-older]').click(); await tick();
+    assert.deepEqual(asked, [null, 'p1', 'p2']);
+    assert.deepEqual(shownTexts(f), ['newest'], 'nothing new is shown because nothing shown was saved there');
+    assert.match(f.q('[data-history-coverage]').textContent, /Start of the record saved when this was read\./);
+    assert.equal(f.q('[data-history-older]').hidden, true);
+    reader.close();
+});
+
+test('a walk that fails midway keeps what it landed and resumes from the unread portion', async (t) => {
+    const f = fixture(t); const asked = [];
+    const reader = mount(f, { readHistory: async ({ cursor }) => {
+        asked.push(cursor);
+        if (cursor === null) return page([row('new', 'newest')], 'p1');
+        if (cursor === 'p1') return page([{ ...row('h1'), is_progress: true }], 'p2');
+        if (asked.length === 3) throw new Error('Saved history is busy.');
+        return page([row('old', 'older')]);
+    } });
+    await tick();
+    f.q('[data-history-older]').click(); await tick();
+    assert.equal(f.q('[data-history-status]').textContent, 'Saved history is busy.');
+    assert.deepEqual(shownTexts(f), ['newest'], 'the landed hidden-only portion paints nothing new, honestly');
+    assert.equal(f.q('[data-history-older]').hidden, false, 'the walk still has somewhere older to go');
+    f.q('[data-history-retry]').click(); await tick();
+    assert.deepEqual(asked, [null, 'p1', 'p2', 'p2'], 'retry resumes at the unread portion, never re-lands the first');
+    assert.deepEqual(shownTexts(f), ['older', 'newest']);
+    reader.close();
+});
+
+test('an invalid continuation refuses to pretend: nothing lands and the retry rereads that same portion', async (t) => {
+    const f = fixture(t); const asked = [];
+    const reader = mount(f, { readHistory: async ({ cursor }) => {
+        asked.push(cursor);
+        if (cursor === null) return page([row('new', 'newest')], 'p1');
+        if (cursor === 'p1') return page([{ ...row('h1'), is_progress: true }], 'p2');
+        return page([{ ...row('h2'), is_progress: true }], 'p2');  // a page that repeats its own cursor
+    } });
+    await tick();
+    f.q('[data-history-older]').click(); await tick();
+    assert.match(f.q('[data-history-status]').textContent, /no page was skipped/);
+    assert.deepEqual(asked, [null, 'p1', 'p2']);
+    assert.deepEqual(shownTexts(f), ['newest'], 'the refused portion landed nothing');
+    f.q('[data-history-retry]').click(); await tick();
+    assert.deepEqual(asked, [null, 'p1', 'p2', 'p2'], 'retry rereads the refused portion itself');
+    reader.close();
+});
+
+test('closing during the walk aborts the pending portion and ignores its late answer', async (t) => {
+    const f = fixture(t); const pending = deferred(); let signal; const asked = [];
+    const reader = mount(f, { readHistory: (request) => {
+        asked.push(request.cursor);
+        if (request.cursor === null) return Promise.resolve(page([row('new', 'newest')], 'p1'));
+        if (request.cursor === 'p1') return Promise.resolve(page([{ ...row('h1'), is_progress: true }], 'p2'));
+        signal = request.signal; return pending.promise;
+    } });
+    await tick();
+    f.q('[data-history-older]').click(); await tick();
+    assert.deepEqual(asked, [null, 'p1', 'p2'], 'the walk had begun when the reader was closed');
+    f.q('[data-history-back]').click(); reader.close();
+    assert.equal(signal.aborted, true);
+    pending.resolve(page([row('late', 'late older')])); await tick();
+    assert.equal(f.q('.place-convo'), null);
+});
+
+test('a letter of the opened work ends the walk even on a progress row', async (t) => {
+    const f = fixture(t); const asked = [];
+    // The receiving side of a linked Ouroboros (`peer_letter_card` rides the work's own progress line).
+    const letter = { history_id: 'chat:l', role: 'assistant', text: 'a letter step', task_id: 'letter-1', is_progress: true,
+        ts: '2026-12-15T10:00:00Z', peer_letter_card: { letter_id: 'L1', to: 'Velm', to_seed: 'install-velm',
+            text: 'Count the files.', state: 'accepted_running', phase: 'running', ceiling_usd: 1, spent_usd: null } };
+    const host = f.doc.createElement('div'); f.doc.body.append(host);
+    const work = { taskId: 'letter-1', title: 'Installer test', from: 'Mac', status: 'completed' };
+    const reader = mountPlaceHistory(host, place, { ...room, work }, { onBack: () => reader.close(),
+        readHistory: async ({ cursor }) => {
+            asked.push(cursor);
+            if (cursor === null) return page([row('new', 'newest')], 'p1');
+            return page([letter], 'p2');  // a bounded portion whose one row is the letter on progress
+        } });
+    await tick();
+    host.querySelector('[data-history-older]').click(); await tick();
+    assert.deepEqual(asked, [null, 'p1'], 'the letter landed, so the walk stopped without reading p2');
+    const card = host.querySelector('.peer-letter-card');
+    assert.equal(card.dataset.letterId, 'L1');
+    assert.equal(card.querySelector('.peer-letter-text').textContent, 'Count the files.');
+    assert.equal(host.querySelector('[data-history-older]').hidden, false, 'saved history still has more');
+    reader.close();
+});
+
+test('split Place ranges interleave letter and chat by time while preserving imported ties and exact range Retry', async t => {
+    const f = fixture(t), asked = [];
+    const at = minute => `2026-12-15T10:${minute}:00Z`;
+    const chat = (seq, minute, text, legacyCall = false) => ({ ...row(`chat:${seq}`, text), ts: at('59'), reading_at: at(minute),
+        history_position: { source: 'chat', offset: seq }, place_history: { kind: 'message', ...(!legacyCall && { sent_at: at(minute) }) } });
+    const letter = (seq, minute, text) => ({ history_id: `progress:${seq}`, ts: at(minute), role: 'assistant',
+        text, is_progress: true, task_id: 'letter-work', history_position: { source: 'progress', offset: seq },
+        peer_letter_card: { letter_id: `L${seq}`, state: 'accepted_running', text, to: 'Velm' } });
+    const chrono = { spans: { chat: { chain: 'dialog-chrono-500' } } };
+    const caption = chat(1, '10', 'legacy call caption', true);
+    const first = { ...page([chat(2, '00', 'first imported'), caption, letter(1, '10', '10:10 letter')], 'p2'),
+        page_cursor: 'range-1', continues_page: true, coverage: chrono, window: { complete: false, truncated_by: ['progress_projection_failed'] } };
+    const second = { ...page([chat(400, '00', 'older imported tie'), letter(9, '05', '10:05 letter')]), page_cursor: 'range-2', coverage: chrono };
+    const host = f.doc.createElement('div'); f.doc.body.append(host);
+    const reader = mountPlaceHistory(host, place, { ...room, work: { taskId: 'letter-work' } }, { onBack: () => reader.close(),
+        readHistory: async ({ cursor }) => {
+            asked.push(cursor);
+            if (cursor === null) return { ...page([chat(100, '55', 'newest')], 'p1'), coverage: chrono };
+            if (cursor === 'p1') return first;
+            if (cursor === 'range-1') return { ...first, messages: [chat(2, '00', 'first imported'), { ...caption, text: 'repaired caption' }, letter(1, '10', '10:10 letter')],
+                window: { complete: false, truncated_by: ['page'] } };
+            return second;
+        } });
+    await tick();
+    const texts = () => host.querySelector('[data-history-messages]').children.map(node =>
+        (node.querySelector('.peer-letter-text') || node.querySelector('.place-convo-text')).textContent);
+    host.querySelector('[data-history-older]').click(); await tick();
+    assert.deepEqual(texts(), ['first imported', 'legacy call caption', '10:10 letter', 'newest']);
+    host.querySelector('[data-history-older]').click(); await tick();
+    assert.deepEqual(texts(), ['older imported tie', 'first imported', '10:05 letter', 'legacy call caption', '10:10 letter', 'newest']);
+    assert.equal(host.querySelector('[data-history-messages]').children[3].querySelector('time').getAttribute('datetime'),
+        caption.ts, 'the old call still shows its own time');
+    host.querySelector('[data-history-range]').click(); await tick();
+    assert.deepEqual(asked, [null, 'p1', 'p2', 'range-1']);
+    assert.deepEqual(texts(), ['older imported tie', 'first imported', '10:05 letter', 'repaired caption', '10:10 letter', 'newest']);
+    reader.close();
+});
+
+for (const minute of ['05', '15']) {
+    test(`a ${minute}-minute Place letter keeps the row selected while waiting, in a scaled, partial viewport`, async t => {
+        const f = fixture(t), pending = deferred(), box = f.doc.createElement('div'), host = f.doc.createElement('div');
+        const scale = 1.5, rowHeight = 40, edge = 50, at = min => `2026-12-15T10:${min}:00+00:00`;
+        box.dataset.placeBody = ''; box.append(host); f.doc.body.append(box);
+        Object.assign(box, { clientTop: 2, clientHeight: 65, offsetHeight: 70,
+            getBoundingClientRect: () => ({ top: edge, height: 70 * scale }), scrollBy: (_x, dy) => { box.scrollTop += dy; } });
+        const feed = () => host.querySelector('[data-history-messages]');
+        const offset = () => 100 + (host.querySelector('[data-history-status]').textContent ? 12 : 0);
+        Object.defineProperty(box, 'scrollHeight', { get: () => offset() + rowHeight * feed().children.length });
+        const make = f.doc.createElement;
+        f.doc.createElement = tag => {
+            const node = make(tag);
+            if (tag === 'article') node.getBoundingClientRect = () => {
+                const top = edge + scale * (box.clientTop + offset() + rowHeight * feed().children.indexOf(node) - box.scrollTop);
+                return { top, bottom: top + scale * rowHeight, height: scale * rowHeight };
+            };
+            return node;
+        };
+        const chat = min => ({ ...row(`chat:${min}`, min), ts: at(min) });
+        const progress = { history_id: 'progress:3', role: 'assistant', is_progress: true, task_id: 'letter-work', ts: at(minute),
+            text: 'Letter', peer_letter_card: { letter_id: 'L', state: 'accepted_running', text: 'Letter', to: 'Velm' } };
+        const reader = mountPlaceHistory(host, place, { ...room, work: { taskId: 'letter-work' } }, { onBack: () => reader.close(),
+            readHistory: async ({ cursor }) => cursor === null ? page([chat('50')], 'part:0')
+                : cursor === 'part:0' ? { ...page([chat('00'), chat('10'), chat('20')], 'part:1'), continues_page: true }
+                : pending.promise });
+        const older = host.querySelector('[data-history-older]');
+        await tick(); older.click(); await tick();
+        box.scrollTop = offset() + 3;
+        older.click(); await tick();
+        // A wheel/gesture while the network waits now shows the second row with its first 7 CSS pixels clipped.
+        box.scrollTop = offset() + rowHeight + 7;
+        const reading = () => feed().children.find(node => node.querySelector('.place-convo-text')?.textContent === '10');
+        const before = reading().getBoundingClientRect().top;
+        pending.resolve(page([progress])); await tick();
+        assert.equal(reading().getBoundingClientRect().top, before,
+            'only a change above the actual passage can move the scroll offset');
+        reader.close();
+    });
+}
+
 test('room API validates identity, safe integers, unknown count and coverage', async (t) => {
     const f=fixture(t); const controller=new AbortController(); f.reply(()=>index());
     assert.deepEqual(await readPlaceRooms(place.id,{signal:controller.signal}),{rooms:[room],coverage});
@@ -497,6 +694,21 @@ test('translation preserves authored messages while chrome translates', async (t
 const viewChanged = () => Object.assign(new Error('history_view_changed'), { status: 409, body: { reason_code: 'history_view_changed' } });
 const shownTexts = (f) => [...f.q('[data-history-messages]').children].map((node) => node.querySelector('.chat-markdown').textContent);
 
+test('a changed view midway through hidden portions replaces the chain at once', async (t) => {
+    const f = fixture(t), asked = [];
+    const reader = mount(f, { readHistory: async ({ cursor }) => {
+        asked.push(cursor);
+        if (asked.length === 1) return page([row('new', 'newest')], 'p1');
+        if (cursor === 'p1') return page([{ ...row('h1'), is_progress: true }], 'p2');
+        if (cursor === 'p2') throw viewChanged();
+        return page([row('imported', 'new order')]);
+    } });
+    await tick(); f.q('[data-history-older]').click(); await tick();
+    assert.deepEqual(asked, [null, 'p1', 'p2', null]);
+    assert.deepEqual(shownTexts(f), ['new order']);
+    reader.close();
+});
+
 test('a changed view rereads the newest page and replaces the shown ranges only once it arrives', async (t) => {
     const f = fixture(t); const requests = []; const fresh = deferred(); let busyOnce = true; const told = [];
     const reader = mount(f, { readHistory: async ({ cursor, tags }) => {
@@ -545,15 +757,20 @@ test('a changed view met by Retry this range replaces the chain too; closing ign
     assert.equal(f.q('.place-convo'), null);
 });
 
+// An instant on the viewer's clock, worded as the device's locale words it (`Mar 1, 2024, 10:00 AM` in English).
+const timeWords = (iso, year = {}) => new Date(iso).toLocaleString([],
+    { ...year, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const withYear = { year: 'numeric' };
+
 test('a time outside the current year names its year, in rows and in the room list', async (t) => {
     const year = new Date().getFullYear();
     const f = fixture(t);
     f.reply(() => page([{ ...row('then', 'two years ago'), ts: `${year - 2}-06-15T12:00:00Z` }, { ...row('now', 'this year'), ts: `${year}-06-15T12:00:00Z` }]));
     const reader = mount(f); await tick();
     const times = [...f.doc.body.querySelectorAll('time')].map((node) => node.textContent);
-    assert.match(times[0], new RegExp(String(year - 2)));
-    assert.doesNotMatch(times[1], new RegExp(String(year)));
-    assert.match(placeRoomsHtml({ rooms: [{ ...room, last_at: `${year - 1}-03-01T08:00:00Z` }], coverage }), new RegExp(String(year - 1)));
+    assert.deepEqual(times, [timeWords(`${year - 2}-06-15T12:00:00Z`, withYear), timeWords(`${year}-06-15T12:00:00Z`)]);
+    const lastAt = `${year - 1}-03-01T08:00:00Z`;
+    assert.ok(placeRoomsHtml({ rooms: [{ ...room, last_at: lastAt }], coverage }).includes(`>${timeWords(lastAt, withYear)}</time>`));
     reader.close();
 });
 
@@ -587,10 +804,14 @@ test('a row shows the send time its arrival recorded; the title keeps when it wa
     assert.deepEqual(shownTime(imported), { at: imported.ts, title: 'Sent 2024-03-01T10:00:00+00:00 · saved 2026-10-26T09:00:00+00:00' });
     assert.deepEqual(shownTime(late), { at: '2026-10-26T08:00:00+00:00', title: 'Sent 2026-10-26T08:00:00+00:00 · saved 2026-10-26T09:05:00+00:00' });
     assert.deepEqual(shownTime(receipt), { at: receipt.ts, title: receipt.ts }, 'no send time is invented');
+    // Read in 2026 whatever year the run is in, so the 2026 rows carry no year (a year shown is the test above).
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-08T12:00:00Z') });
     const f = fixture(t); f.reply(() => page([imported, late, receipt])); const reader = mount(f); await tick();
     const times = [...f.doc.body.querySelectorAll('time')];
     assert.deepEqual(times.map((node) => node.getAttribute('datetime')), [imported.ts, '2026-10-26T08:00:00+00:00', receipt.ts]);
-    assert.match(times[0].textContent, /2024/); reader.close();
+    // The late row says when it was sent (08:00 UTC), not when it was saved (09:05 UTC).
+    assert.deepEqual(times.map((node) => node.textContent),
+        [timeWords(imported.ts, withYear), timeWords('2026-10-26T08:00:00+00:00'), timeWords(receipt.ts)]); reader.close();
 });
 
 test('a current refused read takes the saved conversation text; a failed one, or one the closed sheet left, does not', async (t) => {

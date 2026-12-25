@@ -40,7 +40,7 @@ RICH = ("## Route budget\n\n- Park first, at ten\n- Then the museum\n\n"
         "```mermaid\ngraph LR\n  Park --> Museum --> Cafe\n```\n\n"
         '```chart\n{"type": "bar", "data": {"labels": ["Museum", "Cafe", "Tram"], '
         '"datasets": [{"label": "Euro", "data": [24, 36, 10]}]}}\n```\n\n'
-        f"More at [the guide]({GUIDE}) and [the plan](/projects/secret-room).")
+        f"More at [the guide]({GUIDE}) and [the plan](/projects/secret-room), as [first asked]({QUESTION_ROW}).")
 # An answer charting points (a scatter without labels): its file keeps every point in the chart's data table.
 POINTS = ("Points along the river walk.\n\n"
           '```chart\n{"type": "scatter", "data": {"datasets": [{"label": "Walk", '
@@ -315,6 +315,8 @@ def test_an_answer_leaves_as_one_page_of_its_own_rendering(ui, width, scheme):
     # outside its message.
     quote = answer.locator(":scope > .chat-quote")
     assert quote.is_visible() and QUESTION[:22] in quote.inner_text(), quote.inner_text()
+    # Its link to that saved row is a link only this room follows (chat_markdown.js `rowLinks`).
+    assert answer.locator(".message a.md-row-link[role=link]").inner_text() == "first asked"
     sheet = open_share(page, answer)
     assert sheet.locator("[data-share-format]").evaluate_all("nodes => nodes.map((node) => node.dataset.shareFormat)") \
         == ["text", "card", "file"]
@@ -339,6 +341,8 @@ def test_an_answer_leaves_as_one_page_of_its_own_rendering(ui, width, scheme):
     assert 'class="ouro-share-chart"' in html and "data:image/png;base64," in html, "the chart leaves as its picture"
     assert "widget-chart-data" in html and ">36<" in html, "and its data beside it"
     assert GUIDE in html and "secret-room" not in html, "a web address stays; the host's own route does not"
+    assert "as first asked." in html and 'role="link"' not in html and "md-row-link" not in html, \
+        "a link only its room follows leaves as its words, never a control that goes nowhere"
     assert "data-code-copy" not in html and "<button" not in html
     page.keyboard.press("Escape")
     sheet.wait_for(state="detached")

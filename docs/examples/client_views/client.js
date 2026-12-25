@@ -40,6 +40,10 @@ async function connect() {
             const row = document.createElement('li');
             row.dataset.role = message.role;
             row.dataset.accepted = String(message.ingress_accepted === true);
+            // The ids the frame already carries: whose turn, which send it echoes, which delivery.
+            if (message.task_id) row.dataset.taskId = message.task_id;
+            if (message.client_message_id) row.dataset.clientMessageId = message.client_message_id;
+            if (message.delivery_id) row.dataset.deliveryId = message.delivery_id;
             row.textContent = `${message.role}: ${message.content}`;
             document.querySelector('#messages').appendChild(row);
             if (message.ingress_accepted === true) status.textContent = 'Accepted by the core';

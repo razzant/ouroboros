@@ -26,22 +26,19 @@ def _build_revalidation_failure(
     kind: str,
     before: Dict[str, Any],
     after: Optional[Dict[str, Any]] = None,
+    author_continuation: bool = False,
 ) -> str:
+    retry = ("Check the final files and retry this continuation with the same review_reference and author_disposition."
+             if author_continuation else "Check the final files and re-run commit_reviewed on the final staged diff.")
     if kind == "revalidation_failed":
-        return (
-            "⚠️ REVIEW_REVALIDATION_FAILED: the prepared review candidate changed. "
-            f"before={before.get('fingerprint', '')[:12]}, "
-            f"after={str((after or {}).get('fingerprint', ''))[:12]}. "
-            "The reviewed findings were invalidated and were NOT carried forward. "
-            "Re-run commit_reviewed on the final staged diff."
-        )
-    detail = before.get("reason") or (after or {}).get("reason") or "fingerprint unavailable"
-    return (
-        "⚠️ REVIEW_REVALIDATION_FAILED: could not fingerprint the staged diff "
-        f"for reviewed-commit revalidation ({detail}). "
-        "The attempt was recorded as degraded and reviewed findings were NOT carried forward. "
-        "Fix the git diff issue, then re-run commit_reviewed."
-    )
+        first, last = str(before.get("fingerprint", "")), str((after or {}).get("fingerprint", ""))
+        change = ("selected working files no longer match the prepared candidate (staged fingerprint unchanged)"
+                  if first == last else f"the staged candidate changed (before={first[:12]}, after={last[:12]})")
+    else:
+        detail = before.get("reason") or (after or {}).get("reason") or "fingerprint unavailable"
+        change = f"could not verify the prepared candidate ({detail})"
+    return (f"⚠️ REVIEW_REVALIDATION_FAILED: {change}. No commit was made. "
+            "Any saved review remains a record of its original subject. " + retry)
 
 
 def handle_revalidation_failure(
@@ -54,7 +51,8 @@ def handle_revalidation_failure(
     kind: str,
     record_commit_attempt=_record_commit_attempt,
 ) -> str:
-    msg = _build_revalidation_failure(kind=kind, before=pre_fingerprint, after=post_fingerprint)
+    msg = _build_revalidation_failure(kind=kind, before=pre_fingerprint, after=post_fingerprint,
+                                      author_continuation=getattr(ctx, "_author_commit_source", None) is not None)
     fingerprint_status = "mismatch" if kind == "revalidation_failed" else "unavailable"
     degraded_reason = (
         pre_fingerprint.get("reason")
@@ -80,7 +78,7 @@ def handle_revalidation_failure(
         duration_sec=time.time() - commit_start,
         critical_findings=[],
         advisory_findings=[],
-        readiness_warnings=["Reviewed findings invalidated; commit must be re-reviewed."],
+        readiness_warnings=["The candidate must pass revalidation before committing."],
         phase="revalidation",
         pre_review_fingerprint=pre_fingerprint.get("fingerprint", ""),
         post_review_fingerprint=(post_fingerprint or {}).get("fingerprint", ""),

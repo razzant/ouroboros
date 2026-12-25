@@ -143,11 +143,14 @@ def _assert_strip_geometry(facts: dict) -> None:
     assert abs(facts["minCap"]["left"] - band["left"]) <= 0.6 and abs(facts["maxCap"]["right"] - band["right"]) <= 0.6, facts
 
 
-def _launch(pw, engine: str, **context):
+def _launch(pw, engine: str, *, layout_scrollbars: bool = False, **context):
     from playwright.sync_api import Error as PlaywrightError
 
+    options = {"headless": True}
+    if layout_scrollbars and engine == "chromium":
+        options["ignore_default_args"] = ["--hide-scrollbars"]
     try:
-        browser = getattr(pw, engine).launch(headless=True)
+        browser = getattr(pw, engine).launch(**options)
     except PlaywrightError as exc:
         pytest.skip(f"{engine} is not installed: {exc}")
     return browser, browser.new_page(**context)
@@ -661,7 +664,7 @@ def test_agents_rows_say_auto_or_the_level_in_the_model_name(role_ui, tmp_path, 
     expect(reviewer).to_be_checked()
     reviewer.press("Space")
     expect(reviewer).not_to_be_checked()
-    expect(plain.locator('[data-subagent-field="effort"] option[value=""]')).to_have_text("Auto (chat range)")
+    expect(plain.locator('[data-subagent-field="effort"] option[value=""]')).to_have_text("Auto (work’s effort)")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     _shot(page, tmp_path, f"settings-agents-effort-auto-{width}")
     for agent_id, expected in (("direct", "X-High · in the model name"), ("agent", "High · in the model name")):

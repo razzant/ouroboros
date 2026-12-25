@@ -3,21 +3,31 @@
 Under ``PYTHONPYCACHEPREFIX`` CPython writes ``<prefix>/<source directory>/<name>.<tag>.pyc`` (the
 drive stripped on Windows), so the mirror names its source: the ``bytecode`` step of the
 ``runtime_retirement`` job removes a mirror whose source is gone everywhere it could be, keeps every
-other one, and owes the rest of a run past its unlink budget to the next run.
+other one, and owes the rest of a run past its unlink budget to the next run. Inside a present
+mirror, another CPython's bytecode goes once older than the GC retention.
 """
 from __future__ import annotations
 
 import ctypes
+import errno
 import importlib.util
 import os
 import pathlib
+import re
+import stat
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import maintenance_jobs, maintenance_retirement as retirement
+
+_LIVE = sys.implementation.cache_tag
+_OTHER = "cpython-39"  # earlier than the supported test interpreters (3.10+)
+cpython_only = pytest.mark.skipif(not re.fullmatch(r"cpython-[0-9]+", str(_LIVE or "")),
+                                  reason="this interpreter writes no numeric CPython cache tag")
 
 
 @pytest.fixture
@@ -39,6 +49,15 @@ def _compiled(data, source_file: pathlib.Path) -> pathlib.Path:
     cached.parent.mkdir(parents=True, exist_ok=True)
     cached.write_bytes(b"\x00" * 64)
     return cached
+
+
+def _old(path: pathlib.Path) -> pathlib.Path:
+    """PATH written and dated a day past the GC retention term."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x00" * 16)
+    stamp = time.time() - (retirement.get_gc_retention_days() + 1) * 86400
+    os.utime(path, (stamp, stamp))
+    return path
 
 
 def _tree(base: pathlib.Path, *modules: str) -> list:
@@ -88,12 +107,13 @@ def test_a_vanished_subdirectory_under_a_live_tree_goes_alone(data, tmp_path):
 def test_an_unreadable_source_keeps_its_mirror(data, tmp_path):
     [source] = _tree(tmp_path / "locked" / "inner", "pkg/a.py")
     pyc = _compiled(data, source)
+    other = _old(pyc.with_name(f"a.{_OTHER}.pyc"))  # another CPython's, aged: its mirror is never read
     (tmp_path / "locked").chmod(0o000)  # the source can no longer be asked: unknown, never gone
     try:
         report = retirement.prune_stale_bytecode(data)
     finally:
         (tmp_path / "locked").chmod(0o755)
-    assert pyc.exists() and report["removed"] == 0 and report["unknown"] >= 1
+    assert pyc.exists() and other.exists() and report["removed"] == report["unlinked"] == 0 and report["unknown"] >= 1
 
 
 def test_the_budget_leaves_the_rest_owed_and_the_next_run_finishes(data, tmp_path):
@@ -132,7 +152,7 @@ def test_a_legacy_tree_an_older_body_wrote_again_goes_whole_within_the_budget(da
 def test_a_worker_writing_into_a_live_mirror_loses_nothing(data, tmp_path):
     [source] = _tree(tmp_path / "live", "pkg/a.py")
     mirror = _compiled(data, source).parent
-    written, stop = [], threading.Event()
+    written, wrote, stop = [], threading.Event(), threading.Event()
 
     def worker():
         index = 0
@@ -140,11 +160,14 @@ def test_a_worker_writing_into_a_live_mirror_loses_nothing(data, tmp_path):
             path = mirror / f"w{index}.cpython-310.pyc"
             path.write_bytes(b"\x00")
             written.append(path)
+            wrote.set()
             index += 1
+            stop.wait(0.001)  # bound fixture growth while the streaming walker runs
 
     thread = threading.Thread(target=worker)
     thread.start()
     try:
+        assert wrote.wait(5)
         reports = [retirement.prune_stale_bytecode(data) for _ in range(20)]
     finally:
         stop.set()
@@ -176,6 +199,126 @@ def test_userbase_and_links_are_never_touched(data, tmp_path):
     assert retirement.prune_stale_bytecode(data)["unlinked"] == 0, "a linked prefix is not walked"
 
 
+@cpython_only
+def test_another_cpythons_bytecode_in_a_present_mirror_goes_once_aged_and_no_other_name_does(
+        data, tmp_path, monkeypatch):
+    """#3592: in a mirror whose source is present only a regular ``<name>.cpython-<N>[.opt-1|.opt-2].pyc`` of an earlier
+    CPython goes, once older than the GC retention. This interpreter's tags (optimized too), pytest's rewrite cache,
+    malformed or other tags, a link, the user base and a young file stay; the young one owes no deadline of its own and
+    goes on a natural pass once past its term."""
+    [source] = _tree(tmp_path / "live", "pkg/a.py")
+    mirror = _compiled(data, source).parent
+    old = [_old(mirror / f"a.{_OTHER}{opt}.pyc") for opt in ("", ".opt-1", ".opt-2")]
+    kept = [_old(mirror / name) for name in (
+        f"a.{_LIVE}.pyc", f"a.{_LIVE}.opt-1.pyc", f"a.{_LIVE}.opt-2.pyc", f"a.{_LIVE}-pytest-8.3.4.pyc",
+        f"a.{_OTHER}-pytest-8.3.4.pyc", f"a.{_OTHER}.opt-3.pyc", f"a.{_OTHER}t.pyc", f"a.{_OTHER}.pyc.tmp",
+        f".{_OTHER}.pyc", "a.cpython-3x.pyc", "a.cpython-３１０.pyc", "a.cpython-309.pyc",
+        "a.cpython-399.pyc", "a.pypy310.pyc", "a.pyc")]
+    young = mirror / f"b.{_OTHER}.pyc"
+    young.write_bytes(b"\x00")
+    target = _old(tmp_path / "outside" / f"t.{_OTHER}.pyc")
+    link = mirror / f"linked.{_OTHER}.pyc"
+    link.symlink_to(target)
+    userbase = _old(data / "state" / "python-userbase" / "lib" / f"site.{_OTHER}.pyc")
+    report = retirement.prune_stale_bytecode(data)
+    assert (report["unlinked"], report["removed"], report["errors"]) == (len(old), 0, 0), report
+    assert "next_due" not in report, "a young file owes no deadline of its own"
+    assert not any(path.exists() for path in old)
+    assert all(path.exists() for path in kept) and young.exists() and userbase.exists()
+    assert link.is_symlink() and target.exists(), "a link is neither followed nor removed"
+    assert retirement.prune_stale_bytecode(data)["unlinked"] == 0, "a second run removes nothing"
+    older = young.stat().st_mtime - 2 * 86400
+    os.utime(young, (older,) * 2)
+    assert retirement.prune_stale_bytecode(data, retention_days=1)["unlinked"] == 1 and not young.exists()
+    young.write_bytes(b"\x00")  # the ordinary job still uses the shared default
+    later = young.stat().st_mtime + retirement.get_gc_retention_days() * 86400 + 1
+    monkeypatch.setattr(retirement, "time", SimpleNamespace(time=lambda: later))
+    assert retirement.prune_stale_bytecode(data)["unlinked"] == 1 and not young.exists()
+    assert all(path.exists() for path in kept) and link.is_symlink()
+
+
+@cpython_only
+def test_old_tags_and_gone_mirrors_share_one_budget_and_the_rest_is_owed(data, tmp_path):
+    """#3592: unlinks of another CPython's files, a gone mirror's files and its directories draw on one budget; a run
+    that spends it owes the rest through ``next_due`` and the next run finishes."""
+    import shutil
+
+    [source] = _tree(tmp_path / "live", "pkg/a.py")
+    mirror = _compiled(data, source).parent
+    old = [_old(mirror / f"m{n}.{_OTHER}.pyc") for n in range(5)]
+    gone = [_compiled(data, path) for path in _tree(tmp_path / "gone", "pkg/a.py", "pkg/b.py")]
+    shutil.rmtree(tmp_path / "gone")
+    first = retirement.prune_stale_bytecode(data, budget=6)
+    assert (first["unlinked"], first["errors"]) == (6, 0) and first["next_due"] is not None
+    assert not all(path.exists() for path in gone) and not all(path.exists() for path in old)
+    second = retirement.prune_stale_bytecode(data)
+    assert second["unlinked"] == 3 and "next_due" not in second and first["removed"] + second["removed"] == 1
+    assert not any(path.exists() for path in [*gone, *old]) and (mirror / f"a.{_LIVE}.pyc").exists()
+
+
+@cpython_only
+@pytest.mark.skipif(sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="POSIX write permission; root writes through it")
+def test_an_old_tag_that_cannot_be_unlinked_is_counted_and_stays(data, tmp_path):
+    [source] = _tree(tmp_path / "live", "pkg/a.py")
+    mirror = _compiled(data, source).parent
+    stuck = _old(mirror / f"a.{_OTHER}.pyc")
+    mirror.chmod(0o555)  # the file may be read, never unlinked
+    try:
+        report = retirement.prune_stale_bytecode(data)
+    finally:
+        mirror.chmod(0o755)
+    assert (report["errors"], report["unlinked"]) == (1, 0) and "next_due" not in report and stuck.exists()
+
+
+@pytest.mark.parametrize("tag, unlinked", [(None, 0), ("pypy310", 0), ("cpython-313t", 0), ("cpython", 0),
+                                           ("cpython-３１０", 0), ("cpython-39", 0), ("cpython-310", 0), ("cpython-312", 1)])
+def test_only_a_numeric_cpython_interpreter_judges_another_tag_old(data, tmp_path, monkeypatch, tag, unlinked):
+    """#3592: an interpreter without a numeric CPython cache tag calls no tag old; one with it spares its own."""
+    [source] = _tree(tmp_path / "live", "pkg/a.py")
+    old = _old(_compiled(data, source).with_name("old.cpython-310.pyc"))
+    future = _old(old.with_name("newer.cpython-313.pyc"))
+    monkeypatch.setattr(retirement, "sys", SimpleNamespace(platform=sys.platform,
+                                                           implementation=SimpleNamespace(cache_tag=tag)))
+    report = retirement.prune_stale_bytecode(data)
+    assert (report["unlinked"], report["errors"], old.exists()) == (unlinked, 0, not unlinked)
+    assert future.exists()
+
+
+@pytest.mark.parametrize('blocked', ['state', 'current_prefix', 'legacy_prefix'])
+def test_bytecode_does_not_scan_a_reparse_prefix_or_its_parent(data, tmp_path, monkeypatch, blocked):
+    [source] = _tree(tmp_path / 'live', 'pkg/a.py')
+    current = _old(_compiled(data, source).with_name(f'a.{_OTHER}.pyc'))
+    state = data / 'state'
+    legacy = _old(state / 'pycache' / f'a.{_OTHER}.pyc')
+    anchor = {'state': state, 'current_prefix': state / 'pycache.noindex', 'legacy_prefix': legacy.parent}[blocked]
+    real_lstat, real_scandir = os.lstat, os.scandir
+    asked = []
+
+    def lstat(path, *args, **kw):
+        result = real_lstat(path, *args, **kw)
+        if os.fspath(path) == os.fspath(anchor):
+            asked.append(path)
+            return SimpleNamespace(st_mode=result.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return result
+
+    def scandir(path):
+        assert not pathlib.Path(path).is_relative_to(anchor), f'walk reached reparse boundary: {path}'
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, 'lstat', lstat)
+    monkeypatch.setattr(os, 'scandir', scandir)
+    monkeypatch.setattr(retirement, 'sys', SimpleNamespace(platform=sys.platform,
+                        implementation=SimpleNamespace(cache_tag='cpython-399')))
+    report = retirement.prune_stale_bytecode(data)
+    assert asked, f'reparse boundary was never checked: {anchor}'
+    assert report['errors'] == 0
+    assert not report.get('incomplete'), 'a known reparse point is intentionally out of scope'
+    assert report['unknown'] == (blocked == 'state')
+    assert legacy.exists() == (blocked != 'current_prefix')
+    assert current.exists() == (blocked != 'legacy_prefix')
+
+
 def test_windows_mirrors_are_stale_only_when_missing_on_every_drive(data, tmp_path):
     """CPython strips the drive, so ``<prefix>/proj/pkg`` is the mirror of ``X:\\proj\\pkg`` for any X."""
     drives = [tmp_path / "C", tmp_path / "D", tmp_path / "E"]
@@ -198,10 +341,13 @@ def test_windows_mirrors_are_stale_only_when_missing_on_every_drive(data, tmp_pa
             (drives[2] / "proj").chmod(0o755)
     shutil.rmtree(drives[2] / "proj")
     assert retirement.prune_stale_bytecode(data, sources=drives)["removed"] == 1 and not mirror.exists()
+    report = retirement.prune_stale_bytecode(data, sources=[])
+    assert report["unknown"] == 0 and not report.get("incomplete"), "an empty prefix needs no source lookup"
     mirror.mkdir(parents=True)
     (mirror / "a.cpython-310.pyc").write_bytes(b"\x00")
     report = retirement.prune_stale_bytecode(data, sources=[])
     assert mirror.exists() and report["removed"] == 0, "no drive answering proves no absence"
+    assert report["unknown"] == 1 and report["incomplete"] and "next_due" not in report
 
 
 def test_windows_drive_list_comes_from_the_system_and_each_root_is_asked_once(monkeypatch):
@@ -242,21 +388,81 @@ def test_a_drive_refusing_its_root_is_still_a_place_a_source_can_be(data, tmp_pa
     assert retirement.prune_stale_bytecode(data)["removed"] == 0 and mirror.exists()
     assert retirement._answers(str(tmp_path / "Q")) is False, "an absent root is no place a source can be"
 
+    # Windows can list an empty drive before stat of its root returns EINVAL (not ENOENT).
+    def empty_media(path, *args, **kwargs):
+        if pathlib.Path(path).is_relative_to(drives[1]):
+            raise OSError(errno.EINVAL, "no media")
+        return real(path, *args, **kwargs)
 
-def test_a_step_stopped_at_its_budget_is_owed_on_a_clock_that_has_not_ticked(data, tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "stat", empty_media)
+    assert retirement.prune_stale_bytecode(data)["removed"] == 1 and not mirror.exists()
+
+
+@pytest.mark.parametrize("prefix", [retirement.BYTECODE, retirement.LEGACY_BYTECODE], ids=["current", "legacy"])
+def test_a_step_stopped_at_its_budget_is_owed_on_a_clock_that_has_not_ticked(data, tmp_path, monkeypatch, prefix):
     """The step owes its rest at ``time.time()``; Windows' clock ticks every 15.6 ms on Python 3.10, so the next read
-    can return the same instant, and a strict comparison left the job at rest (run 42412859782, Windows shard 4)."""
-    import shutil
-
+    can return the same instant. A partial pass is also not evidence that a previous bytecode fault is gone."""
     retirement.record_startup(data, gaps=True)
-    [_compiled(data, path) for path in _tree(tmp_path / "gone", *(f"pkg/m{n}.py" for n in range(4)))]
-    shutil.rmtree(tmp_path / "gone")
+    maintenance_jobs.record(data, retirement.JOB, state="failed", errors=["bytecode"])
+    mirror = data / "state" / prefix / "gone"
+    mirror.mkdir(parents=True)
+    for n in range(4):
+        (mirror / f"m{n}.pyc").write_bytes(b"\x00")
+    monkeypatch.setattr(retirement, "sys", SimpleNamespace(pycache_prefix=None, implementation=sys.implementation))
+    monkeypatch.setattr(retirement, "_source_roots", lambda: [str(tmp_path)])
     monkeypatch.setattr(retirement, "BYTECODE_UNLINKS_PER_RUN", 2)
     instant = retirement.time.time()
     monkeypatch.setattr(retirement, "time", SimpleNamespace(time=lambda: instant))
+    assert retirement.run(data, lambda: False)["state"] == "failed"
+    row = maintenance_jobs.job(data, retirement.JOB) or {}
+    assert row["errors"] == ["bytecode"] and len(list(mirror.iterdir())) == 2
+    assert row["next_due"] == instant and retirement.due(data, row, {}, False), "the rest is owed at its own instant"
+    monkeypatch.setattr(retirement, "BYTECODE_UNLINKS_PER_RUN", 20)
     assert retirement.run(data, lambda: False)["state"] == "done"
     row = maintenance_jobs.job(data, retirement.JOB) or {}
-    assert row["next_due"] == instant and retirement.due(data, row, {}, False), "the rest is owed at its own instant"
+    assert not mirror.exists() and row["errors"] == [] and row["next_due"] is None
+
+
+@pytest.mark.parametrize("operation", ["lstat", "scandir", "stat", "_link", "no_roots"])
+def test_incomplete_bytecode_read_keeps_the_previous_error_without_a_wake(data, tmp_path, monkeypatch, operation):
+    state = data / "state"
+    prefix, source = state / retirement.BYTECODE, tmp_path / "pkg"
+    mirror = prefix / source.name
+    mirror.mkdir()
+    source.mkdir()
+    monkeypatch.setattr(retirement, "_source_roots", lambda: [tmp_path])
+    retirement.record_startup(data, gaps=True)
+    maintenance_jobs.record(data, retirement.JOB, state="failed", errors=["bytecode"])
+
+    with monkeypatch.context() as denied:
+        if operation == "no_roots":
+            denied.setattr(retirement, "_source_roots", lambda: [])
+        else:
+            target = {"lstat": state, "scandir": prefix, "stat": source, "_link": mirror}[operation]
+            original = getattr(retirement if operation == "_link" else os, operation)
+
+            def refuse(path, *args, **kwargs):
+                if pathlib.Path(getattr(path, "path", path)) == target:
+                    raise PermissionError(errno.EACCES, "read refused", str(target))
+                return original(path, *args, **kwargs)
+
+            if operation == "_link":
+                denied.setattr(retirement, operation, refuse)
+            else:
+                denied.setattr(retirement, "os", SimpleNamespace(**{**vars(os), operation: refuse}))
+        report = retirement.prune_stale_bytecode(data)
+        assert report["unknown"] == 1 and report["incomplete"] and "next_due" not in report
+        assert retirement.run(data, lambda: False)["state"] == "failed"
+    assert mirror.is_dir()
+    row = maintenance_jobs.job(data, retirement.JOB)
+    assert row["errors"] == ["bytecode"] and row.get("next_due") is None
+    assert not retirement.due(data, row, {}, False)
+
+    retirement.artifact_changed(data, immediate=True)  # an existing producer's wake, not a read retry
+    assert retirement.due(data, maintenance_jobs.job(data, retirement.JOB), {}, False)
+    assert retirement.run(data, lambda: False)["state"] == "done"
+    row = maintenance_jobs.job(data, retirement.JOB)
+    assert row["errors"] == [] and row["next_due"] is None
 
 
 def test_the_step_runs_in_the_job_and_a_source_removal_makes_it_due(data, tmp_path, monkeypatch):

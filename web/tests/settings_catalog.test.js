@@ -38,6 +38,29 @@ test('an editor coalesces identical reads and publishes only current evidence fo
     assert.equal(catalog.get(api), undefined);
 });
 
+test('only explicit context discovery survives the ordinary catalog deadline', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const replies = new Map();
+    const catalog = createScopedModelCatalog({ fetchCatalog: (url, { signal }) => new Promise(resolve => {
+        replies.set(url, { resolve, signal });
+    }) });
+    const ordinary = 'harness_id=cursor', contexts = `${ordinary}&contexts=1`;
+    const short = catalog.read(ordinary), long = catalog.read(contexts);
+    await Promise.resolve();
+    t.mock.timers.tick(25000);
+    assert.equal((await short).read_state, 'transport');
+    const context = replies.get(`/api/model-catalog?${contexts}`);
+    assert.equal(context.signal.aborted, false);
+    t.mock.timers.tick(40000);
+    context.resolve(first);
+    assert.equal((await long).read_state, 'ok', 'a context answer after 65s reaches the editor');
+    const pending = catalog.read(contexts, { force: true });
+    await Promise.resolve();
+    t.mock.timers.tick(135000);
+    assert.equal((await pending).read_state, 'transport', 'the longer read is still bounded');
+    assert.equal(replies.get(`/api/model-catalog?${contexts}`).signal.aborted, true);
+});
+
 test('a client on an older core uses only previously requested evidence for unsupported scopes', async () => {
     const calls = [];
     let previous;

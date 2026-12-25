@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
+import uuid
 from typing import TYPE_CHECKING, Any, Callable, Dict
 
 from starlette.requests import Request
@@ -17,8 +19,10 @@ from ouroboros.gateway._helpers import (boot_precondition, json_error, json_exce
                                         request_json_or, request_repo_dir, run_sync_to_completion)
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
+from ouroboros.git_observation import local_git_objects
 from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
+from supervisor.git_ops_updates import boot_checkout_refusal, fetching_update_check
 
 if TYPE_CHECKING:
     from ouroboros.update_letter import CheckedReplacement
@@ -43,25 +47,25 @@ def _runtime_branch_defaults(request: Request) -> tuple[str, str]:
 def _managed_update_payload(*, fetch: bool, include_tags: bool,
                             on_replacement: Callable[[CheckedReplacement], None] | None = None) -> dict[str, Any]:
     from ouroboros.contracts.schema_versions import read_schema_version
-    from supervisor.git_ops import compute_managed_update_status, git_capture
-    from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, active_update_tx
+    from ouroboros.update_channels import get_managed_update_fetch_timeout_sec
+    from supervisor import update_source as _update_source
+    from supervisor.git_ops import compute_managed_update_status, list_official_update_tags
+    from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, active_update_tx, assisted_recovery_held
 
-    status = {"running_sha": "", **compute_managed_update_status(fetch=fetch)}
-    # Only a fetching check records facts. Apply uses checkout HEAD even if the letter is unreadable.
-    letter = None
+    deadline = time.monotonic() + get_managed_update_fetch_timeout_sec() if fetch else None
+    with local_git_objects():  # Pins/status stay local; the explicit fetch controls its own transport.
+        status = {"running_sha": "", **compute_managed_update_status(fetch=fetch, git_deadline=deadline)}
     try:
         from ouroboros import update_letter as _letter
 
         status = _letter.runtime_status(status)
         if fetch:
-            _letter.refresh_after_check(status, on_replacement=on_replacement)
+            _letter.refresh_after_check(status, on_replacement=on_replacement, git_deadline=deadline)
         letter = _letter.project_letter_for_panel(status)
     except Exception:
+        letter = None
         status["letter_unavailable"] = True
         log.debug("update letter projection failed", exc_info=True)
-    # Additive minimal public projection of an active managed-update
-    # transaction, so a re-opened panel can say "resolution in progress"
-    # instead of silently reading as ordinary state (a second apply 409s).
     try:
         tx = active_update_tx()
     except Exception:
@@ -73,6 +77,7 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
             "task_id": str(tx.get("task_id") or ""),
             "restart_required": bool(tx.get("restart_required")),
             **({"attempt_id": str(tx["attempt_id"])} if tx.get("attempt_id") else {}),
+            **({"assisted_recovery_held": True} if read_schema_version(tx) <= UPDATE_TX_SCHEMA_VERSION and assisted_recovery_held(tx) else {}),
             **({"local_work_recovery": True} if tx.get("stash_restore")
                or tx.get("gate_blocked_reason") == "rollback_restart_pending" else {}),
             # Its own check before the restart as the lanes write it; a newer release's marker proves nothing here.
@@ -82,26 +87,21 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
         if tx
         else {"active": False}
     )
-    latest_version = ""
-    latest_sha = status.get("latest_sha") or ""
-    if latest_sha:
-        rc, version_text, _ = git_capture(["git", "show", f"{latest_sha}:VERSION"])
-        if rc == 0:
-            latest_version = version_text.strip()
-    official_tags = []
-    if include_tags:
-        from supervisor.git_ops import list_official_update_tags
-
-        official_tags = list_official_update_tags()
+    with local_git_objects():
+        rc, version, _ = (_update_source.read_serving_git(["git", "show", f"{latest_sha}:VERSION"],
+            no_fetch=not fetch, extra_objects=None if fetch else _update_source.probe_objects_dir())
+            if (latest_sha := status.get("latest_sha")) else (1, "", ""))
+        official_tags = list_official_update_tags() if include_tags and status.get("check_ok") is True else None
+    progress = update_progress.snapshot(tx)
     return {
         "current_version": get_version(),
-        "latest_version": latest_version,
-        "official_tags": official_tags,
+        "latest_version": version.strip() if rc == 0 else "",
+        **({"official_tags": official_tags} if official_tags is not None else {}),
         "update_tx": update_tx,
-        "update_progress": update_progress.snapshot(tx),
+        "update_progress": progress,
         "letter": letter,
         **status,
-        **({"boot_deferred": True} if update_progress.boot_deferred() else {}),
+        **update_progress.boot_status(tx, progress),
         **({"managed_by_deployment": _deployment_policy.BODY_STATUS} if _body_refusal() else {}),
     }
 
@@ -139,8 +139,8 @@ def _release_repo_mutation_lock(lock_fh: Any) -> None:
 
 async def api_reset(request: Request) -> JSONResponse:
     """Read the durable outcome or admit a versioned Reset to its restart owner."""
-    from supervisor.state_initialization import (RESET_CONFIRMATION, ResetProtectionUnavailable, confirmation_refusal,
-                                                hand_off_runtime_reset, request_runtime_reset, reset_status)
+    from supervisor.state_initialization import (RESET_CONFIRMATION, ResetProtectionUnavailable, ResetStillConnected,
+        confirmation_refusal, hand_off_runtime_reset, request_runtime_reset, reset_status)
     data_dir = request_drive_root(request)
     if request.method in {"GET", "HEAD"}:
         return JSONResponse(reset_status(data_dir))
@@ -175,8 +175,8 @@ async def api_reset(request: Request) -> JSONResponse:
                 raise
             state.reset_update_lock, lock_fh = lock_fh, None  # held until exit
             return JSONResponse({"status": "requested", "restarting": True, "reset_id": reset_id})
-        except ResetProtectionUnavailable as exc:
-            return json_error(str(exc), 409, reason="reset_protection_unproved")
+        except (ResetProtectionUnavailable, ResetStillConnected) as exc:  # nothing was recorded
+            return json_error(str(exc), 409, reason=exc.reason)
         except Exception as exc:
             return json_exception(exc)
         finally:
@@ -212,11 +212,11 @@ async def api_command(request: Request) -> JSONResponse:
             except AssertionError:
                 bridge = None
             if str(cmd).strip().lower().startswith("/panic"):
-                from ouroboros.server_control import request_panic
-
-                if request_panic(bridge, cmd, evidence=panic_evidence,
+                from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
+                if request_panic(bridge, cmd, evidence=panic_evidence, data_dir=(root := request_drive_root(request)),
                                  startup_owner_command=getattr(request.app.state, "startup_owner_command", None)):
-                    return JSONResponse({"status": "ok"})
+                    return (JSONResponse({"status": "ok", "persisted": True}) if await panic_input_confirmed(data_dir=root)
+                            else json_error(PANIC_UNCONFIRMED, 503, code="panic_unconfirmed"))  # it runs either way
                 return json_error("Panic emergency owner is unavailable.", 503)
             if (refused := boot_precondition(body)) is not None:
                 return refused
@@ -296,49 +296,42 @@ async def api_command(request: Request) -> JSONResponse:
 async def api_git_log(_request: Request) -> JSONResponse:
     """Return recent commits, tags, and current branch/sha."""
     try:
-        from supervisor.git_ops import git_capture, list_commits, list_versions
+        from supervisor.update_recovery import recovery_git_log
 
-        commits = list_commits(max_count=30)
-        tags = list_versions(max_count=20)
-        rc, branch, _ = git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
-        rc2, sha, _ = git_capture(["git", "rev-parse", "--short", "HEAD"])
-        return JSONResponse({
-            "commits": commits,
-            "tags": tags,
-            "branch": branch.strip() if rc == 0 else "unknown",
-            "sha": sha.strip() if rc2 == 0 else "",
-        })
+        status, payload = await asyncio.to_thread(recovery_git_log)
+        return JSONResponse(payload, status_code=status)
     except Exception as exc:
         return json_exception(exc)
-
-
-_ROLLBACK_REASONS = {"ui_rollback": "ui_rollback", "vcs_rollback": "agent_rollback_tool"}
 
 
 def _body_refusal() -> dict:
     """A managed deployment's typed refusal of a door that would replace the serving program, before any lock,
     fetch, writer fence or restart (``deployment_policy.body_replacement_refusal``); ``{}`` unmanaged."""
-    from ouroboros.deployment_policy import body_replacement_refusal
     from ouroboros.gateway.owner_settings import MANAGED_BY_DEPLOYMENT
 
-    refusal = body_replacement_refusal()
+    refusal = _deployment_policy.body_replacement_refusal()
     return {"error": refusal, "code": MANAGED_BY_DEPLOYMENT} if refusal else {}
 
 
-def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool]) -> tuple[int, dict]:
-    """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer
-    the store switch until restart exit. Index lock refusal (409 ``restore_not_applied``)
-    does not restart; the aborted-update path decides task readmission."""
+def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool],
+                          label: str = "") -> tuple[int, dict]:
+    """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer the store switch until
+    restart exit, named by ``label`` (what the person or the mind chose; ``target`` is the commit it previewed). Index
+    lock refusal (409 ``restore_not_applied``) does not restart; the aborted-update path decides task readmission."""
+    from supervisor.restart_returns import RestoreRestartReceiptUnavailable, interrupt_restart_return
     from supervisor.git_ops import DRIVE_ROOT, REPO_DIR, git_capture, rollback_to_version
+    from supervisor.git_ops_rescue import ignored_transition_refusal
     from supervisor.git_ops_reset import IndexLockRefusal, refusal_parts
-    from ouroboros.store_switch import HistoryHandoff, reset_profile_refusal, switch_or_reset
+    from ouroboros.store_switch import HistoryHandoff, no_switch_intent, reset_profile_refusal, switch_or_reset
 
-    reason = _ROLLBACK_REASONS[door]
+    reason = {"ui_rollback": "ui_rollback", "vcs_rollback": "agent_rollback_tool"}[door]
     if managed := _body_refusal():
         return 403, managed
-    refusal = _index_lock_precondition()
-    if refusal is not None:
+    if (refusal := _index_lock_precondition()) is not None:
         return refusal.status_code, json.loads(refusal.body)
+    if detail := boot_checkout_refusal(REPO_DIR):
+        return 409, {"error": f"Restore was not applied: {detail}. No work was stopped.",
+                     "reason": "git_checkout_unverified", "outcome": "not_applied"}
     lock_fh, lock_error = _acquire_repo_mutation_lock()
     if lock_error is not None:
         return lock_error.status_code, json.loads(lock_error.body)
@@ -348,25 +341,37 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
             return 400, {"error": error or f"cannot resolve {target}"}
         if incompatible := reset_profile_refusal(DRIVE_ROOT, REPO_DIR, target_sha.strip()):
             return 409, {"error": incompatible, "reason": "reset_profile_unavailable_in_target"}
+        if at_risk := ignored_transition_refusal(target_sha.strip(), via_head=False):
+            return 409, {"error": "Restore was not applied because Git-ignored files could not be kept safe: "
+                                  f"{at_risk}. No work was stopped.",
+                         "reason": "ignored_files_at_risk", "outcome": "not_applied"}
+        with local_git_objects():
+            legacy_reader = git_capture(["git", "cat-file", "-e", f"{target_sha.strip()}:ouroboros/delegate_restart_records.py"])[0] != 0
         blockers = _quiesce_repo_writers("manual_rollback")
         if blockers:
             fence = _fence_failure(blockers)
             return fence.status_code, json.loads(fence.body)
         handoff = HistoryHandoff()
         try:
-            ok, msg, deferred = switch_or_reset(
-                DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=target, reason=reason, door=door,
-                reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
-        except IndexLockRefusal as exc:
-            if not exc.before_tree_effects:
+            with interrupt_restart_return(DRIVE_ROOT, legacy_reader=legacy_reader) as settle:
+                outcome = switch_or_reset(DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=label or target,
+                    reason=reason, door=door, reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
+                settle(outcome)
+        except Exception as exc:
+            if getattr(exc, "before_tree_effects", False) and no_switch_intent(DRIVE_ROOT):
+                _respawn_workers_after_failed_update()
+            if isinstance(exc, RestoreRestartReceiptUnavailable):
+                return 409, {"error": f"Restore could not verify the saved restart records: {exc}",
+                             "reason": "restore_restart_receipt_unavailable", "outcome": "not_applied"}
+            if not isinstance(exc, IndexLockRefusal) or not exc.before_tree_effects:
                 raise
-            # Git refused the restore's only tree command at the held lock, so that reset changed nothing
-            # (the keep branch and rescue made before it stay). No restart the same lock would refuse: the
-            # aborted-update readmission runs, keeping the gate shut while its own guards still hold.
-            _respawn_workers_after_failed_update()
             return 409, {"error": f"the restore was not applied: Git refused its reset: {refusal_parts(exc)[1]}",
                          "reason": "restore_not_applied"}
+        ok, msg, deferred = outcome
         if not ok:
+            if getattr(outcome, "before_tree_effects", False) and no_switch_intent(DRIVE_ROOT):
+                _respawn_workers_after_failed_update()
+                return 409, {"error": msg, "reason": "restore_not_applied", "outcome": "not_applied"}
             return 500, {"error": msg, "restart_required": True}
         try:
             restarting = request_restart()
@@ -381,51 +386,45 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         _release_repo_mutation_lock(lock_fh)
 
 
-def _git_rollback_fenced(request: Request, target: str) -> JSONResponse:
-    """Run the complete restore transaction off the gateway event loop."""
+async def api_git_rollback(request: Request) -> JSONResponse:
+    """Roll back to a commit or tag, then restart: the complete restore transaction runs off the gateway event loop
+    on ``target``, named by ``label`` (what the person chose, the release a row shows)."""
     try:
-        status, payload = rollback_through_door(target, door="ui_rollback", request_restart=lambda: _request_restart(request))
+        body = await request.json()
+        target, label = body.get("target", "").strip(), str(body.get("label") or "").strip()
+        if not target:
+            return json_error("missing target", 400)
+        status, payload = await asyncio.to_thread(rollback_through_door, target, door="ui_rollback", label=label,
+                                                  request_restart=lambda: _request_restart(request))
         return JSONResponse(payload, status_code=status)
     except Exception as exc:
         return json_exception(exc)
 
 
-async def api_git_rollback(request: Request) -> JSONResponse:
-    """Roll back to a specific commit or tag, then restart."""
-    try:
-        body = await request.json()
-        target = body.get("target", "").strip()
-    except Exception as exc:
-        return json_exception(exc)
-    if not target:
-        return json_error("missing target", 400)
-    return await asyncio.to_thread(_git_rollback_fenced, request, target)
-
-
 async def api_git_promote(request: Request) -> JSONResponse:
-    """Promote the current dev branch to the runtime's stable branch."""
+    """Promote the current dev branch to the runtime's stable branch off the event loop."""
     if managed := _body_refusal():
         return JSONResponse(managed, status_code=403)
-    try:
+    branch_dev, branch_stable = _runtime_branch_defaults(request)
+
+    def _promote() -> JSONResponse:
         lock_fh, lock_error = _acquire_repo_mutation_lock()
         if lock_error is not None:
             return lock_error
         try:
             from supervisor.git_ops import promote_branch_exact
 
-            branch_dev, branch_stable = _runtime_branch_defaults(request)
-            ok, result = promote_branch_exact(
-                branch_dev, branch_stable, push_remote=False
-            )
+            ok, result = promote_branch_exact(branch_dev, branch_stable, push_remote=False)
             if not ok:
-                return json_error(str(result.get("error") or "promotion failed"), 400)
-            return JSONResponse({
-                "status": "ok",
-                "sha": result["sha"],
-                "message": f"{branch_stable} updated to {result['sha'][:8]}",
-            })
+                return json_error(str(result.get("error") or "promotion failed"), 400,
+                                  **({"reason": result["reason"]} if result.get("reason") else {}))
+            return JSONResponse({"status": "ok", "sha": result["sha"],
+                                 "message": f"{branch_stable} updated to {result['sha'][:8]}"})
         finally:
             _release_repo_mutation_lock(lock_fh)
+
+    try:
+        return await asyncio.to_thread(_promote)
     except Exception as exc:
         return json_exception(exc)
 
@@ -442,7 +441,8 @@ async def api_update_status(_request: Request) -> JSONResponse:
 
 def _checked_payload(on_replacement: Callable[[CheckedReplacement], None] | None = None) -> dict[str, Any]:
     """One fetching check; a completed one changes availability for every client, never the retained attempt (#1818)."""
-    payload = _managed_update_payload(fetch=True, include_tags=True, on_replacement=on_replacement)
+    with fetching_update_check():
+        payload = _managed_update_payload(fetch=True, include_tags=True, on_replacement=on_replacement)
     if payload.get("check_ok") is True:
         update_progress.notify_changed()
     return payload
@@ -456,15 +456,19 @@ async def api_update_check(_request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
-def _respawn_workers_after_failed_update(expected_reason: str = "") -> None:
-    """Revive workers when an update aborts after they were stopped (no restart follows)."""
+def _respawn_workers_after_failed_update(expected_reason: str = "") -> bool:
+    """Revive workers when an update aborts after they were stopped (no restart follows), once this generation's boot
+    started its pool after restoring its saved queue, its first tick or not; before that, that boot starts them (#5136).
+    True when this server can take work again: admission reopened, and the pool started or is that boot's to start."""
     try:
-        from supervisor.workers import ensure_worker_pool_started, open_repo_writer_admission_after_update_abort
+        from supervisor import workers
 
-        if open_repo_writer_admission_after_update_abort(expected_reason):
-            ensure_worker_pool_started(allow_disabled_restart=True)
+        if not workers.open_repo_writer_admission_after_update_abort(expected_reason):
+            return False
+        return not workers.BOOT_POOL_STARTED or workers.ensure_worker_pool_started(allow_disabled_restart=True)
     except Exception:
         log.warning("update_apply: failed to respawn workers after aborted update", exc_info=True)
+        return False
 
 
 async def api_update_preflight(_request: Request) -> JSONResponse:
@@ -477,7 +481,8 @@ async def api_update_preflight(_request: Request) -> JSONResponse:
 
         plan = await asyncio.to_thread(plan_managed_update_merge, fetch=True)
         effects = await asyncio.to_thread(update_effects, plan)
-        return JSONResponse({"merge_plan": plan, "effects": effects, **await _preflight_description(plan)})
+        return JSONResponse({"merge_plan": _public_merge_plan(plan), "effects": effects,
+                             **await _preflight_description(plan)})
     except Exception as exc:
         return json_exception(exc)
 
@@ -494,98 +499,113 @@ async def _preflight_description(plan: dict) -> dict:
 
 
 async def api_update_description(request: Request) -> JSONResponse:
-    """Admit one Main writer. Write/Rewrite names its range and returns 409 for an unfinished writer.
-    Latest checks first and returns the outcome for the range it found."""
+    """Admit one Main writer for a named range, a fresh check, or the offer already shown."""
+    from ouroboros.update_letter import (
+        AdmissionUnconfirmed, RecordBusy, RecordUnreadable, description_offer_key, request_description)
     body = await request_json_or(request, {})
     body = body if isinstance(body, dict) else {}
     mode = str(body.get("mode") or "")
     base_sha, target_sha = (str(body.get(name) or "").strip().lower() for name in ("base_sha", "target_sha"))
     named = mode in ("write", "rewrite") and base_sha and target_sha
-    if not named and (mode != "latest" or base_sha or target_sha):
-        return json_error("mode write or rewrite with base_sha and target_sha, or mode latest alone, is required.", 400)
+    offer = description_offer_key(body) if mode == "offer" else None
+    if not named and not offer and (mode != "latest" or base_sha or target_sha):
+        return json_error("Use write/rewrite with base_sha and target_sha, offer with base_sha, target_sha, "
+                          "update_channel and target_ref, or latest alone.", 400)
+    unsaved: dict[str, Any] = {}  # facts of this press's check, independent of the description outcome
     try:
-        from ouroboros.update_letter import RecordBusy, RecordUnreadable, request_description
-
-        try:
-            if named:
-                payload, outcome = None, await asyncio.to_thread(request_description, mode, base_sha, target_sha,
-                                                                 admit=_admit_description_task)
-            else:
-                payload, outcome = await asyncio.to_thread(_describe_latest)
-        except RecordBusy:
-            return json_error("The update description record is busy; nothing was requested.", 503,
-                              reason="record_busy")
-        except RecordUnreadable as exc:
-            return json_error(f"{exc}; nothing was requested.", 503, reason="request_not_recorded")
+        if named:
+            payload, outcome = None, await asyncio.to_thread(request_description, mode, base_sha, target_sha,
+                                                             admit=_admit_description_task)
+        else:
+            payload, outcome = await asyncio.to_thread(_describe_latest, offer, unsaved)
         if outcome["outcome"] == "in_flight":
             return json_error("A description is already being written.", 409,
                               task_id=outcome["task_id"], task_status=outcome["status"])
         if outcome["outcome"] == "range_not_offered":
             return json_error("This range has no checked update, retained material or saved description; "
                               "check for updates first.", 409, legal_ranges=outcome["legal_ranges"])
+        if outcome["outcome"] == "offer_changed":
+            return json_error("The update shown is no longer the one last checked; nothing was requested. Check for "
+                              "updates first.", 409, reason="offer_changed")
+        if outcome["outcome"] == "offer_unavailable":
+            return json_error("Could not confirm the update to describe; nothing was requested. Check again.",
+                              503, reason="offer_unavailable")
         if outcome["outcome"] == "range_unavailable":
             return json_error("The check found an update, but could not identify two distinct revisions to describe.",
-                              409, reason="range_unavailable")
+                              409, reason="range_unavailable", **unsaved)
         if outcome["outcome"] == "refused":
             if outcome["reason"] == "task_status_unknown":
                 return json_error(f"The existing writing task ({outcome['task_id']}) has unknown status; no new task was requested. "
                                   "Check its status before asking again.", 503, reason="task_status_unknown",
-                                  task_id=outcome["task_id"], task_status="unknown")
+                                  task_id=outcome["task_id"], task_status="unknown", **unsaved)
             if outcome["reason"] == "request_not_recorded":
                 return json_error("The description record is missing or changed; nothing was requested. "
-                                  "Check and describe again.", 503, reason="request_not_recorded")
+                                  "Check and describe again.", 503, reason="request_not_recorded", **unsaved)
             return json_error(f"The writing task was not accepted ({outcome['reason']}).", 503,
-                              reason=outcome["reason"])
+                              reason=outcome["reason"], **unsaved)
         if named and outcome["outcome"] == "queued":
             update_progress.notify_changed()
         answer = {"status": outcome["outcome"], **{name: outcome[name]
                   for name in ("task_id", "key", "replaces_revision") if name in outcome}}
         return JSONResponse(answer if named else {**answer, "update": payload, "checked_key": outcome["checked_key"]})
+    except RecordBusy:
+        return json_error("The update description record is busy; nothing was requested.", 503,
+                          reason="record_busy", **unsaved)
+    except RecordUnreadable as exc:
+        return json_error(f"{exc}; nothing was requested.", 503, reason="request_not_recorded", **unsaved)
+    except AdmissionUnconfirmed as exc:  # the request keeps this task id: the page keeps it and shows these words
+        return json_error(str(exc), 503, reason="task_status_unknown", task_id=exc.task_id, task_status="unknown",
+                          admission_outcome="unconfirmed", **unsaved)  # this press's writer, not a refused second one
     except Exception as exc:
-        return json_exception(exc)
+        return json_exception(exc, **unsaved)
 
 
-def _describe_latest() -> tuple[dict[str, Any], dict[str, Any]]:
-    """Check and describe: the check's payload and what ``update_letter.request_latest`` did with the range it found.
-    One worker thread runs both halves and tells every client, so a page closed meanwhile cancels only its wait."""
-    from ouroboros.update_letter import request_latest
+def _describe_latest(offer: dict[str, str] | None = None, unsaved: dict[str, Any] | None = None) -> tuple[dict, dict]:
+    """Check then request its range; for an exact offer, read only. A closed page drops only its wait."""
+    from ouroboros.update_letter import request_latest, request_offer
 
-    replacements: list[CheckedReplacement] = []
-    payload = _checked_payload(replacements.append)
-    outcome = request_latest(payload, admit=_admit_description_task,
-                             replacement=replacements[0] if replacements else None)
+    found: list[CheckedReplacement] = []  # this press's own check's witness; a passive read has none
+    payload = _checked_payload(found.append) if offer is None else _managed_update_payload(fetch=False, include_tags=False)
+    if unsaved is not None and payload.get("check_saved") is False:  # a refusal then still names what was found
+        unsaved.update((n, payload[n]) for n in ("check_saved", "update_channel", "available", "latest_version", "latest_short_sha") if n in payload)
+    outcome = request_offer(payload, offer, admit=_admit_description_task) if offer is not None else request_latest(
+        payload, admit=_admit_description_task, replacement=found[0] if found else None)
     if outcome["outcome"] == "queued":
         update_progress.notify_changed()
     return payload, outcome
 
 
 def _admit_description_task(task_id: str, text: str, metadata: Dict[str, Any]) -> str:
-    """Admit the owner's description request as an ordinary root task in the owner chat;
-    returns ``""`` or the refusal reason. Nothing else is started or stopped. Typed as a root
-    like every host-started one, so a host retry stays this request's own attempt. The press
-    is the web panel's: while the binding is known empty (no owner message yet) the task is
-    Main's, where the panel's door opens it; a bound or unreadable binding is used as read."""
+    """Admit the owner's description request as an ordinary root task in the owner chat; return ``""`` or the refusal
+    reason, or raise ``AdmissionUnconfirmed`` when neither is known. Nothing else is started or stopped. Typed as a
+    root like every host-started one, so a host retry stays this request's own attempt. The press is the web panel's:
+    while the binding is known empty (no owner message yet) the task is Main's, where the panel's door opens it; a
+    bound or unreadable binding is used as read."""
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-    from supervisor.queue import enqueue_with_admission_receipt, persist_queue_snapshot
+    from ouroboros.update_letter import AdmissionUnconfirmed
+    from supervisor.queue import enqueue_with_admission_receipt
     from supervisor.state import control_value, load_state
 
     st = load_state()
     unbound = control_value(st, "owner_chat_id") == (True, None)
-    admitted = enqueue_with_admission_receipt({
+    admitted = enqueue_with_admission_receipt({  # its mark covers a row kept unconfirmed; a durable one is saved
         "id": task_id, "type": "task", "chat_id": WEB_UI_CHAT_ID if unbound else int(st.get("owner_chat_id") or 0),
-        "root_task_id": task_id, "delegation_role": "root",
-        "text": text, "metadata": metadata, "_require_worker_pool": True, "_require_unique_task_id": True,
-    })
-    if not isinstance(admitted, dict):
-        return "refused"
-    if admitted.get("_admission_blocked"):
-        return str(admitted.get("_worker_pool_disabled_reason") or admitted["_admission_blocked"])
-    persist_queue_snapshot(reason="update_description_requested")
-    return ""
+        "root_task_id": task_id, "delegation_role": "root", "text": text, "metadata": metadata,
+        "_require_worker_pool": True, "_require_unique_task_id": True}, mark="update_description_requested")
+    answer = admitted if isinstance(admitted, dict) else {"_admission_blocked": "refused"}
+    if answer.get("_admission_uncertain"):  # neither queued nor refused: the request keeps this task id
+        raise AdmissionUnconfirmed(task_id)
+    blocked = answer.get("_admission_blocked")
+    return str(answer.get("_worker_pool_disabled_reason") or blocked) if blocked else ""
 
 
 _KNOWN_UPDATE_PLAN_KINDS = frozenset({"clean", "conflicting"})
 _UPDATE_STRATEGIES = frozenset({"auto_merge", "assisted", "manual", "replace"})
+_IGNORED_UPDATE_RISK = "ignored_files_at_risk"
+
+
+def _public_merge_plan(plan: dict) -> dict:
+    return {k: v for k, v in plan.items() if not k.startswith("_")}  # private planner evidence stays server-side
 
 
 def _plan_is_clean(plan: dict) -> bool:
@@ -600,13 +620,22 @@ def _plan_is_clean(plan: dict) -> bool:
     )
 
 
-def _pins_match(plan: dict, base_sha: str, target_sha: str) -> bool:
-    return bool(
-        base_sha
-        and target_sha
-        and str(plan.get("base_sha") or "") == base_sha
-        and str(plan.get("target_sha") or "") == target_sha
-    )
+def _update_plan_refusal(plan: dict, base_sha: str, target_sha: str, *, previous: dict | None = None,
+                         replace: bool = False) -> dict | None:
+    expected = {"base_sha": base_sha, "target_sha": target_sha}
+    if previous is not None:
+        expected.update({key: previous.get(key) or "" for key in ("target_ref", "update_channel")})
+    if any(plan.get(key) and plan[key] != value for key, value in expected.items()):
+        detail, reason = "The update changed after preflight; check again.", "release_moved"
+    elif (plan.get("base_sha") and plan.get("target_sha") and
+          all((plan.get(key) or "") == value for key, value in expected.items()) and
+          (plan.get("available") and plan.get("kind") in _KNOWN_UPDATE_PLAN_KINDS
+           or replace and plan.get("kind") == "current")):
+        return None
+    else:
+        detail = plan.get("error") or "No actionable managed update could be verified."
+        reason = plan.get("reason") or "update_plan_unavailable"
+    return {"error": detail, "reason": reason, "outcome": "not_applied", "merge_plan": _public_merge_plan(plan)}
 
 
 def _index_lock_precondition() -> JSONResponse | None:
@@ -641,7 +670,7 @@ def _quiesce_repo_writers(reason: str) -> list[str]:
 
 
 def _stop_repo_writers(reason: str) -> list[str]:
-    """Close new writers, drain in-process turns, then prove the pool stopped."""
+    """Close new writers, drain in-process turns, settle the server's own maintenance, then prove the pool stopped."""
     from supervisor.git_ops import DRIVE_ROOT
     from supervisor.workers import (
         close_repo_writer_admission,
@@ -650,31 +679,34 @@ def _stop_repo_writers(reason: str) -> list[str]:
         open_repo_writer_admission,
     )
 
-    close_repo_writer_admission(f"managed_update:{reason}")
+    restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
+    close_repo_writer_admission(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
-    blocked = drain_repo_writers()
+    blocked = [f"active:{label}" for label in drain_repo_writers()]
+    if not blocked:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
+        from ouroboros.config import REPO_WRITER_DRAIN_SEC
+
+        lanes = getattr(sys.modules.get("ouroboros.maintenance"), "child", None)  # never loaded: no lane, no child
+        blocked = [f"maintenance:{lane}" for lane in (lanes.settle(REPO_WRITER_DRAIN_SEC) if lanes else ())]
     if blocked:
         open_repo_writer_admission()
-        return [f"active:{label}" for label in blocked]
+        return blocked
     from supervisor import workers as worker_state
-    from supervisor.restart_retention import capture_update_returns
+    from supervisor import restart_retention as returns
 
     try:
         with worker_state._queue_lock:
-            update_returns = capture_update_returns(DRIVE_ROOT, worker_state.RUNNING, worker_state.WORKERS,
-                                                   return_ids=())
+            update_returns = returns.capture_update_returns(DRIVE_ROOT, worker_state.RUNNING, worker_state.WORKERS,
+                                                            return_ids=())
     except Exception as exc:
         return [f"saved_work_handoff:{type(exc).__name__}: {exc}"]
     preserve_running_task_ids: set[str] = set()
     return_ids: set[str] = set()
-    if reason != "manual_rollback":
+    if restart_transaction_id:
         try:
-            import uuid
-
             from ouroboros.delegate_recovery import prepare_planned_restart_handoffs
             from ouroboros.owner_wait import prepare_owner_wait_handoffs
 
-            restart_transaction_id = uuid.uuid4().hex
             owner_wait_ids = prepare_owner_wait_handoffs(
                 DRIVE_ROOT, worker_state.RUNNING, restart_transaction_id,
             )
@@ -683,14 +715,17 @@ def _stop_repo_writers(reason: str) -> list[str]:
                 worker_state.RUNNING,
                 restart_transaction_id=restart_transaction_id,
                 additional_task_ids=owner_wait_ids,
+                reserve_only=True,
             )
-            from supervisor.restart_retention import prepare_restart_returns
+            from supervisor.queue import name_queue_returns
 
-            # The update's restart returns active work and the runnable queue (#1563).
-            return_ids = prepare_restart_returns(DRIVE_ROOT, worker_state.RUNNING, list(worker_state.PENDING),
-                                                transaction_id=restart_transaction_id,
-                                                direct=worker_state.direct_chat_turns(),
-                                                owner_wait_ids=owner_wait_ids)
+            # The update's restart returns active work and the runnable queue (#1563), its list taken once the
+            # durable admissions already writing settled; it names no RETURNS_NAMED (#2799).
+            return_ids = returns.prepare_restart_returns(
+                DRIVE_ROOT, worker_state.RUNNING,
+                name_queue_returns(worker_state.PENDING, update_return_id=restart_transaction_id),
+                transaction_id=restart_transaction_id, direct=worker_state.direct_chat_turns(),
+                owner_wait_ids=owner_wait_ids, delegate_ids=preserve_running_task_ids, quiz_reader=False)
         except Exception as exc:
             open_repo_writer_admission()
             log.warning("Managed update owner-wait handoff preparation failed", exc_info=True)
@@ -729,28 +764,40 @@ def _stop_repo_writers(reason: str) -> list[str]:
         custody_blockers = [f"custody_ledger:{type(exc).__name__}: {exc}"]
     blockers = [f"service:{label}" for label in failed] + custody_blockers
     update_returns["quiesced"] = not blockers
-    if not blockers and reason != "manual_rollback":  # a helper started after the returns were named (#3192);
-        from supervisor.restart_retention import name_late_returns  # a stop that did not quiesce adds no names
-
-        name_late_returns(DRIVE_ROOT, restart_transaction_id)
+    if not blockers and restart_transaction_id:  # a helper started after the returns were named (#3192);
+        returns.name_late_returns(DRIVE_ROOT, restart_transaction_id)  # a stop that did not quiesce adds no names
     return blockers
 
 
-def _fence_failure(blockers: list[str], stash_note: str = "") -> JSONResponse:
-    active_only = bool(blockers) and all(str(item).startswith("active:") for item in blockers)
-    restart_required = not active_only
-    if active_only:
-        names = ", ".join(str(item)[len("active:"):] for item in blockers)
+def _fence_failure(blockers: list[str], stash_note: str = "", *, returned: bool | None = None) -> JSONResponse:
+    """What the refused stop left behind, said from facts only and for every door (Restore answers through it too).
+    Restart is required while this server's writer gate is closed (work is held, by this attempt or by an earlier
+    refused stop) and when the one path that returns work after a teardown (RETURNED) left no pool to take it. An
+    open gate with no teardown means this attempt stopped nothing. A stash note speaks for the local files itself,
+    so no sentence beside one calls the repository unchanged."""
+    from supervisor.workers import repo_writer_gate_held
+
+    held = repo_writer_gate_held()
+    restart_required = held or returned is False
+    active = [str(item)[len("active:"):] for item in blockers if str(item).startswith("active:")]
+    files = "" if stash_note else " The repository was not changed."
+    if restart_required:
+        left = ("Work is held: it could not be proven stopped or brought back." if held
+                else "Work was interrupted and the workers did not start again.")
+        error = (f"Nothing was applied.{files} {left} Restart Ouroboros to continue; the blockers name what did "
+                 "not settle.")
+    elif active and len(active) == len(blockers):
         error = (
-            f"Active work is still running or finishing review ({names}). No work was stopped and the repository "
+            f"Active work is still running or finishing review ({', '.join(active)}). No work was stopped and the repository "
             "was not changed; wait for it to finish, pause it, or restart Ouroboros to clear the blocker. Paused work "
             "stays paused until you resume it, and a review that is already running can still block the request."
         )
+    elif returned:
+        error = (f"Nothing was applied.{files} The request released its hold on work, and the tasks it saved for "
+                 "return are back in the queue.")
     else:
-        error = (
-            "Could not prove every repository writer stopped. The repository was not "
-            "changed, but runtime shutdown may be incomplete."
-        )
+        error = ("Nothing was applied: background maintenance or a handoff had not settled. This attempt stopped "
+                 f"no work.{files} Try again later.")
     return JSONResponse(
         {
             "error": error,
@@ -840,7 +887,8 @@ def _replace_refusal_response(tx: dict, failure: tuple[bool, str, bool] | Except
 
 
 def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branch: str = "", handoff=None) -> JSONResponse:
-    details = {"strategy": strategy, "merge_plan": plan, **({"keep_branch": keep_branch} if keep_branch else {})}
+    details = {"strategy": strategy, "merge_plan": _public_merge_plan(plan),
+               **({"keep_branch": keep_branch} if keep_branch else {})}
     restart_error = "restart callback is unavailable"
     try:
         restarting = _request_restart(request)
@@ -863,28 +911,29 @@ def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branc
     return JSONResponse({"status": "restart_required", "error": restart_error, **details})
 
 
+def _partial_rescue_details(path: str | None) -> dict[str, str]:
+    return {"rescue_path": path, "stash_note": f"Partial rescue snapshot: {path}"} if path else {}
+
+
 def _stash_local_work_fenced(
     *, branch: str, base_sha: str, target_sha: str, plan: dict
 ) -> tuple[dict | None, JSONResponse | None]:
-    """Shared stash-first prologue for BOTH update lanes (owner decisions Q1=C, Q9).
+    """Archive raw files, then stash before planning the exact clean tree (Q1=C, Q9).
 
-    Runs AFTER the writer fence and BEFORE the authoritative replan, so the final
-    plan — conflict inventory included — is computed from the exact clean tree the
-    merge will run on (a plan computed over dirty content that a later stash
-    removes could route to the wrong lane). Writes the durable ``stashing_local_work``
-    tx BEFORE the stash mutation (boot recovery restores a crash in between) and
-    fails closed on an unexplained still-dirty tree. Returns ``(tx, None)`` on
-    success or ``(None, error_response)``."""
-    import uuid as _uuid
-
+    The writer fence is already closed. The pre-stash marker binds this archive
+    and this stash attempt so a crash can return the work without guessing."""
+    from ouroboros.git_observation import git_directory_scan_warning
     from supervisor.git_ops import git_capture
+    from supervisor.git_ops_rescue import checked_update_rescue, ignored_transition_refusal
     from supervisor.update_merge import (
         clear_update_tx,
+        create_rescue_local_ref,
         stash_local_changes_for_update,
         write_update_tx,
     )
+    from supervisor.update_recovery import stash_recovery_details
 
-    attempt_id = _uuid.uuid4().hex[:12]
+    attempt_id = uuid.uuid4().hex[:12]
     tx = {
         "phase": "stashing_local_work",
         "pre_update_sha": base_sha,
@@ -902,11 +951,20 @@ def _stash_local_work_fenced(
     rc_ds, dirty_now, dirty_error = git_capture(["git", "status", "--porcelain"])
     if rc_ds != 0:
         _respawn_workers_after_failed_update()
-        return None, JSONResponse(
-            {"error": f"could not inspect local changes before the update: {dirty_error}"},
-            status_code=409,
-        )
+        reason = _IGNORED_UPDATE_RISK if git_directory_scan_warning(dirty_error) else "update_plan_unavailable"
+        return None, json_error(f"Could not inspect local changes before the update: {dirty_error}", 409,
+                                reason=reason, outcome="not_applied")
     if dirty_now.strip():
+        if at_risk := ignored_transition_refusal(before_stash=True):
+            _respawn_workers_after_failed_update()
+            return None, json_error(at_risk, 409, reason=_IGNORED_UPDATE_RISK, outcome="not_applied")
+        path, rescue_error = checked_update_rescue(branch, f"managed_update_pre_stash:{attempt_id}")
+        if rescue_error:
+            _respawn_workers_after_failed_update()
+            return None, json_error(f"Could not preserve local changes before the update: {rescue_error}", 409,
+                                    **_partial_rescue_details(path),
+                                    reason="update_rescue_incomplete", outcome="not_applied")
+        tx["stash_rescue_path"] = path
         write_update_tx(tx)
         stash_status, stash_sha, stash_error = stash_local_changes_for_update(attempt_id)
         if stash_status == "ok" and not stash_sha:
@@ -915,41 +973,26 @@ def _stash_local_work_fenced(
                 stash_status, stash_error = "push_failed", (
                     "the worktree still reports local changes after an empty stash"
                 )
-        if stash_status == "lookup_unknown":
-            # The entry EXISTS but cannot be listed: KEEP the durable
-            # stashing_local_work tx — boot retries the lookup and restores;
-            # clearing it here would orphan the owner's work behind an HTTP
-            # error that may never be seen.
-            _respawn_workers_after_failed_update()
-            return None, JSONResponse(
-                {"error": f"could not verify the update stash: {stash_error}",
-                 "reason": "stash_lookup_unknown"},
-                status_code=409,
-            )
-        if stash_status != "ok":
-            clear_update_tx()
-            _respawn_workers_after_failed_update()
-            return None, JSONResponse(
-                {"error": f"could not preserve local changes before the update: {stash_error}"},
-                status_code=409,
-            )
-        tx["stash_sha"] = stash_sha
-        tx["local_work_carrier"] = "stash" if stash_sha else "none"
-        write_update_tx(tx)
+        pin = ""
         if stash_sha:
-            # The stash commit is now the ONLY durable home of the owner's
-            # uncommitted+untracked work — pin it for BOTH lanes so gc or a
-            # stash drop can never lose it.
-            from supervisor.update_merge import create_rescue_local_ref
-
-            if not create_rescue_local_ref(stash_sha):
-                note = _unwind_stashed_update(tx, "stash_pin_failed")
-                _respawn_workers_after_failed_update()
-                return None, JSONResponse(
-                    {"error": "could not durably pin the local update stash",
-                     **({"stash_note": note} if note else {})},
-                    status_code=409,
-                )
+            # Git can save a stash before failing to remove files. Keep that exact object as well.
+            tx.update(stash_sha=stash_sha, local_work_carrier="stash")
+            write_update_tx(tx)
+            pin = create_rescue_local_ref(stash_sha)
+        if stash_status != "ok":
+            unknown = stash_status == "lookup_unknown"
+            note = f"Git saved update stash {stash_sha}; some files may have moved." if stash_sha else ""
+            if pin:
+                note += f" Recovery ref: {pin}."
+            if unknown or (stash_sha and not pin) or not clear_update_tx():
+                note += "\nThe update recovery marker remains. Reopen Ouroboros to retry recovery."
+            _respawn_workers_after_failed_update()
+            problem = "could not verify the update stash" if unknown else "could not preserve local changes before the update"
+            return None, json_error(f"{problem}: {stash_error}", 409, rescue_path=path, outcome="not_applied",
+                                    stash_note=stash_recovery_details(tx, note),
+                                    **({"reason": "stash_lookup_unknown"} if unknown else {}))
+        if stash_sha and not pin:
+            return None, _refuse_unapplied_update(tx, "stash_pin_failed", "could not durably pin the local update stash")
     return tx, None
 
 
@@ -958,6 +1001,7 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
     restore the exact stash and clear only a confirmed restoration/preservation
     outcome. An incomplete result retains its write-ahead marker for boot."""
     from supervisor.update_merge import clear_update_tx, restore_stash_with_marker
+    from supervisor.update_recovery import stash_recovery_details
 
     result = restore_stash_with_marker(tx, context)
     note = result.note
@@ -967,38 +1011,76 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
             note = (note + "; " if note else "") + "the update transaction marker remains while another transition is active"
         elif not cleared:
             note = (note + "; " if note else "") + "the update transaction marker could not be cleared"
-    return note
+    return stash_recovery_details(tx, note)
 
 
-def _assisted_update_pays() -> bool:
-    """Whether an assisted update needs paid admission, all a reached global limit refuses: its resolver
-    (a root task, opening on Main) or a seat of the commit-review wave it asks for. The API rows of the
-    review pool are answered at the global axis by ``review_wave_admission`` (the reservation's own rule);
-    session rows ride subscriptions. An unknown answer pays; every send still meets its reservation."""
+def _refuse_unapplied_update(tx: dict, context: str, error: str, **extra: Any) -> JSONResponse:
+    """409 before the update's first tree command: the stashed work goes back and the workers return."""
+    note = "\n".join(filter(None, (_unwind_stashed_update(tx, context), extra.pop("stash_note", ""))))
+    _respawn_workers_after_failed_update()
+    if path := tx.get("stash_rescue_path"):
+        extra.setdefault("rescue_path", path)
+    return json_error(error, 409, **extra, **({"stash_note": note} if note else {}))
+
+
+def _late_refusal(tx: dict, before: str, branch: str, base_sha: str, target: str, *,
+                  assisted: bool = False, conflict_trees: tuple[str, ...] = (),
+                  conflict_paths: tuple[bytes, ...] = ()) -> JSONResponse | None:
+    """Check live files after any resolver wait, before rescue writes or the first tree step."""
+    from supervisor.git_ops_rescue import checked_update_rescue, ignored_transition_refusal
+    from supervisor.update_merge import destructive_apply_guard
+
+    incoming = str(tx.get("target_sha") or "")
+    merge_heads = (base_sha, incoming) if assisted and incoming and tx.get("local_snapshot") == base_sha else None
+    at_risk = (ignored_transition_refusal(target, stash_sha=tx.get("stash_sha") or "",
+                                          assisted=assisted, conflict_trees=conflict_trees, conflict_paths=conflict_paths,
+                                          merge_heads=merge_heads)
+               if target else "The proposed merge tree could not be verified.")
+    if at_risk:
+        return _refuse_unapplied_update(tx, _IGNORED_UPDATE_RISK, at_risk,
+                                        reason=_IGNORED_UPDATE_RISK, outcome="not_applied")
+    if not tx.get("stash_rescue_path"):
+        reason = "ui_update_assisted_merge" if tx.get("local_snapshot") else "ui_update_apply_merge"
+        path, rescue_error = checked_update_rescue(branch, reason)
+        if rescue_error:
+            return _refuse_unapplied_update(tx, "update_rescue_incomplete",
+                                            f"Could not complete the rescue before the update: {rescue_error}",
+                                            reason="update_rescue_incomplete", outcome="not_applied",
+                                            **_partial_rescue_details(path))
+    # If already archived before stash, late dirt must stay put; the final guard refuses it instead of re-archiving it.
+    if changed := destructive_apply_guard(branch, base_sha):  # last: IMMEDIATELY before the destructive command
+        return _refuse_unapplied_update(
+            tx, "late_local_changes", f"the repository changed before {before} ({changed}); "
+            "nothing was applied — retry the update", reason="late_local_changes")
+    return None
+
+
+def _assisted_update_pays() -> bool | None:
+    """Whether the reached global limit refuses an assisted update: True when an actor it starts pays, None when its
+    ledger cannot be read (no spent budget). Each asks the one question (``usage_admission``) on this request's thread:
+    the resolver (a root task opening on Main), then each API seat of its commit-review wave, which has no packet yet:
+    its route's size-free zero tariff and its model's cash decide (the wave's numeric estimate only discloses); session
+    rows ride subscriptions. An unknown price pays; a roster that cannot be read is no money answer: it raises."""
     from ouroboros.tools.review_admission import managed_update_wave_inputs
-    from ouroboros.usage_admission import review_wave_admission
+    from ouroboros.usage_accounting import UsageAccountingError
+    from ouroboros.usage_admission import global_limit_refusals, needs_paid_admission
     from supervisor import state
-    from supervisor.worker_assignment import needs_paid_admission
 
-    if needs_paid_admission({"metadata": {}}):
-        return True
-    wave = managed_update_wave_inputs()
-    return bool(wave["models"]) and review_wave_admission(
-        **wave, drive_root=state.DRIVE_ROOT,
-        global_limit_usd=float(state.TOTAL_BUDGET_LIMIT or 0.0)).get("fits") is not True
+    try:
+        if needs_paid_admission({"metadata": {}}, root=state.DRIVE_ROOT):
+            return True
+        wave = managed_update_wave_inputs()
+        seats = {slot: (model, local, tier, False) for slot, model, local, tier in zip(
+            wave["slot_ids"], wave["models"], wave["use_local"], wave["processing_preferences"])}
+        return bool(seats) and any(global_limit_refusals(seats, root=state.DRIVE_ROOT, read="fetch").values())
+    except UsageAccountingError:
+        return None
 
 
 def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
-    """Stage the exact planned merge and enqueue its one reviewed resolver.
-
-    ``tx`` is the shared stash-first prologue transaction: the owner's dirty and
-    untracked work already rides its stash entry (``stash_sha``), the tree is
-    clean, and ``plan`` was computed from that clean tree — so
-    ``plan.local_snapshot == base_sha`` and the merge needs no synthetic
-    snapshot commit."""
-    from supervisor.git_ops import (
-        BRANCH_DEV, _collect_repo_sync_state, _create_rescue_snapshot,
-    )
+    """Stage the post-stash merge and enqueue its one reviewed resolver; local_snapshot is the clean base."""
+    from supervisor.git_ops import BRANCH_DEV
+    from supervisor.queue_snapshot import saved_queue_ready
     from supervisor.state import budget_remaining, load_state
     from supervisor.update_merge import (
         assisted_writer_gate_reason,
@@ -1008,50 +1090,27 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
         materialize_assisted_merge_live,
         write_update_tx,
     )
-    from supervisor.workers import close_repo_writer_admission, kill_workers_for_update
+    from supervisor.update_recovery import assisted_dispatch_refusal
+    from supervisor.workers import handoff_repo_writer_admission, kill_workers_for_update
 
     branch = BRANCH_DEV
     base_sha = str(plan.get("base_sha") or "")
     target_sha = str(plan.get("target_sha") or "")
     local_snapshot = str(plan.get("local_snapshot") or "")
-    if not local_snapshot or not target_sha:
-        note = _unwind_stashed_update(tx, "assisted_admission_failed")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": "could not build local snapshot / target",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
-    try:
+    if (waits := not saved_queue_ready()) or not local_snapshot or not target_sha:  # its resolver needs the loop
+        return _refuse_unapplied_update(tx, "assisted_admission_failed", assisted_dispatch_refusal() if waits
+                                        else "could not build local snapshot / target")
+    try:  # Main's money read; one that fails, as an actor's unreadable ledger (None), is no spent budget
         remaining = budget_remaining(load_state() or {}, strict=True)
     except Exception:
-        note = _unwind_stashed_update(tx, "assisted_admission_failed")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": "Assisted update cannot start because model budget authority is unavailable.",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
-    if remaining <= 0 and _assisted_update_pays():
-        note = _unwind_stashed_update(tx, "assisted_admission_failed")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": "Assisted update needs model budget to review local changes; nothing was changed.",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
-    # Money admission is the known-spend rule every reviewer seat's reservation
-    # applies (#1487), checked just above: known spend below TOTAL_BUDGET admits
-    # the update, a reached limit only one whose every actor is free, and a review
-    # that later reaches the limit pauses on its own fences. One commit-gate wave
-    # over the review pool's paid seats is still
-    # priced at the review packs' own worst-case caps by the one explicit
-    # estimator (``review_admission.managed_update_wave_estimate``), but as
-    # DISCLOSURE, never a second, earlier refusal: a prospective wave larger
-    # than the remainder used to refuse an update the owner's limit still
-    # allowed. Agent-session rows ride subscriptions, not USD budget; an
-    # estimator error is recorded, never a zero, and a broken import is not
-    # swallowed.
+        remaining = None
+    pays = None if remaining is None else remaining <= 0 and _assisted_update_pays()  # a roster error raises
+    if pays is not False:  # True: an actor pays at the reached limit; None: the budget authority is unavailable
+        return _refuse_unapplied_update(
+            tx, "assisted_admission_failed",
+            "Assisted update needs model budget to review local changes; nothing was changed." if pays
+            else "Assisted update cannot start because model budget authority is unavailable.")
+    # For disclosure; the wave enforces its cap. A failed estimate is logged, never zero; a broken import propagates.
     from ouroboros.tools.review_admission import managed_update_wave_estimate
 
     estimate_event = managed_update_wave_estimate(float(remaining))
@@ -1065,18 +1124,12 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
     except Exception:
         log.debug("wave estimate event write failed", exc_info=True)
 
-    _create_rescue_snapshot(
-        branch, "ui_update_assisted_merge", _collect_repo_sync_state(),
-    )
-
     st = load_state() or {}
     try:
         owner_chat_id = int(st.get("owner_chat_id") or 0)
     except (TypeError, ValueError):
         owner_chat_id = 0
-    import uuid as _uuid
-
-    task_id = "update_assisted_merge_" + _uuid.uuid4().hex[:8]
+    task_id = "update_assisted_merge_" + uuid.uuid4().hex[:8]
     prior_attempt_ref = existing_failed_update_ref(target_sha, not_at=base_sha)
     tx.update({
         "phase": "materializing_assisted",
@@ -1092,7 +1145,7 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
         "resolution_attempts": 0,
         **({"failed_update_ref": prior_attempt_ref} if prior_attempt_ref else {}),
     })
-    close_repo_writer_admission(assisted_writer_gate_reason(tx))
+    handoff_repo_writer_admission(assisted_writer_gate_reason(tx), replacing="managed_update:smart")
     if not ensure_assisted_resolver_ready(base_sha):
         blockers = kill_workers_for_update(
             result_reason="Assisted update resolver did not become ready.",
@@ -1106,35 +1159,18 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
             return _fence_failure([f"resolver:{item}" for item in blockers], stash_note=note)
         # Nothing touched the tree yet: bring the stashed work back and drop the
         # prologue tx so the owner simply retries.
-        note = _unwind_stashed_update(tx, "assisted_resolver_not_ready")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": "Assisted update could not boot its resolver before staging conflicts.",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
+        return _refuse_unapplied_update(tx, "assisted_resolver_not_ready",
+                                        "Assisted update could not boot its resolver before staging conflicts.")
     # The server's own owner-control path must be resident BEFORE conflict
     # markers reach the live tree: a first function-local import after that
     # point raises SyntaxError on a conflicted module (#283). Best effort.
     from supervisor.worker_chat_lane import preload_owner_control_path
 
     preload_owner_control_path()
-    # Final late-mutation guard: the resolver boot above can wait ~90s and the
-    # writer fence stops Ouroboros, not humans — re-verify the exact planned
-    # state IMMEDIATELY before the first destructive command.
-    from supervisor.update_merge import destructive_apply_guard
-
-    guard_reason = destructive_apply_guard(branch, base_sha)
-    if guard_reason:
-        note = _unwind_stashed_update(tx, "late_local_changes")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": f"the repository changed before the merge could be staged ({guard_reason}); "
-                      "nothing was applied — retry the update",
-             "reason": "late_local_changes",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
+    if refusal := _late_refusal(tx, "the merge could be staged", branch, base_sha, plan.get("_ignored_merge_tree", ""),
+                                assisted=True, conflict_trees=plan.get("_ignored_conflict_trees", ()),
+                                conflict_paths=plan.get("_ignored_displaced_paths", ())):
+        return refusal
     write_update_tx(tx)
     update_progress.advance("applying")
     ok, msg, m0_tree = materialize_assisted_merge_live(branch, local_snapshot, target_sha, base_sha)
@@ -1157,12 +1193,16 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
     except Exception:
         log.debug("live conflict inventory refresh failed; keeping the plan's list", exc_info=True)
     write_update_tx(tx)
+    # This is a new, owner-applied merge, proved under the lock above; an earlier unbound boot refusal held only old work.
+    from supervisor.update_merge import _clear_assisted_hold
+
+    _clear_assisted_hold({})
     if not enqueue_assisted_resolution_task(tx):
         return _rollback_fenced_update(
             "assisted_worker_start_failed",
             "the merge was staged but its resolver could not be started or admitted",
         )
-    return JSONResponse({"status": "assisted_started", "task_id": task_id, "merge_plan": plan})
+    return JSONResponse({"status": "assisted_started", "task_id": task_id, "merge_plan": _public_merge_plan(plan)})
 
 
 def _apply_clean_merge_fenced(request: Request, plan: dict, tx: dict) -> JSONResponse:
@@ -1172,9 +1212,7 @@ def _apply_clean_merge_fenced(request: Request, plan: dict, tx: dict) -> JSONRes
     dirty local work rides the stash, never committed history; Q9 unified both
     lanes behind one prologue). The tree is already clean and ``plan`` was
     computed from it."""
-    from supervisor.git_ops import (
-        BRANCH_DEV, _collect_repo_sync_state, _create_rescue_snapshot,
-    )
+    from supervisor.git_ops import BRANCH_DEV
     from supervisor.update_merge import (
         apply_managed_merge_update,
         update_restart_smoke,
@@ -1184,29 +1222,10 @@ def _apply_clean_merge_fenced(request: Request, plan: dict, tx: dict) -> JSONRes
     branch = BRANCH_DEV
     merge_commit = str(plan.get("merge_commit") or "")
     if not merge_commit:
-        note = _unwind_stashed_update(tx, "clean_apply_admission_failed")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": "clean update plan did not produce a target commit",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
-    _create_rescue_snapshot(
-        branch, "ui_update_apply_merge", _collect_repo_sync_state(),
-    )
-    from supervisor.update_merge import destructive_apply_guard
-
-    guard_reason = destructive_apply_guard(branch, str(tx.get("pre_update_sha") or ""))
-    if guard_reason:
-        note = _unwind_stashed_update(tx, "late_local_changes")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": f"the repository changed before the update could be applied ({guard_reason}); "
-                      "nothing was applied — retry the update",
-             "reason": "late_local_changes",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
+        return _refuse_unapplied_update(
+            tx, "clean_apply_admission_failed", "clean update plan did not produce a target commit")
+    if refusal := _late_refusal(tx, "the update could be applied", branch, str(tx.get("pre_update_sha") or ""), merge_commit):
+        return refusal
     tx.update({
         "merge_commit": merge_commit,
         "phase": "pending_boot_smoke",
@@ -1230,6 +1249,9 @@ def _apply_clean_merge_fenced(request: Request, plan: dict, tx: dict) -> JSONRes
         )
     tx["pre_restart_smoke"] = "passed"
     write_update_tx(tx)
+    from supervisor.update_quiz_turn import bind_apply_quiz_reader
+
+    bind_apply_quiz_reader(merge_commit)
     return _restart_response(request, strategy="auto_merge", plan=plan)
 
 
@@ -1251,17 +1273,8 @@ def _apply_smart_update_fenced(
     if refusal is not None:
         return refusal
     plan = plan_managed_update_merge(fetch=True, build=False)
-    kind = str(plan.get("kind") or "")
-    if not plan.get("available") or kind not in _KNOWN_UPDATE_PLAN_KINDS:
-        return JSONResponse(
-            {"error": plan.get("error") or "no actionable managed update", "merge_plan": plan},
-            status_code=409,
-        )
-    if not _pins_match(plan, expected_base_sha, expected_target_sha):
-        return JSONResponse(
-            {"error": "the update changed after preflight; check again", "reason": "release_moved", "merge_plan": plan},
-            status_code=409,
-        )
+    if invalid := _update_plan_refusal(plan, expected_base_sha, expected_target_sha):
+        return JSONResponse(invalid, status_code=409)
     try:
         lock_fh = acquire_update_lock()
     except RuntimeError as exc:
@@ -1269,6 +1282,11 @@ def _apply_smart_update_fenced(
     try:
         if active_update_tx():
             return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
+        from supervisor.queue_snapshot import saved_queue_ready  # a dirty conflict may still replan clean (#5136)
+        if plan.get("kind") == "conflicting" and not plan.get("local_dirty_count") and not saved_queue_ready():
+            from supervisor.update_recovery import assisted_dispatch_refusal
+
+            return JSONResponse({"error": assisted_dispatch_refusal()}, status_code=409)  # refused before any stop
         update_progress.begin(base_sha=expected_base_sha, target_sha=expected_target_sha)
         blockers = _quiesce_repo_writers("smart")
         if blockers:
@@ -1276,9 +1294,8 @@ def _apply_smart_update_fenced(
         from ouroboros.gateway.history_reader import reader
         from supervisor.git_ops import BRANCH_DEV, DRIVE_ROOT
 
-        if blocked := reader.retire_for_checkout(DRIVE_ROOT):
-            _respawn_workers_after_failed_update()  # the pool stopped; no checkout ran
-            return _fence_failure([blocked])
+        if blocked := reader.retire_for_checkout(DRIVE_ROOT):  # the pool stopped; no checkout ran
+            return _fence_failure([blocked], returned=_respawn_workers_after_failed_update())
         # Q9: stash first so the replan's lane and conflicts describe the exact clean tree.
         update_progress.advance("preparing")
         tx, stash_failure = _stash_local_work_fenced(
@@ -1290,21 +1307,8 @@ def _apply_smart_update_fenced(
         if stash_failure is not None:
             return stash_failure
         plan2 = plan_managed_update_merge(fetch=False, build=True)
-        if (
-            not plan2.get("available")
-            or str(plan2.get("kind") or "") not in _KNOWN_UPDATE_PLAN_KINDS
-            or not _pins_match(plan2, expected_base_sha, expected_target_sha)
-            or str(plan2.get("target_ref") or "") != str(plan.get("target_ref") or "")
-            or str(plan2.get("update_channel") or "") != str(plan.get("update_channel") or "")
-        ):
-            note = _unwind_stashed_update(tx, "plan_changed_after_stash")
-            _respawn_workers_after_failed_update()
-            return JSONResponse(
-                {"error": "the update plan changed while writers were stopping; nothing was applied",
-                 "reason": "release_moved", "merge_plan": plan2,
-                 **({"stash_note": note} if note else {})},
-                status_code=409,
-            )
+        if invalid := _update_plan_refusal(plan2, expected_base_sha, expected_target_sha, previous=plan):
+            return _refuse_unapplied_update(tx, "plan_changed_after_stash", **invalid)
         # Q1=C / Q9 hard invariant: the replan must describe the CLEAN post-stash
         # tree. Late local changes (a human editing on the host between the stash
         # and this point — writers are fenced, humans are not) would otherwise
@@ -1314,16 +1318,9 @@ def _apply_smart_update_fenced(
             int(plan2.get("local_dirty_count") or 0) != 0
             or str(plan2.get("local_snapshot") or "") != expected_base_sha
         ):
-            note = _unwind_stashed_update(tx, "late_local_changes")
-            _respawn_workers_after_failed_update()
-            return JSONResponse(
-                {"error": (
-                    "local changes appeared after the update stash; nothing was applied — "
-                    "retry the update"
-                ), "reason": "late_local_changes",
-                 **({"stash_note": note} if note else {})},
-                status_code=409,
-            )
+            return _refuse_unapplied_update(
+                tx, "late_local_changes", "local changes appeared after the update stash; nothing was applied — "
+                "retry the update", reason="late_local_changes")
         if _plan_is_clean(plan2):
             return _apply_clean_merge_fenced(request, plan2, tx)
         return _start_assisted_merge_fenced(plan2, tx)
@@ -1332,14 +1329,20 @@ def _apply_smart_update_fenced(
         from supervisor.update_merge import active_update_tx as _active_tx
 
         pending = _active_tx()
-        if pending.get("stash_restore"):
-            # A restore may already have returned files even if its completion
-            # record failed. Never route that uncertainty into generic rollback.
-            record = pending["stash_restore"]
+        restore = pending.get("stash_restore")
+        if restore or pending.get("phase") == "stashing_local_work":
+            # Stash push/restore may already have moved files. Keep its recovery marker; rolling back
+            # before any update checkout or over a partly restored worktree would touch live edits.
+            from supervisor.update_recovery import recorded_stash_note, stash_recovery_details, stash_recovery_note
+
+            stash_sha = str(pending.get("stash_sha") or "")
+            note = recorded_stash_note(stash_sha, (restore or {}).get("note") or "")
+            if not note and stash_sha:
+                note = stash_recovery_note(stash_sha)
             return JSONResponse(
                 {"error": f"managed update failed: {type(exc).__name__}: {exc}",
                  "reason": "stash_recovery_incomplete", "restart_required": True,
-                 "stash_note": record.get("note") or "Local work recovery is pending; current files were left unchanged."},
+                 "stash_note": stash_recovery_details(pending, note or "Local work recovery is pending. Inspect current files.")},
                 status_code=500,
             )
         if pending:
@@ -1374,8 +1377,6 @@ def _apply_replace_recovery_fenced(
     expected_base_sha: str,
     expected_target_sha: str,
 ) -> JSONResponse:
-    import uuid
-
     from ouroboros.store_switch import HistoryHandoff, switch_or_reset
     from supervisor.git_ops import (
         BRANCH_DEV,
@@ -1385,6 +1386,7 @@ def _apply_replace_recovery_fenced(
         checkout_and_reset,
         prepare_managed_update,
     )
+    from supervisor.git_ops_rescue import ignored_transition_refusal
     from supervisor.update_merge import (
         acquire_update_lock,
         active_update_tx,
@@ -1398,14 +1400,8 @@ def _apply_replace_recovery_fenced(
     if refusal is not None:
         return refusal
     plan = plan_managed_update_merge(fetch=True, build=False)
-    if (
-        str(plan.get("kind") or "") not in (_KNOWN_UPDATE_PLAN_KINDS | {"current"})
-        or not _pins_match(plan, expected_base_sha, expected_target_sha)
-    ):
-        return JSONResponse(
-            {"error": "the recovery target changed after preflight", "reason": "release_moved", "merge_plan": plan},
-            status_code=409,
-        )
+    if invalid := _update_plan_refusal(plan, expected_base_sha, expected_target_sha, replace=True):
+        return JSONResponse(invalid, status_code=409)
     try:
         lock_fh = acquire_update_lock()
     except RuntimeError as exc:
@@ -1414,23 +1410,17 @@ def _apply_replace_recovery_fenced(
     try:
         if active_update_tx():
             return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
+        if at_risk := ignored_transition_refusal(expected_target_sha):
+            return json_error(at_risk, 409, reason=_IGNORED_UPDATE_RISK, outcome="not_applied")
         update_progress.begin(base_sha=expected_base_sha, target_sha=expected_target_sha)
         blockers = _quiesce_repo_writers("replace_recovery")
         if blockers:
             return _fence_failure(blockers)
         update_progress.advance("preparing")
         plan2 = plan_managed_update_merge(fetch=False, build=False)
-        if (
-            str(plan2.get("kind") or "") not in (_KNOWN_UPDATE_PLAN_KINDS | {"current"})
-            or not _pins_match(plan2, expected_base_sha, expected_target_sha)
-            or str(plan2.get("target_ref") or "") != str(plan.get("target_ref") or "")
-            or str(plan2.get("update_channel") or "") != str(plan.get("update_channel") or "")
-        ):
+        if invalid := _update_plan_refusal(plan2, expected_base_sha, expected_target_sha, previous=plan, replace=True):
             _respawn_workers_after_failed_update()
-            return JSONResponse(
-                {"error": "the recovery target changed while writers were stopping", "reason": "release_moved", "merge_plan": plan2},
-                status_code=409,
-            )
+            return JSONResponse(invalid, status_code=409)
         ok, payload = prepare_managed_update(
             "replace",
             expected_base_sha=expected_base_sha,
@@ -1439,6 +1429,8 @@ def _apply_replace_recovery_fenced(
         )
         if not ok:
             _respawn_workers_after_failed_update()
+            if payload.get("reason") == "update_rescue_incomplete":
+                payload = {**payload, **_partial_rescue_details(payload.get("rescue_path"))}
             return JSONResponse(payload, status_code=409)
         tx = {
             "pre_update_sha": expected_base_sha,
@@ -1488,6 +1480,9 @@ def _apply_replace_recovery_fenced(
                 )
             tx["pre_restart_smoke"] = "passed"
             write_update_tx(tx)
+        from supervisor.update_quiz_turn import bind_apply_quiz_reader
+
+        bind_apply_quiz_reader(expected_target_sha)
         return _restart_response(request, strategy="replace", plan=plan2,
                                  keep_branch=str(payload.get("keep_branch") or ""), handoff=handoff)
     except Exception as exc:
@@ -1500,20 +1495,6 @@ def _apply_replace_recovery_fenced(
         return json_exception(exc, 500)  # recorded once above, with its stack
     finally:
         release_update_lock(lock_fh)
-
-
-async def _apply_replace_recovery(
-    request: Request,
-    *,
-    expected_base_sha: str,
-    expected_target_sha: str,
-) -> JSONResponse:
-    return await asyncio.to_thread(
-        _apply_replace_recovery_fenced,
-        request,
-        expected_base_sha=expected_base_sha,
-        expected_target_sha=expected_target_sha,
-    )
 
 
 async def api_update_apply(request: Request) -> JSONResponse:
@@ -1544,22 +1525,18 @@ async def api_update_apply(request: Request) -> JSONResponse:
         from supervisor.update_merge import plan_managed_update_merge
 
         plan = await asyncio.to_thread(plan_managed_update_merge, fetch=True)
-        return JSONResponse({"status": "manual", "merge_plan": plan})
-    if strategy != "manual":
-        from supervisor.update_merge import active_update_tx
+        return JSONResponse({"status": "manual", "merge_plan": _public_merge_plan(plan)})
+    from supervisor.update_merge import active_update_tx
 
-        if active_update_tx():
-            return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
+    if active_update_tx():
+        return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
     if not expected_base_sha or not expected_target_sha:
         return json_error("fresh preflight base and target SHA are required", 400)
     if strategy == "replace":
         if body.get("confirm_recovery") is not True:
             return json_error("replace is a recovery action and requires confirm_recovery=true", 400)
-        return await _apply_replace_recovery(
-            request,
-            expected_base_sha=expected_base_sha,
-            expected_target_sha=expected_target_sha,
-        )
+        return await asyncio.to_thread(_apply_replace_recovery_fenced, request, expected_base_sha=expected_base_sha,
+                                       expected_target_sha=expected_target_sha)
     # auto_merge and assisted share one smart flow; the fresh plan, not the
     # caller's guess, decides whether the supervisor can fast-forward/merge or
     # Ouroboros must resolve it through reviewed assisted mode.

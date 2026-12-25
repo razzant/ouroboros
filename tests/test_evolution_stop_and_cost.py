@@ -46,18 +46,18 @@ def test_reconstruct_task_cost_sums_llm_usage(tmp_path, monkeypatch):
 
 
 def test_reconstruct_task_cost_never_fabricates_zero_when_ledger_unavailable(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, caplog,
 ):
     import ouroboros.usage_accounting as accounting
+    from ouroboros import usage_store
     import supervisor.state as state
 
     monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
-    from ouroboros import usage_store
-
-    monkeypatch.setattr(
-        usage_store, "store_tier",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(accounting.UsageLedgerCorrupt("bad")),
-    )
+    # An existing, unreadable store is not absence: it must never import an empty ledger.
+    path = tmp_path / usage_store.STORE_REL
+    path.parent.mkdir()
+    corrupt = b"not a SQLite money store"
+    path.write_bytes(corrupt)
     fields = state.reconstruct_task_cost("paid-task", fields=True)
     assert fields["cost_accounting_status"] == "unavailable"
     assert fields["cost_final"] is False
@@ -67,6 +67,10 @@ def test_reconstruct_task_cost_never_fabricates_zero_when_ledger_unavailable(
     assert fields["ledger_integrity_degraded"] is True
     with pytest.raises(accounting.UsageAccountingError):
         state.reconstruct_task_cost("paid-task")
+    # Both public shapes map arbitrary read errors to unavailable. Check the causes they caught.
+    causes = [record.exc_info[1] for record in caplog.records if record.name == state.__name__ and record.exc_info]
+    assert len(causes) == 2 and all(isinstance(cause, accounting.UsageLedgerCorrupt) for cause in causes), causes
+    assert path.read_bytes() == corrupt
 
 
 def _minting(monkeypatch, q, tmp_path):

@@ -15,10 +15,11 @@ import logging
 import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from ouroboros import delegate_custody as custody
+from ouroboros import delegate_custody as custody, store
 from ouroboros.observability import timed_phase
 
 log = logging.getLogger(__name__)
+_STORE_HANDOFF = (store.StoreMigrating, store.StoreRetired)
 
 
 def terminal_reconcile_task(
@@ -125,7 +126,7 @@ def custody_audit_snapshot(drive_root: Any, *, task_id: str = "") -> Dict[str, A
 @timed_phase("custody_audit", within="release_task_runs")
 def _audit_task_custody(drive_root: Any, mine: str, result: Dict[str, Any], *,
                         snapshot: Optional[Mapping[str, Any]] = None,
-                        emit_evidence: bool = True) -> None:
+                        emit_evidence: bool = True, check_store: bool = True) -> None:
     """Read-only custody audit: fills unreconciled/audit fields and emits evidence.
 
     ``snapshot`` is a ``custody_audit_snapshot`` shared across a batch of
@@ -147,7 +148,7 @@ def _audit_task_custody(drive_root: Any, mine: str, result: Dict[str, Any], *,
     state = snapshot.get("state") if snapshot is not None else {}
     pending = snapshot.get("pending") if snapshot is not None else []
     state_kw: Dict[str, Any] = {"state": state}
-    if custody.custody_log_unreadable(drive_root):
+    if check_store and custody.custody_log_unreadable(drive_root):
         audit_failure = "custody_log_unreadable"
     try:
         open_ids = (
@@ -200,7 +201,7 @@ def _audit_task_custody(drive_root: Any, mine: str, result: Dict[str, Any], *,
                 {"run_id": str(row.run_id), "state": str(row.terminal_state),
                  "model": str(row.model), "profile_id": str(row.profile_id),
                  "selected_subagent_id": str(row.selected_subagent_id),
-                 **{key: row.request_event[key] for key in ("held_heads", "named_notes") if row.request_event.get(key)},
+                 **{key: row.request_event[key] for key in ("held_heads", "named_notes", "service_gap") if row.request_event.get(key)},
                  **_answer_locators(drive_root, row)}
                 for row in state.values()
                 if row.task_id == mine and not row.review_owned
@@ -447,15 +448,14 @@ def refresh_terminal_reconciliation(
     trigger: str = "sweep_refresh",
     snapshot: Optional[Mapping[str, Any]] = None,
     unchanged: Optional[List[str]] = None,
+    report_store_failure: bool = False,
 ) -> bool:
     """Heal stored custody without reconciling (stopping) runs or rewriting chat.
 
-    Terminal tasks refresh the disclosure and the substrate mirror separately; a
-    distinct cost revision uses its existing writer. A physically replaced
-    interrupted attempt can publish staged output receipts without a substrate
-    or cost rewrite. ``snapshot`` lets boot and sweep share a
-    read. Emit audit evidence only after a landed change, and report ``unchanged``
-    only when the audit knew the relevant receipts. Reasons and prior refs stay.
+    Terminal disclosure, substrate and cost use their own writers. A replaced attempt
+    can publish staged output receipts without rewriting substrate or cost. Evidence
+    follows the landed change; only a complete audit counts as ``unchanged``. Reasons
+    and prior refs stay. The sweep reports store errors rather than certifying recovery.
     """
     mine = str(task_id or "")
     if not mine:
@@ -465,59 +465,43 @@ def refresh_terminal_reconciliation(
         from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 
         existing = load_task_result(drive_root, mine) or {}
-        replaced = existing.get("status") == "interrupted"
-        if replaced:
-            if not confirmed_retry_successor(mine, existing, lambda tid: load_task_result(drive_root, tid, strict=True)):
-                return False
-            evidence_stale = False
-        elif existing.get("status") in _TRULY_TERMINAL_STATUSES:
-            _refresh_custody_cost(drive_root, mine)
-            live = custody.task_execution_evidence(drive_root, mine)
-            evidence_stale = _stored_evidence_stale(existing, live)
-        else:
+        replaced, live = existing.get("status") == "interrupted", {}
+        if existing.get("status") in _TRULY_TERMINAL_STATUSES:
+            _refresh_custody_cost(drive_root, mine, report_store_failure=report_store_failure)
+            live = custody.task_execution_evidence(drive_root, mine, report_store_failure=report_store_failure)
+        elif not replaced or not confirmed_retry_successor(
+                mine, existing, lambda tid: load_task_result(drive_root, tid, strict=True)):
             return False
-    except Exception:
-        log.debug("Sweep refresh skipped: task result unreadable for %s", mine, exc_info=True)
-        return False
-    result: Dict[str, Any] = {
-        "task_id": mine, "trigger": str(trigger or "sweep_refresh"),
-        "outcomes": [], "unreconciled": [], "audit_status": "ok",
-    }
-    if snapshot is None:
-        snapshot = custody_audit_snapshot(drive_root)
-    _audit_task_custody(drive_root, mine, result, snapshot=snapshot, emit_evidence=False)
-    # Completed receipts already on the result are history, not missing current facts. Merged
-    # here only for the no-op comparison: the recorder merges against CURRENT under the write,
-    # so a historical locator never overrides a concurrent publication as an incoming fact.
-    # Only an audit that knew the receipts may retire them: a failed one keeps every owed receipt.
-    acknowledge = result.get("audit_status") == "ok"
-    if replaced and (not acknowledge or not any(row.get("staged_output") for row in result["terminal_runs"])):
-        return False
-    comparison = _merge_current_receipts(existing, result, addressed=True)
-    if _stored_disclosure_matches(existing, comparison) and not evidence_stale:
-        if acknowledge:
-            _ack_current_receipts(drive_root, mine, snapshot)
-            if unchanged is not None:
-                unchanged.append(mine)  # an audit that knew every receipt found nothing to write
-        return False
-    refreshed = False
-    # Disclosure class: the recorder itself re-checks the no-churn gate and the
-    # monotonic guard; evidence is emitted only after it confirms a landed row.
-    if record_terminal_reconciliation(drive_root, mine, result, addressed=True, replaced=replaced):
-        if not replaced:
+        result = {"task_id": mine, "trigger": str(trigger or "sweep_refresh"),
+                  "outcomes": [], "unreconciled": [], "audit_status": "ok"}
+        snapshot = custody_audit_snapshot(drive_root) if snapshot is None else snapshot
+        # The sweep's current snapshot already answered. A redundant fail-soft probe would mask its own StoreError.
+        _audit_task_custody(drive_root, mine, result, snapshot=snapshot, emit_evidence=False,
+                            check_store=not (report_store_failure and snapshot.get("current") is True))
+        acknowledge = result.get("audit_status") == "ok" and not live.get("evidence_read_failed")
+        if replaced and (not acknowledge or not any(row.get("staged_output") for row in result["terminal_runs"])):
+            return False
+        # Historical receipts are merged for comparison only; the recorder merges with CURRENT under the write.
+        matched = _stored_disclosure_matches(existing, _merge_current_receipts(existing, result, addressed=True))
+        disclosure_written = not matched and record_terminal_reconciliation(
+            drive_root, mine, result, addressed=True, replaced=replaced, report_store_failure=report_store_failure)
+        if disclosure_written and not replaced:
             _emit_audit_evidence(drive_root, result)
-        if acknowledge:
-            _ack_current_receipts(drive_root, mine, snapshot)
-        refreshed = True
-    # Evidence-mirror class: substrate counters/cost rewritten from live
-    # custody through the same producers the terminal write used.
-    if evidence_stale:
-        try:
+        evidence_stale = bool(live and _stored_evidence_stale(existing, live))
+        if evidence_stale:
             _rewrite_execution_evidence(drive_root, mine, existing, live)
-            refreshed = True
-        except Exception:
-            log.warning("Sweep evidence rewrite failed for %s", mine, exc_info=True)
-    return refreshed
+        refreshed = disclosure_written or evidence_stale
+        if acknowledge and (matched or disclosure_written):  # a failed evidence write leaves ACK owed as well
+            _ack_current_receipts(drive_root, mine, snapshot)
+            if not refreshed and unchanged is not None:
+                unchanged.append(mine)
+        return refreshed
+    except Exception as exc:
+        if report_store_failure and isinstance(exc, store.StoreError):
+            raise
+        (log.debug if isinstance(exc, store.StoreError) else log.warning)(
+            "Terminal receipt refresh incomplete for %s", mine, exc_info=True)
+        return False
 
 
 def backfill_terminal_reconciliations(drive_root: Any) -> List[str]:
@@ -685,30 +669,22 @@ def keep_published_receipts(current: Mapping[str, Any], envelope: Mapping[str, A
     return _merge_current_receipts(current, envelope, addressed=False)
 
 
-def refresh_recently_settled_terminals(drive_root: Any, live_task_ids: Any = None) -> int:
-    """Refresh terminal results of tasks whose runs closed since their terminal write.
+@store.published_transactions()
+def refresh_recently_settled_terminals(drive_root: Any, live_task_ids: Any = None, *,
+                                       propagate_handoff: bool = False) -> int:
+    """Refresh terminal results of tasks whose runs closed since their terminal write; return how many.
 
-    The orphan sweep only revisits tasks named in THIS generation's reconcile
-    outcomes; a run settled at the terminal boundary (or by an earlier
-    generation) never reappears there. The custody reducer parks every closing
-    receipt in ``delegated_runs`` (one owner-held row per task) in the settling
-    transaction; this tick reads those rows and heals each task whose result is
-    terminal, and ``_ack_current_receipts`` retires the receipts the healed result
-    absorbed. A receipt whose task is not terminal yet simply waits in its row.
-    Returns the number of refreshed tasks.
+    The orphan sweep only revisits tasks named in THIS generation's reconcile outcomes; a run settled at the
+    terminal boundary (or by an earlier generation) never reappears there. The custody reducer parks every closing
+    receipt in ``delegated_runs`` (one owner-held row per task) in the settling transaction; this tick heals each
+    task whose result is terminal, and ``_ack_current_receipts`` retires the receipts the healed result absorbed; a
+    receipt whose task is not terminal yet waits in its row. ``live_task_ids`` is the sweep's one live-owner source,
+    a set or a zero-arg callable: a task whose owner still bills (the post-task synthesis window outlives the terminal
+    write) is DEFERRED, not healed under a live writer; None means unknown and heals whatever holds a receipt.
 
-    ``live_task_ids`` is the sweep's one live-owner source — a set or a zero-arg
-    callable. A task whose owner still bills (the post-task synthesis window
-    outlives the terminal write) is DEFERRED, not healed under a live writer;
-    None means unknown and heals whatever holds a receipt.
-
-    A task whose refresh found nothing to write rests while every input that
-    refresh reads stands (``_owed_inputs``, read before it): a receipt no audit
-    can retire yet costs one indexed read per pass, not its body three times. A
-    receipt still owing money (``cost_revision``) never rests: its owner's end,
-    which releases it, is in no row. A process starts with no rests.
+    An audit rests on unchanged indexed inputs (``_owed_inputs``); cost debt never rests because the owner's departure
+    isn't a row write. Raise the first real store error after due rows; handoff only for ``propagate_handoff``.
     """
-    from ouroboros import store
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
 
     try:
@@ -724,28 +700,35 @@ def refresh_recently_settled_terminals(drive_root: Any, live_task_ids: Any = Non
                 "THEN json_type(o.facts, '$.closed_runs')='object' ELSE 0 END)) ORDER BY o.id",
                 tuple(_TRULY_TERMINAL_STATUSES)).fetchall()
             inputs = _owed_inputs(txn, rows) if rows else {}
-    except store.StoreError:
-        log.debug("Settled-terminal refresh skipped: custody receipts unavailable", exc_info=True)
+        with _RESTS_LOCK:
+            rests = {tid: stamp for tid, stamp in _RESTS.get(str(drive_root), {}).items() if inputs.get(tid) == stamp}
+            _RESTS[str(drive_root)] = rests
+        live = (live_task_ids() if callable(live_task_ids) else live_task_ids) if len(rests) < len(inputs) else None
+        due = [row for row in rows if row["id"] not in rests and (live is None or row["id"] not in live)]
+        if not due:
+            return 0  # its owner is still writing (heal after it ends), or nothing it reads moved
+        snapshot = custody_audit_snapshot(drive_root)
+    except _STORE_HANDOFF:
+        if propagate_handoff:
+            raise
         return 0
-    with _RESTS_LOCK:
-        rests = {tid: stamp for tid, stamp in _RESTS.get(str(drive_root), {}).items() if inputs.get(tid) == stamp}
-        _RESTS[str(drive_root)] = rests
-    live = (live_task_ids() if callable(live_task_ids) else live_task_ids) if len(rests) < len(inputs) else None
-    due = [row for row in rows if row["id"] not in rests and (live is None or row["id"] not in live)]
-    if not due:
-        return 0  # its owner is still writing (heal after it ends), or nothing it reads moved
-    snapshot = custody_audit_snapshot(drive_root)
-    refreshed, unchanged = 0, []
+    refreshed, unchanged, failure = 0, [], None
     for row in due:
         tid = row["id"]
         try:
-            if refresh_terminal_reconciliation(drive_root, tid, snapshot=snapshot, unchanged=unchanged):
+            if refresh_terminal_reconciliation(drive_root, tid, snapshot=snapshot, unchanged=unchanged,
+                                               report_store_failure=True):
                 refreshed += 1
-        except Exception:
+        except Exception as exc:
             log.debug("Settled-terminal refresh failed for %s", tid, exc_info=True)
+            if isinstance(exc, store.StoreError) and (
+                    failure is None or (isinstance(failure, _STORE_HANDOFF) and not isinstance(exc, _STORE_HANDOFF))):
+                failure = exc
         if tid in unchanged and not row["cost_revision"]:
             with _RESTS_LOCK:
                 _RESTS.setdefault(str(drive_root), {})[tid] = inputs[tid]
+    if failure is not None and (propagate_handoff or not isinstance(failure, _STORE_HANDOFF)):
+        raise failure
     return refreshed
 
 
@@ -793,14 +776,13 @@ def _task_is_terminal(drive_root: Any, task_id: str) -> bool:
 
 def record_terminal_reconciliation(
     drive_root: Any, task_id: str, result: Mapping[str, Any], *, addressed: bool = False,
-    emit_evidence: bool = False, replaced: bool = False,
+    emit_evidence: bool = False, replaced: bool = False, report_store_failure: bool = False,
 ) -> bool:
     """Attach the audit to the task record without choosing lifecycle policy.
 
     Returns True only when the row was actually persisted AND now carries this
-    audit's disclosure (R3) — a lock timeout, a raising store, or a write the
-    monotonic guard refused all report False, so callers (the guarded refresh,
-    the boot backfill) cannot claim a heal that never landed.
+    audit's disclosure (R3). Refused writes report False, and typed store faults
+    rise only for the diagnostic sweep.
 
     The audit is merged with CURRENT inside the write transaction
     (``_merge_current_receipts``; ``addressed`` as there): an audit read before a
@@ -856,7 +838,9 @@ def record_terminal_reconciliation(
         if changed and emit_evidence:
             _emit_audit_evidence(drive_root, landed)
         return changed
-    except Exception:
+    except Exception as exc:
+        if report_store_failure and isinstance(exc, store.StoreError):
+            raise
         log.warning("Failed to persist terminal custody audit for %s", task_id, exc_info=True)
         return False
 
@@ -941,7 +925,6 @@ __all__ = [
 
 
 def _ack_current_receipts(root, tid, snapshot):
-    from ouroboros import store
     from ouroboros.delegate_custody_current import _decode
     from ouroboros.delegate_resume import retain_start_receipt
     from ouroboros.task_results import require_writable_task_result_schema
@@ -969,13 +952,12 @@ def _ack_current_receipts(root, tid, snapshot):
         # The result itself is never rewritten here.
 
 
-def _refresh_custody_cost(root, tid):
+def _refresh_custody_cost(root, tid, *, report_store_failure=False):
     """Pay only the observed revision, through the existing monetary projector.
 
     Failed writes, missing/live results and a concurrent custody change retain
     the same obligation for the next ordinary terminal sweep. No ledger write.
     """
-    from ouroboros import store
     from supervisor.events_task_done import _refresh_terminal_task_cost
     from supervisor.queue import task_has_live_ownership
     from supervisor.task_ownership import TaskOwnershipRead
@@ -983,10 +965,26 @@ def _refresh_custody_cost(root, tid):
     try:
         with store.open_store(root, write=False) as txn:
             debt = txn.get_row("delegated_runs", tid) or {}
-        revision = debt.get("cost_revision")
-        if not revision or task_has_live_ownership(tid, ownership=TaskOwnershipRead(root)):
+        if not (revision := debt.get("cost_revision")):
             return
-        if not _refresh_terminal_task_cost(root, tid):
+        ownership = TaskOwnershipRead(root)
+        owned = task_has_live_ownership(tid, ownership=ownership)
+        if report_store_failure and ownership.store_error is not None:
+            raise ownership.store_error
+        if owned:
+            return
+        failures = [] if report_store_failure else None
+        try:
+            available = _refresh_terminal_task_cost(root, tid, store_failures=failures)
+        except Exception as exc:
+            if not failures:
+                raise
+            if isinstance(exc, store.StoreError):
+                failures.append(exc)
+            available = False
+        if failures:
+            raise next((exc for exc in failures if not isinstance(exc, _STORE_HANDOFF)), failures[0])
+        if not available:
             return
         with store.open_store(root, write=True) as txn:
             latest = txn.get_row("delegated_runs", tid) or {}
@@ -996,5 +994,7 @@ def _refresh_custody_cost(root, tid):
                     txn.put_row("delegated_runs", tid, latest)
                 else:
                     txn.delete_row("delegated_runs", tid)
-    except Exception:
+    except Exception as exc:
+        if report_store_failure and isinstance(exc, store.StoreError):
+            raise
         log.warning("Custody cost refresh remains owed for %s", tid, exc_info=True)

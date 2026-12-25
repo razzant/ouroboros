@@ -268,9 +268,15 @@ def _cost_cap_instructions_held(ctx, instructions):
         return None
 
     directions = [row for bundle in instructions for row in bundle["rows"] if row["source"] != REPLY_TARGET]
+    if any(bundle.get("post_answer_restrictions") for bundle in instructions):
+        from ouroboros.owner_held_state import post_answer_context
+
+        received = post_answer_context(ctx)
+        if any(row not in received for bundle in instructions for row in bundle.get("post_answer_restrictions", ())):
+            return False
     if not directions:
         return True
-    governing = task_governing_words(getattr(ctx, "task_metadata", {}) or {})[0]
+    governing = task_governing_words({"metadata": getattr(ctx, "task_metadata", {}) or {}})[0]
     seen = {key(row) for row in directive_owner_rows(ctx) + governing} - {None}
     return all(key(row) in seen for row in directions)
 
@@ -372,10 +378,11 @@ def _cost_cap_work_instructions(root, records, caller):
     """Compare the same addressed constraints twice, including ordinary work Replies before their recipient drains."""
     from pathlib import Path
 
+    from ouroboros.answer_facts import AFTER_ANSWER
     from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT, KIND_QUIZ_ANSWER
     from ouroboros.owner_quiz import secret_outcome_block
     from ouroboros.owner_relay import KIND_RELAY, owner_row_address, owner_row_source
-    from ouroboros.owner_words import _chat_words, _deduped, _words_rows, mailbox_owner_input, task_owner_words
+    from ouroboros.owner_words import _chat_words, _deduped, _words_rows, mailbox_owner_input, task_owner_projection
     from ouroboros.safety_evidence import mailbox_mail_kind, stamp_voice
     from ouroboros.task_store import task_drive_status
 
@@ -389,8 +396,10 @@ def _cost_cap_work_instructions(root, records, caller):
         # A held quote marked as context is not an owner's instruction addressed to this work.
         held = {key: value for key, value in (record.get("held_owner_messages") or {}).items()
                 if isinstance(value, dict) and not _cost_cap_context_only(value.get("carried"))}
-        words, absent = task_owner_words(root, task_id, task={**record, "held_owner_messages": held},
-                                        include_mailbox=False)
+        words, absent, restrictions = task_owner_projection(root, task_id, task={**record, "held_owner_messages": held},
+                                                            include_mailbox=False)
+        if restrictions is None:
+            raise ValueError("target work waiting-answer interval unavailable")
         for entry in entries:
             if entry.get("host_carried") or secret_outcome_block(entry) is not None:
                 continue
@@ -417,11 +426,13 @@ def _cost_cap_work_instructions(root, records, caller):
                 item = mailbox_owner_input(root, entry)
                 words += _words_rows({**item, "mail_kind": mailbox_mail_kind(entry, item)}, carrier="mailbox",
                                      task_id=task_id, ts=entry.get("ts"), ref=f"msg {entry['msg_id']}")
-        words = [word for word in words if not word["carrier"].startswith("went to ")]
+        words = [{key: value for key, value in word.items() if key != AFTER_ANSWER}
+                 for word in words if not word["carrier"].startswith("went to ")]
         for word in words:
             if word["source"] == "owner_mailbox":
                 word["author"] = stamp_voice(word)
-        evidence.append({"task_id": task_id, "rows": _deduped(words), **({"gap": absent} if absent and not words else {})})
+        evidence.append({"task_id": task_id, "rows": _deduped(words), **({"gap": absent} if absent and not words else {}),
+                         **({"post_answer_restrictions": restrictions} if restrictions else {})})
     return evidence, addressed
 
 

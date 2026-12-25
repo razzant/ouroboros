@@ -1,13 +1,200 @@
-"""UsageScope-to-custody attribution for delegated review sessions."""
+"""Review money presentation and delegated-session usage and custody attribution."""
 
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, Tuple
+import logging
+import math
+from typing import Any, Dict, Mapping, Sequence, Tuple
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
-from ouroboros._usage_response import _normalized_input_token_usage
 from ouroboros.event_usage import event_token_counts
+from ouroboros.helper_receipt import service_gap_fact
+
+log = logging.getLogger(__name__)
+
+# A returned actor whose own request has no bound run. Collection may look up its original key;
+# replay only where authorized (see review_pause._settle_left_record for pending seats).
+START_UNBOUND = "start_unbound"
+
+
+def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: str = "",
+                      observed: Any = None, incomplete: bool = False, credit_selected: bool = False,
+                      recorded_kind: str = "") -> Dict[str, Any]:
+    """Classify observed cash, or carry the same execution's already classified facts."""
+    from ouroboros._usage_response import provider_cost_value
+    from ouroboros.provider_models import provider_for_model
+    from ouroboros.route_spec import ROUTE_KIND_AGENT_SESSION
+
+    recorded_kind = recorded_kind if recorded_kind in ("measured", "subscription", "unknown") else ""
+    seen = observed if isinstance(observed, dict) and observed.get("route") and observed.get("source") != "requested" else {}
+    head, _, harness = str(seen.get("route") or "").partition(":")
+    if head == ROUTE_KIND_AGENT_SESSION or seen.get("model") or seen.get("provider"):
+        route, model, provider = head, str(seen.get("model") or ""), str(seen.get("provider") or "")
+    subscription = route == ROUTE_KIND_AGENT_SESSION or (provider or provider_for_model(model)) == "claudexor"
+    amount = provider_cost_value(cost) if not (incomplete or recorded_kind == "unknown") and type(cost) in (int, float) else None
+    observed_charge = credit_selected or bool(amount and (harness or seen.get("model") or seen.get("provider")
+                                                         or seen.get("physical_dispatch_observed") is True))
+    if incomplete or recorded_kind == "unknown":
+        kind = "unknown"
+    elif recorded_kind == "subscription" or (not recorded_kind and subscription and not observed_charge):
+        kind = "subscription"
+    else:
+        kind = "measured" if amount is not None else "unknown"
+    return {"cost_usd": amount, "cost_kind": kind}
+
+
+def plan_seat_cash(facts: Mapping[str, Any], *, route: str, model: str,
+                   prior: Mapping[str, Any] | None = None) -> dict:
+    """A measured Plan cost can refine the display, including to zero. A weaker observation cannot erase it."""
+    cash = review_cost_facts(facts.get("cost"), route=route, model=model,
+                             observed={"route": route, "physical_dispatch_observed": True} if (
+                                 route == "agent_session" and facts.get("delegated_run_id")) else None,
+                             incomplete=facts.get("cost_incomplete") is True,
+                             recorded_kind=str(facts.get("cost_kind") or ""))
+    if (cash["cost_kind"] != "measured" and prior and facts.get("operation_id")
+            and facts["operation_id"] == prior.get("operation_id")
+            and prior.get("cost_kind") == "measured" and prior.get("cost_usd") is not None):
+        return review_cost_facts(prior["cost_usd"], recorded_kind="measured")
+    return cash
+
+
+def seat_operation_cost(seat: Dict[str, Any]) -> Dict[str, Any]:
+    """One recorded operation's measured cash, included usage, or unknown price.
+
+    Legacy rows without cost fields use their reported ``usd``. An old subscription
+    label cannot hide a positive exact bill bound to the same observed execution.
+    """
+    from ouroboros.review_execution_projection import ledger_seat_executions
+
+    kind = str(seat.get("cost_kind") or "")
+    value = seat.get("cost_usd") if kind or "cost_usd" in seat else seat.get("usd")
+    known = type(value) in (int, float) and math.isfinite(value) and value >= 0
+    if kind == "subscription" and not (known and value > 0 and (
+            (isinstance(ref := seat.get("usage_ref"), dict) and ref.get("delegated_run_id"))
+            or any(run.get("harness_id") or run.get("model") for run in ledger_seat_executions(seat)))):
+        return {"kind": "subscription", "usd": None}
+    return {"kind": "usd", "usd": float(value)} if kind != "unknown" and known else {"kind": "unknown", "usd": None}
+
+
+def review_wave_cost(seats: Sequence[dict], current_costs: Sequence[dict]) -> dict:
+    """Known cash and coverage over every seat's distinct recorded operations, with no money read."""
+    from ouroboros.review_ledger import seat_open
+
+    priced, counts, partial = [], dict.fromkeys(("usd", "subscription", "unknown"), 0), False
+    for seat, current in zip(seats, current_costs):
+        prior = seat.get("prior_operations")
+        amounts = [current["usd"]] if current["kind"] == "usd" else []
+        unknown = current["kind"] == "unknown" or (bool(prior) and seat_open(seat) and not amounts)
+        seen = {str(seat.get("operation_id") or "")}
+        for operation in reversed(prior) if isinstance(prior, list) else (() if prior is None else (None,)):
+            key = operation.get("operation_id") if isinstance(operation, dict) else None
+            if not isinstance(key, str) or not key:
+                unknown = True  # no identity: cannot count this row as a different operation
+            elif key not in seen:
+                seen.add(key)
+                cost = seat_operation_cost(operation)
+                unknown |= cost["kind"] == "unknown"
+                if cost["kind"] == "usd":
+                    amounts.append(cost["usd"])
+        counts["unknown" if unknown else "usd" if amounts else "subscription"] += 1
+        partial |= bool(amounts) and unknown
+        priced.extend(amounts)
+    return {"usd": round(sum(priced), 6) if priced else None, "seats": counts,
+            **({"partial": True} if partial else {})}
+
+
+def review_credit_observed(usage: dict) -> bool:
+    """Look only at this usage's physical selections or its host-folded observation."""
+    from ouroboros.credit_admission_evidence import of_attempt_execution, raw_fields
+
+    return (usage.get("credit_selection_observed") is True or bool(raw_fields(usage, usage.get("credit_operation_id")))
+            or any(of_attempt_execution(usage.get("attempt_execution"))))
+
+
+def incomplete_review_cash(usage: dict) -> bool:
+    """A priced portion or selected credits cannot silently become ordinary subscription usage."""
+    from ouroboros._usage_response import provider_cost_value
+    from ouroboros.review_records import reported_review_cost
+
+    if any(usage.get(key) is True for key in ("cost_estimated", "cost_invalid", "cost_partial")):
+        return True
+    if reported_review_cost(usage) is not None:
+        return False
+    return review_credit_observed(usage) or provider_cost_value(usage.get("cost_disclosed_usd", usage.get("cost"))) is not None
+
+
+def record_observed_review_money(root: Any, task_id: str, invocation: dict, gateway: Any, detail: dict) -> bool:
+    """Book an attach-only terminal against the invocation's own durable custody, never the reader's payer.
+
+    Keep this exact read-back for the existing terminal collector's retries. No output is acknowledged or retired.
+    Ledger and custody are idempotent by run ID, including when the original worker or orphan sweep got there first.
+    """
+    from ouroboros.delegate_collection import observe_run, record_terminal_money
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_custody_usage import summary_of
+    from ouroboros.execution_domain import same_engine
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    rid = invocation["run_id"]
+    try:
+        entry = run(root, rid)
+        if (entry is None or not entry.review_owned or entry.task_id != task_id
+                or entry.invocation_id != invocation.get("invocation_id") or not same_engine(gateway, entry)
+                or (entry.daemon_store_id and entry.daemon_store_id != getattr(gateway, "store_identity", ""))
+                or summary_of(detail).get("contentWithheld")):
+            return False
+        if entry.settled:
+            return entry.ledger_recorded
+        # Save the verified detail (not a usage/event projection) before even a fallible monetary write.
+        try:
+            observe_run(root, entry, detail)
+        except Exception:
+            log.warning("Review terminal observation was not retained for %s", rid, exc_info=True)
+        with usage_scope(UsageScope()):
+            return record_terminal_money(root, entry, detail)["ledger_recorded"]
+    except Exception:
+        log.warning("Review terminal money remains owed for %s", rid, exc_info=True)
+        return False
+
+
+def observe_collected_review_usage(ctx: Any, request: Any, slot: Any, invocation: dict, usage: dict) -> None:
+    """Offer telemetry from either a new attach-only read or its retained receipt, once per run."""
+    if ctx is None:
+        return
+    from ouroboros.delegate_custody_usage import observe_session_usage
+    from ouroboros.tools.review_helpers import emit_review_usage
+
+    observe_session_usage(lambda facts: emit_review_usage(
+        ctx, model=str(facts.get("resolved_model") or ""), usage=facts,
+        source=f"review_substrate:{request.surface}", extra={
+            "task_id": request.task_id, "root_task_id": invocation.get("root_task_id") or request.task_id,
+            "parent_task_id": invocation.get("parent_task_id") or "",
+            "delegation_role": "subagent" if invocation.get("parent_task_id") else "",
+            **{key: str(invocation.get(key) or "") for key in REVIEW_ATTRIBUTION_KEYS},
+            "surface": request.surface, "slot_id": slot.slot_id}), usage)
+
+
+def observe_retained_review_usage(root: Any, request: Any, slot: Any, actor: Any, usage_ctx: Any) -> None:
+    """Offer a retained cold observation's usage to a collector with an endpoint. The same once-per-run latch
+    applies, and the attribution is the recorded invocation's, never the collector's scope."""
+    usage = actor.usage or {}
+    if usage_ctx is None or usage.get("collection") != "attach_only_observation":
+        return
+    from ouroboros.delegate_custody import invocation_record
+
+    token = str((actor.recovery_binding or {}).get("pending_invocation_id") or usage.get("invocation_id") or "")
+    invocation = (invocation_record(root, token) if token else None) or {}
+    observe_collected_review_usage(usage_ctx, request, slot, invocation, usage)
+
+
+def _session_cost_facts(summary: dict, attempt_execution: Any) -> dict:
+    from ouroboros.delegate_custody_usage import disclosed_cost
+
+    cash = disclosed_cost(summary, attempt_execution=attempt_execution)
+    spend, final = cash["cost_usd"], cash["cost_final"]
+    return {"cost": spend if final else None, "cost_disclosed_usd": spend, "cost_final": final,
+            "cost_estimated": cash["cost_estimated"], "cost_partial": cash["cost_partial"]}
 
 
 def session_usage_facts(run_id: str, *, requested_route: str = "",
@@ -22,16 +209,14 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
     sources), null when the harness disclosed none; the light verdict-extraction
     call reports its own usage, never these.
     """
-    from ouroboros.delegate_custody_usage import disclosed_cost
+    from ouroboros.delegate_custody_usage import disclosed_input_split
 
     observed = copy.deepcopy(observed_attempt) if isinstance(observed_attempt, dict) else {}
     summary = summary if isinstance(summary, dict) else {}
-    cash = disclosed_cost(summary, attempt_execution=attempt_execution)
-    spend, estimated = cash["cost_usd"], cash["cost_estimated"]
     delegated_route = str(observed.get("harness_id") or "")
     receipt = {"run_id": str(run_id or ""), "requested_route": str(requested_route or ""),
                "delegated_route": delegated_route, "observed_attempt": copy.deepcopy(observed)}
-    split = _normalized_input_token_usage(summary.get("inputTokenUsage"))
+    split = disclosed_input_split(summary.get("inputTokenUsage"))
     if split is not None:
         receipt["usage_scope"] = "run"  # totals span attempts, not just observed_attempt
     return {
@@ -39,8 +224,7 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
         "delegated_run_started": bool(run_id), "delegated_run_id": str(run_id or ""),
         "requested_route": receipt["requested_route"], "delegated_route": delegated_route,
         "observed_attempt": observed, "claudexor": receipt,
-        "cost": spend if cash["cost_final"] else None, "cost_disclosed_usd": spend,
-        "cost_estimated": estimated, "cost_final": cash["cost_final"], "cost_partial": cash["cost_partial"],
+        **_session_cost_facts(summary, attempt_execution),
         **({"attempt_execution": copy.deepcopy(attempt_execution)} if isinstance(attempt_execution, list) else {}),
         **({"input_token_usage": split} if split is not None else {}),
         # The engine's own receipt of how a continued run was carried (native, moved or packet), never inferred.
@@ -54,56 +238,68 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
 
 def session_usage_chain(run_id: str, *, requested_route: str, observed_attempt: Any,
                         summary: dict, attempt_execution: Any, previous: list,
-                        combined_summary: dict | None = None, source_delivery: dict | None = None) -> Dict[str, Any]:
+                        source_delivery: dict | None = None, ledger_recorded: bool = True) -> Dict[str, Any]:
     """Keep per-run identity/attempts beside the continued session's cash subtotal.
 
     The final run's attempts describe only that run, never the combined chain.
     The same assembly covers a successful return and a failed successor.
     """
+    from ouroboros._usage_response import provider_cost_value
+
     part = session_usage_facts(run_id, requested_route=requested_route, observed_attempt=observed_attempt,
                                summary=summary, attempt_execution=attempt_execution)
     if source_delivery is not None:
         part["review_source_delivery"] = copy.deepcopy(source_delivery)
-    usage = dict(part)
-    if combined_summary is not None:
-        if previous:
-            usage = session_usage_facts(run_id, requested_route=requested_route, observed_attempt=observed_attempt,
-                                        summary=combined_summary)
-        usage.update(combined_summary["_cost_facts"])
-    if previous:
-        usage["session_usage_events"] = [*previous, part]
-    return usage
-
-
-def combined_session_usage(custody: Any, stopped: list[Dict[str, Any]],
-                            detail: Dict[str, Any]) -> Tuple[Any, bool, Dict[str, Any]]:
-    """Fold each run's selected cash evidence; partial positive cash stays nonfinal.
-
-    Per-run usage retains the original attempts, including any unpriced remainder.
-    This subtotal does not establish an upper bound on the whole chain.
-    """
-    from ouroboros._usage_response import provider_cost_value
-    from ouroboros.delegate_custody_usage import disclosed_cost
-
-    details = [*stopped, detail]
-    summaries = [custody.summary_of(item) for item in details]
-    cash = [disclosed_cost(custody.summary_of(item), attempt_execution=item.get("attemptExecution"))
-            for item in details]
-    known = [part["cost_usd"] for part in cash if part["cost_usd"] is not None]
+    if not ledger_recorded:  # keep the disclosure, but do not present unbooked money or included usage
+        part.update(cost=None, cost_final=False, cost_partial=True)
+    elif part["cost_disclosed_usd"] is None:
+        part["cost_partial"] = not _settled_included_session(part, summary, attempt_execution)
+    if not previous:
+        return part
+    runs = [*previous, part]
+    known = [row["cost_disclosed_usd"] for row in runs if row["cost_disclosed_usd"] is not None]
     spend = provider_cost_value(sum(known)) if known else None
-    partial = any(part["cost_partial"] or part["cost_usd"] is None for part in cash)
-    estimated = any(part["cost_estimated"] for part in cash)
-    final = spend is not None and not partial and not estimated
-    combined = dict(summaries[-1])
-    if stopped:
-        combined.pop("inputTokenUsage", None)  # per-run facts travel separately, not on a chain total
-        for key in ("inputTokens", "outputTokens", "cachedInputTokens"):
-            values = [item.get(key) for item in summaries]
-            combined[key] = sum(values) if all(type(v) in (int, float) for v in values) else None
-    combined.update(spendUsd=spend, spendEstimated=estimated)
-    combined["_cost_facts"] = {"cost": spend if final else None, "cost_disclosed_usd": spend,
-                               "cost_partial": partial, "cost_estimated": estimated, "cost_final": final}
-    return spend, estimated, combined
+    partial = any(row["cost_partial"] for row in runs)
+    estimated = any(row["cost_estimated"] for row in runs)
+    final = spend is not None and not (partial or estimated)
+    usage = {key: value for key, value in part.items() if key not in ("attempt_execution", "input_token_usage")}
+    usage["claudexor"] = {key: value for key, value in part["claudexor"].items() if key != "usage_scope"}
+    for key in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+        values = [row.get(key) for row in runs]
+        usage[key] = sum(values) if None not in values else None
+    return {**usage, "cost": spend if final else None, "cost_disclosed_usd": spend, "cost_partial": partial,
+            "cost_estimated": estimated, "cost_final": final, "session_usage_events": runs,
+            **({"credit_selection_observed": True} if any(map(review_credit_observed, runs)) else {})}
+
+
+def _settled_included_session(usage: dict, summary: dict, attempts: Any) -> bool:
+    """A booked terminal summary may omit ordinary cash, but not a required bill (USAGE_STORE §4)."""
+    from ouroboros.delegate_custody import is_terminal
+
+    # Claudexor sets spendEstimated even for a null spend. An unknown attempt can
+    # carry the accumulator's initial zero, not an estimated or exact cash amount.
+    if (not usage["delegated_run_id"] or not is_terminal({"summary": summary}) or summary.get("contentWithheld")
+            or summary.get("spendUsd") is not None or review_credit_observed(usage)):
+        return False
+    if attempts is None:
+        return True  # legacy summary-only run, nevertheless booked under this run's ID
+    if not isinstance(attempts, list):
+        return False
+    for attempt in attempts:
+        if not isinstance(attempt, dict) or attempt.get("creditAdmissions") not in (None, []):
+            return False
+        basis = attempt.get("processingCostBasis")
+        if isinstance(basis, dict) and basis.get("kind") in ("cash", "paid_credits"):
+            return False  # a paid service basis keeps the missing amount unknown; it is not a bill
+        cash = attempt.get("usageCost")
+        if cash is None:
+            continue
+        if not isinstance(cash, dict) or cash.get("cashKnowledge") not in (None, "unknown"):
+            return False
+        amount = cash.get("cashUsd")
+        if amount is not None and not (cash.get("cashKnowledge") == "unknown" and type(amount) in (int, float) and amount == 0):
+            return False
+    return True
 
 
 def session_invocation_fields(invocation: Any) -> Tuple[Any, ...]:
@@ -137,9 +333,144 @@ def session_custody_attribution(scope: Any) -> Tuple[str, str, Dict[str, str]]:
 
 
 def session_failure_identity(usage: Dict[str, Any]) -> Dict[str, Any]:
-    """The started-run identity a failed reviewer's custody keeps (route, attempt, receipt)."""
+    """Keep the stopped run's observed identity and bill, independently of its answer."""
     return {key: usage[key] for key in ("provider", "requested_route", "delegated_route", "resolved_model",
-                                        "observed_attempt", "claudexor", "review_source_delivery", "attempt_execution") if key in usage}
+                                        "observed_attempt", "claudexor", "review_source_delivery", "attempt_execution",
+                                        "cost", "cost_disclosed_usd", "cost_estimated", "cost_final", "cost_partial",
+                                        "credit_selection_observed") if key in usage}
+
+
+def claim_exception_usage(exc: BaseException) -> dict:
+    """Project the engine's start fate separately from the original failure and from metered calls."""
+    from ouroboros.delegate_engine_claims import review_cost_gap
+
+    fate = getattr(exc, "engine_claim", "")
+    return {**({"engine_claim": fate} if fate else {}), **review_cost_gap(getattr(exc, "claim_resolution", None))}
+
+
+def claim_failure_details(usage: dict) -> dict:
+    """The existing typed failure carrier retains the public claim receipt across cold wave settlement."""
+    return {key: usage[key] for key in ("engine_claim", "claim_resolution") if usage.get(key)}
+
+
+def recorded_source_delivery(invocation: dict) -> Dict[str, Any]:
+    """A cold receipt's ``review_source_delivery``: only what THIS paid start recorded, its TTL intent and, where its
+    work-order source request kept them, its ``strict_model`` decision, ``service_gap`` code and Plan page addresses;
+    never a live catalog's."""
+    from ouroboros.workspace_preflight import preparation_failure
+
+    recorded = invocation.get("work_order_source_request")
+    recorded = recorded if isinstance(recorded, dict) else {}
+    strict_model, gap = recorded.get("strict_model"), preparation_failure(recorded.get("service_gap"))
+    delivery = {"prompt_cache_ttl": invocation.get("prompt_cache_ttl"), "service_gap": gap,
+                "strict_model": strict_model if isinstance(strict_model, dict) else None}
+    if invocation.get("surface") == "plan_review" and isinstance(recorded.get("turn_sources"), dict):
+        delivery["turn_sources"] = recorded["turn_sources"]
+    return {key: copy.deepcopy(value) for key, value in delivery.items() if value}
+
+
+def prompt_page_delivery(recorded: Any) -> Dict[str, Any]:
+    """On an already verified Plan start, a page of the prompt supersedes its layout's inline count."""
+    pages = recorded.get("turn_sources") if isinstance(recorded, dict) else None
+    prompt = pages.get("prompt") if isinstance(pages, dict) else None
+    return {"turn_sources": {"prompt": dict(prompt)}} if isinstance(prompt, dict) and prompt else {}
+
+
+def recovered_producer_usage(payload: dict, invocation: dict | None) -> dict:
+    """An old attach-only producer may lack paging evidence. Its own already-verified run can supply it."""
+    usage = dict(payload.get("usage") or {})
+    if (invocation is not None and invocation.get("surface") == "plan_review"
+            and usage.get("delegated_run_id") and usage["delegated_run_id"] == invocation.get("run_id")):
+        delivery = usage.get("review_source_delivery") or {}
+        if (isinstance(delivery, dict) and "turn_sources" not in delivery
+                and (page := prompt_page_delivery(invocation.get("work_order_source_request")))):
+            usage["review_source_delivery"] = {**delivery, **page}
+    return usage
+
+
+def pending_custody_facts(state: Any) -> Dict[str, Any]:
+    """What a seat's row repeats of its shared custody cell (``retry_state``) when no run reported for it (the waiter's
+    timeout, a Pause or wait-only detach, a start whose answer was lost): the exact pending invocation and run ids and,
+    beside a pending start, its recorded service gap. Nothing is read."""
+    state = state.copy() if isinstance(state, dict) else {}  # the producer may clear its ids while the waiter reads
+    ids = {key: str(state[key]) for key in ("pending_invocation_id", "delegated_run_id") if state.get(key)}
+    return {**ids, **(service_gap_delivery(state) if ids.get("pending_invocation_id") else {})}
+
+
+def service_gap_delivery(recorded: Any) -> Dict[str, Any]:
+    """Project the recorded preparation failure code (no detail) in its delivery receipt."""
+    return {"review_source_delivery": gap} if (gap := service_gap_fact(recorded)) else {}
+
+
+def join_service_gap(actor: Any, recorded: Any) -> Any:
+    return _join_source_delivery(actor, service_gap_fact(recorded))
+
+
+def join_pending_source_delivery(actor: Any, recorded: Any) -> Any:
+    """An attach-only read already proved this start; old Plan checkpoints use its prompt page as a fallback."""
+    return _join_source_delivery(actor, {**service_gap_fact(recorded), **prompt_page_delivery(recorded)})
+
+
+def _join_source_delivery(actor: Any, delivery: dict) -> Any:
+    if delivery:
+        kept = actor.usage.get("review_source_delivery")
+        kept = kept if isinstance(kept, dict) else {}
+        if "turn_sources" in delivery and isinstance(kept.get("turn_sources"), dict):
+            delivery["turn_sources"] = {**kept["turn_sources"], **delivery["turn_sources"]}
+        actor.usage["review_source_delivery"] = {**kept, **delivery}
+    return actor
+
+
+def bound_run_pending(actor: Any, run_id: str, recorded: Any, *, lookup_only: bool) -> Any:
+    """A verified run binding supersedes an unconfirmed start, not the missing terminal result."""
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+
+    actor.usage["delegated_run_id"] = str(run_id)
+    if actor.status == "not_dispatched":  # a bound run supersedes the reservation's provisional status
+        actor.status = "error"
+    actor.operation_state, actor.late_result_pending = "in_flight", True
+    if lookup_only or actor.failure_code == REVIEW_START_LOOKUP_ONLY:
+        actor.failure_code = actor.reported_cause = ""
+        actor.error = "The delegated run is bound; its outcome is not available yet."
+        actor.usage.pop("custody_state", None)
+    return join_pending_source_delivery(actor, recorded)
+
+
+def with_open_gaps(rows: Any, sources: Any) -> list:
+    """Project only this read's known run binding and preparation gap onto the same open seat/operation.
+
+    A later or superseded row and every verdict stay as recorded; this is never a settlement or watch input."""
+    from ouroboros.helper_receipt import service_gap_fact
+    from ouroboros.review_ledger import seat_open
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+
+    def seat_key(row):
+        key = (str(row.get("slot_id") or row.get("seat_id") or ""), str(row.get("operation_id") or ""))
+        return key if all(key) else None
+
+    observed = {}
+    for source in sources:
+        key = seat_key(source) if isinstance(source, dict) else None
+        usage = source.get("usage") if key and isinstance(source.get("usage"), dict) else {}
+        if key:
+            gap = service_gap_fact(source) or service_gap_fact(source.get("outcome")) or service_gap_fact(usage.get("review_source_delivery"))
+            run = usage.get("delegated_run_id") or (source.get("usage_ref") or {}).get("delegated_run_id")
+            observed[key] = gap, run
+
+    def project(row):
+        if not isinstance(row, dict) or not seat_open(row) or seat_key(row) not in observed:
+            return row
+        gap, run = observed[seat_key(row)]
+        if run:
+            usage_ref = dict(row.get("usage_ref") or {})
+            usage_ref["delegated_run_id"] = usage_ref.get("delegated_run_id") or run
+            row = {**row, "usage_ref": usage_ref}
+            if row.get("failure_code") == REVIEW_START_LOOKUP_ONLY:
+                for key in ("failure_code", "reported_cause", "raw_text"):
+                    row.pop(key, None)
+        return {**row, **gap} if gap and not row.get("service_gap") else row
+
+    return [project(row) for row in rows]
 
 
 def review_event_identity(request: Any) -> Dict[str, str]:

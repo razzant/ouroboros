@@ -52,7 +52,6 @@ def opened(monkeypatch):
     monkeypatch.setattr("ouroboros.call_peers.close_hub", lambda call_id, reason: record["closed"].append(reason))
     monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda *_: None))
     monkeypatch.setattr(door, "_configured_gate", lambda _root: SimpleNamespace(try_acquire=lambda _key: Lease()))
-    monkeypatch.setattr(door, "presence_turn_replay", lambda *args: None)
     monkeypatch.setattr(door.PROACTIVE_TURNS, "start_thread",
                         lambda task_id, **kw: (record["started"].append(task_id), (object(), True))[1])
     return record
@@ -479,6 +478,75 @@ def test_a_long_calls_heard_utterances_keep_the_account_its_place_sends_as(doors
     heard, = dialogue_store.rows_by_client_id(root, "call:heard:item-0")
     assert heard.row["transport"]["identity"] == sends
     assert heard.row["presence_event_identity"] == task["metadata"]["presence_event_identity"]
+    # Released speech is ``authored``; only the meeting's reported playback makes it ``delivered``.
+    assert door.record_call_utterance(root, task, direction="out", text="played answer", utterance_id="say-2",
+                                      played_ms=1200, played_peer="meeting-peer-1")
+    released, = dialogue_store.rows_by_client_id(root, "call:spoken:say-1")
+    played, = dialogue_store.rows_by_client_id(root, "call:spoken:say-2")
+    assert released.row["transport"]["delivery"] == {"state": "authored"}
+    assert played.row["transport"]["delivery"] == {"state": "delivered", "evidence": "meeting_playback",
+                                                   "played_ms": 1200, "peer_id": "meeting-peer-1"}
+
+
+@pytest.mark.parametrize("order", ["playback_first", "receipt_first"])
+def test_a_meeting_played_answer_is_delivered_on_its_canonical_row_in_either_order(doors, order):
+    """The live driver itself, a skill-opened call, its caption written by the host's own ``caption`` into the
+    Presence room: a meeting peer that reported a completed answer's whole audio played makes that canonical row
+    ``delivered`` whether its report came before or after the answer's terminal receipt, and that row is then the
+    call's first reply (heard words are none). Playback says the audio played at that peer, not that anyone
+    understood it."""
+    import asyncio
+    import json
+
+    from ouroboros import call_protocol as cp
+    from ouroboros import dialogue_store
+    from ouroboros.consciousness_view import first_reply_at
+    from ouroboros.live_conversation import ConversationHost
+    from tests._live_conversation_host import Host, started, until
+
+    root = doors.root
+    assert doors.client.post("/call/open", json={"role": "meeting", "event": _wire("played-call")}).status_code == 200
+    task = json.loads(json.dumps(doors.captured["played-call"]))
+    task["metadata"]["execution_transport"] = {"kind": "live_conversation"}
+    assert door.record_call_utterance(root, task, direction="in", text="A fictional question.", speaker_label="Ann",
+                                      utterance_id="item-1")
+    assert first_reply_at(root, task["id"]) is None
+    port = SimpleNamespace(  # the host state its ``caption`` reads and keeps for one Presence call
+        _rows_lock=asyncio.Lock(), _tools_lock=asyncio.Lock(), captioned={}, messages=[], task=task,
+        ctx=SimpleNamespace(drive_root=root, task_id=task["id"]), _context_changed=lambda: None,
+        turn=SimpleNamespace(spec=SimpleNamespace(presence_binding_id="place", chat_id=int(task["chat_id"]))))
+    host = Host()
+    host.hub.spec.opened_by = cp.OPENED_BY_SKILL
+
+    async def caption(**row):
+        await ConversationHost.caption(port, **row)
+        host.captions.append(row)
+    host.caption = caption
+
+    async def scenario():
+        call, session = await started(host)
+        try:
+            session.emit("ready", input_rate=24000, output_rate=24000)
+            session.emit("response_started", response_id="r1")
+            session.emit("audio", item_id="said", rate=24000, pcm=b"\0" * 48000)
+            session.emit("caption", speaker="ouroboros", item_id="said", text="A fictional answer.", final=True)
+            if order == "receipt_first":
+                session.emit("response_done", response_id="r1", usage={}, raw_usage={}, status="completed")
+            await until(lambda: host.hub.audio)
+            host.hub.events.append(cp.PeerControl("meeting-7", cp.PEER_MEETING,
+                                                  {"type": "played", "item_id": "said", "played_ms": 1000}))
+            if order == "playback_first":
+                await asyncio.sleep(.05)
+                session.emit("response_done", response_id="r1", usage={}, raw_usage={}, status="completed")
+            await until(lambda: host.captions)
+        finally:
+            host.hub.ended_by_owner = True
+            await asyncio.wait_for(call, 2)
+    asyncio.run(scenario())
+    played, = dialogue_store.rows_by_client_id(root, "played-call:spoken:said")
+    assert played.row["transport"]["delivery"] == {"state": "delivered", "evidence": "meeting_playback",
+                                                   "played_ms": 1000, "peer_id": "meeting-7"}
+    assert first_reply_at(root, task["id"]) == played.row["ts"]
 
 
 def _captured(monkeypatch):
@@ -501,7 +569,7 @@ def test_what_is_said_in_a_call_never_takes_its_openings_facts_as_its_own(tmp_pa
     from starlette.routing import Route
     from starlette.testclient import TestClient
 
-    from ouroboros import dialogue_store
+    from ouroboros import dialogue_store, terminal_projection
     from ouroboros.dialogue_provenance import dialogue_text
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.presence_runner import _log_dialogue
@@ -537,10 +605,35 @@ def test_what_is_said_in_a_call_never_takes_its_openings_facts_as_its_own(tmp_pa
     assert rows["Yes, the agenda first."]["place_history"] == {"kind": "message", "delivery_state": "authored"}
     stored = {entry.row["text"]: entry.row for entry in dialogue_store.iter_rows(tmp_path, "chat")}
     # The old row is never rewritten: its stored order is the opening's, so a room read by time still reads it there.
-    assert stored["An earlier caption"]["source_order"] == stored["joined the call"]["source_order"]
+    legacy_order = stored["An earlier caption"]["source_order"]
+    assert legacy_order == stored["joined the call"]["source_order"]
+    assert "reading_at" not in rows["An earlier caption"]  # a stored-order room uses ts
+    imported_at = (sent - timedelta(minutes=1)).isoformat()
+    _log_dialogue(tmp_path, direction="in", chat_id=task["chat_id"], user_id=1, text="Imported context", task=task,
+                  event=door._event_from_task(task), task_id=task["id"], client_message_id="imported-context",
+                  ts=imported_at, historical_import={"authorship": "participant", "received_at": sent.isoformat()})
+    with TestClient(Starlette(routes=[Route("/api/chat/history", make_chat_history_endpoint(tmp_path))])) as history:
+        chronological = history.get("/api/chat/history", params={"chat_id": task["chat_id"]}).json()
+    assert chronological["coverage"]["spans"]["chat"]["chain"].startswith("dialog-chrono-")
+    rows_in_order = [row["text"] for row in chronological["messages"]]
+    assert rows_in_order.index("An earlier caption") < rows_in_order.index(said)
+    caption = next(row for row in chronological["messages"] if row["text"] == "An earlier caption")
+    assert caption["reading_at"] == legacy_order["time"] != caption["ts"]
+    assert "sent_at" not in caption["place_history"]
     assert "Ann renamed the room to Launch review" in dialogue_text(stored["joined the call"])
     assert [dialogue_text(stored[words]) for words in (said, "An earlier caption")] == [said, "An earlier caption"]
     assert door.call_utterance(stored[said]) and not door.call_utterance(stored["joined the call"])
+    # Its search ran again on Standard and the focus is still closing: history lends that current ending to every row
+    # of the task, and in the place only the row that opened the work says the retry.
+    write_task_result(tmp_path, task["id"], "running", task_attempt=0)
+    terminal_projection.mark_standard_retry(tmp_path, task["id"], 0, repaint=False)
+    write_task_result(tmp_path, task["id"], "completed", result="Yes, the agenda first.",
+                      root_phase_checkpoint={"post_task_synthesis": "pending_once"})
+    with TestClient(Starlette(routes=[Route("/api/chat/history", make_chat_history_endpoint(tmp_path))])) as history:
+        page = history.get("/api/chat/history", params={"chat_id": task["chat_id"]}).json()["messages"]
+    rows = {row["text"]: row for row in page if "place_history" in row}
+    assert {rows[words]["task_phase"] for words in (said, "joined the call")} == {"finalizing"}
+    assert [words for words, row in rows.items() if "standard_retry" in json.dumps(row)] == ["joined the call"]
 
 
 def test_a_call_freezes_what_its_connector_calls_each_matched_kind(tmp_path, place, opened, monkeypatch):

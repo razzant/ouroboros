@@ -2,7 +2,8 @@
 // Through the real client modules (ws.js, the room's socket view and the chat instance) over a fictional history.
 // That read runs over HTTP and works; with no connection that ever opened there is nothing for it to be older than,
 // so it finishes and paints (no cancelled page, no loading pill left with nothing to retry). A close after a
-// connection did happen still ends the read it interrupts, and the reconnect reads again.
+// connection did happen still ends the read it interrupts, and the reconnect reads again. A socket still closing
+// when a Send starts the next one ends right then, once (#4486).
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
@@ -25,8 +26,9 @@ const until = async (predicate, limit = 60) => {
 const isoAt = (sec) => new Date(Date.UTC(2026, 10, 26, 10, 0, sec)).toISOString();
 const CHAT_ID = 2;
 
-// `openedBeforeRoom`: the page's socket opens first and the room mounts on it (a Project opened later).
-function makeEntry(t, { openedBeforeRoom = false } = {}) {
+// `openedBeforeRoom`: the page's socket opens first and the room mounts on it (a Project opened later); `beforeRoom`
+// subscribes the page's other observers of the socket ahead of the room.
+function makeEntry(t, { openedBeforeRoom = false, beforeRoom } = {}) {
     const reads = [];     // every newest/page/after read the room made: held until the test answers it, cancelled by its signal
     const sockets = [];   // every socket attempt the page's client made
     let readingArrivals = 0;
@@ -35,8 +37,8 @@ function makeEntry(t, { openedBeforeRoom = false } = {}) {
         static OPEN = 1;
         static CLOSING = 2;
         static CLOSED = 3;
-        constructor(url) { this.url = url; this.readyState = FakeSocket.CONNECTING; sockets.push(this); }
-        send() {}
+        constructor(url) { this.url = url; this.readyState = FakeSocket.CONNECTING; this.sent = []; sockets.push(this); }
+        send(data) { this.sent.push(JSON.parse(data)); }
         close() { this.readyState = FakeSocket.CLOSED; }
     }
     const { prior, mount } = installDom(async (url, init = {}) => {
@@ -76,6 +78,7 @@ function makeEntry(t, { openedBeforeRoom = false } = {}) {
     const ws = new WS('ws://test/ws');
     const open = (index) => { sockets[index].readyState = FakeSocket.OPEN; sockets[index].onopen(); };
     if (openedBeforeRoom) { ws.connect(); open(0); }
+    beforeRoom?.(ws);
     const instance = createChatInstance({
         ws: roomSocket(ws),
         state: { activePage: 'chat', projectChatIds: new Set([CHAT_ID]), unreadCount: 0 },
@@ -348,4 +351,122 @@ test('control: a post-open disconnect during unread opening starts no reads, pre
     while (queuedRafs.length) queuedRafs.shift()();
     const disconnectedBeforePaint = await prePaint;
     assert.equal(disconnectedBeforePaint.painted, false, 'read credit requires connected paint');
+});
+
+// #4486 through the composer: a socket's profile proof, a Send, what a message offers and the chat frames a socket carried.
+const prove = (socket) => socket.onmessage({ data: JSON.stringify({ type: 'connection_profile', profile_scope: PREVIEW_SCOPE }) });
+const say = async (text) => {
+    globalThis.document.byId.get('chat-input').value = text;
+    globalThis.document.byId.get('chat-send').listeners.get('click')[0]();
+    await quiet();
+};
+const offers = (r, id) => (r.messages.querySelectorAll('.chat-bubble').find((n) => n.dataset.clientMessageId === id)
+    ?.querySelectorAll('[data-unconfirmed-action]') || []).map((button) => button.dataset.unconfirmedAction);
+const chats = (socket) => socket.sent.filter((frame) => frame.type === 'chat');
+
+// The page's socket was closed by its watchdog and a dead peer holds the closing handshake (no close event for up to a
+// minute). A Send meanwhile queues its frame and starts the next socket, and the room hears the first one end right
+// then: its message written but not confirmed offers Send again and Discard once; the one the host confirmed and the
+// one queued for the next socket offer nothing. The first socket's own close, coming late, is no second outage: it puts
+// nothing written on the next socket in doubt.
+for (const late of ['connecting', 'open']) test(`a Send that replaces a closing socket puts its written message in doubt once; its late close while the next is ${late} changes nothing`, async (t) => {
+    const r = makeEntry(t, { openedBeforeRoom: true });
+    await until(() => r.reads.length === 1);
+    r.reads[0].release(r.history());
+    const doubt = (id) => offers(r, id);
+    let closes = 0;
+    r.ws.on('close', () => { closes += 1; });
+    const [first] = r.sockets;
+    prove(first);
+    await quiet();
+
+    await say('Saved on the first socket.');
+    const saved = chats(first).at(-1);
+    first.onmessage({ data: JSON.stringify({ type: 'chat', role: 'user', chat_id: CHAT_ID, content: saved.content, source: 'web',
+        client_message_id: saved.client_message_id, sender_session_id: saved.sender_session_id, ingress_accepted: true,
+        ingress_dispatched: true, ts: isoAt(3), row_address: `row:${CHAT_ID}@${isoAt(3)}#000000000003` }) });
+    await say('Written on the first socket, never confirmed.');
+    const written = chats(first).at(-1).client_message_id;
+    first.readyState = 2;  // CLOSING: its watchdog closed it
+
+    await say('Queued for the next socket.');
+    const queued = r.ws._pendingMessages.at(-1)?.client_message_id;
+    assert.ok(queued, 'the Send was queued');
+    assert.equal(r.sockets.length, 2, 'and started the next socket');
+    assert.equal(closes, 1, 'the room heard the first socket end');
+    assert.deepEqual([doubt(written), doubt(saved.client_message_id), doubt(queued)], [['retry', 'discard'], [], []]);
+
+    const next = r.sockets[1];
+    const lateClose = () => { first.readyState = 3; first.onerror(); first.onclose(); };  // its own events, late
+    if (late === 'connecting') lateClose();
+    r.open(1);
+    prove(next);
+    await quiet();
+    assert.equal(chats(next).at(-1)?.client_message_id, queued, 'the queued message went out on the next socket');
+    await say('Written on the next socket.');
+    const later = chats(next).at(-1).client_message_id;
+    assert.notEqual(later, queued);
+    if (late === 'open') lateClose();
+    await quiet();
+    assert.equal(closes, 1, 'no second close');
+    assert.deepEqual([doubt(written), doubt(queued), doubt(later)], [['retry', 'discard'], [], []],
+        'Send again once, and nothing written on the next socket is put in doubt');
+});
+
+// The page's other observers of an end come before the room: one throws, another sends from within it. The room still
+// hears the end once and puts its written message in doubt; the next socket starts only after the last observer heard
+// the end, carries nothing queued before its own profile proof, and the first socket's late events change nothing.
+for (const end of ['a Send replacing it while closing', 'its own close']) test(`an end by ${end} behind a throwing and a sending observer still doubts the written message once; the next socket waits for the last observer and its proof`, async (t) => {
+    const reported = [];
+    const priorReport = globalThis.reportError;
+    globalThis.reportError = (error) => reported.push(String(error?.message));
+    t.after(() => { globalThis.reportError = priorReport; });
+    const r = makeEntry(t, { openedBeforeRoom: true, beforeRoom: (ws) => {
+        ws.on('close', () => { throw new Error('an earlier observer failed'); });
+        ws.on('close', () => { ws.send({ type: 'command', cmd: '/status' }); });
+    } });
+    await until(() => r.reads.length === 1);
+    r.reads[0].release(r.history());
+    const doubt = (id) => offers(r, id);
+    const heard = [];  // how many sockets existed when the room's last observer heard an end
+    r.ws.on('close', () => heard.push(r.sockets.length));
+    const [first] = r.sockets;
+    prove(first);
+    await quiet();
+    await say('Written on the first socket, never confirmed.');
+    const written = chats(first).at(-1).client_message_id;
+
+    let queued = null;
+    if (end === 'its own close') {
+        first.readyState = 3;
+        first.onclose();
+        await quiet();
+    } else {
+        first.readyState = 2;
+        await say('Queued for the next socket.');
+        queued = r.ws._pendingMessages.find((frame) => frame.type === 'chat')?.client_message_id;
+        assert.ok(queued, 'the Send was queued');
+    }
+    assert.deepEqual([reported, heard, r.sockets.length], [['an earlier observer failed'], [1], 2],
+        'every observer heard the end once, before the one next socket started');
+    assert.deepEqual(doubt(written), ['retry', 'discard']);
+    if (queued) assert.deepEqual(doubt(queued), []);
+
+    const next = r.sockets[1];
+    const carried = () => next.sent.filter((frame) => frame.cmd === '/status' || frame.type === 'chat')
+        .map((frame) => frame.cmd || frame.client_message_id);
+    r.open(1);
+    await quiet();
+    assert.deepEqual(carried(), [], 'nothing queued goes out before the next socket proves its profile');
+    prove(next);
+    await quiet();
+    assert.deepEqual(carried(), [...(queued ? [queued] : []), '/status']);
+    first.readyState = 3;
+    first.onerror();
+    first.onclose();
+    await say('Written on the next socket.');
+    const later = chats(next).at(-1).client_message_id;
+    assert.deepEqual([reported.length, heard], [1, [1]], "the first socket's late events are no second end");
+    assert.equal(r.ws.ws, next);
+    assert.deepEqual([doubt(written), doubt(later)], [['retry', 'discard'], []]);
 });

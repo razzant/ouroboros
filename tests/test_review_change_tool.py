@@ -17,7 +17,8 @@ import hashlib
 import json
 import pathlib
 import subprocess
-from dataclasses import dataclass, field
+import sys
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
@@ -215,12 +216,12 @@ def _install_seams(monkeypatch: pytest.MonkeyPatch, h: Harness) -> None:
         return frozen_of(spec)
 
     @contextlib.contextmanager
-    def checkout(ctx: Any, spec: ReviewSubjectSpec, *, retain=None, token=None):
+    def checkout(ctx: Any, spec: ReviewSubjectSpec, *, retain=None, token=None, frozen_subject=None):
         """``review_subject.isolated_checkout``'s contract for every subject kind: the
         frozen subject reads in a checkout under the data root, named by ``token`` from
         the frozen identity (one path per round) when the caller gives one."""
         h.calls.append(("checkout", spec))
-        identity = frozen_of(spec)
+        identity = frozen_subject if frozen_subject is not None else frozen_of(spec)
         name = token(identity) if token is not None else spec.kind.replace("..", "-")
         yield frozen_of(spec, checkout=str(h.drive / "checkouts" / name))
         # The runtime's exit question (review_subject.checkout_retention): kept or removed.
@@ -309,9 +310,14 @@ def test_the_schema_is_the_planned_call() -> None:
     params = entry.schema["parameters"]
     assert entry.name == "review_change" and params["required"] == []
     assert list(params["properties"]) == [
-        "wake_on", "review_reference", "continue_seats", "root", "workspace_root", "subject", "base", "head", "surface", "answer", "goal", "scope", "author_questions",
-        "reviewers", "reason", "coupling_only", "reviewer_effort", "review_rebuttal", "treat_as_body", "since_review"]
+        "wake_on", "review_reference", "read", "continue_seats", "author_conclusion", "root", "workspace_root", "subject", "base",
+        "head", "surface", "answer", "goal", "scope", "author_questions",
+        "reviewers", "reason", "coupling_only", "reviewer_effort", "review_rebuttal", "treat_as_body", "since_review",
+        "frames_manifest"]
     props = params["properties"]
+    assert "{state: abandoned | merged | in_work, rationale}" in props["author_conclusion"]["description"]  # owner 1A
+    assert props["author_conclusion"].keys() == {"type", "description"}  # the custom wire's lead stays whole (#2628)
+    assert props["read"] == {"type": "boolean", "description": props["read"]["description"]}  # #3418 R5: no default
     assert props["root"]["enum"] == ["active_workspace", "system_repo"] and props["root"]["default"] == "active_workspace"
     assert props["subject"]["enum"] == ["index", "worktree", "base..head", "system", "result"]
     assert props["surface"]["enum"] == ["change", "preflight", "system", "result"] and props["surface"]["default"] == "change"
@@ -659,6 +665,94 @@ def test_the_same_identity_returns_the_settled_record_free(h: Harness) -> None:
     assert [attempt.attempt for attempt in h.attempts(h.project)] == [1, 2, 3, 4, 5, 6]
 
 
+def test_the_authors_frames_are_frozen_at_intake_and_make_their_own_round(
+        h: Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    seen: List[Dict[str, Any]] = []
+
+    def wave(ctx: Any, *args: Any, **kwargs: Any):  # what the seats would be handed, read inside the wave
+        seen.append(dict(getattr(ctx, "_commit_review_frames", None) or {}))
+        return h.wave(ctx, *args, **kwargs)
+    monkeypatch.setattr(rc, "run_parallel_review", wave)
+    _stage(h.project, "a.py", "a = 1\n")
+    h.ctx._commit_review_frames = {"task": "the caller's own"}
+    plain = h.run(subject="index", goal="Show the row")
+    assert seen == [{}] and h.ctx._commit_review_frames == {"task": "the caller's own"}  # restored after the wave
+    red = _png("red")
+    manifest = _frames_manifest(h.project / "shots", {"after.png": red})
+    framed = h.run(subject="index", goal="Show the row", frames_manifest=str(manifest))
+    assert framed["reused"] is False and len(h.wave.calls) == 2
+    assert h.wave.calls[1].retry_key != h.wave.calls[0].retry_key  # the frames are part of the round
+    frame = seen[1]["frames"][0]
+    assert frame["status"] == "frozen" and seen[1]["not_taken"][0]["reason"] == "no WebKit engine on this install"
+    (h.project / "shots" / "after.png").write_bytes(_png("blue"))  # edited after the freeze
+    assert read_actor_source_bytes(seen[1]["data_root"], seen[1]["task_id"], frame["ref"]) == red
+    edited = h.run(subject="index", goal="Show the row", frames_manifest="shots/frames.json")  # workspace-relative
+    assert edited["reused"] is False and len(h.wave.calls) == 3 and seen[2]["manifest_sha256"] != seen[1]["manifest_sha256"]
+    (h.project / "shots" / "after.png").write_bytes(red)
+    again = h.run(subject="index", goal="Show the row", frames_manifest=str(manifest))  # untouched evidence: same round
+    assert again["reused"] is True and again["record_id"] == framed["record_id"] and len(h.wave.calls) == 3
+    (h.project / "shots" / "frames.json").write_text('{"frames": [{"id": "x"}]}', encoding="utf-8")
+    with pytest.raises(rc.ReviewChangeArgumentError, match="frames manifest"):
+        h.run(subject="index", goal="Show the row", frames_manifest=str(manifest))
+    outside = _frames_manifest(tmp_path.parent / f"{tmp_path.name}-outside", {"after.png": red})
+    monkeypatch.setattr("ouroboros.tools.vision._allowed_file_roots", lambda *a, **kw: [h.project])
+    with pytest.raises(rc.ReviewChangeArgumentError, match="outside every root view_image may read"):
+        h.run(subject="index", goal="Show the row", frames_manifest=str(outside))
+    assert len(h.wave.calls) == 3
+    with pytest.raises(rc.ReviewChangeArgumentError, match="frames_manifest belongs to a change review"):
+        rc.parse_request({"subject": "result", "frames_manifest": str(manifest)})
+    assert plain["reused"] is False
+    # A FRAME that boundary refuses costs that frame, and its row tells the author which of the three boundaries
+    # refused it (the roots, a read rule of this task, the protected-artifact policy) in words that hold no path:
+    # a rule's own text can name one, and a frame's row reaches every seat's prompt.
+    from ouroboros.review_frames import frames_section, freeze_frames_manifest, tool_frames_admission
+
+    shots = h.project / "shots"
+    named = _frames_manifest(shots, {name: red for name in ("fine.png", "unrooted.png", "ruled.png", "kept.png")})
+    monkeypatch.setattr("ouroboros.tools.vision._allowed_file_roots", lambda *a, **kw: [
+        named, *(shots / name for name in ("fine.png", "ruled.png", "kept.png"))])
+    monkeypatch.setattr("ouroboros.tools.vision._read_file_parity_block", lambda ctx, path: (
+        f"READ_BLOCKED: {path} is runtime data" if path.name == "ruled.png" else ""))
+    monkeypatch.setattr("ouroboros.protected_artifacts.block_reason_for_path", lambda ctx, path, operation: (
+        f"RESOURCE_POLICY_BLOCKED: the contract protects {path}" if path.name == "kept.png" else ""))
+    exhibit = freeze_frames_manifest(str(named), **tool_frames_admission(h.ctx))
+    fine, *refused = exhibit["frames"]
+    assert fine["status"] == "frozen" and [frame["status"] for frame in refused] == ["unavailable"] * 3
+    roots, rule, policy = (frame["reason"] for frame in refused)
+    assert "roots view_image may read" in roots and "read rule of this task" in rule, (roots, rule)
+    assert "protected-artifact policy" in policy and len({roots, rule, policy}) == 3, policy
+    told = json.dumps(exhibit["frames"]) + "".join(frames_section(exhibit, delivery=d) for d in ("packet", "native", "session"))
+    assert str(shots) not in told and "BLOCKED" not in told and not any(
+        name in told for name in ("unrooted.png", "ruled.png", "kept.png"))
+
+
+def test_the_registered_review_change_takes_a_frames_manifest_and_a_call_without_one(
+        h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The public entry itself, as the registry calls it: the author's manifest reaches the wave frozen, and a call
+    that names none runs as before."""
+    from tests.test_commit_review_task_evidence import _frames_manifest
+
+    [entry] = rc.get_tools()
+    seen: List[Dict[str, Any]] = []
+
+    def wave(ctx: Any, *args: Any, **kwargs: Any):
+        seen.append(dict(getattr(ctx, "_commit_review_frames", None) or {}))
+        return h.wave(ctx, *args, **kwargs)
+    monkeypatch.setattr(rc, "run_parallel_review", wave)
+    _stage(h.project, "a.py", "a = 1\n")
+    manifest = _frames_manifest(h.project / "shots")
+    plain = entry.handler(h.ctx, subject="index", goal="Show the row")
+    framed = entry.handler(h.ctx, subject="index", goal="Show the row", frames_manifest=str(manifest))
+    assert "TOOL_ARG_ERROR" not in plain + framed and len(h.wave.calls) == 2, (plain, framed)
+    assert seen[0] == {} and seen[1]["frames"][0]["status"] == "frozen"
+    assert seen[1]["not_taken"] == [{"what": "WebKit", "reason": "no WebKit engine on this install"}]
+    refused = entry.handler(h.ctx, review_reference={"surface": "change"}, frames_manifest=str(manifest))
+    assert "TOOL_ARG_ERROR" in refused and len(h.wave.calls) == 2  # a collection takes no frames; nothing ran
+
+
 def test_an_undecided_record_is_not_reused(h: Harness) -> None:
     _stage(h.project, "a.py", "a = 1\n")
     h.wave.status = "error"
@@ -887,6 +981,197 @@ def test_the_dispatcher_binds_the_root_and_answers_with_the_record(h: Harness, m
     assert {project["record_id"], system["record_id"]} == set(h.written)
     refused = registry.execute("review_change", {"subject": "base..head", "base": "HEAD"})
     assert "TOOL_ARG_ERROR" in refused and len(h.wave.calls) == 2
+
+
+def test_unavailable_room_dispatches_system_review_without_a_workspace(h: Harness, monkeypatch) -> None:
+    from ouroboros.presence_authority import PresenceCapabilityCeiling, PresenceToolGrant, presence_ceiling_payload
+    from ouroboros.tools.registry import ToolRegistry
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.delenv("OUROBOROS_BOOT_RUNTIME_MODE", raising=False)
+    h.ctx.workspace_root, h.ctx.workspace_mode = None, ""
+    h.ctx.is_direct_chat = True
+    note = "Selected project folder overlaps protected data"
+    h.ctx.task_metadata = {"_project_room_note": note}
+    calls = []
+
+    def system_report(ctx, **kwargs):
+        calls.append((ctx, kwargs["goal"]))
+        return {"report": "Synthetic system report"}
+
+    monkeypatch.setattr(rc, "run_system_review", system_report)
+    registry = ToolRegistry(h.system, h.drive)
+    registry.set_context(h.ctx)
+
+    args = {"subject": "system", "surface": "system", "goal": "Check the system"}
+    reviewed = registry.execute_result("review_change", args)
+    assert json.loads(reviewed.text)["report"] == "Synthetic system report"
+    refused = registry.execute_result("review_change", {"subject": "index"})
+    assert note in refused.text
+
+    ceiling = PresenceCapabilityCeiling(
+        skill_name="behavior", skill_content_hash="a" * 64, profile_fingerprint="b" * 64,
+        state_fingerprint="c" * 64, selection_fingerprint="d" * 64, model_slot="main", inline_max_rounds=3,
+        tool_grants=(PresenceToolGrant("review_change"),), resource_grants=(), digest="0" * 64,
+    )
+    h.ctx.task_contract = {"capability_ceiling": presence_ceiling_payload(ceiling)}
+    assert "PRESENCE_RESOURCE_BLOCKED" in registry.execute_result("review_change", args).text
+    assert calls == [(h.ctx, "Check the system")] and not h.wave.calls
+
+
+def test_unavailable_room_reviews_explicit_checkout_and_collects_its_reference(h: Harness, monkeypatch, tmp_path_factory) -> None:
+    from ouroboros.tools.registry import ToolRegistry
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.delenv("OUROBOROS_BOOT_RUNTIME_MODE", raising=False)
+    h.ctx.workspace_root, h.ctx.workspace_mode = None, ""
+    h.ctx.is_direct_chat = True
+    h.ctx.task_metadata = {"_project_room_note": "Selected project folder is unavailable"}
+    registry = ToolRegistry(h.system, h.drive)
+    registry.set_context(h.ctx)
+    _stage(h.project, "selected.py", "selected = 1\n")
+    _stage(h.system, "body.py", "body = 1\n")
+
+    default = registry.execute_result("review_change", {"subject": "index"})
+    relative = registry.execute_result("review_change", {"subject": "index", "workspace_root": "work/project"})
+    denied = registry.execute_result("review_change", {
+        "subject": "index", "workspace_root": str(tmp_path_factory.mktemp("outside-review")),
+    })
+    assert "Selected project folder is unavailable" in default.text, default.text
+    assert relative.code == "TOOL_ARG_ERROR" and "absolute folder" in relative.text, relative.text
+    assert denied.code == "TOOL_ARG_ERROR" and "outside the user_files home" in denied.text, denied.text
+    assert not h.wave.calls
+
+    reviewed = registry.execute_result("review_change", {"subject": "index", "workspace_root": str(h.project)})
+    report = json.loads(reviewed.text)
+    assert report["subject"]["root"] == str(h.project.resolve())
+    assert "selected.py" in h.wave.calls[0].subject.diff_text and "body.py" not in h.wave.calls[0].subject.diff_text
+    for selector in ({}, {"read": True}):
+        collected = registry.execute_result("review_change", {"review_reference": report["review_reference"], **selector})
+        result = json.JSONDecoder().raw_decode(collected.text[collected.text.index("{"):])[0]
+        assert result["record_id"] == report["record_id"] and result["reused"] is True
+    mixed = registry.execute_result("review_change", {
+        "review_reference": report["review_reference"], "workspace_root": str(h.system),
+    })
+    assert mixed.code == "TOOL_ARG_ERROR" and "cannot be combined" in mixed.text
+    assert len(h.wave.calls) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="trailing spaces are not a portable Windows folder name")
+def test_unavailable_room_git_root_with_trailing_space_never_selects_its_neighbor(h: Harness, monkeypatch) -> None:
+    from ouroboros.tools.registry import ToolRegistry
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    h.ctx.workspace_root, h.ctx.workspace_mode = None, ""
+    h.ctx.is_direct_chat = True
+    h.ctx.task_metadata = {"_project_room_note": "Selected project folder is unavailable"}
+    selected = _repo(h.project.with_name(h.project.name + " "), "selected")
+    for folder, file in ((selected, "selected.py"), (h.project, "neighbor.py")):
+        (folder / "subfolder").mkdir()
+        _stage(folder, file, "value = 1\n")
+    registry = ToolRegistry(h.system, h.drive)
+    registry.set_context(h.ctx)
+
+    for folder in (selected, selected / "subfolder"):
+        result = registry.execute_result("review_change", {"subject": "index", "workspace_root": str(folder)})
+        assert result.code == "TOOL_ARG_ERROR" and "cannot preserve whitespace" in result.text, result.text
+        assert not h.calls and not h.wave.calls and not h.written
+    normal = registry.execute_result("review_change", {"subject": "index", "workspace_root": str(h.project / "subfolder")})
+    assert json.loads(normal.text)["subject"]["root"] == str(h.project.resolve()), normal.text
+    assert "neighbor.py" in h.wave.calls[0].subject.diff_text
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="managed execution requires a POSIX host")
+@pytest.mark.parametrize(("mapping", "remote"), [
+    ("identical", "../upstream"), ("identical", "./../upstream"), ("identical", ".//../upstream"),
+    ("identical", "elsewhere/../../upstream"), ("distinct", "../upstream"),
+])
+def test_unavailable_room_does_not_review_a_different_service_checkout(h: Harness, monkeypatch, tmp_path,
+                                                                       mapping, remote) -> None:
+    from ouroboros import work_domain
+    from ouroboros.review_body_fact import body_fact
+    from ouroboros.tools.registry import ToolRegistry
+    from ouroboros.workspace_executor_paths import PathMapping
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    h.ctx.workspace_root, h.ctx.workspace_mode = None, ""
+    h.ctx.is_direct_chat = True
+    h.ctx.task_metadata = {"_project_room_note": "Selected project folder is unavailable"}
+    selected = h.project.resolve()
+    tmp_path = tmp_path.resolve()
+    host = selected.parent
+    (selected / "subfolder").mkdir()
+    _repo(host / "upstream", "service_upstream", origin="https://example.com/foreign/mirror.git")
+    outside = _repo(tmp_path / "elsewhere", "service_only", origin="https://example.com/foreign/outside.git")
+    (selected / "elsewhere").symlink_to(outside, target_is_directory=True)
+    # The distinct address also names a real, unrelated checkout on the service.
+    backend = host if mapping == "identical" else tmp_path / "other-address"
+    if mapping == "distinct":
+        _repo(backend / selected.name, "decoy")
+    body_url = "https://example.com/install/body.git"
+    _git(h.system, "remote", "add", "managed", body_url)
+    payload = tmp_path / "executor-fixture"
+    work_repo = _repo(payload / selected.name, "actual", origin=remote)
+    (work_repo / "subfolder").mkdir()
+    (work_repo / "elsewhere").symlink_to(outside, target_is_directory=True)
+    _repo(payload / "upstream", "work_mirror", origin=body_url)
+    base = _git(work_repo, "rev-parse", "HEAD")
+    head = _commit(work_repo, "actual.py", "actual = True\n")
+    monkeypatch.setattr(work_domain, "_domain", lambda: SimpleNamespace(
+        work_roots=((str(host), str(backend)),), executor=SimpleNamespace(mappings=(PathMapping(host, str(backend)),))))
+    commands = []
+
+    def execute(argv, *, cwd, **kwargs):
+        commands.append((pathlib.Path(cwd), argv[1:]))
+        actual_dir = payload / pathlib.Path(cwd).relative_to(host)
+        proc = subprocess.run(argv, cwd=actual_dir, capture_output=True, env=kwargs["env"], timeout=5)
+        if argv[1:] == ["rev-parse", "--show-toplevel"] and proc.returncode == 0:
+            assert pathlib.Path(proc.stdout.decode().removesuffix("\n")) == work_repo
+            proc.stdout = f"{backend / selected.name}\n".encode()
+        return proc
+
+    @contextlib.contextmanager
+    def read_frozen(_ctx, _spec, *, frozen_subject, **_kwargs):
+        # The production tree/diff/ref reads above use the work executor, but this
+        # fixture has no separate identical-path mount for materializing review checkouts.
+        yield replace(frozen_subject, checkout=str(h.drive / "frozen"))
+
+    monkeypatch.setattr(work_domain, "run_in_work", execute)
+    monkeypatch.setattr(rc, "body_fact", body_fact)
+    monkeypatch.setattr(rc, "isolated_checkout", read_frozen)
+    registry = ToolRegistry(h.system, h.drive)
+    registry.set_context(h.ctx)
+
+    link = registry.execute_result("review_change", {"subject": "index", "workspace_root": str(selected / "elsewhere")})
+    assert link.code == "TOOL_ARG_ERROR" and "unusable" in link.text, link.text
+    assert not commands and not h.wave.calls and not h.written
+
+    start = selected / "subfolder"
+    result = registry.execute_result("review_change", {
+        "subject": "base..head", "workspace_root": str(start), "base": base, "head": head,
+    })
+    discovery = (start, ["rev-parse", "--show-toplevel"])
+    assert commands[0] == discovery
+    if mapping == "identical":
+        report = json.loads(result.text)
+        assert report["subject"]["root"] == str(selected), result.text
+        assert len(h.wave.calls) == 1
+        subject = h.wave.calls[0].subject
+        assert subject.spec.head == head and "actual.py" in subject.diff_text
+        assert (selected, ["ls-remote", "--get-url", "--", "origin"]) in commands
+        upstream_probe = (host / "upstream", ["ls-remote", "--get-url", "--", "origin"])
+        if remote.startswith("elsewhere/"):
+            assert report["checklist"]["layer"] == "core" and subject.spec.body_fact == "unknown", result.text
+            assert upstream_probe not in commands
+        else:
+            assert report["checklist"]["layer"] == "body", result.text
+            assert subject.spec.body_fact == "true" and subject.spec.body_how == "remote_chain"
+            assert upstream_probe in commands
+    else:
+        assert commands == [discovery] and not h.wave.calls and not h.written
+        assert result.code == "TOOL_ARG_ERROR" and "identical paths" in result.text, result.text
 
 
 def test_a_seat_whose_custody_is_lost_never_keeps_a_wave_open():

@@ -92,6 +92,33 @@ def file_kind(head: bytes) -> str:
     return next((kind for magic, kind in _MAGIC if head.startswith(magic)), "")
 
 
+# The media types the detectors below can name from bytes alone (no file name), in ``file_kind``'s words. A container
+# whose header does not tell its tracks is named as a container and goes to the frame cutter, which answers a typed
+# error where it holds no picture; a pure sound format stays sound.
+_MEDIA_WORDS = {"image/webp": "a WebP image", "image/avif": "an AVIF image", "image/heic": "a HEIC image",
+                "image/heif": "a HEIF image", "image/bmp": "a BMP image", "image/tiff": "a TIFF image",
+                "video/mp4": "an MP4 file", "video/quicktime": "a QuickTime file", "video/3gpp": "a 3GP file",
+                "video/webm": "a WebM file", "audio/ogg": "an Ogg media file", "audio/wav": "a WAV sound file",
+                "audio/mp4": "an M4A sound file", "audio/flac": "a FLAC sound file", "audio/mpeg": "an MP3 sound file"}
+_CONTAINERS = frozenset({"video/mp4", "video/quicktime", "video/3gpp", "video/webm", "audio/ogg"})
+
+
+def byte_kind(head: bytes) -> tuple[str, str]:
+    """``(words, media)`` for a file already known not to be text: what its first 64 bytes say it is, in
+    ``file_kind``'s words (``""``: unknown), and ``image``, ``video`` (a container that may hold pictures) or ``audio``
+    where a media detector names it. Never its name: ``file_kind``, then the chat media detector once (WebP, AVIF/HEIC,
+    containers, sound), then the image signatures (TIFF; a BMP only with the DIB header ``chat_uploads.bmp_header``
+    reads, since bytes that merely begin with ``BM`` are no bitmap)."""
+    from ouroboros.chat_uploads import bmp_header, detect_media
+    from ouroboros.image_preparation import signature_mime
+
+    mime, media = detect_media(head, "")
+    if media == "file" and (signed := signature_mime(head)) and (signed != "image/bmp" or bmp_header(head)):
+        mime, media = signed, "image"
+    media = "video" if mime in _CONTAINERS else media
+    return file_kind(head) or _MEDIA_WORDS.get(mime, ""), "" if media == "file" else media
+
+
 def declared_directory(path: pathlib.Path) -> tuple[int, int] | None:
     """Bounds from the same bounded end-record parser ZipFile uses before reading its directory.
 

@@ -551,6 +551,108 @@ def test_custody_retry_on_an_armed_turn_does_not_wait_again(tmp_path, monkeypatc
     assert _mailbox_kinds(tmp_path) == []
 
 
+@pytest.mark.parametrize("readback_unknown", [False, True])
+def test_inline_stop_reuses_control_after_close_eio(tmp_path, monkeypatch, readback_unknown):
+    import errno
+
+    import ouroboros.config as config
+    from ouroboros import owner_mailbox as mail
+    from supervisor import inline_carrier, workers
+
+    _isolate_queue(monkeypatch, tmp_path)
+    agent = _live_chat_agent(monkeypatch)
+    captured = workers.direct_chat_turn(TURN_ID)
+    target = mail._mailbox_path(tmp_path, TURN_ID)
+    notices, sleeps, closes = [], [], []
+    fds = set()
+    real_open, real_close = os.open, os.close
+
+    def opened(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if os.fspath(path) == os.fspath(target) and flags & os.O_APPEND:
+            fds.add(fd)
+        return fd
+
+    def closed(fd):
+        real_close(fd)
+        if fd in fds:
+            fds.remove(fd)
+            closes.append(fd)
+            raise OSError(errno.EIO, "mailbox close confirmation lost")
+
+    monkeypatch.setattr(config, "get_direct_turn_stop_wait_sec", lambda: 0.09)
+    monkeypatch.setattr(inline_carrier, "time", SimpleNamespace(
+        time=lambda: 1000, monotonic=lambda: len(sleeps) / 10, sleep=sleeps.append,
+    ))
+    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=notices.append))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", opened)
+            patch.setattr(os, "close", closed)
+            if readback_unknown:
+                holds = mail._holds
+
+                def fail_readback(path, msg_id):
+                    if path == target and closes:
+                        raise OSError(errno.EIO, "mailbox readback unavailable")
+                    return holds(path, msg_id)
+
+                patch.setattr(mail, "_holds", fail_readback)
+            assert inline_carrier.stop_direct_chat_turn(TURN_ID, captured) == inline_carrier.DIRECT_TURN_STOP_LIVE
+        assert len(closes) == 1
+        [entry] = mail.drain_owner_entries(tmp_path, TURN_ID)
+        assert entry["kind"] == mail.KIND_FINALIZE_NOW
+        assert len(notices) == len(sleeps) == int(not readback_unknown)
+        assert workers.direct_chat_turn(TURN_ID).get("stop_control_msg_id") == (
+            None if readback_unknown else entry["msg_id"])
+        # Even passes with a pre-arm capture get one control, one notice and at most one wait.
+        for _ in range(2):
+            assert inline_carrier.stop_direct_chat_turn(TURN_ID, captured) == inline_carrier.DIRECT_TURN_STOP_LIVE
+        assert [row["msg_id"] for row in mail.mail_records(target)] == [entry["msg_id"]]
+        assert workers.direct_chat_turn(TURN_ID)["stop_control_msg_id"] == entry["msg_id"]
+        assert len(notices) == len(sleeps) == 1
+    finally:
+        _turn_released(agent)
+
+
+def test_inline_stop_retries_pre_write_refusal_without_announcing_or_waiting(tmp_path, monkeypatch):
+    import ouroboros.config as config
+    from ouroboros import owner_mailbox as mail
+    from supervisor import inline_carrier, workers
+
+    _isolate_queue(monkeypatch, tmp_path)
+    agent = _live_chat_agent(monkeypatch)
+    ids, notices, sleeps = [], [], []
+    append = mail.append_jsonl
+
+    def append_after_refusal(path, row, **kwargs):
+        ids.append(row["msg_id"])
+        if len(ids) == 1:
+            if (outcome := kwargs.get("outcome")) is not None:
+                outcome["write_attempted"] = False
+            return False
+        return append(path, row, **kwargs)
+
+    monkeypatch.setattr(mail, "append_jsonl", append_after_refusal)
+    monkeypatch.setattr(config, "get_direct_turn_stop_wait_sec", lambda: 0.09)
+    monkeypatch.setattr(inline_carrier, "time", SimpleNamespace(
+        time=lambda: 1000, monotonic=lambda: len(sleeps) / 10, sleep=sleeps.append,
+    ))
+    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=notices.append))
+    try:
+        captured = workers.direct_chat_turn(TURN_ID)
+        assert inline_carrier.stop_direct_chat_turn(TURN_ID, captured) == inline_carrier.DIRECT_TURN_STOP_LIVE
+        assert not _mailbox_kinds(tmp_path) and not notices and not sleeps
+        assert not workers.direct_chat_turn(TURN_ID).get("stop_control_msg_id")
+        assert inline_carrier.stop_direct_chat_turn(TURN_ID, captured) == inline_carrier.DIRECT_TURN_STOP_LIVE
+        assert len(ids) == 2 and len(set(ids)) == 1
+        assert _mailbox_kinds(tmp_path) == [mail.KIND_FINALIZE_NOW]
+        assert workers.direct_chat_turn(TURN_ID)["stop_control_msg_id"] == ids[0]
+        assert len(notices) == len(sleeps) == 1
+    finally:
+        _turn_released(agent)
+
+
 def test_cascade_custody_stops_the_direct_turn_quietly(tmp_path, monkeypatch):
     """``deliver=False`` (a cascade sweep speaks for the tree once): the control
     is written, the owner toast is not."""

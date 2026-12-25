@@ -79,6 +79,7 @@ def startup_controls(native_guard, tmp_path, monkeypatch):  # noqa: F811 - impor
         monkeypatch.setattr(git_ops, name, getattr(git_ops, name))
     app = Starlette(routes=[Route('/api/command', api_command, methods=['POST']), WebSocketRoute('/ws', ws_endpoint)])
     app.state.startup_owner_command = server._startup_owner_command
+    app.state.drive_root = data  # as server.py pins it: a door and its stop keep one data folder (#5015)
     try:
         with TestClient(app) as client:
             yield SimpleNamespace(server=server, client=client, app=app, data=data, repo=repo,
@@ -216,8 +217,47 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
     obj = startup_without_consumer
     exits, stops = [], []
     panic_finished = threading.Event()
-    from ouroboros import server_control
+    from ouroboros import config, install_identity, peer_ssh, peer_ssh_exec, remote_stops, server_control
     from ouroboros.startup_historical_audit import audit
+    from tests.launcher_network_guard import deny_real_network
+
+    # The door and its background owners must see the same empty installation.
+    data, current = obj.data.resolve(), threading.current_thread
+    monkeypatch.setenv('OUROBOROS_DATA_DIR', str(data))
+    monkeypatch.setattr(install_identity, '_CANONICAL_ROOTS', {})
+    monkeypatch.setenv('OUROBOROS_SETTINGS_PATH', str(data / 'settings.json'))
+    monkeypatch.setenv('OUROBOROS_ENGINE_CONNECTIONS', '[]')
+    monkeypatch.setattr(config, 'SETTINGS_PATH', data / 'settings.json')
+    forward_closes, remote_checks, ownership_checks, remote_dispatches = [], [], [], []
+
+    def observe_root_call(calls, fn):
+        def call(root):
+            observation = [current(), None]
+            calls.append(observation)  # record attempts even when Panic catches a failure
+            assert root.resolve() == data == install_identity.canonical_root()
+            observation[1] = fn(root)
+            return observation[1]
+        return call
+
+    require_owned_root = install_identity.require_owned_root
+
+    def observe_ownership(path):
+        ownership_checks.append(current())
+        return require_owned_root(path)
+
+    def deny_remote_dispatch(root):
+        remote_dispatches.append((current(), root))
+        raise AssertionError('An empty install has no remote work to stop')
+
+    monkeypatch.setattr(install_identity, 'require_owned_root', observe_ownership)
+    monkeypatch.setattr(remote_stops, 'close_forwards', observe_root_call(forward_closes, remote_stops.close_forwards))
+    monkeypatch.setattr(remote_stops, 'remote_configured',
+                        observe_root_call(remote_checks, remote_stops.remote_configured))
+    monkeypatch.setattr(remote_stops, 'panic_stop_work', deny_remote_dispatch)
+    # The deployment policy and in-process SSH handles are not scoped by DATA_DIR.
+    monkeypatch.setattr('ouroboros.execution_domain.panic_scope', lambda: False)
+    monkeypatch.setattr(peer_ssh, '_ACTIVE_HOLDERS', frozenset())
+    monkeypatch.setattr(peer_ssh_exec, '_ACTIVE_SUBPROCS', frozenset())
     monkeypatch.setattr(audit, 'stop', lambda: None)
     monkeypatch.setattr('ouroboros.maintenance.child.stop', lambda: None)
     monkeypatch.setattr('ouroboros.storage.count.stop', lambda: None)
@@ -232,36 +272,81 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
     monkeypatch.setattr('supervisor.evolution_lifecycle.complete_evolution_campaign', lambda *a, **kw: {})
     monkeypatch.setattr('ouroboros.post_task_evolution.drop_pending_request', lambda *a, **kw: None)
     monkeypatch.setattr('ouroboros.extension_companion.panic_kill_all', lambda **kw: [])
-    monkeypatch.setattr('multiprocessing.active_children', lambda: [SimpleNamespace(pid=4321)])
+    child = SimpleNamespace(pid=4321)
+    monkeypatch.setattr('multiprocessing.active_children', lambda: [child])
     monkeypatch.setattr('supervisor.worker_pool_lifecycle.kill_worker_tree',
-                        lambda pid, panic_process=None: stops.append(('native_worker', pid)) or {'requested': True})
+                        lambda pid, panic_process=None: stops.append(('native_worker', current(), pid,
+                                                                     panic_process is child)) or {'requested': True})
     monkeypatch.setattr('ouroboros.platform_layer.kill_process_on_port', lambda port: stops.append(('port', port)))
     monkeypatch.setattr('ouroboros.claudexor_daemon.get_owned_daemon',
                         lambda **kw: SimpleNamespace(
-                            panic_stop=lambda *, request_only: stops.append(('daemon_request', request_only)) or [],
-                            stop_outcome=lambda: stops.append(('daemon',))))
+                            panic_stop=lambda *, request_only: stops.append(('daemon_request', current(), request_only)) or [],
+                            stop_outcome=lambda: stops.append(('daemon', current()))))
     monkeypatch.setattr('supervisor.workers.kill_workers', lambda **kw: stops.append(('workers', kw)))
-    monkeypatch.setattr(server_control.os, '_exit', lambda code: (exits.append(code), panic_finished.set()))
-    # Only this coordinator test opts back in, after all native owners and exit
-    # are inert. The outer native_guard also catches swallowed OS calls/aliases.
-    monkeypatch.setattr(obj.server, '_execute_panic_stop', obj.execute_panic)
-    before = set(threading.enumerate())
-    try:
-        response = obj.client.post('/api/command', json={'cmd': '/panic'})
-    finally:
-        # Wait for the coordinator to finish starting its inert helpers before
-        # enumerating: Thread.enumerate also exposes threads still in start().
-        assert panic_finished.wait(5), 'Panic did not reach the inert exit boundary'
-        for thread in set(threading.enumerate()) - before:
-            if thread.name.startswith('panic-'):
-                thread.join(timeout=5)
-                assert not thread.is_alive()
-    assert response.status_code == 200 and response.json() == {'status': 'ok'}
-    assert exits == [99]
+    monkeypatch.setattr(server_control.os, '_exit', lambda code: (exits.append((current(), code)), panic_finished.set()))
+    # Panic stops the room history reader the module publishes: here this test's own inert one. A reader
+    # an earlier test's server published is that test's to stop and unpublish (#4877), not this Panic's.
+    from ouroboros.gateway import history_reader as room_history
+    reader_stops = []
+    monkeypatch.setattr(room_history, 'reader', SimpleNamespace(stop=lambda: reader_stops.append(current())))
+    # Only PanicIngress.request and its descendants own these starts. The ASGI portal
+    # and the fixture's dummy supervisor are not owned by the stop.
+    request = server_control.PanicIngress.request
+    start = threading.Thread.start
+    request_scope = threading.local()
+    ingress_calls, owned = [], []
+
+    def observe_request(door, *args, **kwargs):
+        assert (kwargs.get('data_dir') or door._data_dir).resolve() == data
+        ingress_calls.append(current())
+        request_scope.active = True
+        try:
+            return request(door, *args, **kwargs)
+        finally:
+            request_scope.active = False
+
+    def track_start(thread, *args, **kwargs):
+        parent = current()
+        if getattr(request_scope, 'active', False) or parent in owned:
+            owned.append(thread)
+            stops.append(('dispatch', parent, thread))
+        return start(thread, *args, **kwargs)
+
+    with monkeypatch.context() as patch, deny_real_network() as network_attempts:
+        patch.setattr(server_control.PanicIngress, 'request', observe_request)
+        patch.setattr(threading.Thread, 'start', track_start)
+        patch.setattr(obj.server, '_execute_panic_stop', obj.execute_panic)
+        try:
+            response = obj.client.post('/api/command', json={'cmd': '/panic'})
+        finally:
+            timely_exit = panic_finished.wait(5)
+            # Registration precedes start. After the request returns, joining a parent
+            # before its children makes it safe to drain this growing list in order.
+            # An independent safe_test deadline, not an in-process timeout, contains hangs.
+            for thread in owned:
+                if thread.ident is not None:  # a failed start has no running thread to join
+                    thread.join()
+    assert timely_exit, 'Panic did not reach the inert exit boundary'
+    assert not network_attempts, 'Panic tried real network I/O in a fresh install'
+    assert not remote_dispatches, 'Panic dispatched remote work in a fresh install'
+    assert response.status_code == 200 and response.json() == {'status': 'ok', 'persisted': True}  # saved (#5015)
+    [ingress] = ingress_calls
+    [(coordinator, code)] = exits
+    assert code == 99 and ('dispatch', ingress, coordinator) in stops
     assert (obj.data / 'state/panic_stop.flag').read_text(encoding="utf-8") == 'panic'
-    assert stops[0] == ('daemon_request', True)
-    assert stops.count(('daemon',)) == 1
-    assert [event for event in stops if event[0] == 'native_worker'] == [('native_worker', 4321)]
+    assert reader_stops == [coordinator], 'Panic requests the room history reader stop exactly once'
+    [(forward_owner, outcome)] = forward_closes
+    [(remote_owner, named)] = remote_checks
+    assert ('dispatch', coordinator, forward_owner) in stops and forward_owner not in ownership_checks
+    assert outcome == {'requested': True, 'remote_engines': 0}
+    assert ('dispatch', coordinator, remote_owner) in stops and remote_owner is not forward_owner and named is False
+    [(request_owner, request_only)] = [event[1:] for event in stops if event[0] == 'daemon_request']
+    [settle_owner] = [event[1] for event in stops if event[0] == 'daemon']
+    worker = ('native_worker', coordinator, 4321, True)
+    assert [event for event in stops if event[0] == 'native_worker'] == [worker]
+    assert request_only is True and request_owner is not settle_owner
+    assert (stops.index(('dispatch', coordinator, request_owner)) < stops.index(worker)
+            < stops.index(('dispatch', coordinator, settle_owner)))
     assert not [event for event in stops if event[0] == 'workers']
     assert not [event for event in stops if event[0] == 'port']  # the exiting server's listeners close with it
     assert not (obj.data / 'settings.json').exists()
@@ -327,7 +412,8 @@ def test_onboarding_finishing_before_background_dispatch_reuses_live_consumer(st
     obj.app.state.startup_owner_command = admit
     try:
         response = obj.client.post('/api/command', json={'cmd': command})
-        assert response.status_code == 200 and response.json() == {'status': 'ok'}
+        saved = {'persisted': True} if command == '/panic' else {}  # Panic's stop saved for the next start (#5015)
+        assert response.status_code == 200 and response.json() == {'status': 'ok', **saved}
         updates = bridge.get_updates(0, timeout=0)
         if command == '/panic':
             # The authenticated emergency door must not wait for the later
@@ -344,7 +430,8 @@ def test_onboarding_finishing_before_background_dispatch_reuses_live_consumer(st
         if thread.ident is not None:
             thread.join(timeout=2)
         assert not thread.is_alive()
-    assert not (obj.data / 'state/panic_stop.flag').exists()
+    # The Panic door saves its stop itself before it replies; a Restart saves none (#5015).
+    assert (obj.data / 'state/panic_stop.flag').exists() is (command == '/panic')
 
 
 def test_onboarding_restart_refusal_keeps_core_and_source(startup_controls, monkeypatch, caplog):
@@ -400,5 +487,10 @@ def test_panic_ignores_an_ordinary_command_boot_precondition(startup_controls, m
 
     calls = []
     monkeypatch.setattr(server_control, 'request_panic', lambda *a, **kw: calls.append('panic') or True)
+
+    async def saved(**_kw):  # the stubbed request saves nothing; its answer is tested elsewhere (#5015)
+        return True
+
+    monkeypatch.setattr(server_control, 'panic_input_confirmed', saved)
     response = startup_controls.client.post('/api/command', json={'cmd': '/panic', 'if_boot': []})
     assert response.status_code == 200 and calls == ['panic']

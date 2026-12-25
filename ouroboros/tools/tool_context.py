@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # annotation-only imports (inert at runtime)
     from ouroboros.contracts.task_constraint import TaskConstraint
     from ouroboros.llm_claudexor import ModelTurnState
+    from ouroboros.serving_preferences import WorkRouteOptions
     from typing import Any
     from typing import Callable
     from typing import Dict
@@ -83,8 +84,10 @@ class ToolContext:
     last_push_succeeded: bool = False
     last_reviewed_commit_sha: str = ""
     # The real binder accepts keyword facts (``narration=True`` for a tool that relays
-    # the model's own words); an unbound context must swallow them the same way.
-    emit_progress_fn: Callable[[str], None] = field(default=lambda _text, **_kw: None)
+    # the model's own words); an unbound context must swallow them the same way. It answers
+    # False when it took nothing (``delegate_progress._hand_over`` keeps that frame pending);
+    # None is the legacy acceptance.
+    emit_progress_fn: Callable[..., Optional[bool]] = field(default=lambda _text, **_kw: None)
 
     # LLM-driven model/effort switch.
     active_model_override: Optional[str] = None
@@ -133,6 +136,10 @@ class ToolContext:
     _review_iteration_count: int = 0
     _review_history: list = field(default_factory=list)
 
+    # This work's own OpenRouter serving options per exact route (``switch_model`` route_scope="work"),
+    # an immutable value replaced on each change; read through ``serving_preferences.work_route_state``.
+    work_route_options: Optional[WorkRouteOptions] = None
+
     @property
     def call_ref(self) -> str:
         """A scoped return reference for a reviewed extension call; empty on other tools."""
@@ -147,6 +154,14 @@ class ToolContext:
 
         return owner_dm_condition(self)
 
+    @property
+    def authoring_attempt(self) -> int | None:
+        """The physical attempt of this task that runs these tools, by its host-stamped owner, else ``None``: the
+        author a producer stamps on words it composes now (``owner_delivery.stamp_lineage``), never a carrier's."""
+        from ouroboros.terminal_time import execution_owner_attempt
+
+        owner = self.task_metadata.get("_execution_owner") if isinstance(self.task_metadata, dict) else None
+        return execution_owner_attempt(self.task_id, owner)
 
     def active_repo_dir(self) -> pathlib.Path:
         if self.is_workspace_mode():

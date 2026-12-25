@@ -31,7 +31,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 WEB = REPO_ROOT / "web"
 
 # Every first-party window must explicitly request persistent storage.
-WEBVIEW_HOSTS = ("launcher.py", "ouroboros/launcher_onboarding.py")
+WEBVIEW_HOSTS = {"launcher.py": 2, "ouroboros/launcher_onboarding.py": 2, "ouroboros/launcher_startup_failure.py": 2}
 
 
 def _read(rel: str) -> str:
@@ -53,10 +53,11 @@ def _assert_persistent_webview_starts(source: str, rel: str) -> int:
 
 
 def test_every_first_party_window_uses_a_persistent_profile():
-    calls = sum(_assert_persistent_webview_starts(_read(rel), rel) for rel in WEBVIEW_HOSTS)
-    # The count is asserted so that a NEW window added without the flag fails
-    # here rather than silently using the library default.
-    assert calls == 6, f"expected 6 first-party webview.start() calls, found {calls}"
+    from ouroboros.launcher_background import PERSISTENT_WEBVIEW_STORAGE
+
+    # Check the claim made by shell_info as well as the literal flag on all six native loop doors.
+    assert PERSISTENT_WEBVIEW_STORAGE is True
+    assert {rel: _assert_persistent_webview_starts(_read(rel), rel) for rel in WEBVIEW_HOSTS} == WEBVIEW_HOSTS
 
 
 def test_persistent_profile_guard_reads_multiline_calls_and_ignores_non_calls():
@@ -280,18 +281,28 @@ def test_windows_before_the_server_wear_the_interface_not_a_fixed_palette():
     """Every launcher window whose page is a string is built by ``standalone_page.window_page`` (theme.js and
     ui.css inlined) and opens in the room colour of macOS (``paint_room``); no colour is written into those pages.
     The terminal setup notice's HTML is checked at ``create_window`` in ``test_onboarding_host``."""
-    # (host, its string pages, its served windows also painted: the setup window)
-    for rel, expected, served in (("launcher.py", 3, 0),  # already running, Git, failed
-                                  ("ouroboros/launcher_onboarding.py", 1, 1)):  # no setup
-        tree = ast.parse(_read(rel))
-        pages = [keyword.value for node in ast.walk(tree) if isinstance(node, ast.Call)
-                 and getattr(node.func, "attr", "") == "create_window" for keyword in node.keywords if keyword.arg == "html"]
-        assert len(pages) == expected, rel
-        if rel == "launcher.py":
-            assert all(isinstance(page, ast.Call) and getattr(page.func, "id", "") == "_window_page"
-                       for page in pages), rel
-        painted = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "paint_room"]
-        assert len(painted) == len(pages) + served, rel
+    def calls(tree, name):
+        return [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                and (getattr(node.func, "attr", None) or getattr(node.func, "id", None)) == name]
+
+    launch, onboarding, failure = [ast.parse(_read(rel)) for rel in WEBVIEW_HOSTS]
+    for tree, renderer, count in ((launch, "_window_page", 1), (onboarding, "window_page", 1),
+                                  (failure, "window_page", 2)):
+        assert sum(any(arg.arg == "html" for arg in call.keywords) for call in calls(tree, "create_window")) == count
+        assert len(calls(tree, renderer)) == count
+
+    # Wizard and two-404 notice both take the one painter in their window loop helper.
+    show = next(node for node in ast.walk(onboarding) if isinstance(node, ast.FunctionDef) and node.name == "show")
+    assert {call.args[0].id for call in calls(onboarding, "show")} == {"create_wizard", "create_notice"}
+    assert len(calls(show, "paint_room")) == 1
+    # Both standalone presenters receive the launcher's pre-main paint hook; a headless Git notice needs none.
+    [git] = [call for call in calls(launch, "show_git_required") if call.keywords]
+    [startup_failed] = calls(launch, "show")
+    for hook in (next(arg.value for arg in git.keywords if arg.arg == "attach"), startup_failed.args[1]):
+        assert calls(hook, "attach_setup") and calls(hook, "paint_room")
+    for name in ("show_git_required", "show"):
+        presenter = next(node for node in ast.walk(failure) if isinstance(node, ast.FunctionDef) and node.name == name)
+        assert len(calls(presenter, "attach")) == 1
     source = _read("launcher.py")
     window_css = _constant("ouroboros/standalone_page.py", "_WINDOW_CSS")
     assert not re.search(r"#[0-9a-fA-F]{3,6}\b", window_css)

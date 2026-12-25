@@ -22,6 +22,18 @@ const MISSED_MATCH = {
     json_equals: ['task.check.json_not_equal', 'JSON output not equal'],
 };
 
+const COMPARISON_CAUSES = {
+    timeout: ['task.check.file_comparison_timeout', 'file comparison timed out'],
+    not_started: ['task.check.file_comparison_not_started', 'file comparison did not start'],
+    unconfirmed: ['task.check.file_comparison_unconfirmed', 'file comparison outcome not confirmed'],
+};
+
+function comparisonCause(check) {
+    const cause = check.comparison_cause;
+    return check.expected_match === 'bytes_equal' && check.matched == null
+        && typeof cause === 'string' && Object.hasOwn(COMPARISON_CAUSES, cause) ? tr(...COMPARISON_CAUSES[cause]) : '';
+}
+
 const oneLine = (text, max) => {
     const s = String(text || '').replace(/\s+/g, ' ').trim();
     return s.length > max ? `${s.slice(0, max - 3)}...` : s;
@@ -51,25 +63,30 @@ export function toolStepDiagnostic(evt, callKey) {
 }
 
 /** What the check's own process did, said first so a failed criterion never reads as a
- *  failed command: a completed check whose criterion missed, a check that exited
- *  non-zero, or one the host stopped or a signal killed (process facts, not text). Exit 0
+ *  failed command: a completed check whose criterion missed, a check that exited non-zero,
+ *  ran out of time or was killed by a signal (process facts, not text). A timeout's exit is
+ *  not among those facts, so its sentence never says the check was stopped. Exit 0
  *  says "not met" only where a comparison ran and missed (`matched` is false); a comparison
  *  that reached no verdict (a bytes_equal operand missing or refused) is not confirmed. */
 export function checkProcessSentence(evt, check = {}) {
     if (check.contract_kind === 'artifact_observation') return '';
-    if (evt.timed_out === true) return tr('task.check.process_timed_out', 'The host stopped the check at its time limit; no comparison ran.');
+    // A code of its own: a pin of the earlier one (task.check.process_timed_out) says the host stopped the check.
+    if (evt.timed_out === true) return tr('task.check.process_time_ran_out', 'The check ran out of time; nothing was compared.');
     if (evt.signal) return fmt('The check process was killed by {signal}.', { signal: evt.signal });
     if (Number.isInteger(evt.exit_code) && evt.exit_code !== 0) return fmt('The check ran and exited with code {code}.', { code: evt.exit_code });
-    if (evt.exit_code !== 0) return '';
+    if (evt.exit_code !== 0) return check.check_unconfirmed === true
+        ? tr('task.check.process_completion_unconfirmed', 'The executor did not confirm that the check finished; nothing was compared.') : '';
+    const cause = comparisonCause(check);
+    if (cause) return fmt('The check ran successfully (exit 0); {cause}.', { cause });
     return check.matched === false
         ? tr('task.check.process_completed', 'The check ran successfully (exit 0); its criterion was not met.')
         : tr('task.check.process_unconfirmed', 'The check ran successfully (exit 0); its comparison reached no verdict, so the criterion is not confirmed.');
 }
 
-/** Why the check did not pass, in the order the facts establish it: a host kill or a
+/** Why the check did not pass, in the order the facts establish it: a timeout, a signal or a
  *  failing exit says the comparison is not the verdict; otherwise the mode's miss.
- *  A bytes_equal detail is the producer's own sentence and may name a refused operand,
- *  a missing file or a comparison failure (then no `matched`), so it is shown as recorded.
+ *  A typed bytes_equal cause is shared with the task's detail. Otherwise its recorded
+ *  diagnostic may name a refused operand, missing file or byte difference.
  *  Without a recorded miss the criterion is unconfirmed, never asserted unmet. */
 export function checkFailureCause(evt, check) {
     if (check.contract_kind === 'artifact_observation' || check.kind === 'artifact_observation') {
@@ -79,7 +96,12 @@ export function checkFailureCause(evt, check) {
     if (evt.timed_out === true) return tr('task.check.timed_out', 'timed out');
     if (evt.signal) return fmt('killed by {signal}', { signal: evt.signal });
     if (Number.isInteger(evt.exit_code) && evt.exit_code !== 0) return fmt('exit code {code}', { code: evt.exit_code });
+    if (!Number.isInteger(evt.exit_code) && check.check_unconfirmed === true) {
+        return tr('task.check.completion_unconfirmed', 'check completion not confirmed');
+    }
     if (check.expected_match === 'bytes_equal') {
+        const cause = comparisonCause(check);
+        if (cause) return evt.exit_code === 0 ? cause : tr('task.check.no_exit_code', 'no exit code');
         return String(check.detail || '').split('\n')[0].trim()
             || (check.matched === false ? tr('task.check.bytes_not_equal', 'files not byte-equal') : tr('task.check.comparison_unconfirmed', 'comparison not confirmed'));
     }
@@ -96,8 +118,9 @@ export function redCheckPhrase(objective) {
     const count = (value) => (Number.isInteger(value) && value > 0 ? value : 0);
     const cause = fact.kind === 'artifact_observation'  // the host observed the named files and ran no command
         ? (fact.paths_named ? tr('task.check.file_not_found', 'a named file was not found') : tr('task.check.no_files_named', 'no files were named'))
-        : !fact.signal && !Number.isInteger(fact.exit_code) ? tr('task.check.no_exit_code', 'no exit code')
-            : fact.signal || fact.exit_code !== 0 ? checkFailureCause(fact, fact)  // the row beside says the process exited 0; this line says it itself
+        : fact.timed_out !== true && !fact.signal && !Number.isInteger(fact.exit_code) && fact.check_unconfirmed !== true
+            ? tr('task.check.no_exit_code', 'no exit code')
+            : fact.timed_out === true || fact.signal || fact.exit_code !== 0 ? checkFailureCause(fact, fact)  // the row beside says the process exited 0; this line says it itself
                 : fmt('exit code 0; {cause}', { cause: checkFailureCause(fact, fact) });
     const after = count(fact.passed_after), more = count(fact.more);
     const head = after === 1 ? fmt('A recorded check did not pass ({cause}); 1 check passed after it, none recorded as a rerun of it', { cause })
@@ -161,5 +184,5 @@ export function placeReplayedEvidence(record, fold, evidence, carrierTs, formatT
             invocation_not_started: settled.notStarted, is_error: seen.status === 'error' || seen.status === 'interrupted' }, seen.key) : checkFailureView(seen, seen.key));
         if (view) changed = placeToolDiagnostic(record, view, formatTs(view.sourceTs)) || changed;
     }
-    return changed;
+    return changed || fold.clearedNotice;
 }

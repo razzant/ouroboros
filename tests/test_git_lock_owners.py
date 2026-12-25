@@ -855,11 +855,15 @@ def update_lanes(replace_scene, monkeypatch):
     monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda _tx: True)
     monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", lambda: None)
     monkeypatch.setattr(update_merge, "update_restart_smoke", lambda: {"ok": True})
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)  # no loop in this fixture
     scene = replace_scene
 
     def post(lane):
+        # Give the real late ignore check a Git tree to inspect even when the
+        # planning seam simulates the assisted lane.
         fields = ({"merge_commit": scene.target} if lane == "auto_merge"
-                  else {"kind": "conflicting", "code_conflict_paths": ["official.txt"]})
+                  else {"kind": "conflicting", "code_conflict_paths": ["official.txt"],
+                        "_ignored_merge_tree": _git(scene.repo, "rev-parse", f"{scene.target}^{{tree}}")})
         return scene.post(lane, scene.target, local_snapshot=scene.base, **fields)
 
     return post
@@ -1573,6 +1577,7 @@ def restore_door(tmp_path, monkeypatch):
     for name, value in {"DRIVE_ROOT": data, "_repo_writer_gate_reason": "", "RUNNING": {}, "WORKERS": {},
                         "PENDING": []}.items():
         monkeypatch.setattr(workers, name, value)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", True)  # this serving boot already started its pool
     events = {"pool": [], "restarts": [], "gate_at_reset": []}
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: [])
     monkeypatch.setattr(workers, "kill_workers_for_update", lambda **_kw: [])

@@ -1,6 +1,7 @@
 import './fixtures/call_modules.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { applyPayload } from '../modules/i18n.js';
 const { createCallCards } = await import('../../skills/live_conversation/ui/call_card.js');
 const { CallSession } = await import('../../skills/live_conversation/ui/call.js');
 class FakeNode {
@@ -28,7 +29,7 @@ class FakeNode {
     querySelector(selector) {
         const name = selector.replace(/^\./, '');
         for (const child of this.children) {
-            if (child.classList.contains(name)) return child;
+            if (selector.startsWith('.') ? child.classList.contains(name) : child.tagName === name.toUpperCase()) return child;
             const deeper = child.querySelector(selector);
             if (deeper) return deeper;
         }
@@ -40,7 +41,7 @@ class FakeNode {
 }
 
 function feedFixture({ live = () => 'c1' } = {}) {
-    const doc = { createElement: tag => new FakeNode(tag, doc) };
+    const doc = { createElement: tag => new FakeNode(tag, doc), defaultView: new EventTarget() };
     const feed = new FakeNode('div', doc);
     doc.feed = feed;
     Object.assign(feed, { scrollTop: 0, scrollHeight: 1000, clientHeight: 400 });
@@ -102,4 +103,39 @@ test('R15: meeting speech is a transcript, not a call nobody joined', () => {
     assert.equal(card().dataset.callOpen, '1');
     assert.match(card().querySelector('.call-card-lines').textContent, /second participant/);
     cards.destroy();
+});
+
+test('a mounted call says the repainted notice and keeps its line nodes across a language change', async (t) => {
+    const { cards, card, row, doc } = feedFixture({ live: () => '' });
+    t.after(() => { cards.destroy(); applyPayload({ language: 'en' }); });
+    const notice = row('system', 'Call ended. Try again.', { taskId: 't1', noticePhrase: 'Call ended.' });
+    row('system', 'Engine: Grok.', { clientMessageId: 'call:c1:open', taskId: 't1', systemType: 'call_open' });
+    cards.scan();
+    const line = card().querySelector('.call-line-text');
+    const title = card().querySelector('.call-card-title');
+    const step = card().querySelector('.call-card-step');
+    assert.equal(title.textContent, 'Call ended.');
+    assert.equal(step.textContent, 'Try again.');
+
+    applyPayload({ language: 'ru', entries: { Call: { text: 'Звонок' } } });
+    doc.defaultView.dispatchEvent(new Event('ouro:language-changed'));
+    // A later listener on the same event has now updated the row's text. The phrase need not change.
+    notice.querySelector('.message').textContent = 'Call ended. Повтори попытку.';
+    await Promise.resolve();
+    assert.equal(card().querySelector('.call-line-text'), line);
+    assert.equal(line.textContent, 'Call ended. Повтори попытку.');
+    assert.equal(title.textContent, 'Call ended.');
+    assert.equal(step.textContent, 'Повтори попытку.');
+
+    const owner = row('user', 'Call ended is part of my own words.', { taskId: 't1', clientMessageId: 'call:c1:i1' });
+    cards.scan();
+    assert.equal(title.textContent, 'Звонок');
+    const spoken = card().querySelector('.owner').querySelector('.call-line-text');
+    applyPayload({ language: 'en' });
+    doc.defaultView.dispatchEvent(new Event('ouro:language-changed'));
+    notice.querySelector('.message').textContent = 'Call ended. Try again.';
+    await Promise.resolve();
+    assert.equal(card().querySelector('.owner').querySelector('.call-line-text'), spoken);
+    assert.equal(spoken.textContent, owner.querySelector('.message').textContent);
+    assert.equal(title.textContent, 'Call');
 });

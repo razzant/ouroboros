@@ -4,7 +4,6 @@ from ouroboros.local_model import RUNTIME_PROBE
 import os
 import json
 import pathlib
-import sys
 import textwrap
 
 import pytest
@@ -56,7 +55,8 @@ def settings_server(request, tmp_path, monkeypatch):
         runpy.run_path(str(pathlib.Path.cwd() / 'server.py'), run_name="__main__")
         '''), encoding="utf-8")
     launcher = tmp_path / "python-fixture"
-    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{bootstrap}" "$@"\n', encoding="utf-8")
+    # The wrapper execs the Python the fixture probes (smoke._fixture_interpreter), not this process's own.
+    launcher.write_text(f'#!/bin/sh\nexec "{smoke._fixture_interpreter()}" "{bootstrap}" "$@"\n', encoding="utf-8")
     launcher.chmod(0o700)
     monkeypatch.setattr(smoke, "_fixture_python", lambda: str(launcher))
     return request.getfixturevalue("direct_server_with_data")

@@ -1,9 +1,10 @@
 """What a fold returns to its writer (the gate's telling by kind at a start: ``context_view_facts.start_facts``).
 
 A fold's receipt prints only what the committed record holds or a typed fact the store returned: the outcome, what
-the record covers, its own words beside its members' or sources' own words, and where the effect is read. It does
-not describe the writer's view. It reads chronicle records by id, one lookup each; it stores nothing and calls no
-model. Measures only: no threshold, no verdict, no advice.
+the record covers, its own words beside its members' or sources' own words, then what later integrating starts hold
+of my story and where the effect is read. It measures nothing of the writer's view, which was captured before the
+write. It reads chronicle records by id, one lookup each; it stores nothing and calls no model. Measures only: no
+threshold, no verdict, no advice.
 """
 from __future__ import annotations
 
@@ -12,20 +13,50 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import memory_floor as floor, memory_view as mv
 
-CLOSE = ("Originals remain readable by address; this task's view is unchanged by it; memory_read(story=true) shows my "
-         "story as it stands now; an integrating start whose gate prices a shortest telling shows it in its facts.")
+_HELD = ("each telling in place of what it tells at the form their mode and window allow; originals remain readable by "
+         "address; this task's own view was captured before this write; memory_read(story=true) shows my story as it "
+         "stands now; an integrating start whose gate prices a shortest telling shows it in its facts.")
+CLOSE = "Later integrating starts hold my story with this write's effect, " + _HELD
+# The latest selection of an account acts, and another can land after any read: one its readback found acting holds
+# its effect while it acts; one found superseded, or not read back, claims no effect of its own.
+ACTING = "Later integrating starts hold my story with this write's effect while this selection acts, " + _HELD
+UNCONFIRMED = ("Later integrating starts hold my story with the effect of the account's selection acting at their "
+               "capture, " + _HELD)
 
 
-def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]]) -> str:
-    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), then where the
-    effect is read. A receipt that cannot be read back still answers saved, with the record's id."""
+UNMARKED = ("written without a verified lead mark: the host could not verify that the request that wrote it carried "
+            "the lead instruction (in the tool's schema, or in its entry of my connections map), so this record stays "
+            "whole where a marked one would stand as its first sentence, and its opening can stand for it only as an "
+            "emergency form")
+
+
+def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
+    """A page's, part's or note's fact line when it carries no ``metadata.lead_rule`` (``chronicle_lead``), and a
+    telling's that can stand as its first sentence: one within a single conversation, and a helper's draft whatever
+    its scope (``memory_view_telling.kept_whole``: mine across conversations has no shorter form). Else none."""
+    meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    if "lead_rule" in meta:
+        return []
+    if record.get("kind") == "telling":
+        from ouroboros.memory_view_telling import scope_of
+
+        helper = (record.get("author") or {}).get("kind") == "helper"
+        return [UNMARKED] if helper or scope_of(record) == "conversation" else []
+    return [UNMARKED] if record.get("kind") in ("page", "part", "note") else []
+
+
+def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]],
+                 close: Callable[[], str] = lambda: CLOSE) -> str:
+    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), the committed
+    record's unmarked fact, then ``close()``, asked after ``build``: what later starts hold and where the effect is read.
+    A receipt that cannot be read back still answers saved, with the record's id."""
     try:
         lines = build()
     except Exception as exc:  # the write is saved: its receipt says so, never an error
         saved = saved or {}
         lines = [f"saved: {saved.get('kind') or 'record'} {saved.get('id')}; the rest of this receipt could not be read "
                  f"back ({type(exc).__name__})"]
-    return "\n".join([*lines, CLOSE])
+    return "\n".join([*lines, *unmarked_fact(saved or {}), close()])
 
 
 def _n(count: int, noun: str) -> str:
@@ -36,21 +67,28 @@ def by_room(counts: Mapping[str, int]) -> str:
     return ", ".join(f"{room} ({n})" for room, n in sorted(counts.items())) or "none"
 
 
-def _read(store: Any, refs: Iterable[Tuple[str, Optional[str]]]) -> Dict[str, Tuple[Optional[str], Optional[int]]]:
-    """Each record's room and own words in tokens (at the cited revision where one is named), read by id, one lookup
-    each (never a capture of the whole index), its words as the record reader takes them (``memory_reader._words``:
-    the text as corrected, else a decision's or selection's reason); ``(None, None)`` for a record not found."""
+def _read(store: Any, refs: Iterable[Tuple[str, Optional[str]]]) -> Dict[str, Tuple[Any, ...]]:
+    """Each record's room, own words in tokens (at the cited revision where one is named) and lead sentence alone in
+    tokens (None without a ``metadata.lead_rule``: no lead sentence can stand for it), read by id, one lookup each
+    (never a capture of the whole index), its words as the record reader takes them (``memory_reader._words``: the
+    text as corrected, else a decision's or selection's reason), its lead from its own original words, never a
+    correction beside them (as the view draws it, ``memory_view._page_label``); ``(None, None, None)`` if not found."""
     from ouroboros.memory_reader import _words
 
-    out: Dict[str, Tuple[Optional[str], Optional[int]]] = {}
+    out: Dict[str, Tuple[Any, ...]] = {}
     for ident, revision in refs:
         record = store.get(ident)
-        out[ident] = ((str(record.get("room_id")), floor.view_tokens(_words(
-            store.interpret([record], revision=revision, sources=False)[0]))) if record else (None, None))
+        if record is None:
+            out[ident] = (None, None, None)
+            continue
+        read = store.interpret([record], revision=revision, sources=False)[0]
+        marked = "lead_rule" in (record.get("metadata") if isinstance(record.get("metadata"), dict) else {})
+        out[ident] = (str(record.get("room_id")), floor.view_tokens(_words(read)),
+                      floor.view_tokens(mv.first_sentence(str(read.get("text") or ""))) if marked else None)
     return out
 
 
-def _own_size(record: Mapping[str, Any], noun: str = "", read: Optional[Mapping[str, Tuple[Any, Optional[int]]]] = None) -> str:
+def _own_size(record: Mapping[str, Any], noun: str = "", read: Optional[Mapping[str, Tuple[Any, ...]]] = None) -> str:
     """The record's own words in tokens (as corrected, where corrections changed its text), its lead sentence alone
     where its writer was shown the rule, and its members' or sources' own words ("size not read" for a failed lookup)."""
     text = str(record.get("current_text") or record.get("text") or "")
@@ -60,7 +98,7 @@ def _own_size(record: Mapping[str, Any], noun: str = "", read: Optional[Mapping[
     if "lead_rule" in meta and text.strip():
         parts.append(f"its lead sentence alone {floor.view_tokens(mv.first_sentence(text)):,} tokens")
     if read is not None:
-        sizes = [tokens for _room, tokens in read.values()]
+        sizes = [tokens for _room, tokens, *_lead in read.values()]
         missing = sum(tokens is None for tokens in sizes)
         whose = _n(len(sizes), noun) + ("'s" if len(sizes) == 1 else "'")
         parts.append(f"its {whose} own words: " + (
@@ -90,16 +128,91 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> 
     works = {str(row.get("root_task_id") or row.get("task_id")) for _a, row, _p in rows
              if row.get("root_task_id") or row.get("task_id")}
     read = {str(a["row_sha256"]): (None, _row_words(row, root=root)) for a, row, _p in rows} if shas else None
+    gist = covers.get("through_gist") or {}
     return [f"this page covers rows by room: {by_room(Counter(room_of.get(sha, room) for sha in shas))}; "
             f"{_n(len(covers.get('note_ids') or ()), 'note')}; {_n(len(works), 'work')} among its rows",
+            *([f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
+               + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())] if gist.get("count") else []),
             _own_size(record, "row", read)]
 
 
 def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part folds") -> List[str]:
-    """A part: its committed members by their rooms, its size beside theirs."""
+    """A part: its committed members by their rooms, its size beside theirs, their lead sentences alone and how many of
+    the members read carry no lead mark (the record's own two facts, ``_own_size``, for each member); a member not read
+    is named as such, never a zero."""
     read = _read(store, [(str(m), None) for m in record["covers"]["member_ids"]])
-    rooms = Counter(room or "room not read" for room, _t in read.values())
-    return [f"{action} {_n(len(read), 'record')} by room: {by_room(rooms)}", _own_size(record, "member", read)]
+    rooms = Counter(room or "room not read" for room, _t, _lead in read.values())
+    leads = [lead for room, _t, lead in read.values() if room is not None]
+    unread = len(read) - len(leads)
+    return [f"{action} {_n(len(read), 'record')} by room: {by_room(rooms)}", _own_size(record, "member", read)
+            + "; their lead sentences alone: " + (
+                f"{sum(lead or 0 for lead in leads):,} tokens" + (f", {unread} size not read" if unread else "")
+                + f"; {sum(lead is None for lead in leads)} of {len(leads)}{' read' * bool(unread)} carry no lead mark"
+                if leads else "size not read")]
+
+
+OFFERED = ("This offer takes nothing until the integrating mind accepts it: it seals no row and holds no record, and my "
+           "story and every record read as they did. Its room's head moved with it and a wake is told of it; "
+           "memory_read(node_id=…) reads it.")
+
+
+def telling_sizes(store: Any, rows: Iterable[Any], refs: Iterable[Tuple[str, Optional[str]]], *, root: Any) -> Dict[str, int]:
+    """The words a telling stands over, in tokens, as the write read them: its rows' own words (``_row_words``) and
+    its records' (``_read``, each at the revision taken); ``unsized`` counts those whose size could not be read."""
+    sizes = [_row_words(row, root=root) for _address, row, _pos in rows]
+    sizes += [tokens for _room, tokens, _lead in _read(store, refs).values()]
+    return {"over_tokens": sum(size for size in sizes if size is not None), "unsized": sum(size is None for size in sizes)}
+
+
+def _left_lines(left: Mapping[str, Any]) -> List[str]:
+    """What a telling left where it stood, by reason: counts, first and last address, the holder, the exact reader."""
+    lines = []
+    for reason, label in (("unread", "not shown to me whole nor read"), ("held", "held by another acting record"),
+                          ("running", "running work"), ("not_acting", "not acting"), ("empty", "named nothing")):
+        for item in left.get(reason) or ():
+            what = (f"{item['kind']} {item['id']}" if item.get("id") else
+                    f"{_n(item['count'], item.get('unit', 'row'))} of room {item['room']}" if item.get("count") else
+                    f"selector {item.get('selector')}")
+            span = f", {item['from']} to {item['to']}" if item.get("from") else ""
+            more = "".join(f"; {key}: {item[key]}" for key in ("holder", "why", "reader") if item.get(key))
+            lines.append(f"left where it stood ({label}): {what}{span}{more}")
+    return lines
+
+
+def telling_lines(record: Mapping[str, Any]) -> List[str]:
+    """A telling, from its committed record alone (``over``, ``cite``, ``metadata.coverage_facts``), so a repeat of the
+    write prints the same receipt: what it stands over by room, the works taken through their gist, what it left
+    and why with the exact readers, the facts about my human's words under it, and its own words beside the words it
+    stands over. Facts only: no verdict and no advice. An offer says first that it takes nothing yet."""
+    over, facts = record["over"], (record.get("metadata") or {}).get("coverage_facts") or {}
+    rows = {room: sum(not str(ref).startswith("note:") for ref in refs) for room, refs in over["rooms"].items()}
+    notes = sum(str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs)
+    held = Counter(str(ref.get("room_id")) for ref in over["tellings"])
+    offer = bool((record.get("metadata") or {}).get("candidate"))
+    lines = [f"an offer, not yet a telling that acts: put its id {record['id']} in my report; the integrating mind takes "
+             "it by a decision (accepted=true) or by naming it in accept of its own telling"] if offer else []
+    lines.append(f"this {'offer names' if offer else 'telling stands over'} rows by room: "
+                 f"{by_room({room: n for room, n in rows.items() if n})}; {_n(notes, 'note')}; "
+                 f"{_n(sum(held.values()), 'record')} by room: {by_room(held)}"
+                 + (f"; it cites {_n(len(record['cite']), 'record')} that keep their place" if record.get("cite") else ""))
+    gist = over.get("through_gist") or {}
+    if gist.get("count"):
+        lines.append(f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
+                     + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())
+                     + "; a work's rows: memory_read(room_id=…, rows=true, task_id=…)")
+    lines += _left_lines(over.get("left") or {})
+    if facts:
+        waiting = facts.get("last_human") or ()
+        lines.append(f"my human's rows among the rows taken: {facts.get('human_rows', 0)}, {facts.get('human_rows_quoted', 0)} "
+                     f"quoted here; human quotes kept on the records taken: {facts.get('record_human_quotes', 0)}, "
+                     f"{facts.get('record_human_quotes_carried', 0)} carried here; marks whose target is under it: "
+                     f"{facts.get('marks', 0)} (they stay in view)"
+                     + (f"; rooms whose last taken row is my human's with no reply of mine after it: {', '.join(waiting)}"
+                        if waiting else ""))
+        unsized = facts.get("unsized", 0)
+        lines.append(_own_size(record) + f"; the words it stands over: {facts.get('over_tokens', 0):,} tokens"
+                     + (f", {unsized} size not read" if unsized else ""))
+    return lines
 
 
 def account_lines(store: Any, record: Mapping[str, Any]) -> List[str]:
@@ -142,13 +255,17 @@ def selection_lines(store: Any, selection: Mapping[str, Any], back: Mapping[str,
 def selection_receipt(store: Any, selection: Mapping[str, Any],
                       readback: Callable[[], Tuple[str, Mapping[str, Any]]]) -> Tuple[str, str]:
     """``(effect, receipt)`` of a saved selection: ``readback`` (the tool's one typed readback and its receipt text)
-    and the formatting of both run inside the receipt's guard, so a saved selection never answers as an error."""
-    held = {"receipt": f"Selection saved as {selection.get('id')}; its readback could not be read."}
+    and the formatting of both run inside the receipt's guard, so a saved selection never answers as an error. Only
+    one the readback found acting closes on this write's effect, while it acts (``ACTING``); one found superseded or
+    not read back closes on the account's selection acting at each later capture (``UNCONFIRMED``)."""
+    held = {"receipt": f"Selection saved as {selection.get('id')}; its readback could not be read.",
+            "close": UNCONFIRMED}
 
     def build() -> List[str]:
         held["receipt"], back = readback()
+        held["close"] = ACTING if back["state"] == "acting" else UNCONFIRMED
         return selection_lines(store, selection, back)
-    return fold_receipt(selection, build), held["receipt"]
+    return fold_receipt(selection, build, lambda: held["close"]), held["receipt"]
 
 
 def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
@@ -169,11 +286,21 @@ def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
     if decision.get("accepted"):
         return [f"accepted: {head} is accepted"]
     covers = target.get("covers") if isinstance(target.get("covers"), dict) else {}
-    notes = len([ref for ref in covers.get("rows") or () if str(ref).startswith("note:")])
-    rows = len(covers.get("rows") or ()) - notes
+    over = target.get("over") if kind == "telling" and isinstance(target.get("over"), dict) else {}
+    # A telling keeps what it stands over in ``over`` (rows and notes by ref a room, records by id); a page in ``covers``.
+    refs = [ref for held in (over.get("rooms") or {}).values() for ref in held] if over else list(covers.get("rows") or ())
+    notes = len([ref for ref in refs if str(ref).startswith("note:")])
+    rows = len(refs) - notes
     members = len(covers.get("member_ids") or ())
+    records = len(over.get("tellings") or ())
     released = (f"its {_n(members, 'member')} {'is' if members == 1 else 'are'} released" if kind == "part" else
+                f"as an offer it took none of the {_n(rows, 'row')}, {_n(notes, 'note')} and {_n(records, 'record')} it named"
+                if prior == "candidate" and kind == "telling" else
                 f"as a candidate it sealed none of its {_n(rows, 'row')}" if prior == "candidate" else
-                f"the {_n(rows, 'row')} and {_n(notes, 'note')} it sealed are released")
+                f"the {_n(rows, 'row')} and {_n(notes, 'note')} it sealed are released"
+                # Released, never "stands again": a record freed here may stand under another holder, be withdrawn
+                # itself, or be an account no selection shows.
+                + (f", and the {_n(records, 'record')} it stood over {'is' if records == 1 else 'are'} released from it "
+                   f"(another holder, or that record's own withdrawal, may still keep it from the top)" if records else ""))
     status = "rejected" if prior in ("draft", "candidate") else "withdrawn"
     return [f"{status}: {head} is {status}; {released}"]

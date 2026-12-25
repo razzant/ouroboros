@@ -165,9 +165,9 @@ def test_start_service_hands_safety_the_original_list(tmp_path, monkeypatch):
 
 def test_start_service_direct_handler_refuses_with_the_same_predicate(tmp_path, monkeypatch):
     """A direct caller skips dispatch: the handler asks the same owner and keeps its string result."""
-    from ouroboros.tools import services
+    from ouroboros.tools import process_facts, services
 
-    monkeypatch.setattr(services, "validate_process_env", _must_not_pass_validation)
+    monkeypatch.setattr(process_facts, "settings_reference_refusal", _must_not_pass_validation)
     ctx = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path / "data")._ctx
     cmd = ["python3", "", 7]
 

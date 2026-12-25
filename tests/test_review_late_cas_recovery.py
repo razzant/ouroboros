@@ -114,9 +114,14 @@ def test_incomplete_or_unreadable_cas_keeps_custody_without_redispatch(completed
     elif defect == "partial":
         manifest.pop("producer_complete")
         path.write_text(json.dumps(manifest))
-    else:
-        from pathlib import Path
-        Path(manifest["full_payload_ref"]["path"]).write_bytes(b"broken-gzip")
+    else:  # the response body's row in the task's private call container holds bytes its digest does not name
+        from ouroboros import task_source_store as tss
+        from ouroboros.observability import _store_bodies, call_body_name
+        from tests._source_store_helpers import delete_source
+
+        name = call_body_name(manifest["full_payload_ref"]["sha256"], manifest["full_payload_ref"]["kind"])
+        assert delete_source(root, "late-cas", name, container_path=tss.call_container_path(root, "late-cas"))
+        _store_bodies(root, "late-cas", {name: b"broken-body"})
     result = recover(completed_late)
     assert result.aggregate_signal != "PASS"
     assert len(calls) == 1

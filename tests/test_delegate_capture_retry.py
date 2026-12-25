@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,6 +69,145 @@ def test_directory_capture_uses_typed_retry_facts(tmp_path, monkeypatch, failure
     assert final.patch_captured and not current.collection_pending(final)
     assert not engine.posts and not engine.applies and not engine.decisions
     assert not job.due(root, {}, {}, True)
+
+
+@pytest.mark.parametrize("case", ["owned-foreign", "owned-unidentified", "work-foreign", "work-unidentified",
+                                  "work-policy", "remote-reattached", "remote-rotated", "remote-unidentified",
+                                  "remote-address", "remote-home", "remote-principal", "remote-rotated-principal",
+                                  "remote-http410", "remote-http413"])
+def test_recovered_directory_first_capture_retries_on_bound_store_return(tmp_path, monkeypatch, case):
+    from ouroboros import claudexor_daemon, config, remote_engines, remote_returns, usage_accounting
+    from ouroboros import delegate_custody as custody, delegate_folder_results as folders, execution_domain as domain
+    from ouroboros.delegate_custody_reconcile import recovered_custody
+    from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY
+    from ouroboros.gateways import claudexor as wire
+    from ouroboros.tools import delegate
+    from tests.test_delegated_directory import _kept
+
+    root, target = tmp_path / "data", tmp_path / "folder"
+    target.mkdir()
+    original = DirectoryEngine(target)
+    original.store_identity = "store-a"
+    unproven = DirectoryEngine(target, body=b"not this run's file")
+    unproven.store_identity = "" if case.endswith("unidentified") else "store-b"
+    monkeypatch.setattr(unproven, "get_run", lambda *_a, **_kw: pytest.fail("read from an unproven store"))
+    attached, money = [unproven], []
+    engine_ref = {}
+    restore_route = None
+    def not_owned():
+        pytest.fail("a bound run must not fall back to the owned engine")
+
+    if case.startswith("work-"):
+        engine_ref = {"kind": "work", "descriptor": str(tmp_path / "work-engine.json"), "store": original.store_identity}
+        work = SimpleNamespace(engine_descriptor=engine_ref["descriptor"])
+        if case == "work-policy":
+            work.engine_descriptor += ".changed"
+        monkeypatch.setattr(domain, "current", lambda: work)
+        monkeypatch.setattr(wire, "_endpoint_from_descriptor", lambda path: path)
+        monkeypatch.setattr(domain, "_work_gateway_class", lambda: lambda _endpoint: attached[0])
+        restore_route = lambda: setattr(work, "engine_descriptor", engine_ref["descriptor"])
+    elif case.startswith("remote-"):
+        engine_ref = {"kind": "remote", "connection": "test-remote", "ssh_host": "work@same",
+                      "engine_home": "/srv/engine", "remote_root": "/srv/session-copies",
+                      "principal": "host-key/501", "store": original.store_identity}
+        row = {**engine_ref}
+        changes = {"remote-address": {"ssh_host": "work@different"}, "remote-home": {"engine_home": "/elsewhere"}}
+        row.update(changes.get(case, {}))
+        ref = {**engine_ref, "store": unproven.store_identity}
+        if case.endswith("principal"):
+            ref["principal"] = "other-key/502"
+        unproven.engine_ref, unproven.tunnel = ref, dict(ref)
+        monkeypatch.setattr(config, "DATA_DIR", root)
+        monkeypatch.setattr(remote_returns.ReturnBudget, "_free", lambda _self, _where=None: 4 << 30)
+        monkeypatch.setattr(folders, "_free", lambda _where: 4 << 30)
+        monkeypatch.setattr(remote_engines, "engine_connection", lambda name, **_kw: row)
+
+        def connect(name, **_kw):
+            assert name == engine_ref["connection"]
+            if attached[0] is unproven and case in {"remote-rotated", "remote-unidentified", "remote-rotated-principal"}:
+                client = remote_engines.RemoteEngineGateway.__new__(remote_engines.RemoteEngineGateway)
+                client.tunnel = {**ref, "store": original.store_identity}
+                # The real remote handshake challenges the attached tunnel's recorded store.
+                client.handshake()
+                pytest.fail("wrong or unproven tunnel store accepted")
+            if attached[0] is unproven and case.startswith("remote-http"):
+                raise ClaudexorUnavailable("remote_engine_changed", "engine response", status_code=int(case[-3:]))
+            return attached[0]
+
+        def answer_handshake(client, **_kw):
+            client._store_identity = unproven.store_identity
+            return {}
+
+        monkeypatch.setattr(wire.ClaudexorGateway, "handshake", answer_handshake)
+        monkeypatch.setattr(remote_engines, "gateway", connect)
+        restore_route = lambda: row.update(engine_ref)
+    original.engine_ref = engine_ref or None
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", not_owned if engine_ref else lambda: attached[0])
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda *_a, **_kw: pytest.fail("started daemon"))
+    monkeypatch.setattr(usage_accounting, "record_subscription_session", lambda *a, **kw: money.append(True))
+    monkeypatch.setattr(maintenance.child, "request", lambda: None)
+    monkeypatch.setattr(job, "request_or_result", request_or_result)  # drive the real job at exact boundaries
+    monkeypatch.setattr(job, "GENERATION", "child-before-return")
+
+    entry, shape = recovered_custody(root, original, {
+        "invocation_id": "inv-one", "idempotency_key": "inv-one", "task_id": "task-one", "route": "test",
+        "request": {"mode": "agent", "access": "workspace_write", "scope": {"root": str(target)},
+                    "execution": {"workspaceKind": "directory", "isolation": "envelope", "delegated": True}},
+        "project_id": "project-existing", "project_owned": False, "target_root": str(target),
+        "resource_ref": {"workspace_kind": "directory", "strategy": "copy", "scopePaths": ["."],
+                         **({"source_root": str(target)} if case.startswith("remote-") else {})},
+        "authority_source": INVESTIGATION_AUTHORITY, "engine_ref": engine_ref,
+    }, "run-one", original.store_identity)
+    assert custody.record_started(root, entry, shape=shape)
+    detail = terminal(entry.run_id)
+    detail["summary"]["effectiveAccess"] = "workspace_write"
+    first = body.collect_terminal(root, entry.run_id, detail=detail, gateway=original, background=True,
+                                  generation="body-before-return")
+    queued = current.run(root, entry.run_id)
+    manifest = custody.delegated_capture_dir(root, entry.task_id, entry.run_id) / "workspace_patch.json"
+    assert first["workspace_capture"]["status"] == "pending" and queued.capture_job["state"] == "pending"
+    assert queued.output_complete and queued.settled and money == [True]
+    assert not queued.patch_captured and not manifest.exists() and not original.streamed
+
+    assert job.run(root, lambda: False)["items"] == 1
+    blocked = body.collect_terminal(root, entry.run_id, background=True, generation="body-before-return")
+    assert blocked["workspace_capture"]["status"] == "failed"
+    waiting = current.run(root, entry.run_id)
+    ctx = ToolContext(repo_dir=target, drive_root=root, task_id=entry.task_id)
+    answer = json.loads(delegate._read_run(ctx, entry.run_id))
+    assert answer["primary_output"]["text"] == "complete answer" and answer["collection"] == {"status": "pending"}
+    assert waiting.capture_job["state"] == "consumed" and not waiting.patch_captured and not waiting.patch_disposed
+    assert not manifest.exists() and not unproven.streamed and not unproven.decisions
+    assert not job.due(root, {}, {}, False), "the refusal alone does not spawn a child"
+    assert job.run(root, lambda: False)["items"] == 0, "no retry in the same child generation"
+
+    returned = DirectoryEngine(target)
+    returned.store_identity = original.store_identity
+    returned.engine_ref = engine_ref or None
+    if case.startswith("remote-"):
+        returned.tunnel = dict(engine_ref)
+        returned.raw = json.dumps({**returned.manifest, "sourceRoot": folders.remote_source(entry)}).encode()
+    attached[0] = returned
+    if restore_route is not None:
+        restore_route()
+    monkeypatch.setattr(job, "GENERATION", "child-after-return")
+    retry = case not in {"work-policy", "remote-address", "remote-home", "remote-principal",
+                         "remote-rotated-principal", "remote-http410", "remote-http413"}
+    assert job.run(root, lambda: False)["items"] == int(retry), "only a store refusal on the recorded route may retry"
+    if not retry:
+        assert waiting.capture_job["retry"] == "changed_input" and not returned.streamed and not returned.decisions
+        assert not manifest.exists() and current.run(root, entry.run_id).output_source == queued.output_source
+        assert money == [True] and all(not engine.posts and not engine.applies for engine in (original, unproven, returned))
+        return
+    done = body.collect_terminal(root, entry.run_id, gateway=returned, background=True, generation="body-before-return")
+    final = current.run(root, entry.run_id)
+    [file] = [row for row in done["workspace_capture"]["file_outputs"] if row.get("side") == "after"]
+    assert _kept(file["path"]) == original.body
+    assert waiting.capture_job["retry"] == "transient"
+    assert final.patch_captured and final.patch_disposed == custody.EVIDENCE_RETAINED
+    assert final.output_source == queued.output_source and money == [True] and not current.collection_pending(final)
+    assert [operation for operation, _ in returned.decisions] == [{"action": "discard"}]
+    assert all(not engine.posts and not engine.applies for engine in (original, unproven, returned))
 
 
 @pytest.mark.parametrize("debt", ["money", "output"])

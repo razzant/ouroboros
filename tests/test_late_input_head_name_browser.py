@@ -232,6 +232,8 @@ def test_frames(direct_server_with_data, monkeypatch):
     release, calls = _scripted_provider(monkeypatch)
     server["stop_server"]()
     card = _seed(server["data_dir"], monkeypatch)
+    # The quiz and card turns must both reach the mock model and stay there until the same release.
+    server["env"]["OUROBOROS_MODEL_MAX_CONCURRENCY"] = "2"
     server["start_server"]()
     engine = os.environ.get("OUROBOROS_UI_BROWSER_ENGINE", "chromium")
     try:

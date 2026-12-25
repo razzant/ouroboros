@@ -14,6 +14,7 @@ import { apiClient } from './api_client.js';
 import { currentLanguage, fmt, tx } from './i18n.js';
 import { formatUsd, number, plural } from './storage_format.js';
 import { escapeHtmlAttr } from './ui_primitives.js';
+import { patchMarkupRows, writeHtml, writeText } from './kept_rows.js';
 
 export const PROJECT_DAY_SPANS = [[7, '7 days'], [30, '30 days']];
 const DAY_MS = 86400000;
@@ -169,13 +170,14 @@ function roomOptions(rooms) {
         ...own.slice(1).map(optionHtml)].join('');
 }
 
-const dayHtml = (item) => `<li class="costs-room-day"${item.quiet ? ' data-quiet' : ''}${item.counting ? ' data-counting' : ''}>
-        <span class="costs-room-date">${escapeHtmlAttr(item.label)}${item.counting ? ` <span class="costs-room-sofar">${escapeHtmlAttr(tx('so far'))}</span>` : ''}</span>
-        ${item.quiet ? `<span class="costs-room-none">${escapeHtmlAttr(tx('No records'))}</span>` : `${item.words.settled === null
-        ? '<span class="costs-room-gap" aria-hidden="true"></span>' : `<span class="costs-room-bar" aria-hidden="true">${item.confirmedShare > 0
+// Date and its words outlive the first records of a day and the removal of the "so far" badge at UTC midnight.
+const dayHtml = (item) => `<li class="costs-room-day" data-row-key="day:${escapeHtmlAttr(item.day)}"${item.quiet ? ' data-quiet' : ''}${item.counting ? ' data-counting' : ''}>
+        <span class="costs-room-date" data-row-key="date"><span data-row-key="label">${escapeHtmlAttr(item.label)}</span>${item.counting ? `<span class="costs-room-sofar" data-row-key="so-far"> ${escapeHtmlAttr(tx('so far'))}</span>` : ''}</span>
+        ${item.quiet ? `<span class="costs-room-none" data-row-key="quiet">${escapeHtmlAttr(tx('No records'))}</span>` : `${item.words.settled === null
+        ? '<span class="costs-room-gap" data-row-key="gap" aria-hidden="true"></span>' : `<span class="costs-room-bar" data-row-key="bar" aria-hidden="true">${item.confirmedShare > 0
         ? `<i data-part="confirmed" style="--share:${item.confirmedShare.toFixed(2)}%"></i>` : ''}${item.estimatedShare > 0
         ? `<i data-part="estimated" style="--share:${item.estimatedShare.toFixed(2)}%"></i>` : ''}</span>`}
-        <span class="costs-room-amount">${escapeHtmlAttr(item.words.text)}${item.words.detail ? `<span class="costs-room-note">${escapeHtmlAttr(item.words.detail)}</span>` : ''}</span>`}
+        <span class="costs-room-amount" data-row-key="amount">${escapeHtmlAttr(item.words.text)}${item.words.detail ? `<span class="costs-room-note">${escapeHtmlAttr(item.words.detail)}</span>` : ''}</span>`}
     </li>`;
 
 /** One room's view: the answer's `project_days`, a refusal included (the view alone answers 200); none when unread. */
@@ -254,10 +256,11 @@ export function mountCostProjectDays(host, { load = readProjectDays, rooms: list
         if (shown === undefined) return;
         const words = projectDaysPresentation(shown);
         totalEl.hidden = !words.total;
-        totalEl.innerHTML = words.total ? `<b>${escapeHtmlAttr(words.total.text)}</b>${[words.total.detail, words.total.calls].filter(Boolean)
-            .map((part) => ` <span class="costs-room-note">${escapeHtmlAttr(part)}</span>`).join('')}` : '';
-        daysEl.innerHTML = words.days.map(dayHtml).join('');
-        noteEl.textContent = words.note;
+        writeHtml(totalEl, words.total ? `<b>${escapeHtmlAttr(words.total.text)}</b>${[words.total.detail, words.total.calls].filter(Boolean)
+            .map((part) => ` <span class="costs-room-note">${escapeHtmlAttr(part)}</span>`).join('')}` : '');
+        // A day is its row: a neighbour's growth draws its bar to the new scale, never the amount a reader selected.
+        patchMarkupRows(daysEl, words.days.map(dayHtml));
+        writeText(noteEl, words.note);
     }
 
     async function refreshDays(ifIdle) {
@@ -287,9 +290,9 @@ export function mountCostProjectDays(host, { load = readProjectDays, rooms: list
     function selectionChanged() {
         shown = undefined;
         totalEl.hidden = true;
-        totalEl.innerHTML = '';
+        writeHtml(totalEl, '');
         daysEl.innerHTML = '';
-        noteEl.textContent = '';
+        writeText(noteEl, '');
         void refreshDays(false);
     }
 

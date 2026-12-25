@@ -274,6 +274,32 @@ class TestRunSystemReview:
             "deep-session", "codex=gpt-5.6-sol", kind="agent_session", effort="xhigh", profile_id="prof-1", marked=False)))
         return "deep-session"
 
+    def test_session_governance_uses_its_own_window_not_the_local_main(self, system_ctx, monkeypatch):
+        from ouroboros import capability_evidence as ce, config, deep_self_review as dsr
+        from ouroboros.reviewer_slot_config import ConfiguredReviewerSlot
+
+        model = "codex=gpt-5.6-sol"
+        root = system_ctx.drive_root
+        ce.record_owner_ack(root, provider="agent_session", model=model, window_tokens=40_000)
+        monkeypatch.setattr(config, "DATA_DIR", root)
+        monkeypatch.setattr(config, "runtime_settings", lambda: {"USE_LOCAL_MAIN": True})
+        monkeypatch.setattr(ce, "_local_health_window", lambda _model: 16_384)
+        seen = []
+
+        class LayoutCaptured(Exception):
+            pass
+
+        def capture(*_args, usable_window_tokens, **_kwargs):
+            seen.append(usable_window_tokens)
+            raise LayoutCaptured
+
+        monkeypatch.setattr(dsr, "_retrieving_task", capture)
+        with pytest.raises(LayoutCaptured):  # stop at the actual brief input, before a session is prepared
+            dsr._run_retrieving_review(system_ctx.repo_dir, root, None, lambda _line: None,
+                                       ConfiguredReviewerSlot("deep-session", "agent_session", model),
+                                       task_id="layout-test", deadline_at="")
+        assert seen == [int(30_000 / 1.65)]
+
     @pytest.mark.parametrize("local", [False, True], ids=["remote", "local"])
     def test_a_bare_review_sends_mains_whole_binding(self, system_ctx, monkeypatch, local):
         """``/review`` with no reviewer named sends Main's model, local flag, account pin and
@@ -315,6 +341,26 @@ class TestRunSystemReview:
                                      "profile": "prof-1", "delivery": "retrieving", "session_target": "codex=gpt-5.6-sol",
                                      "processing_preference": "", "subagent_id": row}
         assert seat["effective"]["route"] == "agent_session" and seat["parts_answered"] == ["report"]
+
+    @pytest.mark.parametrize("failed", [False, True], ids=["answered", "failed"])
+    def test_the_starts_failed_preparation_is_the_seats_bare_code(self, system_ctx, monkeypatch, failed):
+        """#5353: the session start could not prepare its scratch (DELEGATED_ADMISSION §2). Answered or failed, the
+        system seat keeps its bare ``service_gap`` in the record and the returned rows; the start's other delivery
+        facts (``strict_model``) stay in its receipts alone."""
+        from ouroboros.review_ledger import load_record
+        from ouroboros.tools.review_change import run_review_change
+
+        row = self._session_row(monkeypatch)
+        usage = {"resolved_model": "codex=gpt-5.6-sol", "review_source_delivery": {
+            "strict_model": {"requested": True, "submitted": True, "reason": ""}, "service_gap": "scratch_unavailable"}}
+        if failed:
+            usage.update(execution_status="infra_failed", reason_code="deep_self_review_error")
+        self._stub(monkeypatch, ("Deep self-review failed: RuntimeError: lost" if failed else "REPORT", usage))
+        result = run_review_change(system_ctx, subject="system", surface="system", reviewers=[row])
+        record = load_record(system_ctx.drive_root, result["record_id"])
+        [seat], [shown] = record["rows"], result["rows"]
+        assert seat["service_gap"] == shown["service_gap"] == "scratch_unavailable"
+        assert seat["parts_answered"] == ([] if failed else ["report"]) and "strict_model" not in repr(record)
 
     def test_a_refused_review_still_records_the_seat_it_chose(self, system_ctx, monkeypatch):
         from ouroboros.review_ledger import load_record
@@ -676,7 +722,7 @@ def test_direct_openai_deep_review_sends_a_real_openai_model_id():
         "usage": {"prompt_tokens": 1, "completion_tokens": 1},
     }
     with mock.patch("openai.OpenAI") as mock_openai_cls:
-        mock_oa = mock.Mock()
+        mock_oa = mock.Mock(_custom_headers={})
         mock_oa.chat.completions.create.return_value = mock_resp
         mock_openai_cls.return_value = mock_oa
         with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-direct-test"}, clear=False):

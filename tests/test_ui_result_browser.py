@@ -13,7 +13,7 @@ from tests._shared import producer_evidence_dir
 from tests.test_ui_coherence_browser import pill_landing
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data  # noqa: F401
 from tests.ui_console_errors import PageErrors
-from tests.test_chat_history_paging_browser import _OBSERVE_HISTORY, _FRAMES, _idle, _reads
+from tests.test_chat_history_paging_browser import _OBSERVE_HISTORY, _FRAMES, _idle
 from tests.system_e2e.harness import (
     ArtifactOracle, KeylessIsolatedServer, ScriptedStubModel, keyless_settings,
     wait_durable_result, wait_until, write_settings_file,
@@ -25,13 +25,15 @@ pytestmark = [pytest.mark.browser]
 
 def _journey_history_painted(page, project, task_id, since):
     """Synchronize with the newly opened room's source, never with its desired title."""
-    page.wait_for_function("""([since, cid, tid]) => window.__historyReads.slice(since).some(r =>
-        r.chatId === cid && r.done && r.body?.messages.some(m => m.task_id === tid && m.is_progress))""",
-        arg=[since, project['chat_id'], task_id], timeout=30000)
+    # The room's reads since it opened that answered with this work's rows. A later read may still be under way or
+    # withdrawn by the page: it has no body, so it is not a source.
+    answered = """([since, cid, tid]) => window.__historyReads.slice(since).filter(r =>
+        r.chatId === cid && r.done && r.body?.messages.some(m => m.task_id === tid && m.is_progress))"""
+    args = [since, project['chat_id'], task_id]
+    page.wait_for_function(f"args => ({answered})(args).length > 0", arg=args, timeout=30000)
     feed = f'#pchat-{project["id"]}-messages'
     _idle(page, feed)
-    read = next(read for read in reversed(_reads(page, project['chat_id']))
-                if any(row.get('task_id') == task_id and row.get('is_progress') for row in read['body']['messages']))
+    read = page.evaluate(f"args => ({answered})(args).at(-1)", args)
     witness = next(row for row in read['body']['messages'] if row.get('role') == 'user' and row.get('history_id'))
     page.locator(f'{feed} [data-history-id="{witness["history_id"]}"]').wait_for(state='attached')
     return {'paint_witness': witness['history_id'], 'page_cursor': read['body']['page_cursor'],
@@ -223,6 +225,7 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
     log_chat("out", 1, 1, pointer["text"], task_id=task_id, message_meta=pointer, drive_root=root, require_write=True)
     for index in range(_DEFAULT_N_HUMAN + 12):
         log_chat("in", 1, 1, f"Later Main history row {index}", drive_root=root)
+    log_chat("out", 1, 1, "The newest standalone reply", drive_root=root, require_write=True, feed=True)
 
     evidence = producer_evidence_dir(tmp_path / "screenshots", "ui-result",
                                      env="OUROBOROS_BROWSER_EVIDENCE_OUT")
@@ -246,17 +249,45 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
                     card = page.locator(f'#chat-messages .project-question-card[data-quiz-id="{quiz_id}"]')
                     pill = page.locator('#page-chat .chat-toolbar-row > button.chat-question-nav')
                     landings = []
-                    for visit in ("first", "reloaded"):
-                        if visit == "reloaded":
-                            page.reload()
+                    # Keep both ordinary openings. On a third, let the shared read cursor arrive
+                    # after the reader reached the question. It would open Main on the newest reply.
+                    held = []
+                    holding = True
+
+                    def hold_cursor(route):
+                        if holding and route.request.method == "GET":
+                            held.append(route)
+                        else:
+                            route.continue_()
+
+                    for visit in ("first", "reloaded", "late cursor"):
+                        if visit == "late cursor":
+                            page.route("**/api/ui/preferences", hold_cursor)
+                        if visit != "first":
+                            page.reload(wait_until="domcontentloaded")
                         # The census names the question beyond the loaded history; it mounts no copy.
                         expect(pill).to_be_visible(timeout=30000)
                         expect(pill).to_have_text("1 question")
                         expect(pill).to_have_attribute("aria-label", "1 unanswered: show the next question")
                         assert card.count() == 0, "the census never mounts a copy"
-                        pill.click()
+                        if visit == "late cursor":
+                            page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
+                            assert held and canonical["main_visible_revision"] > 0 and page.evaluate("document.hasFocus()")
+                            pill.press("Enter")
+                        else:
+                            pill.click()
                         card.get_by_text("Unanswered · task finished", exact=True).wait_for()
-                        landing = pill_landing(page, quiz_id)
+                        if visit == "late cursor":
+                            before = pill_landing(page, quiz_id)
+                            assert before["focused"] and before["below_header"] >= 0, before
+                            prefs = _api(server.base_url, "GET", "/api/ui/preferences")
+                            holding = False
+                            for route in held:
+                                with page.expect_event("requestfinished", lambda req, own=route.request: req == own):
+                                    route.fulfill(json={**prefs, "main_seen_revision": 0, "read_ahead_revisions": {}})
+                            page.unroute("**/api/ui/preferences", hold_cursor)
+                            page.evaluate(_FRAMES)
+                        landing = {"visit": visit, **pill_landing(page, quiz_id)}
                         landings.append(landing)
                         assert landing["focused"], landing
                         assert landing["below_header"] >= 0 and landing["above_composer"] >= 0, landing

@@ -161,6 +161,36 @@ def test_no_touched_skill_yields_no_lifecycle_rows(tmp_path):
     assert acceptance_skill_lifecycle(None, {"tool_calls": []}, "") == []
 
 
+def test_candidate_review_trace_does_not_report_installed_skill_state(tmp_path):
+    from ouroboros.skill_readiness import skill_names_for_followup
+
+    _write_skill(tmp_path, "weather")
+    candidate = {"root": "active_workspace", "path": "replacement"}
+    trace = {"tool_calls": [{"tool": "skill_review", "args": {"skill": "weather", "candidate": candidate}}]}
+    assert skill_names_for_followup(trace) == []
+    assert acceptance_skill_lifecycle(tmp_path, trace) == []
+
+    # Collecting the verdict uses the reference alone, even for a detached review.
+    read = {"skill": "weather", "review_reference": {"record_id": "r1", "content_hash": "a" * 64}}
+    trace = {"tool_calls": [{"tool": "skill_review", "args": read}]}
+    assert skill_names_for_followup(trace) == []
+    assert acceptance_skill_lifecycle(tmp_path, trace) == []
+    for change in ({"skill": "weather"}, {**read, "author_disposition": "accepted"},
+                   {**read, "continue_seats": [{"slot_id": "s"}]}):
+        assert skill_names_for_followup({"tool_calls": [{"tool": "skill_review", "args": change}]}) == ["weather"]
+
+
+def test_activation_trace_names_the_installed_skill_for_followup():
+    from ouroboros.skill_readiness import skill_names_for_followup
+
+    trace = {"tool_calls": [
+        {"tool": "skill_update", "args": {"mode": "activate", "name": "weather"}},
+        {"tool": "skill_update", "args": {"mode": "keep", "name": "unchanged"}},
+    ]}
+    assert skill_names_for_followup(trace) == ["weather"]
+    assert skill_names_touched_by_trace(trace) == ["weather"]
+
+
 def test_bounded_history_projection_discloses_both_omission_limits(tmp_path):
     """The root task's skills come from the ledger's HOT index alone (one bounded read); rows of other roots are
     skipped, and rotated index segments the hot read never opens are disclosed as truncation."""

@@ -77,11 +77,14 @@ def direct_exec_environment(monkeypatch, root):
 
 @pytest.mark.parametrize("intent", ["manual_restart", "manual_rollback"])
 def test_aborted_update_does_not_lend_old_handoff_authority_to_manual_restart(tmp_path, monkeypatch, intent):
+    from ouroboros.delegate_restart_records import active_path
     from supervisor import update_merge
 
-    transaction = {"transaction_id": "aborted", "status": "prepared", "supervisor_pid": os.getpid()}
+    transaction = {"transaction_id": "aborted", "status": "prepared", "supervisor_pid": os.getpid(),
+                   "prepared_at": "2026-01-01T00:00:00Z", "expected_exit_code": 42}
     delegate_recovery._write_restart_transaction(tmp_path, transaction)
-    delegate_recovery._active_restart_transaction_path(tmp_path).write_text(json.dumps({"transaction_id": "aborted"}))
+    active_path(tmp_path).write_text(json.dumps(
+        {key: transaction[key] for key in ("transaction_id", "supervisor_pid", "prepared_at")}))
     monkeypatch.delenv(delegate_recovery.PLANNED_RESTART_TRANSACTION_ENV, raising=False)
     monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
     monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("absent", {}))

@@ -152,11 +152,16 @@ def test_watchdog_alerts_on_chat_turn_wedge(monkeypatch):
     wedge = next(a for a in alerts if "wedged" in a[1])
     assert wedge[2]["is_progress"] is True
     assert wedge[2]["task_id"] == "wedged1"
-    assert wedge[2]["progress_meta"] == {
+    meta = dict(wedge[2]["progress_meta"])
+    notice = meta.pop("notice")
+    assert meta == {
         "task_incident": "chat_turn_wedge",
         "toast_once": "wedged1:chat_turn_wedge",
         "narration": False,
     }
+    assert notice["code"] == "chat_turn_wedge" and "{gap}s with no heartbeat" in notice["template"]
+    assert int(notice["values"]["gap"]) >= 1
+    assert wedge[1] == "⚠️ " + notice["template"].format(**notice["values"])
 
 
 # --- OB-03: both watchdog halves share the one monotonic clock ---------------

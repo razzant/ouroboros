@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import config, context, fallback_cooldown, loop, model_wait
+from ouroboros import config, context, loop, model_wait
 from ouroboros import memory_floor as floor
 from ouroboros.capability_evidence import utc_now_iso
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
@@ -139,7 +139,6 @@ def test_a_failed_primary_row_leaves_the_acting_view(tmp_path, monkeypatch, rese
     primary = "openai/gpt-primary"  # the same family as the first reserve: both rows share one transcript list
     _windows_by(monkeypatch, "model", {primary: 1_000_000, reserve: 65_537})
     monkeypatch.setattr(config, "fallback_candidate_targets", lambda **_kw: [])
-    fallback_cooldown.reset_for_tests()
     plan, registry, messages = _primary_on(primary, tmp_path, monkeypatch)
     shown = messages[0]
     away, away_mode = _leave(plan, registry, messages, reserve, "max")
@@ -164,12 +163,15 @@ def test_a_failed_primary_row_leaves_the_acting_view(tmp_path, monkeypatch, rese
 @pytest.mark.parametrize('switch', ['unchanged', 'account', 'model'])
 def test_the_deferred_fallback_owns_its_view_and_schema_facts_only_when_it_answers(tmp_path, monkeypatch, routes, switch):
     from copy import deepcopy
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
     from ouroboros.route_choice import explicit
 
-    monkeypatch.setattr(config, "fallback_candidate_targets", lambda **_kw: [SimpleNamespace(model_id="reserve")])
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *_: None)
-    waiter = SimpleNamespace(overrides={}, waits_allowed=True)
+    reserve = "claudexor::codex=gpt-reserve"
+    monkeypatch.setitem(WINDOWS, reserve, WINDOWS["reserve"])
+    monkeypatch.setitem(WINDOWS, "alternate", WINDOWS["primary"])
+    monkeypatch.setattr(config, "fallback_candidate_targets", lambda **_kw: [
+        SimpleNamespace(model_id=model) for model in (reserve, "alternate")])
+    waiter = model_wait.TaskModelWait(task={"id": "k04"}, drive_root=tmp_path, event_queue=None, worker_slot_held=False)
     monkeypatch.setattr(model_wait, "current_model_wait", lambda: waiter)
     _core, build = _built(tmp_path, monkeypatch, ratio=1, page_chars=400_000)
     plan = build(WINDOWS["primary"])
@@ -190,22 +192,34 @@ def test_the_deferred_fallback_owns_its_view_and_schema_facts_only_when_it_answe
         before_schemas = [{"type": "function", "function": {"name": "finish_task"}}]
         schemas = list(before_schemas)
         calls, owner = [], []
+        quota = ClaudexorModelNotDispatched({"code": "subscription_window_exhausted"}, model_role="fallback:0")
 
-        def ask(_):
+        def ask(_receiver, error, values, *, after_fallback_walk):
+            assert error is quota and after_fallback_walk and values == {"model": reserve, "model_role": "fallback:0"}
             owner.append(True)
             if switch != 'unchanged':
-                waiter.overrides['fallback:0'] = {'model': 'roomy' if switch == 'model' else 'reserve',
+                waiter.overrides['fallback:0'] = {'model': 'roomy' if switch == 'model' else reserve,
                     'use_local': False, 'model_account_override': 'roomy-account'}
                 return waiter.overrides['fallback:0']
+            return values
+
+        monkeypatch.setattr(waiter, "wait", ask)
 
         def round_model(call):
-            calls.append(call.active_context_mode)
+            calls.append((call.active_model, call.active_context_mode))
             if len(calls) == 1:
-                call.tools._ctx._deferred_resource_refusal = SimpleNamespace(ask_owner=ask)
+                assert call.defer_resource_wait and call.model_role == "fallback:0"
+                deferred = model_wait.ResourceDeferral(call.model_role)
+                deferred.retain(call.llm, quota, {"model": call.active_model, "model_role": call.model_role})
+                call.tools._ctx._deferred_resource_refusal = deferred
                 call.tools._ctx._route_left_out_tool_names = {"ceiling_first"}
                 call.accumulated_usage["_last_llm_error_kind"] = "quota_exhausted"
                 return None, 0.0, call.active_context_mode
             assert getattr(call.tools._ctx, '_route_left_out_tool_names', None) is None
+            if len(calls) == 2:
+                assert not owner  # the other configured route is tried before asking about the refused one
+                call.accumulated_usage["_last_llm_error_kind"] = "transport_unavailable"
+                return None, 0.0, call.active_context_mode
             if switch != 'unchanged':
                 assert call.active_context_mode == 'max' and call.messages[0] == original[0]
             call.tools._ctx._route_left_out_tool_names = {"ceiling_final"}
@@ -219,7 +233,9 @@ def test_the_deferred_fallback_owns_its_view_and_schema_facts_only_when_it_answe
             active_use_local=False, tool_schemas=schemas, active_effort="medium", max_retries=1, drive_logs=tmp_path,
             task_id="k04", round_idx=2, event_queue=None, accumulated_usage={"_last_llm_error_kind": "auth_error"},
             task_type="", emit_progress=lambda *_a, **_kw: None, context_fit_plan=plan, active_context_mode="max")
-        assert owner == [True] and len(calls) == 2 and calls[0] != "max"
+        resumed = 'roomy' if switch == 'model' else reserve
+        assert owner == [True] and [lane for lane, _mode in calls] == [reserve, "alternate", resumed]
+        assert calls[0][1] != "max"
         assert (reply is not None) == (outcome == "reply")
         if outcome == "transport_unavailable":
             assert (model, mode, selected) == ("primary", "max", plan)
@@ -227,7 +243,7 @@ def test_the_deferred_fallback_owns_its_view_and_schema_facts_only_when_it_answe
             assert getattr(tools._ctx, "_route_left_out_tool_names", None) is None
             assert getattr(tools._ctx, "route_choice", None) is None  # an unanswered Switch keeps the acting choice
         else:
-            assert (model, mode) == ('roomy' if switch == 'model' else 'reserve', calls[-1])
+            assert (model, mode) == (resumed, calls[-1][1])
             assert selected is tools._ctx.context_fit_plan and messages[0] == selected.projection(mode).system_message()
             assert messages[-1]["content"] == "Notice on the retried route only."
             assert tools._ctx._route_left_out_tool_names == {"ceiling_final"}
@@ -243,8 +259,6 @@ def test_a_discarded_same_family_send_carries_the_capability_change_to_the_next_
     _windows_by(monkeypatch, 'model', {model: 1_000_000 for model in (primary, refused, answering)})
     monkeypatch.setattr(config, 'fallback_candidate_targets', lambda **_kw: [
         SimpleNamespace(model_id=model) for model in (refused, answering)])
-    monkeypatch.setattr(fallback_cooldown, 'is_cooling_down', lambda *_a: False)
-    monkeypatch.setattr(fallback_cooldown, 'mark_cooldown', lambda *_a: None)
     monkeypatch.setattr(cb, 'read_facts', lambda *_a, **_kw: cb.Observed(broken={'mcp:fixture': 'temporarily unavailable'}))
     plan, tools, messages = _primary_on(primary, tmp_path, monkeypatch)
     setattr(tools._ctx, cb._TOLD, {'facts': {}, 'mcp': True})

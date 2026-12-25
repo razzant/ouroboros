@@ -147,7 +147,7 @@ test('a card its author placed on Costs reports its fault as where: costs, shown
     try {
         // The Costs card's frame policy (costs_widgets.js): the board's shape, its own place.
         const costs = { where: 'costs', starting() {}, geometry: () => ({ auto: true, height: 320, ceiling: 8192, floor: 0 }),
-            held: () => 0, measured() {}, attach: () => () => {} };
+            measured() {}, attach: () => () => {} };
         const { status, fault } = await mounted({ board: costs });
         fault({});
         await flush();

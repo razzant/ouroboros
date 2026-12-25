@@ -3,10 +3,10 @@
 // starting another stops the first, the reply being read shows Stop in the action's place, and Panic or leaving the
 // page stops it. The row menu's Read aloud voice… lists the engine's voices, each "On this device" only when the
 // browser marks it local, otherwise "Online voice". The words are the reply's plain text: code blocks are announced
-// as "code" and skipped, links read as their words.
+// as "code" and skipped, links read as their words, a formula once as its TeX source.
 import { tr } from './i18n.js';
 import { bindMenu } from './ui_interactions.js';
-import { getMessageActions } from './message_actions.js';
+import { askedWords, getMessageActions } from './message_actions.js';
 import { getSpeech, voiceDestination } from './speech_providers.js';
 
 export const READ_ALOUD = 'read-aloud';
@@ -22,6 +22,7 @@ export function readableText(node) {
             if (child.nodeType === 3) parts.push(child.textContent);
             if (child.nodeType !== 1 || child.matches?.(SKIPPED)) continue;
             if (child.matches?.(CODE)) { parts.push(`\n${tr('read_aloud.code', 'Code.')}\n`); continue; }
+            if (child.matches?.('.katex')) { parts.push(askedWords(child)); continue; }  // once, not its MathML too
             walk(child);
             if (BLOCKS.has(child.tagName)) parts.push('\n');
         }

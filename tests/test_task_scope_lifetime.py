@@ -25,6 +25,7 @@ from ouroboros import platform_layer as _pl
 from ouroboros import process_scope as ps
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.shell_process import _active_subprocesses, _tracked_subprocess_run
+from tests._launch_stop_shared import _marker_child
 
 pytestmark = [pytest.mark.skipif(os.name == "nt", reason="the environment census is POSIX-only")]
 
@@ -388,15 +389,6 @@ def test_a_denied_member_beside_an_unverified_one_keeps_the_record_with_both_kno
         assert {item["reason"] for item in facts["unverified"]} == {ps.UNVERIFIED_DENIED, ps.UNVERIFIED_FAILED}
     finally:
         _end_pids(denied, failed)
-
-
-def _marker_child(root, task_id) -> subprocess.Popen:
-    """A marker-visible child outside any recorded group (a setsid escape): first the
-    marker, later only its known identity, names it."""
-    marker = ps.task_scope_marker(root, task_id)
-    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env={**os.environ, marker: "1"},
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True)
 
 
 def _unreadable_for(monkeypatch, pid):

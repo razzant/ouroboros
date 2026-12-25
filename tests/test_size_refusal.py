@@ -320,6 +320,39 @@ def test_a_zai_1261_pair_keeps_only_its_own_stated_limit(tmp_path, monkeypatch, 
     assert [row.get("refused") for row in rows] == ([80_000] if window else []), name
 
 
+KIMI_BYTES = "total message size 5943865 exceeds limit 2097152"  # Kimi Code's documented body cap (docs only)
+
+
+@pytest.mark.parametrize(("sentence", "stored", "size", "shed"), [
+    (KIMI_BYTES, [], 18_000, 18_000 - 12_000),  # bytes: the anchored estimate over the largest acceptance
+    ("Your request exceeded model token limit: 262144 (requested: 558009)", [262_144], 558_009,
+     558_009 + 8_192 - 262_144),  # its own token limit and count: stored, as before
+])
+def test_a_byte_bound_sizes_its_retry_and_teaches_no_window(tmp_path, monkeypatch, sentence, stored, size, shed):
+    """R5 (Neon): a refusal stating its bound in bytes sized the same round's smaller retry, then stored the anchored
+    estimate of its images (18,000) as the token input limit of a 262,144-token route outside a Chat start."""
+    from ouroboros.context_anchor import refused_input
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    exc = _sdk_error(400, json.dumps({"error": {"message": sentence}}).encode())
+    verdict = classify_llm_exception(exc)
+    assert verdict.kind == "context_overflow"
+    usage, plan = {}, _plan()
+    sr.stamp_failure(usage, exc, verdict)
+    ctx = SimpleNamespace(accumulated_usage=usage, context_fit_plan=plan)
+    measurement = SimpleNamespace(
+        estimated_input_tokens=18_000, anchor_input_tokens=18_000, accepted_input_tokens=12_000, route_fp="r",
+        capacity_total_tokens=262_144, window_reading_tokens=None, reply_allowance_tokens=8_192,
+        probes_reply_reservation=False, measurement_density=1.0)
+    refused = SimpleNamespace(prompt_tokens_bounded_estimate=18_000, physical_context=SimpleNamespace(route_fp="r"))
+    target, slack = _refusal_target(ctx, SimpleNamespace(measurement=measurement), refused)
+    assert target - slack == shed and refused_input(usage, plan) == size  # this round and this task still know it
+    rows = (ce._read(tmp_path).get("main_windows", {}).get("r") or {}).get("observations", [])
+    assert [row.get("refused") for row in rows] == stored
+    window = resolve_window(ce.CapabilityEvidence(262_144, "confirmed", "metadata", "r"), 65_536, root=tmp_path)
+    assert (window.usable, window.input, window.total.tokens) == (196_608, None, 262_144)
+
+
 #: The fourth review's distinguishing scenarios (#3858): the decision about the current refusal must be the same
 #: on the SDK path, the HTTP 200 error body, the owner display and the stored window — never re-read from a quote.
 ZAI_SHORT = "Prompt too long"
@@ -1055,6 +1088,15 @@ def test_given_counts_preserves_a_stated_zero():
                           upstream="maximum context length is 80000 tokens. However, your request has 0 input tokens")
     given = sr.given_counts(fact)
     assert given["input"] == 0 and given["input_given"] == "stated" and given["window"] == 80000
+
+
+def test_a_bound_keeps_the_unit_its_answer_stated():
+    """R5 (Neon): Kimi Code's byte cap was shown as a bound "in no stated unit" without the refused request's size."""
+    row = sr.send_counts(_capture(), _sdk_error(400, json.dumps({"error": {"message": KIMI_BYTES}}).encode()))
+    assert row["provider_counts"] == {"units": "bytes", "request": 5_943_865, "bound": 2_097_152}
+    assert "input not established, request 5,943,865 bytes, a bound of 2,097,152 bytes." in row["text"]
+    row = sr.counts(_capture(), sr.SizeRefusal(window=983_616, units="unstated", source="text:alibaba/input-range"))
+    assert row["provider_counts"] == {"bound": 983_616} and "a bound of 983,616 in no stated unit." in row["text"]
 
 
 @pytest.mark.parametrize("error", [

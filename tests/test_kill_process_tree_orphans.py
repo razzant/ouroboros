@@ -7,7 +7,39 @@ SIGKILL the escaped descendants by PID, or timed-out subprocess trees (for
 example a pytest preflight run whose tests spawn children via
 ``subprocess_new_group_kwargs``) leak runaway orphan processes.
 """
+from types import SimpleNamespace
+
 import pytest
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+@pytest.mark.parametrize("pid", [0, -1])
+@pytest.mark.parametrize("operation", ["pid", "tree", "selective-tree", "popen", "retained-popen"])
+def test_nonpositive_stop_targets_do_not_reach_the_os(monkeypatch, windows, pid, operation):
+    import ouroboros.platform_layer as pl
+
+    def forbidden(*args, **kwargs):
+        pytest.fail(f"{operation} reached a process boundary for PID {pid}")
+
+    # Replace only this module's OS access; no other test inherits a patched os module.
+    monkeypatch.setattr(pl, "IS_WINDOWS", windows)
+    monkeypatch.setattr(pl, "os", SimpleNamespace(
+        kill=forbidden, killpg=forbidden, getpgid=forbidden, getpgrp=forbidden, getpid=forbidden,
+    ))
+    monkeypatch.setattr(pl, "_hidden_run", forbidden)
+    monkeypatch.setattr(pl, "_process_children", forbidden)
+    monkeypatch.setattr(pl, "retained_child_group", forbidden)
+    if operation == "pid":
+        pl.force_kill_pid(pid)
+    elif operation == "tree":
+        pl.kill_pid_tree(pid, include_process_group=True)
+    elif operation == "selective-tree":
+        pl.kill_pid_tree(pid, exclude_pids={4242}, include_process_group=True)
+    else:
+        child = SimpleNamespace(pid=pid)
+        if operation == "retained-popen":
+            child._ouroboros_group_held = True
+        pl.kill_process_tree(child)
 
 
 def test_kill_process_tree_sweeps_escaped_descendants(monkeypatch):

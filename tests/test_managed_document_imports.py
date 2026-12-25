@@ -535,6 +535,34 @@ def test_an_unrecorded_interruption_holds_until_a_later_technical_fact_offers_co
     assert work.engine.calls == [("release", "res-k-1", BODY)] and work.owed() == {}, report
 
 
+@pytest.mark.parametrize("case", ["delivered", "late", "owed", "exhausted", "unproven", "keep", "child"])
+def test_registered_answer_only_ends_the_continuation_retention_reason(work, case):
+    from ouroboros.task_store import patch_document
+
+    _owe(work.root, "k-1")
+    _row(work.root, R, "failed")
+    delivered_with_proof = case in {"delivered", "late", "keep", "child"}
+    snapshot_answer = "owed" if case == "late" else case if case in {"owed", "exhausted"} else "delivered"
+    patch_document(work.root, R, lambda row: {**row, "reason_code": "finalization_incomplete",
+                   "terminal_origin": "model_final", "task_attempt": 1,
+                   "finalization_recovery": {"answer": snapshot_answer,
+                                             "delivery_bound": delivered_with_proof, "attempt": 1,
+                                             "delivery_id": f"final:{R}:0000000000000000"}})
+    if case == "keep":
+        assert owner_keep.set_owner_keep(work.root, R, keep=True, source=KEEP)["keep"]
+    active = [{"id": C, "root_task_id": R, "parent_task_id": R}] if case == "child" else []
+    if active:
+        _row(work.root, C, "scheduled", parent=R)
+    report = work.run(pending=active)
+    if case in {"delivered", "late"}:
+        assert report["observed"][0]["outcome"] == "released"
+        assert work.engine.calls == [("release", "res-k-1", BODY)] and work.owed() == {}
+    else:
+        hold = {"keep": "document_owner_keep", "child": "document_tree_live"}.get(case, "document_continuable")
+        assert report["holds"] == {hold: 1} and report["waiting"] == 1, report
+        assert work.engine.calls == [] and list(work.owed()) == ["k-1"]
+
+
 def test_an_import_owed_before_the_first_pass_reaches_its_release_while_older_threads_keep_their_cutover(tmp_path):
     """A fresh installation: the import opens its obligation and its author-finished owner, which also owns a
     reviewer thread, ends before the retirement step ever ran. The import's own custody transaction left a floor,

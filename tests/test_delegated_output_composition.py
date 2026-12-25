@@ -31,8 +31,8 @@ from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture 
 )
 from tests.test_delegated_run_discovery import ROOT, _Engine, _read_whole, _receipts, _stage, _top
 from tests.test_delegated_run_discovery import geo as _geo
-from tests.test_main_authored_context import call
-from tests.test_main_authored_context import main_loop as _main_loop
+from tests._main_loop import call
+from tests._main_loop import main_loop as _main_loop
 
 geo, main_loop = _geo, _main_loop
 TASK = "authored-main"

@@ -77,7 +77,10 @@ def test_neither_init_still_asks_a_caller_for_a_value_it_discards():
     constants it then wrote anyway; ``workers.init`` existed to forward them."""
     from supervisor import queue, workers
 
-    assert list(inspect.signature(queue.init).parameters) == ["drive_root"]
+    params = inspect.signature(queue.init).parameters
+    assert list(params) == ["drive_root", "restore_owed"]
+    assert params["restore_owed"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert params["restore_owed"].default is False
     assert "soft_timeout" not in inspect.signature(workers.init).parameters
     assert "hard_timeout" not in inspect.signature(workers.init).parameters
 

@@ -23,6 +23,9 @@ class BootStep(TypedDict):
     started_at: str
     ended_at: Optional[str]
     error: Optional[str]
+    # A running step's wait (startup:queue_restore, startup:delegate_pre_adopt): {code, step?}, closed cause codes and
+    # the owner's optional move, retried by the start itself and gone when the step ends (CLIENT_CONTRACT §5).
+    wait: NotRequired[Dict[str, str]]
 
 
 class BootJob(TypedDict):

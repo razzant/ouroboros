@@ -8,40 +8,19 @@ static-server/API fixture; never starts the runtime.
 """
 from __future__ import annotations
 
-from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from tests._phone_room_shared import VIEWPORT, facts, history, shot, telegram_sdk
+from tests._phone_room_shared import (
+    VIEWPORT, boot, facts, history, offer_update, shot, tap_center, telegram_page, telegram_sdk,
+)
 from tests.test_design_system_gate_browser import open_nav, rest, seed_page, settle
-from tests.test_shell_interactions_browser import open_project, shell_ui
+from tests.test_shell_interactions_browser import open_drawer, open_project, shell_ui
 from tests.test_subscription_setup_browser import subscription_ui
 
 pytestmark = [pytest.mark.ui_browser]
 __all__ = ['shell_ui', 'subscription_ui']
-WEB = Path(__file__).resolve().parents[1] / 'web'
-
-
-def telegram_page(ui, width, height, sdk, *, stamp=True, script_tag=False):
-    """The SPA as the sidecar serves it (`stamp`: the proxy's host attribute), with the SDK stand-in; `script_tag`
-    puts the async SDK tag a selected interface carries, without the stamp."""
-    page = seed_page(ui, width, height, telegram=False)
-    page.add_init_script(sdk)
-    html = (WEB / 'index.html').read_text(encoding='utf-8')
-    if stamp:
-        html = html.replace('<html', '<html data-ouroboros-host="telegram"', 1)
-    if script_tag:
-        html = html.replace('<head>', '<head><script async src="/telegram-web-app.js"></script>', 1)
-        page.route('**/telegram-web-app.js', lambda route: route.fulfill(content_type='text/javascript', body='/* SDK tag */'))
-    page.route(ui['url'] + '/', lambda route: route.fulfill(content_type='text/html', body=html))
-    page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(['A saved reply in a fullscreen room.'] * 3)))
-    return page
-
-
-def boot(page, ui):
-    page.goto(ui['url'] + '/')
-    page.wait_for_selector('#chat-input', state='attached')
-    settle(page)
 
 
 MODE = "() => document.documentElement.dataset.telegramFullscreen ?? null"
@@ -75,7 +54,7 @@ DRAWER_SHOWS_FROM = r"""() => {
 
 def test_fullscreen_is_asked_once_acknowledged_only_by_telegram_and_an_exit_is_never_undone(shell_ui):
     sdk = telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34, 'left': 20, 'right': 12}, content={'top': 46})
-    page = telegram_page(shell_ui, 390, 844, sdk)
+    page = telegram_page(seed_page, shell_ui, 390, 844, sdk)
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
     calls = page.evaluate(CALLS)
@@ -146,7 +125,7 @@ def test_a_closing_drawer_keeps_its_whole_face_and_rests_unseen_beside_an_inset_
     scrim app.js puts away then), so the drawer going away keeps its ×, icons and version line, with or without an
     inset."""
     sdk = telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34, 'left': side}, content={'top': 46})
-    page = telegram_page(shell_ui, 390, 844, sdk)
+    page = telegram_page(seed_page, shell_ui, 390, 844, sdk)
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
     page.locator('[data-mobile-nav-toggle]:visible').first.click()
@@ -170,7 +149,7 @@ def test_a_closing_drawer_keeps_its_whole_face_and_rests_unseen_beside_an_inset_
 def test_a_fullscreen_telegram_cannot_give_keeps_the_expanded_shell_and_asks_once_at_most(shell_ui, case):
     sdk = telegram_sdk(fullscreen='absent' if case == 'no-method' else 'refuse' if case == 'refused' else 'grant',
                        version='7.10' if case == 'old-sdk' else '9.1')
-    page = telegram_page(shell_ui, 390, 844, sdk)
+    page = telegram_page(seed_page, shell_ui, 390, 844, sdk)
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'expanded'")
     page.wait_for_timeout(400)
@@ -232,12 +211,15 @@ def test_overlays_at_the_top_clear_telegrams_fullscreen_band_and_stay_put_in_a_b
     them would close the Mini App. The shell's own token (ui.css --inset-top) is env() outside Telegram, so an
     ordinary browser keeps every position it had."""
     if host == 'telegram':
-        page = telegram_page(shell_ui, 390, 844, telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34},
+        page = telegram_page(seed_page, shell_ui, 390, 844, telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34},
                                                               content={'top': 46}))
     else:
         page = seed_page(shell_ui, 390, 844, telegram=False)
+        # The same complete history as in telegram_page: no unidentified coverage warning at the corner.
+        page.route('**/api/chat/history**', lambda route: route.fulfill(json=history(['A saved reply in a fullscreen room.'] * 3)))
     page.add_init_script(VIEWPORT)
     boot(page, shell_ui)
+    page.get_by_text('Beginning of saved history', exact=True).wait_for(state='attached')
     if host == 'telegram':
         page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
     band, bottom = (93, 34) if host == 'telegram' else (0, 0)
@@ -260,8 +242,418 @@ def test_overlays_at_the_top_clear_telegrams_fullscreen_band_and_stay_put_in_a_b
     # The heads clear the band by the padding they always had; the bottoms clear the home indicator.
     assert reader['close'] == reader['title'] == band + 8 and reader['bodyBottomPad'] == 24 + bottom, measured
     assert image['close'] == band + 8 and image['bodyTopPad'] == band + 12 and image['bodyBottomPad'] == 16 + bottom, measured
-    assert measured['toast'] == 76 + band and measured['toast'] >= measured['headerBottom'] + 8, measured
+    if host == 'telegram':
+        assert 7 <= measured['toast'] - measured['headerBottom'] <= 9, measured
+    else:
+        assert measured['toast'] == 76 and measured['toast'] >= measured['headerBottom'] + 8, measured
     assert measured['dialog']['top'] >= band + 33 and measured['dialog']['bottom'] <= 420, measured
+    page.close()
+
+
+def test_a_telegram_room_notice_follows_the_shared_row_when_the_room_changes(shell_ui):
+    """A mounted notice follows the shared Main/Project row, not the reserve kept for a section or the open drawer."""
+    page = telegram_page(seed_page, shell_ui, 390, 844, telegram_sdk(fullscreen='grant', insets={'top': 47, 'bottom': 34},
+                                                          content={'top': 46}))
+    boot(page, shell_ui)
+    page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
+    page.evaluate(TOAST)
+    notice = page.locator('#toast-stack .toast').filter(has_text='A notice over the room')
+    stack = page.locator('#toast-stack')
+    main_bar = page.locator('#page-chat.active .chat-page-header')
+    project_bar = page.locator('.project-panel.open .project-panel-bar')
+
+    def stack_top():
+        return stack.evaluate('(el) => el.getBoundingClientRect().top')
+
+    def clears_bar(bar):
+        rest(page)
+        box = bar.bounding_box()
+        toast_box = notice.bounding_box()
+        assert box and toast_box
+        assert 7 <= toast_box['y'] - (box['y'] + box['height']) <= 9, (box, toast_box)
+
+    clears_bar(main_bar)
+    page.keyboard.press('ControlOrMeta+f')
+    search = page.locator('#page-chat .chat-find:not([hidden])')
+    search.wait_for()
+    page.wait_for_function("""() => document.getElementById('toast-stack').getBoundingClientRect().top >=
+        document.querySelector('#page-chat .chat-find:not([hidden])')?.getBoundingClientRect().bottom + 7""")
+    assert notice.is_visible()
+    page.keyboard.press('Escape')
+    search.wait_for(state='hidden')
+    clears_bar(main_bar)
+
+    open_drawer(page)
+    rest(page)
+    assert stack_top() == pytest.approx(47 + 46 + 76, abs=1)
+    page.evaluate('Telegram.WebApp.BackButton.callback()')
+    clears_bar(main_bar)
+
+    open_nav(page, 'dashboard')
+    page.locator('#page-dashboard [data-dashboard-tab="logs"]').click()
+    rest(page)
+    assert stack_top() == pytest.approx(47 + 46 + 76, abs=1)
+    assert page.evaluate(ROW_FIT, 'dashboard')['pressable']
+
+    open_project(page)  # a Project door can also open from a section
+    clears_bar(project_bar)
+    page.evaluate('window.__tg.insets({top: 29}, {top: 58})')
+    settle(page)
+    clears_bar(project_bar)
+    assert stack_top() == pytest.approx(29 + 58 + 8, abs=1)
+    page.evaluate('window.__tg.insets({top: 47}, {top: 0})')
+    settle(page)
+    # No reported host row: keep the full 44px touch band below the status bar.
+    assert stack_top() == pytest.approx(47 + 44 + 8, abs=1)
+
+    page.evaluate('window.__tg.insets({}, {top: 46})')
+    page.evaluate('Telegram.WebApp.BackButton.callback()')
+    page.locator('#page-dashboard.active').wait_for()
+    rest(page)
+    assert stack_top() == pytest.approx(47 + 46 + 76, abs=1)
+    # A persistent notice can cover the middle of Main's row in the drawer. Click its visible picture instead.
+    open_drawer(page)
+    rest(page)
+    assert notice.is_visible()
+    shot(page, f'telegram-notice-in-drawer-{shell_ui["engine"]}')
+    page.locator('#primary-sidebar .nav-row-main .nav-ouro-ava').click()
+    page.locator('#page-chat.active').wait_for()
+    clears_bar(main_bar)
+    notice.locator('.toast-dismiss').click()
+    notice.wait_for(state='detached')
+    page.close()
+
+
+def test_a_notice_leaves_an_open_search_its_presses_when_telegrams_edges_arrive_late(shell_ui):
+    """Telegram can report its edges after the page opened, with no resize: the status bar with its own row, or the
+    status bar alone, which grows only the padding of the room's bar. A standing notice keeps off the search opened
+    before them, whose field and × take a real press, and stands under the bar's new end once the search closes."""
+    page = telegram_page(seed_page, shell_ui, 390, 844, telegram_sdk(fullscreen='grant', insets={'bottom': 34}, content={'top': 46}))
+    boot(page, shell_ui)
+    page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
+    page.evaluate(TOAST)
+    notice = page.locator('#toast-stack .toast').filter(has_text='A notice over the room')
+    search = page.locator('#page-chat .chat-find:not([hidden])')
+    report = '([top, row]) => window.__tg.insets({top}, {top: row})'
+    for safe, row in ((47, 58), (47, 46)):
+        page.evaluate(report, [0, 46])
+        settle(page)
+        page.keyboard.press('ControlOrMeta+f')
+        search.wait_for()
+        rest(page)
+        page.evaluate(report, [safe, row])
+        settle(page)  # the search follows the bar a frame after it grows
+        rest(page)
+        shot(page, f'telegram-late-insets-search-{safe}-{row}-{shell_ui["engine"]}')
+        box, toast_box = search.bounding_box(), notice.bounding_box()
+        assert box['y'] == pytest.approx(safe + row + 4, abs=1), (safe, row, box)
+        assert 7 <= toast_box['y'] - box['y'] - box['height'] <= 9, ('NOTICE_SEARCH_GAP', safe, row, box, toast_box)
+        search.locator('input').click()
+        search.locator('.chat-find-close').click()
+        search.wait_for(state='hidden')
+        rest(page)
+        shot(page, f'telegram-late-insets-closed-{safe}-{row}-{shell_ui["engine"]}')
+        assert notice.bounding_box()['y'] == pytest.approx(safe + row + 8, abs=1), (safe, row)
+    page.close()
+
+
+def test_late_insets_with_a_message_menu_leave_search_close_pressable(shell_ui):
+    """A menu may cover the middle of Search as the host's row grows. Close the menu, then close Search with Update still up."""
+    page = telegram_page(seed_page, shell_ui, 390, 844, telegram_sdk(content={'top': 46}, insets={'bottom': 34}))
+    page.emulate_media(reduced_motion='reduce')  # no exit animation to incidentally re-place the notice
+    notice = offer_update(page)
+    transcript = history([f'A saved message about the shared room, number {n}.' for n in range(24)])
+    for n, row in enumerate(transcript['messages']):
+        row['row_address'] = f'row:1@{row["ts"]}#{n:012x}'
+    page.route('**/api/chat/history**', lambda route: route.fulfill(json=transcript))
+    boot(page, shell_ui)
+    page.wait_for_function("document.documentElement.dataset.telegramFullscreen === 'active'")
+    notice.wait_for()
+    page.keyboard.press('ControlOrMeta+f')
+    search = page.locator('#page-chat .chat-find:not([hidden])')
+    search.wait_for()
+    settle(page)
+    # Open the menu on a real saved bubble in the strip to the left of the notice.
+    bubble = page.locator('#chat-messages .chat-bubble').nth(8)
+    bubble.evaluate("""el => {
+        const r = el.getBoundingClientRect();
+        el.closest('#chat-messages').scrollTop += r.top + r.height / 2 - 115;
+    }""")
+    settle(page)
+    assert bubble.evaluate("el => el.contains(document.elementFromPoint(75, 115))")
+    page.mouse.click(75, 115, button='right')
+    menu = page.get_by_role('menu', name='Message actions')
+    menu.wait_for()
+    page.evaluate('window.__tg.insets({top: 47}, {top: 58})')
+    settle(page)
+    name = f'telegram-search-message-menu-{shell_ui["engine"]}'
+    shot(page, name)
+    s, m = search.bounding_box(), menu.bounding_box()
+    close = search.locator('.chat-find-close')
+    c = close.bounding_box()
+    assert s and m and c, (s, m, c)
+    assert s['y'] == pytest.approx(47 + 58 + 4, abs=1), s
+    assert m['x'] < s['x'] + s['width'] / 2 < m['x'] + m['width'] < c['x'], (s, m, c)
+    assert m['y'] < s['y'] + s['height'] / 2 < m['y'] + m['height'], (s, m)
+    # A repaint on Escape could hide a bad placement while the menu is still up.
+    assert notice.bounding_box()['y'] >= s['y'] + s['height'], s
+    page.keyboard.press('Escape')
+    menu.wait_for(state='detached')
+    shot(page, f'{name}-dismissed')
+    assert search.is_visible() and notice.is_visible()
+    tap_center(page, close)
+    search.wait_for(state='hidden')
+    rest(page)
+    assert notice.is_visible() and notice.bounding_box()['y'] == pytest.approx(47 + 58 + 8, abs=1)
+    page.close()
+
+
+def test_a_notice_leaves_retry_pressable_at_the_older_history_edge(shell_ui):
+    page = telegram_page(seed_page, shell_ui, 378, 672, telegram_sdk(content={'top': 46}))
+    page.add_init_script("localStorage.setItem('ouroboros.theme', 'dark')")
+    notice = offer_update(page)
+    recent = history([f'Saved message number {n} in this room.' for n in range(20)], start=8)
+    recent.update(has_more=True, next_cursor='before:older')
+    older = history(['This older message arrived on Retry.'])
+    older['page_cursor'] = 'before:older'
+    attempts = []
+
+    def read_history(route):
+        cursor = parse_qs(urlparse(route.request.url).query).get('cursor')
+        if cursor != ['before:older']:
+            return route.fulfill(json=recent)
+        attempts.append(cursor[0])
+        if len(attempts) == 1:
+            return route.fulfill(status=503, json={'error': 'History read failed'})
+        return route.fulfill(json=older)
+
+    page.route('**/api/chat/history**', read_history)
+    boot(page, shell_ui)
+    page.wait_for_function("document.documentElement.dataset.telegramFullscreen === 'active'")
+    notice.wait_for()
+    feed = page.locator('#chat-messages')
+    feed.locator('.chat-bubble').first.wait_for()
+    feed.get_by_role('button', name='Load more history').wait_for(state='attached')
+    feed.evaluate('el => { el.scrollTop = 0; }')
+    settle(page)
+    # An older gesture can ask for the first page, but only the visible Retry can recover this failure.
+    page.mouse.move(60, 280)
+    page.mouse.wheel(0, -200)
+    retry = feed.get_by_role('button', name='Retry loading messages')
+    retry.wait_for()
+    note = feed.locator('.chat-load-older > .chat-load-older-note')
+    assert note.inner_text() == 'Some saved history could not be loaded.'
+    name = f'telegram-notice-history-retry-{shell_ui["engine"]}'
+
+    def edge_layout():
+        return notice.evaluate("""toast => {
+            const feed = document.getElementById('chat-messages');
+            const bar = document.querySelector('#page-chat .chat-page-header');
+            const edge = feed.querySelector('.chat-load-older');
+            const note = edge.querySelector('.chat-load-older-note'), r = note.getBoundingClientRect();
+            return {scroll: feed.scrollTop, top: toast.getBoundingClientRect().top,
+                bar: bar.getBoundingClientRect().bottom, feed: feed.getBoundingClientRect().top,
+                button: edge.querySelector('.chat-load-older-btn').getBoundingClientRect().toJSON(), note: r.toJSON(),
+                noteReached: note.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))};
+        }""")
+
+    def assert_edge_readable(layout):
+        assert layout['scroll'] == pytest.approx(0, abs=1), layout
+        assert layout['note']['height'] > 0 and layout['noteReached'], ('NOTICE_RETRY_NOTE', layout)
+        assert layout['top'] >= max(layout['button']['bottom'], layout['note']['bottom']), ('NOTICE_RETRY_CLEAR', layout)
+
+    rest(page)
+    # The new explanation may have grown the edge while the feed kept the first saved message in place.
+    feed.evaluate('el => { el.scrollTop = 0; }')
+    rest(page)
+    shot(page, name)
+    assert_edge_readable(edge_layout())
+
+    # Late Telegram insets move the natural corner. Scroll only far enough to take the edge under that corner,
+    # while the Retry is still geometrically inside the feed, so waiting for its full exit would keep the notice low.
+    page.evaluate('window.__tg.insets({top: 47}, {top: 46})')
+    page.wait_for_function("Math.abs(document.querySelector('#page-chat .chat-page-header').getBoundingClientRect().bottom - 93) <= 1")
+    rest(page)
+    feed.evaluate('el => { el.scrollTop = 90; }')
+    rest(page)
+    away = edge_layout()
+    shot(page, f'{name}-under-bar')
+    assert away['scroll'] == pytest.approx(90, abs=1), away
+    natural = away['bar'] + 8
+    assert away['feed'] < away['button']['bottom'] <= natural and away['note']['bottom'] <= natural, away
+    assert notice.is_visible() and away['top'] == pytest.approx(natural, abs=1), ('NOTICE_RETRY_UNDER_BAR', away)
+
+    feed.evaluate('el => { el.scrollTop = 0; }')
+    page.wait_for_function("document.getElementById('chat-messages').scrollTop <= 1")
+    rest(page)
+    shot(page, f'{name}-returned')
+    assert_edge_readable(edge_layout())
+    assert attempts == ['before:older'] and notice.is_visible()
+    tap_center(page, retry)
+    feed.get_by_text('This older message arrived on Retry.').wait_for(state='attached')
+    retry.wait_for(state='hidden')
+    assert attempts == ['before:older', 'before:older'] and notice.is_visible()
+    rest(page)
+    shot(page, f'{name}-recovered')
+    page.close()
+
+
+def test_update_clears_the_history_explanation_after_a_held_swipe(shell_ui):
+    page = telegram_page(seed_page, shell_ui, 378, 672, telegram_sdk(content={'top': 46}))
+    page.emulate_media(reduced_motion='reduce')
+    notice = offer_update(page)
+    recent = history([f'Saved message {n} for a held swipe.' for n in range(20)], start=8)
+    addresses = [f'row:1@{row["ts"].replace("Z", "+00:00")}#{n:012x}' for n, row in enumerate(recent['messages'], 1)]
+    for row, address in zip(recent['messages'], addresses):
+        row['row_address'] = address
+    recent.update(has_more=True, next_cursor='before:held')
+    reads = []
+
+    def read_history(route):
+        query = parse_qs(urlparse(route.request.url).query)
+        if 'around' in query:
+            reads.append(('around', query['around'][0]))
+            return route.fulfill(status=503, json={'error': 'History source unavailable',
+                                                   'reason_code': 'history_source_unavailable'})
+        if 'cursor' in query:
+            reads.append(('cursor', query['cursor'][0]))
+            return route.fulfill(status=409, json={'error': 'history_view_changed', 'reason_code': 'history_view_changed'})
+        return route.fulfill(json=recent)
+
+    page.route('**/api/chat/history**', read_history)
+    boot(page, shell_ui)
+    page.wait_for_function("document.documentElement.dataset.telegramFullscreen === 'active'")
+    notice.wait_for()
+    feed = page.locator('#chat-messages')
+    feed.locator('.chat-bubble').first.wait_for()
+    feed.get_by_role('button', name='Load more history').wait_for(state='attached')
+    feed.evaluate('el => { el.scrollTop = 5; }')
+    rest(page)
+    assert not reads and feed.evaluate('el => el.scrollTop') == pytest.approx(5, abs=1)
+    # Playwright touch input only exposes tap on both engines. Supply the gesture events and the resulting real
+    # feed position separately; the application still performs the request, paint and deferred scroll write.
+    feed.evaluate("""el => {
+        const rect = el.getBoundingClientRect();
+        for (const [type, dy] of [['touchstart', 0], ['touchmove', 30]]) {
+            const event = new Event(type, { bubbles: true });
+            Object.defineProperty(event, 'touches', { value: [{ clientX: rect.left + 60, clientY: rect.top + 220 + dy }] });
+            el.dispatchEvent(event);
+        }
+    }""")
+    retry = feed.get_by_role('button', name='Retry loading messages')
+    note = feed.locator('.chat-load-older > .chat-load-older-note')
+    retry.wait_for()
+    assert note.inner_text() == 'Some saved history could not be loaded.'
+    assert reads == [('cursor', 'before:held'), ('around', addresses[0])], reads
+    held = feed.evaluate("el => [el.scrollTop, parseFloat(el.style.getPropertyValue('--feed-owed')) || 0]")
+    name = f'telegram-update-held-history-{shell_ui["engine"]}'
+    shot(page, f'{name}-held')
+    assert abs(held[0] - 5) <= 1 and held[1] < -5, ('NOTICE_RETRY_DEFERRED', held, reads)
+
+    def edge_layout():
+        return notice.evaluate("""toast => {
+            const feed = document.getElementById('chat-messages');
+            const note = feed.querySelector('.chat-load-older-note'), r = note.getBoundingClientRect();
+            return { scroll: feed.scrollTop, note: r.toJSON(), toastTop: toast.getBoundingClientRect().top,
+                button: feed.querySelector('.chat-load-older-btn').getBoundingClientRect().toJSON(),
+                reached: note.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) };
+        }""")
+
+    feed.evaluate("el => el.dispatchEvent(new Event('touchend', { bubbles: true }))")
+    page.wait_for_function("""held => { const el = document.getElementById('chat-messages');
+        return !el.style.getPropertyValue('--feed-owed') && el.scrollTop > held; }""", arg=held[0])
+    paid = edge_layout()
+    assert paid['scroll'] == pytest.approx(held[0] - held[1], abs=1), ('NOTICE_RETRY_PAID', held, paid)
+    # pay trades the drawn offset for real scroll. The notice must already reserve the projected end at scrollTop=0,
+    # even though the explanation's current box has moved out of that place.
+    projected_note_end = paid['note']['bottom'] + paid['scroll']
+    assert paid['note']['height'] > 0 and paid['toastTop'] >= projected_note_end - 0.5, (
+        'NOTICE_RETRY_AFTER_PAID_SCROLL', 'before return', held, paid, projected_note_end)
+    # No Home command or unrelated repaint between the scroll and this measurement.
+    feed.evaluate("""async el => { for (let steps = 0; steps < 20 && el.scrollTop > 0; steps++) {
+        el.scrollBy(0, -Math.min(5, el.scrollTop)); await new Promise(requestAnimationFrame);
+    } }""")
+    rest(page)
+    layout = edge_layout()
+    shot(page, f'{name}-returned')
+    assert layout['scroll'] == 0 and layout['note']['height'] > 0, layout
+    assert layout['reached'] and layout['toastTop'] >= max(layout['button']['bottom'], layout['note']['bottom']) - 0.5, (
+        'NOTICE_RETRY_AFTER_PAID_SCROLL', 'returned', layout, held, paid)
+    assert notice.is_visible() and len(reads) == 2, reads
+    with page.expect_response(lambda response: 'around=' in response.url):
+        tap_center(page, retry)
+    assert reads == [('cursor', 'before:held'), ('around', addresses[0]), ('around', addresses[0])], reads
+    assert notice.is_visible()
+    page.close()
+
+
+@pytest.mark.parametrize('tall', [False, True], ids=['update', 'tall-notice'])
+def test_a_notice_leaves_a_silent_computers_check_its_press_in_a_telegram_project(shell_ui, tall):
+    """A computer that stops answering is said in flow right under the Project's bar, where the update notice already
+    stands. The notice keeps off that line, its Check takes a real press, and once the computer answers the notice is
+    back at its small gap under the bar. A longer result still scrolls and dismisses in the shorter Project."""
+    width, height = (320, 568) if tall else (390, 844)
+    page = telegram_page(seed_page, shell_ui, width, height, telegram_sdk(insets={'top': 47, 'bottom': 34}, content={'top': 46}))
+    session = {'run_id': 'run-1', 'invocation_id': 'inv-1', 'computer': 'vps', 'policy': 'stop', 'confirmed': False,
+               'unreachable_since': 1_793_000_000, 'files_waiting': []}
+
+    def connections(route):
+        if route.request.method == 'POST':  # the pressed Check finds the computer again
+            session['unreachable_since'] = None
+            return route.fulfill(json={'name': 'vps', 'ok': True})
+        return route.fulfill(json={'stop_ledger_read': True, 'this_computer': 'This Mac', 'connections': [],
+                                   'panic': [], 'places': [], 'sessions': [session]})
+
+    page.route('**/api/engine-connections**', connections)
+    notice = (page.locator('#toast-stack .toast').filter(has_text='確認') if tall else offer_update(page))
+    boot(page, shell_ui)
+    page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
+    if not tall:
+        notice.wait_for()
+    open_project(page)
+    page.locator('.project-panel.open .chat-bubble').first.wait_for()  # its history is in: the next row is live
+    page.evaluate("row => window.__ouroWs.emit('chat', row)", {
+        'type': 'chat', 'chat_id': 100, 'task_id': 'root-1', 'role': 'assistant', 'is_progress': True, 'narration': False,
+        'content': 'Read 2 files.', 'ts': '2026-11-03T17:05:00+00:00',
+        'delegated_activity': {'run_id': 'run-1', 'after_seq': 0, 'through_seq': 2, 'parts': [], 'gaps': [],
+                               'source': {'kind': 'run_events', 'read_through': 2},
+                               'technical': {'count': 2, 'labels': [['Read', 2]], 'seqs': [[1, 2]]}}})
+    outage = page.locator('.project-panel.open .remote-outage')
+    outage.wait_for()
+    if tall:
+        # A long plain result uses the real toast host, without a shorter Update taking its first slot.
+        page.evaluate("""async text => {
+            const {showToast} = await import('/static/modules/toast.js');
+            showToast(text, 'info', {ttl: 0, translate: false});
+        }""", '確認' * 150)
+    rest(page)
+    name = f'telegram-project-outage-{shell_ui["engine"]}' + ('-tall' if tall else '')
+    shot(page, name)
+    assert notice.is_visible(), 'the notice has room for its first line and dismissal'
+    box, toast_box = outage.bounding_box(), notice.bounding_box()
+    assert toast_box['y'] >= box['y'] + box['height'], ('NOTICE_OUTAGE_GAP', box, toast_box)
+    check = outage.get_by_role('button', name='Check')
+    if tall:
+        check.click(trial=True)
+        stack = page.get_by_role('region', name='Scrollable notices')
+        words = notice.locator('.toast-words').bounding_box()
+        page.mouse.move(words['x'] + words['width'] / 2, words['y'] + 16)
+        page.mouse.wheel(0, 1000)
+        page.wait_for_function("""() => { const s = document.getElementById('toast-stack');
+            return s.scrollTop > 0 && s.scrollTop >= s.scrollHeight - s.clientHeight - 1; }""")
+        settle(page)
+        shot(page, f'{name}-scrolled')
+        check.click(trial=True)
+        tap_center(page, notice.locator('.toast-dismiss'))
+        notice.wait_for(state='detached')
+        assert outage.is_visible() and not stack.is_visible()
+    with page.expect_request(lambda request: request.method == 'POST' and request.url.endswith('/vps/check')):
+        check.click()
+    outage.wait_for(state='detached')
+    rest(page)
+    shot(page, f'telegram-project-recovered-{shell_ui["engine"]}' + ('-tall' if tall else ''))
+    if not tall:
+        assert notice.bounding_box()['y'] == pytest.approx(47 + 46 + 8, abs=1)
     page.close()
 
 
@@ -273,7 +665,7 @@ def test_a_docked_telegram_reader_and_dialog_stand_below_the_top_band(shell_ui):
     """A tablet (or a landscape phone) docks: the reader is a centred panel, not a full sheet. In fullscreen it stands
     below Telegram's band (safe 24 + content 46 here) with the panel's own margin, and a dialog and the notices keep
     clear of the band too; nothing else moves (ui.css --inset-top is env() outside Telegram)."""
-    page = telegram_page(shell_ui, 1024, 768, telegram_sdk(fullscreen='grant', insets={'top': 24, 'bottom': 20},
+    page = telegram_page(seed_page, shell_ui, 1024, 768, telegram_sdk(fullscreen='grant', insets={'top': 24, 'bottom': 20},
                                                            content={'top': 46}))
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
@@ -299,7 +691,7 @@ def test_a_late_sdk_binds_only_on_telegram_launch_data(shell_ui, case):
     """The sidecar's stamp waits for a late SDK; a selected interface's own SDK tag waits too, but binds only when
     Telegram's launch data arrives, never because the script exists (an ordinary browser loads it as well)."""
     sdk = telegram_sdk(fullscreen='grant', late_ms=1500, init_data='' if case == 'unstamped-browser' else 'phone-fixture')
-    page = telegram_page(shell_ui, 390, 844, sdk, stamp=case == 'stamped-late', script_tag=case != 'stamped-late')
+    page = telegram_page(seed_page, shell_ui, 390, 844, sdk, stamp=case == 'stamped-late', script_tag=case != 'stamped-late')
     boot(page, shell_ui)
     page.wait_for_function('() => window.__tg.installedAt != null', timeout=5000)
     if case == 'unstamped-browser':
@@ -318,7 +710,7 @@ def test_a_late_sdk_binds_only_on_telegram_launch_data(shell_ui, case):
 def test_a_docked_telegram_shell_keeps_its_sides_and_puts_the_top_inside_its_bars(shell_ui, width, height):
     insets = {'left': 47, 'right': 47, 'bottom': 21} if width == 844 else {'top': 24, 'bottom': 20}
     content = {} if width == 844 else {'top': 46}
-    page = telegram_page(shell_ui, width, height, telegram_sdk(fullscreen='grant', insets=insets, content=content))
+    page = telegram_page(seed_page, shell_ui, width, height, telegram_sdk(fullscreen='grant', insets=insets, content=content))
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
     assert page.locator('html').get_attribute('data-layout') == 'docked'
@@ -349,7 +741,7 @@ def test_page_notices_keep_their_margin_inside_telegrams_side_insets(shell_ui, w
     """Astra R2: the page's notices kept 18 px from the screen's right edge, inside a fullscreen Telegram's side inset
     (a landscape notch). They keep it from the inset, and a notice as wide as it may be keeps its left edge out of the
     other inset too (the narrow window: a right-only shift would push it 35 px into the left one)."""
-    page = telegram_page(shell_ui, width, 390, telegram_sdk(fullscreen='grant',
+    page = telegram_page(seed_page, shell_ui, width, 390, telegram_sdk(fullscreen='grant',
                                                             insets={'left': side, 'right': side, 'bottom': 21}))
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
@@ -367,7 +759,7 @@ def test_page_notices_keep_each_sides_own_inset_in_either_direction(shell_ui, di
     """A rotated phone has one side's inset and none on the other. The stack stands at the room's top corner (the right
     in a left-to-right interface, the left in a right-to-left one) and keeps 18 px from that side's own inset; the far
     edge stays out of the other side's inset."""
-    page = telegram_page(shell_ui, 844, 390, telegram_sdk(fullscreen='grant', insets={**insets, 'bottom': 21}))
+    page = telegram_page(seed_page, shell_ui, 844, 390, telegram_sdk(fullscreen='grant', insets={**insets, 'bottom': 21}))
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
     page.evaluate("dir => { document.documentElement.dir = dir; }", direction)
@@ -394,7 +786,7 @@ def test_a_telegram_sections_tabs_stay_pressable_beside_every_action_that_left_t
     whose band ends with Update and Refresh, on the line under the name below Telegram's row. A press at the centre of
     each row, then of each action, reaches that control inside the screen, at either root size."""
     sdk = telegram_sdk(fullscreen='grant', insets={'top': 13}, content={'top': 46})
-    page = telegram_page(shell_ui, 320, 700, sdk)
+    page = telegram_page(seed_page, shell_ui, 320, 700, sdk)
     page.route('**/api/extensions', lambda route: route.fulfill(json={'skills': [
         {'name': f'update-{i}', 'description': 'Test update', 'enabled': True, 'loaded': True,
          'review_status': 'pass', 'review_gate': 'pass', 'install': {'basis': 'trusted', 'source': {'id': 'official'},
@@ -450,7 +842,7 @@ def test_a_telegram_tablet_band_shows_one_title_and_telegrams_back_alone(shell_u
     """Places that say their own name on a desk (owner 27.11.2026: Circles, Widgets, Dashboard over its list) and a page
     reached by a jump, whose return names Settings on a desk: in Telegram's fullscreen on a tablet (the docked layout)
     the host's one title slot holds one title, and Telegram's Back is the only Back."""
-    page = telegram_page(shell_ui, 1024, 768, telegram_sdk(fullscreen='grant', insets={'top': 24, 'bottom': 20},
+    page = telegram_page(seed_page, shell_ui, 1024, 768, telegram_sdk(fullscreen='grant', insets={'top': 24, 'bottom': 20},
                                                            content={'top': 46}))
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
@@ -521,7 +913,7 @@ def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_take
     any page's action (review A1). The row is fitted to its action as drawn: the name's ink ends a gap before the action,
     or, where the row cannot hold the name beside it, the action takes the line under the name. Logs' Clear shares the
     row. English and translated, at 390, 416 and 430 px: a press at the action's centre reaches it."""
-    page = telegram_page(shell_ui, width, 844, telegram_sdk(fullscreen='grant', insets={'top': 47}, content={'top': 46}))
+    page = telegram_page(seed_page, shell_ui, width, 844, telegram_sdk(fullscreen='grant', insets={'top': 47}, content={'top': 46}))
     boot(page, shell_ui)
     page.wait_for_function("() => document.documentElement.dataset.telegramFullscreen === 'active'")
     seen = {}
@@ -535,6 +927,14 @@ def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_take
             settle(page)  # the row is fitted on the frame after its action is drawn
             seen[f'{tab}-{language}'] = fit = page.evaluate(ROW_FIT, 'dashboard')
             shot(page, f'telegram-row-{tab}-{language}-{width}-{shell_ui["engine"]}', clip={'x': 0, 'y': 0, 'width': width, 'height': 200})
+        # Costs is one page that Settings' row opens under Settings too (live_pages.js): its Refresh stands in that
+        # band, and Telegram's row is fitted to it there as under the Dashboard.
+        page.evaluate("() => window.__ouroSettings.open('costs', { map: true })")
+        page.locator('#page-settings [data-settings-page="costs"] > .dashboard-body').wait_for(state='visible')
+        rest(page)
+        settle(page)
+        seen[f'settings-costs-{language}'] = page.evaluate(ROW_FIT, 'settings')
+        shot(page, f'telegram-row-settings-costs-{language}-{width}-{shell_ui["engine"]}', clip={'x': 0, 'y': 0, 'width': width, 'height': 200})
     facts(f'telegram-row-fit-{width}-{shell_ui["engine"]}', seen)
     for key, fit in seen.items():
         assert fit.get('ink') is not None, (key, fit)
@@ -547,6 +947,10 @@ def test_a_telegram_rows_name_ends_before_its_action_as_drawn_or_the_action_take
     # Both placements happen: an inverted or over-tight fit (the action always under the name, or always in the row)
     # passes every check above (review delta of 02.12.2026).
     beside = {key: fit['actionBox'][1] < fit['nameBox'][3] - 0.5 for key, fit in seen.items()}
+    for language in ('en', 'de'):
+        under, here = seen[f'settings-costs-{language}'], seen[f'costs-{language}']
+        assert (under['name'], under['label'], beside[f'settings-costs-{language}']) == (here['name'], here['label'], beside[f'costs-{language}']), \
+            ('the same name, action and placement under either list', under, here)
     if width == 430:
         assert beside['costs-en'], ('English Refresh fits beside "Costs" in the row', seen['costs-en'])
     if width == 416:

@@ -3,13 +3,14 @@
 ``AdvisoryReviewState`` is the whole mutable state of one drive's review history:
 commit attempts and the stale markers, their lifecycle transitions, freshness and
 expiry rules, and the projections the review surfaces read; the retired advisory
-lane's rows and what the retired obligation layer stored ride along only as a
-verbatim archive, never read as freshness, guidance or open work. It owns no
-persistence — loading, saving, locking and repo identity stay with ``review_state``. Extracted from
+lane's rows and what the retired obligation layer stored ride along verbatim, never
+read as freshness, guidance or debt. Only ``earlier_open_obligations`` projects
+open work from these rows by replaying recorded landings under the legacy checkout rules.
+It owns no persistence — loading, saving, locking and repo identity stay with ``review_state``. Extracted from
 ouroboros/review_state.py (v7 D06 split, re-cut on the v7next tip);
-review_state.py re-exports the class at its historical binding. The class-level
-defaults and the f-string reads the call-time handle cannot carry stay
-import-bound to their ``review_state_records`` owner.
+review_state.py re-exports the class at its historical binding. The class-level and
+parameter defaults the call-time handle cannot carry, and the legacy checkout key,
+stay import-bound to their ``review_state_records`` owner.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ouroboros.review_state_records import (
+    _LEGACY_CURRENT_REPO_KEY,
+    _PREPAID_UNSENT,
     _REVIEW_ATTEMPT_GRACE_SEC,
     _REVIEW_ATTEMPT_TTL_SEC,
     _STATE_SCHEMA_VERSION,
@@ -40,9 +43,30 @@ def _rs():
     return review_state
 
 
+def attempt_sent_nothing(item: Any) -> bool:
+    """Whether this attempt provably sent no reviewer: unpaid, keyed (only a body whose fail-closed paid stamp
+    precedes every send writes a retry key), its stored roster whole (never a compacted row) and empty or holding
+    exactly the one seat the freeze invents for an empty roster (``review_custody.empty_roster_placeholder``).
+    Damage, any other seat, or anything added to that seat or beside an empty scope roster is not emptiness."""
+    from ouroboros.review_custody import empty_roster_placeholder
+
+    triad, scope = getattr(item, "triad_raw_results", None), getattr(item, "scope_raw_result", None)
+    if getattr(item, "paid", True) or getattr(item, "raw_stripped", False) or not str(
+            getattr(item, "review_retry_key", "") or ""):
+        return False
+    return scope in ({}, {"raw_results": []}) and triad in ([], [empty_roster_placeholder()])
+
+
+def attempt_expiry_epoch(item: CommitAttemptRecord, *, ttl_sec: int = _REVIEW_ATTEMPT_TTL_SEC,
+                         grace_sec: int = _REVIEW_ATTEMPT_GRACE_SEC) -> Optional[float]:
+    """The existing expiry clock; this says when, not whether the row can expire."""
+    started = _rs()._parse_iso_ts(item.started_ts or item.ts)
+    return None if started is None else started + ttl_sec + grace_sec
+
+
 def _row_key(row: Dict[str, Any]) -> str:
     """A stored row's checkout key; an empty or missing one is the legacy key, as the retired layer read it."""
-    return str(row.get("repo_key") or "") or _rs()._LEGACY_CURRENT_REPO_KEY
+    return str(row.get("repo_key") or "") or _LEGACY_CURRENT_REPO_KEY
 
 
 def _written_before(row: Dict[str, Any], landed: Any) -> bool:
@@ -85,8 +109,9 @@ class AdvisoryReviewState:
     earlier_stale_markers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # What the retired obligation layer stored (``open_obligations``, ``commit_readiness_debts`` with the advisory
     # lane's debts among them, and their ``next_*_seq`` counters), under their original keys and exactly as stored:
-    # history only, never open work; written back unchanged, so an earlier body reading the file after a rollback
-    # finds them where it left them.
+    # In ``earlier_open_obligations`` a recorded landing clears older rows for its checkout,
+    # or older keyless rows if no remaining row matches that checkout.
+    # No rows are added; the stored rows are written back unchanged for rollback.
     retired_review_rows: Dict[str, Any] = field(default_factory=dict)
     # On the canonical root only: one row per paid code-review wave whose attempt row lives on a task's own drive
     # (``review_cycles.note_paid_code_wave``), so the wave stays counted after that drive is retired. Accounting
@@ -152,12 +177,12 @@ class AdvisoryReviewState:
         remaining = [row for row in (stored if isinstance(stored, list) else []) if isinstance(row, dict)]
         if not remaining:  # an install that never had Blocking reads no landing at all
             return []
-        unkeyed = {"", _rs()._LEGACY_CURRENT_REPO_KEY}
+        unkeyed = {"", _LEGACY_CURRENT_REPO_KEY}
         landings = []
         for item in self.attempts:
             landed = _rs()._parse_iso_ts(str(item.finished_ts or item.updated_ts or item.ts or ""))
             if item.status == "succeeded" and landed is not None:
-                landings.append((landed, str(item.repo_key or "") or _rs()._LEGACY_CURRENT_REPO_KEY))
+                landings.append((landed, str(item.repo_key or "") or _LEGACY_CURRENT_REPO_KEY))
         for landed, where in sorted(landings):
             scope = {where} if any(_row_key(row) == where for row in remaining) else unkeyed
             remaining = [row for row in remaining if not (_row_key(row) in scope and _written_before(row, landed))]
@@ -265,7 +290,7 @@ class AdvisoryReviewState:
         markers of its checkout (``on_successful_commit``)."""
         now = _rs()._utc_now()
         attempt.tool_name = str(attempt.tool_name or _rs()._DEFAULT_TOOL_NAME)
-        attempt.repo_key = str(attempt.repo_key or _rs()._LEGACY_CURRENT_REPO_KEY)
+        attempt.repo_key = str(attempt.repo_key or _LEGACY_CURRENT_REPO_KEY)
         attempt.blocked = bool(attempt.blocked or attempt.status == "blocked")
         if not attempt.started_ts:
             attempt.started_ts = attempt.ts or now
@@ -355,17 +380,13 @@ class AdvisoryReviewState:
 
         expired: List[CommitAttemptRecord] = []
         for item in self.attempts:
-            if item.status != "reviewing" and not item.late_result_pending:
+            # TTL cleans up unpaid rows no reviewer was sent for. It must never become permission
+            # to buy over paid work, or over a late row that may still receive a result.
+            if item.status != "reviewing" or item.paid or (
+                    item.late_result_pending and not attempt_sent_nothing(item)):
                 continue
-            # TTL cleans up unpaid legacy UI rows. It must never become
-            # permission to buy over paid work whose outcome remains unknown.
-            if item.late_result_pending or (item.status == "reviewing" and item.paid):
-                continue
-            started_epoch = _rs()._parse_iso_ts(item.started_ts or item.ts)
-            if started_epoch is None:
-                continue
-            age_sec = max(0.0, now_epoch - started_epoch)
-            if age_sec < float(ttl_sec + grace_sec):
+            expiry = attempt_expiry_epoch(item, ttl_sec=ttl_sec, grace_sec=grace_sec)
+            if expiry is None or now_epoch < expiry:
                 continue
 
             item.status = "failed"
@@ -375,7 +396,7 @@ class AdvisoryReviewState:
             item.block_details = (
                 f"Auto-expired stale reviewed attempt after {ttl_sec + grace_sec}s TTL+grace."
             )
-            item.duration_sec = max(item.duration_sec, round(age_sec, 1))
+            item.duration_sec = max(item.duration_sec, round(now_epoch - expiry + ttl_sec + grace_sec, 1))
             item.finished_ts = now_ts
             item.updated_ts = now_ts
             item.late_result_pending = False
@@ -393,6 +414,7 @@ class AdvisoryReviewState:
         now_ts: str | None = None,
         recoverable_invocations: Optional[Dict[str, str]] = None,
         confirmed_dead_owner_pids: Optional[set[int]] = None,
+        close_prepaid: Any = None,
     ) -> List[CommitAttemptRecord]:
         """Settle process-local rows whose exact owning process is dead.
 
@@ -420,6 +442,18 @@ class AdvisoryReviewState:
             roster_rows = _rs()._attempt_review_roster_rows(item)
             for row in roster_rows:
                 if not _rs()._review_roster_row_is_pending(row):
+                    continue
+                if not item.paid and close_prepaid and close_prepaid(item, row):
+                    # The waiter's synthetic error stays in call history, not in the producer outcome.
+                    for key in ("pending_invocation_id", "prepaid_credit_checkpoint", "outcome", "outcome_id",
+                                "response_ref", "usage", "usage_ref", "raw_text", "text", "transport_status", "parse_status"):
+                        row.pop(key, None)
+                    if isinstance(row.get("recovery_binding"), dict):
+                        row["recovery_binding"].pop("pending_invocation_id", None)
+                    reason = "The review owner ended before this reviewer's start was sent."
+                    row.update(status="not_dispatched", operation_state="not_dispatched", late_result_pending=False,
+                               cost_usd=0.0, failure_code=_PREPAID_UNSENT, reported_cause=reason, error=reason)
+                    item_changed = True
                     continue
                 if str(row.get("pending_invocation_id") or "").strip():
                     continue
@@ -464,8 +498,10 @@ class AdvisoryReviewState:
                 "The process-local review owner was confirmed dead; "
                 "delegated rows remain available for exact reconciliation."
                 if still_pending
-                else "Confirmed owner death proved every tokenless review worker was lost; "
-                "the paid attempt failed without a review verdict."
+                # An attempt fact for every kind of attempt: a commit attempt's status carries no wave record, so the
+                # pointer to one is ``review_status``'s own, beside the record it read (``status_summary``).
+                else "The process coordinating the review was confirmed dead; "
+                "this attempt records no verdict of its own."
             )
             item.late_result_pending = still_pending
             if not still_pending:

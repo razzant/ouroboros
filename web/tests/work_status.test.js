@@ -6,13 +6,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { applyPayload, CODE_PREFIX, currentPayload, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, CODE_PREFIX, currentPayload, flushMisses, pendingMisses, setMissTransport, withPassiveLookups } from '../modules/i18n.js';
 import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW,
     TASK_CONTROL_LABELS, requestStopAll, taskControlTriggerLabel,
 } from '../modules/task_control_menu.js';
 import {
-    censusTaskPhase, desiredLiveCardPhase, observeChildPhase, pausePhaseLabel, taskActivityPresentation,
+    afterHold, censusTaskPhase, desiredLiveCardPhase, followRuns, holdPress, mappedRuns, observeChildPhase, pausePhaseLabel,
+    taskActivityPresentation,
 } from '../modules/task_phase_chip.js';
 import { markView } from '../modules/status_mark.js';
 import { clockTime } from '../modules/utils.js';
@@ -20,7 +21,7 @@ import { summarizeRoom } from '../modules/project_activity.js';
 import {
     OUTCOME_TONES, activityWord, amberNote, applyCardWorkViews, behindWords, cardControlGuard, cardControls, cardMenuActions, cardWorkView, clock,
     emptyWorkState, indexDeadlineExpired, memberDeadlineExpired, memberPaused, memberState, ownStopPress, promoteChildCard, reasonText, reconcileWorkState, resumeAttemptClause,
-    resumeAttemptWords,
+    resayCardWorkView, resumeAttemptWords,
     resumeTargets, roomAmber, roomStatusView, workControls, workLine, workMenuActions, workQuestion, workRowView,
 } from '../modules/work_status.js';
 import { SERVER_REASONS, SERVER_SLEEPS, projection, room, serverMark, work as builtWork } from './work_fixture.js';
@@ -44,6 +45,7 @@ test('the room says one short word for every activity, transition and exact call
         unknown: 'Activity unconfirmed', ended_with_runs: 'Working', paused_review_finishing: 'Paused',
         unconfirmed_run: 'Activity unconfirmed', paused_unattributed: 'Paused', pausing_with_queued_helper: 'Pausing…',
         two_works_one_pausing: 'Working', working_with_review: 'Working', paused_stop_unknown: 'Paused',
+        pause_source_settling: 'Waiting',
     };
     for (const [name, word] of Object.entries(words)) assert.equal(roomStatusView(stateOf(name)).text, word, name);
     // A waiting room whose turn is a question says so in its word, in the amber ink beside the owner's dot; no note
@@ -68,6 +70,8 @@ test('the mark is the server\'s shape; whose move it is stands beside it, said i
     assert.deepEqual(facts('spending_limit'), ['pause', 'held', true, 'action']);
     assert.deepEqual(facts('model_access'), ['still', 'held', true, 'action']);
     assert.deepEqual(facts('sleeping'), ['still', 'held', false, ''], 'a wait that ends by itself holds still dots');
+    assert.deepEqual(facts('pause_source_settling'), ['still', 'held', false, ''],
+        'a pause still being saved ends by itself too: no limit to reach, nothing for the owner to do');
     assert.deepEqual(facts('direct_question', 1), ['still', 'wait', true, ''], 'its own word says the question');
     assert.deepEqual(facts('unknown'), ['ring', 'unknown', false, '']);
     // The room moves while anything in it runs: a paused work's finishing review moves its room, under the word Paused.
@@ -118,7 +122,8 @@ test('only the client facts overlay the room, each with its mark: socket closed,
     // The socket's own observation is said beside its word (the step a short bar drops first), never a cause.
     assert.deepEqual(roomStatusView(working, { connected: false, serverAnswers: true }),
         { kind: 'offline', text: 'Reconnecting…', tone: 'offline', mark: 'ring', owner: false, amber: '',
-            step: 'server answers', title: 'The server answers, but live updates cannot connect.' });
+            step: 'server answers', stepSource: 'server answers', title: 'The server answers, but live updates cannot connect.',
+            titleSource: 'The server answers, but live updates cannot connect.' });
     assert.deepEqual(roomStatusView(working, { serverAnswers: true }), roomStatusView(working),
         'a connected room says its work, whatever the socket observed before');
     // Shown again or reconnected, a room still reading what it missed says so over its last known state.
@@ -281,7 +286,7 @@ test('a sleep whose chosen helper still awaits its own Resume says so beside Wai
     const state = stateOf('sleeping_on_paused_helper');
     const row = workRowView(state.works[0]);
     assert.deepEqual(row, { word: 'Waiting', tone: 'held', mark: 'still', owner: false, outcome: '', focus: '',
-        secondary: 'Sleeping until the task it chose finishes or a message arrives · 1 subagent it waits for is paused until Ouroboros resumes it' });
+        secondary: 'Sleeping until the task it chose writes or finishes · 1 subagent it waits for is paused until Ouroboros resumes it' });
     // The sleeping root keeps exactly its own controls; the helper's Resume stays Ouroboros's selection.
     const grouped = workControls(state.works[0]);
     assert.deepEqual(grouped, { stop: ['sw'], stopEarlier: [], pause: 'sw', resume: '', hurry: 'sw', wrapUp: 'sw', model: '' });
@@ -290,6 +295,36 @@ test('a sleep whose chosen helper still awaits its own Resume says so beside Wai
     assert.equal(reasonText({ code: 'awaited_helpers_mind', count: 3, text: 'x' }),
         '3 subagents it waits for are paused until Ouroboros resumes them');
     assert.equal(memberState(state, 'sw-c').because[0].code, 'awaiting_selection');
+});
+
+test('a pause whose saved work is still being read waits by itself: Stop alone, no Resume, no move for the owner', () => {
+    const settling = 'The pause is still being saved; Ouroboros finishes it by itself';
+    const state = stateOf('pause_source_settling');
+    assert.equal(state.works.length, 1, 'the queue\'s one row is one work');
+    assert.deepEqual([state.works[0].activity, state.works[0].release, state.works[0].live], ['waiting', 'self', false]);
+    // No spending limit to reach and nothing to press: only the Stop every work keeps; its Resume would only be refused.
+    assert.deepEqual(workControls(state.works[0]),
+        { stop: ['archive-pause'], stopEarlier: [], pause: '', resume: '', hurry: '', wrapUp: '', model: '' });
+    assert.deepEqual([...resumeTargets(state)], []);
+    assert.deepEqual([roomStatusView(state).owner, roomStatusView(state).amber], [false, '']);
+    // The member reads the same from the server: its own reason, in the server's sentence.
+    const member = memberState(body('pause_source_settling'), 'archive-pause');
+    assert.deepEqual([workRowView(member).word, workLine(member)], ['Waiting', settling]);
+});
+
+test('the owner\'s whole-tree pause whose saved work is still read offers no Resume; a loss says the loss', () => {
+    // The root's real marker under its tree's own fence: the Resume door refuses while the source is read, so none.
+    const settling = stateOf('pause_source_settling_tree');
+    assert.deepEqual([settling.works[0].activity, settling.works[0].release], ['waiting', 'self']);
+    assert.deepEqual(workControls(settling.works[0]),
+        { stop: ['tree-pause'], stopEarlier: [], pause: '', resume: '', hurry: '', wrapUp: '', model: '' });
+    assert.deepEqual([...resumeTargets(settling)], []);
+    assert.equal(settling.works[0].because[0].code, 'pause_source_settling');
+    // Proven lost: the recovery's own reason, not the press; the tree's Resume stays the tree's own.
+    const lost = stateOf('pause_source_lost_tree');
+    assert.deepEqual([lost.works[0].because[0].code, lost.works[0].because[0].text],
+        ['pause_source_unreadable', 'The work saved at the pause could not be read']);
+    assert.equal(workControls(lost.works[0]).resume, 'tree-lost');
 });
 
 test('a reusable slot gets no control by its id; a real target keeps its own', () => {
@@ -319,6 +354,110 @@ test('a held Continue with three helpers of its failed earlier attempt: one work
         text: 'Continue starts when 18 subagents of the earlier attempt finish' }] };
     assert.deepEqual(Object.keys(workRowView(many)), Object.keys(row));
     assert.equal(workRowView(many).tone, row.tone);
+});
+
+test('beside a standing map a root leaves its helpers to the map once it holds them all, its runs to its telemetry while its chip confirms its work', () => {
+    const tails = [{ code: 'helpers_running', text: '2 subagents still working', count: 2, ids: ['h-1', 'h-2'] },
+        { code: 'delegated_running', text: '1 external run still working', count: 1, ids: ['run-1'] }];
+    const view = cardWorkView({ ...work('working_call'), tails });
+    assert.deepEqual([view.secondary, view.beside, view.unmapped, view.helpers, view.runs],
+        ['2 subagents and 1 external run still working', '', '2 subagents still working', ['h-1', 'h-2'], '1 external run']);
+    assert.equal(view.alone, '1 external run still working', 'with no map, its line without its helpers\' count');
+    // The telemetry line (chat_activity.js renderLiveCardMeta, which keeps what it said) counts the runs while the chip
+    // says the work's word, none while it says a word that confirms no work or a Stop on its way, and is painted again as
+    // the two part or meet. It reads the chip's typed phase, so a chip word in another language counts the same.
+    const chip = { dataset: { phase: view.phase }, lastChild: { nodeType: 3, data: 'Работает' } };
+    const record = { isSubagent: false, finished: false, root: { dataset: { taskMap: 'fork' } }, workView: view,
+        phaseEl: chip, paints: 0 };
+    record.paintMeta = () => { record.paints += 1; record.runsSaid = mappedRuns(record); };
+    const said = () => { followRuns(record); return [record.paints, record.runsSaid]; };
+    assert.deepEqual(said(), [1, '1 external run']);
+    assert.deepEqual(said(), [1, '1 external run'], 'nothing parted, nothing painted');
+    chip.dataset.phase = 'unknown';   // the connection lost: Activity unconfirmed
+    assert.deepEqual(said(), [2, '']);
+    chip.dataset.phase = view.phase;   // confirmed again: the same count says itself again
+    assert.deepEqual(said(), [3, '1 external run']);
+    record.cancelPendingPolicy = 'immediate';   // a Stop on its way says its own word on the same typed phase
+    assert.deepEqual(said(), [4, '']);
+    record.cancelPendingPolicy = '';
+    assert.deepEqual(said(), [5, '1 external run']);
+    for (const other of [{ ...record, root: { dataset: {} } }, { ...record, finished: true }, { ...record, isSubagent: true }]) {
+        assert.equal(mappedRuns(other), '');
+    }
+});
+
+test('a held root keeps its line with or without its helpers\' count, and its runs, every count and its own sentence say their present', () => {
+    const tail = (code, word, n) => ({ code, count: n, text: `${n} ${word}${n === 1 ? '' : 's'} still working`,
+        ids: Array.from({ length: n }, (_, i) => `${code}-${i + 1}`) });
+    const helpers = (n) => tail('helpers_running', 'subagent', n), runs = (n) => tail('delegated_running', 'external run', n);
+    const full = (extra, ...tails) => cardWorkView({ ...work('working_call'), ...extra, tails })?.secondary || '';
+    // A root's card as its chip reads it: its shown line, its map's placed cards (`placed`) when one stands.
+    const root = (map = '', placed = [], facts = {}) => {
+        const card = { dataset: { taskMap: map }, querySelector: () => null }, shown = { textContent: '' };
+        const record = { ...facts, isSubagent: false, finished: false, root: card, phaseSecondaryEl: shown,
+            subagentsEl: { querySelectorAll: () => placed.map((id) => ({ dataset: { taskId: id } })) } };
+        const sayWith = (extra, ...tails) => {
+            record.workView = cardWorkView({ ...work('working_call'), ...extra, tails });
+            shown.textContent = desiredLiveCardPhase(record).secondary || '';
+            return shown.textContent;
+        };
+        const hold = (on) => { holdPress(card, on); if (!on) afterHold(); };
+        return { say: (...tails) => sayWith({}, ...tails), sayWith, hold };
+    };
+
+    // No map. Held on an empty line, the runs that come say themselves, and their count its present.
+    let { say, sayWith, hold } = root();
+    assert.equal(say(), '');
+    hold(true);
+    assert.equal(say(runs(2)), '2 external runs still working');
+    assert.equal(say(runs(1)), '1 external run still working');
+    // Its first helpers counted under the hold leave that line as it is, its runs' count still live, none kept gone.
+    assert.equal(say(helpers(1), runs(1)), '1 external run still working');
+    assert.equal(say(helpers(2), runs(2)), '2 external runs still working');
+    assert.equal(say(helpers(2)), '');
+    // Its own sentence changing is no form kept: the line says it whole at once.
+    const stop = { because: [{ code: 'stop_requested', text: 'Stop requested: it ends at its next step' }] };
+    assert.equal(sayWith(stop, helpers(2)), full(stop, helpers(2)));
+    assert.match(full(stop, helpers(2)), /^Stop requested/);
+    assert.equal(sayWith({}, helpers(2)), '2 subagents still working', 'its sentence gone, the line says its present');
+    hold(false);
+    assert.equal(say(helpers(2)), '2 subagents still working', 'let go, it says the count');
+    // The other way: a line saying its helpers keeps saying them, their live count with the runs that come, none kept gone.
+    hold(true);
+    assert.equal(say(helpers(3), runs(1)), full({}, helpers(3), runs(1)));
+    assert.equal(say(runs(1)), '1 external run still working');
+    hold(false);
+
+    // Plain work has no view, so a fresh card's empty line (a detached one's `in background`) was never said with one:
+    // the first update under a hold, helpers and runs at once, still says the runs alone, and the count when let go.
+    for (const [facts, plain] of [[{}, ''], [{ detached: true }, 'in background']]) {
+        ({ say, sayWith, hold } = root('', [], facts));
+        assert.equal(say(), plain);
+        hold(true);
+        assert.equal(say(helpers(2), runs(1)), '1 external run still working');
+        hold(false);
+        assert.equal(say(helpers(2), runs(1)), '2 subagents and 1 external run still working');
+        // That first update bringing a new own sentence too is no form kept: it says it whole at once.
+        ({ say, sayWith, hold } = root('', [], facts));
+        assert.equal(say(), plain);
+        hold(true);
+        assert.equal(sayWith(stop, helpers(2), runs(1)), full(stop, helpers(2), runs(1)));
+        assert.match(full(stop, helpers(2), runs(1)), /^Stop requested.*2 subagents and 1 external run still working$/);
+        hold(false);
+    }
+
+    // Beside a map holding one of them: the line beside it stays empty under the hold while the census counts two.
+    ({ say, hold } = root('fork', ['helpers_running-1']));
+    assert.equal(say(), '');
+    hold(true);
+    assert.equal(say(helpers(2), runs(1)), '');
+    hold(false);
+    assert.equal(say(helpers(2), runs(1)), '2 subagents still working', 'its runs are its telemetry\'s');
+    // A count falling to the one the map shows, under a hold, still says a count, its present one.
+    hold(true);
+    assert.equal(say(helpers(1)), '1 subagent still working');
+    hold(false);
+    assert.equal(say(helpers(1)), '');
 });
 
 test('a waiting Continue the server lets the owner check offers one Resume at its own card, in its menu beside Stop', () => {
@@ -418,6 +557,8 @@ test('rows: their word, the line beside it, tone, mark and the owner\'s move fro
     assert.deepEqual(['word', 'tone', 'mark'].map((key) => row('queued_and_pausing', 1)[key]), ['Queued', 'queued', 'still']);
     assert.deepEqual(['tone', 'mark'].map((key) => row('working_call')[key]), ['live', 'moving']);
     assert.deepEqual(['word', 'tone', 'mark'].map((key) => row('sleeping')[key]), ['Waiting', 'held', 'still']);
+    assert.deepEqual(row('pause_source_settling'), { word: 'Waiting', tone: 'held', mark: 'still', ...quiet,
+        secondary: 'The pause is still being saved; Ouroboros finishes it by itself' });
     // An outcome stays beside Finalizing…, its dot in the outcome's tone; unknown stays unknown, a ring.
     assert.deepEqual(row('finalizing_failed'), { word: 'Failed', secondary: 'Finalizing…', tone: 'failed', mark: 'moving',
         ...quiet, outcome: 'error' });
@@ -513,16 +654,21 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
     assert.equal(reasonText(SERVER_SLEEPS.unrecorded), 'Sleeping until it is woken', 'a record without a selection');
     const at = '2026-10-17T18:05:00+00:00';
     assert.equal(reasonText(SERVER_SLEEPS.every_kind), 'Sleeping until all 2 tasks it chose finish or its external run '
-        + `finishes or a service it started stops or a reviewer answers or ${NOTES} writes or ${clock(at)}`);
-    // A time alone also wakes on any message; the task it names, chosen as its sender too, finishes or writes.
+        + `finishes or a service it started stops or a reviewer answers or a message arrives or ${clock(at)}`);
+    // A time alone also wakes on any message; a sleep's named task writes or finishes, a task wait's finishes; a sleep
+    // saved before one list reads its senders as named tasks.
     assert.equal(reasonText(SERVER_SLEEPS.time), `Sleeping until a message arrives or ${clock(at)}`);
     assert.equal(reasonText(SERVER_SLEEPS.time_only), `Sleeping until ${clock(at)}`);
-    assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), `Sleeping until ${NOTES} finishes or writes`);
+    assert.equal(reasonText(SERVER_SLEEPS.task), `Sleeping until ${NOTES} writes or finishes`);
+    assert.equal(reasonText(SERVER_SLEEPS.waited_task), `Sleeping until ${NOTES} finishes or a message arrives`);
+    assert.equal(reasonText(SERVER_SLEEPS.tasks), 'Sleeping until one of 3 tasks writes or finishes');
+    assert.equal(reasonText(SERVER_SLEEPS.sender), `Sleeping until ${NOTES} writes or finishes`);
+    assert.equal(reasonText(SERVER_SLEEPS.task_and_other_sender), 'Sleeping until one of 2 tasks writes or finishes');
     assert.equal(reasonText(SERVER_SLEEPS.task_and_sender_and_time),
-        `Sleeping until ${NOTES} finishes or writes or ${clock(at)}`);
+        `Sleeping until ${NOTES} writes or finishes or ${clock(at)}`);
     // The chosen helper by its census name, never its id; what still runs beside it stays its own fact.
     assert.equal(workLine(work('sleeping_on_named_helper')),
-        `Sleeping until ${NOTES} finishes or writes · 1 subagent still working`);
+        `Sleeping until ${NOTES} writes or finishes · 1 subagent still working`);
     assert.equal(workLine(work('sleeping_until_time')), `Sleeping until a message arrives or ${clock(at)}`);
     assert.ok(!workLine(work('sleeping_on_named_helper')).includes('sn-c'));
     // A clause this client does not know, or a time it cannot read, keeps the server's sentence whole.
@@ -533,22 +679,22 @@ test('a sleep says every source it chose in the server\'s words, joined by "or",
     try {
         applyPayload({ language: 'ru', english: false, entries: {
             'Sleeping until {what}': { text: 'Спит, пока {what}' },
-            '“{name}” finishes': { text: 'не закончится «{name}»' },
+            '“{name}” writes or finishes': { text: '«{name}» не напишет и не закончит' },
             '{a} or {b}': { text: '{a} или {b}' },
             [CODE_PREFIX + 'work.sleep.reviewer']: { text: 'не ответит ревьюер' } } });
         // A translation keeps the name as written and its own quotes; a clause it lacks stays the server's English.
-        assert.equal(reasonText(SERVER_SLEEPS.task), 'Спит, пока не закончится «\u2068Draft the release notes\u2069»');
+        assert.equal(reasonText(SERVER_SLEEPS.task), 'Спит, пока «\u2068Draft the release notes\u2069» не напишет и не закончит');
         assert.equal(reasonText(SERVER_SLEEPS.reviewer), 'Спит, пока не ответит ревьюер');
-        assert.equal(reasonText(SERVER_SLEEPS.task_and_time), `Спит, пока не закончится «\u2068Draft the release notes\u2069» или ${clock(at)}`);
-        assert.equal(reasonText(SERVER_SLEEPS.task_and_sender), `Спит, пока ${NOTES} finishes or writes`);
+        assert.equal(reasonText(SERVER_SLEEPS.task_and_time), `Спит, пока «\u2068Draft the release notes\u2069» не напишет и не закончит или ${clock(at)}`);
+        assert.equal(reasonText(SERVER_SLEEPS.waited_task), `Спит, пока ${NOTES} finishes или a message arrives`);
     } finally { applyPayload(prior); }
 });
 
 test('a work named inside a waiting sentence stands in the product\'s quotes and in its own direction, whatever its script', () => {
     // Owner 27.11.2026: a title in another language never breaks the sentence around it (gateway/work_status.py, the twin).
     for (const name of ['Подготовить релиз', 'إعداد ملاحظات الإصدار', 'Release «7.12» notes']) {
-        const said = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'task', name }, { kind: 'sender', name }] });
-        assert.equal(said, `Sleeping until ${quoted(name)} finishes or ${quoted(name)} writes`, name);
+        const said = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'task_or_writes', name }, { kind: 'task', name }] });
+        assert.equal(said, `Sleeping until ${quoted(name)} writes or finishes or ${quoted(name)} finishes`, name);
         assert.equal(reasonText({ code: 'queued', text: 'x', behind: { task_id: 'h', name } }), `behind ${quoted(name)}`, name);
     }
     const counted = reasonText({ code: 'sleeping', text: 'Sleeping until x', wake: [{ kind: 'tasks', count: 3 }] });
@@ -557,33 +703,29 @@ test('a work named inside a waiting sentence stands in the product\'s quotes and
 
 test('a queued work says the work it stands behind by its name; its details give that id and the lane', () => {
     // Owner 21.11.2026 («5A»): the queue stays as it is; beside Queued a quiet line says behind which work it stands.
-    const project = work('queued_behind_project', 1);
     const folder = work('queued_behind_folder', 1);
-    for (const queued of [project, folder]) {
-        assert.equal(queued.activity, 'queued');
-        assert.equal(workRowView(queued).secondary, `behind ${quoted('Add Ollama support')}`);
-        assert.ok(!workRowView(queued).secondary.includes('qh'), 'never by its id');
-    }
-    assert.equal(behindWords(project), 'qh keeps its Project');
+    assert.equal(folder.activity, 'queued');
+    assert.equal(workRowView(folder).secondary, `behind ${quoted('Add Ollama support')}`);
+    assert.ok(!workRowView(folder).secondary.includes('qh'), 'never by its id');
     assert.equal(behindWords(folder), 'qh keeps the folder /work/shared');
     // A retried holder and one whose queue row named nothing are named as their work reads in the list.
     assert.equal(workRowView(work('queued_behind_retry', 1)).secondary, `behind ${quoted('Add Ollama support')}`);
     assert.equal(workRowView(work('queued_behind_derived_name', 1)).secondary, `behind ${quoted('Add Ollama support')}`);
     // The message card's chip says the same line; its details give the id and the lane (no new control or style).
-    assert.deepEqual([cardWorkView(project)?.secondary, cardWorkView(project)?.note],
-        [`behind ${quoted('Add Ollama support')}`, 'qh keeps its Project']);
+    assert.deepEqual([cardWorkView(folder)?.secondary, cardWorkView(folder)?.note],
+        [`behind ${quoted('Add Ollama support')}`, 'qh keeps the folder /work/shared']);
     assert.equal(cardWorkView(work('queued_behind_unlisted'))?.note, undefined, 'no holder, no details line');
     // A holder the census does not list, an older payload, a non-queued work: no claim, no details line.
     const unlisted = work('queued_behind_unlisted');
     assert.deepEqual([workRowView(unlisted).secondary, behindWords(unlisted)], ['', '']);
-    assert.equal(behindWords({ ...project, activity: 'waiting' }), '');
+    assert.equal(behindWords({ ...folder, activity: 'waiting' }), '');
     assert.equal(behindWords(null), '');
     assert.equal(reasonText({ code: 'queued', text: '' }), '');
     const prior = currentPayload();
     try {
         applyPayload({ language: 'ru', english: false, entries: {
             'behind “{name}”': { text: 'за «{name}»' } } });
-        assert.equal(workRowView(project).secondary, 'за «\u2068Add Ollama support\u2069»', 'a translation keeps the name as written');
+        assert.equal(workRowView(folder).secondary, 'за «\u2068Add Ollama support\u2069»', 'a translation keeps the name as written');
     } finally { applyPayload(prior); }
 });
 
@@ -873,6 +1015,22 @@ test('a work card says its work\'s word alone, its line beside it; plain running
     assert.deepEqual(records.get('o').workLook, { mark: 'pause', owner: false }, 'the work\'s own shape, nobody\'s move');
     assert.equal(records.get('child').workView.text, 'Activity unconfirmed', 'the parent cannot speak for a missing member');
     assert.equal(applyCardWorkViews(records, stateOf('paused_by_owner')), false, 'an equal view is no change');
+});
+
+test('a dictionary updates the current card view without replaying its control state or reviving a dropped view', () => {
+    const prior = currentPayload(), record = { groupId: 'o' };
+    applyCardWorkViews([record], stateOf('paused_by_owner'));
+    assert.equal(record.workView.text, 'Paused');
+    try {
+        applyPayload({ language: 'ru', entries: { 'code:task.chip.paused': { text: 'Пауза' } } });
+        withPassiveLookups(() => resayCardWorkView(record));
+        assert.equal(record.workView.text, 'Пауза');
+        assert.deepEqual(record.workLook, { mark: 'pause', owner: false });
+        assert.deepEqual(pendingMisses(), []);
+        record.workLook = record.workView = null;
+        withPassiveLookups(() => resayCardWorkView(record));
+        assert.equal(record.workView, null);
+    } finally { applyPayload(prior); }
 });
 
 test('member confirmation, finalization and Stop each belong to the addressed card', () => {
@@ -1180,6 +1338,7 @@ test('a refused Resume\'s words read in the install language by their exact text
         assert.equal(resumeAttemptWords(attempt('  task h2 is queued to run ')), `Resume отклонён в ${REFUSED}: task h2 is queued to run`);
         assert.equal(resumeAttemptWords(attempt('')), `Resume отклонён в ${REFUSED}`);
         assert.equal(resumeAttemptWords({ text: 'task h1 is queued to run' }), '', 'no dated clause: nothing is said');
+        assert.deepEqual(pendingMisses(), [], 'an untranslated recorded reason is never offered to the translation service');
     } finally { applyPayload(prior); }
 });
 
@@ -1201,4 +1360,52 @@ test('a silent work says since when in its line; without a date it keeps the hos
     assert.ok(!dated.includes('undefined'));
     assert.equal(reasonText({ code: 'no_progress', text: 'No recorded progress' }), 'No recorded progress');
     assert.equal(workLine({ activity: 'working', because: [{ code: 'no_progress', text: 'No recorded progress', since: at }] }), dated);
+});
+
+test('A Project hold\'s other labels read the shared code as Telegram does and ask by their text; the code\'s own sentences keep their code', async () => {
+    const hold = 'Waiting for Project verification', scope = 'Waiting for task scope verification',
+        unconfirmed = 'Waiting: previous run unconfirmed', peer = "Waiting for the linked Ouroboros's answer";
+    const unproven = 'Held: original Project not recorded', ending = 'Ending: its outcome is being recorded';
+    const named = "Waiting for Mira Okafor's answer", room = 'Waiting for the room Atlas Nine';
+    const shared = CODE_PREFIX + 'work.because.project_admission', peerCode = CODE_PREFIX + 'work.because.peer_answer';
+    const held = (text) => reasonText({ code: 'project_admission', text });
+    const three = () => [hold, scope, unconfirmed].map(held);
+    const memory = (revision, entries) => applyPayload({ language: 'fr', english: false, revision, entries });
+    const sent = [];
+    const prior = currentPayload();
+    setMissTransport((payload) => { sent.push(...payload.items); return Promise.resolve(null); });
+    const asked = async () => { await flushMisses(); return sent.splice(0).map((item) => [item.key, item.context.source ?? '']).sort(); };
+    try {
+        memory(3, {});
+        assert.deepEqual([...three(), reasonText({ code: 'peer_answer', text: peer })], [hold, scope, unconfirmed, peer]);
+        assert.deepEqual([reasonText({ code: 'peer_answer', text: named }), held(room)], [named, room]);
+        assert.deepEqual([held(unproven), held(ending)], [unproven, ending]);
+        assert.deepEqual(await asked(), [[shared, hold], [peerCode, peer], [scope, ''], [unconfirmed, ''], [unproven, ''],
+            [ending, '']].sort(),
+            'the shared code only for its own sentence; never a code earlier clients invented, a name or a room');
+        memory(4, { [shared]: { text: 'Vérification du Projet', provenance: 'generated', source: hold },
+            [scope]: { text: 'Vérification de la portée', provenance: 'generated' } });
+        assert.deepEqual(three(), ['Vérification du Projet', 'Vérification de la portée', unconfirmed],
+            'a generated code translated another English: stale for these two');
+        memory(5, { [shared]: { text: 'portée', provenance: 'generated', source: scope } });
+        assert.deepEqual(three().slice(1), ['portée', unconfirmed], 'it answers exactly the English it translated');
+        memory(6, { [shared]: { text: 'sans source', provenance: 'generated' } });
+        assert.deepEqual(three().slice(1), [scope, unconfirmed], 'one without its source is no one\'s');
+        memory(7, { [shared]: { text: '', provenance: 'imported' }, [unconfirmed]: { text: 'Lancement non confirmé', provenance: 'owner' } });
+        assert.deepEqual(three(), ['', '', 'Lancement non confirmé'], 'an import\'s empty pin answers; the owner\'s exact words outrank it');
+        memory(8, { [shared]: { text: 'En attente du Projet', provenance: 'owner' },
+            [scope]: { text: 'Portée', provenance: 'owner' }, [unconfirmed]: { text: 'Non confirmé', provenance: 'generated' } });
+        assert.equal(reasonText({ code: 'peer_answer', text: hold }), hold, 'another code does not make the same literal a label');
+        assert.deepEqual(three(), ['En attente du Projet', 'En attente du Projet', 'En attente du Projet'], 'an equal or weaker hand leaves the code');
+        assert.deepEqual((await asked()).filter(([key]) => key !== peerCode), []);
+        memory(9, { [shared]: { text: 'Import commun', provenance: 'imported' }, [scope]: { text: '', provenance: 'owner' } });
+        assert.equal(held(scope), '', 'a stronger empty exact pin wins');
+        memory(10, { [CODE_PREFIX + 'work.because.project_admission_scope']: { text: 'ancienne', provenance: 'owner' } });
+        assert.equal(held(scope), scope, 'an entry under a code no server defines is not read');
+        applyPayload({ language: 'en', english: true, revision: 11, entries: {} });
+        assert.deepEqual(three(), [hold, scope, unconfirmed]);
+    } finally {
+        setMissTransport(() => Promise.resolve(null));
+        applyPayload(prior);
+    }
 });

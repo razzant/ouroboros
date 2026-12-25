@@ -7,6 +7,8 @@ name is not pushed out by its own prefixes.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from tests._budget_pause_exact_helpers import _install_queue
@@ -15,11 +17,11 @@ from tests.test_owner_continue import NONCE, _interrupted
 SOURCES = {"original": {"content": "Write the Friday report"}, "later": []}
 
 
-def _successor(predecessor: str, result: dict, successor: str) -> dict:
+def _successor(root, predecessor: str, result: dict, successor: str) -> dict:
     from supervisor.continuation_admission import _successor_task
 
-    return _successor_task(None, predecessor, result, {"successor_task_id": successor, "chat_id": 7},
-                           {"cause": "context_overflow"}, SOURCES, {})
+    return _successor_task(SimpleNamespace(DRIVE_ROOT=root), predecessor, result,
+                           {"successor_task_id": successor, "chat_id": 7}, {"cause": "context_overflow"}, SOURCES, {})
 
 
 @pytest.mark.parametrize("name", [
@@ -27,17 +29,17 @@ def _successor(predecessor: str, result: dict, successor: str) -> dict:
     pytest.param("x" * 80, id="at-limit"),
     pytest.param("y" * 120, id="over-limit"),
 ])
-def test_a_chain_of_continues_keeps_one_prefix_and_its_provenance(name):
+def test_a_chain_of_continues_keeps_one_prefix_and_its_provenance(tmp_path, name):
     result, predecessor = {"title": name}, "pred-0"
     for link in range(1, 5):
-        task = _successor(predecessor, result, f"succ-{link}")
+        task = _successor(tmp_path, predecessor, result, f"succ-{link}")
         assert task["title"] == task["suggested_name"] == f"Continue: {name[:80]}"
         assert task["metadata"]["continuation"]["predecessor_task_id"] == predecessor
         result, predecessor = task, task["id"]
 
 
-def test_a_title_that_is_only_prefixes_falls_back_to_the_predecessor_id():
-    task = _successor("pred-0", {"title": "Continue: Continue: "}, "succ-1")
+def test_a_title_that_is_only_prefixes_falls_back_to_the_predecessor_id(tmp_path):
+    task = _successor(tmp_path, "pred-0", {"title": "Continue: Continue: "}, "succ-1")
     assert task["title"] == "Continue: pred-0"
 
 

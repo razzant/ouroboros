@@ -1,9 +1,9 @@
 """A room's pages are counted in its own rows (owner decisions 2026-10-05, 1A).
 
 Opening a room returns its newest rows however many other rooms' archives were
-written since; every older page returns the next older rows of the same room and
-is never empty while history remains; a room's rows are addressed out of the store
-(``RoomLens``), never read out of other rooms' history.
+written since. Older pages continue from the room's own history cut and can be
+empty when the rows read do not project. ``RoomLens`` addresses the room's rows
+in the store.
 """
 
 import pytest
@@ -204,6 +204,159 @@ def test_the_read_ceiling_bounds_each_request_but_loses_nothing(tmp_path, monkey
     assert len(loaded) > 2 and loaded[0]["window"]["complete"] is False
     assert sorted(message["text"] for page in loaded for message in page["messages"]) == sorted(
         f"human-{index}" for index in range(40))
+
+
+def test_newest_history_serves_the_cli_quota_past_both_recent_thresholds(tmp_path):
+    # `ouroboros chat history --limit 1500` reads this one page, without paging.
+    texts = [f"{index}: " + "x" * 600 for index in range(1502)]
+    write(tmp_path / "logs" / "chat.jsonl", [row(index, text=text) for index, text in enumerate(texts)])
+    status, page = request(tmp_path, n_human="1500")
+    assert status == 200
+    assert [message["text"] for message in page["messages"]] == texts[-1500:]
+    assert page["has_more"] and page["after_cursor"]
+    view = page["coverage"]["view"]
+    assert "pending" not in history_paging.decode_cursor(page["next_cursor"], 1, view)
+    assert "continues_page" not in page
+    status, after = request(tmp_path, cursor=page["after_cursor"])
+    assert status == 200 and "continues_page" not in after
+    oldest = request(tmp_path, cursor=page["next_cursor"])[1]
+    assert [message["text"] for message in oldest["messages"]] == texts[:2]
+    assert oldest["has_more"] is False
+
+
+@pytest.mark.parametrize("hidden", [False, True], ids=["split-child", "empty-checkpoint-pages"])
+def test_capped_progress_finishes_its_batch_at_the_conversation_floor(tmp_path, monkeypatch, hidden):
+    from ouroboros import dialogue_store as ds
+
+    monkeypatch.setattr(history_paging, "_RECENT_WINDOW_ROWS", 2)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 3)
+    write(tmp_path / "logs" / "chat.jsonl", [row(0), row(1, task_id="root", direction="out")])
+    children = [row(index, "progress", task_id="child", parent_task_id="root", delegation_role="subagent",
+                    content="" if hidden else f"child-{index}") for index in range(8)]
+    write(tmp_path / "logs" / "progress.jsonl", [
+        row(0, "progress", content="older narration"),
+        row(1, "progress", content="rest of the requested batch"), *children,
+        row(2, "progress", content="start of the requested batch"),
+        row(3, "progress"), row(4, "progress"),
+    ])
+    probes = []
+    probe = ds.probe_rows
+
+    def observed(root, stream, keys, **kwargs):
+        found = probe(root, stream, keys, **kwargs)
+        if stream == "progress" and kwargs.get("max_bytes") is not None:
+            probes.append(found)
+        return found
+
+    monkeypatch.setattr(ds, "probe_rows", observed)
+    loaded = list(pages(tmp_path, n_human="1", n_progress="2"))
+    assert [len(batch) for batch in probes] == [3, 3, 3, 2]
+    assert [page.get("continues_page") for page in loaded] == [None, True, True, True, None]
+    assert loaded[1]["coverage"]["spans"]["chat"]["from"] == 0
+    progress = [[message for message in page["messages"] if message.get("is_progress")] for page in loaded]
+    assert progress[0] and [message["text"] for message in progress[0]] == ["progress-3", "progress-4"]
+    assert [message["text"] for batch in reversed(progress) for message in batch] == [
+        "rest of the requested batch", *([] if hidden else [f"child-{index}" for index in range(8)]),
+        "start of the requested batch", "progress-3", "progress-4"]
+    if hidden:
+        assert all(not page["messages"] and page["has_more"] for page in loaded[2:4])
+    assert len({m["history_id"] for batch in progress for m in batch}) == sum(map(len, progress))
+    assert all(message["parent_task_id"] == "root" for batch in progress for message in batch
+               if message["text"].startswith("child-"))
+    for page in reversed(loaded):
+        status, replayed = request(tmp_path, cursor=page["page_cursor"])
+        assert status == 200
+        assert (replayed["messages"], replayed["coverage"], replayed["next_cursor"], replayed.get("continues_page")) == (
+            page["messages"], page["coverage"], page["next_cursor"], page.get("continues_page"))
+
+
+def test_recent_lineage_deferral_does_not_start_a_narration_batch(tmp_path, monkeypatch):
+    # Even when selection must pass its recent window to meet the counted
+    # quota, the existing projection and conversation floor still decide what opens.
+    monkeypatch.setattr(history_paging, "_RECENT_WINDOW_ROWS", 3)
+    monkeypatch.setattr(history, "_LINEAGE_CAP", 1)
+    write(tmp_path / "logs" / "chat.jsonl", [row(0, task_id="root", direction="out")])
+    children = [row(index, "progress", task_id="child", parent_task_id="root", delegation_role="subagent",
+                    content=f"child-{index}") for index in range(2)]
+    write(tmp_path / "logs" / "progress.jsonl", [
+        row(0, "progress", content="older narration"),
+        row(1, "progress", content="owed narration"),
+        row(2, "progress", content="newest narration"), *children,
+    ])
+    (first,) = list(pages(tmp_path, n_human="1", n_progress="2"))
+    assert first["coverage"]["spans"]["chat"]["from"] == 0
+    assert sorted(m["text"] for m in first["messages"] if m.get("is_progress")) == [
+        "child-1", "newest narration", "owed narration"]
+    assert "lineage_cap" in first["window"]["truncated_by"] and first["next_cursor"] is None
+    status, replayed = request(tmp_path, cursor=first["page_cursor"])
+    assert status == 200
+    assert (replayed["messages"], replayed["coverage"], replayed["next_cursor"]) == (
+        first["messages"], first["coverage"], first["next_cursor"])
+
+
+def test_a_giant_older_row_is_read_whole_and_the_cursor_advances(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store as ds
+
+    monkeypatch.setattr(history_paging, "_RECENT_WINDOW_ROWS", 1)
+    monkeypatch.setattr(history_paging, "_PAGE_BYTES", 500)
+    giant = "é" * 1500
+    stored = [ds.append(tmp_path, "chat", row(i)) for i in range(4)]
+    ds.revise_text(tmp_path, "chat", stored[1].seq, giant)
+    assert sum(item.length for item in stored[:2]) < 500 < len(giant.encode("utf-8"))
+    decoded = []
+    probe = ds.probe_rows
+
+    def observed(root, stream, keys, **kwargs):
+        found = probe(root, stream, keys, **kwargs)
+        if stream == "chat" and kwargs.get("max_bytes") is not None:
+            decoded.append([item.row["text"] for item in found])
+        return found
+
+    monkeypatch.setattr(ds, "probe_rows", observed)
+    loaded = list(pages(tmp_path, n_human="2", n_progress="0"))
+    assert [[m["text"] for m in page["messages"]] for page in loaded] == [["human-2", "human-3"], [giant], ["human-0"]]
+    assert decoded == [[giant], ["human-0"]]
+    span = loaded[1]["coverage"]["spans"]["chat"]
+    assert (span["from"], span["to"]) == (stored[1].seq, stored[2].seq)
+    assert loaded[1]["messages"][0]["history_position"]["offset"] == stored[1].seq
+    assert loaded[1]["continues_page"] is True and loaded[2]["has_more"] is False
+    assert request(tmp_path, cursor=loaded[1]["page_cursor"])[1] == loaded[1]
+
+
+def test_a_split_conversation_batch_does_not_open_extra_narration_batches(tmp_path, monkeypatch):
+    monkeypatch.setattr(history_paging, "_RECENT_WINDOW_ROWS", 1)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 3)
+    write(tmp_path / "logs" / "chat.jsonl", [
+        row(0), row(1), *(row(index, type="routing_options", direction="out") for index in range(2, 10)), row(10),
+    ])
+    write(tmp_path / "logs" / "progress.jsonl", [row(index, "progress") for index in range(10)])
+    loaded = list(pages(tmp_path, n_human="1", n_progress="1"))
+    assert [page.get("continues_page") for page in loaded] == [None, True, True, None, None]
+    assert loaded[2]["messages"] == [] and loaded[3]["has_more"]
+    assert [message["text"] for page in loaded for message in page["messages"] if message.get("is_progress")] == [
+        "progress-9", "progress-8", "progress-7"]
+    assert [message["text"] for page in loaded for message in page["messages"] if not message.get("is_progress")] == [
+        "human-10", "human-1", "human-0"]
+
+
+@pytest.mark.parametrize("cut", ["rows", "bytes"])
+def test_a_workload_cut_at_the_last_room_candidate_needs_no_empty_probe_page(tmp_path, monkeypatch, cut):
+    from ouroboros.projects_registry import create_project
+
+    chat = create_project(tmp_path, "last-cut", name="Last cut")["chat_id"]
+    monkeypatch.setattr(history_paging, "_RECENT_WINDOW_ROWS", 1)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS" if cut == "rows" else "_PAGE_BYTES", 1)
+    write(tmp_path / "logs" / "chat.jsonl", [
+        row(0),  # a foreign row leaves the Project's first candidate's byte offset above zero
+        row(1, chat_id=chat, type="routing_options", direction="out"),
+        row(2, chat_id=chat),
+    ])
+    newest, end = pages(tmp_path, chat_id=str(chat), n_human="1", n_progress="0")
+    assert [msg["text"] for msg in newest["messages"]] == ["human-2"]
+    assert not end["messages"] and end["coverage"]["spans"]["chat"]["from"] == 0
+    assert "continues_page" not in end and end["next_cursor"] is None
+    status, replay = request(tmp_path, chat_id=str(chat), cursor=end["page_cursor"])
+    assert status == 200 and replay == end
 
 
 def test_a_replayed_page_decodes_only_the_rooms_rows(tmp_path, monkeypatch):

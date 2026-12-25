@@ -725,12 +725,14 @@ def _terminal_views(usage, *, incident_codes=None):
 
 @pytest.mark.parametrize(("value", "words", "incident_code"), [
     pytest.param("server_overloaded", "The provider reported server overload.", "provider_overloaded", id="server-overloaded"),
-    pytest.param("overloaded_error", "", None, id="overloaded-error"),
+    pytest.param("overloaded_error", "The provider reported server overload.", "provider_overloaded", id="overloaded-error"),
     pytest.param("resource_unavailable", "The provider reported that a requested resource was unavailable.",
                  "provider_resource_unavailable", id="resource"),
     pytest.param("rate_limit_error", "The provider reported a rate limit.", "provider_rate_limited", id="rate-limit-error"),
     pytest.param("rate_limit_exceeded", "The provider reported a rate limit.", "provider_rate_limited", id="rate-limit-exceeded"),
-    pytest.param("server_is_overloaded", "", None, id="undocumented-spelling"),
+    pytest.param("server_is_overloaded", "The provider reported server overload.", "provider_overloaded", id="server-is-overloaded"),
+    pytest.param("service_unavailable_error", "The provider reported server overload.", "provider_overloaded", id="service-unavailable-error"),
+    pytest.param("undocumented_overload_spelling", "", None, id="undocumented-spelling"),
     pytest.param("private-fixture-value", "", None, id="private"),
     pytest.param("   ", "", None, id="blank"),
     pytest.param(7, "", None, id="number"),

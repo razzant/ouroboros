@@ -20,10 +20,13 @@ import logging
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
+import time
 import uuid
+from contextlib import suppress
+from importlib.util import MAGIC_NUMBER
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISREG
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.deployment_policy import BODY_STATUS, body_replacement_refusal
@@ -93,10 +96,7 @@ def _preserve_branch_for_official_reset(
     existing = str(update_intent.get("keep_branch") or "").strip()
     if existing and _go()._ref_points_at_ref(existing, branch):
         return True, existing
-    ok, branch_or_error = _go().preserve_local_ref_branch(branch)
-    if not ok:
-        return False, branch_or_error
-    return True, branch_or_error
+    return _go().preserve_local_ref_branch(branch)
 
 
 class IndexLockRefusal(subprocess.CalledProcessError):
@@ -160,16 +160,15 @@ def _run_git_resilient(cmd, **kwargs):
     The raise is an ``IndexLockRefusal`` only when every attempt died acquiring the
     index lock and no repair ran between them; anything else is a plain refusal.
     """
-    import time
     check = bool(kwargs.pop("check", False))
-    kwargs.setdefault("env", {**os.environ, "LC_ALL": "C", "LANG": "C"})  # stderr is parsed below
+    kwargs.setdefault("env", {**os.environ, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"})
     _go()._guard_live_repo_destructive_git(list(cmd))
+    kwargs.setdefault("capture_output", True)
+    if kwargs.setdefault("text", True):
+        kwargs.setdefault("errors", "backslashreplace")  # clean can print native non-UTF-8 names.
     lock_refused = True
     for attempt in range(5):
-        run_kwargs = dict(kwargs)
-        run_kwargs.setdefault("capture_output", True)
-        run_kwargs.setdefault("text", True)
-        result = subprocess.run(cmd, **run_kwargs)
+        result = subprocess.run(cmd, **kwargs)
         if result.returncode == 0:
             return result
         lock_refused = lock_refused and _index_lock_refused(cmd, result)
@@ -197,16 +196,34 @@ def _tree_step(done: List[str], cmd: List[str]) -> None:
 
 
 def _admission_gate_for_unsynced_tree(
-    branch: str, reason: str, policy: str, update_intent_target: str,
+    branch: str, reason: str, policy: str, update_intent_target: str, *, target: str = "HEAD",
 ) -> Optional[Tuple[bool, str]]:
     """Apply unsynced_policy's block/rescue rules for checkout_and_reset.
 
-    Returns ``(False, msg)`` when the reset must stop here, or ``None`` to proceed.
+    ``target`` is the exact commit the tree moves to (``HEAD`` when it stays): it decides which Git-ignored
+    files the move puts at risk. Returns ``(False, msg)`` when the reset must stop here, or ``None`` to proceed.
     """
+    from supervisor.git_ops_rescue import ignored_transition_refusal
+
     repo_state = _go()._collect_repo_sync_state()
     dirty_lines = list(repo_state.get("dirty_lines") or [])
     unpushed_lines = list(repo_state.get("unpushed_lines") or [])
     unpushed_needs_rescue = bool(update_intent_target and unpushed_lines)
+
+    def record(event: str, **facts: Any) -> None:
+        """Every event of this gate carries the state it read; ``facts`` are its own."""
+        _go().append_jsonl(_go().DRIVE_ROOT / "logs" / "supervisor.jsonl", {
+            "ts": _go().utc_now_iso(),
+            "type": event,
+            "target_branch": branch, "reason": reason, "policy": policy,
+            "current_branch": repo_state.get("current_branch"),
+            "dirty_count": len(dirty_lines),
+            "unpushed_count": len(unpushed_lines),
+            "dirty_preview": dirty_lines[:20],
+            "unpushed_preview": unpushed_lines[:20],
+            "warnings": list(repo_state.get("warnings") or []),
+            **facts,
+        })
 
     # A failed status read or an unconsulted MERGE_HEAD used to read as a clean
     # tree; force the same rescue/block branch a dirty tree takes, matching the
@@ -241,8 +258,21 @@ def _admission_gate_for_unsynced_tree(
         else:
             merge_head_unreadable = True
 
-    if dirty_lines or unpushed_needs_rescue or status_unreadable or merge_in_progress \
-            or merge_head_unreadable:
+    local_dirty = bool(dirty_lines or status_unreadable or merge_in_progress or merge_head_unreadable)
+    stops = bool(local_dirty or unpushed_needs_rescue) and policy in {"block", "rescue_and_block"}
+    # A stopping gate checks only the rescue copy; "block" neither copies nor moves files.
+    checked = None if stops else target
+    try:
+        at_risk = (ignored_transition_refusal(checked, local_dirty=local_dirty)
+                   if not stops or policy == "rescue_and_block" else "")
+    except Exception as exc:  # a raise here would read as an unproven checkout and start Replace's rollback
+        at_risk = f"the check failed: {exc!r}"
+    if at_risk:
+        record("reset_blocked_ignored_files", target=checked or "HEAD", detail=at_risk)
+        return False, ("Reset blocked (ignored files) because Git-ignored files could not be kept safe: "
+                       f"{at_risk.rstrip('.')}. Local files were left untouched.")
+
+    if local_dirty or unpushed_needs_rescue:
         bits: List[str] = []
         if unpushed_lines and (dirty_lines or unpushed_needs_rescue):
             bits.append(f"unpushed={len(unpushed_lines)}")
@@ -267,44 +297,14 @@ def _admission_gate_for_unsynced_tree(
                     f"Reset blocked ({detail}) because rescue snapshot failed: "
                     f"{rescue_info.get('error')}. Local changes were left untouched."
                 )
-                _go().append_jsonl(
-                    _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
-                    {
-                        "ts": _go().utc_now_iso(),
-                        "type": "reset_blocked_rescue_failed",
-                        "target_branch": branch, "reason": reason, "policy": policy,
-                        "current_branch": repo_state.get("current_branch"),
-                        "dirty_count": len(dirty_lines),
-                        "unpushed_count": len(unpushed_lines),
-                        "dirty_preview": dirty_lines[:20],
-                        "unpushed_preview": unpushed_lines[:20],
-                        "warnings": list(repo_state.get("warnings") or []),
-                        "rescue": rescue_info,
-                        "incomplete_reason": "snapshot_error",
-                    },
-                )
+                record("reset_blocked_rescue_failed", rescue=rescue_info, incomplete_reason="snapshot_error")
                 return False, msg
             if policy == "rescue_and_reset" and rescue_info.get("diff_error"):
                 msg = (
                     f"Reset blocked ({detail}) because rescue diff capture failed: "
                     f"{rescue_info.get('diff_error')}. Local changes were left untouched."
                 )
-                _go().append_jsonl(
-                    _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
-                    {
-                        "ts": _go().utc_now_iso(),
-                        "type": "reset_blocked_rescue_incomplete",
-                        "target_branch": branch, "reason": reason, "policy": policy,
-                        "current_branch": repo_state.get("current_branch"),
-                        "dirty_count": len(dirty_lines),
-                        "unpushed_count": len(unpushed_lines),
-                        "dirty_preview": dirty_lines[:20],
-                        "unpushed_preview": unpushed_lines[:20],
-                        "warnings": list(repo_state.get("warnings") or []),
-                        "rescue": rescue_info,
-                        "incomplete_reason": "diff_error",
-                    },
-                )
+                record("reset_blocked_rescue_incomplete", rescue=rescue_info, incomplete_reason="diff_error")
                 return False, msg
             untracked_rescue_error = _go()._rescue_untracked_incomplete(rescue_info)
             if policy == "rescue_and_reset" and untracked_rescue_error:
@@ -312,23 +312,8 @@ def _admission_gate_for_unsynced_tree(
                     f"Reset blocked ({detail}) because untracked-file rescue was incomplete: "
                     f"{untracked_rescue_error}. Local changes were left untouched."
                 )
-                _go().append_jsonl(
-                    _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
-                    {
-                        "ts": _go().utc_now_iso(),
-                        "type": "reset_blocked_rescue_incomplete",
-                        "target_branch": branch, "reason": reason, "policy": policy,
-                        "current_branch": repo_state.get("current_branch"),
-                        "dirty_count": len(dirty_lines),
-                        "unpushed_count": len(unpushed_lines),
-                        "dirty_preview": dirty_lines[:20],
-                        "unpushed_preview": unpushed_lines[:20],
-                        "warnings": list(repo_state.get("warnings") or []),
-                        "rescue": rescue_info,
-                        "incomplete_reason": "untracked_rescue",
-                        "incomplete_detail": untracked_rescue_error,
-                    },
-                )
+                record("reset_blocked_rescue_incomplete", rescue=rescue_info,
+                       incomplete_reason="untracked_rescue", incomplete_detail=untracked_rescue_error)
                 return False, msg
         rescue_suffix = ""
         rescue_path = str(rescue_info.get("path") or "").strip()
@@ -337,40 +322,12 @@ def _admission_gate_for_unsynced_tree(
         elif policy in {"rescue_and_block", "rescue_and_reset"} and rescue_info.get("error"):
             rescue_suffix = f" Rescue failed: {rescue_info.get('error')}."
 
-        if policy in {"block", "rescue_and_block"}:
+        if stops:
             msg = f"Reset blocked ({detail}) to protect local changes.{rescue_suffix}"
-            _go().append_jsonl(
-                _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
-                {
-                    "ts": _go().utc_now_iso(),
-                    "type": "reset_blocked_unsynced_state",
-                    "target_branch": branch, "reason": reason, "policy": policy,
-                    "current_branch": repo_state.get("current_branch"),
-                    "dirty_count": len(dirty_lines),
-                    "unpushed_count": len(unpushed_lines),
-                    "dirty_preview": dirty_lines[:20],
-                    "unpushed_preview": unpushed_lines[:20],
-                    "warnings": list(repo_state.get("warnings") or []),
-                    "rescue": rescue_info,
-                },
-            )
+            record("reset_blocked_unsynced_state", rescue=rescue_info)
             return False, msg
 
-        _go().append_jsonl(
-            _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
-            {
-                "ts": _go().utc_now_iso(),
-                "type": "reset_unsynced_rescued_then_reset",
-                "target_branch": branch, "reason": reason, "policy": policy,
-                "current_branch": repo_state.get("current_branch"),
-                "dirty_count": len(dirty_lines),
-                "unpushed_count": len(unpushed_lines),
-                "dirty_preview": dirty_lines[:20],
-                "unpushed_preview": unpushed_lines[:20],
-                "warnings": list(repo_state.get("warnings") or []),
-                "rescue": rescue_info,
-            },
-        )
+        record("reset_unsynced_rescued_then_reset", rescue=rescue_info)
     return None
 
 
@@ -381,6 +338,46 @@ def _target_lacks_store(sha: str) -> bool:
     return switch_needs(_go().REPO_DIR, sha)["facts"]
 
 
+def _drop_stale_bytecode(repo: pathlib.Path, before: str, after: str) -> None:
+    """Delete this interpreter's in-repo caches of the ``.py`` files that differ between ``before`` and ``after``:
+    only ``__pycache__/<stem>.<cache_tag>[.opt-N].pyc`` beside its source, a regular file under real folders (no
+    link or junction) that begins with this interpreter's 16-byte header. Any other file or folder there stays."""
+    from ouroboros.git_observation import local_git_objects, nul_git_rows
+    from ouroboros.update_channels import get_rescue_git_timeout_sec
+    from supervisor.git_ops_rescue import _transition_parts
+
+    def plain(path: pathlib.Path, kind) -> bool:  # the entry itself, never a link or junction it would follow
+        info = path.lstat()
+        return bool(kind(info.st_mode)) and not getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT
+
+    tag = sys.implementation.cache_tag
+    with local_git_objects():
+        env = _go().host_git_env()
+    rc, changed, err = _go()._run_git_process_bounded(
+        ["git", "diff-tree", "-r", "-z", "--name-only", "--no-renames", before, after, "--"],
+        timeout=get_rescue_git_timeout_sec(), cwd=repo, env=env, text=False)
+    if rc:
+        raise RuntimeError(f"git diff-tree exited {rc}: {err.decode('utf-8', 'replace').strip()}")
+    for raw in nul_git_rows(changed) if tag else ():
+        if not raw.endswith(b".py"):
+            continue
+        try:
+            *folders, source = _transition_parts(raw)
+            cache = repo.joinpath(*folders, "__pycache__")
+            if not all(plain(folder, S_ISDIR) for folder in (cache, *cache.parents[:len(folders)])):
+                continue
+        except (OSError, ValueError):  # a folder that is gone, or a name this host does not address as itself
+            continue
+        for optimization in ("", ".opt-1", ".opt-2"):
+            compiled = cache / f"{source[:-3]}.{tag}{optimization}.pyc"
+            with suppress(OSError):
+                if plain(compiled, S_ISREG):
+                    with compiled.open("rb") as handle:
+                        header = handle.read(16)
+                    if len(header) == 16 and header[:4] == MAGIC_NUMBER:
+                        compiled.unlink()
+
+
 def checkout_and_reset(branch: str, reason: str = "unspecified",
                        unsynced_policy: str = "ignore") -> Tuple[bool, str]:
     from ouroboros.store_switch import UnappliedCheckout
@@ -389,6 +386,8 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
         return UnappliedCheckout(False, refusal)
     if _go()._update_checkout.colab_checkout_kind(_go().current_repo_dir()) == "foreign":
         return UnappliedCheckout(False, _go()._update_checkout.FOREIGN_COLAB_CHECKOUT)
+    if refusal := _go()._update_checkout.boot_checkout_refusal(_go().current_repo_dir()):
+        return UnappliedCheckout(False, refusal)
     receipt = _bootstrap_receipt()
     if reason == "bootstrap" and receipt and receipt.get("branch") == branch:
         if receipt == _bootstrap_snapshot():
@@ -416,15 +415,15 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
                 and str(update_tx.get("target_sha") or "").strip() == intent_sha
                 and str(update_tx.get("pre_update_branch") or _go().BRANCH_DEV) == branch
             )
-            rc_intent = -1
+            rc_intent, intent_commit = -1, ""
             if intent_sha:
-                rc_intent, _sha_out, _sha_err = _go().git_capture(
+                rc_intent, intent_commit, _sha_err = _go().git_capture(
                     ["git", "rev-parse", "--verify", f"{intent_sha}^{{commit}}"]
                 )
             constitution_ok = bool(
                 tx_matches
                 and intent_sha
-                and rc_intent == 0
+                and rc_intent == 0 and intent_commit
                 and _go()._update_source.official_ref_has_constitution(
                     intent_sha, repo_dir=_go().REPO_DIR
                 )
@@ -434,7 +433,7 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
                 # export; a bootstrap or restart replay leaves the armed intent to the boot finalizer.
                 if str(reason or "") == "ui_update_apply" or not _target_lacks_store(intent_sha):
                     update_intent_target = intent_sha
-                    target_ref = intent_sha
+                    target_ref = intent_commit  # the commit just verified: nothing below resolves the intent again
                     intent_keep_branch = str(update_intent.get("keep_branch") or "").strip()
             else:
                 cleared = _go()._clear_update_intent()
@@ -479,23 +478,38 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
     if policy not in {"ignore", "block", "rescue_and_block", "rescue_and_reset"}:
         policy = "ignore"
 
+    resolved = target_ref  # the one lookup of the commit the tree moves to; empty: the branch is created at HEAD
+    if not target_ref:
+        # The ref `git checkout <branch>` takes, so a same-named tag cannot pick the commit examined here.
+        # Only Git's silent "no such ref" proves the branch absent; any other answer stops before the tree.
+        rc_branch, resolved, branch_err = _go().rescue_git_capture(
+            ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"])
+        if not (rc_branch == 0 and resolved) and (rc_branch, resolved, branch_err) != (1, "", ""):
+            return UnappliedCheckout(False, f"Could not look up branch {branch} ({branch_err or f'exit {rc_branch}'}); "
+                                            "checkout was left unchanged.")
     if policy != "ignore":
         admission_result = _go()._admission_gate_for_unsynced_tree(
-            branch, reason, policy, update_intent_target)
+            branch, reason, policy, update_intent_target,
+            target=resolved if resolved and resolved != before_head else "HEAD")
         if admission_result is not None:
             return UnappliedCheckout(*admission_result)  # the pre-tree gate returns only refusals
 
-    rc_target, resolved, _ = _go().git_capture(["git", "rev-parse", "--verify", target_ref or branch])
-    remote_ref_exists = bool(target_ref) and rc_target == 0
     from ouroboros.gateway.history_reader import reader
 
     # A clean same-tree bootstrap may bind a branch but cannot replace the reader's imports.
-    same_boot_tree = (reason == "bootstrap" and not rc_head and not rc_target and before_head == resolved
-                      and bool(before_head) and _go().git_capture(["git", "status", "--porcelain"])[:2] == (0, ""))
+    same_boot_head = reason == "bootstrap" and not rc_head and bool(resolved) and resolved == before_head
+    boot_status = _go().git_capture(["git", "status", "--porcelain"])[:2] if same_boot_head else None
+    same_boot_tree = boot_status == (0, "")
+    if (boot_status and not boot_status[0] and not same_boot_tree and policy == "rescue_and_reset"
+            and not (pin_bundle_sha or update_intent or target_ref or fetch_remote)):
+        from supervisor.update_candidate import _git_run
+        from supervisor.update_recovery import inert_bootstrap_checkout
+
+        same_boot_tree = inert_bootstrap_checkout(_git_run, _go().current_repo_dir(), branch, before_head)
     if not same_boot_tree and (blocked := reader.retire_for_checkout(_go().current_drive_root())):
         return UnappliedCheckout(False, blocked)
     done: List[str] = []  # tree-mutating commands completed by this call (`_tree_step`)
-    if remote_ref_exists:
+    if target_ref:
         if update_intent_target:
             preserve_ok, preserve_msg = _go()._preserve_branch_for_official_reset(
                 branch, target_ref, update_intent,
@@ -520,35 +534,31 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
         if update_intent_target:
             _tree_step(done, ["git", "reset", "--hard", target_ref])
         _tree_step(done, ["git", "clean", "-fd"])
+    elif not resolved:
+        _tree_step(done, ["git", "reset", "--hard", "HEAD"])
+        _tree_step(done, ["git", "clean", "-fd"])
+        # §6 (same detached-HEAD class as BUG1): `-b` with check=False silently swallowed a
+        # "branch already exists" error and proceeded with HEAD possibly detached/wrong;
+        # `-B` force-creates the branch at HEAD and check=True raises a real failure.
+        _tree_step(done, ["git", "checkout", "-B", branch])
     else:
-        rc_local = subprocess.run(
-            ["git", "rev-parse", "--verify", branch],
-            cwd=str(_go().REPO_DIR), capture_output=True,
-        ).returncode
-
-        if rc_local != 0:
+        if policy == "rescue_and_reset":
             _tree_step(done, ["git", "reset", "--hard", "HEAD"])
             _tree_step(done, ["git", "clean", "-fd"])
-            # §6 (same detached-HEAD class as BUG1): `-b` with check=False silently swallowed a
-            # "branch already exists" error and proceeded with HEAD possibly detached/wrong;
-            # `-B` force-creates the branch at HEAD and check=True raises a real failure.
-            _tree_step(done, ["git", "checkout", "-B", branch])
-        else:
-            if policy == "rescue_and_reset":
-                _tree_step(done, ["git", "reset", "--hard", "HEAD"])
-                _tree_step(done, ["git", "clean", "-fd"])
-            _tree_step(done, ["git", "checkout", branch])
-            _tree_step(done, ["git", "reset", "--hard", "HEAD"])
-            if policy == "rescue_and_reset":
-                _tree_step(done, ["git", "clean", "-fd"])
+        _tree_step(done, ["git", "checkout", branch])
+        _tree_step(done, ["git", "reset", "--hard", "HEAD"])
+        if policy == "rescue_and_reset":
+            _tree_step(done, ["git", "clean", "-fd"])
 
     st = {"current_branch": branch, "current_sha": subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(_go().REPO_DIR),
         capture_output=True, text=True, check=True,
     ).stdout.strip()}
     if before_head and st["current_sha"] != before_head:
-        for p in _go().REPO_DIR.rglob("__pycache__"):
-            shutil.rmtree(p, ignore_errors=True)
+        try:  # best effort: a cache not proven stale stays, and the checkout stands either way
+            _drop_stale_bytecode(_go().REPO_DIR, before_head, st["current_sha"])
+        except Exception:
+            log.warning("Bytecode compiled from %s was kept after the checkout", before_head[:12], exc_info=True)
     _record_checkout_facts(st)
     if update_intent_target and st["current_sha"] != update_intent_target:
         return False, f"Update intent checkout landed on {st['current_sha']} but expected {update_intent_target}"
@@ -600,6 +610,7 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
         return True, skipped
 
     cmd, source, req_path = _dependency_install_plan(_go().REPO_DIR)
+    stop_by, exit_confirmed = None, False
     try:
         from ouroboros.startup_migrations import watermarks, stamp
         fingerprint = _dependency_fingerprint(req_path, cmd)
@@ -609,10 +620,10 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
             synced = None  # an unreadable watermark file means "not known synced": sync
         if synced == fingerprint:
             return True, "unchanged:" + source
-        from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs
-        from ouroboros.tools.shell_process import contained_popen, retire_tracked, tracked_start
-
+        from ouroboros.platform_layer import subprocess_new_group_kwargs
+        from ouroboros.process_containment import seconds_left
         from ouroboros.process_logging import relayed_child_output
+        from ouroboros.tools.shell_process import _kill_process_group, contained_popen, retire_tracked, tracked_start
 
         with relayed_child_output() as output:
             with tracked_start() as publish:
@@ -623,11 +634,13 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
             try:
                 returncode = proc.wait(timeout=120)
             except subprocess.TimeoutExpired:
-                kill_process_tree(proc)
-                proc.wait(timeout=10)
+                stop_by = time.monotonic() + 10
+                _kill_process_group(proc, deadline=stop_by)
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=seconds_left(stop_by))
                 raise
             finally:
-                retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+                exit_confirmed = retire_tracked(proc, deadline=stop_by)
         if returncode != 0:
             raise subprocess.CalledProcessError(returncode, cmd)
         try:
@@ -644,6 +657,8 @@ def sync_runtime_dependencies(reason: str) -> Tuple[bool, str]:
         return True, source
     except Exception as e:
         msg = repr(e)
+        if stop_by is not None and not exit_confirmed:
+            msg += "; dependency sync process tree exit unconfirmed"
         _go().append_jsonl(
             _go().DRIVE_ROOT / "logs" / "supervisor.jsonl",
             {

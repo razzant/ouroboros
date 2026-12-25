@@ -11,16 +11,18 @@ whole; otherwise the writer returns the current source.
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 import os
 import time
 import unicodedata
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, Mapping
-from urllib.parse import quote, unquote, unquote_to_bytes, urlsplit
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from sys import getsizeof
+from threading import Lock
+from typing import Any, Callable, Dict, Iterator, Mapping
+from urllib.parse import quote, unquote, urlsplit
 
 import yaml
 
@@ -28,7 +30,7 @@ from ouroboros import knowledge_rows, knowledge_versions, text_change, utils
 # The edit compiler lives beside its one caller's module; ``compile_anchored_edits`` stays importable here.
 from ouroboros.knowledge_edits import EditRefused, compile_anchored_edits, compile_edit_items, edit_items, yaml_form
 from ouroboros.knowledge_versions import body_chars as body_chars
-from ouroboros.markdown_source import MarkdownSource, parse_markdown_navigation, parse_markdown_source
+from ouroboros.markdown_source import MarkdownSource, may_link_to, parse_markdown_navigation, parse_markdown_source
 from ouroboros.platform_layer import file_lock_exclusive, file_unlock
 from ouroboros.utils import append_jsonl, utc_now_iso, write_bytes_atomic
 
@@ -359,41 +361,75 @@ def _navigation_row(address: KnowledgeAddress, bodies: dict | None = None,
     return dict(row)
 
 
+def _shelf_addresses(address: KnowledgeAddress, *, after: str = "", limit: int | None = None,
+                     strict: bool = False) -> Iterator[tuple[KnowledgeAddress, str, Path]] | None:
+    """Admit shelf addresses in cursor order without opening notes; an absent shelf returns None."""
+    def fail(exc):
+        raise exc
+
+    if strict:
+        try:
+            address.shelf.stat()
+        except FileNotFoundError:
+            return None
+        # pathlib glob can silently skip unreadable subdirectories. A complete measure cannot.
+        paths = (Path(folder) / name for folder, _, files in os.walk(address.shelf, onerror=fail)
+                 for name in files if Path(name).match("*.md"))
+    elif not address.shelf.exists():
+        return None
+    else:
+        paths = address.shelf.rglob("*.md")
+
+    def admitted() -> Iterator[tuple[KnowledgeAddress, str, Path]]:
+        shelf, past = address.shelf, tuple(f"{after}.md".split("/")) if after else ()
+        resolved_shelf, index = shelf.resolve(), shelf / INDEX_FILE
+        count = 0
+        # Compare path parts, not Path objects (WindowsPath sorts case-folded).
+        for parts in sorted(path.relative_to(shelf).parts for path in paths if path != index):
+            if parts <= past:
+                continue
+            if limit is not None and count >= limit:
+                break
+            topic = "/".join(parts)[:-3]
+            try:
+                item = replace(address, topic=sanitize_topic(topic))
+                resolved = item.path.resolve()
+                resolved.relative_to(resolved_shelf)
+            except ValueError:
+                continue
+            count += 1
+            yield item, topic, resolved
+
+    return admitted()
+
+
 def inventory_knowledge(address: KnowledgeAddress, *, navigation: bool = False,
                         known_note: KnowledgeNote | None = None, after: str = "",
                         limit: int | None = None, bodies: dict | None = None,
-                        body_claims: tuple[str, ...] = ()) -> tuple[dict[str, Any], ...]:
-    """Enumerate the current shelf without writes; navigation omits source proofs.
+                        body_claims: tuple[str, ...] = (), strict: bool = False) -> tuple[dict[str, Any], ...]:
+    """Read one shelf page without writes; navigation omits source proofs.
 
-    A note already read by this operation can be reused. A note's navigation is
-    reused only while its identity proves the bytes unchanged: external edits and
-    missing/failed index publications stay visible. ``after`` (a topic) and ``limit``
-    read one page in the order of the shelf-relative parts, the order the page cursor
-    is compared in on every platform (``WindowsPath`` would sort them case-folded):
-    only that page's notes are opened.
+    Reuse a note this operation already read, or a navigation descriptor while
+    file identity holds. ``after`` (a topic) and ``limit`` select the page in
+    shelf-relative parts order; only those notes open.
     """
-    if not address.shelf.exists():
+    addresses = _shelf_addresses(address, after=after, limit=limit, strict=strict)
+    if addresses is None:
         return ()
-    rows, listed, past = [], set(), tuple(f"{after}.md".split("/")) if after else ()
+    rows, listed = [], set()
     names = frozenset(body_claims)
-    for path in sorted(address.shelf.rglob("*.md"), key=lambda found: found.relative_to(address.shelf).parts):
-        if path == address.shelf / INDEX_FILE or path.relative_to(address.shelf).parts <= past:
-            continue
-        if limit is not None and len(rows) >= limit:
-            break
-        topic = path.relative_to(address.shelf).as_posix()[:-3]
-        try:
-            item = replace(address, topic=sanitize_topic(topic))
-            item.path.resolve().relative_to(address.shelf.resolve())
-        except ValueError:
-            continue
+    for item, topic, _ in addresses:
         listed.add(item)
         try:
             rows.append(note_descriptor(known_note) if known_note is not None and item.path == known_note.address.path
                         else _navigation_row(item, bodies, names) if navigation else note_descriptor(read_knowledge_note(item)))
         except (OSError, UnicodeDecodeError) as exc:
+            if strict:
+                raise
             rows.append({**item.as_dict(), "title": topic, "summary": "", "revision": None,
                          "read_error": type(exc).__name__})
+        if strict and (rows[-1].get("parse_error") or rows[-1].get("archive_error")):
+            raise ValueError("Malformed knowledge navigation source")
     if navigation and not after and limit is None:  # only a whole listing proves a note gone
         # A snapshot: an extension's paged read may keep a row from another thread meanwhile.
         for gone in [held for held in list(_NAVIGATION) if held.shelf == address.shelf and held not in listed]:
@@ -535,13 +571,15 @@ def knowledge_index_views(address: KnowledgeAddress, *, overview: KnowledgeNote 
             render_knowledge_outline(rows, legacy, scope=address.scope))
 
 
-def active_claims(drive_root: Path, *, inventory: tuple[dict[str, Any], ...] | None = None) -> dict[str, list[KnowledgeAddress]]:
-    """Exact names to global note addresses, reusing the start's navigation inventory when supplied."""
+def active_claims(drive_root: Path, *, inventory: tuple[dict[str, Any], ...] | None = None,
+                  strict: bool = False) -> dict[str, list[KnowledgeAddress]]:
+    """Exact names to global note addresses, reusing the start's navigation inventory when supplied; ``strict``: an
+    unreadable claim record raises rather than reading as no claim."""
     shelf = resolve_knowledge_address(drive_root, OVERVIEW_TOPIC, "global")
     rows = inventory_knowledge(shelf, navigation=True) if inventory is None else inventory
     found: dict[str, list[KnowledgeAddress]] = {}
     eligible = (row for row in rows if row.get("scope") == "global" and row.get("state") == "active" and row.get("claims"))
-    for topic, names in knowledge_versions.inventory_claim_names(shelf.shelf, eligible):
+    for topic, names in knowledge_versions.inventory_claim_names(shelf.shelf, eligible, strict=strict):
         address = replace(shelf, topic=topic)
         for name in names:
             found.setdefault(name, []).append(address)
@@ -636,44 +674,59 @@ def rebuild_knowledge_index(address: KnowledgeAddress) -> None:
         write_bytes_atomic(path, view)
 
 
+def _link_path(destination: str) -> tuple[str, str]:
+    url = urlsplit(destination)
+    if url.scheme or url.netloc:
+        return "external", ""
+    return ("local", unquote(url.path)) if url.path else ("same_source", "")
+
+
+def _link_topic(root: Path, target: Path) -> tuple[str, str] | None:
+    """Map a physically resolved path to its shelf and written topic, before address validation."""
+    if not target.name.endswith(".md"):
+        return None
+    try:
+        parts = target.relative_to(root).parts
+    except ValueError:
+        return None
+    if parts[:2] == ("memory", "knowledge"):
+        return "global", "/".join(parts[2:])[:-3]
+    if len(parts) > 3 and parts[0] == "projects" and parts[2] == "knowledge":
+        return f"project:{parts[1]}", "/".join(parts[3:])[:-3]
+    return None
+
+
+def _link_address(root: Path, scope: str, topic: str, present: bool) -> KnowledgeAddress:
+    address = resolve_knowledge_address(root, topic, scope)
+    return shelf_spelling(address) if scope == "global" and present else address
+
+
 def knowledge_links(note: KnowledgeNote, *, before_byte: int | None = None) -> tuple[dict[str, Any], ...]:
     """Resolve authored links from their physical source; missing notes are gaps."""
     if note.source is None:
         return ()
-    rows = []
+    rows, parent = [], note.address.path.parent
     for link in note.source.links:
         if before_byte is not None and link.span.end_byte > before_byte:
             continue
         row: dict[str, Any] = {"label": link.label, "target": link.destination,
                                "start_byte": link.span.start_byte, "end_byte": link.span.end_byte}
         try:
-            url = urlsplit(link.destination)
-        except ValueError as exc:
+            status, path = _link_path(link.destination)
+            target = (parent / path).resolve() if path else None
+            if target is not None:
+                row.update(path=str(target), status="present" if target.is_file() else "unwritten")
+            elif status == "same_source":
+                row.update(status=status, path=str(note.address.path))
+            else:
+                row["status"] = status
+        except (OSError, ValueError, RuntimeError) as exc:
             rows.append({**row, "status": "unavailable", "error": type(exc).__name__})
             continue
-        if url.scheme or url.netloc:
-            row["status"] = "external"
-        elif not url.path:
-            row.update(status="same_source", path=str(note.address.path))
-        else:
+        if target is not None:
             try:
-                target = (note.address.path.parent / unquote(url.path)).resolve()
-                row.update(path=str(target), status="present" if target.is_file() else "unwritten")
-            except (OSError, ValueError, RuntimeError) as exc:
-                rows.append({**row, "status": "unavailable", "error": type(exc).__name__})
-                continue
-            try:
-                parts = target.relative_to(note.address.canonical_root).parts
-                if parts[:2] == ("memory", "knowledge"):
-                    scope, topic = "global", "/".join(parts[2:])
-                elif len(parts) > 3 and parts[0] == "projects" and parts[2] == "knowledge":
-                    scope, topic = f"project:{parts[1]}", "/".join(parts[3:])
-                else:
-                    scope, topic = "", ""
-                if topic.endswith(".md"):
-                    address = resolve_knowledge_address(note.address.canonical_root, topic[:-3], scope)
-                    if scope == "global" and row["status"] == "present":
-                        address = shelf_spelling(address)
+                if location := _link_topic(note.address.canonical_root, target):
+                    address = _link_address(note.address.canonical_root, *location, row["status"] == "present")
                     row["address"] = address.as_dict()
                     row["read"] = {"tool": "knowledge_read", "arguments": {
                         "topic": address.topic, "scope": address.scope,
@@ -684,46 +737,201 @@ def knowledge_links(note: KnowledgeNote, *, before_byte: int | None = None) -> t
     return tuple(rows)
 
 
-def knowledge_backlinks(note: KnowledgeNote, shelves: tuple[KnowledgeAddress, ...]) -> tuple[dict[str, Any], ...]:
-    """Current sources on the readable shelves, joined by resolved scope and topic, both in the shelf's spelling
-    (``shelf_spelling``; a note whose shelf spelling is reserved keeps the caller's): ``Hub.md`` names ``hub.md``
-    only on a volume that folds case.
+def _backlink_path(root: Path | PureWindowsPath, parent: Path | PureWindowsPath,
+                   relative: str) -> Path | PureWindowsPath | None:
+    """Join a decoded link without probing another Windows drive/share or a DOS device."""
+    if not isinstance(parent, PureWindowsPath):
+        return parent / relative
 
-    File-name text in any case (also percent-encoded) only selects candidates to parse; the
-    existing Markdown resolver decides identity. No graph or disk index is kept.
+    spelling = relative.replace("/", "\\")
+    if spelling.startswith("\\??\\"):
+        return None
+    if spelling.startswith("\\\\"):
+        written = PureWindowsPath(relative)
+        if not written.drive:
+            # Older pathlib can read extra separators as a rooted path on the
+            # parent's volume. A bare host or device prefix cannot borrow it.
+            host, sep, tail = spelling[2:].partition("\\")
+            if not written.root or not sep or host in (".", "?", "??") or (host and not tail.strip("\\")):
+                return None
+        elif not spelling[len(written.drive):].startswith("\\"):
+            return None  # a bare volume name is not a link to a note
+
+    candidate = parent / relative
+    drive = candidate.drive
+    if len(drive) == 2 and drive.endswith(":"):
+        import ntpath
+
+        # Win32 cancels parent steps before interpreting DOS names. Use this
+        # lexical normalization only for the device check, not the live join.
+        parts = candidate.parts
+        if ".." in parts:
+            parts = PureWindowsPath(ntpath.normpath(str(candidate))).parts
+        is_reserved = getattr(ntpath, "isreserved", None)
+        # Use only the device stem: newer isreserved also flags ordinary trailing
+        # dots/spaces and stream syntax, which are not DOS device names.
+        stems = (part.partition(".")[0].partition(":")[0].rstrip(" ") for part in parts[1:])
+        if any(is_reserved(stem) if is_reserved else PureWindowsPath(stem).is_reserved() for stem in stems):
+            return None
+
+    trusted = root.drive
+    ordinary = "\\\\" + trusted[8:] if trusted[:8].lower() == "\\\\?\\unc\\" else trusted.removeprefix("\\\\?\\")
+    extended = "\\\\?\\UNC\\" + ordinary[2:] if ordinary.startswith("\\\\") else "\\\\?\\" + ordinary
+    for volume in (ordinary, extended):
+        # Match pathlib's lexical case convention without expanding a volume name via casefold().
+        if not drive or len(drive) != len(volume) or drive.lower() != volume.lower():
+            continue
+        if drive == volume:
+            return candidate
+        # Send only the trusted volume spelling to resolve(). Join no untrusted path components.
+        rebound = type(parent)(volume + str(candidate)[len(drive):])
+        return rebound if rebound.drive == volume else None
+    return None
+
+
+def _through_source_parents(parent: Path, relative: str) -> Path | None:
+    """Compare leading `..` from an observed real parent, without resolving the destination."""
+    written = Path(relative)
+    if written.anchor or parent.drive.startswith("\\\\"):  # leave admitted UNC paths to resolve()
+        return None
+    parts, levels = written.parts, 0
+    while levels < len(parts) and parts[levels] == "..":
+        levels += 1
+    tail = parts[levels:]
+    if not tail or not 0 < levels < len(parent.parts) or ".." in tail:
+        return None  # an introduced component before `..` may be a symlink
+    suffix = Path("/".join(tail))
+    return parent.parents[levels - 1] / suffix if not suffix.anchor else None
+
+
+_BACKLINK_SOURCE_FACTS: OrderedDict[tuple[bytes, bool], tuple[tuple[str, ...], str]] = OrderedDict()
+_BACKLINK_SOURCE_FACTS_LOCK = Lock()
+_BACKLINK_SOURCE_FACTS_LIMIT = 1024
+_BACKLINK_SOURCE_FACTS_ENTRY_BYTES = 4096  # at most 4 MiB of destination tuples and strings per process
+
+
+def _reset_backlink_source_facts_after_fork() -> None:
+    # The inherited lock may be held by a thread that did not survive the fork.
+    global _BACKLINK_SOURCE_FACTS, _BACKLINK_SOURCE_FACTS_LOCK
+    _BACKLINK_SOURCE_FACTS_LOCK = Lock()
+    _BACKLINK_SOURCE_FACTS = OrderedDict()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_backlink_source_facts_after_fork)
+
+
+def _backlink_source_facts(
+    address: KnowledgeAddress, raw: bytes, *, admit: bool = True,
+) -> tuple[tuple[str, ...], str] | None:
+    """Reuse only successfully parsed, unresolved destinations and the topic-sensitive archive state."""
+    key = hashlib.sha256(raw).digest(), address.topic in ALWAYS_ACTIVE_TOPICS
+    with _BACKLINK_SOURCE_FACTS_LOCK:
+        held = _BACKLINK_SOURCE_FACTS.get(key)
+        if held is not None:
+            _BACKLINK_SOURCE_FACTS.move_to_end(key)
+            return held
+    # Parse outside the lock: concurrent misses may parse independently.
+    source = _note(address, raw)
+    if source.source is None:
+        return None
+    destinations = tuple(link.destination for link in source.source.links)
+    facts = destinations, source.state
+    if admit and getsizeof(destinations) + sum(map(getsizeof, destinations)) <= _BACKLINK_SOURCE_FACTS_ENTRY_BYTES:
+        with _BACKLINK_SOURCE_FACTS_LOCK:
+            _BACKLINK_SOURCE_FACTS[key] = facts
+            _BACKLINK_SOURCE_FACTS.move_to_end(key)
+            if len(_BACKLINK_SOURCE_FACTS) > _BACKLINK_SOURCE_FACTS_LIMIT:
+                _BACKLINK_SOURCE_FACTS.popitem(last=False)
+    return facts
+
+
+def knowledge_backlinks(note: KnowledgeNote, shelves: tuple[KnowledgeAddress, ...]) -> tuple[dict[str, Any], ...]:
+    """Read live sources on the readable shelves, stopping at each source's first matching link.
+
+    A raw destination can rule out paths already observed across the readable
+    shelves. Only parser-confirmed links can trigger lookup, within the known
+    drive/share on Windows. The bounded digest memo keeps unresolved destinations
+    and archive states in RAM; there is no durable backlink index. Links resolve
+    anew on each walk, using the same address and spelling rules as outgoing links.
     """
     try:
         target = shelf_spelling(note.address)
     except (OSError, ValueError):  # a reserved on-disk name (the generated index): the caller's spelling, as before
         target = note.address
-    filename = _folded(target.path.name)
+    wanted = target.scope, _folded(target.topic)
+    confirmed: set[tuple[str, str]] = set()
 
-    def names_target(where: dict) -> bool:  # only a spelling of the target's own name asks the shelf
-        if where.get("scope") != target.scope or _folded(where["topic"]) != _folded(target.topic):
-            return False
+    def wanted_topic(location: tuple[str, str] | None) -> bool:
+        # sanitize_topic strips the topic *after* the .md suffix comes off.
+        return location is not None and (location[0], _folded(location[1].strip())) == wanted
+
+    def names_target(root: Path, path: Path) -> bool:
         try:
-            return where["topic"] == target.topic or shelf_spelling(
-                replace(target, topic=where["topic"])).topic == target.topic
-        except (OSError, ValueError):  # a reserved or unresolvable spelling names no note here
+            resolved = path.resolve()
+            location = _link_topic(root, resolved)
+            if location is None or not wanted_topic(location):
+                return False
+            present = resolved.is_file()
+            key = str(root), str(resolved)  # Path equality folds spelling on Windows.
+            if present and key in confirmed:
+                return True
+            where = _link_address(root, *location, present)
+            if where.topic == target.topic:
+                # Reuse an exact join for this walk only. Normalized spellings
+                # can consult a second path and still need their own checks.
+                if present and str(where.path) == key[1]:
+                    confirmed.add(key)
+                return True
+            return shelf_spelling(replace(target, topic=where.topic)).topic == target.topic
+        except (OSError, ValueError, RuntimeError):
             return False
 
+    walks = [(shelf, tuple(_shelf_addresses(shelf) or ()))
+             for shelf in {item.shelf: item for item in shelves}.values()]
+    # Exact strings, not Path equality (which folds case on Windows). A
+    # changed spelling or symlink gets no negative proof from the walk.
+    unrelated = {
+        str(resolved) for shelf, addresses in walks for address, _, resolved in addresses
+        if str(address.path) == str(resolved) and not wanted_topic(_link_topic(shelf.canonical_root, resolved))
+    }
     rows = []
-    for shelf in {item.shelf: item for item in shelves}.values():
-        for row in inventory_knowledge(shelf, navigation=True):
-            address = replace(shelf, topic=row["topic"])
+    # Admit new facts only from the first cache-sized prefix of candidates.
+    # A repeated scan of a larger shelf would otherwise evict its own next hits.
+    candidates_seen = 0
+    for shelf, addresses in walks:
+        for address, _, resolved in addresses:
+            path = address.path
+            parent = path.parent
+
+            def candidate_path(destination: str) -> Path | None:
+                try:
+                    _, relative = _link_path(destination)
+                    if not relative or (candidate := _backlink_path(shelf.canonical_root, parent, relative)) is None:
+                        return None
+                    if str(candidate) in unrelated:
+                        return None
+                    if ".." in relative and str(path) == str(resolved):
+                        compared = _through_source_parents(parent, relative)
+                        if compared is not None and str(compared) in unrelated:
+                            return None
+                    return candidate  # actual links still resolve the original spelling
+                except ValueError:  # The shared URL reader cannot resolve it.
+                    return None
+
             try:
-                raw = address.path.read_bytes()
-                text = raw.decode("utf-8", "replace")
-                spelled = (text, unquote_to_bytes(raw).decode("utf-8", "replace"),
-                           unquote(html.unescape(text).replace("\\", "")))
-                if not any(filename in _folded(form) for form in spelled):
-                    continue  # also entity- or backslash-spelled names, as the Markdown parser reads them
-                source = _note(address, raw)
-                links = knowledge_links(source)
-            except (OSError, UnicodeDecodeError, ValueError):
-                continue  # Unreadable sources or unresolvable URLs supply no link facts.
-            if any(names_target(link.get("address", {})) for link in links):
-                rows.append({"scope": address.scope, "topic": address.topic, "state": source.state})
+                raw = path.read_bytes()
+                if not may_link_to(raw, lambda value: candidate_path(value) is not None):
+                    continue
+                candidates_seen += 1
+                facts = _backlink_source_facts(address, raw, admit=candidates_seen <= _BACKLINK_SOURCE_FACTS_LIMIT)
+            except (OSError, UnicodeDecodeError):
+                continue
+            if facts is not None:
+                destinations, state = facts
+                if any((candidate := candidate_path(destination)) is not None and names_target(shelf.canonical_root, candidate)
+                       for destination in destinations):
+                    rows.append({"scope": address.scope, "topic": address.topic, "state": state})
     return tuple(rows)
 
 
@@ -744,10 +952,13 @@ def _merged_fields(old: Mapping[str, Any], supplied: Mapping[str, Any]) -> dict[
     return merged
 
 
+_RECORDED_FIELDS = frozenset({"claims", "sources"})  # fields only a write's own YAML records (``prepare_claim_write``)
+
+
 def _write_content(current: KnowledgeNote | None, content: str, mode: str,
                    old_str: str | None = None, summary: str | None = None,
-                   items: list | None = None, fields: dict[str, Any] | None = None) -> tuple[bytes, bool]:
-    """Prepare the bytes and say whether the supplied frontmatter set claims."""
+                   items: list | None = None, fields: dict[str, Any] | None = None) -> tuple[bytes, frozenset]:
+    """Prepare the bytes and say which recorded fields (``claims``, ``sources``) the supplied frontmatter set."""
     proposed = content.encode("utf-8")
     if mode == "edit":
         if current is None or current.parse_error:
@@ -760,7 +971,7 @@ def _write_content(current: KnowledgeNote | None, content: str, mode: str,
             body = compile_anchored_edits(body, [(old_str, content)])
         revised = {**(fields or {}), **({"summary": summary} if summary is not None else {})}
         if yaml_form({**current.metadata, **revised}) == yaml_form(current.metadata):
-            return current.raw[:body_start] + body.encode("utf-8"), "claims" in revised
+            return current.raw[:body_start] + body.encode("utf-8"), _RECORDED_FIELDS & frozenset(revised)
         # Revised fields (a YAML-only edit's, a summary) take the ordinary overwrite
         # merge below: each replaces its own field, every other field (unknown ones
         # too) survives, and the YAML preamble is re-rendered; the body bytes are kept as-is.
@@ -768,7 +979,7 @@ def _write_content(current: KnowledgeNote | None, content: str, mode: str,
         proposed = f"---\n{front}---\n{body}".encode("utf-8")
     elif mode == "append" and current is not None:
         separator = b"\n" if current.raw and not current.raw.endswith(b"\n") else b""
-        return current.raw + separator + proposed, False
+        return current.raw + separator + proposed, frozenset()
     source = parse_markdown_source(proposed, str(current.address.path) if current else "")
     old = current.metadata if current is not None else {}
     if source.frontmatter is None:
@@ -776,18 +987,18 @@ def _write_content(current: KnowledgeNote | None, content: str, mode: str,
             if current.parse_error:
                 raise ValueError("The current preamble is malformed; preserve its complete source when editing")
             if current.source.frontmatter_span:
-                return current.raw[:current.source.body_span.start_byte] + proposed, False
-            return proposed, False  # No forced migration of an existing plain Markdown note.
-        return b"---\ntype: note\n---\n\n" + proposed, False
+                return current.raw[:current.source.body_span.start_byte] + proposed, frozenset()
+            return proposed, frozenset()  # No forced migration of an existing plain Markdown note.
+        return b"---\ntype: note\n---\n\n" + proposed, frozenset()
     merged = _merged_fields(old, source.frontmatter)
     if current is None and (not isinstance(merged["type"], str) or not merged["type"].strip()):
         raise ValueError("A new note's type must be a non-empty string; any authored type is allowed")
-    explicit_claims = "claims" in source.frontmatter
+    explicit_fields = _RECORDED_FIELDS & frozenset(source.frontmatter)
     if yaml_form(merged) == yaml_form(source.frontmatter):
-        return proposed, explicit_claims
+        return proposed, explicit_fields
     # Unknown fields survive even when an author only supplies changed fields.
     front = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False).encode("utf-8")
-    return b"---\n" + front + b"---\n" + proposed[source.body_span.start_byte:], explicit_claims
+    return b"---\n" + front + b"---\n" + proposed[source.body_span.start_byte:], explicit_fields
 
 
 def _lifecycle_content(current: KnowledgeNote, mode: str, reason: str) -> bytes:
@@ -816,6 +1027,7 @@ class KnowledgeWriteResult:
     held: dict[str, Any] | None = None  # a stale revision this note's tail holds: knowledge_versions.held_version
     show_source: bool = True  # a refused edit item or revert says why instead of resending the note
     claims: knowledge_versions.ClaimWrite | None = None
+    source_links: tuple[dict[str, Any], ...] = ()  # the accepted write's projection, captured under the shelf lock
 
 
 def _body_text(note: KnowledgeNote) -> str:
@@ -856,8 +1068,8 @@ def write_knowledge_note(
     (``knowledge_edits.compile_edit_items``: exact ``{old_str, new_str}`` items in the
     original body, all or nothing; a refused item is ``edit_refused``, named). A
     ``content`` alone that is only a YAML block (``yaml_fields``) sets its fields
-    through the overwrite's merge and keeps every body byte; its ``claims`` field is
-    the turn's explicit write, adopted as an overwrite's.
+    through the overwrite's merge and keeps every body byte; its ``claims`` and
+    ``sources`` fields are the turn's explicit write, adopted as an overwrite's.
     ``mode=revert`` publishes the stored bytes of an earlier ``version`` of this
     note exactly (``knowledge_versions.find_version``: verified by sha256), so the
     new revision is that version; a version with other archive metadata is
@@ -959,13 +1171,13 @@ def write_knowledge_note(
         if mode == "revert" and version != revision and isinstance(target, Exception):
             return KnowledgeWriteResult(False, f"version_unavailable: {target}", current, revision, show_source=False)
         try:
-            explicit_claims = False
+            explicit_fields: frozenset = frozenset()
             if mode == "revert":
                 raw = current.raw if version == revision else target.encode("utf-8")
             elif lifecycle:
                 raw = _lifecycle_content(current, mode, reason)
             else:
-                raw, explicit_claims = _write_content(current, content, mode, old_str, summary, items, fields)
+                raw, explicit_fields = _write_content(current, content, mode, old_str, summary, items, fields)
             if mode in {"append", "overwrite"} and summary is not None:  # the written note's summary-only edit
                 raw, _ = _write_content(_note(address, raw), "", "edit", None, summary)
         except EditRefused as exc:
@@ -973,12 +1185,13 @@ def write_knowledge_note(
         except (ValueError, yaml.YAMLError) as exc:
             return KnowledgeWriteResult(False, f"invalid_note: {exc}", current, revision)
         updated = _note(address, raw)
-        if (mode == "overwrite" and writer == "turn" and explicit_claims and current is not None
+        explicit_claims = "claims" in explicit_fields
+        if (mode == "overwrite" and writer == "turn" and explicit_fields and current is not None
                 and _body_text(current).strip() and not _body_text(updated).strip()):
-            # An overwrite replaces the whole note: claims sent alone would erase it; a YAML-only edit keeps the body.
-            return KnowledgeWriteResult(False, "invalid_note: this overwrite sets claims and carries no body, so it would "
+            names = " and ".join(sorted(explicit_fields))
+            return KnowledgeWriteResult(False, f"invalid_note: this overwrite sets {names} and carries no body, so it would "
                                         f"erase the note's body ({body_chars(current)} characters); an overwrite replaces the "
-                                        "whole note: send its whole text with the claims list in its YAML, or the YAML alone "
+                                        f"whole note: send its whole text with the {names} list in its YAML, or the YAML alone "
                                         "with mode=edit, which keeps the body", current, revision)
         old_archive = {"archive": current.metadata["archive"]} if current and "archive" in current.metadata else {}
         new_archive = {"archive": updated.metadata["archive"]} if "archive" in updated.metadata else {}
@@ -993,18 +1206,20 @@ def write_knowledge_note(
                                         revision, show_source=False)
         claims = knowledge_versions.prepare_claim_write(
             address, current, updated, explicit=writer in ("turn", SEED_WRITER) and explicit_claims,
+            explicit_sources=writer in ("turn", SEED_WRITER) and "sources" in explicit_fields,
             **({"publication": knowledge_versions.latest_publication(rows, address),
                 "restored": not knowledge_versions.publication_bound_to_source(rows, address, writer, writer_input_ref)}
                if rows is not None else {}))
         unchanged = current is not None and raw == current.raw
         if unchanged and not (claims and claims.changed):
+            source_links = ()
             try:
                 if lifecycle or (claims and claims.needs_publication(revision)):
                     # Equal note bytes are no proof a prior index publication landed.
                     rebuild_knowledge_index(address)
                 if claims is not None:
                     # A restored publication is committed for this very source, so this write's identity lands with it.
-                    claims.publish(address, {key: value for key, value in (
+                    source_links = claims.publish(address, {key: value for key, value in (
                         ("task_id", task_id), ("mode", mode), ("writer", writer), ("focus", focus),
                         ("reason", reason), ("new_sha256", revision)) if value} if claims.restored else {}, revision)
             except (OSError, UnicodeDecodeError):
@@ -1014,7 +1229,7 @@ def write_knowledge_note(
                                          "old_body_chars": body_chars(current), "new_body_chars": body_chars(current),
                                          "change_chars": 0, "removed_chars": 0, "added_chars": 0, "removed_headings": [],
                                          "added_headings": [], "removed_sections": [], "body_changed": False,
-                                         "summary_changed": False}, claims=claims)
+                                         "summary_changed": False}, claims=claims, source_links=source_links)
         # A body edit keeps the preamble bytes; revised fields (a YAML-only edit's,
         # a summary beside an edit or append) may re-render them only if every other
         # field keeps its value (``type`` defaults, as the merge does), compared by exact YAML spelling.
@@ -1068,8 +1283,7 @@ def write_knowledge_note(
                 address.path.parent.mkdir(parents=True, exist_ok=True)
                 write_bytes_atomic(address.path, raw)
             rebuild_knowledge_index(address)
-            if claims is not None:
-                claims.publish(address, history, updated.revision)
+            source_links = claims.publish(address, history, updated.revision) if claims is not None else ()
             knowledge_versions.held_write(address, history)
         except (OSError, UnicodeDecodeError):
             try:
@@ -1078,4 +1292,5 @@ def write_knowledge_note(
                 observed = None
             return KnowledgeWriteResult(False, "publication_incomplete", observed, revision,
                                         delta if observed is not None and observed.raw == raw else None, history_ref)
-        return KnowledgeWriteResult(True, "saved", updated, revision, delta, history_ref, previous, claims=claims)
+        return KnowledgeWriteResult(True, "saved", updated, revision, delta, history_ref, previous, claims=claims,
+                                    source_links=source_links)

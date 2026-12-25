@@ -440,6 +440,22 @@ test('both first-party documents load the controller before CSS', () => {
     assert.match(fs.readFileSync(new URL('../modules/settings_ui.js', import.meta.url), 'utf8'), /data-theme-control/);
 });
 
+test('the index paints its palette before the first frame and defers the libraries app.js reads', () => {
+    // Deferred classic scripts and the module script run in document order once parsing ends, so every library is
+    // defined before app.js runs while the parser never stops for one; an async one would lose that order.
+    const index = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const scripts = [...index.matchAll(/<script\b([^>]*)><\/script>/g)].map(([, attributes]) => ({
+        src: attributes.match(/\ssrc="([^"]*)"/)?.[1], defer: /\sdefer\b/.test(attributes),
+        async: /\sasync\b/.test(attributes), module: /\stype="module"/.test(attributes) }));
+    const library = (name) => ({ src: `/static/${name}`, defer: true, async: false, module: false });
+    assert.deepEqual(scripts, [
+        { src: '/static/theme.js', defer: false, async: false, module: false },
+        ...['chart.umd.min.js', 'purify.min.js', 'marked.min.js', 'highlight.min.js', 'vendor/katex/katex.min.js',
+            'vendor/katex/contrib/auto-render.min.js'].map(library),
+        { src: '/static/app.js', defer: false, async: false, module: true },
+    ]);
+});
+
 /* The desktop caption follows the painted palette through the window's own bridge. */
 function recorder({ reject = false, raise = false } = {}) {
     const calls = [];

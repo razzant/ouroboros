@@ -79,6 +79,7 @@ ROUTES = {
     "zai": "zai::",
     "minimax": "minimax::",
     "cloudru": "cloudru::",
+    "aimlapi": "aimlapi::",
 }
 SESSION_ID_SHAPE = re.compile(r"^ouroboros-session-[0-9a-f]{32}$")
 PROMPT_CACHE_KEY_SHAPE = re.compile(r"^ouroboros-[0-9a-f]{32}$")
@@ -106,7 +107,7 @@ DECLARED_EXCEPTIONS = (
         row="supports_message_cache_control: families whose message cache markers OpenRouter accepts",
     ),
     DeclaredException(
-        symbol="ouroboros/llm_routing.py::openrouter_chat_routing",
+        symbol="ouroboros/llm_route_options.py::openrouter_chat_routing",
         route="openrouter",
         name_prefixes=("anthropic/",),
         payload_path="/send/extra_body/provider",
@@ -193,7 +194,7 @@ def empty_evidence(monkeypatch, tmp_path):
     settings = {
         "OPENROUTER_API_KEY": "k", "OPENAI_API_KEY": "k", "OPENAI_COMPATIBLE_API_KEY": "k",
         "OPENAI_COMPATIBLE_BASE_URL": "http://gateway.invalid/v1", "MINIMAX_API_KEY": "k",
-        "DEEPSEEK_API_KEY": "k", "ZAI_API_KEY": "k", "CLOUDRU_FOUNDATION_MODELS_API_KEY": "k",
+        "DEEPSEEK_API_KEY": "k", "ZAI_API_KEY": "k", "CLOUDRU_FOUNDATION_MODELS_API_KEY": "k", "AIMLAPI_API_KEY": "k",
         "OUROBOROS_DATA_DIR": str(tmp_path / "data"),
         "OUROBOROS_IMAGE_INPUT_MODE": "auto",
         "OUROBOROS_MODEL": CONTROL,

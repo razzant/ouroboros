@@ -138,6 +138,57 @@ def test_a_source_edit_after_the_snapshot_never_reaches_the_copy_and_refuses_not
     assert sw.find_execution_snapshot("snap1", tmp_path / "data")["baseline_sha"] == handle.baseline_sha
 
 
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_snapshot_and_delegated_result_leave_untouched_raw_crlf_as_the_base(tmp_path, monkeypatch, unreadable):
+    from ouroboros import git_observation, work_domain
+
+    source = make_source(tmp_path / "source")
+    git(source, "config", "core.autocrlf", "false")
+    raw = b"legacy CRLF\r\n"  # on Windows make_source may already have written "one" with CRLF
+    (source / "a.txt").write_bytes(raw)
+    (source / "sub" / "b.txt").write_bytes(b"two\n")  # The neighbour must not join the CRLF witness on Windows.
+    commit(source, "raw CRLF")
+    (source / ".gitattributes").write_bytes(b"*.txt text eol=lf\n")
+    git(source, "add", ".gitattributes")
+    git(source, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "attributes alone")
+    head = git(source, "rev-parse", "HEAD").stdout.strip()
+    assert subprocess.check_output(["git", "cat-file", "blob", f"{head}:sub/b.txt"], cwd=source) == b"two\n"
+
+    def stat_miss(root):
+        path = root / "a.txt"
+        seen = path.stat()
+        os.utime(path, ns=(seen.st_atime_ns, seen.st_mtime_ns + 10**10))
+        assert git(root, "--no-optional-locks", "diff", "--name-only", "HEAD").stdout.splitlines() == ["a.txt"]
+
+    stat_miss(source)
+    index = source / ".git" / "index"
+    before = index.read_bytes(), index.stat().st_mtime_ns
+    real = work_domain.run
+
+    def run(cmd, **kwargs):
+        if unreadable and "--stdin-paths" in cmd:
+            return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: fixture raw read refused")
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(work_domain, "run", run)
+    if unreadable:
+        with pytest.raises(git_observation.RawProofError, match="fixture raw read refused") as exc:
+            provision(source, tmp_path)
+        assert exc.value.paths == ["a.txt"] and refs(source) == ""
+    else:
+        handle = provision(source, tmp_path)
+        assert git(source, "diff-tree", "-r", "--name-only", head, handle.baseline_sha).stdout == ""
+        clone = pathlib.Path(handle.path)
+        assert (clone / "a.txt").read_bytes() == raw
+        stat_miss(clone)
+        (clone / "sub" / "b.txt").write_bytes(b"actual edit\n")
+        patch = tmp_path / "saved" / "workspace.patch"
+        output = sw.capture_result_commit("snap1", patch, data_dir=tmp_path / "data")
+        assert git(source, "diff-tree", "-r", "--name-only", handle.baseline_sha, output["result_sha"]).stdout == "sub/b.txt\n"
+        assert b"b/sub/b.txt" in patch.read_bytes() and b"a.txt" not in patch.read_bytes()
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+
+
 def test_a_same_size_edit_in_the_index_s_own_second_reaches_the_snapshot(tmp_path, monkeypatch):
     """Git re-reads an entry whose time is not older than its index ("racily clean"): the
     private index keeps the real index's time, so a same-size rewrite that leaves every stat

@@ -19,6 +19,7 @@ from contextvars import ContextVar
 
 _ACTOR = ContextVar("lifecycle_control_actor", default=None)
 _ACCEPT_UNKNOWN = ContextVar("lifecycle_accept_unknown", default=None)
+_CHILD_REQUEST = ContextVar("lifecycle_child_request", default=None)
 
 
 def control_actor() -> dict:
@@ -97,14 +98,22 @@ def creating_author(fence: dict | None) -> dict:
 
 
 @contextmanager
-def mind_control(actor_task_id: str, reason: str):
+def mind_control(actor_task_id: str, reason: str, *, child_request: tuple[str, str] | None = None):
     from ouroboros.utils import utc_now_iso
 
     token = _ACTOR.set({"actor": "ouroboros", "task_id": actor_task_id, "text": reason, "at": utc_now_iso()})
+    request = _CHILD_REQUEST.set((actor_task_id, *child_request) if child_request else None)
     try:
         yield
     finally:
+        _CHILD_REQUEST.reset(request)
         _ACTOR.reset(token)
+
+
+def child_request_dispatch(target_task_id: str) -> tuple[str, str]:
+    """The addressed child request's sender and observed dispatch token, not an authorization or attribution."""
+    actor, target, phase = _CHILD_REQUEST.get() or ("", "", "")
+    return (actor, phase) if target == target_task_id else ("", "")
 
 
 _OWNER_DOOR = ContextVar("lifecycle_owner_door", default=None)
@@ -165,10 +174,11 @@ def host_control():
     (``continuation_admission.release_settled_continuations``) runs as the host, not as that door, so neither
     the caller's authorship, the owner's door nor the caller's named decision reads through it."""
     tokens = (_ACTOR.set(None), _OWNER_DOOR.set(None), _ACCEPT_UNKNOWN.set(None), _LIST_ROW.set(""),
-              _PANIC_RELEASE.set(None))
+              _PANIC_RELEASE.set(None), _CHILD_REQUEST.set(None))
     try:
         yield
     finally:
+        _CHILD_REQUEST.reset(tokens[5])
         _PANIC_RELEASE.reset(tokens[4])
         _LIST_ROW.reset(tokens[3])
         _ACCEPT_UNKNOWN.reset(tokens[2])

@@ -146,13 +146,14 @@ def _route_frame(answer: Any, task: Mapping[str, Any], *, tool_schemas, nano_bas
 
 def _lowest_density(task: Mapping[str, Any], route: Mapping[str, Any], evidence: Any) -> Optional[float]:
     from ouroboros.capability_evidence import canonical_evidence_root, lowest_main_token_density
+    from ouroboros.density_identity import route_scope
     from ouroboros.memory_view import view_role
 
     # The witness view the fit reads (``context_fit.build_context_fit_plan``).
     meta = task.get("task_metadata") if isinstance(task.get("task_metadata"), dict) else {}
     role = view_role({**task, "metadata": task.get("metadata") or meta})
     return lowest_main_token_density(canonical_evidence_root(), str(evidence.route_fp or ""), str(route.get("model") or ""),
-                                     view_kind=DENSITY_VIEW_KINDS.get(role, role))
+                                     view_kind=DENSITY_VIEW_KINDS.get(role, role), tokenizer=route_scope(route, evidence))
 
 
 def _refuses(chars: int, frame: Tuple[int, int, float, int, Any]) -> bool:

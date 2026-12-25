@@ -28,7 +28,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
-import hashlib
 import json
 import logging
 import pathlib
@@ -37,6 +36,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
+from ouroboros import review_frames, review_pause, review_records
 from ouroboros.config import (
     adaptive_quorum, get_finalization_grace_sec, get_llm_transport_read_timeout_sec,
     get_runtime_mode, get_task_abs_ceiling_sec,
@@ -46,19 +46,27 @@ from ouroboros.review_body_fact import body_fact, layer_for
 from ouroboros.review_ledger import (
     NOT_PERFORMED_PHRASES, PART_CHANGE, PART_RESULT, PART_SKILL, build_wave_record, ledger_root,
     load_record, new_record_id, panel_facts, panel_not_reached, reduce_verdict, retain_text_source, revise_record, row_verdict,
-    seat_findings, write_record,
+    seat_findings, settle_pending_payload, write_record,
 )
 from ouroboros.settings_scales import EFFORT_SCALE
 from ouroboros.reviewer_slot_config import ComposedPanel, PanelCompositionError as ReviewChangeArgumentError
 from ouroboros.tools.arg_feedback import argument_refusal
 from ouroboros.tools.parallel_review import run_parallel_review
 from ouroboros.tools.registry import ToolContext, ToolEntry
+from ouroboros.tools.review_change_binding import (
+    assigned_review_root as _assigned_review_root,
+    require_system_review_authority,
+    review_git_root,
+    review_workspace_binding,
+)
 from ouroboros.tools.review_change_custody import (
-    arm_rejoin, install_paid_stamp, pending_round_attempt, settle_attempt,
+    arm_rejoin, change_round_key, collect_index_round, index_dispatch_key, install_paid_stamp, pending_round_attempt,
+    settle_attempt,
 )
 from ouroboros.tools.review_helpers import checklist_fingerprint
+from ouroboros.tools.git_plumbing import COMMIT_REVIEW_CALL_FIELDS
 from ouroboros.tools.review_subject import (
-    ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, reuse_or_none,
+    ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, legacy_index_reuse, reuse_or_none,
     review_retry_key, review_reuse_key, review_round_sha,
 )
 from ouroboros.utils import run_cmd, utc_now_iso
@@ -86,15 +94,14 @@ PUBLIC_SUBJECT_KINDS = tuple(kind for kind in SUBJECT_KINDS if kind != SKILL)
 # The part a system review's one seat answers: a report, outside the verdict
 # questions (``review_ledger.PARTS``), so its record never states a verdict.
 REPORT_PART = "report"
-MAIN_SEAT = "main"
 # Wave block reasons the seat rows state themselves (findings, quorum, coupling);
 # any other block keeps a verdict recomputed over the assigned seats from PASS.
 _ROW_STATED_BLOCKS = frozenset({"", "critical_findings", "review_quorum", "coupling_not_performed", "change_unanswered"})
 # Block reasons whose cause the record states without the wave's own words: its seats' answers (findings,
-# unparseable answers, quorum, an unanswered question or open custody, ``NOT_PERFORMED_PHRASES``) or its
+# quorum, an unanswered question or open custody, ``NOT_PERFORMED_PHRASES``) or its
 # dispatch refusal. Any other block — the host's own (``infra_failure``, ``fixed_overflow``, ``preflight``)
 # or one not named here — keeps its producer's words as the record's wave failure note (#2516).
-_RECORD_STATED_BLOCKS = frozenset({"critical_findings", "parse_failure", "review_quorum", "review_wave_budget_insufficient",
+_RECORD_STATED_BLOCKS = frozenset({"critical_findings", "review_quorum", "review_wave_budget_insufficient",
                                    "review_wave_billing_authority_unavailable", "no_counted_reviewers", *NOT_PERFORMED_PHRASES})
 _GIT_PROBE_TIMEOUT_SEC = 30
 
@@ -120,11 +127,12 @@ class ReviewChangeRequest:
     surface: str = SURFACE
     answer: str = ""  # subject=result: the reply under review (omitted = the task's latest reply)
     since_review: str = ""  # a change review record to compare against (review_history.subject_comparison)
+    frames_manifest: str = ""  # the author's frames of a change (review_frames), frozen at intake
 
 
 _ARG_NAMES = frozenset(ReviewChangeRequest.__dataclass_fields__)
 _TEXT_ARGS = ("root", "workspace_root", "subject", "base", "head", "surface", "goal", "scope",
-              "reason", "reviewer_effort", "review_rebuttal", "answer", "since_review")
+              "reason", "reviewer_effort", "review_rebuttal", "answer", "since_review", "frames_manifest")
 
 
 def wave_tool_name(request: Any) -> str:
@@ -198,8 +206,9 @@ def parse_request(args: Dict[str, Any]) -> ReviewChangeRequest:
         problems.append(f"coupling_only belongs to a change review; a {subject} review asks one question of every seat")
     if text["answer"].strip() and subject != RESULT:
         problems.append("answer belongs to subject=result")
-    if text["since_review"].strip() and subject not in CHANGE_KINDS:
-        problems.append("since_review belongs to a change review (subject index, worktree or base..head)")
+    for name in ("since_review", "frames_manifest"):
+        if text[name].strip() and subject not in CHANGE_KINDS:
+            problems.append(f"{name} belongs to a change review (subject index, worktree or base..head)")
     effort = text["reviewer_effort"].strip()
     if effort and effort not in EFFORT_SCALE:
         problems.append(f"reviewer_effort must be one of {', '.join(EFFORT_SCALE)}, got {effort!r}")
@@ -209,14 +218,14 @@ def parse_request(args: Dict[str, Any]) -> ReviewChangeRequest:
     if problems:
         raise ReviewChangeArgumentError("; ".join(problems))
     return ReviewChangeRequest(
-        root="system_repo" if subject == "system" else root, workspace_root=text["workspace_root"].strip(),
+        root="system_repo" if subject == "system" else root, workspace_root=text["workspace_root"] if text["workspace_root"].strip() else "",
         subject=subject, base=base, head=head,
         goal=text["goal"], scope=text["scope"], author_questions=lists["author_questions"],
         reviewers=lists["reviewers"], reason=text["reason"], coupling_only=lists["coupling_only"],
         reviewer_effort=effort, review_rebuttal=text["review_rebuttal"],
         treat_as_body=treat is True and subject not in SINGLE_QUESTION,
         answer=text["answer"], since_review=text["since_review"].strip(),
-        surface=surface)
+        frames_manifest=text["frames_manifest"].strip(), surface=surface)
 
 
 # --- Root -------------------------------------------------------------------------
@@ -246,64 +255,27 @@ def _governance_repo(ctx: ToolContext) -> pathlib.Path:
     return pathlib.Path(serving_repo_dir_for(ctx)).resolve()
 
 
-def _admitted_workspace_root(ctx: ToolContext, value: str) -> pathlib.Path:
-    """``schedule_subagent``'s ``workspace_root`` policy: an existing folder the
-    caller can already read, relative paths against its available workspace."""
-    from ouroboros.tool_access_reads import admit_child_start_folder, capture_parent_workspace
-
-    try:
-        path = pathlib.Path(value).expanduser()
-        if not path.is_absolute():
-            parent = capture_parent_workspace(ctx)
-            if not parent.get("root") or parent.get("availability") == "unavailable":
-                raise ValueError("a relative workspace_root needs an available workspace; name an absolute folder")
-            path = pathlib.Path(parent["root"]) / path
-        return pathlib.Path(admit_child_start_folder(ctx, path, {}))
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise ReviewChangeArgumentError(f"workspace_root {value!r} is not a registered folder this task can read: {exc}") from exc
-
-
 def resolve_review_root(ctx: ToolContext, binding: Any, request: ReviewChangeRequest) -> Tuple[str, pathlib.Path]:
     """(root_kind, top level) of the repository this call reviews."""
-    from ouroboros.tools import git_vcs_ops
-
+    from ouroboros.tools import git_vcs_ops, registry_core
     if request.workspace_root:
-        start = _admitted_workspace_root(ctx, request.workspace_root)
+        binding = binding or review_workspace_binding(ctx, request.workspace_root)
+        start = binding.target_path
+        if not registry_core._presence_binding_allowed(ctx, binding):
+            raise ReviewChangeArgumentError(registry_core.PRESENCE_RESOURCE_BLOCKED)
     else:
         try:
             start = pathlib.Path(git_vcs_ops._vcs_binding(ctx, binding, root=request.root).base_path)
         except (OSError, ValueError, RuntimeError) as exc:
             raise ReviewChangeArgumentError(f"root={request.root} does not resolve here: {exc}") from exc
-    top = _git_line(start, "rev-parse", "--show-toplevel")
-    if not top:
-        raise ReviewChangeArgumentError(
-            f"{start} is not inside a git repository; name a registered repository with workspace_root, or root=system_repo")
-    root = pathlib.Path(top).resolve()
+    root = review_git_root(start, timeout=_GIT_PROBE_TIMEOUT_SEC)
+    if request.workspace_root and root != start and not registry_core._presence_binding_allowed(
+            ctx, review_workspace_binding(ctx, str(root))):
+        raise ReviewChangeArgumentError(registry_core.PRESENCE_RESOURCE_BLOCKED)
     assigned = _assigned_review_root(ctx)
     if assigned is not None and not root.is_relative_to(assigned):
         raise ReviewChangeArgumentError(f"review_change is limited to the assigned work at {assigned}; got {root}")
     return ("system_repo" if root == _system_repo(ctx) else "active_workspace"), root
-
-
-def _assigned_review_root(ctx: ToolContext) -> Optional[pathlib.Path]:
-    """Ordinary working children may ask reviewers about their own physical work.
-
-    Read access to another registered folder grants no review authority there.
-    Cyber keeps its existing authority; a read-only child stays read-only.
-    """
-    from ouroboros.contracts.task_constraint import normalize_task_constraint
-    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-    from ouroboros.tool_access import active_tool_profile
-
-    profile = active_tool_profile(ctx)
-    if profile == "local_readonly_subagent":
-        raise ReviewChangeArgumentError("a read-only child cannot dispatch review_change")
-    if profile != "acting_subagent" or mode_has_unrestricted_agency(get_runtime_mode()):
-        return None
-    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
-    if not constraint or not constraint.write_root:
-        raise ReviewChangeArgumentError("review_change requires an assigned write root")
-    return pathlib.Path(constraint.write_root).resolve()
 
 
 def _verify_revisions(root: pathlib.Path, request: ReviewChangeRequest) -> None:
@@ -385,49 +357,56 @@ class _Wave:
     root_task_id: str
     record_id: str
     label: str
+    legacy_reuse_key: Any = None  # lookup only, never a key for dispatch
+    usage_wave_id: str = ""  # the purchase its sends bill (its record id; a rejoin keeps the recorded one)
     # The open attempt this wave collects. None for a new round.
     rejoin: Any = None
     capture_started_at: str = ""
     # Test execution supplied by the in-process caller, bound to the frozen subject.
     execution: Dict[str, Any] = dataclasses.field(default_factory=lambda: {"status": "unobserved"})
+    # The author's frames, frozen at intake (``review_frames``); a rejoin's are its recorded request's.
+    frames: Dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
-def _dispatched_execution(ctx: ToolContext, record_id: str, attempt: Any) -> Dict[str, Any]:
-    """The original exhibit, from the ledger or the paid request if dispatch crashed
-    before the ledger write. Legacy absence stays unobserved, never today's fact."""
-    from ouroboros.review_evidence import pending_commit_review_evidence
+def _rejoin_wave(ctx: ToolContext, wave: _Wave, attempt: Any) -> _Wave:
+    """The original exhibit and purchase id, from the ledger or the paid request if dispatch crashed
+    before the ledger write. Legacy absence stays unobserved, never today's fact; an older record's
+    retry-key id stays as written, and an id neither names stays empty: a rejoin mints none."""
+    from ouroboros.review_evidence import pending_review_origin
 
+    record_id = str(attempt.review_record_id or wave.record_id)
     try:
         record = load_record(ledger_root(ctx), record_id) or {}
     except (OSError, ValueError):
         record = {}
-    if record:
-        return dict(record.get("preflight_execution") or {"status": "unobserved"})
+    usage_id, execution = str(record.get("review_wave_id") or ""), record.get("preflight_execution")
     collector = SimpleNamespace(**vars(ctx))
     collector._pending_review_attempt = attempt
     collector._current_review_retry_key = attempt.review_retry_key
-    return pending_commit_review_evidence(collector, "preflight_execution") or {"status": "unobserved"}
+    if not record or not usage_id:
+        original_execution, origin_id = pending_review_origin(collector)
+        usage_id = usage_id or origin_id
+        if not record:
+            execution = original_execution
+    reuse_key = wave.reuse_key
+    if wave.request.surface in {"change", "preflight"}:
+        reuse_key = getattr(attempt, "review_selection", {}).get("reuse_key") or (record.get("fingerprints") or {}).get("reuse_key", "")
+    return dataclasses.replace(wave, rejoin=attempt, record_id=record_id, usage_wave_id=usage_id, reuse_key=reuse_key,
+                               execution=execution or {"status": "unobserved"}, frames=review_frames.recorded_frames(collector))
 
 
-def advisers_round_key(retry_key: str, panel: ComposedPanel) -> str:
-    """The custody key of an advisers-only wave: its round under these advisers, apart from the counted round."""
-    return f"{retry_key}:advisers:{hashlib.sha256(json.dumps(sorted(panel.additional)).encode('utf-8')).hexdigest()[:16]}"
-
-
-def _round_sha(request: ReviewChangeRequest, frozen: Any) -> str:
-    """Identity (b) of this request over this frozen subject."""
+def _round_sha(request: ReviewChangeRequest, frozen: Any, frames: str = "") -> str:
+    """Identity (b) of this request over this frozen subject (``frames``: the frozen author frames' digest)."""
     from ouroboros.tools.commit_gate import compute_rebuttal_sha256
 
     return review_round_sha(frozen, rebuttal_sha=str(compute_rebuttal_sha256(request.review_rebuttal) or ""),
                             questions=request.author_questions, goal=request.goal, scope=request.scope,
-                            since_review=request.since_review)
+                            since_review=request.since_review, frames=frames)
 
 
 def wave_label_material() -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the label a change or
     preflight wave hands its seats as its commit message, for every subject kind, against a base or not."""
-    from types import SimpleNamespace
-
     return [_wave_label(SimpleNamespace(surface=surface, subject=subject, base="⟨base⟩" if against else "",
                                         head="⟨head⟩"), pathlib.Path("⟨root⟩"))
             for surface in (SURFACE, "preflight") for subject in ("base..head", "index", "worktree")
@@ -439,31 +418,36 @@ def _wave_label(request: ReviewChangeRequest, root: pathlib.Path) -> str:
         return "review_change result: this task's result against what was asked (review only; nothing is delivered)"
     if request.surface == SKILL:
         return f"skill_review: the payload of skill {root.name} (review only; nothing is enabled or granted)"
+    against = bool(request.base and request.subject != "base..head")
+    label = _wave_label_prefix(request, against=against) + (request.base if against else "")
+    return f"{label} of {root.name} (review only; nothing is committed)"
+
+
+def _wave_label_prefix(request, *, against=False):
     span = {"base..head": f"{request.base}..{request.head}", "index": "staged index", "worktree": "worktree"}
-    against = f" against {request.base}" if request.base and request.subject != "base..head" else ""
     surface = "" if request.surface == SURFACE else f" {request.surface}"
-    return f"review_change{surface}: {span[request.subject]}{against} of {root.name} (review only; nothing is committed)"
+    return f"review_change{surface}: {span[request.subject]}" + (" against " if against else "")
 
 
 def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, panel: ComposedPanel, *,
-                  root: pathlib.Path, fact: Any, layer: str, rejoin: Any = None) -> _Wave:
+                  root: pathlib.Path, fact: Any, layer: str, rejoin: Any = None, frames: Any = None) -> _Wave:
     """Every identity of this wave, computed under its own panel."""
     from ouroboros.tools.commit_gate import commit_review_contract_fingerprint, compute_rebuttal_sha256, resolve_root_task_id
 
     if request.surface == RESULT:
         from ouroboros.tools.review_result import result_contract_fingerprint, result_rules
 
-        rules, contract = result_rules(), result_contract_fingerprint
+        rules = result_rules()
+        contract = functools.partial(result_contract_fingerprint, remote=any(seat.slot.engine for seat in panel.seats))
     elif request.surface == SKILL:
         from ouroboros.tools.review_skill import skill_contract_fingerprint, skill_rules
 
         rules, contract = skill_rules(), skill_contract_fingerprint
     else:
         # A change or preflight wave is held to its layer's change brief, as the commit gate is to the body's.
-        rules, contract = checklist_fingerprint(layer), functools.partial(commit_review_contract_fingerprint, layer=layer)
-    from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY
-
-    enforcement = RECORDED_REVIEW_AUTHORITY
+        rules = checklist_fingerprint(layer)
+        contract = functools.partial(commit_review_contract_fingerprint, layer=layer,
+                                     packet_frames=review_frames.has_frozen_frames(frames))
     # A rejoin collects under the contract its dispatch recorded. The rules stay the record's
     # provenance (``_finish_record``), never identity (a): governance text buys no new wave.
     contract_fp = str(rejoin.review_contract_fingerprint or "") if rejoin is not None else str(contract() or "")
@@ -471,80 +455,88 @@ def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, p
     # Identity (b), the logical round, enters both the reuse key (a) and the custody
     # retry key (c): a new rebuttal/question/brief/revision pair is a new wave and a
     # new physical operation; a retry of the same round rejoins the old one.
-    round_sha = _round_sha(request, frozen)
-    reuse_key = review_reuse_key(
-        frozen, layer=layer, assigned=panel.assigned, enforcement=enforcement, contract_fp=contract_fp,
-        round_sha=round_sha)
+    round_sha = _round_sha(request, frozen, review_frames.frames_digest(frames))
+    reuse_key_of = functools.partial(review_reuse_key, layer=layer, assigned=panel.assigned, round_sha=round_sha,
+                                   enforcement=review_records.RECORDED_REVIEW_AUTHORITY, contract_fp=contract_fp)
     # A subject may name the root task its paid-cycle allowance belongs to ("" = the manual lane,
     # counted per content version): a skill reviewed from the Skills page is nobody's task.
     ceiling_root = getattr(frozen, "ceiling_root", None)
+    record_id = new_record_id()
     return _Wave(request=request, frozen=frozen, panel=panel, root=root, fact=fact, layer=layer, rules=rules,
-                 enforcement=enforcement, contract_fp=contract_fp, rebuttal_sha=rebuttal_sha,
-                 retry_key=review_retry_key(frozen, round_sha=round_sha), reuse_key=reuse_key,
+                 enforcement=review_records.RECORDED_REVIEW_AUTHORITY, contract_fp=contract_fp, rebuttal_sha=rebuttal_sha,
+                 retry_key=review_retry_key(frozen, round_sha=round_sha), reuse_key=reuse_key_of(frozen),
+                 legacy_reuse_key=legacy_index_reuse(frozen, reuse_key_of),
                  root_task_id=str(ceiling_root if ceiling_root is not None else resolve_root_task_id(ctx) or ""),
-                 record_id=new_record_id(), label=_wave_label(request, root))
+                 record_id=record_id, label=_wave_label(request, root), usage_wave_id=record_id, frames=dict(frames or {}))
 
 
-# The shared task context's review state; the wave runs with this call's
-# identities and a fresh history, and every field is restored afterwards.
-_CTX_FIELDS = (
-    "last_push_succeeded", "_review_advisory", "_last_triad_models", "_last_coupling_result",
-    "_last_triad_raw_results", "_last_review_critical_findings", "_last_review_block_reason",
-    "_last_review_advisory_findings", "_last_review_verdict", "_last_scope_raw_result",
-    "_last_review_structured", "_review_degraded_reasons", "_current_review_tool_name",
-    "_current_review_retry_key", "_current_review_record_id", "_review_reconcile_only",
-    "_review_frozen_rows", "_review_custody_lost", "_current_review_attempt_number",
-    "_author_commit_source", "_author_commit_scope", "_author_commit_decision", "_author_commit_record", "_commit_review_status",
-    "_current_review_rebuttal_sha256", "_current_review_contract_fingerprint", "_review_history",
-    "_review_iteration_count", "_coupling_review_history", "_coupling_review_history_rounds",
-    "_triad_withheld_seat_records",
-    "_review_paid_stamp", "_review_reserved_roster", "_review_reserved_operations",
-    "_review_pending_invocation_checkpoint", "_last_review_slot_executions", "_pending_review_attempt",
-    "_commit_preflight", "_commit_review_panel",
-    "_review_dispute_history", "_review_dispute_input", "_preflight_execution", "_review_since",
+# The task context's review state and the commit call's staging (#5180: a wave inside commit_reviewed keeps that
+# record): the wave runs with this call's identities and a fresh history, and every field is restored afterwards.
+_WAVE_ONLY_FIELDS = (
+    "_last_coupling_result", "_last_review_verdict", "_current_review_rebuttal_sha256", "_current_review_contract_fingerprint",
+    "_review_history", "_review_iteration_count", "_coupling_review_history", "_coupling_review_history_rounds",
+    "_triad_withheld_seat_records", "_review_paid_stamp", "_review_reserved_roster", "_review_reserved_operations",
+    "_review_pending_invocation_checkpoint", "_review_dispute_history", "_own_staging_tail", "_review_continuation_sends",
 )
+_CTX_FIELDS = _WAVE_ONLY_FIELDS + COMMIT_REVIEW_CALL_FIELDS
 
 
 @contextlib.contextmanager
-def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[None]:
+def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[str]:
     from ouroboros.tools import git as git_mod
 
     missing = object()
     saved = {name: getattr(ctx, name, missing) for name in _CTX_FIELDS}
     try:
-        git_mod._reset_commit_review_state(ctx)
+        git_mod._reset_commit_review_state(ctx, wave.frames)
+        ctx._review_continuation_sends = {}  # what this wave's sends hand off first (``continued_bill``)
         ctx._current_review_tool_name = wave_tool_name(wave.request)
         ctx._current_review_retry_key = wave.retry_key
         ctx._current_review_record_id = wave.record_id
+        if wave.request.subject == SKILL and getattr(ctx, "_skill_review_lifecycle_job_id", ""):
+            from ouroboros.skill_review_runner import checkpoint_review_wave
+
+            checkpoint_review_wave(ctx, wave.record_id, wave.usage_wave_id, skill_name=wave.frozen.skill)
         ctx._current_review_rebuttal_sha256 = wave.rebuttal_sha
         ctx._current_review_contract_fingerprint = wave.contract_fp
         ctx._review_history, ctx._review_iteration_count, ctx._coupling_review_history = [], 0, {}
         ctx._review_dispute_history, ctx._review_dispute_input = None, None
         ctx._preflight_execution, ctx._review_since = wave.execution, wave.request.since_review
-        from ouroboros import review_pause
-        if wave.rejoin is not None:
-            with review_pause.receptive_author(review_pause.rejoin_binding(ctx, wave.record_id)):
-                yield
-        else:
-            yield
+        with contextlib.ExitStack() as stack:
+            if wave.usage_wave_id:
+                from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
+
+                scope = current_usage_scope() or UsageScope()
+                stack.enter_context(usage_scope(dataclasses.replace(scope, review_wave_id=wave.usage_wave_id)))
+            gap = ""
+            if wave.rejoin is not None:
+                arm_rejoin(ctx, wave)
+                binding, gap = review_pause.recorded_rejoin_binding(ctx)
+                stack.enter_context(review_pause.receptive_author(binding))
+            yield gap
     finally:
+        left = getattr(ctx, "_review_detached_operations", None)  # the seats this wave's author left
         for name, value in saved.items():
             if value is missing:
                 with contextlib.suppress(AttributeError):
                     delattr(ctx, name)
             else:
                 setattr(ctx, name, value)
+        if left:  # keep the outer list's identity and the inner wave's keyed rows
+            if isinstance(outer := getattr(ctx, "_review_detached_operations", None), list):
+                outer.extend(row for row in left if row not in outer)
+            else:
+                ctx._review_detached_operations = left
 
 
 def _dispatch(ctx: ToolContext, wave: _Wave) -> Dict[str, Any]:
-    """Run the one wave; the paid stamp records it at its first physical dispatch.
-    A rejoin runs the same wave on the gate's reconcile-only path (nothing new is
-    sent; the open operation is collected under the attempt row it opened)."""
+    """Run the one wave; the paid stamp records it at its first physical dispatch. A rejoin buys no new wave: on the
+    gate's reconcile-only path it may first send a start its seats carried, or re-submit one under its original key
+    (``review_pause.reference_terms``), and collects the open operation under the attempt row it opened."""
     from ouroboros.tools import git as git_mod
     from ouroboros.tools.review_helpers import goal_with_author_questions
 
     holder = install_paid_stamp(ctx, wave)
-    arm_rejoin(ctx, wave)
     goal = goal_with_author_questions(wave.request.goal, wave.request.author_questions)
     try:
         review_err, _coupling, block_reason, advisory = run_parallel_review(
@@ -641,13 +633,12 @@ def _checkout_custody(ctx: ToolContext, forensic: Dict[str, Any]) -> Dict[str, A
 
 def wave_facts(ctx: ToolContext, wave: _Wave, *, outcome: Dict[str, Any], forensic: Dict[str, Any]) -> Dict[str, Any]:
     """The ledger facts of this wave, in the commit gate's vocabulary."""
-    from ouroboros.review_records import ReviewRequest, resolve_review_wave
     from ouroboros.tools import git as git_mod
 
     task_id = str(getattr(ctx, "task_id", "") or "")
     structured = dict(forensic.get("structured") or {})
     triad_raw = list(forensic.get("triad_raw") or [])
-    refusal = outcome.get("dispatch_refusal")
+    refusal = outcome.get("dispatch_refusal") or structured.get("dispatch_refusal")
     if refusal is None and forensic.get("block_reason") in {
         "review_wave_budget_insufficient", "review_wave_billing_authority_unavailable",
     }:
@@ -661,15 +652,13 @@ def wave_facts(ctx: ToolContext, wave: _Wave, *, outcome: Dict[str, Any], forens
     with contextlib.suppress(Exception):
         mode = str(git_mod._current_runtime_mode() or "")
     return {
-        "task_id": task_id, "root_task_id": wave.root_task_id,
-        "review_wave_id": resolve_review_wave(ReviewRequest(
-            surface=wave.request.surface, goal=wave.request.goal or wave.label, task_id=task_id,
-            retry_key=wave.retry_key), {}, ""),
+        # One purchase, one billing id: its sends' usage rows, actors and wake pins name it; the retry key stays custody.
+        "task_id": task_id, "root_task_id": wave.root_task_id, "review_wave_id": wave.usage_wave_id,
         "subject": wave.frozen, "repo_dir": str(wave.root), "commit_message": wave.label,
         "governance_root": str(wave.frozen.spec.governance_root or ""), "layer": wave.layer,
         "body_fact": str(wave.fact.body), "body_how": str(wave.fact.how),
         "goal": wave.request.goal, "scope": wave.request.scope, "author_questions": list(wave.request.author_questions),
-        "since_review": wave.request.since_review,
+        "since_review": wave.request.since_review, "frames": review_frames.frames_digest(wave.frames),
         "binding_fingerprint": str(wave.frozen.diff_sha), "review_contract_fingerprint": wave.contract_fp,
         "rebuttal_sha256": wave.rebuttal_sha, "enforcement": wave.enforcement, "mode": mode,
         "dispute_input": forensic.get("dispute_input"),
@@ -686,6 +675,7 @@ def wave_facts(ctx: ToolContext, wave: _Wave, *, outcome: Dict[str, Any], forens
         "preflight": {"status": "not_performed", "record_id": ""},
         "preflight_execution": dict(forensic.get("preflight_execution") or {"status": "unobserved"}),
         "reuse_key": wave.reuse_key if refusal is None else "", "retry_key": wave.retry_key,
+        "panel": wave.panel.facts,
         "composition": str(wave.panel.facts.get("composition") or "full_pool"),
         "composition_reason": str(wave.panel.facts.get("reason") or ""),
         "chosen_by": str(wave.panel.facts.get("chosen_by") or "owner"),
@@ -738,46 +728,61 @@ def _finish_record(record: Any, wave: _Wave, outcome: Dict[str, Any], *, reuse_k
     additional = set(wave.panel.additional)
     for seat in record.rows:
         seat["additional"] = str(seat.get("seat_id") or "") in additional
-    panel = dict(record.panel or {})
     if additional and record.rows:
         # The verdict and its quorum are the ASSIGNED seats' alone; the panel block
         # describes everyone who sat (``panel_facts`` counts the added seats apart).
         verdict = _assigned_verdict(record, outcome)
         record.verdict = {**dict(record.verdict or {}), **verdict}  # ``brief.parts``: the questions seats were asked
-        panel = panel_facts(record.rows, composition=str(wave.panel.facts.get("composition") or "full_pool"),
-                            reason=str(wave.panel.facts.get("reason") or ""),
-                            chosen_by=str(wave.panel.facts.get("chosen_by") or "owner"))
-    record.panel = {**panel, **wave.panel.facts, "not_reached": panel_not_reached(record.rows, lost_is_terminal=True)}
+        record.panel.update(panel_facts(record.rows, composition=record.panel["composition"],
+                                        reason=record.panel["reason"], chosen_by=record.panel["chosen_by"]))
+    record.panel["not_reached"] = panel_not_reached(record.rows, lost_is_terminal=True)
     if wave.request.surface == "preflight":
         for key in ("pool", "strictness", "pool_empty", "main_self_review", "reason_missing"):
             record.panel.pop(key, None)
 
 
 def _write(drive: Any, record: Any, *, rejoin: bool = False) -> Tuple[Dict[str, Any], bool]:
-    """Write the one record (a rejoin revises the record its open operation left pending, keeping what that
-    dispatch's seats read: the subject's identity, the brief and the fingerprints with the reuse key over its
-    rebuttal; the seats' answers, refs and custody facts are the settling wave's); an unwritten record is
-    answered from memory and says so."""
+    """Write the one record over its untouched reservation (revision 0) or as a first write. A rejoin, or a record a
+    collector revised since its reservation, is merged under the same ledger lock, keeping what that dispatch's seats read:
+    the subject's identity, the brief and the fingerprints with the reuse key over its rebuttal; the seats' answers, refs
+    and custody facts are the settling wave's, and so is what its checkout retention kept, pending or settled (the writer
+    alone decides whether its checkout survives). An unwritten record is answered as merged (else from memory) and says
+    so; a rejoin that never read its record knows no whole bill."""
     def settle(prior: Dict[str, Any]) -> Dict[str, Any]:
-        from ouroboros.review_ledger import STATE_SETTLED, settle_pending_payload
-
         fresh = record.to_dict()
+        if not rejoin and int(prior.get("revision") or 0) == 0:  # its own reservation, still untouched
+            return fresh
         merged = settle_pending_payload(prior, fresh)
-        if fresh.get("state") == merged.get("state") == STATE_SETTLED:
-            # Checkout retention is custody, not the immutable reviewed subject.
-            merged["subject"].update({key: fresh["subject"][key] for key in
-                                      ("retained_checkout", "retention") if key in fresh.get("subject", {})})
+        # The collector may leave empty retention; this writer owns the checkout it kept.
+        merged["subject"] = {**dict(merged.get("subject") or {}), **{
+            key: fresh["subject"][key] for key in ("retained_checkout", "retention") if key in fresh.get("subject", {})}}
         return merged
 
+    return _write_outcome(drive, record.record_id, settle, lambda _: record.to_dict(), rejoin=rejoin, first=record)
+
+
+def _write_outcome(drive, record_id, merge, fallback, *, rejoin, first=None):
+    """Keep the locked merge if the write fails. A collector can only revise its original record."""
+    entered, prepared = False, None
+
+    def settle(prior):
+        nonlocal entered, prepared
+        entered = True
+        prepared = merge(prior)
+        return prepared
+
     try:
-        revised = revise_record(drive, record.record_id, settle) if rejoin else None
-        return revised or write_record(drive, record), True
+        revised = revise_record(drive, record_id, settle)
+        if revised is None and first is None:
+            raise OSError("the original review record disappeared during collection")
+        return (write_record(drive, first) if revised is None else revised), True
     except (OSError, ValueError) as exc:
         log.warning("review_change ledger record was not written", exc_info=True)
-        payload = record.to_dict() if hasattr(record, "to_dict") else dict(record)
+        payload = prepared if prepared is not None else fallback(entered)
+        if rejoin and prepared is None:  # no current ledger read proves the whole bill
+            payload["cost"] = {**dict(payload.get("cost") or {}), "unknown": True}
         verdict = dict(payload.get("verdict") or {})
-        verdict["degraded_reasons"] = [*(verdict.get("degraded_reasons") or []), f"review_ledger_unwritten: {exc}"]
-        payload["verdict"] = verdict
+        payload["verdict"] = {**verdict, "degraded_reasons": [*(verdict.get("degraded_reasons") or []), f"review_ledger_unwritten: {exc}"]}
         return payload, False
 
 
@@ -785,23 +790,26 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
             retention: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Build, finish and write the one record; the result is read back from it."""
     from ouroboros.reviewer_slot_config import bind_reviewer_slot_record_id
+    from ouroboros.tools.review_collection import continued_bill
 
     drive = ledger_root(ctx)
     record = build_wave_record(facts, surface=wave.request.surface, record_id=wave.record_id, drive_root=drive)
     _finish_record(record, wave, outcome, reuse_key=str(facts.get("reuse_key") or ""), retention=retention)
     if outcome.get("failure"):  # retained before the index row names the record
         record.verdict = {**dict(record.verdict or {}), "wave_failures": [wave_failure_note(drive, record, outcome["failure"])]}
-    # A rejoin settles the SAME record the open operation left pending: the gate's
-    # rule (commit_gate: a later settlement raises ``revision``, never a second record).
+    # A rejoin revises the original record. Only this wave's timestamped executions take its id.
     payload, durable = _write(drive, record, rejoin=wave.rejoin is not None)
-    # The gate's binding: this wave's OWN execution rows (keyed by seat, stamped
-    # with the wave's timestamps) take the record id; a later run of a seat by
-    # another surface keeps its own.
     with contextlib.suppress(Exception):
         bind_reviewer_slot_record_id(dict(facts.get("slot_executions") or {}), str(payload.get("record_id") or ""))
-    durable = settle_attempt(ctx, wave, outcome, payload, facts) is not False and durable
-    result = review_result(payload, reused=False)
+    # An unwritten verdict leaves the paid reservation collectable from its exact producer receipts.
+    if durable or not (outcome.get("attempt") or {}).get("paid"):
+        durable = settle_attempt(ctx, wave, outcome, payload, facts) is not False and durable
+    # A rejoin joins its purchase at $0 but for what its own workers did, as its ledger notes it (``_wave_context``'s).
+    joined = None if wave.rejoin is None else continued_bill(payload, ctx._review_continuation_sends)
+    result = _result_with_stopped_offers(ctx, payload, reused=False, cost=joined)
     result["durable"] = durable
+    if wave.request.surface == SKILL:
+        result["paid"] = bool((outcome.get("attempt") or {}).get("paid"))
     if wave.request.surface not in SINGLE_QUESTION:
         from ouroboros.review_history_view import queue_review_history_context
         queue_review_history_context(ctx, family="commit", repo_root=wave.root,
@@ -809,15 +817,48 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
     return result
 
 
-def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
-    """The tool's answer (contract item 3), read from one ledger record."""
+def _result_with_stopped_offers(ctx: ToolContext, record: Dict[str, Any], *, reused: bool,
+                                cost: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """First delivery and reuse read the original attempt's roster, like collection, without repairing it."""
+    result = review_result(record, reused=reused, cost=cost)
+    if not (offers := result["continuable_seats"]):
+        return result
+    from ouroboros.store import StoreError
+    from ouroboros.tools.review_collection import offered_now, resolve_reference
+
+    try:
+        root, attempt, _ = resolve_reference(ctx, result["review_reference"])
+        if attempt is None:
+            raise ValueError("the original paid attempt or its recorded roster is unavailable")
+        if str(record.get("task_id") or "") != str(ctx.task_id):  # a Continue reads its predecessor's wave (#2901)
+            raise ValueError("a predecessor's stopped seat is its own author's to continue")
+    except (OSError, StoreError, ValueError) as exc:
+        result["continuable_seats"] = []
+        result["continuation_unavailable"] = [
+            {**{key: offer[key] for key in ("seat_id", "operation_id", "run_id")},
+             "reason": "roster_unavailable", "message": f"roster_unavailable: {exc}"} for offer in offers]
+    else:
+        result.update(offered_now(ctx, root, attempt, record))
+    return result
+
+
+def review_result(record: Dict[str, Any], *, reused: bool, cost: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The tool's answer (contract item 3), read from one ledger record; ``cost``: this call's own share of a purchase
+    it joined or continued (``continued_bill``), which ``reused`` never overrides; else a replay's $0 or a new bill."""
     from ouroboros.review_continuation import continuable_seats
     from ouroboros.review_execution_projection import ledger_seat_for_read, ledger_seat_model
+    from ouroboros.review_price import retained_bill
     from ouroboros.review_projection import panel_observations
 
     verdict = dict(record.get("verdict") or {})
     checklist = dict((record.get("brief") or {}).get("checklist") or {})
     models, answers = panel_observations(record)
+    bill = retained_bill(record)
+    skill_usage = {}
+    if record.get("surface") == SKILL:
+        delivery = ((record.get("brief") or {}).get("skill") or {}).get("delivery") or {}
+        seats = (delivery.get("seats") or {}).values()
+        skill_usage = {"prompt_chars": max((seat.get("brief_chars") or 0 for seat in seats if isinstance(seat, dict)), default=0)}
     return {
         "record_id": str(record.get("record_id") or ""), "state": str(record.get("state") or ""),
         "revision": record.get("revision", 1),
@@ -835,7 +876,10 @@ def review_result(record: Dict[str, Any], *, reused: bool) -> Dict[str, Any]:
                       "how": str(checklist.get("how") or "unknown"),
                       "treat_as_body": bool(checklist.get("treat_as_body"))},
         "tests": dict(record.get("tests") or {"policy": "NOT_RUN", "result": "unknown"}),
-        "cost": {"usd": 0.0, "unknown": False} if reused else dict(record.get("cost") or {}),
+        # This call's price (a replay's $0, its own workers' share) beside the purchase's bill as its record states it: a seat
+        # subtotal whose gaps, a Light verdict reading billed apart from its seat included, stay unknown, never $0 or complete.
+        "cost": dict(cost) if cost is not None else {"usd": 0.0, "unknown": False} if reused else dict(bill),
+        "review_wave_id": record.get("review_wave_id"), "wave_cost": dict(bill), **skill_usage,
         "reused": reused,
         "continuable_seats": continuable_seats(record),
         "enforcement": str(record.get("enforcement") or ""),
@@ -945,8 +989,6 @@ def _as_report(record: Any, drive: Any, text: str) -> None:
     """The system seat answers ``report``, outside the verdict questions: the verdict
     is recomputed over no question (never PASS) and the report is retained as the
     seat's answer."""
-    from ouroboros.review_ledger import retain_text_source
-
     for seat in record.rows:
         seat["parts"], seat["parts_answered"] = [REPORT_PART], [REPORT_PART] if seat["parts_answered"] else []
         if text:
@@ -999,7 +1041,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     and ``usage``; ``BudgetExceeded`` propagates."""
     from dataclasses import replace
 
-    from ouroboros.deep_self_review import SystemReviewAsk, run_deep_self_review
+    from ouroboros.deep_self_review import SystemReviewAsk, _start_gap, run_deep_self_review
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY, new_review_wave_id, reported_review_cost, review_failure_facts
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
@@ -1043,6 +1085,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
             "slot_id": row.slot_id, "status": "error" if failed else "responded", "raw_text": "" if failed else report,
             "model_id": str(usage.get("resolved_model") or ""), "cost_usd": cost,
             "capability_delta": list(usage.get("capability_delta") or []),
+            "usage": {"review_source_delivery": _start_gap(usage)[0]},  # the start's gap code alone, as its report reads it
             # A failed /review keeps its reason on the row, before the report text can be pruned.
             **(review_failure_facts({"status": "error", "error": report,
                                      "failure_code": str(usage.get("reason_code") or "")}) if failed else {})}],
@@ -1066,17 +1109,18 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     return result
 
 
-def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
+def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontext, **args: Any) -> Dict[str, Any]:
     """The tool's runtime entry, shared with the operator script: one subject, at
     most one paid wave, one ledger record. A deterministic call error raises
-    ``ReviewChangeArgumentError`` before any reviewer is paid."""
+    ``ReviewChangeArgumentError`` before any reviewer is paid. In-process callers
+    may scope fresh dispatch only, after exact reuse and rejoin and before reservation."""
     binding = args.pop("_resolved_binding", None)
     # In-process callers (the commit gate's look, the contributor lane) hand the test
     # execution they established; the tool surface has no such argument.
     supplied_execution = args.pop("_preflight_execution", None)
     public_execution = args.pop("_public_execution", False)
-    # The host collecting a running wave it did not start names that wave's recorded round
-    # (its retry key): it rejoins the open operation at $0 and never buys another wave.
+    # The host collecting a running wave it did not start names that wave's recorded round (its retry key): it
+    # rejoins the open operation and never buys another wave (what it may still pay: ``review_pause.reference_terms``).
     rejoin_key = str(args.pop("_rejoin_retry_key", "") or "")
     # The host's delivery step hands the result subject it already froze, so the wave it dispatches or
     # collects is of exactly that material (a recapture could name a later artifact the seats never saw).
@@ -1091,16 +1135,18 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
     chosen_by = str(args.pop("_chosen_by", "") or "ouroboros")
     # The commit gate's look leaves this many of the pool's waves to the panel it runs before (0 for every tool call).
     cycles_held = int(bool(args.pop("_cycles_held", 0)))  # one panel wave, or none
+    # The author's frames an in-process caller already froze (the commit gate's look, the operator script).
+    supplied_frames = args.pop("_frames", None)
     request = parse_request(args)
     if request.subject == SKILL and frozen_skill is None:
         raise ReviewChangeArgumentError("subject=skill is skill_review's own: call skill_review for a skill payload")
     if request.subject == "system":
-        if _assigned_review_root(ctx) is not None:
-            raise ReviewChangeArgumentError("review_change is limited to the assigned work; subject=system is unavailable")
+        require_system_review_authority(ctx)
         return run_system_review(ctx, reviewer=request.reviewers[0] if request.reviewers else "",
                                  effort=request.reviewer_effort, goal=request.goal,
                                  author_questions=request.author_questions, reason=request.reason)
     governance = _governance_repo(ctx)
+    frames = review_frames.tool_frames(ctx, request.frames_manifest, supplied_frames)  # before any subject is read or seat paid
     required_root = False
     if request.subject == RESULT:
         from ouroboros.tools.review_result import (
@@ -1112,7 +1158,7 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
         result = frozen_result if frozen_result is not None else result_subject(ctx, request, governance_root=governance)
         if frozen_result is None:
             earlier = running_earlier_request(ctx, result)
-            # Only to collect: the same unchanged call rejoins that round's open operation at $0; any other call
+            # Only to collect: the same unchanged call rejoins that round's open operation (no new wave); any other call
             # (another brief, a lost operation) reviews the request as it is now.
             if earlier is not result and pending_round_attempt(
                     ctx, root=pathlib.Path(earlier.spec.root), tool_name=wave_tool_name(request),
@@ -1136,75 +1182,49 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
         spec = ReviewSubjectSpec(root_kind=root_kind, root=str(root), kind=request.subject, base=request.base,
                                  head=request.head, governance_root=str(governance), surface=request.surface,
                                  body_fact=str(fact.body), body_how=str(fact.how), layer=layer)
-    # The gate's own subject (the body's staged index against HEAD) is read on its live
-    # root exactly as the gate reads it unless its interactive author may leave the wave
-    # on an addressed message (``_read_subject``); every other subject is materialized in an
-    # isolated checkout, where every delivery reads the frozen tree, at the path of this
-    # TASK's custody of its ROUND (identity c plus the task that keys attempt rows): a
-    # rerun of the round reads the checkout its open operation still may, another
-    # task's wave of the round never removes it, and open custody after the wave keeps
-    # it (review_subject.isolated_checkout).
+    capture_started_at = utc_now_iso() if request.surface == "preflight" else ""
+    frozen_index = freeze_subject(ctx, spec) if not rejoin_key and is_gate_subject(spec) else None
     retention: Dict[str, Any] = {}
     task_id = str(getattr(ctx, "task_id", "") or "")
     unfrozen: List[str] = []
-    # Advisers alone keep their own round (``advisers_round_key``): a counted, omitted or host request never
-    # inherits their roster, and only the same advisers' request joins it. A named panel that cannot be
-    # composed now is composed after the lookup, where a still-open round of it is collected first.
-    early = None
-    if not rejoin_key and (supplied_panel is not None or request.reviewers or request.coupling_only):
+    frames_digest = review_frames.frames_digest(frames)
+    if frozen_index is not None and frozen_index.diff_text.strip():
+        if collected := collect_index_round(ctx, frozen_index, _round_sha(request, frozen_index, frames_digest),
+                                            request=request, label=_wave_label(request, root),
+                                            explicit_base=_wave_label_prefix(request, against=True)):
+            return collected
+    early = refused = None
+    if not rejoin_key and (frozen_index is not None or supplied_panel is not None or request.reviewers or request.coupling_only):
         try:
             early = (single_question_panel(supplied_panel, request.surface) if supplied_panel is not None else
                      compose_panel(request, body=layer == "body", required_root=required_root, chosen_by=chosen_by))
-        except ReviewChangeArgumentError:
-            early = None
-    advisers = early is not None and bool(early.seats) and all(seat.additional for seat in early.seats)
+        except ReviewChangeArgumentError as exc:
+            if frozen_index is not None:  # the exact saved choice was already sought
+                raise
+            refused = exc
+    from ouroboros.review_state import replay_look_head
+    from ouroboros.tools.review_change_custody import open_change_round
+    from ouroboros.tools.review_subject import _frozen, _normalized_spec
 
-    keys: Dict[str, str] = {}
-
-    def round_key_of(identity: Any) -> str:
-        key = review_retry_key(identity, round_sha=_round_sha(request, identity))
-        if advisers and key not in keys:
-            adviser_key = advisers_round_key(key, early)
-            # The identical adviser request collects its own operation before a
-            # same-intent counted round, when both are open.
-            if pending_round_attempt(ctx, root=root, tool_name=wave_tool_name(request), retry_key=adviser_key) is not None:
-                keys[key] = adviser_key
-            elif pending_round_attempt(ctx, root=root, tool_name=wave_tool_name(request), retry_key=key) is not None:
-                keys[key] = key
-            else:
-                keys[key] = adviser_key
-        elif early is None and (request.reviewers or request.coupling_only):
-            # A previously-dispatched adviser may have been disabled after the
-            # call returned. Do not re-compose the mutable catalog before
-            # collecting that recorded operation. The persisted retry key owns
-            # the canonical seat identity; raw selectors may be roster handles.
-            from ouroboros.tools.review_change_custody import pending_round_attempt_prefix
-            adviser_prefix = f"{key}:advisers:"
-            rejoin = pending_round_attempt_prefix(
-                ctx, root=root, tool_name=wave_tool_name(request), retry_key_prefix=adviser_prefix,
-                selectors=[*request.reviewers, *request.coupling_only])
-            if rejoin is not None:
-                keys[key] = str(rejoin.review_retry_key)
-        return keys.get(key, key)
-    reading = (contextlib.nullcontext(result) if request.subject in SINGLE_QUESTION
-               else _read_subject(ctx, spec, request, retention, task_id, unfrozen, round_key_of))
-    capture_started_at = utc_now_iso() if request.surface == "preflight" else ""
+    single = request.subject in SINGLE_QUESTION
+    identity = result if single else frozen_index or _frozen(ctx, _normalized_spec(ctx, spec), "")
+    if not str(getattr(identity, "diff_text", "") or "").strip():
+        raise ReviewChangeArgumentError(f"subject={request.subject} of {root} has no change to review")
+    key = review_retry_key(identity, round_sha=_round_sha(request, identity, frames_digest))
+    tool_name = wave_tool_name(request)
+    purchase_refusal = None
+    if rejoin_key or frozen_index is not None:
+        round_key = rejoin_key or index_dispatch_key(key, request, early)
+    else:
+        round_key, purchase_refusal = change_round_key(
+            ctx, root, key, request=request, panel=early, tool_name=tool_name,
+            system_index=(spec.root_kind, spec.kind) == ("system_repo", "index"), refusal=refused)
+    rejoin = open_change_round(ctx, root, round_key, tool_name) if frozen_index is None and round_key is not None else None
+    if rejoin is None and (rejoin_key or refused is not None):
+        raise refused or ReviewChangeArgumentError("the running review named for collection has no open operation left")
+    reading = (contextlib.nullcontext(identity) if single or purchase_refusal is not None else
+               _read_subject(ctx, spec, retention, unfrozen, identity, round_key, rejoin))
     with reading as frozen:
-        if not str(getattr(frozen, "diff_text", "") or "").strip():
-            raise ReviewChangeArgumentError(f"subject={request.subject} of {root} has no change to review")
-        # Locate an already-paid round before consulting mutable pool settings (a named panel only
-        # decided its advisers' round above). An absent or changed row cannot substitute a new operation for this one; a continuation
-        # recorded on the round outranks its cached roster (projected first, then rejoined).
-        round_key = rejoin_key or round_key_of(frozen)
-        from ouroboros.review_state import make_repo_key, replay_look_head
-        from ouroboros.tools.review_collection import repair_round
-        from ouroboros.tools.review_change_custody import review_state_root
-
-        repair_round(ctx, review_state_root(ctx), repo_key=make_repo_key(root), tool_name=wave_tool_name(request),
-                     retry_key=round_key)
-        rejoin = pending_round_attempt(ctx, root=root, tool_name=wave_tool_name(request), retry_key=round_key)
-        if rejoin_key and rejoin is None:
-            raise ReviewChangeArgumentError("the running review named for collection has no open operation left")
         if rejoin is not None:
             from ouroboros.tools.review_change_custody import recorded_change_panel
             panel = recorded_change_panel(ctx, rejoin)
@@ -1217,62 +1237,75 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
             bind_panel(ctx, panel)
         with _panel_in_force(panel):
             wave = dataclasses.replace(_prepare_wave(ctx, request, frozen, panel, root=root, fact=fact, layer=layer,
-                                                     rejoin=rejoin),
+                                                     rejoin=rejoin, frames=frames),
                                        execution=bind_execution_exhibit(supplied_execution, frozen,
                                                                         public=public_execution))
-            wave = dataclasses.replace(wave, retry_key=round_key, capture_started_at="" if rejoin else capture_started_at)
+            if round_key is not None:
+                wave = dataclasses.replace(wave, retry_key=round_key, capture_started_at="" if rejoin else capture_started_at)
             if rejoin is not None:
-                record_id = str(rejoin.review_record_id or wave.record_id)
-                wave = dataclasses.replace(wave, rejoin=rejoin, record_id=record_id,
-                                           execution=_dispatched_execution(ctx, record_id, rejoin))
+                wave = _rejoin_wave(ctx, wave, rejoin)
             else:
-                prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions)
+                prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions,
+                                      legacy_key=wave.legacy_reuse_key, owner_task=task_id)
                 if prior is not None:
+                    from ouroboros.tools.review_collection import reference_lineage
+
                     replay_look_head(ledger_root(ctx), prior["record"])
-                    return {**review_result(prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"]),
-                            **_allowance(ctx, wave)}
+                    return {**_result_with_stopped_offers(ctx, prior["record"], reused=True), **_words_since_reuse(ctx, prior["record"]),
+                            **reference_lineage(ctx, prior["record"]), **_allowance(ctx, wave)}
+                if purchase_refusal is not None:
+                    raise purchase_refusal
                 exhausted = _cycles_exhausted(ctx, wave, cycles_held)
                 if exhausted is not None:
                     return _refuse_exhausted(ctx, wave, exhausted)
                 from ouroboros.deadline_utils import review_deadline_reserve_exhausted
 
-                if (reserve_hit := review_deadline_reserve_exhausted(ctx)) is not None and wave.enforcement != "blocking":
+                if (reserve_hit := review_deadline_reserve_exhausted(ctx)) is not None:
                     return _refuse_deadline_reserve(ctx, wave, reserve_hit)
-            with _wave_context(ctx, wave):
-                outcome = _dispatch(ctx, wave)
-                forensic = _forensic(ctx)
-                forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen]
-                retention.update(_checkout_custody(ctx, forensic))
-                if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
-                    from ouroboros.tools.review_brief_coupling import release_wave_copies
+            from ouroboros.review_wave import producers_reading
 
-                    release_wave_copies((forensic.get("structured") or {}).get("retrieving_manifests"))
-                from ouroboros import review_pause
+            try:
+                with _new_wave_scope() if rejoin is None else contextlib.nullcontext():
+                    return _run_change_wave(ctx, wave, retention, unfrozen)
+            finally:
+                # A seat that registered before an interruption still reads the frozen checkout.
+                retention.update(producers_reading(task_id, str(getattr(frozen, "checkout", "") or "")))
 
-                kind = request.surface if request.surface in SINGLE_QUESTION else "change"
-                settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
-                left = (review_pause.watch_left_review(ctx, surface=kind, retry_key=wave.retry_key,
-                        record_id=wave.record_id, reissue="review_change(review_reference=the original reference)")
-                        if settled.get("durable") else None)
-            if settled.get("state") == "pending" and left is None:
-                # Nobody waits for these seats any more: their record settles once they finish
-                # (at the latest when this task ended), whether or not the call is re-issued.
-                review_pause.owe_unwaited_review(ctx, surface=kind, retry_key=wave.retry_key,
-                                                 record_id=str(settled.get("record_id") or wave.record_id))
-            return {**settled, **_allowance(ctx, wave)}
+
+def _run_change_wave(ctx, wave, retention, unfrozen):
+    with _wave_context(ctx, wave) as gap:
+        outcome = _dispatch(ctx, wave)
+        forensic = _forensic(ctx)
+        forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen, *([gap] if gap else [])]
+        retention.update(_checkout_custody(ctx, forensic))
+        if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
+            review_frames.release_session_copies(ctx, (forensic.get("structured") or {}).get("retrieving_manifests"))
+        kind = wave.request.surface if wave.request.surface in SINGLE_QUESTION else "change"
+        settled = _settle(ctx, wave, wave_facts(ctx, wave, outcome=outcome, forensic=forensic), outcome, retention)
+        review_pause.bind_wave_settlement(ctx, settled, surface=kind, retry_key=wave.retry_key,
+                                          durable=settled.get("durable"), skill_lifecycle=kind == SKILL)
+    return {**settled, **_allowance(ctx, wave)}
 
 
 @contextlib.contextmanager
-def _read_subject(ctx: ToolContext, spec: Any, request: ReviewChangeRequest, retention: Dict[str, Any],
-                  task_id: str, unfrozen: List[str], round_key_of: Any) -> Iterator[Any]:
-    """Every subject but the gate's own is read in this round's isolated checkout. A
-    receptive author (``review_pause``) may leave the wave, so its gate subject is read
-    there too; a checkout that cannot be prepared keeps the live synchronous read, disclosed."""
+def _read_subject(ctx, spec, retention, unfrozen, identity, round_key, rejoin):
+    """Read a new subject in isolation, or rejoin without rebuilding its recorded checkout."""
     from ouroboros import review_pause
+    from ouroboros.tools.review_change_custody import recorded_reading_checkout
+
+    if rejoin is not None:
+        if checkout := recorded_reading_checkout(ctx, rejoin):
+            with isolated_checkout(ctx, spec, retain=lambda: retention, retained_checkout=checkout,
+                                   staged_binding={"tree_sha": identity.tree_sha, "parents": [identity.parent_sha]}):
+                yield dataclasses.replace(identity, checkout=str(checkout))
+        else:
+            yield identity
+        return
 
     def isolated() -> Any:
-        return isolated_checkout(ctx, spec, retain=lambda: retention, token=lambda identity: checkout_token(
-            round_key_of(identity), task_id=task_id))
+        return isolated_checkout(ctx, spec, retain=lambda: retention,
+                                 token=lambda _: checkout_token(round_key, task_id=str(getattr(ctx, "task_id", "") or "")),
+                                 frozen_subject=identity)
     if not is_gate_subject(spec):
         with isolated() as frozen:
             yield frozen
@@ -1288,7 +1321,7 @@ def _read_subject(ctx: ToolContext, spec: Any, request: ReviewChangeRequest, ret
                 yield frozen
                 return
     with review_pause.receptive_author(None):
-        yield freeze_subject(ctx, spec)
+        yield identity
 
 
 def _handle_new_review_change(
@@ -1297,12 +1330,12 @@ def _handle_new_review_change(
     author_questions: Optional[List[str]] = None, reviewers: Optional[List[str]] = None, reason: str = "",
     coupling_only: Optional[List[str]] = None, reviewer_effort: str = "", review_rebuttal: str = "",
     treat_as_body: bool = False, answer: str = "", since_review: str = "", _resolved_binding: Any = None,
-    wake_on: Any = None,
+    wake_on: Any = None, frames_manifest: str = "",
 ) -> str:
-    from ouroboros import review_pause
     from ouroboros.review_continuation import ContinuationRefused
 
     ctx._left_review_wait = None  # a new review act is the author's explicit next choice
+    ctx._review_detached_operations = []
     if str(subject or "").strip() == SKILL or str(surface or "").strip() == SKILL:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)",
                                 ["subject=skill is skill_review's own: call skill_review(skill=...) for a skill payload"],
@@ -1312,7 +1345,7 @@ def _handle_new_review_change(
         exhibit = execution_exhibit(ctx)
         # The tool's interactive author may leave the wave on an addressed message (the
         # operator script's synchronous entry binds nothing).
-        from ouroboros.review_waiting import select_helpers
+        from ouroboros.review_waiting import left_wake_message, select_helpers
         state = select_helpers(ctx, wake_on)
         if str(subject or "").strip() == "system" and any((wake_on or {}).values()):
             raise ValueError("wake_on requires retained review custody; subject=system uses a synchronous report wait")
@@ -1321,7 +1354,7 @@ def _handle_new_review_change(
                 ctx, root=root, workspace_root=workspace_root, subject=subject, base=base, head=head, surface=surface,
                 goal=goal, scope=scope, author_questions=author_questions, reviewers=reviewers, reason=reason,
                 coupling_only=coupling_only, reviewer_effort=reviewer_effort, review_rebuttal=review_rebuttal,
-                treat_as_body=treat_as_body, answer=answer, since_review=since_review,
+                treat_as_body=treat_as_body, answer=answer, since_review=since_review, frames_manifest=frames_manifest,
                 _resolved_binding=_resolved_binding, _preflight_execution=exhibit if exhibit.get("status") == "passed" or exhibit.get("observed") else None,
                 _public_execution=True)
     except ContinuationRefused as exc:  # a choice recorded on this round that could not be sent now
@@ -1331,9 +1364,8 @@ def _handle_new_review_change(
     except ValueError as exc:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)], effect="No reviewer was dispatched.")
     result.pop("usage", None)
-    if (getattr(ctx, "_left_review_wait", None) or {}).get("surface") in {"change", RESULT, SKILL}:
-        event = ("A selected outcome or wake time was ready" if any(row.get("reason") in {"helper_result", "review_result", "wake_at"} for row in
-                 getattr(ctx, "_review_detached_operations", []) or []) else "An addressed message reached you")
+    left = getattr(ctx, "_left_review_wait", None) or {}
+    if left.get("surface") in {"change", RESULT, SKILL} and (event := left_wake_message(ctx, left.get("retry_key"))):
         result["message"] = (event + " while the reviewers ran: this call returned and their paid work continues "
                              "separately; " + left_wave_terms() + " " + str(result.get("message") or ""))
     text = json.dumps(result, ensure_ascii=False, indent=2, default=str)
@@ -1344,12 +1376,13 @@ def left_wave_terms(*, commit: bool = False) -> str:
     """The one sentence every pending return gives about a wave its author left: the settlement notice reaches
     only a task that still runs (``review_pause.watch_left_review``); after the task ends the ledger record
     keeps the outcome, readable by id, and a late mark shows it only where the room's ownership is proven
-    (``late_review_marks.owning_room``); collection by reference is its author's or, for a commit review, its
-    recorded Continue successor's (``review_collection.resolve_reference``)."""
-    return ("a [Review settled] notice follows the whole wave while this task runs; after this task ends, the "
+    (``late_review_marks.owning_room``); collection by reference is its author's, and its recorded Continue
+    successor collects a commit review or reads any other at $0 (``review_collection.collect_change``)."""
+    return ("a [Review settled] notice follows if the whole wave settles while this task runs; after this task ends, the "
             "outcome stays in its record, readable by id, and shows as late feedback in this room when the room "
             "is known; collecting it through review_reference is "
-            + ("this task's or its recorded Continue successor's." if commit else "this task's alone."))
+            + ("this task's or its recorded Continue successor's." if commit else
+               "this task's; its recorded Continue successor may read it, sending nothing."))
 
 
 def _publish_result_refusal_fact(ctx: ToolContext, text: str, reason: str) -> str:
@@ -1363,12 +1396,25 @@ def _publish_result_refusal_fact(ctx: ToolContext, text: str, reason: str) -> st
 
 
 def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, continue_seats: Any = None,
-                          _resolved_binding: Any = None, **args: Any) -> str:
+                          author_conclusion: Any = None, read: Any = False, _resolved_binding: Any = None,
+                          **args: Any) -> str:
     from ouroboros.review_continuation import ContinuationRefused
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.review_waiting import publish_delivery
-    from ouroboros.tools.review_collection import collect_change
+    from ouroboros.tools.review_collection import collect_change, conclude_change
 
+    if read is not False and (read is not True or review_reference is None or args or continue_seats is not None
+                              or author_conclusion is not None):  # refused before any repair, send or write (#3418)
+        return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [
+            "read=true goes with the exact review_reference alone (no continue_seats, author_conclusion, subject, "
+            "brief or panel)"], effect="No reviewer was dispatched and no choice was repaired.")
+    if author_conclusion is not None:  # the author's $0 word on a recorded code review's change (owner 1A)
+        try:
+            if review_reference is None or args or continue_seats is not None:
+                raise ValueError("author_conclusion goes with the exact review_reference alone")
+            return json.dumps(conclude_change(ctx, review_reference, author_conclusion), ensure_ascii=False, indent=2)
+        except (ValueError, LookupError) as exc:
+            return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)], effect="No reviewer was dispatched.")
     if review_reference is None and continue_seats is not None:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", ["continue_seats needs the exact review_reference"],
                                 effect="No reviewer was dispatched.")
@@ -1387,7 +1433,7 @@ def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, con
         try:
             if args:
                 raise ValueError("review_reference cannot be combined with subject, brief or panel arguments")
-            payload = collect_change(ctx, review_reference, continue_seats)
+            payload = collect_change(ctx, review_reference, continue_seats, read=read)
             text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
         except ContinuationRefused as exc:  # a typed $0 refusal naming the current offer
             return json.dumps(exc.payload(), ensure_ascii=False, indent=2, default=str)
@@ -1400,9 +1446,15 @@ def _handle_review_change(ctx: ToolContext, review_reference: Any = None, *, con
         except (ValueError, LookupError) as exc:
             return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)],
                                     effect="No reviewer was dispatched.")
-    record = load_record(ledger_root(ctx), str(payload.get("record_id") or "")) if payload.get("record_id") else None
-    # The receipt covers the rows this text rendered; a seat that settled since is not in it.
-    return publish_delivery(ctx, text, record, rendered_rows=payload.get("rows") or []) if record else text
+    deliver = payload.get("durable") is not False or (review_reference is None and not payload.get("reused"))
+    try:
+        record = load_record(ledger_root(ctx), str(payload["record_id"])) if deliver and payload.get("record_id") else None
+    except (OSError, ValueError):
+        record = None
+    # The receipt covers only the rows this text rendered and the verdict a settled result payload named.
+    told = payload.get("aggregate", "") if payload.get("state") == "settled" and (payload.get("review_reference") or {}).get("surface") == RESULT else ""
+    return publish_delivery(ctx, text, record, rendered_rows=payload.get("rows") or [],
+                            rendered_verdict=told) if record else text
 
 
 def _review_change_tool_timeout_sec() -> Optional[float]:
@@ -1417,33 +1469,30 @@ def _review_change_tool_timeout_sec() -> Optional[float]:
 
 
 _DESCRIPTION = (
-    "Review a change WITHOUT committing it: one paid reviewer wave on a subject in any registered repository, "
-    "written to the review ledger. commit_reviewed alone lands in the system repository; other roots use this by "
-    "judgment (it never starts itself and runs no tests: tests.policy=NOT_RUN). Subjects: base..head (commits), "
-    "index (staged) or worktree (live) against base (default HEAD), frozen in an isolated checkout "
-    "(only a synchronous caller reads the body's own staged index live). Mail mid-wave returns a pending outcome; "
-    "reviewers continue, a [Review settled] notice follows while this task runs, and review_reference collects the "
-    "original subject at $0 even after edits. The body is read against the body layer, anything else against the universal core "
-    "checklist. Panel: outside Cyber Pro an own-body review names ticked reviewers, with a reason when narrowed (else a "
-    "typed $0 refusal); Cyber Pro and other repositories compose freely. Omitted means the whole pool; an enabled "
-    "unticked row is an added critic (alone, Cyber Pro only: heard, no verdict, no Required review). surface=preflight seats only the ONE enabled row you name (pool member or "
-    "not): an optional early look, never the commit panel. subject=system (surface=system) is /review: one row "
-    "(Main by default) reads the whole system against BIBLE.md and reports. subject=result (surface=result) "
-    "reviews THIS task's result instead of a change: the reply (answer, default your latest), the files and "
-    "effects the task produced, and what was asked; every seat answers one question, whether the result does what "
-    "was asked, judged on the result, and on the method only where the owner's words or explicit choice fixed it. "
-    "On a Required root, name ticked reviewers, with a reason when narrowed (else a $0 refusal); delivering "
-    "unreviewed, the host seats the whole pool. A result revised after a review reached you is reviewed again "
-    "only if you ask, delivery being your own acceptance. "
-    "Auto composes the named rows. Cyber Pro composes freely. A child's "
-    "own result review composes freely. Under Auto ask when another mind's check could change what you deliver or "
-    "your human asks for one. Task review Off refuses it; it counts its own paid cycles. The same subject, "
-    "surface, panel and ask return the settled verdict free (reused=true), even after a guide changed; after a "
-    "settled wave formed no verdict they buy a new wave, except a fully answered adviser-only wave is returned "
-    "as NOT_PERFORMED with reused=true, while a running or unknown one is collected, never "
-    "resent. A verdict never locks anything. Returns JSON {record_id, "
-    "aggregate, per_question, panel, rows, subject, checklist, tests, cost, reused, findings; a code subject adds "
-    "code_review_allowance, the work's one paid code-review count, collected too} (+ report for subject=system)."
+    'Review without committing through one paid reviewer wave on a registered repo, recorded in the ledger. Only '
+    'commit_reviewed lands system-repo changes. In other repos choose review explicitly; it never self-starts or tests '
+    "(tests.policy=NOT_RUN). Freeze base..head commits, staged index or live worktree against base (default HEAD) in "
+    "isolation. Only a synchronous caller reads the body's staged index live. Mail mid-wave returns pending. Review "
+    'continues; a saved wait can notify this task. review_reference with read=true rereads the original '
+    'subject after edits for $0 without sending; alone it may pay a chosen or carried start or Light reading. Body review '
+    'uses the body layer, other repos the universal core checklist. Panel: outside Cyber Pro an own-body review names '
+    'ticked reviewers, with a reason when narrowed (else a $0 refusal); Cyber Pro and other repositories compose '
+    'freely. Omitted means the whole pool; an enabled unticked row is an added critic (alone, Cyber Pro only: heard, '
+    'no verdict, no Required review). surface=preflight seats only the ONE enabled row you name, ticked or not: an '
+    'optional early look, never the commit panel. subject=system (surface=system) is /review: one row (Main by default) '
+    "reads the whole system against BIBLE.md and reports. subject=result (surface=result) reviews THIS task's result: "
+    'the reply (answer, default your latest), the files and effects the task produced, and what was asked; every seat '
+    "answers whether the result does what was asked, judged on the result, and on the method only where the owner's "
+    'words or explicit choice fixed it. On a Required root the own-body panel rule applies; delivering unreviewed, the '
+    'host seats the whole pool. A result revised after a review reached you is reviewed again only if you ask, delivery '
+    "being your own acceptance. Auto composes the named rows; Cyber Pro and a child's own result review compose "
+    "freely. Under Auto ask when another mind's check could change what you deliver or your human asks for one. Task "
+    'review Off refuses it; it counts its own paid cycles. Same subject, surface, panel and ask reuse the settled '
+    'verdict for free (reused=true), even after a guide change. A settled wave without verdict buys a new one, except '
+    'a fully answered adviser-only wave returns NOT_PERFORMED (reused=true). Collection rejoins the same wave. '
+    'Verdicts never lock. Returns JSON {record_id, aggregate, per_question, panel, rows, subject, '
+    "checklist, tests, cost, reused, findings; a code subject adds code_review_allowance, the work's one paid "
+    'code-review count, collected too} (+ report for subject=system).'
 )
 
 
@@ -1457,23 +1506,34 @@ def _names(description: str) -> Dict[str, Any]:
 
 def get_tools() -> List[ToolEntry]:
     from ouroboros.review_continuation import CONTINUE_SEATS_SCHEMA
+    from ouroboros.review_doctrine import CONCLUSION_STATES
     from ouroboros.review_waiting import wake_on_schema
     properties = {
         "wake_on": wake_on_schema(),
         "review_reference": {"type": "object", "description": (
-            "The exact reference a review returned. Alone (no other argument) it is a pure $0 collection of that "
-            "wave; it sends nothing except a continuation an earlier continue_seats call recorded and could not "
-            "send. With continue_seats it records that new choice and sends it.")},
+            "The exact reference a review returned. With read=true, read it without sending. Alone, it collects too, "
+            "and may pay for a chosen or carried start or a Light reading. With continue_seats, record and "
+            "send a new choice.")},
+        "read": {"type": "boolean", "description": "With review_reference alone: a pure $0 read, never a send."},
         # The lead fits the direct-OpenAI custom description bound by a few characters (#2628): the seat
         # shape lives in the prose and in parse_selections' $0 refusal, not in this wire's schema clause.
         "continue_seats": {"type": "array", "items": {"type": "object"}, "description": CONTINUE_SEATS_SCHEMA["description"]},
+        # The same bound: its shape lives in this prose and in conclude_change's $0 refusal (Astra RQ1 F12).
+        "author_conclusion": {"type": "object", "description": (
+            "With review_reference alone, $0: {state: " + " | ".join(CONCLUSION_STATES) + ", rationale}: that code "
+            "review's change was given up, merged with no pr_merge receipt, or is in work (again, or beyond the one "
+            "delivery a merge ends). No seat is sent; no verdict, answer, standing, brief or card changes; a window "
+            "that cannot hold the work may show a concluded review's decisions as their list, each reviewer's words "
+            "one read away.")},
         "root": _string("The bound repository: the active workspace or the system repository.",
                         enum=list(ROOTS), default="active_workspace"),
         "workspace_root": _string("A registered folder to review instead (schedule_subagent's workspace_root policy)."),
         "subject": {"type": "string", "enum": list(PUBLIC_SUBJECT_KINDS),
                     "description": ("base..head = commits between two revisions; index = staged; worktree = live; "
                                     "system = the whole installed system (surface=system only); result = this "
-                                    "task's result against what was asked.")},
+                                    "task's result against what was asked: reviewers get the reply and the produced "
+                                    "files frozen by digest, so a view of the result you looked at (a page, a slide, "
+                                    "a frame) reaches them only as a produced file.")},
         "base": _string("Base revision (required for base..head; index/worktree default HEAD)."),
         "head": _string("Head revision (base..head only)."),
         "surface": _string("change = the panel review; preflight = one named row's early look; system = /review; "
@@ -1501,6 +1561,7 @@ def get_tools() -> List[ToolEntry]:
             "label of those earlier bytes; no PASS or finding carries over. An unknown, foreign or "
             "unreadable record is a stated comparison gap. Omitted: the reviews this task already bound on this "
             "checkout are compared."),
+        "frames_manifest": review_frames.FRAMES_MANIFEST_SCHEMA,
     }
     schema = {"name": "review_change", "description": _DESCRIPTION,
               "parameters": {"type": "object", "properties": properties, "required": []}}

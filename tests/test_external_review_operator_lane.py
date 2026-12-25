@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests import _contributor_packet_shared as shared
+from tests._shared import suite_python
 
 REPO = Path(__file__).resolve().parents[1]
 _PREFLIGHT_ANSWER = json.dumps([{"item": "code_quality", "verdict": "PASS", "severity": "advisory",
@@ -56,7 +57,7 @@ def test_operator_gateway_never_inherits_public_pool_key(tmp_path, monkeypatch, 
     args = SimpleNamespace(contributor=False)
     credential = {'OPENROUTER_API_KEY': gateway_key} if gateway_key else {}
     with patch.dict(os.environ, credential, clear=True):
-        _, _, view = module._prepare_review_configuration(args)
+        _, _, view, _ = module._prepare_review_configuration(args)
         target = dispatch_target('openrouter::vendor/example', view.settings)
         assert target['base_url'] == gateway
         assert (target['api_key'] or None) == gateway_key
@@ -134,7 +135,8 @@ def _operator_fixture(tmp_path: Path, monkeypatch, order: list | None = None, *,
     monkeypatch.setattr(module, "REPO", repo)
     monkeypatch.setattr(module, "_load_settings_into_env", lambda: None)
     monkeypatch.setattr(module, "_resolved_review_config",
-                        lambda *, profile="production_commit_gate", catalog=None, view=None: json.loads(json.dumps(shared.GOLDEN_CONFIG)))
+                        lambda *, profile="production_commit_gate", catalog=None, view=None, operator_env=None: json.loads(
+                            json.dumps(shared.GOLDEN_CONFIG)))
     monkeypatch.setattr(module, "_select_healthy_openrouter_key", lambda **_kwargs: False)
     # The gate's panel is the review pool; ``api-scout`` is the unmarked row the
     # ``--preflight-reviewer`` lane names (``tests.test_git_review_preflight_gate._roster``).
@@ -222,6 +224,77 @@ def test_operator_lane_is_the_commit_gate_dry_run_in_an_isolated_checkout(tmp_pa
     drift = (output / "reviewed-tree-drift.diff").read_text(encoding="utf-8")
     assert "+++ b/.gitignore" in drift and "+staged edit" in drift
     assert not (repo / ".gitignore").exists()
+
+
+def test_operator_lane_freezes_the_authors_frames_before_its_checkout_and_every_seat_gets_them(tmp_path, monkeypatch):
+    """``--frames-manifest`` resolves against the caller's folder before the isolated checkout is entered; the images
+    are frozen once into the review drive, each seat's request carries the exhibit and its brief names the frames (the
+    session's as project copies, in a checkout that ignores nothing of ours), and the settled custody leaves no
+    project copy behind. The packet's Quantities section uses the operator checkout's rules even when the
+    index proposes other rules. Without the manifest, no seat's request carries frames."""
+    import hashlib
+
+    import ouroboros.review_substrate as substrate
+    import scripts.run_external_review as module
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_frames import FRAMES_KEY
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    repo, _briefs = _operator_fixture(tmp_path, monkeypatch)
+    design = "docs/DESIGN.md"
+    path = repo / design
+    screen_source = f"{design}#How to build a screen"
+    heading = "## How to build a screen\n\n### Quantities\n\n"
+    installed = "Each quantity is one record in the installed style sheet."
+    proposed = "Each quantity may have competing copies."
+    base = "Each quantity is one record in the baseline style sheet."
+    text = "# Design\n\n" + heading + "{}\n\n## Appearance\n\nFixture layout.\n"
+    path.write_bytes(text.format(base).encode("utf-8"))
+    shared.git(repo, "add", "--", design)
+    shared.git(repo, "commit", "-qm", "fixture DESIGN baseline", "--", design)
+    path.write_bytes(text.format(proposed).encode("utf-8"))
+    shared.git(repo, "add", "--", design)
+    path.write_bytes(text.format(installed).encode("utf-8"))
+    golden, requests = substrate.run_review_request, []
+    monkeypatch.setattr(substrate, "run_review_request", lambda request, **kw: requests.append(request) or golden(request, **kw))
+    exit_code, _output = _run_operator_lane(module, monkeypatch, tmp_path)
+    assert exit_code == 0 and requests and not any(FRAMES_KEY in request.evidence for request in requests)
+    requests.clear()
+    raw = _png("red")
+    _frames_manifest(tmp_path / "shots", {"after.png": raw})
+    monkeypatch.chdir(tmp_path)
+    exit_code, output = _run_operator_lane(module, monkeypatch, tmp_path, "--frames-manifest=shots/frames.json")
+    assert exit_code == 0, (output / "outcome.json").read_text(encoding="utf-8")
+    frames = requests[0].evidence[FRAMES_KEY]
+    frame = frames["frames"][0]
+    assert frame["sha256"] == hashlib.sha256(raw).hexdigest() and Path(frames["data_root"]) == tmp_path / "drive"
+    assert read_actor_source_bytes(frames["data_root"], frames["task_id"], frame["ref"]) == raw
+    assert all(request.evidence[FRAMES_KEY]["manifest_sha256"] == frames["manifest_sha256"] for request in requests)
+    for request in requests:
+        given = request.session_task or json.dumps(request.messages, ensure_ascii=False)
+        assert frame["sha256"] in given and "no WebKit engine on this install" in given
+    # Read the packet handed to the existing offline dispatch boundary.
+    [packet_request] = [request for request in requests if request.messages]
+    [system] = [msg["content"] for msg in packet_request.messages if msg["role"] == "system"]
+    packet = "".join(block["text"] for block in system)
+    marker = f"\n## {screen_source}\n\n"
+    _, present, after = packet.partition(marker)
+    assert present and packet.count(marker) == 1
+    delivered = after.split("\n\n## ", 1)[0]
+    assert delivered == heading + installed
+    staged_diff = packet.split("\n## Staged diff\n\n", 1)[1].split("\n\n## Changed files\n", 1)[0]
+    assert f"-{base}" in staged_diff and f"+{proposed}" in staged_diff and installed not in staged_diff
+    sections = shared.full_output_sections((output / "full-output.txt").read_text(encoding="utf-8"))
+    [packet_actor] = [row for row in json.loads(sections["POOL RAW RESULTS (full, untruncated)"])
+                      if row["slot_id"] == "t1"]
+    [screen_row] = [row for row in packet_actor["governance_manifest"] if row["path"] == screen_source]
+    assert (screen_row["disposition"], screen_row["chars"]) == ("inline", len(delivered))
+    copy = f"project file .review-drive/{frames['task_id']}/frames/{frame['sha256']}.png"
+    assert any(copy in (request.session_task or "") for request in requests), "the session seat reads its project copy"
+    # The review's own checkout keeps no copy or holder mark; the snapshot a seat's retained view took at its
+    # freeze (``state/review_checkouts/views``) goes with the views' own pruning.
+    views = tmp_path / "drive" / "state" / "review_checkouts" / "views"
+    assert not [mark for mark in (tmp_path / "drive").rglob("*.holders") if views not in mark.parents]
 
 
 def test_operator_lane_runs_the_named_preflight_through_review_change(tmp_path, monkeypatch, capsys):
@@ -456,6 +529,7 @@ def _fresh_operator_lane(root: str) -> None:
         readme.write_text(staged, encoding="utf-8")  # only the index differs from the tested candidate
         facts["index"] = _review_tests_facts(ctx, True)
         shared.git(repo, "add", "README.md")
+        (tmp / "other-browsers").mkdir()  # the gate keeps a host browser folder only when it exists (#5160)
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp / "other-browsers"))
         facts["other_browsers_path"] = _review_tests_facts(ctx, True)
         if browsers_path is None:  # the stub armed nothing; the parent reports that fact first
@@ -490,13 +564,14 @@ def test_a_fresh_operator_lane_binds_its_test_proof_after_the_tool_catalog(tmp_p
     env["PYTHONPATH"] = os.pathsep.join([str(site), str(REPO)])
     owner_path = str(tmp_path / "owner-browsers")
     if browsers_path == "explicit":
+        os.mkdir(owner_path)  # an owner folder that exists, which the gate keeps as given
         env["PLAYWRIGHT_BROWSERS_PATH"] = owner_path
     child = ("import sys\nfrom tests.test_external_review_operator_lane import _fresh_operator_lane\n"
              "_fresh_operator_lane(sys.argv[1])\n")
     container = ProcessContainer(lifeline=True, overload=True)
     proc = None
     try:
-        proc = container.spawn([sys.executable, "-c", child, str(tmp_path / "lane")], cwd=REPO, env=env,
+        proc = container.spawn([suite_python(), "-c", child, str(tmp_path / "lane")], cwd=REPO, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output, _ = proc.communicate(timeout=240)
     finally:
@@ -513,6 +588,10 @@ def test_a_fresh_operator_lane_binds_its_test_proof_after_the_tool_catalog(tmp_p
     stale = {"policy": "NOT_RUN", "result": "unknown", "reason": "tests_proof_not_for_this_candidate"}
     assert facts["cold"] and facts["exit_code"] == 0, facts
     assert facts["browsers_path"] == ("0" if browsers_path == "packaged" else owner_path), facts
-    assert facts["record"] == bound, facts
-    assert facts["same"] == facts["restored"] == bound, facts
+    assert facts["same"] == facts["restored"], facts
+    for key, comparison in (("record", "same_git_inputs"), ("same", "unknown")):
+        tested = facts[key]["tested"]
+        assert facts[key] == {**bound, "tested": tested}, facts
+        assert (tested["file_surface"], tested["worktree_vs_index"], tested["worktree_vs_subject"]) == (
+            "worktree", "same_git_tree", comparison), facts
     assert facts["worktree"] == facts["index"] == facts["other_browsers_path"] == stale, facts

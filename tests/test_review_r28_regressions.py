@@ -3,7 +3,6 @@ import json
 
 import pytest
 
-from ouroboros import memory_view as mv
 from tests._live_world import host_world as host_world
 from tests.test_live_conversation import packages as packages
 
@@ -36,7 +35,7 @@ def test_call_carries_target_waiting_facts_from_real_sources(host_world, package
     host.plan = host.ctx.context_fit_plan
     host.messages[:] = rows
     host._context_changed()
-    snapshot = mv.snapshot_from_json(host.plan.core.memory_view_json)
+    snapshot = host.plan.core.memory_view
     expected = waiting_text(snapshot.waiting)
     assert snapshot.waiting['late_reviews']['count'] == snapshot.waiting['notes']['count'] == 1
     assert 'projects' not in snapshot.waiting  # an open project awaits nothing by being open

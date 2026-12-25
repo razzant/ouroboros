@@ -45,7 +45,7 @@ def test_deliver_unreviewed_salvage_builds_honest_message(tmp_path):
     from supervisor import terminal_delivery as td
 
     preserved = tmp_path / "full.txt"
-    long_text = "line of salvage\n" * 600
+    long_text = "    " + "line of salvage\n" * 600 + "\t "
     preserved.write_text(long_text, encoding="utf-8")
     write_task_result(tmp_path, "task-a", "cancelled", result="stopped")
     queue = _CaptureQueue()
@@ -69,6 +69,7 @@ def test_deliver_unreviewed_salvage_builds_honest_message(tmp_path):
     assert "WITHOUT review" in text
     assert "last persisted intermediate model message" in text
     assert "NOT a final answer" in text
+    assert text.split("\n\n", 2)[1] == long_text.strip()[:3500]
     omitted = len(long_text.strip()) - td.SALVAGE_PREVIEW_CHARS
     assert f"{omitted} chars omitted" in text           # exact disclosed count
     assert "1 descendant task(s) were settled with it" in text
@@ -530,6 +531,44 @@ def test_one_cancel_leaves_exactly_one_salvaged_paragraph_in_the_chat(tmp_path, 
     assert row["text"].startswith("Stopped. Root task stopped-one.")
 
 
+@pytest.mark.parametrize("tasks", [("report", "report_"), ("report_", "report"), ("Report", "report")])
+def test_cancel_miss_lane_cannot_find_or_overwrite_another_tasks_copy(tmp_path, monkeypatch, tasks):
+    from pathlib import Path
+
+    from ouroboros.observability import preserve_salvaged_output, preserved_salvage_path
+    from supervisor import terminal_delivery as td
+
+    monkeypatch.setattr(td, "deliver_unreviewed_salvage", lambda *_a, **_kw: None)
+    first, second = tasks
+    seen = []
+    monkeypatch.setattr(td, "register_pending_delivery", lambda _root, event: seen.append(event) or True)
+    path = preserve_salvaged_output(tmp_path, first, "First task's private draft.")
+    assert td.deliver_miss_lane_outcome(tmp_path, tmp_path / "missing", {"chat_id": 7}, second, "cancelled")
+    assert seen and "no salvageable agent output" in seen[0]["text"]
+    assert "First task's private draft." not in seen[0]["text"]
+    other = preserve_salvaged_output(tmp_path, second, "Second task's draft.")
+    assert path.casefold() != other.casefold()
+    for tid, expected in zip(tasks, ("First task's private draft.", "Second task's draft.")):
+        assert Path(preserved_salvage_path(tmp_path, tid)).read_text(encoding="utf-8") == expected
+
+
+def test_a_legacy_salvage_file_is_read_only_when_its_bytes_have_an_independent_owner(tmp_path):
+    from ouroboros.observability import persist_call, preserved_salvage_path
+
+    old = tmp_path / "observability" / "salvaged" / "report.txt"
+    old.parent.mkdir(parents=True)
+    draft = "A saved result whose filename is not a task identifier."
+    old.write_bytes(draft.encode())
+    for tid in ("report", "report_", "REPORT"):
+        assert preserved_salvage_path(tmp_path, tid) == ""
+    persist_call(tmp_path, task_id="report_", call_id="llm_own_response", call_type="llm_response",
+                 payload={"message": {"content": draft}})
+    assert preserved_salvage_path(tmp_path, "report_") == str(old)
+    assert not preserved_salvage_path(tmp_path, "report")
+    old.write_bytes(b"an unrelated draft now occupies the legacy path")
+    assert not preserved_salvage_path(tmp_path, "report_")
+
+
 def test_cascade_receipt_dedups_the_actual_destination_and_preserves_main(qenv, monkeypatch):
     """A settled root borrows child lineage, then send-time binding wins.
 
@@ -563,6 +602,7 @@ def test_cascade_receipt_dedups_the_actual_destination_and_preserves_main(qenv, 
         qenv.drive, "live-kid", "scheduled",
         parent_task_id="settled-root", root_task_id="settled-root",
     )
+    ci.request_cancel(qenv.drive, "settled-root", scope=ci.SCOPE_CASCADE, allow_settled_target=True)
     assert qenv.tl.cancel_task_by_id("settled-root")
     event = next(e for e in queue.events if e.get("system_type") == "cancel_receipt")
     assert event["chat_id"] == 77 and text in event["text"]
@@ -805,7 +845,7 @@ def test_cancel_receipt_promises_a_preview_only_when_it_carries_one(tmp_path, se
     head = f"✅ Task {tid} {outcome}." if completed else f"⚠️ Task {tid} was {outcome}."
     if salvage:
         lead = head + (" Its completed result is preserved below." if completed else _UNREVIEWED_LEAD)
-        stable = [lead, "", salvage, "", td._preview_note_line("", 0)]
+        stable = [lead, "", salvage, "", td._preview_note_line("", 0, completed=completed)]
         shown = lead if completed else lead + " This saved task text may come from an earlier attempt."
         assert text.startswith("\n".join([shown, *stable[1:]]) + "\n"), text
         assert event["delivery_id"] == td.delivery_id_for(tid, "\n".join(stable))  # the legacy fallback ID

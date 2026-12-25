@@ -534,10 +534,12 @@ def test_only_an_ordinary_body_subject_carries_the_pulse_into_a_brief(tmp_path):
         "forgotten.", "forgotten.\n\n\n## Exhibit\n\n\nPULSE", 1)
 
 
+@pytest.mark.parametrize("head_moves", [False, True], ids=["stable", "head-moves-after-preflight"])
 def test_every_seat_of_a_body_wave_reads_the_pulse_and_a_core_brief_does_not(
-        staged_body, tmp_path, monkeypatch):  # noqa: F811 -- the imported fixture
+        staged_body, tmp_path, monkeypatch, head_moves):  # noqa: F811 -- the imported fixture
     import ouroboros.review_substrate as substrate
     from ouroboros import review_ledger
+    from ouroboros.tools import review as review_tools
     from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_change import run_review_change
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
@@ -549,21 +551,42 @@ def test_every_seat_of_a_body_wave_reads_the_pulse_and_a_core_brief_does_not(
     sent: list[dict] = []
     monkeypatch.setattr(substrate, "run_review_request", shared.golden_substrate(sent))
     ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "drive")
+    frozen = freeze_subject(ctx, ReviewSubjectSpec(root_kind="system_repo", root=str(repo), kind="index",
+                                                   governance_root=str(repo), surface="change", layer="body"))
+    if head_moves:
+        preflight = review_tools._review_preflight
+
+        def move_after_preflight(*args):
+            matched = preflight(*args)
+            assert matched
+            shared.git(repo, "commit", "-qm", "Advance HEAD without changing the index tree")
+            assert shared.git(repo, "write-tree") == frozen.tree_sha
+            return matched
+
+        monkeypatch.setattr(review_tools, "_review_preflight", move_after_preflight)
     result = run_review_change(ctx, root="system_repo", surface="change", goal=GOAL, scope=SCOPE, subject="index")
     assert result["state"] == "settled", result
     pulse = diff_pulse(repo, staged=True)
     fact = pulse.split("\n")[0]
     assert fact.startswith(f"Diff pulse since canonical/ouroboros merge-base {staged_body['base_sha'][:12]}")
     assert sorted(brief["slot_id"] for brief in sent) == ["s1", "t1", "t2"]
+    label = "Live checkout size measurement (context only):"
     for brief in sent:  # the packet seat and both retrieving seats
-        assert _brief_text(brief).count(pulse) == 1, brief["slot_id"]
+        text = _brief_text(brief)
+        assert text.count(pulse) == 1 and label in text, brief["slot_id"]
 
     record = review_ledger.load_record(ctx.drive_root, result["record_id"])
+    assert (record["subject"]["base"], record["subject"]["tree_sha"]) == (frozen.parent_sha, frozen.tree_sha)
+    if head_moves:
+        assert shared.git(repo, "rev-parse", "HEAD") != frozen.parent_sha
+        preview = build_two_part_brief(frozen, {"slot_id": "s1", "model": "openai/gpt-5.6-sol",
+            "route": "api_chat", "retrieves": True}, drive_root=ctx.drive_root, task_id="pulse-preview",
+            goal=GOAL, scope=SCOPE)
+        assert preview["delivery"] == "retrieving"
+        assert label in preview["system"] and pulse in preview["system"]
     row = next(row for row in record["rows"] if row["seat_id"] == "t1")
     seat = {"slot_id": "t1", "model": row["requested"]["model"], "route": row["requested"]["route"],
             "retrieves": False, "session_profile": row["requested"]["profile"], "subagent_id": row["subagent_id"]}
-    frozen = freeze_subject(ctx, ReviewSubjectSpec(root_kind="system_repo", root=str(repo), kind="index",
-                                                   governance_root=str(repo), surface="change", layer="body"))
     assert pulse in build_two_part_brief(frozen, seat, goal=GOAL, scope=SCOPE)["system"]
     assert fact not in build_two_part_brief(frozen, seat, layer="core", goal=GOAL, scope=SCOPE)["system"]
 

@@ -562,6 +562,7 @@ def _bus(r):
 def test_public_wrap_up_gives_the_live_turn_its_one_final_answer(owner_stop, monkeypatch):
     """Wrap up is the existing owner-stop episode: one tool-less turn asked to summarize, whose
     answer is the turn's ordinary reply through the reply gate; the watchdog then settles the intent."""
+    from supervisor import terminal_delivery
     from supervisor.owner_stop import owner_stop_ending
     from supervisor.task_lifecycle import sweep_cancel_intents
 
@@ -590,10 +591,58 @@ def test_public_wrap_up_gives_the_live_turn_its_one_final_answer(owner_stop, mon
     assert sweep_cancel_intents(now=time.time() + 3600) == {tid: "cancelled"}
     assert ci.active_intents(r.root) == {} and load_task_result(r.root, tid)["status"] == "completed"
     assert _bus(r) == [] and _outbound(r.root, tid)[-1]["text"] == SUMMARY
+    assert not terminal_delivery.pending_deliveries(r.root, strict=True)
+    monkeypatch.setattr(terminal_delivery, "_REPLAY_MIN_AGE_SEC", 0)
+    assert not terminal_delivery.replay_pending_deliveries(r.root, event_queue=r.bus)
+    assert not _bus(r) and [(row["direction"], row["text"]) for row in _outbound(r.root, tid)] == [("out", SUMMARY)]
     forensic = (r.root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
     assert "owner_stop_summary_suppressed" in forensic
     assert press(tid, cascade=True, policy="finalize_then_cancel", action="owner-wrap-up-2").status_code == 404
     assert not h.executions.live()
+
+
+@pytest.mark.parametrize("route", ["undeclared", "tool-delivered", "project-after-read-gap"])
+def test_wrap_up_recovery_respects_presence_final_address(owner_stop, monkeypatch, route):
+    from ouroboros import task_finalization
+    from ouroboros.presence_runner import build_presence_result_event
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.task_results import write_task_result
+    from supervisor import terminal_delivery
+    from supervisor.task_lifecycle import sweep_cancel_intents
+
+    r, _ = owner_stop
+    tid, place_chat = "presence-saved-wrap-up", 810001
+    task = {"id": tid, "chat_id": place_chat, "metadata": {"presence": {}}}
+    declaration = ({"status": "declared", "outcome": "tool_delivered", "message": SUMMARY}
+                   if route == "tool-delivered" else {"status": "undeclared"})
+    selected = build_presence_result_event(task, SUMMARY, SimpleNamespace(_presence_forced_declaration=declaration),
+                                           terminal_origin="model_final", retain_scheduled_handoff=True)
+    assert selected["text"] == ""
+    assert selected["outcome"] == ("tool_delivered" if route == "tool-delivered" else "silent")
+    write_task_result(r.root, tid, "running", chat_id=place_chat, metadata=task["metadata"])
+    stop = ci.request_cancel(r.root, tid, scope=ci.SCOPE_CASCADE, requested_stop_policy=ci.STOP_POLICY_FINALIZE)
+    stored = write_task_result(r.root, tid, "completed", result=SUMMARY, terminal_origin="model_final")
+    assert not task_finalization.result_kept_internal(stored), "the Presence outcome is not the wake_silent flag"
+
+    def sweep():
+        return sweep_cancel_intents(now=time.time() + 3600)
+
+    if route == "project-after-read-gap":
+        room = create_project(r.root, "wrapup-project", name="Wrap up Project")
+        bind_task_to_project(r.root, tid, room["id"], origin={"absent": "system"})
+        with monkeypatch.context() as gap:
+            gap.setattr(task_finalization, "presence_root_project_room", lambda *_: None)
+            assert sweep() == {tid: "failed"}
+        assert ci.active_intent(r.root, tid, strict=True)["request_id"] == stop["request_id"]
+        assert not terminal_delivery.pending_deliveries(r.root, strict=True) and not _bus(r)
+    assert sweep() == {tid: "cancelled"} and not ci.active_intents(r.root, strict=True)
+    owed = terminal_delivery.pending_deliveries(r.root, strict=True)
+    if route == "project-after-read-gap":
+        (final,) = owed
+        assert (final["chat_id"], final["text"], final["delivery_id"]) == (
+            room["chat_id"], SUMMARY, terminal_delivery.delivery_id_for(tid, SUMMARY))
+    else:
+        assert not owed
 
 
 def test_stop_now_during_wrap_up_hardens_it_before_the_final_turn_goes_out(owner_stop, monkeypatch):

@@ -1,0 +1,511 @@
+"""Retention of child and task drives and trees: the bounded drive selector and the pruners of both drive
+layouts (``state/headless_tasks/<id>`` and ``task_drives/<id>``), the task-tree pruner, and the immediate removal
+of one subagent drive; ``task_custody.settle_child_drive`` decides each drive, this module selects and paces."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import pathlib
+import shutil
+import time
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from ouroboros.headless_status import _FINAL_STATUSES
+from ouroboros.retention import task_result_timestamp as _timestamp_from_result
+from ouroboros.task_results import load_task_result, validate_task_id
+
+log = logging.getLogger(__name__)
+
+_ADOPT_PER_PASS_LIMIT = 50  # unadopted child results one prune pass adopts before holding the rest (30 s deadline too)
+
+HEADLESS_TASKS_DIR = pathlib.Path("state") / "headless_tasks"
+TASK_DRIVES_DIR = pathlib.Path("task_drives")
+DRIVE_ARRIVALS = "drive_arrivals"  # counter + addresses the layout's next lap has not read
+
+
+def layout_basis(parent: pathlib.Path, base: pathlib.Path, days: int) -> Dict[str, Any]:
+    """A layout's rest inputs: directory identity, published arrivals, terminal writes,
+    generation (one whole lap per boot), retention and release. The youngest date
+    stays beside the basis; a directory change with no arrival is walked whole."""
+    from ouroboros import __version__
+    from ouroboros.maintenance_retirement import STARTUP
+    from ouroboros.store import TERMINAL_WRITES, open_store
+
+    try:
+        info = base.lstat()
+        directory: Any = [info.st_ino, info.st_mtime_ns]
+    except OSError as exc:
+        directory = type(exc).__name__
+    with open_store(parent, write=False) as txn:
+        terminal, startup, arrivals = txn.meta(TERMINAL_WRITES), txn.meta(STARTUP), txn.meta(DRIVE_ARRIVALS)
+    return json.loads(json.dumps({"directory": directory, "terminal": terminal, "startup": startup,
+                                  "arrivals": arrivals, "days": int(days), "release": str(__version__)}, default=str))
+
+
+def record_drive_arrival(canonical: pathlib.Path, base: pathlib.Path, task_id: str) -> bool:
+    """After creation, publish one address so the next layout lap need not walk.
+    Never wait or fail the creator: absent, busy, migrating, retired or foreign
+    stores take no row. The moved directory mtime then asks for a whole lap."""
+    from ouroboros.store import StoreError, acquisition_budget, open_store, probe
+
+    tid = validate_task_id(task_id)
+    try:
+        if probe(canonical)[0] != "present":
+            return False
+        with acquisition_budget(0), open_store(canonical, write=True) as txn:
+            txn.set_meta(DRIVE_ARRIVALS, int(txn.meta(DRIVE_ARRIVALS) or 0) + 1)
+            txn.put_row(DRIVE_ARRIVALS, f"{base.name}/{tid}", {"layout": base.name, "task_id": tid})
+        return True
+    except (StoreError, OSError):
+        log.debug("the arrival of drive %s under %s was not published", tid, base.name, exc_info=True)
+        return False
+
+
+def arrived_drives(parent: pathlib.Path, base: pathlib.Path) -> List[str]:
+    """Read unread arrivals after the basis. An arrival between reads is selected now;
+    its counter alone will advance the next lap without a listing."""
+    from ouroboros.store import open_store
+
+    with open_store(parent, write=False) as txn:
+        rows = txn.set_rows(DRIVE_ARRIVALS)
+    return sorted({str(facts["task_id"]) for facts in rows.values()
+                   if facts.get("layout") == base.name and facts.get("task_id")})
+
+
+def forget_arrivals(txn: Any, base_name: str, task_ids: List[str]) -> None:
+    """Forget the selected arrivals in the transaction that records the lap."""
+    for task_id in task_ids:
+        txn.delete_row(DRIVE_ARRIVALS, f"{base_name}/{task_id}")
+
+
+def _resolve_retention_days(retention_days: Optional[int]) -> int:
+    """Only None reads the owner knob; explicit days reach age_cutoff unchanged.
+    That shared owner floors at zero, which prunes everything before now."""
+    from ouroboros.retention import get_gc_retention_days
+
+    if retention_days is None:
+        return get_gc_retention_days()
+    return retention_days
+
+
+def _effective_task_result(parent: pathlib.Path, task_id: str) -> Dict[str, Any]:
+    """Prune reads the projected result; a projection failure reads canonical."""
+    try:
+        from ouroboros.task_status import load_effective_task_result
+
+        return load_effective_task_result(parent, task_id) or {}
+    except Exception:
+        return load_task_result(parent, task_id) or {}
+
+
+# How many drive settlements one off-loop pass attempts before yielding (each may copy and
+# hash a whole child store); the caller carries the cursor so later passes continue. At 16 a busy
+# install created helper drives three to four times faster than the passes released them (a lap of
+# ~10k drives took days, and a transient hold waited the whole lap for its retry).
+DRIVE_SETTLEMENTS_PER_PASS = 64
+
+
+def _prompt_settlement(result: Dict[str, Any]) -> bool:
+    """Consider a cancelled subagent early. The work's own hold and age still
+    apply when it has related tasks; cancellation itself never moves a drive."""
+    return (str(result.get("status") or "").lower() == "cancelled"
+            and str(result.get("delegation_role") or "") == "subagent")
+
+
+def _drive_retention_rows(parent: pathlib.Path, names: List[str], stop: Any, *,
+                          record: bool = True) -> Iterable[Tuple[str, Any]]:
+    """Select only this layout's names in bounded transactions; never hold one across a yield.
+
+    A selector/upgrade failure does not become absence: the existing strict reader
+    handles each name, preserving missing/quarantined/unreadable-result outcomes.
+    ``record=False`` reads without filling the retention projection (the preview).
+    """
+    from ouroboros import store
+    from ouroboros.task_store import DRIVE_RETENTION_BATCH, drive_retention_facts
+
+    for start in range(0, len(names), DRIVE_RETENTION_BATCH):
+        batch = names[start:start + DRIVE_RETENTION_BATCH]
+        try:
+            facts = drive_retention_facts(parent, batch, stop=stop, record=record)
+        except (store.StoreError, ValueError, TypeError):
+            facts = {}
+        for task_id in batch:
+            yield task_id, facts.get(task_id)
+
+
+def drive_candidates(base: pathlib.Path, parent: pathlib.Path, cutoff: float, stop: Any = None,
+                     *, after: str = "", record: bool = True,
+                     names: Optional[List[str]] = None) -> Iterable[Tuple[str, str, Optional[float], bool, Dict[str, Any]]]:
+    """The selection half the prune and the free-space preview share: every drive folder under
+    BASE in name order (wrapping after AFTER), each with the cheap canonical facts of its task row
+    as ``(task_id, status, drive_retention_at, inside_wait, fact)``. ``inside_wait`` says the
+    row is terminal but its retention instant is after CUTOFF; a missing row yields ``""`` as
+    status and None as the instant (the strict reader decides later). A hint never authorizes
+    removal: the prune re-reads the strict row before any settlement. ``record=False`` (the
+    preview) classifies a legacy row in memory only; the prune fills the projection. ``names``
+    (the drives whose own rows changed) replaces the listing: only those are selected."""
+    names = _drive_names(base) if names is None else sorted(names)
+    names = [name for name in names if name > after] + [name for name in names if name <= after]
+    for task_id, fact in _drive_retention_rows(parent, names, stop, record=record):
+        status, retention_at, inside = "", None, False
+        usable = fact is not None and fact["body_present"] and fact["drive_retention_at"] is not None
+        if usable:
+            status = str(fact.get("status") or "").lower()
+            raw = fact["drive_retention_at"]
+            retention_at = float(raw) if raw else None
+            if status in _FINAL_STATUSES and not _prompt_settlement(fact):
+                try:
+                    inside = (retention_at if retention_at is not None else (base / task_id).stat().st_mtime) > cutoff
+                except OSError:
+                    inside = False
+        yield task_id, status, retention_at, inside, fact if usable else {}
+
+
+def _drive_names(base: pathlib.Path) -> List[str]:
+    """The drive folders of a layout in name order, from one listing (the entry's type, never a stat per name)."""
+    with os.scandir(base) as entries:
+        return sorted(entry.name for entry in entries if entry.is_dir())
+
+
+def _earliest(known: Optional[float], instant: float) -> float:
+    return float(instant) if known is None else min(float(known), float(instant))
+
+
+def _moved_inputs(recorded: Any, basis: Dict[str, Any]) -> Optional[set]:
+    """The inputs of the layout's recorded basis that differ from the current one, when each has an
+    addressed reading: the terminal-write counter (rows were written terminal somewhere: look at the
+    drives whose rows those are), the published arrivals (drive creators published: look at those
+    drives), the layout directory together with the arrivals (the moved mtime is the published drives').
+    ``None`` when another input moved, or the directory moved and nobody published: a whole walk."""
+    if not isinstance(recorded, dict):
+        return None
+    moved = {key for key in set(recorded) | set(basis) if recorded.get(key) != basis.get(key)}
+    explained = (moved <= {"terminal", "arrivals", "directory"} and ("directory" not in moved or "arrivals" in moved)
+                 and ("terminal" not in moved or isinstance(recorded.get("terminal"), int)))
+    return moved if explained else None
+
+
+def _changed_drives(base: pathlib.Path, parent: pathlib.Path, since: int) -> List[str]:
+    """The drives of BASE whose own task rows were written terminal since the counter stood at SINCE: one
+    indexed read of those rows (``task_store.terminal_writes_since``) and one stat per row, never a listing."""
+    from ouroboros.task_store import terminal_writes_since
+
+    changed = []
+    for task_id in terminal_writes_since(parent, since):
+        try:
+            validate_task_id(task_id)
+        except ValueError:
+            continue
+        if (base / task_id).is_dir():
+            changed.append(task_id)
+    return changed
+
+
+def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, not_terminal: str,
+                  retention_days: Optional[int], now: Optional[float], live: Any, guard: Any, stop: Any,
+                  budget: Optional[int], after: str, extra_checks: Any, rested: Any = None,
+                  only: Optional[Any] = None, progress: Any = None, rest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The prune both layouts share: cheap per-name facts select possible work;
+    fresh strict canonical status/date and existing checks still decide eligibility.
+    Settlement through ``task_custody.settle_child_drive`` runs in name order after ``after`` (wrapping), at
+    most ``budget`` attempts per call; ``cursor`` is where the next pass resumes (after it): the last attempted
+    drive, or the place before the first drive whose adoption this pass never tried (past that drive when the
+    allowance ran out before any settlement); ``deferred`` the unreached rest
+    (no verdict is read and no row decoded for it). ``rested`` is the caller's durable verdicts
+    (``task_custody.rested_verdict``), updated in place, or a callable that loads them: a pass that walks reads
+    them, one that looks at named drives only when one of them reaches a verdict (a running or young drive
+    never does), one at rest never. ``rest`` is the layout's durable rest, updated in place: the inputs
+    (``layout_basis``) and the earliest retention instant of a drive it left young; while both
+    hold, the pass lists nothing (``rested`` in the report). When only inputs with an addressed reading moved
+    (``_moved_inputs``: the terminal-write counter, rows written terminal somewhere; the published arrivals,
+    with or without the directory's mtime they moved), the pass looks only at the drives whose own rows
+    those were (``_changed_drives``) and at the drives published (``arrived_drives``; the
+    report's ``arrivals``, which the caller forgets in the transaction recording the pass): a completion
+    elsewhere or a new drive leaves the rest standing under the moved inputs, still without a listing. A
+    whole pass that attempted nothing and read no row busy (``store_busy``) records the rest; any other clears it.
+    ``only`` restricts the pass to those task ids (the free action's previewed folders; every other drive is
+    untouched, no rest is kept); ``progress`` is called with the report after each of those drives, kept, moved or
+    failed, and that report alone names the trash entry a moved one became (``trash``: task id -> entry name)."""
+    from ouroboros.drive_use import DriveUse, HOLDS
+    from ouroboros.retention import age_cutoff
+    from ouroboros.store import StoreBusy, StoreError
+    from ouroboros.task_custody import drive_use_observation, forget_departed, record_rest, rested_verdict, settle_child_drive
+    from ouroboros.tools.kept_service_outputs import owed_declarations
+
+    days = _resolve_retention_days(retention_days)
+    cutoff = age_cutoff(days, now)
+    adopt_budget: Dict[str, Any] = {"attempts": 0, "limit": _ADOPT_PER_PASS_LIMIT, "deadline": time.monotonic() + 30.0}
+    report: Dict[str, Any] = {"retention_days": days, "scanned": 0, "pruned": [], "skipped": [], "errors": [],
+                              "deferred": [], "cursor": after, "rested": False, "arrivals": [],
+                              **({"trash": {}} if progress is not None else {})}
+    if not base.is_dir():
+        return report
+    chosen = None if only is None else {str(task_id) for task_id in only}
+    basis = layout_basis(parent, base, days) if rest is not None and chosen is None else None
+    waiting = set(rest.get("waiting", ())) if basis is not None else set()
+    young_due = basis is not None and rest.get("youngest") is not None and float(rest["youngest"]) <= cutoff
+    if basis is not None and rest.get("basis") == basis and not young_due and not waiting:
+        report["rested"] = True
+        return report  # nothing listed, decoded, copied or hashed: what the last whole pass saw still stands
+    names = None
+    if basis is not None:
+        report["arrivals"] = arrived_drives(parent, base)  # looked at by this pass, alone or inside the walk
+    if basis is not None and not young_due and (moved := _moved_inputs(rest.get("basis"), basis)) is not None:
+        changed = _changed_drives(base, parent, rest["basis"]["terminal"]) if "terminal" in moved else []
+        # A related member's closure or an OS exit need not change this drive's
+        # own row. Revisit those explicit addresses, not the entire layout.
+        waiting = {task for task in waiting if (base / task).is_dir()}
+        names = sorted({*changed, *report["arrivals"], *waiting})
+        if not names:
+            rest["basis"] = basis  # the rows written and the drives published were none of this layout's: its rest stands
+            report["rested"] = True
+            return report
+    def verdicts() -> Any:  # the durable verdicts, decoded by the first drive whose verdict is compared or kept
+        nonlocal rested
+        rested = rested() if callable(rested) else rested
+        return rested
+
+    attempts, busy, youngest = 0, False, (None if names is None else rest.get("youngest"))
+    resume, previous = None, ""  # where the next pass starts if an adoption was never tried; the last name looked at
+    if names is None:
+        names = _drive_names(base)
+        forget_departed(verdicts(), base.name, names)
+        waiting.clear()  # the full lap replaces the previous addressed wait set
+    if chosen is not None:
+        names = [name for name in names if name in chosen]  # select facts only for actual entries in this layout
+    use = DriveUse(parent, live, before_publish=True, stop=stop) if live is not None else None
+    owed = owed_declarations(parent)  # one read of the kept-output debts for this whole pass
+    for task_id, status, retention_at, inside_wait, fact in drive_candidates(base, parent, cutoff, stop, after=after,
+                                                                               names=names):
+        task_dir = base / task_id
+        report["scanned"] += 1
+        try:
+            validate_task_id(task_id)
+            if fact:
+                if status not in _FINAL_STATUSES:
+                    waiting.discard(task_id)  # now driven by this task's own terminal write
+                    report["skipped"].append({"task_id": task_id, "reason": not_terminal, "status": status})
+                    continue
+                if inside_wait:
+                    waiting.discard(task_id)
+                    youngest = _earliest(youngest, retention_at if retention_at is not None else task_dir.stat().st_mtime)
+                    report["skipped"].append({"task_id": task_id, "reason": "younger_than_retention"})
+                    continue
+            if (stop is not None and stop()) or (budget is not None and attempts >= budget):
+                report["deferred"].append(task_id)  # unreached this pass: its turn comes after the cursor
+                continue
+            if verdict := rested_verdict(verdicts(), parent, task_id, task_dir, drive_of(task_dir)):
+                waiting.discard(task_id)
+                report["skipped"].append({"task_id": task_id, "reason": "custody_unchanged", "retained": verdict.get("reason")})
+                continue
+            # A hint never authorizes removal. In particular a date changed after
+            # selection must be checked here; settlement rechecks custody, not age.
+            try:
+                result = load_task_result(parent, task_id, strict=True) or {}
+            except (OSError, ValueError, StoreError) as exc:  # this drive's own hold, never the pass's error:
+                busy = busy or isinstance(exc, StoreBusy)  # contention says nothing of the row: no rest, read next pass
+                reason = "store_busy" if isinstance(exc, StoreBusy) else "task_result_unreadable"  # quarantined or torn
+                waiting.add(task_id)
+                report["skipped"].append({"task_id": task_id, "reason": reason})
+                continue
+            status = str(result.get("status") or "").lower()
+            if status not in _FINAL_STATUSES:
+                report["skipped"].append({"task_id": task_id, "reason": not_terminal, "status": status})
+                continue
+            instant = _timestamp_from_result(result, task_dir.stat().st_mtime)
+            if not _prompt_settlement(result) and instant > cutoff:
+                youngest = _earliest(youngest, instant)
+                report["skipped"].append({"task_id": task_id, "reason": "younger_than_retention"})
+                continue
+            skip = extra_checks(task_dir, result)
+            if skip is not None:
+                report["skipped"].append({"task_id": task_id, **skip})
+                continue
+            if use is not None:
+                proof = drive_use_observation(use, drive_of(task_dir), task_id)
+                if proof.reason == "generation_closed":
+                    report["deferred"].append(task_id)
+                    continue
+                if proof.reason in HOLDS or proof.reason in {"task_result_unreadable", "task_live", "liveness_unknown"}:
+                    waiting.add(task_id)
+                    report["skipped"].append({"task_id": task_id, "reason": proof.reason})
+                    continue  # do not spend a copy/settlement attempt on a live holder
+                if proof.reason == "store_busy":
+                    busy = True
+                    report["skipped"].append({"task_id": task_id, "reason": proof.reason})
+                    continue
+                if days > 0 and proof.related and proof.ended > cutoff:
+                    youngest = _earliest(youngest, proof.ended)
+                    report["skipped"].append({"task_id": task_id, "reason": "younger_than_retention"})
+                    waiting.discard(task_id)
+                    continue
+            attempts += 1
+            cursor, adoptions = report["cursor"], adopt_budget["attempts"]
+            report["cursor"] = task_id
+            if (outcome := settle_child_drive(parent, task_id, drive_of(task_dir), live=live, guard=guard, stop=stop,
+                                              report=report, owed=owed, adopt_budget=adopt_budget, use=use,
+                                              related_cutoff=cutoff if days > 0 else None))["status"] == "removed":
+                report["pruned"].append({"task_id": task_id, "path": str(task_dir)})
+            if resume is None and outcome["reason"] == "adoption_deferred" and adopt_budget["attempts"] == adoptions:
+                # Never tried: the next pass starts at it, so a lap within one budget cannot skip it forever. A pass
+                # whose allowance ran out before its first settlement starts there instead (the names it skipped come
+                # after the wrap), or past the drive itself when nothing preceded it: never the same window again.
+                resume = cursor if attempts > 1 else (previous or task_id)
+            if outcome["reason"] in HOLDS or outcome["reason"] in {"task_result_unreadable", "task_live", "liveness_unknown"}:
+                waiting.add(task_id)
+            else:
+                waiting.discard(task_id)
+            record_rest(verdicts(), base.name, parent, task_id, task_dir, drive_of(task_dir), outcome)
+        except Exception as exc:
+            report["errors"].append({"task_id": task_id, "error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            previous = task_id
+            if progress is not None:
+                progress(report)  # each row as it is written: the pass may fail before the next drive
+    if resume is not None:
+        report["cursor"] = resume
+    if basis is not None:
+        rest.clear()
+        if waiting:
+            rest["waiting"] = sorted(waiting)
+        if not (attempts or busy or report["deferred"] or report["errors"] or (stop is not None and stop())):
+            rest.update({"basis": basis, "youngest": youngest})  # a whole pass with nothing to do: its inputs stand
+    return report
+
+
+def prune_headless_task_drives(
+    parent_drive_root: pathlib.Path,
+    *,
+    retention_days: Optional[int] = None,
+    now: Optional[float] = None,
+    live: Any = None,
+    guard: Any = None,
+    stop: Any = None,
+    budget: Optional[int] = None,
+    after: str = "",
+    rested: Any = None,
+    only: Optional[Any] = None,
+    progress: Any = None,
+    rest: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Prune terminal child drives past retention (an isolated cancelled helper's promptly). Removal is
+    ``task_custody.settle_child_drive``'s decision alone: ``live`` is the supervisor's probe (without it nothing
+    is removed), ``guard`` its interlock, ``stop`` the generation's close, ``budget``/``after`` the pass bound/cursor,
+    ``rested`` the durable verdicts of retained drives, ``only``/``progress`` the free action's selection and
+    progress callback (``_prune_drives``)."""
+    parent = pathlib.Path(parent_drive_root)
+
+    def checks(task_dir: pathlib.Path, result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        # Phase A may complete adoption. Pending artifact work that remains
+        # afterward is a hold on the move in either layout.
+        known_child = str(result.get("child_drive_root") or result.get("headless_child_drive_root")
+                          or result.get("drive_root") or "").strip()
+        if known_child and pathlib.Path(known_child).resolve(strict=False) != (task_dir / "data").resolve(strict=False):
+            return {"reason": "child_drive_mismatch"}
+        return None
+
+    return _prune_drives(parent / HEADLESS_TASKS_DIR, parent, drive_of=lambda task_dir: task_dir / "data",
+                         not_terminal="parent_not_terminal", retention_days=retention_days, now=now, live=live,
+                         guard=guard, stop=stop, budget=budget, after=after, extra_checks=checks, rested=rested,
+                         only=only, progress=progress, rest=rest)
+
+
+def prune_task_drives(
+    parent_drive_root: pathlib.Path,
+    *,
+    retention_days: Optional[int] = None,
+    now: Optional[float] = None,
+    live: Any = None,
+    guard: Any = None,
+    stop: Any = None,
+    budget: Optional[int] = None,
+    after: str = "",
+    rested: Any = None,
+    only: Optional[Any] = None,
+    progress: Any = None,
+    rest: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Prune direct-task scratch drives past retention (``settle_child_drive`` decides;
+    same knobs as ``prune_headless_task_drives``)."""
+    parent = pathlib.Path(parent_drive_root)
+    return _prune_drives(parent / TASK_DRIVES_DIR, parent, drive_of=lambda task_dir: task_dir,
+                         not_terminal="task_not_terminal", retention_days=retention_days, now=now, live=live,
+                         guard=guard, stop=stop, budget=budget, after=after, extra_checks=lambda *_a: None,
+                         rested=rested, only=only, progress=progress, rest=rest)
+
+
+def prune_task_trees(
+    parent_drive_root: pathlib.Path,
+    *,
+    retention_days: Optional[int] = None,
+    now: Optional[float] = None,
+    exclude_root_ids: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    """Prune ephemeral task-tree ledgers once the root is terminal or absent and
+    older than GC retention, with the Safety flags the store keeps for a work whose
+    tree refused them (``safety_records.retire_kept_flags``; a work with such flags
+    and no tree is aged by them); durable project memory is outside this plane."""
+
+    from ouroboros.retention import age_cutoff, keep_until
+    from ouroboros.safety_records import kept_flag_roots, retire_kept_flags
+
+    parent = pathlib.Path(parent_drive_root)
+    base = parent / "task_trees"
+    days = _resolve_retention_days(retention_days)
+    cutoff = age_cutoff(days, now)
+    report: Dict[str, Any] = {"retention_days": days, "scanned": 0, "pruned": [], "skipped": [], "errors": []}
+    trees = {path.name: path for path in base.iterdir() if path.is_dir()} if base.is_dir() else {}
+    try:
+        kept = kept_flag_roots(parent)
+    except Exception as exc:  # they stay for a pass the store answers
+        kept = {}
+        report["errors"].append({"root_task_id": "", "error": f"kept Safety flags unread: {type(exc).__name__}: {exc}"})
+    for root_id in sorted({*trees, *kept}):
+        tree_dir = trees.get(root_id)
+        report["scanned"] += 1
+        if root_id in (exclude_root_ids or ()):
+            report["skipped"].append({"root_task_id": root_id, "reason": "source_recovery_pending"})
+            continue
+        try:
+            dir_mtime = max(tree_dir.stat().st_mtime if tree_dir else 0.0, kept.get(root_id, 0.0))
+            result = _effective_task_result(parent, root_id)
+            status = str(result.get("status") or "").lower()
+            if status and status not in _FINAL_STATUSES:
+                report["skipped"].append({"root_task_id": root_id, "reason": "root_not_terminal", "status": status})
+                continue
+            if _timestamp_from_result(result, dir_mtime) > cutoff:
+                keep_until(report, _timestamp_from_result(result, dir_mtime), days)
+                report["skipped"].append({"root_task_id": root_id, "reason": "younger_than_retention"})
+                continue
+            from ouroboros.owner_keep import gate
+
+            with gate(parent, root_id, timeout_sec=0) as why:
+                if why:
+                    report["skipped"].append({"root_task_id": root_id, "reason": why})
+                    continue
+                if tree_dir is not None:
+                    shutil.rmtree(tree_dir)
+                if root_id in kept:
+                    retire_kept_flags(parent, root_id)
+            report["pruned"].append({"root_task_id": root_id, "path": str(tree_dir or base / root_id)})
+        except Exception as exc:
+            report["errors"].append({"root_task_id": root_id, "error": f"{type(exc).__name__}: {exc}"})
+    return report
+
+
+def remove_subagent_task_drive(parent_drive_root: pathlib.Path, task_id: str, *, live: Any = None,
+                               guard: Any = None, admission_rollback: bool = False) -> bool:
+    """Remove TASK's own drives through ``task_custody.settle_child_drive`` (the one deletion owner):
+    ``live`` is the supervisor's probe, ``guard`` its interlock, ``admission_rollback`` frees a never-started drive.
+    No report is passed, so the steps under the interlock are not measured here."""
+    from ouroboros.task_custody import own_child_drives, settle_child_drive
+
+    try:
+        drives = own_child_drives(parent_drive_root, validate_task_id(task_id))
+    except Exception:
+        return False
+    return any([settle_child_drive(parent_drive_root, task_id, drive, live=live, guard=guard,
+                                   admission_rollback=admission_rollback)["status"] == "removed"
+                for drive in drives])

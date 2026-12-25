@@ -26,7 +26,7 @@ from ouroboros.tools import knowledge as tools
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._shared import configure_test_subagent
 from tests._store_shared import seed_result
-from tests.test_subagent_optional_role import _supervisor
+from tests._helper_owner_words_shared import _supervisor
 from tests.test_subagent_role_texts import _env
 
 pytestmark = pytest.mark.usefixtures("provider_catalog_offline")
@@ -131,6 +131,7 @@ def test_an_admitted_child_keeps_knowledge_where_every_reader_reads(tmp_path, mo
     from ouroboros.delegation_knowledge_index import _with_index
     from ouroboros.extension_process_runner import _apply_tool_context_payload, _tool_context_payload
     from ouroboros.headless import copy_child_task_result, remove_subagent_task_drive, retry_child_task_refs
+    from ouroboros.task_results import write_task_result
 
     repo, drive, elsewhere, task, agent, ctx = _admitted_child(tmp_path, monkeypatch, project, ambient)
     child_drive = Path(task["drive_root"])
@@ -168,6 +169,8 @@ def test_an_admitted_child_keeps_knowledge_where_every_reader_reads(tmp_path, mo
                        loop_outcome={"reason_code": "completed"})
     copy_child_task_result(drive, task)
     retry_child_task_refs(drive, child_drive, task["id"])
+    assert not remove_subagent_task_drive(drive, task["id"], live=lambda _tid: False) and child_drive.is_dir()
+    write_task_result(drive, task["parent_task_id"], "completed")
     assert remove_subagent_task_drive(drive, task["id"], live=lambda _tid: False)
     assert not child_drive.exists()
     assert _read_previous(registry, previous) == _note("SUMMARY lessons/root-unity")

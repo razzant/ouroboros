@@ -289,14 +289,13 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
                 blockers.append({"kind": "dispatchable_member", "task_id": tid})
     links_known = True  # a damaged row is called unlinked only once every link source answered
     try:
-        from ouroboros.owner_pause import tree_model_requests
-        attempts = tree_model_requests(custody_root, predecessor)  # read once for both uses
+        from ouroboros.owner_pause import tree_model_custody
+        model_members, attempts = tree_model_custody(custody_root, predecessor)
     except Exception as exc:
-        attempts, links_known = [], False
+        model_members, attempts, links_known = set(), [], False
         blockers.append({"kind": "attempt_custody_unreadable", "detail": str(exc)[:200] or type(exc).__name__})
     # The tree's durable facts come from the one memo; what depends on the moment is derived below.
-    facts = writer_facts(custody_root, predecessor, linked={
-        *members, *(str(attempt.get("task_id") or "") for attempt in attempts or ())})
+    facts = writer_facts(custody_root, predecessor, linked=members | model_members)
     members.update(facts.tree_ids)
     if facts.tree_error:
         links_known = False
@@ -386,14 +385,14 @@ def _model_handoff(attempt, member_results, for_continue):
 
 def model_handoffs(custody_root, predecessor, *, member_results=None, for_continue=False, attempts=None):
     """Read the same unresolved model recipients for admission and display. Never repairs.
-    ``attempts``: the root's open attempts the caller already read (``None``: read here). A tree with
-    none reads no member; one with some reads them from the census's memo (``tree_census``)."""
+    ``attempts``: the caller's in-flight sends (``None``: read the tree's model custody here)."""
     blockers = []
     try:
-        from ouroboros.owner_pause import tree_model_requests
-        if attempts is None:  # the root's open attempts only (the store's open-set index)
-            attempts = tree_model_requests(custody_root, predecessor)
-        if attempts and member_results is None:
+        from ouroboros.owner_pause import tree_model_custody
+        links = ()
+        if attempts is None:
+            links, attempts = tree_model_custody(custody_root, predecessor)
+        if (links or attempts) and member_results is None:
             facts = writer_facts(custody_root, predecessor)
             if facts.census_error:
                 raise ValueError(facts.census_error)
@@ -413,19 +412,48 @@ def model_handoffs(custody_root, predecessor, *, member_results=None, for_contin
 def trees_model_handoffs(custody_root: Any, roots: Any) -> Dict[str, List[Dict[str, Any]]]:
     """``model_handoffs`` of many trees over ONE read of their dispatched/unresolved attempts, the only states
     it names: the display reader's seam over every paused root. Only a tree with such an attempt touches its
-    members, from the memo. An unreadable attempt store answers each tree as unreadable, as a single read
-    would: unknown, never none."""
-    from ouroboros.owner_pause import trees_model_requests
+    members, from the memo. A selective data or capture-size failure splits the read within the same display
+    acquisition deadline, which every nested member read also keeps. An outage leaves unobserved trees unknown
+    and keeps completed answers. Admission still reads its own census."""
+    from ouroboros.owner_pause import ModelHandoffDataError, trees_model_requests
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.store import acquisition_deadline
+    from ouroboros.store_access import acquisition_until
 
-    roots = [str(root) for root in roots]
+    roots = list(dict.fromkeys(map(str, roots)))
     if not roots:
         return {}
+    answers: Dict[str, List[Dict[str, Any]]] = {}
+    deadline = acquisition_deadline(USAGE_DISPLAY_LOCK_TIMEOUT_SEC)
+
+    def unreadable(exc: Exception, proved: bool = False) -> List[Dict[str, Any]]:
+        # ``revision_covered`` (internal, consumed by the display): the read proved the failure is this one
+        # root's stored rows, so the answer of the same revision cannot change; a busy or lost read has no flag.
+        return [{"kind": "attempt_custody_unreadable", "detail": str(exc)[:200],
+                 **({"revision_covered": True} if proved else {})}]
+
+    def observe(selected: List[str]) -> None:
+        try:
+            attempts = trees_model_requests(custody_root, selected, allow_stale=True)
+        except ModelHandoffDataError as exc:
+            if len(selected) == 1:
+                answers[selected[0]] = unreadable(exc, exc.revision_covered)
+                return
+            middle = len(selected) // 2
+            observe(selected[:middle])
+            observe(selected[middle:])
+        else:
+            for root in selected:
+                # The members' custody of a dispatched send is part of this same display read: the one
+                # deadline bounds it too.
+                answers[root] = model_handoffs(custody_root, root, attempts=attempts.get(root) or [])
+
     try:
-        attempts = trees_model_requests(custody_root, roots)
+        with acquisition_until(deadline):
+            observe(roots)
     except Exception as exc:
-        unreadable = {"kind": "attempt_custody_unreadable", "detail": str(exc)[:200]}
-        return {root: [dict(unreadable)] for root in roots}
-    return {root: model_handoffs(custody_root, root, attempts=attempts.get(root) or []) for root in roots}
+        answers.update((root, unreadable(exc)) for root in roots if root not in answers)
+    return answers
 
 
 _RUNNING_KINDS = frozenset({"running_member", "dispatchable_member", "late_phase_running", "owned_process"})

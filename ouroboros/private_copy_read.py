@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Iterable, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Literal, Optional, Tuple
 
 from ouroboros import subagent_worktrees as sw
 
@@ -23,7 +24,7 @@ class RecordsRead:
     import_pending: bool = False  # the legacy registry awaits the startup import: it may name a folder no record does
 
 
-def read_records(data_dir: Optional[Any] = None) -> RecordsRead:
+def read_records(data_dir: Optional[Any] = None, *, checkpoint: Any = None) -> RecordsRead:
     """Every copy record as it stands, the unreadable ones named, without one write."""
     directory, pending = sw._records_dir(data_dir), sw._legacy_registry_path(data_dir).is_file()
     try:
@@ -34,6 +35,8 @@ def read_records(data_dir: Optional[Any] = None) -> RecordsRead:
         return RecordsRead(unlistable=True, import_pending=pending)
     rows, unreadable = [], set()
     for name in sorted(names):
+        if checkpoint is not None:
+            checkpoint()
         if name.endswith(".json") and not name.startswith("."):
             try:
                 row = sw._parse_record(directory / name)
@@ -45,11 +48,13 @@ def read_records(data_dir: Optional[Any] = None) -> RecordsRead:
     return RecordsRead(tuple(rows), frozenset(unreadable), False, pending)
 
 
-def records_naming(folders: Iterable[Any], data_dir: Optional[Any] = None) -> RecordsRead:
+def records_naming(folders: Iterable[Any], data_dir: Optional[Any] = None, *,
+                   matches: Optional[Callable[[Any, str], bool]] = None) -> RecordsRead:
     """The current records whose copy IS one of ``folders``, whatever spelling either was written in (case,
     Unicode form, an earlier root's alias). One listing; a file is read only when its stem is a folder's own
     name (``sw._safe_name``, case-folded: a filter, never identity), and its row stays only when
-    ``os.path.samefile`` proves that folder is the copy. ``unreadable`` names the files the filter let through
+    physical identity proves that folder is the copy. Local readers use ``samefile``; mapped Project callers
+    supply held identities. ``unreadable`` names the files the filter let through
     whose record or copy could not be read: their copy is unknown and tied to no folder."""
     directory, pending = sw._records_dir(data_dir), sw._legacy_registry_path(data_dir).is_file()
     by_stem: Dict[str, List[str]] = {}
@@ -63,10 +68,11 @@ def records_naming(folders: Iterable[Any], data_dir: Optional[Any] = None) -> Re
     except OSError:
         return RecordsRead(unlistable=True, import_pending=pending)
     rows, unreadable = [], set()
+    same = matches or _same
     for name in sorted(name for name in names if _stem(name) in by_stem):
         try:
             row = sw._parse_record(directory / name)
-            if row is not None and any(_same(row["path"], folder) for folder in by_stem[_stem(name)]):
+            if row is not None and any(same(row["path"], folder) for folder in by_stem[_stem(name)]):
                 rows.append(row)
         except (OSError, ValueError):
             unreadable.add(name)
@@ -87,6 +93,37 @@ def _same(copy: Any, folder: str) -> bool:
         return False
 
 
+def mapped_project_match(folder: Path, observed: Optional[os.stat_result]) -> Callable[[Any, str], bool]:
+    """Compare one Project's directory and its ancestors to recorded paths without following work links."""
+    from ouroboros import work_domain
+    from ouroboros.confined_files import confined_directory
+
+    @lru_cache(maxsize=None)  # private to this lookup
+    def identity(path: Path) -> Optional[tuple[int, int]]:
+        if ".." not in path.parts:  # do not erase an untraversable component before an ascent
+            path = Path(work_domain.work_spelling(path) or path)
+        try:
+            path = work_domain.project_path(path)
+        except work_domain.WorkDomainRefused:
+            # A copy can have an older spelling outside today's policy; only a no-follow walk can prove it.
+            pass
+        try:
+            if observed is not None and path == folder:
+                info = observed
+            else:
+                with confined_directory(path.anchor, path.parts[1:], search_only=True) as held:
+                    info = os.fstat(held.handle)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return (info.st_dev, info.st_ino) if info.st_ino else None
+
+    def matches(copy: Any, candidate: str) -> bool:
+        selected = identity(Path(candidate))
+        return selected is not None and selected == identity(Path(str(copy)).absolute())
+
+    return matches
+
+
 def _copy_owner(name: str) -> str:
     """The owner task a copies-root folder name carries (``dlg_<task>_<snapshot>``, ``body_<task>``, a task id)."""
     for prefix in ("dlg_", "dlgp_"):
@@ -95,18 +132,19 @@ def _copy_owner(name: str) -> str:
     return name[len("body_"):] if name.startswith("body_") else name
 
 
-def record_at(path: Any, data_dir: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+def record_at(path: Any, data_dir: Optional[Any] = None, *, canonical: bool = False) -> Optional[Dict[str, Any]]:
     """The record of the copy at ``path`` as it stands: its own file, else ``None``. An unreadable own file
-    raises ``ValueError`` or ``OSError``."""
-    return sw._parse_record(sw._record_file(path, data_dir))
+    raises ``ValueError`` or ``OSError``. A caller supplying held, canonical spelling can avoid reopening it."""
+    return sw._parse_record(sw._record_file(path, data_dir, canonical=canonical))
 
 
-def checkout_registration(path: Any, data_dir: Optional[Any] = None) -> Literal["registered", "absent", "unknown"]:
+def checkout_registration(path: Any, data_dir: Optional[Any] = None, *, canonical: bool = False
+                          ) -> Literal["registered", "absent", "unknown"]:
     """Whether the copy at ``path`` has a record, by its own record file: ``unknown`` when that file
     exists but cannot be read, never ``absent``."""
     if not str(path or "").strip():
         return "absent"
     try:
-        return "registered" if record_at(path, data_dir) is not None else "absent"
+        return "registered" if record_at(path, data_dir, canonical=canonical) is not None else "absent"
     except (OSError, ValueError):
         return "unknown"

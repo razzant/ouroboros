@@ -15,7 +15,8 @@ import urllib.request
 
 import pytest
 
-from tests._unix_computer_use import API, CONTINUE, KEYNOTE, SAFARI, STOPPED, StopAPI, load_plugin, receipt
+from tests._unix_computer_use import (API, CHORD_POSTED, CONTINUE, KEYNOTE, NAMED_CHORD_POSTED, RESOLVED_ALL, SAFARI, STOPPED,
+                                     StopAPI, load_plugin, receipt)
 
 # --- remote targets: OSWorld guest and a Mac over SSH ------------------------------------------
 
@@ -359,12 +360,22 @@ def test_ssh_already_front_sends_without_a_switch_and_marks_no_activation(tmp_pa
     assert again["ok"] is True and again["activated"] is False and "observed_effect" not in again
 
 
-def test_ssh_input_refused_by_the_remote_mac_is_an_honest_failure(tmp_path, monkeypatch):
-    warning = "WARNING: Accessibility privileges not enabled (no right to post input events); nothing was sent\n"
-    module, api, calls = ssh(tmp_path, monkeypatch, mac_over_ssh(SAFARI, input_stderr=warning))
-    out = receipt(api.tools["key"](keys="right"))
-    assert out["ok"] is False and out["reason"] == "permission_denied" and "observed_effect" not in out, out
-    assert out["dispatched"] is False and out["refusal"]["permission"] == "post_events" and out["refusal"]["repair"] == "owner"
+@pytest.mark.parametrize("cut", [False, True])
+@pytest.mark.parametrize("reason, log", [
+    ("permission_denied", "WARNING: Accessibility privileges not enabled (no right to post input events); nothing was sent"),
+    ("layout_unread", "WARNING: the active keyboard layout could not be read (no layout data); nothing was sent"),
+])
+def test_ssh_input_refused_by_the_remote_mac_is_an_honest_failure(tmp_path, monkeypatch, cut, reason, log):
+    front = info_line(SAFARI)
+    left = f"__FRONT_BEFORE__{front}\n{'b' * 350}\n{log}\n"  # redirected JXA logging on stdout
+    right = "lost\n" if cut else f"__FRONT_AFTER__{front}\n"
+    _, api, _ = ssh(tmp_path, monkeypatch, lambda _: (255 if cut else 0, left, right))
+    out = receipt(api.tools["key"](keys="ctrl+a"))
+    assert (out["ok"], out["reason"], out["dispatched"]) == (False, reason, False), out
+    assert out.get("transport_failed", False) is cut, out
+    assert out["front"]["app"] == "Safari" and not {"permissions_available", "observed_effect"}.intersection(out), out
+    if reason == "permission_denied":
+        assert out["refusal"]["permission"] == "post_events" and out["refusal"]["repair"] == "owner", out
 
 
 def test_ssh_cursor_position_answers_fields_as_locally_and_dispatches_nothing(tmp_path, monkeypatch):
@@ -389,6 +400,29 @@ def test_an_ssh_lookup_that_times_out_is_a_refusal_with_its_receipt(tmp_path, mo
     assert "TimeoutExpired" in out["error"] and not any('"op":"keys"' in argv[-1] for argv in calls)
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("report, reason", [
+    ('__INPUT_RESULT__ {"post_events":false}\n', "permission_denied"),
+    ('__INPUT_RESULT__ {"post_events":true,"missing":["a"],"missing_command":[]}\n', "untypable_characters"),
+    ('__INPUT_RESULT__ {"post_events":true,"layout_unread":true}\n', "layout_unread"),
+    ('__INPUT_RESULT__ {"post_events":false}', "layout_unread"),
+    ("__INPUT_RESULT__ " + RESOLVED_ALL, "layout_unread"),
+])
+def test_ssh_interrupted_lookup_preserves_complete_negatives_and_never_sends(tmp_path, monkeypatch, stream, report, reason):
+    def script(command):
+        if '"op":"resolve"' in command:
+            streams = {"stdout": b'{"post_events":false}\n', "stderr": b""}  # unrelated JSON is not evidence
+            streams[stream] += report.encode()
+            raise subprocess.TimeoutExpired(["ssh"], 30, output=streams["stdout"], stderr=streams["stderr"])
+        return mac_over_ssh(SAFARI, KEYNOTE)(command)
+
+    _, api, calls = ssh(tmp_path, monkeypatch, script)
+    out = receipt(api.tools["key"](keys="return a", app="Keynote"))
+    assert (out["ok"], out["reason"], out["dispatched"], out["steps_done"]) == (False, reason, False, 0), out
+    assert out["transport_failed"] is out["activation_done"] is out["observed_effect"] is True, out
+    assert ("refusal" in out) == (reason == "permission_denied") and len(calls) == 3, (out, calls)
+
+
 def test_an_ssh_text_that_posts_nothing_has_no_mark_and_one_that_posts_does(tmp_path, monkeypatch):
     def answering(posted):
         def script(command):
@@ -396,7 +430,7 @@ def test_an_ssh_text_that_posts_nothing_has_no_mark_and_one_that_posts_does(tmp_
                 return 0, LISTING + "__FRONT__" + info_line(SAFARI)
             answer = json.dumps({"posted": posted, "method": "unicode_events", "chars_total": posted // 2,
                                  "chars_sent": posted // 2, "override_only": 0})
-            return 0, f"__FRONT_BEFORE__{info_line(SAFARI)}\n{answer}\n__FRONT_AFTER__{info_line(SAFARI)}\n"
+            return 0, f"__FRONT_BEFORE__{info_line(SAFARI)}\n__INPUT_RESULT__ {answer}\n__FRONT_AFTER__{info_line(SAFARI)}\n"
         return script
     module, api, calls = ssh(tmp_path, monkeypatch, answering(0))
     empty = receipt(api.tools["type_text"](text=""))
@@ -406,11 +440,11 @@ def test_an_ssh_text_that_posts_nothing_has_no_mark_and_one_that_posts_does(tmp_
     assert typed["observed_effect"] is True and (typed["chars_sent"], typed["method"]) == (2, "unicode_events"), typed
 
 
-@pytest.mark.parametrize("spent", [0, 15])
+@pytest.mark.parametrize("spent", [0, 15.25])
 def test_an_ssh_typing_deadline_counts_the_time_the_switch_took(tmp_path, monkeypatch, spent):
     """Over SSH the program's deadline and ssh's timeout come from what the call has left once the target is in front
-    (the inventory and the switch are round trips of their own), with 3 s for the reply: 15 s spent there leave the
-    program 152 s and ssh 155 s, below the 165 s the host has left."""
+    (the inventory and the switch are round trips of their own). Reserve 8 s for connection and 3 s for the
+    front reads and reply. A fractional second spent before dispatch is not given back."""
     clock = [1000.0]
 
     def script(command):
@@ -418,7 +452,7 @@ def test_an_ssh_typing_deadline_counts_the_time_the_switch_took(tmp_path, monkey
             clock[0] += spent  # a slow inventory and switch
             return 0, LISTING + "__FRONT__" + info_line(KEYNOTE)
         answer = json.dumps({"posted": 9000, "chars_total": 4500, "chars_sent": 4500})
-        return 0, f"__FRONT_BEFORE__{info_line(KEYNOTE)}\n{answer}\n__FRONT_AFTER__{info_line(KEYNOTE)}\n"
+        return 0, f"__FRONT_BEFORE__{info_line(KEYNOTE)}\n__INPUT_RESULT__ {answer}\n__FRONT_AFTER__{info_line(KEYNOTE)}\n"
     module, api, calls = ssh(tmp_path, monkeypatch, script)
     mac_input = sys.modules[module.__name__ + ".mac_input"]
     monkeypatch.setattr(mac_input, "_clock", lambda: clock[0])
@@ -432,9 +466,9 @@ def test_an_ssh_typing_deadline_counts_the_time_the_switch_took(tmp_path, monkey
     out = receipt(api.tools["type_text"](text="x" * 4500, interval_ms=40, app="Keynote"))
     assert out["ok"] is True and out["chars_sent"] == 4500, out
     sent = [argv[-1] for argv in calls if is_input(argv[-1])]
-    budget = (170 - spent) * 1000 - 3000
+    budget = int((170 - spent - 11) * 1000)
     assert len(sent) == len(waits) == 1 and f'"budget_ms":{budget}' in sent[0] and '"until"' not in sent[0], (waits, out)
-    assert budget + 3000 <= waits[0] * 1000 <= (mac_input.TYPE_HOST_SEC - spent) * 1000 - 10_000, waits
+    assert budget + 11_000 <= waits[0] * 1000 <= (mac_input.TYPE_HOST_SEC - spent) * 1000 - 10_000, waits
     # Only typed text counts from the call's start: a click after the same slow inventory keeps its own 30 s and the
     # program its 27 s, as before, so an answer that takes 16 s is still a success.
     del calls[:], waits[:]
@@ -489,7 +523,7 @@ def test_the_skills_own_command_runs_in_sh_whatever_the_accounts_shell(login_she
     if not shell:
         pytest.skip(f"{login_shell} is not installed here")
     remote = sys.modules[load_plugin().__name__ + ".remote"]
-    script = remote._SSH_INVENTORY.replace("lsappinfo list", "echo listed").format(read="echo front") + "\n"
+    script = remote._SSH_INVENTORY.replace("lsappinfo list", "echo listed").format(read="printf front") + "\n"
     done = subprocess.run([shell, "-c", remote._SH_SCRIPT_RUNNER], input=script.encode("utf-8"), capture_output=True,
                           timeout=20, env={"PATH": "/usr/bin:/bin", "SHELL": shell})
     assert (done.returncode, done.stdout.decode()) == (0, "listed\n\n__FRONT__\nfront\n"), (login_shell, done)
@@ -707,7 +741,7 @@ def test_ssh_stage_facts_survive_a_transport_failure_and_an_empty_inventory_is_u
 def test_ssh_paste_reports_the_clipboard_stage_truthfully(tmp_path, monkeypatch):
     def pbcopy_failed(command):
         if "pbcopy" in command:
-            return 1, f"__FRONT_BEFORE__{info_line(SAFARI)}\n__FRONT_AFTER__{info_line(SAFARI)}\n", "pbcopy: not found"
+            return 1, f"__FRONT_BEFORE__{info_line(SAFARI)}\n__CLIPBOARD_FAILED__\n__FRONT_AFTER__{info_line(SAFARI)}\n", "pbcopy: not found"
         return 0, ""
     module, api, calls = ssh(tmp_path, monkeypatch, pbcopy_failed)
     out = receipt(api.tools["type_text"](text="x", via="paste"))
@@ -749,6 +783,34 @@ def test_ssh_window_list_says_when_the_inventory_or_the_front_is_unread(tmp_path
     module, api, calls = ssh(tmp_path, monkeypatch, lambda command: (0, LISTING + "__FRONT__"))
     rows = receipt(api.tools["window_list"]())
     assert rows["ok"] is True and rows["frontmost"] is None and "front_unread" in rows and all("frontmost" not in r for r in rows["windows"])
+
+
+@pytest.mark.parametrize("status", [0, -9, None, "unframed"])
+def test_ssh_window_list_and_activation_share_the_framed_inventory(tmp_path, monkeypatch, status):
+    front = info_line(KEYNOTE)
+    banner = '{"pid":500}\n'
+    inventory = LISTING + ("__FRONT__\n" + front + "\n" if status != "unframed" else front)
+
+    def answer(command):
+        assert "lsappinfo list" in command, "a failed inventory cannot start a switch or send input"
+        if status is None:
+            raise subprocess.TimeoutExpired(["ssh"], 20, output=banner.encode(), stderr=inventory.encode())
+        return (0 if status == "unframed" else status), banner, inventory
+
+    _, api, calls = ssh(tmp_path, monkeypatch, answer)
+    listed = receipt(api.tools["window_list"]())
+    switch = receipt(api.tools["activate_app"](app="Keynote"))
+    assert len(calls) == 2, calls
+    if status == 0:
+        assert listed["frontmost"] == switch["front"] and switch["target"]["already_front"], (listed, switch)
+        assert switch["front"]["app"] == "Keynote" and len(listed["windows"]) == 4, listed
+    else:
+        assert not listed["ok"] and not switch["ok"] and listed["reason"] == switch["reason"] == "apps_unread", (listed, switch)
+        for out in (listed, switch):
+            if status == "unframed":
+                assert "front" not in out and "transport_failed" not in out, out
+            else:
+                assert out["front"]["app"] == "Keynote" and out["transport_failed"] is True, out
 
 
 def test_ssh_negative_coordinates_are_absolute_points_on_the_remote_mac(tmp_path, monkeypatch):
@@ -835,8 +897,8 @@ def test_the_guest_shell_reader_encodes_the_exact_title_and_survives_a_pid_less_
 
 def test_ssh_a_failed_clipboard_write_sends_nothing_and_says_so(tmp_path, monkeypatch):
     def write_failed(command):
-        if "pbcopy" in command:  # the `&&` chain stops at pbcopy: no marker, no chord
-            return 1, f"__FRONT_BEFORE__{info_line(SAFARI)}\n__FRONT_AFTER__{info_line(SAFARI)}\n", "pbcopy: command not found"
+        if "pbcopy" in command:
+            return 255, f"__FRONT_BEFORE__{info_line(SAFARI)}\n", "pbcopy: command not found\n__CLIPBOARD_FAILED__\n"
         return mac_over_ssh(SAFARI)(command)
     module, api, calls = ssh(tmp_path, monkeypatch, write_failed)
     out = receipt(api.tools["type_text"](text="x", via="paste"))
@@ -959,10 +1021,10 @@ def test_an_ssh_sequence_names_no_recipient_when_its_first_step_could_not_read_t
         if "lsappinfo list" in command:
             return 0, LISTING + "__FRONT__" + info_line(KEYNOTE)
         if '"op":"resolve"' in command:
-            return 0, '{"layout":"com.apple.keylayout.ABC","post_events":true,"missing":[],"missing_command":[]}\n'
+            return 0, "", "__INPUT_RESULT__ " + RESOLVED_ALL
         if is_input(command):
-            return (3, "\n__FRONT_BEFORE__\n__FRONT_UNREAD__\n") if probe == "unread" else \
-                (3, f"\n__FRONT_BEFORE__{info_line(SAFARI)}\n__TARGET_LOST__\n")
+            front, flag = ("", "__FRONT_UNREAD__") if probe == "unread" else (info_line(SAFARI), "__TARGET_LOST__")
+            return 3, f"\n__FRONT_BEFORE__{front}\n", flag + "\n"
         return 0, ""
     module, api, calls = ssh(tmp_path, monkeypatch, script)
     out = receipt(api.tools["key"](keys="a b", app="Keynote"))
@@ -990,6 +1052,223 @@ def test_an_ssh_input_whose_script_never_ran_is_not_a_success(tmp_path, monkeypa
         assert out["ok"] is True and out["dispatched"] is True and out["observed_effect"] is True, out
     elif where == "stderr":
         assert out["ok"] is True and out["dispatched"] is True and out.get("reason") != "remote_script_not_run", out
+        assert out["delivered_to"]["app"] == "Safari" and "__FRONT" not in out.get("helper_stderr", ""), out
     else:
         assert out["ok"] is False and out["dispatched"] is False and out["reason"] == "remote_script_not_run", out
         assert "StdinNull" in out["error"] and "transport_failed" not in out and not out.get("observed_effect"), out
+
+
+@pytest.mark.parametrize("spent, sends", [(67, True), (159.25, False)])
+def test_ssh_typing_expired_after_a_verified_switch_does_not_start(tmp_path, monkeypatch, spent, sends):
+    clock = [1000.0]
+    normal = mac_over_ssh(SAFARI, KEYNOTE)
+
+    def script(command):
+        if "System Events" in command:
+            clock[0] += spent
+        answer = normal(command)
+        return answer[0], "login banner\n", answer[1]  # redirected inventory, activation and input
+
+    module, api, calls = ssh(tmp_path, monkeypatch, script)
+    monkeypatch.setattr(module.mac_input, "_clock", lambda: clock[0])
+    out = receipt(api.tools["type_text"](text="x", app="Keynote"))
+    if sends:
+        assert out["ok"] is True and out["delivered_to"]["app"] == "Keynote", out
+        assert len(calls) == 3 and '"budget_ms":49000' in calls[-1][-1], calls
+        return
+    assert (out["ok"], out["dispatched"], out["reason"]) == (False, False, "typing_budget_exhausted"), out
+    assert out["activation_done"] is True and out["observed_effect"] is True and out["front"]["app"] == "Keynote", out
+    assert len(calls) == 2 and not any(is_input(argv[-1]) for argv in calls), calls
+
+
+@pytest.mark.parametrize("client_exit", [255, -9, None])
+@pytest.mark.parametrize("helper_stopped", [False, True])
+def test_ssh_text_keeps_only_complete_helper_counts_in_a_cut_reply(tmp_path, monkeypatch, client_exit, helper_stopped):
+    sent = 2 if helper_stopped else 9
+
+    def script(command):
+        if not is_input(command):
+            return mac_over_ssh(SAFARI, KEYNOTE)(command)
+        report = json.dumps({"posted": sent * 2, "chars_sent": sent, "chars_total": 9, "override_only": 0})
+        marker = "2026-12-13 13:00:00.000 osascript[413:553] __POSTED__ " if helper_stopped else "__INPUT_RESULT__ "
+        stdout = '{"posted":999}\n'  # ordinary login JSON is not a report
+        stderr = f"__FRONT_BEFORE__{info_line(KEYNOTE)}\n{marker}{report}\n__FRONT_AFTER__{info_line(SAFARI)}"
+        if client_exit is None:
+            raise subprocess.TimeoutExpired(["ssh"], 60, output=stdout.encode(), stderr=stderr.encode())
+        return client_exit, stdout, stderr
+
+    _, api, calls = ssh(tmp_path, monkeypatch, script)
+    out = receipt(api.tools["type_text"](text="ninechars", app="Keynote"))
+    assert (out["ok"], out["dispatched"], out["reason"]) == (False, None, "ssh_failed"), out
+    assert (out["posted"], out["chars_sent"], out["chars_total"]) == (sent * 2, sent, 9), out
+    assert "__INPUT_RESULT__" not in out.get("helper_stderr", "") and out["transport_failed"] is True, out
+    assert "unknown" in out["note"] and "rest was not sent" not in out["note"] and "permissions_available" not in out
+    assert out["observed_effect"] is True and out["activation_done"] is True and out["front_at_dispatch"]["app"] == "Keynote", out
+    assert "front_after" not in out and len([argv for argv in calls if is_input(argv[-1])]) == 1, out
+
+
+def test_ssh_input_does_not_infer_counts_or_a_grant_from_banner_json(tmp_path, monkeypatch):
+    front = info_line(SAFARI)
+    _, api, calls = ssh(tmp_path, monkeypatch, lambda _cmd: (
+        0, '{"posted":99}\n', f"__FRONT_BEFORE__{front}\n__FRONT_AFTER__{front}\n"))
+    out = receipt(api.tools["type_text"](text="x"))
+    assert out["ok"] is True and out["dispatched"] is True and out["delivered_to"]["app"] == "Safari", out
+    assert "posted" not in out and "permissions_available" not in out and len(calls) == 1, out
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_ssh_error_with_a_completed_wrapper_keeps_the_reported_prefix(tmp_path, monkeypatch, rc):
+    front = info_line(SAFARI)
+    stdout = f"__FRONT_BEFORE__{front}\n__FRONT_AFTER__{front}\n"
+    stderr = '__POSTED__ {"posted":2,"chars_sent":1,"chars_total":2,"override_only":0}\nexecution error: helper deadline\n'
+    _, api, _ = ssh(tmp_path, monkeypatch, lambda _cmd: (rc, stdout, stderr))
+    out = receipt(api.tools["type_text"](text="xy"))
+    assert (out["ok"], out["dispatched"], out["returncode"], out["chars_sent"]) == (False, True, rc, 1), out
+    assert out["observed_effect"] is True and "rest was not sent" in out["note"], out
+    assert "permissions_available" not in out and "transport_failed" not in out, out
+
+
+@pytest.mark.parametrize("producer_line", [True, False])
+@pytest.mark.parametrize("paste", [False, True])
+def test_ssh_chord_proof_is_read_before_diagnostics_are_shortened(tmp_path, monkeypatch, producer_line, paste):
+    front = info_line(SAFARI)
+    chord = CHORD_POSTED if paste else NAMED_CHORD_POSTED
+    line = "2026-12-13 13:00:00.000 osascript[413:553] " + (chord if producer_line else "execution warning mentioning " + chord)
+    clipboard = "__CLIPBOARD_WRITTEN__\n" if paste else ""
+    _, api, _ = ssh(tmp_path, monkeypatch, lambda command: (
+        0, f"__FRONT_AFTER__{front}\n", f"{'b' * 350}\n__FRONT_BEFORE__{front}\n{clipboard}{line}"))
+    out = receipt(api.tools["type_text"](text="hello", via="paste") if paste else api.tools["key"](keys="cmd+g"))
+    assert out["ok"] is True and out["delivered_to"]["app"] == "Safari", out
+    assert out["helper_stderr_truncated"] is True and len(out["helper_stderr"]) == 300, out
+    assert out.get("permissions_available") == (["post_events"] if producer_line else None), out
+
+
+@pytest.mark.parametrize("proof", ["chord", "refusal", "cut_line"])
+def test_ssh_cut_keeps_only_complete_chord_effect_or_refusal(tmp_path, monkeypatch, proof):
+    front = info_line(SAFARI)
+    diagnostic = {"chord": NAMED_CHORD_POSTED,
+                  "refusal": "WARNING: Accessibility privileges not enabled (no right to post input events); the Command chord was not sent\n",
+                  "cut_line": NAMED_CHORD_POSTED.rstrip()}[proof]
+    _, api, calls = ssh(tmp_path, monkeypatch, lambda _cmd: (
+        -9, f"__FRONT_BEFORE__{front}\n__FRONT_AFTER__{front}\n", diagnostic))
+    out = receipt(api.tools["key"](keys="cmd+g"))
+    assert out["ok"] is False and out["transport_failed"] is True and out["returncode"] == -9 and len(calls) == 1, out
+    assert "permissions_available" not in out and "delivered_to" not in out, out
+    if proof == "refusal":
+        assert (out["dispatched"], out["reason"], out["front"]["app"]) == (False, "permission_denied", "Safari"), out
+    else:
+        assert out["dispatched"] is None and out["front_at_dispatch"]["app"] == "Safari" and "unknown" in out["note"], out
+    assert out.get("observed_effect", False) is (proof == "chord"), out
+
+
+@pytest.mark.parametrize("complete_refusal", [False, True], ids=["cut-line", "complete-refusal"])
+def test_ssh_cut_first_key_reports_not_sent_only_for_a_complete_refusal(tmp_path, monkeypatch, complete_refusal):
+    front = info_line(SAFARI)
+    warning = "WARNING: Accessibility privileges not enabled (no right to post input events); nothing was sent"
+    stderr = warning + ("\n" if complete_refusal else "")
+    _, api, calls = ssh(tmp_path, monkeypatch, lambda _cmd: (255, f"__FRONT_BEFORE__{front}\n", stderr))
+    out = receipt(api.tools["key"](keys="right return"))
+    assert (out["ok"], out["transport_failed"], out["returncode"], out["steps_done"], out["steps_total"]) == (
+        False, True, 255, 0, 2), out
+    if complete_refusal:
+        assert out["dispatched"] is False and out["reason"] == "permission_denied", out
+        assert out["error"].startswith("step 'right' not sent:") and "not sent" in out["note"], out
+    else:
+        assert out["dispatched"] is None and out["reason"] == "ssh_failed", out
+        assert out["error"].startswith("step 'right' outcome unknown") and "unknown" in out["note"], out
+    assert len(calls) == 1 and '"code":124' in calls[0][-1], out
+
+
+def test_ssh_interrupted_key_step_keeps_its_own_front_after_an_earlier_success(tmp_path, monkeypatch):
+    def script(command):
+        if '"code":124' in command:
+            front = info_line(SAFARI)
+            return 0, f'__FRONT_BEFORE__{front}\n__INPUT_RESULT__ {{"posted":2}}\n__FRONT_AFTER__{front}\n'
+        stderr = f'__FRONT_BEFORE__{info_line(KEYNOTE)}\n__POSTED__ {{"posted":1}}\n__FRONT_AFTER__'
+        raise subprocess.TimeoutExpired(["ssh"], 30, output=b"login greeting\n", stderr=stderr.encode())
+
+    _, api, calls = ssh(tmp_path, monkeypatch, script)
+    out = receipt(api.tools["key"](keys="right down return"))
+    assert (out["ok"], out["dispatched"], out["steps_done"], out["posted"]) == (False, None, 1, 1), out
+    assert out["delivered_to"]["app"] == "Safari" and out["front_at_dispatch"]["app"] == "Keynote", out
+    assert "unknown" in out["note"] and "later steps were not sent" in out["note"], out
+    assert not {"front_after", "permissions_available", "returncode"}.intersection(out) and len(calls) == 2, out
+
+
+@pytest.mark.parametrize("client_exit", [None, 255, -9, 1])
+@pytest.mark.parametrize("complete_front", [False, True])
+def test_ssh_uncertain_activation_withholds_input_and_keeps_proven_switch(tmp_path, monkeypatch, complete_front, client_exit):
+    def script(command):
+        if "lsappinfo list" in command:
+            return 0, LISTING + "__FRONT__" + info_line(SAFARI)
+        if "System Events" not in command:
+            return mac_over_ssh(KEYNOTE)(command)
+        before = f"__FRONT_BEFORE__{info_line(SAFARI)}\n"
+        after = "__FRONT_AFTER__" + info_line(KEYNOTE) + ("\n" if complete_front else "")
+        if client_exit is None:
+            raise subprocess.TimeoutExpired(["ssh"], 20, output=before.encode(), stderr=after.encode())
+        return client_exit, before, after
+
+    _, api, calls = ssh(tmp_path, monkeypatch, script)
+    switch = receipt(api.tools["activate_app"](app="Keynote"))
+    assert "dispatched" not in switch and len(calls) == 2, switch
+    calls.clear()
+    out = receipt(api.tools["type_text"](text="x", app="Keynote"))
+    if client_exit == 1:
+        # Ordinary remote System Events exit: a verified target still admits input, unlike SSH loss.
+        assert switch["ok"] is complete_front and out["ok"] is complete_front, (switch, out)
+        assert len(calls) == (3 if complete_front else 2), calls
+        return
+    assert not switch["ok"] and switch["transport_failed"] and "input was not sent" not in switch["error"], switch
+    assert (out["ok"], out["dispatched"], out["reason"]) == (False, False, "activation_outcome_unknown"), out
+    assert out.get("activation_done", False) is complete_front and out.get("observed_effect", False) is complete_front, out
+    assert out["target"]["activated"] is (True if complete_front else None) and len(calls) == 2, out
+    assert out["transport_failed"] is True and out.get("returncode") == switch.get("returncode") == client_exit, (switch, out)
+    assert switch["front_before"]["app"] == out["front_before"]["app"] == "Safari", (switch, out)
+    assert (switch.get("front") or {}).get("app") == ("Keynote" if complete_front else None), switch
+    assert switch.get("observed_effect", False) is complete_front, switch
+
+
+def test_ssh_paste_timeout_keeps_only_a_finished_clipboard_stage(tmp_path, monkeypatch):
+    def script(command):
+        raise subprocess.TimeoutExpired(["ssh"], 60, output=b"login banner\n",
+                                        stderr=b"__FRONT_BEFORE__\n__CLIPBOARD_WRITTEN__\n__INPUT_RESULT__ {\"posted\":4}")
+
+    _, api, calls = ssh(tmp_path, monkeypatch, script)
+    out = receipt(api.tools["type_text"](text="a", via="paste"))
+    assert out["ok"] is False and out["dispatched"] is None and out["clipboard_done"] is out["clipboard_replaced"] is True, out
+    assert "unknown" in out["note"] and "nothing was pasted" not in out["error"] and "posted" not in out, out
+    assert len(calls) == 1, calls
+
+
+def test_ssh_paste_rejects_nul_before_any_ssh_call(tmp_path, monkeypatch):
+    _, api, calls = ssh(tmp_path, monkeypatch, mac_over_ssh(SAFARI))
+    out = receipt(api.tools["type_text"](text="a\0b", via="paste", app="Keynote"))
+    assert (out["ok"], out["dispatched"], out["reason"]) == (False, False, "clipboard_nul"), out
+    assert not calls and "clipboard_replaced" not in out and "observed_effect" not in out, out
+    typed = receipt(api.tools["type_text"](text="a\0b", via="type"))
+    assert typed["ok"] is True and len(calls) == 1 and r"a\u0000b" in calls[0][-1], typed
+
+
+def test_ssh_paste_rejects_non_utf8_text_before_any_ssh_call(tmp_path, monkeypatch):
+    _, api, calls = ssh(tmp_path, monkeypatch, mac_over_ssh(SAFARI, KEYNOTE))
+    out = receipt(api.tools["type_text"](text="a\ud83db", via="paste", app="Keynote"))
+    assert (out["ok"], out["dispatched"], out["reason"]) == (False, False, "clipboard_invalid_utf8"), out
+    assert not calls and not {"transport_failed", "clipboard_replaced", "activation_done"}.intersection(out), out
+
+
+def test_ssh_raw_exec_preserves_remote_argument_limit_failure_and_raw_output(tmp_path, monkeypatch):
+    command = "print test " + "x" * 1_048_576
+    stdout = "__FRONT_BEFORE__\n__INPUT_RESULT__ {\"posted\":9}\n"
+    module, api, calls = ssh(tmp_path, monkeypatch, lambda _sent: (126, stdout, "exec: Argument list too long"))
+    fake, stdin = module.subprocess.run, []
+
+    def observe(argv, *args, **kwargs):
+        stdin.append(kwargs.get("input"))
+        return fake(argv, *args, **kwargs)
+
+    monkeypatch.setattr(module.subprocess, "run", observe)
+    out = receipt(api.tools["remote_exec"](command=command))
+    assert not out["ok"] and out["returncode"] == 126 and out["error"] == "exec: Argument list too long", out
+    assert out["output"] == stdout and "posted" not in out, out
+    assert len(calls) == 1 and stdin == [command.encode()]  # same bytes, no second dispatch or remote file hop

@@ -43,7 +43,7 @@ def test_existing_id_helper_is_unchanged():
 
 
 def _provision(tmp_path, name, task_id):
-    from ouroboros.subagent_worktrees import provision_genesis_project
+    from ouroboros.genesis_project import provision_genesis_project
 
     (tmp_path / "repo").mkdir(exist_ok=True)
     (tmp_path / "data").mkdir(exist_ok=True)
@@ -89,6 +89,10 @@ def test_worktree_git_decodes_unicode_output_independently_of_locale(tmp_path, m
     repo.mkdir()
     result = _git(repo, "init")
     assert result.returncode == 0 and repo.name in result.stdout
+    from ouroboros.workspace_admission import validate_project_workspace
+
+    selected = validate_project_workspace(repo, system_repo_dir=tmp_path / "body", drive_root=tmp_path / "data")
+    assert selected == repo.resolve()
     # The binary path still carries exact bytes, including invalid UTF-8 and CRLF.
     raw = b"\x81\xff\x00source\r\n"
     digest = _git_env(repo, "hash-object", "-w", "--stdin", env=dict(os.environ), input_bytes=raw).stdout

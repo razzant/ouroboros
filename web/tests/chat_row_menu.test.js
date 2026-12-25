@@ -10,16 +10,26 @@ import { createChatReplies } from '../modules/chat_reply.js';
 import { createTextBubbles } from '../modules/chat_text_bubble.js';
 import { createMessageActions } from '../modules/message_actions.js';
 import { cardControls, emptyWorkState } from '../modules/work_status.js';
+import { paintConvertDoor } from '../modules/work_portal.js';
 import { installDomDouble } from './dom_double.js';
 import { fluentIcon } from '../modules/page_icons.js';
 
 const menuRows = (menu) => menu?.querySelector(':scope > .ui-popup-body')?.children || [];
 
-function fixture({ actions = undefined, selectText, phone = false } = {}) {
+function fixture({ actions = undefined, selectText, phone = false, addressRow = undefined, measured = false } = {}) {
     const env = installDomDouble();
     const { doc, el } = env;
     const feed = el('div', { className: 'chat-messages' });
     doc.body.append(feed);
+    // chat.js hands the menu the reading owner's measure, read on a browser frame: the frames wait until a test runs them.
+    const frames = new Map(), reads = [];
+    let nextFrame = 0;
+    const frame = () => { const due = [...frames.values()]; frames.clear(); due.forEach((fn) => fn()); };
+    if (measured) {
+        window.requestAnimationFrame = (fn) => { frames.set(++nextFrame, fn); return nextFrame; };
+        window.cancelAnimationFrame = (id) => { frames.delete(id); };
+    }
+    const flowTop = measured ? (node) => { reads.push(node); return node.rect.top - feed.rect.top; } : undefined;
     if (phone) {
         window.ouroLayout = { layout: 'stack' };
         window.matchMedia = () => ({ matches: true });
@@ -27,7 +37,7 @@ function fixture({ actions = undefined, selectText, phone = false } = {}) {
     }
     const started = [];
     const replies = {
-        bubbleRef: (row) => (row.dataset.rowAddress ? { address: row.dataset.rowAddress } : null),
+        bubbleRef: (row) => (row.dataset.rowAddress && !row.querySelector('[data-text-unread]') ? { address: row.dataset.rowAddress } : null),
         cardRef: (record) => (record.replyable ? { address: `task:${record.groupId}` } : null),
         start: (ref) => started.push(ref.address),
         canSelect: row => Boolean(selectText && row.dataset.rowAddress), selectText,
@@ -53,13 +63,13 @@ function fixture({ actions = undefined, selectText, phone = false } = {}) {
     // chat.js's own wiring: the card's Stop… items come from its work, else from the card's own task controls.
     const menu = createChatRowMenu({ feed, replies, cardOf: (id) => cards.get(id),
         readControls: (record) => ({ ...cardControls(works, record.groupId), activity, legacy: true,
-            episode: episode.token, resume: Boolean(record.resumeRunBtn) }), actions });
+            episode: episode.token, resume: Boolean(record.resumeRunBtn) }), actions, addressRow, flowTop });
     const openMenu = () => doc.body.children.find((node) => node.classList.contains('chat-row-menu')) || null;
     const items = () => menuRows(openMenu()).map((node) => node.dataset.rowAction);
     const touch = (node, type, extra = {}) => node.emit(type, { pointerType: 'touch', isPrimary: true, pointerId: 1,
         clientX: 30, clientY: 60, ...extra });
     return { ...env, feed, cards, bubble, plain, copy, link, words, menu, started, copied, opened, activity, works, episode, openMenu, items, touch,
-        close() { menu.destroy(); env.restore(); } };
+        frames, frame, reads, close() { menu.destroy(); env.restore(); } };
 }
 
 function workCard(f, { resume = false, stop = true, cancelPending = false } = {}) {
@@ -329,6 +339,65 @@ test('feed scroll cancels a pending hold, but not the release guard of an open m
         assert.deepEqual(f.started, [], 'reflow did not turn the original release into Reply');
         assert.equal(click.defaultPrevented, true);
         assert.equal(f.openMenu(), menu);
+    } finally { f.close(); }
+});
+
+// Growth above taken back by the engine or the reading owner scrolls the feed while the row stays where the finger is:
+// the press waits on. The place is read on the scroll's frame (or before the menu would open), never in the scroll
+// event, and a place that moved more than a finger may ends the press, like a moving finger does.
+const placeAt = (node, top) => { node.rect = { left: 0, top, right: 100, bottom: top + 30, width: 100, height: 30 }; };
+
+test('a scroll that leaves the pressed place under a still finger keeps the waiting press', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = fixture({ measured: true });
+    try {
+        placeAt(f.words, 60);
+        f.touch(f.words, 'pointerdown');
+        t.mock.timers.tick(200);
+        assert.equal(f.bubble.dataset.rowPress, 'hold');
+        const read = f.reads.length;
+        f.feed.emit('scroll');  // growth above taken back: the words stay at 60
+        assert.deepEqual([f.bubble.dataset.rowPress, f.reads.length, f.frames.size], ['hold', read, 1],
+            'nothing is read in the scroll event');
+        f.frame();
+        assert.equal(f.bubble.dataset.rowPress, 'hold', 'the place stayed under the finger');
+        t.mock.timers.tick(250);
+        assert.ok(f.openMenu(), 'the still press opens its menu');
+        assert.equal(f.bubble.dataset.rowPress, 'lift');
+        f.touch(f.words, 'pointerup');
+        f.openMenu().emit('keydown', { key: 'Escape', target: menuRows(f.openMenu())[0] });
+        assert.equal(f.openMenu(), null);
+
+        f.touch(f.words, 'pointerdown');
+        t.mock.timers.tick(200);
+        f.feed.emit('scroll');
+        t.mock.timers.tick(250);
+        assert.ok(f.openMenu(), 'a still place opens the menu before the scroll\'s frame');
+    } finally { f.close(); }
+});
+
+test('a scroll that moves the pressed place ends the waiting press, on its frame or before the menu would open', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = fixture({ measured: true });
+    try {
+        placeAt(f.words, 60);
+        f.touch(f.words, 'pointerdown');
+        t.mock.timers.tick(200);
+        placeAt(f.words, 60 - 135);  // the feed moved the words away (a follow, a jump)
+        f.feed.emit('scroll');
+        f.frame();
+        assert.equal(f.bubble.dataset.rowPress, undefined, 'a place that moved puts the sinking row back');
+        t.mock.timers.tick(250);
+        assert.equal(f.openMenu(), null, 'and opens nothing');
+
+        placeAt(f.words, 60);
+        f.touch(f.words, 'pointerdown');
+        t.mock.timers.tick(200);
+        placeAt(f.words, 60 + 40);
+        f.feed.emit('scroll');  // its frame has not come when the press is due
+        t.mock.timers.tick(250);
+        assert.equal(f.openMenu(), null, 'the place is read before the menu opens');
+        assert.equal(f.frames.size, 0, 'the ended press leaves no frame');
     } finally { f.close(); }
 });
 
@@ -746,6 +815,99 @@ test('a phone swipe and the actual row menu quote the same exact System row or c
     } finally { f.close(); }
 });
 
+test('a member, the way back and a team\'s list on a root\'s map are no row by any gesture, nor a lead\'s Team door; the root\'s own token and door and the map\'s empty place at home are its card, an earlier episode\'s are not', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const f = fixture({ phone: true });
+    try {
+        const { card } = workCard(f);
+        const button = (className, kind, data = {}) => f.el('button', { className, dataset: { kind, ...data } }, f.el('span'));
+        // task_map.js mount: the map stands in its root's card, its fork, its way back up and its team's list
+        // (task_map_roster.js) inside; its `data-kind` says home (`root`) or away from it (`nav`).
+        const drawMap = (rootId, into, door = null) => {
+            const hub = button('task-map-hub', 'root');
+            const rows = ['a', 'b'].map((id) => button('task-map-row', 'member', { member: `${rootId}-${id}` }));
+            const fork = f.el('div', { className: 'task-map-fork' }, hub, f.el('div', { className: 'task-map-rows' }, ...rows));
+            const head = [button('ui-back', 'back', { back: '' }), button('task-map-up', 'nav', { root: '' }), button('task-map-up', 'nav', { parent: '' })];
+            const list = [button('ui-back', 'back', { back: '' }), button('task-map-jump', 'jump', { last: '' }),
+                button('task-map-all', 'all', { all: '' }), button('task-map-member', 'member', { member: `${rootId}-a` })];
+            const roster = f.el('div', { className: 'task-map-roster' }, ...list.slice(0, 3), f.el('div', { className: 'task-map-list' }, list[3]));
+            const map = f.el('div', { className: 'task-map', dataset: { mapFor: rootId, kind: 'root' } },
+                f.el('div', { className: 'task-map-bar' }, ...(door ? [door] : [])),
+                f.el('div', { className: 'task-map-page' }, f.el('div', { className: 'task-map-head' }, ...head), fork), roster);
+            into.append(map);
+            return { map, hub, rows, fork, head, list, door };
+        };
+        // The root's own team's door is first among its card's commands (task_map.js teamDoor).
+        const door = button('btn btn-default btn-sm task-map-door', 'root', { team: 't-1' });
+        card.querySelector('.chat-live-actions').prepend(door);
+        const own = drawMap('t-1', card);
+        // An earlier Continue episode keeps its own map, its door in the map's bar, in its successor's card
+        // (task_episodes.js disclose).
+        const history = f.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 't-0' } });
+        const box = f.el('div', { className: 'chat-subagents', dataset: { subagentsFor: 't-0' } });
+        history.append(box);
+        card.append(f.el('div', { className: 'chat-live-episode-history' }, history));
+        const earlier = drawMap('t-0', box, button('btn btn-default btn-sm task-map-door', 'root', { team: 't-0' }));
+        const fingers = (x) => [{ identifier: 1, clientX: x, clientY: 220 }];
+        const menu = () => {
+            const open = f.openMenu();
+            open?.emit('keydown', { key: 'Escape', target: menuRows(open)[0] });
+            return Boolean(open);
+        };
+        const gestures = {
+            button(node) { node.emit('contextmenu', { clientX: 5, clientY: 5 }); return menu(); },
+            key(node) {  // a control holds the focus, the map's empty place never does
+                const focused = node.closest('button');
+                focused?.focus();
+                focused?.emit('keydown', { key: 'F10', shiftKey: true });
+                return Boolean(focused) && menu();
+            },
+            hold(node) {
+                f.touch(node, 'pointerdown');
+                t.mock.timers.tick(600);
+                f.touch(node, 'pointerup');
+                return menu();
+            },
+            swipe(node) {
+                node.emit('touchstart', { touches: fingers(300) });
+                for (const x of [280, 205]) node.emit('touchmove', { touches: fingers(x), cancelable: true });
+                node.emit('touchend', { touches: [], changedTouches: fingers(205) });
+                return f.started.splice(0).join() === 'task:t-1';
+            },
+        };
+        const answered = (node) => Object.entries(gestures).filter(([, act]) => {
+            const did = act(node);
+            t.mock.timers.tick(1000);
+            return did;
+        }).map(([name]) => name);
+        const press = (node) => answered(node.tagName === 'BUTTON' ? node.children[0] : node);
+        const ALL = ['button', 'key', 'hold', 'swipe'], PLACE = ['button', 'hold', 'swipe'];
+        // At home: the root's token, its door and the map's empty place are its card; a member only picks.
+        assert.deepEqual(press(own.hub), ALL);
+        assert.deepEqual(press(door), ALL);
+        assert.deepEqual([own.map, own.fork].map(press), [PLACE, PLACE]);
+        for (const node of [...own.rows, ...own.head, ...own.list]) assert.deepEqual(press(node), [], node.className);
+        // A lead's fork read: its door lists that lead's team, no row of the root's card.
+        door.dataset.kind = 'team';
+        assert.deepEqual(press(door), []);
+        // Away from home (a member read, a list open) the whole map is the reader's way: its centre, its way back up,
+        // the list and the empty place answer no gesture; the root's own door is its card again once it counts the tree.
+        own.map.dataset.kind = 'nav';
+        for (const kind of ['hub', 'member']) {
+            own.hub.dataset.kind = kind;
+            assert.deepEqual(press(own.hub), [], kind);
+        }
+        for (const node of [own.map, own.fork, ...own.head, ...own.list]) assert.deepEqual(press(node), [], node.className);
+        door.dataset.kind = 'root';
+        assert.deepEqual(press(door), ALL);
+        // That episode's root is not the card's: no gesture on its map or its door opens or quotes the current work.
+        for (const node of [earlier.hub, earlier.door, ...earlier.rows, ...earlier.head, ...earlier.list]) {
+            assert.deepEqual(press(node), [], `earlier ${node.className}`);
+        }
+        assert.deepEqual([earlier.map, earlier.fork].map(press), [[], []], 'an earlier episode\'s empty map place');
+    } finally { f.close(); }
+});
+
 test('child narration and final report quote their own addresses; unstamped timeline rows open their card\'s doors, never its Reply', () => {
     const actions = createMessageActions();
     actions.register({ key: 'any_bubble', label: 'Bubble action', applies: () => true, run() {} });
@@ -962,4 +1124,200 @@ test('a child\'s unaddressed line offers that child\'s own doors, never its root
         assert.equal(open().defaultPrevented, undefined);
         assert.equal(f.openMenu(), null);
     } finally { f.close(); }
+});
+
+
+test('the row menu mirrors Turn into project exactly when the card offers it, and hides it when absent', () => {
+    const f = fixture();
+    try {
+        const { card, record, pressed } = workCard(f, { stop: false });
+        const convertBtn = f.el('button', { className: 'btn btn-sm btn-default', text: 'Turn into project' });
+        convertBtn.addEventListener('click', () => pressed.push('convert'));
+        card.append(convertBtn);
+        record.turnProjectBtn = convertBtn;
+
+        card.emit('contextmenu', { clientX: 12, clientY: 16 });
+        assert.ok(f.items().includes('turn-into-project'), 'Turn into project appears in card row menu');
+        menuRows(f.openMenu()).find((item) => item.dataset.rowAction === 'turn-into-project').click();
+        assert.deepEqual(pressed.splice(0), ['convert'], 'row menu activates the same Turn into project button');
+
+        // Beside its card's standing subagent map the door is the Projects glyph alone, named by its words: the menu
+        // says those words and presses the same door.
+        card.dataset.taskMap = 'fork';
+        assert.equal(paintConvertDoor(record), true);
+        assert.equal(convertBtn.textContent, '', 'the glyph door has no words of its own');
+        card.emit('contextmenu', { clientX: 12, clientY: 16 });
+        const glyph = menuRows(f.openMenu()).find((item) => item.dataset.rowAction === 'turn-into-project');
+        assert.equal(glyph.textContent, 'Turn into project');
+        glyph.click();
+        assert.deepEqual(pressed.splice(0), ['convert'], 'its item presses the glyph door');
+        delete card.dataset.taskMap;
+        paintConvertDoor(record);
+        assert.equal(convertBtn.textContent, 'Turn into project', 'a fold or a solo card says its words again');
+
+        convertBtn.remove();
+        record.turnProjectBtn = null;
+        card.emit('contextmenu', { clientX: 12, clientY: 16 });
+        assert.ok(!f.items().includes('turn-into-project'), 'absent button disappears from row menu');
+    } finally { f.close(); }
+});
+
+// A question card the census showed before any history page, published before cards were named: its bubble names no
+// row until one detail read does (chat_decision.addressRow, as chat.js hands it over; its own half is in
+// question_mirrors.test.js). `reads` are the reads begun; each settles when the test says, naming `named` or nothing.
+function questionRoom(t, { phone = false, actions } = {}) {
+    const reads = [];
+    const addressRow = (row) => {
+        const card = row.querySelector(':scope > .chat-quiz-card');
+        if (!card || (row.dataset.rowAddress && !card.dataset.textUnread)) return null;
+        return new Promise((resolve) => reads.push({ row, settle: ({ named = '', holds = true } = {}) => {
+            if (named) row.dataset.rowAddress = named;
+            resolve(holds);
+        } }));
+    };
+    const f = fixture({ addressRow, phone, actions });
+    const { el } = f;
+    const question = (quizId, { project = true } = {}) => {
+        const asked = el('div', { className: 'chat-quiz-question', text: 'Which survey route should the counters walk?' });
+        const field = el('textarea', { className: 'chat-quiz-comment' });
+        const reference = el('button', { className: 'chat-quiz-project', attrs: { 'data-intent': 'open-project' } });
+        const bubble = el('div', { className: 'chat-bubble system' },
+            el('div', { className: 'sender', text: 'Ouroboros' }), el('div', { className: 'chat-bubble-voice' }, ...(project ? [reference] : [])),
+            el('div', { className: 'chat-quiz-card', dataset: { taskId: 't-1', quizId } }, asked, field));
+        f.feed.append(bubble);
+        return { bubble, asked, field };
+    };
+    t.after(() => f.close());
+    return { ...f, reads, question, settled: () => new Promise((resolve) => setImmediate(resolve)) };
+}
+
+const heldReply = (f) => menuRows(f.openMenu()).find((node) => node.dataset.rowAction === 'reply');
+
+test('a right-click on a question card opens its menu at once; a read that settles after 1.5 s enables Reply in that same menu', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = questionRoom(t);
+    const { asked, field } = f.question('qz-1');
+    field.value = 'half-typed';
+    const own = 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa';
+    const event = asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    assert.equal(event.defaultPrevented, true);
+    assert.deepEqual([f.reads.length, f.items()], [1, ['reply', 'project']], 'one read; the menu is open with Reply held');
+    const menu = f.openMenu();
+    assert.equal(heldReply(f).disabled, true, 'inactive while the row is read');
+    assert.equal(f.doc.activeElement, menuRows(menu)[1], 'focus is on the usable door, not the held one');
+    t.mock.timers.tick(5000);  // a slow read: nothing closes or opens a second menu meanwhile
+    assert.equal(f.openMenu(), menu);
+    f.reads[0].settle({ named: own });
+    await f.settled();
+    assert.equal(f.openMenu(), menu, 'the same menu');
+    assert.deepEqual([heldReply(f).disabled, f.doc.activeElement], [false, menuRows(menu)[1]], 'Reply enabled, focus not moved');
+    heldReply(f).click();
+    assert.deepEqual([f.started, field.value], [[own], 'half-typed'], 'one click: Reply quotes the card\'s row; the draft stays');
+    asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    assert.deepEqual([f.reads.length, f.items()], [1, ['reply', 'project']], 'a row that names itself reads nothing again');
+});
+
+test('Shift+F10 and the early touch contextmenu share that menu; no named row drops Reply, a sole Reply closes, a closed menu stays closed', async (t) => {
+    const f = questionRoom(t);
+    const { asked, field } = f.question('qz-1');
+    assert.equal(field.emit('contextmenu', { clientX: 1, clientY: 1 }).defaultPrevented, undefined, 'a field keeps its native menu');
+    assert.equal(f.reads.length, 0);
+    f.touch(asked, 'pointerdown');  // the contextmenu comes before the long press time
+    asked.emit('contextmenu', { clientX: 1, clientY: 1 });
+    assert.deepEqual([f.reads.length, f.items()], [1, ['reply', 'project']]);
+    f.reads[0].settle();  // the detail names no row
+    await f.settled();
+    assert.deepEqual([f.items(), f.started], [['project'], []], 'Reply leaves the same menu; nothing is guessed');
+    f.openMenu().emit('keydown', { key: 'Escape', target: menuRows(f.openMenu())[0] });
+    f.touch(asked, 'pointerup');  // the finger lifts
+
+    const other = f.question('qz-2', { project: false });
+    other.bubble.tabIndex = -1;
+    other.bubble.focus();
+    other.bubble.emit('keydown', { key: 'F10', shiftKey: true });
+    assert.equal(f.doc.activeElement, f.openMenu(), 'when its only command is pending, the menu still takes Escape or Tab');
+    f.reads[1].settle();
+    await f.settled();
+    assert.equal(f.openMenu(), null, 'its only possible door was not confirmed: the menu closes');
+
+    const third = f.question('qz-3');
+    third.asked.emit('contextmenu', { clientX: 1, clientY: 1 });
+    f.openMenu().emit('keydown', { key: 'Escape', target: menuRows(f.openMenu())[0] });
+    f.reads[2].settle({ named: 'row:1@c#cccccccccccc' });
+    await f.settled();
+    assert.equal(f.openMenu(), null, 'a menu the person closed is not reopened');
+});
+
+test('a legacy question gains the same message actions as a fresh menu, without a second press or lost focus', async (t) => {
+    const actions = createMessageActions(), ran = [];
+    for (const key of ['read_aloud', 'choose_voice']) actions.register({ key, label: key,
+        surface: key === 'choose_voice' ? 'menu' : undefined, run: (row) => ran.push([row.address, row.text]) });
+    const f = questionRoom(t, { actions });
+    const { asked } = f.question('qz-1');
+    const own = 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa';
+    const press = () => asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    press();
+    assert.deepEqual(f.items(), ['reply', 'project']);
+    const menu = f.openMenu(), focused = f.doc.activeElement;
+    f.reads[0].settle({ named: own });
+    await f.settled();
+    assert.equal(f.openMenu(), menu);
+    assert.equal(f.doc.activeElement, focused);
+    const ready = f.items();
+    assert.deepEqual(ready, ['reply', 'read_aloud', 'project', 'choose_voice']);
+    menuRows(menu).find((item) => item.dataset.rowAction === 'choose_voice').click();
+    assert.deepEqual(ran, [[own, 'Which survey route should the counters walk?']]);
+    press();
+    assert.deepEqual(f.items(), ready);
+});
+
+test('a question copy whose frame names its row but not yet its text opens with Reply held until the read gives the text', async (t) => {
+    const f = questionRoom(t);
+    const { bubble, asked } = f.question('qz-1');
+    const own = 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa';
+    bubble.dataset.rowAddress = own;
+    asked.parentElement.dataset.textUnread = '1';
+    asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    assert.deepEqual([f.reads.length, f.items(), heldReply(f).disabled], [1, ['reply', 'project'], true],
+        'the address alone is not a quote: one read, Reply held');
+    delete asked.parentElement.dataset.textUnread;  // the read's repaint drew the question
+    f.reads[0].settle();
+    await f.settled();
+    assert.equal(heldReply(f).disabled, false);
+    heldReply(f).click();
+    assert.deepEqual(f.started, [own]);
+});
+
+test('registered message actions wait for a question\'s text like Reply: the stand-in line is never their words', async (t) => {
+    const actions = createMessageActions(), ran = [];
+    actions.register({ key: 'read_aloud', label: 'Read aloud', run: (row) => ran.push([row.address, row.text]) });
+    const f = questionRoom(t, { actions });
+    const { bubble, asked } = f.question('qz-1');
+    const own = 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa';
+    bubble.dataset.rowAddress = own;
+    asked.parentElement.dataset.textUnread = '1';
+    asked.textContent = 'Open the original question for its text.';
+    asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    assert.deepEqual(f.items(), ['reply', 'project'], 'the address alone gives no Read aloud while the text is unread');
+    asked.textContent = 'Which survey route should the counters walk?';
+    delete asked.parentElement.dataset.textUnread;  // the read's repaint drew the question
+    f.reads[0].settle();
+    await f.settled();
+    assert.deepEqual(f.items(), ['reply', 'read_aloud', 'project']);
+    menuRows(f.openMenu()).find((item) => item.dataset.rowAction === 'read_aloud').click();
+    assert.deepEqual(ran, [[own, 'Which survey route should the counters walk?']]);
+});
+
+test('the keyboard menu of a question still without its text returns focus to the bubble the read redraws', async (t) => {
+    const f = questionRoom(t);
+    const { bubble, asked } = f.question('qz-1');
+    asked.parentElement.dataset.textUnread = '1';
+    asked.tabIndex = -1;
+    asked.focus();
+    asked.emit('keydown', { key: 'F10', shiftKey: true });
+    asked.parentElement.remove();  // the read's late-text repaint replaces the card
+    f.reads[0].settle({ named: 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa' });
+    await f.settled();
+    f.openMenu().emit('keydown', { key: 'Escape', target: menuRows(f.openMenu())[0] });
+    assert.equal(f.doc.activeElement, bubble);
 });

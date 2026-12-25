@@ -26,6 +26,13 @@ _AWAITING = "root_fence_member_pending_selection"
 _POINTS = ("_budget_pause", "_budget_pause_resume", "_owner_wait_resume", "_working_recovery", SELECTION_KEY)
 
 
+def reads_stop_format(document) -> bool:
+    """Whether ``document`` is stamped with a stop format this version reads as it is: an exact JSON integer, as
+    every writer stamps it (``true`` or ``2.0`` equal one only in Python)."""
+    stamp = document.get(FORMAT_KEY)
+    return type(stamp) is int and stamp in _ACCEPTED_FORMATS
+
+
 def _door(record):
     if isinstance(record, dict):
         if "stop_cause" in record:
@@ -116,7 +123,7 @@ def normalize_snapshot(snapshot, documents=()):
     Documents are observations, never modified. Missing rows acquire no grant or
     no-dispatch proof; an explicit Resume must recheck their actual source.
     """
-    if snapshot.get(FORMAT_KEY) in _ACCEPTED_FORMATS:
+    if reads_stop_format(snapshot):
         return []
     documents = {row["task_id"]: row for row in documents if row.get("task_id")}
     changes = []
@@ -145,7 +152,7 @@ def normalize_snapshot(snapshot, documents=()):
 
 def normalize_for_restore(snapshot, root):
     """Boot adapter: observe current results, journal conversions, publish via Q."""
-    if snapshot.get(FORMAT_KEY) in _ACCEPTED_FORMATS or snapshot.get("_snapshot_invalid") or snapshot.get("_snapshot_missing"):
+    if reads_stop_format(snapshot) or snapshot.get("_snapshot_invalid") or snapshot.get("_snapshot_missing"):
         return False
     from ouroboros.task_results import list_task_results, load_task_result
     from ouroboros.utils import append_jsonl, utc_now_iso

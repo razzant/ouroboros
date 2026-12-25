@@ -147,6 +147,61 @@ def test_receipt_proves_an_answer_but_a_synthetic_loss_receipt_does_not(status, 
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('outcome', ['written', 'raised', 'cancelled'])
+def test_a_failed_offer_is_never_offered_again_and_owes_its_held_rows(outcome):
+    """A due offer carries the held rows ``offer_context_rows`` returned ahead of its own and asks for its answer. A
+    write that raises or is cancelled may already have reached the engine: that offer is neither offered again nor
+    credited (its room pointer delivers nothing), and its held rows are handed back as not delivered
+    (``unsent_context_rows``) for the host to owe again under the link that stands at its next boundary. The fact it
+    carried stays in the call's record. A fact recorded meanwhile is later context: the next boundary offers exactly it,
+    with the held rows the host states then (here none: their link went unheard)."""
+    async def scenario():
+        host, owed, boundaries = Host(), [], []
+        held = [{'role': 'user', 'content': 'A fictional held source row.', '_host_text_sha256': 'fictional-binding'}]
+
+        async def offer_context_rows(session, rows, quiet):
+            assert quiet()
+            boundaries.append(rows)
+            return list(held) if len(boundaries) == 1 else []
+        host.offer_context_rows, host.unsent_context_rows = offer_context_rows, owed.extend
+        call = _Call(host)
+        first = call.session = Session()
+        call.connected.set()
+        call.owe_room_answer()  # the room's words are on the engine already; this pointer asks for their answer
+        await call.offer_fact('A fictional screen description.')
+        attempted = tuple(call.pending_offers)
+        entered = asyncio.Event()
+
+        async def send(command):
+            first.sent.append(command)  # on its way: whether the engine took it is what each outcome leaves open
+            await call.offer_fact('A later fictional fact.')
+            entered.set()
+            if outcome == 'raised':
+                raise ConnectionError('synthetic transport loss')
+            if outcome == 'cancelled':
+                await asyncio.Future()
+        first.send = send
+        task = asyncio.create_task(call.offer_pending())
+        await entered.wait()
+        if outcome == 'cancelled':
+            task.cancel()
+        [ending] = await asyncio.gather(task, return_exceptions=True)
+        assert type(ending) is {'written': type(None), 'raised': ConnectionError,
+                                'cancelled': asyncio.CancelledError}[outcome]
+        assert len(call.pending_offers) == 1, 'never the attempted offer again, whatever its outcome'
+        [later] = call.pending_offers
+        assert host.context == [attempted[1], later], 'what the call recorded stays recorded'
+        assert owed == ([] if outcome == 'written' else held)
+        assert call.room_due.delivered is (outcome == 'written'), 'an unknown outcome credits nothing'
+        if outcome == 'written':
+            call.response_open = False  # the answer it asked ended (its receipt)
+        second = call.session = Session()  # the next boundary (after a failed write, on the next connection)
+        await call.offer_pending()
+        assert first.sent == [ContextUpdate((*held, *attempted))] and second.sent == [ContextUpdate((later,))]
+        assert boundaries == [attempted, (later,)] and call.pending_offers == []
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('cancel_write', [False, True])
 def test_live_room_update_keeps_its_answer_only_until_a_successful_write(cancel_write):
     async def scenario():

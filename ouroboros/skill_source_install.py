@@ -31,11 +31,15 @@ import pathlib
 import shutil
 import stat
 import threading
+import time
 import uuid
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.skill_install_record import (
+    ACTIVATION_UNSETTLED,
+    SkillInstallError,
+    activation_pending,
     clear_install_record,
     discard_update_snapshot,
     drop_starter_publication,
@@ -46,6 +50,7 @@ from ouroboros.skill_install_record import (
     keep_previous_payload,
     own_publication,
     published_starter_claim,
+    settle_before_replacement,
     settle_pending_update,
     restore_update_snapshot,
     retain_update_snapshot,
@@ -69,19 +74,6 @@ log = logging.getLogger(__name__)
 
 BUCKETS = {"builtin": "native", "hub": "ouroboroshub", "git": "ouroboroshub"}
 REGISTRY_BUCKET = "clawhub"  # where a registry install lands (``marketplace.install``)
-
-
-class SkillInstallError(RuntimeError):
-    """A typed refusal; ``payload()`` is the HTTP/tool answer."""
-
-    def __init__(self, code: str, message: str, status: int = 409, **facts: Any) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status = status
-        self.facts = facts
-
-    def payload(self) -> Dict[str, Any]:
-        return {"ok": False, "code": self.code, "error": str(self), **self.facts}
 
 
 def _note(progress: Optional[Callable[[str], None]], message: str) -> None:
@@ -112,7 +104,8 @@ def plan_install(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
                  rows: Optional[List[Dict[str, Any]]] = None,
                  repo_dir: Optional[pathlib.Path] = None,
                  expected_source_key: str = "", expected_digest: str = "",
-                 starter_reset_id: str = "", starter_adopt: bool = False) -> Dict[str, Any]:
+                 starter_reset_id: str = "", starter_adopt: bool = False,
+                 starter_builtin: bool = False) -> Dict[str, Any]:
     """Resolve an install from local data and refuse what cannot happen; nothing is written.
 
     ``expected_source_key``/``expected_digest`` are the selectors the shown card holds: when present, the
@@ -232,6 +225,11 @@ def plan_install(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
         raise SkillInstallError("name_taken", f"The folder for {name} is already taken; it was left unchanged.",
                                 **facts)
     if same and (record.get("release") or {}).get("digest") == item["digest"]:
+        if starter_builtin and row["kind"] == "builtin":
+            folder = pathlib.Path(occupant["skill_dir"])
+            native = pathlib.Path(drive_root).resolve() / "skills" / BUCKETS["builtin"] / name
+            if occupant["locations"] != ["native"] or folder != native or not (folder / ".seed-origin").is_file():
+                raise SkillInstallError("name_taken", f"The folder for {name} is already taken.", **facts)
         plan["already_installed"] = True
         return plan
     if same:
@@ -306,6 +304,7 @@ def _undo_landing(drive_root: pathlib.Path, name: str, record: Dict[str, Any], r
     against the owner's current choice and live calls. Without a snapshot nothing was replaced (its
     owner removed an incomplete copy); a reconcile failure is logged and never replaces the error."""
     from ouroboros.marketplace.install import restore_payload_state
+    from ouroboros.skill_uninstall_state import reconcile_after_aborted_change
 
     if record.get("pending_update"):
         restored = restore_update_snapshot(drive_root, name, "landing_failed")
@@ -316,26 +315,22 @@ def _undo_landing(drive_root: pathlib.Path, name: str, record: Dict[str, Any], r
     if aside is not None and not occupant_dir.exists():
         aside.rename(occupant_dir)
     if restored and was_live:
-        try:
-            from ouroboros.config import load_settings
-            from ouroboros.extension_loader import reconcile_extension
-
-            reconcile_extension(name, pathlib.Path(drive_root), load_settings)
-        except Exception:
-            log.warning("%s was live before its failed landing and still needs reconciliation", name,
-                        exc_info=True)
+        reconcile_after_aborted_change(drive_root, name)
 
 
 def _land_builtin(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[str, Any], *,
                   repo_dir: Optional[pathlib.Path], progress: Optional[Callable[[str], None]]) -> Dict[str, Any]:
     """A built-in lands through its own source's installer, inside the same rollback as every release."""
-    from ouroboros.config import REPO_DIR, ensure_data_skills_dir
+    from ouroboros.config import ensure_data_skills_dir
     from ouroboros.marketplace.install import snapshot_payload_state
-    from ouroboros.skill_builtin import install_builtin_skill
+    from ouroboros.skill_builtin import new_builtin_publication
 
     name = plan["name"]
     target = ensure_data_skills_dir(pathlib.Path(drive_root)) / BUCKETS["builtin"] / name
     _note(progress, f"Installing {name} from the built-in skills…")
+    if check_name := plan.get("check_builtin_name"):
+        with new_builtin_publication(pathlib.Path(drive_root), target, check_name) as publish:
+            return _install_builtin_record(drive_root, name, record, repo_dir, publish_new=publish)
     occupant_dir = pathlib.Path((plan.get("occupant") or {}).get("skill_dir") or target)
     was_live, rollback, aside = False, None, None
     try:
@@ -345,23 +340,36 @@ def _land_builtin(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[s
             aside = _move_aside(occupant_dir, name)
         if plan.get("update"):
             retain_update_snapshot(rollback, record)
-        result = install_builtin_skill(
-            name, drive_root=pathlib.Path(drive_root), seed_dir=pathlib.Path(repo_dir or REPO_DIR) / "skills",
-            turn_on_when_ready=bool(record.get("turn_on_when_ready")), installed_by=record["installed_by"],
-            reason=str(record.get("reason") or ""), task_id=str(record.get("task_id") or ""))
-        if not result.get("ok"):
-            raise SkillInstallError(str(result.get("code") or "builtin_install_failed"),
-                                    f"{name} was not installed: {result.get('error') or 'the built-in did not land'}")
-        builtin = read_install_record(pathlib.Path(drive_root), name) or {}
-        write_install_record(pathlib.Path(drive_root), name, {**builtin, **record,
-                             "release": {**builtin.get("release", {}), **record["release"]}})
+        landed = _install_builtin_record(drive_root, name, record, repo_dir)
     except Exception:
         _undo_landing(drive_root, name, record, rollback, aside, occupant_dir, was_live)
         raise
     if not record.get("pending_update"):
         keep_previous_payload(rollback.backup_dir, name)
     keep_previous_payload(aside, name)
-    return read_install_record(pathlib.Path(drive_root), name) or {}
+    return landed
+
+
+def _install_builtin_record(drive_root: pathlib.Path, name: str, record: Dict[str, Any],
+                            repo_dir: Optional[pathlib.Path], *,
+                            publish_new: Optional[Callable[[pathlib.Path], str]] = None) -> Dict[str, Any]:
+    from ouroboros.config import REPO_DIR
+    from ouroboros.skill_builtin import install_builtin_skill
+
+    result = install_builtin_skill(
+        name, drive_root=pathlib.Path(drive_root), seed_dir=pathlib.Path(repo_dir or REPO_DIR) / "skills",
+        turn_on_when_ready=bool(record.get("turn_on_when_ready")), installed_by=record["installed_by"],
+        reason=str(record.get("reason") or ""), task_id=str(record.get("task_id") or ""),
+        **({"publish_new": publish_new, "expected_digest": record["release"]["digest"], "source": record["source"]}
+           if publish_new is not None else {}))
+    if not result.get("ok"):
+        raise SkillInstallError(str(result.get("code") or "builtin_install_failed"),
+                                f"{name} was not installed: {result.get('error') or 'the built-in did not land'}")
+    builtin = read_install_record(pathlib.Path(drive_root), name) or {}
+    if publish_new is not None:
+        record = {**record, "basis": result["basis"]}  # use the strict observation made at publication
+    return write_install_record(pathlib.Path(drive_root), name, {**builtin, **record,
+                                "release": {**builtin.get("release", {}), **record["release"]}})
 
 
 def _pending_starter_record(drive_root: pathlib.Path, target: pathlib.Path, row: Dict[str, Any],
@@ -442,15 +450,24 @@ def _finish_registry_publication(drive_root: pathlib.Path, name: str, claim: Dic
 
 
 def _publish_starter_landing(drive_root: pathlib.Path, staging: pathlib.Path, target: pathlib.Path,
-                             record: Dict[str, Any]) -> Dict[str, Any]:
+                             record: Dict[str, Any], *, automatic_builtin: bool = False) -> Dict[str, Any]:
+    from ouroboros.marketplace.install import owns_payload_directory, publish_new_builtin_directory
     from ouroboros.platform_file_rename import rename_exclusive
 
+    identity = staging.lstat()
     journal_starter_publication(drive_root, staging, target, record)
     try:
-        rename_exclusive(staging, target)
-    except FileExistsError as exc:
-        drop_starter_publication(drive_root, target)
-        raise SkillInstallError("name_taken", f"The folder for {target.name} is already taken.") from exc
+        (publish_new_builtin_directory if automatic_builtin else rename_exclusive)(staging, target)
+    except OSError as exc:
+        try:
+            not_moved = owns_payload_directory(staging, identity)
+        except OSError:
+            not_moved = False  # a successful move with a lost result has the same disappearance
+        if not_moved:
+            drop_starter_publication(drive_root, target)
+            if isinstance(exc, FileExistsError):
+                raise SkillInstallError("name_taken", f"The folder for {target.name} is already taken.") from exc
+        raise SkillInstallError("landing_pending", f"Could not confirm publication of {target.name}: {exc}") from exc
     # A process death here leaves the exact published directory and manifest bound to this Reset.
     return _finish_starter_landing(drive_root, target, record)
 
@@ -459,12 +476,15 @@ def _land_release(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[s
                   repo_dir: Optional[pathlib.Path], progress: Optional[Callable[[str], None]]) -> Dict[str, Any]:
     from ouroboros.config import ensure_data_skills_dir
     from ouroboros.marketplace.fetcher import FetchError, copy_tree_checked, land_staged_tree
-    from ouroboros.marketplace.install import snapshot_payload_state
+    from ouroboros.marketplace.install import snapshot_lifecycle_state, snapshot_payload_state
     from ouroboros.skill_builtin import SHIPPED_IGNORE
 
     row, item, name = plan["row"], plan["item"], plan["name"]
     if row["kind"] == "builtin" and not record.get("starter_reset_id"):
         return _land_builtin(drive_root, plan, record, repo_dir=repo_dir, progress=progress)
+    check_name = plan.get("check_builtin_name")
+    if check_name:
+        check_name(name)  # an unavailable local source must not cost a copy on every retry
     bucket = ensure_data_skills_dir(pathlib.Path(drive_root)) / BUCKETS[row["kind"]]
     target = bucket / name
     _note(progress, f"Reading {name} from {row['name']}…")
@@ -516,7 +536,14 @@ def _land_release(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[s
         try:
             if row["kind"] == "builtin":
                 (staging / ".seed-origin").write_text("seeded_from=skills\nsource=builtin\n", encoding="utf-8")
-            return _publish_starter_landing(drive_root, staging, target, record)
+                if check_name:
+                    record = {**record, "basis": check_name(name)}
+                    try:
+                        snapshot_lifecycle_state(drive_root, name, strict=True)
+                    except OSError as exc:
+                        raise SkillInstallError("landing_pending",
+                                                f"Cannot read the current state for {name}: {exc}") from exc
+            return _publish_starter_landing(drive_root, staging, target, record, automatic_builtin=bool(check_name))
         finally:
             shutil.rmtree(staging, ignore_errors=True)
     occupant_dir = pathlib.Path((plan.get("occupant") or {}).get("skill_dir") or target)
@@ -644,8 +671,8 @@ def _install_registry(drive_root: pathlib.Path, plan: Dict[str, Any], *, actor: 
                            install_record=record, registry_url=row.get("url") or None,
                            expected_digest=str(expected_digest or ""))
     if not result.ok:
-        code = result.error_code if result.error_code in {"name_taken", "landing_pending", "owner_uninstalled"} \
-            else "registry_install_failed"
+        codes = {"name_taken", "landing_pending", "activation_unsettled", "owner_uninstalled", "uninstall_source_unknown"}
+        code = result.error_code if result.error_code in codes else "registry_install_failed"
         raise SkillInstallError(code, result.error or "install failed", int(result.error_status or 400))
     plan["name"] = result.sanitized_name  # the adapter decides the local name (it may avoid a clash)
     return read_install_record(pathlib.Path(drive_root), result.sanitized_name) or {}
@@ -664,8 +691,8 @@ def accept_and_turn_on(drive_root: pathlib.Path, name: str, *, repo_path: Option
     """
     from ouroboros.config import REPO_DIR
     from ouroboros.marketplace.install import _MarketplaceReviewCtx
-    from ouroboros.skill_lifecycle_actions import reconcile_turn_on_when_ready
     from ouroboros.skill_dependencies import ensure_skill_dependencies
+    from ouroboros.skill_lifecycle_actions import _reload_accepted, reconcile_turn_on_when_ready
     from ouroboros.skill_loader import auto_grant_if_enabled, find_skill
     from ouroboros.skill_review import run_acceptance_preflight
 
@@ -698,36 +725,6 @@ def accept_and_turn_on(drive_root: pathlib.Path, name: str, *, repo_path: Option
     return out
 
 
-def _reload_accepted(drive: pathlib.Path, skill: Any, repo_path: Optional[str]) -> Dict[str, Any]:
-    """Reconcile the extension to the bytes just accepted (issue #2785).
-
-    Landing unloaded a live extension, and ``already_on`` (or an owner's own Enable without
-    turn-on-when-ready) is the owner's intent, not a registration. The ordinary reconcile loads only
-    what the current gates permit, so an Off, a missing grant or unready packages stay as they are and
-    keep their reason. It never writes the enabled choice: a load failure is reported beside the files
-    that did land, and the next accepted release starts without a new Enable.
-    """
-    from ouroboros import extension_loader
-    from ouroboros.config import load_settings
-
-    if not skill.manifest.is_extension() and skill.name not in extension_loader.snapshot()["extensions"]:
-        return {}
-    try:
-        state = extension_loader.reconcile_extension(skill.name, drive, load_settings, repo_path=repo_path,
-                                                     retry_load_error=True)
-    except Exception as exc:
-        log.warning("%s was accepted but its extension could not be reconciled", skill.name, exc_info=True)
-        state = {"action": None, "reason": "reconcile_failed", "load_error": f"{type(exc).__name__}: {exc}"}
-    facts = {"extension_action": state.get("action"), "extension_reason": state.get("reason"),
-             # A worker loads its own copy and only asks the server to follow (the reconcile's receipt).
-             "extension_process": str(state.get("process") or ""),
-             "extension_server_reconcile": str(state.get("server_reconcile") or "")}
-    if state.get("action") == "extension_load_error" or state.get("reason") == "reconcile_failed":
-        error = str(state.get("load_error") or "it did not load")
-        facts.update(load_error=error, setup_error=f"It could not start: {error.splitlines()[0][:200]}")
-    return facts
-
-
 def run_in_lane(drive_root: pathlib.Path, kind: str, target: str, runner: Callable[[], Any], *,
                 message: str = "", chat_id: int = 0) -> Any:
     """Run one blocking operation through the skill lifecycle lane (tools, starter)."""
@@ -742,20 +739,40 @@ def run_in_lane(drive_root: pathlib.Path, kind: str, target: str, runner: Callab
     )
 
 
+def _await_install_review_slot(drive_root: pathlib.Path, name: str, digest: str, queued: str,
+                               expected_update: Optional[dict] = None) -> bool:
+    """Wait outside the lane. Return True if a matching job takes responsibility for setup and for settling
+    ``expected_update`` (the job's recorded kept update); a job that settles another update is waited out."""
+    from ouroboros.skill_lifecycle_queue import lifecycle_job_reserved
+    from ouroboros.skill_review_runner import _running_job_interrupt_reason, read_review_job
+
+    while True:
+        time.sleep(1)
+        job = read_review_job(drive_root, name)
+        live = job.get("status") == "running" and not _running_job_interrupt_reason(job)
+        if digest and job.get("content_hash") == digest and (live or (queued and job.get("job_id") == queued)) and (
+                expected_update is None or (job.get("pending_update") or {}) == expected_update):
+            return True
+        if not live and not (queued and lifecycle_job_reserved(queued)):
+            return False
+
+
 def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[pathlib.Path] = None,
                  reviewers: Optional[List[str]] = None, reason: str = "", chosen_by: str = "owner", panel: Any = None,
-                 ctx: Any = None) -> threading.Thread:
+                 ctx: Any = None, digest: str = "", expected_update: Optional[dict] = None) -> threading.Thread:
     """Start the ordinary review job of an install in the background.
 
     The review lends the lifecycle lane out while its panel reads the frozen payload; when it leaves no
     blockers it grants, installs dependencies and turns the skill on as its record asks
     (``skill_review_runner``). An interrupted review stays an honest interrupted job, never an acceptance.
+    ``expected_update`` is the landing's own ``_review_handoff`` token: the lane is free by now, so a later landing
+    may already hold the record.
     """
     from ouroboros.reviewer_slot_config import compose_review_panel
     from ouroboros.marketplace.install import _MarketplaceReviewCtx
     from ouroboros.model_wait import TaskModelWait, current_model_wait, operation_wait_scope
     from ouroboros.config import REPO_DIR
-    import contextvars
+    from ouroboros.skill_lifecycle_queue import start_review_delivery
     import copy
 
     panel = panel or compose_review_panel(reviewers or (), reason, surface="skill", chosen_by=chosen_by)
@@ -770,7 +787,6 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
         review_ctx.messages = list(getattr(ctx, "messages", None) or [])
         review_ctx.pending_events = []
         review_ctx.owner_wait_callback = review_ctx.review_wait_callback = None
-    caller_context = contextvars.copy_context()
     # This worker owns no author slot. Give the ordinary review operation a
     # frozen task frame, without the author's live waits/typing or call clocks.
     # Its own operation wait still retains Stop, Pause, custody and billing.
@@ -787,37 +803,57 @@ def start_review(drive_root: pathlib.Path, name: str, *, repo_dir: Optional[path
         review_wait.overrides.update(copy.deepcopy(parent.overrides))
         review_ctx.model_wait_context = review_wait
     source = "tool" if ctx is not None else "skills"
-    digest = str(((read_install_record(drive_root, name) or {}).get("release") or {}).get("digest") or "")
+    install = read_install_record(drive_root, name) or {}
+    pending_update = (install.get("pending_update") or {}) if expected_update is None else expected_update
+    digest = digest or str((install.get("release") or {}).get("digest") or "")
+
     def _run() -> None:
         with operation_wait_scope(review_wait):
+            replaced_update = None
             try:
                 from ouroboros.config import get_skills_repo_path
                 from ouroboros.skill_review_runner import run_skill_review_lifecycle_blocking
 
-                run_skill_review_lifecycle_blocking(review_ctx, name, source=source, repo_path=get_skills_repo_path(), _panel=panel)
+                while True:
+                    result = run_skill_review_lifecycle_blocking(
+                        review_ctx, name, source=source, repo_path=get_skills_repo_path(),
+                        expected_update_digest=digest, expected_update=pending_update, _panel=panel)
+                    if result.get("busy_content_hash") or result.get("awaiting_checkpoint"):
+                        queued = result.get("job_id", "") if result.get("awaiting_checkpoint") else ""
+                        if _await_install_review_slot(drive_root, name, digest, queued, pending_update):
+                            return
+                        continue
+                    if result.get("superseded"):
+                        if not pending_update:
+                            return
+                        replaced_update = pending_update
+                    elif result.get("job_id"):
+                        return
+                    break
             except Exception:
                 log.warning("Review after install failed for %s", name, exc_info=True)
-            finally:
-                if update_backup_path(drive_root, name).exists():
-                    run_in_lane(drive_root, "update_settle", name, lambda: settle_pending_update(
-                        drive_root, name, expected_digest=digest))
+            if update_backup_path(drive_root, name).exists():
+                run_in_lane(drive_root, "update_settle", name, lambda: settle_pending_update(
+                    drive_root, name, expected_digest=digest, replaced_update=replaced_update,
+                    expected_update=pending_update))
 
-    thread = threading.Thread(target=caller_context.run, args=(_run,), daemon=True, name=f"skill-install-review-{name}")
-    thread.start()
-    return thread
+    return start_review_delivery(f"skill-install-review-{name}", _run)
 
 
 def settle_pending_updates_at_startup(drive_root: pathlib.Path) -> None:
     """At startup, in the lane: settle each kept update, then what a restart left of the secret form's allows (a
     claimed grant step is recorded unknown and never runs again; an unclaimed consent whose exact files are already
-    admitted finishes once; a known result is published to its card)."""
+    admitted finishes once; a known result is published to its card). An interrupted activation settles first."""
+    from ouroboros.skill_candidate_activation import settle_activations_at_startup
     from ouroboros.skill_grant_follow import consents_to_recover, recover_consent
 
+    recovered = settle_activations_at_startup(drive_root)
     root = pathlib.Path(drive_root) / "state" / "skills"
     for path in sorted(root.glob("*/update_backup.json")):
         name = path.parent.name
         try:
-            run_in_lane(drive_root, "update_settle", name, lambda name=name: settle_pending_update(drive_root, name))
+            run_in_lane(drive_root, "update_settle", name, lambda name=name: (
+                None if activation_pending(drive_root, name) else settle_pending_update(drive_root, name)))
         except Exception:
             log.warning("Pending update settlement failed for %s; kept evidence at %s", name, path, exc_info=True)
     for name in consents_to_recover(drive_root):
@@ -825,41 +861,57 @@ def settle_pending_updates_at_startup(drive_root: pathlib.Path) -> None:
             run_in_lane(drive_root, "grant", name, lambda name=name: recover_consent(drive_root, name))
         except Exception:
             log.warning("The allow a restart left for %s was not settled", name, exc_info=True)
+    if recovered:
+        from ouroboros.skill_builtin import _dependency_pass
 
-
-def settle_before_replacement(drive_root: pathlib.Path, name: str) -> None:
-    """A later explicit replacement first returns an unfinished candidate to its kept base."""
-    from ouroboros.extension_registry_state import _lifecycle_lock_for, realtime_load_refusal
-
-    with _lifecycle_lock_for(name):
-        if refusal := realtime_load_refusal(name):
-            raise SkillInstallError(refusal, "A live call is using this skill; retry after it ends.")
-        result = settle_pending_update(drive_root, name, force=True)
-    if result["status"] == "restore_failed":
-        raise SkillInstallError("restore_failed", f"The previous update of {name} could not be restored; "
-                                                 "its payload and state evidence were kept.")
+        _dependency_pass(drive_root, recovered, log)  # the earlier startup pass may have skipped these names
 
 
 # --- the operations ----------------------------------------------------------------------------------
+
+def _review_handoff(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
+    """What a landing hands its review before the lane is free: the update it kept, {} for none."""
+    return {"needs_review": True,
+            "pending_update": (read_install_record(pathlib.Path(drive_root), name) or {}).get("pending_update") or {}}
+
 
 def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = False, actor: str = "owner",
                  reason: str = "", task_id: str = "", turn_on_when_ready: bool = True,
                  rows: Optional[List[Dict[str, Any]]] = None, repo_dir: Optional[pathlib.Path] = None,
                  progress: Optional[Callable[[str], None]] = None,
-                 check: str = "review", check_notes: str = "",
+                 check: str = "review", check_notes: str = "", cyber: Optional[bool] = None,
                  expected_source_key: str = "", expected_digest: str = "",
-                 version: str = "", starter_reset_id: str = "", starter_adopt: bool = False) -> Dict[str, Any]:
-    """Install one catalog item (inside the lane). A ``review`` result carries ``needs_review``.
+                 version: str = "", starter_reset_id: str = "", starter_adopt: bool = False,
+                 starter_name_check: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
+    """Install one catalog item (inside the lane). A ``review`` result carries ``needs_review``
+    and its landing's own update (``_review_handoff``).
 
     ``expected_source_key``/``expected_digest`` re-check the card's selectors here, on actual selection,
     after the same check before queueing. ``version`` pins a registry offer's disclosed release (registry
     rows only; empty keeps the previous latest-release behavior). ``starter_reset_id`` binds a landing to the
     post-Reset starter list that asked for it (a retry resumes that landing); ``starter_adopt``, for an explicit
-    tick, also allows adopting a matching retained copy in place. Neither allows replacement."""
+    tick, also allows adopting a matching retained copy in place. Neither allows replacement.
+    A starter name check authorizes only a new built-in, never replacing an occupant or settling its update."""
+    if starter_name_check is not None and replace:
+        raise SkillInstallError("name_taken", "A starter selection cannot replace an installed skill.")
     starter_reset_id = starter_reset_id if actor == "owner" else ""
-    plan = plan_install(drive_root, item_id, replace=replace, rows=rows, repo_dir=repo_dir,
-                        expected_source_key=expected_source_key, expected_digest=expected_digest,
-                        starter_reset_id=starter_reset_id, starter_adopt=bool(starter_adopt and starter_reset_id))
+    def plan_now() -> Dict[str, Any]:
+        return plan_install(drive_root, item_id, replace=replace, rows=rows, repo_dir=repo_dir,
+                            expected_source_key=expected_source_key, expected_digest=expected_digest,
+                            starter_reset_id=starter_reset_id, starter_adopt=bool(starter_adopt and starter_reset_id),
+                            starter_builtin=starter_name_check is not None)
+
+    from ouroboros.deployment_extensions import install_refusal
+
+    plan = plan_now()
+    if plan["name"] and activation_pending(drive_root, plan["name"]):
+        if not replace:
+            raise SkillInstallError("activation_unsettled", ACTIVATION_UNSETTLED)
+        if managed := install_refusal(drive_root, plan["name"]):
+            raise SkillInstallError("managed_by_deployment", managed, 403)
+        _select_check(plan, check=check, check_notes=check_notes, task_id=task_id, cyber=cyber)
+        settle_before_replacement(drive_root, plan["name"], activation_only=True)
+        plan = plan_now()  # the previous installed folder may only now be visible
     row, item = plan["row"], plan["item"]
     base = {"ok": True, "id": item["id"], "source": _source_fields(row), "basis": plan["basis"],
             "official": bool(item.get("official"))}
@@ -867,19 +919,25 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
         return {**base, "name": plan["name"], "not_adopted": True, "basis": held["basis"]}
     if plan["already_installed"]:
         return {**base, "name": plan["name"], "already_installed": True, "version": item.get("version", "")}
-    from ouroboros.skill_uninstall_state import starter_folder_uninstalled
+    from ouroboros.skill_sources import source_key
+    from ouroboros.skill_uninstall_state import repository_key, starter_folder_uninstall_code
 
     bucket = BUCKETS.get(row["kind"], "")  # a registry folder is final only in its writer, which checks it there
-    if starter_reset_id and bucket and starter_folder_uninstalled(drive_root, bucket, plan["name"], starter_reset_id):
-        raise SkillInstallError("owner_uninstalled", "The owner uninstalled this skill; the Reset does not install "
-                                                     "it again.")  # by its folder: before anything lands
-    from ouroboros.deployment_extensions import install_refusal
-
+    if starter_reset_id and bucket and (code := starter_folder_uninstall_code(
+            drive_root, bucket, plan["name"], starter_reset_id, source_key(row), plan["name"], repository_key(row))):
+        raise SkillInstallError(code, "The removed copy's source is unknown. To install this skill, use Extensions › "
+                                      "Skills." if code == "uninstall_source_unknown" else "The owner uninstalled "
+                                "this skill; the Reset does not install it again.")  # before anything lands
     if managed := install_refusal(drive_root, plan["name"]):  # before settling, landing or replacing anything
         raise SkillInstallError("managed_by_deployment", managed, 403)
-    _select_check(plan, check=check, check_notes=check_notes, task_id=task_id)
-    if plan.get("occupant") and not plan.get("retained"):
-        settle_before_replacement(drive_root, plan["name"])
+    if starter_name_check is not None and row["kind"] == "builtin" and not (plan.get("retained") or plan.get("own_landing")):
+        plan["check_builtin_name"] = starter_name_check
+    _select_check(plan, check=check, check_notes=check_notes, task_id=task_id, cyber=cyber)
+    lands_here = row["kind"] != "registry" and not (starter_reset_id or plan.get("check_builtin_name")) and all(
+        plan.get(key) is None for key in ("registry_landing", "own_landing", "journal_landing"))
+    if not plan.get("retained") and (plan.get("occupant") or lands_here and plan["name"]
+                                     and update_backup_path(drive_root, plan["name"]).exists()):
+        settle_before_replacement(drive_root, plan["name"])  # also a kept update discovery no longer reads
     if plan.get("registry_landing") is not None:  # this choice's own folder, published before a stop
         record = _finish_registry_publication(drive_root, plan["name"], plan["registry_landing"])
     elif plan.get("own_landing") is not None:
@@ -912,7 +970,7 @@ def install_item(drive_root: pathlib.Path, item_id: str, *, replace: bool = Fals
     else:
         from ouroboros.skill_review_runner import review_job_recorded
 
-        result["needs_review"] = True
+        result.update(_review_handoff(drive_root, result["name"]))
         if ((plan.get("resumed") or any(plan.get(key) is not None
                                         for key in ("own_landing", "registry_landing", "journal_landing")))
                 and review_job_recorded(drive_root, result["name"], result["digest"])):
@@ -1017,7 +1075,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
                      actor: str = "owner", reason: str = "", task_id: str = "",
                      rows: Optional[List[Dict[str, Any]]] = None, repo_dir: Optional[pathlib.Path] = None,
                      progress: Optional[Callable[[str], None]] = None,
-                     check: str = "review", check_notes: str = "", skip_review: bool = False) -> Dict[str, Any]:
+                     check: str = "review", check_notes: str = "", skip_review: bool = False, cyber: Optional[bool] = None) -> Dict[str, Any]:
     """Apply one update choice (inside the lane): ``replace``, ``keep`` or ``merge``."""
     from ouroboros.config import get_skills_repo_path
     from ouroboros.skill_loader import find_skill
@@ -1031,6 +1089,10 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
 
     if mode != "keep" and (managed := change_refusal(name, "update")):  # Keep only records a skipped release
         raise SkillInstallError("managed_by_deployment", managed, 403)
+    if activation_pending(drive_root, name):
+        if mode != "replace":
+            raise SkillInstallError("activation_unsettled", ACTIVATION_UNSETTLED)
+        settle_before_replacement(drive_root, name, activation_only=True)
     record = read_install_record(pathlib.Path(drive_root), name)
     loaded = find_skill(pathlib.Path(drive_root), name, repo_path=get_skills_repo_path())
     if record is None or loaded is None:
@@ -1042,7 +1104,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
                                 local_digest=current)
     if (record.get("source") or {}).get("kind") == "registry":
         return _update_registry(drive_root, name, mode=mode, digest=digest, repo_dir=repo_dir, progress=progress,
-                                acceptance_options={"check": check, "check_notes": check_notes,
+                                acceptance_options={"check": check, "check_notes": check_notes, "cyber": cyber,
                                                     "skip_review": skip_review, "task_id": task_id})
     plan = _candidate_plan(drive_root, name, record, rows, repo_dir)
     item = plan["item"]
@@ -1056,7 +1118,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
                                                                        "digest": item["digest"]}}
     if mode == "merge":
         return _start_merge(drive_root, name, record, plan, loaded, repo_dir, actor=actor)
-    _select_check(plan, check=check, check_notes=check_notes, task_id=task_id, skip_review=skip_review)
+    _select_check(plan, check=check, check_notes=check_notes, task_id=task_id, skip_review=skip_review, cyber=cyber)
     settle_before_replacement(drive_root, name)
     record = read_install_record(pathlib.Path(drive_root), name) or record
     plan["update"] = True
@@ -1072,7 +1134,7 @@ def update_installed(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     if basis in {"trusted", "self_check", "owner_skip"}:
         result["acceptance"] = accept_and_turn_on(drive_root, name, repo_dir=repo_dir)
     else:
-        result["needs_review"] = True
+        result.update(_review_handoff(drive_root, name))
     return result
 
 
@@ -1097,24 +1159,31 @@ def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     record = read_install_record(pathlib.Path(drive_root), name) or {}
     trusted = record.get("basis") in {"trusted", "self_check", "owner_skip"}
     out = {"ok": True, "name": name, "mode": "replace", "basis": record.get("basis"),
+           "digest": (record.get("release") or {}).get("digest", ""),
             **({"acceptance": accept_and_turn_on(drive_root, name, repo_dir=repo_dir)} if trusted
-               else {"needs_review": True})}
+               else _review_handoff(drive_root, name))}
     if record.get("basis") == "trusted" and (acceptance_options.get("check") != "review"
                                              or acceptance_options.get("check_notes")):
         out["check_ignored"] = "This source is trusted; no additional check is needed."
     return out
 
 
-def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
-    """One uninstall for every source (inside the lane). Grants and the publication receipt survive."""
+def uninstall_installed(drive_root: pathlib.Path, name: str, *, explicit: bool = False) -> Dict[str, Any]:
+    """One uninstall for every source (inside the lane). Grants and the publication receipt survive. An ``explicit``
+    one (the person's, not a built-in the product retires) waits until no other program's settings run the skill."""
     from ouroboros.config import get_skills_repo_path
     from ouroboros.deployment_extensions import change_refusal
     from ouroboros.marketplace.isolated_deps import DEPS_STATE_FILENAME
     from ouroboros.skill_loader import find_skill, skill_state_dir_path
-    from ouroboros.skill_uninstall_state import removal_action, write_uninstall_tombstone
+    from ouroboros.skill_uninstall_state import (
+        connected_refusal, connections_held, reconcile_after_aborted_change, removal_action, removed_identity,
+        still_connected, write_uninstall_tombstone,
+    )
 
     if managed := change_refusal(name, "uninstall"):  # before the unload and the removal
         raise SkillInstallError("managed_by_deployment", managed, 403)
+    if activation_pending(drive_root, name):
+        raise SkillInstallError("activation_unsettled", ACTIVATION_UNSETTLED)
     loaded = find_skill(pathlib.Path(drive_root), name, repo_path=get_skills_repo_path())
     if loaded is None:
         raise SkillInstallError("not_installed", f"{name} is not installed.", 404)
@@ -1125,28 +1194,47 @@ def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
         if loaded.location == "user_repo":
             raise SkillInstallError("local_folder", f"{name} lives in your local skills folder; remove it there.")
         raise SkillInstallError("not_from_source", f"{name} was made on this computer; use Delete to remove it.")
+
+    def connected(places: List[str]) -> SkillInstallError:
+        return SkillInstallError("still_connected", connected_refusal(places, "uninstall"))
+    if explicit and (places := still_connected(pathlib.Path(drive_root), name)):  # before anything changes
+        raise connected(places)
     skill_dir = pathlib.Path(loaded.skill_dir)
     if loaded.location == "clawhub" and (skill_dir / ".clawhub.json").is_file():
         from ouroboros.marketplace.install import uninstall_skill
 
         result = uninstall_skill(pathlib.Path(drive_root), sanitized_name=name)  # its mark notes the starter list
         if not result.ok:
-            raise SkillInstallError("uninstall_failed", result.error)
+            raise SkillInstallError(result.code or "uninstall_failed", result.error)
         return {"ok": True, "name": name, "source": "clawhub"}
     from ouroboros.extension_loader import unload_extension
+    from ouroboros.skill_starter import withdraw_before_uninstall
 
+    removed = removed_identity(pathlib.Path(drive_root), name, skill_dir, loaded.location)
+    starter_scope = withdraw_before_uninstall(pathlib.Path(drive_root), name, removed)
+    if starter_scope is None:  # no file goes before a known, durable decision
+        raise SkillInstallError("uninstall_failed", f"{name} was not removed: the setup's choice of it could not be "
+                                                    "withdrawn first. Try again.", 500)
     unload_extension(name)  # an explicit owner removal keeps ordinary cancellation
-    shutil.rmtree(skill_dir)  # nothing seeds built-ins at startup, so a removed one stays removed
+    # Nothing seeds built-ins at startup, so a removed one stays removed. Work of the skill the unload could not end may
+    # still connect it: it ends before this last look, or finds the files gone.
+    with connections_held(pathlib.Path(drive_root), name) as places:
+        if not (explicit and places):
+            shutil.rmtree(skill_dir)
+    if explicit and places:
+        reconcile_after_aborted_change(drive_root, name)  # only now: loading may take the lock that just went
+        raise connected(places)
     discard_update_snapshot(pathlib.Path(drive_root), name)
     (skill_state_dir_path(pathlib.Path(drive_root), name) / DEPS_STATE_FILENAME).unlink(missing_ok=True)
     source = str(((record or {}).get("source") or {}).get("id") or loaded.location)
     clear_install_record(pathlib.Path(drive_root), name)
     # The durable mark first, then the starter list's and the cards' note: newer than a Reset's unsettled choice.
-    write_uninstall_tombstone(pathlib.Path(drive_root), name, source=source, removed=record, bucket=loaded.location)
+    write_uninstall_tombstone(pathlib.Path(drive_root), name, source=source, removed=removed, bucket=loaded.location,
+                              starter_scope=starter_scope)
     return {"ok": True, "name": name, "source": source}
 
 
 __all__ = [
     "BUCKETS", "SkillInstallError", "accept_and_turn_on", "install_item", "plan_install", "run_in_lane",
-    "start_review", "uninstall_installed", "update_installed",
+    "settle_before_replacement", "start_review", "uninstall_installed", "update_installed",
 ]

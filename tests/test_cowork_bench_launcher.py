@@ -623,12 +623,30 @@ def test_image_preparation_obeys_disk_reserve_and_settles_its_process(tmp_path, 
         assert events == ["spawn-owned", "wait", "settle-owned"]
 
 
-def test_paid_runner_uses_immutable_image_and_scrubs_ambient_alternate_keys(dry_launcher, monkeypatch):
+def test_paid_runner_uses_immutable_image_and_scrubs_ambient_alternate_keys(dry_launcher, monkeypatch, tmp_path):
+    from ouroboros.provider_models import ROUTE_CREDENTIAL_SETTING_KEYS
+
     out, argv = dry_launcher
     monkeypatch.setattr(launcher, "repo_root_from_devtools", lambda: pathlib.Path(argv[3]).resolve())
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-selected-key")
     monkeypatch.setenv("LLM_API_KEY", "test-unrelated-llm-key")
     monkeypatch.setenv("MODEL_API_KEY", "test-unrelated-model-key")
+    # This shell's other provider carriers: flat keys, an endpoint field and the added keys' rows.
+    ambient = {"OPENAI_API_KEY": "test-ambient-flat-key", "GIGACHAT_CREDENTIALS": "test-ambient-gigachat",
+               "OPENAI_BASE_URL": "https://ambient.invalid/v1",
+               "OUROBOROS_CONNECTIONS": json.dumps([{"kind": "openai", "name": "work",
+                                                     "api_key": "test-ambient-row-key"}])}
+    for key, value in ambient.items():
+        monkeypatch.setenv(key, value)
+    # A template carrying credentials (rows, a flat key, a GigaChat password) persists none of them.
+    template = json.loads(launcher.SETTINGS_TEMPLATE.read_text(encoding="utf-8"))
+    template.update({"OUROBOROS_CONNECTIONS": [{"kind": "openrouter", "name": "spare",
+                                                "api_key": "test-template-row-key"}],
+                     "ANTHROPIC_API_KEY": "test-template-flat-key", "GIGACHAT_PASSWORD": "test-template-password"})
+    write_json(tmp_path / "settings_template.json", template)
+    monkeypatch.setattr(launcher, "SETTINGS_TEMPLATE", tmp_path / "settings_template.json")
+    planted = ("test-ambient-flat-key", "test-ambient-gigachat", "https://ambient.invalid/v1", "test-ambient-row-key",
+               "test-template-row-key", "test-template-flat-key", "test-template-password")
     monkeypatch.setattr(launcher, "key_headroom", lambda _key, **_kwargs: {"effective": 1000})
     monkeypatch.setattr(launcher, "key_usage", lambda _key, **_kwargs: 100)
     monkeypatch.setattr(launcher, "prepare_resource_env", lambda env, **_kwargs: dict(env))
@@ -638,6 +656,7 @@ def test_paid_runner_uses_immutable_image_and_scrubs_ambient_alternate_keys(dry_
         assert command[-1] == "one"
         assert env["IMAGE"] == IMAGE_ID
         assert not {"LLM_API_KEY", "MODEL_API_KEY", "OPENROUTER_API_KEY"} & env.keys()
+        assert not ROUTE_CREDENTIAL_SETTING_KEYS & env.keys()
         assert api_key == "test-selected-key"
         secret = json.loads((bench / "configs" / launcher.SECRET_NAME).read_text(encoding="utf-8"))
         assert secret["settings"][args.credential_setting] == api_key
@@ -663,6 +682,10 @@ def test_paid_runner_uses_immutable_image_and_scrubs_ambient_alternate_keys(dry_
     assert launcher.main([*paid_argv, "--campaign-file", str(out.parent / "campaign.json")]) == 0
     assert (out / "bench" / "configs" / launcher.SECRET_NAME).read_text(encoding="utf-8") == "{}"
     assert "test-selected-key" not in (out / "run_manifest.json").read_text(encoding="utf-8")
+    config = (out / "bench" / "configs" / launcher.CONFIG_NAME).read_text(encoding="utf-8")
+    assert not ROUTE_CREDENTIAL_SETTING_KEYS & json.loads(config)["settings"].keys()
+    for text in (config, (out / "run_manifest.json").read_text(encoding="utf-8")):
+        assert not [value for value in planted if value in text]
 
 
 @pytest.mark.parametrize("source", ["separate", "dirty", "nonpublic"])

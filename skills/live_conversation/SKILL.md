@@ -1,7 +1,7 @@
 ---
 name: live_conversation
 description: Talk with Ouroboros using this room's ordinary memory, tools and controls.
-version: 0.1.53
+version: 0.1.62
 type: extension
 runtime: python3
 entry: plugin.py
@@ -38,7 +38,9 @@ Talk occupies Send while the composer is empty. Text or a file restores Send;
 empty Enter never starts a call. Dictation is hidden during the call. Keyboard
 returns to the same draft. Hidden rooms and documents keep the call where the
 platform allows. End, ordinary Stop, Panic, feature/provider unload, pagehide,
-device loss and confirmed Calls-off end it. Failed config reads keep it.
+device loss and confirmed Calls-off end it. End also withdraws a replacement
+that has not started serving; accounting can finish after its socket closes.
+Failed config reads keep the call.
 
 The model reasons over the ordinary selected context and calls ordinary tools.
 The host owns memory, canonical roles and history, authority, money and device
@@ -62,7 +64,11 @@ update written and never acknowledged switches to a fresh connection at once
 (the withheld-result refit), since everything behind it waits on that socket.
 Later calls start with the recorded list.
 The engine-neutral Live calls instructions belong to this feature and precede
-the owner's call instructions on every connection.
+the owner's call instructions on every connection. In an owner call, the voice
+can start ordinary work on the room's configured local model without a helper
+row, or choose an exact executor from Available subagents. Speech stays on the
+selected voice engine.
+Long work on that model can take minutes; the voice gives no fixed wait.
 
 With providers declaring silent context updates, fresh renewals prepare the next
 fitted connection while this one keeps listening; older providers renew sequentially.
@@ -70,11 +76,30 @@ At a quiet moment the call switches with new canonical facts intact and no secon
 greeting. A transport loss without a native handle continues from a fresh fit;
 provider refusals still end typed, and repeated unanswered drops remain bounded.
 
-The waiting successor keeps reading and metering into the shared limit; its events
-wait for adoption. Overlap has no separate time bound and adds connected seconds
-at the captured route tariff. Current options and account scope are checked at
-the switch. A stale or failed candidate is settled; only the serving one's loss
-forces a switch. Committed room mail keeps its answer opportunity across
-a handoff, and an interrupted answer proves the connection just as a completed one does.
+An unopened replacement uses one ordinary direct-turn wait for proven spending
+contention, even across refits. Expiry admits no open and keeps only a freshly
+checked serving line. A promised tool catalog or language list can try again
+after the next answer. An opened successor buffers events and meters time at its
+captured tariff into the shared limit without a new time bound. The switch checks
+current options and account scope. A failed candidate does not force a switch;
+room mail keeps its answer opportunity, and an interrupted or completed answer
+proves the connection.
 
 Fresh candidates use the shared transcript remedies before the final physical window cut: oldest whole rows of any kind move to exact checkpoint addresses; core, assignment, notes, newest owner turn and current tail stay. A failed speculative fit keeps the serving connection, which then takes what is owed: a result too large for its room as its saved range view, else whole; an earlier connection's batch as one host fact. The host's estimate never ends a call; the engine's refusal of a write does. Another fit is asked after that release, only when a successor could be smaller (an authored view, a newly cuttable exchange, fewer declarations, a larger window). In the fresh call projection, owner Nano batches more than four images to two; Max/Low keep the ten-to-five batch. Canonical call images stay intact during preparation; adoption and call end apply the same floor only to images with exact saved paths. Pixels already in the fitted prefix are not sent twice. Earlier same-source frames are captioned by the fresh engine projection; canonical originals remain readable.
+
+Held notes and linked words reach a call like any other host context: a fresh opening prices them in
+its own fit, and a delayed context delivery first asks the host which of them still stand
+(`LiveHost.standing_context_rows`), so a row no engine took whose link is no longer heard is never written.
+Spoken output counts as heard only on a positive, duration-bound playback report from the owner's peer, or the
+meeting peer of a call a skill opened; the caption names the one peer whose own reports covered the whole audio
+(`played_by`, `played_peer`: that peer's own report at the item's exact length, or its page's rendered
+`played_samples` equal to every sample the hub sent that connection for the item from its first chunk, unflushed
+and bound to it; a report floored short of it, or the greatest of several peers', only paces the call and leaves
+the words unconfirmed) only once the answer's terminal receipt proved it completed whole; a call a skill opened
+holds a played caption until that receipt.
+Proof that comes after the caption was written (a reconnect wrote it unconfirmed, the receipt or the meeting
+reported later) follows once, on any connection. That proof or a recognition correction is a later version
+beside the first row, never a new owner message. A corrected meeting caption keeps the recorded speaker.
+A continued, cut-short or interrupted answer is never confirmed, and a report says the audio played, not that
+anyone understood it. A write whose fate is unknown is never repeated: a native resume after it asks once for an
+answer still owed, without claiming what that conversation holds.

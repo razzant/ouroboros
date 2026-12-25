@@ -261,7 +261,10 @@ def _settings_client(monkeypatch, tmp_path, current: dict):
     monkeypatch.setattr(srv, "load_settings", lambda: dict(current))
 
     def fake_save_settings(settings, *args, **kwargs):
-        current.clear()
+        from ouroboros.gateway.owner_settings import DecidedSettings
+
+        if not isinstance(settings, DecidedSettings):
+            current.clear()  # a whole document replaces the store; a Save's keys land on it
         current.update(settings)
 
     monkeypatch.setattr(srv, "save_settings", fake_save_settings)

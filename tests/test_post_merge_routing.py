@@ -952,6 +952,21 @@ def test_a_recorded_node_lane_red_is_retired_by_a_whole_pass_never_by_a_passed_r
     assert record["created"] == [] and record["untracked"] == [] and record["awaiting_handoff"] == []
 
 
+def test_a_selected_runs_node_floor_retires_neither_an_issue_nor_a_record_of_the_whole_lane():
+    """#5253: a selected run's Node lane may be its floor of the web tests (`node_tests`, a list; empty in a tree
+    without any), whose pass says nothing of the others: an issue tracking the lane stays open and a recorded red of
+    it is filed. The same pass without the list (every web test, as a record before the key) closes the issue."""
+    lane, floor = routing.NODE_LANE, {"selection": {"node": "success", "node_tests": ["tests/chat_preview.test.js"]}}
+    for narrow in (floor, {"selection": {"node": "success", "node_tests": []}}):
+        github = FakeGitHub(label=True, issues=[_issue(8, {"kind": "culprit", "pr": 2, "ids": [lane]})])
+        assert _route(github, [], [], classification=narrow)["closed"] == [] and github.issues[8]["state"] == "open"
+    record = _route(_repo_github(label=True), [], [], classification=floor, ancestor=lambda a, b: a < b,
+                    prior_failures=_recorded([lane]))
+    assert record["created"] == [100] and record["closed"] == []
+    github = FakeGitHub(label=True, issues=[_issue(8, {"kind": "culprit", "pr": 2, "ids": [lane]})])
+    assert _route(github, [], [], classification={"selection": {"node": "success"}})["closed"] == [8]
+
+
 def test_current_and_prior_observations_do_not_retry_an_unconfirmed_issue_write():
     x = "tests/t.py::test_x"
     github = _repo_github(label=True, fail={("POST", "issues")})

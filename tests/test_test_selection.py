@@ -1,4 +1,5 @@
 """The deterministic minimum and author widening on candidate-owned source."""
+import json
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,7 @@ def test_leaf_selects_only_direct_importers_and_changed_tests_above_floor(repo):
 @pytest.mark.parametrize("path", [
     "tests/conftest.py", "pyproject.toml", "tests/fixtures/sample.json",
     "ouroboros/preflight_probe.py", "ouroboros/test_bytecode.py",  # the gate's plugin and its warm: apparatus too
+    "ouroboros/preflight_packages.py",  # what a packaged gate's passes import
     "ouroboros/host_memory.py",  # the memory reading behind test admission and the overload stop
 ])
 def test_verification_changes_require_full(repo, path):
@@ -220,12 +222,18 @@ def test_repeated_selection_parses_only_modules_whose_content_changed(repo, monk
 
 
 def test_git_candidate_includes_dirty_untracked_deleted_and_renamed_inputs(repo):
+    """#5253: these Python changes alone keep the Node lane its floor; an untracked and then a renamed web test, each
+    read while it is the lane's only changed input, run every web test."""
     def git(*args):
         return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True).stdout.decode().strip()
+
+    def node_inputs(selected):  # the changes that made every web test run
+        return {path for path, reason in selected.reasons if reason == "Node lane input changed: every web test runs"}
     git("init", "-q")
     git("config", "user.email", "selection@example.invalid")
     git("config", "user.name", "Selection tests")
     write(repo, "ouroboros/leaf.py", "before = 1\n")
+    web_suite(repo)
     git("add", ".")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD")
@@ -236,7 +244,17 @@ def test_git_candidate_includes_dirty_untracked_deleted_and_renamed_inputs(repo)
     assert result.base == base
     assert set(result.changed) == {"ouroboros/leaf.py", "ouroboros/renamed.py", "tests/test_new.py", "tests/test_indirect.py"}
     assert {"tests/test_direct.py", "tests/test_nested.py", "tests/test_new.py"} <= set(result.files)
+    assert result.node_tests == NODE_FLOOR and not node_inputs(result)  # Python only, a deleted module included
     assert selection.refresh_selection(repo, result) == result
+    write(repo, "web/tests/new.test.js", "// untracked\n")
+    untracked = selection.select_tests(repo)
+    assert untracked.node_tests is None and node_inputs(untracked) == {"web/tests/new.test.js"}
+    (repo / "web/tests/new.test.js").unlink()
+    git("mv", "web/tests/sentinel.test.js", "web/tests/moved.test.js")
+    renamed = selection.select_tests(repo)
+    assert renamed.node_tests is None
+    assert node_inputs(renamed) == {"web/tests/sentinel.test.js", "web/tests/moved.test.js"}  # both sides of the rename
+    assert selection.refresh_selection(repo, renamed) == renamed
     with pytest.raises(subprocess.CalledProcessError):
         selection.select_tests(repo, base="missing-base")
 
@@ -336,16 +354,108 @@ def test_a_change_an_inventory_reads_as_data_runs_its_pin_and_stays_selected():
     chapter (#3187), a new folder named like a data-layout entry (#3235) and a control's text (#3207) each
     left the target red while the selection of its merge never named the pin. The pin runs for every change
     now (source checks for architecture, byte equality for UI), and these changes still select nothing else
-    and never escalate to full."""
+    and never escalate to full: beside it a book chapter runs the book witnesses (#5178) and a file of the
+    interface its static witnesses and every web test."""
     root = Path(__file__).resolve().parents[1]
     witnesses = {path.relative_to(root).as_posix() for path in (root / "tests").glob("test_*_static.py")}
-    for change in ("docs/architecture/01-high-level-architecture.md", "docs/llm-rating/data/latest.json",
-                   "web/modules/onboarding_wizard.js"):
+    for change, beside, node in (("docs/architecture/01-high-level-architecture.md", set(selection.BOOK_WITNESSES),
+                                  tuple(sorted(selection.NODE_FLOOR_TESTS))),
+                                 ("docs/llm-rating/data/latest.json", set(), tuple(sorted(selection.NODE_FLOOR_TESTS))),
+                                 ("web/modules/onboarding_wizard.js", witnesses, None)):
         result = selection.select_from_paths(root, [change], base="base")
         assert "tests/test_generated_inventories.py" in result.files, change
-        # A file of the interface also runs the interface's static witnesses (below); nothing else, never full.
-        beside = witnesses if change.startswith("web/") else set()
         assert result.tier == "selected" and set(result.files) == set(selection.FLOOR_TESTS) | beside, change
+        assert result.node_tests == node, change
+
+
+def test_the_book_and_domain_witnesses_exist_in_this_checkout():
+    """A renamed witness would silently stop running (absent ones are skipped for synthetic trees); the Node floor's
+    own check is tests/test_node_floor_static.py."""
+    root = Path(__file__).resolve().parents[1]
+    assert all((root / path).is_file() for path in (*selection.BOOK_WITNESSES, *selection.DOMAIN_WITNESSES))
+
+
+NODE_FLOOR = tuple(sorted(selection.NODE_FLOOR_TESTS))
+
+
+def web_suite(repo):
+    """Every Node floor member and a sentinel as the web tests of ``repo``."""
+    for name in (*NODE_FLOOR, "tests/sentinel.test.js"):
+        write(repo, f"web/{name}", "// a web test\n")
+
+
+def test_a_selected_run_takes_the_node_floor_and_the_lanes_own_inputs_run_every_web_test(repo):
+    """#5253: the whole Node lane took most of a selected run; its floor reads the Python it can reach."""
+    web_suite(repo)
+    write(repo, "tests/test_rows.py", "from tests.fixtures import rows\n")
+    write(repo, "tests/fixtures/rows.py", "rows = 1\n")
+    narrow = selection.select_from_paths(repo, ["ouroboros/leaf.py", "docs/DESIGN.md", "prompts/SYSTEM.md"], base="b")
+    assert narrow.tier == "selected" and narrow.node_tests == NODE_FLOOR
+    assert all(dict(narrow.reasons)[f"web/{path}"] == "Node floor: reads " + reads
+               for path, reads in selection.NODE_FLOOR_TESTS.items())
+    assert narrow.record()["node_tests"] == list(NODE_FLOOR) and narrow.scope().keys() == {
+        "base", "policy", "changed", "extra_tests", "full_tests", "test_reason"}  # the scope a receipt binds
+    # The record a run keeps in memory is the one its JSON copies read back (selection.json, events, exhibits).
+    assert narrow.record() == json.loads(json.dumps(narrow.record())) and narrow.record()["reasons"][0] == list(
+        narrow.reasons[0])
+    for change in ("web/app.js", "web/tests/sentinel.test.js", "skills/call/widget.js", "tests/fixtures/rows.py",
+                   *sorted(selection._NODE_RUNTIME)):  # the pin and what `resolve_node` reaches it through
+        result = selection.select_from_paths(repo, [change, "ouroboros/leaf.py"], base="b")
+        assert result.tier == "selected" and result.node_tests is None, change
+        assert (change, "Node lane input changed: every web test runs") in result.reasons, change
+    # A full tier, the author's full_tests, each commit's history and a --defer-full leg run every web test, with no
+    # Node reason; the leg's Python scope stays the plain selection's.
+    plain = selection.select_from_paths(repo, ["ouroboros/leaf.py"], base="b")
+    deferred = selection.select_from_paths(repo, ["ouroboros/leaf.py"], base="b", whole_node=True)
+    assert (deferred.tier, deferred.files) == (plain.tier, plain.files) and plain.node_tests == NODE_FLOOR
+    for result in (selection.select_from_paths(repo, ["pyproject.toml"], base="b"),
+                   selection.select_from_paths(repo, ["ouroboros/leaf.py"], base="b", full_tests=True, test_reason="x"),
+                   selection.select_from_paths(repo, ["ouroboros/leaf.py"], base="b", each_commit=True), deferred):
+        assert result.node_tests is None and not any(path.startswith("web/") for path, _ in result.reasons)
+
+
+def test_a_tree_without_a_node_floor_member_runs_every_web_test_and_one_without_web_tests_none(repo):
+    web_suite(repo)
+    (repo / "web" / NODE_FLOOR[0]).unlink()
+    result = selection.select_from_paths(repo, ["ouroboros/leaf.py"], base="b")
+    assert result.node_tests is None
+    assert (f"web/{NODE_FLOOR[0]}", "Node floor member missing: every web test runs") in result.reasons
+    for path in (repo / "web" / "tests").iterdir():
+        path.unlink()
+    # No suite: no lane, nothing to name, and never the whole one a record could take for every web test run.
+    bare = selection.select_from_paths(repo, ["web/app.js"], base="b", whole_node=True)
+    assert bare.node_tests == () and bare.record()["node_tests"] == []  # selection.json: [], never null
+    assert not any(path.startswith("web/") for path, _ in bare.reasons)
+    assert selection.node_scope(["ouroboros/leaf.py"], ()) == selection.node_scope([], (), whole=True) == ((), [])
+
+
+def test_the_policy_digest_binds_the_node_floor(monkeypatch):
+    before = selection.policy_digest()
+    monkeypatch.setattr(selection, "NODE_FLOOR_TESTS", {**selection.NODE_FLOOR_TESTS, "tests/extra.test.js": "x"})
+    assert selection.policy_digest() != before
+
+
+@pytest.mark.parametrize("change,books", [
+    ("BIBLE.md", True), ("docs/DESIGN.md", True), ("docs/architecture/06-4-self-change-and-review.md", True),
+    ("prompts/SYSTEM.md", True), ("prompts/notes/extra.txt", True), ("ouroboros/domains.toml", True),
+    ("README.md", False), ("docs/llm-rating/data/latest.json", False), ("ouroboros/prompts.py", False),
+])
+def test_a_runtime_book_runs_the_book_witnesses_and_the_domain_manifest_its_own(repo, change, books):
+    """#5178: the books the body reads at run time are data to their witnesses, which no import selects."""
+    present = (*selection.BOOK_WITNESSES, *selection.DOMAIN_WITNESSES)
+    for path in present:
+        write(repo, path)
+    result = selection.select_from_paths(repo, [change], base="b")
+    expected = (set(selection.BOOK_WITNESSES) | (set(selection.DOMAIN_WITNESSES) if change.endswith(".toml") else set())
+                if books else set())
+    assert result.tier == "selected" and set(result.files) == {"tests/test_floor.py"} | expected
+    assert all(dict(result.reasons)[path].startswith(("book witness", "domain witness")) for path in expected)
+    # A full run names none of them, and a tree without them (a synthetic one) skips them.
+    full = selection.select_from_paths(repo, [change, "pyproject.toml"], base="b")
+    assert not any(reason.startswith(("book witness", "domain witness")) for _, reason in full.reasons)
+    for path in present:
+        (repo / path).unlink()
+    assert set(selection.select_from_paths(repo, [change], base="b").files) == {"tests/test_floor.py"}
 
 
 def test_a_change_to_the_interface_runs_its_static_witnesses_and_nothing_else_does(repo):
@@ -367,6 +477,58 @@ def test_a_change_to_the_interface_runs_its_static_witnesses_and_nothing_else_do
         assert set(result.files) == {"tests/test_floor.py"}, change
     everything = selection.select_from_paths(repo, ["web/ui.css", "server.py"], base="base")
     assert everything.tier == "full" and not any("static witness" in reason for _, reason in everything.reasons)
+
+
+def test_one_changed_runtime_python_source_selects_the_voice_census_and_a_full_run_names_no_witness(repo):
+    """#5639: the voice census reads the runtime Python roots as data, which no import traces: one changed
+    producer under them — an existing module, a new or deleted one, one under supervisor/ — selects it
+    beside the ordinary scope and nothing else; a full escalation runs everything and names no witness,
+    and a tree without the census (a synthetic one) skips it."""
+    census = selection.VOICE_CENSUS
+    write(repo, census)
+    floor = {"tests/test_floor.py"}
+    for change, importers in (("ouroboros/consumer.py", {"tests/test_indirect.py"}),
+                              ("ouroboros/new_sender.py", set()), ("ouroboros/gone.py", set()),
+                              ("supervisor/controls.py", set()), ("supervisor/deep/notice.py", set())):
+        result = selection.select_from_paths(repo, [change], base="base")
+        assert result.tier == "selected", change
+        assert set(result.files) == floor | importers | {census}, change
+        assert (census, "voice census: a scanned runtime Python source changed") in result.reasons, change
+    (repo / census).unlink()
+    for change in ("ouroboros/leaf.py", "supervisor/controls.py"):
+        assert census not in selection.select_from_paths(repo, [change], base="base").files, change
+    full = selection.select_from_paths(repo, ["ouroboros/leaf.py", "pyproject.toml"], base="base")
+    assert full.tier == "full" and not any("voice census" in reason for _, reason in full.reasons)
+
+
+def test_changes_outside_the_census_roots_select_no_census(repo):
+    """A script, the interface, a book, a prompt and a runtime pin the census does not parse: none reach it."""
+    write(repo, selection.VOICE_CENSUS)
+    for change in ("scripts/context_gate.py", "web/modules/pages.js", "docs/DESIGN.md", "prompts/SYSTEM.md",
+                   "ouroboros/claudexor_runtime_pin.json"):
+        result = selection.select_from_paths(repo, [change], base="base")
+        assert selection.VOICE_CENSUS not in result.files, change
+
+
+def test_a_real_sender_edit_selects_the_census_in_this_checkout():
+    """The proof on the living tree: the module that sent the unlocalized row (#5639) and a not-yet-existing
+    producer each select the census; a script and an interface module do not."""
+    root = Path(__file__).resolve().parents[1]
+    for change in ("ouroboros/gateway/owner_settings.py", "ouroboros/new_sender.py"):
+        assert selection.VOICE_CENSUS in selection.select_from_paths(root, [change], base="base").files, change
+    for change in ("scripts/context_gate.py", "web/modules/pages.js"):
+        assert selection.VOICE_CENSUS not in selection.select_from_paths(root, [change], base="base").files, change
+
+
+def test_the_census_selection_covers_exactly_the_sources_the_census_scans():
+    """The scan domain is the census's own (E owns tests/test_host_message_voice.py); the selector states it
+    once and this pin refuses silent divergence when the census starts scanning other roots."""
+    root = Path(__file__).resolve().parents[1]
+    from tests import test_host_message_voice as census
+
+    covered = {p.relative_to(root).as_posix() for p in root.rglob("*.py")
+               if selection.voice_census_input(p.relative_to(root).as_posix())}
+    assert covered == {p.relative_to(root).as_posix() for p in census._runtime_paths()}
 
 
 def test_reviewed_tool_binds_widening_and_force_uses_full(repo, monkeypatch):

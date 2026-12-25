@@ -17,7 +17,6 @@ money admission prices the whole wave before the first paid call.
 """
 from __future__ import annotations
 
-import concurrent.futures as _cf
 import contextvars
 import copy
 import hashlib
@@ -43,7 +42,7 @@ def _reserved_actor_row(slot, operation_id: str) -> dict:
     }
 
 
-def _reserve_parallel_review_roster(ctx, prepared) -> None:
+def _reserve_parallel_review_roster(ctx, prepared, *, subject=None) -> None:
     """Reserve the wave's seats before the executor starts.
 
     The immutable operation-id map is process-local execution state. The full
@@ -83,6 +82,8 @@ def _reserve_parallel_review_roster(ctx, prepared) -> None:
         reserved = _reserved_actor_row(slot, operation_id)
         reserved["review_plan"] = {key: row_plan[key][index] for key in
             ("parts", "additional", "retrieves", "brief_shas") if index < len(row_plan.get(key) or [])}
+        if checkout := getattr(subject, "checkout", ""):
+            reserved["review_plan"]["reading_checkout"] = checkout  # actual root selected, before any worker starts
         if "brief_shas" in reserved["review_plan"]:
             reserved["review_plan"]["brief_sha"] = reserved["review_plan"].pop("brief_shas")
         rows.append(reserved)
@@ -157,8 +158,10 @@ def _commit_review_retry_key(
     ctx, commit_message, *, goal, scope, review_rebuttal, binding_fingerprint="", counted=False,
 ):
     """Bind one logical review cycle to canonical staged material and intent (an author-named
-    ``since_review`` included, only when given; host observations never). A panel of advisers alone (Cyber
-    Pro) is its own round, apart from the counted one (``counted=True`` names that one)."""
+    ``since_review`` and the author's frames included, only when given; host observations never). A panel of
+    advisers alone (Cyber Pro) is its own round, apart from the counted one (``counted=True`` names that one)."""
+    from ouroboros.review_frames import frames_digest
+
     panel = {} if counted else dict(getattr(ctx, "_commit_review_panel", None) or {})
     advisers = sorted(panel.get("additional") or []) if panel.get("seats") == 0 else []
     material = str(binding_fingerprint or "").strip()
@@ -177,6 +180,7 @@ def _commit_review_retry_key(
         "rebuttal": hashlib.sha256(str(review_rebuttal or "").encode()).hexdigest(),
         "contract": str(getattr(ctx, "_current_review_contract_fingerprint", "") or ""),
         **({"since_review": ctx._review_since} if getattr(ctx, "_review_since", "") else {}),
+        **({"frames": frames} if (frames := frames_digest(getattr(ctx, "_commit_review_frames", None))) else {}),
         **({"advisers": advisers} if advisers else {}),
     }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -215,9 +219,14 @@ def _describe_review_wave(prepared, *, started_ts, retry_key, wave_refusal, exit
     from ouroboros.reviewer_slot_config import row_plan_retrieves
 
     prepared = prepared or {}
-    plan = dict(prepared.get("row_plan") or {})
+    dispatched = prepared.get("row_plan") or {}
+    plan = prepared.get("assigned_plan") or dispatched
     prompt = str(prepared.get("prompt") or "")
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest() if prompt else ""
+    shas = dict(zip(dispatched.get("slot_ids") or [], dispatched.get("brief_shas") or []))
+    packet_shas = {sid: prompt_sha for i, sid in enumerate(dispatched.get("slot_ids") or [])
+                   if not row_plan_retrieves(dispatched, i)}
+    shas.update(packet_shas)
     brief_texts = {str(k): str(v or "") for k, v in dict(prepared.get("brief_texts") or {}).items()}
     if prompt_sha:
         brief_texts[prompt_sha] = prompt
@@ -236,12 +245,13 @@ def _describe_review_wave(prepared, *, started_ts, retry_key, wave_refusal, exit
             "effort": _at("efforts", i), "session_target": _at("session_targets", i),
             "session_profile": _at("session_profiles", i), "subagent_id": _at("subagent_ids", i),
             "retrieves": retrieves, "parts": parts, "additional": bool(_at("additional", i, False)),
-            "brief_sha": str(_at("brief_shas", i) or "") if retrieves else prompt_sha,
+            "brief_sha": shas.get(_at("slot_ids", i), ""),
         })
     coupling_shas = sorted({r["brief_sha"] for r in rows if "coupling" in r["parts"] and r["brief_sha"]})
     assigned = [r for r in rows if not r["additional"]]
     return {
         "started_ts": started_ts, "retry_key": retry_key, "wave_refusal": str(wave_refusal or ""),
+        **({"dispatch_refusal": prepared["dispatch_refusal"]} if prepared.get("dispatch_refusal") else {}),
         "rows": rows, "quorum": adaptive_quorum(len(assigned)) if assigned else 0,
         "brief": {"change_prompt_sha": prompt_sha, "coupling_brief_sha": coupling_shas[0] if len(coupling_shas) == 1 else "",
                   "coupling_brief_shas": coupling_shas},
@@ -271,7 +281,9 @@ def run_parallel_review(
     installed body) and its retry identity, and the ledger record names it.
     ``None`` is the gate's path unchanged — the context's live staged index."""
     from ouroboros.tools.review import _dispatch_unified_review, _prepare_unified_review
-    if bool(getattr(ctx, "_review_reconcile_only", False)):
+    from ouroboros.tools.review_subject import StagedReviewBindingMismatch
+    reconcile = bool(getattr(ctx, "_review_reconcile_only", False))
+    if reconcile:
         from ouroboros.review_custody import prepare_frozen_review_reconciliation
 
         prepare_frozen_review_reconciliation(ctx, getattr(ctx, "_pending_review_attempt", None))
@@ -285,11 +297,13 @@ def run_parallel_review(
     # Managed subject↔binding assertion input: every gate subject built during
     # THIS attempt records its S tree here; the commit gate then asserts the
     # set equals the binding fingerprint's tree_sha (typed failure otherwise).
-    ctx._last_review_subject_trees = set()
+    ctx._last_review_subject_trees = {managed.staged_tree} if (managed := getattr(subject, "managed", None)) else set()
     # The per-attempt managed-subject memo resets with the same boundary (C5).
     ctx._managed_review_subject_memo = {}
 
-    if subject is not None:
+    if reconcile:
+        snapshot_digest, retry_key = "", str(ctx._current_review_retry_key)
+    elif subject is not None:
         from ouroboros.tools.review_subject import review_retry_key
 
         snapshot_digest = subject.diff_sha
@@ -341,6 +355,8 @@ def run_parallel_review(
                 ctx, commit_message, review_rebuttal=review_rebuttal, goal=goal, scope=scope, subject=subject)
         if prepared is not None:
             prepared["retry_key"] = retry_key
+    except StagedReviewBindingMismatch:
+        raise  # fresh gate records the free source refusal, not an assembly verdict
     except Exception as e:
         log.warning("Review assembly raised unexpected exception: %s", e)
         early = f"⚠️ REVIEW_BLOCKED: Review assembly crashed — {e}\nFix the issue and retry."
@@ -404,7 +420,11 @@ def run_parallel_review(
             # ---- Phase 2: submit the prepared wave to the executor. ----
             try:
                 if not bool(getattr(ctx, "_review_reconcile_only", False)):
-                    _reserve_parallel_review_roster(ctx, prepared)
+                    # What the wave assigns and gives each seat, for the record its reservation opens.
+                    ctx._last_review_structured = _structured_review_result(
+                        prepared, started_ts=_started_ts, retry_key=retry_key, wave_refusal=None, exited=exited,
+                        early=early, subject=subject)
+                    _reserve_parallel_review_roster(ctx, prepared, subject=subject)
             except Exception as e:
                 log.warning("Commit review custody reservation failed: %s", e)
                 ctx._last_review_block_reason = "infra_failure"
@@ -418,18 +438,15 @@ def run_parallel_review(
                 try:
                     from ouroboros.review_wave import review_wave_scope
 
-                    with review_wave_scope(), _cf.ThreadPoolExecutor(max_workers=1) as pool:
-                        # The wave runs under a COPY of the admitting context
-                        # (contextvars.copy_context, the loop_tool_execution and
-                        # plan_review precedent): the usage scope the wave was
-                        # admitted with — its bound root fence included — is the
-                        # one every seat's reserve_attempt binds, so admission and
-                        # reservation share one fence even after a mid-turn
-                        # settings reload changed the environment's number.
-                        future = pool.submit(contextvars.copy_context().run, _dispatch_unified_review,
-                                             ctx, commit_message, prepared)
+                    with review_wave_scope():
+                        # In the caller's own thread, under a COPY of the admitting context: every
+                        # seat's reserve_attempt binds the usage scope this wave was admitted with,
+                        # and nothing the dispatch sets leaks back. The paid stamp and roster stay on
+                        # this ctx until the caller's finally reconciles them; only seat workers, a held
+                        # answer's save retry and a run its caller left (detach_review_call) outlive it.
                         try:
-                            review_err = future.result()
+                            review_err = contextvars.copy_context().run(
+                                _dispatch_unified_review, ctx, commit_message, prepared)
                         except Exception as e:
                             log.warning("Review dispatch raised unexpected exception: %s", e)
                             review_err = f"⚠️ REVIEW_BLOCKED: Review dispatch crashed — {e}\nFix the issue and retry."
@@ -466,6 +483,8 @@ def _record_coupling_outcome(ctx, prepared, snapshot_key, coupling_history):
         if not asked:
             return None
         outcome = CouplingOutcome()
+    if not snapshot_key:  # a paid collection reports its original evidence, never a new history round
+        return outcome
     existing = getattr(ctx, "_coupling_review_history", None) or {}
     if not isinstance(existing, dict):
         existing = {}

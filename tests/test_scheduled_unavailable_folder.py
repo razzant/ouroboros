@@ -351,9 +351,16 @@ else:
     workers.send_with_budget = lambda _chat, text, **_kw: notices.append(text)  # the owner's chat
     state.budget_remaining = lambda *_a, **_k: 10.0
     resume = queue.resume_budget_paused_task(task_id) if restored and control != "no_resume" else {}
-    if control == "budget":
+    if control == "budget":  # spent where the one question reads money: the live limit, a zero allowance
+        from ouroboros import pricing, settings_setup_contract
+        settings_setup_contract.resolve_total_budget_usd = lambda: 0.0
+        pricing._fetch_live_rows = lambda *_a, **_k: {}  # offline: no catalog prices the route, so its call pays
         state.budget_remaining = lambda *_a, **_k: 0.0
     workers.assign_tasks()
+    if control == "budget":  # that tick warmed the route's tariff off its thread; the next decides on it
+        settle = time.monotonic() + 5
+        while pricing._pricing_fetch_in_progress and time.monotonic() < settle:
+            time.sleep(0.01)
     workers.assign_tasks()
     row = next((t for t in workers.PENDING if t["id"] == task_id), None)
     sent = worker.in_q.put.call_args.args[0] if worker.in_q.put.call_count else {}

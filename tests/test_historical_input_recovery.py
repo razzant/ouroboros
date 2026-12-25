@@ -9,10 +9,8 @@ import pytest
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.context_input_selection import historical_inputs_exhibit
 from tests.test_historical_inputs import _input
-from tests import test_main_authored_context as context_fixtures
+from tests._main_loop import main_loop as main_loop
 from tests._store_shared import unreadable_result
-
-main_loop = context_fixtures.main_loop
 
 
 def _numbered(source):
@@ -68,7 +66,7 @@ def test_never_published_first_input_retries_exact_observation(main_loop, monkey
 
 def test_never_published_first_input_is_not_replaced_by_a_later_observation(main_loop, monkeypatch):
     from ouroboros import artifacts
-    from tests.test_main_authored_context import call
+    from tests._main_loop import call
 
     f = main_loop
     original_store = artifacts.store_actor_source_bytes

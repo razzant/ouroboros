@@ -67,12 +67,14 @@ def _live(tmp_path, workers, task_id, metadata, **fields):
     return task
 
 
-def _ask(bridge, tmp_path, task_id, quiz_id, question, options):
+def _ask(bridge, tmp_path, task_id, quiz_id, question, options, *, option_details=None):
     from ouroboros.owner_quiz import record_asked
 
     block = record_asked(tmp_path, task_id, quiz_id=quiz_id, chat_id=1, question=question, options=options,
+                         option_details=option_details,
                          stake="The Q4 plan", assumption="Wait for the owner", wait_for_answer=True)
-    ok, detail = bridge.send_quiz(1, quiz_id, question, [{"label": label} for label in options],
+    offered = [{"label": label, **({"detail": option_details[i]} if option_details else {})} for i, label in enumerate(options)]
+    ok, detail = bridge.send_quiz(1, quiz_id, question, offered,
                                   stake=block["stake"], assumption=block["assumption"], task_id=task_id,
                                   wait_for_answer=True)
     assert ok, detail
@@ -135,7 +137,8 @@ def _wake_started_root(tmp_path, monkeypatch, *, answers=True, image=None, relay
         asker = "lantern-maker"
         _live(tmp_path, workers, asker, {})
         for quiz_id, comment in (("glass", ""), ("wick", "  after sundown  ")):
-            _ask(bridge, tmp_path, asker, quiz_id, "Which lantern?", ["Blue glass", "Green glass"])
+            _ask(bridge, tmp_path, asker, quiz_id, "Which lantern?", ["Blue glass", "Green glass"],
+                 option_details=["Garden only", "Front porch only"])
             _answer(tmp_path, asker, quiz_id, f"lamp-{quiz_id}", option_index=1, comment=comment)
         rows = [entry.row for entry in room_rows(tmp_path, 1) if entry.row.get("type") == "quiz_answer"]
         assert len(rows) == 2
@@ -195,6 +198,10 @@ def _run_interrupted_by_restart(tmp_path, monkeypatch, queue, workers, bridge, r
 
 
 def test_a_wake_started_root_continues_with_the_cards_it_started_from(tmp_path, monkeypatch):
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, answered_card_reply
+    from ouroboros.loop_messages import _record_owner_directive
+    from ouroboros.owner_quiz import quiz_states
+    from ouroboros.safety_records import owner_card
     from ouroboros.task_results import load_task_result
     from supervisor.continuation_admission import admit_continuation
 
@@ -225,7 +232,8 @@ def test_a_wake_started_root_continues_with_the_cards_it_started_from(tmp_path, 
     assert [(row["source"], row["content"]) for row in corpus] == [
         ("owner_press", "1. Yes, start it"), ("owner_quiz_answer", "Europe and Turkey, not Asia"),
         ("owner_press", "2. 2026")]
-    assert f"The owner pressed option 1 and wrote no words. The label «Yes, start it» is the text of task {WAKE}" in text
+    assert f"Card q-start of task {WAKE}" in text
+    assert "The owner pressed option 1 and wrote no words. The label «Yes, start it» is text from the recorded card" in text
     assert [(row["source_task_id"], row["quiz_id"]) for row in corpus] == [
         (WAKE, "q-start"), (WAKE, "q-scope"), (rid, "q-root")]
     assert not any(QUESTION in json.dumps(row["content"]) or ROOT_QUESTION in json.dumps(row["content"])
@@ -237,6 +245,17 @@ def test_a_wake_started_root_continues_with_the_cards_it_started_from(tmp_path, 
     start = metadata["continuation"]["owner_sources"]["start"]
     assert start["objective"].startswith(OBJECTIVE) and start["author"] == {"kind": "task", "task_id": WAKE}
     assert [answer["card"]["question"] for answer in start["answers"]] == [QUESTION, SCOPE_QUESTION]
+    live = quiz_states(tmp_path, rid)["q-root"]
+    clocks = [row["card"]["answered_at"] for row in start["answers"]] + [live["answered_at"]]
+    assert [row[ANSWER_ACCEPTED_AT] for row in corpus] == clocks
+    worker = _drain(tmp_path, successor["id"], metadata, text)
+    assert [row[ANSWER_ACCEPTED_AT] for row in worker._owner_directives] == clocks
+    # A fresh exact approval remains available even with both drafted and live answers carried from this work.
+    newest = {"quiz_id": "q-new", "question": "Send this synthetic draft?", "options": ["Send"], "answered_index": 0}
+    _record_owner_directive(worker, source="owner_press", content="1. Send", msg_id="new-answer",
+                            origin={ANSWER_ACCEPTED_AT: "2099-01-01T10:00:00Z"}, reply_to=answered_card_reply(newest, "new-asker"))
+    match = owner_card(worker, lambda: (newest["question"], [], True, []))
+    assert match is not None and match["msg_id"] == "new-answer"
     assert metadata["objective_author"] == {"kind": "continuation", "predecessor_task_id": rid}
     assert "origin_message_ref" not in successor and "origin_message_ref" not in metadata
     assert "origin_message_absent" not in metadata, "the successor's own opening is the host's work order"
@@ -251,6 +270,7 @@ def test_a_wake_started_root_continues_with_the_cards_it_started_from(tmp_path, 
 def test_the_producer_records_its_start_sources_where_every_writer_persists_them(tmp_path, monkeypatch):
     """The scheduled receipt, the snapshot-restored row and the running record keep the
     producer's fact, the drafter and the exact corpus with each card's identity."""
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
     from ouroboros.chat_chain import source_row_id
     from ouroboros.task_results import load_task_result
     from tests._dialogue import chat_rows
@@ -270,9 +290,11 @@ def test_the_producer_records_its_start_sources_where_every_writer_persists_them
     assert (held[start_id]["ts"], held[scope_id]["ts"]) == (start_row["ts"], scope_row["ts"])
     expected = [{"source": "owner_press", "content": "1. Yes, start it", "msg_id": start_id,
                  "source_task_id": WAKE, "quiz_id": "q-start", "chat_id": "1", "client_message_id": start_id,
+                 ANSWER_ACCEPTED_AT: start_row["quiz"]["answered_at"],
                  "ts": start_row["ts"], "row_sha256": source_row_id(start_row), "reply_to": answered[0]["reply_to"]},
                 {"source": "owner_quiz_answer", "content": "Europe and Turkey, not Asia", "msg_id": scope_id,
                  "source_task_id": WAKE, "quiz_id": "q-scope", "chat_id": "1", "client_message_id": scope_id,
+                 ANSWER_ACCEPTED_AT: scope_row["quiz"]["answered_at"],
                  "ts": scope_row["ts"], "row_sha256": source_row_id(scope_row), "reply_to": answered[1]["reply_to"]}]
     assert answered == expected and all(row["ts"] for row in expected)
     receipt = load_task_result(tmp_path, rid)
@@ -770,8 +792,8 @@ def _held_turn(tmp_path, task_id, metadata, first_text, **fields):
     return ctx
 
 
-def _owner_turn(tmp_path, monkeypatch, shape, *, comment="", snapshot=False, files=("garden-beds.txt", "seed-counts.csv"),
-                b_data=None):
+def _owner_turn(tmp_path, monkeypatch, shape, *, comment="", detail="", snapshot=False,
+                files=("garden-beds.txt", "seed-counts.csv"), b_data=None):
     """A Main turn my human's message A started, with A's file and surface; B, their later message, reached it
     through its mailbox; C, their answer to another work's card in another Project room, reached it in a note.
     ``snapshot``: the turn carries A's files by value, as the owner door stamps them; ``files``: A's and B's names;
@@ -797,6 +819,8 @@ def _owner_turn(tmp_path, monkeypatch, shape, *, comment="", snapshot=False, fil
                              client_surface=surface or None,
                              message_meta={**facts, "attachments": [b_file] if facts.get("attachments") else None})
     card = {**CARD, **({"comment": comment} if comment else {})}
+    if detail:
+        card["option_details"] = [detail, "", ""]
     c = message_bus.log_chat("system", TABLE_ROOM, 0, quiz_answer_frame(card, 0, comment, asker="palette-asker"),
                              ts=card["answered_at"],
                              source="owner_quiz_answer", task_id="palette-asker", record_type="quiz_answer",
@@ -820,10 +844,11 @@ def _owner_turn(tmp_path, monkeypatch, shape, *, comment="", snapshot=False, fil
     return queue, workers, turn, (a, b, c), events, sup
 
 
-@pytest.mark.parametrize("shape, legacy_file_opening", [(shape, False) for shape in B_SHAPES] + [
-    pytest.param("file_only", True, id="legacy-file-only-opening")])
+@pytest.mark.parametrize("shape, legacy_file_opening, comment", [(shape, False, "") for shape in B_SHAPES] + [
+    pytest.param("file_only", True, "", id="legacy-file-only-opening"),
+    pytest.param("words_and_file", False, "  Use a thicker line for the border.  ", id="foreign-press-with-words")])
 def test_an_owner_source_opens_separate_work_on_that_message_through_admission_restart_and_continue(
-        tmp_path, monkeypatch, shape, legacy_file_opening):
+        tmp_path, monkeypatch, shape, legacy_file_opening, comment):
     """The run A started selects B for the separate work it starts. The event, the admitted row, the Project
     binding (B lives in Main: a retention copy whose checksum is checked), the corpus, the receipt and Continue all
     name B under its own identity, with B's files and surface or their absence; A and C keep theirs."""
@@ -833,7 +858,8 @@ def test_an_owner_source_opens_separate_work_on_that_message_through_admission_r
     from ouroboros.tools.control import _start_task
     from supervisor.continuation_admission import admit_continuation
 
-    queue, workers, turn, (a, b, c), events, _sup = _owner_turn(tmp_path, monkeypatch, shape)
+    detail = "Only on the printed draft." if comment else ""
+    queue, workers, turn, (a, b, c), events, _sup = _owner_turn(tmp_path, monkeypatch, shape, comment=comment, detail=detail)
     handle = owner_row_address(b)
     assert {owner_row_address(row) for row in (a, b, c)} <= set(turn._held_owner_messages)
     out = _start_task(turn, "Check the seed table totals", title="Seed table totals",
@@ -854,7 +880,8 @@ def test_an_owner_source_opens_separate_work_on_that_message_through_admission_r
     assert (binding["source_ref"], binding["source_text"]) == (ref_b, words_b)
     assert binding.get("source_text_placeholder") is (True if shape == "file_only" else None)
     corpus = [(row["source"], row.get("client_message_id"), row["content"]) for row in root["metadata"]["owner_corpus"]]
-    other = [("origin_message", "owner-a", A_WORDS), ("owner_press", c["client_message_id"], CHOICE)]
+    other = [("origin_message", "owner-a", A_WORDS),
+             ("owner_quiz_answer" if comment else "owner_press", c["client_message_id"], comment or CHOICE)]
     assert corpus == [("origin_message", "owner-b", authored)] + other
     if b.get("attachments"):
         assert root["metadata"]["owner_corpus"][0]["attachments"] == b["attachments"]
@@ -878,7 +905,19 @@ def test_an_owner_source_opens_separate_work_on_that_message_through_admission_r
         assert any(row.get("label") == "seed-counts.csv" and row.get("status") == "staged"
                    for row in successor["attachments"])
     assert successor["metadata"].get("client_surface") == (b.get("client_surface") or None)
-    assert A_WORDS in successor["text"] and CHOICE in successor["text"]
+    text = successor["text"]
+    assert A_WORDS in text and CHOICE in text
+    if comment:
+        assert text.count(comment) == 1 and text.count(CARD["question"]) == 1
+        assert f"Recorded card (quiz {CARD['quiz_id']} of task palette-asker):" in text
+        assert f"{CHOICE} ({detail})" in text and "(host record: my human pressed option 1)" in text
+        # Replay reads the existing admission, leaving both the successor's first input and the original frame intact.
+        from ouroboros.chat_chain import resolve_row
+
+        assert admit_continuation(root["id"], action_nonce=NONCE)["replay"] is True
+        assert next(task["text"] for task in workers.PENDING if task["id"] == successor["id"]) == text
+        original, _ = resolve_row(tmp_path, owner_row_address(c))
+        assert original is not None and (original["text"], original["quiz"]) == (c["text"], c["quiz"])
     corpus = successor["metadata"]["owner_corpus"]
     assert [(row["source"], row.get("client_message_id"), row["content"]) for row in corpus] == [
         ("origin_message", b["client_message_id"], authored), *other]
@@ -959,20 +998,22 @@ def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_th
     # C itself, never from its label. Words typed beside the press stay byte for byte; the press rides apart.
     from types import SimpleNamespace
     from ouroboros import memory_view, project_dialogue
-    from ouroboros.answer_facts import pressed_option_record
     from ouroboros.project_dialogue import opening_words, project_origin_rows
     from ouroboros.projects_registry import bind_task_to_project
     from supervisor.continuation_admission import _prepare_project_room
 
     typed = {"source": source, "source_task_id": "palette-asker", "quiz_id": CARD["quiz_id"], "pressed": CHOICE,
-             "content": answer_words}
-    card = {"address": f"quiz {CARD['quiz_id']} of task palette-asker", "author": "Ouroboros, task palette-asker",
-            "text": pressed_option_record(CHOICE, "palette-asker")}
+             "content": answer_words, "answer_accepted_at": c["quiz"]["answered_at"]}
+    card = {"address": f"quiz {CARD['quiz_id']} of task palette-asker", "author": "an unrecorded author",
+            "text": f"(host record: my human pressed «{CHOICE}»; the label is text from the recorded card)"}
     item = {"source": source, "ts": ref_c["ts"], "content": answer_words, "row_sha256": ref_c["row_sha256"],
+            "answer_accepted_at": typed["answer_accepted_at"],
             "source_task_id": "palette-asker", "quiz_id": CARD["quiz_id"], **({"reply_to": card} if comment else {})}
+    # This flat binding names the publisher, but cannot identify who wrote the offered label.
     view = ({"text": comment, "host_lines": [f"[{card['author']}: the card my human answered, not my human's words; "
                                              f"{card['address']}] {card['text']}"]} if comment
-            else {"text": press_record(CHOICE, "palette-asker"), "host_lines": []})
+            else {"text": f"(host record: my human pressed «{CHOICE}» and wrote no words; "
+                          "the label is text from the recorded card)", "host_lines": []})
     assert binding["source_input"] == typed
     room = binding["project_chat_id"]
     older = {key: value for key, value in binding.items() if key not in ("source_input", "source_projectable")}
@@ -1017,6 +1058,254 @@ def test_a_second_start_opens_on_a_relayed_card_answer_and_main_answers_under_th
     assert successor["metadata"]["owner_corpus"][1]["attachments"] == b["attachments"]
     assert successor["metadata"]["owner_corpus"][0]["reply_to"]["text"].startswith(CARD["question"])
     assert CARD["question"] in successor["text"] and "Question from Ouroboros, task palette-asker" in successor["text"]
+
+
+@pytest.mark.parametrize("comment", ["  Friday.  ", ""], ids=["with-comment", "wordless-press"])
+@pytest.mark.parametrize("start_again", [False, True], ids=["selected-start", "inherited-start"])
+def test_continue_keeps_the_selected_relayed_quiz_terms_without_its_chat_row(tmp_path, monkeypatch, comment, start_again):
+    from ouroboros import owner_words, project_dialogue, safety
+    from ouroboros.owner_relay import owner_row_address, owner_row_source
+    from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.tools.control import _start_task
+    from supervisor.continuation_admission import admit_continuation
+
+    detail = "Replica only."
+    queue, workers, turn, (_a, _b, answer), _events, _sup = _owner_turn(
+        tmp_path, monkeypatch, "words_and_file", comment=comment, detail=detail)
+    ref, words = owner_row_source(answer)
+    output = _start_task(turn, "Update the table legend", title="Table legend", project_name="Table legend",
+                         workspace="none", owner_source=owner_row_address(answer))
+    assert output.startswith("OK: task"), output
+    [root] = workers.PENDING
+    bound = project_binding_for_task(tmp_path, root["id"])
+    answer_input = bound["source_input"]
+    opening = root["metadata"]["owner_corpus"][0]
+    reply = opening["reply_to"]
+    assert (bound["source_ref"], bound["source_text"]) == (ref, words)
+    assert "reply_to" not in answer_input and detail in reply["text"]
+    assert answer_input["pressed"] == opening["pressed"] == CHOICE
+
+    if start_again:
+        reader = _resumed_reading(tmp_path, root)
+        reader.event_queue = turn.event_queue
+        assert _start_task(reader, "Check the table legend", title="Check legend", workspace="none").startswith("OK: task")
+        workers.PENDING.remove(root)  # only the second start meets the Restart below
+        [root] = workers.PENDING
+        assert root["origin_message_ref"] == ref and root["origin_message_text"] == words
+
+    # The start held the source; neither the original chat row nor a retained copy of that physical row
+    # is readable during either Continue. Its already recorded input and task corpus still stand.
+    resolve, held = project_dialogue.resolve_owner_message_source, owner_words._held_origin
+    monkeypatch.setattr(project_dialogue, "resolve_owner_message_source",
+                        lambda drive, address: None if address == ref else resolve(drive, address))
+    monkeypatch.setattr(owner_words, "_held_origin",
+                        lambda address, rows: None if address == ref else held(address, rows))
+    fields = ("source", "content", "source_task_id", "quiz_id", "answer_accepted_at", "row_sha256", "ts", "reply_to")
+    _run_interrupted_by_restart(tmp_path, monkeypatch, queue, workers, None, root, own_card=False)
+    for hop, nonce in enumerate((NONCE, "relayed-quiz-second-hop")):
+        ack = admit_continuation(root["id"], action_nonce=nonce)
+        assert ack.get("ok") is True, (hop, ack)
+        [root] = workers.PENDING
+        text, metadata = root["text"], root["metadata"]
+        assert metadata["origin_message_ref"] == ref
+        assert text.count(detail) == 1 and reply["text"] in text
+        assert ("Owner's original instruction (verbatim):" in text) is bool(comment)
+        if comment:
+            assert f"Owner's original instruction (verbatim):\n{comment}" in text
+        worker = _drain(tmp_path, root["id"], metadata, text)
+        [directive] = [row for row in worker._owner_directives if row.get("row_sha256") == ref["row_sha256"]]
+        assert {key: directive[key] for key in fields} == {key: opening[key] for key in fields}
+        assert directive["pressed"] == CHOICE
+        assert owner_words.owner_words_contain(worker, CHOICE) is False
+        if comment:
+            assert owner_words.owner_words_contain(worker, comment)
+        prompt = safety._build_check_prompt("run_command", {"cmd": ["echo", "fixture"]}, ctx=worker)
+        assert detail in prompt and CARD["question"] in prompt
+        if hop == 0:  # settle the queued successor without another Restart; its stored admission now supplies the opening
+            assert workers.kill_workers(terminal_status="cancelled", result_reason="server shutdown",
+                                        stop_source="server_shutdown")
+
+
+@pytest.mark.parametrize("carrier", ["exact-then-absent", "absent", "rival-reply"])
+def test_continue_keeps_an_ordinary_late_comment_started_without_source_selection(tmp_path, monkeypatch, carrier):
+    """A published quiz whose task ended opens an ordinary owner turn and then an independently drafted root."""
+    import server
+    from ouroboros import owner_words, project_dialogue, safety
+    from ouroboros.owner_mailbox import KIND_OWNER_TEXT
+    from ouroboros.owner_quiz import late_answer_model_text, quiz_states, reconcile_terminal
+    from ouroboros.safety_evidence import locate_safety_quote
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.control import _start_task
+    from supervisor.continuation_admission import admit_continuation
+    from supervisor.events import _handle_promote_chat_to_task
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    bridge = _bridge(tmp_path, monkeypatch)
+    _pool_ready(monkeypatch, workers)
+    asker, qid = "palette-desk", CARD["quiz_id"]
+    words, detail = "Check the printed legend after lunch.", "For the printout only."
+    _live(tmp_path, workers, asker, {})
+    _ask(bridge, tmp_path, asker, qid, CARD["question"], CARD["options"], option_details=[detail, "", ""])
+    workers.RUNNING.pop(asker)
+    write_task_result(tmp_path, asker, "completed", result="Legend choices ready.")
+    reconcile_terminal(tmp_path, asker)
+    _answer(tmp_path, asker, qid, "late-legend-answer", option_index=0, comment=words)
+
+    opened = []
+    sup = _supervisor_ctx(tmp_path, workers)
+    intake = types.SimpleNamespace(
+        DRIVE_ROOT=tmp_path, PENDING=workers.PENDING, RUNNING=workers.RUNNING,
+        load_state=lambda: {"owner_id": 1, "owner_chat_id": 1, "session_id": "s-legend"},
+        update_state=lambda fn: fn({"owner_id": 1, "owner_chat_id": 1}),
+        consciousness=types.SimpleNamespace(inject_observation=lambda _text: None),
+        get_chat_agent=lambda: types.SimpleNamespace(_busy=False),
+        handle_chat_direct=lambda *_a, **kw: opened.append(kw["task_metadata"]),
+        send_with_budget=lambda *_a, **_kw: None,
+    )
+    server._process_bridge_updates(bridge, 0, intake)
+    [metadata] = opened
+    ref = metadata["origin_message_ref"]
+    accepted = quiz_states(tmp_path, asker)[qid]["answered_at"]
+    assert metadata["origin_message_snapshot"]["input"]["source"] == "owner_mailbox"
+    turn = _held_turn(tmp_path, "legend-head", metadata,
+                      late_answer_model_text(tmp_path, metadata["late_answer"], words),
+                      current_chat_id=1, is_direct_chat=True,
+                      event_queue=types.SimpleNamespace(put_nowait=lambda evt: _handle_promote_chat_to_task(evt, sup)))
+    [first] = turn._owner_directives
+    assert first["source"] == "initial_user" and first["content"] == words
+    reply = first["reply_to"]
+    assert reply["author"] == f"Ouroboros, task {asker}" and detail in reply["text"]
+    assert _start_task(turn, "Check the table legend", title="Check legend", workspace="none").startswith("OK: task")
+    [root] = workers.PENDING
+    assert root["origin_message_ref"] == ref
+    assert root["metadata"]["owner_corpus"][0]["reply_to"] == reply
+    _run_interrupted_by_restart(tmp_path, monkeypatch, queue, workers, None, root, own_card=False)
+
+    resolve, held = project_dialogue.resolve_owner_message_source, owner_words._held_origin
+
+    def hide_source():  # the exact row can no longer be read on either of Continue's existing paths
+        monkeypatch.setattr(project_dialogue, "resolve_owner_message_source",
+                            lambda drive, address: None if address == ref else resolve(drive, address))
+        monkeypatch.setattr(owner_words, "_held_origin",
+                            lambda address, rows: None if address == ref else held(address, rows))
+
+    if carrier == "absent":
+        hide_source()
+    elif carrier == "rival-reply":
+        def change_reply(record):
+            record["metadata"]["owner_corpus"][0]["reply_to"]["text"] = reply["text"].replace(detail, "Every copy.")
+        _edit_result(tmp_path, root["id"], change_reply)
+
+    kind = KIND_OWNER_TEXT if carrier == "exact-then-absent" else None
+    for hop, nonce in enumerate((NONCE, "ordinary-late-second-hop")):
+        ack = admit_continuation(root["id"], action_nonce=nonce)
+        assert ack["ok"], ack
+        [root] = workers.PENDING
+        text = root["text"]
+        assert text.count(words) == text.count(detail) == 1 and "Every copy." not in text
+        assert f"Question from {reply['author']} ({reply['address']})" in text and reply["text"] in text
+        reader = _drain(tmp_path, root["id"], root["metadata"], text)
+        [reading] = [row for row in reader._owner_directives if row.get("row_sha256") == ref["row_sha256"]]
+        assert (reading["source"], reading["content"], reading["reply_to"]) == ("owner_mailbox", words, reply)
+        assert (reading["ts"], reading["answer_accepted_at"], reading["pressed"]) == (ref["ts"], accepted, CHOICE)
+        assert reading.get("mail_kind") == kind
+        prompt = safety._build_check_prompt("run_command", {"cmd": ["echo", "fixture"]}, ctx=reader)
+        evidence = json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1]
+                              .split("\nProposed tool call:", 1)[0])
+        assert locate_safety_quote(words, evidence)["kind"] == ("owner" if kind else "unconfirmed")
+        assert locate_safety_quote(detail, evidence)["kind"] == "quoted_context"
+        if hop == 0:
+            if carrier == "exact-then-absent":
+                hide_source()  # a previously verified kind remains part of the matched reading
+            assert workers.kill_workers(terminal_status="cancelled", result_reason="server shutdown",
+                                        stop_source="server_shutdown")
+
+
+@pytest.mark.parametrize("field, value", [
+    ("row_sha256", "a" * 64), ("chat_id", "7"), ("client_message_id", "another-answer"),
+    ("ts", "2024-04-10T10:14:00+00:00"), ("quiz_id", "another-quiz"), ("source_task_id", "another-asker"),
+    ("pressed", "2. Use gray and green"), ("content", "2. Use gray and green"),
+    ("answer_accepted_at", "2024-04-09T10:13:00+00:00"), ("reply_to.address", "quiz another-quiz of task palette-asker"),
+])
+def test_continue_does_not_replace_the_bound_quiz_opening_with_a_conflicting_corpus_copy(tmp_path, field, value):
+    from ouroboros.answer_facts import answered_card_reply
+    from ouroboros.owner_continue import owner_sources
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.project_dialogue import opening_words
+
+    asker, quiz = "palette-asker", CARD["quiz_id"]
+    block = {**CARD, "option_details": ["Replica only.", "", ""]}
+    ref, words = owner_row_source({"type": "quiz_answer", "source": "owner_quiz_answer", "direction": "system",
+                                  "chat_id": TABLE_ROOM, "client_message_id": "quiz_answer:palette-asker:q-palette",
+                                  "ts": "2024-04-09T10:14:03+00:00", "task_id": asker, "quiz": block})
+    saved = {"source": "owner_press", "content": words, "source_task_id": asker, "quiz_id": quiz,
+             "pressed": CHOICE, "answer_accepted_at": block["answered_at"]}
+    target = answered_card_reply(block, asker)
+    selected = {**saved, **ref, "chat_id": str(ref["chat_id"]), "reply_to": dict(target)}
+    if field == "reply_to.address":
+        selected["reply_to"]["address"] = value
+    else:
+        selected[field] = value
+    record = {"origin_message_ref": ref, "origin_message_text": words, "owner_mailbox": {"read_complete": True, "rows": []},
+              "metadata": {"objective_author": {"kind": "task"}, "owner_corpus": [selected],
+                           "origin_message_snapshot": {"input": saved}}}
+    origin = owner_sources(tmp_path, record, "replica-check")["original"]
+    assert origin["origin_message_ref"] == ref
+    assert (origin["input_source"], origin["words"], origin["quiz_id"], origin["answer_accepted_at"]) == (
+        "owner_press", words, quiz, saved["answer_accepted_at"])
+    assert origin.get("reply_to") == opening_words({"source_input": saved}).get("reply_to")
+
+
+def test_a_flat_quiz_comment_without_a_press_keeps_its_card_address():
+    from ouroboros.project_dialogue import opening_view, opening_words
+
+    words = "  Use the same colors.  "
+    origin = {"source_input": {"source": "owner_mailbox", "source_task_id": "palette-asker",
+                               "quiz_id": CARD["quiz_id"], "content": words}}
+    address = f"quiz {CARD['quiz_id']} of task palette-asker"
+    assert opening_words(origin)["reply_to"] == {"address": address, "author": "an unrecorded author", "text": ""}
+    view = opening_view(origin)
+    assert view["source"] == "owner_mailbox" and view["text"] == words
+    [reference] = view["host_lines"]
+    assert "an unrecorded author" in reference and address in reference and "pressed" not in reference
+
+
+@pytest.mark.parametrize("prior_kind", ["legacy", "neutral", "different-label"])
+def test_a_second_continue_only_rejoins_a_whole_quiz_reply_over_an_exact_flat_reading(tmp_path, prior_kind):
+    """A chained opening may have kept only the press receipt. Match either exact rendering, never a different label."""
+    from ouroboros.answer_facts import answered_card_reply
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources
+    from ouroboros.owner_relay import owner_row_source
+
+    asker, quiz = "palette-asker", CARD["quiz_id"]
+    words = "  Only on the garden chart.  "
+    row = {"direction": "in", "chat_id": 1, "client_message_id": "palette-comment", "text": words,
+           "ts": "2024-04-09T10:14:03+00:00"}
+    ref, _ = owner_row_source(row)
+    saved = {"source": "owner_mailbox", "source_task_id": asker, "quiz_id": quiz, "content": words, "pressed": CHOICE}
+    target = answered_card_reply({**CARD, "comment": words, "computer_offer": True,
+                                  "option_details": ["For the diagram only.", "", ""]}, asker)
+    legacy = {"address": f"quiz {quiz} of task {asker}", "author": f"Ouroboros, task {asker}",
+              "text": f"(host record: my human pressed «{CHOICE}»; the label is the text of task {asker})"}
+    neutral = {**legacy, "author": "an unrecorded author",
+               "text": f"(host record: my human pressed «{CHOICE}»; the label is text from the recorded card)"}
+    prior = {"legacy": legacy, "neutral": neutral,
+             "different-label": {**legacy, "text": legacy["text"].replace(CHOICE, "2. Use gray and green")}}[prior_kind]
+    original = {"source": "origin_message", "content": words, "origin_message_ref": ref, "input_source": "owner_mailbox",
+                "words": words, "source_task_id": asker, "quiz_id": quiz, "reply_to": prior}
+    corpus = [{**saved, **ref, "chat_id": str(ref["chat_id"]), "reply_to": target}]
+    record = {"origin_message_ref": ref, "origin_message_text": words, "owner_mailbox": {"read_complete": True, "rows": []},
+              "metadata": {"objective_author": {"kind": "continuation"}, "origin_message_snapshot": {"input": saved}}}
+    expected = prior if prior_kind == "different-label" else target
+    for predecessor in ("continued-legend", "continued-legend-again"):
+        record["metadata"].update(owner_corpus=corpus, continuation={"owner_sources": {"original": original}})
+        frozen = copy.deepcopy(record)
+        sources = owner_sources(tmp_path, record, predecessor)
+        assert not sources["gaps"], sources["gaps"]
+        original, corpus = sources["original"], owner_corpus_rows(sources)
+        [opening] = corpus
+        assert (opening["row_sha256"], opening["content"], opening["source"]) == (ref["row_sha256"], words, "owner_mailbox")
+        assert opening["reply_to"] == expected and record == frozen
 
 
 @pytest.mark.parametrize("select_again", [False, True], ids=["inherit", "select-again"])
@@ -1518,6 +1807,58 @@ def test_continue_keeps_two_identical_answers_under_their_own_row_addresses(tmp_
     assert [(row["msg_id"], row["reply_to"]) for row in sources["later"]] == [(corpus[0]["msg_id"], corpus[0]["reply_to"])]
 
 
+@pytest.mark.parametrize("carrier", ["held", "snapshot", "corpus-digest", "corpus-address", "other-press", "undated"])
+def test_continue_preserves_the_accepted_living_form_opening(tmp_path, monkeypatch, carrier):
+    from ouroboros import card_store
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, OWNER_CARD_INPUT, card_input
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources
+    from ouroboros.owner_relay import owner_row_address, owner_row_source
+    from ouroboros.owner_words import _message_rows
+    from ouroboros.project_dialogue import opening_input
+
+    accepted, delivered = "2040-01-01T10:02:00Z", "2040-01-01T10:08:00Z"
+    monkeypatch.setattr(card_store, "utc_now_iso", lambda: accepted)
+    card = card_store.write_card(tmp_path, chat_id=1, task_id="asker", title="Hold", fallback_text="Hold",
+                                 kind="components", body={"components": []})
+    card_id = card["card_id"]
+    outcome = card_store.record_submission(tmp_path, card_id, request_id="hold-1", action_id="hold", label="Hold",
+                                            values={"note": "Do not send it."}, once=False, revision=1)
+    frozen = card_store.press_snapshot(outcome["submission"])
+    row = {"direction": "in", "chat_id": 1, "client_message_id": f"card_input:{card_id}:hold-1", "ts": delivered,
+           "text": "Hold\nnote: Do not send it.", "card_press": {"card_id": card_id, "request_id": "hold-1",
+           "task_id": "asker", "submission": {key: value for key, value in frozen.items() if key != "at"}}}
+    ref, text = owner_row_source(row)
+    identity = card_input({**row, "card_press": {**row["card_press"], "submission": frozen}}, tmp_path)[ANSWER_SUBMISSION]
+    held = {owner_row_address(row): row}
+    metadata = {}
+    if carrier == "snapshot":
+        metadata["origin_message_snapshot"] = {"input": opening_input(row, tmp_path)}
+    if carrier.startswith("corpus") or carrier == "other-press":
+        typed = card_input(row, tmp_path)
+        if carrier == "other-press":
+            other = card_store.record_submission(tmp_path, card_id, request_id="hold-2", action_id="hold", label="Hold",
+                                                  values={"note": "Do not send it."}, once=False, revision=1)["submission"]
+            typed = card_input({"card_press": {**row["card_press"], "request_id": "hold-2",
+                               "submission": card_store.press_snapshot(other)}}, tmp_path)
+            assert typed[ANSWER_SUBMISSION] != identity
+        alias = {"msg_id": owner_row_address(row)} if carrier == "corpus-address" else {"row_sha256": ref["row_sha256"]}
+        metadata["owner_corpus"] = [{**typed, **alias, "ts": delivered,
+                                     "basis": "cited", "cited": "Do not send it."}]
+    if carrier != "held":  # only the selected carrier can prove time after retirement
+        monkeypatch.setattr(card_store, "load_card", lambda *_: None)
+    result = {"origin_message_ref": ref, "origin_message_text": text, "held_owner_messages": held, "metadata": metadata,
+              "owner_mailbox": {"read_complete": True, "rows": []}}
+    sources = owner_sources(tmp_path, result, "seed-table")
+    [opening] = owner_corpus_rows(sources)
+    assert (opening["source"], opening[ANSWER_SUBMISSION], opening["ts"]) == (OWNER_CARD_INPUT, identity, delivered)
+    assert opening.get(ANSWER_ACCEPTED_AT) == (None if carrier in ("undated", "other-press") else accepted)
+    assert not ({"basis", "cited"} & opening.keys()) and not sources["later"]
+    if carrier == "snapshot":
+        shown = _message_rows(tmp_path, "seed-table", text, ref, "opening", held=held,
+                              snapshot=metadata["origin_message_snapshot"])[0]
+        assert (shown[ANSWER_ACCEPTED_AT], shown[ANSWER_SUBMISSION], shown["ts"]) == (accepted, identity, delivered)
+
+
 def test_restart_continues_from_an_addressed_relay_of_an_accepted_answer(tmp_path, monkeypatch):
     from supervisor.continuation_admission import admit_continuation
 
@@ -1538,11 +1879,14 @@ def test_restart_continues_from_an_addressed_relay_of_an_accepted_answer(tmp_pat
     assert [(row["source"], row["content"], row["source_task_id"]) for row in answers] == [
         ("owner_press", "2. Green glass", "lantern-maker"), ("owner_quiz_answer", "  after sundown  ", "lantern-maker")]
     assert "Which lantern?" in successor["text"]
+    assert "detail «Front porch only») and wrote:   after sundown  " in successor["text"]
+    assert successor["text"].count("  after sundown  ") == 1 and "Garden only" not in successor["text"]
     assert admit_continuation(rid, action_nonce=NONCE)["successor_task_id"] == successor["id"]
 
 
 @pytest.mark.parametrize("corpus_only, comment", [(False, "  sail at dusk  "), (True, "")])
 def test_a_start_can_resolve_the_exact_quiz_quote_in_the_drafters_mail(tmp_path, corpus_only, comment):
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
     from ouroboros.owner_continue import owner_sources
     from ouroboros.owner_quiz import record_asked, record_answered
     from ouroboros.owner_relay import owner_quote, owner_row_address, write_relay
@@ -1558,7 +1902,12 @@ def test_a_start_can_resolve_the_exact_quiz_quote_in_the_drafters_mail(tmp_path,
     if corpus_only:
         row.update(direction="in", text=shown, corpus_answer=info)
     else:
+        from ouroboros.project_dialogue import opening_input, opening_words
+
         row.update(direction="system", type="quiz_answer", source="owner_quiz_answer", task_id=asker, quiz=block)
+        saved = opening_input(row, tmp_path)
+        opened = opening_words({"ref": row, "source_input": opening_input(None, tmp_path, retained=saved)})
+        assert opened[ANSWER_ACCEPTED_AT] == block["answered_at"] and opened["ts"] == row["ts"]
     quote = owner_quote(tmp_path, row)
     assert write_relay(tmp_path, drafter, relay_id="sail-mail", teller_task_id="sail-reader", chat_id=1,
                        note="The submitted choice", quotes=[quote])[1]
@@ -1570,6 +1919,7 @@ def test_a_start_can_resolve_the_exact_quiz_quote_in_the_drafters_mail(tmp_path,
     assert not accepted["gaps"]
     [answer] = accepted["start"]["answers"]
     assert (answer["source"], answer["content"], answer["card"]["question"]) == (source, shown, "Which cloth?")
+    assert answer[ANSWER_ACCEPTED_AT] == block["answered_at"] != row["ts"]
     metadata["objective_author"]["task_id"] = "different-drafter"
     assert "start_quiz_answer_unresolved" in owner_sources(tmp_path, task, "sail-work")["gaps"]
 
@@ -1701,3 +2051,73 @@ def test_continue_retypes_an_already_admitted_legacy_successor(tmp_path, monkeyp
     assert not owner_words_contain(focus, "start it") and cited_owner_basis(focus, "start it")[0] is None
     assert cited_owner_basis(focus, "Yes, start it")[0]["source"] == "owner_press"
     assert owner_words_contain(focus, comment) and cited_owner_basis(focus, "fernfall")[0]["content"] == comment
+
+
+def test_a_drafted_start_keeps_the_answers_waiting_period_restriction(tmp_path):
+    """A wake that received a withdrawn approval, drafted separate work from it and was interrupted must Continue
+    with the restriction still on the validated start answer: in the work order it reads and in the corpus it seeds,
+    not only on the original opening and later rows."""
+    from ouroboros.answer_facts import AFTER_ANSWER
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources, work_order_text
+    from ouroboros.owner_quiz import record_asked, record_answered
+    from ouroboros.owner_words import answered_card_reply
+    from ouroboros.question_answers import answer_message_id
+
+    asker, drafter, quiz = "sail-maker", "sail-drafter", "cloth-choice"
+    record_asked(tmp_path, asker, quiz_id=quiz, question="Which cloth?", options=["Blue linen"])
+    block = record_answered(tmp_path, asker, quiz_id=quiz, option_index=0, comment="", request_id="cloth-press")["block"]
+    shown = "1. Blue linen"
+    restriction = {"source": AFTER_ANSWER, "content": "Don't send the draft.", "ts": "2040-01-01T08:05:00Z",
+                   "msg_id": "row:1@2040-01-01T08:05:00Z#abcdefabcdef", "after_quiz": quiz,
+                   "source_task_id": asker, "row_sha256": "c" * 64}
+    carried = {"source": "owner_press", "content": shown, "msg_id": answer_message_id(asker, quiz),
+               "source_task_id": asker, "quiz_id": quiz, "reply_to": answered_card_reply(block, asker),
+               AFTER_ANSWER: [restriction]}
+    metadata = {"objective_author": {"kind": "task", "task_id": drafter}, "origin_message_absent": True,
+                "owner_corpus": [carried]}
+    task = {"objective": "Inspect the sail", "metadata": metadata, "owner_mailbox": {"read_complete": True, "rows": []}}
+    accepted = owner_sources(tmp_path, task, "sail-work")
+    assert not accepted["gaps"], accepted["gaps"]
+    [answer] = accepted["start"]["answers"]
+    assert answer[AFTER_ANSWER][0]["content"] == "Don't send the draft."
+    assert "Don't send the draft." in work_order_text("sail-work", "provider_failure", accepted)
+    assert any(row.get(AFTER_ANSWER) and row[AFTER_ANSWER][0]["content"] == "Don't send the draft."
+               for row in owner_corpus_rows(accepted))
+
+
+@pytest.mark.parametrize("body_suffix", ["", "\nAnother condition"], ids=["exact_legacy", "changed_body"])
+def test_a_drafted_start_reads_a_proved_program_card_through_its_exact_legacy_reply(tmp_path, body_suffix):
+    from copy import deepcopy
+
+    from ouroboros.answer_facts import continued_card_lines
+    from ouroboros.owner_continue import owner_corpus_rows, work_order_text
+    from ouroboros.owner_quiz import ComputerOffer, record_asked, record_answered
+    from ouroboros.owner_source import start_answer
+    from ouroboros.question_answers import answer_message_id
+
+    asker, quiz = "fern-host", "fern-computer"
+    marker = "synthetic-fern-fingerprint"
+    question, label, detail = "Run the fern job on the named computer?", "Run once", "That computer only"
+    record_asked(tmp_path, asker, quiz_id=quiz, question=question, options=[label], option_details=[detail],
+                 _computer_offer=ComputerOffer(marker))
+    record_answered(tmp_path, asker, quiz_id=quiz, option_index=0, comment="", request_id="fern-press")
+    legacy = {"address": f"quiz {quiz} of task {asker}", "author": f"Ouroboros, task {asker}",
+              "text": f"{question}\n1. {label} ({detail})\n(host record: my human pressed option 1){body_suffix}"}
+    carried = {"source": "owner_press", "content": f"1. {label}", "msg_id": answer_message_id(asker, quiz),
+               "source_task_id": asker, "quiz_id": quiz, "reply_to": legacy}
+    frozen = deepcopy(carried)
+
+    answer = start_answer(tmp_path, "fern-work", carried, "fern-drafter")
+    assert carried == frozen
+    if body_suffix:
+        assert answer is None
+        return
+
+    assert answer["reply_to"] == {**legacy, "author": "Host program"}
+    assert "computer_offer" not in answer["card"] and marker not in str(answer)
+    sources = {"start": {"author": {"task_id": "fern-drafter"}, "objective": "Inspect the fern", "answers": [answer]}}
+    assert "the program's text" in work_order_text("fern-work", "provider_failure", sources)
+    [successor] = owner_corpus_rows(sources)
+    assert successor["reply_to"] == answer["reply_to"] and successor["content"] == carried["content"]
+    conflicting = {**answer, "reply_to": {**answer["reply_to"], "text": legacy["text"] + "\nAnother card"}}
+    assert "text from the recorded card" in continued_card_lines(conflicting)[2]

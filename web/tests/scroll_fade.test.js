@@ -253,6 +253,34 @@ test('a named body is a keyboard region exactly while it scrolls, and nothing wi
     assert.doesNotThrow(() => { bindScrollFade(plain.scroller); plain.flush(); });
 });
 
+// A failed Send's alert (composer.js) says what it is by its own role and words: `stop` lends it only the keyboard's
+// way in, exactly while it scrolls, and leaves a stop it already has as it is.
+test('a stop alone is lent exactly while the body scrolls, its own role untouched', () => {
+    const f = fixture();
+    const marks = new Map([['role', 'alert']]);
+    Object.defineProperty(f.scroller, 'tabIndex', { set(value) { marks.set('tabindex', String(value)); } });
+    Object.assign(f.scroller, {
+        setAttribute(name, value) { marks.set(name, String(value)); },
+        removeAttribute(name) { marks.delete(name); },
+        hasAttribute(name) { return marks.has(name); },
+    });
+    const dispose = bindScrollFade(f.scroller, { stop: true });
+    f.flush();
+    assert.deepEqual(Object.fromEntries(marks), { role: 'alert', tabindex: '0' }, 'a stop, no name, while it scrolls');
+    f.scroller.scrollHeight = f.scroller.clientHeight;  // its words fit, or it is cleared and hidden
+    f.observers[0].callback(); f.flush();
+    assert.deepEqual(Object.fromEntries(marks), { role: 'alert' }, 'released once it does not scroll');
+    f.scroller.scrollHeight = 500;
+    f.observers[0].callback(); f.flush();
+    assert.equal(marks.get('tabindex'), '0', 'a stop again once it scrolls');
+    dispose();
+    assert.deepEqual(Object.fromEntries(marks), { role: 'alert' }, 'disposal releases it');
+    marks.set('tabindex', '-1');
+    bindScrollFade(f.scroller, { stop: true });
+    f.flush();
+    assert.equal(marks.get('tabindex'), '-1', 'a stop it already has is left as it is');
+});
+
 test('keyboard focus clears the fade, while pointer focus and focus handed back after a pointer leave the list still', () => {
     const f = fixture();
     readStyle(f.scroller, { '--scroll-fade-edge': '32px' });

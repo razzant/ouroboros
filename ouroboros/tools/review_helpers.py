@@ -64,6 +64,18 @@ def cyber_review_authority() -> bool:
 DENSITY_PROBE_SAMPLE_CHARS = 80_000
 
 
+def review_token_density(model_id: str, window: int, *, binding: Optional[dict] = None,
+                         drive_root: Any = None) -> tuple[float, str]:
+    """Read the governing density from the same tokenizer binding as the sizing window."""
+    from ouroboros.capability_evidence import canonical_evidence_root, resolve_review_token_density
+    from ouroboros.reviewer_window import reviewer_tokenizer
+
+    return resolve_review_token_density(
+        drive_root if drive_root is not None else canonical_evidence_root(), model_id,
+        tokenizer=reviewer_tokenizer(model_id, window, **(binding or {}))[0],
+    )
+
+
 def calibrated_input_token_limit(
     model_id: str,
     *,
@@ -72,6 +84,8 @@ def calibrated_input_token_limit(
     tokenizer_margin: int,
     budget_cap: int = REVIEW_PROMPT_TOKEN_BUDGET,
     drive_root: Any = None,
+    binding: Optional[dict] = None,
+    density: Optional[float] = None,
 ) -> int:
     """Density-calibrated estimated-token INPUT cap inside ``context_window``.
 
@@ -79,19 +93,18 @@ def calibrated_input_token_limit(
     allowed: the prompt-size SSOT (``budget_cap``), the density form
     ``(window − output_reserve) / density``, and the historical absolute-margin form
     ``window − output_reserve − tokenizer_margin``. The review reducer uses the
-    densest fresh EXACT-MODEL witness with its safety factor (it may undercut the
-    cold 1.65 floor), else the floor — never another model's witness; the
-    absolute-margin form remains an independent upper bound."""
+    densest fresh witness of the seat's tokenizer route with its safety factor
+    (it may undercut the cold 1.65 floor), else the floor; the
+    absolute-margin form remains an independent upper bound. A caller reporting
+    density can pass the value it read via ``review_token_density`` for this seat."""
     if context_window <= 0:
         # Unknown provider capacity leaves the caller's existing input budget
         # intact. Zero is absence of evidence, not a zero-token provider limit.
         return int(budget_cap)
-    from ouroboros.capability_evidence import resolve_review_token_density
     from ouroboros.reviewer_window import reviewer_input_limit
 
-    density, _ = resolve_review_token_density(
-        drive_root if drive_root is not None else review_drive_root(None), model_id
-    )
+    if density is None:
+        density, _ = review_token_density(model_id, context_window, binding=binding, drive_root=drive_root)
     usable = reviewer_input_limit(context_window, output_reserve)
     return min(
         budget_cap,
@@ -180,19 +193,18 @@ def emit_review_usage(
     """
     try:
         from ouroboros.event_usage import event_token_counts
-        from ouroboros._usage_response import _normalized_input_token_usage
-        from ouroboros.pricing import infer_api_key_type, infer_model_category, infer_provider_from_model
+        from ouroboros.delegate_custody_usage import disclosed_input_split
+        from ouroboros.pricing import infer_api_key_type, infer_model_category
 
         usage_data = dict(usage or {})
-        split = _normalized_input_token_usage(usage_data.get("input_token_usage"))
+        split = disclosed_input_split(usage_data.get("input_token_usage"))
         session = isinstance(usage_data.get("claudexor"), dict) and usage_data["claudexor"].get("run_id")
         prompt_cache_ttl = str(usage_data.get("prompt_cache_ttl") or "")
         ledger_attempt_ids = [str(value) for value in (usage_data.get("ledger_attempt_ids") or []) if value]
-        # One attempt's own fact states an unknown model as an explicit ``None``: nothing is then inferred from a
-        # name it does not have, and only a stated provider that is itself a key type names the key.
+        # A requested seat/model label is not evidence of the provider that answered it.
+        # Keep the blank attribution of receipts that explicitly have no observed model.
         unknown_model = "resolved_model" in usage_data and usage_data["resolved_model"] is None
-        routed_provider = provider or str(usage_data.get("provider") or "") or (
-            "" if unknown_model else infer_provider_from_model(model))
+        routed_provider = str(provider or usage_data.get("provider") or "").strip() or ("" if unknown_model else "unknown")
         api_key_type = infer_api_key_type(model, routed_provider)
         if unknown_model and api_key_type != routed_provider.strip().lower():
             api_key_type = ""
@@ -219,6 +231,7 @@ def emit_review_usage(
         event = {
             "type": "llm_usage",
             "task_id": getattr(ctx, "task_id", "") or "",
+            "ts": utc_now_iso(),  # when the review's call was accounted: the supervisor dates progress by it
             "root_task_id": root_task_id,
             "parent_task_id": parent_task_id,
             "model": "" if session and split is not None else model,
@@ -267,6 +280,7 @@ def review_wave_budget_gate(
     processing_preferences: str | list = "",
     use_local: bool | list | None = None,
     session_slots: int = 0,
+    fetch_tariffs: bool = False,
 ) -> Optional[dict]:
     """Shared review-wave budget admission (v6.69.0).
 
@@ -286,7 +300,9 @@ def review_wave_budget_gate(
     below every limit (#1487): its summed seat bounds are disclosed, never an
     earlier refusal. A limit reached mid-wave refuses the remaining seats at
     their own reservation and dispatch fences, with custody of what was sent.
-    A wave declined here spent nothing. Fail-open on any error/unknown."""
+    A wave declined here spent nothing. Fail-open on any error/unknown. ``fetch_tariffs``: a binding wave (the commit
+    gate's, a plan ask's), which the reached global limit would refuse on an unknown seat price, reads that seat's
+    tariff once on this thread first (``usage_admission.review_wave_admission``)."""
     try:
         from ouroboros.usage_accounting import current_usage_scope
         from ouroboros.usage_admission import review_wave_admission
@@ -309,6 +325,7 @@ def review_wave_budget_gate(
             processing_preferences=processing_preferences,
             use_local=use_local,
             session_slots=session_slots,
+            fetch_tariffs=fetch_tariffs,
         )
         unpriced = int(admission.get("unpriced_slots") or 0)
         base = {
@@ -634,22 +651,47 @@ def build_goal_section(
     return "\n".join(sections)
 
 
+class GoalForms:
+    """A packet's goal section in its two forms: whole, and with the tests exhibit compact
+    (``preflight_receipts.execution_section``). ``text`` is the form in use; ``shorten`` is the fit ladder's first
+    step (``compact_tests_exhibit``) and is ``None`` when the compact form is not the shorter one. The exhibit
+    frozen in the wave's record stays whole."""
+
+    def __init__(self, whole: str, compact: str) -> None:
+        self.whole = self.text = whole
+        self.shorten = (lambda: setattr(self, "text", compact)) if len(compact) < len(whole) else None
+
+
+def goal_forms(goal: str, scope: str, commit_message: str, owner_words: str, exhibit: Any,
+               diff_pulse: str) -> GoalForms:
+    """``build_goal_section`` with the tests exhibit's full text and with its compact form."""
+    from ouroboros.preflight_receipts import execution_section
+
+    return GoalForms(*(build_goal_section(goal, scope, commit_message, owner_words,
+                                          execution_section(exhibit, compact=compact), diff_pulse)
+                       for compact in (False, True)))
+
+
 def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, frozen: Any = None) -> str:
     """The diff pulse a review brief carries: ``review.diff_pulse`` over the reading root's
-    index, which holds the subject. Only the body has a contribution base to grow from, and
+    index. Only the body has a contribution base to grow from, and
     a managed resolution is reviewed as its declared delta rather than as that growth, so
     neither another root's subject nor a managed one carries a pulse. A ``frozen`` subject
     read in its isolated checkout that is not the gate's own (a ``base..head`` range, an index
     or worktree against its parent) is measured from its own parent, so owners, touched flags
     and removed prose speak of the diff its reviewers read; the gate's subject keeps the
     contribution base for its totals, as the commit gate's pulse does, and reads those three
-    against HEAD (``review.diff_pulse``)."""
+    against HEAD. On a live root those reads are not bound to the frozen subject."""
     if layer != "body" or managed is not None:
         return ""
     from ouroboros.review import diff_pulse
 
     own = frozen is not None and getattr(frozen, "checkout", "") and not frozen.is_system_index
-    return diff_pulse(Path(review_root), staged=True, subject_parent=frozen.parent_sha if own else "")
+    pulse = diff_pulse(Path(review_root), staged=True, subject_parent=frozen.parent_sha if own else "")
+    if pulse and getattr(frozen, "is_system_index", False) and not frozen.checkout:
+        return ("Live checkout size measurement (context only): this section reads the index and HEAD, "
+                "which may differ from the pinned review subject or change during measurement.\n\n" + pulse)
+    return pulse
 
 
 def intent_material() -> list:

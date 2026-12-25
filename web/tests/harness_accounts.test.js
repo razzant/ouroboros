@@ -4,20 +4,26 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
-    STATUS_FACETS,
-    accountLoginConfirmed,
+    LOCATION_REFUSAL_SENTENCE,
+    READ_FAILED,
+    READ_OK,
+    accountLoginOutcome,
     accountRows,
     createClaudexorStatusStore,
     statusUnavailableNote,
 } from '../modules/claudexor_status_store.js';
 import {
-    READ_FACETS,
+    accountMetaLine,
+    accountMetaParts,
     accountRowFacts,
     bareRowStatusText,
     daemonAnswered,
     daemonStatusLine,
     destroyHarnessAccounts,
+    familyAction,
+    familyStatus,
     initHarnessAccounts,
+    needsSignIn,
     normalizeProfileName,
     promptProfileName,
     quotaSummary,
@@ -42,6 +48,7 @@ import {
     attachFallbackDue,
     cancelLoginJob,
     confirmLoginLive,
+    createLoginCardController,
     deviceCodeDisclosure,
     failureText,
     jobDetail,
@@ -56,6 +63,7 @@ import {
     preserveCardFocus,
     submitLoginInput,
 } from '../modules/harness_login_cards.js';
+import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
 import { setup } from './dashboard_dom_fixture.js';
 import { Stub, settle } from './helpers/settings_dom.js';
 
@@ -503,7 +511,8 @@ test('a name normalization would change is shown back, editable, BEFORE any logi
     // Under the engine slug contract (^[a-z0-9][a-z0-9_-]{0,63}$) nothing of
     // "Работа" survives normalization: the dialog re-asks with the contract
     // spelled out instead of offering an illegal all-separator name.
-    assert.ok(rounds[1].body.includes('"Работа" cannot become an account name'));
+    assert.doesNotMatch(rounds[1].body, /Работа/);
+    assert.deepEqual(rounds[1].bodyParams, { raw: 'Работа' });
     assert.equal(rounds[1].initialValue, '');
 
     // Accepting the shown normalized name as-is also works (one extra round).
@@ -720,7 +729,7 @@ test('the live state line renders plain words and NOTHING on a terminal job', ()
     assert.equal(loginStatusLine(disclosed), 'Waiting for you to finish signing in in the browser…');
 });
 
-test('accountLoginConfirmed reads the exact harness+profile row from live status', () => {
+test('accountLoginOutcome reads the exact harness+profile row from live status', () => {
     const payload = { profiles: {
         harnessAccounts: [{ harness_id: 'claude', native_login_detected: true, identity: {} }],
         profiles: [
@@ -732,14 +741,14 @@ test('accountLoginConfirmed reads the exact harness+profile row from live status
     } };
     // A migrated default login is its own named row, confirmed by the daemon's
     // local-store verdict — the same evidence the row badge renders.
-    assert.equal(accountLoginConfirmed(payload, 'codex', 'codex-default'), true);
+    assert.equal(accountLoginOutcome(payload, 'codex', 'codex-default'), 'passed');
     // No empty-id row exists, whatever an old client's carrier says.
-    assert.equal(accountLoginConfirmed(payload, 'codex', ''), false);
-    assert.equal(accountLoginConfirmed(payload, 'claude', ''), false);
+    assert.equal(accountLoginOutcome(payload, 'codex', ''), '');
+    assert.equal(accountLoginOutcome(payload, 'claude', ''), '');
     // A named profile is judged by ITS row, never a sibling.
-    assert.equal(accountLoginConfirmed(payload, 'codex', 'lagoon'), true);
-    assert.equal(accountLoginConfirmed(payload, 'codex', 'other'), false);
-    assert.equal(accountLoginConfirmed({}, 'codex', ''), false);
+    assert.equal(accountLoginOutcome(payload, 'codex', 'lagoon'), 'passed');
+    assert.equal(accountLoginOutcome(payload, 'codex', 'other'), '');
+    assert.equal(accountLoginOutcome({}, 'codex', ''), '');
 });
 
 function fakeResponse(status, body) {
@@ -846,6 +855,151 @@ test('confirmLoginLive re-polls live account status briefly instead of trusting 
         attempts: 3, delayMs: 1, sleepImpl: async () => {}, isStale: () => true,
     });
     assert.equal(stale.stale, true);
+});
+
+// Claudexor #793, synthetic: Google refuses a signed-in Antigravity account where the engine runs, typed on the
+// account's own status (the reason the gateway asks for); an expired login beside it still needs its owner.
+const agyStatus = (id, over = {}) => ({ profile_id: id, harness_id: 'agy', availability: 'available', verification: 'failed',
+    verification_source: 'vendor', verification_reason: 'unsupported_location', detail: LOCATION_REFUSAL_SENTENCE,
+    last_verified_at: null, ...over });
+const agyPayload = (statuses, { absences = [{ subject: { harness: 'agy', credential_route: 'vendor_native', subject_id: 'abroad' },
+    reason: 'refresh_failed', detail: LOCATION_REFUSAL_SENTENCE }] } = {}) => ({
+    daemon: { state: 'running', engine_version: '3.8.0', runtime: {} }, harnesses: [{ id: 'agy' }], quota: [],
+    reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' }, quota_absences: absences,
+    profiles: { profiles: statuses.map((status) => ({ profile: { harness_id: 'agy', profile_id: status.profile_id,
+        display_name: status.profile_id, enabled: true }, status })) },
+});
+
+test('Google\'s refusal where an account runs is said on its row, warns without asking for a sign-in (#793)', () => {
+    const payload = agyPayload([agyStatus('abroad'),
+        agyStatus('expired', { availability: 'unavailable', verification_reason: undefined, detail: 'Session expired.' })]);
+    const [abroad, expired] = accountRows(payload);
+    assert.deepEqual(verificationBadge(abroad), { tone: 'warn', label: 'Signed in · Unavailable in this location' });
+    assert.deepEqual(verificationBadge(abroad, { known: false }),
+        { tone: 'muted', label: 'Signed in · Unavailable in this location — last known' });
+    assert.equal(verificationBadge(expired).tone, 'error', 'an expired login still asks for sign-in');
+    assert.deepEqual([needsSignIn(abroad), needsSignIn(expired)], [false, true]);
+    // Google's words once, whole, on the meta line: the failed limits read quoting them keeps its label alone there,
+    // while the read's own summary keeps its detail.
+    assert.equal(accountMetaLine(abroad, payload), `${LOCATION_REFUSAL_SENTENCE} · Usage refresh failed`);
+    assert.equal(quotaSummary([], 'agy', 'abroad', { absences: payload.quota_absences }).label,
+        `Usage refresh failed · ${LOCATION_REFUSAL_SENTENCE}`);
+    // Counted signed in, it warns: never "need attention", and an expired neighbour still does.
+    assert.deepEqual(familyStatus([abroad]), { tone: 'warn', label: 'Signed in · 1 unavailable in this location' });
+    assert.deepEqual(familyStatus([abroad], { accountsRead: READ_FAILED }),
+        { tone: 'muted', label: 'Signed in · 1 unavailable in this location — last known' });
+    assert.deepEqual(familyStatus([abroad, expired]), { tone: 'error', label: '1 of 2 need attention' });
+    assert.deepEqual(familyStatus([{ ...abroad, enabled: false }]), { tone: 'muted', label: 'Signed in · all disabled' });
+    // Dated when Google was asked: the same warning, its time a check of the refusal, never a verified login.
+    const [dated] = accountRows(agyPayload([agyStatus('abroad', { last_verified_at: new Date(Date.now() - 3_600_000).toISOString() })]));
+    assert.deepEqual(verificationBadge(dated), verificationBadge(abroad));
+    const facts = accountMetaParts(dated, payload).map((part) => part.text);
+    assert.equal(facts[0], LOCATION_REFUSAL_SENTENCE);
+    assert.match(facts.at(-1), /^checked /);
+    assert.doesNotMatch(facts.join(' · '), /verified/i);
+    // No Sign in, Check status or repair for it, live or last known; its switch, More and Remove and the family's Add
+    // stay, the expired row keeps its Sign in, and the refused row takes no sign-in tint.
+    for (const accountsRead of [READ_OK, READ_FAILED]) {
+        const html = harnessFamilyMarkup({ harness: 'agy', label: 'Antigravity', rows: [abroad, expired],
+            status: familyStatus([abroad, expired], { accountsRead }) }, payload, { accountsRead });
+        const rowOf = (id) => html.split('<div class="ui-row harness-account-row').find((chunk) => chunk.includes(`data-profile="${id}"`)) || '';
+        assert.doesNotMatch(rowOf('abroad'), /data-harness-login/, accountsRead);
+        assert.match(rowOf('expired'), /data-harness-login/, accountsRead);
+        for (const control of ['data-harness-toggle', 'data-resources', 'data-harness-remove']) assert.match(rowOf('abroad'), new RegExp(control));
+        assert.match(html, /data-family-add/);
+        assert.doesNotMatch(html.match(/<div class="ui-row harness-account-row[^>]*data-profile="abroad"[^>]*>/)[0], /data-tone/);
+    }
+    // Google's sentence is a statement on lines of its own above the facts: where they wrap, no separator trails it.
+    const meta = harnessFamilyMarkup({ harness: 'agy', label: 'Antigravity', rows: [abroad], status: familyStatus([abroad]) },
+        payload).match(/<div class="harness-account-meta muted">([\s\S]*?)<\/div>/)[1];
+    assert.deepEqual([...meta.matchAll(/<span class="meta-fact"([^>]*)>([^<]*)<\/span>/g)]
+        .map(([, attrs, text]) => [text, attrs.includes('data-statement')]),
+    [[LOCATION_REFUSAL_SENTENCE, true], ['Usage refresh failed', false]]);
+});
+
+test('accountRowFacts drops a matching refresh_failed refusal quote in quota.label while keeping gap, unequal detail, and measurements (#793)', () => {
+    const now = Date.now();
+    const abroad = accountRows(agyPayload([agyStatus('abroad')]))[0];
+    // Exact match on refresh_failed: badge carries the refusal; quota.label drops only the verbatim repeat.
+    const exact = accountRowFacts(abroad, agyPayload([agyStatus('abroad')]), { nowMs: now });
+    assert.equal(exact.badge.label, 'Signed in · Unavailable in this location');
+    assert.equal(exact.quota.label, 'Usage refresh failed');
+    // Other absence reasons and untyped rows (e.g. legacy payload without location_refusal) keep their detail untouched.
+    const rateLimited = accountRowFacts(abroad, agyPayload([agyStatus('abroad')], {
+        absences: [{ subject: { harness: 'agy', subject_id: 'abroad' }, reason: 'rate_limited', detail: LOCATION_REFUSAL_SENTENCE }],
+    }), { nowMs: now });
+    assert.equal(rateLimited.quota.label, `Usage check rate-limited · ${LOCATION_REFUSAL_SENTENCE}`);
+    const untyped = accountRows(agyPayload([agyStatus('abroad', { verification_reason: undefined })]))[0];
+    assert.equal(accountRowFacts(untyped, agyPayload([agyStatus('abroad', { verification_reason: undefined })]),
+        { nowMs: now }).quota.label, `Usage refresh failed · ${LOCATION_REFUSAL_SENTENCE}`);
+    // Unequal refresh_failed detail stays in quota.label.
+    const unequal = accountRowFacts(abroad, agyPayload([agyStatus('abroad')], {
+        absences: [{ subject: { harness: 'agy', subject_id: 'abroad' }, reason: 'refresh_failed', detail: 'Quota probe timed out.' }],
+    }), { nowMs: now });
+    assert.equal(unequal.quota.label, 'Usage refresh failed · Quota probe timed out.');
+    // Independent fresh measurements stay intact beside the deduplicated refresh_failed gap.
+    const measuredPayload = {
+        ...agyPayload([agyStatus('abroad')]),
+        quota: [{
+            subject: { harness: 'agy', subject_id: 'abroad' },
+            freshness: 'fresh',
+            constraints: [{ used_ratio: 0.4, resets_at: new Date(now + 2 * 3_600_000).toISOString() }],
+        }],
+    };
+    const measured = accountRowFacts(abroad, measuredPayload, { nowMs: now });
+    assert.equal(measured.quota.label, '40% used · resets in 2h · Usage refresh failed');
+    assert.equal(measured.quota.exhausted, false);
+});
+
+test('a usage check\'s sign-in rejection asked before Google\'s refusal is no sign-in claim on the row; a later one stands (#793)', () => {
+    // Claudexor #793's race (agy-quota-account-card.test.ts), synthetic: the usage check asked at 10:00:00 is rejected
+    // for the sign-in, the card's own question at 10:00:01 is refused where the engine runs, and that rejection arrives
+    // last. The engine dates the gap by its question and keeps the refusal, the newer answer about the same sign-in.
+    const nowMs = Date.parse('2026-12-01T10:05:00.000Z');
+    const read = (asked, at) => {
+        const payload = agyPayload([agyStatus('abroad', { last_verified_at: asked })], { absences: [{ reason: 'auth_revoked',
+            subject: { harness: 'agy', credential_route: 'vendor_native', subject_id: 'abroad' },
+            detail: 'authentication required. Run agy to log in', observed_at: at }] });
+        const [row] = accountRows(payload);
+        return { quota: accountRowFacts(row, payload, { nowMs }).quota.label, meta: accountMetaLine(row, payload, { nowMs }) };
+    };
+    const earlier = read('2026-12-01T10:00:01.000Z', '2026-12-01T10:00:00.000Z');
+    assert.equal(earlier.quota, 'Usage unavailable');
+    assert.doesNotMatch(earlier.meta, /revoked|authentication required/);
+    // Asked after the refusal, at the same instant, or beside a refusal with no date: said as the engine said it.
+    for (const [asked, at] of [['2026-12-01T10:00:01.000Z', '2026-12-01T10:00:02.000Z'],
+        ['2026-12-01T10:00:01.000Z', '2026-12-01T10:00:01.000Z'], [null, '2026-12-01T10:00:00.000Z']]) {
+        assert.equal(read(asked, at).quota, 'Usage unavailable · sign-in revoked · authentication required. Run agy to log in', `${asked} / ${at}`);
+    }
+});
+
+test('the sign-in re-check names Google\'s refusal of the addressed account as its own outcome (#793)', async () => {
+    const quick = { attempts: 3, delayMs: 1, sleepImpl: async () => {} };
+    const refused = agyPayload([agyStatus('abroad')]);
+    let polls = 0;
+    const check = await confirmLoginLive('agy', 'abroad', { ...quick, readStatus: async () => { polls += 1; return refused; } });
+    assert.deepEqual([check.confirmed, check.outcome, polls], [false, 'refused', 1], 'the refusal answers at once');
+    // Another account's refusal, or an engine that sends no reason, decides nothing: the window runs out unconfirmed.
+    const legacy = agyPayload([agyStatus('abroad', { verification_reason: undefined })]);
+    for (const [address, payload] of [['home', refused], ['abroad', legacy]]) {
+        const unknown = await confirmLoginLive('agy', address, { ...quick, readStatus: async () => payload });
+        assert.deepEqual([unknown.confirmed, unknown.outcome], [false, ''], address);
+    }
+});
+
+test('the re-check reads only a roster begun after the job was seen settled, never a held or older one (#793)', async () => {
+    // A pre-login "passed" held by the store, its read stamped ok and answered 200, is no evidence of this sign-in.
+    const passed = agyPayload([agyStatus('abroad', { verification: 'passed', verification_reason: undefined })]);
+    const asked = [];
+    let fresh = false;
+    const store = { accountsKnown: true, snapshot: passed, refresh: async (options) => { asked.push(options); },
+        newer: (name, stamp) => fresh && name === 'accounts' && stamp === 7 };
+    const quick = { attempts: 2, delayMs: 1, sleepImpl: async () => {}, store, since: 7 };
+    const held = await confirmLoginLive('agy', 'abroad', quick);
+    assert.deepEqual([held.confirmed, held.outcome, held.payload], [false, '', null]);
+    assert.deepEqual(asked, [{ afterCurrent: true }, { afterCurrent: true }], 'each attempt asks for a read after the current one');
+    fresh = true;
+    assert.equal((await confirmLoginLive('agy', 'abroad', quick)).outcome, 'passed');
 });
 
 test('the Advanced fallback is due on a disclosure that never comes, or an engine that predates the modes', () => {
@@ -1381,6 +1535,29 @@ test('the ONE banner names the SECOND gap, instead of dropping it silently', asy
     assert.doesNotMatch(accountsLine.text, /not running/);
     accountsDied.dispose();
 
+    // On the first status answer, a startup CA refusal is not a verdict on the accounts read.
+    const daemon = { state: 'running', extra_ca: { refused: 'file_unreadable' } };
+    for (const [accounts, expected] of [
+        ['not_read', /agent accounts were not read for this view/],
+        ['failed', /agent accounts could not be read \(account probe failed\)/],
+    ]) {
+        const store = storeWithReads({ catalog: 'ok', accounts, quota: 'ok' }, {
+            daemon,
+            ...(accounts === 'failed' ? { facets: { accounts: { error: 'account probe failed' } } } : {}),
+        });
+        try {
+            await store.refresh();
+            assert.equal(store.reads.accounts, accounts);
+            const banner = serviceBannerLine(store);
+            assert.match(banner.text, expected);
+            assert.doesNotMatch(banner.text, /was not asked|never checked/, 'not_read can also be a superseded answer');
+            assert.match(banner.text, /Your agents and subscription limits were read normally/);
+            assert.equal(banner.text.match(/Extra certificate bundle not used at startup/g)?.length, 1);
+            assert.match(Object.fromEntries(banner.facts)['Extra certificates'], /readable|permissions?/i);
+            assert.equal(banner.tone, 'warn');
+        } finally { store.dispose(); }
+    }
+
     // All three read: the ordinary lifecycle sentence, nothing appended.
     const healthy = storeWithReads({ catalog: 'ok', accounts: 'ok', quota: 'ok' });
     await healthy.refresh();
@@ -1729,16 +1906,6 @@ test('Settings explicit Connect recreates a cached controller disposed by recove
 // generation bookkeeping the old panel needed is now structural.
 // ---------------------------------------------------------------------------
 
-test('READ_FACETS mirrors the store facet list, so the parity literal cannot drift', () => {
-    // The store's STATUS_FACETS is the literal the backend parity test greps
-    // (tests/test_gateway_parity.py ↔ ClaudexorStatusReads); READ_FACETS is
-    // this module's restatement, welded here so it inherits that transitively;
-    // the store's STATUS_FACETS is the one runtime reader. This pin welds the
-    // two spellings together.
-    assert.deepEqual(READ_FACETS, ['catalog', 'accounts', 'quota']);
-    assert.deepEqual(READ_FACETS, [...STATUS_FACETS]);
-});
-
 test('a daemon that answered some reads is not called dead by the aggregate', () => {
     // The partial refusal this whole surface exists for: quota times out while
     // the catalog and the account store both land, and the backend still
@@ -1843,6 +2010,59 @@ test('a lower pin under a newer engine is never promised to activate', () => {
     assert.equal(recovering.tone, 'warn');
     assert.match(recovering.text, /Recovery only; product work is not admitted/);
     assert.equal(runtimeActionLabel(read), 'Connect');
+});
+
+test('the server says where the engine stands after going back, in place of the local guesses', () => {
+    // Item 28 (PR D): `daemon.engine_standing` is the server's one sentence (ouroboros/engine_pin_policy.py
+    // standing_lines). It replaces the local "may refuse" guess beside a newer engine and the automatic-start promise
+    // of a stopped one; a payload without it keeps today's words.
+    const said = "Claudexor 4.3.1 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). This version "
+        + 'pins the older 4.3.0; a stopped engine starts again on the kept copy of 4.3.1, a pairing not tested in CI. An '
+        + 'update to a version that pins 4.3.1 or newer returns to the tested one.';
+    const reads = { catalog: 'ok', accounts: 'ok', quota: 'ok' };
+    const serving = { daemon: { state: 'running', engine_version: '4.3.1', engine_standing: said,
+        runtime: { state: 'newer_serving', target_version: '4.3.0' } }, reads };
+    const line = daemonStatusLine(serving, {});
+    // The sentence names both releases itself: beside it the line names only the engine it saw serve, once.
+    assert.equal(line.text, `Engine 4.3.1 keeps serving. ${said}`);
+    assert.equal(line.text.match(/4\.3\.0/g).length, 1, line.text);
+    const gap = daemonStatusLine({ ...serving, reads: { catalog: 'ok', accounts: 'failed', quota: 'ok' } }, {});
+    assert.ok(gap.pinNote === `Last observed engine 4.3.1. ${said}` && gap.text.endsWith(gap.pinNote), gap.text);
+    // Stopped with the kept copy here, the server projects `ready` naming that build: Connect starts it.
+    const stopped = { daemon: { state: 'stale', engine_standing: said,
+        runtime: { state: 'ready', version: '4.3.1', target_version: '4.3.0' } } };
+    const stoppedLine = daemonStatusLine(stopped, {});
+    assert.ok(stoppedLine.text.startsWith('Claudexor 4.3.1 is installed; the agent daemon is not running. ')
+        && stoppedLine.text.includes(said), stoppedLine.text);
+    assert.doesNotMatch(stoppedLine.text, /starts automatically on the next login/);
+    assert.equal(runtimeActionLabel(stopped), 'Connect');
+    const plain = { daemon: { state: 'stale', runtime: { state: 'ready', version: '4.3.0' } } };
+    assert.match(daemonStatusLine(plain, {}).text, /It starts automatically on the next login or delegated run\.$/);
+    assert.equal(runtimeActionLabel({ daemon: { runtime: { state: 'update_available' } } }), 'Update & connect');
+});
+
+test('every stopped line says the server standing in place of its local guess, and keeps its words without one', () => {
+    // A missing descriptor (a partial restore) and a failed lower-pin preparation
+    // still carry the standing; first-install copy and "Connect retries automatically" are said only without it.
+    const said = "Claudexor 4.3.1 served this computer's engine data (recorded 2026-12-08T10:00:00+00:00). This version "
+        + 'pins the older 4.3.0. Once the engine stops, 4.3.0 cannot start with the data 4.3.1 used and no copy of 4.3.1 '
+        + 'is on this computer: nothing runs on this engine until an update to a version that pins 4.3.1 or newer.';
+    const cases = [
+        { daemon: { state: 'stale', runtime: { state: 'error', last_error: 'runtime_download_failed: offline' } },
+            standing: `Claudexor needs repair: runtime_download_failed: offline. ${said}`,
+            plain: 'Claudexor needs repair: runtime_download_failed: offline. Connect retries automatically.' },
+        { daemon: { state: 'not_provisioned', runtime: { state: 'ready', version: '4.3.1' } },
+            standing: `Claudexor 4.3.1 is ready. ${said}`,
+            plain: 'Claudexor 4.3.1 is ready. Connect an account to start Ouroboros’s own agent daemon.' },
+        { daemon: { state: 'not_provisioned', runtime: { state: 'missing', version: '' } }, standing: said,
+            plain: 'No accounts connected yet. Connect installs Claudexor and starts Ouroboros’s own agent daemon '
+                + 'automatically.' },
+    ];
+    const reads = { catalog: 'ok', accounts: 'ok', quota: 'ok' };
+    for (const { daemon, standing, plain } of cases) {
+        assert.equal(daemonStatusLine({ daemon: { ...daemon, engine_standing: said }, reads }, {}).text, standing);
+        assert.equal(daemonStatusLine({ daemon, reads }, {}).text, plain);
+    }
 });
 
 test('the displayed lower-pin banner keeps the warning beside failed facets', async () => {
@@ -2218,20 +2438,59 @@ test('an unknown auth row refreshes status on the real click, never starts login
     }
 });
 
-test('a login seen online is not un-seen by the re-check running out', () => {
-    // Re-bound from the pre-store panel (which pinned its own settleVerdict) to
-    // the shared controller the PR extracted: the bounded re-check can close a
-    // tick before the account row lands, while a reading that arrived meanwhile
-    // (the held status poll, an owner wake) already shows the login. Seeing the
-    // login is MONOTONE evidence — the newest committed snapshot is judged with
-    // the same predicate before "unconfirmed" may be said. Structural, because
-    // settleVerdict is controller-private.
-    const src = readFileSync(new URL('../modules/harness_login_cards.js', import.meta.url), 'utf8');
-    const body = String(src.split('async function settleVerdict(')[1] || '');
-    assert.match(body, /const confirmed = check\.confirmed\s*\n?\s*\|\|\s*accountLoginConfirmed\(store\?\.snapshot/,
-        'a positive confirmation no longer wins on its own');
-    assert.match(body, /active\.verdict = confirmed/,
-        'the monotone predicate does not decide the verdict');
+test('a login seen online is not un-seen by the re-check running out', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const passed = agyPayload([agyStatus('abroad', { verification: 'passed', verification_reason: undefined })]);
+    const unknown = agyPayload([agyStatus('abroad', { verification: 'not_run', verification_reason: undefined })]);
+    for (const outcome of ['late accepted', 'late discarded', 'confirmed then unknown']) {
+        const confirmed = outcome === 'confirmed then unknown';
+        let reads = 0, accounted = 7;
+        const store = { accountsKnown: true, snapshot: passed, ticket: () => accounted,
+            newer: (name, ticket) => name === 'accounts' && accounted > ticket,
+            refresh: () => {
+                reads += 1;
+                if (confirmed) accounted = 8;
+                if (confirmed || reads === 4) {
+                    // The last read gives its answer first; an independent roster publication lands while the
+                    // check returns its answer to the controller. A discarded roster never advances its ticket.
+                    queueMicrotask(() => queueMicrotask(() => {
+                        if (outcome !== 'late discarded') accounted += 1;
+                        if (confirmed) store.snapshot = unknown;
+                    }));
+                }
+                return Promise.resolve();
+            } };
+        const host = { innerHTML: '', querySelector: () => null };
+        const ctl = createLoginCardController({ host, store, fetchImpl: async () => fakeResponse(200, {
+            job_id: 'setup-recheck-abroad', job: { state: 'failed', profileId: 'abroad', outcome: { reason: 'auth_not_ready' } },
+        }) });
+        try {
+            const done = ctl.start('agy', 'abroad');
+            await settle();
+            for (let attempt = 1; !confirmed && attempt < 4; attempt += 1) {
+                assert.match(host.innerHTML, /Confirming the sign-in/);
+                t.mock.timers.tick(2500);
+                await settle();
+            }
+            assert.equal(reads, confirmed ? 1 : 4);
+            await done;
+            assert.match(host.innerHTML, outcome === 'late discarded' ? /Could not confirm the sign-in/ : /Signed in\./, outcome);
+        } finally { ctl.detach(); }
+    }
+});
+
+test('Settings gives its status overlay English, while the login card translates its preparation template', () => {
+    const before = currentPayload();
+    const version = '3.3.14-fixture';
+    const payload = { daemon: { runtime: { state: 'installing', target_version: version } } };
+    const key = 'Installing Claudexor {version}…';
+    try {
+        applyPayload({ language: 'fr', entries: { [key]: { text: 'Installation de Claudexor {version}…' } } });
+        assert.ok(daemonStatusLine(payload).text.startsWith(`Installing Claudexor ${version}…`));
+        assert.match(loginCardHtml({ harness: 'codex', preparingRuntime: true }, 0, { statusPayload: payload }),
+            /data-login-state data-i18n-fmt>Installation de Claudexor 3\.3\.14-fixture…/);
+        assert.ok(!pendingMisses().some((miss) => miss.includes(version)));
+    } finally { applyPayload(before); }
 });
 
 test('the family markup mounts a per-family login host under its header (3=A)', () => {
@@ -2400,6 +2659,68 @@ test('a provider\'s page drops Sign in while its program cannot be installed, an
     assert.deepEqual(logins.map((body) => [body.harness, body.profile_id]), [['agy', 'work']], 'and its press signs that account in');
 });
 
+test('an open row Google comes to refuse where it runs drops Sign in in place and hands its focus to More, sending nothing (#793)', async (t) => {
+    // Put away while the fixture's document still stands: its own teardown, registered next, restores the globals.
+    let store = null;
+    t.after(() => { destroyHarnessAccounts(); store?.dispose(); });
+    const env = setup(t);
+    env.document.createElement = (tag) => new Stub(tag);
+    env.document.querySelector = (selector) => env.document.body.querySelector(selector);
+    const page = new Stub('div');
+    page.innerHTML = `<div id="agents-service-banner"></div>
+        <div class="settings-toolbar"><button type="button" id="btn-harness-refresh">Refresh</button></div>
+        <div id="harness-accounts-error" hidden></div><div id="harness-model-marks-note" hidden></div>
+        <div id="harness-accounts-groups" class="agent-family-list"></div><div id="harness-login-card"></div>`;
+    env.document.body.appendChild(page);
+    page.querySelector('#harness-accounts-groups').offsetParent = page;  // shown: this text-only DOM has no layout
+    const sent = [];
+    const reply = (body) => ({ ok: true, status: 200, json: async () => structuredClone(body) });
+    let current = agyStatus('abroad', { availability: 'unavailable', verification_reason: undefined, detail: 'Session expired.' });
+    globalThis.fetch = async (url, init = {}) => {
+        const path = String(url).split('?')[0];
+        if (init.method && init.method !== 'GET') sent.push(`${init.method} ${path}`);
+        if (path === '/api/claudexor/maintenance/harnesses') {
+            return reply({ harnesses: [{ harness: 'agy', updateAvailable: 'cannot_tell', newest: { status: 'not_read' }, operation: null,
+                selection: { path: '/vendor/agy', version: '1.2.0' },
+                actions: { install: { available: false, reason: 'agy has no installer for this system.', commands: [] } } }] });
+        }
+        throw new Error(`Unexpected request ${init.method || 'GET'} ${url}`);
+    };
+    store = createClaudexorStatusStore({ fetchImpl: async () => reply(agyPayload([current], { absences: [] })), doc: env.document });
+    const reread = async () => { await refreshHarnessStatus(); await settle(); };
+    await initHarnessAccounts({ store, family: 'agy', path: 'accounts/agy' });
+    await reread();
+    const open = page.querySelector('[data-profile="abroad"]');
+    const more = open.querySelector('[data-resources]');
+    const signIn = open.querySelector('[data-harness-login]');
+    assert.equal(signIn?.textContent, 'Sign in', 'an expired login asks for its owner');
+    signIn.focus();
+
+    current = agyStatus('abroad');  // the next poll brings Google's refusal
+    await reread();
+    assert.equal(page.querySelector('[data-profile="abroad"]'), open, 'the keyed repaint keeps the row the owner reads');
+    assert.equal(open.querySelector('[data-harness-login]'), null, 'no sign-in changes Google\'s answer');
+    assert.equal(env.document.activeElement, more, 'the keyboard lands on that row\'s More, in place');
+    assert.match(open.querySelector('.harness-account-main').textContent, /Signed in · Unavailable in this location/);
+    assert.ok(open.querySelector('.harness-account-meta').textContent.includes(LOCATION_REFUSAL_SENTENCE), 'Google\'s words, whole');
+    assert.equal(open.getAttribute('data-tone'), null, 'a warning in words, not the sign-in tint');
+    assert.ok(open.querySelector('[data-harness-toggle]') && open.querySelector('[data-harness-remove]'), 'its switch and Remove stay');
+    assert.equal(page.querySelector('[data-family-add]')?.textContent, 'Add account', 'and the family\'s Add');
+    // Space still held from the dropped button repeats on More: no press of it. A new press is More's own.
+    const key = (repeat) => ({ type: 'keydown', key: ' ', repeat, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+    const held = key(true), fresh = key(false);
+    more.dispatchEvent(held);
+    more.dispatchEvent(fresh);
+    assert.deepEqual([held.defaultPrevented, fresh.defaultPrevented], [true, false]);
+
+    current = agyStatus('abroad', { verification: 'passed', verification_reason: undefined, detail: '' });  // recovered
+    await reread();
+    assert.equal(open.querySelector('[data-harness-login]')?.textContent, 'Sign in again', 'the rare sign-in is back in its place');
+    assert.equal(open.querySelector('.harness-account-meta').textContent.includes(LOCATION_REFUSAL_SENTENCE), false);
+    assert.equal(env.document.activeElement, more, 'and the keyboard stays where it is');
+    assert.deepEqual(sent, [], 'nothing was sent');
+});
+
 test('a provider whose own install is already under way starts no second one, and signs in as before once the program is installed', async (t) => {
     // Put away while the fixture's document still stands: its own teardown, registered next, restores the globals.
     let store = null;
@@ -2490,4 +2811,134 @@ test('a provider whose own install is already under way starts no second one, an
     await settle();
     assert.deepEqual(logins.map((body) => [body.harness, body.profile_id]), [['agy', 'work']],
         'and its press signs that account in');
+});
+
+test('Settings Connect again follows the local install request before its POST answers', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let store;
+    t.after(() => { destroyHarnessAccounts(); store?.dispose(); });
+    const env = setup(t);
+    env.document.createElement = (tag) => new Stub(tag);
+    env.document.querySelector = (selector) => env.document.body.querySelector(selector);
+    const page = new Stub('div');
+    page.innerHTML = '<div id="harness-accounts-groups"></div><div id="harness-login-card"></div>';
+    env.document.body.appendChild(page);
+    const reply = (status, body) => ({ ok: status < 300, status, json: async () => structuredClone(body) });
+    const job = { jobId: 'setup-followed-001', harness: 'codex', action: 'login', profileId: 'home', transport: 'daemon' };
+    const calls = [];
+    let answerInstall;
+    const install = new Promise(resolve => { answerInstall = resolve; });
+    globalThis.fetch = async (url, init = {}) => {
+        const path = String(url).split('?')[0], method = init.method || 'GET';
+        calls.push(`${method} ${path}`);
+        if (path === '/api/claudexor/maintenance/harnesses') return reply(200, { harnesses: [{ harness: 'codex',
+            observedAt: '2026-12-16T04:01:00Z', selection: { path: null }, actions: { install: { available: true } } }] });
+        if (path === '/api/claudexor/maintenance/operations') return install;
+        if (path === '/api/claudexor/login') return reply(409, { error: 'Another sign-in is active', code: 'internal_error',
+            context: { active_login: { job_id: job.jobId, profile_id: 'home', transport: 'daemon', state: 'waiting_for_input' } } });
+        if (path === `/api/claudexor/login/${job.jobId}`) return reply(200, method === 'DELETE'
+            ? { job: { ...job, state: 'cancelled', outcome: { reason: 'cancelled' } } }
+            : { job: { ...job, state: 'waiting_for_input' }, deviceCode: { flow: 'chatgpt',
+                verificationUrl: 'https://auth.openai.com/codex/device', userCode: 'TEST-1234' } });
+        throw new Error(`Unexpected request ${method} ${path}`);
+    };
+    store = createClaudexorStatusStore({ doc: env.document, fetchImpl: async (url) => {
+        calls.push(`GET ${url}`);
+        return reply(200, { daemon: { state: 'running' }, harnesses: [{ id: 'codex' }], quota: [], quota_absences: [],
+            ...(url.includes('view=quota') ? { view: 'quota' } : {}),
+            reads: { catalog: 'ok', accounts: 'ok', quota: 'ok' }, profiles: { profiles: [
+                { profile: { harness_id: 'codex', profile_id: 'work' }, status: { verification: 'failed' } },
+            ] } });
+    } });
+    const card = () => page.querySelector('[data-family-login="codex"]');
+    const control = (marker) => card().querySelector(`[${marker}]`);
+    await initHarnessAccounts({ store, family: 'codex', path: 'accounts/codex' });
+    await refreshHarnessStatus();
+    await settle();
+    await startLogin('codex', 'work');
+    t.mock.timers.tick(0);
+    await settle();
+    assert.ok(control('data-open-signin'), 'the existing job has its own sign-in link');
+    await control('data-login-cancel').fire('click');
+    await settle();
+    const retry = control('data-login-retry');
+    assert.equal(retry?.textContent, 'Connect again');
+
+    const before = calls.length;
+    assert.equal(familyAction('codex', 'install'), true);
+    await settle();
+    const expected = ['GET /api/claudexor/maintenance/harnesses', 'POST /api/claudexor/maintenance/operations'];
+    assert.deepEqual(calls.slice(before), expected, 'only the install press reads and sends; repaint reads nothing');
+    assert.match(control('data-login-refusal-reason')?.textContent || '', /installation .* is unresolved/i);
+    assert.equal(control('data-login-retry'), null);
+    await retry.fire('click');
+    assert.deepEqual(calls.slice(before), expected, 'an old retry cannot start another sign-in');
+
+    answerInstall(reply(400, { error: { code: 'install_refused', message: 'Not started.' } }));
+    await settle();
+    assert.deepEqual(calls.slice(before), expected);
+    assert.equal(control('data-login-refusal-reason'), null);
+    assert.equal(control('data-login-retry')?.textContent, 'Connect again', 'a definite refusal releases the local request');
+});
+
+test('Accounts puts the certificate refusal and kept environment names together in Diagnostics, without paths or values', () => {
+    const status = (extra_ca, other = {}) => daemonStatusLine({ daemon: { state: 'running', engine_version: '3.22.1', extra_ca, ...other } });
+    const detailOf = (line) => Object.fromEntries(line.facts)['Extra certificates'];
+    const noObservation = status(null);
+    assert.equal(detailOf(noObservation), undefined, 'no claim at an attach, after a stop or without a setting');
+    const envNames = ['NODE_EXTRA_CA_CERTS', 'CODEX_CA_CERTIFICATE'];
+    const given = status({ given: envNames });
+    const keptOnly = status({ kept: envNames });
+    const givenAndKept = status({ given: [envNames[1]], kept: [envNames[0]] });
+    assert.equal(given.tone, 'ok');
+    assert.equal(given.text, noObservation.text, 'a successful startup detail stays off the banner');
+    for (const line of [given, keptOnly, givenAndKept]) {
+        for (const name of envNames) assert.ok(detailOf(line).includes(name), name);
+    }
+    assert.equal(new Set([given, keptOnly, givenAndKept].map(detailOf)).size, 3, 'pass-through and inherited variables are distinct');
+
+    const raw = '/tmp/synthetic-ca.pem: arbitrary error';
+    const unknown = detailOf(status({ refused: raw, given: {}, kept: raw }));
+    assert.ok(unknown);
+    assert.ok(!unknown.includes(raw));
+    assert.equal(detailOf(status({ refused: 'toString' })), unknown, 'unknown codes always get the same fixed fallback');
+    const reasons = new Set();
+    for (const [code, clue] of [
+        ['not_a_full_path', /\b(relative|absolute)\b/i], ['file_unreadable', /\b(readable|permissions?)\b/i],
+        ['not_a_certificate_file', /\bPEM\b/], ['unsupported_block', /\bCERTIFICATE\b/], ['byte_order_mark', /\bBOM\b/],
+        ['not_plain_certificate', /\b(missing|malformed)\b/i], ['check_unavailable', /\b(check|verify)\b/i],
+    ]) {
+        const refused = status({ refused: code });
+        const detail = detailOf(refused);
+        assert.equal(refused.tone, 'warn', code);
+        assert.notEqual(refused.text, noObservation.text);
+        for (const label of ['Extra certificate bundle', 'Subscriptions', 'Diagnostics', 'Restart Claudexor']) {
+            assert.ok(refused.text.includes(label), label);
+        }
+        assert.match(detail, clue, code);
+        assert.notEqual(detail, unknown, code);
+        assert.ok(!refused.text.includes(detail) && !detail.includes(code) && !refused.text.includes(code), code);
+        reasons.add(detail);
+    }
+    assert.equal(reasons.size, 7, 'each supported refusal gives its own explanation');
+
+    const refused = 'file_unreadable';
+    const path = '/tmp/kept-private-ca.pem';
+    const mixed = status({ refused, kept: ['SSL_CERT_FILE', `SSL_CERT_FILE=${path}`], given: [] });
+    const mixedDetail = detailOf(mixed);
+    assert.ok(mixedDetail.includes(detailOf(status({ refused }))), 'keeping an override cannot hide the refusal');
+    assert.match(mixedDetail, /\bSSL_CERT_FILE\b/);
+    const untrusted = status({ refused: raw, kept: ['NODE_EXTRA_CA_CERTS', path] });
+    assert.ok(detailOf(untrusted).includes(unknown));
+    assert.match(detailOf(untrusted), /\bNODE_EXTRA_CA_CERTS\b/);
+    for (const line of [mixed, untrusted]) {
+        assert.equal(line.tone, 'warn');
+        assert.doesNotMatch(line.text, /SSL_CERT_FILE|NODE_EXTRA_CA_CERTS/);
+        assert.ok(!detailOf(line).includes(path) && !line.text.includes(path) && !line.text.includes(raw));
+    }
+    const repair = status({ refused }, { runtime: { state: 'error', last_error: 'engine installation failed' } });
+    assert.equal(repair.tone, 'error');
+    assert.ok(repair.text.includes('engine installation failed'));
+    assert.ok(repair.text.includes('Extra certificate bundle'));
+    assert.equal(detailOf(repair), detailOf(status({ refused })));
 });

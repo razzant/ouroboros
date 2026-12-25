@@ -222,9 +222,10 @@ def test_owner_restart_copy_is_explicit_about_stopped_task(tmp_path, monkeypatch
         calls.append("stopped")
         return ["active-task"]
 
-    def notice(text, _suffix):
+    def notice(text, _suffix, meta):
         assert calls == ["checked", "stopped"]
         assert text == "Stopping active task. New settings apply to the next message."
+        assert meta["notice"] == {"code": "restart_work", "parts": [{"template": text, "values": {}}]}
         calls.append("notice")
 
     monkeypatch.setattr(server_restart, "DATA_DIR", tmp_path)
@@ -292,9 +293,16 @@ def test_auto_resume_skips_owner_restart_no_resume_flag(tmp_path, monkeypatch):
     monkeypatch.setattr(workers, "load_state", fail_load_state)
     workers.auto_resume_after_restart()
 
-    assert snapshot.is_file(), "the Restart holds were not published"
     assert not flag.exists()
-    assert not compat_flag.exists()
+    assert compat_flag.read_bytes() == b""  # the old byte's file, emptied in place
+    from ouroboros import delegate_recovery
+
+    door = delegate_recovery.pending_owner_restart(tmp_path)
+    assert door and not snapshot.exists(), "no restore here held the door it translated: it stays (#5136)"
+    delegate_recovery.owner_restart_held(tmp_path, door)  # the next start's restore holds its work by it
+    workers.auto_resume_after_restart()
+    assert snapshot.is_file(), "the Restart holds were not published"
+    assert not delegate_recovery.pending_owner_restart(tmp_path)
 
 
 def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch, owner_restart_generation):  # noqa: F811 - pytest fixture
@@ -305,9 +313,11 @@ def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch
     import server
     import supervisor.message_bus as message_bus
     from ouroboros import config, server_restart
+    from tests._workspace_git import restart_checkout
 
+    restart_checkout(tmp_path, monkeypatch)
     messages = []
-    exits = []
+    exits, shutdowns = [], []
 
     class Bridge:
         def get_updates(self, offset=0, timeout=1):
@@ -342,8 +352,7 @@ def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch
             return True, "OK"
 
         def kill_workers(self, force=True, **kwargs):
-            assert kwargs["terminal_status"] == "cancelled"
-            assert kwargs["result_reason"] == "Owner restart stopped this task before process restart."
+            shutdowns.append(kwargs)
             raise RuntimeError("shutdown failed")
 
     monkeypatch.setattr(server, "DATA_DIR", tmp_path)
@@ -360,6 +369,9 @@ def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch
     assert "New settings apply to the next message." in messages
     assert not any("Stopping active task" in text for text in messages)
     assert not any("cancelled" in text or "deferred" in text for text in messages)
+    [shutdown] = shutdowns
+    assert shutdown["terminal_status"] == "cancelled"
+    assert shutdown["result_reason"] == "Owner restart stopped this task before process restart."
     assert exits == [True]
 
 
@@ -378,6 +390,9 @@ def test_only_an_owner_restart_asks_for_the_runtime_mode_to_be_re_read(tmp_path,
     """
     import server
     import supervisor.message_bus as message_bus
+    from tests._workspace_git import restart_checkout
+
+    restart_checkout(tmp_path, monkeypatch)
 
     class Bridge:
         def get_updates(self, offset=0, timeout=1):
@@ -447,8 +462,10 @@ def _owner_restart_world(tmp_path, monkeypatch, stop):
     monkeypatch.setattr(server_restart, "_safe_restart_serialized", lambda *a, **k: (True, ""))
     monkeypatch.setattr(server_restart, "_stop_owned_work", stop)
     monkeypatch.setattr(server_restart, "_request_restart_exit", lambda owner=False: exits.append(owner))
-    run = lambda: server_restart._perform_owner_restart(SimpleNamespace(safe_restart=None),
-                                                        lambda text, _suffix: notices.append(text))
+    def run():
+        return server_restart._perform_owner_restart(SimpleNamespace(safe_restart=None),
+                                                     lambda text, _suffix, _meta: notices.append(text))
+
     return SimpleNamespace(run=run, exits=exits, notices=notices, queue=queue,
                            flag=tmp_path / "state" / "delegate_recovery_transactions" / "active.json")
 

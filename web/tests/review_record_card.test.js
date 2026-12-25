@@ -351,6 +351,10 @@ test('the wave total counts the priced seats and names the seats it cannot inclu
     assert.equal(total(null, { usd: 0, subscription: 1, unknown: 1 }), 'Wave total: cost unknown · 1 seat on a subscription');
     assert.equal(total(null, { usd: 0, subscription: 3, unknown: 0 }), 'Wave total: 3 seats on a subscription');
     assert.equal(total(0, { usd: 1, subscription: 0, unknown: 0 }), 'Wave total: $0.0000');
+    assert.equal(waveTotalText({ usd: 0.42, partial: true, seats: { usd: 0, subscription: 1, unknown: 1 } }),
+        'Wave total: $0.42 in known charges · 1 seat on a subscription · 1 seat cost unknown');
+    assert.equal(waveTotalText({ usd: 0, partial: true, seats: { usd: 0, subscription: 0, unknown: 1 } }),
+        'Wave total: $0.0000 in known charges · 1 seat cost unknown');
     assert.equal(waveTotalText(undefined), '');
     assert.ok(formatReviewProjection({ panels: [poolPanel(ADVISORY)] }).split('\n')
         .includes('Wave total: $0.12 for the priced seats · 1 seat on a subscription · 1 seat cost unknown'));

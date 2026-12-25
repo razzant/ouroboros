@@ -421,8 +421,8 @@ class World:
     def __init__(self, main_call: Any, monkeypatch: Any, tmp_path: Any, places: Dict[str, Place], *, primary: str,
                  fallbacks: Tuple[str, ...], light: str = "", mode: str = "max", memory: float = 1.0,
                  pinned: bool = True):
-        from ouroboros import context, fallback_cooldown, loop_transport
-        from ouroboros.memory_view import snapshot_json
+        from ouroboros import context, loop_transport
+        from ouroboros.memory_view_job import canonical_view
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
         from tests import _memory_scale_fixture as msf
         from tests._memory_view_context import world
@@ -447,7 +447,6 @@ class World:
             monkeypatch.delenv(MODEL_ACCOUNTS_KEY, raising=False)
         monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
         monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-        monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
         monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: {})
         monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)
         monkeypatch.setattr(context, "_context_fit_route", self.route)
@@ -455,7 +454,7 @@ class World:
         self.tools = self.new_tools()
         self.env, self.memory, _rooms = world(tmp_path / "w")
         self.task = {"type": "task", "text": "Read the parts and report.", "id": "tmain", "chat_id": 1}
-        self.snapshot = lambda extra=0: snapshot_json(msf.snapshot(rows=max(4, int(158 * memory)),
+        self.snapshot = lambda extra=0: canonical_view(msf.snapshot(rows=max(4, int(158 * memory)),
                                                                    pages=max(2, int(113 * memory)) + extra))
         self.provider: Optional[Provider] = None
 
@@ -506,7 +505,7 @@ class World:
         task = task or self.task
         core = context._capture_context_core(self.env, self.memory, task, None, None)
         core = dataclasses.replace(
-            core, memory_view_json=self.snapshot(pages_extra), base_prompt=core.base_prompt + system_extra,
+            core, memory_view=self.snapshot(pages_extra), base_prompt=core.base_prompt + system_extra,
             dynamic_sections=tuple(dataclasses.replace(part, full_text=part.full_text + runtime_extra)
                                    if part.section_id == "scratchpad" else part for part in core.dynamic_sections))
         schemas = initial_tool_schemas(self.tools, context_mode=self.mode)
@@ -634,7 +633,6 @@ def run_life(life: Life, main_call: Any, monkeypatch: Any, tmp_path: Any, *, cha
         if chaptered_map is not None:
             from ouroboros.context_layout import body_map_section
             from ouroboros.memory_floor import view_tokens
-            from ouroboros.memory_view import snapshot_from_json
             from ouroboros.section_floor import predicted_section
 
             full, parts = built.core.body_map, built.core.body_map_parts
@@ -645,7 +643,7 @@ def run_life(life: Life, main_call: Any, monkeypatch: Any, tmp_path: Any, *, cha
             short = section.view_for_receipt(receipt, {})
             assert view_tokens(short) < view_tokens(full), "Map parts must save space even with their reader"
             provider.body_maps = (("full", full.strip()), ("parts", short.strip()))
-            snapshot = snapshot_from_json(built.core.memory_view_json)
+            snapshot = built.core.memory_view
             room = snapshot.room
             provider.numberless_sources = (
                 {entry["id"]: entry["text"] for entry in (*snapshot.story, *room["notes"], *room["under_parts"])
@@ -694,7 +692,7 @@ def _second_work(world: World, first: Any) -> Dict[str, Any]:
     seal_task_transcript(messages)
     world.ctx.llm.chat(messages, world.primary.model, tools=schemas, model_role="main")
     narrowed = [sorted(step for step, _ids in mv._story_key(mf.kept_level(
-        mv.snapshot_from_json(built.core.memory_view_json), built.projection(built.initial_mode).memory_facts)))
+        built.core.memory_view, built.projection(built.initial_mode).memory_facts)))
         for built in (first, plan)]
     return {**world.provider.log[-1], "narrowed": narrowed}
 

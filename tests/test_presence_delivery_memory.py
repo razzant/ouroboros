@@ -18,7 +18,7 @@ def _chronicle_view(row):
 
 
 def _view_line(row):
-    """The line the memory view prints for an open row of lane 1 (``memory_view._row_line``)."""
+    """The line the memory view prints for an open row of lane 1 (``memory_view._spoken``)."""
     from ouroboros import chat_chain
     from ouroboros.dialogue_provenance import render_memory_row
 

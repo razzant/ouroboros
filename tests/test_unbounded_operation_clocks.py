@@ -83,8 +83,8 @@ def _custody_wave(tmp_path, monkeypatch, slot, task_id):
     monkeypatch.setattr(custody, "monotonic_now", lambda _slot_id: clock["now"])
     real_slice, slices = custody.review_pause.drain_slice, []
 
-    def drain_slice(operation, remaining):
-        bounded = real_slice(operation, remaining)
+    def drain_slice(remaining):
+        bounded = real_slice(remaining)
         slices.append((remaining, bounded))
         return min(bounded, 0.05)
 
@@ -235,7 +235,7 @@ def test_first_review_wire_uses_the_reselected_window_after_capacity_wait(tmp_pa
         assert release.wait(10), "the author must return while the worker is held"
         return get_run(gateway, run_id, **kwargs)
 
-    def expire_after_send(_operation, remaining):
+    def expire_after_send(remaining):
         if polling.is_set():
             clock[0] = 1100.0
             return 0.0

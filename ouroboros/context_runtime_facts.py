@@ -42,16 +42,17 @@ def task_schedule_fact(task: Dict[str, Any]) -> Dict[str, Any]:
 
     Lateness is for the mind to judge. A missing legacy date stays unknown;
     the schedule's next firing point cannot supply this occurrence's due time.
+    ``watch``: what a watch had observed when it started this work, as labelled data.
     """
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     occurrence = metadata.get("schedule_occurrence")
     if not isinstance(occurrence, dict):
         return {}
-    fact = {
-        key: occurrence.get(key) for key in ("schedule_id", "due_at", "claimed_at")
-    }
+    fact = {key: occurrence.get(key) for key in ("schedule_id", "due_at", "claimed_at")}
     if "previous" in occurrence:
         fact["previous"] = occurrence["previous"]
+    if isinstance(watch := occurrence.get("watch"), dict):
+        fact["watch"] = {key: value for key, value in watch.items() if key != "seq"}
     return {"schedule_occurrence": fact}
 
 
@@ -106,7 +107,9 @@ def _start_epoch(raw: Any) -> Optional[float]:
     return start if start > 0 and math.isfinite(start) else None
 
 
-def round_clock_fact(ctx: Any, now: Optional[float] = None) -> str:
+def round_clock_fact(ctx: Any, now: Optional[float] = None, *,
+                     carried: Optional[Dict[str, str]] = None,
+                     delta_state: Optional[Dict[str, Any]] = None) -> str:
     """The facts line's time segment, read from the Time clock owners (#1786) per round.
 
     Calendar time since this task's clock origin and execution time (the carried
@@ -123,6 +126,7 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None) -> str:
     import datetime
     import time
     from ouroboros.config import explicit_execution_timeout_sec, resolve_task_execution_timeout_sec
+    from ouroboros.context_budget import delta_segment, with_gloss
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.model_wait import budget_paused_seconds, current_model_wait, execution_elapsed_seconds
     from ouroboros.task_pacing import effective_finalization_reserve_sec
@@ -146,16 +150,42 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None) -> str:
         executed = execution_elapsed_seconds({**meta, "started_at": start, "budget_paused_sec": paused}, now)
         left = None if limit is None else max(0.0, limit - executed)
     if start is None:
-        parts.append("wall elapsed unknown (no recorded start)")
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "clock_start", "wall elapsed unknown (no recorded start)")
+        else:
+            parts.append("wall elapsed unknown (no recorded start)")
     else:
-        parts.append(f"wall {max(0.0, now - start) / 60:.1f} min since start {stamp(start)}")
-    parts.append("execution elapsed unknown" if executed is None
-                 else f"execution {executed / 60:.1f} min (quota waits and pauses excluded)")
+        start_iso = stamp(start)
+        if carried is not None and delta_state is not None and carried.get("clock_start") == start_iso:
+            parts.append(f"wall {max(0.0, now - start) / 60:.1f} min")
+        else:
+            parts.append(f"wall {max(0.0, now - start) / 60:.1f} min since start {start_iso}")
+            if delta_state is not None:
+                delta_state["clock_start"] = start_iso
+    if executed is None:
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "clock_exec_state", "execution elapsed unknown")
+        else:
+            parts.append("execution elapsed unknown")
+    else:
+        if delta_state is not None and carried is not None and carried.get("clock_exec_state"):
+            delta_state["clock_exec_state"] = ""
+        parts.append(with_gloss(carried, delta_state, "clock_exec",
+                                f"execution {executed / 60:.1f} min", " (quota waits and pauses excluded)"))
     if limit is None:
-        parts.append("no execution limit")
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "exec_limit", "no execution limit")
+        else:
+            parts.append("no execution limit")
     elif left is None:
-        parts.append(f"execution limit {limit / 60:.1f} min, remaining unknown")
+        seg = f"execution limit {limit / 60:.1f} min, remaining unknown"
+        if carried is not None and delta_state is not None:
+            delta_segment(parts, carried, delta_state, "exec_limit", seg)
+        else:
+            parts.append(seg)
     else:
+        if delta_state is not None and carried is not None and carried.get("exec_limit"):
+            delta_state["exec_limit"] = ""
         basis = "task execution budget" if limit == explicit_execution_timeout_sec(meta) else "global execution ceiling"
         parts.append(f"{basis} {limit / 60:.1f} min, {left / 60:.1f} min left")
     deadline = parse_deadline_ts(meta.get("deadline_at"))
@@ -174,7 +204,7 @@ def round_clock_fact(ctx: Any, now: Optional[float] = None) -> str:
 def _owner_wait_fact(ctx: Any) -> str:
     """This turn's own wait, from the process-local registry (``TurnExecution.receipt``): when my human's
     message was accepted and how much later this request comes, so far, with the slowest phase; once
-    the first dispatch was observed, when it went out and on which basis. A resumed attempt's wait
+    dispatch evidence arrives, what was observed and on which basis. A resumed attempt's wait
     starts at its own entry, the message's acceptance named beside it. Elapsed only, never a
     dispatch that has not happened; "" for a turn nobody awaits or a process that serves none."""
     from supervisor.active_activity import turn_execution
@@ -185,16 +215,18 @@ def _owner_wait_fact(ctx: Any) -> str:
     receipt = execution.receipt()
     slowest = (f"; slowest phase so far {receipt['slowest_phase']} {receipt['slowest_phase_sec']:.1f} s"
                if receipt.get("slowest_phase") else "")
-    if receipt.get("accepted_at"):
-        origin, wait = f"my human's message accepted at {receipt['accepted_at']}", receipt["owner_wait_sec"]
-    elif receipt.get("resumed"):
-        origin, wait = (f"my resumed turn ({receipt['resumed']}) began at {receipt['entered_at']}, its message accepted "
-                        f"at {receipt.get('origin_accepted_at') or 'an unknown time'}"), receipt["handler_wait_sec"]
-    else:
-        origin, wait = f"my turn began at {receipt['entered_at']} (acceptance stamp unknown)", receipt["handler_wait_sec"]
-    if receipt["dispatch"] == "not_observed":
+    basis = receipt["dispatch"]
+    origin = (f"my human's message accepted at {receipt['accepted_at']}" if receipt.get("accepted_at") else
+              f"my resumed turn ({receipt['resumed']}) began at {receipt['entered_at']}, its message accepted at "
+              f"{receipt.get('origin_accepted_at') or 'an unknown time'}" if receipt.get("resumed") else
+              f"my turn began at {receipt['entered_at']} (acceptance stamp unknown)")
+    if basis == "response_only":
+        return f"{origin}; first response confirmed, send time unknown{slowest}"
+    wait = receipt.get("owner_wait_sec", receipt.get("handler_wait_sec"))
+    if basis == "not_observed":
         return f"{origin}; this request {wait:.1f} s later{slowest}"
-    return f"{origin}; my first request went out {wait:.1f} s later ({receipt['dispatch']}){slowest}"
+    endpoint = "engine dispatch start observed" if basis == "engine_dispatch_observed" else "call started, send unobserved"
+    return f"{origin}; {endpoint} {wait:.1f} s later{slowest}"
 
 
 def _context_clock_note(task: Dict[str, Any]) -> str:
@@ -288,10 +320,10 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
         fact["recorded_max_workers" if key == "max_workers" else key] = (
             snapshot.get(key) if observed == "observed" else None)
     if isinstance(fact["memory_admission"], dict):
-        # Diagnostic macOS VM rates/compressor counts stay with operators in queue_snapshot.json;
-        # the mind receives the admission fields (a copy: the loaded document is the reader cache's).
+        # Diagnostic macOS VM rates/compressor counts and the view job's measured size stay with operators in
+        # queue_snapshot.json; the mind receives the admission fields (a copy: the loaded document is the reader cache's).
         fact["memory_admission"] = {name: value for name, value in fact["memory_admission"].items()
-                                    if name != "vm_measurement"}
+                                    if name not in ("vm_measurement", "view_job_bytes")}
     assignable = snapshot.get("assignable_idle_workers")
     if observed != "observed":
         fact["free_worker_slots"] = None
@@ -308,73 +340,59 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
         fact["free_worker_slots"] = None
         fact["free_worker_slots_basis"] = "unknown"
     fact["note"] = (
-        "Last recorded queue counts at ts; freshness and age date from this context's build "
-        "and do not refresh during the task. Stale or unknown observations do not "
-        "establish current load. Legacy free-slot estimates are not measured capacity. "
-        "pending_count counts rows, not runnable demand: paused or held rows and cold sleepers (no process) say so; "
-        "other rows record no wait cause here. acting_worker_count holds a task and acts; parked_worker_count waits on "
-        "its own process (warm sleep, owner wait or in-slot wait), uncounted by the owner's cap, which counts acting "
-        "tasks only (recorded_max_workers; null: no number, the machine's memory limits; "
-        f"max_active_subagents_per_root likewise, within {MAX_ACTIVE_SUBAGENTS_HARD_CAP} children per root). "
-        "free_worker_slots is assignable idle existing capacity, not headroom; booting and reaping overlap for "
-        "fresh slots. memory_admission is the supervisor's last reading of the machine (dated read_at): available, "
-        "reserve, typical worker size, processes still starting, new processes admitted and why a start waits. "
-        "Scheduling owns admission; these observations reserve no slots."
+        "Snapshot at ts (unrefreshed during run; reserves no slots; stale/unknown proves no load). "
+        "Owner caps (recorded_max_workers, max_active_subagents_per_root within "
+        f"{MAX_ACTIVE_SUBAGENTS_HARD_CAP}; null=memory-bounded) count acting tasks only, not parked waiters "
+        "or cold sleepers; pending_count includes held/sleeping rows; free_worker_slots is idle existing workers; "
+        "memory_admission is supervisor's last machine reading."
     )
     return fact
 
 
-def _project_room_fact(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The room's active folder and ordinary tool target, or None.
+def _project_room_fact(canonical_root: Any, repo_dir: Any, task: Dict[str, Any], ctx: Any) -> Optional[Dict[str, Any]]:
+    """Report the tool context's room lens, or resolve it for a view without one."""
+    pid = str(getattr(ctx, "project_id", "") or task.get("project_id") or "").strip()
+    if not pid or str(task.get("workspace_root") or "").strip():
+        return None
+    from ouroboros.project_admission import admitted_folder
+    from ouroboros.workspace_admission import room_chat_lens_dir, room_lens_applies
 
-    Conversation keeps its own lifecycle; selecting a room changes the physical
-    target without requiring a managed workspace or Git repository. Promotion
-    continues to use its separate workspace admission contract.
-    """
-    try:
-        _room_pid = str(task.get("project_id") or "").strip()
-        if _room_pid and not str(task.get("workspace_root") or "").strip():
-            from ouroboros.config import DATA_DIR as _DATA_DIR
-            from ouroboros.project_admission import admitted_folder
-            from ouroboros.projects_registry import get_project as _get_project
-            from ouroboros.workspace_admission import room_chat_lens_dir as _room_lens, room_lens_applies
+    def resolve(basis=None):
+        return room_chat_lens_dir(canonical_root, pid, basis=basis, system_repo_dir=repo_dir)
 
-            # A lens turn states the folder it was admitted with; folderless work (or none
-            # carried) states the room's current folder, which only promoted tasks use.
-            _basis = task.get("_project_admission") if room_lens_applies(task) else None
-            _room_wd = (admitted_folder(_basis, _room_pid)
-                        or str((_get_project(_DATA_DIR, _room_pid) or {}).get("working_dir") or "").strip())
-            if _room_wd:
-                # Same resolver the agent uses for the tool lens, so the stated rule
-                # and the actual tool surface cannot diverge (the robot incident).
-                _lens_dir, _room_note = _room_lens(_DATA_DIR, _room_pid, basis=_basis)
-                _lens_active = room_lens_applies(task) and bool(_lens_dir)
-                fact = {
-                    "project_id": _room_pid,
-                    "working_dir": _room_wd,
-                    "rule": (
-                        (
-                            "This room's active_workspace is working_dir for file reads, "
-                            "writes and edits, the default shell cwd, VCS and selected "
-                            "delegation. The tools retain their own requirements and "
-                            "explicit task constraints. Ouroboros governance remains at "
-                            "system_repo; select that root explicitly to work on the body. "
-                            "Direct work and promotion are both available."
-                        )
-                        if _lens_active
-                        else (
-                            "This project has a working folder. Tasks promoted from this room "
-                            "run with it as their active workspace by default; pass "
-                            "workspace='none' to promote a folder-less task."
-                        )
-                    ),
-                }
-                if _room_note:
-                    fact["working_dir_warning"] = _room_note
-                return fact
-    except Exception:
-        log.debug("Failed to inject project_room working_dir fact", exc_info=True)
-    return None
+    applies = room_lens_applies(task)
+    basis = task.get("_project_admission") if applies else None
+    if applies and ctx is not None:
+        meta = getattr(ctx, "task_metadata", None) or {}
+        folder, note = meta.get("_project_room_dir", ""), meta.get("_project_room_note", "")
+    else:
+        folder, note = resolve(basis)
+    active, refused = applies and bool(folder), applies and bool(note) and not folder
+    if not (folder or note) and admitted_folder(basis, pid) == "":
+        folder, note = resolve()  # the current room folder is only for new promoted tasks
+    if not (folder or note):
+        return None
+    fact = {"project_id": pid}
+    if folder:
+        fact["working_dir"] = folder
+    if note:
+        fact["working_dir_warning"] = note
+        fact["rule"] = (
+            ("This turn has no default folder. " if refused else "")
+            + "Restore the configured folder or choose a usable one before relying on the room default. "
+            "Use an allowed explicit root or cwd; pass workspace='none' for a folder-less task."
+        )
+    elif folder:
+        fact["rule"] = (
+            "This room's active_workspace is working_dir for file reads, writes and edits, the default shell cwd, "
+            "VCS and selected delegation. The tools retain their own requirements and explicit task constraints. "
+            "Ouroboros governance remains at system_repo; select that root explicitly to work on the body. "
+            "Direct work and promotion are both available."
+            if active else
+            "This project has a working folder. Tasks promoted from this room run with it as their active "
+            "workspace by default; pass workspace='none' to promote a folder-less task."
+        )
+    return fact
 
 
 def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dict[str, Any]:
@@ -430,31 +448,19 @@ def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dic
         if root_limit is not None:
             budget_info["per_task_root_limit_usd"] = float(root_limit)
         budget_info["per_task_tree_cap_rule"] = (
-            "Effective hard cap for THIS task's WHOLE tree (own model calls + all subagents), read "
-            "from the work's money snapshot: the whole billing GROUP's KNOWN spend (confirmed and "
-            "estimated, other roots' spend included) plus this tree's remaining room on that basis; "
-            "the ROOT's own limit, labelled separately, binds this tree's own spend when tighter. "
-            "The per-task setting only defaulted the start cap; a mid-run amendment "
-            "(set_task_cost_cap) may since have changed it. Enforced by the physical-attempt "
-            "ledger: new dispatches are refused once KNOWN spend reaches a binding axis's own "
-            "limit — the root tree's or the whole group's; the room, when shown, is what this "
-            "tree can still add before that refusal. A task with an exact continuation then "
-            "pauses with its work saved; an actor without one (no continuation owner, task id "
-            "or durable root) ends with a typed budget_exhausted result and no paid recap. Open "
-            "reservations and unresolved charges are not counted as spending, and calls in flight "
-            "or charged late can take the tree past the cap. The facts line of each round "
-            "reports the live tree number."
+            "Effective hard cap for THIS task's WHOLE tree (own calls + subagents): measures the "
+            "whole billing GROUP's KNOWN spend (confirmed + estimated; open holds/late charges "
+            "excluded; root limit binds when tighter; amendable via set_task_cost_cap). "
+            "At a binding cap, continuable work pauses with its work saved; other actors end "
+            "budget_exhausted with no paid recap; [CONTEXT_FACTS] reports live spend."
         )
     elif root_cap > 0:
         budget_info["per_task_tree_cap_default_usd"] = root_cap
         budget_info["per_task_tree_cap_rule"] = (
-            f"The per-task setting (OUROBOROS_PER_TASK_COST_USD, ${root_cap:.2f}) is the DEFAULT "
-            "cap for new works, not this task's measured limit: this work's own effective cap could "
-            "not be read right now, so no number is shown for it. The ledger still enforces the "
-            "work's actual cap on every call; at it, a task with an exact continuation then pauses "
-            "with its work saved, an actor without one (no continuation owner, task id or durable "
-            "root) ends with a typed budget_exhausted result and no paid recap. The facts line of "
-            "each round reports the live tree number."
+            f"OUROBOROS_PER_TASK_COST_USD (${root_cap:.2f}) is the DEFAULT cap for new works, not "
+            "this task's measured limit (could not be read right now). The ledger still enforces the "
+            "actual cap (continuable work pauses with its work saved; others end budget_exhausted "
+            "with no paid recap); [CONTEXT_FACTS] reports live spend."
         )
     if ctx is not None:
         budget_info["in_task_cost_ceiling"] = _in_task_cost_ceiling(ctx, budget_info.get("remaining_usd"))
@@ -500,7 +506,8 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
     server's five retirer passes and the custody sweep's engine record keep; never an engine call while a
     turn is prepared) and what the last pass of each released; the last finished storage count when there
     is one (when it was counted, what Ouroboros owns and how many items it could not read, the growth since
-    the count before, flagged when either count had unreadable items); and one ``removers`` line only
+    the count before, flagged when either count had unreadable items, and the task containers' write amplification
+    it measured); and one ``removers`` line only
     while a remover's last outcome is not clean (``storage_removers.not_ok``). None only when free space
     cannot be read, nothing holds, nothing was counted and every remover is clean (never a fake zero). No
     threshold, tier or warning stands in for judgment here: the mind reads the numbers and acts through
@@ -539,6 +546,8 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
             fact["previous_free"] = {"free_bytes": volume["free_bytes"], "observed_at": volume["observed_at"]}
         if count.get("growth_flag"):
             fact["growth_flag"] = count["growth_flag"]  # either count had unreadable items: the growth is qualified
+        if write_amp := storage.write_amplification(count):
+            fact["write_amplification"] = write_amp  # the stock the count measured, not a running total of writes
     if removers:
         fact["removers"] = removers
     return fact or None
@@ -547,7 +556,7 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
 # The body's own facts: bounds here are transport and memory limits, never judgments. Each item is one
 # short line of text (the Runtime section is indented JSON), kept small for small context windows: clocks
 # are UTC HH:MM of observed_at's day (MM-DD HH:MM on another day), and no phrase carries a verdict.
-_SUPERVISOR_TAIL_BYTES = 256_000  # the same bounded tail the health block reads
+_SUPERVISOR_TAIL_BYTES = 256_000  # the supervisor journal's bounded tail the body facts read
 _OWNER_TURNS_SHOWN = 2  # receipts rendered per context; the ring keeps 100 and the journal every one
 _STALL_ENDS = {"direct_turn_stall": "direct_turn_stall_end", "host_duty_stall": "host_duty_stall_end",
                "supervisor_loop_stall": "supervisor_loop_stall_end"}
@@ -574,7 +583,7 @@ def _clock(stamp: Any, today: Any) -> str:
 
 
 def _sec(value: Any) -> str:
-    return f"{float(value):.1f} s" if isinstance(value, (int, float)) else "unknown"
+    return f"{value:.1f} s" if type(value) in (int, float) and 0 <= value < float("inf") else "unknown"
 
 
 def _site(site: Any) -> str:
@@ -590,8 +599,8 @@ def _supervisor_tail(root: pathlib.Path) -> Dict[str, Any]:
     """One pass over the journal's bounded tail: the newest boot and ``supervisor_load`` rows, the newest
     ``direct_turn`` receipts (a pooled worker has no ring), stall onsets whose end is not in the window
     (an onset's ``_end`` row with the same identity closes it; a closed episode's ``top_frames`` is kept
-    by execution for the receipts). The tail is the one the health block reads, memoized on the file's
-    identity (``jsonl_tail.cached_tail_objects``): one read per context build serves both. An
+    by execution for the receipts). The tail is memoized on the file's identity
+    (``jsonl_tail.cached_tail_objects``): the body fact and the load fact share one read per context build. An
     unreadable or absent journal is no fact: empty, never an error. The newest route-health row is not
     read here: its own file keeps it past this tail (``claudexor_exit_facts.latest_route_health``)."""
     from ouroboros.jsonl_tail import cached_tail_objects
@@ -626,18 +635,21 @@ def _owner_turn(row: Dict[str, Any], ended: Dict[str, Any], today: Any) -> str:
     """One receipt in one line: when, the chat, how long my human waited to my first request (the handler's own wait
     when the acceptance stamp was unknown; a resumed attempt's from its own entry), the slowest phase, the dispatch
     basis when it was not a seen send, the turn's transactions per store (r/w) and chronicle opens, the stall episode's
-    top frame when its end row is still in the tail, and a journal row that was not written."""
-    wait, entry = row.get("owner_wait_sec"), _sec(row.get("handler_wait_sec"))
+    top frame when its end row is still in the tail, and any journal write gap."""
+    from ouroboros.update_generation_facts import receipt_owner_wait
+    wait, entry = receipt_owner_wait(row), _sec(row.get("handler_wait_sec"))
     waited = (f"waited {_sec(wait)}" if wait is not None
               else f"resumed ({row['resumed']}) {entry} from its own entry, its message accepted "
                    f"{_clock(row.get('origin_accepted_at'), today) if row.get('origin_accepted_at') else 'at an unknown time'}"
               if row.get("resumed")
               else f"waited {entry} from entry (acceptance stamp unknown)")
+    basis = row.get("dispatch")
+    waited = "response confirmed, send time unknown" if basis == "response_only" else waited
     text = f"{_clock(row.get('ts'), today)} chat {row.get('chat_id')} {waited}"
     if row.get("slowest_phase"):
         text += f", slowest {row['slowest_phase']} {_sec(row.get('slowest_phase_sec'))}"
-    if row.get("dispatch") not in (None, "observed_send"):
-        text += f", {row['dispatch']}"
+    if basis not in (None, "observed_send", "response_only"):
+        text += f", {basis}"
     meter = row.get("meter") if isinstance(row.get("meter"), dict) else {}
     stores: Dict[str, str] = {}
     for key, value in meter.items():
@@ -650,8 +662,8 @@ def _owner_turn(row: Dict[str, Any], ended: Dict[str, Any], today: Any) -> str:
     frames = (ended.get(str(row.get("execution_id") or "")) or {}).get("top_frames")
     if isinstance(frames, list) and frames and isinstance(frames[0], dict) and frames[0].get("frame"):
         text += f"; top {str(frames[0]['frame']).rsplit('/', 1)[-1]}"
-    if row.get("journal") == "not_written":
-        text += "; journal row not written"
+    if row.get("journal") in {"unconfirmed", "not_written"}:
+        text += "; journal write unconfirmed" if row["journal"] == "unconfirmed" else "; journal row not written"
     return text
 
 
@@ -661,10 +673,39 @@ def _stall(kind: str, row: Dict[str, Any], today: Any) -> str:
     return " ".join(part for part in (_STALL_WORDS.get(kind, kind), ident, where, "since", _clock(row.get("ts"), today)) if part)
 
 
+def _event_waits(row: Dict[str, Any], today: Any) -> str:
+    """Observed waits to dequeue in the row's window and backlog at its stamp."""
+    stamp = _clock(row.get("ts"), today)
+    when = f"{stamp} UTC" if stamp else "unknown time"
+    window = _sec(row.get("window_sec"))
+    active = row.get("telemetry_active")
+    in_flight = ""
+    if isinstance(active, dict):
+        tail = active.get("unserved")
+        waiting = tail if type(tail) is int and tail >= 0 else "unknown"
+        in_flight = (f"; telemetry batch: {active.get('kind') or 'unknown'} running for "
+                     f"{_sec(active.get('elapsed_sec'))}, {waiting} more taken and waiting")
+    lanes = row.get("lanes")
+    if not isinstance(lanes, dict) or not lanes:
+        return (f"{when}: max observed queue wait {_sec(row.get('max_event_lag_sec'))} ({window} window, all lanes); "
+                f"per-lane waits and backlog unknown{in_flight}")
+    parts = []
+    # Older rows counted all progress in control. Don't invent a third measurement for them.
+    for name in ("control", "progress", "telemetry"):
+        if name == "progress" and name not in lanes:
+            continue
+        lane = lanes.get(name)
+        lane = lane if isinstance(lane, dict) else {}
+        depth = lane.get("depth")
+        queued = depth if type(depth) is int and depth >= 0 else "unknown"
+        oldest = f", oldest {_sec(lane.get('oldest_age_sec'))}" if queued != 0 else ""
+        parts.append(f"{name} wait {_sec(lane.get('max_lag_sec'))}, queued {queued}{oldest}")
+    return f"{when}: max observed queue waits ({window} window) and backlog at sample: " + "; ".join(parts) + in_flight
+
+
 def _busy_minute(row: Dict[str, Any], today: Any) -> str:
-    """The newest ``supervisor_load`` row in one line: the worst event lag; per store, holds as
-    count/summed seconds by side, the longest hold's site after its store; the queue lock's holds."""
-    text = f"{_clock(row.get('ts'), today)}: lag ≤{_sec(row.get('max_event_lag_sec'))}"
+    """Event waits and backlog, with hold counts and summed seconds by store/side, the longest hold's site and Q holds."""
+    text = _event_waits(row, today)
     locks = row.get("store_locks")
     if isinstance(locks, dict) and locks and "error" not in locks:
         longest, parts = (0.0, "", ""), []
@@ -750,6 +791,20 @@ def _route_health_line(root: pathlib.Path, today: Any) -> str:
         return ""
 
 
+def _engine_pin_line() -> str:
+    """Where this computer's engine stands after this version's pin went back below the release recorded as having
+    served its data (``claudexor_served_runtime.engine_standing`` in ``engine_pin_policy.standing_lines``' words), from
+    this installation's engine files alone: no engine call, no subprocess; "" otherwise or unreadable."""
+    try:
+        from ouroboros.claudexor_served_runtime import engine_standing
+        from ouroboros.engine_pin_policy import standing_lines
+
+        return " ".join(standing_lines(engine_standing()))
+    except Exception:
+        log.debug("engine pin fact unreadable for the body fact", exc_info=True)
+        return ""
+
+
 def _runtime_facts(root: pathlib.Path) -> Tuple[str, str]:
     """CPython and SQLite as this process runs them with each present store's journal as its header
     says (read once per process: a boot or a handoff is the only writer of that choice), and the WAL
@@ -778,10 +833,10 @@ def _runtime_facts(root: pathlib.Path) -> Tuple[str, str]:
 
 
 def _last_update(root: pathlib.Path) -> str:
-    """The retained managed update in one line: outcome and target, the first request's wait before
-    and after, RSS before and after (named peak when a side only knew its high-water mark), the duty
-    overruns the newest side counted; "" without a retained attempt."""
-    from ouroboros.update_generation_facts import projection
+    """The retained managed update in one line: outcome and target, the first model call's waits before
+    and after (from acceptance where measured, and the handler's), RSS before and after (named peak when a
+    side only knew its high-water mark), the duty overruns the newest side counted; "" without a retained attempt."""
+    from ouroboros.update_generation_facts import first_call_words, projection
 
     facts = projection(drive_root=root)
     if not isinstance(facts, dict):
@@ -790,9 +845,8 @@ def _last_update(root: pathlib.Path) -> str:
     text = f"{facts.get('outcome')} {str(facts.get('target_sha') or '')[:12]}"
     if not sides:
         return text
-    dispatch = {name: (sample.get("direct_message_first_dispatch") or {}).get("seconds") for name, sample in sides}
-    text += ": first request from handler entry " + " → ".join(
-        f"{name} {_sec(dispatch[name]) if dispatch[name] is not None else 'none'}" for name, _s in sides)
+    text += ": first model call " + " → ".join(
+        f"{name} {first_call_words(sample.get('direct_message_first_dispatch'))}" for name, sample in sides)
     if any(sample.get("rss_bytes") is not None for _n, sample in sides):
         text += "; rss " + " → ".join(f"{int(sample['rss_bytes']) // 1048576}" if sample.get("rss_bytes") is not None else "?"
                                       for _n, sample in sides) + " MiB"
@@ -808,20 +862,21 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
     """The body's own dated facts beside ``storage``, one line each: the last owner turns from this serving
     process's receipt ring, or in a pooled worker from the journal's tail (wait, slowest phase, dispatch
     basis when unobserved, own transactions; the top frame of a stall episode whose end row is still in
-    the tail), stall onsets whose end was not observed in the journal's bounded tail (never «current»),
-    the last busy minute (counts and summed seconds per store and side, the longest hold's site, never a
-    percentage), the engine-and-pool row (counts and durations; a missing source says it was not observed;
-    no daemon read) and the conversation lane's carriers in that row (count, idle, each one's own last RSS),
-    the engine's per-route failure shares (the newest ``claudexor_route_health`` row, kept
-    in its own file, which the custody sweep replaces only when they change: failed/runs and the top
-    cause per route, most failed first, or a window without runs; no row, no key),
-    the runtime (CPython, SQLite, journal per store, the WAL gate while a store runs a
-    rollback journal), the retained update's before/after, the boot row, and a note that names the
-    journal's reader. ``observed_at`` is the fact's own instant (the clocks' day); it is written only
-    when it differs from ``captured_at``, the Runtime JSON's ``context_captured_at`` beside it (a stale
-    snapshot), so the same instant is not printed twice. Every absent source omits its key, except
-    ``engine_pool`` and ``vendor_programs``, which name unobserved sources. Never
-    raises."""
+    the tail), and stall onsets whose end was not observed in the bounded journal tail (never «current»).
+    The last busy minute gives observed queue waits within its window and the backlog at its sample stamp,
+    then lock hold counts and summed seconds per store and side, the longest hold's site, and queue-lock holds
+    (never a percentage). The engine-and-pool row gives counts and durations and names an unobserved source;
+    no daemon read. Its conversation lane gives the carrier count, idle count and each carrier's own last RSS.
+    The engine's per-route failure shares come from the newest ``claudexor_route_health`` row in its own file,
+    replaced by the custody sweep only on change: failed/runs and the top cause per route, most failed first,
+    or a window without runs; no row, no key. ``_engine_pin_line`` shows where the engine stands below the
+    release that served its data; otherwise no key. The runtime gives CPython, SQLite, journal per store and
+    the WAL gate while a store runs a rollback journal. The retained update gives before/after; the boot row
+    and a note naming the journal reader complete the observations.
+    ``observed_at`` is the fact's own instant (the clocks' day). Print it only when it differs from
+    ``captured_at``, the Runtime JSON's ``context_captured_at`` beside it (a stale snapshot), so the same
+    instant is not printed twice. Every absent source omits its key except ``engine_pool`` and
+    ``vendor_programs``, which name unobserved sources. Never raises."""
     import os
 
     root = pathlib.Path(data_root)
@@ -862,6 +917,9 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
         routes = _route_health_line(root, observed_at)
         if routes:
             fact["route_health"] = routes
+        engine = _engine_pin_line()
+        if engine:
+            fact["engine_pin"] = engine
         fact["runtime"], gate = _runtime_facts(root)
         if gate:
             fact["wal_gate"] = gate
@@ -880,27 +938,22 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
 
 
 def admission_observation(data_root: Any, *, observed_at: str) -> str:
-    """The body as recorded beside an admission not confirmed in time, each source with its own clock: the
-    published queue's running and waiting counts (``_queue_context_fact``; a correspondent's Presence turn
-    is not the owner's work) at the snapshot's stamp and age, and the newest ``supervisor_load`` row's worst
-    event wait in its window (``_supervisor_tail``: a past window's maximum, not the lag now). The bounded
-    readers a context build uses, once per receipt; no HTTP, no history scan, no verdict; an absent source
-    is unknown, never zero. Never raises."""
-    def at(stamp: Any) -> str:
-        clock = _clock(stamp, observed_at)
-        return f"at {clock} UTC" if clock else "at an unreadable time"
-
+    """The body as recorded beside an admission not confirmed in time, each source with its own clock.
+    The published queue gives running and waiting counts at the snapshot's stamp and age
+    (``_queue_context_fact``; a correspondent's Presence turn is not the owner's work). The newest
+    ``supervisor_load`` row gives observed max event waits in its past window and backlog at its sample
+    stamp, not the lag now. Use the same bounded readers as Runtime once per receipt; no HTTP, no history
+    scan, no verdict. An absent source is unknown, never zero. Never raises."""
     root = pathlib.Path(data_root)
     try:
         queue = _queue_context_fact({"budget_drive_root": str(root)})
         running, waiting, age = queue.get("running_count"), queue.get("pending_count"), queue.get("age_sec")
-        when = f"{at(queue.get('ts'))} ({_sec(age)} old)" if age is not None else "at an unreadable time"
+        clock = _clock(queue.get("ts"), observed_at)
+        when = f"at {clock} UTC ({_sec(age)} old)" if clock and age is not None else "at an unreadable time"
         parts = ["Queue: unknown (no readable snapshot)." if running is None else
                  f"Queue as recorded {when}: {running} running, {'unknown' if waiting is None else waiting} waiting."]
         load = _supervisor_tail(root).get("load")
-        parts.append(f"Newest server load row {at(load.get('ts'))}: events waited up to "
-                     f"{_sec(load.get('max_event_lag_sec'))} for the supervisor in its {_sec(load.get('window_sec'))} "
-                     "window." if isinstance(load, dict)
+        parts.append(f"Server load as recorded {_event_waits(load, observed_at)}." if isinstance(load, dict)
                      else "Server load: unknown (no supervisor_load row in the journal's recent tail).")
     except Exception:  # a fact beside a receipt never breaks the receipt
         log.debug("admission observation unavailable", exc_info=True)
@@ -926,7 +979,7 @@ def vitals_line(fact: Optional[Dict[str, Any]]) -> str:
         return ""
     parts = [f"body as of {fact['observed_at']}" if fact.get("observed_at") else "body"]
     for key in ("owner_turns", "owner_turns_note", _STALLS_KEY, "busy_minute", "engine_pool", "vendor_programs", "conversation_carriers",
-                "inline_executors", "route_health", "runtime", "wal_gate", "last_update", "boot"):
+                "inline_executors", "route_health", "engine_pin", "runtime", "wal_gate", "last_update", "boot"):
         value = fact.get(key)
         if isinstance(value, list) and value:
             parts.append(f"{key.replace('_', ' ')} " + " | ".join(str(item) for item in value))

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -274,6 +275,221 @@ def test_settings_route_returns_bounded_conflict_for_busy_store(tmp_path: Path, 
         "ok": False,
         "message": "Telegram settings are busy.",
     }
+
+
+def test_two_writes_of_one_process_never_remove_each_others_file(tmp_path: Path, monkeypatch) -> None:
+    """Two writers of one process (a Save and a toggle on another thread) take turns under the lock and share one
+    temporary name. The first removed that file after letting the second in, so the second rename found nothing and
+    its write was refused: one way to the refused Save of #4385, whose record does not say which it met. The first
+    now removes it before it lets go of the lock."""
+    module = telegram_settings_module
+    commit, release = module._commit, module.release_file_lock
+    paused, resumed, outcome = threading.Event(), threading.Event(), {}
+
+    def second_writer() -> None:
+        try:
+            outcome["second"] = merge_settings(tmp_path, {"TELEGRAM_SILENT_MODE": "on"})
+        except TelegramSettingsError as exc:
+            outcome["second"] = exc
+
+    def held_commit(api, write):  # the second writer waits at its rename until the first one has returned
+        if threading.current_thread().name == "second-writer":
+            paused.set()
+            resumed.wait(5)
+        return commit(api, write)
+
+    def release_then_second(fd) -> None:
+        release(fd)
+        if "thread" not in outcome:  # the first writer lets go of the lock: the second takes it
+            outcome["thread"] = threading.Thread(target=second_writer, name="second-writer")
+            outcome["thread"].start()
+            assert paused.wait(5), "the second writer reached its rename"
+
+    monkeypatch.setattr(module, "_commit", held_commit)
+    monkeypatch.setattr(module, "release_file_lock", release_then_second)
+    merge_settings(tmp_path, {"TELEGRAM_LANGUAGE": "ru"})
+    resumed.set()
+    outcome["thread"].join(5)
+    assert not isinstance(outcome["second"], Exception), repr(outcome["second"])
+    assert load_settings(tmp_path) == {"TELEGRAM_LANGUAGE": "ru", "TELEGRAM_SILENT_MODE": "on"}
+    assert not list(tmp_path.glob(".settings.json.tmp-*"))
+
+
+class _LoggedRouteApi(_RouteApi):
+    def __init__(self, state_dir: Path) -> None:
+        super().__init__(state_dir)
+        self.logs: list = []
+
+    def log(self, level, message, **_fields):
+        self.logs.append((level, message))
+
+
+def _held_open_renames(monkeypatch, refusals: int, winerror: int | None = 32, meanwhile=None) -> list:
+    """Renames onto the settings refused ``refusals`` times as Windows refuses one onto a file another handle holds
+    open (a PermissionError with its ``winerror``; None: a POSIX permission refusal); every other rename passes.
+    ``meanwhile(settings)`` runs at each refusal. Returns the temporary names each attempt renamed from."""
+    real, sources = os.replace, []
+
+    def replace(source, target, *args, **kwargs):
+        if Path(target).name == "settings.json":
+            sources.append(Path(source).name)
+            if len(sources) <= refusals:
+                if meanwhile is not None:
+                    meanwhile(Path(target))
+                error = PermissionError(13, "the rename was refused")
+                if winerror is not None:
+                    error.winerror = winerror
+                raise error
+        return real(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(telegram_settings_module.os, "replace", replace)
+    return sources
+
+
+def _route_save(tmp_path: Path, monkeypatch, payload: dict):
+    plugin = _load_plugin()
+    monkeypatch.setattr(sys.modules[plugin._make_settings_save.__module__], "_HELD_OPEN_RETRY_SEC", (0.0,) * 4)
+    api = _LoggedRouteApi(tmp_path)
+    return asyncio.run(plugin._make_settings_save(api)(_RouteRequest(payload))), api
+
+
+_HELD_OPEN = "phase=replace error=PermissionError errno=13 winerror=32"
+
+
+def test_a_save_writes_again_after_its_rename_met_the_settings_held_open(tmp_path: Path, monkeypatch) -> None:
+    """A reader holding the settings open for a moment (the parked poller's check, a scanner) refuses the rename on
+    Windows, another way to the refused Save of #4385. The Save writes again, each attempt with its own read and
+    decision, and says what each refusal met; it sends nothing to Telegram, and what it saves is the request."""
+    renamed = _held_open_renames(monkeypatch, refusals=2)
+    response, api = _route_save(tmp_path, monkeypatch, {"TELEGRAM_COMMAND_MODE": "strict"})
+    assert response.status_code == 200
+    assert load_settings(tmp_path) == {"TELEGRAM_COMMAND_MODE": "strict"}
+    assert len(renamed) == 3, "three attempts"
+    assert api.logs == [("info", f"Telegram settings save retries after a refusal ({_HELD_OPEN}).")] * 2
+    assert not list(tmp_path.glob(".settings.json.tmp-*")), "no attempt leaves its file behind"
+
+
+def test_settings_held_open_past_every_retry_refuse_the_save_and_say_why(tmp_path: Path, monkeypatch) -> None:
+    merge_settings(tmp_path, {"TELEGRAM_COMMAND_MODE": "full_access"})
+    renamed = _held_open_renames(monkeypatch, refusals=99)
+    response, api = _route_save(tmp_path, monkeypatch, {"TELEGRAM_COMMAND_MODE": "strict"})
+    assert (response.status_code, json.loads(response.body)) == (
+        409, {"ok": False, "message": "Could not persist Telegram settings."})
+    assert load_settings(tmp_path) == {"TELEGRAM_COMMAND_MODE": "full_access"}, "nothing was saved"
+    assert api.logs == [("info", f"Telegram settings save retries after a refusal ({_HELD_OPEN}).")] * 4 + [
+        ("warning", f"Telegram settings were not saved ({_HELD_OPEN}).")]
+    assert len(renamed) == 5 and not list(tmp_path.glob(".settings.json.tmp-*"))
+
+
+def test_a_save_waiting_to_write_again_leaves_a_later_write_standing(tmp_path: Path, monkeypatch) -> None:
+    """While a Save waits to write again, another Save (or a binding) writes the same setting: the waiting Save never
+    puts its older decision over it. It answers its refusal and names the step, and the later write stands."""
+    later = {"TELEGRAM_COMMAND_MODE": "full_access"}
+    renamed = _held_open_renames(monkeypatch, refusals=1,
+                                 meanwhile=lambda settings: settings.write_text(json.dumps(later), encoding="utf-8"))
+    response, api = _route_save(tmp_path, monkeypatch, {"TELEGRAM_COMMAND_MODE": "strict"})
+    assert (response.status_code, json.loads(response.body)["message"]) == (409, "Could not persist Telegram settings.")
+    assert load_settings(tmp_path) == later and len(renamed) == 1
+    assert api.logs == [("info", f"Telegram settings save retries after a refusal ({_HELD_OPEN})."),
+                        ("warning", "Telegram settings were not saved (phase=recheck).")]
+
+
+@pytest.mark.parametrize("meanwhile", ["a_save_of_the_same_value", "a_read"])
+def test_a_save_writes_again_only_over_the_very_settings_it_read(tmp_path: Path, monkeypatch, meanwhile: str) -> None:
+    """#4385: Strict stands. A Save of Full meets the settings held open; once it has let go of the lock, another tab
+    saves Strict and is answered. The settings read as the waiting Save first read them, yet they are that later
+    decision, so it refuses rather than put Full over it. The control: the form's read in that interval writes nothing,
+    and the waiting Save lands."""
+    merge_settings(tmp_path, {"TELEGRAM_COMMAND_MODE": "strict"})
+    renamed = _held_open_renames(monkeypatch, refusals=1)
+    plugin = _load_plugin()
+    settings = sys.modules[plugin._make_settings_save.__module__]
+    monkeypatch.setattr(settings, "_HELD_OPEN_RETRY_SEC", (0.0,) * 4)
+    api = _LoggedRouteApi(tmp_path)
+    save, release, other = plugin._make_settings_save(api), settings.release_file_lock, {}
+    other_request = (_RouteRequest({"TELEGRAM_COMMAND_MODE": "strict"}) if meanwhile == "a_save_of_the_same_value"
+                     else _RouteRequest(None, method="GET"))
+
+    def other_tab() -> None:
+        other["response"] = asyncio.run(save(other_request))
+
+    def release_then_other_tab(fd) -> None:
+        release(fd)
+        if not other:  # the waiting Save's first attempt let go of the lock: the other request runs to its answer
+            other["thread"] = threading.Thread(target=other_tab, name="other-tab")
+            other["thread"].start()
+            other["thread"].join(5)
+
+    monkeypatch.setattr(settings, "release_file_lock", release_then_other_tab)
+    response = asyncio.run(save(_RouteRequest({"TELEGRAM_COMMAND_MODE": "full_access"})))
+    assert other["response"].status_code == 200, "the other tab was answered before the waiting Save wrote again"
+    if meanwhile == "a_read":
+        assert json.loads(other["response"].body) == {"TELEGRAM_COMMAND_MODE": "strict"}
+        assert response.status_code == 200 and len(renamed) == 2
+        assert load_settings(tmp_path) == {"TELEGRAM_COMMAND_MODE": "full_access"}
+        assert api.logs == [("info", f"Telegram settings save retries after a refusal ({_HELD_OPEN}).")]
+    else:
+        assert (response.status_code, json.loads(response.body)["message"]) == (
+            409, "Could not persist Telegram settings.")
+        assert len(renamed) == 2, "the waiting Save's refused rename, then the other tab's"
+        assert load_settings(tmp_path) == {"TELEGRAM_COMMAND_MODE": "strict"}
+        assert api.logs == [("info", f"Telegram settings save retries after a refusal ({_HELD_OPEN})."),
+                            ("warning", "Telegram settings were not saved (phase=recheck).")]
+
+
+@pytest.mark.parametrize("observed", ["no_file_id", "stat_refused"])
+def test_a_save_writes_again_only_over_a_file_it_can_tell(tmp_path: Path, monkeypatch, observed: str) -> None:
+    """A volume that gives no file ID (``st_ino`` 0), or a refused stat of the Save's own look at the settings, cannot
+    tell the file the Save read from a later write of the same values. A Save there lands as anywhere; one whose
+    rename met the settings held open answers its refusal at once, naming that step, and writes nothing again."""
+    merge_settings(tmp_path, {"TELEGRAM_COMMAND_MODE": "full_access"})
+    real_stat = Path.stat
+
+    def stat(path, *args, **kwargs):  # every other stat, the settings' read included, is the volume's own
+        info = real_stat(path, *args, **kwargs)
+        if sys._getframe(1).f_code.co_name != "_file_identity":
+            return info
+        if observed == "stat_refused":
+            raise PermissionError(13, "the volume refused the stat")
+        return SimpleNamespace(st_dev=info.st_dev, st_ino=0, st_mtime_ns=info.st_mtime_ns, st_size=info.st_size)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    saved, api = _route_save(tmp_path, monkeypatch, {"TELEGRAM_COMMAND_MODE": "strict"})
+    assert saved.status_code == 200 and api.logs == [], "a Save that meets no refusal lands there as anywhere"
+    assert load_settings(tmp_path) == {"TELEGRAM_COMMAND_MODE": "strict"}
+    renamed = _held_open_renames(monkeypatch, refusals=1)
+    response, api = _route_save(tmp_path, monkeypatch, {"TELEGRAM_COMMAND_MODE": "full_access"})
+    assert (response.status_code, json.loads(response.body)["message"]) == (409, "Could not persist Telegram settings.")
+    assert len(renamed) == 1, "no second write over a file it cannot tell"
+    assert load_settings(tmp_path) == {"TELEGRAM_COMMAND_MODE": "strict"}
+    assert api.logs == [("warning", f"Telegram settings were not saved ({_HELD_OPEN}).")]
+
+
+@pytest.mark.parametrize("refusal", ["posix_permission", "stale_publication"])
+def test_a_refusal_that_is_no_brief_reader_answers_at_once_and_names_its_step(
+    tmp_path: Path, monkeypatch, refusal: str,
+) -> None:
+    """Only a rename refused as Windows refuses one onto a file held open is tried again: a POSIX permission refusal
+    and a reinstall that retired this publication answer at once, each naming the step that refused."""
+    if refusal == "posix_permission":
+        renamed = _held_open_renames(monkeypatch, refusals=99, winerror=None)
+        message, facts = "Could not persist Telegram settings.", "phase=replace error=PermissionError errno=13"
+    else:
+        from ouroboros import extension_plugin_api
+
+        renamed = []
+
+        def retired(_api, _write):
+            renamed.append("refused")
+            raise extension_plugin_api.StalePublicationError("retired")
+
+        monkeypatch.setattr(extension_plugin_api, "commit_while_published", retired)
+        message = "This Telegram skill was reinstalled meanwhile; nothing was saved."
+        facts = "phase=publication error=StalePublicationError"
+    response, api = _route_save(tmp_path, monkeypatch, {"TELEGRAM_COMMAND_MODE": "strict"})
+    assert (response.status_code, json.loads(response.body)["message"]) == (409, message)
+    assert api.logs == [("warning", f"Telegram settings were not saved ({facts}).")]
+    assert len(renamed) == 1 and load_settings(tmp_path) == {}
 
 
 def test_bridge_status_reports_deferred_validation_as_degraded(tmp_path: Path) -> None:

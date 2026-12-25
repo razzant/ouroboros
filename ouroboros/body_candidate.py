@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
-from ouroboros import subagent_worktrees as _wt
+from ouroboros import subagent_worktrees as _wt, worktree_removal
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -412,7 +412,7 @@ def _owner_is_terminal(ctx: Any, task_id: str) -> bool:
     return _recorded_terminal(task_id, _results_root(ctx))
 
 
-def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
+def live_lineage_processes(results_root: Any, task_id: str, *, custody=None, read_spared_roots=None) -> List[int]:
     """Known processes of this candidate's root AND its children that have not settled.
 
     The installation's indexed ownership set is the bounded address, not a disk walk.
@@ -424,14 +424,9 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
     leader pid is not the launch.
     """
     try:
-        from ouroboros.launch_custody import read_custody, unsettled_selection
-        from ouroboros.platform_layer import pid_provably_gone
-        from ouroboros.process_custody import (
-            _fingerprint_matches, _owned_service_row, _service_group_survives_leader, custody_record_id,
-        )
+        from ouroboros.launch_custody import read_custody, retained_processes
         from ouroboros.task_status import load_effective_task_result
         from ouroboros.task_store import stated_roots
-        from ouroboros import workspace_executor as executor
 
         root = _wt._data_dir(results_root)
         effective = load_effective_task_result(root, task_id, materialize_artifacts=False)
@@ -450,55 +445,38 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
                     root, member, materialize_artifacts=False).get("root_task_id") or "")
             return lineage[member] in owners
 
-        custody = read_custody(root, every_drive=True)
+        custody = read_custody(root, every_drive=True) if custody is None else custody
         # The root each owner ``ours`` will ask about states in its own body, in one read (what its effective read
         # answers); ``ours`` reads whole only an owner that states none or is redirected by a retry.
         named = {str(entry.get("owner_task") or entry.get("task_id") or "") for entry in custody.records
                  if str(entry.get("root_task_id") or "") not in owners}
-        named.update(str(row.get("owner_task") or "") for row in custody.rows if _owned_service_row(row))
+        named.update(str(row.get("owner_task") or "") for row in custody.rows)
         lineage.update(stated_roots(root, named - owners))
-        active: List[int] = [-1] if custody.blind or not custody.readable else []
-        stamped = set()
-        for entry in custody.records:
-            if not ours(str(entry.get("owner_task") or entry.get("task_id") or ""), str(entry.get("root_task_id") or "")):
-                continue
-            pid = int(entry.get("host_pid") or 0)
-            if entry.get("unconfirmed_since"):
-                active.append(pid or -1)
-                stamped.add(entry.get("record_id"))
-                continue
-            ledger = entry.get("ledger_entry")
-            if isinstance(ledger, dict):
-                if not _owned_service_row(ledger) and (_fingerprint_matches(ledger) or _service_group_survives_leader(ledger)):
-                    active.append(pid or -1)
-                continue
-            if entry.get("kind") not in {"foreground", "service"}:
-                continue
-            path = pathlib.Path(str(entry.get("record_path") or ""))
-            record = executor._load_process_record(path)
-            if record is None or not executor._valid_process_record(path, record, check_identity=False):
-                active.append(-1)  # a named record vanished or became unreadable/invalid
-                continue
-            if record.get("executor_type") == "local":
-                if pid <= 0 or not pid_provably_gone(pid):
-                    active.append(pid or -1)  # identity mismatch is not proof of exit
-            elif (record.get("record_type") == "foreground"
-                  and record.get("backend_completed") is True and (pid <= 0 or pid_provably_gone(pid))):
-                continue
-            elif (record.get("record_type") == "service" and (pid <= 0 or pid_provably_gone(pid))
-                  and executor._docker_pid_state(str(record.get("container_name") or ""),
-                                                 str(record.get("backend_pid") or "")) == "exited"):
-                continue
-            else:
-                active.append(pid or -1)  # Docker backend may live despite host_pid=0
-        launches = [row for row in custody.rows if _owned_service_row(row) and ours(str(row.get("owner_task") or ""))
-                    and custody_record_id(row) not in stamped]
-        active += [(int(row.get("pid") or 0) or -1) if state == "live" else -1
-                   for row, state in (unsettled_selection(root, launches, custody) if launches else ())]
-        return active
+        found = retained_processes(root, custody, matches=ours, read_spared_roots=read_spared_roots)
+        return list(dict.fromkeys(pid if pid > 0 and state != "unreadable" else -1 for _, pid, state in found))
     except Exception:
         log.debug("ownership set unavailable for %s", task_id, exc_info=True)
         return [-1]
+
+
+def lineage_hold_probe(root):
+    """A pass may reuse custody and spared roots for holds only; a later negative re-reads both."""
+    from functools import cache
+
+    from ouroboros.launch_custody import read_custody
+    from ouroboros.process_custody import spared_daemon_roots
+
+    custody = None
+    read_spared_roots = cache(spared_daemon_roots)
+
+    def held(task_id):
+        nonlocal custody
+        if custody is None:
+            custody = read_custody(root, every_drive=True)
+            return live_lineage_processes(root, task_id, custody=custody, read_spared_roots=read_spared_roots)
+        return (live_lineage_processes(root, task_id, custody=custody, read_spared_roots=read_spared_roots)
+                or live_lineage_processes(root, task_id))
+    return held
 
 
 def continuation_predecessor(carrier: Any) -> str:
@@ -892,7 +870,9 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
 
     Reuses the test-environment owner: its own HOME, data root, settings, caches
     and temp beside the candidate, so candidate code never resolves the serving
-    ``DATA_DIR`` or repository. ``None`` for every other cwd. When the cwd IS
+    ``DATA_DIR`` or repository; a process on this host is also told where its test runs
+    record (the copy owner's task evidence: the only data-root path this adds; a carried pinned
+    Node names its own). ``None`` for every other cwd. When the cwd IS
     inside the candidate and the isolated environment cannot be prepared, the
     refusal is typed (``CANDIDATE_ENVIRONMENT_UNAVAILABLE``): the process is not
     started with the serving environment instead.
@@ -930,12 +910,20 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
         if source is None:  # a process on this host; an executor's container runs its own runtime, never a host path
             from ouroboros.config import DATA_DIR
             from ouroboros.node_runtime import carry_pinned_node, forward_playwright_node
+            from ouroboros.test_evidence import EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, private_copy_evidence_parent
 
             # The serving installation's pinned Node as one carried executable, never its store: the candidate's
             # lookups find it by its record (``claudexor_node_seed.generation_roots``), a nested safe_test keeps it.
             # An operator's literal driver stays the driver's, unmarked, even when it equals that executable.
             forward_playwright_node(env)
             carry_pinned_node(env, str(DATA_DIR))
+            # Where this work's test runs record: the copy owner's task evidence in the data root that holds the
+            # copy's record, which the commit gate's exhibit reads (``preflight_receipts._host_runs``). Only that
+            # folder is named, and named again as the host's default (while the parent still equals it, one that
+            # cannot be created falls back to retained scratch, unlike an author's explicit choice); an
+            # unregistered copy keeps its checkout-parent default.
+            if evidence := private_copy_evidence_parent(candidate, str(_wt._data_dir())):
+                env[EVIDENCE_ENV] = env[EVIDENCE_DEFAULT_ENV] = str(evidence)
         return env
     except Exception as exc:
         log.warning("candidate process environment unavailable", exc_info=True)
@@ -1092,7 +1080,8 @@ def unreviewed_commits(row: Dict[str, Any], candidate_sha: str) -> List[str]:
 # --------------------------------------------------------------------------- #
 # Retention: unique work outlives age; an incomplete capture keeps the original
 # --------------------------------------------------------------------------- #
-def unique_work(row: Dict[str, Any]) -> Dict[str, Any]:
+def unique_work(row: Dict[str, Any], *, raw: Optional[Dict[str, Any]] = None, run: Any = None,
+                index_control: Any = None) -> Dict[str, Any]:
     """What only this candidate holds: dirty/untracked/ignored files and unadopted commits.
 
     Env/cache/junk paths (the patch-capture static rules) are not part of a capture; they are
@@ -1100,39 +1089,26 @@ def unique_work(row: Dict[str, Any]) -> Dict[str, Any]:
     disposable. A failed read is reported as unique: unknown never means empty.
     """
     from ouroboros.workspace_patch_rules import _patch_exclude_reason
+    from ouroboros.workspace_residual import safe_checkout_work
 
     path = pathlib.Path(str(row.get("path") or ""))
     try:
-        raw = checkout_work(path)
+        raw = raw if raw is not None else safe_checkout_work(path, run=run, index_control=index_control)
         # The static rules name env/cache DIRECTORIES and runtime junk tails; a plain file that
         # merely carries such a directory's name ("env", "venv") is the author's own and unique.
-        files = [*raw["untracked"], *raw["ignored"]]
-        loose = [rel for rel in files
+        loose = [rel for rel in raw["untracked"]
                  if not _patch_exclude_reason(rel) or ("/" not in rel and not (path / rel).is_dir()
                                                        and _patch_exclude_reason(rel).startswith("top-level"))]
         serving = pathlib.Path(str(row["repo_dir"]))
         # Only the serving checkout establishes adoption. Another candidate or a
         # temporary child's branch can retain this tip without ever having adopted it.
-        ahead = _git(serving, "rev-list", "--count", raw["tip"], "--not", "HEAD").stdout.strip()
-        return {"readable": True, "tracked": raw["tracked"], "loose": loose, "tip": raw["tip"],
-                "unadopted_commits": int(ahead or 0), "excluded": sorted(set(files) - set(loose))}
+        git = _git if run is None else lambda cwd, *args: _wt._git(cwd, *args, run=lambda cmd, **kw: run(cmd, timeout=300, **kw))
+        ahead = git(serving, "rev-list", "--count", raw["tip"], "--not", "HEAD").stdout.strip()
+        return {"readable": True, "tracked": raw["tracked"], "loose": loose, "tip": raw["tip"], "ignored": raw["ignored"],
+                "held_gitlinks": raw.get("held_gitlinks", []),
+                "unadopted_commits": int(ahead or 0), "excluded": sorted((set(raw["untracked"]) - set(loose)) | set(raw["ignored"]))}
     except Exception as exc:
-        return {"readable": False, "error": f"{type(exc).__name__}: {exc}"}
-
-
-def checkout_work(path: pathlib.Path) -> Dict[str, Any]:
-    """A checkout's raw state beyond its HEAD, no path judged by its name: changed tracked paths,
-    untracked and ignored files, and its tip. A failed read raises."""
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
-    status = _wt._git_env(path, "status", "--porcelain", "-z", "--untracked-files=all", env=env).stdout
-    ignored = _wt._git_env(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", env=env).stdout
-    tracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0")
-               if chunk and not chunk.startswith(b"??")]
-    untracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0")
-                 if chunk.startswith(b"??")]
-    return {"tracked": tracked, "untracked": untracked,
-            "ignored": [chunk.decode("utf-8", "surrogateescape") for chunk in ignored.split(b"\0") if chunk],
-            "tip": _git(path, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()}
+        return {"readable": False, "error": f"{type(exc).__name__}: {exc}", "held_gitlinks": (raw or {}).get("held_gitlinks", [])}
 
 
 def has_unique_work(work: Dict[str, Any]) -> bool:
@@ -1140,14 +1116,17 @@ def has_unique_work(work: Dict[str, Any]) -> bool:
         work.get("tracked") or work.get("loose") or work.get("unadopted_commits"))
 
 
+def _residual_files(work: Dict[str, Any]) -> set[str]:
+    return set(work.get("excluded") or ()) - set(work.get("ignored") or ())
+
+
 def _work_signature(row: Dict[str, Any], work: Dict[str, Any]) -> str:
     """Content of the paths a removing verdict captured, including its staged index."""
     path = pathlib.Path(str(row["path"]))
     try:
         digest = hashlib.sha256()
-        digest.update(_wt._git_env(path, "ls-files", "-s", "-z",
-                                   env=dict(os.environ, GIT_OPTIONAL_LOCKS="0")).stdout)
-        for rel in sorted(set(work.get("tracked") or []) | set(work.get("loose") or [])):
+        digest.update(worktree_removal.index_entries(path))
+        for rel in sorted(set(work.get("tracked") or []) | set(work.get("loose") or []) | _residual_files(work)):
             target = path / rel
             digest.update(rel.encode("utf-8", "surrogateescape") + b"\0")
             if target.is_symlink():
@@ -1168,81 +1147,65 @@ def _work_signature(row: Dict[str, Any], work: Dict[str, Any]) -> str:
 
 
 def _preserve(row: Dict[str, Any], work: Dict[str, Any]) -> str:
-    """Capture the candidate's whole unique state on a private pin; ``""`` unless COMPLETE.
+    """Prepare the candidate's Git objects for retirement; return the commit id only on complete capture.
 
-    A temporary index refreshes the tracked and staged paths, then adds every unique loose file by
-    its exact name, ignored ones included. The ``excluded`` paths are never staged, nor written as
-    objects: they reach a capture only as the owner's accepted loss (``retention_verdict``'s
-    ``discard_excluded``), and would carry whole caches into Git. The capture counts only when each
-    loose path became a blob entry and the whole staged tree still equals the files on disk;
-    anything Git cannot hold (a nested repository, an unreadable file) leaves it
-    incomplete, and the caller then keeps the original directory.
+    A private index keeps the staged tree, refreshes tracked paths, then adds each selected loose file
+    by its exact name. The ``excluded`` paths are never staged, nor written as
+    objects: ``retention_verdict`` captures the non-ignored ones into the task's container first, and
+    Git-ignored ones would carry whole caches into Git. Each loose path must become a blob entry,
+    and the resulting index must match the files on disk. Only a revalidated verdict may publish the pin.
     """
+    from ouroboros.work_domain_commands import checkpoint
+    from ouroboros.workspace_residual import _private_scratch
+
     path = pathlib.Path(str(row["path"]))
-    index = path.with_name(path.name + f".preserve_index_{os.getpid()}")
-    env = _wt._git_env_index(index)
-    env.update({"GIT_AUTHOR_NAME": "Ouroboros", "GIT_AUTHOR_EMAIL": "ouroboros@localhost",
-                "GIT_COMMITTER_NAME": "Ouroboros", "GIT_COMMITTER_EMAIL": "ouroboros@localhost"})
+    checkpoint()
     try:
-        # Start from the candidate's REAL index, not HEAD: a version staged but not yet on
-        # disk (or staged while the file was edited again) is unique work too.
-        real_index = _wt._git_env(path, "ls-files", "-s", "-z", env=dict(os.environ, GIT_OPTIONAL_LOCKS="0")).stdout
-        _wt._git_env(path, "read-tree", "--empty", env=env)
-        if real_index.strip(b"\0"):
-            _wt._git_env(path, "update-index", "-z", "--index-info", env=env, input_bytes=real_index)
-        staged_tree = _wt._git_env(path, "write-tree", env=env).stdout.decode().strip()
-        _wt._git_env(path, "add", "-u", "--", ".", env=env)  # modified, deleted and staged paths; no untracked one
-        loose = [str(rel) for rel in work.get("loose") or []]
-        if loose:  # each by its exact name: a pattern ("*") would sweep in the excluded paths too
-            spec = b"\0".join(rel.encode("utf-8", "surrogateescape") for rel in loose) + b"\0"
-            _wt._git_env(path, "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
-                         env={**env, "GIT_LITERAL_PATHSPECS": "1"}, input_bytes=spec)
-            staged = _wt._git_env(path, "ls-files", "-s", "-z", env=env).stdout
-            blobs = {chunk.partition(b"\t")[2].decode("utf-8", "surrogateescape")
-                     for chunk in staged.split(b"\0") if chunk and not chunk.startswith(b"160000")}
-            if not set(loose) <= blobs:
+        with _private_scratch(path, "obo-candidate-index-") as private:
+            env = _wt._git_env_index(private / "index")
+            env.update({"GIT_AUTHOR_NAME": "Ouroboros", "GIT_AUTHOR_EMAIL": "ouroboros@localhost",
+                        "GIT_COMMITTER_NAME": "Ouroboros", "GIT_COMMITTER_EMAIL": "ouroboros@localhost"})
+            # Start with the real index: what was staged before another edit is unique work too.
+            real_index = worktree_removal.index_entries(path)
+            _wt._git_env(path, "read-tree", "--empty", env=env)
+            if real_index.strip(b"\0"):
+                _wt._git_env(path, "update-index", "-z", "--index-info", env=env, input_bytes=real_index)
+            staged_tree = _wt._git_env(path, "write-tree", env=env).stdout.decode().strip()
+            _wt._git_env(path, "add", "-u", "--", ".", env=env)
+            loose = [str(rel) for rel in work.get("loose") or []]
+            if loose:  # a pattern ("*") would sweep in the excluded paths too
+                spec = b"\0".join(rel.encode("utf-8", "surrogateescape") for rel in loose) + b"\0"
+                _wt._git_env(path, "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
+                             env={**env, "GIT_LITERAL_PATHSPECS": "1"}, input_bytes=spec)
+                staged = _wt._git_env(path, "ls-files", "-s", "-z", env=env).stdout
+                blobs = {chunk.partition(b"\t")[2].decode("utf-8", "surrogateescape")
+                         for chunk in staged.split(b"\0") if chunk and not chunk.startswith(b"160000")}
+                if not set(loose) <= blobs:
+                    return ""
+            if _wt._git_env(path, "diff-files", "--quiet", env=env, check=False).returncode != 0:
                 return ""
-        if _wt._git_env(path, "diff-files", "--quiet", env=env, check=False).returncode != 0:
-            return ""
-        tree = _wt._git_env(path, "write-tree", env=env).stdout.decode().strip()
-        parent = "HEAD"
-        head_tree = _git(path, "rev-parse", "HEAD^{tree}").stdout.strip()
-        if staged_tree not in (tree, head_tree):
-            # The staged version differs from both the files and HEAD: keep it as its own commit.
-            parent = _wt._git_env(path, "commit-tree", staged_tree, "-p", "HEAD", "-m",
-                                  f"ouroboros: retained body candidate {row.get('candidate_id')} (staged index)",
-                                  env=env).stdout.decode().strip()
-        sha = _wt._git_env(path, "commit-tree", tree, "-p", parent, "-m",
-                           f"ouroboros: retained body candidate {row.get('candidate_id')}",
-                           env=env).stdout.decode().strip()
-        pin = f"{PIN_PREFIX}{row.get('candidate_id')}"
-        _git(path, "update-ref", pin, sha)
-        return pin
+            tree = _wt._git_env(path, "write-tree", env=env).stdout.decode().strip()
+            parent = work["tip"]
+            head_tree = _git(path, "rev-parse", f"{parent}^{{tree}}").stdout.strip()
+            message = f"ouroboros: retained body candidate {row.get('candidate_id')}"
+            if staged_tree not in (tree, head_tree):
+                parent = _wt._git_env(path, "commit-tree", staged_tree, "-p", parent, "-m", message + " (staged index)",
+                                      env=env).stdout.decode().strip()
+            return _wt._git_env(path, "commit-tree", tree, "-p", parent, "-m", message, env=env).stdout.decode().strip()
     except Exception:
+        checkpoint()
         log.warning("candidate %s could not be captured; the checkout is retained", row.get("candidate_id"),
                     exc_info=True)
         return ""
-    finally:
-        try:
-            index.unlink()
-        except OSError:
-            pass
 
 
 def retention_verdict(row: Dict[str, Any], *, expired: bool, data_dir: Optional[Any] = None,
-                      discard_excluded: bool = False, owed: Optional[Any] = None) -> Dict[str, Any]:
-    """Whether the worktree GC may delete this candidate's checkout, and with what kept.
+                      owed: Optional[Any] = None) -> Dict[str, Any]:
+    """Whether the worktree GC may delete this candidate's checkout, and with what kept."""
+    from ouroboros.work_domain_commands import checkpoint
 
-    ``{"remove": bool, "keep_branch": bool, "reason": str, "pin": str}``. Age alone
-    never removes unique work: it is first captured COMPLETELY on a private pin,
-    and an incomplete capture retains the original directory. ``discard_excluded`` is the
-    owner's explicit discard alone (``copy_capture_proof.discard_unsaved_copy``): the paths
-    the capture leaves out are the accepted loss, everything else is still captured first.
-    ``owed`` (a pass over many rows): called only when this row reaches the kept-output gate, for the pass's one read of
-    those debts; ``verdict_holds`` reads them fresh at the effect.
-    """
     path = pathlib.Path(str(row.get("path") or ""))
-    if not path.is_dir():
+    if not row.get("retiring") and not path.is_dir():
         # Nothing on disk to lose; the branch keeps any commits it carries.
         return {"remove": True, "keep_branch": True, "reason": "checkout_missing", "pin": ""}
     if not expired:
@@ -1256,25 +1219,37 @@ def retention_verdict(row: Dict[str, Any], *, expired: bool, data_dir: Optional[
         return {"remove": False, "keep_branch": True, "reason": "kept_service_capture_owed", "pin": ""}
     if _retained_scratch(row, classify=True, data_dir=data_dir):
         return {"remove": False, "keep_branch": True, "reason": "retained_process_environment", "pin": ""}
+    if row.get("retiring"):
+        proof = row.get("retirement")
+        if not isinstance(proof, dict) or not proof.get("subject"):
+            return {"remove": False, "keep_branch": True, "reason": "capture_incomplete", "pin": ""}
+        return {"remove": True, "keep_branch": proof.get("keep_branch") is not False, "reason": "retry_retirement",
+                "pin": proof.get("pin", ""), "owner": _owner_stamp(row)}
     work = unique_work(row)
-    if work.get("excluded") and not discard_excluded:
-        # No evidence these are temporary or saved, and a pin would copy whole caches into Git.
+    if gitlinks := work.get("held_gitlinks"):
+        return {"remove": False, "keep_branch": True, "reason": "populated_gitlink", "cause_path": gitlinks[0], "pin": ""}
+    from ouroboros.workspace_residual import is_nested_repository_entry
+
+    ignored = list(work.get("ignored") or ())
+    if any(is_nested_repository_entry(path, rel) for rel in ignored):
         return {"remove": False, "keep_branch": True, "reason": "unproven_excluded_inputs", "pin": ""}
+    evidence = {"work": work, "owner": _owner_stamp(row)}
+    if ignored and not _residual_files(work):
+        evidence["ignored"] = ignored
     if not has_unique_work(work):
-        return {"remove": True, "keep_branch": False, "reason": "no_unique_work", "pin": "", "work": work,
-                "owner": _owner_stamp(row)}
+        if _residual_files(work):
+            evidence["signature"] = _work_signature(row, work)
+        return {"remove": True, "keep_branch": False, "reason": "no_unique_work", "pin": "", **evidence}
     before = _work_signature(row, work) if work.get("readable") else ""
-    pin = _preserve(row, work) if before else ""
-    after = _work_signature(row, work) if pin else ""
-    if not pin or before != after:
+    commit = _preserve(row, work) if before else ""
+    after = _work_signature(row, work) if commit else ""
+    if not commit or before != after:
+        checkpoint()  # a final Git result can race Stop without saying the capture failed
         _event(data_dir, "body_candidate_retained", candidate_id=row.get("candidate_id"), path=str(path),
                reason="capture_incomplete", detail=str(work.get("error") or ""))
         return {"remove": False, "keep_branch": True, "reason": "capture_incomplete", "pin": ""}
-    _event(data_dir, "body_candidate_preserved", candidate_id=row.get("candidate_id"), pin=pin,
-           branch=row.get("branch"), tip=work.get("tip"))
-    return {"remove": True, "keep_branch": True, "reason": "preserved_on_pin", "pin": pin, "work": work,
-            "signature": after,
-            "owner": _owner_stamp(row)}
+    return {"remove": True, "keep_branch": True, "reason": "preserved_on_pin", "signature": after,
+            "pin": f"{PIN_PREFIX}{row.get('candidate_id')}", "commit": commit, **evidence}
 
 
 def _capture_owed(row: Dict[str, Any], data_dir: Optional[Any], owed: Any = None) -> bool:
@@ -1293,9 +1268,11 @@ def _owner_stamp(row: Dict[str, Any]) -> Dict[str, Any]:
 def verdict_holds(row: Dict[str, Any], verdict: Dict[str, Any], *, data_dir: Optional[Any] = None) -> bool:
     """Recheck a removing verdict under the registry lock before deleting its checkout.
 
-    Owner lifecycle/process custody and the captured bytes must still agree, not
-    merely the row's name and a set of paths. A later GC pass can judge changes.
+    Owner lifecycle/process custody and the captured bytes must still agree. Only here may the
+    prepared commit advance the stable pin. A later GC pass can judge changes.
     """
+    from ouroboros.work_domain_commands import checkpoint
+
     if not verdict.get("remove"):
         return True
     if _retained_scratch(row):
@@ -1307,14 +1284,58 @@ def verdict_holds(row: Dict[str, Any], verdict: Dict[str, Any], *, data_dir: Opt
     if not _recorded_terminal(str(row.get("task_id") or ""), data_dir) or live_lineage_processes(
             data_dir, str(row.get("task_id") or "")) or _capture_owed(row, data_dir):
         return False
+    path, pin = pathlib.Path(row["path"]), verdict["pin"]
+    try:
+        if row.get("retiring"):
+            if verdict.get("reason") != "retry_retirement" or not worktree_removal.candidate_retry_holds(
+                    row, path, PIN_PREFIX + row["candidate_id"]):
+                return False
+            if not path.is_dir():
+                verdict["keep_branch"] = True
+            return True  # do not replace either the pin or the residual container with remnants
+        return _publish_retirement(row, path, pin, verdict, data_dir)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        checkpoint()
+        log.warning("Candidate retirement proof not confirmed for %s; the checkout is retained", path, exc_info=True)
+        return False
+
+
+def _publish_retirement(row, path, pin, verdict, data_dir) -> bool:
+    from ouroboros.work_domain_commands import checkpoint
+    from ouroboros.workspace_residual import capture_body_candidate_residual, record_body_candidate_ignored
+
+    subject = worktree_removal.candidate_subject(row, path)
     seen = verdict.get("work") or {}
     now = unique_work(row)
-    if not (bool(now.get("readable")) and all(now.get(key) == seen.get(key)
-                                                for key in ("tip", "tracked", "loose", "excluded"))):
+    if not (bool(now.get("readable")) and not now.get("held_gitlinks") and all(now.get(key) == seen.get(key)
+                                                for key in ("tip", "tracked", "loose", "excluded", "ignored"))):
         return False
-    if verdict.get("reason") == "preserved_on_pin":
-        if not verdict.get("signature") or _work_signature(row, now) != verdict["signature"]:
+    if now["tip"] != subject["tip"] or (not pin and has_unique_work(now)):
+        return False
+    residual = bool(_residual_files(now))
+    signature = verdict.get("signature")
+    if (pin or residual) and (not signature or _work_signature(row, now) != signature):
+        return False
+    if residual:
+        if not capture_body_candidate_residual(_wt._data_dir(data_dir), row):
+            verdict["refusal"] = "unproven_excluded_inputs"
             return False
+        if unique_work(row) != now or _work_signature(row, now) != signature:
+            return False
+    if worktree_removal.candidate_subject(row, path) != subject:
+        return False
+    saved = verdict.get("commit", "")
+    if pin:
+        old = worktree_removal.direct_ref_target(path, pin)
+        # A writer whose exit is unknown may still reach Git after it lost our record lock.
+        checkpoint()
+        _git(path, "update-ref", "--no-deref", pin, saved, old)
+        _event(data_dir, "body_candidate_preserved", candidate_id=row.get("candidate_id"), pin=pin,
+               branch=row.get("branch"), tip=now.get("tip"))
+    checkpoint()
+    record_body_candidate_ignored(_wt._data_dir(data_dir), row, verdict)
+    verdict["keep_branch"] |= subject["branch"] != subject["tip"]
+    verdict["retirement"] = {"pin": pin, "commit": saved, "subject": subject, "keep_branch": verdict["keep_branch"]}
     return True
 
 

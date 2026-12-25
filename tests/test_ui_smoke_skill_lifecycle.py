@@ -36,6 +36,7 @@ def test_installed_repair_reloads_tool_route_widget_and_companion(direct_server_
     from ouroboros.tools.registry import ToolRegistry
     from tests._extension_loader_shared import _write_ext_skill
     from tests._skill_review_shared import _mark_self_authored
+    from tests.test_skill_review_persist_guard import _clean_wave
 
     drive = direct_server_with_data["data_dir"]
     url = direct_server_with_data["url"]
@@ -82,18 +83,7 @@ def test_installed_repair_reloads_tool_route_widget_and_companion(direct_server_
     dialogue_store.append(drive, "chat", {**origin, "direction": "in", "text": owner_text, "source": "web"})
     registry._ctx.task_metadata = {"origin_message_ref": origin}
     record_repair_admission(drive, name, task_id="live-repair", base_content_hash=compute_content_hash(payload))
-    # The one wave over the golden pool with an offline seam: every seat answers the skill question clean.
-    import ouroboros.review_substrate as substrate
-    from tests import _contributor_packet_shared as shared
-    from tests.review_pool_rosters import set_review_pool
-
-    set_review_pool(monkeypatch, shared.golden_pool())
-
-    def clean(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
-        actor.raw_text = "[]\nNO_FINDINGS"
-        return actor
-
-    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam([], answer=clean))
+    _clean_wave(monkeypatch)  # The fixture covers admission and the offline replies for both revisions.
 
     def api(path, body=None):
         request = urllib.request.Request(url + path, data=None if body is None else json.dumps(body).encode(),

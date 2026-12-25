@@ -166,8 +166,11 @@ def test_managed_resume_does_not_authorize_changed_subject_or_other_resolver(man
 
 
 def test_explicit_stop_of_paused_managed_resolver_keeps_existing_rollback(managed_commit):
+    from ouroboros.cancel_intents import request_cancel
+
     f = managed_commit
     assert "OWNER_PAUSE" in git._repo_commit_push(f.ctx, "reviewed managed resolution")
+    assert request_cancel(f.drive, "resolver", source="owner", requested_by="owner")["request_id"]
     result = update_merge.abort_orphaned_assisted_tx("resolver", f.ctx.task_metadata)
     assert result.get("rolled_back"), result
     assert assisted._git(f.repo, "rev-parse", "HEAD").stdout.strip() == f.plan["base_sha"]
@@ -188,6 +191,11 @@ def test_managed_pause_before_commit_keeps_precommit_resolution(managed_commit, 
     assert not update_merge.read_update_tx().get("postcommit_resume")
     assert assisted._git(f.repo, "rev-parse", "HEAD").stdout.strip() == f.plan["base_sha"]
     assert update_merge.managed_assisted_precommit_verify(update_merge.read_update_tx())[0]
+    assert not update_merge.abort_orphaned_assisted_tx("resolver", f.ctx.task_metadata)["acted"]
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda _tx: pytest.fail("Pause survived Quit"))
+    assert update_merge.finalize_managed_update_on_boot()["reason"] == "assisted_precommit_paused"
+    assert update_merge.read_update_tx().get("resolution_attempts", 0) == 0
+    assert update_merge._merge_head_sha() == f.plan["target_sha"]
 
 
 def test_managed_resume_never_reads_or_rewrites_new_commit_review_custody(managed_commit, monkeypatch):

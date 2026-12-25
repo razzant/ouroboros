@@ -34,12 +34,13 @@ def resolve_promote_source(
     the Project shows its id (``proj_<digest>`` for a non-Latin name). The same
     holds for ``initial_choice``, the model the start was allowed to name for it.
     """
-    from ouroboros.config import DATA_DIR
+    from ouroboros.config import DATA_DIR, REPO_DIR
     from ouroboros.project_sources import clone_project_repo, valid_git_url, validate_attach_path
 
     src = str(source or "").strip()
     pid = str(project_id or "").strip()
     drive_root = pathlib.Path(getattr(ctx, "DRIVE_ROOT", DATA_DIR))
+    system_repo_dir = getattr(ctx, "REPO_DIR", getattr(ctx, "repo_dir", REPO_DIR))
     if not src:
         return "", "", "", pid, False
     is_git = valid_git_url(src)
@@ -69,26 +70,22 @@ def resolve_promote_source(
                 f"conflict: project {pid!r} already has folder {existing.get('working_dir')}; "
                 "use another project id or omit source"
             ), pid, False
-        cloned, code, detail = clone_project_repo(src, pid)
+        cloned, code, detail = clone_project_repo(src, pid, drive_root=drive_root, system_repo_dir=system_repo_dir)
         if code:
             return "", "", f"{code}: {detail}", pid, False
         folder, provenance, clone_url = cloned, "cloned", src
         note = f"cloned {src} -> {cloned}"
     else:
-        from ouroboros.workspace_admission import WorkspaceRootError, validate_workspace_root
+        from ouroboros.workspace_admission import WorkspaceRootError, validate_project_workspace
 
         resolved, err = validate_attach_path(
-            src,
-            system_repo_dir=getattr(ctx, "REPO_DIR", getattr(ctx, "repo_dir", "")),
-            drive_root=drive_root,
+            src, system_repo_dir=system_repo_dir, drive_root=drive_root,
         )
         if err:
             return "", "", f"attach: {err}", pid, False
         try:
-            resolved = validate_workspace_root(
-                resolved,
-                system_repo_dir=getattr(ctx, "REPO_DIR", getattr(ctx, "repo_dir", "")),
-                drive_root=drive_root,
+            resolved = validate_project_workspace(
+                resolved, system_repo_dir=system_repo_dir, drive_root=drive_root,
             )
         except WorkspaceRootError as exc:
             return "", "", f"attach: {exc}", pid, False
@@ -107,22 +104,22 @@ def resolve_promote_source(
         name = str(project_name or "").strip()
         if len(name) > PROJECT_NAME_MAX:
             name = ""  # never refuse a finished clone over a long title; the row keeps its id
-        chosen = create_project(drive_root, pid, name=name, origin="promote_chat_to_task", admission_basis=basis,
-                                initial_choice=initial_choice, settings=settings)
+        source_facts = dict(provenance=provenance, clone_url=clone_url, trusted_at=utc_now_iso())
+        chosen = create_project(drive_root, pid, name=name, working_dir=folder, origin="promote_chat_to_task",
+                                admission_basis=basis, initial_choice=initial_choice, settings=settings, **source_facts)
         created = bool(chosen.get("created"))
-        if existing is None:
-            if not created:
-                raise RuntimeError("Project appeared during source preparation")
-            basis = project_admission_basis(pid, chosen)
-        # The guarded create returns the full row: repeated attachment keeps its
-        # original provenance/trust fact, without rereading a different basis.
-        if chosen.get("working_dir") != folder or str(chosen.get("provenance") or "").strip() in ("", "none"):
+        if existing is None and not created:
+            raise RuntimeError("Project appeared during source preparation")
+        # A new row already carries the folder and source facts. On replay, a repeated
+        # attachment keeps its original provenance/trust, without rereading a different basis.
+        if not created and (chosen.get("working_dir") != folder or
+                            str(chosen.get("provenance") or "").strip() in ("", "none")):
             chosen = update_project(  # ``source=`` chooses the Project's folder, so it ends a recorded No folder
-                drive_root, pid, admission_basis=basis, working_dir=folder, no_folder=None,
-                provenance=provenance, clone_url=clone_url, trusted_at=utc_now_iso(),
+                drive_root, pid, admission_basis=basis, working_dir=folder, no_folder=None, **source_facts,
             )
     except Exception as exc:
-        return "", "", f"register: {type(exc).__name__}: {exc}", pid, False
+        retained = f"; the prepared folder remains at {folder}" if is_git else ""
+        return "", "", f"register: {type(exc).__name__}: {exc}{retained}", pid, False
     if admission_basis_out is not None:
         admission_basis_out.update(project_admission_basis(pid, chosen, frozen=True))
     return folder, note, "", pid, created

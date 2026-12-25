@@ -295,7 +295,9 @@ class _Tick:
         self.now += advance
         before = self.passes
 
-        def pending():
+        def pending(*, max_age):
+            assert max_age == 900.0
+            assert not self.queue._queue_lock._is_owned()
             self.reads += 1
             return set()
 
@@ -318,12 +320,20 @@ def _clocked(tmp_path, monkeypatch, name="clocks", **task):
 
 def test_l14_a_tick_with_no_clock_due_and_no_membership_change_does_nothing(tmp_path, monkeypatch):
     queue, _workers = _clocked(tmp_path, monkeypatch)
+    window_reads = []
+
+    def idle_window():
+        window_reads.append(queue._queue_lock._is_owned())
+        return 900.0
+
+    monkeypatch.setattr(queue, "get_task_idle_timeout_sec", idle_window)
     tick = _Tick(monkeypatch, queue)
     assert tick() == 1, "the first tick of a process judges every row once"
     reads = tick.reads
     for _second in range(5):
         assert tick(1.0) == 0
     assert tick.reads == reads, "a tick that runs no pass asks the bus nothing"
+    assert window_reads == [False], "one window read supplies the snapshot and reduction; quiet ticks do not read it"
 
 
 def test_l14_a_deadline_is_met_on_its_own_tick_not_on_the_cadence(tmp_path, monkeypatch):
@@ -899,7 +909,7 @@ def test_l1_seam_a_tree_with_an_open_attempt_still_answers_it(tmp_path, monkeypa
     open_attempt = {"attempt_id": "a1", "task_id": ids[0], "root_task_id": ids[0], "state": "dispatched",
                     "review_slot_id": "slot"}
     monkeypatch.setattr(owner_pause, "trees_model_requests",
-                        lambda _r, roots: {root_id: [open_attempt] if root_id == ids[0] else [] for root_id in roots})
+                        lambda _r, roots, **kw: {rid: [open_attempt] if rid == ids[0] else [] for rid in roots})
     answered = trees_model_handoffs(root, ids)
     assert [row["kind"] for row in answered[ids[0]]] == ["model_handoff"] and answered[ids[0]][0]["review_owned"]
     assert answered[ids[1]] == []

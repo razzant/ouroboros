@@ -46,7 +46,7 @@ LOCAL = "local"  # this Mac's engine, said explicitly
 PLACEMENT_KEYS = (COMPUTERS_KEY, NEW_SESSIONS_KEY)
 # What a remote engine refuses of a new session (``remote_engines.RemoteEngineGateway``).
 REMOTE_SESSION_LIMITS = ("plan turns and other thread sessions", "workspace='in_place'",
-                         "a folder that is not a Git project")
+                         "a folder that is not a Git project, except a No-folder Project's evidence-only investigation")
 ORDER_SENTENCE = "Who decides where it runs: a request in chat first, then the agent, then Settings."
 
 
@@ -330,6 +330,10 @@ def remote_route_error(body: Mapping[str, Any], stored: Optional[Mapping[str, An
             if claudexor_engine(item, use_local=False if network else None):
                 return (f"{key}: a model on another computer is chosen for Main or a room only; this role runs on "
                         "this computer's engine or a key. Nothing was saved.")
+    recheck_key = "OUROBOROS_MODEL_SAFETY_RECHECK"
+    if recheck_key in body and claudexor_engine(str(body.get(recheck_key) or "")):
+        return (f"{recheck_key}: a model on another computer is chosen for Main or a room only; the second check runs "
+                "on this computer's engine or a key. Nothing was saved.")
     raw = body.get(SUBAGENTS_SETTING)
     try:
         parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
@@ -348,11 +352,8 @@ def placement_save_error(body: Dict[str, Any], stored: Mapping[str, Any], *, res
     """``(message, code)`` refusing a settings save's computer keys, ``("", "")`` when it may go; valid values are
     made canonical in ``body``. Only the shape is judged: a name later removed refuses the starts that reach it, so a
     save never depends on a host answering."""
-    from ouroboros.remote_engines import (ENGINE_CONNECTIONS_KEY, TRUST_KEY, bind_saved_trust,
-                                          normalize_engine_connections)
+    from ouroboros.remote_engines import TRUST_KEY, bind_saved_trust
 
-    if ENGINE_CONNECTIONS_KEY in body and (error := normalize_engine_connections(body[ENGINE_CONNECTIONS_KEY])[1]):
-        return error, "engine_connections_invalid"
     trust, said = bind_saved_trust(body, stored)  # the owner's consent to the store this Mac proved, never a flag
     if said:
         return said + " Nothing was saved.", "engine_trust_unproven"

@@ -313,7 +313,7 @@ def _stub_external_effects(srv: Any, result: Dict[str, Any], meter: CostMeter) -
 
     srv.has_startup_ready_provider = lambda _settings: True
     srv._bootstrap_supervisor_repo = lambda _settings, git_ops_module=None: (True, "cost contract: no git bootstrap")
-    srv._boot_managed_update_tasks = lambda: None
+    srv._boot_managed_update_tasks = lambda *_: None
     workers.spawn_workers = lambda *_a, **_k: None
     claudexor_daemon.warm_owned_daemon = lambda *_a, **_k: None
     skill_starter.schedule_starter = lambda _root, _ids, *, origin, repo_dir=None: (

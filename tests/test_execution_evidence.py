@@ -574,6 +574,14 @@ class TestTerminalFrameDelivery:
         )
         return seen[0]
 
+    def test_an_unknown_status_is_not_a_translation_key(self, tmp_path, monkeypatch):
+        status = 'new {outcome}'
+        monkeypatch.setattr(self, '_result', lambda: {'status': status})
+        text, meta = self._dispatch_text(tmp_path, monkeypatch)
+        assert meta['notice']['template'] == 'Subagent {status} ({role}).'
+        assert meta['notice']['values']['status'] == meta['status'] == status
+        assert text == 'Subagent new {outcome} (publication-auditor).'
+
     def test_a_clean_completion_still_reads_as_a_clean_completion(
             self, tmp_path, monkeypatch):
         text, meta = self._dispatch_text(tmp_path, monkeypatch)

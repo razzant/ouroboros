@@ -10,6 +10,8 @@ stamp, the custody chain's cursor, each child drive's boot stamp), so a copy, ev
 history listing the contract exists to forbid. A consumer therefore holds the stand's one path for as long as its fixture lives,
 and the next one finds the root put back in place (``_restore``): beside it are kept the built bytes (``kept/bytes``, a clone) and
 a hard link to each built file (``kept/inodes``), which keeps an inode alive after a rotation or an atomic write took its name.
+A copy walks through a Windows junction (a delegated checkout's linked evidence entry, tests/_scale_root.py ``checkout``), so
+neither kept copy enters one: they name its target instead (``kept/junctions.json``), and it comes back a junction.
 The modules share that path as a host resource; a consumer that still meets it in use (a focused run that spreads a module over
 two workers) builds a private root, as if the stand did not exist, and waits for nobody. The owner's release takes the stand with
 the run.
@@ -28,6 +30,7 @@ from typing import Any, Dict, Iterator
 
 import pytest
 
+from ouroboros.delegate_named_evidence import _linked_stat
 from ouroboros.platform_layer import file_lock_exclusive_nb
 from ouroboros.test_evidence import remove_scratch_tree
 from tests._scale_root import worktree_root
@@ -116,14 +119,61 @@ def _restore_file(source: pathlib.Path, inode: pathlib.Path, target: pathlib.Pat
         os.utime(inode, ns=(seen.st_atime_ns, seen.st_mtime_ns))
 
 
+def _linked(path: pathlib.Path) -> bool:
+    """A link by its own lstat, a junction too (``_linked_stat``)."""
+    return _linked_stat(os.lstat(path))
+
+
+def _junctions(home: pathlib.Path) -> Dict[str, str]:
+    """Each link listed as a folder (a junction: ``os.walk`` and a copy walk through it), by its place: its target."""
+    found = {}
+    for directory, folders, _files in os.walk(home):
+        for path in [pathlib.Path(directory, name) for name in folders if _linked(pathlib.Path(directory, name))]:
+            folders.remove(path.name)
+            if not path.is_symlink():
+                found[path.relative_to(home).as_posix()] = os.readlink(path)
+    return found
+
+
+def _copy_bytes(home: pathlib.Path, copy: pathlib.Path, junctions: Dict[str, str]) -> None:
+    """``clone`` of ``home``, which copies what a junction shows: with one in it a copy that never enters it, each
+    copied folder with its time back, as ``clone`` gives it."""
+    if not junctions:
+        clone(home, copy)
+        return
+    shutil.copytree(home, copy, symlinks=True, ignore=_outside(home, junctions))
+    for directory, folders, _files in os.walk(home):
+        folders[:] = [name for name in folders if not _linked(pathlib.Path(directory, name))]
+        seen = os.stat(directory)
+        os.utime(copy / pathlib.Path(directory).relative_to(home), ns=(seen.st_atime_ns, seen.st_mtime_ns))
+
+
+def _outside(home: pathlib.Path, junctions: Dict[str, str]):
+    """A copy's ``ignore``: the junctions by name, so it never enters one."""
+    return lambda at, names: [name for name in names if pathlib.Path(at, name).relative_to(home).as_posix() in junctions]
+
+
+def _make_junction(target: str, link: pathlib.Path) -> None:
+    import _winapi  # junctions are Windows'; ``os.readlink`` reads one with the \\?\ prefix CreateJunction refuses
+
+    _winapi.CreateJunction(target.removeprefix("\\\\?\\"), str(link))
+
+
 def _restore(kept: pathlib.Path, home: pathlib.Path) -> None:
     """Put the built root back in ``home`` in place: what a consumer added goes, each file gets its inode, bytes and time
-    back, a folder its time (the archive's stamp reads it), and nothing else is touched."""
-    built = kept / "bytes"
-    for directory, folders, files in os.walk(home, topdown=False):
-        for name in (*files, *folders):
+    back, a folder its time (the archive's stamp reads it), a junction its target, and nothing else is touched."""
+    built, junctions = kept / "bytes", json.loads((kept / "junctions.json").read_text(encoding="utf-8"))
+    listed = []
+    for directory, folders, files in os.walk(home):  # never through a link: what it shows is no part of home
+        listed.append((directory, (*files, *folders)))
+        folders[:] = [name for name in folders if not _linked(pathlib.Path(directory, name))]
+    for directory, names in reversed(listed):  # each folder's entries after its subfolders'
+        for name in names:
             path = pathlib.Path(directory, name)
-            if not os.path.lexists(built / path.relative_to(home)):
+            relative = path.relative_to(home)
+            if _linked(path) and os.readlink(path) == junctions.get(relative.as_posix()):
+                continue  # the stand's own junction, still showing its target
+            if not os.path.lexists(built / relative):
                 _remove(path)
     for directory, folders, files in os.walk(built, topdown=False):
         relative = pathlib.Path(directory).relative_to(built)
@@ -134,6 +184,11 @@ def _restore(kept: pathlib.Path, home: pathlib.Path) -> None:
             _restore_file(pathlib.Path(directory, name), kept / "inodes" / relative / name, home / relative / name)
         times = os.stat(directory)
         os.utime(home / relative, ns=(times.st_atime_ns, times.st_mtime_ns))
+    for relative, target in junctions.items():  # last: its target is back, and its folder's time is set after it
+        if not os.path.lexists(home / relative):
+            _make_junction(target, home / relative)
+            times = os.stat((built / relative).parent)
+            os.utime((home / relative).parent, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
 @contextlib.contextmanager
@@ -157,9 +212,10 @@ def stand(k: int, journal: str = "") -> Iterator[pathlib.Path]:
             if os.path.lexists(home):
                 remove_scratch_tree(home)  # a build that was killed
             build(home, k, journal)
-            staging = pathlib.Path(tempfile.mkdtemp(dir=folder))
-            clone(home, staging / "bytes")
-            shutil.copytree(home, staging / "inodes", symlinks=True, copy_function=os.link)
+            junctions, staging = _junctions(home), pathlib.Path(tempfile.mkdtemp(dir=folder))
+            _copy_bytes(home, staging / "bytes", junctions)
+            shutil.copytree(home, staging / "inodes", symlinks=True, copy_function=os.link, ignore=_outside(home, junctions))
+            (staging / "junctions.json").write_text(json.dumps(junctions), encoding="utf-8")
             os.replace(staging, kept)  # published whole
         yield home
     finally:

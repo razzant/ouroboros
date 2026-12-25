@@ -1,6 +1,6 @@
-"""C10: a plain working copy past retention goes only with proof its task is over (the supervisor's
-liveness probe, a terminal row, no lineage process); a checkout that survives its removal keeps its
-record and pin; a record file is written only when its copy changed, and a pass locks only the
+"""C10: a plain working copy past retention, or a finished helper's released early, goes only with proof its task
+is over (the supervisor's liveness probe, a terminal row, no lineage process); a checkout that survives its removal
+keeps its record and pin; a record file is written only when its copy changed, and a pass locks only the
 records it selected; ``only`` leaves other copies alone."""
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sys
 import pytest
 
 from ouroboros import body_candidate
-from ouroboros import subagent_worktrees as sw
+from ouroboros import subagent_worktrees as sw, worktree_removal
 from ouroboros.platform_layer import _lock_identity
 from ouroboros.task_results import write_task_result
 
@@ -39,11 +39,14 @@ def world(tmp_path, monkeypatch):
     _init_repo(repo)
     data.mkdir()
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(root))
     return repo, data, root
 
 
-def _copy(world, task_id):
+def _copy(world, task_id, *, kind="plain"):
     repo, data, root = world
+    if kind == "body":
+        return pathlib.Path(body_candidate._provision(repo, task_id, data)["path"])
     return pathlib.Path(sw.provision_worktree(repo_dir=repo, task_id=task_id, worktree_root=root, data_dir=data).path)
 
 
@@ -245,15 +248,18 @@ def test_a_snapshot_surviving_its_removal_keeps_its_row_and_pin_and_only_selects
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     one = sw.provision_execution_snapshot(target_root=repo, task_id="t1", snapshot_id="snapOne", worktree_root=root, data_dir=data)
     two = sw.provision_execution_snapshot(target_root=repo, task_id="t2", snapshot_id="snapTwo", worktree_root=root, data_dir=data)
+    reasons = {}
     with monkeypatch.context() as failed:
         failed.setattr(sw, "_force_rmtree", lambda _path: None)
-        report = sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, only={"snapOne"})
+        report = sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, only={"snapOne"}, reasons=reasons)
     assert report == {"removed": [], "kept": ["snapOne"]}
+    assert reasons == {str(one.path): "other"}
     assert sw.find_execution_snapshot("snapOne", data_dir=data)["removal_failed"]
     assert pathlib.Path(one.path).is_dir() and pathlib.Path(two.path).is_dir()
     assert _git(repo, "rev-parse", "--verify", one.baseline_ref).stdout.strip(), "the pin stays with the row"
     (pathlib.Path(one.path) / "released").touch()
-    assert sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, only={"snapOne"}) == {"removed": ["snapOne"], "kept": []}
+    report = sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, only={"snapOne"}, reasons=reasons)
+    assert report == {"removed": ["snapOne"], "kept": []} and not reasons
     assert not pathlib.Path(one.path).exists() and pathlib.Path(two.path).is_dir()
     assert sw.find_execution_snapshot("snapTwo", data_dir=data) is not None
 
@@ -267,9 +273,7 @@ def test_pruning_locks_only_the_retired_copy_and_preserves_a_concurrent_registra
             target_root=repo, task_id="done", snapshot_id="closed", worktree_root=root, data_dir=data)
         path = pathlib.Path(handle.path)
     else:
-        path = _copy(world, "done")
-        if kind == "body":
-            _set(data, "done", kind="body_candidate")
+        path = _copy(world, "done", kind=kind)
     write_task_result(data, "done", "completed")
     _age(data)
     real_remove, real_drop = sw._force_rmtree, sw._drop_record
@@ -371,9 +375,7 @@ def test_failed_removal_waits_for_changed_directory_identity_without_rewriting_f
                                                  worktree_root=root, data_dir=data)
         path = pathlib.Path(handle.path)
     else:
-        path = _copy(world, "done")
-        if kind == "body":
-            _set(data, "done", kind="body_candidate")
+        path = _copy(world, "done", kind=kind)
     write_task_result(data, "done", "completed")
     _age(data)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
@@ -457,9 +459,7 @@ def test_a_deep_survivor_retries_once_in_each_new_process(world, monkeypatch, ki
         path = pathlib.Path(sw.provision_execution_snapshot(
             target_root=repo, task_id="done", snapshot_id="deep", worktree_root=root, data_dir=data).path)
     else:
-        path = _copy(world, "done")
-        if kind == "body":
-            _set(data, "done", kind="body_candidate")
+        path = _copy(world, "done", kind=kind)
     write_task_result(data, "done", "completed")
     _age(data)
     held = path / "nested" / "deep" / "held.txt"
@@ -467,8 +467,10 @@ def test_a_deep_survivor_retries_once_in_each_new_process(world, monkeypatch, ki
     held.write_text("held by another process")
     monkeypatch.setattr(sw, "_force_rmtree", lambda _: None)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _: False)
-    monkeypatch.setattr("ouroboros.copy_capture_proof.plain_copy_verdict",  # this test's subject is the survivor
-                        lambda *_a, **_k: {"remove": True, "keep_branch": False, "reason": "no_unique_work"})
+    monkeypatch.setattr("ouroboros.workspace_residual.plain_copy_verdict",  # this test's subject is the survivor
+                        lambda row, *_a, **_k: {"remove": True, "keep_branch": False, "reason": "no_unique_work", "retirement": {
+                            "source_tag": "deep", "keep_branch": False, "saved": {},
+                            "subject": worktree_removal.candidate_subject(row, path)}})
     if kind == "snapshot":
         assert sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data)["removed"] == []
     else:
@@ -488,3 +490,157 @@ def test_a_deep_survivor_retries_once_in_each_new_process(world, monkeypatch, ki
     assert again == {"attempts": 1, "removed": [0, 0, 0], "stamp": failed["removal_failed"]}
     assert restarted("remove") == {"attempts": 1, "removed": [1, 0, 0], "stamp": None}
     assert not path.exists() and sw.list_worktrees(data) == []
+
+
+def _helper(world, lead="running", task=None, **fields):
+    """A young plain copy of CHILD, a finished direct child of LEAD (whose row says LEAD), and its record."""
+    from tests._store_shared import seed_result
+    from tests.test_child_scratch_custody import CHILD, LEAD
+
+    repo, data, root = world
+    task = task or CHILD
+    seed_result(data, LEAD, {"status": lead})
+    seed_result(data, task, {"status": "completed", "parent_task_id": LEAD, "root_task_id": LEAD,
+                             "delegation_role": "subagent", "result": f"measured by {task}", **fields})
+    path = _copy(world, task)
+    return path, next(row for row in sw._records(data) if row["task_id"] == task)
+
+
+def _ledger(data):
+    from ouroboros.task_tree_ledger import tree_ledger_path
+    from tests.test_child_scratch_custody import LEAD
+
+    return tree_ledger_path(LEAD, data_root=data)
+
+
+@pytest.mark.parametrize("case", ["integrated", "irrelevant", "line", "line_continued"])
+def test_a_finished_helpers_copy_goes_before_its_term_once_its_exact_result_is_decided_or_its_line_is_over(world, case):
+    """Owner 17 Dec (1A): the nearest pass takes it once the parent decided this exact result, the parent still
+    running, or once the parent and every Continue successor are proven over; age decides nothing then."""
+    from ouroboros.tools.join_ledger import _child_result_sha256
+    from ouroboros.task_status import load_effective_task_result
+    from tests.test_child_scratch_custody import CHILD, LEAD, NEXT, _continue_lead, _decide
+
+    repo, data, root = world
+    path, row = _helper(world, lead="running" if case in ("integrated", "irrelevant") else "completed")
+    live = (lambda task: task == LEAD) if case in ("integrated", "irrelevant") else (lambda _task: False)
+    if case in ("integrated", "irrelevant"):
+        _decide(data, case)
+    if case == "line_continued":
+        _continue_lead(data, status="completed")
+    expected = {"line": ("line", LEAD), "line_continued": ("line", LEAD, NEXT)}.get(
+        case, ("decided", _child_result_sha256(load_effective_task_result(data, CHILD))))
+    reasons: dict = {}
+    assert _prune(world, live=live, reasons=reasons) == {"removed": 1, "kept": 0} and reasons == {}
+    assert not path.exists() and sw.list_worktrees(data) == []
+    assert worktree_removal.early_release(row, data, live) == expected  # what it went by, from the task facts alone
+
+
+@pytest.mark.parametrize("case", [
+    "undecided", "deferred", "older_result", "successor_live", "retry_verdict", "cancelled", "failed", "no_parent",
+    "body_candidate", "malformed_line", "malformed_decision", "unreadable_ledger", "unsearchable_ledger",
+])
+def test_a_finished_helpers_copy_keeps_its_term_on_anything_short_of_its_own_decided_or_closed_work(world, monkeypatch, case):
+    """The old term (owner 17 Dec, 2A: a failed or cancelled helper's copy is what a person opens) for a parent still
+    deciding, a decision on another result or task, and any ledger row that cannot be read, which never falls back to the
+    line's closure. Each keeping case is a young copy the pass leaves unnamed, as before."""
+    from tests._store_shared import seed_result
+    from tests.test_child_scratch_custody import CHILD, LEAD, NEXT, _continue_lead, _decide
+
+    repo, data, root = world
+    over = case not in ("undecided", "deferred", "older_result", "successor_live")  # else the line would end the term
+    fields = {"cancelled": {"status": "cancelled", "parent_decision": "cancelled"}, "failed": {"status": "failed"},
+              "retry_verdict": {"status": "failed", "superseded_by": "child-2"},
+              "no_parent": {"parent_task_id": "", "root_task_id": ""}}.get(case, {})
+    path, row = _helper(world, lead="completed" if over else "running", **fields)
+    live = (lambda _task: False) if over else (lambda task: task == (NEXT if case == "successor_live" else LEAD))
+    if case == "retry_verdict":
+        seed_result(data, "child-2", {"status": "completed", "parent_task_id": LEAD, "root_task_id": LEAD,
+                                      "delegation_role": "subagent", "result": "the retry's"})
+        _decide(data, "integrated", child="child-2")
+    elif case in ("cancelled", "deferred", "malformed_line", "unreadable_ledger", "unsearchable_ledger"):
+        _decide(data, {"cancelled": "irrelevant", "deferred": "deferred"}.get(case, "integrated"))
+    elif case == "older_result":
+        _decide(data, "integrated")
+        seed_result(data, CHILD, {"status": "completed", "parent_task_id": LEAD, "root_task_id": LEAD,
+                                  "delegation_role": "subagent", "result": "measured again, differently"})
+    elif case == "successor_live":
+        _continue_lead(data, status="running")
+    elif case == "body_candidate":
+        _decide(data, "integrated")
+        row = {**row, "kind": "body_candidate"}
+    if case == "malformed_line":
+        with _ledger(data).open("ab") as ledger:
+            ledger.write(b'{"kind": "decision", "task_id": "lead-1", "payload": \n')
+    elif case == "malformed_decision":
+        _ledger(data).parent.mkdir(parents=True, exist_ok=True)
+        with _ledger(data).open("a", encoding="utf-8") as ledger:  # no rationale: the fold cannot read it as a decision
+            ledger.write(json.dumps({"kind": "decision", "task_id": LEAD, "text": "", "payload": {
+                "type": "child_result_disposition", "child_task_id": CHILD, "disposition": "integrated",
+                "child_result_sha256": "0" * 64}}) + "\n")
+    elif case == "unreadable_ledger":
+        _ledger(data).unlink()
+        _ledger(data).mkdir()  # the path stands, its bytes cannot be read
+    elif case == "unsearchable_ledger":  # its folder cannot be searched: the ledger's stat fails, which is no absence
+        from ouroboros import task_tree_ledger
+
+        class Unsearchable:
+            def stat(self):
+                raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(task_tree_ledger, "tree_ledger_path", lambda *_args, **_kwargs: Unsearchable())
+    assert worktree_removal.early_release(row, data, live) == ()
+    reasons: dict = {}
+    if case != "body_candidate":
+        assert _prune(world, live=live, reasons=reasons) == {"removed": 0, "kept": 1} and reasons == {}
+        assert path.is_dir()
+
+
+def test_a_decision_changed_between_the_read_and_the_recheck_under_custody_keeps_the_copy(world, monkeypatch):
+    """The basis read before custody must be the one read again under it, from recorded facts alone: a later
+    ``deferred`` on the same result while the parent runs keeps the copy, named ``changed`` for that pass."""
+    from tests.test_child_scratch_custody import LEAD, _decide
+
+    repo, data, root = world
+    path, row = _helper(world)
+    _decide(data, "integrated")
+    real, asked = worktree_removal.early_release, []
+
+    def read(entry, data_root, live, **options):
+        basis = real(entry, data_root, live, **options)
+        asked.append((options.get("recorded", False), basis[:1]))
+        if not options.get("recorded"):
+            _decide(data, "deferred")  # the parent changes its mind before the copy's custody is taken
+        return basis
+
+    monkeypatch.setattr(worktree_removal, "early_release", read)
+    reasons: dict = {}
+    assert _prune(world, live=lambda task: task == LEAD, reasons=reasons) == {"removed": 0, "kept": 1}
+    assert asked == [(False, ("decided",)), (True, ())] and reasons == {str(path): "changed"} and path.is_dir()
+
+
+@pytest.mark.parametrize("capture", ["none", "older", "current"])
+def test_a_copy_of_uncommitted_work_ends_its_term_on_a_closed_line_only_with_a_capture_that_records_its_base(world, capture):
+    """A copy cut from uncommitted work starts at a commit only its own branch holds. A capture older than the recorded
+    base needs that commit when a later Continue applies it, so the copy keeps its term until then; a current one goes."""
+    from ouroboros.headless import task_artifacts_dir
+    from tests.test_child_scratch_custody import CHILD, LEAD
+
+    repo, data, root = world
+    path, row = _helper(world, lead="completed")
+    _set(data, CHILD, target_head="f" * 40)  # the project's HEAD, which the copy's snapshot base is not
+    row = next(entry for entry in sw._records(data) if entry["task_id"] == CHILD)
+    if capture != "none":
+        manifest = {"status": "ready_with_changes", **({"baseline_entries": {}} if capture == "current" else {})}
+        (task_artifacts_dir(data, CHILD) / "workspace_patch.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert worktree_removal.early_release(row, data, lambda _task: False) == (("line", LEAD) if capture == "current" else ())
+    assert _prune(world, live=lambda _task: False)["removed"] == (capture == "current") and path.exists() is (capture != "current")
+
+
+def test_a_stop_ends_the_pass_between_copies(world):
+    """Stop or restart ends the background pass before its next copy; the next pass takes the rest."""
+    _helper(world, lead="completed")
+    _helper(world, lead="completed", task="child-other")
+    asked: list = []
+    assert _prune(world, live=lambda _task: False, stop=lambda: bool(asked.append(1)) or len(asked) > 1)["removed"] == 1
+    assert _prune(world, live=lambda _task: False)["removed"] == 1 and sw.list_worktrees(world[1]) == []

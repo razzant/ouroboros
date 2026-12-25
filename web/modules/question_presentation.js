@@ -1,10 +1,66 @@
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { MAX_QUIZ_OPTIONS, MAX_DECISION_COMMENT } from './api_types.js';
 import { bindEnterSubmit } from './ui_interactions.js';
 import { secretRequestOf } from './secret_hitl.js';
 import { fluentIcon } from './page_icons.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 
 export const WAIT_FIELDS = ['wait_for_answer', 'wait_ended_at', 'owner_wait_state', 'owner_wait_resume_reason'];
+
+// Neutral routing facts (owner decision 15~A), never the question's own words.
+const ROUTING_STATUS_TEXT = {
+    open: 'Choose a destination', pending: 'Routing…',
+    answered: 'Routed', superseded: 'Superseded by a newer attempt',
+};
+export const routingStatusWords = state => tx(Object.hasOwn(ROUTING_STATUS_TEXT, state) ? ROUTING_STATUS_TEXT[state] : 'Closed');
+export const unreadQuestionWords = () => tx('Open the original question for its text.');
+export const questionChipWords = () => tr('quiz.chip_question', 'Question');
+export const dismissQuestionWords = () => tr('quiz.remove_unknown', 'Remove from pending');
+export const questionDetailsUnavailableWords = () => tr('quiz.details_not_retained', 'Option details were not retained for this older question.');
+const recommendedWords = () => tr('quiz.recommended', 'recommended');
+const chosenWords = () => tr('quiz.your_choice', 'Your choice');
+const say = (node, words, retained) => { if (node) writeTextInPlace(node, words, retained); };
+
+function paintQuestionReplyLabels(field, send, close, retained) {
+    if (field) {
+        // The placeholder is an example, never the field's only name (DESIGN §3).
+        const name = tr('quiz.answer_label', 'Your answer');
+        const placeholder = tr('quiz.answer_placeholder', 'Your answer or comment…');
+        if (field.getAttribute('aria-label') !== name) field.setAttribute('aria-label', name);
+        if (field.placeholder !== placeholder) field.placeholder = placeholder;
+    }
+    if (send) say(send, tr('quiz.send_answer', 'Send my answer'), retained);
+    if (close) {
+        const name = tr('quiz.close_question', 'Close question without answering');
+        if (close.getAttribute('aria-label') !== name) close.setAttribute('aria-label', name);
+        if (close.title !== name) close.title = name;
+    }
+}
+
+export function resayDecisionNotices(root, retained) {
+    for (const card of root.querySelectorAll('.chat-routing-card')) {
+        const status = card.querySelector('.chat-quiz-status-text'), words = routingStatusWords(card.dataset.state);
+        say(status, words, retained);
+    }
+    for (const question of root.querySelectorAll('.chat-quiz-card[data-text-unread] > .chat-quiz-question')) {
+        const words = unreadQuestionWords();
+        say(question, words, retained);
+    }
+    for (const card of root.querySelectorAll('.chat-quiz-card')) {
+        if (card.classList.contains('chat-routing-card')) continue;
+        say(card.querySelector('.chat-quiz-chip'), questionChipWords(), retained);
+        paintQuestionReplyLabels(card.querySelector('.chat-quiz-comment'), card.querySelector('.chat-quiz-send'),
+            card.querySelector('.chat-quiz-close'), retained);
+        const dismiss = card.querySelector('.chat-quiz-dismiss');
+        if (dismiss) say(dismiss, dismissQuestionWords(), retained);
+        const details = card.querySelector('.chat-quiz-details-unavailable');
+        if (details) say(details, questionDetailsUnavailableWords(), retained);
+        for (const badge of card.querySelectorAll('.chat-quiz-option-recommended')) say(badge, recommendedWords(), retained);
+        for (const part of CHOSEN_PARTS) {
+            for (const cue of card.querySelectorAll(`.${part}`)) say(cue, chosenWords(), retained);
+        }
+    }
+}
 
 // Read-only presentation of one owner question: the quiz card header, in the Project and in its
 // Main mirror alike. Task liveness and answerability are separate facts: a status
@@ -180,6 +236,17 @@ export function questionPresentation(row = {}, { paused = false, expired = false
     return { status: tr(`question.status.${key}`, STATUS[key]) };
 }
 
+export const questionStatusIsLocal = card => ['sending', 'unknown', 'checking'].includes(card.dataset.submission);
+
+// A lifecycle word can explain a pause or deadline on the task waiting for the answer.
+export function paintStatusText(card, row, recipient, retained) {
+    const status = card.querySelector('.chat-quiz-status-text');
+    const next = questionPresentation(row, recipient).status;
+    if (!status || status.textContent === next) return false;
+    say(status, next, retained);
+    return true;
+}
+
 // The dot beside that word (DESIGN "Quiz card"): the owner's amber exactly while Main's pill counts the question
 // (`questionWaits`: unanswered, whether its task waits, went on or ended, or an answer whose delivery is unknown), ok
 // once it is answered, the head's own disabled ink for a replaced or closed question, and neutral for any other
@@ -241,16 +308,26 @@ export function normalizeQuiz(msg) {
 }
 
 /**
- * A question's stake as its card draws it (`node` a `.chat-quiz-stake`): `At stake:` and the asker's words through
- * `mount` (the chat's Markdown), the label in its own `.chat-quiz-stake-label` so a reader of the card's words
- * (chat_search_words.js) can tell the card's label from what the asker wrote. The card and a search candidate draw it
- * here alike.
+ * A question's stake as its card draws it (`node` a `.chat-quiz-stake`): `At stake:` in its own
+ * `.chat-quiz-stake-label`, so a reader of the card's words (chat_search_words.js) can tell the card's label from what
+ * the asker wrote, and the asker's words, through `mount` (the chat's Markdown) as written: a diagram, list or heading
+ * may open them as anywhere else, and the label leads their first paragraph, else stands above their first block. The
+ * card and a search candidate draw it here alike.
  */
 export function mountQuizStake(node, stake, mount = null) {
-    const label = tr('quiz.at_stake', 'At stake:');
-    if (mount) mount(node, `${label} ${stake}`);
-    else node.textContent = `${label} ${stake}`;
-    labelLead(node, label, 'chat-quiz-stake-label');
+    const words = tr('quiz.at_stake', 'At stake:');
+    if (!mount) {
+        node.textContent = `${words} ${stake}`;
+        labelLead(node, words, 'chat-quiz-stake-label');
+        return;
+    }
+    mount(node, stake);
+    const label = (node.ownerDocument || document).createElement('span');
+    label.className = 'chat-quiz-stake-label';
+    label.textContent = words;
+    let first = node.firstChild;
+    while (first?.nodeType === 3 && !first.data.trim()) first = first.nextSibling;
+    (first?.nodeName === 'P' ? first : node).prepend(label, ' ');
 }
 
 /** The card's `label` leading `node`'s words moves into a span of its own (`className`), the words after it staying. */
@@ -283,7 +360,7 @@ export function appendRecommendedBadge(button) {
     if (button.querySelector('.chat-quiz-option-recommended')) return;
     const badge = document.createElement('span');
     badge.className = 'chat-quiz-option-recommended';
-    badge.textContent = tr('quiz.recommended', 'recommended');
+    badge.textContent = recommendedWords();
     button.append(badge);
 }
 
@@ -301,7 +378,7 @@ export function paintChosenAnswer(button, chosen) {
     if (!chosen && !parts.some(Boolean)) return false;
     parts.forEach((part) => part?.remove());
     if (!chosen) return true;
-    const words = tr('quiz.your_choice', 'Your choice');
+    const words = chosenWords();
     const [spoken, shown] = CHOSEN_PARTS.map((name) => {
         const part = document.createElement('span');
         part.className = name;
@@ -404,17 +481,13 @@ export function appendQuestionReplyControls(card, quiz, { submit, close, showToa
     box.className = 'chat-quiz-comment-box';
     const field = document.createElement('textarea');
     field.className = 'chat-quiz-comment'; field.rows = 2; field.maxLength = MAX_DECISION_COMMENT;
-    // The placeholder is an example, never the field's only name (DESIGN §3).
-    field.setAttribute('aria-label', tr('quiz.answer_label', 'Your answer'));
-    field.placeholder = tr('quiz.answer_placeholder', 'Your answer or comment…');
     const send = document.createElement('button');
     send.type = 'button'; send.className = 'chat-quiz-send ui-hit-area';
-    send.textContent = tr('quiz.send_answer', 'Send my answer'); send.disabled = true;
+    send.disabled = true;
     const closeButton = document.createElement('button');
     closeButton.type = 'button'; closeButton.className = 'chat-quiz-close ui-hit-area';
-    const closeLabel = tr('quiz.close_question', 'Close question without answering');
-    closeButton.setAttribute('aria-label', closeLabel); closeButton.title = closeLabel;
     closeButton.innerHTML = CLOSE_GLYPH;
+    paintQuestionReplyLabels(field, send, closeButton);
     field.addEventListener('input', () => onDomWrite(() => {
         const answerable = ANSWERABLE_QUIZ_STATES.includes(card.dataset.state);
         send.disabled = !answerable || !String(field.value || '').trim() || field.value.length > MAX_DECISION_COMMENT;

@@ -248,17 +248,23 @@ def _read(drive_root: Any) -> dict:
 
 def paused_places_sentence(drive_root: Any) -> str:
     """Name current pauses, including legacy imports in memory, without writing."""
+    return " ".join(part["template"].format(**part.get("values", {})) for part in paused_places_parts(drive_root))
+
+
+def paused_places_parts(drive_root: Any) -> list[dict]:
+    """The pause sentences with owner/connector labels separate from host words."""
     try:
         stored = _read(drive_root)
         current = _migrated_document(drive_root, stored)
         rows = current["places"]
     except (PlaceError, OSError, ValueError):
-        return "Paused places: unknown (place records could not be read)."
+        return [{"template": "Paused places: unknown (place records could not be read)."}]
     labels = [row.get("label") or key for key, row in sorted(rows.items()) if row.get("state") == STATE_PAUSED]
-    sentence = "Paused places (no writing there; tasks are not affected): " + ", ".join(labels) + "." if labels else ""
+    parts = [{"template": "Paused places (no writing there; tasks are not affected): {places}.",
+              "values": {"places": ", ".join(labels)}}] if labels else []
     if current is not stored and current.get("migration", {}).get("problems"):
-        sentence += " Paused legacy places: unknown (some old connections could not be read)."
-    return sentence.strip()
+        parts.append({"template": "Paused legacy places: unknown (some old connections could not be read)."})
+    return parts
 
 
 def _migrated_document(drive_root: Any, current: dict) -> dict:
@@ -422,15 +428,24 @@ def account_in_place_scope(place: Place, account_id: str) -> bool:
 
 def place_for_target(drive_root: Any, *, connector: str, targets: Mapping[str, list[str]], conversation: str = "",
                      thread: str = "", provider: str = "", match: str = MATCH_SCOPE,
-                     owner_bot: str = "") -> tuple[Place | None, bool]:
+                     owner_bot: str = "", snapshot=None, witnesses=None) -> tuple[Place | None, bool]:
     """Resolve declared target values against stored account/conversation ids.
 
     Multiple destinations must be checked separately by the dispatch caller. An unresolved value inside an account's
     place scopes stays unknown. An explicit account outside every applicable scope is an ordinary, unbound tool
     target. ``match`` selects the matcher (``target_place``).
     """
-    places = [place for place in places_of_connector(drive_root, connector) if not provider or place.provider == provider]
-    return target_place(places, targets=targets, conversation=conversation, thread=thread, match=match, owner_bot=owner_bot)
+    siblings = places_of_connector(drive_root, connector) if snapshot is None else snapshot
+    places = [place for place in siblings if not provider or place.provider == provider]
+    candidates = [] if witnesses is not None else None
+    choice = target_place(places, targets=targets, conversation=conversation, thread=thread, match=match,
+                          owner_bot=owner_bot, **({"candidates": candidates} if candidates is not None else {}))
+    if candidates is not None:
+        # All readings here share the resolver's frozen input. A selected Place alone is not an account census.
+        key = (*(tuple(filter(None, targets.get(field, ()))) for field in (conversation, thread, "account_id")), match)
+        witnesses[key] = {(p.provider, a, p.place_id) for p in candidates for a in (
+            targets.get("account_id") or (p.account_id, (p.destination or {}).get("account_id", p.account_id)))}
+    return choice
 
 
 def _owner_bot_eligible(place: Place, owner_bot: str, accounts: Iterable[str]) -> bool:
@@ -457,7 +472,7 @@ def _named_rank(place: Place, accounts: set, conversations: set, threads: set, f
 
 def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
                  conversation: str = "", thread: str = "", match: str = MATCH_SCOPE,
-                 owner_bot: str = "") -> tuple[Place | None, bool]:
+                 owner_bot: str = "", candidates: list[Place] | None = None) -> tuple[Place | None, bool]:
     """Match outbound targets, including declared destinations, in the supplied scopes.
 
     Dispatch loads the connector's current places; a retained outbox also uses
@@ -465,6 +480,8 @@ def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
     ``match=exact`` (an extra address constraint, never a resource) takes only places whose primary or destination scope
     names the conversation, which it needs, ranked by that matched scope, a Silent/Paused one first among equals; none
     is a known absence, never a broad, account-only or unknown fallback (``exact_casefold``: those ids casefolded).
+    Optional ``candidates`` lists every Place whose own scope could match, including the singleton fallback,
+    without changing which Place the ordinary resolver selects.
     """
     if match not in MATCHES:
         raise ValueError(f"match is {' or '.join(MATCHES)}, not {match!r}")
@@ -476,6 +493,8 @@ def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
             raise ValueError("an exact match names its conversation")
         ranked = [((rank, place.state != STATE_ACTIVE), place) for place in places if (rank := _named_rank(
             place, set(targets.get("account_id", [])), conversations, set(targets.get(thread or "thread_id", [])), fold))]
+        if candidates is not None:
+            candidates.extend(place for _, place in ranked)
         return max(ranked, key=lambda item: item[0], default=(None, None))[1], True
     if not places:
         return None, True
@@ -485,7 +504,7 @@ def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
     threads = set(targets.get(thread or "thread_id", []))
     accounts = set(targets.get("account_id", []))
     values |= accounts
-    if not values:
+    if not values and not any(conversations):
         return None, False
     def matches(account, room, topic):
         return ((not accounts or account in {"", "*"} or account in accounts)
@@ -495,6 +514,14 @@ def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
     exact = [p for p in places if matches(p.account_id, p.conversation_id, p.thread_id)
              or (p.destination and matches(p.destination.get("account_id", ""),
                                            p.destination.get("conversation_id", ""), p.destination.get("thread_id", "")))]
+    def account_scope(place):
+        return (not place.conversation_id and not place.thread_id
+                and (not accounts or place.account_id in {"", "*"} or place.account_id in accounts))
+
+    if candidates is not None:
+        named = {place.place_id for place in exact}
+        candidates.extend(exact)
+        candidates.extend(place for place in places if place.place_id not in named and account_scope(place))
     if exact:
         # A caller passing several targets must not hide a blocked one behind an active one.
         exact.sort(key=lambda p: (bool(p.account_id), bool(p.conversation_id), bool(p.thread_id),
@@ -503,8 +530,7 @@ def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
     broad = [p for p in places if not p.account_id and not p.conversation_id and not p.thread_id]
     if len(broad) == 1:
         return broad[0], True
-    if (len(places) == 1 and not places[0].conversation_id and not places[0].thread_id
-            and (not accounts or places[0].account_id in {"", "*"} or places[0].account_id in accounts)):
+    if len(places) == 1 and account_scope(places[0]):
         return places[0], True
     if accounts and not accounts.intersection({"", "*"}) and not any(
             account_in_place_scope(place, account) for place in places for account in accounts):

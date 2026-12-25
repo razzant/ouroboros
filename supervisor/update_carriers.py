@@ -130,7 +130,7 @@ def _merge_span_substituted_texts(
 
 
 def resolve_carrier_conflict_file(
-    worktree: str, path: str, prefer: str
+    worktree: str, path: str, prefer: str, *, stage_git=None
 ) -> Tuple[bool, str]:
     """Resolve ONE conflicted carrier file in *worktree*; (resolved, reason)."""
     from ouroboros.tools.release_sync import carrier_spans_for, substitute_carrier_spans
@@ -162,22 +162,24 @@ def resolve_carrier_conflict_file(
             handle.write(merged.encode("utf-8"))
     except OSError:
         return False, "worktree_write_failed"
-    rc_add, _out, _err = _run_git(worktree, ["add", "--", path])
+    args = ["add", "--", path]
+    rc_add, _out, _err = stage_git(["git", *args], cwd=worktree) if stage_git else _run_git(worktree, args)
     if rc_add != 0:
         return False, "stage_failed"
     return True, ""
 
 
 def resolve_carrier_conflicts(
-    worktree: str, conflict_paths: List[str], *, prefer: str = "theirs"
+    worktree: str, conflict_paths: List[str], *, prefer: str = "theirs",
+    stage_git=None,
 ) -> Dict[str, Any]:
     """Resolve carrier-span conflicts among *conflict_paths* in *worktree*.
 
     Returns ``{"resolved": [paths staged here], "kept": {path: reason}}``.
     ``prefer`` picks the winning side INSIDE the spans only: ``"theirs"`` for
     managed updates (the official target), ``"ours"`` for tactical rebases.
-    Per-file failures degrade that file to the assisted path — this function
-    never raises for a file it cannot resolve."""
+    Per-file failures degrade to the assisted path. A planner's ``stage_git``
+    SubprocessError is different: its writer may still run, so stop the plan."""
     if prefer not in _PREFER_STAGE:
         raise ValueError(f"unsupported carrier preference: {prefer!r}")
     resolved: List[str] = []
@@ -187,8 +189,10 @@ def resolve_carrier_conflicts(
         if not path:
             continue
         try:
-            ok, reason = resolve_carrier_conflict_file(worktree, path, prefer)
-        except Exception:  # degrade, never crash the update machinery
+            ok, reason = resolve_carrier_conflict_file(worktree, path, prefer, stage_git=stage_git)
+        except Exception as exc:
+            if stage_git is not None and isinstance(exc, subprocess.SubprocessError):
+                raise
             ok, reason = False, "resolver_error"
         if ok:
             resolved.append(path)

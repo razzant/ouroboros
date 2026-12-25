@@ -280,15 +280,23 @@ def test_stop_and_deadline_end_the_review_park_and_commit_nothing(main_loop, con
     assert _commit_count(a) == 1 and not a.reviewer.gates["m1"].is_set(), "the paid wave stays in custody"
 
 
-def test_a_settlement_whose_notice_cannot_be_written_still_ends_the_park_once(main_loop, monkeypatch):
+@pytest.mark.parametrize("landed", [False, True])
+def test_a_settlement_with_unconfirmed_mail_still_reaches_main_once(main_loop, monkeypatch, landed):
     """The park also ends at the wave's settlement itself (``_sleep_wake``): a notice the
-    mailbox refused is said inline in the author's next round, once, never an endless park."""
+    mailbox refused is said inline; a complete row after a lost receipt arrives only via mail."""
     from ouroboros import owner_mailbox
 
     f, a = main_loop, main_loop.a
-    real_write = owner_mailbox.write_task_message
-    monkeypatch.setattr(owner_mailbox, "write_task_message", lambda root, text, task_id, **kw: (
-        False if str(kw.get("msg_id") or "").startswith("commit-review-settled:") else real_write(root, text, task_id, **kw)))
+    append = owner_mailbox.append_jsonl
+
+    def lose_receipt(path, row, **kw):
+        if not str(row.get("msg_id") or "").startswith("commit-review-settled:"):
+            return append(path, row, **kw)
+        if landed:
+            assert append(path, row, **kw)
+        return False
+
+    monkeypatch.setattr(owner_mailbox, "append_jsonl", lose_receipt)
 
     def started(messages):
         _mail_when_both_seats_started(a)
@@ -299,12 +307,12 @@ def test_a_settlement_whose_notice_cannot_be_written_still_ends_the_park_once(ma
         return prose("Waiting for the commit review.")
 
     def settled(messages):
-        assert "[Review settled]" in str(messages[-2:]), "the unwritten notice is said inline"
+        assert sum(str(m.get("content", "")).count("[Review settled] The reviewers finished") for m in messages) == 1
         return prose("Noted; I will collect it next.")
 
     answer, _usage, _trace = f.run([started, yielded, settled])
     assert answer == "Noted; I will collect it next." and len(f.inputs) == 3 and len(f.parks) == 1
-    assert not _notices(a) and a.ctx._left_review_wait is None
+    assert len(_notices(a)) == int(landed) and a.ctx._left_review_wait is None
 
 
 def test_a_child_message_is_an_addressed_event_too(main_loop):

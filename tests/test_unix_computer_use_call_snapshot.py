@@ -609,7 +609,7 @@ def test_a_requested_switch_that_could_not_be_verified_still_says_so(tmp_path, m
 def test_ssh_super_modifier_preserves_existing_mapping(desktop):
     select(desktop, "ssh_macos")
     commands = []
-    desktop._ssh_run = lambda conn, command, **kw: commands.append(command) or (0, '{"layout":"com.apple.keylayout.ABC","post_events":true,"missing":[],"missing_command":[]}' if '"op":"resolve"' in command else ran(command), "")
+    desktop._ssh_run = lambda conn, command, **kw: commands.append(command) or (0, '__INPUT_RESULT__ {"layout":"com.apple.keylayout.ABC","post_events":true,"missing":[],"missing_command":[]}\n' if '"op":"resolve"' in command else ran(command), "")
     out = json.loads(desktop.key(keys="super+a meta+b"))
     assert out["ok"] is True  # both name Command: the Command chord, its program and character quoted word by word
     assert '"op":"resolve"' in commands[0] and "osascript -l JavaScript -e" in commands[0], "one lookup first, over SSH"

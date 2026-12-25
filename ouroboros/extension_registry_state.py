@@ -10,12 +10,14 @@ shares the same objects.
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import logging
+import os
 import pathlib
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -266,14 +268,15 @@ EXPECTED_GENERATION_HEADER = "X-Ouroboros-Extension-Generation"
 def live_publication(skill_name: str) -> Optional[Dict[str, str]]:
     """The skill's live publication in ONE read: its generation, the content hash, the folder it loaded from and that
     folder's installation token (``skill_grant_follow.installation_token`` at load); None while none is live (or it is
-    unloading)."""
+    unloading). The runtime identity also binds the physical folder of repository skills that have no install record."""
     name = str(skill_name or "")
     with _lock:
         bundle = _extensions.get(name)
         if bundle is None or name in _unloading or not bundle.generation_digest:
             return None
         return {"generation": str(bundle.generation_digest), "content_hash": str(bundle.content_hash or ""),
-                "skill_dir": str(bundle.skill_dir or ""), "installation": str(bundle.installation or "")}
+                "skill_dir": str(bundle.skill_dir or ""), "installation": str(bundle.installation or ""),
+                "runtime_identity": bundle.runtime_identity}
 
 
 def publication_matches(spec: Dict[str, Any], expected: Optional[str]) -> bool:
@@ -286,12 +289,14 @@ def live_extension_fingerprint() -> str:
     """Digest of WHAT this process has live, comparable across processes.
 
     ``generation_digest`` names this process's publication only. Across processes,
-    compare the payload identity and the granted names attached to the load.
-    The empty registry has a digest, unlike an absent marker.
+    compare the payload identity, the installation it was loaded from (the same
+    release installed again is the same bytes in the same folder) and the granted
+    names attached to the load. The empty registry has a digest, unlike an absent marker.
     """
     with _lock:
         rows = [
-            (name, str(bundle.content_hash or ""), str(bundle.skill_dir or ""), sorted(bundle.published_granted_keys))
+            (name, str(bundle.content_hash or ""), str(bundle.skill_dir or ""), sorted(bundle.published_granted_keys),
+             str(bundle.installation or ""))
             for name, bundle in sorted(_extensions.items())
         ]
     payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
@@ -426,6 +431,12 @@ def list_routes() -> Dict[str, Any]:
         return {k: dict(v) for k, v in _routes.items()}
 
 
+def route_methods(spec: Dict[str, Any]) -> set[str]:
+    """One HTTP method policy for the host descriptor and the child that registered it."""
+    allowed = {m.upper() for m in spec.get("methods", ("GET",))}
+    return allowed | {"HEAD"} if "GET" in allowed else allowed
+
+
 def companion_process_names(bundle: Optional[_ExtensionRegistrations]) -> List[str]:
     """Names registered for server supervision, including registrations recorded by a worker."""
     if bundle is None:
@@ -465,7 +476,9 @@ def reviewed_declaration_locked(name: str, bundle: Optional[_ExtensionRegistrati
 
     ``tool`` is the manifest's unique ``tools:`` row for it (``{}`` when none or no bundle);
     ``provides_place`` says whether that publication contributes a place; ``plugin_api`` is the PluginAPI
-    minimum the manifest declares (``1.3`` when it declares none), which a row's ``touches`` require."""
+    minimum the manifest declares (``1.3`` when it declares none), which a row's ``touches`` require;
+    ``payload`` is what this host loaded for that publication, its inventory bucket, content hash and folder
+    (a descriptor's own ``content_hash`` can be a child catalog's words)."""
     from ouroboros.contracts.plugin_api import api_generation
     from ouroboros.extension_surface_names import parse_extension_surface_name
 
@@ -477,7 +490,10 @@ def reviewed_declaration_locked(name: str, bundle: Optional[_ExtensionRegistrati
     return {"tool": copy.deepcopy(matches[0]) if len(matches) == 1 else {},
             "provides_place": any(isinstance(entry, dict) and entry.get("provides") == "place"
                                   for entry in (bundle.contributions if bundle is not None else ())),
-            "plugin_api": api_generation(manifest) if manifest is not None else ""}
+            "plugin_api": api_generation(manifest) if manifest is not None else "",
+            "payload": {"location": str(getattr(getattr(bundle, "loaded_skill", None), "location", "") or ""),
+                        "content_hash": str(getattr(bundle, "content_hash", "") or ""),
+                        "skill_dir": str(getattr(bundle, "skill_dir", "") or "")}}
 
 
 def get_tool_with_generation(name: str) -> tuple[Optional[Dict[str, Any]], str]:
@@ -505,7 +521,7 @@ def get_tool_with_generation(name: str) -> tuple[Optional[Dict[str, Any]], str]:
         if bundle is not None and digest == bundle.generation_digest:
             if not tool.get("content_hash"):
                 tool["content_hash"] = str(bundle.content_hash or "")
-            tool[REVIEWED_DECLARATION] = {"extension_generation": digest,
+            tool[REVIEWED_DECLARATION] = {"extension_generation": digest, "installation": bundle.installation,
                                           **reviewed_declaration_locked(str(name), bundle)}
         return tool, digest
 
@@ -523,6 +539,101 @@ def get_tool_stamped(name: str) -> Optional[Dict[str, Any]]:
 def _record_companion_name(bundle: _ExtensionRegistrations, name: str) -> None:
     if name not in bundle.companion_names:
         bundle.companion_names.append(name)
+
+
+_owned_replacements = threading.local()
+
+
+@contextmanager
+def _skill_payload_lease(drive_root, name: str, *, replacing: bool, reuse_owned_replacement: bool = False):
+    """One fixed kernel lock inode per installed name (even when its payload moves). Never unlink it in use."""
+    from ouroboros.contracts.skill_manifest import canonical_skill_name
+    from ouroboros.platform_layer import file_lock_exclusive_nb, file_lock_shared, file_unlock
+
+    folder = pathlib.Path(drive_root) / "state" / "live_skill_leases"
+    path = folder / f"skill-{canonical_skill_name(name)}.lock"
+    if replacing or reuse_owned_replacement:
+        # The caller running a synchronous activation or rollback can use its own kernel lease. A different
+        # thread (including restart monitors), another drive/name or a forked child borrows nothing.
+        try:
+            key = (os.getpid(), path.resolve())
+        except OSError:
+            yield "live_coordination_unavailable"
+            return
+        held = getattr(_owned_replacements, "keys", None)
+        if held is None:
+            held = _owned_replacements.keys = set()
+        if reuse_owned_replacement and key in held:
+            yield ""
+            return
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        log.debug("Cannot open skill lease for %s", name, exc_info=True)
+        yield "live_coordination_unavailable"
+        return
+    try:
+        try:
+            if replacing:
+                file_lock_exclusive_nb(fd)
+            else:
+                file_lock_shared(fd, blocking=False)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                yield "skill_in_use" if replacing else "skill_replacement_in_progress"
+            else:
+                log.debug("Cannot acquire skill lease for %s", name, exc_info=True)
+                yield "live_coordination_unavailable"
+            return
+        if replacing:
+            held.add(key)
+        try:
+            yield ""
+        finally:
+            if replacing:
+                held.remove(key)
+            file_unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def live_skill_replacement_guard(drive_root, name: str):
+    """Try once; an empty result holds the exclusive lease through swap and any rollback."""
+    return _skill_payload_lease(drive_root, name, replacing=True)
+
+
+def skill_use_lease(drive_root, name: str, *, reuse_owned_replacement: bool = False):
+    """Try a shared lease once; only a synchronous launch may borrow its thread's matching writer lease."""
+    return _skill_payload_lease(drive_root, name, replacing=False, reuse_owned_replacement=reuse_owned_replacement)
+
+
+@contextmanager
+def live_call_work_lease(*specs: Dict[str, Any]):
+    """Hold shared leases for the exact loaded feature/provider before entering the media loop."""
+    from ouroboros.contracts.realtime import RealtimeSetupError
+    from ouroboros.skill_grant_follow import installation_token
+
+    publications = {}
+    with _lock:
+        for spec in specs:
+            name, generation = spec["skill"], spec["extension_generation"]
+            bundle = _extensions.get(name)
+            if bundle is None or name in _unloading or bundle.generation_digest != generation:
+                raise RealtimeSetupError("skill_changed", f"{name} changed before the call could start. Try again.")
+            if not bundle.api_instances:
+                raise RealtimeSetupError("live_coordination_unavailable", f"Cannot identify {name}'s installation.")
+            publications[name] = (bundle.api_instances[0]._drive_root, bundle.skill_dir, bundle.installation)
+    with ExitStack() as leases:
+        for name, (drive, directory, installation) in publications.items():
+            if refusal := leases.enter_context(skill_use_lease(drive, name)):
+                detail = (f"{name} is being replaced. Try again when the replacement finishes."
+                          if refusal == "skill_replacement_in_progress" else f"Cannot coordinate live work for {name}.")
+                raise RealtimeSetupError(refusal, detail)
+            # A worker may already have landed the new folder before the server sees its reconcile request.
+            if installation and installation_token(drive, name, directory) != installation:
+                raise RealtimeSetupError("skill_changed", f"{name} changed before the call could start. Try again.")
+        yield
 
 
 @contextmanager

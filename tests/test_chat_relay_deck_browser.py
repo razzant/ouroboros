@@ -232,8 +232,20 @@ def test_relay_notes_stack_fans_out_and_folds(direct_server_with_data, browser_e
                 'each receiver shows its whole name, on its own line below a long capsule if need be'
             page.evaluate(_FRAMES)
             _snapshot(page, tmp_path, f'{prefix}-dark-main-open', MAIN, facts)
-            main_cards.nth(0).locator('.chat-relay-act').click()
+            # In Main the group heading replaces Show less.
+            assert main_cards.nth(0).locator('.chat-relay-act').is_hidden()
+            main_head = page.locator(f'{MAIN} .chat-deck-head')
+            assert main_head.locator('.chat-deck-head-count').inner_text() == '2 notes'
+            page.evaluate("""() => { window.__pictures = 0; new MutationObserver((records) => {
+                for (const r of records) for (const n of r.addedNodes) if (n.classList?.contains('chat-deck-pictures')) window.__pictures += 1;
+            }).observe(document.querySelector('#chat-messages').parentElement, { childList: true }); }""")
+            main_head.click()
             assert main_front.get_attribute('data-deck') == 'closed'
+            # The folding cards leave as pictures beside the transcript (inert copies, the head's drawing with them)
+            # until the motion ends.
+            page.wait_for_function('() => window.__pictures > 0')
+            page.locator('#page-chat > .chat-deck-pictures').wait_for(state='detached')
+            assert main_head.count() == 0
             # --- The Project room: a lone note, a stack of four with his words, and a stack of eight at the end. ---
             _open_project(page, room)
             cards = page.locator(f'{feed} .chat-relay-note')

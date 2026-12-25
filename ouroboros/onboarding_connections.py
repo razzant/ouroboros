@@ -14,7 +14,8 @@ host:
   before its review (``api_connection_identity``);
 - adds the token alone to the completion's one settings write (``completion_settings``); the completion's route
   (``guard_completion``) refuses a card's values from the Telegram Mini App, since a code names the account's owner,
-  and notes consent in the starter marker before starting the skill. After Reset only the Finish that commits
+  and that write notes consent in the starter marker before its bytes land (``FinishConsent``; one for a shown code
+  that cannot be noted saves nothing). After Reset only the Finish that commits
   the new selection records cards for that choice. A skill started by the write already knows the
   link it waits for (``awaited_code_digest``); the code is never written to Settings or a log. A card carries its
   code and options only when the wizard drew the QR and the link that hold that code; without them the token comes
@@ -46,6 +47,7 @@ import re
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.utils import utc_now_iso
@@ -297,10 +299,9 @@ def completion_settings(body: Dict[str, Any]) -> Dict[str, str]:
 def guard_completion(endpoint: Callable[[Any], Any]) -> Callable[[Any], Any]:
     """The completion route with its connection cards: their values are refused from the Telegram Mini App before
     anything is written (a pairing code names the account's owner, the power the skill's own settings refuse there:
-    ``request_may_change_owner``), and once a completion that carried them is saved, the owner's consent is recorded
-    and the cards settle in the background."""
+    ``request_may_change_owner``). The completion's own write notes the owner's consent (``FinishConsent``)."""
     async def completion(request: Any) -> Any:
-        from ouroboros.gateway._helpers import request_drive_root, request_json_or
+        from ouroboros.gateway._helpers import request_json_or
 
         body = await request_json_or(request, {})
         cards = body.get("connections") if isinstance(body, dict) else None
@@ -309,62 +310,83 @@ def guard_completion(endpoint: Callable[[Any], Any]) -> Callable[[Any], Any]:
 
             return unsaved_error("A connection card's token and code are not accepted from the Telegram Mini App; "
                                  "finish setup in Ouroboros itself.", 403, code="connection_owner_only")
-        # The consent is noted BEFORE the write that saves the token: a skill that starts on that write already sees
-        # the link it waits for (``awaited_code_digest``). Only a write that positively did not land withdraws it;
-        # an unknown outcome (``saved: null``, a write still finishing) keeps it.
-        drive_root = request_drive_root(request) if cards else None
-        if cards:
-            from ouroboros.skill_starter import reset_governs
-
-            if await asyncio.to_thread(reset_governs, drive_root):
-                # The settings writer records only its winning Reset cards; a Reset whose offer marker is gone
-                # (a durable receipt says it ran) is never mistaken for an ordinary setup here.
-                return await endpoint(request)
-        before = await asyncio.to_thread(_connections, drive_root) if cards else []
-        recorded = await asyncio.to_thread(record_consent, drive_root, cards) if cards else []
-        response = await endpoint(request)
-        if recorded and _unsaved(response):
-            await asyncio.to_thread(_withdraw, drive_root, recorded, before)
-        elif recorded:
-            settle_later(drive_root)  # an installed skill settles now; a starter run still installing settles after it
-        return response
+        return await endpoint(request)
     return completion
 
 
-def _unsaved(response: Any) -> bool:
-    """Whether a completion answer says positively that its write did not land (``saved: false``)."""
-    try:
-        payload = json.loads(bytes(getattr(response, "body", b"") or b"{}"))
-    except ValueError:
-        return False
-    return isinstance(payload, dict) and payload.get("saved") is False
+class ConsentNotRecorded(RuntimeError):
+    """A shown code's consent could not be noted inside its Finish's write: nothing is saved."""
 
 
-def _connections(drive_root: pathlib.Path) -> List[Any]:
-    """The marker's cards before this completion."""
-    from ouroboros.skill_starter import read_marker
+class FinishConsent:
+    """A Finish's connection cards in its one settings write (``gateway.onboarding._persist``): the consent and its
+    withdrawal run under that writer's document lock, so no other Finish of this profile comes between them and the
+    write. A Reset ``selection`` stages them under its receipt; without one they replace the same skills' cards."""
 
-    try:
-        return list(read_marker(drive_root).get("connections") or [])
-    except Exception:  # noqa: BLE001 — unreadable: nothing of it to put back
-        return []
+    def __init__(self, drive_root: pathlib.Path, selection: Optional[Dict[str, Any]], raw: Any,
+                 written: Dict[str, Any]) -> None:
+        from ouroboros.settings_setup_contract import ONBOARDING_ATTEMPT_KEY, ONBOARDING_COMPLETED_KEY
+
+        self.drive_root, self.selection, self.raw, self.recorded, self.superseded = drive_root, selection, raw, [], []
+        self.facts = {key: str(written.get(key) or "") for key in (ONBOARDING_COMPLETED_KEY, ONBOARDING_ATTEMPT_KEY)}
+
+    def record(self) -> None:
+        """In the write's precondition, before its bytes land: a skill started by it already sees its link."""
+        from ouroboros.gateway.owner_settings import SettingsPreconditionFailed
+
+        try:
+            self.recorded, self.superseded = _record_consent(self.drive_root, self.raw, selection=self.selection)
+        except SettingsPreconditionFailed:
+            raise  # the Reset changed: refused as any precondition
+        except Exception as exc:  # noqa: BLE001 — a shown code's consent is not on record: its token is not saved
+            log.warning("The setup's connection card consent could not be recorded (%s)", type(exc).__name__)
+            raise ConsentNotRecorded() from exc
+
+    def unsaved(self) -> None:
+        """No commit reported, in the same lock. A Reset draft goes where the document does not name its receipt; an
+        ordinary consent goes (``_withdraw``) where the document, read strictly, lacks this write's completion facts.
+        An unread document or a write that landed before it failed keeps either: an unknown outcome is no refusal."""
+        from ouroboros.config import load_settings_lock_held
+
+        if self.selection:
+            return withdraw_reset_draft(self.drive_root, self.selection)
+        try:
+            settings = load_settings_lock_held(strict=True, persist_upgrades=False) if self.recorded else {}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("The setup's unsaved connection card consent could not be judged (%s)", type(exc).__name__)
+            return
+        if self.recorded and any(str(settings.get(key) or "") != value for key, value in self.facts.items()):
+            _withdraw(self.drive_root, self.recorded, self.superseded)
+
+    def saved(self) -> None:
+        """After the commit: a Reset draft is activated by the receipt it committed, inside the write's lock; an
+        ordinary consent settles once that lock is free (a starter run still installing settles after it)."""
+        from ouroboros.skill_starter import update_marker
+
+        if self.selection:
+            update_marker(self.drive_root, lambda marker: committed_reset_cards(marker, self.selection), fsync=True)
+        elif self.recorded:
+            settle_later(self.drive_root)
 
 
-def _withdraw(drive_root: pathlib.Path, recorded: List[Dict[str, Any]], before: List[Any]) -> None:
-    """Take back exactly this completion's records under the marker's lock, and put back what they replaced; every
-    other key and record of the marker (a starter run's, another completion's) stays."""
+def _withdraw(drive_root: pathlib.Path, recorded: List[Dict[str, Any]], superseded: List[Dict[str, Any]]) -> None:
+    """Take back exactly this completion's records under the marker's lock, putting back in their place exactly the
+    cards its own write replaced as it read them (``_record_consent``). A record is this completion's only while it
+    stands exactly as written (``_replace_card``): an outcome another writer recorded since (a settle, an uninstall)
+    and a newer choice stay. Every other key and record stays; cards that cannot be read are not written over."""
     from ouroboros.skill_starter import update_marker
 
-    ours = {(record["skill"], record["at"]) for record in recorded}
-
-    def change(current: Dict[str, Any]) -> Dict[str, Any]:
-        if current.get("reset_id"):
-            return {}  # the original non-Reset consent is gone
-        kept = [c for c in current.get("connections") or [] if (c.get("skill"), c.get("at")) not in ours]
-        present = {c.get("skill") for c in kept}
-        replaced = [c for c in before if isinstance(c, dict) and c.get("skill") in {s for s, _ in ours}
-                    and c.get("skill") not in present]
-        return {"connections": kept + replaced}
+    def change(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        standing = current.get("connections", [])
+        if current.get("reset_id") or not isinstance(standing, list):
+            return None  # the original non-Reset consent is gone, or nothing of it can be read now
+        restored: List[Any] = []
+        for card in standing:
+            if card in recorded:  # as this completion wrote it, never merely the same skill and moment
+                restored += [old for old in superseded if old["skill"] == card["skill"]]
+            else:
+                restored.append(card)
+        return {"connections": restored} if restored != standing else None
 
     try:
         update_marker(drive_root, change)
@@ -372,30 +394,104 @@ def _withdraw(drive_root: pathlib.Path, recorded: List[Dict[str, Any]], before: 
         log.warning("The setup's unsaved connection card consent could not be withdrawn (%s)", type(exc).__name__)
 
 
+UNVERIFIED_LINK = "unverified"  # no code's SHA-256 is this: a link may wait that cannot be read, so nobody binds yet
+
+
+def _code_digest(code: Any) -> Optional[str]:
+    """The SHA-256 of a code in the form the wizard mints, else None: what a card showed cannot be named."""
+    import hashlib
+
+    return hashlib.sha256(code.encode("utf-8")).hexdigest() if isinstance(code, str) and _CODE.fullmatch(code) else None
+
+
+_TO_POST = ("pending", "waiting")  # the writer's only states of a card whose post is still to come
+
+
+def _settled(record: Dict[str, Any]) -> bool:
+    """Whether a card's ``post`` is an outcome its writer records: ``posted``, ``none`` (its token went alone) or
+    ``failed: …``. A status nobody wrote (missing, of another type, any other word) is no outcome."""
+    post = record.get("post")
+    return post in ("posted", "none") or (isinstance(post, str) and post.startswith("failed:"))
+
+
+def _no_link(record: Dict[str, Any]) -> bool:
+    """Whether a card says positively that no link the wizard showed stands behind it: it holds no code and keeps no
+    digest, and it either sent its token alone and is still to settle (``pending`` with empty ``options``, the shape
+    its writer records) or has a settled outcome (posted; none; failed, where an owner's uninstall, or a release that
+    kept no digest, dropped what it held). Any other card may stand for one, its link unknown: one still to settle
+    that lost its code, or one under a status nobody wrote. The link's reader, the settle and the retirements read a
+    card by this one rule."""
+    if "code" in record or "pairing_digest" in record:
+        return False
+    return _settled(record) or (record.get("post") == "pending" and record.get("options") == {})
+
+
+def _this_attempt(record: Dict[str, Any], marker: Dict[str, Any]) -> Optional[bool]:
+    """Whether a card belongs to the attempt the marker is under: False only for another Reset's (two ids that
+    differ), None where that cannot be told (an id of another type, or on one side alone). An ordinary setup has none
+    on either side; older records spell that ``null``."""
+    ids = ["" if value is None else value for value in (record.get("reset_id"), marker.get("reset_id"))]
+    if not all(isinstance(value, str) for value in ids) or bool(ids[0]) != bool(ids[1]):
+        return None
+    return ids[0] == ids[1]
+
+
+def _named(record: Any) -> bool:
+    """Whether a card names its skill as a declaration does (``_NAME``): only such a card is another skill's."""
+    return isinstance(record, dict) and isinstance(record.get("skill"), str) and bool(_NAME.fullmatch(record["skill"]))
+
+
+def _staged(pending: Any) -> Optional[List[Dict[str, Any]]]:
+    """A Reset draft's cards as their writer stages them, one or more and each ``_named``, else None (unknown)."""
+    records = pending.get("records") if isinstance(pending, dict) else None
+    return records if isinstance(records, list) and records and all(_named(record) for record in records) else None
+
+
+def _draft_may_hold(marker: Dict[str, Any], skill: str) -> bool:
+    """Whether a Reset Finish staged a card that may hold a code shown for ``skill`` and its outcome is not known yet:
+    until it is activated or positively cancelled the code grants nothing and no link is said not to wait."""
+    pending = marker.get("pending_connections")
+    records = _staged(pending)
+    if records is None:
+        return pending is not None  # a draft nobody can read, or no writer stages, may hold any skill's link
+    return any(record["skill"] == skill and not _no_link(record) and _this_attempt(record, marker) is not False
+               for record in records)
+
+
 def awaited_code_digest(drive_root: Any, skill: str) -> Optional[str]:
     """The SHA-256 of the one-time code the wizard showed for ``skill``, else None: while the card still holds the code
     (its post pending or waiting, whatever its installation's standing, which may still be landing or unreadable),
     and after a card that held one was retired unposted (its ``pairing_digest``, until an owner uninstall drops it).
     The skill's own rule for a link it waits for applies from its first moment; only a post that landed hands the code
-    to the skill itself. Never raises; the code itself never leaves the record."""
-    import hashlib
+    to the skill itself. None means no link waits: no marker at all (a server, Docker or an older install) or no card
+    of this Reset for ``skill`` but those that positively hold none (``_no_link``). A marker or card that exists but
+    cannot be read or verified (a card still to settle that lost its code, or under a status nobody wrote, included),
+    and a Reset Finish's staged card until its outcome is known, name ``UNVERIFIED_LINK``: the skill then binds nobody
+    new. Never raises; the code itself never leaves the record."""
+    from ouroboros.skill_starter import strict_marker
 
-    from ouroboros.skill_starter import read_marker
-
-    try:
-        marker = read_marker(pathlib.Path(drive_root))
-        records = marker.get("connections") or []
-    except Exception:  # noqa: BLE001 — unreadable: no promise is known
-        return None
+    marker = strict_marker(drive_root)
+    if marker is None:
+        return UNVERIFIED_LINK
+    records = marker.get("connections", [])
+    if not isinstance(records, list) or _draft_may_hold(marker, skill):  # a falsy other type too: never "no card"
+        return UNVERIFIED_LINK
     for record in records:
-        if not isinstance(record, dict) or record.get("reset_id") != marker.get("reset_id") \
-                or record.get("skill") != skill:
+        if not _named(record):
+            return UNVERIFIED_LINK  # a card nobody can read, or whose skill no declaration names, may be this skill's
+        if record["skill"] != skill or _no_link(record):
             continue
-        if isinstance(record.get("pairing_digest"), str) and _DIGEST.fullmatch(record["pairing_digest"]):
-            return record["pairing_digest"]  # a card retired unposted: the link it showed stays required
-        if record.get("post") in ("pending", "waiting") and isinstance(record.get("code"), str) \
-                and _CODE.fullmatch(record["code"]):
-            return hashlib.sha256(record["code"].encode("utf-8")).hexdigest()
+        this = _this_attempt(record, marker)
+        if this is False:
+            continue
+        if this is None:
+            return UNVERIFIED_LINK  # it may be the link this attempt showed
+        if "pairing_digest" in record:  # a card retired unposted: the link it showed stays required
+            held = record["pairing_digest"]
+            return held if isinstance(held, str) and _DIGEST.fullmatch(held) else UNVERIFIED_LINK
+        # Only a pending or waiting post still holds its code: one without it, or anything else, is not as written.
+        waits = record.get("post") in _TO_POST
+        return _code_digest(record.get("code")) or UNVERIFIED_LINK if waits else UNVERIFIED_LINK
     return None
 
 
@@ -415,18 +511,87 @@ def selected_reset_cards(drive_root: pathlib.Path, raw: Dict[str, Any], ids: Opt
 def committed_reset_cards(marker: Dict[str, Any], selection: Dict[str, Any]) -> Dict[str, Any]:
     """Activate the cards staged by this committed Finish; recovery runs the same comparison after a stop."""
     pending = marker.get("pending_connections")
-    if not isinstance(pending, dict) or marker.get("reset_id") != selection.get("reset_id"):
+    if pending is None or marker.get("reset_id") != selection.get("reset_id"):
         return {}
-    if pending.get("receipt") and pending["receipt"] == selection.get("connection_receipt"):
-        return {"connections": pending["records"], "pending_connections": None}
-    return {"pending_connections": None}  # this Finish won without that draft's cards
+    committed, receipt = selection.get("connection_receipt"), _draft_receipt(pending)
+    if not receipt or not (committed is None or (isinstance(committed, str) and committed)):
+        return {}  # the draft cannot be told from the committed one: it stays unknown
+    if receipt != committed:
+        return {"pending_connections": None}  # this Finish won without that draft's cards
+    records = _staged(pending)  # cards its reader cannot read stay unknown under their own receipt too
+    return {} if records is None else {"connections": records, "pending_connections": None}
+
+
+def _draft_receipt(pending: Any) -> str:
+    receipt = pending.get("receipt") if isinstance(pending, dict) else None
+    return receipt if isinstance(receipt, str) else ""
+
+
+def uncommitted_reset_draft(marker: Dict[str, Any], settings: Dict[str, Any]) -> Dict[str, Any]:
+    """The field that cancels a staged draft whose Finish positively did not commit: ``settings``, the document read
+    strictly under its writer, holds no selection or one that names another receipt or none. ``{}`` while that cannot
+    be said: a draft without its own receipt, or a selection nobody can read."""
+    from ouroboros.skill_starter import RESET_SELECTION_SETTING
+
+    receipt, raw = _draft_receipt(marker.get("pending_connections")), settings.get(RESET_SELECTION_SETTING)
+    try:
+        selection = json.loads(raw) if raw not in (None, "") else {}
+    except (TypeError, ValueError):
+        return {}
+    if not receipt or not isinstance(selection, dict):
+        return {}
+    named = selection.get("connection_receipt")
+    other = named is None or (isinstance(named, str) and named != "" and named != receipt)
+    return {"pending_connections": None} if other else {}
+
+
+def withdraw_reset_draft(drive_root: pathlib.Path, selection: Dict[str, Any]) -> None:
+    """After a Reset Finish whose settings write reported no commit, in that writer's lock: drop exactly its own staged
+    cards where the document, read strictly, does not name their receipt. An unread document, or a write that landed
+    before it failed, keeps them for the next start to settle. Never raises: the write's own refusal is the answer."""
+    try:
+        _cancel_unsaved(drive_root, selection["connection_receipt"])
+    except Exception as exc:  # noqa: BLE001 — the draft stays unknown
+        log.warning("The setup's unsaved Reset card could not be withdrawn (%s)", type(exc).__name__)
+
+
+def cancel_unsaved_draft(drive_root: pathlib.Path) -> None:
+    """Drop a staged draft no saved Finish names, under the settings writer, so no Finish is between the two. Never
+    raises: a writer or a document that cannot be read leaves it unknown."""
+    from ouroboros.gateway.owner_settings import settings_document_mutation
+
+    try:
+        with settings_document_mutation():
+            _cancel_unsaved(drive_root)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("The setup's staged Reset card could not be judged (%s)", type(exc).__name__)
+
+
+def _cancel_unsaved(drive_root: pathlib.Path, receipt: str = "") -> None:
+    from ouroboros.config import load_settings_lock_held
+    from ouroboros.skill_starter import update_marker
+
+    settings = load_settings_lock_held(strict=True, persist_upgrades=False)
+    update_marker(drive_root, lambda marker: uncommitted_reset_draft(marker, settings) if not receipt or
+                  _draft_receipt(marker.get("pending_connections")) == receipt else {}, fsync=True)
 
 
 def record_consent(drive_root: pathlib.Path, raw: Any, *, selection: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-    """Save consent for this root and Reset. Tokens stay in Settings and never enter the marker."""
+    """Save consent for this root and Reset. Tokens stay in Settings and never enter the marker. Raises where a card
+    that showed a code, or any card of a Reset, could not be recorded; a token sent alone needs no record."""
+    return _record_consent(drive_root, raw, selection=selection)[0]
+
+
+def _record_consent(drive_root: pathlib.Path, raw: Any, *, selection: Optional[Dict[str, Any]] = None
+                    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """``record_consent`` and, for an ordinary setup, the cards its write replaced, taken from the very read that write
+    made under the marker's lock: what a refused completion puts back (``_withdraw``). Cards that cannot be read fail
+    that write, so they never stand for "none replaced"."""
     from ouroboros.skill_starter import update_marker
 
     reset_id = selection["reset_id"] if selection else ""
+    records: List[Dict[str, Any]] = []
+    superseded: List[Dict[str, Any]] = []
     try:
         records = [{"skill": card["skill"], "token_key": card["token_key"], **({"code": code} if code else {}),
                     **({"reset_id": reset_id} if reset_id else {}), "release": _bundled_release(card),
@@ -441,16 +606,21 @@ def record_consent(drive_root: pathlib.Path, raw: Any, *, selection: Optional[Di
                     raise SettingsPreconditionFailed("The connection card's Reset has changed.")
                 if selection:
                     return {"pending_connections": {"receipt": selection["connection_receipt"], "records": records}}
-                kept = [old for old in marker.get("connections") or [] if old.get("skill") not in names]
-                return {"connections": kept + records}
+                standing = marker.get("connections", [])
+                if not isinstance(standing, list):
+                    raise ValueError("the recorded connection cards cannot be read")
+                replaced = [isinstance(old, dict) and isinstance(old.get("skill"), str) and old["skill"] in names
+                            for old in standing]
+                superseded[:] = [old for old, gone in zip(standing, replaced) if gone]
+                return {"connections": [old for old, gone in zip(standing, replaced) if not gone] + records}
 
             update_marker(drive_root, add, fsync=bool(selection))
-        return records
+        return records, superseded
     except Exception as exc:  # noqa: BLE001
-        if reset_id:
-            raise  # a Reset cannot publish its receipt until the matching cards are durable
+        if reset_id or any("code" in record for record in records):
+            raise  # no receipt, and no token, is saved before the cards whose code was shown are on record
         log.warning("The setup's connection card consent could not be recorded (%s)", type(exc).__name__)
-        return []
+        return [], []
 
 
 def _bundled_release(card: Dict[str, Any]) -> str:
@@ -674,46 +844,92 @@ def _replace_card(drive_root: pathlib.Path, previous: dict, replacement: dict) -
 
     def change(marker: dict) -> Optional[dict]:
         records = marker.get("connections") or []
-        if previous.get("reset_id") != marker.get("reset_id") or previous not in records:
+        if _this_attempt(previous, marker) is not True or previous not in records:
             return None
         return {"connections": [replacement if entry == previous else entry for entry in records]}
 
     marker = update_marker(drive_root, change)
-    return replacement.get("reset_id") == marker.get("reset_id") and replacement in (marker.get("connections") or [])
+    return _this_attempt(replacement, marker) is True and replacement in (marker.get("connections") or [])
 
 
 def _retired(record: Dict[str, Any], standing: str) -> Dict[str, Any]:
     """A card that will never post (another release or installation, a starter item that ended skipped or failed, a
     route that refused it): its code leaves the record but keeps its digest, so the private link the owner was shown at
     Finish stays the only one the skill binds until a binding spends it (Telegram: ``TELEGRAM_PAIRING_SPENT``) or an
-    owner uninstall retires the card (``retire_uninstalled_cards``)."""
-    import hashlib
-
+    owner uninstall retires the card (``retire_uninstalled_cards``). A code that names no digest, as a card still to
+    settle that lost its code, leaves ``null`` there: the link stays unknown, never "none was shown"; a digest the card
+    already kept stands, and a card that sent its token alone keeps none (``_no_link``)."""
     retired = {key: value for key, value in record.items() if key != "code"}
-    if isinstance(record.get("code"), str) and _CODE.fullmatch(record["code"]):
-        retired["pairing_digest"] = hashlib.sha256(record["code"].encode("utf-8")).hexdigest()
+    if "pairing_digest" not in record and not _no_link(record):
+        retired["pairing_digest"] = _code_digest(record.get("code"))
     return {**retired, "post": standing}
 
 
-def retire_uninstalled_cards(marker: Dict[str, Any], name: str, removed: Optional[Dict[str, Any]]) -> List[Any]:
-    """The connections after a confirmed owner uninstall of ``name``: a card bound to the removed installation (a
-    settle bound it, or ``removed``, the install record just cleared, was this Reset's built-in landing) is retired
-    and its pairing code leaves the record; a card whose own installation has not landed yet keeps waiting."""
+def retire_uninstalled_cards(marker: Dict[str, Any], name: str, removed: Optional[Dict[str, Any]],
+                             withdrawn: Optional[Dict[str, Any]] = None, *, bucket: str) -> Dict[str, Any]:
+    """The marker's fields a confirmed owner uninstall of folder ``name`` changes, ``{}`` for none. Only a removal that
+    proves the built-in copy gone changes any: its folder's ``bucket`` is the built-in one and the install record just
+    cleared (``removed``), where there was one, names the built-in ``name``. A card of exactly this attempt then loses
+    its pairing code and digest where it was bound to that copy, keeps only a digest (its own installation ended), was
+    that record's landing, or had its choice withdrawn under this Reset (``withdrawn``: it never lands). A staged Reset
+    card (``pending_connections``) likewise. A name alone, a card of an unknown attempt and one still to land wait."""
+    from ouroboros.skill_sources import BUILTIN_ID
+
     landing = removed or {}
-    records = []
-    for record in marker.get("connections") or []:
-        if (isinstance(record, dict) and record.get("skill") == name
-                and record.get("reset_id") == marker.get("reset_id")
-                and (record.get("post") in ("pending", "waiting") or "pairing_digest" in record)
-                and (record.get("installation") or "pairing_digest" in record
-                     or ((landing.get("source") or {}).get("kind") == "builtin"
-                         and landing.get("starter_reset_id") == record.get("reset_id")))):
-            kept = {key: value for key, value in record.items() if key not in ("code", "pairing_digest")}
-            post = record["post"] if record.get("post") not in ("pending", "waiting") else \
-                "failed: the owner uninstalled the skill"
-            record = {**kept, "post": post}
-        records.append(record)
-    return records
+    native = landing == {"native_target": name}  # this built-in folder itself, proven gone without any record
+    if bucket != "native" or (landing and not native and ((landing.get("source") or {}).get("kind") != "builtin"
+                                                          or (landing.get("entry") or name) != name)):
+        return {}
+    fact = (withdrawn or {}).get(f"{BUILTIN_ID}/{name}")
+    never = isinstance(fact, dict) and bool(fact.get("reset_id")) and fact.get("reset_id") == marker.get("reset_id") \
+        and fact.get("name") == name and not fact.get("unproven")
+
+    def retire(record: Any) -> Any:
+        if not isinstance(record, dict) or record.get("skill") != name or _this_attempt(record, marker) is not True:
+            return record
+        waits = not _settled(record)  # its post still owed, or a status nobody wrote: it ends as an uninstall
+        landed = bool(landing) and (landing.get("starter_reset_id") or "") == (record.get("reset_id") or "")
+        if not (waits or "code" in record or "pairing_digest" in record) or not (
+                record.get("installation") or "pairing_digest" in record or landed or never):
+            return record
+        kept = {key: value for key, value in record.items() if key not in ("code", "pairing_digest")}
+        return {**kept, "post": "failed: the owner uninstalled the skill"} if waits else kept
+
+    fields: Dict[str, Any] = {}
+    cards, pending = marker.get("connections"), marker.get("pending_connections")
+    if isinstance(cards, list) and (kept := [retire(card) for card in cards]) != cards:
+        fields["connections"] = kept
+    staged = pending.get("records") if isinstance(pending, dict) else None
+    if isinstance(staged, list) and (kept := [retire(card) for card in staged]) != staged:
+        fields["pending_connections"] = {**pending, "records": kept}
+    return fields
+
+
+def retire_marked_uninstalls(drive_root: pathlib.Path) -> None:
+    """At a start: a confirmed uninstall whose own note of the cards was cut short (``after_owner_uninstall``) is taken
+    from its durable mark (``builtin_uninstalled_at``), where every card of that skill that may stand for a link (one
+    ``_no_link`` does not clear, a code-holding one or one still to settle that lost its code alike) was consented to
+    before it. Never raises: a link it cannot judge stays required."""
+    from ouroboros.skill_starter import update_marker
+    from ouroboros.skill_uninstall_state import builtin_uninstalled_at
+
+    def change(marker: Dict[str, Any]) -> Dict[str, Any]:
+        reset_id, pending, fields = marker.get("reset_id"), marker.get("pending_connections"), {}
+        lists = [marker.get("connections"), pending.get("records") if isinstance(pending, dict) else None]
+        held = [card for cards in lists if isinstance(cards, list) for card in cards
+                if isinstance(card, dict) and not _no_link(card)]
+        for name in sorted({card["skill"] for card in held if isinstance(card.get("skill"), str)}):
+            at = builtin_uninstalled_at(drive_root, name, reset_id)
+            if at and all(card.get("reset_id") == reset_id and datetime.fromisoformat(card["at"]) <= at
+                          for card in held if card.get("skill") == name):
+                fields.update(retire_uninstalled_cards({**marker, **fields}, name, {  # with that mark it never lands
+                    "source": {"kind": "builtin"}, "starter_reset_id": reset_id}, bucket="native"))
+        return fields
+
+    try:
+        update_marker(drive_root, change, fsync=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("A recorded uninstall's connection cards could not be retired (%s)", type(exc).__name__)
 
 
 def _settle_records(drive_root: pathlib.Path, *, post: Optional[Send]) -> List[Dict[str, Any]]:
@@ -721,14 +937,18 @@ def _settle_records(drive_root: pathlib.Path, *, post: Optional[Send]) -> List[D
 
     marker = read_marker(drive_root)
     for record in marker.get("connections") or []:
-        if not isinstance(record, dict) or record.get("post") not in ("pending", "waiting"):
+        if not _named(record) or record.get("post") not in ("pending", "waiting"):
             continue
         name = str(record.get("skill") or "")
-        if record.get("reset_id") != marker.get("reset_id"):
+        if _this_attempt(record, marker) is not True:
             continue
         standing, chosen = _installation(drive_root, record, marker)
         if standing == "wait":
             continue
+        if not standing and not _no_link(record) and not _code_digest(record.get("code")):
+            # A code that cannot be read, or a card still to settle without its code: never granted, posted or read
+            # as none (its options are never posted alone).
+            standing = "failed: the code the card showed cannot be read"
         if standing:  # terminal: the card is retired and the code it held leaves the record
             _replace_card(drive_root, record, _retired(record, standing))
             continue
@@ -773,7 +993,8 @@ def settle_later(drive_root: pathlib.Path) -> None:
 
 
 __all__ = [
-    "api_connection_identity", "awaited_code_digest", "card_keys", "completion_settings", "declared_card",
-    "guard_completion", "parse_connections", "record_consent", "retire_uninstalled_cards", "settle", "settle_later",
-    "starter_connection",
+    "UNVERIFIED_LINK", "api_connection_identity", "awaited_code_digest", "cancel_unsaved_draft", "card_keys",
+    "completion_settings", "declared_card", "guard_completion", "parse_connections", "record_consent",
+    "retire_marked_uninstalls", "retire_uninstalled_cards", "settle", "settle_later", "starter_connection",
+    "uncommitted_reset_draft", "withdraw_reset_draft",
 ]

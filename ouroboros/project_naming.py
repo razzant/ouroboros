@@ -174,13 +174,11 @@ def _project_naming_usage_scope(drive_root: Optional[Any], task_id: str):
     root_task_id = str(persisted.get("root_task_id") or metadata.get("root_task_id") or scoped_task_id)
     parent_task_id = str(persisted.get("parent_task_id") or metadata.get("parent_task_id") or "")
     budget_root = persisted.get("budget_drive_root") or metadata.get("budget_drive_root") or drive_root
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
-
-    global_limit = resolve_total_budget_usd()
     try:
         root_limit = float(runtime_setting("OUROBOROS_PER_TASK_COST_USD", "0") or 0)
     except (TypeError, ValueError):
         root_limit = 0.0
+    # No copy of the total budget: the reservation resolves the live limit (``usage_accounting._global_limit``).
     return UsageScope(
         drive_root=budget_root,
         task_id=scoped_task_id,
@@ -188,7 +186,6 @@ def _project_naming_usage_scope(drive_root: Optional[Any], task_id: str):
         parent_task_id=parent_task_id,
         category="project_naming",
         source="project_naming",
-        global_limit_usd=global_limit,
         root_limit_usd=root_limit if root_limit > 0 else None,
     )
 
@@ -403,57 +400,28 @@ def _refresh_root_cost_after_naming(drive_root: Any, task_id: str) -> None:
         log.debug("project naming cost refresh failed for %s", task_id, exc_info=True)
 
 
-def _slot_address(endpoint: str) -> str:
-    """One spelling for a server's loopback names (``localhost``, ``127.0.0.1``, ``::1``; scheme, port and path kept),
-    for the naming slot comparison alone: request-wire evidence keeps each exact address."""
-    from urllib.parse import urlsplit, urlunsplit
-
-    from ouroboros.server_window import host_address
-
-    try:
-        parts = urlsplit(endpoint)
-        host, port = (parts.hostname or "").lower(), parts.port
-    except ValueError:
-        return endpoint
-    if host != "localhost" and str(host_address(host) or "") not in ("127.0.0.1", "::1"):
-        return endpoint
-    return urlunsplit((parts.scheme, f"127.0.0.1:{port}" if port else "127.0.0.1", parts.path, parts.query, ""))
-
-
-def _local_engine_stated(model: str) -> bool:
-    """Whether a local engine stated its own window for this route (capability evidence from ``server_metadata``:
-    llama.cpp, vLLM, Ollama or LM Studio answering for itself), read from the record without a fetch; an owner's window
-    acknowledgement keeps the statement beneath it (``server_window``). A gateway on a private address forwarding to a
-    cloud model states none."""
-    from ouroboros import capability_evidence as ce
-    from ouroboros.llm_routing import resolve_target
-    from ouroboros.server_window import SOURCE_SERVER_METADATA
-
-    target = resolve_target(model)
-    identity = target.get("capability_route") or target
-    evidence = ce.probe(ce.canonical_evidence_root(), provider=target.get("provider", ""),
-                        model=str(identity.get("model") or model), base_url=identity.get("base_url", ""),
-                        allow_fetch=False, target=target, api_key=target.get("api_key", ""))
-    return SOURCE_SERVER_METADATA in (evidence.source, (evidence.server_window or {}).get("source"))
-
-
 def _light_shares_turn_slot(light: Tuple[str, bool], turn_lead: Optional[Dict[str, Any]]) -> bool:
-    """Whether the Light naming call on ``light`` would queue on the local model the named turn runs on: one address
-    (``llm_openai_compatible.local_endpoint``, loopback names as one, ``_slot_address``) that is the built-in model's,
-    or a server whose local engine stated its own window (``_local_engine_stated``). A gateway on a private address
-    forwarding to a cloud model shares no model slot, and its name keeps the call.
+    """Whether the Light naming call on ``light`` would wait behind the turn on the local model it runs on, by the model
+    queue's own identity: both are the person's own model (``llm_openai_compatible.local_server_route``) at one engine
+    address (``model_concurrency.engine_address``: loopback names and ``/v1`` as one), and that address is the built-in
+    model's (whatever connection reaches it, one computation) or each of the two models stated itself a local engine
+    there (``model_concurrency.stated_local_engine``). A cloud model the same Ollama forwards and a gateway on a private
+    address forwarding to a cloud model share no model slot, and their name keeps the call.
 
     The turn runs on the model it carries (``turn_lead``, ``route_choice.task_lead``: a Main chat's own choice),
     else on Main's route, which an empty Light slot follows too. A route that cannot be read keeps the call."""
     try:
-        from ouroboros.llm_openai_compatible import local_endpoint
+        from ouroboros.llm_openai_compatible import local_server_route
+        from ouroboros.llm_routing import resolve_target
+        from ouroboros.model_concurrency import built_in_route, engine_address, stated_local_engine
         from ouroboros.route_choice import following_route
 
         turn = (str(turn_lead["model"]), bool(turn_lead["use_local"])) if turn_lead else following_route("main")
-        slot = _slot_address(local_endpoint(*light))
-        if not slot or slot != _slot_address(local_endpoint(*turn)):
+        routes = [built_in_route() if use_local else resolve_target(model) for model, use_local in (light, turn)]
+        address = engine_address(routes[0].get("base_url"))
+        if not all(map(local_server_route, routes)) or not address or address != engine_address(routes[1].get("base_url")):
             return False
-        return light[1] or turn[1] or _local_engine_stated(turn[0]) or _local_engine_stated(light[0])
+        return light[1] or turn[1] or all(stated_local_engine(route) for route in routes)
     except Exception:
         log.debug("the naming slot check failed; the call is kept", exc_info=True)
         return False
@@ -608,15 +576,16 @@ def spawn_turn_namer(
                     coined or not str(existing.get("suggested_name") or "").strip())
                 return fields if written["kept"] else None
 
-            write_task_result(drive_root, task_id, status, suggested_name=name, model_coined_name=coined or None,
-                              _field_projector=_unless_adopted)
+            stored = write_task_result(drive_root, task_id, status, suggested_name=name, model_coined_name=coined or None,
+                                       _field_projector=_unless_adopted)
             # A cosmetic namer may settle concurrently with or after the ordinary
             # post-task worker.  The shared refresh/checkpoint critical section
             # linearizes both cases without marking an unfinished phase complete.
             _refresh_root_cost_after_naming(drive_root, task_id)
-            if broadcast is not None and written["kept"]:
+            if broadcast is not None and written["kept"] and stored.get("suggested_name") == name:
                 try:
-                    broadcast({"type": "task_named", "task_id": task_id, "suggested_name": name})
+                    event = {"type": "task_named", "task_id": task_id, "suggested_name": name}
+                    broadcast({**event, "model_coined": True} if coined == stored.get("model_coined_name") == name else event)
                 except Exception:
                     log.debug("task_named broadcast failed for %s", task_id, exc_info=True)
         except Exception:
@@ -740,14 +709,30 @@ def without_continue(name: Any) -> str:
     return name.strip()
 
 
+def has_model_coined_name(record: Dict[str, Any]) -> bool:
+    """Only the namer's proof for this exact suggestion, not for one it replaced."""
+    coined = record.get("model_coined_name")
+    return isinstance(coined, str) and bool(coined.strip()) and coined == record.get("suggested_name")
+
+
 def summary_stands_as_name(record: Dict[str, Any]) -> bool:
     """A run's display name is its own closing sentence and no author titled it: the equality the closing write
     leaves, its gist's first sentence (``task_finalization``), or the whole gist a one-sentence summary wrote before.
-    Every root once took its sentence as its name, so the current producer's narrower rule proves less."""
+    Every root once took its sentence as its name, so the current producer's narrower rule proves less. A name its
+    namer coined (``model_coined_name``, the same bytes) is that name, whatever the sentence says."""
     from ouroboros.text_sentences import first_sentence
 
     name, gist = str(record.get("suggested_name") or "").strip(), str(record.get("wake_summary") or "").strip()
-    return bool(name) and name in (gist, first_sentence(gist)) and not str(record.get("title") or "").strip()
+    return (bool(name) and name in (gist, first_sentence(gist)) and not str(record.get("title") or "").strip()
+            and not has_model_coined_name(record))
+
+
+def summary_name_word(record: Dict[str, Any]) -> Dict[str, bool]:
+    """``named_by_summary`` for a work's own carrier of its name and closing sentence: ``summary_stands_as_name``, read
+    from the whole record before a projection shortens the gist or leaves the coined name behind; {} without both."""
+    if not (str(record.get("suggested_name") or "").strip() and str(record.get("wake_summary") or "").strip()):
+        return {}
+    return {"named_by_summary": summary_stands_as_name(record)}
 
 
 def _host_subject(record: Dict[str, Any]) -> str:
@@ -770,7 +755,7 @@ def work_shown_name(record: Optional[Dict[str, Any]]) -> str:
 def work_name_open(record: Dict[str, Any]) -> bool:
     """No author titled this work and its display name is empty or provably the host's own stand-in. A name the
     record cannot prove host-derived may be someone's choice, and stays."""
-    if str(record.get("title") or "").strip():
+    if str(record.get("title") or "").strip() or has_model_coined_name(record):
         return False
     shown = str(record.get("suggested_name") or "").strip()
     return not shown or summary_stands_as_name(record) or shown == _host_subject(record)
@@ -814,7 +799,9 @@ def adopt_continued_work_name(txn: Any, work_id: str, name: str) -> tuple:
         return name, ""
     if not work_name_open(current):
         return "", f"the work is already named {work_shown_name(current)!r}"
-    updated = stamp_task_result_schema({**current, "title": name, "suggested_name": name, "updated_at": utc_now_iso()})
+    updated = {**current, "title": name, "suggested_name": name, "updated_at": utc_now_iso()}
+    updated.pop("own_time_title", None)  # the author's replacement is not the clock's default, even with the same words
+    updated = stamp_task_result_schema(updated)
     txn.store_task(updated, pending_drive=pending_drive_rule(txn, current, updated), current=current)
     return name, ""
 

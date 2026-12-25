@@ -2,27 +2,24 @@ import { acceptanceGroupWithIncident, acceptanceIncidentFromTaskDetail } from '.
 export { acceptanceIncidentFromTaskDetail } from './acceptance_incident_presentation.js';
 import { setInertCardPresentation } from './task_phase_chip.js';
 import { escapeHtmlAttr, sinceLocalTime } from './utils.js';
-import { isStoreMigrating, taskSourceDownloadUrl } from './api_client.js';
+import { getTaskReviewHistory, isStoreMigrating, taskSourceDownloadUrl } from './api_client.js';
 import { harnessIdentityMarkup } from './harness_presentation.js';
 import { bindScrollFade, replaceScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
 import { reconcileReviewMarkup } from './review_dom_patch.js';
-import { noticeLine } from './host_notice_text.js';
+import { fmt, tx } from './i18n.js';
 import {
     actorAnswered, actorAwaiting, actorUnresolved, authorDoctrineLines, formatReviewProjection, heldProgress,
     inheritReviewRecordPhase, mergeReviewRecordAttempt, mergeReviewTaskPhase, reviewRecordActivity, seatAdviser, seatOwed,
 } from './review_record_card.js';
 import { planRecordEngaged, planRecordGroup } from './plan_record_presentation.js';
-import { renderOpinionReviews, reviewViews } from './review_opinions.js';
-import { getTaskReviewHistory } from './api_client.js';
+import { renderOpinionReviews, reviewSummaryNotice, reviewViews, writeReviewAnchorTitle } from './review_opinions.js';
+export { resayReviewAnchor } from './review_opinions.js';
 export { formatReviewProjection } from './review_record_card.js';
 
 const escapeHtmlText = escapeHtmlAttr;
 
 const SURFACE_ORDER = new Map([
-    ['skill', 0],
-    ['plan', 1],
-    ['task_acceptance', 2],
-    ['review_record', 3],
+    ['skill', 0], ['plan', 1], ['task_acceptance', 2], ['review_record', 3],
 ]);
 
 const ACTIVE_STATES = new Set(['queued', 'running', 'open', 'working', 'pending']);
@@ -58,7 +55,7 @@ export function setReviewAnchor(record, enabled, writePhase) {
     record.reviewAnchor = enabled;
     setInertCardPresentation(record, enabled);
     if (enabled) {
-        record.titleEl.textContent = record.suggestedName || 'Reviews';
+        writeReviewAnchorTitle(record);
     } else {
         writePhase(record, 'working');
         if (!record.suggestedName && !record.lastHumanHeadline) {
@@ -160,9 +157,10 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
     const skill = text(attempt.skill || defaults.skill);
     const jobId = text(attempt.job_id || attempt.jobId);
     const recordId = text(attempt.record_id || attempt.recordId);
+    const position = attempt.history_position;
     const id = attemptIdentity(attempt, [
         text(attempt.content_hash), text(attempt.review_round),
-        text(attempt.snapshot_attempt), String(ordinal + 1),
+        text(attempt.snapshot_attempt), text(attempt.history_id || attempt.row_address) || String(ordinal + 1),
     ].join(':'));
     if (!id) return null;
     const lifecycleStatus = text(attempt.lifecycle_status || attempt.job_status);
@@ -178,6 +176,11 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
     const state = lifecycleOnly
         ? normalizedState(lifecycleStatus || explicitStatus, defaults.state || 'unavailable')
         : normalizedState(rawStatus, defaults.state || 'unavailable');
+    const label = [
+        attempt.review_round != null ? `round ${attempt.review_round}` : '',
+        attempt.snapshot_attempt != null ? `attempt ${attempt.snapshot_attempt}` : '',
+    ].filter(Boolean).join(' · ');
+    const summary = text(attempt.summaryNotice?.text || attempt.summary || attempt.text || attempt.terminal_reason || attempt.error);
     return {
         id,
         surface: 'skill',
@@ -191,13 +194,14 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
             attempt.ts || attempt.timestamp || attempt.finished_at
             || attempt.started_at || attempt.queued_at,
         ),
-        ordinal,
-        label: [
-            attempt.review_round != null ? `round ${attempt.review_round}` : '',
-            attempt.snapshot_attempt != null ? `attempt ${attempt.snapshot_attempt}` : '',
-        ].filter(Boolean).join(' · ') || `attempt ${ordinal + 1}`,
-        summary: text(attempt.summary || attempt.text || attempt.terminal_reason || attempt.error)
-            || (lifecycleOnly ? 'Review verdict unavailable.' : ''),
+        ...(position?.source === 'chat' && Number.isSafeInteger(position.offset) ? { historyOffset: position.offset } : {}),
+        ...(attempt.history_id ? { historyId: text(attempt.history_id) } : {}),
+        ...(attempt.history_id && defaults.pageCursor ? { historyPage: { id: text(attempt.history_id), cursor: defaults.pageCursor } } : {}),
+        ordinal, round: attempt.review_round, snapshotAttempt: attempt.snapshot_attempt,
+        label: label || `attempt ${ordinal + 1}`,
+        ...(!label ? { pageOrdinalLabel: true } : {}),
+        summaryNotice: attempt.summaryNotice ?? null, summaryFallback: !summary && lifecycleOnly,
+        summary: summary || (lifecycleOnly ? 'Review verdict unavailable.' : ''),
         superseded: Boolean(attempt.superseded),
         replayed: Boolean(attempt.replayed || attempt.replay || attempt.replay_of || attempt.replayed_from_ts),
         revised: Boolean(attempt.snapshot_revised || attempt.revised_snapshot || attempt.revised),
@@ -212,7 +216,7 @@ function normalizeSkillAttempt(attempt, defaults = {}, ordinal = 0) {
     };
 }
 
-function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true } = {}) {
+function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true, pageCursor = null } = {}) {
     if (!group || typeof group !== 'object' || text(group.surface) !== 'skill') return null;
     const id = text(group.id || group.group_id);
     const ownerTaskId = text(group.presentation_owner_task_id);
@@ -231,6 +235,7 @@ function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true } 
             && groupVerdict.toLowerCase() === lifecycleStatus.toLowerCase()
             && LIFECYCLE_TERMINAL_STATES.has(lifecycleStatus.toLowerCase()));
     const defaults = {
+        pageCursor,
         skill: text(group.skill || row.skill),
         status: lifecycleOnly
             ? text(group.review_status || group.review_verdict)
@@ -288,7 +293,7 @@ function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true } 
         summary: text(group.summary || latest?.summary)
             || (lifecycleOnly ? 'Review verdict unavailable.' : ''),
         lifecycleOnly,
-        lifecycleStatus,
+        lifecycleStatus: savedSkill(latest) ? latest.lifecycleStatus : lifecycleStatus,
         activeCount: finiteCount(group.active_count) ?? (state === 'queued' || state === 'running' ? 1 : 0),
         attemptCount: Math.max(count, attempts.length),
         countIsAuthoritative: group.count_is_authoritative === true,
@@ -296,8 +301,8 @@ function normalizeSkillGroup(group, row = {}, { allowRowTaskIdFallback = true } 
     };
 }
 
-export function reviewGroupFromHistoryRow(row) {
-    return normalizeSkillGroup(row?.review_group, row);
+export function reviewGroupFromHistoryRow(row, pageCursor) {
+    return normalizeSkillGroup(row?.review_group, row, { pageCursor });
 }
 
 export function classifyReviewLifecycle(row) {
@@ -334,8 +339,7 @@ export function classifyReviewLifecycle(row) {
         count_is_authoritative: lifecycle.count_is_authoritative === true,
         attempts: lifecycle.job_id || lifecycle.id ? [{
             ...lifecycle,
-            // A host notice says its line (its phrase and its step, e.g. a fresh review), never its raw reason (`error`).
-            ...(noticeLine(row) ? { summary: noticeLine(row) } : {}),
+            summaryNotice: reviewSummaryNotice(row),
             ts: timestamp,
             job_id: lifecycle.job_id || lifecycle.id,
             status: reviewStatus,
@@ -427,18 +431,18 @@ function planAttempt(wave, index, isCurrent, live) {
     // whose reviewers were too few for a verdict reports the same counts in the neutral
     // tone (the stored DEGRADED word is the host's placeholder and never paints).
     const settledNoQuorum = !custodyPending && verdict === 'DEGRADED';
-    const [progress, heldTone] = custodyPending || settledNoQuorum ? heldProgress(
+    const [progress, heldTone, progressFacts] = custodyPending || settledNoQuorum ? heldProgress(
         custodyPending && roster.some(actorUnresolved) && !roster.some(actorAwaiting) ? 'unresolved' : (custodyPending && live ? 'in progress' : 'no verdict'), roster, (actor) => actor.ok === true) : ['', ''];
     return {
         id,
         surface: 'plan',
         state,
-        progress,
+        progress, progressFacts,
         tone: settledNoQuorum ? 'neutral' : heldTone || statusTone(state, custodyPending ? '' : verdict),
         verdict,
         timestamp: text(wave.reviewed_at || wave.ts || wave.timestamp || wave.closed_at),
-        ordinal: index,
-        label: wave.cycle_index != null ? `wave ${wave.cycle_index}` : `wave ${index + 1}`,
+        ordinal: index, waveNumber: wave.cycle_index ?? index + 1,
+        label: `wave ${wave.cycle_index ?? index + 1}`,
         summary: text(wave.reason || wave.summary),
         superseded,
         compact: Boolean(wave.compact),
@@ -471,7 +475,7 @@ function currentPlanAttempt(current, index) {
         verdict: status,
         timestamp: text(current.ts || current.timestamp),
         ordinal: index,
-        label: 'current attempt',
+        label: 'current attempt', currentAttemptLabel: true,
         summary: text(current.reason),
         superseded: false,
         compact: false,
@@ -753,7 +757,7 @@ export function planReviewGroupFromTaskDetail(detail, ownerTaskId = '') {
         subjectTaskId: owner,
         initiatorTaskId: owner,
         state,
-        progress,
+        progress, progressFacts: currentAttempt?.progressFacts,
         tone: progress ? currentAttempt.tone : statusTone(state, currentVerdict),
         verdict: currentVerdict,
         summary: text(current.reason || currentAttempt?.summary),
@@ -809,25 +813,25 @@ export function taskAcceptanceGroupFromTaskDetail(detail, ownerTaskId = '') {
         // slot is a recorded gap. A settled panel without a verdict says so in words; DEGRADED stays in its detail.
         const live = awaited && text(detail?.status).toLowerCase() === 'running' && !panel?.superseded && index === panels.length - 1;
         const held = { FAIL: 'FAIL', PASS: live ? 'PASS so far' : 'PASS' }[verdict.toUpperCase()] || (live ? 'in progress' : 'no verdict');
-        const [progress, heldTone] = awaited || verdict.toUpperCase() === 'DEGRADED' ? heldProgress(held, roster, (actor) => text(actor.transport_status) === 'success') : ['', ''];
+        const [progress, heldTone, progressFacts] = awaited || verdict.toUpperCase() === 'DEGRADED' ? heldProgress(held, roster, (actor) => text(actor.transport_status) === 'success') : ['', ''];
         // The host composed this sentence; the card prints it verbatim and
         // leads the detail with it, because the renderer shows detailText over
         // summary. The panel's own verdict and identity are untouched.
         const late = panel?.late_settlement && typeof panel.late_settlement === 'object' ? panel.late_settlement : null;
-        const lateNote = late ? text(late.note) : '';
+        const lateNote = late ? text(late.note) : '', panelLabel = text(panel?.panel_id || index + 1);
         return {
             id: [attemptIdentity(panel, `panel:${index + 1}`),
                 panel.task_attempt == null ? '' : `task-attempt:${panel.task_attempt}`,
                 panel.panel_index == null ? '' : `panel-index:${panel.panel_index}`].filter(Boolean).join(':'),
             surface: 'task_acceptance',
             state: live ? 'running' : (panel?.superseded ? 'superseded' : 'terminal'),
-            progress,
+            progress, progressFacts,
             tone: !awaited || held === 'FAIL' ? statusTone('terminal', verdict)
                 : (heldTone || (live ? 'working' : (held === 'PASS' ? statusTone('terminal', verdict) : 'neutral'))),
             verdict,
             timestamp: text(panel?.ts || panel?.timestamp),
-            ordinal: index,
-            label: `panel ${text(panel?.panel_id || index + 1)}${late ? ' · settled after the task ended' : ''}`,
+            ordinal: index, panelLabel, lateSettlement: Boolean(late),
+            label: `panel ${panelLabel}${late ? ' · settled after the task ended' : ''}`,
             summary: lateNote || text(panel?.reason),
             superseded: Boolean(panel?.superseded),
             replayed: false,
@@ -841,7 +845,7 @@ export function taskAcceptanceGroupFromTaskDetail(detail, ownerTaskId = '') {
                 authorDispositionText(panel.author_disposition), 'Cost unavailable'].filter(Boolean).join('\n'),
         };
     });
-    return acceptanceGroupWithIncident({ owner, attempts, incident, authorDecisionText, statusTone });
+    return { ...acceptanceGroupWithIncident({ owner, attempts, incident, authorDecisionText, statusTone }), progressFacts: attempts.at(-1)?.progressFacts };
 }
 
 /** The task's own review-ledger records (panels carrying `record_id`), one attempt per record, oldest first. */
@@ -910,6 +914,11 @@ export function reviewGroupsFromTaskDetail(detail, ownerTaskId = '') {
     ].filter(Boolean);
 }
 
+// Match the server's saved Skill fold: stored `ts` string, then chat stream position.
+const savedSkill = attempt => attempt?.historyOffset !== undefined;
+const compareSavedSkill = (a, b) => a.timestamp === b.timestamp ? a.historyOffset - b.historyOffset
+    : a.timestamp > b.timestamp ? 1 : -1;
+
 export function mergeReviewGroup(store, incoming) {
     if (!(store instanceof Map) || !incoming?.id || !incoming.presentationOwnerTaskId) return null;
     const prior = store.get(incoming.id);
@@ -934,6 +943,7 @@ export function mergeReviewGroup(store, incoming) {
         }
         const previousTerminal = previous?.state === 'terminal' || previous?.state === 'superseded';
         const incomingActive = attempt.state === 'queued' || attempt.state === 'running';
+        if (savedSkill(previous) && savedSkill(attempt) && compareSavedSkill(attempt, previous) < 0) continue;
         const replacesCompactedPlan = (
             incoming.surface === 'plan'
             && previous?.compact === true
@@ -946,6 +956,9 @@ export function mergeReviewGroup(store, incoming) {
         let mergedAttempt = previousTerminal && incomingActive && !replacesCompactedPlan
             ? { ...attempt, ...previous }
             : { ...(previous || {}), ...attempt };
+        if (previous?.summaryNotice && !attempt.summaryNotice && attempt.lifecycleOnly && previous.lifecycleStatus === attempt.lifecycleStatus) {
+            mergedAttempt.summaryNotice = previous.summaryNotice; // the plain history summary of this same job has no template
+        }
         // A lifecycle terminal frame can arrive after the domain history row
         // for the same attempt.  It contributes timing/execution facts, but
         // its `succeeded`/`completed` word is not a review verdict and must
@@ -962,7 +975,8 @@ export function mergeReviewGroup(store, incoming) {
                     ? lifecycleOnlyTone(attempt.lifecycleStatus, previous.state)
                     : previous.tone,
                 verdict: previous.verdict,
-                summary: previous.summary || attempt.summary,
+                summary: previous.summary || attempt.summary, summaryFallback: previous.summary ? previous.summaryFallback : attempt.summaryFallback,
+                summaryNotice: previous.summary ? previous.summaryNotice : attempt.summaryNotice,
                 lifecycleOnly: false,
             };
         }
@@ -989,19 +1003,23 @@ export function mergeReviewGroup(store, incoming) {
                 && (attempt.state === 'queued' || attempt.state === 'running')
             ) {
                 mergedById.set(id, {
-                    ...attempt, state: 'superseded', tone: 'neutral', superseded: true, progress: '',
+                    ...attempt, state: 'superseded', tone: 'neutral', superseded: true, progress: '', progressFacts: undefined,
                 });
             }
         }
     }
     const priorIds = prior.attempts.map((attempt) => attempt.id);
     const priorOnly = priorIds.filter((id) => !incomingIds.has(id));
+    const incomingSaved = savedSkill(incoming.attempts.at(-1));
+    const allSaved = incomingSaved && [...mergedById.values()].every(savedSkill);
     // A projection that contains every known attempt owns their order (for
     // example, terminal Skill history arriving after one live row). A bounded
     // projection that omits a known attempt keeps established order; a new
     // timestamped identity is inserted before a later known timestamp.
     let order;
-    if (priorOnly.length === 0) {
+    if (allSaved) {
+        order = [...mergedById.values()].sort(compareSavedSkill).map(attempt => attempt.id);
+    } else if (priorOnly.length === 0) {
         order = incoming.attempts.map((attempt) => attempt.id);
     } else {
         order = [...priorIds];
@@ -1010,8 +1028,9 @@ export function mergeReviewGroup(store, incoming) {
             const timestamp = text(attempt.timestamp);
             const insertBefore = timestamp
                 ? order.findIndex((id) => {
-                    const existing = text(mergedById.get(id)?.timestamp);
-                    return existing && existing > timestamp;
+                    const existing = mergedById.get(id);
+                    return savedSkill(existing) && savedSkill(attempt) ? compareSavedSkill(existing, attempt) > 0
+                        : text(existing?.timestamp) > timestamp;
                 })
                 : -1;
             if (insertBefore >= 0) order.splice(insertBefore, 0, attempt.id);
@@ -1030,6 +1049,10 @@ export function mergeReviewGroup(store, incoming) {
         attempts: order.map((id) => mergedById.get(id)).filter(Boolean),
         attemptCount: Math.max(prior.attemptCount || 0, incoming.attemptCount || 0, mergedById.size),
     };
+    if (allSaved) merged.attempts = merged.attempts.map((attempt, ordinal) => ({ ...attempt, ordinal,
+        superseded: ordinal < order.length - 1,
+        label: attempt.pageOrdinalLabel ? `attempt ${ordinal + 1}` : attempt.label,
+    }));
     if (records) {
         const latest = merged.attempts.at(-1);
         merged.taskPhase = taskPhase;
@@ -1057,24 +1080,6 @@ export function mergeReviewGroup(store, incoming) {
         merged.verdict = active.verdict || (merged.lifecycleOnly ? '' : merged.state);
         merged.summary = active.summary || merged.summary;
         merged.activeCount = activeAttempts.length;
-    }
-    if (incoming.lifecycleOnly && incoming.attempts.length && !activeAttempts.length) {
-        // Project a lifecycle-only group from the latest merged attempt.  A
-        // late frame for an existing attempt inherits that attempt's typed
-        // verdict; a genuinely new attempt stays neutral instead of borrowing
-        // the previous attempt's group-level PASS.
-        const latestAttempt = merged.attempts.at(-1);
-        if (latestAttempt) {
-            merged.state = latestAttempt.state;
-            merged.tone = reviewTone(
-                latestAttempt.state,
-                latestAttempt.verdict,
-                latestAttempt.lifecycleStatus,
-            );
-            merged.verdict = latestAttempt.verdict || '';
-            merged.summary = latestAttempt.summary || merged.summary;
-            merged.lifecycleOnly = Boolean(latestAttempt.lifecycleOnly);
-        }
     }
     const priorLatestAttempt = prior.attempts.at(-1);
     const mergedLatestAttempt = merged.attempts.at(-1);
@@ -1109,28 +1114,30 @@ export function mergeReviewGroup(store, incoming) {
             || text(mergedLatestAttempt.timestamp) <= text(priorLatestAttempt.timestamp)
         )
     );
-    if (omittedLatestLifecycle || delayedSemanticProjection) {
-        // A stale refresh can omit the newest terminal lifecycle row or carry
-        // an older semantic row first seen after the newer one arrived live.
-        // Both keep the header on the newest proved attempt; an unresolved
-        // lifecycle still cannot borrow the older semantic verdict.
-        merged.state = priorLatestAttempt.state;
-        merged.tone = reviewTone(
-            priorLatestAttempt.state,
-            priorLatestAttempt.verdict,
-            priorLatestAttempt.lifecycleStatus,
-        );
-        merged.verdict = priorLatestAttempt.verdict || '';
-        merged.summary = priorLatestAttempt.summary || merged.summary;
-        merged.lifecycleOnly = Boolean(priorLatestAttempt.lifecycleOnly);
-        merged.lifecycleStatus = priorLatestAttempt.lifecycleStatus || merged.lifecycleStatus;
+    // The last response may be an older page. A lifecycle-only completion
+    // also cannot supply a semantic verdict that its attempt never had.
+    const savedHeader = incomingSaved && savedSkill(mergedLatestAttempt);
+    const headerAttempt = !activeAttempts.length && (
+        savedHeader ? mergedLatestAttempt
+            : (omittedLatestLifecycle || delayedSemanticProjection ? priorLatestAttempt
+                : (incoming.lifecycleOnly && incoming.attempts.length ? mergedLatestAttempt : null))
+    );
+    if (headerAttempt) {
+        merged.state = headerAttempt.state;
+        merged.tone = reviewTone(headerAttempt.state, headerAttempt.verdict, headerAttempt.lifecycleStatus);
+        merged.verdict = headerAttempt.verdict || '';
+        merged.summary = savedHeader ? headerAttempt.summary : headerAttempt.summary || merged.summary;
+        merged.lifecycleOnly = Boolean(headerAttempt.lifecycleOnly);
+        if (savedHeader || omittedLatestLifecycle || delayedSemanticProjection) {
+            merged.lifecycleStatus = savedHeader ? headerAttempt.lifecycleStatus : headerAttempt.lifecycleStatus || merged.lifecycleStatus;
+        }
     }
     merged.initiatorTaskId = uniformAttemptInitiator(
         merged.attempts,
         incoming.initiatorTaskId || prior.initiatorTaskId,
     );
-    // The progress phrase belongs to the attempt the header speaks for.
-    if ('progress' in merged) merged.progress = text((activeAttempts.at(-1) || merged.attempts.at(-1))?.progress);
+    const progressAttempt = activeAttempts.at(-1) || merged.attempts.at(-1);
+    if ('progress' in merged) Object.assign(merged, { progress: text(progressAttempt?.progress), progressFacts: progressAttempt?.progressFacts });
     if (JSON.stringify(prior) === JSON.stringify(merged)) return prior;
     store.set(merged.id, merged);
     return merged;
@@ -1288,6 +1295,7 @@ export function createReviewHydrator({ fetchDetail, applyDetail, onState = () =>
             const state = states.get(taskId);
             return !state || (!state.inFlight && !state.migrationTimer && state.lastStatus !== 'error');
         },
+        pending: id => states.get(id)?.inFlight?.then(() => states.get(id)?.inFlight),
         // `fresh`: one more read after an in-flight read; a predicate can say that its answer already supplied the fact.
         hydrate(taskIdValue, revisionValue = null, { onDomWrite = null, fresh = false } = {}) {
             const taskId = text(taskIdValue);
@@ -1428,7 +1436,6 @@ export function createReviewPresentationController({
     if (!(state.expandedGroups instanceof Set)) state.expandedGroups = new Set();
     if (state.sectionExpanded !== true) state.sectionExpanded = false;
 
-    // Only the toggled facts and the open boxes a render retired need work. Keyed survivors keep their binding.
     const factsFades = new Set();
     const releaseFacts = (body) => { replaceScrollFade(body); factsFades.delete(body); };
     const onFactsToggle = ({ target }) => {
@@ -1440,8 +1447,7 @@ export function createReviewPresentationController({
     };
     host?.addEventListener?.('toggle', onFactsToggle, true);
 
-    // Keyed reconciliation keeps a focused control in place; a node an update had to replace hands
-    // focus to its successor (the same group, source, facts or action), never to the page.
+    // A retired focused control hands focus to its keyed successor, never to the page.
     const focusedControl = () => {
         const active = host?.ownerDocument?.activeElement;
         if (!active || !host?.contains?.(active)) return null;
@@ -1471,7 +1477,8 @@ export function createReviewPresentationController({
         // The door's words are its one text node, before the chevron its card draws (chat.js), as a status chip's are.
         let words = summary.firstChild;
         if (words?.nodeType !== 3) words = summary.insertBefore(summary.ownerDocument.createTextNode(''), words || null);
-        const said = groupCount ? `Reviews ${groupCount}${activeCount ? ` · ${activeCount} active` : ''}` : (failedEmpty ? 'Reviews' : '');
+        const said = groupCount ? [fmt('Reviews {n}', { n: groupCount }), activeCount && fmt('{n} active', { n: activeCount })].filter(Boolean).join(' · ')
+            : failedEmpty ? tx('Reviews') : '';
         if (words.data !== said) words.data = said;
         summary.setAttribute?.('aria-expanded', state.sectionExpanded ? 'true' : 'false');
         const history = [...groups.values()].find(group => group.historyTask);
@@ -1497,9 +1504,9 @@ export function createReviewPresentationController({
             // The reader names the file by the source's words, never a path a model chose. A reviewer's answer
             // reads as Markdown (its Source view and Download keep the exact text); saved detail stays plain text.
             const markdown = read.dataset.reviewReadKind === 'markdown';
-            const filename = `${String(read.dataset.reviewReadName || 'Saved review').replace(/[\\/:]+/g, '-')}.${markdown ? 'md' : 'txt'}`;
+            const filename = `${String(read.dataset.reviewReadName || tx('Saved review')).replace(/[\\/:]+/g, '-')}.${markdown ? 'md' : 'txt'}`;
             onRead({ filename, mime: markdown ? 'text/markdown' : 'text/plain', kind: markdown ? 'markdown' : 'text', source: { durable: url }, reader: { url },
-                provenance: read.dataset.reviewReadSha ? `Saved source ${read.dataset.reviewReadSha}` : 'Saved review text' }, read, event);
+                provenance: read.dataset.reviewReadSha ? fmt('Saved source {sha}', { sha: read.dataset.reviewReadSha }) : tx('Saved review text') }, read, event);
             return;
         }
         const history = event.target?.closest?.('[data-review-history]');
@@ -1543,6 +1550,15 @@ export function createReviewPresentationController({
     return {
         groups,
         render,
+        // Back restores the reader's saved opening, not a new hydrate or a toggle of the current state.
+        restoreReading({ group, expanded, facts }) {
+            const openGroup = expanded && group && !state.expandedGroups.has(group);
+            if (openGroup) state.expandedGroups.add(group);
+            if (!state.sectionExpanded || openGroup) { state.sectionExpanded = true; render(); }
+            if (!facts) return;
+            const box = Array.from(host.querySelectorAll('[data-review-facts]')).find(node => node.dataset.reviewFacts === group);
+            if (box) box.open = true;
+        },
         update(group) {
             const prior = groups.get(group?.id), merged = mergeReviewGroup(groups, group);
             if (merged && merged !== prior) render();

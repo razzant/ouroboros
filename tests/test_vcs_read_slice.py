@@ -167,6 +167,31 @@ def test_identity_unborn_dirty_refs_merge_base_and_linked_worktree(world):
     assert "GIT_ERROR" in read(ctx, action="identity", repository="corrupt")
 
 
+def test_identity_and_history_accept_an_admitted_git_root_alias_but_refuse_subdirectories(world, monkeypatch):
+    from ouroboros import workspace_admission
+    from ouroboros.tools import vcs_read
+
+    _registry, ctx, _system, project = world
+    root = project.resolve()
+    alias = root.with_name("git-reported-root")
+    (root / "sub").mkdir()
+    real = vcs_read._run_read_git
+    monkeypatch.setattr(vcs_read, "_run_read_git", lambda repo, args, **kw:
+                        str(alias) if args == ["rev-parse", "--show-toplevel"] else real(repo, args, **kw))
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+    ids = {str(root): (8, 11), str(alias): (8, 11), str(root / "sub"): (8, 12)}
+    monkeypatch.setattr(workspace_admission, "directory_file_id", lambda path: ids.get(str(path)))
+    identity = json.loads(read_ok(ctx, action="identity").split("\n\nVCS target:")[0])
+    assert identity["worktree"] == str(alias)
+    assert identity["head"] == git(project, "rev-parse", "HEAD")
+    assert "first" in read_ok(ctx, action="log", max_count=1)
+    # A bound workspace (e.g. a read-only child) can be a subdirectory; an explicit repository argument
+    # would reject it at ingress before either reader reaches the worktree-root comparison.
+    monkeypatch.setattr(ctx, "workspace_root", root / "sub")
+    for action in ("identity", "log"):
+        assert "repository must name the Git worktree root" in read(ctx, action=action)
+
+
 def test_identity_dirty_uses_the_same_git_config_as_status(world, tmp_path, monkeypatch):
     _registry, ctx, _system, project = world
     ignore = tmp_path / "global-ignore"

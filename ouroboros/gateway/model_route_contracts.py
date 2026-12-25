@@ -15,7 +15,7 @@ except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import Literal, NotRequired, TypedDict  # type: ignore[assignment]
 
 __all__ = ["WebSearchLeg", "WebSearchRoute", "ResponseLimit", "ResponseCeiling", "ResponseLimitRoute",
-           "ResponseLimitPreview", "ResponseLimitAckResponse", "CapabilityAckRequest",
+           "InheritedRoleWindow", "ResponseLimitPreview", "ResponseLimitAckResponse", "CapabilityAckRequest",
            "ContextWindowAck", "ContextWindowClear", "ContextWindowAckResponse"]
 
 
@@ -76,6 +76,14 @@ class ResponseLimitRoute(TypedDict):
     options: Optional[Dict[str, Any]]  # a subscription's exact account binding, else null
 
 
+class InheritedRoleWindow(TypedDict):
+    """The source setting before account evidence, separate from the effective window."""
+
+    role: str
+    tokens: int
+    limited_by_account: bool
+
+
 class ResponseLimitPreview(TypedDict):
     """``GET /api/settings?response_limit_preview=1``: stores nothing."""
 
@@ -83,6 +91,7 @@ class ResponseLimitPreview(TypedDict):
     response_limit: ResponseLimit  # the effective maximum a send uses
     response_ceiling: ResponseCeiling  # what Settings shows in the field and Apply confirms or clears
     window: Dict[str, Any]  # context_view_facts.window_projection
+    window_inheritance: Optional[InheritedRoleWindow]
     window_route: Dict[str, Any]  # the window acknowledgement's independent fingerprint
     window_ack: bool  # Whether a confirmation can be cleared.
     route_notes: List[Dict[str, Any]]  # what its server showed of its chat template (local_role_order.route_notes)

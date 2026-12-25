@@ -10,12 +10,19 @@ anything is written: an equal placeholder never moves a credential between rows.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Callable, Dict
 
 from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS
+from ouroboros import qwencloud
+from ouroboros.compatible_profiles import key_move_profile
 from ouroboros.secret_masking import (
     MCP_RESPONSE_ONLY_FIELDS, looks_masked_mcp_secret, looks_masked_settings_secret,
     mask_mcp_url, mask_prefixed_secret, mask_settings_secret, rehydrate_mcp_url,
+)
+from ouroboros.settings_launch_inputs import (
+    ENGINE_CONNECTIONS_KEY, LAUNCH_LIST_KEYS, bound_choice_fields, choice_bindings, launch_binding_key, launch_mcp_rows, launch_row_id,
+    list_layer_key, row_binding, row_choice_fields,
 )
 
 
@@ -45,21 +52,31 @@ def rehydrate_rows(incoming: Any, current: Any, *, identity: Callable[[dict], An
 
 # --- MCP_SERVERS ------------------------------------------------------------------
 
+# The flags read by mcp_client.normalize_server_config. A JSON float 1.0 is off
+# under setting_flag, but a browser reposts it as integer 1 (on), even in a
+# neighbouring row. Put only that ambiguous value in its canonical off form.
+_MCP_SETTINGS_FLAGS = ("enabled", "schemas_at_start", "task_session", "browser_policy")
+
+
 def mask_mcp_servers(servers: Any) -> list:
     from ouroboros.mcp_headers import mask_headers
     if not isinstance(servers, list):
         return []
-    try:
-        from ouroboros.mcp_client import canonical_server_id as _mcp_canonical_id
-    except Exception:
-        _mcp_canonical_id = lambda value: str(value or "").strip()  # type: ignore[assignment]
+    from ouroboros.mcp_client import allowed_tool_names, canonical_server_id
+
     out = []
     for entry in servers:
         if not isinstance(entry, dict):
             continue
         clone = dict(entry)
+        for key in _MCP_SETTINGS_FLAGS:
+            value = clone.get(key)
+            if isinstance(value, float) and value == 1.0:
+                clone[key] = False
         if clone.get("id"):
-            clone["id"] = _mcp_canonical_id(clone.get("id"))
+            clone["id"] = canonical_server_id(clone.get("id"))
+        if "allowed_tools" in clone:
+            clone["allowed_tools"] = allowed_tool_names(clone["allowed_tools"])
         if "url" in clone:
             clone["url"] = mask_mcp_url(clone["url"])
         if "headers" in clone:
@@ -93,17 +110,13 @@ def rehydrate_mcp_servers(incoming: Any, current: Any) -> list:
     identity (the loader's ``id``, ``slug`` or ``name``); several claimants raise
     ``MCPSecretIdentityAmbiguous``."""
     from ouroboros.mcp_client import canonical_server_id, raw_server_id
-    from ouroboros.mcp_headers import holds_placeholder, restore_headers
+    from ouroboros.mcp_headers import restore_headers
 
     def prepare(entry: dict) -> dict:
         clone = {key: value for key, value in entry.items() if key not in MCP_RESPONSE_ONLY_FIELDS}
         if clone.get("id"):
             clone["id"] = canonical_server_id(clone.get("id"))
         return clone
-
-    def masked(clone: dict) -> bool:
-        return holds_placeholder(clone.get("headers")) or looks_masked_mcp_secret(str(clone.get("auth_token") or "")) or (
-            "url" in clone and rehydrate_mcp_url(clone["url"], "") != str(clone["url"] or ""))
 
     def restore(clone: dict, existing: dict, server_id: Any) -> dict:
         if "url" in clone:
@@ -114,8 +127,15 @@ def rehydrate_mcp_servers(incoming: Any, current: Any) -> list:
             clone["headers"] = restore_headers(clone["headers"], existing, server_id=server_id)
         return clone
 
-    return rehydrate_rows(incoming, current, identity=raw_server_id, prepare=prepare, masked=masked,
+    return rehydrate_rows(incoming, current, identity=raw_server_id, prepare=prepare, masked=_masked_mcp,
                           restore=restore, ambiguous=MCPSecretIdentityAmbiguous)
+
+
+def _masked_mcp(row: dict) -> bool:
+    from ouroboros.mcp_headers import holds_placeholder
+
+    return holds_placeholder(row.get("headers")) or looks_masked_mcp_secret(row.get("auth_token")) or (
+        "url" in row and rehydrate_mcp_url(row["url"], "") != str(row["url"] or ""))
 
 
 # --- OUROBOROS_CONNECTIONS -----------------------------------------------------------
@@ -194,19 +214,263 @@ class ConnectionSecretIdentityAmbiguous(ValueError):
             "nothing was saved.")
 
 
+class QwenCloudKeyMoved(ConnectionSecretIdentityAmbiguous):
+    """A kept (masked) key on a row whose QwenCloud profile or endpoint changed."""
+
+    code = "QWENCLOUD_KEY_ADDRESS_CHANGED"
+
+    def __init__(self, identity: Any) -> None:  # noqa: D107 - the parent's message is about another case
+        ValueError.__init__(self, f"{self.code}: a QwenCloud key works only in the region it was created in, and "
+                            f"{'@'.join(identity) if identity else 'this key'}'s Base URL or QwenCloud choice changed. "
+                            "Enter the key again and save; nothing was saved.")
+
+
+class ProfileKeyMoved(ConnectionSecretIdentityAmbiguous):
+    """A kept key whose profile or bound endpoint changed."""
+
+    code = "PROFILE_KEY_ADDRESS_CHANGED"
+
+    def __init__(self, identity: Any) -> None:
+        ValueError.__init__(self, f"{self.code}: {'@'.join(identity)} changed its Base URL or profile. "
+                            "Enter the key again and save; nothing was saved.")
+
+
 def rehydrate_connections(incoming: Any, current: Any) -> list:
     """Restore each row's masked secrets from the ONE saved row with the same kind and name.
 
     A placeholder with no saved row behind it (a new or renamed row) is no secret: it saves empty."""
-    def masked(row: dict) -> bool:
-        return any(looks_masked_settings_secret(flat, row.get(field)) for field, flat in _secret_fields(row)
-                   if field in row)
-
-    def restore(row: dict, existing: dict, _identity: Any) -> dict:
+    def restore(row: dict, existing: dict, identity: Any) -> dict:
         for field, flat in _secret_fields(row):
             if field in row and looks_masked_settings_secret(flat, row[field]):
+                if existing and (profile := key_move_profile(existing, row)):
+                    error = QwenCloudKeyMoved if profile == qwencloud.PROFILE else ProfileKeyMoved
+                    raise error(identity)
                 row[field] = str(existing.get(field) or "")
         return row
 
-    return rehydrate_rows(incoming, current, identity=_connection_identity, prepare=dict, masked=masked,
+    return rehydrate_rows(incoming, current, identity=_connection_identity, prepare=dict, masked=_masked_connection,
                           restore=restore, ambiguous=ConnectionSecretIdentityAmbiguous)
+
+
+def _masked_connection(row: dict) -> bool:
+    return any(looks_masked_settings_secret(flat, row.get(field)) for field, flat in _secret_fields(row) if field in row)
+
+
+class LaunchRowsChanged(ValueError):
+    """An edit cannot use those launch values; nothing was saved."""
+
+
+def _launch_choices(key: str, prior: dict, previous: dict, changes: dict) -> dict:
+    """Persist choices at a binding without storing its address or transferring its earlier grants."""
+    if "continue_unconfirmed" in changes:
+        changes["continue_unconfirmed"] = bool(changes["continue_unconfirmed"])
+    if bound_choice_fields(key, changes):
+        witness = launch_binding_key()
+        if not witness:
+            raise LaunchRowsChanged("Restart Ouroboros to verify this launch connection before saving this choice. Nothing was saved.")
+        binding = row_binding(key, prior, witness)
+        options, tools = choice_bindings(previous)
+        keep_ceiling = key == "MCP_SERVERS" and bool(previous.get("allowed_tools")) and "allowed_tools" not in changes
+        if binding != options:
+            retired = bound_choice_fields(key, previous)
+            if keep_ceiling:
+                retired.discard("allowed_tools")
+            previous = {name: value for name, value in previous.items() if name not in retired}
+        # Saving a different option must neither drop the ceiling nor make it an exact grant on this binding.
+        changes["binding"] = [binding, tools] if keep_ceiling and binding != tools else binding
+    merged = {**previous, **changes}
+    if not bound_choice_fields(key, merged):
+        merged.pop("binding", None)
+    return merged
+
+
+class InvalidSettingsList(ValueError):
+    def __init__(self, message: str, code: str):
+        super().__init__(message)
+        self.code = code
+
+
+def read_list_edits(body: dict, effective: dict) -> dict[str, list]:
+    """Validate the posted lists and return their original secret spellings for the authorship check."""
+    from ouroboros.mcp_headers import validate_changed_headers
+    from ouroboros.provider_connections import normalize_connections
+
+    incoming = {}
+    for key in LAUNCH_LIST_KEYS:
+        if key not in body:
+            continue
+        posted = body[key]
+        if key == ENGINE_CONNECTIONS_KEY:
+            from ouroboros.remote_engines import normalize_engine_connections
+
+            rows, error = normalize_engine_connections(posted)
+            if error:
+                raise InvalidSettingsList(error, "engine_connections_invalid")
+            incoming[key] = body[key] = rows
+            continue
+        if key == CONNECTIONS_KEY:
+            posted, error = normalize_connections(posted)
+            if error:
+                raise InvalidSettingsList(error, "connections_invalid")
+            restore = rehydrate_connections
+        else:
+            if not isinstance(posted, list) or not all(isinstance(item, dict) for item in posted):
+                raise InvalidSettingsList("MCP_SERVERS must be a list of server objects.", "MCP_CONFIG_ERROR")
+            restore = rehydrate_mcp_servers
+        incoming[key] = posted
+        body[key] = restore(posted, effective.get(key))
+        if key == "MCP_SERVERS":
+            try:
+                validate_changed_headers(body[key], effective.get(key))
+            except ValueError as exc:
+                raise InvalidSettingsList(str(exc), "MCP_CONFIG_ERROR") from exc
+    return incoming
+
+
+def _compared_row(key: str, row: dict) -> dict:
+    """Ignore the editor's spellings which do not change a launch row's actual fields."""
+    if key == ENGINE_CONNECTIONS_KEY:
+        return row
+    if key == CONNECTIONS_KEY:
+        from ouroboros.compatible_profiles import canonical_row
+        from ouroboros.llm_ollama_guard import CONSENT_FIELD, consent_token
+
+        compared = {**canonical_row(row), "enabled": row.get("enabled", True),
+                    "kind": str(row.get("kind") or "").strip(), "name": str(row.get("name") or "").strip(),
+                    CONSENT_FIELD: consent_token(row.get(CONSENT_FIELD)) or None}
+        if compared["kind"] == "gigachat" and isinstance(value := compared.get("verify_ssl_certs"), (bool, str)):
+            # GigaChat's route reads these known spellings alike; the editor posts a string for a JSON bool.
+            if (word := str(value).strip().lower()) in ("0", "false", "no", "off"):
+                compared["verify_ssl_certs"] = False
+            elif word in ("1", "true", "yes", "on"):
+                compared["verify_ssl_certs"] = True
+        return compared
+    from ouroboros.mcp_client import allowed_tool_names, setting_flag
+
+    compared = {k: v for k, v in row.items() if k not in {*MCP_RESPONSE_ONLY_FIELDS, "id"}}
+    for field in ("name", "url", "command", "auth_header", "auth_token", "transport"):
+        value = row.get(field)
+        compared[field] = value.strip() if isinstance(value, str) else "" if value is None else value
+    compared["auth_header"] = compared["auth_header"] or "Authorization"
+    compared["transport"] = str(compared["transport"] or "streamable_http").lower()
+    for field, empty in (("args", []), ("headers", {})):
+        if row.get(field) is None:
+            compared[field] = empty
+    compared["allowed_tools"] = allowed_tool_names(row.get("allowed_tools"))
+    compared.update({field: setting_flag(row.get(field)) for field in _MCP_SETTINGS_FLAGS})
+    return compared
+
+
+def _literal_in_post(key: str, row: dict) -> bool:
+    if key == CONNECTIONS_KEY:
+        return bool(typed_connection_secret_fields([row]))
+    from ouroboros.mcp_headers import HEADER_VALUE_PLACEHOLDER
+
+    headers, token, url = row.get("headers"), row.get("auth_token"), row.get("url")
+    return bool((token and not looks_masked_mcp_secret(token)) or (
+        url and mask_mcp_url(url) != url and rehydrate_mcp_url(url, "") == url) or (isinstance(headers, dict)
+        and any(value and value != HEADER_VALUE_PLACEHOLDER for value in headers.values())))
+
+
+def authored_list(key: str, document: dict, previous: list, rows: list, *, posted: list | None = None,
+                  guarded: bool = True) -> dict:
+    """The list and its disk-only layer (None removes the layer). ``posted=None`` is the bound Skill Connect plan.
+
+    Arrays written with a read token are the desired visible list. A placeholder in them is never
+    permission to copy a launch secret. Unconditional, literal full-array writes keep their old meaning.
+    A legacy nonempty document never starts inheriting its previously hidden launch list after Save.
+    """
+    marker = list_layer_key(key)
+    local = document.get(key, [])
+    layer = document.get(marker)
+    if key == ENGINE_CONNECTIONS_KEY and not guarded:
+        return {key: rows, marker: None if rows else False}
+    if (marker not in document and local) or (marker in document and not isinstance(layer, dict)):
+        return {key: rows, marker: None if rows else False}
+    if not previous and not isinstance(layer, dict):
+        return {key: rows, marker: None}
+    identity = lambda row: launch_row_id(key, row)
+    masked_ids, literal_ids = set(), set()
+    if key != ENGINE_CONNECTIONS_KEY:
+        masked = _masked_connection if key == CONNECTIONS_KEY else _masked_mcp
+        masked_ids = {identity(row) for row in posted or () if masked(row)}
+        literal_ids = {identity(row) for row in posted or () if _literal_in_post(key, row)}
+    if not guarded:
+        if masked_ids or not rows:
+            raise LaunchRowsChanged("Reload Settings before editing launch connections, or enter the values for a full replacement.")
+        return {key: rows, marker: None}
+    old_ids, new_ids = [identity(row) for row in previous], [identity(row) for row in rows]
+    if any(not name or count > 1 for ids in (old_ids, new_ids) for name, count in Counter(ids).items()):
+        raise LaunchRowsChanged("Give the launch connections distinct IDs before editing this list. Nothing was saved.")
+    saved_ids = {identity(row) for row in local}
+    older = dict(zip(old_ids, previous))
+    choices = dict((layer or {}).get("choices") or {})
+    choices.update(dict.fromkeys(older.keys() - saved_ids - set(new_ids)))
+    operator_rows = None
+    disk = []
+    for name, row in zip(new_ids, rows):
+        prior = older.get(name)
+        if prior is not None and name not in saved_ids and name not in literal_ids:
+            shown, wanted = _compared_row(key, prior), _compared_row(key, row)
+            edit = {field for field in shown.keys() | wanted.keys() if shown.get(field) != wanted.get(field)}
+            mcp = key == "MCP_SERVERS"
+            # The launch row (not a draft's added id) owns an MCP server's identity.
+            allowed = row_choice_fields(key, prior if mcp else row)
+            choice_values = wanted if mcp else row
+            if (mcp and "task_session" in edit and "task_session" not in allowed
+                    and edit <= allowed | {"task_session"}):
+                raise LaunchRowsChanged("The skill or browser policy sets this server's lifetime, or the transport does not support it.")
+            if edit <= allowed & choice_values.keys():
+                if edit:
+                    changes = {field: choice_values[field] for field in edit}
+                    binding_row = prior
+                    if mcp and bound_choice_fields(key, changes):
+                        if operator_rows is None:
+                            operator_rows = launch_mcp_rows()
+                        if name not in operator_rows:
+                            raise LaunchRowsChanged("The launch server changed. Reload Settings before saving its choices.")
+                        binding_row = operator_rows[name]
+                    choices[name] = _launch_choices(key, binding_row, choices.get(name) or {}, changes)
+                continue
+        if name not in saved_ids and ((name in masked_ids) or (posted is None and prior is not None)):
+            raise LaunchRowsChanged("This edit changes a launch connection. Keep its address and transport, or re-enter its credentials to save it here.")
+        if name in choices or (prior is not None and name not in saved_ids):
+            choices[name] = None  # explicit local replacement retires the inherited row under this ID
+        disk.append(prior if prior is not None and name in saved_ids and name not in literal_ids
+                    and _compared_row(key, row) == _compared_row(key, prior) else row)
+    # Inherited rows keep the operator's order until an edit actually interleaves or reorders them.
+    inherited = set(new_ids) - {identity(row) for row in disk}
+    ordinary = [*(name for name in old_ids if name in inherited), *(identity(row) for row in disk)]
+    ordering = {"order": new_ids} if new_ids != ordinary or (layer or {}).get("order") else {}
+    return {key: disk, marker: {"choices": choices, **ordering} if disk or choices or ordering else None}
+
+
+def require_effective_mcp_enables(wanted: list, effective: list) -> None:
+    """An enabled row must survive the saved list's binding and retained tool ceiling."""
+    from ouroboros.mcp_client import raw_server_id, setting_flag
+
+    enabled = {raw_server_id(row) for row in effective if setting_flag(row.get("enabled"))}
+    if any(setting_flag(row.get("enabled")) and raw_server_id(row) not in enabled for row in wanted):
+        raise LaunchRowsChanged("This launch server cannot turn on with its saved tool choice. Reload Settings, "
+                                "choose Allowed tools for this server, then turn it on. Nothing was saved.")
+
+
+def persist_list_edits(incoming: dict, current: dict, before: dict, document: dict, *, body: dict,
+                       unset: tuple) -> tuple[dict, set]:
+    """Build disk fields and use their actual projection for validation, receipts and hot reload."""
+    from ouroboros.gateway.owner_settings import check_setting_tokens, settings_in_place_of
+
+    condition = body.get("if_unchanged")
+    conditions = {k: condition[k] for k in incoming if k in condition} if isinstance(condition, dict) else {}
+    check_setting_tokens(document, conditions, effective=before)
+    written, dropped = {}, {list_layer_key(key) for key in unset if key in LAUNCH_LIST_KEYS}
+    for key, posted in incoming.items():
+        written.update(authored_list(key, document, before[key], current[key], posted=posted, guarded=key in conditions))
+    dropped.update(key for key, value in written.items() if value is None)
+    written = {key: value for key, value in written.items() if key not in dropped}
+    if incoming:
+        after = settings_in_place_of({key: value for key, value in {**document, **written}.items() if key not in dropped})
+        if "MCP_SERVERS" in incoming:
+            require_effective_mcp_enables(current["MCP_SERVERS"], after["MCP_SERVERS"])
+        current.update({key: after[key] for key in incoming})
+    return written, dropped

@@ -343,10 +343,11 @@ def busy_store_and_job_row(monkeypatch):
 
     real_transaction, real_record = ds.transaction, maintenance_jobs.record
 
-    def busy_store(root_, *, write, wait_sec=ds.WAIT_SEC):
+    def busy_store(root_, *, write, wait_sec=ds.WAIT_SEC, existing_only=False, strict_legacy=False):
         if write and wait_sec == 0:
             raise ds.StoreBusy("held")
-        return real_transaction(root_, write=write, wait_sec=wait_sec)
+        return real_transaction(root_, write=write, wait_sec=wait_sec, existing_only=existing_only,
+                                strict_legacy=strict_legacy)
 
     def busy_job(*_args, **_kwargs):
         raise ds.StoreBusy("held")

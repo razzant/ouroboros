@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from tests._feed_sessions import READING_LINE
 from tests.test_chat_history_paging_browser import _FRAMES, MAIN, _append, _assert_at_newest, _idle, _open, _step
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 
@@ -168,21 +169,21 @@ def _jump(page, feed, passage, width):
     from playwright.sync_api import TimeoutError as PWTimeout
 
     marks = page.evaluate(_LAZY, feed)["marks"]
+    line = page.locator(feed).evaluate_handle(READING_LINE)
     page.set_viewport_size({"width": width, "height": 850})
     try:
-        page.wait_for_function("""([feed, id, offset]) => {
-            const root = document.querySelector(feed);
-            const node = [...root.querySelectorAll(':scope > [data-history-id]')].find(n => n.dataset.historyId === id);
-            return node && Math.abs(node.getBoundingClientRect().top - root.getBoundingClientRect().top - offset) <= 2;
-        }""", arg=[feed, passage["id"], passage["offset"]], timeout=5_000)
+        page.wait_for_function("measure => Math.abs(measure()) <= 2", arg=line, timeout=5_000)
     except PWTimeout:
-        # The box the wait was looking at, then the same failure as before: nothing here is tolerated.
-        print("the passage never came back:", passage, _feed_state(page, feed), flush=True)
+        print("the passage never came back:", passage, line.evaluate("measure => measure()"),
+              _feed_state(page, feed), flush=True)
         raise
     page.evaluate(_FRAMES)
     page.evaluate(_FRAMES)
     state = _held(page, feed)
+    moved = line.evaluate("measure => measure()")
+    assert abs(moved) <= 2, (passage, moved)
     assert state["marks"] == marks, ("a single jump is laid out at once, never as a moving width", state)
+    return line
 
 
 def _drag(page, feed, handle, passage, rows):
@@ -222,8 +223,12 @@ def test_lazy_rows_keep_the_passage_history_scroll_and_older_pages_exact(direct_
                 "the rows far from the screen sleep, each at the size it was laid out at", rest)
 
             passage = _read_at(page, MAIN, 0.55)
-            _jump(page, MAIN, passage, 1180)
+            line = _jump(page, MAIN, passage, 1180)
+            # The drag returns to the new width. Keep the same row, whose hidden start may have rewrapped.
+            passage["offset"] = page.evaluate(_OFFSET, [MAIN, passage["id"]])
             _drag(page, MAIN, "#primary-sidebar > .resize-handle", passage, rest["rows"])
+            moved = line.evaluate("measure => measure()")
+            assert abs(moved) <= 1, (passage, moved)
 
             # Every row was laid out at the held width: nothing above the passage changes size as it nears the
             # screen, so scrolling up moves each row by exactly the scroll.

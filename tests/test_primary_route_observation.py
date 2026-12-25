@@ -244,6 +244,7 @@ def test_the_primarys_chooser_is_named_only_where_the_host_recorded_it(chosen_by
 
 @pytest.mark.parametrize("stop,told", [
     pytest.param({"failure_code": "content_filter"}, False, id="filtered-reply"),
+    pytest.param({"failure_code": "codex_content_policy_denied"}, False, id="codex-denial"),
     pytest.param({"failure_code": "auth_error", "stream_403_display_kind": "content_filter"}, False, id="policy-403"),
     pytest.param({"failure_code": "auth_error", "stream_403_display_kind": "access_refused"}, True, id="plain-403"),
     pytest.param({"failure_code": "content_filter", "round": 1, "round_id": "exec:round:1"}, True, id="earlier-round"),

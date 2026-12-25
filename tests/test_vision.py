@@ -48,7 +48,8 @@ def test_vision_query_with_timeout_returns_without_waiting_for_hung_worker(monke
 
     original_communicate = subprocess.Popen.communicate
     def communicate(self, input=None, timeout=None):
-        if "_hang_in_provider_call" not in str(self.args):
+        # The same process drains its pipes after the kill. Keep the live provider, its ancestry and the first timeout.
+        if self is seen.get("proc") or "_hang_in_provider_call" not in str(self.args):
             return original_communicate(self, input, timeout)
         seen.update(proc=self, window=timeout)
         limit = time.monotonic() + 120  # start-up only: a bound for a child that never gets there
@@ -72,9 +73,9 @@ def test_vision_query_with_timeout_returns_without_waiting_for_hung_worker(monke
             seen["expired"] = exc
             raise
 
-    def kill(proc):
+    def kill(proc, **how):
         kills.append(proc.poll())  # None: the child was still running when the timeout's kill began
-        original_kill(proc)
+        return original_kill(proc, **how)
 
     def run(argv, **kwargs):
         seen.update(forwarded=kwargs["timeout"], ipc=pathlib.Path(argv[-1]).parent)

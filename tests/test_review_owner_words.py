@@ -240,13 +240,13 @@ def _plan_ctx(harness, kind="root", task_id="task-1"):
 
 
 def _participant_content(manifest):
-    """One participant's first-ask content (``plan_packet.build_participant_content``) as
-    ``plan_ask.participant_content`` assembles it from the ask's manifest."""
+    """One participant's first-ask content and its room seams (``plan_packet.participant_layout``) as
+    ``plan_ask.participant_content`` assembles them from the ask's manifest."""
     from ouroboros.tools import plan_packet
     from ouroboros.tools.plan_dialogue import render_dialogue
 
     conversation, snapshot = render_dialogue(manifest)
-    return plan_packet.build_participant_content(
+    return plan_packet.participant_layout(
         objective="Deliver the thing", owner_words=str(manifest.get("owner_words") or ""),
         dialogue_section=conversation, revision=_REVISION, delta=None, cross_talk="",
         own_objections=[], message="First look.", evidence_section=plan_packet.render_evidence(manifest),
@@ -271,15 +271,15 @@ def test_the_plan_delivery_puts_the_words_after_the_objective_and_never_trims_th
                             "work's assignment divides and scopes it within them; it never overrides what they ask or forbid, "
                             "and they are not new tasks for this work.\n")
     assert ow.owner_words_text(ctx, audience="reviewer") == words  # one frame for every reviewer of the work
-    packet = _participant_content(manifest)
+    packet, seams = _participant_content(manifest)
     order = ["## TASK OBJECTIVE", words, "## OWN ROOM DIALOGUE", "## THE PLAN"]
     assert [packet.index(part) for part in order] == sorted(packet.index(part) for part in order)
     assert packet.index(words) + len(words) <= plan_user_stable_len(packet)  # the cache-stable prefix
-    bare = _participant_content({k: v for k, v in manifest.items() if k != "owner_words"})
+    bare, _seams = _participant_content({k: v for k, v in manifest.items() if k != "owner_words"})
     assert OWNER not in bare and "## My human's words" not in bare
     assert bare == packet.replace(f"{words}\n\n", "", 1)  # absent words leave no section
     # The tightest fit trims the conversation to nothing and leaves the words whole.
-    fitted, facts = fit_dialogue_view(packet, manifest["own_dialogue"], 1)
+    fitted, facts = fit_dialogue_view(packet, manifest["own_dialogue"], 1, at=seams)
     assert facts["conversation_rows"] == 3 and facts["conversation_inline_rows"] == 0 and "ROW_ONE" not in fitted
     assert "ROW_ONE" in packet and words in fitted and fitted.index(words) < fitted.index("## THE PLAN")
 
@@ -438,10 +438,12 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     advice = asked[asked.index("Late review feedback (host)"):]
     assert "Late review feedback (host) of Main: Reviewer feedback that settled after its work ended" in advice
     assert "It is advice, not a decision or a veto" in advice and late.mark_id not in readings
+    from tests._source_store_helpers import read_retained_source_bytes
+
     place = f"task_results/artifacts/done-1/{ref['path']}"  # where a seat with file tools opens it in the runtime data
     assert (f"- [mark {late.mark_id} by host, kept since " in advice  # kept, never dropped
             and f"; full source {place} in the runtime data, sha256 {ref['sha256'][:12]}] Late " in advice)
-    assert (harness.drive / place).read_bytes() == b'{"review": "the second seat"}'  # the printed path opens the source
+    assert read_retained_source_bytes(harness.drive, "done-1", ref) == b'{"review": "the second seat"}'  # the printed path opens the source
     assert (f"- [mark {noted.mark_id} by host, kept since " in advice  # its writer's own runtime-data reader, as a path
             and f"; full source {ledger} in the runtime data, sha256 {ledger_sha[:12]}] Late " in advice)
     assert f"- [mark {unplaced.mark_id} by host, kept since " in advice and f"; full source sha256 {'12' * 6}] Late " in advice

@@ -77,3 +77,44 @@ def test_snapshot_refuses_a_running_install_and_copies_a_quit_one_without_creden
     assert copied["OUROBOROS_MODEL"] == "stub/model" and copied["OUROBOROS_MAX_WORKERS"] == 3
     assert [store["quick_check"] for store in manifest["stores"]] == ["ok"]
     assert "sk-not-for-the-copy" not in (tmp_path / "stand" / "manifest.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="clonefile is macOS-only")
+def test_stand_snapshot_drops_saved_connection_rows_with_their_keys(tmp_path):
+    from types import SimpleNamespace
+
+    from devtools.real_data import stand
+
+    row = {"kind": "openai", "name": "work", "api_key": "FAKE-row-key-not-for-the-copy"}
+    home = _fake_install(tmp_path, {"OUROBOROS_CONNECTIONS": [row], "OUROBOROS_MODEL": "openai@work::real-model",
+                                    "OUROBOROS_MAX_WORKERS": 3})
+    manifest = stand.run_snapshot(SimpleNamespace(live=str(home / "data"), out=str(tmp_path / "stand")))
+    base = tmp_path / "stand" / "base"
+    copied = json.loads((base / "data" / "settings.json").read_text(encoding="utf-8"))
+    assert "OUROBOROS_CONNECTIONS" not in copied and copied["OUROBOROS_MAX_WORKERS"] == 3
+    assert "OUROBOROS_CONNECTIONS" in manifest["removed_setting_keys"]
+    for written in (base / "data" / "settings.json", base / "manifest.json"):
+        assert "FAKE-row-key-not-for-the-copy" not in written.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the stand is macOS-only")
+def test_stand_server_inherits_no_provider_key_of_the_operator_shell(tmp_path, monkeypatch):
+    from devtools.real_data import stand
+    from ouroboros.provider_models import ROUTE_CREDENTIAL_SETTING_KEYS
+
+    for key, value in {"OPENROUTER_API_KEY": "FAKE-shell-router-key", "OPENAI_API_KEY": "FAKE-shell-openai-key",
+                       "ANTHROPIC_API_KEY": "FAKE-shell-anthropic-key",
+                       "OPENAI_COMPATIBLE_BASE_URL": "https://shell.invalid/v1"}.items():
+        monkeypatch.setenv(key, value)
+    data, arm = tmp_path / "data", tmp_path / "arm"
+    data.mkdir()
+    arm.mkdir()
+    # A keyless stand document that keeps the owner's Auto search, whose legs read these providers' keys.
+    (data / "settings.json").write_text(json.dumps({
+        "OUROBOROS_WEBSEARCH_BACKEND": "auto", "OUROBOROS_MODEL": "openai-compatible::mock-model",
+        "OPENAI_COMPATIBLE_API_KEY": "stub-key-not-a-credential"}), encoding="utf-8")
+    server = stand.SandboxedServer(tmp_path / "clone", data, data / "settings.json", arm_root=arm,
+                                   profile_path=arm / "arm.sb")
+    env = server._env()
+    assert not ROUTE_CREDENTIAL_SETTING_KEYS & env.keys()
+    assert env["OUROBOROS_SETTINGS_PATH"] == str(data / "settings.json")

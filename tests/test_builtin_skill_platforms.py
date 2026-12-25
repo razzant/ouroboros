@@ -38,7 +38,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 SEEDS = REPO / "skills"
 UNIX = "unix_computer_use"
 WINDOWS = "windows_computer_use"
-EVERYWHERE = ["ui_design", "ui_look", "templates", "device_voice",  # on by default on every host
+EVERYWHERE = ["desktop_agents", "ui_design", "ui_look", "templates", "consilium", "device_voice",  # on by default on every host
               "live_conversation", "gemini_live", "grok_realtime", "openai_realtime"]  # inert until Calls (beta)
 UNIX_043 = "1e237c1bc89f0600a7362f69eddafdff4ddd1f2d"  # official history: os any, permissions with net
 log = logging.getLogger(__name__)
@@ -467,7 +467,7 @@ def test_an_unchanged_committed_tree_needs_no_payload_work(seed_repo, monkeypatc
     repo, drive = seed_repo
     assert ensure(repo, drive) == 0
     first = receipt(drive)
-    assert first["schema_version"] == 4 and first["seed_tree"]
+    assert first["schema_version"] == 6 and first["seed_tree"]
 
     def forbidden(*args, **kwargs):
         raise AssertionError("an unchanged bundled tree must not be reconciled again")
@@ -537,14 +537,15 @@ def test_pending_packages_do_not_invalidate_the_bundle_receipt(seed_repo, monkey
     assert receipt(drive) is not None
 
 
-@pytest.mark.parametrize("schema", [1, 2, 3])
+@pytest.mark.parametrize("schema", [1, 2, 3, 4, 5])
 def test_an_earlier_launcher_receipt_reruns_the_pass_once(seed_repo, monkeypatch, schema):
     repo, drive = seed_repo
     tree = subprocess.run(["git", "rev-parse", "HEAD:skills"], cwd=repo, capture_output=True, text=True,
                           check=True).stdout.strip()
     (drive / "state").mkdir(exist_ok=True)
     (drive / "state" / "native_seed.json").write_text(json.dumps(
-        {"schema_version": schema, "repo": str(repo.resolve()), "seed_tree": tree, "post_bootstrap_seeds": []}),
+        {"schema_version": schema, "repo": str(repo.resolve()), "seed_tree": tree,
+         **({"post_bootstrap_seeds": []} if schema < 4 else {})}),
         encoding="utf-8")
     calls = []
     real = skill_builtin.reseed_changed_builtins
@@ -553,7 +554,7 @@ def test_an_earlier_launcher_receipt_reruns_the_pass_once(seed_repo, monkeypatch
     ensure(repo, drive)
     ensure(repo, drive)
 
-    assert calls == [1] and receipt(drive)["schema_version"] == 4
+    assert calls == [1] and receipt(drive)["schema_version"] == 6
 
 
 def test_the_pass_starts_the_dependency_step_off_the_boot_path(seed_repo, monkeypatch):
@@ -729,6 +730,8 @@ def test_unknown_dependency_readiness_stays_unknown_beside_source_receipt(window
     def unreadable(*args, **kwargs):
         raise PermissionError("deps state unreadable")
 
+    assert boot() is None  # this bundle still owes the initial offer of its defaults
+    _starter(data, "done", defaults_offered=sorted(skill_builtin.default_on_names(SEEDS)))
     with monkeypatch.context() as broken:
         broken.setattr(deps, "auto_install_specs_for_skill", unreadable)
         assert deps.skill_deps_not_ready(data, find_skill(data, WINDOWS)) == ("", "")  # execution readers
@@ -928,7 +931,7 @@ def test_upgrade_turns_on_a_new_default_instruction_without_review_or_extension_
     assert not (drive / "state/skills/new_instruction/review.json").exists()
     assert receipt(drive) is not None  # package/turn-on work is independent of this source receipt
     skill_builtin.ensure_builtin_skills(drive, repo_dir=repo, log_obj=log)
-    assert receipt(drive)["schema_version"] == 4
+    assert receipt(drive)["schema_version"] == 6
 
 
 def test_fresh_instruction_starter_needs_no_review_or_extension_load(instruction_upgrade, monkeypatch):
@@ -994,4 +997,4 @@ def test_instruction_turn_on_is_retried_after_interrupted_startup(instruction_up
     skill_builtin.ensure_builtin_skills(drive, repo_dir=repo, log_obj=log)
     assert load_enabled(drive, "new_instruction") is True
     skill_builtin.ensure_builtin_skills(drive, repo_dir=repo, log_obj=log)
-    assert receipt(drive)["schema_version"] == 4
+    assert receipt(drive)["schema_version"] == 6

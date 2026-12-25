@@ -568,7 +568,7 @@ def test_load_review_state_fails_closed_on_invalid_numeric_fields(tmp_path):
     reloaded = load_review_state(drive_root, "x")
     assert reloaded.status == "clean"
     assert reloaded.prompt_chars == 0
-    assert reloaded.cost_usd == 0.0
+    assert reloaded.cost_usd is None
 
 
 def test_load_review_state_fails_closed_on_non_utf8_state_file(tmp_path):

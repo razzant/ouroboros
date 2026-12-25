@@ -233,10 +233,11 @@ const safeHref = (value) => (/^(?:https?:\/\/|mailto:)\S/i.test(String(value || 
 const safeMedia = (value) => /^data:(?:image|audio|video)\/[\w.+-]+;base64,[A-Za-z0-9+/=\s]+$/i.test(String(value || '').trim());
 
 /** What remains of drawn markup in a file: no script, no control that would press anything, no host address or
- *  host attribute; a widget's inline file becomes a plain download link. */
+ *  host attribute; a widget's inline file becomes a plain download link, a link only its room follows its words. */
 export function portableMarkup(root) {
     const page = root.ownerDocument;
     root.querySelectorAll('[data-code-copy], .md-mermaid-stage, .katex-html').forEach((node) => node.remove());
+    root.querySelectorAll('.md-row-link').forEach((link) => link.replaceWith(...link.childNodes));
     root.querySelectorAll('.katex').forEach((node) => {
         const math = node.querySelector('math');
         if (math) node.replaceWith(math);

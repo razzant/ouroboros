@@ -81,6 +81,8 @@ def test_a_slow_handler_appears_with_its_count_and_max_in_the_next_row(monkeypat
     assert telemetry["depth"] == 2 and telemetry["oldest_age_sec"] >= 0
     assert 0.2 <= control["max_lag_sec"] < 4 and 0.2 <= telemetry["max_lag_sec"] < 4, "the bus's wait, never a stamp"
     assert row["max_event_lag_sec"] == max(control["max_lag_sec"], telemetry["max_lag_sec"])
+    assert row["event_passes"]["taken"] == 45 and row["event_passes"]["restored"] == 0
+    assert row["event_passes"]["ended"] == {"exhausted": 1} and row["event_passes"]["max_gap_sec"] is None
     q = row["queue_lock"]
     assert q["count"] == 1 and q["hold_max_sec"] >= 0.02
     assert q["hold_max_site"].startswith("tests/test_supervisor_load_row.py:")
@@ -98,6 +100,7 @@ def test_a_slow_handler_appears_with_its_count_and_max_in_the_next_row(monkeypat
     assert sl.drain_worker_events(bus, SimpleNamespace(DRIVE_ROOT=tmp_path), liveness, on_restart=lambda *_a: None) is False
     following = sl.publish_supervisor_load(bus, tmp_path)
     assert following["handlers"]["send_message"]["count"] == 1 and following["handlers"]["llm_usage"]["count"] == 1
+    assert following["event_passes"]["taken"] == 3 and following["event_passes"]["max_gap_sec"] > 0
     assert following["queue_lock"]["count"] == 1, "the folded stretch keeps its Q facts"
     assert 0 <= following["max_event_lag_sec"] < 4, "an unstamped event's wait is the bus's own as well"
     assert following["lanes"]["telemetry"]["depth"] == 0
@@ -172,7 +175,7 @@ def test_a_source_that_cannot_answer_is_a_typed_gap_and_the_rest_is_kept(monkeyp
     row = sl.publish_supervisor_load(SimpleNamespace(), tmp_path)  # a bus without lane facts
     assert row["broken"] == {"error": "RuntimeError"} and row["queue_lock"]["count"] == 0
     assert row["lanes"] == {lane: {"depth": None, "oldest_age_sec": None, "max_lag_sec": None}
-                            for lane in ("control", "telemetry")}, "unknown depth is None, never 0"
+                            for lane in ("control", "progress", "telemetry")}, "unknown depth is None, never 0"
     assert _rows(tmp_path) == [row]
 
 
@@ -186,13 +189,13 @@ def test_the_boot_document_carries_the_latest_headline_per_generation():
 
 
 def test_a_failing_row_write_never_stops_the_loop_or_a_delivery(monkeypatch, tmp_path, instruments):
-    """The REAL loop over a real two-lane bus: the journal refuses every row, yet both ticks
+    """The REAL loop over a real lane-aware bus: the journal refuses every row, yet both ticks
     run to the end, the answer is dispatched once and its delivery membership released."""
     import server
     from supervisor import events as events_mod, workers as workers_mod
     from tests.test_server_shutdown import _run, _supervisor_harness
 
-    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok", "stop"])
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok", "ok", "stop"])
     bus, dispatched, attempts = ObservedEventQueue(), [], []
     did = "final:t:0123456789abcdef"
     bus.put({"type": "send_message", "task_id": "t", "chat_id": 1, "text": "answer", "delivery_id": did})

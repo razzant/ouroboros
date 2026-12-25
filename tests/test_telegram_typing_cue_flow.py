@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests._budget_pause_exact_helpers import _install_queue, _loop_ctx
+from tests._model_wait_retry import assert_model_wait_retried, retry_model_wait, waiting_model_wait
 
 
 PINNED = 777
@@ -442,21 +443,14 @@ def test_a_held_delegated_run_types_while_it_works_and_resumes_by_itself(flow, m
 
 def test_a_review_panel_types_while_a_seat_works_and_resumes_when_quota_returns(flow, monkeypatch):
     from ouroboros import config, review_operation
-    from ouroboros.model_wait import TaskModelWait
+    from ouroboros.model_wait import ModelWaitInterrupted, TaskModelWait
     from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK, ActiveReviewAttempt, _emit_operation
     from ouroboros.review_pause import author_drain
     from ouroboros.review_records import ReviewSlot
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.02)
-    released = threading.Event()
-
-    def drain(self):
-        for row in self.waits.values():
-            if row.get("state") == "waiting" and released.is_set():
-                row["_action"] = {"action": "retry", "request_id": "r-1"}
-
-    monkeypatch.setattr(review_operation._OperationWait, "_drain_controls", drain)
+    cancel = threading.Event()
     _running(flow, "root-r")
     tool_context = SimpleNamespace(task_id="root-r", task_attempt=1, event_queue=flow.queue, current_chat_id=1,
                                    task_metadata=dict(ORIGIN))
@@ -472,8 +466,11 @@ def test_a_review_panel_types_while_a_seat_works_and_resumes_when_quota_returns(
 
     def reviewer_waits_for_quota():
         with usage_scope(UsageScope(review_slot_id="a")):
-            operation.wait.wait(None, SimpleNamespace(code="subscription_window_exhausted"),
-                                {"model_role": "review", "model": "plain-model"})
+            try:
+                operation.wait.wait(None, SimpleNamespace(code="subscription_window_exhausted"),
+                                    {"model_role": "review", "model": "plain-model"}, caller_cancel=cancel)
+            except ModelWaitInterrupted as exc:
+                assert cancel.is_set() and exc.control_reason == "caller_cancelled"
 
     waiting = threading.Thread(target=reviewer_waits_for_quota, daemon=True)
     with review_operation._LOCK:
@@ -491,20 +488,24 @@ def test_a_review_panel_types_while_a_seat_works_and_resumes_when_quota_returns(
             _emit_operation(usage, task_id="root-r", request=request, entry=entry, slot=slot, phase="started")
             assert _until(lambda: ("typing", PINNED) in flow.telegram.kinds()), "its one seat works"
             waiting.start()
-            assert _until(lambda: "a" in operation.wait.waiting_slots())
+            assert _until(lambda: waiting_model_wait(operation.wait, slot_id="a"))
+            assert "a" in operation.wait.waiting_slots()
             time.sleep(TICK * 2)
             assert _quiet(flow) and _quiet(flow), "every live seat waits for model access"
-            released.set()  # the quota came back: the reviewer's own wait owner announces it
-            assert _until(lambda: ("typing", PINNED) in flow.telegram.kinds(since=time.monotonic() - TICK)), \
+            retry_at = time.monotonic()
+            wait_id = retry_model_wait(operation.wait, slot_id="a")
+            assert _until(lambda: ("typing", PINNED) in flow.telegram.kinds(since=retry_at)), \
                 "the seat works again, and the idle cue knew without a new start"
+            assert_model_wait_retried(operation.wait, wait_id)
     finally:
-        released.set()
+        cancel.set()
         if waiting.ident is not None:
             waiting.join(5)
         with _ACTIVE_LOCK:
             _ACTIVE.pop(entry.key, None)
         with review_operation._LOCK:
             review_operation._LIVE.pop(operation.owner_id, None)
+    assert not waiting.is_alive()
 
 
 def test_stop_now_ends_the_cue_at_its_next_read(flow):

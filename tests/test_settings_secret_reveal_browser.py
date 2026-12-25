@@ -102,6 +102,9 @@ def test_saved_secret_show_preserves_settings_and_drafts(direct_server_with_data
             assert saves == [] and reveals == [{"key": "ANTHROPIC_API_KEY"}]
             anthropic_card.locator("[data-connection-test]").click()
             expect(anthropic_card.locator("[data-editor-result]")).to_contain_text("Works")
+            assert len(probes) == 1
+            binding = probes[0].pop("connection_edit")
+            assert binding.startswith("anthropic#")
             assert probes == [{"provider_id": "anthropic", "overrides": {}}]
 
             for width in (1280, 780, 390):

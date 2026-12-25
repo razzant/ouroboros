@@ -43,10 +43,14 @@ def _native_chat_thread(monkeypatch, actor, chat_id, phases, *, root, events, pr
 
 
 def test_native_wait_controls_and_manual_restart_address_all_registered_actors(tmp_path, monkeypatch):
-    from ouroboros import delegate_custody
+    from ouroboros import delegate_custody, usage_accounting as ua
     from ouroboros.task_results import write_task_result
+    from ouroboros.usage_origin import UsageScope
     from supervisor import queue as task_queue
+    from supervisor.task_admission import seed_returnable
 
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setenv("TOTAL_BUDGET", "1000000")
     registry = active_activity.get_direct_activity_registry()
     monkeypatch.setattr(server_restart, "DATA_DIR", tmp_path)
     monkeypatch.setattr(task_queue, "DRIVE_ROOT", tmp_path)
@@ -76,6 +80,18 @@ def test_native_wait_controls_and_manual_restart_address_all_registered_actors(t
             write_task_result(tmp_path, task_id, "running", chat_id=chat_id)
             registry.register(task_id, chat_id, actor=actor)
             stack.callback(registry.unregister, task_id)
+            # Exercise a wait after dispatch. Before this ledger entry the same turn would be returned as an unsent seed.
+            turn = workers.direct_chat_turn(task_id)
+            assert seed_returnable(tmp_path, turn, 1) is True
+            with ua.usage_scope(UsageScope(drive_root=tmp_path, task_id=task_id, root_task_id=task_id,
+                                           category="task", source="agent.task")):
+                held = ua.reserve_attempt(ua.AttemptRequest(model="stub", provider="local", reservation_usd=0.01,
+                                                            drive_root=tmp_path, task_id=task_id,
+                                                            root_task_id=task_id))
+                ua.mark_dispatched(held)
+                ua.settle_attempt(held, {}, cost_usd=0.01, cost_final=True)
+            assert task_queue.reconstruct_task_cost(task_id, fields=True, drive_root=tmp_path)["total_rounds"] == 1
+            assert seed_returnable(tmp_path, turn, 1) is False
             controller = stack.enter_context(model_wait.task_model_wait_scope(
                 task=task, drive_root=tmp_path, event_queue=events, worker_slot_held=False))
             row = {"wait_id": "wait-" + task_id, "state": "waiting", "role": "main",
@@ -99,11 +115,13 @@ def test_native_wait_controls_and_manual_restart_address_all_registered_actors(t
             assert not owner_mailbox._mailbox_path(tmp_path, "native-main").exists()
             # Reuse the new manual Restart owner, without touching a real
             # process or daemon. Each actual controller sees its own Stop.
-            from ouroboros.delegate_recovery import prepare_owner_restart
+            from ouroboros.delegate_recovery import active_restart_transaction, prepare_owner_restart
             transaction = prepare_owner_restart(tmp_path)
             monkeypatch.setattr(server_restart, "_LAST_RETURN_TX", {"id": transaction["transaction_id"]})
             monkeypatch.setattr(server_restart, "_LAST_RETURNING", set())
             server_restart._stop_owned_work(context)
+            # An empty in-memory set would also pass if return selection aborted before writing its result.
+            assert active_restart_transaction(tmp_path)["return_ids"] == []
             assert len(cancelled) == 1 and cancelled[0]["reconcile_delegate_custody"] is False
             assert all(cancel_intents.cancel_pending(tmp_path, owner.task_id) for owner in controllers)
             assert [owner.control_reason() for owner in controllers] == ["cancelled", "cancelled"]

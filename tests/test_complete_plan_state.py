@@ -71,16 +71,15 @@ def test_large_operative_values_persist_once_and_rehydrate_for_consumers(tmp_pat
 
 @pytest.mark.parametrize(("damage", "source"), [("missing", "wave_artifact"), ("changed", "spec_source_ref")])
 def test_unavailable_full_spec_preserves_paid_state_and_never_becomes_empty_claims(tmp_path, damage, source):
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.owner_hurry import plan_gate_decision
     from ouroboros.review_evidence_sections import _accept_effective_claims
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source
 
     _, wave = _record(tmp_path, _spec(goal="Deliver", acceptance_claims=[_claim("required criterion")]))
-    path = task_artifact_dir_path(tmp_path, "large-plan", create=False) / wave[source]["path"]
     if damage == "missing":
-        path.unlink()
+        delete_retained_source(tmp_path, "large-plan", wave[source])
     else:
-        path.write_bytes(b"{}")
+        corrupt_retained_source(tmp_path, "large-plan", wave[source], b"{}")
     assert _raw_state(tmp_path)["cycles_paid"] == 1
     with pytest.raises(artifacts.PlanReviewSourceUnavailable):
         task_results.load_plan_review_state(tmp_path, "large-plan")
@@ -158,8 +157,8 @@ def test_large_evidence_manifest_persists_through_the_exact_wave_source(tmp_path
 
 @pytest.mark.parametrize("damage", ["none", "missing", "corrupt"])
 def test_submitted_plan_retains_input_without_finish_or_review_authority(tmp_path, damage):
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.review_history_view import current_plan_history
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source
 
     spec = {"goal": "Exact submitted goal", "decisions": [{"choice": "A", "why": "Owner reason"}]}
     state = legacy.seed_submitted_subject(tmp_path, "submitted", fingerprint="b" * 64, spec=spec,
@@ -169,8 +168,7 @@ def test_submitted_plan_retains_input_without_finish_or_review_authority(tmp_pat
                                                 "reason": "review_context_unavailable"}}
     legacy.seed_plan_review_state(tmp_path, "submitted", unavailable)
     if damage != "none":
-        path = task_artifact_dir_path(tmp_path, "submitted") / ref["path"]
-        path.unlink() if damage == "missing" else path.write_bytes(b"{}")
+        delete_retained_source(tmp_path, "submitted", ref) if damage == "missing" else corrupt_retained_source(tmp_path, "submitted", ref, b"{}")
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="submitted")
     history, operative = current_plan_history(ctx)
     if damage == "none":

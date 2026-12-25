@@ -94,7 +94,10 @@ def _ran(raws, ts="2026-10-07T00:00:01+00:00"):
 
 
 def test_record_round_trip_schema_version_and_read_by_id(tmp_path):
-    record = rl.build_commit_gate_record(_facts(_panel()), drive_root=tmp_path)
+    # The author's test request travels inside the frozen exhibit the record keeps (``with_author_request``).
+    exhibit = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "author_request": {
+        "skip_tests": True, "extra_tests": ["tests/test_widened.py"], "full_tests": False, "test_reason": "a consumer"}}
+    record = rl.build_commit_gate_record(_facts(_panel(), preflight_execution=exhibit), drive_root=tmp_path)
     written = rl.write_record(tmp_path, record)
     assert read_schema_version(written) == 1 and written["_schema_version"] == 1
     loaded = rl.load_record(tmp_path, record.record_id)
@@ -117,6 +120,7 @@ def test_record_round_trip_schema_version_and_read_by_id(tmp_path):
     assert set(fingerprints) == {"review_contract", "binding", "reuse_key", "retry_key"}
     assert rl.recent_records(tmp_path, "task-1", 5)[0]["reuse_key"] == fingerprints["reuse_key"]
     assert loaded["review_wave_id"] == "wave-1" and loaded["state"] == "settled"
+    assert loaded["preflight_execution"] == exhibit, "the author's test request is kept as the author gave it"
     assert json.loads(rl.record_path(tmp_path, record.record_id).read_text(encoding="utf-8")) == loaded
     assert rl.load_record(tmp_path, "rl-missing") is None and rl.load_record(tmp_path, "../evil") is None
     rows = rl.recent_records(tmp_path, "task-1", 5)
@@ -125,16 +129,20 @@ def test_record_round_trip_schema_version_and_read_by_id(tmp_path):
     assert rl.recent_records(tmp_path, "other-task", 5) == []
 
 
-def test_corrupt_record_file_is_unreadable_never_absent(tmp_path):
+@pytest.mark.parametrize("raw", [b"{not a record", b'["not a mapping"]', b"\xff"])
+def test_corrupt_record_file_is_unreadable_never_absent(tmp_path, raw):
     record = rl.build_commit_gate_record(_facts(_panel()), drive_root=tmp_path)
+    assert rl.revise_record(tmp_path, record.record_id, pytest.fail) is None
     rl.write_record(tmp_path, record)
     path = rl.record_path(tmp_path, record.record_id)
-    path.write_text("{not a record", encoding="utf-8")
-    with pytest.raises(ValueError, match="exists but is not readable"):
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="could not be read"):
         rl.load_record(tmp_path, record.record_id)
-    path.write_text(json.dumps(["a list", "not a mapping"]), encoding="utf-8")
-    with pytest.raises(ValueError):
-        rl.load_record(tmp_path, record.record_id)
+    with pytest.raises(ValueError, match="could not be read"):
+        rl.write_record(tmp_path, record)
+    with pytest.raises(ValueError, match="could not be read"):  # never a revision over history it could not read
+        rl.revise_record(tmp_path, record.record_id, pytest.fail)
+    assert path.read_bytes() == raw
     path.unlink()
     assert rl.load_record(tmp_path, record.record_id) is None
 
@@ -149,6 +157,95 @@ def test_hot_only_reads_never_open_an_archived_segment(tmp_path):
     assert rl.archived_segments_exist(tmp_path) is True
     assert [r["record_id"] for r in rl.recent_records(tmp_path, "task-1", 5)] == [record.record_id, "rl-older-0001"]
     assert [r["record_id"] for r in rl.recent_records(tmp_path, "task-1", 5, hot_only=True)] == [record.record_id]
+
+
+def test_the_hot_index_keeps_a_reviews_custody_key_beside_its_purchase_id(tmp_path):
+    """A reader that owes a settled review's mark by its retry key finds it in the row, though the wave id names the purchase."""
+    record = rl.build_wave_record(_facts(_three(), review_wave_id="rl-purchase", retry_key="review:repo:change:abc:index"),
+                                  surface="change", drive_root=tmp_path)
+    rl.write_record(tmp_path, record)
+    row = rl.recent_records(tmp_path, "task-1", 5)[0]
+    assert (row["review_wave_id"], row["retry_key"]) == ("rl-purchase", "review:repo:change:abc:index")
+
+
+@pytest.mark.parametrize("method, prior, unknown", [
+    ("schema", "", False), ("strict", "strict", False), ("light_model_extraction", "", True),
+    ("unparsed", "", True), ("", "", True), ("schema", "light_model_extraction", True)])
+def test_a_reading_seats_light_verdict_call_leaves_the_bill_a_subtotal(method, prior, unknown):
+    """A reading seat keeps only its answer's price; a Light model call that may have read its verdict, now or in the
+    operation a continuation superseded, is billed beside it (``review_seat_costs`` sums both). Its purchase's bill is
+    then an open subtotal, never complete, and a replay still costs $0; a packet seat, one never sent and a skill's
+    ledger bill stay as recorded."""
+    from ouroboros.tools.review_change import review_result
+
+    record = rl.build_commit_gate_record(_facts(_panel())).to_dict()
+    assert record["cost"] == {"usd": 0.03, "unknown": False}
+    [reader] = [row for row in record["rows"] if row["requested"]["delivery"] == "retrieving"]
+    reader["effective"]["verdict_method"] = method
+    if prior:
+        reader["prior_operations"] = [{"operation_id": "op-before", "usd": 0.0, "operation_state": "settled",
+                                       "effective": {"verdict_method": prior}}]
+    bill = {"usd": 0.03, "unknown": unknown}
+    fresh, free = review_result(record, reused=False), review_result(record, reused=True)
+    assert fresh["cost"] == fresh["wave_cost"] == free["wave_cost"] == bill and record["cost"]["unknown"] is False
+    assert free["cost"] == {"usd": 0.0, "unknown": False}
+    assert review_result({**record, "surface": "skill"}, reused=True)["wave_cost"] == record["cost"]
+    for operation in (reader, *reader.get("prior_operations", ())):
+        operation["operation_state"] = "not_dispatched"
+    assert review_result(record, reused=True)["wave_cost"] == record["cost"]
+
+
+def test_a_join_or_a_continuation_prices_only_the_starts_it_handed_off_first():
+    """#3418: a call's own price is what it handed to the engine first (its own ledger, ``note_send``), beside its
+    purchase's cumulative bill, whether or not the call reused a record. A join, a choice or repair that sent nothing
+    and a run another call sent cost it $0; a first handoff pays its successor, never the operation one superseded, a
+    sibling seat's, nor a later head of the same seat, and stays first whatever its worker did around it. A re-post of
+    a recorded start, a send or reading its worker may still make after the call returned, a successor with no amount
+    yet or no longer held, and a Light request this call actually dispatched leave that share unknown, its known part
+    kept as a subtotal. A verdict method alone only informs the whole wave's bill."""
+    from ouroboros.review_continuation import PREFIX
+    from ouroboros.review_price import note_send, retained_bill
+    from ouroboros.tools.review_change import review_result
+    from ouroboros.tools.review_collection import continued_bill
+
+    record = rl.build_commit_gate_record(_facts(_panel())).to_dict()
+    reader, packet, _ = record["rows"]
+    successor, sibling = f"{PREFIX}p2", f"{PREFIX}r"
+    reader["effective"]["verdict_method"], reader["operation_id"], packet["operation_id"] = "schema", sibling, successor
+    packet["prior_operations"] = [{"operation_id": "op-p1", "usd": 0.5, "operation_state": "settled"}]
+    record["cost"] = rl.record_cost(record["rows"])
+    assert record["cost"] == {"usd": 0.53, "unknown": False} and retained_bill(record, ()) == {"usd": 0.0, "unknown": False}
+    own, free = {"usd": packet["usd"], "unknown": False}, {"usd": 0.0, "unknown": False}
+    unpriced = {"usd": 0.0, "unknown": True}
+    for marks, share in [
+            ([(successor, True)], own), ([], free),  # its first handoff; nothing it handed off (a join, a held send)
+            ([(successor, True), (successor, False)], own),  # still running or read after its first handoff
+            ([(successor, False), (successor, True)], own),  # left at its handoff, then handed off first after all
+            ([(successor, False)], unpriced),  # a re-post, or a worker still able to send or read as the call returned
+            ([(successor, True), (sibling, False)], {**own, "unknown": True})]:  # mixed seats: the known part, unknown
+        sends = {}
+        for operation, first in marks:
+            note_send(sends, operation, first)
+        cost = continued_bill(record, sends)
+        results = [review_result(record, reused=reused, cost=cost) for reused in (False, True)]
+        assert [(cost, r["cost"], r["wave_cost"]) for r in results] == [(share, share, record["cost"])] * 2, marks
+    open_successor = {**record, "rows": [reader, {**packet, "usd": None, "operation_state": "in_flight"}, record["rows"][2]]}
+    assert continued_bill(open_successor, {successor: True}) == {"usd": 0.0, "unknown": True}
+    later = {**record, "rows": [reader, {**packet, "operation_id": f"{PREFIX}p3", "usd": 0.2, "prior_operations": [
+        {"operation_id": successor, "usd": packet["usd"], "operation_state": "settled"}, *packet["prior_operations"]]},
+        record["rows"][2]]}  # the seat has since advanced to a later head, at another price
+    assert continued_bill(later, {successor: True}) == own
+    assert continued_bill(later, {f"{PREFIX}gone": True}) == {"usd": 0.0, "unknown": True}  # no longer held
+    reader["effective"]["verdict_method"] = "light_model_extraction"
+    assert retained_bill(record)["unknown"] and retained_bill(record, ()) == {"usd": 0.0, "unknown": False}
+    first = {"usd": reader["usd"], "unknown": False}
+    assert continued_bill(record, {sibling: True}) == retained_bill(record, {sibling}) == first
+    sends = {("light", "light-attempt"): False}
+    assert continued_bill(record, sends) == unpriced  # it joined the run, but bought its own Light reading
+    note_send(sends, sibling, True)
+    assert continued_bill(record, sends) == {**first, "unknown": True}  # both sends, one known subtotal
+    skill = {**record, "surface": "skill"}  # its whole bill is the ledger's; a share of it holds seat amounts only
+    assert retained_bill(skill) == record["cost"] and continued_bill(skill, sends) == {**first, "unknown": True}
 
 
 def test_record_vocabulary_is_enforced(tmp_path):
@@ -508,6 +605,29 @@ def test_reuse_lookup_reads_the_hot_index_first_and_opens_the_archive_only_on_a_
     assert rl.find_reusable(tmp_path, "", lookup=(lookup := {})) is None and lookup["rows_read"] == 0
 
 
+def test_an_exact_unreadable_purchase_blocks_only_its_buyers_miss_not_a_readable_answer(tmp_path):
+    key, refused_key = "same-exact-change", "prior-predispatch-refusal"
+    older = rl.write_record(tmp_path, rl.build_wave_record(
+        _facts(_panel(), reuse_key=key), surface="change", drive_root=tmp_path))
+    hot = rl.index_path(tmp_path)
+    hot.replace(hot.with_name("index.20261215T000000.jsonl"))
+    newer = rl.write_record(tmp_path, rl.build_wave_record(
+        _facts(_panel(), reuse_key=key), surface="change", drive_root=tmp_path))
+    refused = rl.write_record(tmp_path, rl.build_wave_record(
+        _facts([], reuse_key=refused_key, dispatch_refusal={"kind": "review_cycles_exhausted"}),
+        surface="change", drive_root=tmp_path))
+    rl.record_path(tmp_path, newer["record_id"]).unlink()
+    rl.record_path(tmp_path, refused["record_id"]).unlink()
+    lookup = {}
+    assert rl.find_reusable(tmp_path, key, lookup=lookup, owner_task=older["task_id"])["record_id"] == older["record_id"]
+    assert lookup == {"rows_read": 3, "archive_segments": 1}
+    rl.record_path(tmp_path, older["record_id"]).unlink()
+    with pytest.raises(ValueError, match=f"indexed prior review {newer['record_id']}"):
+        rl.find_reusable(tmp_path, key, owner_task=older["task_id"])
+    assert rl.find_reusable(tmp_path, key, owner_task="another-task") is None
+    assert rl.find_reusable(tmp_path, refused_key, owner_task=older["task_id"]) is None
+
+
 def test_index_keeps_heavy_fields_for_a_row_whose_source_does_not_resolve(tmp_path, monkeypatch):
     rows = _panel()
     rows[1]["answers"] = {"change": _answer("change", "FAIL", [CRITICAL])}
@@ -515,10 +635,10 @@ def test_index_keeps_heavy_fields_for_a_row_whose_source_does_not_resolve(tmp_pa
     payload = rl.write_record(tmp_path, record)
     hot = rl.index_path(tmp_path).read_text(encoding="utf-8").splitlines()
     assert json.loads(hot[-1])["heavy_stripped"] is True and "critical_findings" not in json.loads(hot[-1])["verdict"]
+    from tests._source_store_helpers import delete_retained_source
+
     lost = [ref for row in payload["rows"] for ref in row["source_refs"] if ref["role"] == "response"][0]
-    from ouroboros.artifacts import task_artifact_dir_path
-    target = task_artifact_dir_path(tmp_path, "task-1").joinpath(*pathlib.PurePosixPath(lost["ref"]["path"]).parts)
-    target.unlink()
+    delete_retained_source(tmp_path, "task-1", lost["ref"])
     assert not rl.record_sources_resolvable(tmp_path, payload)
     row = rl.index_row(tmp_path, payload)
     assert row["heavy_stripped"] is False and row["verdict"]["critical_findings"] == [CRITICAL]
@@ -566,7 +686,9 @@ def test_tests_evidence_lands_only_on_the_record_of_the_tested_tree(tmp_path):
     record = rl.build_commit_gate_record(_facts(_panel()), drive_root=tmp_path)
     written = rl.write_record(tmp_path, record)
     assert written["subject"]["tree_sha"] == TREE and written["tests"]["policy"] != "run"
-    tests = {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    tested = {"head": "a" * 40, "tree": TREE, "index_tree": "b" * 40, "file_surface": "worktree",
+              "worktree_vs_index": "different_git_tree", "worktree_vs_subject": "same_git_inputs"}
+    tests = {"policy": "run", "result": "passed", "proof": "candidate_bound", "tested": tested}
 
     assert rl.attach_tests_evidence(tmp_path, record.record_id, tests=tests, tree_sha="x" * 40) is None
     assert rl.attach_tests_evidence(tmp_path, record.record_id, tests=tests, tree_sha="") is None
@@ -1112,6 +1234,34 @@ def test_ledger_facts_take_this_waves_own_execution_rows_never_the_shared_projec
                                              blocked=False, block_reason="", combined_findings=None,
                                              dispatch_refusal=None, pending=False)
     assert facts["slot_executions"] == mine, "another surface's row for the same seat is not this wave's fact"
+
+
+def test_a_framed_commit_wave_is_recorded_as_its_own_round_and_a_frameless_record_is_unchanged(candidate, tmp_path):  # noqa: F811
+    """The commit surface's own facts through the record builder: the author's frames enter the recorded reuse
+    identity and the brief names them; a record without frames is, byte for byte, the record of facts that never
+    carried the key."""
+    from ouroboros.review_frames import frames_digest, freeze_frames_manifest
+    from ouroboros.tools import commit_gate
+    from tests.test_commit_review_task_evidence import _frames_manifest
+
+    ctx = candidate
+    git._reset_commit_review_state(ctx)
+    exhibit = freeze_frames_manifest(_frames_manifest(tmp_path / "shots"), data_root=ctx.drive_root, task_id="t-frames")
+
+    def facts_of(frames):
+        ctx._commit_review_frames = frames
+        return commit_gate._review_ledger_facts(ctx, "msg", goal="g", scope="s", pre_fingerprint={}, blocked=False,
+                                                block_reason="", combined_findings=None, dispatch_refusal=None, pending=False)
+
+    def emitted(facts):
+        return json.dumps({**rl.build_commit_gate_record(facts, record_id="one").to_dict(), "ts": ""})
+    plain_facts = facts_of({})
+    plain, framed = json.loads(emitted(plain_facts)), json.loads(emitted(facts_of(exhibit)))
+    assert framed["brief"]["frames"] == frames_digest(exhibit) and "frames" not in plain["brief"]
+    assert framed["fingerprints"]["reuse_key"] != plain["fingerprints"]["reuse_key"]
+    same = {"brief": plain["brief"], "fingerprints": plain["fingerprints"], "review_wave_id": plain["review_wave_id"]}
+    assert {**framed, **same} == plain  # nothing else of the record differs (each call names its own wave id)
+    assert emitted(plain_facts) == emitted({key: value for key, value in plain_facts.items() if key != "frames"})
 
 
 def test_tests_fact_is_passed_only_for_a_candidate_bound_proof(candidate, monkeypatch):  # noqa: F711,F811

@@ -161,12 +161,12 @@ def test_history_keeps_a_byte_named_finding_after_index_rotation(tmp_path, monke
 
 
 def test_changed_saved_source_fails_integrity_without_reading_arbitrary_path(tmp_path):
+    from tests._source_store_helpers import corrupt_retained_source, retained_source_exists
+
     record, source = saved_review(tmp_path)
     # Resolve only the legitimate source using the same artifact root binding.
-    from ouroboros.artifacts import task_artifact_dir_path
-    path = task_artifact_dir_path(tmp_path, "review-reader", create=False) / source["ref"]["path"]
-    assert path.is_file()
-    path.write_text("changed", encoding="utf-8")
+    assert retained_source_exists(tmp_path, "review-reader", source["ref"])
+    corrupt_retained_source(tmp_path, "review-reader", source["ref"], b"changed")
     with client_for(tmp_path) as client:
         response = client.get(source_url("review-reader", record, source) + "&path=/etc/passwd")
     assert response.status_code == 404

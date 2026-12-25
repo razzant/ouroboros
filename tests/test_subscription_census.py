@@ -133,13 +133,48 @@ def test_a_paid_key_route_of_the_same_id_never_gives_a_subscription_account_room
     assert _body(_payload([_profile("codex", "a")], rows[1:])) == "codex 1 not freshly read"
 
 
+def test_codex_roster_keeps_conflicting_undated_counters_separate_from_room_and_resets():
+    window = (1.0, FIVE_HOURS, {"id": "codex:primary", "resets_at": None, "cooldown_until": None,
+                                "applies_to_request_kinds": ["text"]})
+    legacy = _row("codex", "legacy", windows=[window])
+    secondary = (1.0, WEEK, {**window[2], "id": "codex:secondary"})
+    windows = [(0.31, FIVE_HOURS, window[2]), secondary]
+    mixed = _row("codex", "mixed", windows=windows)
+    confirmed = _row("codex", "confirmed", state="exhausted", windows=windows)
+    confirmed["availability"]["blocking_constraints"] = ["codex:secondary"]
+    rows = [legacy, mixed, confirmed, _row("codex", "ok", windows=[(0.2, WEEK)])]
+    profiles = [_profile("codex", profile) for profile in ("legacy", "mixed", "confirmed", "ok")]
+    result = census.build_census(_payload(profiles, rows), NOW)
+    assert result["codex"]["earliest_reset"] is None
+    assert census.body_text(result) == "codex 1 with room (7d 20% used, 1 of 1 measured), 1 at limit, 2 with conflicting quota evidence"
+    confirmed["availability"]["resets_at"] = "2026-11-22T12:00:00Z"
+    assert _body(_payload(profiles, rows)) == (
+        "codex 1 with room (7d 20% used, 1 of 1 measured), 1 at limit (earliest reset 22.11 12:00Z), "
+        "2 with conflicting quota evidence")
+
+
 @pytest.mark.parametrize("verification,failed", [("failed", True), ("expired", True), ("passed", False),
                                                  ("not_run", False), ("", False), (None, False)])
-def test_verification_failed_is_the_accounts_rule_and_beats_a_quota_with_room(verification, failed):
+def test_verification_failed_is_the_engines_literal_word_and_beats_a_quota_with_room(verification, failed):
     assert census.verification_failed({"verification": verification}) is failed
     payload = _payload([_profile("claude", "a", verification=verification)], [_row("claude", "a", windows=[(0.3, WEEK)])])
     assert _body(payload) == ("claude 1 verification failed" if failed
                               else "claude 1 with room (7d 30% used, 1 of 1 measured)")
+
+
+def test_a_typed_location_refusal_is_counted_by_its_failed_verification_never_with_room():
+    """Claudexor #793, synthetic: Google refuses an Antigravity account where it runs, typed ``available`` with a
+    failed vendor verification and ``verification_reason=unsupported_location``. The Accounts page shows it signed in
+    and warns, asking no sign-in; the census keeps the engine's literal word, judged first, so its fresh window never
+    counts it with room. The healthy account beside it keeps its room and alone makes the window's coverage."""
+    refused = _profile("agy", "abroad", availability="available", verification="failed", verification_source="vendor",
+                       verification_reason="unsupported_location", last_verified_at=None)
+    healthy = _profile("agy", "home", availability="available", verification="passed", verification_source="vendor")
+    rows = [_row("agy", name, windows=[(0.3, WEEK)]) for name in ("abroad", "home")]
+    assert census.verification_failed(refused["status"]) is True
+    assert census.verification_failed(healthy["status"]) is False
+    assert _body(_payload([refused, healthy], rows)) == (
+        "agy 1 with room (7d 30% used, 1 of 1 measured), 1 verification failed")
 
 
 @pytest.mark.parametrize("rows,absences,expected", [
@@ -899,6 +934,50 @@ def test_real_single_flight_passive_read_crossed_by_account_change_fences_roster
             assert fut.result(5) == expected
     stored = census.read_file()
     assert stored["read"] == "failed" and stored["code"] == "daemon_recovery_only"
+
+
+def test_a_sign_in_seen_settled_crossing_a_census_read_discards_it_and_asks_for_no_pass(monkeypatch, tmp_path):
+    """Claudexor #793, through the real ``_login_seen`` and the real passive fence: a sign-in job seen settled moves the
+    accounts revision, so the census read it crosses is discarded, recording, confirming and requesting nothing; no
+    sign-in success or access is claimed. Rereading the settled job asks for no pass either: the census keeps its
+    cadence or another request, as after a failed read. A confirmed account write still asks for its own pass."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+    from ouroboros import config
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(census, "time", SimpleNamespace(time=lambda: NOW))
+    monkeypatch.setattr(census, "_PASS", _fresh_pass())
+    monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
+    monkeypatch.setattr(claudexor_daemon, "owned_config_dir", lambda: tmp_path / "cx")
+    monkeypatch.setattr(claudexor_accounts, "_ACCOUNTS_REVISION", 0)
+    monkeypatch.setattr(claudexor_accounts, "_FACET_MEMORY", {})
+    monkeypatch.setattr(claudexor_passive, "_PASSIVE_IN_FLIGHT", {})
+    entered, release = Event(), Event()
+
+    def physical_read(*, home, model=None, request_kind="text"):
+        if not release.is_set():
+            entered.set()
+            assert release.wait(10)
+        return _live_payload()
+
+    monkeypatch.setattr(claudexor_passive, "_read_quota_payload", physical_read)
+    settled = {"job": {"id": "job-1", "state": "succeeded"}}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        crossed = pool.submit(census.refresh)
+        assert entered.wait(5)
+        assert claudexor_accounts._login_seen(settled) is settled
+        release.set()
+        assert crossed.result(5) == "roster_changed"
+    assert not (tmp_path / census.CENSUS_FILE).exists() and census.request_mtime() is None
+    assert census._PASS == _fresh_pass(), "nothing confirmed and no failed streak begun"
+    for _ in range(3):
+        claudexor_accounts._login_seen(settled)
+    assert claudexor_accounts.account_read_revision() == 4 and census.request_mtime() is None
+    assert census.refresh() == "written", "the next pass reads afresh"
+    claudexor_accounts._account_changed("claude", "claude-room", True, home=str(tmp_path / "cx"))
+    assert census.request_mtime() is not None
 
 
 def test_census_refresh_after_limit_failure_never_joins_pre_request_in_flight_poll(monkeypatch, tmp_path):

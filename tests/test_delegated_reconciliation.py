@@ -61,13 +61,15 @@ def startup_owners(tmp_path, monkeypatch):
     return queue, workers, post_task_checkpoint, registry
 
 
-def test_the_startup_sweep_reconciles_delegated_runs_too(monkeypatch, startup_owners):
+def test_the_boot_reconciles_no_delegated_run_and_the_periodic_step_reads_the_empty_live_set(
+        monkeypatch, startup_owners):
     """A fresh generation has no surviving queue, direct or post-task owners.
 
-    Startup must reconcile with that actual empty set, without inheriting another
-    test's queue. Liveness now arrives as the sweep's one CALLABLE source (INV-B:
-    candidates first, liveness second), so the assertion reads what it produces.
-    An in-process revival with live owners is covered separately.
+    A boot never waits on an engine: its custody sweep runs no delegated reconcile. The
+    generation's first one is the periodic pass's step, which must reconcile with that actual
+    empty set, without inheriting another test's queue. Liveness arrives as the sweep's one
+    CALLABLE source (INV-B: candidates first, liveness second), so the assertion reads what it
+    produces. An in-process revival with live owners is covered separately.
     """
     import ouroboros.server_maintenance as sm
     import ouroboros.delegate_custody as dc
@@ -75,14 +77,15 @@ def test_the_startup_sweep_reconciles_delegated_runs_too(monkeypatch, startup_ow
 
     seen = {}
     monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: [])
-    monkeypatch.setattr(dc, "reconcile_orphaned_runs",
-                        lambda root, **kw: seen.update(remote=kw.get("remote_engines"))
-                        or seen.setdefault("live", kw.get("running_task_ids")) or [])
+    monkeypatch.setattr(dc, "reconcile_orphaned_runs",  # no outcomes: a list, as the real one answers
+                        lambda root, **kw: seen.update(kw, live=kw.get("running_task_ids")) or [])
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     sm._startup_custody_sweep()
+    assert not seen, "a boot never waits on an engine or on SSH: the periodic sweep reconciles, off the loop"
+    sm._reconcile_delegated_runs(sm._live_task_ids)  # the periodic pass's step
     assert seen["live"] is sm._live_task_ids
     assert seen["live"]() == set(), "an empty live set is the point: nothing survived the restart"
-    assert seen["remote"] is False, "a boot never waits on SSH: remote engines are the periodic sweep's, off the loop"
+    assert "remote_engines" not in seen, "one pass reaches every engine: no boot-only variant is left"
 
 
 def test_startup_revival_keeps_actual_current_owners(tmp_path, monkeypatch, startup_owners):
@@ -113,12 +116,95 @@ def test_startup_revival_keeps_actual_current_owners(tmp_path, monkeypatch, star
                         lambda root, **kw: seen.__setitem__("processes", kw["running_task_ids"]) or [])
     monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     sm._startup_custody_sweep()
+    assert "delegated" not in seen  # the boot reaps; the delegated reconcile is the periodic pass's step
+    sm._reconcile_delegated_runs(sm._live_task_ids)
     # ONE source, evaluated by each surface after it has read its own candidates.
     assert seen["processes"] is seen["delegated"] is sm._live_task_ids
     assert seen["delegated"]() == expected
     assert seen["outcomes"] == []
     assert transport.cancels == []
     assert {row.run_id for row in dc.open_runs(tmp_path)} == {f"run-{task_id}" for task_id in expected}
+
+
+@pytest.mark.parametrize("manual_waits", [False, True], ids=["planned", "without-delegates"])
+def test_the_periodic_sweep_shares_one_receipt_look_and_does_not_replay_returned_waits(
+        tmp_path, monkeypatch, startup_owners, manual_waits):
+    """Several exact pending waits use the same proved receipt; do not memoize it across passes."""
+    import os
+    import time
+    from collections import Counter
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from ouroboros import claudexor_daemon, delegate_custody as dc, delegate_recovery as recovery, owner_wait
+    from ouroboros import server_maintenance as sm
+    from ouroboros.delegate_accepted import RUN_LOOKUP
+    from ouroboros.task_results import write_task_result
+    from supervisor.restart_retention import prepare_restart_returns
+
+    queue, *_ = startup_owners
+    monkeypatch.setattr(dc, "_CUSTODY", {})
+    monkeypatch.delenv(recovery.PLANNED_RESTART_TRANSACTION_ENV, raising=False)
+    monkeypatch.setenv(recovery._RECEIVER_ENV, "")
+    shared = "shared-wait-receipt"
+    started = time.time() - 60
+    rows = {}
+    for i in range(3):
+        tid = f"wait-{i}"
+        task = {"id": tid, "type": "task", "chat_id": 1, "_attempt": 3}
+        write_task_result(tmp_path, tid, "running", total_rounds=7)
+        ctx = SimpleNamespace(task_id=tid, task_attempt=3, drive_root=tmp_path, budget_drive_root=tmp_path,
+                              task_started_at=started, _owner_wait_requested=f"quiz-{i}", active_model="fixture",
+                              active_effort="high", active_use_local=False, active_context_mode="max")
+        wait = owner_wait.checkpoint_owner_wait(ctx, [], {}, {}, 7, [], set())
+        owner_wait.set_owner_wait(tmp_path, tid, {**wait, "state": "waiting"})
+        rows[tid] = {"task": task, "attempt": 3, "started_at": started}
+        assert dc.record_started(tmp_path, dc.RunCustody(task_id=tid, run_id=f"run-{i}", route_id="codex"))
+        assert dc.record_start_requested(tmp_path, task_id=tid, invocation_id=f"inv-{i}", idempotency_key=f"inv-{i}",
+                                         daemon_store_id="fixture-store", request={"prompt": "recorded", "model": "m"})
+    selected = owner_wait.prepare_owner_wait_handoffs(tmp_path, rows, shared, direct=())
+    assert selected == set(rows)
+    prepare_restart_returns(tmp_path, rows, [], transaction_id=shared, owner_wait_ids=selected)
+    assert recovery.acknowledge_observed_restart_exit(tmp_path, supervisor_pid=os.getpid(), exit_code=42)
+    monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "after-receipt-spy")
+    recovery.receive_restart_return(tmp_path)
+    queue.PENDING.extend(meta["task"] for meta in rows.values())
+    assert all(owner_wait.restore_owner_wait_allowed(tmp_path, row, strict=True) for row in queue.PENDING)
+    if manual_waits:
+        for task in queue.PENDING:
+            task["_owner_wait_resume"]["without_delegates"] = True
+    assert not sm._live_task_ids() & selected, "pending does not itself make these tasks live"
+
+    read_text, reads = Path.read_text, Counter()
+    receipt_dir = recovery.records.active_path(tmp_path).parent
+
+    def read(path, *args, **kwargs):
+        if path.parent == receipt_dir:
+            reads[path.name] += 1
+        return read_text(path, *args, **kwargs)
+
+    method, path = RUN_LOOKUP
+    get_run = Mock(side_effect=lambda rid: {"id": rid, "state": "running"})
+    lookup_run = Mock(return_value={"status": "not_found", "storeId": "fixture-store"})
+    gateway = SimpleNamespace(get_run=get_run, lookup_run=lookup_run, store_identity="fixture-store",
+                              operations=lambda: [{"method": method, "path": path}],
+                              handshake=lambda: None, close=lambda: None,
+                              start_run=lambda *_a, **_k: pytest.fail("do not replay a returned wait's pending start"))
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda **_: gateway)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr(dc, "cancel_and_verify", lambda *_a, **_k: pytest.fail("the wait is not a Stop"))
+
+    for _ in range(2):
+        sm._reconcile_delegated_runs(sm._live_task_ids)
+        assert reads == ({} if manual_waits else {"active.json": 1, f"{shared}.json": 1})
+        assert {call.args[0] for call in get_run.call_args_list} == (
+            {f"run-{i}" for i in range(3)} if manual_waits else set())
+        assert {call.kwargs["idempotency_key"] for call in lookup_run.call_args_list} == {f"inv-{i}" for i in range(3)}
+        assert {r["invocation_id"] for r in dc.pending_invocations(tmp_path)} == {f"inv-{i}" for i in range(3)}
+        reads.clear()
+        get_run.reset_mock()
+        lookup_run.reset_mock()
 
 
 def test_both_custody_surfaces_see_the_same_live_task_set(tmp_path, monkeypatch, startup_owners):
@@ -905,6 +991,16 @@ def test_cancellation_uses_adopted_terminal_for_live_delegation(qenv, monkeypatc
         if pending:
             assert transport.cancels == []
             assert stored["delegated_runs_unreconciled"] == ["invocation:inv-owned"]
+            # The audit event and the owner's receipt say what the item is; no engine was asked about it.
+            from supervisor import terminal_delivery
+            audited = [row for row in map(json.loads, (root / "logs" / "events.jsonl").read_text(
+                encoding="utf-8").splitlines()) if row.get("type") == "delegated_runs_unreconciled"][-1]
+            said = [audited["detail"]]
+            if not captured:  # the captured worker's row names the roomless chat 0: no receipt is built for it
+                said.append(terminal_delivery.build_unreviewed_salvage_event(
+                    root, {"id": task_id, "chat_id": 7}, task_id, outcome="stopped by the owner",
+                    settled_status="cancelled", unreconciled_runs=audited["run_ids"])["text"])
+            assert all("start no run answered" in text and "engine" not in text for text in said), said
             swept = dc.reconcile_orphaned_runs(root, set(), gateway_factory=lambda: transport,
                                                replay_pending=lambda: True)
             assert recovered_keys == ["inv-owned"]

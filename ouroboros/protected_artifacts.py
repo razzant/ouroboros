@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pathlib
 import posixpath
-from typing import Any, Dict, Iterable, List
+from os.path import normpath
+from typing import Any, Callable, Dict, Iterable, List
 
 from ouroboros.shell_parse import (
     inline_shell_command,
@@ -20,6 +21,7 @@ from ouroboros.tools.shell_guards import interpreter_family
 from ouroboros.workspace_executor import BackendPathNoMatch, executor_ref_from_ctx, map_backend_path, map_host_path
 from ouroboros.workspace_executor_paths import (
     docker_git_work_dir,
+    map_backend_path_lexical,
     resolve_docker_shell_operand,
     sequential_docker_cwds,
 )
@@ -180,13 +182,7 @@ def _base_roots(
     return roots
 
 
-def _resolve_policy_path(
-    ctx: Any,
-    raw_path: str,
-    binding: ResolvedResourceBinding | None = None,
-    entry: bool = False,
-) -> pathlib.Path | None:
-    """A policy path's physical target; as an ``entry``, the directory entry it names (`entry_path`)."""
+def _configured_policy_path(ctx: Any, raw_path: str, binding: ResolvedResourceBinding | None) -> pathlib.Path | None:
     text = str(raw_path or "").strip()
     if not text:
         return None
@@ -195,8 +191,15 @@ def _resolve_policy_path(
     except (OSError, TypeError, ValueError):
         return None
     roots = [] if path.is_absolute() else _base_roots(ctx, binding)
-    path = roots[0] / path if roots else path
-    return entry_path(path) if entry else path.resolve(strict=False)
+    return roots[0] / path if roots else path
+
+
+def _resolve_policy_path(ctx: Any, raw_path: str, binding: ResolvedResourceBinding | None = None,
+                         entry: bool = False) -> pathlib.Path | None:
+    """A policy path's physical target; as an ``entry``, the directory entry it names (`entry_path`)."""
+    if (path := _configured_policy_path(ctx, raw_path, binding)) is not None:
+        return entry_path(path) if entry else path.resolve(strict=False)
+    return None
 
 
 def _backend_spellings_for_host_path(ctx: Any, path: pathlib.Path, *, entry: bool = False) -> set[str]:
@@ -226,6 +229,16 @@ def _policy_backend_spellings(ctx: Any, raw_path: str, resolved: pathlib.Path | 
     return {item for item in spellings if item}
 
 
+def _mapped_policy_paths(ctx: Any, text: str) -> tuple[pathlib.Path | None, pathlib.Path | None]:
+    """The configured mount spelling and physical target of a policy address, if mapped."""
+    mapped = None
+    try:
+        if text.strip().startswith("/") and (executor := executor_ref_from_ctx(ctx)) is not None:
+            mapped = map_backend_path_lexical(executor, text)
+            return mapped, mapped.resolve(strict=False)
+    except Exception:
+        pass  # A policy address does not have to name a backend mount.
+    return mapped, None
 
 
 def protected_artifact_paths(
@@ -235,15 +248,9 @@ def protected_artifact_paths(
     paths: List[pathlib.Path] = []
     for record in _artifact_records(ctx):
         for raw_path in record.get("paths") or []:
-            text = str(raw_path)
-            try:
-                executor_ref = executor_ref_from_ctx(ctx)
-                if executor_ref is not None and text.strip().startswith("/"):
-                    mapped = map_backend_path(executor_ref, text)
-                    if mapped not in paths:
-                        paths.append(mapped)
-            except Exception:
-                pass
+            _, mapped = _mapped_policy_paths(ctx, str(raw_path))
+            if mapped is not None and mapped not in paths:
+                paths.append(mapped)
             resolved = _resolve_policy_path(ctx, str(raw_path), binding)
             if resolved is not None and resolved not in paths:
                 paths.append(resolved)
@@ -269,38 +276,18 @@ def _matches(candidate: pathlib.Path, protected_path: pathlib.Path, entry: bool 
         protected_resolved = pathlib.Path(protected_path).expanduser().resolve(strict=False)
     except (OSError, TypeError, ValueError):
         return False
-    if candidate_resolved == protected_resolved:
-        return True
-    if lexical or protected_resolved.is_dir():
-        try:
-            candidate_resolved.relative_to(protected_resolved)
-            return True
-        except ValueError:
-            return False
-    return False
+    return candidate_resolved == protected_resolved or (
+        (lexical or protected_resolved.is_dir()) and candidate_resolved.is_relative_to(protected_resolved)
+    )
 
 
 def _backend_spelling_matches(candidate: pathlib.Path, protected_spellings: set[str]) -> bool:
     try:
-        raw = str(candidate)
+        normalized = slash_normalize_path_text(str(candidate)).strip("/")
     except Exception:
         return False
-    normalized = slash_normalize_path_text(raw).rstrip("/")
-    if not normalized:
-        return False
-    variants = {normalized}
-    if not normalized.startswith("/"):
-        variants.add(f"/{normalized}")
-    for protected in protected_spellings:
-        if not protected:
-            continue
-        protected_norm = slash_normalize_path_text(protected).rstrip("/")
-        protected_variants = {protected_norm}
-        if not protected_norm.startswith("/"):
-            protected_variants.add(f"/{protected_norm}")
-        if variants & protected_variants:
-            return True
-    return False
+    return bool(normalized) and any(normalized == slash_normalize_path_text(path).strip("/")
+                                    for path in protected_spellings)
 
 
 def block_reason_for_path(
@@ -310,29 +297,44 @@ def block_reason_for_path(
     binding: ResolvedResourceBinding | None = None,
     *,
     entry: bool = False,
+    _logical: tuple[pathlib.Path, ...] = (),
+    subtree: bool = False,
 ) -> str:
     """The policy refusal for one target, or "". An ``entry`` target is a directory entry read as itself:
-    it is never followed, and a policy path naming that entry (a symlink included) still covers it."""
+    it is never followed, and a policy path naming that entry (a symlink included) still covers it.
+    ``_logical`` adds spellings without following them, even if the directory has disappeared.
+    ``subtree`` tests overlap with declared paths, including a directory yet to be renamed into place."""
     # A re-anchored READ (a capture or source opened where its writer kept it) keeps the policy of the address it
     # asked for as well as of the target it opened (``ResolvedResourceBinding.requested_path``). The asked address
     # moved because nothing exists there, so a protected directory covers it lexically.
     asked = getattr(binding, "requested_path", None)
     targets = [(pathlib.Path(target), False)] + ([(pathlib.Path(asked), True)] if asked is not None and pathlib.Path(
         target) == getattr(binding, "target_path", None) else [])
-    for record in _artifact_records(ctx):
+    records = _artifact_records(ctx)
+    directory = pathlib.Path(target).resolve(strict=False) if subtree and records else None
+    for record in records:
         if not _operation_denied(record, operation):
             continue
         for raw_path in record.get("paths") or []:
-            protected_path = _resolve_policy_path(ctx, str(raw_path), binding)
+            configured = _configured_policy_path(ctx, str(raw_path), binding)
+            protected_path = configured.resolve(strict=False) if configured is not None else None
             protected_spellings = _policy_backend_spellings(ctx, str(raw_path), protected_path)
-            if any(
+            matched = any(
                 protected_path is not None
                 and _matches(candidate, protected_path, entry, lexical=lexical)
                 or entry and entry_path(candidate) == _resolve_policy_path(ctx, str(raw_path), binding, True)
                 or _backend_spelling_matches(candidate, protected_spellings)
                 or bool(protected_spellings & _backend_spellings_for_host_path(ctx, candidate, entry=entry))
                 for candidate, lexical in targets
-            ):
+            )
+            if (_logical or directory is not None) and not matched:
+                mapped = _mapped_policy_paths(ctx, str(raw_path))
+                lexical = pathlib.Path(normpath(configured)) if configured is not None else None
+                matched = any(
+                    any(address.is_relative_to(path) for address in _logical)
+                    or directory is not None and (path.is_relative_to(directory) or directory.is_relative_to(path))
+                    for path in (lexical, protected_path, *mapped) if path is not None)
+            if matched:
                 artifact_id = str(record.get("id") or pathlib.Path(str(raw_path)).name or "protected artifact")
                 return (
                     "⚠️ RESOURCE_POLICY_BLOCKED: task_contract.resource_policy protects "
@@ -340,6 +342,34 @@ def block_reason_for_path(
                     + _nearest_allowed_action(record)
                 )
     return ""
+
+
+def retained_address_admission(ctx: Any, root: pathlib.Path) -> Callable[[pathlib.Path, Any], None] | None:
+    """Check a retained read's current and saved logical addresses; physical reads still need their own admission.
+
+    A saved address is only a spelling of the exact root-relative key, never an operand to resolve or open.
+    """
+    if not _artifact_records(ctx):
+        return None
+    from ouroboros.confined_files import physical_path, root_spellings
+    from ouroboros.tool_access import active_tool_profile
+
+    spellings, profile = root_spellings(root), active_tool_profile(ctx)
+
+    def admit(canonical: pathlib.Path, recorded: Any) -> None:
+        old = pathlib.Path(recorded) if isinstance(recorded, str) and "\x00" not in recorded else canonical
+        suffix = canonical.relative_to(root).parts
+        addresses = (canonical, physical_path(spellings, canonical))
+        if old != canonical and old.is_absolute() and ".." not in old.parts and old.parts[-len(suffix):] == suffix:
+            addresses += (old, physical_path(spellings, old))
+        binding = ResolvedResourceBinding(
+            profile=profile, root="runtime_data", operation="read", base_path=root, target_path=canonical,
+            source="runtime_data", skill_name="", state_drive_root=root, requested_path=canonical,
+        )
+        if reason := block_reason_for_path(ctx, canonical, "read_bytes", binding, _logical=addresses):
+            raise PermissionError(reason)
+
+    return admit
 
 
 def _nearest_allowed_action(record: Dict[str, Any]) -> str:
@@ -391,17 +421,9 @@ def _directory_contains_protected_target(
             if not _operation_denied(record, operation):
                 continue
             for raw_path in record.get("paths") or []:
-                protected_paths: list[pathlib.Path] = []
                 protected_path = _resolve_policy_path(ctx, str(raw_path), binding)
-                if protected_path is not None:
-                    protected_paths.append(pathlib.Path(protected_path))
-                try:
-                    executor_ref = executor_ref_from_ctx(ctx)
-                    if executor_ref is not None and str(raw_path).strip().startswith("/"):
-                        protected_paths.append(map_backend_path(executor_ref, str(raw_path)))
-                except Exception:
-                    pass
-                for candidate_protected in protected_paths:
+                _, mapped = _mapped_policy_paths(ctx, str(raw_path))
+                for candidate_protected in (path for path in (protected_path, mapped) if path is not None):
                     try:
                         candidate_protected.resolve(strict=False).relative_to(candidate_resolved)
                     except ValueError:

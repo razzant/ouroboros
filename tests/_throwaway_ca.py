@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import datetime as _dt
 import hashlib
+import http.server
 import ipaddress
 import pathlib
+import socketserver
+import ssl
+import threading
 
 import pytest
 
@@ -113,3 +117,41 @@ def throwaway_crl(directory: pathlib.Path) -> pathlib.Path:
     result = directory / "crl.pem"
     result.write_bytes(crl.public_bytes(serialization.Encoding.PEM))
     return result
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802 - stdlib callback name
+        body = b"trusted"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        return
+
+
+class _QuietTlsServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):  # a refused handshake is the expected negative case
+        return
+
+
+@pytest.fixture
+def tls_server(tmp_path):
+    """An isolated loopback server whose certificate unconfigured clients do not trust."""
+    ca_pem, cert_pem, key_pem = throwaway_ca(tmp_path)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert_pem), str(key_pem))
+    server = _QuietTlsServer(("127.0.0.1", 0), _Handler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"https://127.0.0.1:{server.server_address[1]}/", ca_pem
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()

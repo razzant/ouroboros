@@ -1,8 +1,8 @@
 """#2756: an own task-store file the council sees only in part keeps its whole source.
 
 ``plan_task`` attaches a file of the caller's own ``task_drive``/``artifact_store`` as a head cut at
-the per-item bound or as a selection, whose sha256/bytes describe the whole file. The exact bytes
-that part and its hash were read from are retained at admission in the asking task's artifact store
+the per-item bound or as a selection. The whole-file attachment keeps the original behind its head;
+the selection keeps only its selected bytes. Both are retained at admission in the asking task's artifact store
 (``store_actor_source_bytes``), and the ``task_source`` ref travels to the readers: each
 participant's delivery, the ask row of the plan record and its source closure. Driven through the
 real ``plan_task`` preparation, packet, ledger and record (fake substrate), the real task-drive
@@ -10,6 +10,7 @@ prune and child promotion, and the real readers."""
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import time
 
@@ -32,9 +33,8 @@ def _evidence(size: int) -> bytes:
 
 def test_a_part_the_council_saw_keeps_its_whole_source_through_the_task_drive_prune(harness):
     """A folderless task's own ``task_drive`` file of 56033 bytes reaches the council as its head and as a line
-    selection, an ``artifact_store`` log as a selection, a small file whole. The head, the selections and the
-    hashes were read from bytes now held as one ``task_source`` (one ref for both parts of the same bytes, none
-    for the whole file); each delivery, the retained packets and the ask row name it. The agent then rewrites
+    selection, an ``artifact_store`` log as a selection, a small file whole. A whole-file attachment
+    keeps the original behind its head; each explicit selection keeps only its own bytes. The agent then rewrites
     the file, the task completes and the ordinary prune removes its drive: the ref still reads the bytes the
     council saw part of, through the byte reader and through ``read_file`` as the delivery says."""
     from ouroboros.headless import prune_task_drives
@@ -59,25 +59,38 @@ def test_a_part_the_council_saw_keeps_its_whole_source_through_the_task_drive_pr
     rows = {row["locator"]: row for row in ask["attached"]}
     assert list(rows) == locators
     held = rows["evidence.md"]["ref"]
-    assert rows["evidence.md::lines=1500-1501"]["ref"] == held and "ref" not in rows["small.md"]
+    line_ref = rows["evidence.md::lines=1500-1501"]["ref"]
+    assert "ref" not in rows["small.md"]
+    selected = b"".join(big.splitlines(keepends=True)[1499:1501])
+    assert line_ref["sha256"] == hashlib.sha256(selected).hexdigest()
     assert (held["kind"], held["root"], held["size"], held["sha256"]) == (
         "task_source", "artifact_store", len(big), hashlib.sha256(big).hexdigest())
     assert rows["evidence.md"]["sha256"] == held["sha256"] and rows["evidence.md"]["bytes"] == len(big)
     log_ref = rows[f"{art / 'run.log'}::lines=2-2"]["ref"]
-    assert (log_ref["size"], log_ref["sha256"]) == (len(log), hashlib.sha256(log).hexdigest())
+    log_selection = b"second, the selected line\r\n"
+    assert (log_ref["size"], log_ref["sha256"]) == (len(log_selection), hashlib.sha256(log_selection).hexdigest())
     assert ask["omissions"] == [{"locator": "evidence.md", "reason": f"truncated_to_{EVIDENCE_PER_ITEM_BYTES}"}]
 
     request = sub.calls[0]["request"]
-    file = task_artifact_dir_path(harness.drive, "task-1") / held["path"]
-    for delivery in (_user_text(request.slot_messages["api1"][-1]["content"]), str(request.slot_session_tasks["sess1"])):
+    store = task_artifact_dir_path(harness.drive, "task-1")
+    packet = _user_text(request.slot_messages["api1"][-1]["content"])
+    session = str(request.slot_session_tasks["sess1"])
+    for delivery in (packet, session):
         assert big[:EVIDENCE_PER_ITEM_BYTES].decode() in delivery and "001501 planning evidence line" in delivery
         assert "001400 planning evidence line" not in delivery  # past the head, outside the selection
-        for ref in (held, log_ref):
-            assert f"read_file(root='artifact_store', path='{ref['path']}')" in delivery
-        assert f"`{file}`" in delivery
-    for participant in ask["participants"]:
-        retained = read_source(harness.drive, "task-1", participant["delivery_ref"]).decode("utf-8")
-        assert held["path"] in retained and log_ref["path"] in retained
+        assert held["sha256"] in delivery and log_ref["sha256"] in delivery
+    assert "No file tools" in packet and "read_file(root=" not in packet
+    deliveries = {p["seat_id"]: read_source(harness.drive, "task-1", p["delivery_ref"]).decode("utf-8")
+                  for p in ask["participants"]}
+    # A retained API delivery is a JSON message array; a retained session task is plain text.
+    saved_messages = json.loads(deliveries["api1"])
+    assert saved_messages == request.slot_messages["api1"] and deliveries["sess1"] == session
+    saved_packet = _user_text(saved_messages[-1]["content"])
+    # Check the native absolute path and its exact retained scope, not the store's POSIX-relative locator.
+    for delivery, reader in ((saved_packet, "No file tools: ask for ranges of"), (deliveries["sess1"], "Read")):
+        for ref, scope in ((held, "whole file"), (line_ref, "explicit selection"), (log_ref, "explicit selection")):
+            assert (f"Retained {scope}: {ref['size']} bytes, sha256={ref['sha256']}. "
+                    f"{reader} `{store / ref['path']}`") in delivery, ref["path"]
 
     (drv / "evidence.md").write_bytes(b"rewritten after the ask\n")
     old = time.time() - 8 * 86400
@@ -88,9 +101,10 @@ def test_a_part_the_council_saw_keeps_its_whole_source_through_the_task_drive_pr
     assert [item["task_id"] for item in report["pruned"]] == ["task-1"] and not drv.exists()
 
     kept = plan_record.load_plan_record(harness.drive, "task-1")["asks"][0]["attached"]
-    assert [row.get("ref") for row in kept] == [held, held, None, log_ref]
+    assert [row.get("ref") for row in kept] == [held, line_ref, None, log_ref]
     assert read_actor_source_bytes(harness.drive, "task-1", held) == big
-    assert read_actor_source_bytes(harness.drive, "task-1", log_ref) == log
+    assert read_actor_source_bytes(harness.drive, "task-1", line_ref) == selected
+    assert read_actor_source_bytes(harness.drive, "task-1", log_ref) == log_selection
     registry = ToolRegistry(repo_dir=harness.system, drive_root=harness.drive)
     registry.set_context(ctx)
     shown = registry.execute("read_file", {**held["read"]["arguments"], "start_line": 1400, "max_lines": 2})
@@ -136,13 +150,23 @@ def test_a_part_seen_in_a_child_drive_keeps_its_whole_source_through_promotion_a
     assert read_actor_source_bytes(parent, "source", promoted["ref"]) == raw
 
 
-def test_pending_council_keeps_session_source_loose_until_its_last_reply(harness):
+def _generations(root, task):
+    """The task's sidecars as the reader lists them, oldest generation first."""
+    from ouroboros import evidence_packs as packs
+
+    names = set(packs._task_sidecar_names(root, task))
+    return sorted((sidecar for _, sidecar in packs.list_sidecars(root, names=names)), key=lambda s: s["generation"])
+
+
+@pytest.mark.parametrize("second_state", ["in_flight", "custody_lost"])
+def test_pending_council_keeps_session_source_loose_until_its_last_reply(harness, second_state):
     """A finished author can leave council readers running. Their advertised paths must stay
     openable without an Ouroboros tool; after the last reply normal addressed packing resumes."""
-    from ouroboros import evidence_packer as packer, evidence_packs as packs, store
+    from ouroboros import evidence_packs as packs, store
     from ouroboros.review_records import ReviewActorRecord
     from ouroboros.task_results import write_task_result
     from ouroboros.tools import plan_ask
+    from tests import _legacy_packs as legacy
 
     ctx = harness.make_ctx(active_workspace=False)
     ctx.project_id = "p1"
@@ -152,7 +176,7 @@ def test_pending_council_keeps_session_source_loose_until_its_last_reply(harness
     slots = _slots(("s1", "cursor=grok", "session"), ("s2", "cursor=grok", "session"))
     harness.state["slots"] = slots
     pending = {"status": "pending", "raw_text": "", "operation_state": "in_flight", "late_result_pending": True}
-    sub = harness.install({slot.slot_id: pending for slot in slots})
+    sub = harness.install({"s1": pending, "s2": {**pending, "operation_state": second_state}})
     _write(ctx, ask="council", attach=["draft.md"])
     request = sub.calls[0]["request"]
     [attached] = _record(harness)["asks"][0]["attached"]
@@ -162,28 +186,126 @@ def test_pending_council_keeps_session_source_loose_until_its_last_reply(harness
     write_task_result(harness.drive, ctx.task_id, "completed", result="author finished")
     with store.open_store(harness.drive, write=False) as txn:
         assert txn.row(ctx.task_id, "review_collection_pending", "plan_collection_pending") == (0, 1)
-    before = packer.task_stamps(harness.drive, ctx.task_id)
-    report = packer.run_pass(harness.drive)
-    assert file.exists(), report  # plain filesystem read, as an external session reads it
-    assert file.read_bytes() == raw and report["reading"] == 1 and report["packed"] == 0
-    assert ctx.task_id in packer.keep_rows(harness.drive)
+    assert legacy.pack_settled(harness.drive)["packed"] == 0
+    assert file.exists()  # plain filesystem read, as an external session reads it
+    assert file.read_bytes() == raw
 
     for index, slot in enumerate(slots):
-        since = packer.terminal_revision(harness.drive)
         actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok",
                                   raw_text='{"prose":"Read it.","objections":[],"withdrawn":[]}',
                                   operation_id=f"op-{slot.slot_id}-1", operation_state="late_settled")
         plan_ask.settle_released_reply(ctx, request=request, task_id=ctx.task_id, actor=actor,
                                        slot=slot, settled_wave={}, roster_size=2)
-        report = packer.run_pass(harness.drive, since=since)
-        assert report["faults"] == 0
+        packed = legacy.pack_settled(harness.drive)["packed"]
         if index == 0:
-            assert file.exists() and report["packed"] == 0
+            assert file.exists() and packed == 0
         else:
-            assert packer.task_stamps(harness.drive, ctx.task_id) != before
-            assert not file.exists() and report["packed"] == 1
-            assert ctx.task_id not in packer.keep_rows(harness.drive)
+            assert not file.exists() and packed == 1
     assert packs.handle_bytes(harness.drive, ctx.task_id, attached["ref"]["path"]) == raw
+
+
+def test_packet_council_can_pack_before_a_late_producer_publishes(harness, monkeypatch):
+    """The task's evidence was packed while its packet seat still waited (a packet seat has no plain-file reader);
+    its later producer still wakes collection of the original operation from packed evidence."""
+    from ouroboros import maintenance, plan_collection_job, review_ledger, store
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.tools.registry import ToolRegistry
+    from tests import _legacy_packs as legacy
+    from tests import test_late_review_marks as late
+
+    late.shared.projects(harness.drive)
+    ctx = harness.make_ctx(active_workspace=False)
+    raw = _evidence(EVIDENCE_PER_ITEM_BYTES + 2048)
+    draft = _own_store(ctx, "task_drive") / "draft.md"
+    draft.write_bytes(raw)
+    harness.state["slots"] = _slots(("s1", "m/a"))
+    transport = late._Council({"m/a": late.CLEAN})
+    monkeypatch.setattr("ouroboros.tools.plan_review_runtime.LLMClient", transport)
+    try:
+        _write(ctx, ask="council", attach=[str(draft)])
+        [ask] = late.plan_record_now(harness)["asks"]
+        [pending] = ask["participants"]
+        held = ask["attached"][0]["ref"]
+        loose = task_artifact_dir_path(harness.drive, ctx.task_id) / held["path"]
+        assert pending["status"] == "pending" and pending["operation_id"]
+        assert pending["slot"]["delivery"] == "packet" and pending["retrieves"] is False
+        late._end(harness)
+        with store.open_store(harness.drive, write=True) as txn:
+            plan_collection_job.recover_startup(txn)
+        assert maintenance.run_job(harness.drive, plan_collection_job.JOB) == {"state": "done", "items": 0}
+        assert legacy.pack_task(harness.drive, ctx.task_id) is not None and not loose.exists()
+        with store.open_store(harness.drive, write=False) as txn:
+            assert txn.row(ctx.task_id, "plan_collection_pending") == 1
+        assert read_actor_source_bytes(harness.drive, ctx.task_id, held) == raw
+        registry = ToolRegistry(repo_dir=harness.system, drive_root=harness.drive)
+        registry.set_context(ctx)
+        assert "planning evidence line" in registry.execute("read_file", {**held["read"]["arguments"], "max_lines": 1})
+
+        with monkeypatch.context() as lossy:
+            lost = late._lose_settlement_callbacks(lossy)
+            transport.release()
+            late._until(lambda: lost)
+        assert late._participant(harness, "s1")["status"] == "pending"
+        assert maintenance.run_job(harness.drive, plan_collection_job.JOB) == {"state": "done", "items": 1}
+        settled = late._participant(harness, "s1")
+        assert settled["status"] == "answered" and settled["operation_id"] == pending["operation_id"]
+        assert review_ledger.load_record(harness.drive, ask["record_id"])["rows"][0]["status"] == "responded"
+        assert len(late._plan_marks(harness.drive)) == 1 and transport.calls == ["m/a"]
+        assert maintenance.run_job(harness.drive, plan_collection_job.JOB) is None
+        legacy.pack_settled(harness.drive)
+        assert read_actor_source_bytes(harness.drive, ctx.task_id, settled["reply_ref"]["ref"])
+    finally:
+        transport.release()
+
+
+def test_reply_after_last_unlink_is_read_from_the_second_generation(harness):
+    """A late packet reply stored after its task's first generation unlinked the loose copies lands in the task's
+    container; the next generation holds it, and every ref reads from the generation that holds it."""
+    from ouroboros import task_source_store as tss
+    from ouroboros.review_ledger import read_source
+    from ouroboros.review_records import ReviewActorRecord
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import plan_ask
+    from tests import _legacy_packs as legacy
+
+    ctx = harness.make_ctx(active_workspace=False)
+    raw = _evidence(EVIDENCE_PER_ITEM_BYTES + 2048)
+    draft = _own_store(ctx, "task_drive") / "draft.md"
+    draft.write_bytes(raw)
+    slots = _slots(("s1", "m/a"), ("s2", "m/b"))
+    first = slots[0]
+    harness.state["slots"] = slots
+    pending = {"status": "pending", "raw_text": "", "operation_state": "in_flight", "late_result_pending": True}
+    call = harness.install({slot.slot_id: pending for slot in slots})
+    _write(ctx, ask="council", attach=[str(draft)])
+    request = call.calls[0]["request"]
+    [ask] = _record(harness)["asks"]
+    [one, two] = ask["participants"]
+    assert [p["status"] for p in (one, two)] == ["pending", "pending"]
+    assert all(p["slot"]["delivery"] == "packet" and p["retrieves"] is False for p in (one, two))
+    attached = ask["attached"][0]["ref"]
+    root, task = harness.drive, ctx.task_id
+    artifact = task_artifact_dir_path(root, task)
+    write_task_result(root, task, "completed", result="author finished")
+    answer = '{"prose":"Late packet answer.","objections":[],"withdrawn":[]}'
+    assert legacy.pack_task(root, task)["generation"] == 1 and not (artifact / attached["path"]).exists()
+    actor = ReviewActorRecord(slot_id=first.slot_id, model=first.model, status="ok", raw_text=answer,
+                              operation_id=one["operation_id"], operation_state="late_settled")
+    plan_ask.settle_released_reply(ctx, request=request, task_id=task, actor=actor, slot=first,
+                                   settled_wave={}, roster_size=2)
+    [settled, still_pending] = _record(harness)["asks"][0]["participants"]
+    assert settled["status"] == "answered" and settled["operation_id"] == one["operation_id"]
+    assert still_pending["status"] == "pending" and still_pending["operation_id"] == two["operation_id"]
+    ref = settled["reply_ref"]["ref"]
+    assert tss.get_source_bytes(root, task, ref["path"]) == answer.encode()
+    assert legacy.pack_task(root, task)["generation"] == 2
+    gen1, gen2 = _generations(root, task)
+    assert [gen1["generation"], gen2["generation"]] == [1, 2]
+    assert ref["path"] not in {m.get("path") for m in gen1["members"]}
+    assert ref["path"] in {m.get("path") for m in gen2["members"]}
+    assert tss.get_source_bytes(root, task, ref["path"]) is None and not (artifact / ref["path"]).exists()
+    assert read_source(root, task, settled["reply_ref"]) == answer.encode()
+    assert read_actor_source_bytes(root, task, attached) == raw
 
 
 def test_a_whole_source_that_could_not_be_kept_is_named_and_never_claimed(harness):

@@ -384,7 +384,8 @@ def offered(root: Any) -> Dict[str, Dict[str, Any]]:
         return {}
 
 
-def _verify(store: pathlib.Path, document: Dict[str, Any], record: Dict[str, Any], pid: str, offer: Dict[str, Any]) -> str:
+def _verify(store: pathlib.Path, document: Dict[str, Any], record: Dict[str, Any], pid: str, offer: Dict[str, Any],
+            *, verified: Optional[Dict[str, os.stat_result]] = None) -> str:
     """Each file and retained ref still the one proposed, none protected, none another offer's to keep, the
     retained answer the same text. This compares directory metadata and the answer's hash."""
     if (not isinstance(offer.get("files"), list) or not offer["files"]
@@ -424,6 +425,8 @@ def _verify(store: pathlib.Path, document: Dict[str, Any], record: Dict[str, Any
                 return "payload_changed"
         except OSError:
             return "payload_unreadable"
+        if verified is not None:
+            verified[path] = info
     for ref in offer.get("retained") or ():
         if ref.get("role") == "result" and ref["path"] == TASK_RESULT_REF:
             if _answer(document) != ref.get("sha256"):
@@ -461,6 +464,7 @@ def holds(root: Any, task_id: str, document: Any, live: Callable[[str], Any], *,
 def candidates(root: Any, live: Callable[[str], Any]) -> List[Dict[str, Any]]:
     """Every open proposal, with what holds it (``hold``) or what the owner would choose (``manual``), and every
     staging an operation could not explain (held, never offered)."""
+    from ouroboros.storage import allocated_bytes
     from ouroboros.task_store import read_document
 
     found: List[Dict[str, Any]] = []
@@ -478,8 +482,9 @@ def candidates(root: Any, live: Callable[[str], Any]) -> List[Dict[str, Any]]:
         for pid, offer in sorted(record["offers"].items()):
             if not isinstance(offer, dict) or offer.get("state") != "open":
                 continue
+            verified: Dict[str, os.stat_result] = {}
             try:
-                why = hold or _verify(store, document, record, pid, offer)
+                why = hold or _verify(store, document, record, pid, offer, verified=verified)
                 sizes = [int(row["identity"][2]) for row in offer["files"]]
             except (KeyError, TypeError, ValueError, IndexError, OSError):
                 why, sizes = "proposal_unreadable", []
@@ -490,8 +495,9 @@ def candidates(root: Any, live: Callable[[str], Any]) -> List[Dict[str, Any]]:
                     "signature": None, "unsaved_count": 0, "unsaved_bytes": 0, "unsaved": [], "keep_branch": False,
                     "payload_release": True, "consequence": offer.get("consequence", ""), "proposed_at": offer.get("proposed_at"),
                     "proposed_by": offer.get("proposed_by", ""), "root_task_id": str(document.get("root_task_id") or task_id),
-                    "files": [{"path": row["path"], "bytes": size, "role": row["role"], "loss": row["loss"]}
-                              for row, size in zip(offer["files"], sizes)],
+                    "files": [{"path": row["path"], "bytes": verified[row["path"]].st_size,
+                               "allocated_bytes": allocated_bytes(verified[row["path"]]),
+                               "role": row["role"], "loss": row["loss"]} for row in offer["files"]],
                     "retained": [{"role": ref["role"], "path": ref["path"],
                                   "bytes": ref["identity"][2] if ref.get("identity") else None} for ref in offer["retained"]]},
             })
@@ -507,7 +513,7 @@ def candidates(root: Any, live: Callable[[str], Any]) -> List[Dict[str, Any]]:
 def free_group(root: Any, live: Callable[[str], Any], group: Dict[str, Any], make: Callable[..., Any]) -> Dict[str, Any]:
     """Storage -> Free's group of proposals: each one object of the manual form (``make(key, path, task)`` builds
     the preview's candidate), never in the pool, a saved group or the mind's request; a held one is named with
-    its reason and offers nothing. Sized here from the proposal's own identities (no walk)."""
+    its reason and offers nothing. The manual preview reads allocation from the stats already used to verify the files."""
     from ouroboros.storage_free import _KEPT_REASONS, _reason
 
     for found in candidates(root, live):
@@ -551,9 +557,10 @@ def _hold_line(root: Any, task_id: str, reads: Any, held: contextlib.ExitStack) 
 
 
 def release(root: Any, row: Dict[str, Any], live: Callable[[str], Any], guard: Callable[[], Any], *,
-            actor: str = "owner") -> Tuple[str, int]:
+            actor: str = "owner", wake: bool = True) -> Tuple[str, int]:
     """The owner's exact choice of one previewed proposal: ``(why it stays, or "", bytes really moved)``.
-    ``release_partial`` when some moved: the rest is never deleted later without a new choice."""
+    ``release_partial`` when some moved: the rest is never deleted later without a new choice. WAKE asks the
+    maintenance child for the trash entry's deletion; Free asks itself once its run says what ROW has ``published``."""
     from ouroboros import maintenance
     from ouroboros.owner_keep import gate
     from ouroboros.store import StoreBusy, acquisition_budget
@@ -641,12 +648,13 @@ def release(root: Any, row: Dict[str, Any], live: Callable[[str], Any], guard: C
             try:
                 if accounted is not None:
                     _publish(root, staging, accounted["slots"])
+                    row["published"] = bool(accounted["slots"])  # in the trash now, zero-byte files too
             except OSError:  # recorded released, its bytes still staged: the next custody pass hands them over
                 log.warning("Released files of %s stay staged until the next custody pass", task_id, exc_info=True)
                 accounted = None
     if accounted is None:
         return "release_pending", 0  # moved into its staging; the next custody pass records and hands it over
-    if accounted["slots"]:
+    if accounted["slots"] and wake:
         maintenance.child.request()  # the trash entry's deletion is the maintenance child's job
     moved = int(accounted["bytes"])
     if not refusal and not accounted["held"]:
@@ -662,9 +670,10 @@ def _move_selected(source, target, root, stamp):
 
 
 def settle(root: Any, item: Any, live: Callable[[str], Any], guard: Callable[[], Any], *, owner: bool) -> Tuple[str, int]:
-    """Storage -> Free's run of one chosen proposal (its preview ``row``); a failure is ``other``, never raised."""
+    """Storage -> Free's run of one chosen proposal (its preview ``row``); a failure is ``other``, never raised.
+    The caller publishes the move, then asks the trash lane (``FreeSpace._settle``)."""
     try:
-        return release(root, item.row, live, guard, actor="owner" if owner else "mind")
+        return release(root, item.row, live, guard, actor="owner" if owner else "mind", wake=False)
     except Exception:
         log.warning("Stored files of %s were not released", getattr(item, "key", ""), exc_info=True)
         return "other", 0

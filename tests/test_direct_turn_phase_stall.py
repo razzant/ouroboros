@@ -209,12 +209,13 @@ def test_a_door_held_before_admission_journals_its_accepted_phase_and_own_stack(
     assert onset["thread"] == "owner-turn-1" and onset["stood_sec"] >= 15
     assert onset["task_id"] == "" and onset["chat_id"] == 1 and onset["client_message_id"] == "owner-msg-1"
     assert onset["heartbeat_sec"] is None
-    assert "workers.py:" in onset["stack"][-1] and onset["stack"][-1].endswith("in repo_writer_admission_closed")
+    # repo_writer_admission_closed delegates the lock acquisition to repo_writer_admission_fact.
+    assert "workers.py:" in onset["stack"][-1] and onset["stack"][-1].endswith("in repo_writer_admission_fact")
     # The door's execution ends with the admission: from the row on, the turn is its carrier's.
     assert end["type"] == "direct_turn_stall_end" and (end["phase"], end["then"]) == ("accepted", "ended")
     assert end["execution_id"] == onset["execution_id"] and end["task_id"] == ""
-    assert end["samples"] >= 3 and end["top_frames"][0]["frame"].endswith("workers.py:repo_writer_admission_closed")
-    assert end["last_stack"][-1].endswith("in repo_writer_admission_closed")
+    assert end["samples"] >= 3 and end["top_frames"][0]["frame"].endswith("workers.py:repo_writer_admission_fact")
+    assert end["last_stack"][-1].endswith("in repo_writer_admission_fact")
     _carry(out, actor)
     _journal_only(out, actor)
 

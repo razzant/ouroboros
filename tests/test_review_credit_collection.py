@@ -1,0 +1,900 @@
+"""Read the original paid seat through Plan and Change collection, not a second executor call."""
+
+from concurrent.futures import wait
+from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import asdict, replace
+from threading import Event, current_thread, get_ident
+
+import pytest
+
+from ouroboros import (
+    claudexor_credit_dispatch, claudexor_daemon, delegate_custody, delegate_custody_current, review_pause, review_wave,
+    usage_store,
+)
+from ouroboros.delegate_custody_usage import session_attempt_id
+from ouroboros.gateway.cost_period import cost_period
+from ouroboros.gateways.claudexor import ClaudexorUnavailable
+from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
+from ouroboros.review_ledger import load_record
+from ouroboros.review_state import load_state
+from tests._review_session_route_shared import FakeGateway, fake_route  # noqa: F401
+from tests.fixtures_usage_store import data_root  # noqa: F401
+from tests.test_credit_session_flow import engine as _credit_engine
+from tests.test_plan_explicit_continuation import (
+    _live_operations, _participant, harness,  # noqa: F401
+)
+from tests.test_plan_explicit_continuation import plan_session as _plan_session
+from tests._plan_tool_calls import _call as plan_read, _write as plan_write
+from tests.test_receptive_commit_review import _join
+from tests.test_review_explicit_continuation import (
+    INDEX_REVIEW, SESSION_ANSWER, _call as change_read, _change, _record_id, _review_json, _seat, _wave,
+    author,  # noqa: F401
+)
+from tests.test_review_explicit_continuation import stopped_wave as _stopped_wave
+
+plan_session, stopped_wave, credit_engine = _plan_session, _stopped_wave, _credit_engine  # fixtures by name
+
+
+GRANT = {"client": "ouroboros-credit-fixture", "revisions": ["first-grant"]}
+ADMISSION = {"client": GRANT["client"], "harnessId": "codex", "profileId": "profile-a", "payerId": "payer-a"}
+STORE = "credit-review-store"
+
+
+@pytest.fixture
+def start_workers(monkeypatch):
+    """Observe the real seat worker futures (including errors), not a process-wide idle period."""
+    workers = {}
+    on_finish = {}
+    original = review_wave.start_observed
+
+    def start(*args, **kwargs):
+        future = original(*args, **kwargs)
+        if kwargs.get("report_uncaught"):
+            name = kwargs["name"]
+            workers[name] = future
+            if name in on_finish:
+                future.add_done_callback(on_finish[name])
+        return future
+
+    monkeypatch.setattr(review_wave, "start_observed", start)
+    return workers, on_finish
+
+
+def _assert_lost_start_finished(workers, session, calls, read_state):
+    assert session in workers, workers
+    _, pending = wait(workers.values(), timeout=10)
+    assert not pending, {name: future.done() for name, future in workers.items()}
+    for future in workers.values():
+        future.result()
+    seat = read_state()
+    assert seat["operation_id"] not in _live_operations(), seat
+    assert len(calls) == 1, f"{len(calls)} creating calls; seat: " + repr({
+        field: seat.get(field) for field in ("operation_id", "status", "operation_state", "failure_code", "reported_cause")
+    })
+
+
+def _start_plan_with_lost_ack(h, workers, calls, monkeypatch):
+    """Separate Plan's pending publication from this collection test's creating send."""
+    name, returned, ordered_send = "ouroboros-review-plan_review-s2", Event(), Event()
+    approval = claudexor_credit_dispatch.approval_for_send  # lost_ack's existing fake grant
+
+    def after_pending(*args, **kwargs):
+        if current_thread().name == name:
+            assert returned.wait(10), "the Plan caller did not finish publishing its pending seat"
+            ordered_send.set()
+        return approval(*args, **kwargs)
+
+    # The Plan drain and the seat use the same current store. On a rollback
+    # journal the drain's commit can refuse the strict Stop read before POST.
+    # Keep those checks real; these cases exercise recovery after a lost reply.
+    with monkeypatch.context() as ordered:
+        ordered.setattr(claudexor_credit_dispatch, "approval_for_send", after_pending)
+        try:
+            plan_write(h.make_ctx(), ask=["s2"])
+        finally:
+            returned.set()
+        _assert_lost_start_finished(workers, name, calls, lambda: _participant(h)[1])
+        assert ordered_send.is_set(), "the creating seat did not pass through its ordered grant read"
+
+
+@pytest.fixture
+def lost_ack(monkeypatch):
+    """Freeze a synthetic grant; exercise actual dispatch and collection over a scripted engine."""
+    monkeypatch.setattr(claudexor_credit_dispatch, "approval_for_send", lambda *a, **k: deepcopy(GRANT))
+    monkeypatch.setattr(claudexor_credit_dispatch, "paid_dispatch_allowed", lambda *a, **k: True)
+    monkeypatch.setattr(FakeGateway, "store_identity", STORE, raising=False)
+    monkeypatch.setattr(FakeGateway, "engine_ref", None, raising=False)
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda **kw: FakeGateway())
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **kw: FakeGateway())
+
+    def install(threaded, *, before_post=None):
+        slot = "start_thread_turn" if threaded else "start_run"
+        original = getattr(FakeGateway, slot)
+        calls, lookups, accepted = [], [], {}
+
+        def lose(self, *args, idempotency_key):
+            assert not calls, "a second creating POST reached the engine"
+            calls.append((idempotency_key, deepcopy(args)))
+            if before_post is not None:
+                before_post(idempotency_key)
+            accepted.update(original(self, *args, idempotency_key=idempotency_key))
+            raise ClaudexorUnavailable("daemon_unreachable", "the create response was lost")
+
+        def lookup(self, *args, idempotency_key):
+            lookups.append((idempotency_key, deepcopy(args)))
+            assert lookups[-1] == calls[0], "only the original key and wire body may be looked up"
+            if accepted.get("visible"):
+                return {"status": "found", "storeId": STORE, "handle": {
+                    **{k: v for k, v in accepted.items() if k != "visible"},
+                    "jobId": accepted["runId"], "state": "succeeded"}}
+            return {"status": "not_found", "storeId": STORE}
+
+        path = "/v2/threads/:id/turns/lookup" if threaded else "/v2/runs/lookup"
+        monkeypatch.setattr(FakeGateway, "operations", lambda self, **kw: [{"method": "POST", "path": path}], raising=False)
+        monkeypatch.setattr(FakeGateway, slot, lose)
+        monkeypatch.setattr(FakeGateway, "lookup_thread_turn" if threaded else "lookup_run", lookup, raising=False)
+        return calls, lookups, accepted
+
+    return install
+
+
+def _money_detail(wire_detail, monkeypatch, *, case, accepted):
+    """Price and permission intentionally contradict the old summary and the live grant."""
+    attempts = [{"attemptId": "a01", "creditAdmissions": [ADMISSION], "usageCost": (
+        {"cashKnowledge": "unknown"} if case == "unpriced" else {"cashKnowledge": "exact", "cashUsd": .37})}]
+    if case == "partial":
+        attempts.append({"attemptId": "a02", "usageCost": {"cashKnowledge": "unknown"}})
+
+    def detail(gateway, rid, **kw):
+        assert rid == accepted["runId"]
+        observed = wire_detail(gateway, rid, **kw)
+        return {**observed, "summary": {**observed["summary"], "runId": rid, "spendUsd": 0},
+                "attemptExecution": deepcopy(attempts)}
+
+    monkeypatch.setattr(FakeGateway, "get_run", detail)
+    return attempts
+
+
+def _finish_locally(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("attach-only collection cannot start an engine, cancel a run, or retire a project")
+
+    monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", forbidden)
+    monkeypatch.setattr(FakeGateway, "cancel_run", forbidden)
+    monkeypatch.setattr(FakeGateway, "remove_project", forbidden)
+    # The original grant is no longer usable to send; it remains the lookup key's original payload.
+    monkeypatch.setattr(claudexor_credit_dispatch, "approval_for_send", lambda *a, **k: None)
+    monkeypatch.setattr(claudexor_credit_dispatch, "paid_dispatch_allowed", lambda *a, **k: False)
+
+
+def _session_money(root, rid):
+    with usage_store.read(root) as txn:
+        return txn.attempt(session_attempt_id(rid))
+
+
+def _assert_collection(root, accepted, token, case, attempts, seat):
+    rid = accepted["runId"]
+    entry = delegate_custody_current.run(root, rid)
+    assert entry.invocation_id == token and entry.terminal_source and not entry.output_consumed
+    assert entry.settled and entry.ledger_recorded and entry.review_owned
+    [row] = [item for item in usage_store.read_usage_records(root) if item.get("run_id") == rid]
+    assert row["attempt_id"] == session_attempt_id(rid) and row["attempt_execution"] == attempts
+    assert row["task_id"] == entry.task_id and row["review_slot_id"] == seat and row["root_task_id"] == entry.root_task_id
+    expected = {"exact": (.37, True, False), "partial": (.37, False, True), "unpriced": (None, False, True)}
+    assert (row["cost_usd"], row["cost_final"], row.get("cost_partial", False)) == expected[case]
+    assert cost_period(root, "24h")["account_credits"] == [
+        {"harness": "codex", "profile": "profile-a", "payer": "payer-a", "admissions": 1}]
+    return row
+
+
+@pytest.mark.parametrize("case", ["exact", "partial", "unpriced"])
+def test_plan_task_collects_a_paid_thread_turn_whose_202_was_lost(plan_session, lost_ack, start_workers, monkeypatch, case):
+    h = plan_session
+    workers, _ = start_workers
+    calls, lookups, accepted = lost_ack(threaded=True)
+    _start_plan_with_lost_ack(h, workers, calls, monkeypatch)
+    [(token, (thread, sent))] = calls
+    assert sent["creditApproval"] == GRANT and thread == "thread-1"
+    ask, pending = _participant(h)
+    original = delegate_custody.invocation_record(h.drive, token)
+    assert original["state"] == "pending" and original["request"]["_thread_id"] == thread
+    assert pending["status"] == "pending" and pending["pending_invocation_id"] == token and pending["operation_id"]
+    rid = accepted["runId"]
+    _finish_locally(monkeypatch)
+    before = len(lookups)
+    plan_read(h.make_ctx())  # same plan's own read: a miss does not settle the seat or book a charge
+    assert lookups[before:] == calls and _participant(h)[1]["status"] == "pending"
+    assert delegate_custody.invocation_record(h.drive, token)["state"] == "pending" and _session_money(h.drive, rid) is None
+
+    accepted["visible"] = True
+    h.engine.fates[rid] = "answer"
+    attempts = _money_detail(FakeGateway.get_run, monkeypatch, case=case, accepted=accepted)
+    _, read = plan_read(h.make_ctx())
+    final_ask, participant = _participant(h)
+    assert read.status == "ok" and (final_ask["ask_id"], final_ask["record_id"]) == (ask["ask_id"], ask["record_id"])
+    assert participant["status"] == "answered" and participant["operation_id"] == pending["operation_id"]
+    assert participant["reply"]["prose"] == "Looks sound to me."
+    assert (participant["review_thread_id"], participant["review_turn_id"]) == (thread, f"turn-{rid}")
+    assert participant["review_thread_receipt"]["run_id"] == rid
+    assert load_record(h.drive, ask["record_id"])["state"] == "settled"
+    recorded = _assert_collection(h.drive, accepted, token, case, attempts, "s2")
+    assert lookups[before:] == calls * 2 and len(calls) == len(h.engine.threads) == 1
+    _, reread = plan_read(h.make_ctx())
+    assert reread.status == "ok" and _participant(h)[1] == participant
+    assert lookups[before:] == calls * 2 and len(calls) == len(h.engine.threads) == 1
+    assert _assert_collection(h.drive, accepted, token, case, attempts, "s2") == recorded
+
+
+@pytest.mark.parametrize(("phase", "outcome"), [
+    ("before-stamp", "clear"), ("before-create", "clear"), ("before-create", "busy"),
+    ("before-create", "stopped"), ("before-create", "money"), ("after-money", "busy"),
+])
+def test_fresh_plan_credit_reads_through_short_store_contention(
+    plan_session, lost_ack, start_workers, monkeypatch, phase, outcome,
+):
+    """Exercise a PERSIST writer and the strict reader's wait budget, without measuring a wait."""
+    import sqlite3
+
+    from ouroboros import review_session_custody, store
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+    from ouroboros.task_results import write_task_result
+    from tests.test_producer_wake_contention import busy_store
+
+    h = plan_session
+    calls, lookups, _ = lost_ack(threaded=True)
+    path = store.store_path(h.drive)
+    journal = store._journal_mode
+    monkeypatch.setattr(store, "_journal_mode", lambda p, tier: "PERSIST" if p.parent == path.parent
+                        and (p == path or p.name.startswith(path.name + ".import-")) else journal(p, tier))
+    check, connect = review_session_custody.require_fresh_credit_review_controls, store.connection
+    require_credit = review_session_custody.require_review_credit
+    returned, tokens, budgets = Event(), [], []
+    allowed, writer, reader = True, None, None
+
+    def connection(candidate, *args, **kwargs):
+        nonlocal allowed, writer
+        if writer is not None and get_ident() == reader and candidate == path and not budgets:
+            budgets.append(store.bounded_wait(kwargs["wait_sec"]))
+            if budgets[0] > 0 and outcome != "busy":
+                # Release before the real connect, so clear cases prove a bounded allowance, not elapsed lock wait.
+                writer.close()
+                writer = None
+                if outcome == "stopped":
+                    write_task_result(h.drive, "task-1", "cancelled")
+                elif outcome == "money":
+                    allowed = False
+        return connect(candidate, *args, **kwargs)  # never substitute a successful read
+
+    def contend(invocation, source, request, *, before_stamp=False, **kw):
+        nonlocal reader, writer
+        if before_stamp != (phase == "before-stamp"):
+            return check(invocation, source, request, before_stamp=before_stamp, **kw)
+        assert returned.wait(10), "the Plan caller did not release its dispatch barrier"
+        _, seat = _participant(h)
+        token = seat["pending_invocation_id"]
+        saved = delegate_custody.invocation_record(h.drive, token)
+        assert not callable(invocation.dispatch_stamp) and saved["state"] == "pending" and not calls
+        assert saved["request"]["creditApproval"] == GRANT
+        tokens.append(token)
+        with monkeypatch.context() as cut, ExitStack() as stack:
+            reader = get_ident()
+            if phase == "after-money":
+                def lock_after_credit(*args, **kwargs):
+                    nonlocal writer
+                    require_credit(*args, **kwargs)
+                    if get_ident() == reader:
+                        # The first Stop read has passed. Keep the real writer busy through the last read,
+                        # then close on unwind so the unsent START can be durably closed.
+                        db = sqlite3.connect(path, timeout=0, isolation_level=None)
+                        stack.callback(db.close)
+                        assert db.execute("PRAGMA journal_mode = PERSIST").fetchone() == ("persist",)
+                        db.execute("BEGIN EXCLUSIVE")
+                        writer = stack
+
+                cut.setattr(review_session_custody, "require_review_credit", lock_after_credit)
+            else:
+                stack.enter_context(busy_store(h.drive, exclusive=True))
+                writer = stack
+            try:
+                return check(invocation, source, request, before_stamp=before_stamp, **kw)
+            finally:
+                writer = None
+
+    monkeypatch.setattr(store, "connection", connection)
+    monkeypatch.setattr(review_session_custody, "require_fresh_credit_review_controls", contend)
+    monkeypatch.setattr(claudexor_credit_dispatch, "paid_dispatch_allowed", lambda *_a, **_kw: allowed)
+    try:
+        plan_write(h.make_ctx(), ask=["s2"])
+    finally:
+        returned.set()
+    [worker] = start_workers[0].values()
+    worker.result(timeout=10)
+    [token], [budget] = tokens, budgets
+    assert not lookups
+    if phase == "after-money":
+        assert budget == 0
+    else:
+        assert 0 < budget <= ACQUISITION_SLICE_SEC
+    saved = delegate_custody.invocation_record(h.drive, token)
+    if outcome == "clear":
+        [(key, (thread, wire))] = calls
+        assert (key, thread, wire["creditApproval"]) == (token, "thread-1", GRANT)
+        assert saved["state"] == "pending" and saved["request"]["_thread_id"] == thread
+    else:
+        assert not calls and saved["state"] == "failed_definite"
+        if outcome != "stopped":  # cancelling the Plan owner can prevent projection of this already-closed start
+            expected = "stop_unreadable" if outcome == "busy" else "credit_dispatch_not_admitted"
+            assert _participant(h)[1]["failure_code"] == expected
+        if phase == "after-money":
+            with store.open_store(h.drive, write=False) as txn:
+                failure = txn.get_row("custody_refused", token)["failure"]
+            assert failure["type"] == delegate_custody.START_FAILED and failure["definite"] is True
+            assert (failure["invocation_id"], failure["task_id"], failure["slot_id"], failure["reason"]) == (
+                token, "task-1", "s2", "stop_unreadable")
+            assert not (failure.get("start_sent") or failure.get("run_id") or saved.get("run_id"))
+            _, seat = _participant(h)
+            assert seat["operation_state"] == "not_dispatched" and not seat.get("pending_invocation_id")
+            plan_read(h.make_ctx())
+            _, reread = _participant(h)
+            assert (reread["operation_id"], reread["operation_state"], reread["failure_code"]) == (
+                seat["operation_id"], "not_dispatched", "stop_unreadable")
+            assert not calls and not lookups and not reread.get("pending_invocation_id")
+
+
+@pytest.mark.parametrize(("case", "author_leaves"), [("exact", False), ("partial", False), ("unpriced", False),
+                                                    ("exact", True)], ids=["exact", "partial", "unpriced", "mail"])
+def test_change_reference_collects_a_paid_start_and_its_money_without_repurchase(
+    stopped_wave, lost_ack, start_workers, monkeypatch, case, author_leaves,
+):
+    a = stopped_wave
+    workers, on_finish = start_workers
+    session = "ouroboros-review-multi_model_review-second"
+    session_done = Event()
+    on_finish[session] = lambda _: session_done.set()
+    chat = a.reviewer.chat
+
+    def chat_after_session(*args, **kwargs):
+        # The sibling API seat must not pay the wave first and hide a checkpoint that requires it.
+        assert session_done.wait(10), "session worker did not finish before the sibling API send"
+        return chat(*args, **kwargs)
+
+    monkeypatch.setattr(a.reviewer, "chat", chat_after_session)
+    payment = []
+
+    def observe_start_cut(*, at_post):
+        [attempt] = load_state(a.data).filter_attempts(task_id=a.ctx.task_id, tool_name="review_change")
+        [seat] = [row for row in attempt.triad_raw_results if row["slot_id"] == "second"]
+        pending = seat["pending_invocation_id"]
+        original = delegate_custody.invocation_record(a.data, pending)
+        payment.append((at_post, attempt.paid, seat["operation_id"], pending))
+        assert original["state"] == "pending" and original["request"]["creditApproval"] == GRANT
+        return pending
+
+    def observe_admission(*args, **kwargs):
+        observe_start_cut(at_post=False)
+        return True
+
+    def observe_post(token):
+        assert observe_start_cut(at_post=True) == token
+
+    calls, lookups, accepted = lost_ack(threaded=False, before_post=observe_post)
+    monkeypatch.setattr(claudexor_credit_dispatch, "paid_dispatch_allowed", observe_admission)
+    a.engine.fates["run-1"] = "answer"
+    if author_leaves:
+        preparing, release, notice_done = Event(), Event(), Event()
+        subscribe = review_pause.notify_when_settled
+
+        def subscribe_to_notice(rows, notify, **kwargs):
+            def observe_notice(unknown):
+                notify(unknown)
+                notice_done.set()
+
+            return subscribe(rows, observe_notice, **kwargs)
+
+        monkeypatch.setattr(review_pause, "notify_when_settled", subscribe_to_notice)
+
+        def grant_after_mail(*args, **kwargs):
+            preparing.set()
+            assert release.wait(10), "author did not return to mail before grant read"
+            return deepcopy(GRANT)
+
+        monkeypatch.setattr(claudexor_credit_dispatch, "approval_for_send", grant_after_mail)
+        outcome = {}
+        author_call = _change(a, outcome, **INDEX_REVIEW)
+        try:
+            assert preparing.wait(10), outcome
+            write_owner_message(a.data, "I'll read the review later.", a.ctx.task_id)
+            _join(author_call)
+            first = _review_json(outcome["result"])
+            assert first["state"] == "pending" and not calls
+            [attempt] = load_state(a.data).filter_attempts(task_id=a.ctx.task_id, tool_name="review_change")
+            [seat] = [row for row in attempt.triad_raw_results if row["slot_id"] == "second"]
+            assert not attempt.paid and seat["operation_state"] == "pending_dispatch", seat
+            drain_owner_entries(a.data, a.ctx.task_id, a.ctx._loop_mailbox_seen_ids, 1)
+        finally:
+            release.set()
+    else:
+        first = _wave(a)
+    reference = first["review_reference"]
+    record_id = _record_id(reference)
+    _assert_lost_start_finished(workers, session, calls, lambda: _seat(a, record_id))
+    if author_leaves:
+        # The mail-left notice also collects the roster. Let that independent read finish while
+        # acceptance is still hidden, before measuring the explicit reference's lookups.
+        assert notice_done.wait(60), "the mail-left review notice did not finish"
+    op = _seat(a, record_id)["operation_id"]
+    [(token, (sent,))] = calls
+    assert payment == [(False, False, op, token), (False, True, op, token), (True, True, op, token)]
+    assert sent["creditApproval"] == GRANT and delegate_custody.invocation_record(a.data, token)["state"] == "pending"
+    rid = accepted["runId"]
+    _finish_locally(monkeypatch)
+    before = len(lookups)
+    missed = change_read(a, review_reference=reference)
+    assert missed["state"] == "pending" and lookups[before:] == calls
+    assert _seat(a, record_id)["operation_id"] == op and _session_money(a.data, rid) is None
+
+    accepted["visible"] = True
+    attempts = _money_detail(FakeGateway.get_run, monkeypatch, case=case, accepted=accepted)
+    if case == "exact":
+        def wrong_terminal(self, run_id, **kw):
+            own = a.engine.detail(self, run_id)
+            return {**own, "summary": {**own["summary"], "runId": "run-of-another-seat", "spendUsd": 300}}
+
+        with monkeypatch.context() as wrong:
+            wrong.setattr(FakeGateway, "get_run", wrong_terminal)
+            deferred = change_read(a, review_reference=reference)
+        assert deferred["state"] == "pending" and _session_money(a.data, rid) is None
+        assert delegate_custody.invocation_record(a.data, token)["run_id"] == rid  # the lookup bound; this detail did not
+    final = change_read(a, review_reference=reference)
+    row = _seat(a, record_id)
+    assert final["state"] == "settled" and SESSION_ANSWER in str(final)
+    assert (row["status"], row["operation_id"]) == ("responded", op)
+    assert final["code_review_allowance"]["paid"] == 1 and final["cost"] == {"usd": 0.0, "unknown": False}
+    recorded = _assert_collection(a.data, accepted, token, case, attempts, "second")
+    change_read(a, review_reference=reference, read=True)
+    assert lookups[before:] == calls * 2 and len(calls) == 1
+    assert _assert_collection(a.data, accepted, token, case, attempts, "second") == recorded
+
+
+@pytest.mark.parametrize("first_read", ["ready", "daemon-offline", "lookup-offline", "binding-busy", "not-found", "refused",
+                                        "unsupported", "foreign-handshake", "foreign-receipt"])
+def test_ended_change_collects_accepted_credit_start_without_a_reference_read(stopped_wave, lost_ack, start_workers,
+                                                                            monkeypatch, first_read):
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+
+    a = stopped_wave
+    calls, lookups, accepted = lost_ack(threaded=False)
+    a.engine.fates["run-1"] = "answer"
+    record_id = _record_id(_wave(a)["review_reference"])
+    _assert_lost_start_finished(start_workers[0], "ouroboros-review-multi_model_review-second", calls, lambda: _seat(a, record_id))
+    [(token, _)] = calls
+    _finish_locally(monkeypatch)
+    before = len(lookups)
+    accepted["visible"] = first_read != "not-found"
+    attempts = _money_detail(FakeGateway.get_run, monkeypatch, case="exact", accepted=accepted)
+    write_task_result(a.data, a.ctx.task_id, "completed", chat_id=1, result="The author ended.")
+
+    no_lookup = {"daemon-offline", "unsupported", "foreign-handshake"}
+    lookup = FakeGateway.lookup_run
+
+    def read(self, *args, **kwargs):
+        reply = lookup(self, *args, **kwargs)  # records the exact key and body even when the reply is unavailable
+        if first_read == "lookup-offline":
+            raise ClaudexorUnavailable("http_503", "lookup temporarily unavailable", status_code=503)
+        if first_read == "refused":
+            raise ClaudexorUnavailable("lookup_conflict", "lookup definitely refused", status_code=409)
+        return {**reply, "storeId": "another-store"}
+
+    def offline_gateway(**kwargs):
+        raise ClaudexorUnavailable("daemon_unreachable", "review engine is temporarily down")
+
+    def busy_binding(*args, **kwargs):
+        from ouroboros.store import StoreBusy
+
+        raise StoreBusy("the accepted run's STARTED write did not land")
+
+    def early_detail(*args, **kwargs):
+        pytest.fail("no detail or money read before the original run is durably bound")
+
+    with monkeypatch.context() as fault:
+        if first_read == "daemon-offline":
+            fault.setattr(claudexor_daemon, "read_owned_gateway", offline_gateway)
+        if first_read in {"lookup-offline", "refused", "foreign-receipt"}:
+            fault.setattr(FakeGateway, "lookup_run", read)
+        if first_read == "binding-busy":
+            fault.setattr(delegate_custody, "record_started", busy_binding)
+        if first_read == "unsupported":
+            fault.setattr(FakeGateway, "operations", lambda self, **kw: [])
+        if first_read == "foreign-handshake":
+            fault.setattr(FakeGateway, "store_identity", "another-store")
+        if first_read != "ready":
+            fault.setattr(FakeGateway, "get_run", early_detail)
+        report = replay_owed_late_reviews(a.data)
+        initial_lookups = [] if first_read in no_lookup else calls
+        assert lookups[before:] == initial_lookups
+        if first_read != "ready":
+            assert (report["waiting"], report["settled"], report["failed"]) == (1, 0, 0), report
+            assert load_record(a.data, record_id)["state"] == "pending"
+            assert delegate_custody.invocation_record(a.data, token)["state"] == "pending"
+            assert _session_money(a.data, accepted["runId"]) is None
+
+    expected_lookups = initial_lookups
+    if first_read != "ready":
+        accepted["visible"] = True
+        replay_owed_late_reviews(a.data)  # the next ordinary reconcile, not a second create or an author read
+        expected_lookups = initial_lookups + calls
+    seat = _seat(a, record_id)
+    assert seat["status"] == "responded" and lookups[before:] == expected_lookups, (seat, lookups)
+    assert load_record(a.data, record_id)["state"] == "settled"
+    _assert_collection(a.data, accepted, token, "exact", attempts, "second")
+    replay_owed_late_reviews(a.data)
+    assert lookups[before:] == expected_lookups and len(calls) == 1
+
+
+@pytest.mark.parametrize("supported", [True, False], ids=["paced", "unsupported-rests"])
+def test_ended_plan_credit_lookup_retries_only_addressed_owed_operation(plan_session, lost_ack, start_workers, monkeypatch, supported):
+    from ouroboros import maintenance, plan_collection_job as job, store
+    from tests.test_late_review_marks import _end, _plan_marks
+
+    h = plan_session
+    calls, lookups, accepted = lost_ack(threaded=True)
+    _start_plan_with_lost_ack(h, start_workers[0], calls, monkeypatch)
+    ask, seat = _participant(h)
+    [(token, (thread, _))] = calls
+    _finish_locally(monkeypatch)
+    if not supported:
+        monkeypatch.setattr(FakeGateway, "operations", lambda self, **kw: [])
+    _end(h)
+    clock = [1_000.0]
+    monkeypatch.setattr(job, "_now", lambda: clock[0])
+    before = len(lookups)
+    assert maintenance.run_job(h.drive, job.JOB) == {"state": "done", "items": 0}
+    assert _participant(h)[1]["status"] == "pending" and not _plan_marks(h.drive)
+    assert maintenance.run_job(h.drive, job.JOB) is None
+    clock[0] += job.CREDIT_RECHECK_SEC
+    if not supported:
+        assert maintenance.run_job(h.drive, job.JOB) is None and lookups[before:] == []
+        assert delegate_custody.invocation_record(h.drive, token)["state"] == "pending"
+        return
+    assert lookups[before:] == calls
+    with store.open_store(h.drive, write=False) as txn:
+        assert txn.get_row(job.CHANGED, "task-1")["credit_operations"] == [seat["operation_id"]]
+
+    h.engine.fates[accepted["runId"]] = "answer"
+    accepted["visible"] = True
+    attempts = _money_detail(FakeGateway.get_run, monkeypatch, case="exact", accepted=accepted)
+    assert maintenance.run_job(h.drive, job.JOB) == {"state": "done", "items": 1}
+    final = _participant(h)[1]
+    assert (final["status"], final["operation_id"], final["review_thread_id"]) == ("answered", seat["operation_id"], thread)
+    assert len(_plan_marks(h.drive)) == 1 and load_record(h.drive, ask["record_id"])["state"] == "settled"
+    recorded = _assert_collection(h.drive, accepted, token, "exact", attempts, "s2")
+    clock[0] += job.CREDIT_RECHECK_SEC
+    assert maintenance.run_job(h.drive, job.JOB) is None and lookups[before:] == calls * 2 and len(calls) == 1
+    assert _assert_collection(h.drive, accepted, token, "exact", attempts, "s2") == recorded
+
+
+def _reserve_credit_change_wave(root, actor, *, repo_key="/repo", owner_session="original-server"):
+    import os
+
+    from ouroboros import review_ledger
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+    from tests.test_review_ledger import _facts, _plan, _raw
+
+    repo = dict(task_id=actor["task_id"], repo_key=repo_key, tool_name="review_change", attempt=1)
+    ledger = review_ledger.build_wave_record(_facts([
+        _raw(actor["slot_id"], "gpt-test", "pending", operation_id=actor["operation_id"],
+             operation_state="in_flight", late_result_pending=True, cost_usd=None),
+    ], rows=[_plan(actor["slot_id"], "gpt-test", route="agent_session")], task_id=actor["task_id"], pending=True),
+        surface="change", drive_root=root)
+    review_ledger.write_record(root, ledger)
+    reservation = CommitAttemptRecord(
+        **repo, ts="2026-12-15T16:00:00+00:00", commit_message="test", status="reviewing", phase="review",
+        root_task_id=actor["root_task_id"], review_retry_key="wave", review_owner_pid=os.getpid(),
+        review_owner_session_id=owner_session, review_record_id=ledger.record_id, triad_raw_results=[{
+            "slot_id": actor["slot_id"], "operation_id": actor["operation_id"], "operation_state": "in_flight", "model": "gpt-test",
+        }],
+    )
+    update_state(root, lambda state: state.record_attempt(reservation))
+    return repo, ledger, reservation
+
+
+@pytest.mark.parametrize("case", ["exact", "sibling-paid", "producer-unreadable", "previous-owner", "entered", "bound"])
+def test_dead_review_owner_recovers_credit_start_before_roster_checkpoint(credit_engine, monkeypatch, case):
+    from ouroboros import observability, review_execution, store
+    from ouroboros.process_custody import current_custody_session_id
+    from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths as reconcile
+    from ouroboros.review_state import update_state
+    from tests.test_credit_session_flow import _approval, _review, _review_invocation, _scope
+
+    class OwnerDied(BaseException):
+        pass
+
+    engine = credit_engine
+    original = _review_invocation(threaded=False)
+    actor = dict(task_id=original.task_id, root_task_id="t-root", surface="multi_model_review",
+                 slot_id=original.slot_id, operation_id=original.operation_id)
+    _, ledger, reservation = _reserve_credit_change_wave(engine.root, actor, repo_key=str(engine.repo),
+                                                         owner_session=current_custody_session_id())
+    pid = reservation.review_owner_pid
+    checked = []
+
+    def checkpoint(token):
+        # The real review transport has published START; its checkpoint writer has not run even once.
+        [attempt] = load_state(engine.root).attempts
+        [seat] = attempt.triad_raw_results
+        assert not attempt.paid and not {"prepaid_credit_checkpoint", "pending_invocation_id"} & seat.keys()
+        start = delegate_custody.invocation_record(engine.root, token)
+        assert start["state"] == "pending" and start["request"]["creditApproval"] == _approval()
+        assert start["review_prepaid_owner"] == {"pid": pid, "session": reservation.review_owner_session_id}
+        if case == "sibling-paid":
+            def stamp(state):
+                state.attempts[0].paid = True
+
+            update_state(engine.root, stamp)
+        elif case == "producer-unreadable":
+            unread = observability.call_manifest_path(engine.root, actor["task_id"], f"{actor['operation_id']}_error")
+            unread.parent.mkdir(parents=True, exist_ok=True)
+            unread.write_text("{incomplete", encoding="utf-8")
+        elif case == "previous-owner":
+            def rebind(state):
+                state.attempts[0].review_owner_session_id = "another-generation"
+
+            update_state(engine.root, rebind)
+        elif case == "entered":
+            assert delegate_custody.emit(engine.root, delegate_custody.START_HANDOFF,
+                                         {"invocation_id": token, "task_id": actor["task_id"]})
+        elif case == "bound":
+            assert delegate_custody.record_started(engine.root, delegate_custody.RunCustody(
+                run_id="already-accepted", invocation_id=token, task_id=actor["task_id"],
+            ))
+        assert not reconcile(engine.root, {pid + 1})["reconciled"]
+        reconcile(engine.root, {pid})
+        [attempt] = load_state(engine.root).attempts
+        [seat] = attempt.triad_raw_results
+        state = delegate_custody.invocation_record(engine.root, token)["state"]
+        wave = load_record(engine.root, ledger.record_id)
+        if case == "exact":
+            assert (state, attempt.paid, attempt.late_result_pending) == ("failed_definite", False, False)
+            assert seat["failure_code"] == "review_owner_ended_before_paid_start"
+            assert (seat["operation_state"], seat["cost_usd"]) == ("not_dispatched", 0.0)
+            assert (wave["state"], wave["verdict"]["aggregate"]) == ("settled", "NOT_DISPATCHED")
+            with store.open_store(engine.root, write=False) as txn:
+                assert txn.get_row("custody_refused", token)["failure"]["type"] == delegate_custody.START_UNSENT
+            assert not reconcile(engine.root, {pid})["reconciled"]
+        else:
+            assert state == ("started" if case == "bound" else "pending")
+            assert seat["pending_invocation_id"] == token and attempt.late_result_pending and wave["state"] == "pending"
+        checked.append(token)
+        raise OwnerDied()
+
+    def must_not_stamp():
+        pytest.fail("worker death cut off this seat before the paid stamp")
+
+    # A dead sender never runs its in-process unwind. Only the death reducer can close this START.
+    monkeypatch.setattr(review_execution, "settle_unbound_review_start", lambda *_a, **_kw: False)
+    invocation = replace(original, surface=actor["surface"], pending_invocation_checkpoint=checkpoint,
+                         dispatch_stamp=ReviewPaidStamp(must_not_stamp, fail_closed=True, reserve=lambda: None))
+    with _scope(engine, original.task_id), pytest.raises(OwnerDied):
+        _review(engine, invocation)
+    assert len(checked) == 1 and not engine.posts and not engine.lookups
+
+
+@pytest.mark.parametrize("case", ["exact", "mail-first", "checkpoint-first", "producer", "producer-unreadable",
+                                  "producer-missing-body", "producer-packed-body", "producer-ref-missing", "sibling-paid", "legacy",
+                                  "handoff-entered", "different-token", "bound"])
+def test_dead_review_owner_closes_only_their_exact_prepaid_credit_checkpoint(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+
+    from ouroboros import observability
+    from ouroboros.review_custody import _ACTIVE
+    from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
+    from ouroboros.review_seat_outcome import read_review_producer_receipt
+    from ouroboros.review_state import checkpoint_pending_review_invocation, update_state
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    token = "pending-credit-start"
+    actor = dict(task_id="reviewer-owner", root_task_id="reviewer-tree", surface="multi_model_review",
+                 slot_id="seat", operation_id="fresh-review-operation")
+    old_pid = 4_194_301
+    repo, ledger, reservation = _reserve_credit_change_wave(tmp_path, actor)
+    departed = None
+    if case in {"mail-first", "checkpoint-first"} or case.startswith("producer"):
+        source = observability.persist_call(tmp_path, task_id=actor["task_id"], call_id="waiter-error", call_type="review_error",
+                                           payload={"error": "the author left only its own wait"}, manifest={"synthetic": True})
+        departed = replace(reservation, status="reviewing", phase="late_wait", late_result_pending=True,
+                           triad_raw_results=[{**reservation.triad_raw_results[0], "operation_state": "pending_dispatch",
+                               "status": "error", "error": "the author left only its own wait", "late_result_pending": True,
+                               "response_ref": source, "outcome": {"status": "pending"}, "transport_status": "awaiting",
+                               "usage": {"author_left_for": review_pause.ADDRESSED_EVENT}}])
+    if case == "mail-first":
+        update_state(tmp_path, lambda state: state.record_attempt(departed))
+
+    with usage_scope(UsageScope(task_id=actor["task_id"], root_task_id=actor["root_task_id"],
+                                drive_root=tmp_path, review_slot_id=actor["slot_id"], non_task_operation=True)):
+        assert delegate_custody.record_start_requested(tmp_path, **actor, run_id="", invocation_id=token, idempotency_key=token,
+            request={"prompt": "Original review", "harnesses": ["codex"], "creditApproval": GRANT})
+        with monkeypatch.context() as local:
+            if case == "mail-first":
+                local.setitem(_ACTIVE, "mail-departed-review", SimpleNamespace(
+                    operation_id=actor["operation_id"], author_left_for=review_pause.ADDRESSED_EVENT))
+            checkpoint_pending_review_invocation(tmp_path, **repo, review_retry_key="wave", surface=actor["surface"],
+                slot_id=actor["slot_id"], operation_id=actor["operation_id"], invocation_id=token)
+    if departed is not None and case != "mail-first":
+        update_state(tmp_path, lambda state: state.record_attempt(departed))  # snapshot captured before the checkpoint
+    assert delegate_custody.invocation_record(tmp_path, token)["state"] == "pending"
+    if departed is not None:
+        [pending] = load_state(tmp_path).attempts[-1].triad_raw_results
+        assert pending["pending_invocation_id"] == pending["prepaid_credit_checkpoint"] == token
+        assert pending["operation_state"] == "in_flight" and pending["response_ref"] == source
+    if case.startswith("producer") and case != "producer-ref-missing":
+        call_id = f"{actor['operation_id']}_error"
+        if case == "producer":
+            observability.persist_call(tmp_path, task_id=actor["task_id"], call_id=call_id, call_type="review_error",
+                                       payload={"error": "its own producer error"})
+        elif case == "producer-unreadable":
+            unread = observability.call_manifest_path(tmp_path, actor["task_id"], call_id)
+            unread.write_text("{incomplete", encoding="utf-8")
+        else:
+            from tests import _legacy_packs as packed
+
+            body = packed.member(b'{"error":"its own producer error"}')
+            ref = {"sha256": body["sha256"], "kind": "json", "size": body["size"], "encoding": "gzip"}
+            observability.write_call_manifest(tmp_path, task_id=actor["task_id"], call_id=call_id,
+                                              manifest={"call_type": "review_error", "full_payload_ref": ref})
+            if case == "producer-packed-body":
+                pack, sidecar = packed.write_pack(tmp_path, actor["task_id"], 1, [body])
+                packed.index(tmp_path, pack, sidecar)
+                _, (_, payload, _) = read_review_producer_receipt(tmp_path, actor["task_id"], actor["operation_id"])
+                assert payload["error"] == "its own producer error"
+            else:
+                read_blob = observability.read_blob_ref
+
+                def missing_body(root, blob, **kwargs):
+                    if blob.get("sha256") == ref["sha256"]:
+                        raise FileNotFoundError("the saved producer body is not readable now")
+                    return read_blob(root, blob, **kwargs)
+
+                monkeypatch.setattr(observability, "read_blob_ref", missing_body)
+                with pytest.raises(OSError, match="receipt has no readable body"):
+                    read_review_producer_receipt(tmp_path, actor["task_id"], actor["operation_id"])
+
+    def interrupt(state):
+        attempt = state.attempts[-1]
+        attempt.review_owner_pid = old_pid
+        if case == "sibling-paid":
+            attempt.paid = True
+        elif case == "legacy":
+            attempt.triad_raw_results[0].pop("prepaid_credit_checkpoint", None)
+        elif case == "different-token":
+            attempt.triad_raw_results[0]["prepaid_credit_checkpoint"] = "another-seat-token"
+        elif case == "producer-ref-missing":
+            attempt.triad_raw_results[0]["response_ref"] = {"call_id": f"{actor['operation_id']}_error"}
+
+    update_state(tmp_path, interrupt)
+    if case == "handoff-entered":
+        assert delegate_custody.emit(tmp_path, delegate_custody.START_HANDOFF,
+                                     {"invocation_id": token, "task_id": actor["task_id"]})
+    elif case == "bound":
+        assert delegate_custody.record_started(tmp_path, delegate_custody.RunCustody(
+            run_id="existing-run", invocation_id=token, task_id=actor["task_id"],
+        ))
+    assert not reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {old_pid + 1})["reconciled"]
+    assert load_record(tmp_path, ledger.record_id)["state"] == "pending"
+    reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {old_pid})
+    [attempt] = load_state(tmp_path).filter_attempts(task_id=actor["task_id"], tool_name="review_change")
+    [seat] = attempt.triad_raw_results
+    if case in {"exact", "mail-first", "checkpoint-first"}:
+        assert delegate_custody.invocation_record(tmp_path, token)["state"] == "failed_definite"
+        assert not attempt.paid and not attempt.late_result_pending
+        assert seat["operation_state"] == "not_dispatched" and seat["cost_usd"] == 0.0
+        assert seat["failure_code"] == "review_owner_ended_before_paid_start" and seat["reported_cause"] == seat["error"]
+        assert not {"pending_invocation_id", "prepaid_credit_checkpoint", "response_ref", "usage", "outcome"} & seat.keys()
+        closed = load_record(tmp_path, ledger.record_id)
+        [projected] = closed["rows"]
+        assert closed["state"] == "settled" and closed["verdict"]["aggregate"] == "NOT_DISPATCHED"
+        assert (projected["operation_state"], projected["usd"]) == ("not_dispatched", 0.0)
+        if departed is not None:
+            assert observability.call_manifest_path(tmp_path, actor["task_id"], source["call_id"]).is_file()
+        assert not reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {old_pid})["reconciled"]
+    else:
+        assert delegate_custody.invocation_record(tmp_path, token)["state"] == ("started" if case == "bound" else "pending")
+        assert seat["pending_invocation_id"] == token and attempt.late_result_pending
+        assert load_record(tmp_path, ledger.record_id)["state"] == "pending"
+
+
+@pytest.mark.parametrize(("failure_site", "close"), [
+    ("reader", "busy"), ("stamp", "dropped"), ("reader", "written"), ("stamp", "written"),
+])
+def test_failed_fresh_credit_start_releases_token_only_after_its_own_closure(credit_engine, monkeypatch, failure_site, close):
+    from ouroboros import review_execution, review_session_custody, store
+    from ouroboros.review_custody import (
+        _ReviewAttemptHistory, _review_exception_projection, _worker_exception_operation_state, retryable_review_exception,
+    )
+    from ouroboros.review_dispatch import ReviewPaidStamp
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+    from tests.test_credit_session_flow import _approval, _review, _review_invocation, _scope
+
+    engine, state, tokens = credit_engine, {}, []
+
+    def checkpoint(token):
+        start = delegate_custody.invocation_record(engine.root, token)
+        assert start["state"] == "pending" and start["request"]["creditApproval"] == _approval()
+        tokens.append(token)
+
+    failure_type = OSError if failure_site == "reader" else store.StoreBusy
+
+    def fail(*args, **kwargs):
+        [token] = tokens
+        assert state["pending_invocation_id"] == token and not engine.posts
+        raise failure_type("review pre-send fault")
+
+    if failure_site == "reader":
+        monkeypatch.setattr(review_session_custody, "prepare_live_review_reader", fail)
+    emit, closures = delegate_custody.emit, []
+
+    def close_start(root, kind, payload, **kwargs):
+        if kind == delegate_custody.START_FAILED and payload.get("invocation_id") in tokens:
+            closures.append(payload)
+            if close == "busy":
+                raise store.StoreBusy("cannot commit START_FAILED")
+            if close == "dropped":
+                return False
+        return emit(root, kind, payload, **kwargs)
+
+    monkeypatch.setattr(delegate_custody, "emit", close_start)
+    invocation = replace(_review_invocation(threaded=False), retry_state=state, pending_invocation_checkpoint=checkpoint,
+                         dispatch_stamp=ReviewPaidStamp(fail, fail_closed=True) if failure_site == "stamp" else None)
+    landed = close == "written"
+    expected = failure_type if landed else review_execution.ReviewRouteUnavailable
+    with _scope(engine, invocation.task_id), pytest.raises(expected, match="pre-send fault") as failure:
+        _review(engine, invocation)
+    [token], [closure] = tokens, closures
+    assert closure["definite"] and closure["invocation_id"] == token and not closure.get("start_sent")
+    assert delegate_custody.invocation_record(engine.root, token)["state"] == ("failed_definite" if landed else "pending")
+    assert state.get("pending_invocation_id") == (None if landed else token)
+    assert not engine.posts and not engine.lookups
+    assert getattr(failure.value, "delegated_start_unsent", False) is landed
+    expected_state = "not_dispatched" if landed else "in_flight"
+    assert _worker_exception_operation_state(failure.value, state) == expected_state
+    assert _review_exception_projection(failure.value, {}, _ReviewAttemptHistory(), state)[3] == expected_state
+    if not landed:
+        assert isinstance(failure.value.__cause__, failure_type)
+        assert failure.value.code == REVIEW_START_LOOKUP_ONLY
+        assert not retryable_review_exception(failure.value, None)
+
+
+def test_closed_credit_stamp_failure_retains_collectable_not_dispatched_outcome(credit_engine):
+    from types import SimpleNamespace
+
+    from ouroboros import review_operation, store
+    from ouroboros.review_dispatch import ReviewPaidStamp, review_reconciliation_identity
+    from ouroboros.review_substrate import ReviewCoordinator
+    from tests._review_session_route_shared import FakeLLM, _agent_request, _agent_slot
+    from tests.test_credit_session_flow import MODEL, _scope
+
+    engine = credit_engine
+    request = _agent_request(task_id="t-review", surface="skill_review", session_root=str(engine.repo))
+    slot = _agent_slot(model=MODEL, session_target=f"codex={MODEL}", session_access="readonly")
+    request.reconciliation_identity = review_reconciliation_identity(request, [slot], root_task_id="t-root")
+    tokens = []
+
+    def fail_stamp():
+        assert not engine.posts
+        raise store.StoreBusy("original paid stamp failure")
+
+    ctx = SimpleNamespace(drive_root=engine.root, task_id=request.task_id,
+                          _review_paid_stamp=ReviewPaidStamp(fail_stamp, fail_closed=True))
+    with _scope(engine, request.task_id):
+        coordinator = ReviewCoordinator(llm=FakeLLM(), usage_ctx=ctx, drive_root=engine.root)
+        actor = coordinator._run_slot(request, slot, retry_state={}, pending_invocation_checkpoint=tokens.append)
+    [token] = tokens
+    assert actor.outcome["status"] == actor.operation_state == "not_dispatched"
+    assert "original paid stamp failure" in actor.error and token == actor.recovery_binding["pending_invocation_id"]
+    assert delegate_custody.invocation_record(engine.root, token)["state"] == "failed_definite"
+    assert not actor.usage.get("pending_invocation_id")
+    recovered = review_operation.recover_review_producer(engine.root, request, slot, asdict(actor))
+    assert recovered.operation_state == "not_dispatched" and recovered.outcome == actor.outcome
+    assert recovered.error == actor.error and not engine.posts and not engine.lookups

@@ -7,11 +7,12 @@ change that moves the story (so a stale reuse would differ), and counts the capt
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
 
-from ouroboros import chat_chain, chronicle_store
+from ouroboros import chat_chain, memory_inventory, memory_sealing
 from ouroboros import memory_view as mv
 from ouroboros.chronicle_store import ChronicleStore
 from tests import _memory_inventory_shared as shared
@@ -150,25 +151,6 @@ def test_every_source_change_is_seen_and_the_reuse_equals_a_fresh_capture(tmp_pa
     assert (after == before) is (change == "chat_row")
 
 
-def test_a_proposals_capture_neither_reuses_nor_keeps_the_stored_story(tmp_path, captures):
-    """``capture(proposed=…)`` reads an unsaved selection at the stored journal size: its story is its own."""
-    shared.world(tmp_path)
-    page = _page(tmp_path, "1", 10, 12)
-    store = ChronicleStore(tmp_path)
-    account = store.publish_account(room_id="1", text="My account.", sources=[page], author=shared.MIND)
-    assert account.ok
-    stored = _story(tmp_path)
-    with chronicle_store.capture(tmp_path, tail="terminal"):
-        proposal = store.select_account(account.record["id"], replaces=[page], author=shared.MIND, reason="r",
-                                        propose=True)
-        assert proposal.ok and proposal.reason == "proposed"
-        with chronicle_store.capture(tmp_path, proposed=proposal.record):
-            proposed, again = _story(tmp_path), _story(tmp_path)
-    assert len(captures) == 3  # each proposal capture is whole
-    assert proposed == again != stored and any(entry.get("told_by") for entry in proposed[0])
-    assert _story(tmp_path) == stored and len(captures) == 3  # the stored story, kept and reused
-
-
 def test_a_capture_outside_one_pins_its_own_state(tmp_path, captures):
     """``memory_read``'s story and ``_read_story`` may call it outside a capture: one pinned state answers all."""
     shared.world(tmp_path)
@@ -195,3 +177,151 @@ def test_view_receipts_keep_story_tokens_and_live_room_coverage(tmp_path, captur
     assert len(captures) == 1
     assert reused == _fresh(receipt)
     assert reused["blocks"]["story_tokens"] > 0 and reused["blocks"]["conversations"] > 0
+
+
+def _sealing_world(root):
+    rooms = shared.world(root, legacy=False)
+    alpha, beta = str(rooms["alpha"]), str(rooms["beta"])
+    store = ChronicleStore(root)
+    addresses = {pos: address["row_sha256"] for address, _row, pos in chat_chain.iter_rows(root)}
+    page = store.publish_page(room_id=alpha, text="A page that seals Main.", author=WRITER,
+                              covers={"rows": [addresses[11]], "rooms": {"1": [addresses[11]]}, "stream_span": [11, 11]},
+                              metadata={"closure_delivery": "closing-alpha"})
+    assert page.ok, page
+    page = page.record["id"]
+    part = store.publish_part(room_id=alpha, text="A part over the page.", member_ids=[page],
+                              author=shared.MIND, expected_sequence=store.room_head(alpha))
+    assert part.ok, part
+    account = store.publish_account(room_id=alpha, text="An account that cites the page.",
+                                    sources=[page], author=shared.MIND)
+    assert account.ok, account
+    telling = store.publish_telling(room_id=beta, text="A telling with a nested source.",
+                                    rooms={"1": [addresses[19]]}, tellings=[account.record["id"]], author=WRITER,
+                                    metadata={"terminal_after_pos": {beta: 19, "1": 19}})
+    assert telling.ok, telling
+    corrected = store.correct(page, "Correction on the folded page.", shared.MIND)
+    assert corrected.ok, corrected
+    empty = store.publish_telling(room_id=beta, text="This telling takes records, not rows.",
+                                  tellings=[part.record["id"]], author=shared.MIND)
+    assert empty.ok, empty
+    rows = [shared.msg("2026-09-04T00:01:00+00:00", "Alpha is closed.", chat_id=int(alpha), direction="system",
+                      delivery_id="closing-alpha", type="project_closure"),
+            shared.msg("2026-09-04T00:02:00+00:00", "Completed.", chat_id=int(alpha), direction="system",
+                       type="task_summary", task_id="w1", status="completed"),
+            shared.msg("2026-09-04T00:03:00+00:00", "Beta final.", chat_id=int(beta), direction="out",
+                       terminal_origin="model_final", task_id="w1"),
+            shared.msg("2026-09-04T00:04:00+00:00", "Not linked to either writer.", chat_id=int(beta), direction="out",
+                       terminal_origin="model_final", task_id="nobody")]
+    shared.append(root / "logs" / "chat.jsonl", *rows)
+    return store, page, corrected.record["id"], telling.record["id"], empty.record["id"], rows
+
+
+@pytest.mark.parametrize("state, role", [("fresh", "integrator"), ("hit", "integrator"), ("storyless", "integrator"),
+                                         ("fresh", "child"), ("storyless", "nanny")])
+def test_pinned_capture_shares_sealing_facts_without_changing_view(tmp_path, captures, monkeypatch, state, role):
+    store, page, revision, telling, empty, rows = _sealing_world(tmp_path)
+    spec = dataclasses.replace(mv.ROLE_DEFAULTS[role], room_id="1", story=state != "storyless")
+    if state == "hit":
+        _story(tmp_path)
+
+    def view():
+        return mv.capture_memory_view(tmp_path, MAIN if role == "integrator" else KID, spec)
+
+    calls = []
+    original = ChronicleStore._source_state
+    nested = store.get(telling)["over"]["tellings"][0]["id"]
+
+    def seen(self, db, ref):
+        if ref["id"] == nested:
+            calls.append(nested)
+        return original(self, db, ref)
+
+    with monkeypatch.context() as watch:
+        watch.setattr(ChronicleStore, "_source_state", seen)
+        snapshot = view()
+    assert len(calls) == 1  # this nested graph used to expand once per global interpretation
+    assert snapshot.active and snapshot.room["facts"]["tellings"] == 1
+    assert [(fact["id"], fact["revision"], fact.get("kind")) for fact in snapshot.room["sealed_by"]] == [
+        (page, revision, None), (telling, telling, "telling")]
+    if spec.story:
+        story = {entry["id"]: entry for entry in snapshot.story}
+        assert page not in story and story[empty]["holds"]["rooms"] == 0
+        assert "Correction on the folded page." in mv.render_story(snapshot)
+        assert "host-linked, not what the telling stands over" in "\n".join(story[telling]["terminal_links"])
+
+    by_room = memory_inventory.open_rows_by_room(tmp_path)
+    hashes = {chat_chain.row_address(row)["row_sha256"] for row in rows[:3]}
+    assert hashes <= memory_sealing.linked_rows(tmp_path, store, by_room)
+    assert chat_chain.row_address(rows[3])["row_sha256"] not in memory_sealing.linked_rows(tmp_path, store, by_room)
+    with monkeypatch.context() as old:
+        old.setattr(memory_sealing, "sealing_records", lambda store, story_records=None: (
+            store.room_records(None, kinds=("page", "telling")) if story_records is None else ()))
+        # The unshared consumers from before this change, in the same freshness state.
+        if state == "fresh":
+            reference = _fresh(view)
+        else:
+            reference = view()
+    assert mv.snapshot_json(snapshot) == mv.snapshot_json(reference)
+
+
+def test_story_hit_does_not_skip_a_nested_source_failure_in_the_new_capture(tmp_path, captures, monkeypatch):
+    _store, _page, _revision, telling, _empty, _rows = _sealing_world(tmp_path)
+    assert telling in _story_bytes(tmp_path)[0] and len(captures) == 1
+
+    def unreadable(*_args):
+        raise OSError("Nested source could not be interpreted.")
+
+    monkeypatch.setattr(ChronicleStore, "_source_state", unreadable)
+    result = json.loads(_view(tmp_path))
+    assert len(captures) == 1  # the existing story was reused; the independent sealing read still failed visibly
+    assert result["store_status"] == {"state": "journal_unreadable",
+                                      "reason": "OSError: Nested source could not be interpreted."}
+    assert not result["story"]
+
+
+@pytest.mark.parametrize("reader", ["standalone", "passive", "story-only", "linked-only"])
+def test_fresh_story_only_seeds_sealing_for_live_consumers(tmp_path, captures, monkeypatch, reader):
+    _store, _page, _revision, telling, _empty, _rows = _sealing_world(tmp_path)
+    calls = []
+    original = memory_sealing.sealing_records
+
+    def counted(store, story_records=None):
+        calls.append(story_records is not None)
+        return original(store, story_records)
+
+    monkeypatch.setattr(memory_sealing, "sealing_records", counted)
+    if reader == "standalone":
+        story, _status, _refusals = _story(tmp_path)
+    else:
+        spec = dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id="1" if reader == "passive" else None,
+                                   other_conversations=reader == "linked-only")
+        snapshot = mv.capture_memory_view(tmp_path, MAIN, spec, activate=reader != "passive")
+        assert snapshot.active and snapshot.room is None
+        story = snapshot.story
+    assert len(captures) == 1 and telling in {entry["id"] for entry in story}
+    assert calls == ([True, False] if reader == "linked-only" else [])
+
+
+def test_an_empty_sealing_capture_is_not_a_miss_or_a_future_answer(tmp_path, monkeypatch):
+    from ouroboros.chronicle_store import capture
+
+    shared.world(tmp_path)
+    store = ChronicleStore(tmp_path)
+    reads = []
+    original = ChronicleStore.room_records
+
+    def counted(self, *args, **kwargs):
+        reads.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChronicleStore, "room_records", counted)
+    with capture(tmp_path, tail="none"):
+        assert memory_sealing.room_seals(store, "1", str) == ({}, [])
+        assert memory_sealing.linked_rows(tmp_path, store, {}) == set()
+        assert len(reads) == 1
+    page = store.publish_page(room_id="1", text="A later page.", author=WRITER,
+                              covers={"rows": ["s1"], "stream_span": [10, 10]})
+    assert page.ok, page
+    with capture(tmp_path, tail="none"):
+        assert [record["id"] for record in memory_sealing.sealing_records(store)] == [page.record["id"]]
+        assert len(reads) == 2

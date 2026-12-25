@@ -299,7 +299,7 @@ def test_a_same_socket_panic_is_admitted_while_its_chat_acceptance_is_held(bridg
     stopped = threading.Event()
     monkeypatch.setattr(config, "resolve_data_dir", lambda: bridge.drive)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
-    bridge.panic = server_control.PanicIngress(stopped.set)  # only the physical stop is stubbed
+    bridge.panic = server_control.PanicIngress(lambda *folder: stopped.set())  # only the physical stop is stubbed
     frames, echoed = _witness_custody(bridge, chat_echoes=1)
     handoffs, chat_entered = _record_handoffs(bridge)
 

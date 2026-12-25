@@ -252,7 +252,8 @@ def test_owner_wait_spares_only_idle_timeout(pool, monkeypatch, hard_axis):
         assert reaps.empty() and "owner" in workers.RUNNING
 
 
-def test_a_grant_stands_on_its_store_commit_and_marks_the_queue(pool, monkeypatch):
+@pytest.mark.parametrize("prior_stamp_ahead", [False, True])
+def test_a_grant_stands_on_its_store_commit_and_marks_the_queue(pool, monkeypatch, prior_stamp_ahead):
     """The grant's authority is the store's ``resumed`` row: a failed or late publication withholds nothing;
     the second hold is memory only, and the mark lets the tick publish the row."""
     park(pool)
@@ -260,10 +261,14 @@ def test_a_grant_stands_on_its_store_commit_and_marks_the_queue(pool, monkeypatc
     marks = []
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **kw: marks.append(kw["reason"]) or False)
     monkeypatch.setattr(queue, "publish_queue_snapshot", lambda **kw: pytest.fail("a grant publishes no barrier"))
+    before = time.time()
+    if prior_stamp_ahead:  # a progress frame was handled before the wall clock stepped back
+        pool.meta["last_progress_at"] = before + 3600.0
     maintain_capacity()
     assert pool.original.active_capacity and pool.original.in_q.get_nowait()["phase"] == "resume_granted"
     assert marks == ["owner_wait_resumed"]
     assert load_task_result(pool.root, "owner")["owner_wait"]["state"] == "resumed"
+    assert before <= pool.meta["last_progress_at"] <= time.time()  # a future watermark cannot hide the grant
 
 
 def test_ordinary_pool_does_not_grow_to_configured_max(pool, monkeypatch):
@@ -383,7 +388,12 @@ def test_stale_snapshot_keeps_only_verified_planned_owner_handoff(pool, monkeypa
     stamp["ts"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).isoformat()
     stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
     workers.PENDING.clear()
-    monkeypatch.setattr(owner_wait, "restore_owner_wait_allowed", lambda root, task: task["id"] == "resume")
+
+    def verified(root, task, *, boot_look):
+        assert boot_look.root == root
+        return task["id"] == "resume"
+
+    monkeypatch.setattr(owner_wait, "restore_owner_wait_allowed", verified)
     monkeypatch.setattr(queue, "enqueue_task", lambda task, **kwargs: workers.PENDING.append(task))
     assert queue.restore_pending_from_snapshot(max_age_sec=900) == 1
     assert [task["id"] for task in workers.PENDING] == ["resume"]

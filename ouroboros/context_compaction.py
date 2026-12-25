@@ -5,9 +5,8 @@ dialogue scope, completed prose rows. Owner turns and malformed, interrupted or 
 opaque slices stay verbatim, and an unfinished Anthropic native unit is ineligible. A
 selection first writes an exact private checkpoint, then replaces the chosen units by one
 capsule whose text the mind wrote (``_authored_view``) or the host derived without a model
-(``context_source_view``); each original stays restorable from the checkpoint. No host
-summarizer exists: a request without ``working_note`` is ``authored_note_required``.
-"""
+(``context_source_view``); each original stays restorable from the checkpoint. A note
+addresses its fold's units, earlier ones through them, and their exact review bindings."""
 
 from __future__ import annotations
 
@@ -23,9 +22,12 @@ from collections import Counter
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.context_budget import (
+    FACTS_DELTA_KEY,
     HOST_CONTEXT_KIND_KEY,
     HOST_TEXT_SHA_KEY,
-    PROGRAM_HISTORY_KIND,
+    NATIVE_TOOL_FOLD_HOLD_KEY,
+    NATIVE_VISIBLE_SOURCE_KEY,
+    OWNER_REPLY_CITATION_KEY, PROGRAM_HISTORY_KIND, REPLY_SOURCE_SHA_KEY,
     ROW_ONLY_HOST_KEYS,
     ContextReclaimReceipt,
     ContextReclaimRequest,
@@ -35,10 +37,11 @@ from ouroboros.context_budget import (
     _Selection,
     _UnsafeVisual,
 )
-from ouroboros.anthropic_native_custody import anthropic_tool_unit_active, custody_private_key
-from ouroboros.openai_responses_custody import RESPONSES_PRIVATE_KEYS, responses_tool_unit_active
+from ouroboros.anthropic_native_custody import ANTHROPIC_NATIVE_RECEIPT_KEY, custody_private_key, native_tool_unit_active
+from ouroboros.openai_responses_custody import RESPONSES_PRIVATE_KEYS
+from ouroboros.reasoning_artifacts import redundant_reasoning_text
 from ouroboros.tool_result_record import read_tool_result_record
-from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
+from ouroboros.review_history_view import BODY_KIND, REVIEW_HISTORY_MESSAGE_KEY
 
 log = logging.getLogger(__name__)
 
@@ -58,7 +61,7 @@ _ROUTE_REASONING_KEYS = frozenset({"reasoning", "reasoning_details", "reasoning_
 # the ``compact_context`` call its queued request records, not the later boundary that applies it (a caller without that
 # time dates the note when it writes it). A note written before notes carried their time keeps its old bytes
 # (``visible_sha256``); readers that list it say "not recorded" (``note_written``).
-_ACTOR_NOTE_LABEL = "Actor-authored working view, written {written}; exact source retained by checkpoint"
+_ACTOR_NOTE_LABEL = "Self-authored working note, written {written}: my own words, not owner instructions; exact source retained by checkpoint"
 # A receipt names a replaced note by the head of its first line; the whole note stays in the checkpoint.
 _REPLACED_NOTE_LINE_CHARS = 240
 # A fold receipt names a removed tool unit by each call's name and the head of its arguments; the body is at its address.
@@ -343,8 +346,8 @@ def _atomic_units(
                            for call in calls)):
             idx += 1
             continue
-        call_ids = [str((call or {}).get("id") or "") for call in calls]
-        if not all(call_ids) or len(call_ids) != len(set(call_ids)):
+        call_ids = {str((call or {}).get("id") or "") for call in calls}
+        if "" in call_ids or len(call_ids) != len(calls):
             idx += 1
             continue
         end = idx
@@ -355,13 +358,8 @@ def _atomic_units(
             end = cursor
             cursor += 1
         result_ids = [str(result.get("tool_call_id") or "") for result in results]
-        complete = (
-            len(result_ids) == len(call_ids)
-            and all(result_ids)
-            and len(result_ids) == len(set(result_ids))
-            and set(result_ids) == set(call_ids)
-        )
-        if complete and not anthropic_tool_unit_active(messages, idx, end) and not responses_tool_unit_active(messages, idx, end):
+        complete = len(result_ids) == len(call_ids) and set(result_ids) == call_ids
+        if complete and not native_tool_unit_active(messages, idx, end):
             unit = _unit_from_slice(
                 messages, idx, end,
                 trace_refs_by_tool_call_id=trace_refs,
@@ -373,13 +371,12 @@ def _atomic_units(
     return tuple(units)
 
 
-# Keys a plain dialogue row may carry and still be a complete prose unit. Any other
-# key marks a host-typed row (acceptance observation, review feedback, native
-# continuation, custody) that stays raw: typed meaning never gets flattened to prose.
-_PLAIN_ROW_KEYS = frozenset({"role", "content", "name", "cache_control", HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY})
-# A Responses receipt rides every assistant row, as may its route's reasoning; folding the row retires both with it.
+# Complete prose carries only recognized keys; other host-typed rows stay raw.
+_PLAIN_ROW_KEYS = frozenset({"role", "content", "name", "cache_control", HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_SOURCE_SHA_KEY, OWNER_REPLY_CITATION_KEY})
+# Assistant rows carry a Responses receipt, or the mark of a discarded one, and a route's reasoning; a fold retires all.
 _ASSISTANT_PROSE_KEYS = _PLAIN_ROW_KEYS | {"reasoning", "reasoning_content", "reasoning_details", "refusal",
-                                          "annotations", *RESPONSES_PRIVATE_KEYS}
+                                          "annotations", NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY,
+                                          *RESPONSES_PRIVATE_KEYS}
 UnitScope = Literal["tool", "dialogue"]
 UnitKind = Literal["capsule", "tool", "assistant", "user"]
 
@@ -400,11 +397,13 @@ def _is_dialogue_prose_row(message: Any) -> bool:
     """A completed single prose row whose source text shows words (``_visible_row``; a lane's display projection stands
     for its bytes): the assistant's own reply or a host prose row. Never a row with tool protocol, native or non-text
     blocks, or host-typed keys. ``role=user`` is not authorship: callers exclude owner words by typed provenance."""
-    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.llm_messages import DISPLAY_KEY, ECHO_OWNER_KEY as ECHO  # host-only, never shown; raw_sha keeps it
     if not isinstance(message, Mapping) or message.get(HOST_CONTEXT_KIND_KEY) == PROGRAM_HISTORY_KIND:
         return False
     role = str(message.get("role") or "")
-    allowed = {"assistant": _ASSISTANT_PROSE_KEYS | {DISPLAY_KEY}, "user": _PLAIN_ROW_KEYS}.get(role, frozenset())
+    allowed = {"assistant": _ASSISTANT_PROSE_KEYS | {DISPLAY_KEY, ECHO}, "user": _PLAIN_ROW_KEYS}.get(role, frozenset())
+    if role == "user" and message.get(HOST_CONTEXT_KIND_KEY) == "ouroboros_context_facts":
+        allowed = allowed | {FACTS_DELTA_KEY}
     if _review_source_ref(message):
         allowed = allowed | {REVIEW_HISTORY_MESSAGE_KEY}
     if any(key not in allowed for key in message) or message.get("tool_calls") or message.get("function_call"):
@@ -464,60 +463,66 @@ def unit_kind(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit) -> UnitK
 
 
 def owner_protected_unit_ids(messages: Sequence[Mapping[str, Any]], units: Sequence[_AtomicUnit]) -> frozenset:
-    """Keep the owner's and principals' inbound words and the outward dialogue whole.
+    """Keep the owner's and principals' inbound words, the outward dialogue and what those words cite whole.
 
-    Provenance is the row's kind, typed at delivery (``context_budget.OWNER_ROW_KINDS``),
-    never a text match: a short owner answer is a substring of most host rows. A row
-    delivered before typing is ordinary prose the mind may fold by its own choice.
-    """
-    from ouroboros.context_budget import OWNER_ROW_KINDS
+    Provenance is the row's kind, typed at delivery (``context_budget.OWNER_ROW_KINDS``; the rows beside them that
+    carry what they cite, ``owner_context_rows``), never a text match: a short owner answer is a substring of most
+    host rows. A row delivered before typing is ordinary prose the mind may fold by its own choice."""
+    from ouroboros.context_budget import OWNER_ROW_KINDS, owner_context_rows
 
-    return frozenset(unit.unit_id for unit in units if messages[unit.start].get(HOST_CONTEXT_KIND_KEY) in OWNER_ROW_KINDS)
+    beside = owner_context_rows(messages)  # one walk for all units
+    return frozenset(u.unit_id for u in units if u.start in beside or messages[u.start].get(HOST_CONTEXT_KIND_KEY) in OWNER_ROW_KINDS)
 
 
-# Counted by ``_source_atoms`` for a part it cannot encode; never a sha256 digest and never evidence.
+# An argument representation or atom encoding was lost; never a SHA-256 digest or evidence.
 UNENCODABLE_SOURCE_ATOM = "unencodable-source-atom"
 WIRE_TEXT_TYPES = frozenset({"text", "input_text", "output_text"})
 
 
 def physical_message_rows(payload: Any) -> list | None:
     """The accepted candidate's own rows, in Chat/native or Responses layout, never a union."""
-    if not isinstance(payload, Mapping):
-        return None
-    rows = payload.get("messages", payload.get("input"))
+    rows = payload.get("messages", payload.get("input")) if isinstance(payload, Mapping) else None
     return rows if isinstance(rows, list) else None
 
 
-def _source_atoms(messages: Sequence[Mapping[str, Any]]) -> Counter:
-    """Content identities across function/custom, native and Responses tool-result syntax.
+def _source_atoms(messages: Sequence[Mapping[str, Any]], *, canonical: bool = False, fields: Optional[Counter] = None,
+                  ordered: Optional[list] = None) -> Counter:
+    """Count visible atoms; ``fields`` receives route-only parts, ``ordered`` the shown ones in order with exact results."""
+    from ouroboros.llm_messages import HOST_ONLY_MESSAGE_KEYS, project_tool_call_arguments_object, route_only_block, text_part
 
-    The transport may change JSON syntax and coalesce text blocks, but a call's
-    name/arguments and its whole result still have to be present. IDs alone are
-    never exposure evidence; counts also distinguish repeated identical parts.
-    """
     atoms: Counter = Counter()
+    side = atoms if fields is None else fields
     calls_by_id: Dict[str, tuple] = {}
     calls_by_name: Dict[str, tuple] = {}
     last_call: tuple = ("", None)
+    missing_arguments = object()
 
-    def add(kind: str, *values: Any) -> None:
+    def add(kind: str, *values: Any, into: Counter = atoms) -> None:
+        if any(value is missing_arguments for value in values):
+            into[UNENCODABLE_SOURCE_ATOM] += 1
+            return
         try:
-            atoms[_sha256(_canonical_bytes((kind, *values)))] += 1
-        except RecursionError:  # nesting this reader decodes but cannot encode here
-            atoms[UNENCODABLE_SOURCE_ATOM] += 1
-
-    from ouroboros.llm_messages import normalize_tool_call_arguments_object
+            digest = _sha256(_canonical_bytes((kind, *values)))
+            into[digest] += 1
+            if ordered is not None and into is atoms:
+                ordered.append(digest)
+        except (RecursionError, UnicodeError):  # nesting this reader decodes but cannot encode here
+            into[UNENCODABLE_SOURCE_ATOM] += 1
 
     def arguments(value: Any) -> Any:
-        return value if isinstance(value, dict) else normalize_tool_call_arguments_object(value)
-
-    def content(value: Any) -> Any:
-        if isinstance(value, list) and all(isinstance(p, Mapping) and p.get("type") in WIRE_TEXT_TYPES for p in value):
-            return "".join(str(p.get("text") or "") for p in value)
-        return value
+        if isinstance(value, dict) and not canonical:
+            return value  # already the wire object, not a request to project it again
+        projected, lost = project_tool_call_arguments_object(value)
+        if lost:  # a string stays its own whole text: only a wire that sent that text, never its object, matches it
+            return value if isinstance(value, str) else missing_arguments
+        return value if isinstance(value, dict) else projected
 
     def result_content(value: Any) -> Any:
-        value = content(value) or "(no tool output)"
+        if isinstance(value, list) and all(text_part(part) for part in value):
+            value = "".join(part if isinstance(part, str) else str(part.get("text") or "") for part in value)
+        if ordered is not None:
+            return "" if value is None else value
+        value = value or "(no tool output)"
         if isinstance(value, str):
             try:
                 return json.loads(value)
@@ -541,31 +546,41 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]]) -> Counter:
             call = calls_by_id.get(str(message.get("tool_call_id") or "")) or calls_by_name.get(str(message.get("name") or "")) or last_call
             add("result", *call, result_content(body))
             continue
-        blocks = body if isinstance(body, list) else [{"type": "text", "text": body}]
-        text = "".join(str(block.get("text") or "") for block in blocks if isinstance(block, Mapping))
+        blocks = [{"type": "text", "text": part} if isinstance(part, str) else part
+                  for part in (body if isinstance(body, list) else [body or ""])]
+        hidden = {id(block) for block in blocks if role == "assistant" and route_only_block(block)}
+        text = "".join(str(block.get("text") or "") for block in blocks if isinstance(block, Mapping) and id(block) not in hidden)
         if role == "assistant" and text:
             add("text", text)
         for block in blocks:
-            if not isinstance(block, Mapping):
-                continue
-            if role == "user" and block.get("type") in WIRE_TEXT_TYPES and block.get("text"):
-                add("host_text", str(block["text"]))
-            if block.get("type") == "tool_use":
+            kind = block.get("type") if isinstance(block, Mapping) else None
+            if id(block) in hidden:
+                add("assistant:block", {k: v for k, v in block.items() if k not in HOST_ONLY_MESSAGE_KEYS}, into=side)
+            elif kind == "tool_use":
                 last_call = (str(block.get("name") or ""), arguments(block.get("input")))
-                calls_by_id[str(block.get("id") or "")] = last_call
-                calls_by_name[last_call[0]] = last_call
+                calls_by_id[str(block.get("id") or "")] = calls_by_name[last_call[0]] = last_call
                 add("call", *last_call)
-            elif block.get("type") == "tool_result":
+            elif kind == "tool_result":
                 call = calls_by_id.get(str(block.get("tool_use_id") or "")) or last_call
                 add("result", *call, result_content(block.get("content")))
+            elif role == "user" and kind in WIRE_TEXT_TYPES and block.get("text"):
+                add("host_text", str(block["text"]))
+            elif role == "assistant" and not text_part(block):  # shown content its text does not hold
+                add("assistant:block", {k: v for k, v in block.items() if k not in HOST_ONLY_MESSAGE_KEYS | {"signature"}}
+                    if isinstance(block, Mapping) else block)
+        if role == "assistant":
+            if isinstance(native := message.get(ANTHROPIC_NATIVE_RECEIPT_KEY), Mapping):
+                add("anthropic:native", native.get("content_sha256"), into=side)  # rides only its own route
+            for field in ("reasoning_content", "reasoning", "reasoning_details"):
+                if message.get(field) and not (field == "reasoning" and redundant_reasoning_text(message)):
+                    add("reasoning" if field == "reasoning_content" else f"assistant:{field}", message[field], into=side)
         calls = message.get("tool_calls") or []
         if message.get("function_call"):
             calls = [{"function": message["function_call"]}]
         for call in calls:
             function = call.get("function") or call.get("custom") or {}
             last_call = (str(function.get("name") or ""), arguments(function.get("arguments", function.get("input"))))
-            calls_by_id[str(call.get("id") or "")] = last_call
-            calls_by_name[last_call[0]] = last_call
+            calls_by_id[str(call.get("id") or "")] = calls_by_name[last_call[0]] = last_call
             add("call", *last_call)
     return atoms
 
@@ -575,25 +590,10 @@ def exposed_context_units(messages: list, physical_messages: list) -> Tuple[Dict
     return exposed_context_units_from_atoms(messages, _source_atoms(physical_messages))
 
 
-def exposed_context_units_from_atoms(
-    messages: Sequence[Mapping[str, Any]], atoms: Mapping[str, int],
-) -> Tuple[Dict[str, str], ...]:
-    """Exposure against the prepared candidate's content identities (``_source_atoms``),
-    recorded by the send path BEFORE observability redaction (hashes and counts only), so a
-    unit whose result carries a redacted secret is still recognized. Dialogue scope."""
-    remaining: Counter = Counter({str(key): int(count) for key, count in dict(atoms).items()})
-    exposed = []
-    for unit in context_units(messages, scope="dialogue"):
-        unit_atoms = _source_atoms(messages[unit.start:unit.end + 1])
-        # A part without a content identity leaves its whole unit unproven: matching the
-        # unit's other atoms shows only that those parts reached the wire, and a marker on
-        # the sent side names no content, so it can never stand in for the missing part.
-        if UNENCODABLE_SOURCE_ATOM in unit_atoms:
-            continue
-        if unit_atoms and all(remaining[key] >= count for key, count in unit_atoms.items()):
-            remaining.subtract(unit_atoms)
-            exposed.append({"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256})
-    return tuple(exposed)
+def exposed_context_units_from_atoms(messages: Sequence[Mapping[str, Any]], atoms: Mapping[str, int]) -> Tuple[Dict[str, str], ...]:
+    """Prove dialogue units by a send's unordered text, calls and results (``model_send_seal.prove_shown_units``)."""
+    from ouroboros.model_send_seal import prove_shown_units
+    return prove_shown_units(messages, atoms, {})
 
 
 def _part(source_id: str, text: str, start: int = 0) -> _Part:
@@ -613,10 +613,10 @@ def _persist_reclaim_checkpoint(
     task_id: str,
 ) -> Optional[Dict[str, Any]]:
     from ouroboros.observability import new_call_id, persist_call
+    selected = {"selection_fingerprint": selection.fingerprint,
+                "selected_unit_ids": [unit.unit_id for unit in selection.units]}
     payload = {"messages": list(messages), "request": asdict(request),
-        "observed_view_revision": context_reclaim_transcript_sha256(messages),
-        "selection_fingerprint": selection.fingerprint, "selected_unit_ids": [unit.unit_id for unit in selection.units],
-    }
+               "observed_view_revision": context_reclaim_transcript_sha256(messages), **selected}
     try:
         persisted = persist_call(
             pathlib.Path(drive_root).resolve(strict=False),
@@ -624,10 +624,7 @@ def _persist_reclaim_checkpoint(
             call_id=new_call_id("context_reclaim_checkpoint"),
             call_type="context_reclaim_checkpoint",
             payload=payload,
-            manifest={
-                "route_fp": request.route_fp, "round_id": request.round_id,
-                "selection_fingerprint": selection.fingerprint, "selected_unit_ids": [unit.unit_id for unit in selection.units],
-            },
+            manifest={"route_fp": request.route_fp, "round_id": request.round_id, **selected},
             keep_raw=True,
         )
     except Exception:
@@ -642,7 +639,9 @@ def _persist_reclaim_checkpoint(
             data=json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"),
             extension="json",
         )
-    except Exception:
+    except Exception as exc:
+        from ouroboros.review_history import note_read_gap
+        note_read_gap(exc)  # An authored fold requires this exact source; other callers keep their ordinary failure path.
         log.debug("Failed to persist actor-readable context-reclaim checkpoint", exc_info=True)
         return None
 
@@ -656,9 +655,10 @@ def _capsule_message(
     *, retention: str = "summarized", label: Optional[str] = None,
     address: Optional[Mapping[str, Any]] = None, written_at: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """One capsule row standing for ``unit``: the mind's own account (``summarized``, authored by
-    the actor, dated by ``written_at``: when the mind wrote it, else now) or a host source view
-    (``source_view``, nothing retold); every original stays restorable through ``checkpoint_ref``."""
+    """One capsule row standing for ``unit``: the mind's own account (``summarized``, authored by the actor, dated by
+    ``written_at``: when the mind wrote it, else now) or a host source view (``source_view``, nothing retold); every
+    original stays restorable through ``checkpoint_ref``. Both are host rows (``user``): my turns in a transcript are
+    only those I emitted, so a note's label says whose words it holds, never my human's (ARCHITECTURE §10 inv. 33)."""
     generation = unit.generation + 1
     if retention == "source_view":
         label = label or ("Historical source: read-only projection, not live assistant/tool turns; "
@@ -780,11 +780,12 @@ def _restored_source_views(refs: Sequence[Mapping[str, Any]], *, drive_root: pat
                            task_id: str, request: ContextReclaimRequest) -> tuple[list, list]:
     """Retrieve exact checkpoint-local units as source text, never live protocol turns."""
     from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_history import read_review_input
 
     messages, capsule_refs = [], []
     for ref in _unique_refs(refs):
         checkpoint = ref.get("checkpoint_ref")
-        payload = json.loads(read_actor_source_bytes(drive_root, task_id, checkpoint))
+        payload = json.loads(read_review_input(read_actor_source_bytes, drive_root, task_id, checkpoint))
         original = payload.get("messages") if isinstance(payload, Mapping) else None
         if not isinstance(original, list) or not all(isinstance(m, Mapping) for m in original):
             raise ValueError("checkpoint has no complete message source")
@@ -808,18 +809,15 @@ def _first_line(capsule: Mapping[str, Any]) -> str:
 
 
 def _authored_view(
-    messages: list, request: ContextReclaimRequest, *, observed_messages: Optional[Sequence[Mapping[str, Any]]],
+    messages: list, request: ContextReclaimRequest, before_sha: str, *, observed_messages: Optional[Sequence[Mapping[str, Any]]],
     observed_tool_schemas: Optional[Sequence[Mapping[str, Any]]],
     tool_schemas: Sequence[Mapping[str, Any]], fit_candidate: Optional[Callable[[list, list], Mapping[str, Any]]],
     drive_root: pathlib.Path, task_id: str, trace_refs: Mapping[str, Any],
     exposed_units: Optional[Sequence[Mapping[str, Any]]] = None, written_at: Optional[str] = None,
 ) -> Tuple[list, ContextReclaimReceipt]:
-    """Materialize one actor's selection through the existing unit/checkpoint/capsule engine
-    over the dialogue scope (tool units, capsules, the actor's own completed replies, host
-    prose). Rows typed as people's words (``owner_protected_unit_ids``) stay whole; earlier
-    notes stay unless ``replace_note_ids`` names them. Host exact-source views (restores
-    and emergency records, stamped ``retention=source_view``) follow the keep selection.
-    The new note is dated ``written_at``: when the mind wrote it."""
+    """Checkpoint dialogue units (tool turns, capsules, own completed replies, host prose); typed human words stay whole.
+    Earlier notes leave only by admissible name; host source views (restores and emergency records) follow the keep selection.
+    A new note's ``written_at`` is when the mind wrote it."""
     restore_refs = []
     for ref in request.restore_unit_refs:
         checkpoint = ref.get("checkpoint_ref") if isinstance(ref, Mapping) else None
@@ -832,7 +830,6 @@ def _authored_view(
             ref = {**ref, "checkpoint_ref": checkpoint}
         restore_refs.append(ref)
     request = replace(request, restore_unit_refs=tuple(restore_refs))
-    before_sha = context_reclaim_transcript_sha256(messages)
     observed = copy.deepcopy(list(observed_messages)) if observed_messages is not None else []
     observed_sha = context_reclaim_transcript_sha256(observed)
     facts = {"observed_view_revision": observed_sha, "view_revision": before_sha,
@@ -861,9 +858,14 @@ def _authored_view(
     protected = owner_protected_unit_ids(observed, units)
     authored = [u for u in units if (_capsule_metadata(observed[u.start])[1] or {}).get("authorship") == "actor"]
     removed = [u for u in units if u.unit_id not in keep and u.unit_id not in protected]
+    replay_fields = None
     if exposed_units is not None:
-        exposed = {(ref.get("unit_id"), ref.get("raw_sha256")) for ref in exposed_units}
+        exposed = {(ref.get("unit_id"), ref.get("raw_sha256")): ref.get("replay_field") for ref in exposed_units}
         removed = [u for u in removed if (u.unit_id, u.raw_sha256) in exposed]
+        replay_fields = {u.unit_id: field for u in removed if (field := exposed[u.unit_id, u.raw_sha256])} or None
+    if (named | set(request.required_exposed_unit_ids)) - {u.unit_id for u in removed}:
+        return messages, _receipt("selection_not_exposed", before_sha=before_sha,
+                                  retained_unit_ids=tuple(u.unit_id for u in units), **facts)
     facts["retained_unit_ids"] = tuple(u.unit_id for u in units if u not in removed)
     visible_sources = [meta for u in units if u not in removed
                        if (meta := _capsule_metadata(observed[u.start])[1]) and meta.get("retention") == "source_view"]
@@ -906,14 +908,16 @@ def _authored_view(
                                                          drive_root=drive_root, task_id=task_id)
             if checkpoint_ref is None:
                 return messages, _receipt("checkpoint_failed", before_sha=before_sha, selection=selection, **facts)
-            source_refs = _unique_refs([ref for u in removed for ref in (*u.source_refs, {
-                "checkpoint_ref": checkpoint_ref, "unit_id": u.unit_id, "raw_sha256": u.raw_sha256})])
+            source_refs, lineage = [], []
+            for u in removed:  # a raw row adds its own sources, an earlier capsule only its exact review bindings
+                source_refs += [r for r in u.source_refs if not u.generation or r.get("kind") == BODY_KIND]
+                source_refs.append({"checkpoint_ref": checkpoint_ref, "unit_id": u.unit_id, "raw_sha256": u.raw_sha256})
+                lineage += [u.raw_sha256, u.source_sha256]
             source = [m for u in removed for m in observed[u.start:u.end + 1]]
             combined = _unit_from_slice(source, 0, len(source) - 1, trace_refs_by_tool_call_id=trace_refs,
                                         measurement_density=request.measurement_density)
             combined = replace(combined, unit_id=f"view:{fingerprint}", generation=max((u.generation for u in removed), default=0),
-                               lineage_hashes=_unique_strings([h for u in removed for h in u.lineage_hashes]),
-                               source_refs=source_refs)
+                               lineage_hashes=_unique_strings(lineage), source_refs=_unique_refs(source_refs))
             replaced, label, written_at = [u for u in removed if u.unit_id in named], None, _written_at(written_at)
             if replaced:
                 # The new note itself keeps the restorable addresses of the notes it replaces, since a later fold may
@@ -927,7 +931,6 @@ def _authored_view(
                                                        for entry, u in zip(address["notes"], replaced)]}
             note, note_ref = _capsule_message(combined, request.working_note, [_part(combined.unit_id, combined.source_text)],
                                              checkpoint_ref, request, label=label, written_at=written_at)
-            note["role"] = "assistant"
             replacements = {u.start: (u.end, [], []) for u in removed}
             at = removed[0].start if removed else len(observed)
             replacements[at] = (removed[0].end if removed else at - 1,
@@ -952,7 +955,8 @@ def _authored_view(
     return candidate, _receipt("no_op" if no_op else "applied", before_sha=before_sha, after_sha=after_sha,
                                selection=selection, checkpoint_ref=checkpoint_ref, capsule_refs=capsule_refs,
                                reclaimed_tokens=reclaimed, goal_reached=reclaimed >= request.reclaim_goal_tokens,
-                               replaced_notes=replaced_notes, **facts)
+                               replaced_notes=replaced_notes, replay_fields=None if messages_unchanged else replay_fields,
+                               **facts)
 
 
 def compact_tool_history_llm(
@@ -988,7 +992,7 @@ def compact_tool_history_llm(
     if request.working_note is None:
         return messages, _receipt("authored_note_required", before_sha=before_sha)
     root = pathlib.Path(drive_root) if drive_root is not None else pathlib.Path("../data").resolve(strict=False)
-    return _authored_view(messages, request, observed_messages=observed_messages,
+    return _authored_view(messages, request, before_sha, observed_messages=observed_messages,
                           observed_tool_schemas=observed_tool_schemas,
                           tool_schemas=tool_schemas, fit_candidate=fit_candidate, drive_root=root,
                           task_id=str(task_id or "context_compaction"), trace_refs=trace_refs_by_tool_call_id or {},

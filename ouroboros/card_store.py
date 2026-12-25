@@ -15,7 +15,7 @@ import json
 import pathlib
 import re
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from ouroboros.utils import read_json_dict, update_json_locked, utc_now_iso, write_bytes_atomic
 
@@ -181,13 +181,34 @@ def record_submission(root: Any, card_id: str, *, request_id: str, action_id: st
     return {"record": record, **outcome}
 
 
+def pin_mailbox_delivery(root: Any, card_id: str, request_id: str, *, recipient: str, drive: Any) -> bool:
+    """Keep the first possible mailbox recipient before sending. Only a proven outcome can remove it."""
+    pinned = False
+
+    def mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal pinned
+        row = find_submission(current, request_id)
+        if row is None or row.get("delivered") != "owed" or "mailbox_target" in row:
+            return None
+        row["mailbox_target"] = {"recipient": recipient, "drive": str(drive)}
+        pinned = True
+        return current
+
+    _update(_card_path(root, card_id), mutate)
+    return pinned
+
+
 def mark_delivery(root: Any, card_id: str, request_id: str, delivered: str, reason: str = "") -> Dict[str, Any]:
     """Settle one press's delivery: ``delivered`` (mailbox), ``forwarded`` (owner message) or ``owed``.
-    ``reason`` ``awaiting_recipient_read``: it waits in a paused, held or queued author's mailbox."""
+    ``owed`` clears a mailbox target only after a proven non-delivery. ``reason`` ``awaiting_recipient_read``:
+    it waits in a paused, held or queued author's mailbox."""
     def mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         row = find_submission(current, request_id)
-        if row is None or (row.get("delivered"), row.get("delivery_reason", "")) == (delivered, reason):
+        if row is None or row.get("delivered") != "owed":
+            return None  # the recipient may have read and settled the press already
+        if "mailbox_target" not in row and (row.get("delivered"), row.get("delivery_reason", "")) == (delivered, reason):
             return None
+        row.pop("mailbox_target", None)
         row["delivered"] = delivered
         if reason:
             row["delivery_reason"] = reason
@@ -198,13 +219,19 @@ def mark_delivery(root: Any, card_id: str, request_id: str, delivered: str, reas
     return _update(_card_path(root, card_id), mutate)
 
 
-def acknowledge_press(root: Any, card_id: str, request_id: str) -> None:
+def acknowledge_press(root: Any, card_id: str, request_id: str, *, recipient: str = "") -> None:
     """Its author read the press (the words entered its transcript): ``read_at`` stays, so a
     reason settled after this read never brings the wait back."""
     def mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         row = find_submission(current, request_id)
         if row is None or row.get("read_at"):
             return None
+        if target := row.get("mailbox_target"):
+            if recipient and target["recipient"] != recipient:
+                return None
+            row.pop("mailbox_target")
+            row.update(delivered="delivered")
+            row.pop("delivery_reason", None)
         row["read_at"] = utc_now_iso()
         return current
 
@@ -222,7 +249,8 @@ def owner_press_text(label: str, values: Optional[Dict[str, Any]]) -> str:
 
 
 def press_snapshot(submission: Dict[str, Any]) -> Dict[str, Any]:
-    """The fields of the accepted submission that a reader needs after the card is replaced or pruned."""
+    """The fields of the accepted submission that a reader needs after the card is replaced or pruned, with when the
+    store accepted it (``at``): the press's own time, apart from when any delivery brought it (``safety_records._older``)."""
     values = submission.get("values")
     entered = submission.get("entered")
     revision = submission.get("revision")
@@ -238,7 +266,8 @@ def press_snapshot(submission: Dict[str, Any]) -> Dict[str, Any]:
             **({"form": form} if form is not None else {}),
             **({"revision": revision} if type(revision) is int and revision > 0 else {}),
             # Which fields were independently entered ([] included); a missing list stays absent.
-            **({"entered": [str(name) for name in entered]} if isinstance(entered, list) else {})}
+            **({"entered": [str(name) for name in entered]} if isinstance(entered, list) else {}),
+            **({"at": submission["at"]} if isinstance(submission.get("at"), str) and submission["at"] else {})}
 
 
 def _press_data(snapshot: Dict[str, Any]) -> str:
@@ -248,8 +277,7 @@ def _press_data(snapshot: Dict[str, Any]) -> str:
 
 
 def resolve_press_snapshot(embedded: Any, stored: Any) -> Optional[Dict[str, Any]]:
-    """Read one accepted press: use its embedded snapshot, filling a missing kind or caption only from its exact store
-    row (the same data, ``_press_data``, and no other recorded revision or kind)."""
+    """Fill a missing kind, caption or acceptance time from the exact store row (same data, revision and kind)."""
     exact = press_snapshot(stored) if stored else None
     if embedded is None:
         return exact
@@ -257,7 +285,7 @@ def resolve_press_snapshot(embedded: Any, stored: Any) -> Optional[Dict[str, Any
             exact.get(k) is not None and embedded.get(k) is not None and exact[k] != embedded[k]
             for k in ("revision", "form")):
         return embedded
-    return {**embedded, **{k: exact[k] for k in ("form", "title", "form_title")
+    return {**embedded, **{k: exact[k] for k in ("form", "title", "form_title", "at")
                            if k in exact and (k not in embedded or k == "title" and not embedded[k])}}
 
 
@@ -286,9 +314,36 @@ def card_press_name(root: Any, ref: Any) -> Optional[str]:
     return str(row.get("title", record.get("title")) or "") if row else ""
 
 
+def living_submission(row: Any, root: Any):
+    """The card, author, frozen submission and exact request id. Legacy incomplete mail reads only that request."""
+    if not isinstance(row, Mapping):
+        return None
+    ref = late_press_ref(row.get("card_press")) or {}
+    delivery = row.get("card_delivery") or {}
+    if not ref and row.get("kind") != "card_input":
+        return None
+    card_id = ref.get("card_id") or delivery.get("card_id")
+    request = ref.get("request_id") or delivery.get("request_id")
+    if not card_id:  # a live pre-snapshot mailbox id is card_input:<card_id>:<request_id>
+        _, _, rest = str(row.get("msg_id") or "").partition("card_input:")
+        card_id, _, request = rest.partition(":")
+    snap, asker = ref.get("submission"), ref.get("task_id")
+    # A complete snapshot costs no read. Older carriers may lack the kind or the acceptance time.
+    if (snap is None or not {"form", "at"} <= snap.keys()) and request and (drive := delivery.get("canonical_root") or root) and valid_card_id(card_id):
+        stored = find_submission(load_card(drive, card_id) or {}, request)
+        if stored and asker and stored.get("task_id") not in (None, "", asker):
+            stored = None
+        if snap is None and stored:
+            asker = stored.get("task_id") or asker
+        snap = resolve_press_snapshot(snap, stored)
+    return card_id, asker, snap, request
+
+
 def press_wait(row: Dict[str, Any]) -> str:
-    """``awaiting_recipient_read`` while a delivered press waits for its author to read it, else ``""``."""
-    return "" if row.get("read_at") else str(row.get("delivery_reason") or "")
+    """Delivery uncertainty or a paused reader's outstanding wait."""
+    if row.get("read_at"):
+        return ""
+    return "mailbox_write_unconfirmed" if row.get("mailbox_target") else str(row.get("delivery_reason") or "")
 
 
 def submissions_summary(record: Dict[str, Any]) -> List[Dict[str, Any]]:

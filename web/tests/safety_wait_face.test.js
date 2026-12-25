@@ -21,6 +21,18 @@ function card() {
     return { record: { items: [], activityEl, finished: false }, inserted };
 }
 
+// escapeHtmlText uses a detached element's textContent → innerHTML round trip.
+function installTextEscaping(t) {
+    const prior = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    globalThis.document = { createElement: () => ({ textContent: '', get innerHTML() {
+        return this.textContent.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    } }) };
+    t.after(() => {
+        if (prior) Object.defineProperty(globalThis, 'document', prior);
+        else delete globalThis.document;
+    });
+}
+
 const frame = (episode_id, phase, elapsed_sec = 0, kind = 'safety_check_wait') => ({
     type: 'task_checkpoint', task_id: 't1', checkpoint_kind: kind, episode_id, phase, elapsed_sec,
     ts: '2026-11-09T22:00:00Z',
@@ -34,7 +46,8 @@ function deliver(record, event) {
 
 const face = (record) => (record.waitFaceEl && !record.waitFaceEl.hidden ? record.waitFaceEl.innerHTML : '');
 
-test('the face line shows while a check is open, concurrent checks are one line, and it leaves when all ended', () => {
+test('the face line shows while a check is open, concurrent checks are one line, and it leaves when all ended', (t) => {
+    installTextEscaping(t);
     const { record, inserted } = card();
     deliver(record, frame('a', 'entered'));
     assert.equal(inserted.length, 1, 'one line, inserted once after the current action');
@@ -66,7 +79,8 @@ test('a finished card never shows the line; other host waits never reach the fac
     assert.equal(syncWaitFace({ items: [] }), false, 'a record without a card is a pure fold');
 });
 
-test('history replay of an open check paints the same line as live', () => {
+test('history replay of an open check paints the same line as live', (t) => {
+    installTextEscaping(t);
     const { record } = card();
     const event = frame('a', 'entered');
     const row = { ...event, history_id: 'progress:1', history_position: { source: 'progress', offset: 1 } };

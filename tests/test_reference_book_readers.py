@@ -153,6 +153,28 @@ def test_a_touched_chapter_is_withheld_when_the_prefix_carries_its_book(tmp_path
     assert "docs/architecture/only.md" not in excluded_after
 
 
+_PROTOCOL = "# Review & Commit Protocol\n\nThe gate.\n\n### Release sync\n\nCarriers follow VERSION.\n"
+
+
+@pytest.mark.parametrize("candidate,withheld", [
+    (_PROTOCOL, True),
+    (_PROTOCOL.replace("\n", "\r\n"), True),
+    (_PROTOCOL[: _PROTOCOL.index("### Release sync")], False),
+], ids=["equal", "crlf-checkout", "cut-short"])
+def test_a_chapter_the_prefix_carries_under_its_own_path_is_withheld_only_when_equal(tmp_path, candidate, withheld):
+    """A body packet's governance prefix inlines the installed review protocol under the chapter's own path: a whole
+    document there, so only equal text duplicates it, a CRLF checkout of it included. A candidate that cut the chapter
+    short sits inside that copy without being it; withheld, the reviewer would lose the candidate's snapshot and be
+    told the cut chapter is byte-identical to the copy it reads (#4922)."""
+    from ouroboros.tools.governance_context import REVIEW_PROTOCOL_CHAPTER as chapter
+    from ouroboros.tools.review_file_pack import triad_pack_exclusions
+
+    (tmp_path / chapter).parent.mkdir(parents=True)
+    (tmp_path / chapter).write_bytes(candidate.encode("utf-8"))
+    excluded, note = triad_pack_exclusions(tmp_path, [chapter], prefix_texts={chapter: _PROTOCOL})
+    assert (chapter in excluded, chapter in note) == (withheld, withheld)
+
+
 # --- the documentation gate ------------------------------------------------
 
 def test_the_new_module_gate_asks_the_map_row_and_never_a_chapter_edit(monkeypatch, tmp_path):

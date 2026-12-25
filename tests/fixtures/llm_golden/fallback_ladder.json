@@ -84,6 +84,7 @@
             },
             "response_finish_reason": "stop",
             "provider": "openai",
+            "connection": "default",
             "resolved_model": "openai/gpt-5.5",
             "cost_estimated": true,
             "cost_final": false,
@@ -307,6 +308,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "x-ai/grok-4.5",
             "cost_final": true,
             "request_wire": {
@@ -550,6 +552,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "x-ai/grok-4.5",
             "cost_final": true,
             "request_wire": {
@@ -801,6 +804,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "z-ai/glm-5.2",
             "cost_final": true,
             "request_wire": {
@@ -1158,6 +1162,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "anthropic/claude-sonnet-4.6",
             "cost_final": true,
             "request_wire": {
@@ -1429,6 +1434,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "z-ai/glm-5.2",
             "cost_final": true,
             "request_wire": {
@@ -1681,6 +1687,7 @@
               }
             },
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "z-ai/glm-5.2",
             "cost_final": false,
             "reasoning_pin": {
@@ -1926,6 +1933,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "openai/gpt-5.6",
             "cost_final": true,
             "request_wire": {
@@ -2179,6 +2187,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "x-ai/grok-4.5",
             "cost_final": true,
             "request_wire": {
@@ -2424,6 +2433,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "x-ai/grok-4.5",
             "cost_final": true,
             "request_wire": {
@@ -2682,6 +2692,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "z-ai/glm-5.2",
             "cost_final": true,
             "request_wire": {
@@ -2914,6 +2925,7 @@
             },
             "response_finish_reason": "stop",
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "x-ai/grok-4.5",
             "cost_estimated": true,
             "cost_final": false,
@@ -3149,6 +3161,7 @@
             },
             "response_finish_reason": "tool_calls",
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "x-ai/grok-4.5",
             "cost_final": true,
             "request_wire": {
@@ -3374,6 +3387,7 @@
             "response_finish_reason": "stop",
             "cached_tokens": 40,
             "provider": "openrouter",
+            "connection": "default",
             "resolved_model": "anthropic/claude-sonnet-4.6",
             "cost_final": true,
             "request_wire": {

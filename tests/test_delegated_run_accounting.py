@@ -278,7 +278,7 @@ def _settled_run(tmp_path, monkeypatch, summary, observed=None):
             next(e for e in events if e.get("type") == "delegate_run_settled"))
 
 
-def _waited_run(tmp_path, monkeypatch, summary, requested_model="m", observed=None):
+def _waited_run(tmp_path, monkeypatch, summary, requested_model="m", observed=None, *, refused_room=False):
     """Drive one terminal `delegate_wait` for `summary`; return the agent payload.
 
     Same transport walk as `_settled_run`, with the custody row's REQUESTED
@@ -303,9 +303,20 @@ def _waited_run(tmp_path, monkeypatch, summary, requested_model="m", observed=No
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
     ctx.task_id = "t-a"
     ctx.task_metadata = {"root_task_id": "t-a"}
+    if refused_room:
+        ctx.is_direct_chat = True
+        ctx.task_metadata["_project_room_note"] = "The project folder was refused"
     payload = json.loads(delegate._read_run(ctx, "run-1"))
     delegate._CUSTODY.clear()
     return payload
+
+
+def test_refused_room_still_collects_a_legacy_terminal_run(tmp_path, monkeypatch):
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path / "canonical")
+    payload = _waited_run(tmp_path / "run", monkeypatch, {
+        "state": "succeeded", "spendUsd": 0.0, "effectiveAccess": "workspace_write",
+    }, refused_room=True)
+    assert payload["status"] == "terminal" and payload["state"] == "succeeded", payload
 
 
 def test_the_terminal_payload_carries_the_applied_model_and_the_mismatch_delta(tmp_path, monkeypatch):

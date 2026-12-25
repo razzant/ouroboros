@@ -13,13 +13,14 @@
  * facts it already reads; the last confirmed controls stay, disabled, while the newest state read failed or the socket
  * is down, and every press re-checks those facts as they are then.
  */
-import { tr } from './i18n.js';
-import { allowanceHold, clockText, costsMove, heldWake, heldWakeState, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
+import { catalogChrome, catalogLabel, patchChromeText, translateNow } from './i18n.js';
+import { allowanceHold, clockText, costsMove, heldWake, heldWakeState, mountedAdvice, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { doorSignNode } from './page_icons.js';
-import { openTaskReference, taskReferenceHtml } from './task_reference.js';
+import { openTaskReference, sayTaskReferenceAgain, taskReferenceHtml } from './task_reference.js';
 import { ACTION_STOP_NOW, createTaskCloseButton, createTaskResumeButton, deadlineExpiredWord, openTaskControlMenu,
-    requestStopAll, resumeEligible, taskControlBusy, taskControlTriggerLabel } from './task_control_menu.js';
+    requestStopAll, resumeEligible, taskCloseLabel, taskControlBusy, taskControlTriggerLabel, taskResumeLabel } from './task_control_menu.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { deadlineExpiredIn, workCloseOffer, workControls, workOfEpisode } from './work_status.js';
 
 // The Costs row each limit's door opens; the limit a wake started with is not one row, so its door opens the tab.
@@ -27,6 +28,9 @@ const COSTS_ROWS = Object.freeze({ allowance: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD
     allowance_and_cap: 'OUROBOROS_CONSCIOUSNESS_DAILY_USD', total_budget: 'TOTAL_BUDGET' });
 const SEP = ' · ';
 let sequence = 0;
+
+const catalogWord = (code, english) => catalogChrome(say => say(code, english));
+const paintCatalogWord = (node, { source, catalog }) => patchChromeText(node, source, catalog);
 
 /**
  * The block's view: null unless its own wake is held while consciousness is on. `snapshot` is a normalized
@@ -43,17 +47,18 @@ export function heldWakeView(snapshot, data = null) {
     const close = work ? workCloseOffer(work, taskId) : '';
     const expired = Boolean(close) || deadlineExpiredIn(data, taskId);
     const cause = snapshot.holdCause;
-    const budget = !expired && cause === 'total_budget' ? totalBudgetNow(data?.accounting) : { room: null, words: '' };
-    const room = !expired && allowanceHold(snapshot) ? wakeResumeRoomWords(snapshot) : '';
+    const budget = !expired && cause === 'total_budget' ? totalBudgetNow(data?.accounting, mountedAdvice) : null;
+    const room = !expired && allowanceHold(snapshot) ? wakeResumeRoomWords(snapshot, { render: mountedAdvice }) : '';
     const costs = !expired && costsMove(snapshot);
     return {
-        taskId, ...(expired ? { mark: { shape: work?.mark || 'pause', hue: 'ink' }, word: deadlineExpiredWord() } : heldWakeState(snapshot)),
+        taskId, ...(expired ? { mark: { shape: work?.mark || 'pause', hue: 'ink' }, word: catalogChrome(deadlineExpiredWord) }
+            : heldWakeState(snapshot, catalogWord)),
         time: clockText(snapshot.liveWakeStartedAt), expired,
         // Past its deadline the host's sentence (sleep's "then goes on by itself") would promise what Close ends.
-        text: !expired && snapshot.detail ? tr(snapshot.detail, snapshot.detail) : '',
-        note: !expired && snapshot.detailNote ? tr(snapshot.detailNote, snapshot.detailNote) : '',
-        advice: room || budget.words,
-        costs, costsRow: COSTS_ROWS[cause] || '', costsLeads: costs && cause === 'total_budget' && budget.room !== true,
+        text: !expired && snapshot.detail ? snapshot.detail : '',
+        note: !expired && snapshot.detailNote ? snapshot.detailNote : '',
+        sayAdvice: room || budget?.words || null,
+        costs, costsRow: COSTS_ROWS[cause] || '', costsLeads: costs && cause === 'total_budget' && budget?.room !== true,
         resume: controls?.resume || '', stop: controls?.stop || [], close, unboundStart: work?.unbound_start === true,
     };
 }
@@ -97,6 +102,8 @@ export function createHeldWake(doc, { current = () => null, connected = () => tr
     stop.type = 'button';
     stop.dataset.taskControlDirect = '1';  // its one action, after the shared confirmation (openTaskControlMenu)
     const door = element('span', 'cx-held-door');
+    // Neither a filled estimate nor a translated title with a clock is an English source for the overlay.
+    for (const node of [name, advice]) node.setAttribute('data-i18n-fmt', '');
     root.append(head, text, note, advice, actions);
     root.setAttribute('aria-labelledby', name.id);
 
@@ -143,21 +150,41 @@ export function createHeldWake(doc, { current = () => null, connected = () => tr
         // Only a changed order moves a node: a control that keeps its place keeps the reader's focus.
         if (wanted.length !== actions.children.length || wanted.some((node, index) => actions.children[index] !== node)) {
             actions.replaceChildren(...wanted);
+            // An English switch restores only the document: a literal control coming back into it says its words anew.
+            for (const node of [costs, stop]) if (wanted.includes(node)) translateNow(node, { returning: true });
         }
+    }
+
+    function sayWords(view) {
+        // Look up only the title, in its mounted scope, never the title with a filled clock.
+        const title = catalogLabel(name, 'task.title.own_time', 'Own time');
+        const named = [title, view.time].filter(Boolean).join(SEP);
+        writeTextInPlace(name, named);
+        paintCatalogWord(word, view.word);
+        for (const [node, source] of [[text, view.text], [note, view.note]]) {
+            paintCatalogWord(node, source ? catalogWord(source, source) : { source: '' });
+            node.hidden = !node.textContent;
+        }
+        const words = view.sayAdvice?.(advice) ?? '';
+        writeTextInPlace(advice, words);
+        advice.hidden = !words;
+    }
+
+    // Keep the words a press repaints in sync even if the last read retired. Do not reconcile or enable controls here.
+    function sayAgain(view = shown) {
+        if (!shown || view?.taskId !== shown.taskId) return;
+        shown = view;
+        sayWords(view);
+        if (resume) paintCatalogWord(resume, catalogChrome(taskResumeLabel));
+        if (close) paintCatalogWord(close, catalogChrome(taskCloseLabel));
+        sayTaskReferenceAgain(door.querySelector('button'));
     }
 
     function paint(view) {
         shown = view;
         root.hidden = !view;
         if (!view) return;
-        const named = [tr('task.title.own_time', 'Own time'), view.time].filter(Boolean).join(SEP);
-        if (name.textContent !== named) name.textContent = named;
-        if (word.textContent !== view.word) word.textContent = view.word;
         paintStatusMark(mark, view.mark);
-        for (const [node, words] of [[text, view.text], [note, view.note], [advice, view.advice]]) {
-            if (node.textContent !== words) node.textContent = words;
-            node.hidden = !words;
-        }
         const usable = live();
         if (resume && resume.target !== view.resume) { resume.remove(); resume = null; }
         if (view.resume && !resume) {
@@ -192,10 +219,11 @@ export function createHeldWake(doc, { current = () => null, connected = () => tr
         costs.classList.toggle('btn-primary', view.costsLeads);
         costs.classList.toggle('btn-default', !view.costsLeads);
         if (door.dataset.taskId !== view.taskId) {
-            door.innerHTML = taskReferenceHtml(view.taskId);
+            door.innerHTML = taskReferenceHtml(view.taskId, undefined, { sourceOnly: true });
             door.dataset.taskId = view.taskId;
         }
         placeActions(view);
+        sayAgain(view);  // resolve the door's scope after placement; a closed Shade may have missed a language change
     }
 
     /** The enabled controls in their order: where a keyboard open of the Shade lands first. */
@@ -203,5 +231,5 @@ export function createHeldWake(doc, { current = () => null, connected = () => tr
         .map((node) => (node === door ? node.querySelector('button') : node))
         .filter((node) => node && !node.hidden && !node.disabled));
 
-    return { element: root, paint, focusable, destroy() { shown = null; root.remove(); } };
+    return { element: root, paint, sayAgain, focusable, destroy() { shown = null; root.remove(); } };
 }

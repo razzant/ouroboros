@@ -1,7 +1,10 @@
 """Activity consumes the real gateway census for direct, queued, warm and helper actors."""
 
 import json
+import re
 import subprocess
+import time
+from types import SimpleNamespace
 
 from ouroboros import owner_wait
 from ouroboros.gateway.tasks import _queue_snapshot
@@ -13,12 +16,15 @@ from tests._work_projection_shared import state_fields
 from tests.test_direct_model_wait_activity import NODE_BIN, WEB_ROOT
 from tests.test_owner_pause import _live_tree
 
+# Any time a queue row says: a bare duration after a separator, or a named clock.
+_CLOCK = re.compile(r"· \d+(?:s| min| h| d)\b|elapsed|execution")
+
 
 def test_activity_renders_the_real_gateway_members_without_inventing_unknowns(tmp_path, monkeypatch):
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     _live_tree(tmp_path, workers)
     warm = {"id": "warm-author", "type": "task", "chat_id": 7, "root_task_id": "warm-author"}
-    workers.RUNNING[warm["id"]] = {"task": warm, "attempt": 1}
+    workers.RUNNING[warm["id"]] = {"task": {**warm, "_execution_consumed_sec": 600}, "attempt": 1}
     write_task_result(tmp_path, warm["id"], "running", chat_id=7)
     assert request_owner_pause(warm["id"], request_id="warm")["ok"]
     wait = owner_wait.set_owner_wait(tmp_path, warm["id"], {"state": "waiting", "reason": "owner_pause"})
@@ -28,7 +34,10 @@ def test_activity_renders_the_real_gateway_members_without_inventing_unknowns(tm
     write_task_result(tmp_path, sleeper["id"], "running", chat_id=7)
     sleeping = owner_wait.set_owner_wait(tmp_path, sleeper["id"], {
         "state": "waiting", "reason": "sleep", "sleep": {"mode": "warm"}, "task_attempt": 1})
-    workers.RUNNING[sleeper["id"]] = {"task": sleeper, "attempt": 1, "owner_wait": sleeping}
+    now = time.time()
+    monkeypatch.setattr("ouroboros.queue_observation.time", SimpleNamespace(time=lambda: now))
+    workers.RUNNING[sleeper["id"]] = {"task": {**sleeper, "_execution_consumed_sec": 1800}, "attempt": 1,
+                                      "owner_wait": sleeping, "started_at": now - 600, "sleep_parked_at": now - 480}
     registry = get_direct_activity_registry()
     registry.register("direct-turn", 42, phase="thinking")
     try:
@@ -47,6 +56,7 @@ def test_activity_renders_the_real_gateway_members_without_inventing_unknowns(tm
     # Activity, workRowView, memberState and controls remain production JS.
     script = """
 import { initActivity } from './modules/activity.js';
+import { queueClockWords } from './modules/activity_clock.js';
 import { setup } from './tests/dashboard_dom_fixture.js';
 let raw = '';
 for await (const chunk of process.stdin) raw += chunk;
@@ -60,18 +70,27 @@ const activity = initActivity({mount, ws});
 try {
     await activity.refresh();
     const rows = mount.querySelector('[data-activity-section="queue"]').querySelectorAll('.activity-row');
-    process.stdout.write(JSON.stringify(Object.fromEntries(rows.map(row => {
+    process.stdout.write(JSON.stringify({said: queueClockWords(600, 1920), rows: Object.fromEntries(rows.map(row => {
         const button = row.querySelector('button');
         return [button.dataset.id, {text: row.textContent, resume: button.dataset.resume === '1'}];
-    }))));
+    }))}));
 } finally {activity.destroy(); cleanup.reverse().forEach(f => f());}
 """
     rendered = subprocess.run([NODE_BIN, "--input-type=module", "-e", script],
                               input=json.dumps({"state": body, "queue": queue_body}),
                               text=True, encoding="utf-8", capture_output=True, cwd=WEB_ROOT, timeout=30)
     assert rendered.returncode == 0, rendered.stderr
-    rows = json.loads(rendered.stdout)
+    out = json.loads(rendered.stdout)
+    rows = out["rows"]
     assert set(rows) == set(members)
+    # 10 minutes elapsed, 2 counted here plus 30 carried. Only the formatter test pins the full sentence.
+    assert "10\xa0min" in out["said"] and "32\xa0min" in out["said"]
+    assert f"· {out['said']}" in rows["warm-sleeper"]["text"], (out["said"], rows["warm-sleeper"])
+    # A row without a recorded start says no time, though its carried execution is 10 minutes; a queued one none.
+    for task in ("warm-author", "child-new"):
+        assert not _CLOCK.search(rows[task]["text"]), rows[task]
+    # A live-only turn keeps its bare duration.
+    assert re.search(r"· \d+s", rows["direct-turn"]["text"]) and "elapsed" not in rows["direct-turn"]["text"], rows["direct-turn"]
     for task, word in {"direct-turn": "Thinking", "root-1": "Working", "child-run": "Working",
                        "child-new": "Queued", "warm-author": "Paused",
                        "warm-sleeper": "Waiting · Sleeping until it is woken"}.items():
@@ -114,8 +133,6 @@ try {
 def _reads_around_a_retry(tmp_path, monkeypatch, *, census_first):
     """The census and the queue read with one retry of ``retried`` between them (the same id, its next attempt, started
     now), and the attempt numbers each read names."""
-    import time
-
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     started = time.time() - 1490
     for wid, task_id in enumerate(("retried", "steady")):
@@ -141,36 +158,29 @@ def test_a_census_behind_a_retry_lends_the_running_attempt_none_of_its_words(tmp
     """The census still names attempt 1 of a row the published queue already runs as attempt 2 (an attempt number only
     grows): its words describe the earlier attempt, so the row says Activity unconfirmed beside the running attempt's
     own time. A row whose two reads name one attempt keeps both, and every row keeps its control."""
-    import re
-
     body, queue_body, (census, queued) = _reads_around_a_retry(tmp_path, monkeypatch, census_first=True)
     assert (census["retried"], census["steady"], queued["retried"], queued["steady"]) == (1, 1, 2, 1)
     rows = _rendered_queue_rows(body, queue_body)
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
-    # The generic type word says nothing (owner 27.11.2026, #4368 item 5): the state is followed by the time alone.
     assert "Working" not in retried and re.search(r"Activity unconfirmed · \d+s", retried), retried
-    assert "Working" in steady and re.search(r"Working · \d+ min", steady), steady
+    # The two clocks agree at display precision: one bare duration.
+    assert "Working" in steady and re.search(r"Working · \d+ min", steady) and "elapsed" not in steady, steady
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
 
 def test_a_queue_behind_a_retry_lends_the_census_words_no_time(tmp_path, monkeypatch):
     """The census already names attempt 2 while the published queue still times attempt 1: the census speaks for the
     current attempt and the queue's time is the earlier one's, so the row keeps the words without that time."""
-    import re
-
     body, queue_body, (census, queued) = _reads_around_a_retry(tmp_path, monkeypatch, census_first=False)
     assert (census["retried"], census["steady"], queued["retried"], queued["steady"]) == (2, 1, 1, 1)
     rows = _rendered_queue_rows(body, queue_body)
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
-    assert "Working" in retried and not re.search(r"· \d", retried), retried
+    assert "Working" in retried and not _CLOCK.search(retried), retried
     assert "Working" in steady and re.search(r"Working · \d+ min", steady), steady
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
 
 def test_activity_joins_a_helpers_phase_and_time_only_for_the_same_attempt(tmp_path, monkeypatch):
-    import re
-    import time
-
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     root, kid = 'clock-root', 'clock-helper'
     write_task_result(tmp_path, root, 'running', chat_id=7)
@@ -204,12 +214,12 @@ def test_activity_joins_a_helpers_phase_and_time_only_for_the_same_attempt(tmp_p
 
     old_phase = row(old, new_queue)
     assert 'Sleeping' not in old_phase and re.search(r'Activity unconfirmed · \d+s', old_phase), old_phase
-    old_clock = row(new, old_queue)
-    assert 'Sleeping' in old_clock and not re.search(r'· \d', old_clock), old_clock
+    old_clock = row(new, old_queue)  # the earlier attempt's 25 minutes
+    assert 'Sleeping' in old_clock and not _CLOCK.search(old_clock), old_clock
     matched = row(new, new_queue)
     assert 'Sleeping' in matched and re.search(r'· \d+s', matched), matched
     unknown_clock = row(unstamped, old_queue)
-    assert 'Sleeping' in unknown_clock and not re.search(r'· \d', unknown_clock), unknown_clock
+    assert 'Sleeping' in unknown_clock and not _CLOCK.search(unknown_clock), unknown_clock
 
 
 def test_activity_background_lists_the_gateways_kept_services_and_stops_one_by_its_launch(tmp_path):
@@ -269,6 +279,10 @@ try {
         ['captured', 'none_declared', 'incomplete', 'unavailable'].map(state => [state, stopped(state)])),
         confirm: keptStopConfirmBody('x'), captureConfirm: keptStopConfirmBody('x', true),
         owed: keptServiceRowHtml({name: 'x', launch_id: 'launch-1', state: 'capture_owed'}),
+        unconfirmed: ['stopped', 'not_found'].map(outcome => keptStopToast({outcome, name: 'x', ok: false,
+            outputs: {state: 'captured', receipt: 'unconfirmed'}})),
+        noOutputs: keptStopToast({outcome: 'stopped', name: 'x', ok: true,
+            outputs: {state: 'none_declared', receipt: 'unconfirmed'}}),
         retried: [true, false].map(ok => keptStopToast({outcome: 'not_found', name: 'x',
             ok, outputs: {state: ok ? 'captured' : 'incomplete', detail: 'missing output: a.txt'}}))}));
 } finally {activity.destroy(); cleanup.reverse().forEach(f => f());}
@@ -292,9 +306,12 @@ try {
                 assert view["stopped"][state][1] == "warning" and "missing output: a.txt" in view["stopped"][state][0]
             # The confirmation promises the attempt, never its success; a later stop that captured says so.
             assert "tries to capture the outputs it declared" in view["confirm"] and "will be kept" not in view["confirm"]
-            assert "Kept by a task · ended, declared outputs not captured yet" in view["owed"], view["owed"]
+            assert "Kept by a task · ended, output capture unconfirmed" in view["owed"], view["owed"]
             assert '>Save outputs</button>' in view["owed"] and 'data-capture-only="1"' in view["owed"]
             assert "rechecks it, stops any remaining processes" in view["captureConfirm"]
+            for message, tone in view["unconfirmed"]:
+                assert tone == "warning" and "outputs are saved" in message and "Choose Save outputs" in message
+            assert view["noOutputs"] == ["Stopped x. Its log is kept.", "success"]
             assert view["retried"][0] == ["x was no longer running; its declared outputs are now kept.", "success"]
             assert view["retried"][1][1] == "warning" and "missing output: a.txt" in view["retried"][1][0]
 

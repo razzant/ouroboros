@@ -189,6 +189,28 @@ def test_a_forked_starts_early_failure_names_its_attempt_and_the_dead_worker_pic
     assert adopted["terminal_time"]["source"] == "executor_terminal"
 
 
+def test_a_view_job_that_died_mid_read_is_an_unrecorded_death_and_any_other_exception_is_the_tasks_end(tmp_path):
+    """``ViewJobFailed`` loses the attempt as a dead worker does: no terminal is written, so the queue's one retry of
+    an unrecorded death stands (the same read dying inside the worker took the worker with it). Every other exception
+    of the body stays the task's own terminal."""
+    import supervisor.worker_process as worker_process
+    from ouroboros.memory_view_job import ViewJobFailed
+
+    (tmp_path / "logs").mkdir()
+    runner = SimpleNamespace(env=SimpleNamespace(drive_root=tmp_path, drive_path=lambda name: tmp_path / name))
+    worker_process._record_task_exception(runner, {"id": "lost", "type": "task"}, ViewJobFailed("its job ended"), tmp_path)
+    assert load_task_result(tmp_path, "lost") is None
+    worker_process._record_task_exception(runner, {"id": "last", "type": "task", "_attempt": 2},
+                                          ViewJobFailed("its job ended (MemoryError: no room)"), tmp_path)
+    assert "MemoryError: no room" in json.dumps(load_task_result(tmp_path, "last"))  # no retry is owed: named, its end
+    stopped = ViewJobFailed("its job was stopped")
+    stopped.stopped = True  # Emergency Stop ended it: never the task's own end, on any attempt
+    worker_process._record_task_exception(runner, {"id": "panic", "type": "task", "_attempt": 2}, stopped, tmp_path)
+    assert load_task_result(tmp_path, "panic") is None
+    worker_process._record_task_exception(runner, {"id": "ended", "type": "task"}, RuntimeError("boom"), tmp_path)
+    assert load_task_result(tmp_path, "ended")["reason_code"] == "task_exception"
+
+
 def test_an_exception_end_of_a_work_order_that_names_no_attempt_states_none(tmp_path):
     from ouroboros.agent import _task_exception_terminal
 

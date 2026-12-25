@@ -61,8 +61,10 @@ def _git(repo, *args):
 def test_scratch_adopts_preexisting_untracked_file(tmp_path, monkeypatch):
     """v6.56.0: an existing UNTRACKED file in the git worktree is ADOPTED as scratch (not blocked);
     its current sha is recorded so a re-declaration is idempotent and it stays excluded from the patch."""
-    from ouroboros.artifacts import read_task_scratch_fingerprints
     from hashlib import sha256
+
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.workspace_patch_capture import _declared_scratch
 
     registry, _repo, data, desktop = _reg(tmp_path, monkeypatch)
     ws = _git_ws(desktop)
@@ -74,9 +76,9 @@ def test_scratch_adopts_preexisting_untracked_file(tmp_path, monkeypatch):
     )
     assert not result.startswith("⚠️ SCRATCH_BLOCKED"), result
     assert "exit_code=0" in result
-    # adoption recorded the current sha at declaration
-    fps = read_task_scratch_fingerprints(data, "task1")
-    assert fps.get(str(existing.resolve())) == sha256(b"throwaway v1\n").hexdigest()
+    # adoption recorded the current sha at declaration, as the patch capture reads it
+    by_rel, _by_abs = _declared_scratch(task_artifact_dir_path(data, "task1"), ws.resolve())
+    assert by_rel.get("adopted.py") == sha256(b"throwaway v1\n").hexdigest()
     # re-declaring the same path in a second command is also fine (idempotent)
     result2 = registry.execute(
         "run_command",

@@ -1,0 +1,28 @@
+{
+  "about": "On a small phone the owner reads with a finger into the middle of one long reply whose plain words end with an inline link below the read band: once the finger has let the feed rest, turning the phone (667 px wide, still the stacked layout) and back wraps that paragraph anew and keeps the words read where they were, not the link; the keyboard, a reply arriving and a return from another room keep them too, and ↓ then follows the present.",
+  "viewport": [375, 667],
+  "phone": true,
+  "rooms": {
+    "a": {"name": "A long linked reply", "rows": [
+      {"count": 24, "words": [16, 60]},
+      {"count": 1, "words": [420, 420], "link": "its source"},
+      {"count": 8, "words": [16, 60]}
+    ]},
+    "b": {"name": "Somewhere else", "rows": [{"count": 20, "words": [16, 60]}]}
+  },
+  "events": [
+    {"open": "a"},
+    {"swipe": -700},
+    {"swipe": -700},
+    {"swipe": -700, "reads_words": true},
+    {"pause": 400},
+    {"viewport": [667, 375]},
+    {"viewport": [375, 667]},
+    {"keyboard": 300},
+    {"arrive": "a", "words": 30},
+    {"keyboard": null},
+    {"open": "b"},
+    {"open": "a"},
+    {"latest": true}
+  ]
+}

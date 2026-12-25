@@ -133,7 +133,7 @@ test('messages lead, thinking sits behind one labelled disclosure, problems, cou
     assert.ok(!html.includes('chat-delegated-events'), 'the ordered technical detail waits for the row\'s Details');
     const expanded = delegatedActivityBodyHtml(view, { expanded: true });
     assert.match(expanded, /<ol class="chat-delegated-events"><li><span class="chat-delegated-seq">#1<\/span> Read — chat.js<\/li>/);
-    const link = expanded.match(/<a class="chat-delegated-source" href="([^"]+)" download="([^"]+)">Full source · seq 1–8 · 8 events · 10 bytes \(JSONL\)<\/a>/);
+    const link = expanded.match(/<a class="chat-delegated-source" href="([^"]+)" download="([^"]+)">seq 1–8 \(8 events\) · Download original \(10 bytes\)<\/a>/);
     assert.ok(link, expanded);
     assert.equal(link[1], `/api/tasks/child/artifacts/run-1-1-8-${SHA}.jsonl?source=${encodeURIComponent(refFor(1, 8).path)}`,
         'the existing task-file route, published-source selector');
@@ -141,6 +141,27 @@ test('messages lead, thinking sits behind one labelled disclosure, problems, cou
         ref: { ...refFor(1, 8), path: 'source_handles/../x.jsonl' } } });
     assert.ok(!delegatedActivityBodyHtml(delegatedLineView({ activity: forged }), { expanded: true }).includes('<a '),
         'a ref outside the delegated source handles yields no link');
+});
+
+test('the visible event slice and the downloadable original report different facts', () => {
+    const wider = refFor(1, 9, 2048);
+    const slice = activity(3, 7, [{ kind: 'message', actor: 'claude/a01', text: 'Resumed.', seq: 7, last_seq: 7 }], {
+        source: { kind: 'run_events', read_through: 7, events: 2, ref: wider },
+        gaps: [{ after_seq: 4, through_seq: 6, reason: 'not_served' }],
+    });
+    const name = `${'cd'.repeat(32)}-8-8-sse-${SHA}.jsonl`;
+    const opaque = activity(7, 8, [], {
+        source: { kind: 'run_events', read_through: 8, events: 1,
+            ref: { ...refFor(8, 8, 17), path: `source_handles/delegated_activity/${name}` } },
+        gaps: [{ after_seq: 7, through_seq: 8, reason: 'unreadable' }],
+    });
+    const expanded = (record) => delegatedActivityBodyHtml(delegatedLineView({ activity: record }), { expanded: true });
+    const html = expanded(slice);
+    assert.match(html, /seq 4–7 \(2 events\) · Download original \(2048 bytes\)<\/a>/);
+    assert.ok(html.includes(`href="/api/tasks/child/artifacts/run-1-1-9-${SHA}.jsonl?source=${encodeURIComponent(wider.path)}"`));
+    const opaqueHtml = expanded(opaque);
+    assert.ok(opaqueHtml.includes(`download="${name}">seq 8–8 (1 event) · Download original (17 bytes)</a>`));
+    assert.doesNotMatch(opaqueHtml, /JSONL/);
 });
 
 test('a bounded preview links its complete original; unread ranges are stated by seq, final ones as final', () => {
@@ -348,7 +369,7 @@ test('identity budgets disclose repeated previews and inexact technical overlap 
     const html = delegatedActivityBodyHtml(view, { expanded: true });
     assert.match(html, /May repeat text shown above/);
     assert.match(html, /may include events counted above/);
-    assert.match(html, /Full source · seq 1–1003/);
+    assert.match(html, /seq 1–1003 \(1003 events\) · Download original/);
 });
 
 test('each (run, seq) is shown once across overlapping boundaries; equal words at distinct seqs stay distinct', () => {
@@ -362,7 +383,7 @@ test('each (run, seq) is shown once across overlapping boundaries; equal words a
     const third = delegatedLineView(live.items[2]);
     assert.equal(third.parts[0].continued, true);
     assert.equal(third.technical.partial, true);
-    assert.match(delegatedActivityBodyHtml(third), /4 technical events since seq 7 \(1 of this observation's shown above; kinds cover all 5\)/);
+    assert.match(delegatedActivityBodyHtml(third), /4 technical events since seq 7 \(1 of this observation's shown elsewhere; kinds cover all 5\)/);
     assert.match(delegatedActivityBodyHtml(third), /Continues an utterance whose beginning is shown above\./);
 
     // A re-delivery of an already shown range shows nothing twice.
@@ -424,7 +445,7 @@ test('a silent stretch reads as one row; words, other rows or another run end it
     assert.match(delegatedActivityBodyHtml(head), /6 technical events since seq 2 · Read ×3 · Bash ×3/);
     const detail = delegatedActivityBodyHtml(head, { expanded: true });
     assert.equal(detail.match(/class="chat-delegated-source"/g).length, 3, 'each folded observation keeps its own source download');
-    assert.match(detail, /Full sources: <a class="chat-delegated-source" href="[^"]+" download="[^"]+" title="2 events · 10 bytes \(JSONL\)">seq 2–3<\/a> · /);
+    assert.match(detail, /Full sources: <a class="chat-delegated-source" href="[^"]+" download="[^"]+">seq 2–3 \(2 events\) · Download original \(10 bytes\)<\/a> · /);
     assert.equal(live.items.length, 6, 'every source record stays an item');
     // Another row between two silent observations ends the stretch.
     const split = { items: [live.items[1], { headline: 'child note' }, live.items[2]] };
@@ -433,6 +454,70 @@ test('a silent stretch reads as one row; words, other rows or another run end it
     assert.deepEqual(visible(other), [[[], 2], [[], 2]], 'another run is its own row');
     const long = { items: Array.from({ length: 45 }, (_, i) => ({ activity: activity(i, i + 1, [], { technical: tech([[i + 1, i + 1]]) }) })) };
     assert.deepEqual(visible(long), [[[], 40], [[], 5]], 'a very long silent stretch opens a new row after 40 observations');
+});
+
+test('older technical-only backfill cannot extend a newer stretch or take its recent detail', () => {
+    const records = [[9, 12], [3, 4], [7, 8], [13, 13], [14, 14]].map(([lo, hi]) =>
+        activity(lo - 1, hi, [], { technical: tech([[lo, hi]]) }));
+    for (const order of [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0]]) {
+        const record = { items: [] };
+        for (const index of order) mergeHistoricalTimelineItem(record, summarizeChatLiveEvent(frame(records[index])), history(index), stamp(index));
+        assert.deepEqual(visible(record), [[[], 4], [[], 2], [[], 2], [[], 2]]);
+        const first = delegatedActivityBodyHtml(delegatedLineView(record.items[0]), { expanded: true });
+        assert.match(first, /4 technical events since seq 9/);
+        assert.match(first, /#12<\/span> Read/);
+        assert.doesNotMatch(first, /#[3478]<\/span>/);
+        const forward = delegatedLineView(record.items[3]);
+        assert.deepEqual(forward.stretch.recent.map(({ seq }) => seq), [13, 14]);
+    }
+});
+
+test('a carried unreadable line is one report, not whole coverage or a reason to drop a late fill', () => {
+    const opaque = (lo, hi) => activity(lo - 1, hi, [], { technical: tech([[lo, hi]], 'unreadable event line'),
+        gaps: [{ after_seq: lo - 1, through_seq: hi, reason: 'unreadable' }] });
+    const journal = (records) => {
+        const card = { items: records.map((activity) => ({ activity })) };
+        reconcileDelegatedItems(card);
+        return card.items.map(delegatedLineView).filter((view) => !view.hidden);
+    };
+    const recovery = opaque(2, 2);
+    const live = { ...recovery, source: { ...recovery.source, ended: true } };
+    for (const rows of [[recovery, live], [live, recovery]]) {
+        const views = journal(rows);
+        assert.equal(views.length, 1);
+        const html = delegatedActivityBodyHtml(views[0], { expanded: true });
+        assert.match(html, /1 technical event since seq 2 · unreadable event line ×1/);
+        assert.match(html, /Not read whole: seq 2–2 \(unreadable\)/);
+        assert.equal(views[0].technical.recent.length, 1);
+    }
+    const filled = journal([recovery, live, activity(1, 2, [], { technical: tech([[2, 2]]) })]);
+    assert.equal(filled.length, 1);
+    assert.deepEqual(filled[0].gaps, []);
+    assert.deepEqual(filled[0].technical.labels, [['Read', 1]], 'a genuine later read replaces a technical placeholder');
+    const partial = journal([opaque(2, 3), opaque(3, 4)]);
+    assert.deepEqual(partial.map((view) => view.gaps.map(({ after_seq, through_seq }) => [after_seq, through_seq])), [[[1, 3]], [[3, 4]]]);
+    assert.deepEqual(partial.map((view) => view.technical.count), [2, 1]);
+});
+
+test('message words from the same unreadable seq appear once until whole words fill the gap', () => {
+    const fragment = (seq, text) => ({ kind: 'message', actor: 'claude/a01', text, seq, last_seq: seq,
+        speech: { key: 'utterance', op: 'fragment' } });
+    // The producer retains the text of a message with speech: {}, but cannot attribute it to an utterance.
+    const malformed = { kind: 'message', actor: 'claude/a01', text: 'Part of a thought.', seq: 2, last_seq: 2 };
+    const gap = { after_seq: 1, through_seq: 2, reason: 'unreadable' };
+    const observed = activity(0, 3, [fragment(1, 'Can'), malformed, fragment(3, ' finish.')], { gaps: [gap] });
+    const repeat = activity(1, 2, [malformed], { gaps: [gap] });
+    const card = { items: [observed, repeat].map((record) => ({ activity: record })) };
+    const words = () => card.items.flatMap((item) => delegatedLineView(item).parts.map(({ text }) => text));
+    reconcileDelegatedItems(card);
+    assert.deepEqual(words(), ['Can', malformed.text, ' finish.'], 'no duplicate preview or join across the unreadable seq');
+    assert.deepEqual(delegatedLineView(card.items[0]).gaps, [gap]);
+    assert.equal(delegatedLineView(card.items[1]).fullyShown, false, 'a reported gap is not a whole read');
+    assert.equal(delegatedLineView(card.items[1]).hidden, true);
+    card.items.push({ activity: activity(1, 2, [fragment(2, ' now')]) });
+    reconcileDelegatedItems(card);
+    assert.deepEqual(words(), ['Can now finish.'], 'only the genuine fill resolves the gap and joins the keyed pieces');
+    assert.ok(card.items.every((item) => !delegatedLineView(item).gaps.length));
 });
 
 test('a failed exact read is a provisional window that folds once the exact events arrive; legacy rows stay', () => {

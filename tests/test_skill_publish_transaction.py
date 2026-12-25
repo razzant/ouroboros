@@ -93,7 +93,7 @@ def _scan_result(*findings: SecretFinding, reason_code: str = "") -> SecretScanR
     return SecretScanResult(
         status="findings" if rows else "clean",
         engine="betterleaks",
-        version="1.8.1",
+        version="1.10.1",
         ruleset_sha256=RULESET_SHA,
         scan_contract_sha256="c" * 64,
         findings=rows,
@@ -728,7 +728,7 @@ def test_later_scanner_error_does_not_erase_known_scanner_identity():
     attempt.observe_scan(_scan_result(reason_code="scanner_timeout"), include_findings=False)
     assert attempt.scanner == {
         "engine": "betterleaks",
-        "version": "1.8.1",
+        "version": "1.10.1",
         "ruleset_sha256": RULESET_SHA,
     }
 

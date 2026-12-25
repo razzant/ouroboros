@@ -33,20 +33,17 @@ from ouroboros.project_facts import (
 from ouroboros.memory_texts import edit_properties
 from ouroboros.project_naming import CONTINUE_TITLE_PREFIX
 from ouroboros.task_carrier import inline_execution
+from ouroboros.tools.project_journal_reader import journal_page, journal_tail_digest
 from ouroboros.tools.registry import ToolContext, ToolEntry
-from ouroboros.tools.tool_result import completed_local_read
-from ouroboros.utils import (
-    append_jsonl,
-    jsonl_generation_signature,
-    utc_now_iso,
-)
+from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
+from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
 
 _JOURNAL_KINDS = ("start", "checkpoint", "blocked", "done", "note")
 # journal_read's closed sources: the milestone journal, or the project's reflection-log
-# rows (historical automatic reflections and host rows, otherwise unreachable: generic
-# file tools refuse the project store).
+# rows (historical automatic reflections and host rows). Generic file tools refuse the
+# store's path; one reaching either log by another spelling takes this reader's scope.
 _READ_SOURCES = {"journal": project_journal_path, "reflections": project_reflections_path}
 _JOURNAL_LEAVES = frozenset(reader("x").name.casefold() for reader in _READ_SOURCES.values())
 _MAX_TEXT_CHARS = 4000
@@ -204,6 +201,29 @@ def journal_resource_read_refusal(ctx: ToolContext, target: pathlib.Path, *, dat
     return ""
 
 
+def _append_row(pid: str, row: Dict[str, Any]) -> bool:
+    """Append one journal row and touch its project; ``False``, touching nothing, when the write was not confirmed:
+    the row may then be missing, cut short or whole but for its line end, and the next row closes that line first.
+    Each row waits for the log's append lock and is refused without it, so none lands inside one still being written."""
+    try:
+        if not append_jsonl(project_journal_path(pid), row, ensure_record_boundary=True, require_lock=True):
+            return False
+    except OSError:  # its folder or lock path could not be prepared, so nothing was appended
+        log.warning("journal append not prepared for project %s", pid, exc_info=True)
+        return False
+    try:
+        from ouroboros.config import DATA_DIR
+        from ouroboros.projects_registry import touch_project
+
+        # Registry lives on the CANONICAL data dir (like project_journal_path),
+        # not a forked child drive — touching ctx.drive_root would scatter
+        # stray projects.json files onto subagent worktrees.
+        touch_project(pathlib.Path(DATA_DIR), pid)
+    except Exception:
+        log.debug("journal touch_project failed", exc_info=True)
+    return True
+
+
 def _journal_write(ctx: ToolContext, kind: str, text: str, project_id: str = "") -> str:
     pid, scope_error = _resolve_project_id(ctx, project_id, write=True)
     if scope_error:
@@ -224,31 +244,22 @@ def _journal_write(ctx: ToolContext, kind: str, text: str, project_id: str = "")
         return (f"⚠️ TOOL_ARG_ERROR (journal_write): entry exceeds {_MAX_TEXT_CHARS} chars "
                 f"({len(body)}) — a journal entry is a milestone note; keep it short and "
                 "move long detail to workpad_write or knowledge_write.")
-    path = project_journal_path(pid)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    row = {
+    recorded = _append_row(pid, {
         "ts": utc_now_iso(),
         "kind": kind_norm,
         "text": body,
         "task_id": str(getattr(ctx, "task_id", "") or ""),
-    }
-    append_jsonl(path, row)
-    try:
-        from ouroboros.config import DATA_DIR
-        from ouroboros.projects_registry import touch_project
-
-        # Registry lives on the CANONICAL data dir (like project_journal_path),
-        # not a forked child drive — touching ctx.drive_root would scatter
-        # stray projects.json files onto subagent worktrees.
-        touch_project(pathlib.Path(DATA_DIR), pid)
-    except Exception:
-        log.debug("journal touch_project failed", exc_info=True)
+    })
+    if not recorded:
+        return (f"⚠️ TOOL_ERROR (journal_write): the append to journal[{pid}] was not confirmed, so the entry may be "
+                f"missing, cut short or already there. Look with journal_read(project_id='{pid}') before writing it "
+                "again; earlier entries are unchanged.")
     return f"OK: journal[{pid}] += {kind_norm} entry ({len(body)} chars)."
 
 
 def append_journal_milestone(
     project_id: str, kind: str, text: str, task_id: str = "", extra: dict | None = None,
-) -> None:
+) -> bool:
     """Append an AUTOMATIC project journal milestone (e.g. task-completion 'letters
     home'), enforcing the SAME durable per-row contract as the journal_write tool.
 
@@ -257,10 +268,11 @@ def append_journal_milestone(
     exceeds ``_MAX_TEXT_CHARS`` it is bounded with a VISIBLE pointer instead of
     being silently sliced or dropped (the full text always survives in the task's
     task_results). Centralizing here keeps every
-    project-journal append on one bounded path (no raw append_jsonl elsewhere)."""
+    project-journal append on one bounded path (no raw append_jsonl elsewhere).
+    Returns whether a row was confirmed as recorded."""
     pid = sanitize_project_id(project_id)
     if not pid:
-        return
+        return False
     raw_kind = str(kind or "").strip().lower()
     kind_norm = raw_kind or "note"
     if kind_norm not in _JOURNAL_KINDS:
@@ -274,13 +286,11 @@ def append_journal_milestone(
         kind_norm = "note"
     body = str(text or "").strip()
     if not body:
-        return
+        return False
     if len(body) > _MAX_TEXT_CHARS:
         keep = _MAX_TEXT_CHARS - 80
         body = body[:keep] + f"… [+{len(body) - keep} chars; full text in this task's task_results]"
-    path = project_journal_path(pid)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    append_jsonl(path, {
+    recorded = _append_row(pid, {
         "ts": utc_now_iso(),
         "kind": kind_norm,
         "text": body,
@@ -290,13 +300,10 @@ def append_journal_milestone(
         **{k: v for k, v in dict(extra or {}).items()
            if k not in {"ts", "kind", "text", "task_id"}},
     })
-    try:
-        from ouroboros.config import DATA_DIR
-        from ouroboros.projects_registry import touch_project
-
-        touch_project(pathlib.Path(DATA_DIR), pid)
-    except Exception:
-        log.debug("append_journal_milestone touch_project failed", exc_info=True)
+    if not recorded:
+        log.warning("append_journal_milestone: %s row not confirmed (project=%s, task=%s)",
+                    kind_norm, pid, str(task_id or ""))
+    return recorded
 
 
 def _record_work_location(project_id: str, task: dict) -> None:
@@ -423,11 +430,7 @@ _TREE_MIRROR_KINDS = {
 
 
 def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: str = "") -> None:
-    """F2 (v6.39): mirror the EPHEMERAL task-tree ledger's durable-worthy swarm coordination
-    (attention beacons blocker/question/interface_contract + interface contracts) into the
-    DURABLE project journal, so a swarm's decisions/blockers survive the tree's GC. Call once
-    on the swarm ROOT's terminal (not per sibling) to avoid re-mirroring the same rows.
-    Fail-soft and bounded (each row goes through the same per-row journal contract)."""
+    """At root completion, preserve attention beacons and contracts before ledger retirement."""
     pid = sanitize_project_id(project_id)
     rid = str(root_id or "").strip()
     if not pid or not rid:
@@ -436,7 +439,9 @@ def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: 
         from ouroboros.task_tree_ledger import tree_ledger_rows
         rows = tree_ledger_rows(rid)
     except Exception:
-        log.debug("mirror_tree_coordination_to_journal read failed", exc_info=True)
+        log.debug("Swarm mirror could not read ledger", exc_info=True)
+        append_journal_milestone(pid, "note", f"[swarm mirror gap] ({rid}): the coordination ledger "
+                                 "could not be read at root completion; entries were not mirrored.", task_id=task_id)
         return
     for r in rows:
         kind = str(r.get("kind") or "").strip().lower()
@@ -448,59 +453,6 @@ def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: 
             continue
         who = str(r.get("role") or "") or str(r.get("task_id") or "")[:8]
         append_journal_milestone(pid, journal_kind, f"[swarm {kind}] ({who}): {text}", task_id=task_id)
-
-
-def _journal_snapshot(source: Dict[str, Any], project_id: str, stream: str = "journal") -> str:
-    payload = {
-        "schema_version": 1,
-        "project_id": project_id,
-        "source": source,
-        # A reflections cursor is bound to its stream; a journal cursor keeps its old bytes.
-        **({"stream": stream} if stream != "journal" else {}),
-    }
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _journal_snapshot_rows(
-    path: pathlib.Path,
-    project_id: str,
-    stream: str = "journal",
-) -> tuple[List[Dict[str, Any]], str, bool, int]:
-    """Capture one stateless journal generation, retrying one concurrent append."""
-    rows: List[Dict[str, Any]] = []
-    snapshot = ""
-    unreadable = 0
-    for _attempt in range(2):
-        before = jsonl_generation_signature(path)
-        rows = []
-        unreadable = 0
-        try:
-            with path.open("rb") as handle:
-                for raw in handle:
-                    try:
-                        line = raw.decode("utf-8").strip()
-                    except UnicodeDecodeError:
-                        unreadable += 1
-                        continue
-                    if not line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except (json.JSONDecodeError, ValueError):
-                        unreadable += 1
-                        continue
-                    if not isinstance(entry, dict):
-                        unreadable += 1
-                        continue
-                    rows.append(entry)
-        except OSError:
-            unreadable += 1
-        after = jsonl_generation_signature(path)
-        snapshot = _journal_snapshot(after, project_id, stream)
-        if before and before == after:
-            return rows, snapshot, True, unreadable
-    return rows, snapshot, False, unreadable
 
 
 @completed_local_read
@@ -522,15 +474,6 @@ def _journal_read(
     if not pid:
         return ("⚠️ TOOL_ARG_ERROR (journal_read): no project scope — this task is not "
                 "project-scoped and no explicit project_id was given.")
-    path = _READ_SOURCES[source](pid)
-    if not path.is_file():
-        if str(snapshot or "").strip():
-            return (
-                "JOURNAL_READ_SNAPSHOT_CHANGED: the journal source is no longer "
-                "available; no mixed page was returned; restart with offset=0 and no snapshot."
-            )
-        return f"(journal for project {pid} is empty)" if source == "journal" else (
-            f"(no reflection-log rows for project {pid})")
     try:
         take = max(1, min(int(limit or 30), 200))
     except (TypeError, ValueError):
@@ -539,53 +482,10 @@ def _journal_read(
         skip = max(0, int(offset or 0))
     except (TypeError, ValueError):
         skip = 0
-    rows, current_snapshot, stable, unreadable = _journal_snapshot_rows(path, pid, source)
-    requested_snapshot = str(snapshot or "").strip().lower()
-    if not stable:
-        return (
-            "JOURNAL_READ_SNAPSHOT_CHANGED_DURING_READ: the journal changed while "
-            "the page was captured; no mixed page was returned; retry with offset=0 "
-            "and no snapshot."
-        )
-    if requested_snapshot and requested_snapshot != current_snapshot:
-        return (
-            "JOURNAL_READ_SNAPSHOT_CHANGED: the journal changed after the prior page; "
-            "no mixed page was returned; restart with offset=0 and no snapshot."
-        )
-    valid_total = len(rows)
-    total = valid_total + unreadable
-    end = max(0, valid_total - skip)
-    start = max(0, end - take)
-    page = rows[start:end]
-    remaining = start
-    lines = [
-        f"Page: total={total} valid_total={valid_total} unreadable={unreadable} "
-        f"returned={len(page)} offset={skip} remaining={remaining} "
-        f"remaining_scope=valid_rows coverage={'partial' if unreadable else 'complete'} "
-        f"snapshot={current_snapshot}"
-    ]
-    if unreadable:
-        lines.append(
-            f"JOURNAL_READ_GAP: coverage is partial; {unreadable} non-empty physical "
-            "row(s) were malformed or non-object JSON. Valid rows remain pageable."
-        )
-    selector = "" if source == "journal" else f"source='{source}', "
-    if remaining:
-        lines.append(
-            "Next older page: "
-            f"journal_read(project_id='{pid}', {selector}limit={take}, "
-            f"offset={skip + len(page)}, snapshot='{current_snapshot}')"
-        )
-    if source == "reflections":
-        # Whole recorded rows, dated by their own ts: history, not current understanding.
-        lines.extend(json.dumps(row, ensure_ascii=False, sort_keys=True) for row in page)
-        return f"## Project reflection log ({pid})\n\n" + "\n".join(lines)
-    for row in page:
-        lines.append(
-            f"[{str(row.get('ts') or '')[:19]}] {str(row.get('kind') or 'note').upper()}: "
-            f"{str(row.get('text') or '')}"
-        )
-    return f"## Project journal ({pid})\n\n" + "\n".join(lines)
+    page = journal_page(_READ_SOURCES[source](pid), pid, source, take=take, skip=skip,
+                        snapshot=str(snapshot or "").strip().lower())
+    return page if not page.startswith("JOURNAL_READ_SNAPSHOT_CHANGED") else _publish_tool_result(ctx, ToolResult(
+        status="error", code="TOOL_REPORTED_FAILURE", text=page))  # a refused cursor, its text as focus reads it
 
 
 def _workpad_page(ctx: ToolContext, project_id: Any = "") -> Tuple[str, Optional[bytes], str]:
@@ -658,8 +558,8 @@ def _read_focus_source(ctx: ToolContext, source: Dict[str, Any]) -> Tuple[Option
     Returns ``(text, "")`` when the reader answered, else ``("", reason)``.  The
     call runs under the caller's own authority (the same scope checks the
     reader applies to the model), so a focus cannot retain what its author
-    could not read.  A typed refusal or a snapshot mismatch is NOT evidence:
-    the focus is refused instead of pointing at nothing.
+    could not read.  A typed refusal, a snapshot mismatch or a failed history
+    read is NOT evidence: the focus is refused instead of pointing at nothing.
     """
     reader = str(source.get("reader") or "")
     args = {key: item for key, item in source.items() if key != "reader"}
@@ -921,58 +821,15 @@ def _update_focus(ctx: ToolContext, text: str, source_ref: Any, work_name: Any =
                     "but the live projection notification could not be queued")
         if named:  # the first record's card and this one's, where either is open; a reload reads the records
             for target, shown in ((work_id, named), (task_id, str(stored.get("suggested_name") or ""))):
-                try:
-                    event_queue.put_nowait({"type": "task_named", "task_id": target, "suggested_name": shown})
+                try:  # the work's name is now its authored title, so its card never shows a closing line for it
+                    event_queue.put_nowait({"type": "task_named", "task_id": target, "suggested_name": shown,
+                                            **({"title": named} if target == work_id else {})})
                 except Exception:
                     log.debug("work name event failed for %s", target, exc_info=True)
     receipt = f"OK: focus[{task_id}] updated (authored_at={focus['authored_at']})."
     if named:
         return f"{receipt} Work name set: {named!r}."
     return f"{receipt} work_name ignored: {naming_refused}." if naming_refused else receipt
-
-
-def journal_tail_digest(project_id: str, *, limit: int = 40) -> str:
-    """Recent project-journal milestones for context injection (no ctx needed).
-
-    Cognitive artifact (BIBLE P1): each milestone is shown in FULL — never
-    per-row prefix-sliced. Older entries beyond the tail are represented by a
-    VISIBLE index pointer to journal_read (horizon preserved via pointer,
-    granularity varies), never silently dropped."""
-    pid = sanitize_project_id(project_id)
-    if not pid:
-        return ""
-    path = project_journal_path(pid)
-    if not path.is_file():
-        return ""
-    rows, snapshot, stable, unreadable = _journal_snapshot_rows(path, pid)
-    if not rows and not unreadable:
-        return ""
-    page_size = max(1, int(limit))
-    take = rows[-page_size:]
-    omitted = len(rows) - len(take)
-    lines = [
-        f"- [{str(r.get('ts') or '')[:16]}] {str(r.get('kind') or 'note')}: {str(r.get('text') or '')}"
-        for r in take
-    ]
-    if unreadable:
-        lines.insert(0, (
-            f"- ⚠ coverage partial: {unreadable} unreadable journal row(s); "
-            f"inspect valid rows with journal_read(project_id='{pid}')"
-        ))
-    if omitted:
-        if stable:
-            lines.insert(0, (
-                f"- …[{omitted} earlier milestones; source="
-                f"journal_read(project_id='{pid}'); next="
-                f"journal_read(project_id='{pid}', limit={page_size}, "
-                f"offset={len(take)}, snapshot='{snapshot}') ]"
-            ))
-        else:
-            lines.insert(0, (
-                f"- …[{omitted} observed earlier milestones; journal changed during "
-                f"capture; restart with journal_read(project_id='{pid}', limit={page_size})]"
-            ))
-    return "\n".join(lines)
 
 
 def get_tools() -> List[ToolEntry]:

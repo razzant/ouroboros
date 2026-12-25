@@ -14,6 +14,7 @@ import logging
 from typing import Any, Dict, Optional
 from ouroboros.headless_status import ARTIFACT_STATUS_FAILED
 from ouroboros.dialogue_provenance import PRESENCE_BINDING_AUTHORITY_KEY
+from ouroboros.host_notice import phrase
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE
 from ouroboros.task_results import (
     STATUS_FAILED,
@@ -21,6 +22,7 @@ from ouroboros.task_results import (
     write_task_result,
 )
 from ouroboros.utils import utc_now_iso
+from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
 from supervisor.events_subagent_admission import (
     _send_subagent_rejection,
 )
@@ -40,15 +42,25 @@ from supervisor.events_subagent_admission import _named_notes_admission_refusal
 from supervisor.events_subagent_admission import _record_delegation_constraint
 from supervisor.events_subagent_admission import _resolve_subagent_constraint
 from supervisor.events_subagent_admission import _subagent_cap_blocks
-from supervisor.events_subagent_admission import _subagent_scheduled_meta
+from supervisor.events_subagent_admission import _scheduled_notice, _subagent_scheduled_meta
 from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
 from supervisor.message_bus import coerce_chat_identity, notification_chat_route
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
-from supervisor.task_dispatch import build_scheduled_task_payload as _build_scheduled_task_payload
+from supervisor.task_dispatch import admitted_child_progress_ancestors, build_scheduled_task_payload as _build_scheduled_task_payload
 import uuid
 from types import SimpleNamespace
 
 log = logging.getLogger(__name__)
+
+# A control can arrive at the put or during a contended store wait. Both paths
+# need the same owner sentence when the refusal itself could not be saved.
+_UNRECORDED_ADMISSION = {
+    "root_cancelled": "Subagent not scheduled: cancellation of its task tree has begun.",
+    "root_owner_paused": "Subagent not scheduled: this task tree is paused.",
+    "root_budget_fence": "Subagent not scheduled: the root budget is paused.",
+    "preparation_marker_unwritable": "Subagent not scheduled: its admission boundary could not be recorded.",
+    "preparation_interrupted_by_generation_exit": "Subagent not scheduled: workspace preparation stopped before admission.",
+}
 
 
 def _events():
@@ -80,7 +92,7 @@ def _subagent_room_mode(ctx: Any, task: dict) -> tuple[str, Optional[tuple[str, 
                     f"Task not scheduled: Project state could not be checked: {exc}")
 
 
-def _cleanup_rejected_worktree(tid: str, result_fields: Dict[str, Any]) -> None:
+def _cleanup_rejected_worktree(tid: str, result_fields: Dict[str, Any], *, data_dir: Any = None) -> None:
     """Tear down a write surface provisioned for an acting subagent that is then
     rejected by a later gate, so rejected schedules never leak a worktree or an
     empty genesis project."""
@@ -97,7 +109,7 @@ def _cleanup_rejected_worktree(tid: str, result_fields: Dict[str, Any]) -> None:
         if surface == "self_worktree":
             subagent_worktrees.remove_worktree(task_id=str(tid))
         elif surface == "genesis":
-            genesis_project.remove_genesis_project(write_root, task_id=str(tid))
+            genesis_project.remove_genesis_project(write_root, task_id=str(tid), data_dir=data_dir)
     except Exception:
         log.debug("Failed to clean up rejected acting write surface for %s", tid, exc_info=True)
 
@@ -114,7 +126,7 @@ def _reject_schedule_task(
     result_fields: Dict[str, Any],
     detail: str,
     status: str = STATUS_FAILED,
-    fallback_message: str = "",
+    fallback: tuple[str, dict] = ("", {}),
     reason_code: Optional[str] = None,
     extra_fields: Optional[Dict[str, Any]] = None,
     persist_result: bool = True,
@@ -125,7 +137,7 @@ def _reject_schedule_task(
     A prepared child (``preparation``: its ``workspace_preparation`` claim) never
     crossed queue admission when refused here: its refusal is always attempted
     as the token-checked never-admitted receipt, which refuses to overwrite any
-    row that is not that token's own requested child. Only after the receipt is
+    row except the token's own request or unqueued receipt. Only after the receipt is
     that token's own copy disposed (then its child drive, both off the event
     loop); otherwise nothing is overwritten and the copy is freed only once
     another owner provably holds the row. A workspace child that never ran has
@@ -133,6 +145,8 @@ def _reject_schedule_task(
     refusal records it). Returns whether the refusal was durably confirmed.
     """
     log.warning("Rejecting scheduled task %s: %s", tid, detail)
+    template, values = fallback
+    notice_details = ""
     write_fields = {**result_fields, **(extra_fields or {})}
     if preparation is not None:
         write_fields.update(admission_outcome="never_admitted", artifact_status=ARTIFACT_STATUS_FAILED,
@@ -141,7 +155,7 @@ def _reject_schedule_task(
     never_admitted = write_fields.get("admission_outcome") == "never_admitted"
     refusal_confirmed, stored = False, None
     if persist_result and not never_admitted:
-        _cleanup_rejected_worktree(tid, result_fields)
+        _cleanup_rejected_worktree(tid, result_fields, data_dir=getattr(ctx, "DRIVE_ROOT", None))
     if reason_code:
         write_fields["reason_code"] = reason_code
     if persist_result:
@@ -170,21 +184,30 @@ def _reject_schedule_task(
                 held = " Another owner now holds this request; nothing was overwritten."
                 unrecorded = " The refusal was not recorded{}; recovery keeps the request."
                 abandoned = preparation.abandon()
-                detail += held if abandoned else unrecorded.format(" (scheduled_result_authority_unknown)")
-                if fallback_message:  # the owner's sentence carries the same fact without the code
-                    fallback_message += held if abandoned else unrecorded.format("")
+                notice_details = "" if abandoned else "scheduled_result_authority_unknown"
+                if not template and not abandoned:
+                    template, values = _UNRECORDED_ADMISSION.get(reason_code, ""), {}
+                    if not template and preparation.crossed:
+                        # The admission recheck can also return a dynamic reason (e.g. a project fence).
+                        # Keep the evidence with the code, never in a generated translation key.
+                        template, values = "Subagent not scheduled.", {}
+                        notice_details = f"{detail}\n{notice_details}"
+                if template:
+                    template += held if abandoned else unrecorded.format("")
+                else:  # pre-admission diagnostics with no owner sentence remain literal
+                    detail += held if abandoned else unrecorded.format(f" ({notice_details})")
     if refusal_confirmed and never_admitted:
         if preparation is not None:
             preparation.after_refusal(functools.partial(_remove_refused_child_drive, ctx, tid))
         else:
-            _cleanup_rejected_worktree(tid, result_fields)
+            _cleanup_rejected_worktree(tid, result_fields, data_dir=getattr(ctx, "DRIVE_ROOT", None))
             _remove_refused_child_drive(ctx, tid)
     # A torn-down notification bus must not escape into the supervisor loop.
     try:
         if chat_id is not None:
+            message, said = phrase("task_schedule_refused", template, details=notice_details, **values) if template else ("", {})
             if delegation_role == "subagent":
-                # The stored result keeps ``detail`` for the parent model; the card
-                # shows the producer's owner sentence when it wrote one (#1403).
+                # Keep the owner's sentence on the card, with a lost receipt's code in Details.
                 recorded = stored if isinstance(stored, dict) else {}
                 _send_subagent_rejection(
                     ctx,
@@ -194,15 +217,16 @@ def _reject_schedule_task(
                     root_task_id=root_task_id,
                     role=role,
                     status=status,
-                    detail=fallback_message.removeprefix("⚠️ ") or detail,
+                    detail=message or detail, said=said,
                     # Selection and cognition carried by the request or its confirmed refusal receipt.
                     configured_subagent=result_fields.get("configured_subagent")
                     or recorded.get("configured_subagent"),
                     parent_cognitive_route=result_fields.get("parent_cognitive_route")
                     or recorded.get("parent_cognitive_route"),
                 )
-            elif fallback_message:
-                ctx.send_with_budget(chat_id, fallback_message, role="system", system_type="task_admission_notice")
+            elif message:
+                ctx.send_with_budget(chat_id, f"⚠️ {message}", progress_meta=said,
+                                     role="system", system_type="task_admission_notice")
     except Exception:
         log.warning("Failed to notify schedule rejection for %s", tid, exc_info=True)
     return refusal_confirmed
@@ -307,9 +331,67 @@ def _resolve_admitted_subagent_constraint(
             executor, surface=str(constraint.get("surface") or ""),
             write_root=str(constraint.get("write_root") or resolved_ws or ""),
         ):
-            _cleanup_rejected_worktree(tid, {"task_constraint": constraint})
+            _cleanup_rejected_worktree(tid, {"task_constraint": constraint}, data_dir=getattr(ctx, "DRIVE_ROOT", None))
             return readonly, workspace_root, workspace_mode, f"Subagent rejected: {refusal}"
     return constraint, resolved_ws, resolved_mode, reject_detail
+
+
+def _admitted_child_project(evt: Dict[str, Any], ctx: Any, preparation: Any,
+                            parent_id: Any) -> tuple[str, Optional[dict], Optional[tuple[str, str]], list, tuple[str, ...]]:
+    """The room a requested child is admitted to with its basis, or the typed refusal ``(reason, detail)``, and
+    the lineage rechecked at queue admission (``enqueue_task``'s ``_prepared_lineage``).
+
+    Its producer prepared drive and inputs for the room its parent is in now: the room a binding of its lineage
+    names, else the scope the parent runs in (``_child_project``). Any other room, or none where the parent has
+    one, refuses it: a move since, an older producer or a request naming another. Once the parent left RUNNING its
+    record, read strictly, names its room by a positive id (its own or its basis's) or, attested by its host
+    (``host_unscoped``), none; a record that only lacks one proves no scope. A parent's basis is the child's only
+    for the same room and only when admitted: a legacy stamp of an ancestor's recaptured room proves no admission
+    for new work, and an absence it recorded gives way to the room a binding of this lineage names now (the
+    parent's lease stays). The lineage is the parent's own: its retry ids, parent and root from its running row or
+    stored record. Its actual ancestor IDs are returned separately for event ordering. Without a record
+    only the parent id is known; an event's suggested root establishes no room."""
+    from ouroboros.project_admission import ProjectAdmissionError, host_unscoped, lineage_project
+    from ouroboros.projects_registry import project_admission_view, validate_project_admission
+    from ouroboros.task_results import load_task_result
+
+    def gated(read: Any, *args: Any, **kwargs: Any) -> Any:  # a store read; on a preparation lane, through its gate
+        call = functools.partial(read, ctx.DRIVE_ROOT, *args, **kwargs)
+        return call() if preparation is None else preparation.store_gate(call)
+
+    project_id = str(evt.get("project_id") or "").strip()
+    running = getattr(ctx, "RUNNING", {})
+    parent = (running.get(str(parent_id)) or {}).get("task") or {}
+    lineage = [parent_id] if parent_id else []
+    try:
+        facts = parent or (gated(load_task_result, str(parent_id), strict=True) if parent_id else None) or {}
+        ancestors = admitted_child_progress_ancestors(parent_id, facts, running)
+        meta = facts.get("metadata") if isinstance(facts.get("metadata"), dict) else {}
+        own = [facts.get(key) if facts.get(key) not in (None, "") else meta.get(key) for key in (
+            "original_task_id", "timeout_retry_from", "parent_task_id", "root_task_id")]  # as its worker reads them
+        if facts:
+            lineage = [parent_id, *own[:3], own[3] or parent_id]
+        bound = gated(lineage_project, lineage)
+        basis = facts.get("_project_admission") if isinstance(facts.get("_project_admission"), dict) else {}
+        # The parent's room now, as its producer read it: a binding of its lineage, else its own assigned one.
+        current = bound or str(facts.get("project_id") or basis.get("project_id") or "").strip()
+        if (current or parent or host_unscoped(facts)) and current != project_id:
+            raise ProjectAdmissionError("project_routing_fence_changed", "The Project of this work changed while the "
+                                        "subagent was prepared; scheduling it again prepares it for the current one.")
+        if not project_id:
+            return "", None, None, lineage, ancestors
+        inherited = facts.get("_project_admission")  # a running row's, else the record a finished parent left
+        if "_project_admission" in facts:
+            validate_project_admission(inherited)
+        if (isinstance(inherited, dict) and inherited.get("project_id") == project_id
+                and not inherited.get("legacy_basis") and not (inherited["project"] is None and bound == project_id)):
+            return project_id, dict(inherited), None, lineage, ancestors
+        return project_id, project_admission_view(ctx.DRIVE_ROOT, project_id, allow_unregistered=bound != project_id,
+                                                  frozen=True), None, lineage, ancestors
+    except (OSError, ValueError, RuntimeError) as exc:
+        reason = exc.reason if isinstance(exc, ProjectAdmissionError) else "project_routing_fence_lookup_failed"
+        words = str(exc) if reason == "project_routing_fence_changed" else f"Project state could not be checked: {exc}"
+        return project_id, None, (reason, f"Task not scheduled: {words}"), lineage, ()
 
 
 def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None) -> None:
@@ -343,11 +425,10 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
     actor_id = str(evt.get("actor_id") or "ouroboros")
     delegation_role = str(evt.get("delegation_role") or "subagent")
     from supervisor import workspace_preparation
-    if preparation is None:
-        if workspace_preparation.accept(evt, ctx, {
-                "tid": tid, "chat_id": chat_id, "delegation_role": delegation_role,
-                "parent_id": parent_id, "root_task_id": root_task_id, "role": role}):
-            return
+    admission_identity = dict(tid=tid, chat_id=chat_id, delegation_role=delegation_role,
+                              parent_id=parent_id, root_task_id=root_task_id, role=role)
+    if preparation is None and workspace_preparation.accept(evt, ctx, admission_identity):
+        return
     reject = functools.partial(_reject_schedule_task, preparation=preparation)
     # Idempotency/ownership is checked before parsing for every scheduling role
     # so a malformed replay cannot terminalize an already-owned task id. Fresh
@@ -408,36 +489,19 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
     ]
     workspace_root = str(evt.get("workspace_root") or "").strip()
     workspace_mode = str(evt.get("workspace_mode") or "").strip()
-    project_id = str(evt.get("project_id") or "").strip()
-    project_basis = None
-    if project_id:
-        from ouroboros.projects_registry import project_admission_view, project_binding_for_task, validate_project_admission
-
-        try:
-            parent = (getattr(ctx, "RUNNING", {}).get(str(parent_id)) or {}).get("task") or {}
-            inherited_basis = parent.get("_project_admission")
-            if "_project_admission" in parent:
-                validate_project_admission(inherited_basis)
-            binding = project_binding_for_task(ctx.DRIVE_ROOT, root_task_id, strict=True) or {}
-            project_basis = (dict(inherited_basis) if isinstance(inherited_basis, dict)
-                             and inherited_basis.get("project_id") == project_id else
-                             project_admission_view(ctx.DRIVE_ROOT, project_id,
-                                                    allow_unregistered=binding.get("project_id") != project_id,
-                                                    frozen=True))
-        except (OSError, ValueError, RuntimeError) as exc:
-            reject(
-                ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
-                parent_id=parent_id, root_task_id=root_task_id, role=role,
-                result_fields={"project_id": project_id, "child_drive_root": child_drive_root,
-                               "configured_subagent": configured_subagent,
-                               "parent_cognitive_route": parent_cognitive_route},
-                detail=f"Task not scheduled: Project state could not be checked: {exc}",
-                reason_code=getattr(exc, "reason", "project_routing_fence_lookup_failed"),
-                extra_fields={"admission_outcome": "never_admitted"})
-            return
+    project_id, project_basis, project_refusal, lineage, ancestors = _admitted_child_project(
+        evt, ctx, preparation, parent_id)
+    if project_refusal:
+        reject(
+            ctx, **admission_identity,
+            result_fields={"project_id": project_id, "child_drive_root": child_drive_root,
+                           "configured_subagent": configured_subagent,
+                           "parent_cognitive_route": parent_cognitive_route},
+            detail=project_refusal[1], reason_code=project_refusal[0],
+            extra_fields={"admission_outcome": "never_admitted"})
+        return
     executor_ref, exec_ok = _admit_event_executor_ref(evt, ctx, reject, {
-        "tid": tid, "chat_id": chat_id, "delegation_role": delegation_role, "parent_id": parent_id,
-        "root_task_id": root_task_id, "role": role, "result_fields": {
+        **admission_identity, "result_fields": {
             "child_drive_root": child_drive_root, "configured_subagent": configured_subagent,
             "parent_cognitive_route": parent_cognitive_route}})
     if not exec_ok:
@@ -485,6 +549,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
     )
     result_fields = {
         **({"created_at": created_at} if created_at else {}),
+        **({PROGRESS_ANCESTORS_FIELD: ancestors} if delegation_role == "subagent" and ancestors else {}),
         "parent_task_id": parent_id,
         "root_task_id": root_task_id,
         "session_id": session_id,
@@ -592,6 +657,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
             ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
             parent_id=parent_id, root_task_id=root_task_id, role=role,
             result_fields=result_fields, detail=acting_reject_detail,
+            reason_code=getattr(acting_reject_detail, "reason_code", None),  # only a refused folder's (WorkspaceRefusal)
         )
         return
 
@@ -614,48 +680,49 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
     required_model_lane = ""
     reconciliation_inputs = None
     if delegation_role == "subagent":
+        refusal = None
         try:
-            from ouroboros.tool_access import subagent_profile_satisfies
-            from ouroboros.tools.control_delegation import effective_delegation_budget
             from ouroboros.task_tree_ledger import open_delegation_constraints
+            from ouroboros.tool_access import subagent_profile_satisfies
+            from ouroboros.tools.control_delegation import effective_delegation_budget, profile_from_task_constraint
 
-            selected_profile = (
-                "acting_subagent"
-                if isinstance(task_constraint, dict)
-                and task_constraint.get("mode") == ACTING_SUBAGENT_MODE
-                and task_constraint.get("surface")
-                else "local_readonly_subagent"
-            )
-            _ok, missing_caps = subagent_profile_satisfies(selected_profile, required_capabilities)
-            constraints_for_tree = open_delegation_constraints(root_task_id)
-            current_inputs = dict(
-                missing_capabilities=missing_caps,
-                unresolved_constraints=constraints_for_tree,
-                write_surface=str((task_constraint or {}).get("surface") or "") if isinstance(task_constraint, dict) else "",
-                role=role,
-                requested_lane=requested_model_lane,
-                intended_lane=intended_subagent_lane(requested_model_lane, parent_model_lane),
-            )
-            decision = effective_delegation_budget(
-                task_contract.get("delegation_budget") if isinstance(task_contract, dict) else {},
-                **current_inputs,
-                active_child_count=_active_subagent_count(root_task_id, getattr(view, "PENDING", []), getattr(view, "RUNNING", {})),
-            )
-            reconciliation_inputs = current_inputs
-            if not decision.ok:
-                detail = f"Subagent rejected: {decision.reason_code}: {decision.detail}"
-                reject(
-                    ctx, tid=tid, chat_id=chat_id, delegation_role=delegation_role,
-                    parent_id=parent_id, root_task_id=root_task_id, role=role,
-                    result_fields=result_fields, detail=detail,
+            constraint = task_constraint if isinstance(task_constraint, dict) else {}
+            write_surface = str(constraint.get("surface") or "")
+            _, missing_caps = subagent_profile_satisfies(
+                profile_from_task_constraint(constraint), required_capabilities)
+            try:
+                # Missing capabilities already require rejection.
+                constraints_for_tree = [] if missing_caps else open_delegation_constraints(root_task_id)
+            except OSError:
+                unreadable = ("Subagent not scheduled: could not read the ledger to check delegation limits. "
+                              "Retry with a new request.")
+                refusal = dict(reason_code="delegation_constraint_ledger_unreadable", detail=unreadable,
+                               fallback=("Task {task_id} was not scheduled: the delegation-limit check "
+                                         "could not read the coordination ledger.", {"task_id": tid}),
+                               extra_fields={"admission_outcome": "never_admitted"})
+            else:
+                current_inputs = dict(
+                    missing_capabilities=missing_caps, unresolved_constraints=constraints_for_tree,
+                    write_surface=write_surface, role=role, requested_lane=requested_model_lane,
+                    intended_lane=intended_subagent_lane(requested_model_lane, parent_model_lane),
                 )
-                return
-            if isinstance(task_contract, dict) and decision.budget:
-                task_contract = {**task_contract, "delegation_budget": decision.budget}
-                result_fields["task_contract"] = task_contract
-            required_model_lane = str(getattr(decision, "required_lane", "") or "")
+                decision = effective_delegation_budget(
+                    task_contract.get("delegation_budget"), **current_inputs,
+                    active_child_count=_active_subagent_count(root_task_id, getattr(view, "PENDING", []), getattr(view, "RUNNING", {})),
+                )
+                reconciliation_inputs = current_inputs
+                if not decision.ok:
+                    refusal = dict(reason_code=decision.reason_code,
+                                   detail=f"Subagent rejected: {decision.reason_code}: {decision.detail}")
+                elif decision.budget:
+                    task_contract = {**task_contract, "delegation_budget": decision.budget}
+                    result_fields["task_contract"] = task_contract
+                required_model_lane = decision.required_lane
         except Exception:
             log.debug("Delegation reconciliation failed open for %s", tid, exc_info=True)
+        if refusal:
+            reject(ctx, **admission_identity, result_fields=result_fields, **refusal)
+            return
     intent["required_model_lane"] = required_model_lane
     result_fields.update(intent)
 
@@ -667,7 +734,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
             parent_id=parent_id, root_task_id=root_task_id, role=role,
             result_fields=result_fields,
             detail=detail,
-            fallback_message=f"⚠️ Task rejected: subtask depth limit ({max_depth}) exceeded.",
+            fallback=("Task rejected: subtask depth limit ({limit}) exceeded.", {"limit": max_depth}),
         )
         return
 
@@ -688,7 +755,7 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
                 "yourself, or retry after /restart."
             ),
             reason_code="workers_unavailable",
-            fallback_message=f"⚠️ Task {tid} not scheduled: worker pool unavailable.",
+            fallback=("Task {task_id} not scheduled: worker pool unavailable.", {"task_id": tid}),
         )
         return
     if not desc:
@@ -705,8 +772,9 @@ def _handle_schedule_task(evt: Dict[str, Any], ctx: Any, preparation: Any = None
         task_group_id=task_group_id, task_group=task_group, subagent_envelope=subagent_envelope,
         configured_subagent=configured_subagent, parent_cognitive_route=parent_cognitive_route,
         required_capabilities=required_capabilities, project_id=project_id, project_basis=project_basis,
-        parent_budget=parent_budget, count_roots=count_roots, direct_child_count=direct_child_count,
-        reconciliation_inputs=reconciliation_inputs, reject=reject, executor_ref=executor_ref)
+        prepared_lineage=lineage, parent_budget=parent_budget, count_roots=count_roots,
+        direct_child_count=direct_child_count, reconciliation_inputs=reconciliation_inputs, reject=reject,
+        executor_ref=executor_ref)
     step = functools.partial(_admit_scheduled_payload, ctx, preparation, request)
     if preparation is None:
         step()
@@ -793,6 +861,9 @@ def _admit_scheduled_payload(ctx: Any, preparation: Any, r: SimpleNamespace) -> 
     ) if delegation_role == "subagent" else r.desc
     if r.project_basis is not None:
         task["_project_admission"] = r.project_basis
+    task["_prepared_lineage"] = [str(i) for i in r.prepared_lineage if i]  # under Q: refuses a move, keeps its room
+    if ancestors := r.result_fields.get(PROGRESS_ANCESTORS_FIELD):
+        task[PROGRESS_ANCESTORS_FIELD] = ancestors
     direct_child_count = r.direct_child_count
     scheduled_failure_reason = scheduled_failure_detail = ""
     persist_scheduled_failure = False
@@ -929,13 +1000,9 @@ def _admit_scheduled_payload(ctx: Any, preparation: Any, r: SimpleNamespace) -> 
         progress_meta["task_event"] = "scheduled"
     from supervisor.worker_pool_lifecycle import acting_room
 
-    if acting_room(getattr(view, "WORKERS", {}) or {}, getattr(view, "RUNNING", {}) or {}) == 0:
+    saturated = acting_room(getattr(view, "WORKERS", {}) or {}, getattr(view, "RUNNING", {}) or {}) == 0
+    if saturated:
         progress_meta["worker_saturation_warning"] = True  # the owner's cap counts acting tasks, not processes
-        suffix = " (the owner's limit of acting tasks is reached; it will start when one is free)"
-    else:
-        suffix = ""
-    if delegation_role == "subagent" and queued_behind_active_cap:
-        suffix = f" (queued behind active subagent cap {max_active}; it will start when a slot frees)"
     # A subagent's scheduled notice routes to its root project thread by lineage (C4.4); else its own chat, the hidden partition included (membership, not truthiness).
     _notice_chat = notification_chat_route(
         (_bound_project_chat_id(ctx, tid, parent_id, root_task_id) or None)
@@ -947,9 +1014,10 @@ def _admit_scheduled_payload(ctx: Any, preparation: Any, r: SimpleNamespace) -> 
     # host toast there would be published as the agent's own narration. The
     # durable record still keeps the true address (row_chat_identity).
     if _notice_chat is not None and _notice_chat != HIDDEN_CHAT_ID:
+        text, said = _scheduled_notice(tid, r.desc, role, delegation_role == "subagent", saturated,
+                                       max_active if queued_behind_active_cap else None)
+        progress_meta.update({"notice": said["notice"]})
         ctx.send_with_budget(
-            _notice_chat,
-            f"🗓️ Scheduled subagent {tid}{' (' + role + ')' if role else ''}: {r.desc}{suffix}" if delegation_role == "subagent" else f"🗓️ Scheduled task {tid}: {r.desc}",
-            is_progress=True, task_id=tid, progress_meta=progress_meta,
+            _notice_chat, text, is_progress=True, task_id=tid, progress_meta=progress_meta,
             role="system", system_type="task_scheduled")
     ctx.persist_queue_snapshot(reason="schedule_subagent_event")

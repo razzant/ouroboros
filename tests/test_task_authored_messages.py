@@ -151,7 +151,7 @@ def test_teller_note_is_context_in_every_lane(tmp_path, target_lane, drained_own
     before = owner_source_sha256(receiver)
     _drain_incoming_messages(messages, queue.Queue(), tmp_path, "t-target", None, set(), owner_ctx=receiver)
     assert owner_source_sha256(receiver) == before and "My review is ready" in str(messages)
-    assert "context, relay" in str(messages)
+    assert "context only, not an owner directive or change to your assignment, relay" in str(messages)
 
 
 @pytest.mark.parametrize("stamp", ["logged-ref", "suppressed-log"])

@@ -866,10 +866,13 @@ def test_safety_supervisor_prompt_text_is_unchanged_by_the_cache_block_shape(mon
     """Transport shape only: the supervisor must be asked the byte-identical question and
     its verdict parsed the same way. Compared against the live builders, never against a
     hardcoded copy of SAFETY.md."""
-    from ouroboros import safety
+    from types import SimpleNamespace
 
-    # One clock for both builds: the bundle's `work.now` would otherwise tell the sent prompt from the rebuilt one.
+    from ouroboros import safety, safety_gates
+
+    # Give both real builds the same clock and envelope nonce; compare all rendered text unchanged.
     monkeypatch.setattr(safety, "utc_now_iso", lambda timespec="auto": "2026-11-11T06:56:52+00:00")
+    monkeypatch.setattr(safety_gates, "secrets", SimpleNamespace(token_hex=lambda nbytes: "ab" * nbytes))
     calls, verdict = _capture_safety_messages(
         monkeypatch, "bash", {"command": "ls -la"}
     )
@@ -889,32 +892,48 @@ def test_safety_supervisor_prompt_text_is_unchanged_by_the_cache_block_shape(mon
     # Model slot, parse contract and request intent untouched.
     from ouroboros.config import get_light_model
     assert kwargs["model"] == get_light_model()
-    assert kwargs["response_format"] == {"type": "json_object"}
+    assert kwargs["default_response_format"] == {"type": "json_object"}
+    assert "response_format" not in kwargs  # a hint, not an explicit field on every route
     assert kwargs["reasoning_effort"] == "low"
 
 
-def test_safety_supervisor_payload_reaches_provider_with_one_marked_prefix(monkeypatch):
+@pytest.mark.parametrize("explicit", [None, {"type": "text"}], ids=["json-hint", "explicit-format"])
+def test_safety_supervisor_payload_reaches_provider_with_one_marked_prefix(monkeypatch, explicit):
     """End of the chain: the shape the safety lane now sends survives assembly and the
-    finalizer as EXACTLY one breakpoint, on the system prefix."""
+    finalizer as EXACTLY one breakpoint. The JSON hint reaches a supporting wire,
+    unless the caller explicitly asked for a different format."""
+    from types import SimpleNamespace
+
     from ouroboros.review_substrate import assert_cache_breakpoint_cap
 
     calls, _verdict = _capture_safety_messages(monkeypatch)
-    messages = calls[0]["kwargs"]["messages"]
-
+    captured = calls[0]["kwargs"]
+    sent = []
     client = LLMClient(api_key="unused")
-    target = _openrouter_target("anthropic/claude-sonnet-4.6")
-    kwargs = client._build_remote_kwargs(
-        target, messages, "low", 512, "auto", None, None,
-        skip_capability_fetch=True,
-    )
+
+    class Reply:
+        def model_dump(self):
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {}}
+
+    model = "anthropic/claude-sonnet-4.6"
+    fake_sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=None)))
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: {
+        **_openrouter_target(model), "base_url": "https://fixture.invalid/v1"})
+    monkeypatch.setattr(client, "_make_no_proxy_client",
+                        lambda _target, timeout=None: (fake_sdk, SimpleNamespace(close=lambda: None)))
+    monkeypatch.setattr(client, "_create_chat_completion_with_retries", lambda _create, wire, _target: sent.append(wire) or Reply())
+    _, usage = client.chat(**{**captured, "model": f"openrouter::{model}", "no_proxy": True,
+                              **({"response_format": explicit} if explicit is not None else {})})
+
+    [kwargs] = sent
+    assert kwargs["response_format"] == (explicit if explicit is not None else {"type": "json_object"})
     assert "tools" not in kwargs  # the lane really is tool-free
-
-    assert client._normalize_payload_cache_ttl(target, kwargs) == "1h"
-
+    assert usage["prompt_cache_ttl"] == "1h"
     assert _markers(kwargs) == [{"type": "ephemeral", "ttl": "1h"}]
     assert kwargs["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert kwargs["messages"][0]["content"][0]["text"] == captured["messages"][0]["content"][0]["text"]
     # The per-call tool proposal is dynamic and must stay out of the cached prefix.
-    assert kwargs["messages"][1]["role"] == "user"
+    assert kwargs["messages"][1] == captured["messages"][1]
     assert "cache_control" not in str(kwargs["messages"][1]["content"])
     assert len(_markers(kwargs)) <= LLMClient._MAX_CACHE_BREAKPOINTS
     assert_cache_breakpoint_cap(kwargs["messages"])
@@ -1174,7 +1193,7 @@ class _RouterRejection(Exception):
 
 
 def test_is_pre_routing_rejection_classification():
-    from ouroboros.usage_accounting import _is_pre_routing_rejection
+    from ouroboros._usage_settlement import _is_pre_routing_rejection
 
     assert _is_pre_routing_rejection(_RouterRejection())
     assert not _is_pre_routing_rejection(Exception("520 Provider returned error"))
@@ -1225,7 +1244,7 @@ class _TosRejection(Exception):
 
 
 def test_is_tos_rejection_classification():
-    from ouroboros.usage_accounting import _is_tos_rejection
+    from ouroboros._usage_settlement import _is_tos_rejection
 
     assert _is_tos_rejection(_TosRejection())
 
@@ -1334,7 +1353,7 @@ def test_review_wave_admission_decides_on_known_spend_not_the_wave_estimate(tmp_
     from ouroboros import usage_accounting as ua
 
     # Deterministic catalog: no live pricing fetch in the default test lane. A seat that names no tier is priced on
-    # its model's endpoint list (``pricing._ordinary_bound``), so the one endpoint states the tier it serves and the
+    # its model's endpoint list (``pricing._ordinary_pool``), so the one endpoint states the tier it serves and the
     # catalog's hourly write rate it bills.
     model = "anthropic/claude-fable-5"
     source = {"provider": "openrouter", "model": model, "endpoint_tag": "fixture", "service_tier": None,

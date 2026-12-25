@@ -197,7 +197,7 @@ def test_tool_error_manifest_has_typed_code_and_redacted_reason(tmp_path):
     from ouroboros.loop_tool_execution import _execute_single_tool
     from ouroboros.tools.tool_result import ToolResult
 
-    tools = SimpleNamespace(CODE_TOOLS=set(), _ctx=SimpleNamespace(task_metadata={}),
+    tools = SimpleNamespace(CODE_TOOLS=set(), _ctx=SimpleNamespace(task_metadata={}), get_schema_by_name=lambda _name: None,
                             execute_result=lambda *_a: ToolResult(status="error", code="EXECUTOR_ERROR", text="Database initialization failed."))
     logs = tmp_path / "logs"
     logs.mkdir()

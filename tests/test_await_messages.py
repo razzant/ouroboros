@@ -207,30 +207,40 @@ def test_a_spent_emit_window_peeks_once_and_returns_without_sleeping(tmp_path, m
 
 
 def test_under_an_execution_budget_the_real_executor_gets_the_typed_result_not_a_timeout(tmp_path, monkeypatch):
-    """Through the real dispatch, in real time: the executor's kill timer for this windowless entry is the
-    task's explicit execution budget less the reserve (``deadline_clamped_timeout_sec``, #939), and the real
-    handler ends its wait one second inside it with its typed ``deadline`` result, never a TOOL_TIMEOUT
-    while the wait keeps sleeping in an abandoned thread."""
+    """Through the real registry, executor and handler: the executor's kill timer for this windowless entry is
+    the task's explicit execution budget less the reserve (``deadline_clamped_timeout_sec``, #939), and the
+    real handler ends its wait one second inside it with its typed ``deadline`` result, never a TOOL_TIMEOUT
+    while the wait keeps sleeping in an abandoned thread.
+
+    Only the clocks this arithmetic reads are the test's: the execution window's wall clock in
+    ``model_wait`` and the handler's own monotonic clock and sleep, one virtual timeline that moves only
+    while the handler sleeps, so the kill timer and the handler's window come from the same instant
+    however slowly the host runs the dispatch. With a real two-to-four-second budget a loaded host got a
+    zero-second window back (#3901); where that time went was not measured. The executor's wait on the
+    future stays real and only bounds the run."""
     import ouroboros.loop_tool_execution as lte
+    import ouroboros.model_wait as model_wait
     import ouroboros.task_pacing as pacing
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
+    clock = _FakeClock()
+    _install_clock(monkeypatch, clock)
+    epoch = 1_800_000_000.0  # a positive wall time: the execution clock reads no start at or below zero
+    monkeypatch.setattr(model_wait, "time", SimpleNamespace(
+        time=lambda: epoch + clock.now, monotonic=_time.monotonic, sleep=_time.sleep))
     monkeypatch.setenv("OUROBOROS_TASK_ABS_CEILING_SEC", "unlimited")
-    monkeypatch.setattr(pacing, "effective_finalization_reserve_sec", lambda ctx: 1.0)
+    monkeypatch.setattr(pacing, "effective_finalization_reserve_sec", lambda ctx: 2.0)
     monkeypatch.setattr(lte, "load_settings", lambda: {})
     (tmp_path / "work").mkdir()
     (tmp_path / "logs").mkdir()
     ctx = ToolContext(repo_dir=tmp_path / "work", drive_root=tmp_path, task_id="waiter")
-    ctx.task_attempt, ctx.task_metadata = 1, {"execution_timeout_sec": 5}
+    ctx.task_attempt, ctx.task_metadata = 1, {"execution_timeout_sec": 36}
     registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=tmp_path)
     registry.set_context(ctx)
-    args = {"timeout_sec": 6}
-    # The execution budget starts at the verifiable action, not with the test's scaffolding:
-    # building the registry is the harness's own work, and on a loaded host it can eat the
-    # whole five-second window before the handler runs (#3901).
-    ctx.task_started_at = _time.time()
+    args = {"timeout_sec": 60}
+    ctx.task_started_at = epoch + clock.now - 4.0  # four seconds of the budget already spent
     outer = lte._get_tool_timeout(registry, "await_messages", args)
-    assert outer is not None and 2 <= outer <= 4, outer
+    assert outer == 30, outer  # 36 budget − 4 spent − 2 reserve
     call = {"id": "call-await", "function": {"name": "await_messages", "arguments": json.dumps(args)}}
 
     start = _time.monotonic()
@@ -240,7 +250,11 @@ def test_under_an_execution_budget_the_real_executor_gets_the_typed_result_not_a
     assert result["tool_result"].code != "TOOL_TIMEOUT", result["result"]
     out = json.loads(result["result"])
     assert (out["reason"], out["window_bound"], out["pending"]) == ("deadline", "deadline", False)
-    assert 1 <= out["window_sec"] <= outer - 1 and took < outer
+    # A positive window, one second inside the kill timer: a zero-second one would be a mere peek.
+    assert out["window_sec"] == outer - 1 >= 1, out
+    assert out["elapsed_sec"] == float(out["window_sec"]) and took < outer
+    # The handler slept its window on the virtual clock, in ordinary poll slices, and never on the real one.
+    assert max(clock.sleeps) <= _AWAIT_MESSAGES_POLL_SEC and sum(clock.sleeps) == out["window_sec"], clock.sleeps
 
 
 def test_an_in_slot_wait_longer_than_the_ttl_reports_wait_time_without_a_forecast(tmp_path, monkeypatch):
@@ -329,7 +343,10 @@ def test_the_idle_rail_spares_a_waiting_task_through_the_executors_tool_lease_an
     dates silence attention one full window after the stamp, never a reap (#1376) —
     the rail is intact, only re-based.
     """
-    now = _time.time()
+    from ouroboros.deadline_utils import utc_now
+
+    # Bound the producer's ISO stamp with the same UTC precision, including when the clock repeats a tick.
+    now = utc_now().timestamp()
     waited = 1800.0
     sim = _supervisor_over_one_stale_task(monkeypatch, tmp_path, now=now, stale_sec=1500.0 + waited)
 
@@ -343,7 +360,8 @@ def test_the_idle_rail_spares_a_waiting_task_through_the_executors_tool_lease_an
 
     finished = _executor_frame(sim, {"type": "tool_call", "elapsed_ms": waited * 1000, "is_error": False})
     assert finished["phase"] == "finished" and "active_operation_leases" not in sim.meta
-    assert now <= sim.meta["last_progress_at"] <= _time.time()  # the close stamped progress
+    assert sim.meta["last_progress_at"] == _dt.datetime.fromisoformat(finished["ts"]).timestamp()
+    assert now <= sim.meta["last_progress_at"] <= utc_now().timestamp()
     assert _executor_frame(sim, {"type": "tool_call_finished", "duration_sec": waited, "is_error": False}) is None
 
     # The supervisor tick between the finished lease and the next LLM call: spared —
@@ -370,13 +388,14 @@ def test_a_closed_tool_lease_stamps_progress_but_extends_no_hard_rail(tmp_path, 
     from ouroboros.deadline_utils import utc_now
     from supervisor import queue as squeue
 
-    now = _time.time()
+    now = utc_now().timestamp()
     waited = 1800.0
     sim = _supervisor_over_one_stale_task(monkeypatch, tmp_path, now=now, stale_sec=1500.0 + waited)
     _executor_frame(sim, {"type": "tool_call_started", "timeout_sec": None, "args": {"timeout_sec": 1800}})
-    _executor_frame(sim, {"type": "tool_call", "elapsed_ms": waited * 1000, "is_error": False})
+    finished = _executor_frame(sim, {"type": "tool_call", "elapsed_ms": waited * 1000, "is_error": False})
     _executor_frame(sim, {"type": "tool_call_finished", "duration_sec": waited, "is_error": False})
-    assert sim.meta["last_progress_at"] >= now
+    assert sim.meta["last_progress_at"] == _dt.datetime.fromisoformat(finished["ts"]).timestamp()
+    assert now <= sim.meta["last_progress_at"] <= utc_now().timestamp()
     if hard_rail == "absolute_ceiling":
         monkeypatch.setattr(squeue, "get_task_abs_ceiling_sec", lambda: 4000.0)  # started 5000s ago
     else:
@@ -404,8 +423,8 @@ def test_registered_on_every_contract_surface_and_takes_no_lease_of_its_own():
     # Omitted mode sleeps; timeout_sec sets its wake time (nothing is required).
     # Explicit in_slot keeps this call and process while yielding acting capacity.
     assert "required" not in entry.schema["parameters"]
-    assert set(entry.schema["parameters"]["properties"]) == {
-        "timeout_sec", "mode", "senders", "tasks", "runs", "services", "wake_at", "wake_after_sec"}
+    assert set(entry.schema["parameters"]["properties"]) == {  # one list of named tasks: no `senders`
+        "timeout_sec", "mode", "tasks", "runs", "services", "wake_at", "wake_after_sec"}
     assert entry.schema["parameters"]["properties"]["mode"]["enum"] == ["in_slot", "warm", "cold"]
     # No outer window of its own: the request, the executor's deadline clamp and Stop (its mail or the turn's intent) bound it.
     assert entry.timeout_sec is None
@@ -438,17 +457,27 @@ def test_the_schema_states_the_attention_lease_bound_the_enforcer_applies():
     assert f"at most {IDLE_LEASE_MAX_SEC // 3600} hours" in description and "keeps running" in description
 
 
+def test_the_schema_carries_the_cold_return_rule_from_its_owner_with_its_window():
+    """What a cold sleep's return can reuse is the rule of ``start_lease`` (owner, 3 December 2026): the description
+    carries that module's words, whose window is read from the constant the rule compares."""
+    from ouroboros.start_lease import COLD_WAKE_WORDS
+    from ouroboros.transcript_prefix import ENTRIES_KEPT_SEC
+
+    description = control_mod.await_messages_entry().schema["description"]
+    assert COLD_WAKE_WORDS in description and f"under {int(ENTRIES_KEPT_SEC // 60)} minutes" in COLD_WAKE_WORDS
+
+
 def test_unknown_or_replayed_completion_cannot_refresh_progress():
     from supervisor.cognitive_operations import _handle_cognitive_operation
     meta = {"task": {"id": "w"}, "attempt": 1, "last_progress_at": 10.0}
     ctx = SimpleNamespace(RUNNING={"w": meta})
     event = {"task_id": "w", "task_attempt": 1, "operation_id": "unknown",
-             "phase": "finished", "kind": "tool"}
+             "phase": "finished", "kind": "tool", "ts": 20.0}
     _handle_cognitive_operation(event, ctx)
     assert meta["last_progress_at"] == 10.0
     meta["active_operation_leases"] = {"unknown": {"kind": "tool", "task_attempt": 1}}
     _handle_cognitive_operation(event, ctx)
     fresh = meta["last_progress_at"]
-    assert fresh > 10.0
+    assert fresh == 20.0
     _handle_cognitive_operation(event, ctx)
     assert meta["last_progress_at"] == fresh

@@ -51,6 +51,8 @@ def metadata_engine(monkeypatch, tmp_path):
             return httpx.Response(200, json={"compatible": not state["handshake_error"],
                 "protocolMajor": wire.CLAUDEXOR_PROTOCOL_MAJOR,
                 "engine": {"version": state["engine_version"]}})
+        if request.url.path == "/v2/operations" and "operations" in state:
+            return httpx.Response(200, json={"operations": deepcopy(state["operations"])})
         if request.url.path == "/v2/operations":
             return httpx.Response(200, json={"operations": [
                 {"method": "GET", "path": path, "parameters": [
@@ -95,7 +97,8 @@ def metadata_engine(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("provisioned", [False, True])
-@pytest.mark.parametrize("query", ["", "?view=sources", "?source_id=codex&credential_profile_id=account-a"])
+@pytest.mark.parametrize("query", ["", "?view=sources", "?source_id=codex&credential_profile_id=account-a",
+    "?harness_id=cursor&contexts=1"])
 def test_catalog_get_cold_or_stopped_never_starts_engine(metadata_engine, monkeypatch, query, provisioned):
     from ouroboros.gateway import models
 
@@ -109,11 +112,15 @@ def test_catalog_get_cold_or_stopped_never_starts_engine(metadata_engine, monkey
     with TestClient(app) as client:
         payload = client.get("/api/model-catalog" + query).json()
     assert payload["items"] == [] and payload["model_sources"] == []
-    if provisioned or "source_id" in query:
+    if provisioned or "source_id" in query or "contexts=1" in query:
         assert payload["errors"][0]["code"] == (
             "daemon_unreachable" if provisioned else "daemon_not_discovered")
     else:
         assert payload["errors"] == [] and calls == []
+    if "contexts=1" in query:
+        row = payload["session_catalog"]
+        assert row["id"] == "cursor" and row["models"] == [] and row["model_contexts"] == "unread"
+        assert "context_account_scope" not in row
     assert sorted(str(path) for path in config_dir.rglob("*")) == before
     assert all(client.is_closed for client in clients)
 
@@ -439,3 +446,199 @@ def test_status_at_scale_carries_program_once_per_catalog_not_model(metadata_eng
     old_rows = [{**row, "sourceProgram": program} for row in family["models"]]
     saved_bytes = len(json.dumps(old_rows)) - len(json.dumps(family["models"]))
     assert saved_bytes == accounts * 24 * (len(json.dumps(program)) + len(', "sourceProgram": '))
+
+
+_VIEW = {"name": "view", "location": "query", "enum": ["accounts"]}
+_FAMILIES = {"name": "includeModelFamilies", "location": "query", "enum": ["true", "false"]}
+
+
+_RUNS = {"method": "GET", "path": "/v2/runs", "parameters": []}
+
+
+def _models_operation(parameters):
+    return {"method": "GET", "path": "/v2/harnesses/:id/models", "parameters": parameters}
+
+
+@pytest.mark.parametrize("operations,families,query", [
+    # undeclared shape: flat catalog, families unread
+    ([_RUNS, _models_operation(5)], "unread", {}), ([_RUNS, _models_operation({"name": "view"})], "unread", {}),
+    ([_RUNS, _models_operation([_VIEW])], "undeclared", {"view": "accounts"}),  # an older engine: no families
+    ([_RUNS, _models_operation([_VIEW, _FAMILIES])], "declared", {"view": "accounts", "includeModelFamilies": "true"}),
+    # a non-object in the outer list: the answer is unread as a whole, never an older engine's shorter list
+    ([_RUNS, None], "unread", {}), ([_RUNS, _models_operation([_VIEW, _FAMILIES]), None], "unread", {}),
+])
+def test_status_with_models_reads_a_malformed_models_declaration_as_unread(metadata_engine, monkeypatch,
+                                                                          operations, families, query):
+    """``GET /api/claudexor/status?include=models`` through the handler, a nonempty harness list: a models
+    operation whose ``parameters`` is not a list, or a catalog list holding a non-object, still answers Accounts
+    (flat list, families unread), beside correctly read old and new descriptors."""
+    state, calls, _clients, provision, _ = metadata_engine
+    state["operations"] = operations
+    catalog = {"harnessId": "agy", "partial": False, "accounts": [
+        {"credentialProfileId": "account-a", "availability": "available", "problem": None,
+         "catalog": {"source": "vendor", "models": [{"id": "gemini-4-neon-high"}], "modelFamilies": []}}]}
+    state["responses"] = {
+        "/v2/agent-capabilities": {"harnesses": [{"id": "agy", "displayName": "Antigravity", "enabled": True}]},
+        "/v2/harnesses": {"harnesses": []},
+        "/v2/credential-profiles": {"profiles": [], "harnessAccounts": [], "accountPools": []},
+        "/v2/quota": {"snapshots": [], "absences": []},
+        "/v2/harnesses/agy/models": catalog if query else {"harnessId": "agy", "models": [{"id": "gemini-4-neon-high"}]},
+    }
+    monkeypatch.setattr(owned, "get_owned_daemon", lambda: SimpleNamespace(status_dict=lambda: {"state": "running"}))
+    provision()
+    app = Starlette(routes=[Route("/api/claudexor/status", api_claudexor_status)])
+    with TestClient(app) as client:
+        response = client.get("/api/claudexor/status?include=models")
+    assert response.status_code == 200, response.text
+    harness, = response.json()["harnesses"]
+    assert harness["model_families"] == families and harness["models"][0]["id"] == "gemini-4-neon-high"
+    assert "models_error" not in harness
+    assert [params for _, path, params in calls if path == "/v2/harnesses/agy/models"] == [query]
+
+
+def _unavailable(status):
+    return lambda _request: httpx.Response(status, json={"code": "catalog_unavailable", "message": "fixture refusal"})
+
+
+@pytest.mark.parametrize("operations,families", [
+    ([_RUNS, _models_operation([_VIEW])], "undeclared"),               # an older engine: its declaration is known
+    ([_RUNS, _models_operation([_VIEW, _FAMILIES])], "declared"),
+])
+def test_a_failed_models_read_keeps_the_catalogs_family_declaration(metadata_engine, monkeypatch, operations, families):
+    """W4: the operation catalog was read; only the harness's own model list failed. What the catalog declares about
+    families is a fact of that catalog, independent of the failed list, so the row keeps it beside its error."""
+    state, _calls, _clients, provision, _ = metadata_engine
+    state["operations"] = operations
+    state["responses"] = {
+        "/v2/agent-capabilities": {"harnesses": [{"id": "agy", "displayName": "Antigravity", "enabled": True}]},
+        "/v2/harnesses": {"harnesses": []},
+        "/v2/credential-profiles": {"profiles": [], "harnessAccounts": [], "accountPools": []},
+        "/v2/quota": {"snapshots": [], "absences": []},
+        "/v2/harnesses/agy/models": _unavailable(503),
+    }
+    monkeypatch.setattr(owned, "get_owned_daemon", lambda: SimpleNamespace(status_dict=lambda: {"state": "running"}))
+    provision()
+    app = Starlette(routes=[Route("/api/claudexor/status", api_claudexor_status)])
+    with TestClient(app) as client:
+        response = client.get("/api/claudexor/status?include=models")
+    assert response.status_code == 200, response.text
+    harness, = response.json()["harnesses"]
+    assert harness["models_error"] and harness["models"] == []
+    assert harness["model_families"] == families
+
+
+class _FailingSessionGateway:
+    """A session-catalog engine whose operation catalog answers (or fails) and whose model list always fails."""
+
+    def __init__(self, operations):
+        self._operations = operations
+
+    def operations(self):
+        if self._operations is None:
+            from ouroboros.gateways.claudexor import ClaudexorUnavailable
+            raise ClaudexorUnavailable("daemon_unreachable", "the catalog read did not answer")
+        return self._operations
+
+    def harness_models(self, _harness):
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+        raise ClaudexorUnavailable("catalog_unavailable", "the model list did not answer")
+
+    harness_model_catalog = lambda self, *_a, **_k: self.harness_models("")  # noqa: E731
+
+
+@pytest.mark.parametrize("operations,pin,code,families", [
+    # An older engine without the accounts view refuses a pinned list; it still declares no families.
+    ([_RUNS, _models_operation([])], "personal", "profile_catalog_unsupported", "undeclared"),
+    ([_RUNS, _models_operation([_VIEW])], "personal", "catalog_unavailable", "undeclared"),
+    ([_RUNS, _models_operation([_VIEW, _FAMILIES])], "personal", "catalog_unavailable", "declared"),
+    ([_RUNS, _models_operation([_VIEW, _FAMILIES])], "", "catalog_unavailable", "declared"),
+    (None, "personal", "profile_catalog_unsupported", "unread"),      # no catalog read: nothing is known
+])
+def test_a_failed_session_read_keeps_the_known_family_declaration(monkeypatch, operations, pin, code, families):
+    import contextlib
+
+    from ouroboros import claudexor_daemon
+    from ouroboros.gateway.claudexor_accounts import session_model_catalog
+
+    gateway = _FailingSessionGateway(operations)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda *a, **k: contextlib.nullcontext(gateway))
+    row = session_model_catalog("agy", pin)["session_catalog"]
+    assert (row["models"], row["models_error"]) == ([], code)
+    assert row["model_families"] == families
+
+
+def _family_models_operation(*parameters):
+    return {"method": "GET", "path": "/v2/harnesses/:id/models",
+            "parameters": [{"name": name, "location": "query", "enum": enum} for name, enum in parameters]}
+
+
+class _SessionGateway:
+    def __init__(self, operations):
+        self._operations, self.paths = operations, []
+
+    def operations(self):
+        return self._operations
+
+    def _request(self, method, path, **_):
+        self.paths.append(path)
+        return {"harnessId": "agy", "partial": False, "accounts": [{"credentialProfileId": "personal",
+                "availability": "available", "problem": None, "catalog": {"models": [{"id": "gemini-4-neon-high"}],
+                "modelFamilies": []}}]}
+
+    from ouroboros.gateways.claudexor import ClaudexorGateway as _Real
+    harness_model_catalog = _Real.harness_model_catalog
+
+
+@pytest.mark.parametrize("declared,expected", [(True, True), (False, False)])
+def test_session_catalog_asks_for_families_only_when_declared(monkeypatch, declared, expected):
+    import contextlib
+
+    from ouroboros import claudexor_daemon
+    from ouroboros.gateway.claudexor_accounts import session_model_catalog
+
+    parameters = [("view", ["accounts"])] + ([("includeModelFamilies", ["true"])] if declared else [])
+    gateway = _SessionGateway([_family_models_operation(*parameters)])
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda *a, **k: contextlib.nullcontext(gateway))
+    result = session_model_catalog("agy", "personal")
+    assert len(gateway.paths) == 1, "one read; families add no provider request"
+    assert ("includeModelFamilies=true" in gateway.paths[0]) is expected
+    assert result["session_catalog"]["model_families"] == ("declared" if declared else "undeclared")
+    assert "credentialProfileId=personal" in gateway.paths[0]
+    catalog = result["session_catalog"]["model_catalog"]["accounts"][0]["catalog"]
+    assert catalog["modelFamilies"] == [], "an advertised empty list reaches the page as itself"
+
+
+@pytest.mark.parametrize("contexts,declared", [(True, True), (True, False), (False, True)])
+def test_session_catalog_asks_for_context_offers_only_on_an_explicit_declared_read(monkeypatch, contexts, declared):
+    import contextlib
+
+    from ouroboros import claudexor_daemon
+    from ouroboros.gateway.claudexor_accounts import session_model_catalog
+
+    parameters = [("view", ["accounts"])] + ([("includeModelContexts", ["true"])] if declared else [])
+    gateway = _SessionGateway([_family_models_operation(*parameters)])
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda *a, **k: contextlib.nullcontext(gateway))
+    row = session_model_catalog("cursor", "personal", contexts)["session_catalog"]
+    assert ("includeModelContexts=true" in gateway.paths[0]) is (contexts and declared)
+    assert row.get("model_contexts") == (("declared" if declared else "undeclared") if contexts else None)
+    assert "context_account_scope" not in row
+
+
+@pytest.mark.parametrize("query,status,asked", [
+    ("harness_id=cursor&contexts=1", 200, True), ("harness_id=cursor", 200, False),
+    ("harness_id=cursor&contexts=1&credential_profile_id=personal", 200, True),
+    ("harness_id=agy&contexts=1", 400, None), ("harness_id=cursor&contexts=0", 400, None),
+    # contexts without harness_id=cursor (or riding another selector) never reaches any branch (CLIENT_CONTRACT §14).
+    ("contexts=1", 400, None), ("contexts=0", 400, None),
+    ("contexts=1&source_id=cursor", 400, None), ("contexts=1&provider_id=openrouter", 400, None),
+    ("contexts=1&view=sources", 400, None), ("processing_model=openrouter/x&contexts=1", 400, None),
+])
+def test_only_an_explicit_cursor_row_read_asks_for_context_offers(monkeypatch, query, status, asked):
+    from ouroboros.gateway import claudexor_accounts
+
+    seen = []
+    monkeypatch.setattr(claudexor_accounts, "session_model_catalog", lambda *args: seen.append(args) or {
+        "items": [], "model_sources": [], "errors": [], "session_catalog": {}})
+    with TestClient(Starlette(routes=[Route("/api/model-catalog", api_model_catalog)])) as client:
+        assert client.get(f"/api/model-catalog?{query}").status_code == status
+    assert [args[2] for args in seen] == ([] if asked is None else [asked])

@@ -1,7 +1,7 @@
 """The supervisor's display and diagnostic projections, written off its loop by one host duty.
 
-The loop only marks what a turn changed: an ``llm_usage`` event sets the compatibility budget mark
-(``ctx.budget_projection_dirty``) and marks its root in ``LIVE_ROOT_COSTS``; the duty watchdog captures
+Producers only mark what changed: the telemetry consumer's ``llm_usage`` handler calls ``mark_budget_dirty``
+and marks its root in ``LIVE_ROOT_COSTS``; the duty watchdog captures
 an overrun at detection (its duty, running time, thread stack and instant: ``journal_duty_stall``); an
 owner turn's first dispatch is stamped by its observer (``update_generation_facts``). At the end of its
 maintenance look the loop takes what is due (``take``: the marked roots with the RUNNING task carrying
@@ -19,18 +19,17 @@ intake on 27.11.2026:
 * the compatibility budget write (``supervisor.state.update_budget_from_usage``: the ledger read before
   STATE_LOCK, its ``(compaction_epoch, seq)`` order under it); a refused or raising write leaves the
   mark owed and its next attempt no sooner than ``BUDGET_PROJECTION_RETRY_SEC``;
+* ordinary bound owner input's last activity and, independently, its latest dated zone report, including a
+  report whose synchronous state write was refused;
 * the after-update facts (``update_generation_facts.publish_pending``), coalesced to the latest
   observations, with their operation, outcome and generation checks.
 
 A mark made while a pass runs is the next pass's; a pass that cannot start leaves its work due. The
-state pair keeps its synchronous writer (``supervisor.state._save_state_unlocked``), in this thread now and
-under ``locks/state.lock``: while a pass stands inside that replace, the loop's own state writes wait up to
-that lock's timeout (``update_state``: 4 s) and are then refused typed, and an owner message proceeds
-without its activity stamp (``server.py``: "Owner activity not stamped"); the loop once stood through the
-whole replace itself. All of it is display and diagnostics, never authority: admission, paid dispatch, caps
-and receipts keep their synchronous owners and read ``usage.sqlite``, never ``state.json`` (ARCHITECTURE
-§10.28). While this duty itself stands, the rows other duties' overruns queue wait for it in memory: two per
-overrunning pass.
+state pair keeps its synchronous writer under ``locks/state.lock``. While a replace stands here, a transition
+that truly needs a state write can still wait for that lock (``update_state``: 4 s), but ordinary intake need
+not take it to date activity. A failed deferred stamp is logged and waits for the retry interval; the accepted
+message is independent. Nothing here is admission, paid dispatch, caps or receipts (§10.28). While this duty
+stands, other duties' overrun rows wait in memory: two per overrunning pass.
 
 Each lifespan's end takes ONE last pass (``drain``), in its teardown right after the supervisor stopped and
 the terminal custody was written, after the pass in flight and inside the share of the stop grace its door
@@ -43,8 +42,7 @@ one writer at a time keeps the journal in queue order. A later drain (the restar
 switch, the exit, the direct re-exec) waits for that one and reads whether a pass still runs, and the store
 switch refuses while one does; it takes the last pass itself only where no teardown did. A new lifespan in
 this interpreter opens the duty again (``reopen``). What stays unwritten (a pass that outlived its share of
-the grace, one no time was left to wait for, a mark inside a failed write's retry bound) is the exit's
-loss: the ledger is the record of money.
+the grace or one for which no time was left) may be lost: the ledger records money, the ingress row records speech.
 """
 
 from __future__ import annotations
@@ -53,9 +51,12 @@ import collections
 import logging
 import threading
 import time
+from datetime import datetime
 from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Tuple
 
+from ouroboros import consciousness_clock as clock
 from ouroboros.cost_projection import LIVE_ROOT_COSTS, DueRoot
+from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.process_logging import RecordHandoff
 from ouroboros.runtime_limits import BUDGET_PROJECTION_RETRY_SEC
 from ouroboros.server_process import DATA_DIR, log
@@ -68,11 +69,30 @@ _ROWS_LOCK = threading.Lock()
 _WRITE_LOCK = threading.Lock()  # one writer of the queue at a time, from a row's pop to its append (``_write_rows``)
 _CLOSED = threading.Event()  # this lifespan's end took its last pass (``drain``): no pass starts until ``reopen``
 _END = threading.Lock()  # held by the drain that takes the last pass: a later drain waits for it, then reads
-_CONTEXT: Any = None  # the supervisor loop's event context (``bind``): the last pass takes its budget mark
+_CONTEXT: Any = None  # the bound supervisor loop's event context (``bind``)
+_ACTIVITY_LOCK = threading.Lock()  # memory only; never held over a state write or a wait for LATCH
+_BUDGET_MARK_LOCK = threading.Lock()  # shared by the telemetry consumer, the loop and the projection duty
 # The drain's own warnings are logged on a stop door's thread, which must never wait on a log sink (a write that
 # stalls server.log holds its handler): they leave it through one ordered, bounded handoff, which the door's
 # ``finish_record_handoffs`` waits for inside the same share (``server_control.finish_display_and_socket_lines``).
 _DRAIN_LOG = RecordHandoff(f"{DUTY_NAME}-drain-log")
+
+
+class OwnerZone(NamedTuple):
+    fact: Dict[str, Any]
+    sent: datetime
+    sender: Optional[Tuple[int, int]]  # None for the local owner; otherwise the existing external zone authority
+
+
+class OwnerActivity(NamedTuple):
+    owner: Tuple[str, int, int]  # initialization and established primary binding; no new binding is made here
+    at: datetime
+    context: Any
+    zone: Optional[OwnerZone]
+
+
+_ACTIVITY: Optional[OwnerActivity] = None  # bounded unpublished refresh, not custody of the input
+_ACTIVITY_RETRY_AT = 0.0
 
 
 class ProjectionWork(NamedTuple):
@@ -81,47 +101,241 @@ class ProjectionWork(NamedTuple):
     drive_root: Any
     roots: Tuple[DueRoot, ...]
     budget: Optional[Callable[[], None]]  # the compatibility write and where its outcome goes, when due
+    activity: Optional[OwnerActivity] = None
 
 
 def bind(ctx: Any) -> None:
-    """On the supervisor thread, before its loop (``server._run_supervisor``): the loop's event context, whose
-    budget mark the last pass takes (``drain``) when no tick did, a turn a stop or a restart ended first."""
-    global _CONTEXT
-    _CONTEXT = ctx
+    """Bind the event context before intake. A new supervisor does not inherit a prior one's mark."""
+    global _CONTEXT, _ACTIVITY, _ACTIVITY_RETRY_AT
+    with _ACTIVITY_LOCK:
+        _CONTEXT, _ACTIVITY = ctx, None
+        _ACTIVITY_RETRY_AT = 0.0
 
 
 def reopen() -> None:
     """A lifespan starts in this interpreter (``server.lifespan``): the duty an earlier lifespan's end closed opens
     again, with no loop context until its supervisor binds one. A pass that end left unjoined keeps the latch until
     it ends, so nothing runs beside it."""
-    global _CONTEXT
-    _CONTEXT = None
-    _CLOSED.clear()
+    global _CONTEXT, _ACTIVITY
+    with _ACTIVITY_LOCK:
+        _CONTEXT, _ACTIVITY = None, None
+        _CLOSED.clear()
+
+
+def _activity_owner(state: dict) -> Optional[Tuple[str, int, int]]:
+    from supervisor.state import CURRENT_QUALITIES, STATE_READ_KEY, control_value
+
+    if STATE_READ_KEY in state:
+        read = state[STATE_READ_KEY]
+        if not isinstance(read, dict) or read.get("source") != "primary" or read.get("quality") not in CURRENT_QUALITIES:
+            return None  # recovery of an unrelated switch is fine; a backup observation is not a current primary
+    identity = state.get("initialization_id")
+    known_id, user = control_value(state, "owner_id")
+    known_chat, chat = control_value(state, "owner_chat_id")
+    if (isinstance(identity, str) and identity and known_id and known_chat
+            and type(user) is int and type(chat) is int and user > 0 and chat > 0):
+        return identity, user, chat
+    return None
+
+
+def _primary_sender_before_external_binding(state: dict, owner: Tuple[str, int, int], sender: Any) -> bool:
+    from supervisor.state import control_value
+
+    return (sender is not None and all(type(value) is int for value in sender) and sender == owner[1:]
+            and control_value(state, "owner_external_id") == (True, None)
+            and control_value(state, "owner_external_chat_id") == (True, None))
+
+
+def _zone_owner(state: dict, sender: Optional[Tuple[int, int]]) -> bool:
+    if sender is None:
+        return True
+    from ouroboros.server_control import external_owner_binding
+
+    known, owner, pair = external_owner_binding(state)
+    return known and owner is not None and pair == sender
+
+
+def _remember_activity(ctx: Any, state: dict, owner: Tuple[str, int, int], instant: datetime,
+                       zone: Optional[OwnerZone], *, routine: bool = False) -> Optional[OwnerActivity]:
+    global _ACTIVITY, _ACTIVITY_RETRY_AT
+    with _ACTIVITY_LOCK:
+        if ctx is not _CONTEXT or (routine and _CLOSED.is_set()):
+            return None
+        if _ACTIVITY is not None and _ACTIVITY.owner == owner:
+            instant = max(instant, _ACTIVITY.at)
+            prior = _ACTIVITY.zone
+            if zone is None:
+                zone = prior
+            elif prior is not None and _zone_owner(state, prior.sender):
+                if routine and zone.sent == prior.sent and zone.fact != prior.fact:
+                    return None  # equal-time but distinct reports keep their synchronous attempt
+                if prior.sent > zone.sent:
+                    zone = prior
+        else:
+            _ACTIVITY_RETRY_AT = 0.0
+        _ACTIVITY = OwnerActivity(owner, instant, ctx, zone)
+        return _ACTIVITY
+
+
+def record_owner_activity(ctx: Any, state: dict, at: str, bind_owner: Callable[[dict], None], *, ordinary: bool,
+                          sender: Optional[Tuple[int, int]], owns_zone: bool,
+                          metadata: Any, accepted: Any, message: Any) -> None:
+    """Keep first contact, commands and new zones synchronous. Only their dated zone evidence can retry later.
+
+    For activity alone, a confirmed primary pair can predate registration of the separate external command slot.
+    The caller owns the actual command/binding decisions and the source for a zone report.
+    """
+    from supervisor.state import StateUnavailable
+
+    owner, instant = _activity_owner(state), parse_deadline_ts(at)
+    raw_zone = clock.reported_timezone(metadata, accepted) if owns_zone else None
+    report, sent = clock.owner_zone_report(raw_zone, message, at) if raw_zone not in (None, "") else (None, None)
+    zone = OwnerZone(report, sent or instant, sender) if report is not None and instant is not None else None
+    if ordinary and owner is not None and instant is not None:
+        held = state.get(clock.OWNER_ZONE_STATE_KEY)
+        unchanged = (zone is not None and sent is not None and isinstance(held, dict)
+                     and held.get("zone") == zone.fact["zone"]
+                     and (sent != clock.zone_report_time(held) or zone.fact == held))
+        routine = raw_zone in (None, "") or unchanged
+        if routine and (owns_zone or _primary_sender_before_external_binding(state, owner, sender)):
+            if _remember_activity(ctx, state, owner, instant, zone, routine=True) is not None:
+                return
+
+    saved, entered = None, False
+
+    def stamp(live: dict) -> None:
+        nonlocal saved, entered
+        entered = True
+        live_owner = _activity_owner(live)
+        same_owner = ((owner is None or owner == live_owner)
+                      and state.get("initialization_id") == live.get("initialization_id"))
+        if owns_zone and same_owner and _zone_owner(live, sender):
+            if zone is not None and instant is not None and live_owner is not None:
+                # Publish the order while holding the state writer's lock, before an old pass can acquire it.
+                # This is also the retry mark if either file cannot be replaced.
+                saved = _remember_activity(ctx, live, live_owner, instant, zone)
+            _fold_zone(live, saved or _pending_activity(ctx))
+            if saved is None and report is not None:
+                clock.note_owner_zone(live, report, sent)
+        bind_owner(live)
+        _stamp_activity_date(live, saved.at.isoformat() if saved is not None else at)
+
+    try:
+        ctx.update_state(stamp)
+    except StateUnavailable as exc:
+        if not entered and owner is not None and instant is not None and zone is not None and sent is not None:
+            _remember_activity(ctx, state, owner, instant, zone)
+        log.warning("Owner activity not stamped: %s (primary_written=%s)", exc, exc.primary_written)
+    else:
+        _retire_activity(saved)
+
+
+def _fold_zone(live: dict, mark: Optional[OwnerActivity]) -> None:
+    if (mark is not None and (zone := mark.zone) is not None and mark.owner == _activity_owner(live)
+            and _zone_owner(live, zone.sender)):
+        clock.note_owner_zone(live, zone.fact, zone.sent)
+
+
+def _pending_activity(ctx: Any) -> Optional[OwnerActivity]:
+    with _ACTIVITY_LOCK:
+        return _ACTIVITY if ctx is _CONTEXT else None
+
+
+def owner_clock_state(drive_root: Any, read: Callable[[], dict]) -> dict:
+    """Freeze the wake's clock evidence, including a report still waiting or being written by the duty."""
+    with _ACTIVITY_LOCK:
+        mark = _ACTIVITY if getattr(_CONTEXT, "DRIVE_ROOT", None) == drive_root else None
+    live = read()
+    _fold_zone(live, mark)
+    return live
+
+
+def _activity_mark(ctx: Any, *, draining: bool = False) -> Optional[OwnerActivity]:
+    with _ACTIVITY_LOCK:
+        return _ACTIVITY if ctx is _CONTEXT and (draining or time.monotonic() >= _ACTIVITY_RETRY_AT) else None
+
+
+class _ObsoleteActivity(Exception):
+    """No stamp from the preceding installation or owner may be published."""
+
+
+def _stamp_activity_date(live: dict, at: str) -> None:
+    """Both intake and its deferred writer advance this display date without moving its clock backwards."""
+    latest = parse_deadline_ts(live.get("last_owner_message_at"))
+    instant = parse_deadline_ts(at)
+    if instant is not None and (latest is None or instant > latest):
+        live["last_owner_message_at"] = at
+
+
+def _retire_activity(mark: Optional[OwnerActivity]) -> None:
+    global _ACTIVITY
+    with _ACTIVITY_LOCK:
+        if _ACTIVITY is mark:
+            _ACTIVITY = None
+
+
+def _write_owner_activity(activity: OwnerActivity) -> None:
+    from supervisor.state import StateUnavailable
+
+    global _ACTIVITY_RETRY_AT
+    selected = None
+
+    def stamp(live: dict) -> None:
+        nonlocal selected
+        mark = _pending_activity(activity.context)
+        if mark is None or mark.owner != activity.owner:
+            raise _ObsoleteActivity  # the turn has since written it or moved to another owner
+        selected = mark
+        if mark.owner != _activity_owner(live):
+            raise _ObsoleteActivity
+        _stamp_activity_date(live, mark.at.isoformat())
+        _fold_zone(live, mark)
+
+    try:
+        activity.context.update_state(stamp)
+    except _ObsoleteActivity:
+        pass
+    except Exception as exc:
+        with _ACTIVITY_LOCK:
+            if activity.context is _CONTEXT and _ACTIVITY is not None and _ACTIVITY.owner == activity.owner:
+                _ACTIVITY_RETRY_AT = time.monotonic() + BUDGET_PROJECTION_RETRY_SEC
+        if not isinstance(exc, StateUnavailable):
+            raise  # recovery's journal append can raise here; project logs the original exception
+        log.warning("Owner activity not stamped: %s (primary_written=%s)", exc, exc.primary_written)
+        return  # keep the mark; even a primary-only success still owes the paired write
+    _retire_activity(selected)
 
 
 def take(ctx: Any) -> Optional[ProjectionWork]:
-    """On the loop: the work due now, or None (no root to read, no due budget mark, no queued row, no
-    newer after-update observation). Roots and the budget mark are taken: a mark from now on is the next
-    pass's."""
+    """Take due roots and budget on the loop. The activity mark stays visible until its paired write succeeds."""
     from ouroboros import update_generation_facts
 
     drive_root = getattr(ctx, "DRIVE_ROOT", None)
     roots = LIVE_ROOT_COSTS.take(getattr(ctx, "RUNNING", None), drive_root)
     budget = _take_budget_mark(ctx)
-    if roots or budget is not None or _rows_queued() or update_generation_facts.pending():
-        return ProjectionWork(drive_root, roots, budget)
+    activity = _activity_mark(ctx)
+    if roots or budget is not None or activity is not None or _rows_queued() or update_generation_facts.pending():
+        return ProjectionWork(drive_root, roots, budget, activity)
     return None
 
 
+def mark_budget_dirty(ctx: Any) -> None:
+    """Coalesce a usage observation into this context's next compatibility projection."""
+    with _BUDGET_MARK_LOCK:
+        ctx.budget_projection_dirty = True
+
+
 def _take_budget_mark(ctx: Any) -> Optional[Callable[[], None]]:
-    """The budget mark when it is due (set, and past the retry bound of a failed write), consumed here.
-    The write it returns sets the context's two fields only while its pass holds the latch, and the loop
-    consumes the mark only after taking the latch, so neither overwrites the other's news."""
-    if not getattr(ctx, "budget_projection_dirty", False):
-        return None
-    if time.monotonic() < float(getattr(ctx, "budget_projection_retry_at", 0.0) or 0.0):
-        return None
-    ctx.budget_projection_dirty = False
+    """Take and clear a due mark under the producer's lock, before doing any ledger I/O.
+
+    A mark that arrives during the write stays owed. A failed write rearms it with the retry bound.
+    The caller holds the projection latch, independently of the memory-only mark lock."""
+    with _BUDGET_MARK_LOCK:
+        if not getattr(ctx, "budget_projection_dirty", False):
+            return None
+        if time.monotonic() < float(getattr(ctx, "budget_projection_retry_at", 0.0) or 0.0):
+            return None
+        ctx.budget_projection_dirty = False
 
     def write() -> None:
         now = time.monotonic()
@@ -135,9 +349,10 @@ def _take_budget_mark(ctx: Any) -> Optional[Callable[[], None]]:
             if not written:
                 log.warning("Compatibility budget projection not written (ledger marker unknown or stale); "
                             "retrying in %.0fs", BUDGET_PROJECTION_RETRY_SEC)
-        ctx.budget_projection_retry_at = 0.0 if written else now + BUDGET_PROJECTION_RETRY_SEC
-        if not written:
-            ctx.budget_projection_dirty = True  # owed until a later write lands
+        with _BUDGET_MARK_LOCK:
+            ctx.budget_projection_retry_at = 0.0 if written else now + BUDGET_PROJECTION_RETRY_SEC
+            if not written:
+                ctx.budget_projection_dirty = True
 
     return write
 
@@ -162,12 +377,12 @@ def dispatch(ctx: Any, start: Callable[..., bool], busy: Callable[[Any, float], 
     elif not start(LATCH, DUTY_NAME, project, (work, LATCH, duty_of)):
         LIVE_ROOT_COSTS.restore(work.roots)
         if work.budget is not None:
-            ctx.budget_projection_dirty = True
+            mark_budget_dirty(ctx)
 
 
 def project(work: Optional[ProjectionWork], latch: Any = None,
             duty_of: Optional[Callable[[Any], Optional[Dict[str, Any]]]] = None) -> None:
-    """ONE pass, off the loop: the queued rows, the due root figures, the budget write, then the after-update
+    """ONE pass, off the loop: queued rows, due root figures, budget, owner activity, then after-update
     facts. A step that raises is logged and the next one still runs. Last, still holding its latch, a watched
     pass queues its own closing row (its watchdog entry, ``duty_of``), so the last pass, which reads the queued
     rows under that latch (``drain``), finds it; then it releases the latch, and after the lifespan's last pass,
@@ -179,6 +394,8 @@ def project(work: Optional[ProjectionWork], latch: Any = None,
         steps.append(("root cost figures", lambda: LIVE_ROOT_COSTS.read(work.roots, work.drive_root)))
         if work.budget is not None:
             steps.append(("budget projection", work.budget))
+        if work.activity is not None:
+            steps.append(("owner activity", lambda: _write_owner_activity(work.activity)))
     steps.append(("after-update facts", update_generation_facts.publish_pending))
     try:
         for name, step in steps:
@@ -272,7 +489,7 @@ def drain(deadline: Optional[float] = None) -> bool:
     (``server_control.finish_display_and_socket_lines``), then the restart census before the store switch, the exit
     and the direct re-exec (``server_control.drain_display_projections``). The first call closes the duty, so no pass
     starts after it until a new lifespan (``reopen``), waits for a pass in flight, then runs the last pass: the bound
-    context's due budget mark (``bind``), the queued rows and newer after-update facts, again while rows arrive
+    context's due budget and pending activity (``bind``), queued rows and after-update facts, again while rows arrive
     meanwhile (an overrun the watchdog still found); root figures are heartbeat display and end with the process. A
     later call waits for that first one to end, then only reads whether a pass still runs; Panic waits for nothing.
     Each caller waits until its ``deadline`` at most (monotonic: the share of the stop grace its door takes, half of
@@ -289,19 +506,22 @@ def drain(deadline: Optional[float] = None) -> bool:
     if not _END.acquire(timeout=wait):
         return False  # the drain taking the last pass outlived this caller's share: a pass may still run
     try:
-        first = not _CLOSED.is_set()
-        _CLOSED.set()
+        with _ACTIVITY_LOCK:
+            first = not _CLOSED.is_set()
+            _CLOSED.set()
+            ctx = _CONTEXT
         if not first or wait <= 0.0:
             return not LATCH.locked()  # a later call reads what the first left; without a grace no last pass runs
         if not LATCH.acquire(timeout=max(0.0, cutoff - time.monotonic())):
             _DRAIN_LOG.log(log, logging.WARNING,
                            "The display projections' pass outlived its share of the stop grace; it stays unjoined")
             return False
-        budget = _take_budget_mark(_CONTEXT) if _CONTEXT is not None else None
-        while budget is not None or _rows_queued() or update_generation_facts.pending():
-            if not _start_last_pass(budget, cutoff):
+        budget = _take_budget_mark(ctx) if ctx is not None else None
+        activity = _activity_mark(ctx, draining=True)
+        while budget is not None or activity is not None or _rows_queued() or update_generation_facts.pending():
+            if not _start_last_pass(ProjectionWork(None, (), budget, activity), cutoff, ctx):
                 return True
-            budget = None
+            budget, activity = None, None
             if not LATCH.acquire(timeout=max(0.0, cutoff - time.monotonic())):
                 _DRAIN_LOG.log(log, logging.WARNING, "The display projections' last pass outlived its share of the "
                                "stop grace; its rest stays unwritten")
@@ -312,13 +532,13 @@ def drain(deadline: Optional[float] = None) -> bool:
         _END.release()
 
 
-def _start_last_pass(budget: Optional[Callable[[], None]], cutoff: float) -> bool:
+def _start_last_pass(work: ProjectionWork, cutoff: float, ctx: Any) -> bool:
     """One last pass off the caller's thread, which releases the latch the caller holds when it ends. None starts when
     no time is left to wait for it (``cutoff``) or no thread starts: the latch is released and a taken mark is owed
     again, its work unwritten. False when none started."""
     try:
         if time.monotonic() < cutoff:
-            threading.Thread(target=project, args=(ProjectionWork(None, (), budget), LATCH),
+            threading.Thread(target=project, args=(work, LATCH),
                              name=f"{DUTY_NAME}-drain", daemon=True).start()
             return True
         _DRAIN_LOG.log(log, logging.WARNING, "No time is left in the stop grace to wait for the display projections' "
@@ -327,6 +547,6 @@ def _start_last_pass(budget: Optional[Callable[[], None]], cutoff: float) -> boo
         _DRAIN_LOG.log(log, logging.WARNING, "The display projections' last pass could not start; its work stays "
                        "unwritten", exc_info=True)
     LATCH.release()
-    if budget is not None:
-        _CONTEXT.budget_projection_dirty = True
+    if work.budget is not None:
+        mark_budget_dirty(ctx)
     return False

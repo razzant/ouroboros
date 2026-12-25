@@ -19,6 +19,7 @@ ARTIFACT_STATUS_READY_WITH_CHANGES = "ready_with_changes"
 ARTIFACT_STATUS_READY_NO_CHANGES = "ready_no_changes"
 ARTIFACT_STATUS_MISSING = "missing"
 ARTIFACT_STATUS_FAILED = "failed"
+CAPTURE_GAP_RETIRED_SOURCE = "retired_source"
 
 
 ARTIFACT_TERMINAL_STATUSES = {
@@ -52,4 +53,5 @@ _ARTIFACT_LIFECYCLE_FIELDS = {
     "artifact_error",
     "artifact_bundle",
     "artifact_finalized_at",
+    "workspace_capture_gap",
 }

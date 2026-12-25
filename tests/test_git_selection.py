@@ -22,6 +22,71 @@ import pytest
 from ouroboros import git_selection
 
 
+@pytest.mark.parametrize("fault", ["oversized-gitfile", "oversized-backlink", "backlink-fifo", "foreign-admin"])
+def test_boot_checkout_requires_a_complete_local_admin_binding(tmp_path, monkeypatch, fault):
+    for key in git_selection._REPOSITORY_OVERRIDES:
+        monkeypatch.delenv(key, raising=False)
+    repo, admin, foreign = (tmp_path / name for name in ("repo", "admin", "foreign"))
+    for directory in (repo, admin, foreign):
+        directory.mkdir()
+    marker, backlink = repo / ".git", admin / "gitdir"
+    marker.write_bytes(b"gitdir: ../admin\n")
+    backlink.write_bytes(os.fsencode(marker) + b"\n")
+    calls = []
+
+    def capture(args):
+        calls.append(args)
+        path = repo if args[-1] == "--show-toplevel" else foreign if fault == "foreign-admin" else admin
+        return 0, os.fsencode(path) + b"\n", b""
+
+    if fault.startswith("oversized-"):
+        damaged = marker if fault == "oversized-gitfile" else backlink
+        # The first 64 KiB end in an otherwise valid record; a bounded prefix is not proof of EOF.
+        start = damaged.read_bytes()
+        damaged.write_bytes(start + b"\n" * (65536 - len(start)) + b"foreign pointer\n")
+    elif fault == "backlink-fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFO is POSIX-only")
+        backlink.unlink()
+        os.mkfifo(backlink)
+    reason = {"oversized-gitfile": "too large", "oversized-backlink": "too large",
+              "backlink-fifo": "not a regular file", "foreign-admin": "another worktree or Git directory"}[fault]
+    with pytest.raises(git_selection.BootCheckoutUnverified, match=reason):
+        git_selection.checkout_for_boot(repo, capture)
+    assert calls == ([] if fault == "oversized-gitfile" else [["rev-parse", "--show-toplevel"],
+                                                           ["rev-parse", "--absolute-git-dir"]])
+
+
+@pytest.mark.parametrize("fault", ["timeout-return", "timeout-raised", "interrupted"])
+def test_checkout_head_observation_is_not_an_implicit_success(tmp_path, monkeypatch, fault):
+    from supervisor import git_ops, git_ops_updates
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    for key in git_selection._REPOSITORY_OVERRIDES:
+        monkeypatch.delenv(key, raising=False)
+
+    def capture(cmd, **kwargs):
+        assert kwargs["cwd"] == repo and kwargs["timeout"] > 0 and kwargs["text"] is False
+        if cmd[-1] in {"--show-toplevel", "--absolute-git-dir"}:
+            path = repo if cmd[-1] == "--show-toplevel" else repo / ".git"
+            return 0, os.fsencode(path.resolve()) + b"\n", b""
+        assert cmd == ["git", "rev-parse", "--verify", "HEAD^{commit}"]
+        if fault == "interrupted":
+            raise InterruptedError("owner stop")
+        if fault == "timeout-raised":
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return git_ops.FETCH_TIMEOUT_RC, b"", b"synthetic Git timeout"
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", capture)
+    if fault == "interrupted":
+        with pytest.raises(InterruptedError, match="owner stop"):
+            git_ops_updates.boot_checkout_refusal(repo)
+    else:
+        reason = git_ops_updates.boot_checkout_refusal(repo)
+        assert "HEAD" in reason and ("synthetic Git timeout" if fault == "timeout-return" else "timed out") in reason
+
+
 @pytest.fixture
 def _restore_git_selection_env(monkeypatch):
     """Anchor Git-selection env keys at the bottom of monkeypatch's undo stack so keys that
@@ -450,17 +515,22 @@ def test_the_choice_survives_worker_path_setup_and_bootstrap_dispatch(
 
     def fake_sub_run(argv, **kwargs):
         seen_sub.append(list(argv))
+        if argv[1:] == ["rev-parse", "--show-toplevel"]:
+            return SimpleNamespace(returncode=0, stdout=os.fsencode(repo) + b"\n", stderr=b"")
+        if argv[1:] == ["rev-parse", "--absolute-git-dir"]:
+            return SimpleNamespace(returncode=0, stdout=os.fsencode(repo / ".git") + b"\n", stderr=b"")
         if argv[1:] == ["rev-parse", "HEAD"]:
-            return SimpleNamespace(returncode=0, stdout="b" * 40 + "\n")
+            return SimpleNamespace(returncode=0, stdout=b"b" * 40 + b"\n", stderr=b"")
         return SimpleNamespace(returncode=1, stdout="")
 
     monkeypatch.setattr(launcher_bootstrap.subprocess, "run", fake_sub_run)
     repo = tmp_path / "repo"
-    repo.mkdir()
+    (repo / ".git").mkdir(parents=True)
     assert launcher_bootstrap.checkout_sha(repo) == "b" * 40
     assert launcher_bootstrap.launcher_sources_changed(repo, loaded_sha="a" * 40) is True
-    assert seen_sub[0] == [chosen, "rev-parse", "HEAD"]
-    assert seen_sub[2][:4] == [chosen, "diff", "--quiet", "a" * 40]
+    reads = [[chosen, "rev-parse", option] for option in ("--show-toplevel", "--absolute-git-dir", "HEAD")]
+    assert seen_sub[:6] == reads * 2
+    assert seen_sub[6][:4] == [chosen, "diff", "--quiet", "a" * 40]
 
     seen_hidden: list[list[str]] = []
     context = SimpleNamespace(hidden_run=lambda argv, **kw: seen_hidden.append(list(argv)) or SimpleNamespace(returncode=0))
@@ -744,8 +814,8 @@ def test_update_store_compatibility_uses_selected_git(monkeypatch, update_git_ex
 
     seen = []
 
-    def run(argv, *, cwd, capture_output, env):
-        assert cwd == "test repo" and capture_output is True
+    def run(argv, *, cwd, capture_output, env, timeout):
+        assert cwd == "test repo" and capture_output is True and timeout > 0
         assert env["LC_ALL"] == env["LANG"] == "C"
         seen.append(argv)
         return SimpleNamespace(returncode=0, stdout=THREAD_FORMAT.encode("ascii"))
@@ -766,9 +836,9 @@ def test_update_store_head_uses_selected_git(monkeypatch, update_git_executable)
 
     sha = "c" * 40
 
-    def run(argv, *, cwd, capture_output, text, env):
+    def run(argv, *, cwd, capture_output, text, env, timeout):
         assert argv == [update_git_executable, "rev-parse", "--verify", "HEAD^{commit}"]
-        assert cwd == "test repo" and capture_output is True and text is True
+        assert cwd == "test repo" and capture_output is True and text is True and timeout > 0
         assert env["LC_ALL"] == env["LANG"] == "C"
         return SimpleNamespace(returncode=0, stdout=f"{sha}\n")
 

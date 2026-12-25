@@ -102,7 +102,7 @@ def _record_startup_refusal(
     ctx: Any, task: Mapping[str, Any], *, reason: str, reset_at: str = "",
     detail: str = "", facts: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    """Stash the typed unrun refusal for the caller's zero-spend terminal — with
+    """Stash the typed unrun refusal and any cost gap for the caller's terminal — with
     the producer's detail and facts (a busy lock's holder), so the parent-facing
     outcome says WHY instead of a bare reason code."""
 
@@ -153,10 +153,10 @@ def bootstrap_before_context(ctx: Any, task: Mapping[str, Any], dispatch: Any) -
     substrate choice was the PARENT's, made by selecting the row, so the host
     executes it — freeze the route, start the exact leaf, enter supervision —
     before any metered round for fresh work. Saved cognition chooses its next operation. The nanny's
-    model rounds exist for judgment on meaningful wakes. Blocked routes and
-    definite start refusals end the child unrun and typed at $0; custody
-    uncertainty always wakes the model instead, and so does an unrun start
-    whose document import a later start settles. Proven recovery handoffs are
+    model rounds exist for judgment on meaningful wakes. Blocked routes and definite start
+    refusals normally end the child unrun; $0 needs separate no-dispatch evidence. Custody
+    uncertainty, a claim refusal with unpriced diagnostics, and an unrun start with a document
+    import to resolve wake the model instead. Proven recovery handoffs are
     still adopted first, and durable zero-run/unknown-evidence fences outrank
     every other branch — a fence may hide a live prior run, so no unrun
     terminal may be claimed over one.
@@ -198,15 +198,16 @@ def bootstrap_before_context(ctx: Any, task: Mapping[str, Any], dispatch: Any) -
         try:
             from ouroboros.delegate_accepted import saved_start
             from ouroboros.delegate_custody_current import task_snapshot
+            from ouroboros.helper_receipt import recorded_start_metadata
 
             known = task_snapshot(custody.custody_root(ctx), str(getattr(ctx, "task_id", "") or task.get("id") or ""))
             facts = {  # an uncollected run with what is saved of its end and of its start's own answer beside it
                 "runs": [{"run_id": run.run_id, "settled": run.settled, "terminal_state": run.terminal_state,
-                          "liveness": "unobserved", **({} if run.settled else saved_start(
+                          "liveness": "unobserved", **(recorded_start_metadata(run.request_event) if run.settled else saved_start(
                               custody.custody_root(ctx), run.invocation_id, run.run_id))}
                          for run in known["runs"].values() if not run.review_owned],
                 "pending_invocations": [{"pending_invocation_id": item["invocation_id"],
-                                         "retry_of": item["invocation_id"]}
+                                         "retry_of": item["invocation_id"], **recorded_start_metadata(item)}
                                         for item in known["pending"] if not custody.review_owned_source(item.get("source"))],
             }
         except Exception:
@@ -293,7 +294,6 @@ def _pre_start_leaf(
     waiting is the model's own ``delegate_wait`` decision, so owner messages,
     hurry controls and parallel children stay live for the whole run."""
 
-    from ouroboros.delegate_documents import first_start_selection
     from ouroboros.delegate_shared import delegate_payload
     from ouroboros.subagent_runtime import exact_start
 
@@ -301,11 +301,12 @@ def _pre_start_leaf(
     # carries the producer's own payload, never a stringified result object. An
     # UNREADABLE payload proves nothing about the run's absence, so it wakes the
     # model with the fault rather than claiming a $0 unrun terminal.
-    from ouroboros.delegate_bootstrap_identity import initial_receipt
+    from ouroboros.delegate_bootstrap_identity import assignment_inputs, initial_receipt
+    from ouroboros.store import StoreError
 
     try:
         prior = initial_receipt(ctx, actor_bootstrap)
-    except (OSError, ValueError, TimeoutError) as exc:  # the cause stays (an actor lock keeps its platform errno)
+    except (OSError, ValueError, StoreError) as exc:  # the cause stays (an actor lock keeps its platform errno)
         return json.dumps({"status": "configured_session_recovery_wake", "recovery": {
             "status": "recovery_required", "reason": "initial_invocation_unknown", "cause": f"{type(exc).__name__}: {exc}"}})
     if prior:
@@ -317,8 +318,7 @@ def _pre_start_leaf(
         "effort_fact": dict(actor_bootstrap.get("effort_fact") or {}), "_initial_bootstrap": True,
         **({"mode": actor_bootstrap["delegated_mode"]} if "delegated_mode" in actor_bootstrap else {}),
         **{key: actor_bootstrap[key] for key in ("directory_strategy", "scope_paths", "workspace") if key in actor_bootstrap},
-        **first_start_selection(actor_bootstrap),  # the parent's documents and schedule-time input copies
-        **({"_prepared_inputs": list(actor_bootstrap["prepared_input_files"])} if actor_bootstrap.get("prepared_input_files") else {}),
+        **assignment_inputs(actor_bootstrap, {}),  # the parent's documents and schedule-time input copies
     })
     try:
         payload = delegate_payload(started)
@@ -340,7 +340,8 @@ def _pre_start_leaf(
         return json.dumps({
             "status": "configured_session_startup_fault", "startup": payload,
         }, ensure_ascii=False, indent=2)
-    if _startup_refusal_definite(payload) and not _document_retry_wake(payload):
+    # A sealed command did not run, but the engine may have billed preflight diagnostics.
+    if _startup_refusal_definite(payload) and not payload.get("claim_resolution") and not _document_retry_wake(payload):
         _record_startup_refusal(
             ctx, task,
             reason=str(payload.get("reason") or ""),
@@ -731,10 +732,11 @@ def _prepare_actor_first_bootstrap(
     ctx: Any, task: Mapping[str, Any], dispatch: Any,
 ) -> str:
     """Freeze exact actor authority while keeping a new physical start pending."""
+    from ouroboros.persistent_reasoning import dispatched_fact
+
     snapshot = task.get("configured_subagent") if isinstance(task.get("configured_subagent"), dict) else {}
     route = snapshot.get("route") if isinstance(snapshot.get("route"), dict) else {}
-    start_rows: dict = {}
-    versions = dict(work_order_versions(task, start_rows=start_rows))
+    versions = dict(work_order_versions(task))
     work_order_fingerprint = next(iter(versions))
     work_order = versions.pop(work_order_fingerprint)
     work_order_chars = len(work_order)
@@ -748,7 +750,7 @@ def _prepare_actor_first_bootstrap(
         "config_fingerprint": str(snapshot.get("config_fingerprint") or ""),
         "canonical_work_order": work_order,
         "work_order_fingerprint": work_order_fingerprint,
-        "start_owner_rows": start_rows,
+        "queued_task": task,  # the physical request reads its legacy Reply sources before the immutable send is recorded
         # A read-only alternate fingerprint for an older model-issued start, never the next request body.
         "legacy_work_order_fingerprint": next(iter(versions), ""),
         "work_order_chars": work_order_chars,
@@ -757,11 +759,13 @@ def _prepare_actor_first_bootstrap(
         "exact_start_pending": True,
         "physical_started": False,
         # The dispatch's effort decision for the LEAF ({requested, applied, source}): the
-        # first physical start body carries exactly this level (``exact_start``).
-        "effort_fact": ({"requested": str(task.get("effort_requested") or ""),
-                         "applied": str(task.get("effort_level") or ""),
-                         "source": str(task.get("effort_source") or "")}
-                        if task.get("effort_source") else {}),
+        # first physical start body carries exactly this level (``exact_start``); a Persistent
+        # one keeps its origin and basis, read again from the task's scheduled intent.
+        "effort_fact": ((task.get("effort_source") == "persistent" and dispatched_fact(task))
+                        or ({"requested": str(task.get("effort_requested") or ""),
+                             "applied": str(task.get("effort_level") or ""),
+                             "source": str(task.get("effort_source") or "")}
+                            if task.get("effort_source") else {})),
         **({"delegated_mode": task["delegated_mode"]} if "delegated_mode" in task else {}),
         **{key: list(task[key]) if key in ("scope_paths", "attachment_paths") else task[key]
            for key in ("directory_strategy", "scope_paths", "workspace", "attachment_paths", "attachment_import",
@@ -895,11 +899,13 @@ def append_startup_receipt(
     elif receipt_status == "configured_session_started":
         # A fresh start, an accepted start read queued, running or with no state, or an adopted run: the acceptance
         # and its id are established here, never that a run is going.
+        # Facts, no wait plan: the leaf reads for itself, the nanny chooses when to wait (owner 2026-12-08).
         guidance = (
             "The engine accepted this start of the exact configured leaf; the receipt carries the id to supervise "
-            "it by, and delegate_wait reads its state. Waiting is your decision: call delegate_wait when you want "
-            "its facts, or use this round for parallel judgment first (schedule auxiliary "
-            "children, prepare how you will verify its result). Never rebuild its work. "
+            "it by, and delegate_wait reads its state. The leaf has its assignment and its workspace to read for "
+            "itself. What it reports is evidence to check. Waiting is your decision: call delegate_wait when you "
+            "want its facts; a round you take while it works re-reads your whole view, at the size your round facts "
+            "state where measured, and auxiliary children stay yours to schedule. Never rebuild its work. "
             "Replay an unresolved start with retry_of; an explicit selector and new "
             "prompt create an independent run. Every captured result still needs your disposition."
         )

@@ -124,6 +124,8 @@ _FILE_ROOT_DESCRIPTION = (
     "When omitted, relative paths use active_workspace; absolute paths select the permitted "
     "physical root (including user_files for home paths). Explicit roots remain explicit."
 )
+# Reference for sibling file tools co-resident with read_file (standing in every mode, Nano included).
+_FILE_ROOT_REF = "Resource root (same rules when omitted as read_file.root)."
 
 
 # ---------------------------------------------------------------------------
@@ -142,19 +144,19 @@ def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
         artifact_store_path_block_reason, is_skill_create_typo,
     )
     from ouroboros.protected_artifacts import block_reason_for_path
-    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+    from ouroboros.settings_launch_inputs import settings_control_path
+    from ouroboros.runtime_mode_policy import (
+        is_protected_runtime_path, mode_allows_protected_write, mode_has_unrestricted_agency,
+        normalize_repo_path, protected_write_block_message,
+    )
+    from ouroboros.tools.core_secret_paths import peer_state_edit_block
+    from ouroboros.tools.tool_resolution import body_relative_path
+    from ouroboros.workspace_copies import is_system_copy
 
     target = binding.target_path
     root = binding.root
     if reason := block_reason_for_path(ctx, target, operation, binding):
         return f"protected artifact path blocked: {reason}"
-    from ouroboros.runtime_mode_policy import (
-        is_protected_runtime_path, mode_allows_protected_write,
-        normalize_repo_path, protected_write_block_message,
-    )
-    from ouroboros.tools.tool_resolution import body_relative_path
-    from ouroboros.workspace_copies import is_system_copy
-
     if (body_path := body_relative_path(ctx, binding, own_body_copy=is_system_copy(ctx))) is not None:
         relative = normalize_repo_path(body_path)
         from ouroboros.tools.registry import _authorized_managed_update_resolver
@@ -163,15 +165,19 @@ def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
                 and not mode_allows_protected_write(get_runtime_mode())
                 and not _authorized_managed_update_resolver(ctx)):
             return protected_write_block_message(path=relative, runtime_mode=get_runtime_mode(), action="edit")
-    if root in {"active_workspace", "system_repo"} and binding.source in {
-        "active_workspace", "system_repo", "project_room"
-    }:
+    if reason := peer_state_edit_block(ctx, binding, path):
+        return reason
+    cyber = mode_has_unrestricted_agency(get_runtime_mode())
+    if not cyber and (owner_path := settings_control_path(target, SETTINGS_PATH)) is not None:
+        return f"{owner_path.name} is owner-edited control-plane state"
+    if (root in {"active_workspace", "system_repo"}
+            and binding.source in {"active_workspace", "system_repo", "project_room"}):
         return ""
     # The shared reservation applies its own mode rule, exactly as write_file reads it.
     if root == "artifact_store":
         if reason := artifact_store_path_block_reason(target, base_path=binding.base_path):
             return f"artifact_store path blocked: {reason}"
-    if mode_has_unrestricted_agency(get_runtime_mode()):
+    if cyber:
         return ""
     data_root = binding.state_drive_root
     if reason := _native_payload_mutation_block_reason(target, data_root):
@@ -185,15 +191,6 @@ def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
     if (_is_workspace_executor_control_state_path(target, binding.base_path)
             or _is_workspace_executor_control_state_path(target, data_root)):
         return "workspace executor process control-plane state"
-    try:
-        settings = pathlib.Path(SETTINGS_PATH)
-        if (target.exists() and settings.exists() and target.samefile(settings)) or (
-            target.parent.resolve() == settings.parent.resolve()
-            and target.name.lower() == settings.name.lower()
-        ):
-            return "settings.json is owner-edited control-plane state"
-    except OSError:
-        pass
     if root == "runtime_data":
         if block := _project_store_access_block(_normalize_data_read_path(ctx, path)):
             return block
@@ -248,12 +245,14 @@ def _resolve_edit_target(
         )
     target = pathlib.Path(binding.target_path)
     try:
-        rel = target.relative_to(binding.base_path).as_posix()
+        rel = safe_relpath(target.relative_to(binding.base_path).as_posix())
     except ValueError:
-        return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
+        if binding.root != "user_files" or not target.is_absolute():
+            return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
+        rel = str(target)
     if reason := _edit_mutation_block(ctx, binding, path):
         return None, "", None, f"⚠️ {error_tag}: {reason}"
-    return target, safe_relpath(rel), binding, ""
+    return target, rel, binding, ""
 
 
 def _runtime_mode() -> str:
@@ -1337,7 +1336,7 @@ def _edit_batch(
             ctx,
             path,
             root,
-            error_tag="EDIT_BATCH_BLOCKED",
+            error_tag=f"{source_tool.upper()}_BLOCKED",
             _resolved_binding=item_binding,
             bucket=bucket, skill_name=skill_name,
         )
@@ -1565,7 +1564,7 @@ def get_tools() -> List[ToolEntry]:
             ),
             "parameters": {"type": "object", "properties": {
                 "patch": {"type": "string", "description": "The full patch text (envelope lines optional)."},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Skill payload bucket for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Skill slug for root=skill_payload."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller); required to delete a file outside the repo roots."},
@@ -1587,7 +1586,7 @@ def get_tools() -> List[ToolEntry]:
                 "edits": {"type": "array", "items": {"type": "object",
                     "properties": {k: dict(v) for k, v in _EDIT_BATCH_ITEM_PROPERTIES.items()},
                     "required": list(_EDIT_BATCH_ITEM_REQUIRED)}},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Skill payload bucket for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Skill slug for root=skill_payload."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller)."},

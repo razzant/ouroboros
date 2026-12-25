@@ -28,6 +28,7 @@
     color: var(--text-meta);
     font: inherit;
     font-size: var(--type-meta);
+    line-height: inherit;
     cursor: pointer;
     transition: background 120ms ease;
 }
@@ -60,14 +61,27 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row > .rw-trigger {
 }
 /* A Project's name keeps one line at the controls' size and weight and ends in an ellipsis, so its capsule keeps the
    bar's height (owner 2026-11-01, A·14). The whole name is the title's hover text and accessible name, and heads the
-   room's work list the title opens (.rw-title); on a phone a name still cut leaves the consciousness chip its brain
-   and mark (room_work.js fitWord). */
+   room's work list the title opens (.rw-title); on a phone a name still cut, and on a desk a name with no recognizable
+   start, leaves the consciousness chip its brain and mark (room_work.js fitWord). */
 .project-panel-bar .app-page-title-row > .app-page-title { font-size: var(--type-body); font-weight: 600; }
 :is(.chat-page-header, .project-panel-bar) > .app-page-title-block { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 /* The consciousness chip follows the title block and keeps its width (consciousness.css); the commands take the bar's
    far end, so the title yields first. */
 :is(.chat-page-header, .project-panel-bar) > :is(.app-page-actions, .app-page-trailing) { flex: 0 0 auto; margin-inline-start: auto; }
 .project-panel-bar { column-gap: var(--space-2); }
+/* A desk's Project bar whose name shows no recognizable start even after the chip gave up its word (room_work.js
+   fitWord; #5001) takes the scale's smaller gaps and insets, one row of one height still; the chip, its brain and mark
+   alone, keeps the smallest inset, never narrower than its height. */
+.project-panel-bar[data-fit="tight"] { column-gap: var(--space-1); }
+.project-panel-bar[data-fit="tight"] > .app-page-trailing { gap: var(--space-1); }
+.project-panel-bar[data-fit="tight"] > .app-page-trailing > .chat-header-btn { padding-inline: var(--space-2); }
+.project-panel-bar[data-fit="tight"] > .app-page-trailing > .cx-chip {
+    gap: var(--space-1); padding-inline: var(--space-1); min-width: var(--control-h-float);
+}
+.project-panel-bar[data-fit="tight"] .app-page-title-row { padding-inline: var(--space-2) var(--space-1); }
+.project-panel-bar[data-fit="tight"] .app-page-title-row > .rw-trigger[data-word="off"] {
+    margin-inline-start: 0; padding-inline: var(--space-1) var(--space-2); gap: var(--space-1);
+}
 :is(.chat-page-header, .project-panel-bar) .app-page-title-row {
     box-sizing: border-box;
     display: inline-flex; align-items: center; gap: 0; max-width: 100%; min-width: 0;
@@ -471,6 +485,7 @@ html[data-layout="docked"] .chat-page-header .app-page-title-row {
     backdrop-filter: var(--glass);
     font: inherit;
     font-size: var(--type-meta);
+    line-height: inherit;
     cursor: pointer;
 }
 .rw-back[hidden] { display: none; }

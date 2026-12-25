@@ -561,10 +561,12 @@ def _focus_artifact_homes(target: pathlib.Path, roots, category: pathlib.Path):
 def retained_focus_path_refusal(ctx: ToolContext, target: pathlib.Path, *, data_roots=None,
                                 artifact_base: pathlib.Path | None = None) -> str:
     """The catalogue's rule at the physical artifact placement, not on a similar name or digest."""
+    from ouroboros.artifacts import LATE_REVIEW_PLACEMENT_PREFIX
     from ouroboros.confined_files import same_store_object
     from ouroboros.task_finalization import FOCUS_SOURCE_CATEGORY_DIR, FOCUS_SOURCE_NAME_PREFIX
 
-    if not target.name.casefold().startswith(FOCUS_SOURCE_NAME_PREFIX) or not _restricted_actor(ctx):
+    name = target.name.casefold()
+    if not name.startswith((FOCUS_SOURCE_NAME_PREFIX, LATE_REVIEW_PLACEMENT_PREFIX)) or not _restricted_actor(ctx):
         return ""
     category = pathlib.Path(FOCUS_SOURCE_CATEGORY_DIR)
     if artifact_base is None:
@@ -575,7 +577,10 @@ def retained_focus_path_refusal(ctx: ToolContext, target: pathlib.Path, *, data_
     else:
         homes = (artifact_base / category,)
     try:
-        return _FOCUS_REFUSAL if any(same_store_object(target.parent, home, strict=True) for home in homes) else ""
+        if any(same_store_object(target.parent, home, strict=True) for home in homes):
+            return ("⚠️ TOOL_FORBIDDEN (retained late review): read the original source under its own scope"
+                    if name.startswith(LATE_REVIEW_PLACEMENT_PREFIX) else _FOCUS_REFUSAL)
+        return ""
     except OSError:
         return "⚠️ TOOL_FORBIDDEN (retained focus source): cannot verify the source directory identity"
 

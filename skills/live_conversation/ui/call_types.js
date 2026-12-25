@@ -57,6 +57,7 @@
  * @property {'played'} type
  * @property {string} item_id
  * @property {number} played_ms
+ * @property {number=} played_samples
  */
 /**
  * @typedef {Object} CallContext

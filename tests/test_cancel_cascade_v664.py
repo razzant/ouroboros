@@ -27,19 +27,24 @@ def _request(drive, task_id, *, cascade=False):
     request_cancel(drive, task_id, scope=SCOPE_CASCADE if cascade else "", allow_settled_target=True)
 
 
-def test_a_500_child_cascade_never_evicts_its_own_fence(monkeypatch):
+def test_a_500_child_cascade_never_evicts_its_own_fence(monkeypatch, tmp_path):
     """The per-root ceiling is 500, so a big tree must not prune the very fences
     that are still refusing admissions — including after the final sweep."""
-    import supervisor.queue as q
+    from ouroboros import cancel_intents
     import supervisor.task_lifecycle as tl
+    from supervisor import terminal_delivery
     from supervisor.task_lifecycle import cancel_task_by_id
 
     children = [
         {"id": f"c{index}", "root_task_id": "root", "parent_task_id": "root"}
         for index in range(500)
     ]
-    monkeypatch.setattr(q, "PENDING", [{"id": "root"}, *children], raising=False)
-    monkeypatch.setattr(q, "RUNNING", {}, raising=False)
+    q, _ = _isolate_queue(monkeypatch, tmp_path, [{"id": "root"}, *children])
+    _request(tmp_path, "root", cascade=True)
+    # The real root request authorizes this sweep; the 500 members are a fence
+    # pressure case, not 500 independent store and delivery tests.
+    monkeypatch.setattr(cancel_intents, "request_cancel", lambda *_a, **_kw: {})
+    monkeypatch.setattr(terminal_delivery, "deliver_cascade_summary", lambda *_a, **_kw: True)
     # Pre-fill the registry so pruning is genuinely triggered.
     monkeypatch.setattr(
         tl, "CANCELLED_ROOT_FENCES",

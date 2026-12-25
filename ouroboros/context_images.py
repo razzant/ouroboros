@@ -27,27 +27,86 @@ def image_positions(messages):
 
 
 def image_floor(owner_mode='max'):
-    """(keep, high water): Nano chosen by the owner batches >4 to 2; Max/Low keep their >10 to 5 floor."""
-    from ouroboros.context_budget import (MAX_LIVE_IMAGE_BLOCKS, LIVE_IMAGE_BLOCKS_HIGH_WATER,
-                                          NANO_LIVE_IMAGE_BLOCKS, NANO_LIVE_IMAGE_BLOCKS_HIGH_WATER)
-    return ((NANO_LIVE_IMAGE_BLOCKS, NANO_LIVE_IMAGE_BLOCKS_HIGH_WATER) if owner_mode == 'nano'
-            else (MAX_LIVE_IMAGE_BLOCKS, LIVE_IMAGE_BLOCKS_HIGH_WATER))
+    """(keep, high water): Nano batches >4 to 2; Low batches >10 to 5; Max batches >25 to 10."""
+    from ouroboros.context_budget import (
+        LIVE_IMAGE_BLOCKS_HIGH_WATER,
+        MAX_LIVE_IMAGE_BLOCKS,
+        MAX_MODE_LIVE_IMAGE_BLOCKS,
+        MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER,
+        NANO_LIVE_IMAGE_BLOCKS,
+        NANO_LIVE_IMAGE_BLOCKS_HIGH_WATER,
+    )
+    if owner_mode == 'nano':
+        return (NANO_LIVE_IMAGE_BLOCKS, NANO_LIVE_IMAGE_BLOCKS_HIGH_WATER)
+    if owner_mode == 'low':
+        return (MAX_LIVE_IMAGE_BLOCKS, LIVE_IMAGE_BLOCKS_HIGH_WATER)
+    return (MAX_MODE_LIVE_IMAGE_BLOCKS, MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER)
 
 
-def evict_stale_image_blocks(messages, *, incoming=0, owner_mode='max', readable_only=False, reader_available=True):
+def evict_stale_image_blocks(messages, *, incoming=0, owner_mode='max', readable_only=False,
+                             reader_available=True, telemetry=None):
     """Replace the oldest images by placeholders down to ``image_floor`` once past its high water."""
     keep, high = image_floor(owner_mode)
     positions = image_positions(messages)
-    total = len(positions) + max(0, int(incoming))
+    inc = max(0, int(incoming))
+    total = len(positions) + inc
     if total <= high:
         return False
     changed = False
+    evicted = 0
+    first_changed_mi = None
     for mi, bi in positions[:total - keep]:
         if readable_only and not messages[mi]['content'][bi].get('_source_path'):
             continue
         messages[mi]['content'][bi] = image_placeholder(messages[mi]['content'][bi], reader_available=reader_available)
+        if first_changed_mi is None:
+            first_changed_mi = mi
+        evicted += 1
         changed = True
+    if changed and isinstance(telemetry, dict):
+        telemetry.update({
+            'owner_mode': owner_mode,
+            'high_water': high,
+            'floor': keep,
+            'before_images': len(positions),
+            'incoming_images': inc,
+            'evicted_count': evicted,
+            'remaining_images': len(positions) - evicted + inc,
+            'first_changed_message_index': first_changed_mi,
+        })
     return changed
+
+
+def record_image_eviction(slot, facts) -> None:
+    """Append one structured `image_eviction` telemetry row to `events.jsonl` when a live slot is bound."""
+    if slot is None or not isinstance(facts, dict) or not facts.get('evicted_count'):
+        return
+    drive_root = getattr(slot, 'drive_root', None)
+    task_id = str(getattr(slot, 'task_id', '') or '').strip()
+    if not drive_root or not task_id:
+        return
+    try:
+        import pathlib
+        from ouroboros.utils import append_jsonl, utc_now_iso
+
+        plan = getattr(slot, 'context_fit_plan', None)
+        event = {
+            'type': 'image_eviction',
+            'ts': utc_now_iso(),
+            'task_id': task_id,
+            'cause': 'image_eviction',
+            **facts,
+        }
+        if plan is not None:
+            model = str(getattr(plan, 'model', '') or '').strip()
+            provider = str(getattr(plan, 'provider', '') or '').strip()
+            if model:
+                event['model'] = model
+            if provider:
+                event['provider'] = provider
+        append_jsonl(pathlib.Path(drive_root) / 'logs' / 'events.jsonl', event)
+    except Exception:
+        pass
 
 
 def fresh_call_images(messages, *, owner_mode='max'):

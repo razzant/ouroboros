@@ -12,19 +12,21 @@
  * status_mark.js draws the two together.
  */
 import { paintCardModel } from './card_model.js';
-import { fmt, tr, tx } from './i18n.js';
+import { adoptCardAttempt, selectCardAttempt } from './settled_card.js';
+import { syncStandardRetry } from './standard_retry.js';
+import { catalogChrome, fmt, tr, tx } from './i18n.js';
 import { isTerminalTaskDetail, taskPresentation, taskTerminalPhase } from './log_events.js';
 import { startingStatus } from './host_starting_status.js';
 import { activeModelWaits } from './model_wait.js';
 import { clockTime } from './utils.js';
 import {
-    activityWaitPhase, CENSUS_MARKS, chipWord, desiredLiveCardPhase, observeChildMember, observeChildPhase, setLiveCardPhase,
+    activityWaitPhase, CENSUS_MARKS, chipWord, desiredLiveCardPhase, followRuns, observeChildMember, observeChildPhase, setLiveCardPhase,
 } from './task_phase_chip.js';
 import {
     ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP_EARLIER, ACTION_STOP_NOW, REUSABLE_TASK_IDS,
     TASK_CONTROL_TRIGGER_LABEL, createTaskResumeButton, createTaskCloseButton, closeExpiredOffer, deadlineExpiredWord,
     hurryTaskAction, isRootTaskRow, openTaskControlMenu, openTaskControls, requestStop, requestStopAll, resumePending, resumeTaskAction,
-    taskControlActions, taskControlBusy,
+    taskCloseLabel, taskControlActions, taskControlBusy, taskResumeLabel,
 } from './task_control_menu.js';
 
 // A known outcome keeps its word's tone, its dot beside it (status_mark.js): Done and Done with warnings succeed (the
@@ -62,7 +64,7 @@ const QUESTIONS = new Set(['question', 'open_question']);
 /** The state one chat instance shows before its first body: an idle room and no works. */
 export function emptyWorkState() {
     return { room: IDLE_ROOM, works: [], episodes: new Map(), members: new Set(), attempts: new Map(), complete: false,
-        memberStates: null, main: null, tiers: null, leads: new Map(), processings: new Map(), questions: new Map() };
+        memberStates: null, main: null, tiers: null, leads: new Map(), processings: new Map(), questions: new Map(), runTitles: new Map() };
 }
 
 // One question's key across the turn, the census rows and the work list: its task and its quiz.
@@ -91,12 +93,15 @@ export function reconcileWorkState(prior, data, chatId, connected = true, reques
     const before = prior || emptyWorkState();
     const current = connected && data?.supervisor_ready !== false;
     const rows = list(data?.active_chat_activities).filter((row) => row?.activity_id);
-    const attempts = new Map();
+    const attempts = new Map(), runTitles = new Map();
     if (current) for (const row of rows) {
-        if (Number.isInteger(row.task_attempt)) attempts.set(String(row.activity_id), row.task_attempt);
+        const id = String(row.activity_id);
+        if (Number.isInteger(row.task_attempt)) attempts.set(id, row.task_attempt);
+        if (row.run_title) runTitles.set(id, row);
     }
     if (!Array.isArray(data?.works)) {
-        const seen = attempts.size || before.attempts.size ? { ...before, attempts } : before;
+        // No work in this read owns a title from it.
+        const seen = attempts.size || before.attempts.size || before.runTitles?.size ? { ...before, attempts, runTitles: new Map() } : before;
         return before.memberStates ? { ...seen, memberStates: new Map(), memberReadAt: requestedAt, memberReadFailed: true } : seen;
     }
     const complete = Boolean(connected) && data.works_complete === true && data.supervisor_ready === true;
@@ -141,7 +146,7 @@ export function reconcileWorkState(prior, data, chatId, connected = true, reques
         if (said) questions.set(questionKey(item), said);
     }
     return { room, works: [...listed, ...kept], episodes, members, memberStates, memberReadAt: requestedAt,
-        memberReadFailed: false, attempts, complete, main, tiers, leads, processings, questions };
+        memberReadFailed: false, attempts, complete, main, tiers, leads, processings, questions, runTitles };
 }
 
 /** Whether the server says a parked state's hard deadline has passed: its own boolean or reason, never a clock here.
@@ -197,18 +202,18 @@ export function deadlineExpiredIn(data, taskId) {
 }
 
 /** A work's or a room's one short word, from its activity, transition and exact call (the cards' chip words). */
-export function activityWord(state = {}) {
-    if (deadlineExpiredState(state)) return deadlineExpiredWord();
+export function activityWord(state = {}, say) {
+    if (deadlineExpiredState(state)) return deadlineExpiredWord(say);
     switch (state.activity) {
     case 'working':
-        if (state.transition === 'finalizing') return chipWord('finalizing');
-        if (state.transition === 'pausing') return chipWord('pausing');
-        return chipWord(CALL_WORDS[state.call] || 'working');
-    case 'queued': return chipWord('queued');
-    case 'waiting': return asked(state) ? chipWord('ownerWait') : chipWord('waiting');
-    case 'paused': return chipWord('paused');
+        if (state.transition === 'finalizing') return chipWord('finalizing', say);
+        if (state.transition === 'pausing') return chipWord('pausing', say);
+        return chipWord(CALL_WORDS[state.call] || 'working', say);
+    case 'queued': return chipWord('queued', say);
+    case 'waiting': return chipWord(asked(state) ? 'ownerWait' : 'waiting', say);
+    case 'paused': return chipWord('paused', say);
     case 'idle': return 'Online';
-    default: return chipWord('unconfirmed');
+    default: return chipWord('unconfirmed', say);
     }
 }
 
@@ -239,16 +244,26 @@ const COUNTED_REASONS = {
         : fmt('{count} subagents it waits for are paused', { count: n, n })),
 };
 
+// Closed hold labels (gateway/work_status.py _SHARED_CODE_TEXTS); first asks by code. Keep the literal JSON for parity.
+const SHARED_HOLD_LABELS = {
+    "project_admission": ["Waiting for Project verification", "Waiting for task scope verification",
+        "Waiting: previous run unconfirmed", "Held: original Project not recorded", "Ending: its outcome is being recorded",
+        "Waiting for the Project folder"],
+    "peer_answer": ["Waiting for the linked Ouroboros's answer"]
+};
+
 // A work's name inside a sentence: quoted, and set apart in its own direction (U+2068 first-strong isolate … U+2069),
 // so a title in another script or direction never breaks the sentence around it (gateway/work_status.py isolated).
 const isolated = (name) => `\u2068${name}\u2069`;
 
-// What a sleep waits for, one clause per kind the server named (gateway/work_status.py SLEEP_CLAUSES; the web fixture
+// What a sleep waits for, one clause per kind the server named (ouroboros/model_sleep.py SLEEP_CLAUSES; the web fixture
 // pins both), joined by "or" in its order, its time last: a name stays as written inside its quotes, a count stays a
-// parameter and a chosen time reads in the viewer's clock.
+// parameter and a chosen time reads in the viewer's clock. A sleep's named task writes or finishes; a task wait's finishes.
 const SLEEP_CLAUSES = {
+    task_or_writes: ({ name }) => fmt('“{name}” writes or finishes', { name: isolated(name) }),
+    tasks_or_writes: ({ count: n }) => (n === 1 ? tr('work.sleep.tasks_or_writes', 'the task it chose writes or finishes')
+        : fmt('one of {count} tasks writes or finishes', { count: n, n })),
     task: ({ name }) => fmt('“{name}” finishes', { name: isolated(name) }),
-    task_or_writes: ({ name }) => fmt('“{name}” finishes or writes', { name: isolated(name) }),
     tasks: ({ count: n }) => (n === 1 ? tr('work.sleep.task', 'the task it chose finishes')
         : fmt('one of {count} tasks finishes', { count: n, n })),
     all_tasks: ({ count: n }) => fmt('all {count} tasks it chose finish', { count: n, n }),
@@ -256,7 +271,6 @@ const SLEEP_CLAUSES = {
         : fmt('one of {count} external runs finishes', { count: n, n })),
     service: () => tr('work.sleep.service', 'a service it started stops'),
     reviewer: () => tr('work.sleep.reviewer', 'a reviewer answers'),
-    sender: ({ name }) => fmt('“{name}” writes', { name: isolated(name) }),
     mail: () => tr('work.sleep.mail', 'a message arrives'),
     time: ({ at }) => clock(at),
 };
@@ -268,17 +282,19 @@ function sleepText(wake) {
     return fmt('Sleeping until {what}', { what: said.reduce((a, b) => fmt('{a} or {b}', { a, b })) });
 }
 
+// A tail counted by the server, and the one wording of external runs (in a line and on a root's telemetry line).
+const countedTail = (tails, code) => tails.find((tail) => tail?.code === code && Number.isInteger(tail.count));
+const runsWords = (n) => (n === 1 ? tr('work.because.one_external_run', '1 external run')
+    : fmt('{count} external runs', { count: n, n }));
 // Helpers and external runs still working side by side are said in one sentence, so the line never says it twice.
 function tailWords(tails) {
-    const counted = (code) => tails.find((tail) => tail?.code === code && Number.isInteger(tail.count));
-    const helpers = counted('helpers_running');
-    const runs = counted('delegated_running');
+    const helpers = countedTail(tails, 'helpers_running');
+    const runs = countedTail(tails, 'delegated_running');
     if (!helpers || !runs) return tails.map(reasonText);
     const both = fmt('{subagents} and {runs} still working', {
         subagents: helpers.count === 1 ? tr('work.because.one_helper', '1 subagent')
             : fmt('{count} subagents', { count: helpers.count, n: helpers.count }),
-        runs: runs.count === 1 ? tr('work.because.one_external_run', '1 external run')
-            : fmt('{count} external runs', { count: runs.count, n: runs.count }),
+        runs: runsWords(runs.count),
     });
     return tails.flatMap((tail) => (tail === helpers ? [both] : tail === runs ? [] : [reasonText(tail)]));
 }
@@ -289,6 +305,10 @@ function tailWords(tails) {
  *  sentence (a Pause that declared nobody) says nothing, and the words a Pause recorded are its author's, whoever
  *  declared it: only the frame before them is translated. */
 export function reasonText(reason) {
+    return renderReason(reason, tr);
+}
+
+function renderReason(reason, sayFixed) {
     if (!reason || typeof reason !== 'object') return '';
     const code = String(reason.code || '');
     const text = typeof reason.text === 'string' ? reason.text : code;
@@ -299,27 +319,34 @@ export function reasonText(reason) {
     if (code === 'sleeping' && Array.isArray(reason.wake)) return sleepText(reason.wake) || text;
     // The work a queued one stands behind, by its census name (gateway/work_status.py QUEUED_BEHIND; fixture pins both).
     if (code === 'queued' && reason.behind?.name) return fmt('behind “{name}”', { name: isolated(String(reason.behind.name)) });
+    if (Object.hasOwn(SHARED_HOLD_LABELS, code)) {
+        const labels = SHARED_HOLD_LABELS[code];
+        if (labels[0] === text) return tr(`work.because.${code}`, text);
+        return labels.includes(text) ? tx(text, `work.because.${code}`) : text;
+    }
     // A silence dated by the host reads with its time: the date is the fact (owner 09.11).
     if (code === 'no_progress' && clock(reason.since)) return fmt('No recorded progress since {time}', { time: clock(reason.since) });
-    return tr(`work.because.${code}`, text);
+    return sayFixed(`work.because.${code}`, text);
 }
 
-/** For a queued work's details: the id of the work it stands behind and the lane the scheduler recorded, its Project
- *  or a folder by its path; '' for any other work or one without a recorded holder. */
+/** For a queued work's details: the id of the work it stands behind and the folder the scheduler recorded, by its
+ *  path (#4538: a lane is a shared folder); '' for any other work or one without a recorded holder. */
 export function behindWords(work = {}) {
     const behind = work?.activity === 'queued' ? list(work.because)[0]?.behind : null;
-    if (!behind?.task_id) return '';
-    const lane = behind.lane === 'folder' && behind.folder ? fmt('the folder {path}', { path: String(behind.folder) })
-        : tr('work.behind.project', 'its Project');
-    return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane });
+    if (!behind?.task_id || !behind.folder) return '';
+    return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane: fmt('the folder {path}', { path: String(behind.folder) }) });
+}
+
+function workTimeMs(at) {
+    const ms = Number.isFinite(Number(at)) ? Number(at) * 1000 : Date.parse(String(at ?? ''));
+    return ms && Number.isFinite(ms) ? ms : null;
 }
 
 /** A moment in the viewer's clock (epoch seconds or an ISO instant): its time today, its date as well on another day,
  *  so an old one never reads as today's; '' when there is none. It is the chat's one compact clock (utils.js
  *  clockTime: the 24-hour day, the interface language), so a Pause's time reads as the row and the menu beside it do. */
 export function clock(at) {
-    const ms = Number.isFinite(Number(at)) ? Number(at) * 1000 : Date.parse(String(at ?? ''));
-    return ms && Number.isFinite(ms) ? clockTime(ms) : '';
+    return clockTime(workTimeMs(at));
 }
 
 /** A held work's latest refused Resume (`last_resume`, work_stop.last_resume on the server) as its line's last clause,
@@ -334,10 +361,10 @@ export function resumeAttemptClause(attempt) {
 }
 
 /** The same attempt with the door's own words after its clause (the card's details, Main's owner-action message):
- *  a host sentence, read in the install's language by its exact text (`tx`). */
+ *  read an exact dictionary entry when available, without submitting the recorded reason for translation. */
 export function resumeAttemptWords(attempt) {
     const clause = resumeAttemptClause(attempt);
-    const text = clause ? tx(attempt.text) : '';
+    const text = clause ? tx(attempt.text, '', { passive: true }) : '';
     return text ? `${clause}: ${text}` : clause;
 }
 
@@ -352,13 +379,24 @@ export function resumeAttemptWords(attempt) {
 const PAUSE_ATTRIBUTION = new Set(['paused_by_owner', 'paused_by_mind', 'paused_unattributed', 'saved_on_stop',
     'after_restart', 'after_panic', 'spending_limit', 'technical_pause']);
 
-export function workLine(work = {}, word = activityWord(work)) {
-    const reasons = list(work.because).filter((reason) => reason?.code !== 'deadline_expired');
-    const first = deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
+/** The one reason a work's line says (`workLine`), else undefined: its first, or past its deadline its first that
+ *  attributes the Pause. A caller asking whether the line already says a reason asks this, never the whole list. */
+export function lineReason(work = {}) {
+    const reasons = list(work?.because).filter((reason) => reason?.code !== 'deadline_expired');
+    return deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
+}
+
+// `leave` the tails a root's subagent map says itself: its helpers on the fork and its Team door, its external runs on
+// the card's telemetry line (chat_activity.js renderLiveCardMeta; projectedCardView).
+const TEAM_TAILS = new Set(['helpers_running', 'delegated_running']), RUN_TAILS = new Set(['delegated_running']);
+const HELPER_TAILS = new Set(['helpers_running']);
+export function workLine(work = {}, word = activityWord(work), { leave = null } = {}) {
+    const first = lineReason(work);
     const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(first);
     const sentence = said === word ? '' : said;
     const pressed = sentence && first.code === 'paused_by_owner' ? clock(first.since) : '';
-    return [sentence, pressed, ...tailWords(list(work.tails)), resumeAttemptClause(work.last_resume)]
+    const tails = list(work.tails).filter((tail) => !leave?.has(tail?.code));
+    return [sentence, pressed, ...tailWords(tails), resumeAttemptClause(work.last_resume)]
         .filter(Boolean).join(' · ');
 }
 
@@ -399,7 +437,8 @@ export const roomAmber = (room) => (!room?.amber || (room.activity === 'waiting'
 
 /** The amber mark said in words, for the room's accessible name: the colour is never the only way it is told. An
  *  unanswered question nobody waits on is never said as a wait. */
-export const amberNote = (kind) => (kind === 'question' ? tr('work.amber.question', 'A question waits for your answer')
+const translateAmber = tr;
+export const amberNote = (kind, tr = translateAmber) => (kind === 'question' ? tr('work.amber.question', 'A question waits for your answer')
     : kind === 'unanswered' ? tr('work.amber.unanswered', 'An unanswered question is here')
         : kind === 'delivery' ? tr('work.amber.delivery', 'An answer here was recorded; its delivery is unknown')
             : kind === 'action' ? tr('work.amber.action', 'Something here waits for you') : '');
@@ -422,29 +461,39 @@ export function roomStatusView(state, {
 } = {}) {
     const view = (kind, text, tone, mark, extra = {}) => ({ kind, text, tone, mark, owner: false, amber: '', ...extra });
     if (!connected) {
-        return view('offline', 'Reconnecting…', 'offline', 'ring', serverAnswers ? {
-            step: tr('work.server_answers.step', 'server answers'),
-            title: tr('work.server_answers', 'The server answers, but live updates cannot connect.') } : {});
+        if (!serverAnswers) return view('offline', 'Reconnecting…', 'offline', 'ring');
+        const { text: step, source: stepSource } = catalogChrome(tr => tr('work.server_answers.step', 'server answers'));
+        const { text: title, source: titleSource, catalog: titleCatalog } = catalogChrome(tr => tr('work.server_answers', 'The server answers, but live updates cannot connect.'));
+        return view('offline', 'Reconnecting…', 'offline', 'ring', {
+            step, stepSource, title, titleSource, ...(titleCatalog ? { titleCatalog } : {}) });
     }
     const room = state?.room || IDLE_ROOM;
     const mark = String(room.mark || 'none');
     const turn = { owner: list(room.turn).length > 0, amber: roomAmber(room) };
     // Catch-up is visible without hiding an unanswered question the room already knows about.
     if (catchingUp) return view('starting', 'Updating…', 'updating', 'ring', turn);
-    if (room.activity !== 'working' && sending) return view('thinking', chipWord('sending'), 'live', 'moving', turn);
+    const readWord = (say) => (stopping && room.activity === 'working'
+        ? chipWord(stopping === 'finalize' ? 'finalizing' : 'cancelling', say)
+        : room.activity !== 'working' && sending ? chipWord('sending', say) : activityWord(room, say));
+    const active = (kind, tone, shape, speaking = false) => {
+        const { text, source: wordSource, catalog: wordCatalog } = catalogChrome(readWord);
+        const reason = speaking ? list(roomSpeaker(room, state?.works, text)?.because)[0] : null;
+        let stepSource;
+        const step = reason && renderReason(reason, (code, english) => { stepSource = english; return tr(code, english); });
+        return view(kind, text, tone, shape, { ...turn, ...(wordCatalog ? { wordCatalog, wordSource } : {}),
+            ...(step ? { step, wordSource, stepSource } : {}) });
+    };
+    if (room.activity !== 'working' && sending) return active('thinking', 'live', 'moving');
     switch (room.activity) {
     case 'working': {  // a Pause still settling keeps the neutral ink; its mark moves while work stops
-        const word = stopping ? chipWord(stopping === 'finalize' ? 'finalizing' : 'cancelling') : activityWord(room);
-        const step = !stopping && room.call === 'preparing'
-            ? reasonText(list(roomSpeaker(room, state?.works, word)?.because)[0]) : '';
-        return view('thinking', word, room.transition === 'pausing' && !stopping ? 'held' : 'live',
-            stopping ? 'moving' : mark, step ? { ...turn, step } : turn);
+        return active('thinking', room.transition === 'pausing' && !stopping ? 'held' : 'live', stopping ? 'moving' : mark,
+            !stopping && room.call === 'preparing');
     }
-    case 'queued': return view('thinking', activityWord(room), 'queued', mark, turn);
+    case 'queued': return active('thinking', 'queued', mark);
     // The owner's own question says itself: the word takes the amber ink, beside the owner's dot.
-    case 'waiting': return view('online', activityWord(room), asked(room) ? 'wait' : 'held', mark, turn);
-    case 'paused': return view('online', activityWord(room), 'held', mark, turn);
-    case 'unknown': return view('online', activityWord(room), 'unknown', mark, turn);  // a listed turn still waits
+    case 'waiting': return active('online', asked(room) ? 'wait' : 'held', mark);
+    case 'paused': return active('online', 'held', mark);
+    case 'unknown': return active('online', 'unknown', mark);  // a listed turn still waits
     // A room at rest keeps the owner's turn: a question of an ended work still waits there, while the host starts too.
     default: return ready ? view('online', 'Online', 'online', mark, turn)
         : { ...view('starting', 'Starting…', 'starting', 'none', turn), ...startingStatus(boot) };
@@ -521,12 +570,35 @@ function projectedCardView(work, member, census = true) {
     // The latest refused Resume in the door's own words explains the word in the card's details (its line keeps the
     // dated clause alone); a queued work's details give the id and lane of the work it stands behind.
     const note = resumeAttemptWords(work.last_resume) || behindWords(work);
+    // A root's line while its subagent map stands (task_phase_chip.js recordPhase): `beside` once the map names every
+    // helper the server counts (`helpers` their ids), `unmapped` while it does not, keeping that count; and the words its
+    // telemetry line says of its external runs then (`runs`, chat_activity.js). With no map, `alone` is its line without
+    // its helpers' count, which a held card keeps (rootLine). Each kept only where it says more.
+    const beside = member ? line : workLine(work, word, { leave: TEAM_TAILS });
+    const unmapped = member ? line : workLine(work, word, { leave: RUN_TAILS });
+    const alone = member ? line : workLine(work, word, { leave: HELPER_TAILS });
+    const counted = member ? 0 : countedTail(list(work.tails), 'delegated_running')?.count;
+    const runs = counted ? runsWords(counted) : '';
+    const helpers = list(countedTail(list(work.tails), 'helpers_running')?.ids);
     return {
         phase: running ? 'working' : work.activity, text: word, secondary: line, classes,
+        ...(beside !== line ? { beside } : {}), ...(unmapped !== beside ? { unmapped, helpers } : {}),
+        ...(alone !== line ? { alone } : {}), ...(runs ? { runs } : {}),
         tone: waiting ? 'neutral' : 'live', waiting, ...(finalizing ? { finalizing } : {}),
+        ...(running && work.transition === 'pausing' ? { pausing: true } : {}),
         ...(note ? { note } : {}),
         ...(member && Number.isSafeInteger(work.queue_attempt) && work.queue_attempt >= 0 ? { queue_attempt: work.queue_attempt } : {}),
     };
+}
+
+// The look's lifetime is the projection's. Dropping it on a new child frame drops its source too.
+const workSources = new WeakMap();
+export function resayCardWorkView(record) {
+    const source = workSources.get(record.workLook);
+    if (!source) return;
+    // Only translate an existing view. A census, a portal or an unconfirmed episode may own the chip instead.
+    const view = record.workView && projectedCardView(source, record.isSubagent, false);
+    applyCardWorkLook(record, source, view);
 }
 
 // What waits in the work, said as the room says it: the chip's name names that, never only "something".
@@ -537,6 +609,7 @@ function applyCardWorkLook(record, subject, view) {
     const changed = JSON.stringify([view, look]) !== JSON.stringify([record.workView || null, record.workLook || null]);
     record.workView = view;
     record.workLook = look;
+    if (look) workSources.set(look, subject);
     return changed;
 }
 
@@ -565,14 +638,39 @@ export function applyCardWorkViews(records, state) {
         const silent = state?.memberStates && !state.memberReadFailed && !state.memberStates.has(id);
         if (child && (record.finished || (silent && record.livePhaseAt >= state.memberReadAt))) continue;
         const work = child ? null : state?.episodes?.get(id);
-        const lead = child ? null : work?.lead || state?.leads?.get(id) || null;
+        // A repeat on Standard its own live fact proves (standard_retry.js): a root's `processing` and its own member state (a
+        // paused or leadless root has only that), a child's member state, each only its card's own (no root says its
+        // children's). A member state gives a root no model control. The mark stands in the facts row whether or not a model is published,
+        // and a body of the same attempt that omits it does not take it away; a body naming a newer attempt without it retires
+        // it. The fact names its physical attempt (`task_attempt`, 0 included); the body's `queue_attempt` is the queue's (a first
+        // direct turn is queue 1, executor 0) and never numbers it. A live card that knows its attempt and is shown a strictly
+        // newer one (its start frame was missed) moves to it first, as that start would: an older attempt's word then cannot
+        // stand on it again. A live card that missed its start as well is told its attempt by the first body that names one
+        // (settled_card.js adoptCardAttempt — the body's own number, never a guess, and nothing that attempt already put on
+        // the card is reset), so the previous attempt's delayed ending or mark cannot stand on it either. A finished card
+        // waits for the start that reopens it (settled_card.js acceptLiveFrame) and is told no attempt by a body.
+        const processing = child ? null : work?.processing || state?.processings?.get(id) || null;
+        const own = state?.memberStates?.get(id);
+        let repaint = false;
+        for (const live of child ? [own] : [processing, own]) {
+            let moved = !record.finished && record.cardAttempt == null && adoptCardAttempt(record, live?.task_attempt);
+            if (!moved && !record.finished && record.cardAttempt != null && Number.isSafeInteger(live?.task_attempt)
+                    && live.task_attempt > record.cardAttempt) {
+                selectCardAttempt(record, live.task_attempt);
+                moved = true;
+            }
+            repaint = syncStandardRetry(record, live) || moved || repaint;
+        }
+        if (repaint) record.paintMeta?.();
+        const lead = child || record.finished ? null : work?.lead || state?.leads?.get(id) || null;
         // An unconfirmed work offers nothing (cardControls): its fact stays, as plain text. So does the fact of a work
-        // an incomplete body did not list again: only a complete body proves it gone.
+        // an incomplete body did not list again: only a complete body proves it gone; a finished root withdraws it.
         if (lead) {
-            paintCardModel(record, { lead, target: work && work.confirmed !== false ? workControls(work).model : '',
-                main: state.main, queued: work?.activity === 'queued', since: clock(lead.since),
-                processing: work?.processing || state?.processings?.get(id) || null, tiers: state.tiers || null });
-        } else if (record.cardModel && !state?.complete) paintCardModel(record, { ...record.cardModel.view, target: '' });
+            const model = work && work.confirmed !== false ? workModelControl(work) : { target: '', canWait: true };
+            paintCardModel(record, { lead, target: model.target, canWait: model.canWait,
+                main: state.main, queued: work?.activity === 'queued', sinceMs: workTimeMs(lead.since),
+                processing, tiers: state.tiers || null });
+        } else if (record.cardModel && !state?.complete && !record.finished) paintCardModel(record, { ...record.cardModel.view, target: '' });
         else if (!child) paintCardModel(record, null);
         let subject = work?.episode?.live ? work : null;
         if (child && state?.memberStates) {
@@ -584,6 +682,8 @@ export function applyCardWorkViews(records, state) {
         // Before the look stores this view: a requeue is read against the view it replaces (task_phase_chip.js).
         const startChanged = child && observeChildMember(record, view);
         changed = applyCardWorkLook(record, subject, view) || changed;
+        // A root's telemetry says the external runs its line leaves to a standing map (chat_activity.js).
+        if (!child) followRuns(record);
         if (child) {
             const desired = desiredLiveCardPhase(record);
             if (setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary) || startChanged) {
@@ -602,6 +702,17 @@ export function promoteChildCard(record, state) {
     record.workView = record.workLook = null;
     if (record.livePhaseAt && !(record.livePhaseAt < state?.memberReadAt)) observeChildPhase(record, 'working');
     return applyCardWorkViews([record], state);
+}
+
+/** The offered `model` control's target and wait capability (`can_wait !== false`). */
+export function workModelControl(work) {
+    for (const control of list(work?.controls)) {
+        const target = String(control?.target || '').trim();
+        if (control?.action === 'model' && target && !REUSABLE_TASK_IDS.has(target)) {
+            return { target, canWait: control.can_wait !== false };
+        }
+    }
+    return { target: '', canWait: true };
 }
 
 /**
@@ -897,6 +1008,18 @@ function openCardControls(anchor, record, read, { stop, afterAction }) {
 
 let cardNameSeq = 0;
 
+/** Say the card's already-mounted buttons again; their authority, focus and listeners stay as they are. */
+export function resayWorkControls(record) {
+    const say = (button, label) => {
+        if (!button) return;
+        const words = label();
+        if (button.textContent !== words) button.textContent = words;
+    };
+    say(record?.cancelRunBtn, () => tx(TASK_CONTROL_TRIGGER_LABEL));
+    say(record?.resumeRunBtn, taskResumeLabel);
+    say(record?.closeRunBtn, taskCloseLabel);
+}
+
 /** Reconcile a card's Resume and Stop… doors in place from the same current offer each press will read. */
 export function syncCardControls(record, { read, actionsOf, stop, afterAction }) {
     if (!record?.root) return false;
@@ -931,29 +1054,31 @@ export function syncCardControls(record, { read, actionsOf, stop, afterAction })
     }
     const existing = record.root.querySelector('[data-cancel-run]');
     if (!menu && (offer.work || !legacy)) {
-        if (!existing) return changed;
-        existing.remove(); record.cancelRunBtn = null;
-        return true;
+        if (existing) { existing.remove(); changed = true; }
+        record.cancelRunBtn = null;
+        resayWorkControls(record);
+        return changed;
     }
     if (existing) {
         record.cancelRunBtn = existing;
         if (record.finished) existing.disabled = false;
+        resayWorkControls(record);
         return changed;
     }
     const actions = actionsOf(record);
-    if (!actions) return changed;
+    if (!actions) { resayWorkControls(record); return changed; }
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'btn btn-sm btn-default ui-hit-area';  // Resume or Continue stays the one primary.
     btn.dataset.cancelRun = '1';
-    btn.textContent = TASK_CONTROL_TRIGGER_LABEL;
     btn.addEventListener('click', (event) => {
         event.stopPropagation();
         if (btn.isConnected && !btn.disabled) openCardControls(btn, record, read,
             { stop: (action) => stop(record, action), afterAction });
     });
-    actions.appendChild(btn);
     record.cancelRunBtn = btn;
+    resayWorkControls(record);
+    actions.appendChild(btn);
     return true;
 }
 

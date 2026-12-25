@@ -1,8 +1,8 @@
 """Managed-update CANDIDATE primitives: private-index tree serialization, the
 pinned mechanical-merge baseline's merge flags, the deterministic failed-update
 preservation branch, the single-run tests-evidence contract (Q10), and the assisted
-resolver's workers (the pool start it is owed, the apply flow's readiness proof, boot
-recovery's import barrier and its unwind).
+resolver's workers (the pool start it is owed, that start's right to warm its children's
+code, the apply flow's readiness proof, boot recovery's import barrier and its unwind).
 
 Split out of ``supervisor.update_merge`` by the module-size discipline; the
 import direction is one-way (``update_merge`` imports THIS module and re-exports
@@ -15,20 +15,26 @@ Depends on ``git_ops`` via the module object (``_g.X``) so monkeypatched
 from __future__ import annotations
 
 import os
+import subprocess
 import time
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
+from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros.git_observation import local_git_objects
 from supervisor import git_ops as _g
+from supervisor.update_recovery import (
+    StashRestoreResult, carrier_projection_inventory, inert_boot_stash, recorded_stash_note, stash_recovery_note,
+    stash_recovery_command as stash_recovery_command,
+)
 
 _MERGE_NEUTRAL_FLAGS = ("-c", "rerere.enabled=false")
 """Every mechanical merge in the update flow disables rerere explicitly: the live
 deployment may carry ``rerere.enabled=true`` plus a populated rr-cache in the COMMON
 git dir (shared by linked worktrees), and a remembered resolution replayed into one
 invocation but not another would make the plan merge, the materialized merge, and
-the pinned M0 baseline silently disagree. Merge drivers from .gitattributes are
-deliberately NOT neutralized — they are part of the repository's own contract and
-apply identically to every invocation."""
+the pinned M0 baseline silently disagree. Merge drivers are part of Git's merge
+semantics. Assisted checks live attributes for affected ignore rules before materializing M0."""
 
 
 _GIT_RUN_TIMEOUT_SEC = 300.0
@@ -44,19 +50,19 @@ routes into its typed update error, after the process TREE is killed
 def _git_run(
     cmd: List[str], *, cwd: Optional[str] = None,
     extra_env: Optional[Dict[str, str]] = None,
-    timeout: float = _GIT_RUN_TIMEOUT_SEC,
-) -> Tuple[int, str, str]:
-    """Run a git command with an optional cwd / extra env (e.g. GIT_INDEX_FILE), WITHOUT
-    the REPO_DIR pin and index-repair retry of ``git_capture``. For merge-planning in a
-    temp index / temp worktree only — never the live-repo control path. BOUNDED: reuses
-    ``git_ops._run_git_process_bounded`` (timeout + process-group kill), so a hung git
-    can never wedge the update lock; a timeout returns ``(FETCH_TIMEOUT_RC, "", msg)``."""
-    env = dict(os.environ)
-    if extra_env:
-        env.update(extra_env)
+    timeout: float = _GIT_RUN_TIMEOUT_SEC, require_settled: bool = False,
+    text: bool = True, input_data: bytes | None = None,
+) -> Tuple[int, str | bytes, str]:
+    """Bounded Git for private planner indexes/worktrees and byte-exact live reads; no index repair.
+    Defaults to the current repo; callers supply a separate cwd or index for planner writes.
+    Uses the tracked runner's timeout/cleanup and ``text=False`` preserves raw paths."""
+    env = _g.host_git_env({**os.environ, **(extra_env or {})})
     rc, out, err = _g._run_git_process_bounded(
-        cmd, timeout=timeout, cwd=cwd or _g.REPO_DIR, env=_g.host_git_env(env), text=True,
+        cmd, timeout=timeout, cwd=cwd or _g.REPO_DIR, env=env, text=text, input_data=input_data,
+        **({"require_settled": True} if require_settled else {}),
     )
+    if not text:
+        return rc, out, err.decode("utf-8", "replace").strip()
     return rc, str(out or "").strip(), str(err or "").strip()
 
 
@@ -67,7 +73,6 @@ def _rev_parse(ref: str) -> str:
 
 def capture_update_step(cmd: List[str], *, first: bool = False) -> Tuple[int, str, str]:
     """One physical tree step; retain Git's refusal and its proven effect boundary."""
-    import subprocess
     from supervisor import update_merge
     from supervisor.git_ops_reset import _index_lock_refused
 
@@ -90,35 +95,20 @@ def _merge_head_sha() -> str:
 
 
 def quarantine_corrupt_update_tx_marker() -> Dict[str, Any]:
-    """Move an unparseable update-tx marker aside byte-intact.
-
-    A corrupt marker used to be LEFT in place, which latched
-    ``repo_writer_admission_closed`` ("managed_update_tx:corrupt") for the whole
-    install with no recovery path (#447). Renaming it to ``*.corrupt-<ts>``
-    keeps the corruption evidence for the owner while releasing the admission
-    latch. A visible in-flight merge (MERGE_HEAD) is the one sign the marker may
-    still cover a genuinely active transaction — that case stays fail-closed."""
-    import time
-
+    """Rename a tx proved malformed by the locked boot reread; preserve bytes and any live merge (#447)."""
     from supervisor import update_merge as _m
 
-    if _merge_head_sha():
+    try:
+        merge_in_progress = bool(_m._assisted_boot_merge_head())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _m._log_supervisor({"type": "managed_update_tx_corrupt_on_boot", "merge_head_error": str(exc)})
+        return {"finalized": False, "reason": "could not confirm MERGE_HEAD is absent — left for owner"}
+    if merge_in_progress:
         _m._log_supervisor({"type": "managed_update_tx_corrupt_on_boot",
                             "merge_in_progress": True})
         return {"finalized": False,
                 "reason": "corrupt tx marker over an in-flight merge — left for owner"}
     marker = _m._update_tx_marker_path()
-    try:
-        # "corrupt" conflates unreadable with unparseable (read_update_tx_strict:
-        # callers MUST fail closed). Only a marker we can actually READ is proven
-        # garbage; an unreadable one (permissions, transient I/O) may still be a
-        # valid live transaction — leave it in place, admission stays closed.
-        marker.read_bytes()
-    except OSError:
-        _m._log_supervisor({"type": "managed_update_tx_corrupt_on_boot",
-                            "unreadable": True})
-        return {"finalized": False,
-                "reason": "unreadable tx marker — left for owner (fail closed)"}
     quarantine = marker.with_name(f"{marker.name}.corrupt-{int(time.time())}")
     # POSIX rename REPLACES an existing destination and the timestamp has
     # one-second resolution: two quarantines in the same second would silently
@@ -140,45 +130,48 @@ def quarantine_corrupt_update_tx_marker() -> Dict[str, Any]:
 
 
 def worktree_snapshot_tree(base_ref: str, *, cwd: Optional[str] = None) -> Tuple[str, str]:
-    """Serialize the LIVE worktree (tracked edits, deletions, untracked files —
-    conflict markers as plain file content) into a tree object via a PRIVATE
-    index. The repository's real index (which may hold unmerged conflict stages
-    that ``git write-tree`` refuses to serialize) and the worktree itself are
-    never touched. Returns ``(tree_sha, error)``."""
+    """Serialize tracked edits, deletions and nonignored untracked files, with
+    conflict markers as plain content, as ``(tree_sha, error)``. A private index
+    seeded by base_ref leaves the worktree and real (possibly unmerged) index alone."""
     import tempfile
 
     fd, tmp_index_path = tempfile.mkstemp(prefix="ouro-snapshot-index-")
     os.close(fd)
     # `git read-tree` wants a NON-existent index path.
     os.unlink(tmp_index_path)
-    env = {"GIT_INDEX_FILE": tmp_index_path}
+    git = partial(_git_run, cwd=cwd, extra_env={"GIT_INDEX_FILE": tmp_index_path, "GIT_LITERAL_PATHSPECS": "0"})
     try:
-        rc_r, _ro, read_error = _git_run(["git", "read-tree", base_ref], cwd=cwd, extra_env=env)
-        if rc_r != 0:
-            return "", read_error or f"read-tree {base_ref[:12]} failed"
-        rc_a, _ao, add_error = _git_run(["git", "add", "-A"], cwd=cwd, extra_env=env)
-        if rc_a != 0:
-            return "", add_error or "git add -A failed"
-        rc_w, tree, write_error = _git_run(["git", "write-tree"], cwd=cwd, extra_env=env)
-        if rc_w != 0 or not tree:
-            return "", write_error or "git write-tree failed"
-        return tree, ""
+        for args in (["read-tree", base_ref], ["add", "-A"]):
+            rc, _, error = git(["git", *args])
+            if rc:
+                return "", error or f"git {args[0]} {args[1][:12]} failed"
+        # Git may silently skip ignore=all submodules in add -A. Read their live HEADs through
+        # update-index on exact private-index entries, keeping paths relative to cwd even with the whole-tree :/ match.
+        rc, rows, error = git(["git", "ls-files", "-t", "--stage", "-z", "--", ":/"], text=False)
+        if rc:
+            return "", error or "git ls-files failed"
+        gitlinks = b"".join(row.partition(b"\t")[2] + b"\0" for row in rows.split(b"\0") if row.startswith(b"H 160000 "))
+        if gitlinks:
+            rc, _, error = git(["git", "update-index", "--remove", "-z", "--stdin"], text=False, input_data=gitlinks)
+            if rc:
+                return "", error or "git update-index of live submodules failed"
+        rc, tree, error = git(["git", "write-tree"])
+        return ("", error or "git write-tree failed") if rc or not tree else (tree, "")
     finally:
-        try:
+        with suppress(OSError):
             os.unlink(tmp_index_path)
-        except OSError:
-            pass
 
 
+@local_git_objects()
 def live_unmerged_paths() -> Optional[List[str]]:
     """The live repo's unmerged (conflicted) paths; ``None`` when Git itself
     failed (an unreadable inventory must never masquerade as "no conflicts" —
     callers keep their previous list or fail safe)."""
-    rc_u, unmerged_out, _ue = _g._run_git_process_bounded(
-        ["git", "diff", "--name-only", "--diff-filter=U", "-z"],
-        timeout=_GIT_RUN_TIMEOUT_SEC, cwd=_g.REPO_DIR, text=False,
-    )
-    if rc_u != 0 or not isinstance(unmerged_out, bytes):
+    try:
+        rc_u, unmerged_out, _ue = _git_run(["git", "diff", "--name-only", "--diff-filter=U", "-z"], text=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if rc_u or not isinstance(unmerged_out, bytes) or unmerged_out and not unmerged_out.endswith(b"\0"):
         return None
     return [os.fsdecode(path) for path in unmerged_out.split(b"\0") if path]
 
@@ -528,7 +521,7 @@ def lookup_update_stash(attempt_id: str) -> Tuple[bool, str, str]:
         return False, "", list_error or "git stash list failed"
     for line in listing.splitlines():
         sha, _sep, subject = line.strip().partition(" ")
-        if marker in subject:
+        if subject.endswith(f": {marker}"):
             return True, sha, ""
     return True, "", ""
 
@@ -539,57 +532,20 @@ def find_update_stash_sha(attempt_id: str) -> str:
     return sha if ok else ""
 
 def stash_local_changes_for_update(attempt_id: str) -> Tuple[str, str, str]:
-    """Stash tracked+untracked local work before a clean auto-update apply
-    (owner decision Q1=C: dirty work rides the stash, never committed history).
-    Returns ``(status, stash_sha, error)`` with status in {"ok", "push_failed",
-    "lookup_unknown"}; "ok" with an empty sha means nothing to stash, and
-    "lookup_unknown" means the entry EXISTS but could not be listed — callers
-    must keep their durable pointers for a later retry."""
+    """Stash local work outside update history (Q1=C). ``push_failed`` can
+    carry the SHA Git saved before failing to clear files; ``lookup_unknown``
+    leaves the attempt's custody to the existing boot recovery."""
     marker = f"managed-update-{attempt_id}"
     rc, _out, error = _g.git_capture(
         ["git", "stash", "push", "--include-untracked", "-m", marker]
     )
-    if rc != 0:
-        return "push_failed", "", error or "git stash push failed"
+    push_error = (error or "git stash push failed") if rc else ""
     ok_l, sha, lookup_error = lookup_update_stash(attempt_id)
     if not ok_l:
-        # The push succeeded but the entry cannot be listed: the entry EXISTS
-        # somewhere — the caller must KEEP its durable tx pointer so boot can
-        # retry the lookup, never clear it as if nothing was stashed.
-        return "lookup_unknown", "", (
-            "git stash list failed after a successful push; the entry named "
-            f"{marker} exists — recovery retries on the next boot — "
-            + (lookup_error or "unreadable stash")
-        )
-    if sha:
-        return "ok", sha, ""
-    # "No local changes to save" — the worktree raced clean; nothing to restore
-    # later. The caller fail-closes if the tree still reports dirty.
-    return "ok", "", ""
-
-
-@dataclass(frozen=True)
-class StashRestoreResult:
-    """Effect, not a success-shaped note: only complete outcomes may clear a tx."""
-
-    status: Literal["not_needed", "restored", "preserved", "incomplete"]
-    note: str = ""
-    evidence: Dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def complete(self) -> bool:
-        return self.status != "incomplete"
-
-
-def stash_recovery_command(stash_sha: str) -> str:
-    """The exact command that puts a kept update stash back (Q1=C): the one line the owner's notice instructs."""
-    return f"git stash apply {stash_sha}"
-
-
-def _stash_recovery_note(stash_sha: str) -> str:
-    return (f"the original local changes remain in stash {stash_sha[:12]} "
-            "and current files should be inspected before "
-            f"recovering with `{stash_recovery_command(stash_sha)}`")
+        detail = f"git stash list could not verify {marker}: {lookup_error}"
+        return "lookup_unknown", "", (f"{push_error}; {detail}" if push_error else detail)
+    # A proved empty lookup after success can mean a raced-clean tree; the caller checks its status.
+    return ("push_failed", sha, push_error) if rc else ("ok", sha, "")
 
 
 def restore_update_stash(
@@ -606,12 +562,19 @@ def restore_update_stash(
         return StashRestoreResult("not_needed")
     if _rev_parse(stash_sha) != stash_sha:
         return StashRestoreResult("incomplete", f"could not verify update stash {stash_sha}")
-    recovery = _stash_recovery_note(stash_sha)
+    recovery = stash_recovery_note(stash_sha)
     rc_s, dirty, status_error = _g.git_capture(["git", "status", "--porcelain"])
     if rc_s != 0:
         return StashRestoreResult("incomplete", f"could not inspect current files: {status_error}; {recovery}")
     if dirty:
         return StashRestoreResult("preserved", f"local changes are present, so the stash was NOT auto-applied; {recovery}")
+    from supervisor.git_ops_rescue import ignored_transition_refusal
+
+    # The applied, rolled-back and untouched trees can have different ignore rules.
+    check_ignored = partial(ignored_transition_refusal, "HEAD", via_head=False, local_dirty=False, stash_sha=stash_sha)
+    if refusal := check_ignored():
+        return StashRestoreResult("preserved", f"Automatic restore stopped: {refusal}\n{recovery}.",
+                                  {"ignored_transition_refusal": refusal})
     rc, stdout, stderr = _g.git_capture(["git", "stash", "apply", stash_sha])
     evidence = {"apply_returncode": rc, "stdout": stdout, "stderr": stderr}
     if rc == 0:
@@ -642,7 +605,11 @@ def restore_update_stash(
     evidence["cleanup"] = {**cleanup, "verified_clean": rc_s == 0 and not dirty}
     if rc_s != 0 or dirty:
         return StashRestoreResult("incomplete", f"{note}\nPartial-apply cleanup was not verified: {status_error or dirty}", evidence)
-    return StashRestoreResult("preserved", note, evidence)
+    if refusal := check_ignored():
+        evidence["ignored_transition_refusal"] = refusal
+        return StashRestoreResult("preserved", f"{note}\nManual restore not offered: {refusal}", evidence)
+    note = note.replace(recovery, stash_recovery_note(stash_sha, offer_apply=True), 1)
+    return StashRestoreResult("preserved", note, evidence, manual_apply_safe=True)
 
 
 def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreResult:
@@ -673,14 +640,15 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
 
     try:
         if record.get("status") in {"restored", "preserved"}:
-            result = StashRestoreResult(record["status"], record.get("note", ""), record.get("evidence", {}))
+            result = StashRestoreResult(record["status"], recorded_stash_note(stash_sha, record.get("note", "")),
+                                        record.get("evidence", {}))
         elif record:
             if _rev_parse(stash_sha) != stash_sha:
                 return StashRestoreResult("incomplete", f"interrupted restore: could not verify stash {stash_sha}")
             result = StashRestoreResult(
                 "preserved", "the automatic restore was interrupted; its result is unconfirmed and current files were left unchanged; "
-                + _stash_recovery_note(stash_sha)
-                + ("\n" + record["note"] if record.get("note") else ""),
+                + stash_recovery_note(stash_sha)
+                + ("\n" + recorded_stash_note(stash_sha, record["note"]) if record.get("note") else ""),
                 {"interrupted": record},
             )
             persist({"status": result.status, "note": result.note, "evidence": result.evidence})
@@ -693,25 +661,38 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
                 f"Git's index lock is held, so restoring the local changes waits for it; they stay in update "
                 f"stash {stash_sha[:12]}, which is kept. Once the lock is resolved, quit and reopen the app "
                 "(or restart the server process); startup then applies that stash. Do not apply it by hand."))
+        elif context == "boot_stash_recovery" and not _um.create_rescue_local_ref(stash_sha):
+            return StashRestoreResult("incomplete", f"Could not pin update stash {stash_sha}; the recovery marker remains.")
         else:
             from ouroboros.gateway.history_reader import reader
 
-            if blocked := reader.retire_for_checkout(_g.current_drive_root()):
+            retire = partial(reader.retire_for_checkout, _g.current_drive_root())
+            keep_reader = (context == "boot_finalize" and tx.get("phase") == "pending_boot_smoke"
+                           and inert_boot_stash(_git_run, _g.current_repo_dir(), stash_sha, tx.get("merge_commit")))
+            if not keep_reader and (blocked := retire()):
                 return StashRestoreResult("incomplete", blocked)
+
+            def before_cleanup(value: Dict[str, Any]) -> None:
+                persist(value)  # From this point a later boot preserves; it never retries the cleanup.
+                if keep_reader and (blocked := retire()):
+                    raise RuntimeError(f"Partial-apply cleanup was not started: {blocked}")
+
             persist({"status": "applying"})
-            result = restore_update_stash(stash_sha, context, before_cleanup=persist)
-            persist({"status": result.status, "note": result.note, "evidence": result.evidence})
+            result = restore_update_stash(stash_sha, context, before_cleanup=before_cleanup)
+            persist({"status": result.status, "note": recorded_stash_note(stash_sha, result.note), "evidence": result.evidence})
     except Exception as exc:
-        _g.log.warning("update stash recovery could not be recorded", exc_info=True)
+        _g.log.warning("update stash recovery did not complete", exc_info=True)
         return StashRestoreResult(
             "incomplete", f"automatic stash recovery remains unconfirmed ({type(exc).__name__}: {exc}); "
-            "current files must not be reset or re-applied; " + _stash_recovery_note(stash_sha),
+            "current files must not be reset or re-applied; " + stash_recovery_note(stash_sha),
         )
     if not result.complete:
         return result
     event = {"type": "managed_update_stash_restored" if result.status == "restored" else "managed_update_stash_restore_failed",
              "context": context, "stash_sha": stash_sha, "restore_status": result.status,
              "stash_note": result.note, **result.evidence}
+    if path := tx.get("stash_rescue_path"):
+        event.update(stash_rescue_path=path, attempt_id=tx["attempt_id"])
     # The existing event is the durable disclosure after the marker is removed.
     # A failed append retains the terminal marker; retrying it never repeats Git.
     try:
@@ -720,7 +701,8 @@ def restore_stash_with_marker(tx: Dict[str, Any], context: str) -> StashRestoreR
         recorded = False
         _g.log.warning("update stash recovery event failed", exc_info=True)
     if not recorded:
-        return StashRestoreResult("incomplete", result.note + "; recovery event could not be saved", result.evidence)
+        return StashRestoreResult("incomplete", recorded_stash_note(stash_sha, result.note) +
+                                  "; recovery event could not be saved", result.evidence)
     return result
 
 
@@ -748,7 +730,8 @@ def destructive_apply_guard(branch: str, pre_update_sha: str) -> str:
     return ""
 
 
-def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None) -> Tuple[bool, str, str]:
+def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None, write_git=None,
+                             recovering: bool = False) -> Tuple[bool, str, str]:
     """Mandatory Q8 projection, shared by BOTH lanes: VERSION := the target's
     blob (conflicted or fork-only-drifted alike), then every purely mechanical
     carrier token is rewritten by the release-sync SSOT and staged — only for
@@ -763,19 +746,18 @@ def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None) -> T
     the marker onto them and commits unpublished URLs into its local merge, and only this
     next projection repairs that. Official refs and fast-forwards never carry it."""
     workdir = str(cwd or _g.REPO_DIR)
+    write_git = write_git or _git_run
     rc_tv, target_blob, _tve = _git_run(["git", "rev-parse", f"{target_sha}:VERSION"], cwd=workdir)
     if rc_tv != 0 or not target_blob:
         return True, "", ""
     note = ""
     rc_sv, staged_blob, _sve = _git_run(["git", "rev-parse", ":VERSION"], cwd=workdir)
     if rc_sv != 0 or staged_blob != target_blob:
-        rc_co, _co, co_error = _git_run(["git", "checkout", target_sha, "--", "VERSION"], cwd=workdir)
+        rc_co, _co, co_error = write_git(["git", "checkout", target_sha, "--", "VERSION"], cwd=workdir)
         if rc_co != 0:
             return False, "", f"VERSION checkout failed: {co_error}"
         note = ", VERSION projected to the target's version"
-    rc_u, unmerged_out, u_error = _git_run(
-        ["git", "diff", "--name-only", "--diff-filter=U"], cwd=workdir
-    )
+    rc_u, unmerged_out, u_error = carrier_projection_inventory(_git_run, workdir, recovering=recovering)
     if rc_u != 0:
         return False, note, f"conflict inventory unreadable: {u_error}"
     unmerged = {ln.strip() for ln in unmerged_out.splitlines() if ln.strip()}
@@ -819,7 +801,7 @@ def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None) -> T
         return False, note, f"carrier token sync failed: {type(exc).__name__}: {exc}"
     addable = [p for p in changed_carriers if p not in unmerged]
     if addable:
-        rc_ca, _cao, ca_error = _git_run(["git", "add", "--", *addable], cwd=workdir)
+        rc_ca, _cao, ca_error = write_git(["git", "add", "--", *addable], cwd=workdir)
         if rc_ca != 0:
             return False, note, f"carrier staging failed: {ca_error}"
         note += f", {len(addable)} carrier file(s) token-synced"
@@ -879,61 +861,91 @@ def resolver_slot_owed() -> bool:
         return False
 
 
-def ensure_assisted_resolver_ready(expected_sha: str, timeout_sec: float = 90.0) -> bool:
-    """Prove every child of the resolver's start imported the exact clean tree before conflicts go live.
+def resolver_start_base() -> str:
+    """The clean base a boot's resolver start tells its children (#2988; each checks it in Git before warming its
+    code, ``worker_process._clean_base_refusal``): a valid assisted transaction's ``pre_update_sha``, read strictly.
+    A future, corrupt or absent marker tells nothing, and the start then runs exactly as an untold one."""
+    from supervisor.update_merge import _ASSISTED_PHASES, read_update_tx_strict
 
-    The whole-pool start (``RESOLVER_POOL``) is the one start the marker window allows, on an empty pool while
-    this tree is still clean. The project slot's own ``worker_ready`` at the expected sha proves the resolver
-    (assignment gives queued work to project slots alone; the lane's spare proves nothing here), and no marker
-    lands while another child of this start still imports: each live one reported its own row too."""
+    try:
+        status, tx = read_update_tx_strict()
+        return str(tx.get("pre_update_sha") or "") if status == "valid" and tx.get("phase") in _ASSISTED_PHASES else ""
+    except Exception:
+        return ""
+
+
+@contextmanager
+def _acquired_before(deadline: float, *locks):
+    with ExitStack() as acquired:
+        for lock in locks:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not lock.acquire(timeout=remaining):
+                yield False
+                return
+            acquired.callback(lock.release)
+        yield time.monotonic() < deadline
+
+
+def ensure_assisted_resolver_ready(expected_sha: str, timeout_sec: float = 90.0) -> bool:
+    """Start the update's empty pool; prove readiness and close the window under its start serializer."""
     from supervisor import workers
     from supervisor.queue import _queue_lock
-    from supervisor.worker_pool_lifecycle import _worker_events_since, is_project_slot
+    from supervisor.worker_chat_lane import hold_marker_window
+    from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK, _worker_events_since, is_project_slot
 
-    with _queue_lock:
-        if workers.WORKERS:
-            return False  # update quiescence must leave no ambiguous prior generation
+    deadline = time.monotonic() + max(float(timeout_sec), 0.1)
     events_cursor = workers.events_log_cursor()
     try:
-        if not workers.ensure_worker_pool_started(n=RESOLVER_POOL, allow_disabled_restart=True):
-            return False
+        with _acquired_before(deadline, _WORKER_LIFECYCLE_LOCK) as acquired:
+            if not acquired:
+                return False
+            with _acquired_before(deadline, _queue_lock) as observed:
+                if not observed or workers.WORKERS:
+                    return False  # update quiescence must leave no ambiguous prior generation
+            if not workers.ensure_worker_pool_started(n=RESOLVER_POOL, allow_disabled_restart=True,
+                                                      preload_base=expected_sha):
+                return False
     except Exception:
         _g.log.warning("assisted resolver worker start failed", exc_info=True)
         return False
-    deadline = time.monotonic() + max(float(timeout_sec), 0.1)
     while time.monotonic() < deadline:
-        with _queue_lock:
-            live = {str(worker.proc.pid): is_project_slot(worker) for worker in workers.WORKERS.values()
-                    if worker.proc.pid and worker.proc.is_alive()}
-        if not any(live.values()):
-            return False  # the resolver's project child is gone
         ready = {str(row.get("pid") or "") for row in _worker_events_since(events_cursor, "worker_ready")
                  if str(row.get("git_sha") or "") == expected_sha}
-        if set(live) <= ready:  # a stopped child imports nothing more
-            return True
-        time.sleep(0.05)
+        with _acquired_before(deadline, _WORKER_LIFECYCLE_LOCK, _queue_lock) as acquired:
+            if not acquired:
+                return False
+            live = {str(worker.proc.pid): is_project_slot(worker) for worker in workers.WORKERS.values()
+                    if worker.proc.pid and worker.proc.is_alive()}
+            if time.monotonic() >= deadline or not any(live.values()):
+                return False
+            if set(live) <= ready:  # a stopped child imports nothing more
+                return hold_marker_window()
+        time.sleep(max(0, min(0.05, deadline - time.monotonic())))
     return False
 
 
 def _boot_resolver_ready(timeout_sec: float) -> bool:
-    """Whether, within ``timeout_sec``, no live custodied child of the boot's start still imports (the readiness
-    seam opened each on its own ``worker_ready``) and the resolver's project slot is ready among them. A pool
-    with no child has nothing to wait for: the resolver's enqueue starts one, as before."""
+    """Prove the boot's live children ready, including a project resolver."""
     from supervisor import workers
     from supervisor.queue import _queue_lock
-    from supervisor.worker_pool_lifecycle import is_project_slot, is_worker_slot, worker_ready
+    from supervisor.update_merge import _assisted_boot_stopping
+    from supervisor.worker_chat_lane import hold_marker_window
+    from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK, is_project_slot, is_worker_slot, worker_ready
 
     deadline = time.monotonic() + max(float(timeout_sec), 0.1)
-    while True:
-        with _queue_lock:
+    while time.monotonic() < deadline:
+        with _acquired_before(deadline, _WORKER_LIFECYCLE_LOCK, _queue_lock) as acquired:
+            if not acquired:
+                return False
             children = [slot for slot in workers.WORKERS.values() if is_worker_slot(slot)]
             importing = any(slot.proc.is_alive() and not worker_ready(slot) for slot in children)
             resolver = any(is_project_slot(slot) and worker_ready(slot) for slot in children)
-        if not importing and (resolver or not children):
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.05)
+            if _assisted_boot_stopping() or time.monotonic() >= deadline:
+                return False
+            if not importing and resolver:
+                return hold_marker_window()
+        time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+    return False
 
 
 def refuse_unready_boot_resolver(timeout_sec: float = 0.0) -> Dict[str, Any]:
@@ -951,11 +963,15 @@ def refuse_unready_boot_resolver(timeout_sec: float = 0.0) -> Dict[str, Any]:
     if _boot_resolver_ready(wait):
         return {}
     from supervisor import workers
-    from supervisor.update_merge import _log_supervisor, rollback_managed_update_on_boot
+    from supervisor.update_merge import _assisted_boot_stopping, _log_supervisor, rollback_managed_update_on_boot
 
+    if _assisted_boot_stopping():
+        return {"finalized": False, "reason": "assisted_boot_stopped"}
     blockers = workers.kill_workers_for_update(
         result_reason="Assisted update resolver did not become ready after the restart.",
         terminal_status="interrupted")
+    if _assisted_boot_stopping():
+        return {"finalized": False, "reason": "assisted_boot_stopped"}
     ok, msg = rollback_managed_update_on_boot("assisted_resolver_unready")
     _log_supervisor({"type": "managed_update_assisted_resolver_unready", "ok": ok, "msg": msg, "wait_sec": wait,
                      **({"blockers": blockers} if blockers else {})})

@@ -1,4 +1,4 @@
-"""Materialize one read-only input from two local commit trees in the selecting repository.
+"""Materialize a read-only comparison of local commit trees or the selected worktree's staged index.
 
 The dependency runs one way: ``delegate_readonly_inputs`` imports this renderer and hands it its
 admission of a reader (``RangeAdmission``); nothing here imports that coordinator back.
@@ -17,12 +17,13 @@ from dataclasses import replace
 from typing import Any, Callable, NamedTuple
 
 ROOTS = ("active_workspace", "system_repo")
-FIELDS = ("repository", "base", "head", "path")
+ENDS = ("base", "head")
+FIELDS = ("repository", *ENDS, "path")
+STAGED_INDEX = "[staged]"  # '[' is not legal in a Git ref; this is a selector, never a revision.
 FLAGS = ("--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
          "--submodule=short", "--no-color", "--no-relative", "-r", "--no-commit-id")
-# vcs_read's diff with every presentation argument at its default: the whole patch, unstaged, no summary, no length
-# limit. The range retains exactly that, so a reader may fix one of these at its exact typed default and at no other.
-PRESENTATION_DEFAULTS = {"staged": False, "stat": False, "name_only": False, "max_chars": 0}
+# A reader may fix the whole-patch presentation, not a narrower view or a different comparison.
+PRESENTATION_DEFAULTS = {"stat": False, "name_only": False, "max_chars": 0}
 
 
 class RangeAdmission(NamedTuple):
@@ -34,7 +35,7 @@ class RangeAdmission(NamedTuple):
 
 
 def validated_range(value):
-    if (not isinstance(value, dict) or not {"base", "head"} <= value.keys()
+    if (not isinstance(value, dict) or not set(ENDS) <= value.keys()
             or value.keys() - {*FIELDS, "root"}):
         raise ValueError("git_range requires base and head; optional fields are root, repository and path")
     for key, item in value.items():
@@ -42,9 +43,9 @@ def validated_range(value):
             raise ValueError(f"git_range.{key} must be text without NUL")
     if value.get("root", ROOTS[0]) not in ROOTS:
         raise ValueError("git_range.root must be active_workspace or system_repo")
-    for key in ("base", "head"):
+    for key in ENDS:
         if not value[key].strip() or any(c in value[key] for c in "\r\n"):
-            raise ValueError(f"git_range.{key} must be one local commit revision")
+            raise ValueError(f"git_range.{key} must be a local commit revision or {STAGED_INDEX}")
     path = value.get("path", "")
     if path:
         _relative_entry(path)
@@ -66,25 +67,43 @@ def _unsafe_win_part(part):
             or re.search(r'[<>:"\\|?*\x00-\x1f\ud800-\udfff]', part) is not None)
 
 
+def reader_root(reader, root, path):
+    """A receiving ``reader``'s own name for the place its selecting caller names ``root``. The two repository roots
+    are each reader's own spelling (a body candidate is its author's ``system_repo``, and the folder of a child started
+    in it or inheriting it); every other root keeps its name. The label stays wherever this reader's root of that name
+    holds ``path`` (one folder can carry both names, and a grant may name one of them); elsewhere this reader's other
+    repository root answers where it holds the path, as its own reads (inherited folders included) would reach it."""
+    from ouroboros.tool_access import path_is_relative_to, profile_readable_root_paths
+
+    if root not in ROOTS:
+        return root
+    own = [(label, base) for label, base in profile_readable_root_paths(reader) if label in ROOTS]
+    held = {label for label, base in own if path_is_relative_to(path, base)}
+    if not held:
+        listed = ", ".join(dict.fromkeys(f"{label}={base}" for label, base in own)) or "none"
+        raise ValueError(f"{path} (the selector's {root}) is in no repository root the receiving child reads "
+                         f"({listed}); start it with workspace_root=<that folder>, or select a copy it can read")
+    return root if root in held else held.pop()
+
+
 def _admit_path(readers, source, name, admission):
     from ouroboros.presence_authority import presence_ceiling_from_context
     from ouroboros.tool_access import build_resolved_resource_binding, decide_tool_access
     from ouroboros.tools.registry_core import PRESENCE_RESOURCE_BLOCKED, _presence_binding_allowed
 
-    binding, fixed_scopes = source
+    binding, scopes = source
     repo = binding.repository_path
     entry = repo / _relative_entry(name)
     physical = entry.resolve(strict=False)
     if not physical.is_relative_to(repo):
         raise ValueError("git_range path escapes the selected repository")
-    args = {"root": binding.root, "path": str(entry)}
-    for reader, fixed in zip(readers, fixed_scopes):
-        read = admission.read_binding(reader, args, exact=physical, historic=True)
+    for reader, (root, fixed) in zip(readers, scopes):
+        read = admission.read_binding(reader, {"root": root, "path": str(entry)}, exact=physical, historic=True)
         # A range carries inherited source bytes, not a VCS grant for the
         # recipient. In the absence of fixed VCS args, its read address supplies
         # the scope coordinates, including any inherited workspace.
-        coords = fixed or (read if read.root == binding.root else build_resolved_resource_binding(
-            reader, root=binding.root, operation="read", path=str(entry), literal=True))
+        coords = fixed or (read if read.root == root else build_resolved_resource_binding(
+            reader, root=root, operation="read", path=str(entry), literal=True))
         vcs = replace(coords, operation="vcs", repository_path=repo, target_path=entry)
         decision = decide_tool_access(profile=vcs.profile, root=vcs.root, operation="vcs")
         if not decision.allow:
@@ -100,6 +119,16 @@ def _exactly(value, expected):
     return type(value) is type(expected) and value == expected
 
 
+def _comparison_args(spec):
+    """Admit the same two sources in either order. For an index endpoint the VCS reader must be
+    allowed to compare *staged* bytes to the named commit, not a worktree or a committed range."""
+    base, head = spec["base"], spec["head"]
+    staged = STAGED_INDEX in (base, head)
+    if staged:
+        base, head = next((ref for ref in (base, head) if ref != STAGED_INDEX), ""), ""
+    return {"action": "diff", "base": base, "head": head, "staged": staged, **PRESENTATION_DEFAULTS}
+
+
 def range_binding(readers, spec, admission):
     """Use the selecting caller's VCS repository, intersected with both readers' permissions."""
     from ouroboros import work_domain
@@ -113,7 +142,7 @@ def range_binding(readers, spec, admission):
     if work_domain.managed() or (executor and executor.kind == "docker_exec"):
         raise ValueError("git_range is unavailable in a managed or Docker work domain")
     # A reader that restates a default only says what is already so: it narrows nothing and fixes no scope.
-    comparison = {"action": "diff", "base": spec["base"], "head": spec["head"], **PRESENTATION_DEFAULTS}
+    comparison = _comparison_args(spec)
     bindings = []
     for reader in readers:
         bound = admission.bound_args(reader, "vcs_read", comparison)
@@ -136,14 +165,14 @@ def range_binding(readers, spec, admission):
     entry = repo / _relative_entry(path)
     scopes = []
     for reader, fixed in zip(readers, bindings):
-        selected = None
+        selected, own = None, root if reader is ctx else reader_root(reader, root, repo)  # each reader's own name
         if fixed:
             selected = _build_builtin_target_binding(reader, "vcs_read", {
-                **comparison, "root": root, "repository": str(repo), "path": str(entry) if path else "", **fixed,
+                **comparison, "root": own, "repository": str(repo), "path": str(entry) if path else "", **fixed,
             })
             if selected.repository_path != repo or selected.target_path != entry:
                 raise PermissionError(PRESENCE_RESOURCE_BLOCKED)
-        scopes.append(selected)
+        scopes.append((own, selected))  # read under the reader's own name; a fixed VCS grant keeps its own
     source = (binding, scopes)
     # Admit the scope itself, not every protected descendant: changed entries are checked individually below.
     _admit_path(readers, source, path, admission)
@@ -160,19 +189,71 @@ def _same_directory(reported, repo):
     return bool(left.st_ino and right.st_ino) and os.path.samestat(left, right)
 
 
-def _write_diff(repo, args, dest):
+def _write_git(repo, args, dest, overrides, *, operation, failure_hint=""):
     from ouroboros.config import GIT_READ_CAPTURE_TIMEOUT_SEC
     from ouroboros.tools.vcs_read import _read_git_command
 
-    cmd, env = _read_git_command(["diff-tree", *FLAGS, "-O", os.devnull, *args])
-    env["GIT_INDEX_FILE"] = str(dest.parent / "unused-index")  # compare tree bytes, never reuse a worktree file
+    cmd, env = _read_git_command(args)
     with tempfile.TemporaryFile() as err, dest.open("xb") as out:
-        done = subprocess.run(cmd, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+        done = subprocess.run(cmd, cwd=repo, env={**env, **overrides}, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                               timeout=GIT_READ_CAPTURE_TIMEOUT_SEC)
         if done.returncode:
+            if failure_hint:
+                raise ValueError(f"git_range {operation} failed (exit {done.returncode}): {failure_hint}")
             err.seek(0)
-            raise ValueError("git_range diff failed: " + (err.read(4096).decode("utf-8", "replace")
-                                                          or f"exit {done.returncode}"))
+            detail = err.read(4096).decode("utf-8", "replace") or f"exit {done.returncode}"
+            raise ValueError(f"git_range {operation} failed: {detail}")
+
+
+def _write_diff(repo, args, dest, *, objects=None):
+    # Compare tree bytes, never consult the live index. Both passes see the same private objects.
+    _write_git(repo, ["diff-tree", *FLAGS, "-O", os.devnull, *args], dest,
+               {**(objects or {}), "GIT_INDEX_FILE": str(dest.parent / "unused-index")}, operation="diff")
+
+
+def _without_git_lf(raw):
+    return raw.removesuffix(b"\r\n" if os.name == "nt" and raw.endswith(b"\r\n") else b"\n")
+
+
+def _repository_path(repo, name):
+    from ouroboros.tools.vcs_read import _capture_read_git
+
+    found = _capture_read_git(repo, ["rev-parse", "--git-path", name])
+    location = _without_git_lf(found.stdout)
+    if found.returncode or getattr(found, "stdout_omitted", 0) or location == found.stdout or not location:
+        raise ValueError(f"git_range cannot locate the selected worktree's {name}")
+    return repo / os.fsdecode(location)
+
+
+def _staged_tree(repo, scratch):
+    """Serialize Git's whole staged index without taking the author's index lock or adding refs.
+
+    The private index retains sparse and split entries for Git to interpret. Disable creation of a
+    new shared index in the real Git directory. Existing shared bases are read in place; Git can
+    refresh their timestamps. New tree objects live only for these two diff passes, with the real
+    object store an alternate. The retained comparison does not need a long-lived Git object pin.
+    """
+    from ouroboros.artifacts import copy_artifact_file
+
+    index, output = scratch / "staged-index", scratch / "staged.oid"
+    # Missing, unreadable or changing index bytes never mean an empty index.
+    copy_artifact_file(_repository_path(repo, "index"), index, clone=False, mode=0o600)
+    store = str(_repository_path(repo, "objects"))
+    if os.pathsep in store:
+        # Git accepts one C-quoted alternate; JSON's \u escapes are not Git quoting.
+        store = '"' + re.sub(r'["\\\x00-\x1f\x7f]', lambda m: f"\\{ord(m[0]):03o}", store) + '"'
+    objects = {"GIT_OBJECT_DIRECTORY": str(scratch / "objects"), "GIT_ALTERNATE_OBJECT_DIRECTORIES": store}
+    (scratch / "objects").mkdir()
+    # Whole-index diagnostics can name unadmitted paths and object IDs outside the selection.
+    _write_git(repo, ["-c", "core.splitIndex=false", "write-tree"], output,
+               {**objects, "GIT_INDEX_FILE": str(index)}, operation="staged write-tree",
+               failure_hint="Check that the selected worktree's index is readable and fully merged before retrying.")
+    with output.open("rb") as stream:
+        raw = stream.read(67)  # full SHA-1/SHA-256 plus one terminator, never a prefix of an oid
+    oid = _without_git_lf(raw)
+    if oid == raw or not re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
+        raise ValueError("git_range staged index did not produce one root tree id")
+    return oid.decode("ascii"), objects
 
 
 def _nul_fields(stream):
@@ -222,28 +303,40 @@ def materialize_range(readers, source, spec, dest, admission):
     from ouroboros.artifacts import stream_artifact_file
     from ouroboros.tools.vcs_read import _capture_read_git, _object
 
-    binding, _fixed_scopes = source
+    binding, _scopes = source
     repo = binding.repository_path
     found = _capture_read_git(repo, ["rev-parse", "--show-toplevel"])
-    terminator = b"\r\n" if os.name == "nt" and found.stdout.endswith(b"\r\n") else b"\n"
-    if (found.returncode or getattr(found, "stdout_omitted", 0) or not found.stdout.endswith(terminator)
-            or not _same_directory(os.fsdecode(found.stdout.removesuffix(terminator)), repo)):
+    toplevel = _without_git_lf(found.stdout)
+    if (found.returncode or getattr(found, "stdout_omitted", 0) or toplevel == found.stdout
+            or not _same_directory(os.fsdecode(toplevel), repo)):
         raise ValueError("git_range.repository must name the Git worktree root")
     revisions = {}
     commits = {}
-    for key in ("base", "head"):
+    for key in ENDS:
         ref = spec[key]
+        if ref == STAGED_INDEX:
+            commits[key] = None
+            continue
         if ref not in revisions:
             revisions[ref] = _object(repo, ref, "commit", field=key, reject_warnings=True)
         commits[key] = revisions[ref]
-    trees = {key: _object(repo, oid, "tree") for key, oid in commits.items()}
+    trees = {key: _object(repo, oid, "tree") for key, oid in commits.items() if oid is not None}
     path = spec.get("path", "")
+    dest.mkdir()
+    frozen, diff_options = {**commits, "path": path}, {}
+    if staged := [key for key in ENDS if commits[key] is None]:
+        oid, objects = _staged_tree(repo, dest)
+        trees.update(dict.fromkeys(staged, oid))
+        frozen.update(dict.fromkeys(staged, oid))
+        frozen["kinds"] = {key: "staged_index" if key in staged else "commit" for key in ENDS}
+        diff_options = {"objects": objects}
     literal = pathlib.PurePosixPath(path).as_posix()
     ends = [trees["base"], trees["head"], "--", *([f":(top,literal){literal}"] if literal != "." else [])]
-    dest.mkdir()
     names, patch, manifest = (dest / name for name in ("status.z", "range.patch", "range.json"))
-    _write_diff(repo, ["--name-status", "-z", *ends], names)
+    _write_diff(repo, ["--name-status", "-z", *ends], names, **diff_options)
     identity = {"root": binding.root, "repository": str(repo), "path": path, "commits": commits, "trees": trees}
+    if staged:
+        identity["kinds"] = frozen["kinds"]
     products = [manifest, patch]
     with manifest.open("w", encoding="utf-8", newline="\n") as out, names.open("rb") as src:
         out.write(json.dumps({**identity, "requested": spec}, ensure_ascii=True)[:-1] + ', "changes": [\n')
@@ -266,11 +359,24 @@ def materialize_range(readers, source, spec, dest, admission):
                 out.write(",\n")
             first = False
             json.dump(change, out)
-        _write_diff(repo, ["--patch", "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", *ends], patch)
+        _write_diff(repo, ["--patch", "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", *ends], patch,
+                    **diff_options)
         info = {"name": patch.name, **stream_artifact_file(patch)}
         if text_view := _text_view(patch):
             view, info["text_view"] = text_view
             products.append(view)
         out.write('\n], "patch": ' + json.dumps(info) + '}\n')
-    return [{"root": binding.root, "path": product.name, "source": str(repo),
-             "git_range": {**commits, "path": path}, "_origin": product} for product in products]
+    _caller, (read_as, _fixed) = source[1]  # the receiving reader's own name for the repository (``reader_root``)
+    return [{"root": binding.root, "path": product.name, "source": str(repo), "git_range": frozen,
+             **({"read_as": read_as} if read_as != binding.root else {}), "_origin": product} for product in products]
+
+
+def range_span(spec, *, abbreviated=False):
+    """Legacy commit captions may be short; a staged receipt names both full typed endpoints."""
+    kinds = spec.get("kinds") or {}
+    labels = []
+    for key in ENDS:
+        oid = str(spec.get(key))
+        labels.append(f"staged index {oid}" if kinds.get(key) == "staged_index" else
+                      oid[:12] if abbreviated and not kinds else oid)
+    return "..".join(labels)

@@ -25,22 +25,41 @@ def _choice_refusal(q, task, root, tree):
     from supervisor.budget_resume import _global_money_refusal, _restart_or_update_refusal, _root_money_refusal
     from supervisor.state import budget_remaining
 
-    return (_restart_or_update_refusal(q, task, root, task["id"]) or _global_money_refusal(q, budget_remaining, [task])
-            or _root_money_refusal(root, task, tree))
+    return (_restart_or_update_refusal(q, task, root, task["id"])
+            or _global_money_refusal(q, budget_remaining, [task], root) or _root_money_refusal(root, task, tree))
+
+
+def observe_app_stop_resume(q, task, tree, *, exact=False):
+    """The selected helper's own clock and payer, before releasing an ordinary app stop, off Q."""
+    from ouroboros.usage_origin import payer_root
+
+    # Exact parks check their separate frozen elapsed time at grant issuance.
+    return ((None if exact else _retry_clock_refusal(task))
+            or _choice_refusal(q, task, pathlib.Path(payer_root(task, q.DRIVE_ROOT)), tree))
+
+
+def confirm_app_stop_resume(task, observation):
+    """Recheck the clock after the off-Q payer read, without reading the payer again."""
+    return _retry_clock_refusal(task) or observation.get(
+        "app_stop_refusal", {"ok": False, "error": "selection_observation_required"})
 
 
 def observe_admitted_retry(q, observation, *, gaps):
     """Observe custody and, for a selectable outcome, ordinary Resume authority off the queue lock."""
-    from supervisor.continuation_admission import action_writers
+    from supervisor.owner_pause_resume import resume_writers
 
     authority = observation["authority"]
+    if authority["cancel_pending"] or authority["owner_restart"]:
+        return  # The existing Resume door refuses this observation before using its census.
     task = authority["task"]
     task_id = task["id"]
     tree = task.get("root_task_id") or task_id
     root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
     try:
-        blockers = action_writers(q, tree, drive_root=root, owner_pause_fence_id=authority["owner_fence"]["fence_id"],
-                                  gaps=gaps)
+        # The caller proved this physical retry is the root actor. Resolve the logical tree's
+        # claims under its fence; the Resume door still issues its grant to the physical row.
+        blockers = resume_writers(q, tree, drive_root=root, owner_pause_fence_id=authority["owner_fence"]["fence_id"],
+                                  gaps=gaps, selected=tree)
     except Exception as exc:
         blockers = [{"kind": "tree_census_unreadable", "detail": str(exc)[:200]}]
     observation["owner_pause_blockers"] = blockers
@@ -97,17 +116,21 @@ def accept_predecessor_starts(task, observation, writers, root, *, fence_id, loc
                   action="")
 
 
-def _retry_clock_refusal(task):
-    from ouroboros.model_wait import execution_elapsed_seconds
+def _retry_clock_refusal(task, *, now=None, launched=None):
+    """Check the projected worker clock at its own sample, or the actual prepared handoff."""
+    from ouroboros.model_wait import execution_consumed_seconds, execution_elapsed_seconds
     from supervisor.budget_resume import resume_clock_refusal
     from supervisor.worker_assignment import _settled_running_task
 
     # Project the exact clock assignment would hand over. An old retry without
     # a handoff keeps its original clock; newer carries exclude time in the queue.
-    candidate = _settled_running_task(task, task.get("_working_recovery") or {})
-    now = time.time()
-    elapsed = execution_elapsed_seconds({**(candidate.get("_working_recovery") or {}), "task": candidate}, now)
-    return resume_clock_refusal(task, elapsed, now)
+    now = time.time() if now is None else now
+    if launched is None:
+        launched = _settled_running_task(task, task.get("_working_recovery") or {}, now=now)
+    elapsed = execution_elapsed_seconds({**(launched.get("_working_recovery") or {}), "task": launched}, now)
+    # Subtracting a closed queue interval cannot refund already measured execution, even by rounding.
+    elapsed = max(elapsed, execution_consumed_seconds({"_execution_consumed_sec": task.get("_execution_handoff_sec")}))
+    return resume_clock_refusal(launched, elapsed, now)
 
 
 def _resume_unstarted_owner_paused_root(q: Any, task: Dict[str, Any], fence: Dict[str, Any],

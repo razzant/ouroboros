@@ -9,6 +9,7 @@ import pytest
 from ouroboros import usage_accounting as ua
 from ouroboros.contracts.live_conversation import LiveOptions
 from ouroboros.contracts.realtime import RealtimeSetupError
+from tests._grok_openai_wire import Wire, providers as providers, deny_network as deny_network
 from tests._live_world import host_world as host_world
 from tests.test_live_usage import token_usage
 
@@ -79,7 +80,15 @@ def test_connected_samples_share_watermark_and_settle_before_close_ends(host_wor
     async def run():
         with ua.usage_scope(ua.UsageScope(drive_root=host.ctx.drive_root, task_id=host.ctx.task_id,
                                          global_limit_usd=.06 if ending == 'budget' else None)):
-            await host.session(consume, LiveOptions())
+            try:
+                await host.session(consume, LiveOptions())
+            except asyncio.CancelledError:
+                # Stop releases the wire before its last receipt settles. Join this connection
+                # before asyncio.run tears down the loop, keeping the host for the next one.
+                assert host_world.sessions[-1].closed
+                connection, = host._connection_tasks
+                await connection
+                raise
     expected = {'stop': (asyncio.CancelledError, None), 'budget': (RealtimeSetupError, 'budget_exhausted'),
                 'close_error': (RuntimeError, 'fixture close failed'),
                 'write_error': (RuntimeError, 'ledger write failed')}
@@ -254,14 +263,75 @@ def test_a_cancelled_close_keeps_its_own_failed_write_as_evidence(host_world):
 
     def lease(number):
         made = PreparedConnection.__new__(PreparedConnection)
+        made._wire_retired = asyncio.Event()
         made.host, made.connection = host, {'number': number}
         made.view = SimpleNamespace(connection_number=number,
                                     observe=lambda direction, raw: wire.append((number, json.loads(raw))))
         made._cleanup_result(ended)
+        assert made._wire_retired.is_set()
         return made
     failed, healthy = lease(7), lease(8)
     assert failed.connection['cleanup_failure'] == 'RuntimeError' and 'cleanup_failure' not in healthy.connection
     assert wire == [(7, {'type': 'call.connection_cleanup_failed', 'error_class': 'RuntimeError'})]
+
+
+@pytest.mark.parametrize('sender_bound', [False, True], ids=['gateway', 'other-scope'])
+def test_end_before_first_grok_adoption_settles_under_the_call_scope(host_world, monkeypatch, providers, sender_bound):
+    """The first connected-time receipt can be a closing one; the sender of End owns neither it nor the cap."""
+    from ouroboros.call_protocol import PEER_OWNER, PeerInfo
+
+    host = host_world.host
+    root, task = host.ctx.drive_root, host.ctx.task_id
+    owner = ua.UsageScope(drive_root=root, task_id=task, root_task_id=task,
+                          billing_group_id='fixture-call-group', billing_group_limit_usd=.5, root_limit_usd=.25)
+    sender = replace(owner, billing_group_id='fixture-other-group', billing_group_limit_usd=9, root_limit_usd=8)
+    host.quote = tariff(input_cost_per_second=.01)
+    check, clock = host.check, [10.0]
+    monkeypatch.setattr(providers['grok'].module, 'monotonic', lambda: clock[0])
+
+    async def run():
+        wire, waiting = Wire('grok'), asyncio.Event()
+        host.hub.join(PeerInfo('owner', PEER_OWNER, True, True), 24000)
+
+        def factory(selected, options, *, observe):
+            return providers['grok'].session(selected, options, observe=observe, connect=wire.connect)
+
+        async def hold_adoption():
+            await check()
+            if wire.sent:
+                waiting.set()
+                await asyncio.Future()
+
+        async def consume(_):
+            pytest.fail('End must not enter the recipient of a first, unadopted connection')
+
+        monkeypatch.setitem(host_world.provider, 'session', factory)
+        monkeypatch.setattr(host, 'check', hold_adoption)
+        with ua.usage_scope(owner):
+            opening = asyncio.create_task(host.session(consume, LiveOptions()))
+        arrival = asyncio.create_task(waiting.wait())
+        try:
+            done, _ = await asyncio.wait({arrival, opening}, timeout=25, return_when=asyncio.FIRST_COMPLETED)
+            if opening in done:
+                opening.result()  # keep unexpected setup failure instead of a timeout
+            assert arrival in done and not ua.read_usage_records(root)
+            clock[0] = 12.0
+            with ua.usage_scope(sender if sender_bound else ua.UsageScope()):
+                await asyncio.to_thread(host.hub.receive_control, 'owner', {'type': 'bye'})
+            assert await asyncio.wait_for(opening, 10) is None
+            assert wire.closed and not host._session_opened
+        finally:
+            arrival.cancel()
+            if not opening.done():
+                opening.cancel()
+            await asyncio.gather(arrival, opening, return_exceptions=True)
+
+    asyncio.run(run())
+    [row] = ua.read_usage_records(root)
+    assert row['source'] == 'live_connection_usage' and row['state'] == 'settled'
+    assert row['cost_evidence']['connection_key'] == '1' and row['cost_usd'] == pytest.approx(.02)
+    assert (row['task_id'], row['root_task_id'], row['root_limit_usd'], row['billing_group_id'],
+            row['billing_group_limit_usd']) == (task, task, .25, 'fixture-call-group', .5)
 
 
 def test_a_malformed_connected_count_waits_alone_and_never_breaks_the_loop(monkeypatch):

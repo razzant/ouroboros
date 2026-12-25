@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createReviewPresentationController, reviewGroupFromHistoryRow, reviewGroupsFromTaskDetail, renderReviewsSection } from '../modules/review_presentation.js';
 import { taskReviewSourceUrl, taskSkillReviewSourceUrl } from '../modules/api_client.js';
 import { formatReviewProjection, reviewStateWords, seatStateView } from '../modules/review_record_card.js';
+import { applyPayload, currentPayload, withPassiveLookups } from '../modules/i18n.js';
 
 // Selected Reviews A (owner 25.10, quiz answer A): rows say what was reviewed and each reviewer's outcome in
 // words; the recorded tokens, identifiers and codes stay in the one Record facts disclosure.
@@ -31,6 +32,31 @@ const visible = (markup) => rows(markup).replace(/<[^>]+>/g, ' ');
 // Every state word the rows show (status sentence or the moving mark's word).
 const states = (markup) => [...rows(markup).matchAll(/class="review-state[^"]*" data-tone="[^"]+">(?:<span class="status-mark"[^>]*>(?:<i><\/i>){3}<\/span><span class="review-state-word">)?([^<]*)</g)].map((m) => m[1]);
 const seat = (markup, slot) => markup.match(new RegExp(`<div class="review-seat" data-review-opinion="[^"]*:${slot}">[\\s\\S]*?</div></div>`))?.[0] || '';
+
+test('Review host labels are translated while reviewer words, model names and facts remain literal', () => {
+    const prior = currentPayload();
+    const label = 'No finding reported.';
+    const hidden = 'not among the {shown} the card keeps; it is in the full answer ({total}).';
+    const failure = 'Ouroboros could not complete this review; its note says which step failed.';
+    try {
+        applyPayload({ language: 'ru', english: false, entries: {
+            [label]: { text: 'Замечаний не было.' }, [hidden]: { text: 'В полном ответе: {total}, здесь {shown}.' },
+            [failure]: { text: 'Не удалось завершить проверку.' }, 'Critical': { text: 'Важно' }, 'counted': { text: 'Учитывается' },
+            '{n} finding': { text: '{n} замечание' }, '{n} findings': { text: '{n} замечаний' },
+        } });
+        const html = withPassiveLookups(() => open(reviewGroupsFromTaskDetail(detail({ wave_failures: [{ source: {} }], actors: [
+            { ...panel.actors[0], model: 'counted', observed_model: 'counted', semantic_verdict: 'FAIL',
+                requested_model: 'Critical', answers: { change: { critical: 2 } }, findings: [{ item: 'Reviewer note' }], findings_omitted: 4 },
+            { ...panel.actors[1], reported_cause: label }, panel.actors[2],
+        ] }))));
+        assert.match(seat(html, 'seat-one'), /review-seat-name">counted<.*review-seat-role">Учитывается<.*>Важно</);
+        assert.match(seat(html, 'seat-one'), /В полном ответе: 5 замечаний, здесь 1 замечание\./);
+        assert.match(seat(html, 'seat-two'), /review-line-text">No finding reported\.</);
+        assert.match(seat(html, 'seat-three'), /review-line-text">Замечаний не было\.</);
+        assert.match(html, /review-line-text">Не удалось завершить проверку\.</);
+        assert.match(facts(html), /requested Critical · observed counted/);
+    } finally { applyPayload(prior); }
+});
 
 test('a reviewed subject opens to one compact line per reviewer in words, the tokens kept in Record facts', () => {
     const html = open(reviewGroupsFromTaskDetail(detail()));

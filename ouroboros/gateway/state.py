@@ -178,13 +178,15 @@ def _describe_bg(request: Request) -> Callable[[bool], dict[str, Any]] | None:
 
 async def api_consciousness(request: Request) -> JSONResponse:
     """The Dashboard's read-only status, spend by cause, place labels and recent wakes; with ``?switch=on|off``,
-    what that turn would change, read at the press (``consciousness_view.read_switch_preview``)."""
+    what that turn would change, read at the press (``consciousness_view.read_switch_preview``).
+    ``localized=1`` uses the install's translation memory for ordinary preview sentences."""
     to = request.query_params.get("switch")
     if to in ("on", "off"):
         from ouroboros.consciousness_view import read_switch_preview
         state_line = _state_attr(request, "describe_bg_consciousness_state")  # its live wake and own tasks, if any
         running = await asyncio.to_thread(state_line, True) if state_line and to == "off" else None
-        preview = await asyncio.to_thread(read_switch_preview, request_drive_root(request), to, running)
+        options = {"localized": True} if request.query_params.get("localized") == "1" else {}
+        preview = await asyncio.to_thread(read_switch_preview, request_drive_root(request), to, running, **options)
         return JSONResponse(preview, headers={"Cache-Control": "no-store"})
     describe = _state_attr(request, "describe_consciousness")
     if describe is None:
@@ -193,15 +195,14 @@ async def api_consciousness(request: Request) -> JSONResponse:
     return JSONResponse(await asyncio.to_thread(describe), headers={"Cache-Control": "no-store"})
 
 
-def _state_snapshot(request: Request, direct: Optional[tuple] = None,
-                    checkout: Optional[tuple] = None) -> Dict[str, Any]:
+def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: Optional[tuple] = None,
+                    authors: Optional[dict] = None, folder_waits: Optional[dict] = None) -> Dict[str, Any]:
     """Collect every heavy synchronous input for the ``/api/state`` payload: the publication's production.
 
     Runs inside the state publication's one executor job (``state_publication.Publisher.refresh``), after
     the revision probe, so state.json reads, the usage-ledger projection, the evolution snapshot and the
-    projects/bindings reads never run per request or on the event loop. ``direct`` is the probe's
-    ``(direct turns, complete)``, so the census starts from the rows the revision stamped, and ``checkout`` its one
-    observation of the core and builtin checkouts (``state_publication.checkout_identities``; read here when absent).
+    projects/bindings reads never run per request or on the event loop. The census uses the probe's direct turns,
+    Presence authors, checkout identities and folder waits; callers without a probe read them here.
     """
     from ouroboros.tools.github import github_token_from_env_or_settings
     from ouroboros.config import load_settings
@@ -211,18 +212,18 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
     from ouroboros.subagent_runtime import subagents_availability
 
     settings = load_settings()
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from ouroboros.usage_accounting import usage_projection, usage_writer_snapshot
     from supervisor.queue import get_evolution_status_snapshot
-    from supervisor.state import TOTAL_BUDGET_LIMIT, control_value, load_state
+    from supervisor.state import control_value, load_state
     from supervisor.workers import PENDING, RUNNING
 
     st = load_state()
     bg_known, bg_value = control_value(st, "bg_consciousness_enabled")
     bg_enabled = bool(bg_value) if bg_known else None  # unknown is never shown as off (#1307)
-    # ``0`` is the documented unbounded budget, not a request to invent the
-    # historical $10 default.  Server startup initializes the supervisor
-    # value from settings; keeping zero here makes that state explicit.
-    limit = max(0.0, float(TOTAL_BUDGET_LIMIT or 0.0))
+    # One read of the live global limit per snapshot. ``None`` (no limit) goes out as the wire's unbounded ``0``;
+    # the projections below decide on the resolved value, so an unreadable run cap (``0.0``) is a zero allowance.
+    configured_limit = resolve_total_budget_usd()
     drive_root = request_drive_root(request)
     from ouroboros.server_liveness import job_facts
 
@@ -246,8 +247,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         # with zero readers on this path). The slim projection still carries
         # limit_usd/remaining_known_usd for the evolution budget snapshot below.
         accounting = (
-            usage_projection(drive_root, global_limit_usd=limit, include_roots=False, allow_stale=True)
-            if limit > 0
+            usage_projection(drive_root, global_limit_usd=configured_limit, include_roots=False, allow_stale=True)
+            if configured_limit is not None
             else dict(breakdown)
         )
     except Exception:
@@ -265,7 +266,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
     # snapshot computes (and fails) itself and the "accounting unavailable =>
     # evolution paused" disclosure keeps coming from its own strict attempt.
     budget_projection = None
-    if accounting_available and limit > 0:
+    if accounting_available and configured_limit is not None:
         try:
             from supervisor import state as supervisor_state
 
@@ -281,38 +282,40 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         if budget_projection is not None
         else get_evolution_status_snapshot()
     )
-    activity_availability = {"complete": True}
+    activity_availability = {"complete": True, "explained": False}  # what each means: ``_gap``
     task_bindings = _task_bindings_safe(request, availability=activity_availability)
     bindings_complete = activity_availability["complete"]
     if direct is None:
         direct_turns = _direct_turns_snapshot_safe(availability=activity_availability)
     else:
         direct_turns = list(direct[0])
-        activity_availability["complete"] = activity_availability["complete"] and direct[1] is True
+        if direct[1] is not True:  # the probe's own reading, which its key holds
+            _gap(activity_availability, explained=True)
     decision_owners, work_facts, park_limits = [], {}, []
     observed_at = time.time()
     activities = _chat_activities_snapshot_safe(
-        drive_root, task_bindings, direct_turns=direct_turns, availability=activity_availability,
+        drive_root, task_bindings, direct_turns=direct_turns, availability=activity_availability, authors=authors,
         decision_owners=decision_owners, work_facts=work_facts, park_clock=(observed_at, park_limits),
+        folder_waits=folder_waits,
     )
     panic_recovery, panic_complete = _panic_recovery(decision_owners, work_facts)
+    close_unconfirmed = any(facts.get("close_unconfirmed") for facts in work_facts.values())  # ``_expired_parks``
+    census_complete = activity_availability["complete"] and not activity_availability["explained"]
     from ouroboros.gateway.main_decisions import main_decisions_snapshot
     from ouroboros.gateway.state_publication import checkout_identities, map_revision, wire_bindings
     sent_bindings = wire_bindings(task_bindings)  # what a reader receives; the census below keeps the named map
     verdicts = {}  # what this one measurement decided of each row's owner action (its address and availability)
     recovery_rooms = {row["task_id"]: {} for row in panic_recovery}
-    decisions = main_decisions_snapshot(drive_root, decision_owners, task_bindings,
-                                       activities_complete=activity_availability["complete"],
+    decisions = main_decisions_snapshot(drive_root, decision_owners, task_bindings, activities_complete=census_complete,
                                        bindings_complete=bindings_complete, verdicts=verdicts,
                                        recovery_rooms=recovery_rooms, expired=frozenset(
                                            tid for tid, facts in work_facts.items() if facts.get("deadline_expired")))
     for row in panic_recovery:
         row.update(recovery_rooms[row["task_id"]])
     from ouroboros.gateway.work_projection import works_snapshot
-    publication_roots = set()
-    publication_runs = {}
-    works = works_snapshot(drive_root, decision_owners, work_facts, complete=activity_availability["complete"],
-                           bindings=task_bindings, publication_roots=publication_roots, publication_runs=publication_runs,
+    publication = {}
+    works = works_snapshot(drive_root, decision_owners, work_facts, complete=census_complete,
+                           bindings=task_bindings, publication=publication,
                            questions=decisions["current_questions"], verdicts=verdicts)
     # Registered-project facts (never raise): the compact sidebar list, and the
     # COMPLETE (uncapped, all-status) project chat_ids for the live WS fan-out
@@ -349,18 +352,21 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
 
     main_visible_revision = main_room_revision(request_drive_root(request))
     core, builtin = checkout if checkout is not None else checkout_identities(_builtin_dir(request))  # off the loop
+    main_route = configured_references()["main"]
+    main_chat = {key: value for key, value in main_chat_choice(settings, withheld=True).items()
+                 if key not in ("processing_route", "processing_connection")}
     return {
         "st": st,
         "runtime_identity": _runtime_repo_identity(st, core),
         "builtin_revision": builtin[1][:8] if builtin else None,
         "jobs": jobs,
-        # Other data roots the census read (a task's ledger root): the next revision probe stamps them too.
-        "roots": sorted({str(facts["budget_drive_root"]) for facts in work_facts.values()
-                         if isinstance(facts, dict) and facts.get("budget_drive_root")} | publication_roots),
-        "member_run_activity": publication_runs,
+        # Prefer the spelling the paused-send read actually used over alternate control-path spellings.
+        "roots": [*publication.get("roots", ()), *(str(facts["budget_drive_root"]) for facts in work_facts.values()
+                                                   if isinstance(facts, dict) and facts.get("budget_drive_root"))],
+        "member_run_activity": publication.get("runs", {}),
         "pending_count": len(PENDING),
         "running_count": len(RUNNING),
-        "limit": limit,
+        "limit": configured_limit or 0.0,
         "accounting_available": accounting_available,
         "accounting": accounting,
         "breakdown": breakdown,
@@ -372,12 +378,14 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         "github_token_configured": bool(github_token_from_env_or_settings()),
         "subagents_mode": main_cognition(settings)["subagents_mode"],
         "subagents_availability": subagents_availability(settings),
-        "main_route": configured_references()["main"],
+        "main_route": main_route,
         "computers": _computers(),
         "processing_tiers": processing_tiers(settings),
         # The page reads the choice and whether a saved Ultrafast is withheld; the destination stays with the host.
-        "main_chat": {key: value for key, value in main_chat_choice(settings, withheld=True).items()
-                      if key not in ("processing_route", "processing_connection")},
+        "main_chat": main_chat,
+        # The recipient each shown route's original goes to, as an opaque word the page returns at Send
+        # (``vision_media.recipient_witnesses``; ``composer_cognition.accepted_web_choices`` compares it).
+        "media_recipients": _media_recipients(main_route, main_chat, projects),
         "projects": projects,
         "project_messages_revision": messages_revision,
         "project_listable_count": project_listable_count,
@@ -389,14 +397,31 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         # A carried Presence turn is a census row of its own kind (CLIENT_CONTRACT), never the owner's direct turn.
         "active_direct_turns": [row for row in direct_turns if row.get("kind") != "presence"],
         "active_chat_activities": activities,
-        "active_chat_activities_complete": activity_availability["complete"],
+        "active_chat_activities_complete": census_complete,
+        # Post-probe reads can fail independently of their revision; their reuse witness stays off the wire.
+        "census_reusable": (publication.get("reusable", False) and activity_availability["complete"]
+                            and not close_unconfirmed and accounting_available),
         "park_clock_range": (max((limit for limit in park_limits if limit <= observed_at), default=None),
                              min((limit for limit in park_limits if limit > observed_at), default=None)),
         "panic_recovery": panic_recovery,
-        "panic_recovery_complete": panic_complete and activity_availability["complete"],
+        "panic_recovery_complete": panic_complete and census_complete,
         **decisions,
         **works,
     }
+
+
+def _media_recipients(main_route: Any, main_chat: Any, projects: Any) -> Dict[str, str]:
+    """The witness of each route a composer may show: Main's and every room's own model; {} when unreadable."""
+    try:
+        from ouroboros.tools.vision_media import recipient_witnesses
+
+        rooms = [row.get("model_choice") for row in projects if isinstance(row, dict)] if isinstance(projects, list) else []
+        chosen = [choice for choice in [(main_chat or {}).get("model_choice"), *rooms]
+                  if isinstance(choice, dict) and choice.get("kind") == "model"]
+        return recipient_witnesses([main_route, *chosen])
+    except Exception:
+        log.warning("media recipient witnesses unavailable", exc_info=True)
+        return {}
 
 
 def _computers() -> Optional[Dict[str, Any]]:
@@ -408,6 +433,17 @@ def _computers() -> Optional[Dict[str, Any]]:
     except Exception:
         log.warning("Computers projection unavailable", exc_info=True)
         return None
+
+
+def _gap(availability: Any, *, explained: bool = False) -> None:
+    """A census gap, never an absence. Where the availability has ``explained`` (``/api/state``), that marks a gap
+    the data explains, one a write the revision covers ends (a turn not written yet, an authority read as invalid):
+    the publication may serve it again. ``complete`` there means no read failed and no gap is unexplained, not a whole
+    list (#4788). Any other availability keeps ``complete`` alone, False for every gap."""
+    if availability is not None and explained and "explained" in availability:
+        availability["explained"] = True
+    elif availability is not None:
+        availability["complete"] = False
 
 
 def _direct_turns_snapshot_safe(*, availability=None, lane_rows=None) -> list:
@@ -423,8 +459,7 @@ def _direct_turns_snapshot_safe(*, availability=None, lane_rows=None) -> list:
         lane = lane_turn_rows() if lane_rows is None else lane_rows
         return rows + [row for row in lane if row.get("activity_id") not in listed]
     except Exception:
-        if availability is not None:
-            availability["complete"] = False
+        _gap(availability)
         return []
 
 
@@ -480,11 +515,11 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
     live nowhere else: ``status`` as written, ``reason_code``, ``timeout_retry_from``, ``original_task_id``,
     ``delegated_runs_unreconciled``, ``model_waits`` (its handoff rows), ``outcome_axes``/``cancel_origin``, an
     answered root's ``late_work`` title and answer time, the card's ``detached``, the routing row (``chat_id``,
-    ``_is_direct_chat``, ``queued_at``), the waited quiz (its id, resume reason, display fields) and the latest
-    Resume attempt. ``{}`` is an absent document; a read that could not answer is ``{"unavailable": True}``."""
+    ``_is_direct_chat``, ``queued_at``), the wake's own title, the waited quiz and the latest Resume attempt.
+    ``{}`` is an absent document; a read that could not answer is ``{"unavailable": True}``."""
     from ouroboros.task_store import read_document
     from ouroboros.store_hot_facts import read
-    from ouroboros.task_activity_facts import card_facts
+    from ouroboros.task_activity_facts import card_facts, recorded_wake_title
 
     memo_id = (str(pathlib.Path(drive_root).resolve()), task_id)
     try:
@@ -537,6 +572,8 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
         answered = terminal_time_fact(data)
         display["late_work"] = {"title": task_presentation_name(data), "answered_at": (answered["occurred_at"] if answered["source"] == "executor_terminal" else None) or ""}
     facts = {"card": card_facts(data), "display": display, "resume_attempt": data.get("resume_attempt"),
+             "attempt": _stored_attempt(data, task_id),
+             "recorded_wake_title": recorded_wake_title(data, task_id),
              # An answered root's census row carries only its own routing identity.
              "row": {key: data[key] for key in ("chat_id", "project_id", "_is_direct_chat", "queued_at")
                      if key in data},
@@ -559,6 +596,48 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
         _FINALIZING_MEMO.clear()
     _FINALIZING_MEMO[memo_id] = (key, facts)
     return _with_hot(facts, hot)
+
+
+def _stored_attempt(data: dict, task_id: str) -> dict:
+    """The physical attempt a census row's document is of, whether its own Standard retry was answered (the work's one
+    host fact, ``terminal_projection.standard_retry_for_attempt``), and whether it is an unsettled first direct or
+    Presence launch (its owner's stamp: 0), the one attempt a parked queue row that lost its owner may show as its 1."""
+    from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.terminal_projection import standard_retry_for_attempt
+    from ouroboros.terminal_time import first_launch_continued
+
+    row = {**data, "task_id": task_id}
+    attempt = recorded_attempt(row)
+    return {"attempt": attempt, "standard_retry": standard_retry_for_attempt(row, attempt),
+            "first_launch": attempt == 0 and str(data.get("status") or "").lower() not in SETTLED_STATUSES
+            and first_launch_continued(task_id, data.get("execution_owner"), 1)}
+
+
+def _own_attempt(activity: dict, facts: dict, queue_actor, work_facts) -> None:
+    """A census row's physical attempt and its Standard retry, from its stored document (``_stored_attempt``), as its
+    root's ``processing`` (when it has one) and its own member state say them. A queue actor's own attempt wins: its
+    document of another attempt (a crash retry's 2, a Resume not yet written, an older document) proves nothing for
+    it. Only a parked row that lost its owner (a moved Presence turn rebuilt for its queue) shows its document's first
+    launch 0 as its queue's 1. No lead is needed and nothing is read beyond the census's own document."""
+    from ouroboros.terminal_time import captured_task_attempt
+
+    stored = facts.get("attempt") or {}
+    physical, retried = stored.get("attempt"), stored.get("standard_retry") is True
+    if queue_actor:
+        task, ordinal = queue_actor
+        live = captured_task_attempt(task, ordinal)
+        if live is not None and live != physical and not (
+                live == 1 and stored.get("first_launch") and not task.get("_execution_owner")):
+            physical, retried = live, False
+    if type(physical) is not int or physical < 0:
+        return
+    own = {"task_attempt": physical, **({"standard_retry": True} if retried else {})}
+    if isinstance(activity.get("processing"), dict):
+        activity["processing"] = {**activity["processing"], **own}
+    task_id = str(activity.get("activity_id") or "")
+    if work_facts is not None and task_id in work_facts:
+        work_facts[task_id].update(own)
 
 
 def _with_hot(facts: dict, hot: dict) -> dict:
@@ -609,13 +688,19 @@ def _finishing_reviews(drive_root: Any, row: Dict[str, Any], task_id: str) -> bo
         return False
 
 
-def _raw_work_facts(row: dict, *, pending: bool = False) -> dict:
+def _raw_work_facts(row: dict, *, pending: bool = False, view: dict | None = None) -> dict:
     """Census omissions, including a pending row's own Panic hold, not a composed stop overlay."""
+    from ouroboros.usage_origin import payer_root
+
     metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
     continuation = metadata.get("continuation") if isinstance(metadata.get("continuation"), dict) else {}
-    facts = {key: row[key] for key in ("_budget_pause_hold", "_budget_pause", "title", "suggested_name", "focus",
+    facts = {key: row[key] for key in ("_budget_pause_hold", "_budget_pause", "_working_recovery", "title", "suggested_name", "focus",
                                         "root_task_id", "parent_task_id", "original_task_id", "budget_drive_root", "owner_wait",
                                         "_presence_turn", "silence_attention", "lane_wait") if row.get(key)}
+    if not facts.get("budget_drive_root") and (payer := payer_root(row)):
+        facts["model_payer_root"] = payer  # model display only; controls keep their original source
+    if (view or {}).get("archive_root_actor"):
+        facts["archive_root_actor"] = True  # the first classifier already checked the retry chain
     if pending:
         from ouroboros.work_stop import hold_fact, panic_hold_id, record_policy
 
@@ -623,15 +708,16 @@ def _raw_work_facts(row: dict, *, pending: bool = False) -> dict:
             facts["panic_hold_id"] = panic_hold_id(row)  # empty identity is a coverage gap
     edges = {key: continuation[key] for key in ("predecessor_task_id", "work_id", "work_name") if continuation.get(key)}
     attempt = row.get("_queue_attempt", row.get("_attempt"))
-    return {**facts, **({"queue_attempt": attempt} if type(attempt) is int and attempt >= 0 else {}),
-            **({"continuation": edges} if edges else {})}
+    from ouroboros.project_placement import convertible_to_project
+
+    return {**facts, **{k: v for k in ("source", "client_message_id", "reply_to", "origin_message_ref") if (v := row.get(k) or metadata.get(k))}, "convertible_to_project": convertible_to_project(row, bound=bool(row.get("project_id"))), **({"queue_attempt": attempt} if type(attempt) is int and attempt >= 0 else {}), **({"continuation": edges} if edges else {})}
 
 
 def _ended_tail(drive_root: Any, root_id: str) -> tuple:
     """``(live, stoppable)`` of what an ended root's tree left, by the work's own run typing (``work_status.run_tail``
     over its open runs, with ``work_projection.unconfirmed_stops``, as the work's tails are typed): ``live`` only when a
     run is typed live, never for a run nobody can confirm, an unbound start or unreadable custody; ``stoppable`` while
-    custody holds an open run or an accepted lookup-only start of this tree. One tree-scoped read."""
+    custody holds an open run of this tree (an unbound start, accepted or not, is no Stop target). One tree-scoped read."""
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.delegate_custody_current import tree_closure
     from ouroboros.gateway import work_status as ws
@@ -656,7 +742,7 @@ def _ended_tail(drive_root: Any, root_id: str) -> tuple:
         if ws.run_tail(run.source, owner, stop_unknown=stops is None or str(run.run_id) in stops,
                        start_state=start_state) == ("run", "live"):
             return True, True
-    return False, bool(runs) or any(row.get("resume_decisions") for row in closure["pending"])
+    return False, bool(runs)
 
 
 def _answered_root_phase(drive_root: Any, root_id: str, facts: dict, reviews: Any, members: bool, *, synthesis=None) -> tuple:
@@ -702,18 +788,16 @@ def _direct_activity_pause_projection(drive_root: Any, row: dict, availability: 
     existing owner-wait record supplies that fact; the settled root fence then
     supplies Paused and the separate review count, just as for managed tasks.
     """
+    from ouroboros.store_hot_facts import read, read_invalid
     from ouroboros.work_stop import owner_fence_state, parked_stop_view
 
     activity = dict(row)
     task_id = str(row.get("activity_id") or "")
     state = owner_fence_state(drive_root, row, task_id)
-    if state == "unknown":
+    if state == "unknown":  # explained (``_gap``) only by an authority read as invalid (``read_invalid``)
         activity["phase"] = "unknown"
-        if availability is not None:
-            availability["complete"] = False
+        _gap(availability, explained=read_invalid(drive_root, task_id, row))
     elif state in {"requested", "paused"}:
-        from ouroboros.store_hot_facts import read
-
         try:
             own = read(row.get("budget_drive_root") or drive_root, task_id) or {}
         except Exception:
@@ -741,7 +825,7 @@ def _owner_inputs(row):
 
 
 def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, owners_only=False, note_waits=False,
-                         queue_nowait=False):
+                         queue_nowait=False, authors=None, folder_waits=None):
     """Copy process-owned census inputs before resolving their bindings or loading their stores."""
     from ouroboros.post_task_checkpoint import post_task_model_waits
     from supervisor import queue as queue_mod
@@ -750,7 +834,7 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
     direct_rows = direct_turns
     if not queue_nowait:  # ordinary in-server census keeps its existing read order
         direct_rows = direct_turns if direct_turns is not None else _direct_turns_snapshot_safe(availability=availability)
-        presence_rows = _presence_turns_snapshot_safe(drive_root, availability=availability,
+        presence_rows = _presence_turns_snapshot_safe(drive_root, availability=availability, authors=authors,
                                                       listed={row.get("activity_id") for row in direct_rows})
     lane_rows = []
     lock = queue_mod._queue_lock
@@ -779,6 +863,8 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
                     "_lead_request_id": meta.get("_lead_request_id"), "processing_last": meta.get("processing_last"),
                     "turn_phase": meta.get("turn_phase"), "_census_carrier": "worker" if meta.get(
                         "worker_id") is not None else "",
+                    "_placement_folder_wait": (dict(meta.get("_placement_folder_wait") or {}) if folder_waits is None
+                                               else folder_waits.get((str(task_id), meta.get("attempt")))),
                     "owner_wait": dict(meta.get("owner_wait") or {}),
                     # The live silence fact is the RUNNING row's, never its task's (silence_attention.observe).
                     "silence_attention": dict(meta.get("silence_attention") or {}),
@@ -786,8 +872,7 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
                  _epoch_or_zero(meta.get("started_at")) if isinstance(meta, dict) else 0.0)
                 for task_id, meta in queue_mod.RUNNING.items()]
     except Exception:
-        if availability is not None:
-            availability["complete"] = False
+        _gap(availability)
         pending_rows, fence_rows, running_rows = [], {}, []
     finally:
         if queue_nowait:
@@ -795,14 +880,13 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
     if queue_nowait:  # direct handles and Presence may consult their stores; Q is already released
         if direct_rows is None:
             direct_rows = _direct_turns_snapshot_safe(availability=availability, lane_rows=lane_rows)
-        presence_rows = _presence_turns_snapshot_safe(drive_root, availability=availability,
+        presence_rows = _presence_turns_snapshot_safe(drive_root, availability=availability, authors=authors,
                                                       listed={row.get("activity_id") for row in direct_rows})
     try:
         late_owners = [(owner.task_id, _owner_inputs(owner.task) if owners_only else owner.task, owner.attempt,
                         {} if owners_only else owner.snapshot()["model_waits"]) for owner in post_task_model_waits(drive_root)]
     except Exception:
-        if availability is not None:
-            availability["complete"] = False
+        _gap(availability)
         late_owners = []
     if owners_only:
         activity_keys = ("activity_id", "chat_id", "project_id", "project_name", "parent_task_id", "root_task_id",
@@ -815,13 +899,15 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
 
 def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *, direct_turns=None, availability=None,
                                   decision_owners=None, owners_only: bool = False, question_details: bool = True,
-                                  work_facts=None, park_clock=None, copied=None, synthesis=None) -> list:
+                                  work_facts=None, park_clock=None, copied=None, synthesis=None, authors=None,
+                                  folder_waits=None) -> list:
     """Copy live owners first, then read their control/phase facts in one store transaction."""
     from ouroboros.store_hot_facts import snapshot
 
     direct_rows, pending_rows, fence_rows, running_rows, late_owners, presence_rows = copied if copied is not None else (
         copy_activity_inputs(drive_root, direct_turns=direct_turns, availability=availability,
-                             owners_only=owners_only, note_waits=work_facts is not None))
+                             owners_only=owners_only, note_waits=work_facts is not None, authors=authors,
+                             folder_waits=folder_waits))
     owners = [(str(row.get("activity_id") or ""), row) for row in direct_rows]
     owners += [(str(row.get("id") or ""), row) for row in pending_rows]
     owners += [(tid, row) for tid, row, _started in running_rows]
@@ -838,17 +924,18 @@ def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *
                                          question_details, work_facts, presence_rows, park_clock, synthesis=synthesis)
 
 
-def _presence_turns_snapshot_safe(drive_root: Any, *, availability=None, listed=frozenset()) -> list:
-    """``(task_id, row)`` of each live inline Presence turn (``resolved_presence_turns``): owners no queue map or direct
-    registry holds. One whose room or facts this read cannot know is a gap, never an absence, unless the census
-    already lists it (``listed``: a carried turn's lane row, whose author starts in its carrier)."""
+def _presence_turns_snapshot_safe(drive_root: Any, *, availability=None, listed=frozenset(), authors=None) -> list:
+    """``(task_id, row)`` of each live inline Presence turn of ``authors`` (``resolved_presence_turns``): owners no
+    queue map or direct registry holds. One whose room or facts this read cannot know is a gap, never an absence,
+    unless the census lists it (``listed``: a carried turn's lane row; its author starts in its carrier). In a whole
+    reading it wrote nothing yet: its first write, or its end in the revision's ``authors``, ends the gap (``_gap``)."""
     from ouroboros.conversation_lease import resolved_presence_turns
 
-    observed = resolved_presence_turns(drive_root)
+    observed = resolved_presence_turns(drive_root, authors)
     rows = [(fact["task_id"], fact["row"]) for fact in observed["roots"] if fact["row"]]
     unknown = [fact for fact in observed["roots"] if not fact["row"] and fact["task_id"] not in listed]
-    if availability is not None and (not observed["complete"] or unknown):
-        availability["complete"] = False
+    if not observed["complete"] or unknown:
+        _gap(availability, explained=observed["complete"])
     return rows
 
 
@@ -856,12 +943,11 @@ def _moved_text_pausable(bindings: dict, task_id: Any, *, started: bool, executo
     """A moved text Presence turn takes its Project's lifecycle (#2566): started (its stack is what Pause and Restart
     save), bound to a Project it was not born in, never a live call (its ``inline_call`` carrier or its
     ``execution_transport``). The work's own fact, through a warm Pause too; ``work_status.controls_for`` gates each action."""
-    from ouroboros.task_carrier import EXECUTOR_INLINE_CALL
+    from ouroboros.task_carrier import is_live_call
 
     binding = bindings.get(task_id) if isinstance(bindings.get(task_id), dict) else {}
-    transport = metadata.get("execution_transport") if isinstance(metadata, dict) else None
     return bool(started and binding.get("project_id") and not binding.get("origin_bound")
-                and executor != EXECUTOR_INLINE_CALL and transport is None)
+                and not is_live_call({"execution_owner": {"executor": executor}, "metadata": metadata}))
 
 
 def _mark_carried_presence(drive_root: Any, activities: list, bindings: dict, work_facts: Any, owners_only: bool) -> None:
@@ -879,7 +965,7 @@ def _mark_carried_presence(drive_root: Any, activities: list, bindings: dict, wo
                                 executor=str(activity.get("executor") or "")):
             activity["presence_pause"] = True
         if work_facts is not None and not owners_only:
-            work_facts[task_id] = {"running": True, "cancel_pending": bool(cancel_pending(drive_root, task_id))}
+            work_facts.setdefault(task_id, {}).update({"running": True, "cancel_pending": bool(cancel_pending(drive_root, task_id))})
 
 
 def _panic_recovery(activities, work_facts):
@@ -888,14 +974,18 @@ def _panic_recovery(activities, work_facts):
     for activity in activities:
         task_id = activity["activity_id"]
         facts = work_facts.get(task_id) or {}
-        if "panic_hold_id" not in facts or facts.get("deadline_expired"):
-            continue  # an expired hold without a usable Close is Main's deadline row (Stop), never a Resume choice
+        if "panic_hold_id" not in facts:
+            continue
+        close = activity.get("close_expired")
+        if facts.get("deadline_expired") and not close:  # Main's deadline row (Stop), never a Resume choice
+            complete = complete and not facts.get("close_unconfirmed")  # nothing confirmed its Close either way
+            continue
         token = facts["panic_hold_id"]
         if not token:
             complete = False  # a known Panic hold without durable occurrence identity
             continue
         rows.append({"task_id": task_id, "panic_hold_id": token,
-                     **({"close_expired": activity["close_expired"]} if activity.get("close_expired") else {}),
+                     **({"close_expired": close} if close else {}),
                      "task_name": str(activity.get("task_name") or activity.get("suggested_name")
                                       or facts.get("title") or task_id),
                      **({"root_task_id": activity["root_task_id"]} if activity.get("root_task_id") else {})})
@@ -917,27 +1007,30 @@ def _census_is_root(task_id: str, row: Dict[str, Any], availability: Any) -> boo
             timeout_retry_from=row.get("timeout_retry_from"),
         )["is_root_task"])
     except Exception:
-        if availability is not None:
-            availability["complete"] = False
+        _gap(availability, explained=True)  # pure over the copied row: the same row answers the same
         return False
 
 def _expired_parks(drive_root, activities, parks, park_clock, work_facts) -> None:
     """Past the row's own hard deadline every Resume refuses ``deadline_passed``: it says Deadline expired and keeps the
     Stop the census granted. A queued park or answered root (``late``) may carry exactly ``expired_park_close.observe``'s
-    Close offer; a warm park's worker owns its settlement, so it gets none."""
+    Close offer; neither a warm park (its worker owns its settlement) nor a row whose control was not read (``unread``:
+    only its copied deadline is known) gets one. A Close the reading could neither offer nor withhold for a confirmed
+    reason is ``close_unconfirmed``: read again, never a whole Panic list (#4788)."""
     from supervisor import queue
     from supervisor.expired_park_close import observe
 
     by_id = {str(activity.get("activity_id") or ""): activity for activity in activities}
     closures: Dict[Any, Any] = {}  # this publication's memo: one custody read per tree, one queue copy
     for task_id, mode in parks.items():
-        late = mode == "late"
+        late, door = mode == "late", mode in {"pending", "late"}
         try:  # the door reads the live queue of this same data root; any other root has no door here
-            same = mode != "warm" and pathlib.Path(queue.DRIVE_ROOT).resolve() == pathlib.Path(drive_root).resolve()
+            same = door and pathlib.Path(queue.DRIVE_ROOT).resolve() == pathlib.Path(drive_root).resolve()
             seen = observe(queue, task_id, late=late, now=park_clock[0], closures=closures) if same else {}
         except Exception:
             log.debug("The expired park of %s was not observed; its Close is withheld", task_id, exc_info=True)
-            seen = {}
+            seen = {"unread": True}
+        if (seen.get("unread") or seen.get("unconfirmed")) and work_facts is not None:
+            work_facts.setdefault(task_id, {})["close_unconfirmed"] = True
         if late:  # an answered root's deadline lives on its own record, which only the door reads
             if seen.get("limit") is not None:
                 park_clock[1].append(seen["limit"])
@@ -951,6 +1044,35 @@ def _expired_parks(drive_root, activities, parks, park_clock, work_facts) -> Non
             activity["close_expired"] = seen["offer"]
         elif work_facts is not None:
             work_facts.setdefault(task_id, {})["deadline_expired"] = True
+
+
+def _fold_running_direct_row(act: Optional[dict], row: Dict[str, Any], work_facts: Any, task_id: str) -> None:
+    """Fold RUNNING route/tier facts, executor and queue custody onto an already-listed direct activity row."""
+    from ouroboros.usage_origin import payer_root
+
+    if act is not None:
+        from ouroboros.lead_fact import lead_processing_fields
+        from ouroboros.task_carrier import carrier_executor, is_live_call
+
+        if not act.get("executor") and (executor := carrier_executor(row)):
+            act["executor"] = executor
+        if act.get("presence_pause") and is_live_call(row):
+            act.pop("presence_pause", None)
+        if route_facts := lead_processing_fields(row.get("lead"), row):
+            act.update(route_facts)
+        if act.get("phase") == "preparing" and (hold := row.get("_placement_folder_wait")):
+            act["project_admission_hold"] = hold  # only the live census; no queue/recovery or wait-tool authority
+    if work_facts is not None:
+        entry = work_facts.setdefault(task_id, {})
+        entry["queue_custodied"] = True
+        if act and act.get("phase") in {"budget_paused", "budget_pausing"} and (payer := payer_root(row)):
+            entry["model_payer_root"] = payer
+        if type(attempt := row.get("_queue_attempt")) is int and attempt >= 0:
+            entry["queue_attempt"] = attempt  # observed RUNNING ordinal, not the physical attempt or a display default
+        if row.get("_presence_turn"):
+            entry["_presence_turn"] = True
+        if row.get("silence_attention"):  # its silence: RUNNING's
+            entry["silence_attention"] = row["silence_attention"]
 
 
 def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_rows, fence_rows,
@@ -973,7 +1095,12 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
     """
     activities = [dict(row) if owners_only else _direct_activity_pause_projection(drive_root, row, availability)
                   for row in direct_rows]
-    census_ids = {row.get("activity_id") for row in activities}
+    by_id = {str(row.get("activity_id") or ""): row for row in activities if row.get("activity_id")}
+    census_ids = set(by_id)
+    if work_facts is not None and not owners_only:
+        # Affirmative queue custody is stamped below only for rows present in PENDING/RUNNING.
+        for tid in census_ids:
+            work_facts.setdefault(tid, {})["queue_custodied"] = False
     bindings = task_bindings if isinstance(task_bindings, dict) else {}
     _mark_carried_presence(drive_root, activities, bindings, work_facts, owners_only)
     parks: Dict[str, str] = {}  # past the hard deadline (pending, warm) or answered roots (late): the door offers Close
@@ -983,28 +1110,38 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                       view: Optional[dict] = None, park: str = "") -> Dict[str, Any]:
             from ouroboros.project_admission import project_hold_fact
             from ouroboros.project_naming import derived_run_name
+            from ouroboros.store_hot_facts import read_invalid
             from ouroboros.task_activity_facts import card_facts
             from ouroboros.work_stop import parked_stop_view
             from ouroboros.lead_fact import lead_processing_fields
 
-            if phase == "unknown" and availability is not None:
-                availability["complete"] = False
+            if phase == "unknown":  # explained (``_gap``) only by an authority read as invalid (``read_invalid``)
+                _gap(availability, explained=read_invalid(drive_root, task_id, row))
             if phase in {"budget_paused", "budget_pausing"}:
                 # A queue row's view comes with its control (``queue_control``); an answered root's is read here.
                 view = view or parked_stop_view(drive_root, row, task_id, {} if owner_resumed else fence_rows.get(
                     str(row.get("root_task_id") or task_id), {}), owner_resumed=owner_resumed)
                 if phase == "budget_pausing" and not live:
                     phase = "budget_paused"
-            if park_clock is not None and park and phase == "budget_paused" and not owner_resumed \
-                    and (park == "late" or not (view or {}).get("waiting")):  # a wait releases itself, no Resume
+            facts = (work_facts or {}).get(task_id, {})
+            panic = "panic_hold_id" in facts  # a pending member's own hold, regardless of its composed stop
+            inspect_park = not owner_resumed and (park and phase == "budget_paused" or park == "unread") \
+                and (park == "late" or not (view or {}).get("waiting"))  # a wait releases itself, no Resume
+            if park_clock is not None and (panic or inspect_park):
                 from ouroboros.deadline_utils import task_deadline
 
-                try:  # the row's own hard limit, which Resume reads, bound or held; an answered root's: only the door
-                    deadline = None if park == "late" else task_deadline(row)
-                    if deadline is not None:
-                        park_clock[1].append(deadline.timestamp())
-                    if park == "late" or deadline is not None and deadline.timestamp() <= park_clock[0]:
+                try:
+                    if park == "late":  # an answered root's hard limit lives on the door's own record
                         parks[task_id] = park
+                    elif (deadline := task_deadline(row)) is not None:
+                        limit = deadline.timestamp()
+                        park_clock[1].append(limit)
+                        if limit <= park_clock[0]:
+                            if panic:  # known from the copied row even if a later read aborts the Close pass
+                                facts["deadline_expired"] = True
+                                can_resume = False
+                            if inspect_park:
+                                parks[task_id] = park
                 except Exception:
                     log.debug("Parked deadline control unavailable for %s", task_id, exc_info=True)
             return {
@@ -1043,7 +1180,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                    if row.get("_project_admission_restore_hold") else {}),
             }
 
-        from ouroboros.work_stop import owner_fence_state, queue_control
+        from ouroboros.work_stop import archive_source_state, owner_fence_state, queue_control
 
         registries = SimpleNamespace(PENDING=pending_rows, BUDGET_ROOT_FENCES=fence_rows, DRIVE_ROOT=drive_root,
                                      RUNNING={task_id: {"task": row} for task_id, row, _started in running_rows})
@@ -1058,26 +1195,27 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                 if owners_only:
                     activities.append(_activity(task_id, row, "queued", _epoch_or_zero(row.get("queued_at")), root=root))
                     continue
-                if work_facts is not None:
-                    work_facts[task_id] = _raw_work_facts(row, pending=True)
                 try:
                     control = queue_control(drive_root, row, fence_rows)  # the mind's readers read it alike
                     phase, interrupted, view = control["phase"], control["owner_resumed"], control["view"]
                     resume = interrupted or (phase in {"budget_paused", "budget_pausing"} and _pending_resume_available(
                         registries, row, owner_paused=(fence_rows.get(str(row.get("root_task_id") or task_id)) or {}).get(
                             "cause") == "owner_pause" or owner_fence_state(drive_root, row, task_id) == "paused"))
+                    resume = resume and archive_source_state(row) != "waiting"  # its source is not saved yet
                 except Exception:
                     log.debug("Pending-activity controls unavailable for %s", task_id, exc_info=True)
                     phase, interrupted, view, resume = "unknown", False, None, False
+                if work_facts is not None:
+                    work_facts[task_id] = {**_raw_work_facts(row, pending=True, view=view), "queue_custodied": True}
                 activities.append(_activity(task_id, row, phase, _epoch_or_zero(row.get("queued_at")), root=root,
                                             can_resume=resume, owner_resumed=interrupted, view=view,
-                                            park="pending" if phase == "budget_paused" else ""))
+                                            park={"budget_paused": "pending", "unknown": "unread"}.get(phase, "")))
         from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
         from ouroboros.gateway.work_projection import tree_review_reads
         for task_id, row, started_at in running_rows:
             if task_id in census_ids:  # a conversation turn the lane carries is already its own direct row,
-                if work_facts is not None and not owners_only and row.get("silence_attention"):  # its silence: RUNNING's
-                    work_facts.setdefault(task_id, {})["silence_attention"] = row["silence_attention"]
+                if not owners_only:
+                    _fold_running_direct_row(by_id.get(task_id), row, work_facts, task_id)
                 continue
             if task_id:
                 root = _census_is_root(task_id, row, availability)
@@ -1098,7 +1236,8 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                                             park="warm" if row.get("_owner_pause_warm") else ""))
                 if work_facts is not None:  # whether a settling Pause's member still executes, or waits parked warm
                     warm = {"owner_pause_warm": True} if row.get("_owner_pause_warm") else {}
-                    work_facts[task_id] = {**_raw_work_facts(row), "running": not warm, **warm}
+                    work_facts[task_id] = {**_raw_work_facts(row, view=control["view"]), "running": not warm,
+                                           "queue_custodied": True, **warm}
         for task_id, row in presence_rows:
             # A live inline Presence turn is a root no queue map or registry holds: it is listed at its own room
             # (the binding loop below re-homes a moved one) with the one door it has, Stop (``work_status``),
@@ -1115,7 +1254,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                 if work_facts is not None:
                     from ouroboros.cancel_intents import cancel_pending
 
-                    work_facts[task_id] = {**_raw_work_facts(row), "running": True,
+                    work_facts[task_id] = {**_raw_work_facts(row), "running": True, "queue_custodied": False,
                                            "cancel_pending": bool(started and not owners_only
                                                                   and cancel_pending(drive_root, task_id))}
         visible = {row["activity_id"]: row for row in activities}
@@ -1159,8 +1298,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
         if park_clock is not None and parks:
             _expired_parks(drive_root, activities, parks, park_clock, work_facts)
     except Exception:
-        if availability is not None:
-            availability["complete"] = False
+        _gap(availability)
         log.debug("Managed-activity snapshot unavailable for /api/state", exc_info=True)
     # Bindings are already the gateway's {project_id, chat_id} projection.
     # Apply them to every copied activity before resolving Project questions.
@@ -1194,34 +1332,16 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
         for activity in activities:
             activity["required_question_unavailable"] = True
         projects = {}  # Known wait state survives missing optional Project detail.
+    queue_actors = {str(row.get("id") or ""): (row, row.get("_attempt")) for row in pending_rows}
+    queue_actors.update({tid: (row, row.get("_queue_attempt")) for tid, row, _ in running_rows})
     for activity in activities:
         try:
-            from ouroboros.task_activity_facts import enrich_activity
+            from ouroboros.task_activity_facts import enrich_activity, merge_activity_display
             facts = _task_activity_facts(drive_root, str(activity.get("activity_id") or ""))
             if question_details:
                 enrich_activity(activity, facts, projects)
-            display = dict(facts.get("display") or {})
-            recorded_waits = display.pop("model_waits", {})
-            attempt = int(activity.get("task_attempt") or 1)
-            # Live post-task/direct owners and canonical result facts may land
-            # at different times. Merge identities at their current attempt,
-            # choosing the newest revision; an old result must not erase a
-            # current review wait or restore an already settled one.
-            waits = {}
-            for source in (recorded_waits, activity.get("model_waits") or {}):
-                for wait_id, wait in source.items():
-                    if not isinstance(wait, dict) or wait.get("task_attempt") != attempt:
-                        continue
-                    revision = wait.get("revision")
-                    previous = (waits.get(wait_id) or {}).get("revision")
-                    # An unreadable live revision cannot authorize the older
-                    # result's controls; retain its gap for the Main projector.
-                    if (type(revision) is not int or type(previous) is not int
-                            or revision >= previous):
-                        waits[wait_id] = wait
-            activity.update(display)
-            if waits:
-                activity["model_waits"] = waits
+            merge_activity_display(activity, facts, queue_actors.get(activity.get("activity_id")))
+            _own_attempt(activity, facts, queue_actors.get(activity.get("activity_id")), work_facts)
             if not question_details:
                 continue
             wait = facts.get("owner_wait", {})
@@ -1272,30 +1392,32 @@ def current_work_in_room(drive_root: Any, task_bindings: Any, matches: Callable[
     return [task_id for task_id in in_room if not _answer_stored(_task_hot_facts(drive_root, task_id).get("late_phase"))]
 
 
-def _production(request: Request, direct: Optional[tuple], checkout: Optional[tuple]) -> Dict[str, Any]:
+def _production(request: Request, direct: Optional[tuple], checkout: Optional[tuple], authors: Any,
+                folder_waits: dict) -> Dict[str, Any]:
     """One production of the publication: the snapshot, its produced fields, the bindings map apart."""
     from ouroboros.gateway.state_publication import produced_fields
 
-    snap = _state_snapshot(request, direct=direct, checkout=checkout)
-    return {"fields": produced_fields(snap), "task_bindings": snap["task_bindings"],
-            "task_bindings_revision": snap["task_bindings_revision"], "roots": snap["roots"], "jobs": snap["jobs"],
-            "member_run_activity": snap["member_run_activity"], "panic_recovery_complete": snap["panic_recovery_complete"],
-            "park_clock_range": snap["park_clock_range"], "builtin_revision": snap["builtin_revision"]}
+    snap = _state_snapshot(request, direct=direct, checkout=checkout, authors=authors, folder_waits=folder_waits)
+    kept = ("task_bindings", "task_bindings_revision", "roots", "jobs", "member_run_activity",
+            "panic_recovery_complete", "census_reusable", "park_clock_range", "builtin_revision")
+    return {"fields": produced_fields(snap), **{name: snap[name] for name in kept}}
 
 
 async def api_state(request: Request) -> Response:
     """``StateResponse``, never stored: an open page compares ``served_ui.revision``, an older one ``sha``, to spot a new build.
 
-    Served from the data root's display publication (``state_publication``): one production per revision,
-    shared by every concurrent reader and encoded once; the process facts and the bindings map the client
-    may already hold (``bindings_since``) are added per request."""
+    Served from the data root's display publication (``state_publication``): one production per revision unless its
+    census met a failed or unconfirmed read, shared by every concurrent reader and encoded once; the process facts and
+    the bindings map the client may already hold (``bindings_since``) are added per request."""
     from ouroboros.gateway.state_publication import AGE_HEADER, GENERATION_HEADER, live_fields, publisher, response_body
 
     try:
         ready = _state_attr(request, "supervisor_ready_event")
+        supervisor_error = _state_attr(request, "get_supervisor_error")
         publication = await publisher(getattr(request.app, "state", None), request_drive_root(request)).current(
-            lambda direct, checkout: _production(request, direct, checkout),
-            tasks_ready=bool(ready is not None and ready.is_set()), builtin_dir=_builtin_dir(request))
+            lambda *observed: _production(request, *observed),
+            tasks_ready=bool(ready is not None and ready.is_set()),
+            supervisor_failed=bool(callable(supervisor_error) and supervisor_error()), builtin_dir=_builtin_dir(request))
         since = str(request.query_params.get("bindings_since") or "")  # the revision of a map the client holds
         unchanged = bool(since) and since == publication.bindings_revision  # a failed read's "" never is
         body = response_body(publication, live_fields(request, publication), bindings_unchanged=unchanged)
@@ -1326,8 +1448,7 @@ def _task_bindings_safe(request: Request, *, availability=None) -> dict:
 
         return all_task_project_bindings(request_drive_root(request), strict=True)
     except Exception:
-        if availability is not None:
-            availability["complete"] = False
+        _gap(availability)
         return {}
 
 

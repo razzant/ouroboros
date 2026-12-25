@@ -31,7 +31,7 @@ def _substrate_stub(recorder, *, raise_for=()):
     """Stand in for ``run_review_request``, recording the id each row ran under."""
     rows = [{"item": "x", "verdict": "PASS", "severity": "advisory", "reason": "checked"}]
 
-    def _run(request, *, slots, drive_root, llm, usage_ctx=None):
+    def _run(request, *, slots, drive_root, llm, usage_ctx=None, reserved_operations=None):
         # The triad dispatches one slot per call; plan review dispatches the
         # whole row list in one. Record whatever this call was asked to run.
         recorder.extend(slot.slot_id for slot in slots)
@@ -42,6 +42,7 @@ def _substrate_stub(recorder, *, raise_for=()):
             "model": slot.model,
             "status": "ok",
             "raw_text": json.dumps(rows),
+            "operation_id": (reserved_operations or {}).get(slot.slot_id, ""),
             "usage": {},
             "prompt_ref": {},
             "response_ref": {},

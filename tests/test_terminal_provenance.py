@@ -369,7 +369,10 @@ def test_budget_rejection_before_any_work_is_a_host_notice(monkeypatch):
     """The host wrote this text alone, so it must be attributable — and it must
     be published verbatim rather than replaced by the outage receipt."""
     import ouroboros.loop as L
+    from tests._usage_store_testing import fresh_tariff_reads
 
+    fresh_tariff_reads(monkeypatch)  # no catalog prices the round's route: unknown, so it pays
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # live: spent
     ctx = _rail_ctx(task_id="t-budget", round_idx=1)
     result = L._check_budget_limits(ctx, 0.0)
     assert result is not None
@@ -393,6 +396,10 @@ def test_the_round_one_budget_rejection_still_makes_no_call_and_gains_no_facts_b
         raise AssertionError("a no-call rail entered _prepare_forced_prompt")
 
     monkeypatch.setattr(L, "_prepare_forced_prompt", never)
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # no catalog prices the round's route: unknown, so it pays
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # live: spent
     ctx = _rail_ctx(task_id="t-budget", round_idx=1)
     result = L._check_budget_limits(ctx, 0.0)
     assert result is not None
@@ -588,16 +595,21 @@ def _recorded(text, usage, trace):
     return outcome["outcome_axes"]["execution"], lines.pop()
 
 
-@pytest.mark.parametrize(("prior", "exit_by"), [
-    ("", "selection"),
-    ("invalid_delivery_control_after_repair", "round_limit"),
-])
-def test_a_withdrawn_objection_leaves_no_plan_clause_on_the_answer_held_before_it(tmp_path, monkeypatch,
-                                                                                  exit_by, prior):
-    """The answer is disclosed with an open objection and its result review holds it; the raiser then
-    withdraws, and the SAME candidate ends the task (selected again, or kept by a round-limit rail). The typed
-    flag, the notice, the candidate's plan mark, the outcome class and the forced call's facts follow the plan at
-    that exit; another owner's degradation of the candidate is neither written over nor cleared."""
+def _assert_unstamped(registry, limit_ctx, trace, candidate, prior):
+    """A hold states no plan clause: no flag or notice in the usage or its result fields, and the live candidate and
+    the trace it was published on keep their own degradation mark (``prior``), never a provisional suffix mark."""
+    from ouroboros.task_finalization import terminal_result_fields
+
+    held = limit_ctx.accumulated_usage
+    for fields in (held, terminal_result_fields(held)):
+        assert "terminal_plan_review_open" not in fields and "terminal_host_notice" not in fields
+    assert registry._ctx._delivery_candidate is candidate
+    assert (candidate.degraded, candidate.degraded_reason) == (bool(prior), prior)
+    assert (trace["delivery_candidate"]["degraded"], trace["delivery_candidate"]["degraded_reason"]) == (bool(prior), prior)
+
+
+def _withdraw_and_end(monkeypatch, loop, registry, limit_ctx, trace, record, candidate, exit_by, *, withdrawn=False):
+    """After withdrawal the same answer must carry no stale clause, even on a forced exit."""
     import queue
 
     from ouroboros.outcomes import derive_loop_outcome
@@ -605,27 +617,19 @@ def test_a_withdrawn_objection_leaves_no_plan_clause_on_the_answer_held_before_i
     from ouroboros.task_finalization import terminal_result_fields
     from tests.test_delivery_forced_finalization import _select_completion
 
-    loop, registry, limit_ctx, trace, record, candidate = _planned_root(tmp_path, monkeypatch)
-    candidate.degraded, candidate.degraded_reason = bool(prior), prior
-    holds = iter([True, False])
-    monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", lambda *_a, **_k: next(holds))
-    assert loop._no_tool_final_answer(
-        PLANNED_ANSWER, limit_ctx, trace, registry, queue.Queue(), set(), lambda _t: None) is None
-    held = limit_ctx.accumulated_usage
-    assert held["terminal_plan_review_open"] is True and "triad_a/o1" in held["terminal_host_notice"]
-    assert candidate.degraded_reason == (prior or "plan_review_advisory")
-    _withdraw(record)
+    if not withdrawn:
+        _withdraw(record)
     prompts: list = []
+    monkeypatch.setattr(loop, "call_llm_with_retry", lambda _llm, messages, *_a, **_k: (
+        prompts.append(str(messages)) or {"content": PLANNED_ANSWER}, 0.0))
     if exit_by == "selection":
         _select_completion(registry, limit_ctx, trace, answer_sha256=candidate.content_sha256)
         text, usage, trace = loop._no_tool_final_answer(PLANNED_ANSWER, limit_ctx, trace, registry, queue.Queue(),
                                                         set(), lambda _t: None, explicit_candidate=True)
-        assert (candidate.degraded, candidate.degraded_reason) == (bool(prior), prior)
     else:
-        monkeypatch.setattr(loop, "call_llm_with_retry", lambda _llm, messages, *_a, **_k: (
-            prompts.append(str(messages)) or {"content": PLANNED_ANSWER}, 0.0))
         text, usage, trace = loop._handle_round_limit(limit_ctx)
     assert text == PLANNED_ANSWER and registry._ctx._delivery_candidate.content_sha256 == candidate.content_sha256
+    assert len(prompts) == (1 if exit_by == "round_limit" else 0), "a selection buys no call, the rail its one"
     assert not any("plan_review_open" in prompt for prompt in prompts), "the forced call reads the plan now"
     assert "terminal_plan_review_open" not in usage and "terminal_plan_review_open" not in terminal_result_fields(usage)
     assert "triad_a/o1" not in str(usage.get("terminal_host_notice") or "")
@@ -633,6 +637,258 @@ def test_a_withdrawn_objection_leaves_no_plan_clause_on_the_answer_held_before_i
     assert "plan_review" not in outcome["outcome_axes"]["execution"]
     stored = {**terminal_result_fields(usage), "outcome_axes": outcome["outcome_axes"]}
     assert not any(_terminal_limitations(stored, {}, outcome["reason_code"])), "no stale limitation on the card"
+    _, card = _recorded(text, usage, trace)
+    assert STILL_OPEN not in card and TASK_CAUSE_PHRASES["plan_review_objections_open"] not in card
+    return trace
+
+
+@pytest.mark.parametrize(("prior", "exit_by"), [
+    ("", "selection"),
+    ("invalid_delivery_control_after_repair", "round_limit"),
+])
+def test_a_withdrawn_objection_leaves_no_plan_clause_on_the_answer_held_before_it(tmp_path, monkeypatch,
+                                                                                  exit_by, prior):
+    """On a result-review hold the trace names the objection. The final pass has not yet stated a plan clause."""
+    import queue
+
+    loop, registry, limit_ctx, trace, record, candidate = _planned_root(tmp_path, monkeypatch)
+    candidate.degraded, candidate.degraded_reason = bool(prior), prior
+    binding = dict(candidate.acceptance_binding)
+    holds = iter([True, False])
+    monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", lambda *_a, **_k: next(holds))
+    assert loop._no_tool_final_answer(
+        PLANNED_ANSWER, limit_ctx, trace, registry, queue.Queue(), set(), lambda _t: None) is None
+    gate = trace["plan_gate"]
+    assert (gate["status"], gate["allow"], gate.get("plan_review_class")) == (
+        "objections_open", True, "objections_open")
+    assert [(o["seat_id"], o["id"], o["ask_id"], o["owner_marked"]) for o in gate["open_objections"]] == [
+        ("triad_a", "o1", "a1", True)], "the plan gate's projection still names the open objection"
+    _assert_unstamped(registry, limit_ctx, trace, candidate, prior)
+    assert candidate.acceptance_binding == binding
+    _withdraw_and_end(monkeypatch, loop, registry, limit_ctx, trace, record, candidate, exit_by)
+    if exit_by == "selection":
+        assert (candidate.degraded, candidate.degraded_reason) == (bool(prior), prior)
+
+
+def _refuse_focus_once(monkeypatch):
+    """The focus door after the final pass refuses the first answer it sees (imported there at call time)."""
+    from ouroboros import place_reply
+
+    real_prepare, refused = place_reply.prepare_focus_reply, []
+
+    def refuse_once(tool_ctx, text, **kwargs):
+        if refused:
+            return real_prepare(tool_ctx, text, **kwargs)
+        refused.append(text)
+        return False, "Held once at the focus reply."
+
+    monkeypatch.setattr(place_reply, "prepare_focus_reply", refuse_once)
+    return refused
+
+
+@pytest.mark.parametrize(("prior", "exit_by"), [
+    ("", "selection"),
+    ("invalid_delivery_control_after_repair", "selection"),
+    ("", "round_limit"),
+])
+def test_holds_after_the_final_pass_state_no_plan_clause(tmp_path, monkeypatch, prior, exit_by):
+    """A focus refusal with the objection open, then, withdrawn, a selection of the same answer held by its result
+    review: neither hold leaves a provisional flag, notice or suffix mark behind (#5754). A different degradation
+    reason survives selection; the round-limit rail records its own reason."""
+    import queue
+
+    from tests.test_delivery_forced_finalization import _select_completion
+
+    loop, registry, limit_ctx, trace, record, candidate = _planned_root(tmp_path, monkeypatch)
+    candidate.degraded, candidate.degraded_reason = bool(prior), prior
+    binding = dict(candidate.acceptance_binding)
+    reviews = iter([False, True])  # the first answer passes its result review; the selected one is held there
+    monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery",
+                        lambda *_a, **_k: next(reviews, False))
+    refused = _refuse_focus_once(monkeypatch)
+    assert loop._no_tool_final_answer(
+        PLANNED_ANSWER, limit_ctx, trace, registry, queue.Queue(), set(), lambda _t: None) is None
+    assert refused == [PLANNED_ANSWER], "the focus check held the answer after the final pass"
+    assert [(o["seat_id"], o["id"]) for o in trace["plan_gate"]["open_objections"]] == [("triad_a", "o1")]
+    _assert_unstamped(registry, limit_ctx, trace, candidate, prior)
+    assert candidate.acceptance_binding == binding
+    _withdraw(record)
+    _select_completion(registry, limit_ctx, trace, answer_sha256=candidate.content_sha256)
+    assert loop._no_tool_final_answer(PLANNED_ANSWER, limit_ctx, trace, registry, queue.Queue(), set(),
+                                      lambda _t: None, explicit_candidate=True) is None
+    assert next(reviews, None) is None, "the selected answer was held by its result review"
+    _assert_unstamped(registry, limit_ctx, trace, candidate, prior)
+    _withdraw_and_end(monkeypatch, loop, registry, limit_ctx, trace, record, candidate, exit_by, withdrawn=True)
+    live = registry._ctx._delivery_candidate
+    if exit_by == "round_limit":  # the rail keeps the same answer under its own mark, never the plan's
+        assert (live.degraded, live.degraded_reason) == (True, "round_limit")
+    else:
+        assert live is candidate and (live.degraded, live.degraded_reason) == (bool(prior), prior)
+
+
+@pytest.mark.parametrize(("prior", "exit_by"), [
+    ("invalid_delivery_control_after_repair", "round_limit"),
+    ("invalid_delivery_control_after_repair", "selection"),
+    ("", "selection"),
+])
+def test_a_stamped_answer_held_late_loses_its_plan_clause_on_withdrawal(tmp_path, monkeypatch, prior, exit_by):
+    """An accepted exit with the objection open states the clause through the real setters; a late writer then wins
+    at publication (``AnswerHeld.park`` restores the selected answer, simulated here). After withdrawal the next
+    exit, ordinary or forced, clears the flag, the notice and the plan's own mark, never an independent one."""
+    import queue
+
+    from ouroboros.outcomes import derive_loop_outcome
+    from ouroboros.project_dialogue import _terminal_limitations
+    from ouroboros.task_finalization import terminal_result_fields
+
+    loop, registry, limit_ctx, trace, record, candidate = _planned_root(tmp_path, monkeypatch)
+    candidate.degraded, candidate.degraded_reason = bool(prior), prior
+    monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery", lambda *_a, **_k: False)
+    text, usage, trace = loop._no_tool_final_answer(
+        PLANNED_ANSWER, limit_ctx, trace, registry, queue.Queue(), set(), lambda _t: None)
+    assert text == PLANNED_ANSWER
+    stamped = limit_ctx.accumulated_usage
+    for fields in (stamped, terminal_result_fields(stamped)):
+        assert fields["terminal_plan_review_open"] is True and "triad_a/o1" in fields["terminal_host_notice"]
+    mark = (True, prior or "plan_review_advisory")
+    assert (candidate.degraded, candidate.degraded_reason) == mark
+    assert (trace["delivery_candidate"]["degraded"], trace["delivery_candidate"]["degraded_reason"]) == mark
+    outcome = derive_loop_outcome(text, usage, trace)
+    stored = {**terminal_result_fields(usage), "outcome_axes": outcome["outcome_axes"]}
+    assert any(_terminal_limitations(stored, {}, outcome["reason_code"])), "the card states the open plan review"
+    assert TASK_CAUSE_PHRASES["plan_review_objections_open"] in _recorded(text, usage, trace)[1]
+    registry._ctx._delivery_candidate = candidate  # the late AnswerHeld: the same answer is retained, not sent
+    trace = _withdraw_and_end(monkeypatch, loop, registry, limit_ctx, trace, record, candidate, exit_by)
+    live = registry._ctx._delivery_candidate
+    if exit_by == "round_limit":
+        assert live.degraded_reason != "plan_review_advisory"
+    else:
+        assert live is candidate and (live.degraded, live.degraded_reason) == (bool(prior), prior)
+        assert (trace["delivery_candidate"]["degraded"], trace["delivery_candidate"]["degraded_reason"]) == (
+            bool(prior), prior)
+
+
+class _ColdSaved(Exception):
+    """The cold owner Pause's end: its exact continuation is stored and the member's stack unwinds."""
+
+
+def _refused_publication_saves(monkeypatch, registry, limit_ctx, trace, candidate, *, legacy):
+    """The real ``finish_selected_answer``: the emitter's first actual publication refuses (``AnswerHeld``), and
+    ``AnswerHeld.park``'s cold owner Pause saves through the ONE serializer, round-tripped as the store writes it.
+    ``legacy`` saves as a source written before this rule: its serializer kept the exit's stamped projection."""
+    import json
+
+    from ouroboros import budget_pause, delegate_resume, owner_wait
+
+    saved = []
+
+    def cold_pause(limit, *, delivery_candidate=False, allow_warm=True):
+        assert limit is limit_ctx and delivery_candidate and not allow_warm
+        live = limit.accumulated_usage
+        assert live["terminal_plan_review_open"] is True, "the live result retains the first exit's stamp"
+        with monkeypatch.context() as older:
+            if legacy:
+                older.setattr(delegate_resume, "without_answer_projection", lambda state: state, raising=False)
+            state = owner_wait.continuation_state(registry._ctx, limit.messages, trace, dict(live), 1, [], set())
+        saved.append(json.loads(json.dumps(state, ensure_ascii=False)))
+        raise _ColdSaved()
+
+    def refuse(*_result):
+        raise delegate_resume.AnswerHeld()
+
+    registry._ctx._selected_answer_context = (limit_ctx, candidate, False)  # the exit's own selected answer
+    with monkeypatch.context() as pause:
+        pause.setattr(budget_pause, "enter_owner_pause", cold_pause)
+        with pytest.raises(_ColdSaved):
+            delegate_resume.finish_selected_answer(registry._ctx, refuse, (PLANNED_ANSWER, {}, trace), [],
+                                                   lambda *_a: False)
+    assert registry._ctx._selected_answer_context is None and registry._ctx._delivery_candidate is None
+    return saved.pop()
+
+
+@pytest.mark.parametrize(("prior", "exit_by", "legacy"), [
+    ("", "selection", False),
+    ("invalid_delivery_control_after_repair", "round_limit", False),
+    ("", "round_limit", True),
+    ("invalid_delivery_control_after_repair", "selection", True),
+])
+def test_a_refused_publication_saves_no_plan_clause_for_the_resumed_answer(tmp_path, monkeypatch, prior, exit_by,
+                                                                           legacy):
+    """A normal exit states the open objection; its actual publication then refuses and the cold owner Pause saves
+    the answer (``AnswerHeld.park``). The saved continuation (or, from an older source, its restore) carries no flag,
+    notice or plan mark; after withdrawal the resumed answer is held at its result review with none, and the next
+    exit, ordinary or forced, states the plan as it is then. Another owner's mark, the answer's bytes and binding and
+    the other usage survive the pause."""
+    import queue
+
+    from ouroboros.owner_wait import restore_continuation_state
+    from tests.test_delivery_forced_finalization import _select_completion
+
+    loop, registry, limit_ctx, trace, record, candidate = _planned_root(tmp_path, monkeypatch)
+    candidate.degraded, candidate.degraded_reason = bool(prior), prior
+    binding, sha = dict(candidate.acceptance_binding), candidate.content_sha256
+    limit_ctx.accumulated_usage["ledger_attempt_ids"] = ["probe-attempt"]  # unrelated usage the pause must keep
+    reviews = iter([False, True])  # the first exit passes its result review; the resumed selection is held there
+    monkeypatch.setattr("ouroboros.tools.review_result.result_review_at_delivery",
+                        lambda *_a, **_k: next(reviews, False))
+    assert loop._no_tool_final_answer(PLANNED_ANSWER, limit_ctx, trace, registry, queue.Queue(), set(),
+                                      lambda _t: None)[0] == PLANNED_ANSWER
+    assert "triad_a/o1" in limit_ctx.accumulated_usage["terminal_host_notice"]
+    assert trace["delivery_candidate"]["degraded_reason"] == (prior or "plan_review_advisory")
+    state = _refused_publication_saves(monkeypatch, registry, limit_ctx, trace, candidate, legacy=legacy)
+    stamped = ("terminal_plan_review_open" in state["usage"], "terminal_host_notice" in state["usage"],
+               state["delivery_candidate"]["degraded_reason"], state["trace"]["delivery_candidate"]["degraded_reason"])
+    mark = prior or "plan_review_advisory" if legacy else prior
+    assert stamped == (legacy, legacy, mark, mark), "only a source older than the rule holds the projection"
+    usage = limit_ctx.accumulated_usage
+    usage.clear()
+    trace.clear()
+    restore_continuation_state(registry, state, limit_ctx.messages, trace, usage, set())
+    resumed = registry._ctx._delivery_candidate
+    assert (resumed.full_text, resumed.content_sha256) == (PLANNED_ANSWER, sha)
+    assert dict(resumed.acceptance_binding) == binding
+    assert usage["ledger_attempt_ids"] == ["probe-attempt"]
+    _assert_unstamped(registry, limit_ctx, trace, resumed, prior)
+    _withdraw(record)
+    _select_completion(registry, limit_ctx, trace, answer_sha256=sha)
+    assert loop._no_tool_final_answer(PLANNED_ANSWER, limit_ctx, trace, registry, queue.Queue(), set(),
+                                      lambda _t: None, explicit_candidate=True) is None
+    assert next(reviews, None) is None, "the resumed answer was held by its result review"
+    _assert_unstamped(registry, limit_ctx, trace, resumed, prior)
+    trace = _withdraw_and_end(monkeypatch, loop, registry, limit_ctx, trace, record, resumed, exit_by, withdrawn=True)
+    live = registry._ctx._delivery_candidate
+    if exit_by == "round_limit":
+        assert live.degraded_reason != "plan_review_advisory"
+    else:
+        assert live is resumed and (live.degraded, live.degraded_reason) == (bool(prior), prior)
+        assert (trace["delivery_candidate"]["degraded"], trace["delivery_candidate"]["degraded_reason"]) == (
+            bool(prior), prior)
+
+
+def test_the_answer_projection_retires_only_its_own_fields():
+    """The continuation copy drops the exit's flag, notice and suffix marks; another owner's mark, the bytes, other
+    usage and the live state stay exactly as they were."""
+    import copy
+
+    from ouroboros.delegate_resume import without_answer_projection
+
+    marked = {"degraded": True, "degraded_reason": "host_child_status_suffix", "full_text": "A", "content_sha256": "s"}
+    state = {"usage": {"terminal_plan_review_open": True, "terminal_host_notice": "n", "cost": 0.5},
+             "delivery_candidate": dict(marked), "trace": {"delivery_candidate": dict(marked), "tool_calls": [1]},
+             "delivery": {"_delivery_author": "x"}}
+    live = copy.deepcopy(state)
+    saved = without_answer_projection(state)
+    assert state == live, "the live loop objects are untouched"
+    assert saved["usage"] == {"cost": 0.5} and saved["delivery"] == state["delivery"]
+    retired = {**marked, "degraded": False, "degraded_reason": ""}
+    assert saved["delivery_candidate"] == retired
+    assert saved["trace"] == {"delivery_candidate": retired, "tool_calls": [1]}
+    other = {"degraded": True, "degraded_reason": "invalid_delivery_control_after_repair"}
+    usage = {"terminal_plan_review_open": True, "terminal_host_notice": "n", "reason_code": "r"}
+    saved = without_answer_projection({"usage": usage, "delivery_candidate": other, "trace": {}})
+    assert saved == {"usage": {"reason_code": "r"}, "delivery_candidate": other, "trace": {}}
+    ordinary = {"usage": usage, "delivery_candidate": None, "trace": {}}
+    assert without_answer_projection(ordinary) == ordinary
 
 
 @pytest.mark.parametrize(("mode", "stop"), [("pro", False), ("cyber_pro", True)])

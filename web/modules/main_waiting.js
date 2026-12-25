@@ -6,22 +6,25 @@
 // stopped is one System message more, the owner's choice of what to resume (panic_recovery.js); a work
 // whose card offers only that Resume keeps no second card here — the message's row is its card, with its
 // Stop…, and the message the pill's one count — while a card for anything else, or a work the list cannot
-// name, stays the owner's door.
-import { createModelWaitController } from './model_wait.js';
+// name, stays the owner's door. A wait uses its own mounted card when possible; a System editor in use stays put.
+// The pill follows that choice (DESIGN "Deduplicate the same quiz/wait identity").
+import { createModelWaitController, setWaitInert } from './model_wait.js';
+import { fetchJson, withinRequestLifetime } from './api_client.js';
 import { QUESTION_ICON, fluentIcon } from './page_icons.js';
 import { createPanicRecovery, panicCards } from './panic_recovery.js';
 import { readBand } from './project_read_state.js';
 import { projectReference, nameProjectReference } from './project_reference.js';
 import { closeExpiredOffer, createTaskCloseButton, createTaskResumeButton, openTaskControlMenu, requestStop, hurryTaskAction, resumeEligible, resumePending,
-    resumeTaskAction, ACTION_RESUME, ACTION_HURRY, TASK_CONTROL_TRIGGER_LABEL } from './task_control_menu.js';
-import { syncParkedPhase } from './task_phase_chip.js';
+    resumeTaskAction, taskCloseLabel, taskResumeLabel, ACTION_RESUME, ACTION_HURRY, ACTION_STOP_NOW, TASK_CONTROL_TRIGGER_LABEL } from './task_control_menu.js';
+import { desiredLiveCardPhase, setLiveCardPhase, syncParkedPhase } from './task_phase_chip.js';
 import { indexDeadlineExpired, memberState, reasonText, resumeAttemptWords, workLine, workOfEpisode } from './work_status.js';
 import { ANSWERABLE_QUIZ_STATES, questionWaits, unknownDeliveryRemovable, vouchedBy } from './question_presentation.js';
 import { createSystemMessageActions } from './ui_helpers.js';
 import { showToast } from './toast.js';
-import { fmt, tx } from './i18n.js';
+import { currentLanguage, fmt, patchChromeAttribute, tx, withPassiveLookups } from './i18n.js';
 import { normalizeConsciousness } from './consciousness_api.js';
 import { allowanceHold, heldWake, totalBudgetNow, wakeResumeRoomWords } from './consciousness_words.js';
+import { verifiedRunTitle, workTitle } from './task_episodes.js';
 
 const GLYPH = QUESTION_ICON.replace('<svg ', '<svg class="chat-question-nav-glyph" ');
 const ARROW = fluentIcon('arrow-up', 12, 'regular').replace('<svg ', '<svg class="chat-question-nav-arrow" ');  // the set's vertical arrow; `.down` turns it when the question lies below
@@ -32,6 +35,7 @@ const SETTLED = ['answered', 'closed', 'superseded'];
 const waitsAnswer = row => ANSWERABLE_QUIZ_STATES.includes(row.quiz_state);
 const waitsOwner = questionWaits;  // the one rule the rooms' amber follows too (question_presentation.js)
 const rowKey = row => `${row.task_id}:${row.quiz_id}`;
+const waitPortal = node => node?.closest('.chat-live-card[data-portal="1"]');
 let nameSeq = 0;
 const REASONS = { budget: 'Paused at the spending limit. Change the limit if needed, then Resume.',
     restart: 'Needs Resume after the restart.', resume: 'Needs an explicit Resume.',
@@ -39,6 +43,7 @@ const REASONS = { budget: 'Paused at the spending limit. Change the limit if nee
 // The spending limit named, where the same body proves which one held its own wake: the past stop, then what the same
 // body's budget says now (raising it is the step only while nothing is left).
 const TOTAL_BUDGET_REASON = 'Paused when the total budget was spent.';
+const systemSender = () => tx('System', 'chat.sender.system');
 
 // The wake the same body names as held: at its daily share, what its Resume may add (in Costs' words), said beside
 // that Resume on its card; by the total budget, that budget as its reason. Any other task, a wake held for another cause
@@ -47,22 +52,35 @@ function heldWakeRoom(data) {
     const bg = data?.bg_consciousness_state;
     if (!bg || typeof bg !== 'object') return null;
     const wake = normalizeConsciousness(bg, { enabled: data.bg_consciousness_enabled });
-    const words = allowanceHold(wake) ? wakeResumeRoomWords(wake) : '';
-    const reason = heldWake(wake) && wake.holdCause === 'total_budget'
-        ? [TOTAL_BUDGET_REASON, totalBudgetNow(data.accounting).words].filter(Boolean).join(' ') : '';
-    return (words || reason) && wake.liveWakeTaskId ? { taskId: wake.liveWakeTaskId, words, reason } : null;
+    if (!heldWake(wake)) return null;
+    const { available, remaining_known_usd, limit_usd } = data.accounting || {};
+    return { taskId: wake.liveWakeTaskId, wake, accounting: { available, remaining_known_usd, limit_usd } };
+}
+
+// A direct Project turn's activity need not carry `cancelable`. Join its queue ordinal to the same read's
+// Stop offer, never to the member's physical attempt (which starts at zero for a direct turn).
+function mirrorStop(data, action, work, id) {
+    const member = work?.members?.states?.[id];
+    return action.kind === 'direct_chat' && action.project_id && action.activity_id === id
+        && Number.isSafeInteger(action.chat_id) && action.chat_id > 1 && String(work?.room) === String(action.chat_id)
+        && work?.confirmed === true && member?.confirmed === true && Number.isSafeInteger(action.task_attempt)
+        && action.task_attempt > 0 && member.queue_attempt === action.task_attempt && data.supervisor_ready === true
+        && Array.isArray(work.controls)
+        && work.controls.some(offer => offer?.action === 'stop' && offer.target === id && offer.scope === 'cascade');
 }
 
 // `reading` returns the chat's reading position (chat_reading_position.js), read when used like the
 // question owner: a landing claims it, as any other navigation does, so the feed stops following the live edge.
 export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySelector('.chat-toolbar-row'), insertMessageNode,
     stampNodeTimestamp, openSettings, refresh = () => {}, mutate = fn => fn(), decision = () => null,
-    revealQuestion = () => {}, reading = () => null, noticeVisible }) {
+    revealQuestion = () => {}, reading = () => null, noticeVisible, cardWaits = () => null,
+    online = () => true, surface = node => node }) {
     // The question owner (chat_decision.js), read when used: chat.js creates it after this navigator.
     const owner = () => decision() || {};
     const pill = document.createElement('button');
     pill.type = 'button';
-    pill.className = 'chat-question-nav';
+    pill.className = 'chat-question-nav ui-hit-area';
+    pill.setAttribute('data-i18n-skip', '');
     pill.hidden = true;
     pill.innerHTML = `${GLYPH}<span class="chat-question-nav-count"></span><span class="chat-question-nav-word"></span>${ARROW}`;
     toolbar?.append(pill);
@@ -71,30 +89,36 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     // Rows the latest census named while the socket was open: only these mount with their form
     // live. One kept from an older read (a gap, a failed read, a reconnect) mounts withheld until
     // its own canonical read confirms it.
-    let fresh = new Set();
+    let fresh = new Set(), censusEvidence, portalEvidence = new WeakSet();
     let connected = true;
+    const reviewEditors = new Map();
+    let reviewReads = new AbortController();
     let cursor = '';     // the last target shown: the next press continues after it
     const waits = createModelWaitController({ getRecord: id => records.get(id), openSettings,
-        onDomWrite: mutate, includeWait: (id, row) => Boolean(records.get(id)?.row.model_waits?.[row.wait_id]) });
+        onDomWrite: mutate, includeWait: (id, row) => records.get(id)?.systemWaits.has(row.wait_id) });
     // A work's `Stop…` where it waits on the owner: its card here, or its row in the Panic choice, whose box is its
     // Resume (so that menu offers none). Every effect re-checks `allowed` at press time.
-    function stopControl(id, { row, allowed, resume = () => false }) {
+    function stopControl(id, { row, allowed, resume = () => false, stopOnly = () => false }) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'btn btn-sm btn-default ui-hit-area';
         button.textContent = tx(TASK_CONTROL_TRIGGER_LABEL);
         button.addEventListener('click', () => {
             if (!allowed()) return;
+            const exact = stopOnly(), opened = row();
+            const canAct = action => button.isConnected && allowed() && (!stopOnly() || action === ACTION_STOP_NOW)
+                && (!(exact || stopOnly()) || (row().task_attempt === opened.task_attempt && row().chat_id === opened.chat_id
+                    && row().project_id === opened.project_id));
             openTaskControlMenu(button, { budgetPaused: row()?.phase === 'budget_paused', resume: resume(),
+                actions: exact ? [ACTION_STOP_NOW] : null, canAct,
                 onAction: async action => {
-                    if (!allowed()) return;
                     try {
                         // A Resume keeps its task pending until this re-read has settled (the request owner holds it).
                         if (action === ACTION_RESUME) { await resumeTaskAction(id, { settle: refresh }); return; }
                         if (action === ACTION_HURRY) await hurryTaskAction(id);
                         else await requestStop(id, action);
                         await refresh();
-                    } catch (error) { showToast(`Task control not confirmed: ${error.message || error}`, 'error'); }
+                    } catch (error) { showToast(fmt('Task control not confirmed: {reason}', { reason: error.message || error }), 'error', { translate: false }); }
                 } });
         });
         return button;
@@ -113,13 +137,14 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         bubble.tabIndex = -1;  // the pill lands keyboard focus on the message, beside its controls
         const sender = document.createElement('div');
         sender.className = 'sender';
-        sender.textContent = 'System';
+        sender.textContent = systemSender();
         const root = document.createElement('section');
         root.className = 'owner-action-body';
         root.dataset.taskId = id;
         const heading = document.createElement('div');
         heading.className = 'model-wait-heading';
         const title = document.createElement('strong');
+        title.setAttribute('data-i18n-authored', '');
         const phaseEl = document.createElement('span');
         const reason = document.createElement('div');
         reason.className = 'owner-action-reason';
@@ -130,21 +155,64 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         root.append(heading, reason, controls, timelineEl);
         bubble.append(sender, root);
         // The message stands only while the census says the task needs the owner, so its chip is the owner's move.
-        record = { groupId: id, bubble, root, phaseEl, title, reason, controls, timelineEl, reference: null,
+        record = { groupId: id, bubble, root, phaseEl, sender, title, reason, controls, timelineEl, reference: null,
+            systemWaits: new Set(), onCard: new Map(), suppressed: new Set(),
             phaseSecondaryEl: null, row, available: true, finished: false, ownerMove: true };
         records.set(id, record);
         // The time it is first seen: a blocker is a current fact, so it stands at the live edge.
         stampNodeTimestamp(bubble, new Date().toISOString());
-        insertMessageNode(bubble);
         return record;
+    }
+
+    // Leaving attention (including turning on automatic review continuation) is not a grant.
+    function releaseCardWait(node) {
+        const portal = waitPortal(node), owner = node.dataset.owner !== '0', review = reviewEditors.has(node);
+        if (!portal || owner) node.hidden = Boolean(portal);
+        if (!portal || owner || review) setWaitInert(node, owner || review);
+    }
+
+    function removeAction(id, record) {
+        for (const node of record.suppressed) releaseCardWait(node);
+        for (const node of record.onCard.values()) releaseCardWait(node);
+        waits.forget(id);
+        record.bubble.remove();
+        records.delete(id);
+    }
+
+    function withholdCardWaits(record) {
+        for (const node of record.onCard.values()) {
+            if (node.dataset.owner !== '0' || reviewEditors.has(node)) setWaitInert(node, true);
+        }
+    }
+
+    // A quiet wait never gets an attention row. Keep only its already-engaged portal editor, and let a
+    // current addressed activity vouch for that exact wait revision without creating a new Main action.
+    function placeQuietWaits(id) {
+        const cards = cardWaits();
+        let changed = false;
+        for (const { taskId, row, node, activity } of cards?.quietPortalWaits?.(id) || []) {
+            if (cards.reviewAt(taskId, row.wait_id)) continue; // review liveness belongs to the addressed read
+            const hidden = !cards.engagedAt(taskId, row.wait_id);
+            const source = activity?.model_waits?.[row.wait_id];
+            const inert = hidden || !connected || !portalEvidence.has(activity) || source?.state !== 'waiting'
+                || source.wait_id !== row.wait_id
+                || source.task_attempt !== row.task_attempt || source.revision !== row.revision
+                || source.requires_owner_action !== false;
+            if (node.hidden !== hidden || node.inert !== inert) {
+                node.hidden = hidden;
+                setWaitInert(node, inert);
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     // A message a whole census no longer names asks nothing more: its controls are already inert (paint, unavailable),
     // and it leaves at a rest where that moves no line read (reading.unseen), as a settled question's Main copy does.
     function retireAction(id, record) {
-        const go = () => { waits.forget(id); record.bubble.remove(); records.delete(id); };
+        const go = () => removeAction(id, record);
         const rest = reading();
-        if (!rest) { go(); return; }
+        if (!rest || !record.bubble.isConnected) { go(); return; }
         record.leaving ||= rest.whenResting(() => {
             if (records.get(id) !== record || !record.leaving) return true;
             if (!rest.unseen(record.bubble)) return false;
@@ -157,19 +225,50 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
 
     const canResume = record => connected && record.available && records.get(record.groupId) === record
         && record.row.can_resume === true && record.row.pause_cause !== 'owner' && !record.expired;
+    const hasStop = row => row.cancelable === true || row.mirrorStop === true;
 
-    function paint(record, row) {
-        if (record.reference && record.row.project_id !== row.project_id) {
+    function paintTitle(record, row) {
+        const projected = verifiedRunTitle(row, record.groupId, row.task_attempt);
+        const authored = String(row.title || '').trim();
+        const name = projected ? (projected.own_time_title === true && authored
+            ? authored : workTitle(projected.text, projected.own_time_title))
+            : row.suggested_name || row.task_name || row.title || row.project_name || tx('Task');
+        if (record.title.textContent !== name) record.title.textContent = name;
+    }
+
+    function paintReason(record) {
+        const { row, expired } = record;
+        const attempt = resumeAttemptWords(row.last_resume);
+        const budget = row.attention_reason === 'budget' && row.heldWake?.wake.holdCause === 'total_budget';
+        const resume = row.attention_reason === 'resume' && row.can_resume === true && row.pause_cause !== 'owner';
+        const fallback = Object.hasOwn(REASONS, row.attention_reason) ? tx(REASONS[row.attention_reason])
+            : row.reason || row.project_admission_hold?.label || '';
+        const needs = expired && row.attention_reason !== 'model_access'
+            ? (row.expiredSource ? workLine({ ...row.expiredSource, last_resume: undefined }) : '')
+            : resume ? (row.resumeReason?.code === 'technical_pause' && row.resumeReason.text !== 'After a technical problem'
+                ? row.resumeReason.text || '' : reasonText(row.resumeReason))
+                : budget ? [tx(TOTAL_BUDGET_REASON), totalBudgetNow(row.heldWake.accounting).words].filter(Boolean).join(' ') : fallback;
+        const head = needs && attempt && !/[.!?…]$/.test(needs) ? `${needs}.` : needs;
+        const room = !expired && allowanceHold(row.heldWake?.wake) ? wakeResumeRoomWords(row.heldWake.wake) : '';
+        const end = words => words && (/[.!?…]$/.test(words) ? words : `${words}.`);
+        const text = [head, end(room), end(attempt)].filter(Boolean).join(' ');
+        if (record.reason.textContent !== text) record.reason.textContent = text;
+        record.reason.hidden = !text;
+    }
+
+    function paint(record) {
+        const row = record.row;
+        if (record.reference && record.referenceProject !== row.project_id) {
             record.reference.remove();
             record.reference = null;
         }
-        record.row = row;
         const close = closeExpiredOffer(row.close_expired, record.groupId);
         // The status (deadline passed) and the offer (Close) are separate facts; either way nothing waits on the owner.
         const expired = Boolean(close) || row.deadline_expired === true || row.attention_reason === 'deadline_expired';
         record.expired = expired;
         // A distinct request on the same task (a sign-in or model access it waits for) still needs the owner.
-        record.ownerMove = !expired || Object.keys(row.model_waits || {}).length > 0 || row.attention_reason === 'model_access';
+        record.ownerMove = !expired || record.systemWaits.size > 0
+            || (row.attention_reason === 'model_access' && !Object.keys(row.model_waits || {}).length);
         if (record.close && record.close.offer !== close) { record.close.remove(); record.close = null; }
         if (close && !record.close) {
             record.title.id ||= `owner-action-name-${nameSeq += 1}`;
@@ -180,25 +279,14 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             record.controls.append(record.close);
         }
         if (record.close) record.close.disabled = !connected || !record.available;
-        record.title.textContent = row.suggested_name || row.task_name || row.title || row.project_name || tx('Task');
-        // What it needs, then its latest refused Resume as dated history in the door's words (never a second message).
-        const attempt = resumeAttemptWords(row.last_resume);
-        // A named stop explains the button. A plain Resume needs no second instruction.
-        // Past its deadline the pause keeps its dated author (the work line's own words), never a wait for Resume.
-        const needs = expired && row.attention_reason !== 'model_access' ? row.expiredLine || ''
-            : row.attention_reason === 'resume' && row.can_resume === true && row.pause_cause !== 'owner' ? reasonText(row.resumeReason)
-                : row.attention_reason === 'budget' && row.wakeReason ? tx(row.wakeReason)
-                    : tx(REASONS[row.attention_reason] || row.reason || row.project_admission_hold?.label || '');
-        const head = needs && attempt && !/[.!?…]$/.test(needs) ? `${needs}.` : needs;
-        // Only a wake that can still Resume has a prospective allowance.
-        const room = !expired && row.wakeRoom ? `${row.wakeRoom}.` : '';
-        record.reason.textContent = [head, room, attempt && (/[.!?…]$/.test(attempt) ? attempt : `${attempt}.`)].filter(Boolean).join(' ');
-        record.reason.hidden = !record.reason.textContent;
+        paintTitle(record, row);
+        paintReason(record);
         if (row.project_id) {
             const project = { id: row.project_id, name: row.project_name };
             if (record.reference) nameProjectReference(record.reference, project);
             else {
                 record.reference = projectReference(project, { taskId: record.groupId, beside: record.title });
+                record.referenceProject = row.project_id;
                 record.controls.prepend(record.reference);
             }
         }
@@ -218,21 +306,24 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             record.resume.disabled = !resumeEligible(record.groupId, () => canResume(record));
         }
         // A Stop an earlier read granted leaves with that grant once the deadline has passed; it never lingers disabled.
-        if (expired && row.cancelable !== true && record.stop) { record.stop.remove(); record.stop = null; }
-        if (row.cancelable === true && !record.stop) {
+        if (!hasStop(row) && record.stop && (expired || record.stopWasExact)) { record.stop.remove(); record.stop = null; }
+        if (hasStop(row) && !record.stop) {
             record.stop = stopControl(record.groupId, { row: () => record.row,
-                allowed: () => connected && record.available && record.row.cancelable === true,
+                allowed: () => connected && record.available && hasStop(record.row),
+                stopOnly: () => record.row.cancelable !== true && record.row.mirrorStop === true,
                 // Resume rides the menu where the server allows it and no Resume button of its own stands beside it
                 // (an interrupted owner Resume of a member), and nothing of the task is pending — a request of its
                 // own, or the read that reconciles a Resume it just answered.
                 resume: () => record.row.can_resume === true && !record.expired && !canResume(record) && !resumePending(record.groupId) });
             record.controls.append(record.stop);
         }
-        if (record.stop) record.stop.disabled = !connected || !record.available || row.cancelable !== true;
-        waits.observe(record.groupId, row);
-        waits.refresh(record.groupId);
+        if (record.stop) {
+            record.stopWasExact = row.cancelable !== true && row.mirrorStop === true;
+            record.stop.disabled = !connected || !record.available || !hasStop(row);
+        }
+        if (!waits.observe(record.groupId, row)) waits.refresh(record.groupId);
         const waitHost = record.root.querySelector('.model-waits');
-        if (waitHost) waitHost.inert = !connected || !record.available;
+        if (waitHost) setWaitInert(waitHost, !connected || !record.available || !record.waitReady);
     }
 
     // ---- the pill: the oldest waiting target first, then onward, cycling
@@ -249,12 +340,184 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const known = seen.question_delivery;
         return !(known?.kind === row.question_delivery?.kind && (known.dismissed === true || known.state === 'delivered'));
     }
+    // A work's action is one identity wherever its door stands (its System message or its own card): the pill's place
+    // survives the move.
     const identity = t => (t.kind === 'question' ? `q:${t.row.task_id}:${t.row.quiz_id}` : t.kind === 'panic' ? 'p:' : `a:${t.id}`);
+    // The connected keyed view of this wait. A portal may still carry the native card's row after conversion.
+    function cardWait(id, waitId) {
+        const node = cardWaits()?.shownAt(id, waitId);
+        for (let el = node; el; el = el.parentElement) {
+            if (el === messagesDiv) return el.isConnected ? node : null;
+            if (el !== node && el.hidden) break;
+        }
+        return null;
+    }
+
+    function reviewEditor(id, waitId, node) {
+        if (!reviewEditors.has(node)) reviewEditors.set(node, { id, waitId });
+        return reviewEditors.get(node);
+    }
+
+    // Only an exact, mounted editor is a candidate. A live review can publish a new wait
+    // after its author leaves the census; the row supplies the address, not permission to act.
+    function reconfirmReviews(data, actions) {
+        if (!reviewEditors.size) return;
+        const cards = cardWaits();
+        const named = new Map(actions.map(row => [String(row.task_id || row.activity_id), row]));
+        const panicIds = new Set((Array.isArray(data?.panic_recovery) ? data.panic_recovery : []).map(row => row.task_id));
+        const ready = connected && online() && data?.supervisor_ready === true && data.main_attention_complete === true;
+        for (const [node, entry] of reviewEditors) {
+            const { id, waitId } = entry;
+            const row = cards.reviewAt(id, waitId);
+            const portal = waitPortal(node), project = portal?.dataset.projectId || '';
+            if (!row || cards.shownAt(id, waitId) !== node) {
+                reviewEditors.delete(node);
+                continue;
+            }
+            if (named.get(id)?.model_waits?.[waitId]) {
+                entry.probe = null; // ordinary placement owns the view (even a mismatching/withdrawn offer)
+                continue;
+            }
+            const binding = data?.task_bindings?.[id];
+            const chat = project ? (binding?.chat_id || entry.chat) : 1;
+            const engaged = !portal || cards.engagedAt(id, waitId);
+            const stop = memberState(data, id);
+            const allowed = ready && cardWait(id, waitId) === node && !panicIds.has(id)
+                && !stop?.because?.some(reason => reason.code === 'stop_requested') && !(stop?.queue_attempt > row.task_attempt)
+                && (!binding?.project_id || binding.project_id === project)
+                && engaged && (!portal || chat > 1);
+            // A portal can see acceptance at the same revision, but application is reported in the Project.
+            // A new claim gets a fresh bounded read, not one on every subsequent census.
+            const pending = portal ? row.pending_action?.request_id : undefined;
+            const seen = entry.probe;
+            if (!allowed || !seen || seen.revision !== row.revision || seen.project !== project
+                    || seen.chat !== chat || seen.pending !== pending) {
+                entry.probe = null;
+                setWaitInert(node, true);
+            }
+            if (!engaged && row.requires_owner_action === false) node.hidden = true;
+            if (!allowed) continue;
+            const previous = entry.probe;
+            if (previous && !previous.retry) {
+                if (previous.confirmed) { node.hidden = false; setWaitInert(node, false); }
+                continue;
+            }
+            const probe = entry.probe = { revision: row.revision, project, chat, pending, confirmed: false };
+            const signal = reviewReads.signal;
+            const current = () => !signal.aborted && connected && online() && entry.probe === probe
+                && cardWait(id, waitId) === node && (waitPortal(node)?.dataset.projectId || '') === project
+                && cards.matchesAt(id, row);
+            const read = async () => {
+                try {
+                    const url = `/api/tasks/${encodeURIComponent(id)}?review_wait=${encodeURIComponent(waitId)}`;
+                    const answer = await withinRequestLifetime(transport => fetchJson(url,
+                        { cache: 'no-store', signal: transport }, { requireBody: true }), { signal });
+                    const proof = answer?.review_wait;
+                    return current() && proof?.task_id === id && proof.project_id === project && proof.chat_id === chat
+                        && proof.wait?.requires_owner_action === row.requires_owner_action && proof.wait?.wait_id === waitId
+                        && cards.matchesAt(id, proof.wait) ? proof.wait : null;
+                } catch { return null; }
+            };
+            const refreshProof = async () => {
+                const exact = await read();
+                if (!current()) return false;
+                mutate(() => {
+                    // A read can fail once without the wait changing. Try again on the next complete census,
+                    // but do not keep probing a retained row whose controller never vouches for it.
+                    probe.retry = !exact && (!previous || probe.confirmed);
+                    probe.confirmed = Boolean(exact);
+                    if (exact) { entry.chat = chat; cards.mergeAttentionAt(id, exact); node.hidden = false; }
+                    setWaitInert(node, !exact);
+                    return true;
+                });
+                return probe.confirmed;
+            };
+            cards.guardReviewAt(id, waitId, refreshProof);
+            void refreshProof();
+        }
+    }
+
+    // Placement is independent of the census that vouches for actions. Reconcile the same row on a census or on its
+    // own card mounting; never rescan the feed or repeat the read when progress gives the card after the census.
+    function placeAction(record, repaint = false) {
+        const row = record.row, id = record.groupId;
+        const given = Object.values(row.model_waits || {});
+        const system = new Set(), onCard = new Map(), suppressed = new Set();
+        const cards = cardWaits();
+        const cardInert = (waitId, node) => {
+            const portal = waitPortal(node);
+            return !connected || !record.available || !record.waitReady || (portal && portal.dataset.projectId !== row.project_id)
+                || !cards.matchesAt(id, row.model_waits[waitId]);
+        };
+        for (const wait of given) {
+            if (cards?.withdrawsAttention?.(id, wait)) continue;
+            const node = cardWait(id, wait.wait_id);
+            const portal = waitPortal(node);
+            // A portal uses the System door unless this same card moved with its native editor in use.
+            const ownCard = node && (!portal || (portal.dataset.taskId === id && cards?.engagedAt?.(id, wait.wait_id)));
+            // Keep the exact controller and its mounted editor, including a remote confirmation or retry receipt.
+            const keep = record.systemWaits.has(wait.wait_id)
+                && (record.bubble === document.activeElement || waits.engagedAt(id, wait.wait_id));
+            if (ownCard && !keep) onCard.set(wait.wait_id, node);
+            else {
+                system.add(wait.wait_id);
+                if (node) suppressed.add(node);
+            }
+        }
+        const changed = system.size !== record.systemWaits.size || [...system].some(id => !record.systemWaits.has(id))
+            || onCard.size !== record.onCard.size || [...onCard].some(([key, node]) => record.onCard.get(key) !== node
+                || Boolean(node.inert) !== cardInert(key, node))
+            || suppressed.size !== record.suppressed.size || [...suppressed].some(node => !record.suppressed.has(node));
+        if (!repaint && !changed) return false;
+        return mutate(() => {
+            for (const node of record.suppressed) if (!suppressed.has(node)) releaseCardWait(node);
+            for (const [key, node] of record.onCard) if (onCard.get(key) !== node) releaseCardWait(node);
+            for (const node of suppressed) if (!record.suppressed.has(node)) { node.hidden = true; setWaitInert(node, true); }
+            for (const [key, node] of onCard) {
+                if (waitPortal(node)) node.hidden = false;
+                const inert = cardInert(key, node);
+                if (!inert) {
+                    cards.mergeAttentionAt?.(id, row.model_waits[key]);
+                    if (cards.reviewAt?.(id, key)) {
+                        cards.guardReviewAt(id, key, null);
+                        Object.assign(reviewEditor(id, key, node), { chat: row.chat_id, probe: null });
+                    }
+                }
+                setWaitInert(node, inert);
+            }
+            Object.assign(record, { systemWaits: system, onCard, suppressed });
+            if (given.length && !system.size && row.attention_reason === 'model_access'
+                    && row.can_resume !== true && !row.close_expired && row.deadline_expired !== true) {
+                waits.refresh(id); // drop only the shadow's no-longer-presented editors, not its revision ledger
+                record.bubble.remove();
+            } else {
+                if (!record.bubble.isConnected) insertMessageNode(record.bubble);
+                paint(record);
+            }
+            return true;
+        });
+    }
+
+    function cardNode(record) {
+        for (const [id, node] of record?.onCard || []) if (cardWait(record.groupId, id) === node) return node;
+        return null;
+    }
     // Question rows carry ISO times, feed nodes epoch milliseconds: both order as milliseconds.
     function targets() {
         const list = questions.filter(stillWaits).map(row => ({ kind: 'question', row, at: Date.parse(row.ts || '') || 0 }));
         // A card that only offers Close (its deadline passed) needs nothing from the owner: it is never counted as waiting.
-        for (const [id, record] of records) if (record.ownerMove !== false && !record.leaving) list.push({ kind: 'action', id, row: record.row, at: Number(record.bubble.dataset.ts) || 0 });
+        for (const [id, record] of records) {
+            if (record.leaving) continue;
+            const message = record.bubble.isConnected && record.ownerMove;
+            const node = cardNode(record);
+            if (message && (!node || !onScreen(record.bubble))) {
+                list.push({ kind: 'action', id, row: record.row, at: Number(record.bubble.dataset.ts) || 0 });
+                continue;
+            }
+            let stamped = node;  // the card's own time in the feed
+            while (stamped && !stamped.dataset?.ts) stamped = stamped.parentElement;
+            if (node) list.push({ kind: 'card', id, row: {}, at: Number(stamped?.dataset.ts) || 0 });
+        }
         const stopped = panic.target();  // the Panic choice is one action, however many works it names
         if (stopped) list.push({ kind: 'panic', id: '', row: {}, at: stopped.at });
         return list.sort((a, b) => a.at - b.at || identity(a).localeCompare(identity(b)));
@@ -262,6 +525,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     function nodeOf(target) {
         if (target.kind === 'panic') return panic.node();
         if (target.kind === 'action') return records.get(target.id)?.bubble || null;
+        if (target.kind === 'card') return cardNode(records.get(target.id));
         const card = messagesDiv.querySelector(`.chat-quiz-card[data-task-id="${CSS.escape(String(target.row.task_id))}"][data-quiz-id="${CSS.escape(String(target.row.quiz_id))}"]`);
         return card?.closest('.chat-bubble') || card || null;
     }
@@ -274,38 +538,52 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const rect = node.getBoundingClientRect(), area = view();
         return rect.bottom > area.top + 24 && rect.top < area.bottom - 24;
     }
-    // Where a target stands, or will stand once it mounts at its own time (the feed orders by `data-ts`).
+    // A hidden Team member has no box. Point at its nearest laid-out ancestor until a press surfaces the row.
     function placeOf(target) {
-        const node = nodeOf(target);
-        if (node) return node.getBoundingClientRect().top;
+        for (let node = nodeOf(target); node && node !== messagesDiv; node = node.parentElement) {
+            const rect = node.getBoundingClientRect();
+            if (rect.bottom > rect.top) return rect.top;
+        }
+        // An unmounted target will stand at its own time (the feed orders by `data-ts`).
         const later = [...messagesDiv.children].find(el => Number(el.dataset.ts) > target.at);
         return later ? later.getBoundingClientRect().top
             : messagesDiv.getBoundingClientRect().top + messagesDiv.scrollHeight - messagesDiv.scrollTop;
     }
-    function nextTarget() {
-        const list = targets();
+    function nextTarget(list = targets()) {
         const away = list.filter(target => !onScreen(nodeOf(target)));
         if (!away.length) return null;
         const at = list.findIndex(target => identity(target) === cursor);
         return away.find(target => list.indexOf(target) > at) || away[0];
     }
 
+    let pillCounts = null;
+    function paintPillWords() {
+        if (!pillCounts) return;
+        const { total, asked } = pillCounts, acts = total - asked;
+        const word = acts === 0 ? tx(asked === 1 ? 'question' : 'questions')
+            : asked === 0 ? tx(acts === 1 ? 'action' : 'actions') : tx('waiting');
+        const language = currentLanguage();
+        let count = String(total);
+        // The server can accept tags that this engine's Intl does not, e.g. zh-cmn-Hans.
+        try { if (language && Intl.NumberFormat.supportedLocalesOf(language).length) count = total.toLocaleString(language); }
+        catch { /* keep the unlocalized count without changing the chosen language */ }
+        pill.querySelector('.chat-question-nav-count').textContent = count;
+        pill.querySelector('.chat-question-nav-word').textContent = ` ${word}`;
+        const label = acts === 0 ? fmt('{n} unanswered: show the next question', { n: asked })
+            : fmt('{n} waiting for you: show the next one', { n: total });
+        // The fixed template owns the lookup; the filled title and ARIA are opaque to the chrome overlay.
+        patchChromeAttribute(pill, 'aria-label', null, label);
+        patchChromeAttribute(pill, 'title', null, label);
+    }
+
     function update() {
         const list = targets();
-        const target = list.length ? nextTarget() : null;
+        const target = nextTarget(list);
         pill.hidden = !target;
+        pillCounts = target ? { total: list.length, asked: list.filter(t => t.kind === 'question' && waitsAnswer(t.row)).length } : null;
         if (!target) return;
-        const asked = list.filter(t => t.kind === 'question' && waitsAnswer(t.row)).length;
-        const acts = list.length - asked;
-        const word = acts === 0 ? (asked === 1 ? 'question' : 'questions')
-            : asked === 0 ? (acts === 1 ? 'action' : 'actions') : 'waiting';
-        pill.querySelector('.chat-question-nav-count').textContent = String(list.length);
-        pill.querySelector('.chat-question-nav-word').textContent = ` ${word}`;
+        paintPillWords();
         pill.querySelector('.chat-question-nav-arrow')?.classList.toggle('down', placeOf(target) >= view().bottom);
-        const label = acts === 0 ? fmt('{n} unanswered: show the next question', { n: asked })
-            : fmt('{n} waiting for you: show the next one', { n: list.length });
-        pill.setAttribute('aria-label', label);
-        pill.title = label;
     }
 
     // The card's head lands just under the chat header; the question text takes focus (never the
@@ -316,7 +594,11 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const position = reading();
         if (position) { position.claim(); position.stick = false; }
         messagesDiv.scrollTop += node.getBoundingClientRect().top - view().top - 12;
-        (door || node.querySelector('.chat-quiz-question') || node).focus?.({ preventScroll: true });
+        position?.scroll();  // the app's own move: its place is where it put the feed, read at once
+        // An unconfirmed wait stays inert. Keep its place and focus its named section beside the controls.
+        const section = node.inert && node.closest('.model-waits');
+        if (section) section.tabIndex = -1;
+        (door || section || node.querySelector('.chat-quiz-question') || node).focus?.({ preventScroll: true });
     }
     // The action target's own Resume button while a press of it would act and can be made now: the owner's
     // current authority (`resumeEligible`) AND a shown, enabled button (a press keeps its own disabled until its
@@ -333,11 +615,12 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         if (!target) return;
         cursor = identity(target);
         let node = nodeOf(target);
+        if (node && target.kind === 'card') node = surface(node);  // Team may hide a mounted member until selected.
         if (!node && target.kind === 'question') {
             // Outside the loaded history: a Project question's copy mounts at its own date; Main's
             // own question opens through its canonical read.
             if (target.row.project_id) {
-                owner().appendQuestionPointer?.(target.row, fresh.has(rowKey(target.row)) ? { canonical: true } : { stale: true });
+                owner().appendQuestionPointer?.(target.row, fresh.has(rowKey(target.row)) ? censusEvidence : { stale: true });
                 node = nodeOf(target);
             }
             else {
@@ -347,6 +630,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             }
         }
         if (node) land(node, resumeDoor(target));
+        if (node && target.kind === 'question') owner().addressQuestion?.(target.row.task_id, target.row.quiz_id);
         requestAnimationFrame(update);
     });
     let queued = false;
@@ -356,21 +640,79 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         requestAnimationFrame(() => { queued = false; update(); });
     }, { passive: true });
 
+    const resay = () => mutate(() => withPassiveLookups(() => {
+        for (const record of records.values()) if (record.bubble.isConnected) {
+            paintTitle(record, record.row);
+            paintReason(record);
+            record.sender.textContent = systemSender();
+            const { phase, text, className, secondary } = desiredLiveCardPhase(record);
+            setLiveCardPhase(record, phase, text, className, secondary);
+            if (record.stop) record.stop.textContent = tx(TASK_CONTROL_TRIGGER_LABEL);
+            if (record.resume) record.resume.textContent = taskResumeLabel();
+            if (record.close) record.close.textContent = taskCloseLabel();
+        }
+        panic.resayLabels();
+        paintPillWords();
+        return true;
+    }));
+    const languageWindow = globalThis.window;
+    languageWindow?.addEventListener('ouro:language-changed', resay);
+
     return {
-        refresh: update,
+        // A binding can appear before a current census reaches its portal. Do not give that gap a live editor.
+        holdPortal(card) {
+            const record = records.get(card.groupId);
+            const cards = cardWaits();
+            for (const { row, node } of cards?.mountedWaits?.(card.groupId) || []) {
+                const waitId = row.wait_id;
+                if (row.requires_owner_action !== true && !cards.reviewAt(card.groupId, waitId)) continue;
+                if (record?.row.project_id === card.root.dataset.projectId && record?.onCard.get(waitId) === node) continue;
+                const hide = !cards.engagedAt(card.groupId, waitId);
+                setWaitInert(node, true);
+                node.hidden = hide;
+            }
+            if (!card.portalActivity) mutate(() => placeQuietWaits(card.groupId));
+        },
+        refresh(id) {
+            if (id) {
+                // Paint reports just this task's rows, even if it no longer has a System action.
+                // Only ordinary placement can hand an editor to a converted portal.
+                const cards = cardWaits();
+                for (const { row, node } of cards?.mountedWaits?.(id) || []) {
+                    if (!waitPortal(node) && cards.reviewAt(id, row.wait_id)) reviewEditor(id, row.wait_id, node);
+                }
+                const record = records.get(id);
+                if (!record || record.leaving) return;
+                const keys = Object.keys(record.row.model_waits || {});
+                if (!keys.length) return;
+                placeAction(record);
+                // History's first pass builds the wait while its card is detached. Pass two inserts the card in the
+                // same write; check that one row after the write, before the browser draws it.
+                if (keys.some(key => {
+                    const node = cardWaits()?.shownAt(id, key);
+                    return node && !node.isConnected;
+                })) queueMicrotask(() => {
+                    if (records.get(id) === record && !record.leaving && placeAction(record)) update();
+                });
+            }
+            update();
+        },
         // One state snapshot feeds both halves: the decision owner's canonical questions first, then
         // task controls. `null` is a failed read: nothing current is known, so both become incomplete.
-        snapshot(data, requestedAt = Infinity) {
+        snapshot(data, requestedAt = Infinity, dispatchOrder) {
             // HTTP can answer while the socket is down, but frames sent after that body are lost until
             // the reopen, so it restores nothing: only a census the reopen sequences (app.js retires
             // reads begun before it) brings back questions and controls; the disconnect kept the rest.
             if (!connected) return;
+            portalEvidence = new WeakSet(data?.supervisor_ready === true && data.active_chat_activities_complete === true
+                && Array.isArray(data.active_chat_activities) ? data.active_chat_activities.filter(row => row && typeof row === 'object') : []);
             // An install can carry gaps for good (an old question whose room no import proved), so
             // incompleteness counts only for what the gaps name, never the whole list.
             const vouched = vouchedBy(data);
-            owner().syncCurrentQuestions?.(data ? data.current_questions : [], vouched, requestedAt);
+            owner().syncCurrentQuestions?.(data ? data.current_questions : [], vouched, requestedAt, dispatchOrder);
             const rows = (Array.isArray(data?.current_questions) ? data.current_questions : []).filter(waitsOwner);
             // A partial read keeps what it cannot see: never a count that silently drops to zero.
+            censusEvidence = { canonical: true, requestedAt, dispatchOrder };
             fresh = new Set(rows.map(rowKey));
             questions = [...rows, ...questions.filter(row => !fresh.has(rowKey(row)) && !vouched(row.task_id, row.quiz_id))];
             const actions = Array.isArray(data?.main_attention) ? data.main_attention : [];
@@ -396,24 +738,30 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
                     const source = member || work;
                     const late = expiredIds.has(id);
                     const row = { ...action, deadline_expired: action.deadline_expired === true || late,
-                        // Omit `last_resume` from `expiredLine`: `paint` appends the full dated refusal words once.
-                        ...(late && source ? { expiredLine: workLine({ ...source, last_resume: undefined }) } : {}),
+                        mirrorStop: mirrorStop(data, action, work, id),
+                        expiredSource: late ? source : null,
                         last_resume: member?.last_resume || work?.last_resume || action.last_resume,
                         resumeReason: !action.project_id ? member?.because?.[0] : null,
-                        wakeRoom: wake?.taskId === id ? wake.words : '', wakeReason: wake?.taskId === id ? wake.reason : '' };
+                        heldWake: wake?.taskId === id ? wake : null };
                     const record = recordFor(row);
                     record.leaving?.();
                     record.leaving = null;
+                    record.row = row;
                     record.available = true;
-                    paint(record, row);
+                    record.waitReady = online() && data?.supervisor_ready !== false;
+                    placeAction(record, true);
                 }
                 for (const [id, record] of records) if (!current.has(id)) {
                     // The choice's message names this work: its card leaves on this read alone, whatever this read
                     // says of the rest of the attention list.
-                    if (panicCovered.has(id)) { waits.forget(id); record.bubble.remove(); records.delete(id); continue; }
-                    record.available = false; paint(record, record.row);
+                    if (panicCovered.has(id)) { removeAction(id, record); continue; }
+                    record.available = false;
+                    withholdCardWaits(record);
+                    if (record.bubble.isConnected) paint(record);
                     if (actionsComplete) retireAction(id, record);
                 }
+                placeQuietWaits();
+                reconfirmReviews(data, actions);
                 return true;
             });
             panic.snapshot(data, requestedAt);
@@ -423,19 +771,31 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             connected = value;
             if (!value) {
                 fresh = new Set();  // what the closed socket last confirmed waits for the next census
-                for (const record of records.values()) record.available = false;
+                portalEvidence = new WeakSet();
+                reviewReads.abort();
+                reviewReads = new AbortController();
+                for (const record of records.values()) {
+                    record.available = false;
+                    withholdCardWaits(record);
+                }
             }
-            mutate(() => { for (const record of records.values()) paint(record, record.row); return true; });
+            mutate(() => {
+                if (!value) { placeQuietWaits(); reconfirmReviews(null, []); }
+                for (const record of records.values()) if (record.bubble.isConnected) paint(record);
+                return true;
+            });
             panic.setConnected(value);
             owner().setConnected?.(value);  // the question owner withdraws its forms and voids its reads in flight
         },
         // Main's Panic notice keeps the room seam's rules (chat.js passes it to the history controls).
         notice: panic.notice,
         destroy() {
+            reviewReads.abort();
+            reviewEditors.clear();
+            languageWindow?.removeEventListener('ouro:language-changed', resay);
             panic.destroy();
             waits.destroy();
-            for (const record of records.values()) { record.leaving?.(); record.bubble.remove(); }
-            records.clear();
+            for (const [id, record] of records) { record.leaving?.(); removeAction(id, record); }
             pill.remove();
         },
     };

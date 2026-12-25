@@ -159,7 +159,6 @@ def test_load_settings_clamps_legacy_invalid_runtime_mode(tmp_path, monkeypatch)
     an invalid runtime mode must be clamped at load time so /api/settings
     (GET) and the onboarding bootstrap cannot echo stale invalid values.
     """
-    import importlib
     import json
 
     import ouroboros.config as cfg
@@ -177,14 +176,10 @@ def test_load_settings_clamps_legacy_invalid_runtime_mode(tmp_path, monkeypatch)
     monkeypatch.delenv("OUROBOROS_RUNTIME_MODE", raising=False)
     monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
 
-    try:
-        cfg_reloaded = importlib.reload(cfg)
-        loaded = cfg_reloaded.load_settings()
-        assert loaded["OUROBOROS_RUNTIME_MODE"] == "advanced"
-        assert loaded["OUROBOROS_SKILLS_REPO_PATH"] == ""
-    finally:
-        os.environ.pop("OUROBOROS_SETTINGS_PATH", None)
-        importlib.reload(cfg)
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", settings_path)
+    loaded = cfg.load_settings()
+    assert loaded["OUROBOROS_RUNTIME_MODE"] == "advanced"
+    assert loaded["OUROBOROS_SKILLS_REPO_PATH"] == ""
 
 
 # ===========================================================================
@@ -377,10 +372,10 @@ def test_api_settings_post_clamps_unknown_runtime_mode(tmp_path, monkeypatch):
         )
         assert resp.status_code == 200, resp.text
         # /api/settings drops OUROBOROS_RUNTIME_MODE entirely — even invalid
-        # inputs do not reach the body merge. The persisted value equals the
-        # SETTINGS_DEFAULTS baseline ("advanced") via the belt-and-braces
-        # revert in api_settings_post.
-        assert saved["OUROBOROS_RUNTIME_MODE"] == "advanced"
+        # inputs do not reach the body merge, and a save writes only what it
+        # chose (#5044): the saved SETTINGS_DEFAULTS baseline ("advanced") stays.
+        assert "OUROBOROS_RUNTIME_MODE" not in saved
+        assert fake_load_settings()["OUROBOROS_RUNTIME_MODE"] == "advanced"
 
 
 def test_api_settings_post_silently_drops_runtime_mode_changes(monkeypatch):
@@ -426,7 +421,7 @@ def test_api_settings_post_silently_drops_runtime_mode_changes(monkeypatch):
             json={"OUROBOROS_RUNTIME_MODE": "pro", "OUROBOROS_SKILLS_REPO_PATH": "  /tmp/sk  "},
         )
         assert resp.status_code == 200, resp.text
-        assert saved["OUROBOROS_RUNTIME_MODE"] == "light"
+        assert "OUROBOROS_RUNTIME_MODE" not in saved and fake_load_settings()["OUROBOROS_RUNTIME_MODE"] == "light"
         assert saved["OUROBOROS_SKILLS_REPO_PATH"] == "/tmp/sk"
 
 
@@ -540,6 +535,7 @@ def test_light_mode_does_not_block_skill_exec_at_registry_layer(tmp_path, monkey
 
 @pytest.mark.parametrize("path", [
     "ouroboros/safety.py",
+    "ouroboros/safety_evidence.py",  # a leaf carved out of a protected module keeps its label
     "ouroboros/contracts/plugin_api.py",
     ".github/workflows/ci.yml",
 ])
@@ -561,15 +557,20 @@ def test_dot_github_workflow_is_release_invariant():
     assert protected_path_category("./.github/workflows/ci.yml") == "release-invariant"
 
 
-def test_advanced_mode_allows_non_critical_write_calls_through(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path", [
+    "docs/README.md",
+    "ouroboros/safety_config.py",  # a safety sibling deliberately left editable
+])
+def test_advanced_mode_allows_non_critical_write_calls_through(path, tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     reg = _registry(tmp_path)
     result = reg.execute(
         "write_file",
-        {"path": "docs/README.md", "content": "x"},
+        {"path": path, "content": "x"},
     )
     assert "CORE_PROTECTION_BLOCKED" not in result
     assert "LIGHT_MODE_BLOCKED" not in result
+    assert (tmp_path / path).read_text(encoding="utf-8") == "x"
 
 
 # ----- Pro mode: protected edits allowed with CORE_PATCH_NOTICE -----
@@ -1661,6 +1662,7 @@ def test_data_settings_path_wins_over_stale_bucket_skill_name(tmp_path, monkeypa
     repo.mkdir()
     (drive / "skills" / "external" / "alpha").mkdir(parents=True)
     (drive / "settings.json").write_text('{"TOTAL_BUDGET": 10}\n', encoding="utf-8")
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     monkeypatch.setattr(cfg, "DATA_DIR", drive)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", drive / "settings.json")
@@ -1690,6 +1692,7 @@ def test_data_settings_case_variant_wins_over_stale_bucket_skill_name(tmp_path, 
     repo.mkdir()
     (drive / "skills" / "external" / "alpha").mkdir(parents=True)
     (drive / "settings.json").write_text('{"TOTAL_BUDGET": 10}\n', encoding="utf-8")
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     monkeypatch.setattr(cfg, "DATA_DIR", drive)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", drive / "settings.json")
@@ -1717,6 +1720,7 @@ def test_explicit_data_skills_path_wins_over_stale_bucket_skill_name(tmp_path, m
     skill = drive / "skills" / "external" / "alpha"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("# alpha\n", encoding="utf-8")
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     reg = ToolRegistry(repo_dir=repo, drive_root=drive)
 

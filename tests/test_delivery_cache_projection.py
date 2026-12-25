@@ -20,7 +20,7 @@ from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.tools.vision import attach_local_image_to_context
 from tests.test_context_reclaim_materializer import _request
-from tests.test_main_authored_context import call, main_loop as _main_loop
+from tests._main_loop import call, main_loop as _main_loop
 
 main_loop = _main_loop
 

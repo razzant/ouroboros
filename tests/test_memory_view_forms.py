@@ -43,6 +43,95 @@ def test_record_openings_are_emergencies_unless_the_writer_received_the_lead_rul
     assert story[0]["text"] in mv.render_story(snapshot)
 
 
+def test_story_forms_draw_each_whole_record_once_per_listing(monkeypatch):
+    from collections import Counter
+
+    from ouroboros import memory_forms
+
+    lead, opening, blank = syn.placed_pages(3, 700)
+    opening.update(kind="part", text=lead["text"])
+    del opening["lead_rule"]
+    blank.update(text=" \n ", stamp="host stamp: one completed task")
+    quote = syn.said(0, "human", "Keep this exact.")
+    lead["quotes"] = [{"speaker": "human", "address": quote["address"], "text": "Keep this exact."}]
+    draft = dict(opening, id="telling-draft", kind="telling", scope="across", status="draft", floor_order=[900, 1])
+    snapshot = syn.snapshot(story=[blank, opening, dict(draft, id="telling-accepted", status="accepted"),
+                                   lead, dict(lead, id="already-told", told_by=draft["id"]), draft, *syn.pointers(1)])
+
+    render = mv._page_lines
+    addressed = (draft, lead, opening, blank)
+    # Ordinary leads precede emergency openings; each rung otherwise keeps floor order.
+    expected = [(step, entry["id"], "\n".join(render(entry)), mv._page_short(entry, lead=step == "F5l"))
+                for step, records in (("F5l", (lead, draft, opening)), ("F5", addressed)) for entry in records]
+    rendered = Counter()
+
+    def count_render(entry, *args, **kwargs):
+        rendered[entry["id"]] += 1
+        return render(entry, *args, **kwargs)
+
+    monkeypatch.setattr(mv, "_page_lines", count_render)
+    for _ in range(2):  # Reuse within a listing must not retain the strings for its next call.
+        rendered.clear()
+        assert [element for element in memory_forms.list_elements(snapshot) if element[0] in ("F5l", "F5")] == expected
+        assert rendered == Counter(entry["id"] for entry in addressed)
+
+
+def test_cold_story_form_prices_escape_the_shared_whole_once(monkeypatch):
+    import json
+
+    (page,) = syn.placed_pages(1, 0)
+    page["text"] += 'Quoted "text", path \\ and\t tab.\n' * 64
+    snapshot = syn.snapshot(story=[page])
+    whole = "\n".join(mv._page_lines(page))
+    escape = mv.json_chars
+    whole_scans = []
+
+    def price(text):
+        return mf.tokens_of(len(json.dumps(text, ensure_ascii=False)) - 2)
+
+    def count_escape(text):
+        if text == whole:
+            whole_scans.append(len(text))
+        return escape(text)
+
+    assert price(whole) > mf.tokens_of(len(whole))  # Raw character length cannot stand in for escaping here.
+    expected = tuple((step, page["id"], price(whole), price(mv._page_short(page, lead=step == "F5l")))
+                     for step in ("F5l", "F5"))
+    monkeypatch.setattr(mv, "json_chars", count_escape)
+    assert tuple(row for row in mf.degradable_elements(snapshot) if row[0] in ("F5l", "F5")) == expected
+    assert whole_scans == [len(whole)]
+
+
+def test_cold_conversation_form_prices_escape_the_shared_whole_once(monkeypatch):
+    import json
+
+    from ouroboros.memory_forms import list_elements
+
+    group = syn.conversation(9, notes=1)
+    group["rooms"][0]["notes"][0]["text"] = 'Quoted "text", path \\ and\t tab.\n' * 64
+    snapshot = syn.snapshot(conversations=[group])
+    forms = [row for row in list_elements(snapshot) if row[0] in ("F6g", "F6a")]
+    assert {row[:2] for row in forms} == {
+        ("F6g", "all:" + group["key"]), ("F6g", "last:" + group["key"]), ("F6a", group["key"]),
+    }
+    whole = forms[0][2]
+    escape, whole_scans = mv.json_chars, []
+
+    def price(text):
+        return mf.tokens_of(len(json.dumps(text, ensure_ascii=False)) - 2)
+
+    def count_escape(text):
+        if text == whole:
+            whole_scans.append(len(text))
+        return escape(text)
+
+    assert price(whole) > mf.tokens_of(len(whole))
+    expected = tuple((step, ident, price(full), price(short)) for step, ident, full, short in forms)
+    monkeypatch.setattr(mv, "json_chars", count_escape)
+    assert tuple(row for row in mf.degradable_elements(snapshot) if row[0] in ("F6g", "F6a")) == expected
+    assert whole_scans == [len(whole)]
+
+
 def test_a_legacy_conversation_without_gist_facts_has_only_host_counts():
     both = syn.place_threads()[0]
     sentences = [task["line"].split("«")[1].split("»")[0] for room in both["rooms"] for task in room["tasks"]]

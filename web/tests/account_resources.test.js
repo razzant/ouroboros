@@ -29,6 +29,36 @@ test('unknown quota is not zero, including a missing field; explicit zero remain
     assert.match(quotaSummary(windows, target.harness, target.profile_id).label, /^0% used/);
 });
 
+test('a failed usage read quoting Google\'s refusal the row already says is not quoted again; other words stay (#793)', () => {
+    // Claudexor #793, synthetic: the row's typed refusal and the engine's absence for the same account.
+    const sentence = 'Your current account is not eligible for Antigravity, because it is not currently available in your location.';
+    const abroad = { harness: 'agy', profile_id: 'abroad', enabled: true, identity: {}, location_refusal: sentence };
+    const absence = { subject: { harness: 'agy', credential_route: 'vendor_native', subject_id: 'abroad' }, reason: 'refresh_failed', detail: sentence };
+    const payload = { ...snapshot(), quota: [], resources: [], quota_absences: [absence] };
+    assert.ok(!accountResourcesMarkup(abroad, payload).includes(sentence), 'said once, on the row');
+    assert.ok(accountResourcesMarkup({ ...abroad, location_refusal: '' }, payload).includes(sentence), 'without the typed fact it stays');
+    const other = { ...payload, quota_absences: [{ ...absence, detail: 'Usage endpoint timed out.' }] };
+    assert.ok(accountResourcesMarkup(abroad, other).includes('Usage endpoint timed out.'), 'another gap keeps its words');
+});
+
+test('a usage check\'s sign-in rejection asked before Google\'s refusal is dated as that earlier answer; a later one stands (#793)', (t) => {
+    // Claudexor #793's race, synthetic: the engine dates the rejection by its usage check's question, and the refusal
+    // by Google's own (`last_verified_at`), asked four minutes ago.
+    const now = Date.parse('2026-04-16T12:00:00Z');
+    t.mock.method(Date, 'now', () => now);
+    const asked = now - 4 * 60_000;
+    const abroad = { harness: 'agy', profile_id: 'abroad', enabled: true, identity: {}, status: { last_verified_at: new Date(asked).toISOString() },
+        location_refusal: 'Your current account is not eligible for Antigravity, because it is not currently available in your location.' };
+    const revoked = (at) => ({ ...snapshot(), quota: [], resources: [], quota_absences: [{ reason: 'auth_revoked',
+        subject: { harness: 'agy', credential_route: 'vendor_native', subject_id: 'abroad' },
+        detail: 'authentication required. Run agy to log in', observed_at: new Date(at).toISOString() }] });
+    const earlier = accountResourcesMarkup(abroad, revoked(asked - 1000));
+    assert.match(earlier, /Usage check started 4m ago, before Google&#39;s refusal: authentication required\. Run agy to log in/);
+    assert.match(earlier, /Usage not reported/);
+    const later = accountResourcesMarkup(abroad, revoked(asked + 1000));
+    assert.ok(later.includes('>authentication required. Run agy to log in<') && !later.includes('before Google'), later);
+});
+
 test('amount strings, unknown limits and independently stale balance survive the rendered disclosure', () => {
     assert.equal(resourceAmount('123456789012345678.0010', { unit: 'credits' }), '123456789012345678.0010 credits');
     assert.equal(resourceAmount('2460', { unit: 'cents', currency: 'USD' }), '2460 cents (USD)');
@@ -861,6 +891,40 @@ test('a joined refresh does not fence a passive observation already in flight', 
     } finally { store.dispose(); }
 });
 
+test('depletion ages a balance even on tied clocks; neither cached status nor an old receipt freshens it', async () => {
+    const initial = snapshot();
+    const balanceOf = payload => payload.resources.find(item => item.target.profile_id === target.profile_id).balances;
+    const balance = balanceOf(initial);
+    Object.assign(balance, { freshness: 'fresh', last_attempt_at: balance.observed_at, last_error: null });
+    const depleted = structuredClone(initial);
+    balanceOf(depleted).freshness = 'stale';
+    const priorReceipt = { ...fixture.receipt, resources: { ...fixture.quota, resources: initial.resources } };
+    let status = initial;
+    const store = createClaudexorStatusStore({ doc: null, storage: () => null, fetchImpl: async url => {
+        if (url.includes('/account-resets')) return response(priorReceipt);
+        return response(url.includes('view=quota') ? { ...status, view: 'quota' } : status);
+    } });
+    const shown = () => balanceOf(store.snapshot);
+    const aged = { ...balance, freshness: 'stale' };
+    try {
+        await store.refresh();
+        assert.deepEqual(shown(), balance);
+        status = depleted;
+        await store.observe();
+        assert.deepEqual(shown(), aged, 'the only changed field is freshness');
+        status = initial;
+        await store.observe();
+        assert.deepEqual(shown(), aged, 'a later poll can carry the earlier fact');
+        await store.resetAccount(fixture.receipt.request, { key: 'prior-to-depletion' });
+        assert.equal(store.resourceAction(target).receipt.id, fixture.receipt.id, 'the old receipt landed');
+        assert.deepEqual(shown(), aged);
+        status = structuredClone(initial);
+        Object.assign(balanceOf(status), { observed_at: '2099-01-01T00:00:00Z', last_attempt_at: '2099-01-01T00:00:00Z' });
+        await store.observe();
+        assert.equal(shown().freshness, 'fresh', 'new positive provider evidence is not suppressed');
+    } finally { store.dispose(); }
+});
+
 test('a new full attempt acknowledges only post-reset fresh observations for the addressed account', async () => {
     let envelope = attempt(atTime('2026-10-09T11:00:00Z', 1, 1));
     const store = createClaudexorStatusStore({ doc: null, storage: () => null, fetchImpl: async url =>
@@ -906,3 +970,132 @@ for (const exact of [true, false]) {
         assert.equal(merged.resources[0].resets.freshness, 'stale');
     });
 }
+
+const financialFacets = ['balances', 'spending', 'resets'];
+const financialGap = (at, error, observedAt = at) => {
+    const envelope = atTime(at, 1, 0);
+    for (const name of financialFacets) Object.assign(envelope.resources[0][name], {
+        value: null, observed_at: observedAt, freshness: 'unknown', last_attempt_at: at, last_error: error,
+    });
+    return envelope;
+};
+
+test('dated financial absences name each facet without calling an answered check a failure', t => {
+    const now = Date.parse('2026-10-09T14:00:00Z');
+    const clock = t.mock.method(Date, 'now', () => now);
+    try {
+        const held = { ...snapshot(), resources: atTime('2026-10-09T12:00:00Z', 1, 1).resources };
+        const unknown = financialGap('2026-10-09T13:59:00Z', 'payer_unconfirmed');
+        const { spending, resets } = unknown.resources[0];
+        Object.assign(spending, { last_error: 'not_reported_for_confirmed_payer',
+            observed_at: '2026-10-09T13:55:00Z', last_attempt_at: '2026-10-09T13:55:00Z' });
+        resets.last_error = null; // Legacy unknown without a classified reason.
+        const snapshotWithAbsence = mergeAccountResources(held, unknown, target);
+        const [normal, details] = accountResourcesMarkup(row, snapshotWithAbsence).split('<details');
+        assert.match(normal, /Balance: payer not confirmed · checked just now/);
+        assert.match(normal, /Spending: not reported for this payer · checked 5m ago/);
+        assert.match(normal, /Resets: not reported · checked just now/);
+        assert.doesNotMatch(normal, /Last check failed|24\.60 USD|Extra usage|data-resource-reset=/);
+        assert.match(details, /2026-10-09T13:59:00Z · payer_unconfirmed/);
+        assert.match(details, /2026-10-09T13:55:00Z · not_reported_for_confirmed_payer/);
+        assert.match(accountResourcesMarkup(row, snapshotWithAbsence, { quotaRead: 'transport' }),
+            /Balance: payer not confirmed · Last known · checked just now/);
+
+        const failure = financialGap('2026-10-09T13:57:00Z', 'network_timeout', '2026-10-09T13:55:00Z');
+        failure.resources[0] = { target, spending: failure.resources[0].spending };
+        const afterFailure = mergeAccountResources(snapshotWithAbsence, failure, target);
+        const [failed, failedDetails] = accountResourcesMarkup(row, afterFailure).split('<details');
+        assert.match(failed, /Spending: not reported · checked 5m ago · Last check failed · attempted 3m ago/);
+        assert.match(failed, /Balance: payer not confirmed · checked just now/);
+        assert.doesNotMatch(failed, /not reported for this payer|24\.60 USD|Extra usage|data-resource-reset=/);
+        assert.match(failedDetails, /2026-10-09T13:55:00Z · network_timeout/);
+    } finally { clock.mock.restore(); }
+});
+
+test('payer invalidation orders financial values, unlike a transient read failure', () => {
+    const old = atTime('2026-10-09T12:00:00Z', 1, 1);
+    const lost = financialGap('2026-10-09T13:00:00Z', 'payer_unconfirmed');
+    const failed = financialGap('2026-10-09T14:00:00Z', 'network_timeout', '2026-10-09T13:00:00Z');
+    // When the payer is unchanged the engine retains its observed value on a failed poll.
+    const retained = structuredClone(old);
+    Object.assign(retained.resources[0].balances, { freshness: 'stale', last_attempt_at: failed.resources[0].balances.last_attempt_at,
+        last_error: 'network_timeout' });
+    const confirmed = atTime('2026-10-09T15:00:00Z', 1, 2);
+    for (const subject of [target, null]) {
+        let held = { ...snapshot(), resources: old.resources };
+        const read = envelope => { held = mergeAccountResources(held, envelope, subject); };
+        const facet = name => held.resources[0][name];
+        read(retained);
+        assert.equal(facet('balances').value[0].amount, old.resources[0].balances.value[0].amount);
+        assert.equal(facet('balances').last_error, 'network_timeout');
+        read(lost); // newer value evidence than the old balance, despite the failed later attempt
+        for (const envelope of [old, atTime('2026-10-09T13:00:00Z', 1, 1)]) {
+            read(envelope);
+            for (const name of financialFacets) {
+                assert.equal(facet(name).value, null, name);
+                assert.equal(facet(name).observed_at, lost.resources[0][name].observed_at, name);
+            }
+            const html = accountResourcesMarkup(row, held);
+            assert.doesNotMatch(html, /24\.60 USD|Extra usage|data-resource-reset=/);
+            assert.match(html, /100% used/);
+        }
+        read(failed); // the engine retained the null, but its latest error is no longer payer_unconfirmed
+        read(old);
+        for (const name of financialFacets) assert.deepEqual(facet(name), failed.resources[0][name], name);
+        const newerValue = atTime('2026-10-09T13:30:00Z', 0.2, 2);
+        read(newerValue); // the 14:00 failed poll does not outrank a successful 13:30 reading
+        for (const name of financialFacets) {
+            assert.deepEqual(facet(name).value, newerValue.resources[0][name].value, name);
+            assert.equal(facet(name).observed_at, newerValue.resources[0][name].observed_at, name);
+        }
+        read(confirmed);
+        read(failed); // an older invalidation cannot undo a newer confirmed value
+        for (const name of financialFacets) assert.deepEqual(facet(name), confirmed.resources[0][name], name);
+    }
+});
+
+test('an undated legacy network miss is not a successful financial observation', () => {
+    const old = atTime('2026-10-09T12:00:00Z', 1, 1);
+    const held = { ...snapshot(), resources: old.resources };
+    const miss = financialGap('2026-10-09T13:00:00Z', 'network_timeout', null);
+    const merged = mergeAccountResources(held, miss, target);
+    for (const name of financialFacets) {
+        assert.deepEqual(merged.resources[0][name].value, old.resources[0][name].value, name);
+        assert.equal(merged.resources[0][name].last_error, 'network_timeout', name);
+    }
+    const legacy = financialGap('2026-10-09T13:00:00Z', 'payer_unconfirmed', null);
+    assert.equal(mergeAccountResources(held, legacy, target).resources[0].balances.value, null);
+});
+
+test('payer invalidation survives both a late passive reply and a later read of cached facts', async () => {
+    const old = atTime('2026-10-09T12:00:00Z', 1, 1);
+    // This browser never saw payer_unconfirmed; its first refresh sees the already cleared engine facet.
+    const lost = financialGap('2026-10-09T13:30:00Z', 'network_timeout', '2026-10-09T13:00:00Z');
+    const confirmed = atTime('2026-10-09T15:00:00Z', 1, 2);
+    const late = deferred();
+    const status = envelope => ({ ...snapshot(), quota: envelope.snapshots, resources: envelope.resources });
+    let current = old, passive = late.promise, refresh = response(lost);
+    const store = createClaudexorStatusStore({ doc: null, storage: () => null, fetchImpl: async url =>
+        url.includes('view=quota') ? passive : url.includes('/status') ? response(status(current)) : refresh });
+    try {
+        await store.refresh();
+        const outstanding = store.observe();
+        await store.refreshResources(target);
+        late.resolve(response({ ...status(old), view: 'quota' }));
+        await outstanding;
+        const unreported = financialGap('2026-10-09T14:00:00Z', 'not_reported_for_confirmed_payer');
+        passive = response({ ...status(unreported), view: 'quota' });
+        await store.observe();
+        passive = response({ ...status(old), view: 'quota' });
+        await store.observe();
+        await store.refresh();
+        for (const name of financialFacets) assert.deepEqual(store.snapshot.resources[0][name], unreported.resources[0][name], name);
+        current = confirmed;
+        await store.refresh();
+        for (const name of financialFacets) assert.deepEqual(store.snapshot.resources[0][name], confirmed.resources[0][name], name);
+        refresh = { ok: false, status: 503, json: async () => ({ error: 'Network unavailable' }) };
+        await store.refreshResources(target);
+        assert.equal(store.resourceAction(target).error, 'Network unavailable');
+        assert.deepEqual(store.snapshot.resources[0].balances, confirmed.resources[0].balances);
+    } finally { store.dispose(); }
+});

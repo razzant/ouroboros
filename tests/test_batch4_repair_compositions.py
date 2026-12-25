@@ -19,6 +19,8 @@ def _next_boot_after_owner_restart(root, monkeypatch, queue, *, refusal="selecti
     monkeypatch.setattr(server_restart, "_OWNER_STOP_BEGAN", threading.Event())
     monkeypatch.setattr(server_restart, "_owner_restart_requested", threading.Event())
     monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", "next-test-generation")
+    # what this boot's queue restore held its work by (#5136)
+    delegate_recovery.owner_restart_held(root, delegate_recovery.pending_owner_restart(root))
     auto_resume_after_restart()
     assert delegate_recovery.active_restart_transaction(root)["door_applied_at"]
 

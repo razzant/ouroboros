@@ -42,7 +42,7 @@ test('the owner names stand with their notes; stored values never change', () =>
     // The Safety scale is named by what is read before it runs (owner, 11 Nov 2026); stored off / light / full.
     assert.deepEqual(SAFETY_LEVELS.map((level) => [level.value, level.label]), [['off', 'Off'], ['light', 'Outgoing'], ['full', '+ Commands']]);
     assert.equal(SAFETY_LEVELS[1].note, 'Messages, posts, skills, connectors and starting work are read first.');
-    assert.equal(SAFETY_LEVELS[2].note, 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.');
+    assert.equal(SAFETY_LEVELS[2].note, 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.');
 });
 
 test('absent money is the dash; a known zero and a known amount are said; durations need both ends', () => {
@@ -120,7 +120,10 @@ test('a refused write says the server\'s words and saves nothing in the browser'
 
 test('the facts beside the two levels name what really checks and who re-checks', () => {
     const settings = FIXTURE.settings;
-    assert.equal(safetyFacts(settings).supervisor, 'The Light model');
+    assert.equal(safetyFacts(settings).supervisor, 'Uses Light: anthropic/claude-sonnet-5.5');
+    assert.equal(safetyFacts({ OUROBOROS_MODEL: 'anthropic/claude-opus-5.5' }).supervisor, 'Uses Main (via Light): anthropic/claude-opus-5.5');
+    assert.equal(safetyFacts({ OUROBOROS_MODEL_LIGHT: 'qwen3-8b', USE_LOCAL_LIGHT: true }).supervisor, 'Uses Light: qwen3-8b (local)');
+    assert.equal(safetyFacts({}).supervisor, 'The Light model');
     assert.equal(safetyFacts({ ...settings, OUROBOROS_MODEL_SAFETY: 'anthropic::claude-opus-5.5' }).supervisor, 'claude-opus-5.5');
     // A local Safety Supervisor model is its ` (local)` label; no Local flag of its own is read or written.
     assert.equal(safetyFacts({ OUROBOROS_MODEL_SAFETY: 'qwen3-8b (local)' }).supervisor, 'qwen3-8b (local)');
@@ -129,27 +132,26 @@ test('the facts beside the two levels name what really checks and who re-checks'
     }
     const recheck = recheckFromSettings(settings);
     assert.equal(agentRowHandle('packet_checker', settings), 'gpt-5.6');
-    assert.equal(secondCheckWords(recheck, settings), 'gpt-5.6 re-checks flagged actions');
-    assert.equal(safetyFacts(settings).secondCheck, 'gpt-5.6 re-checks flagged actions');
+    assert.equal(secondCheckWords(recheck, settings), 'gpt-5.6 (from Agents)');
+    assert.equal(safetyFacts(settings).secondCheck, 'gpt-5.6 (from Agents)');
+    assert.equal(safetyFacts({ ...settings, OUROBOROS_MODEL_SAFETY_RECHECK: 'anthropic::claude-opus-5.5', OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: 'standard' }).secondCheck,
+        'claude-opus-5.5 · standard');
     const unmarked = { enabled: true, items: settings.OUROBOROS_SUBAGENTS.items.map((item) => ({ ...item, rechecks_flags: false })) };
     assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: unmarked }), settings), 'Off');
-    assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: { enabled: true, items: [] } }), settings),
-        'Off. No agent is ready to re-check flagged actions.', 'the state in one phrase: what makes an agent ready is the row\'s More');
+    assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: { enabled: true, items: [] } }), settings), 'Off');
     assert.equal(secondCheckWords(recheckFromSettings({}), settings), 'Off', 'an unreadable roster says nothing more');
     const disabled = { enabled: true, items: settings.OUROBOROS_SUBAGENTS.items.map((item) => ({ ...item, enabled: false })) };
-    assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: disabled }), settings), 'Off: the marked agent is disabled');
+    assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: disabled }), settings), 'Off: the legacy marked agent is disabled');
     const delegationOff = { ...settings.OUROBOROS_SUBAGENTS, enabled: false };
     assert.equal(secondCheckWords(recheckFromSettings({ OUROBOROS_SUBAGENTS: delegationOff }), settings), 'Off: Delegation is off in Agents');
 });
 
-test('«not measured yet» and what makes an agent ready are the row\'s More wherever the second check can run, the default Off included', () => {
+test('secondCheckMore explains blind second opinion wherever the second check can run, the default Off included', () => {
     const unmarked = { enabled: true, items: FIXTURE.settings.OUROBOROS_SUBAGENTS.items.map((item) => ({ ...item, rechecks_flags: false })) };
-    const more = 'An agent is ready to re-check when it is enabled and runs an API model with Packet delivery. '
-        + 'Not measured yet: no replay of real checks exists.';
+    const more = 'Runs blind on the same masked call only when the Safety Supervisor flags an action '
+        + '(zero cost on SAFE calls), and replaces the first verdict.';
     for (const roster of [unmarked, FIXTURE.settings.OUROBOROS_SUBAGENTS, { enabled: true, items: [] }, 'not a roster']) {
         const facts = safetyFacts({ ...FIXTURE.settings, OUROBOROS_SUBAGENTS: roster });
-        // The same paragraph before and after the roster is read, so a read never draws the page again for it; the
-        // caveats are never the row's one line.
         assert.equal(facts.secondCheckMore, more);
         assert.doesNotMatch(facts.secondCheck, /Packet delivery|replay|measured/);
     }

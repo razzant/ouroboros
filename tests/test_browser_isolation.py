@@ -905,7 +905,7 @@ class TestSetPlaywrightBrowsersPathIfBundled:
         assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == str(default) and not (tmp_path / "data").exists()
 
 
-@pytest.mark.parametrize("platform,expected", [("win32", "playwright==1.65.3"), ("darwin", "playwright==1.62.0"),
+@pytest.mark.parametrize("platform,expected", [("win32", "playwright==1.66.1"), ("darwin", "playwright==1.62.0"),
                                                ("linux", "playwright==1.62.0")])
 def test_lazy_playwright_pip_uses_platform_lock(monkeypatch, platform, expected):
     from ouroboros import deployment_policy, node_runtime

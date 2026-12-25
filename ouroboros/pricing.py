@@ -11,7 +11,10 @@ import json
 import queue
 import threading
 import time
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
+from collections import Counter
+from dataclasses import replace
+from math import isfinite
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 import logging
 
@@ -19,6 +22,9 @@ from ouroboros.model_slots import local_lane_label
 from ouroboros.provider_models import connection_id, normalize_model_identity, parse_model_route, provider_for_model
 from ouroboros.utils import utc_now_iso
 from ouroboros.config import runtime_setting
+
+if TYPE_CHECKING:
+    from ouroboros.llm_pricing import CloudruCatalog
 
 log = logging.getLogger(__name__)
 
@@ -45,15 +51,42 @@ class PartialEndpointCatalog(NamedTuple):
     """Individually bound endpoint rows, never a price bound for the pool."""
 
     rows: PriceRows
+    duplicates: Tuple[Dict[str, Any], ...] = ()
 
 
 # Prices are intentionally never seeded from hand-maintained model rows. Each
 # provider cache contains only data returned by that exact route's catalog.
-_cached_pricing: Dict[str | tuple[str, str], PriceRows | PartialEndpointCatalog] = {}
-_pricing_fetched_at: Dict[str | tuple[str, str], float] = {}
-_pricing_retry_after: Dict[str | tuple[str, str], float] = {}
-_pricing_fetch_in_progress: set[str | tuple[str, str]] = set()
-_pricing_lock = threading.Lock()
+CatalogKey = str | tuple
+_cached_pricing: Dict[CatalogKey, PriceRows | PartialEndpointCatalog] = {}
+_pricing_fetched_at: Dict[CatalogKey, float] = {}
+_pricing_observed_at: Dict[CatalogKey, str] = {}
+_pricing_retry_after: Dict[CatalogKey, float] = {}
+_pricing_fetch_in_progress: set[CatalogKey] = set()
+# A condition, so a caller that may read and meets a read of the same key in flight waits for its rows (#5062).
+_pricing_lock = threading.Condition()
+_FETCH_TIMEOUT_SEC = 5.0  # one catalog request's own timeout, which also bounds a wait for it
+# Keep recent bindings per Cloud.ru connection, including stale rows for passive estimates.
+_CLOUDRU_IDLE_CATALOGS = 4
+_cloudru_cached_keys: Dict[str, Dict[CatalogKey, None]] = {}
+_cloudru_readers: Counter[CatalogKey] = Counter()
+
+
+def _retain_cloudru_catalog(key: tuple) -> None:
+    """Under the pricing lock: retire idle bindings only, including failed reads' cooldowns."""
+    if key not in _cached_pricing:
+        return
+    keys = _cloudru_cached_keys.setdefault(key[1][1], {})
+    keys.pop(key, None)
+    keys[key] = None
+    idle = [old for old in keys if old not in _cloudru_readers and old not in _pricing_fetch_in_progress]
+    # A run of cold misses must not push out the latest usable (even stale) quote.
+    if priced := next((old for old in reversed(idle) if _cached_pricing.get(old)), None):
+        idle.remove(priced)
+        idle.append(priced)
+    for old in idle[:-_CLOUDRU_IDLE_CATALOGS]:
+        del keys[old]
+        for table in (_cached_pricing, _pricing_fetched_at, _pricing_observed_at, _pricing_retry_after):
+            table.pop(old, None)
 
 
 def _pricing_ttl_sec() -> float:
@@ -64,26 +97,24 @@ def _pricing_ttl_sec() -> float:
         return 21600.0
 
 
-def _fetch_live_rows(provider: str, route_model: str = "") -> PriceRows | PartialEndpointCatalog:
+def _fetch_live_rows(provider: str, route_model: str | CloudruCatalog = "") -> PriceRows | PartialEndpointCatalog:
     if provider == "openrouter":
         if route_model:
             from ouroboros.llm_pricing import fetch_openrouter_endpoint_pricing
-            return fetch_openrouter_endpoint_pricing(route_model, timeout_sec=5.0)
+            return fetch_openrouter_endpoint_pricing(route_model, timeout_sec=_FETCH_TIMEOUT_SEC)
         from ouroboros.llm import fetch_openrouter_pricing
-        return fetch_openrouter_pricing(timeout_sec=5.0)
+        return fetch_openrouter_pricing(timeout_sec=_FETCH_TIMEOUT_SEC)
     if provider == "cloudru":
         from ouroboros.llm import fetch_cloudru_pricing
-        return fetch_cloudru_pricing(timeout_sec=5.0)
+        return fetch_cloudru_pricing(timeout_sec=_FETCH_TIMEOUT_SEC, catalog=route_model)
     return {}
 
 
-# The routes ``get_pricing`` reads a live catalog for. Cloud.ru prices in roubles: its catalog is known only with a
-# positive ``OUROBOROS_RUB_USD_RATE`` (llm_pricing.fetch_cloudru_pricing).
 CATALOG_PROVIDERS = frozenset({"openrouter", "cloudru"})
 
 
 def get_pricing(
-    *, provider: str = "openrouter", allow_live_fetch: bool = True, model: str = "",
+    *, provider: str = "openrouter", allow_live_fetch: bool = True, model: str = "", require_fresh: bool = False,
 ) -> PriceRows:
     """Return pricing from the exact provider route's live catalog.
 
@@ -95,53 +126,203 @@ def get_pricing(
     ``:nitro``/``:floor`` shortcut shares its model's read). A route with no public slug reads, shares and scans
     nothing: it never falls back to the all-model catalog or another route's warm rows. An incomplete pool
     prices nothing here; the catalog's endpoint-specific view still reports individually bound facts.
+    ``require_fresh`` holds a provider's whole catalog to the endpoint lists' rule: past its TTL it answers nothing.
     """
     provider = str(provider or "").strip().lower()
-    if provider not in CATALOG_PROVIDERS or (model and provider != "openrouter"):
+    if provider not in CATALOG_PROVIDERS:
         return {}
-    rows = _read_endpoint_catalog(model, allow_live_fetch) if model else _read_catalog(provider, "", allow_live_fetch)
+    if provider == "cloudru":
+        from ouroboros.llm_pricing import cloudru_catalog
+
+        return dict(cloudru_rows(cloudru_catalog(model), allow_live_fetch=allow_live_fetch, require_fresh=require_fresh))
+    rows = (_read_endpoint_catalog(model, allow_live_fetch) if model
+            else _read_catalog(provider, "", allow_live_fetch, require_fresh=require_fresh))
     return {} if isinstance(rows, PartialEndpointCatalog) else dict(rows)
 
 
-def _read_endpoint_catalog(model: str, allow_live_fetch: bool = True) -> PriceRows | PartialEndpointCatalog:
+def _catalog_key(provider: str, model: str = "") -> Optional[Tuple[str | tuple[str, str], str]]:
+    """``(cache key, route model)`` of the catalog ``get_pricing`` reads: a provider's whole catalog, or one public
+    OpenRouter model's endpoint list, keyed by its public slug (not the route that authorized the read); None: none."""
+    if provider not in CATALOG_PROVIDERS or (model and provider != "openrouter"):
+        return None
+    if not model:
+        return provider, ""
     from ouroboros.llm_pricing import openrouter_endpoint_slug
 
     slug = openrouter_endpoint_slug(model)
-    # The public slug is the cache key, not the route that authorized the read.
-    return _read_catalog(("openrouter", slug), model, allow_live_fetch) if slug else {}
+    return (("openrouter", slug), model) if slug else None
 
 
-def _read_catalog(key: str | tuple[str, str], route_model: str,
-                  allow_live_fetch: bool) -> PriceRows | PartialEndpointCatalog:
-    """One catalog through the shared cache: ``key`` is a provider (its all-model catalog) or
-    ``(provider, slug)`` (one model's endpoints, never answered stale)."""
-    provider = key[0] if isinstance(key, tuple) else key
+def _read_endpoint_catalog(model: str, allow_live_fetch: bool = True, *,
+                           force_refresh: bool = False) -> PriceRows | PartialEndpointCatalog:
+    read = _catalog_key("openrouter", model) if model else None
+    return _read_catalog(*read, allow_live_fetch, force_refresh=force_refresh) if read else {}
+
+
+class OrdinaryCatalogReseal(Exception):
+    """A complete quote obtained before any reservation: rebuild the unsent Chat candidate with these rows."""
+
+    def __init__(self, rows: PriceRows):
+        super().__init__("unsent Chat candidate needs the ordinary endpoint catalog")
+        self.rows = rows
+
+
+def ordinary_reservation_second_look(request):
+    if not request.reseal_ordinary_chat or request.openrouter_catalog is not None:
+        return request
+    rows = _read_endpoint_catalog(request.model)
+    if rows and not isinstance(rows, PartialEndpointCatalog):
+        raise OrdinaryCatalogReseal(rows)
+    return replace(request, openrouter_catalog=rows)  # failed reads cannot price the candidate or fetch twice
+
+
+def read_openrouter_endpoint_catalog(
+    model: str, *, allow_live_fetch: bool = False, force_refresh: bool = False,
+) -> Tuple[PriceRows | PartialEndpointCatalog, str]:
+    """Read one public OpenRouter model's endpoint catalog and its observation ISO timestamp.
+
+    Non-OpenRouter or non-public routes return ``({}, "")`` with zero network requests,
+    even when ``force_refresh=True``.
+    """
+    from ouroboros.llm_pricing import openrouter_endpoint_slug
+
+    slug = openrouter_endpoint_slug(model)
+    if not slug:
+        return {}, ""
+    rows = _read_catalog(("openrouter", slug), model, allow_live_fetch or force_refresh, force_refresh=force_refresh)
     with _pricing_lock:
-        cached = _cached_pricing.get(key, {})
-        retry_later = time.time() < _pricing_retry_after.get(key, 0.0)
-        fresh = retry_later if isinstance(cached, PartialEndpointCatalog) else bool(_pricing_fetched_at.get(key)) and (
-            time.time() - _pricing_fetched_at[key]
-        ) < _pricing_ttl_sec()
-        if not allow_live_fetch or fresh or retry_later or key in _pricing_fetch_in_progress:
-            return {} if route_model and not fresh else cached
-        _pricing_fetch_in_progress.add(key)
+        observed_at = _pricing_observed_at.get(("openrouter", slug), "")
+    return rows, observed_at
+
+
+def _freshness(key: CatalogKey) -> Tuple[bool, bool]:
+    """Under ``_pricing_lock``: whether ``key``'s cached catalog is fresh, and whether a failed read holds it in its
+    retry cooldown (an incomplete endpoint list is fresh only for that cooldown)."""
+    retry_later = time.time() < _pricing_retry_after.get(key, 0.0)
+    if isinstance(_cached_pricing.get(key, {}), PartialEndpointCatalog):
+        return retry_later, retry_later
+    fetched = _pricing_fetched_at.get(key)
+    return bool(fetched) and time.time() - fetched < _pricing_ttl_sec(), retry_later
+
+
+def _read_catalog(key: CatalogKey, route_model: str | CloudruCatalog, allow_live_fetch: bool, *,
+                  force_refresh: bool = False, require_fresh: bool = False) -> PriceRows | PartialEndpointCatalog:
+    """One catalog through the shared cache: ``key`` is a provider (its all-model catalog, answered stale unless
+    ``require_fresh``) or ``(provider, slug)`` (one model's endpoints, never answered stale). A caller that may read
+    and meets a read of ``key`` in flight waits for it, at most one request's own timeout, and decides on what is
+    stored when its wait ends (a row published just as it times out answers too): never an empty answer for a read it
+    could have joined, and past that deadline (by the clock, whatever woke it) no read of its own."""
+    deadline, timed_out = time.monotonic() + _FETCH_TIMEOUT_SEC, False
+    with _pricing_lock:
+        while True:
+            fresh, retry_later = _freshness(key)
+            cached, flying = _cached_pricing.get(key, {}), key in _pricing_fetch_in_progress
+            if flying and allow_live_fetch and not (force_refresh or fresh or retry_later or timed_out):
+                woken = _pricing_lock.wait(max(0.0, deadline - time.monotonic()))
+                timed_out = not woken or time.monotonic() >= deadline  # a wake-up regained past it is expiry too
+                continue  # woken or timed out: look again at the entry under the reacquired lock
+            if not force_refresh and (not allow_live_fetch or fresh or retry_later or flying or timed_out):
+                endpoint_read = isinstance(route_model, str) and bool(route_model)
+                return {} if (endpoint_read or require_fresh) and not fresh else cached
+            if flying:
+                return cached if fresh else {}
+            _pricing_fetch_in_progress.add(key)
+            break
+    return _fetch_claimed(key, route_model)
+
+
+def _fetch_claimed(key: CatalogKey, route_model: str | CloudruCatalog) -> PriceRows | PartialEndpointCatalog:
+    """Read ``key``'s catalog as the owner of its claim in ``_pricing_fetch_in_progress`` (taken under the lock by the
+    caller), store what came back, then release the claim and wake every waiter, whatever happened."""
+    provider = key[0] if isinstance(key, tuple) else key
+    rows: PriceRows | PartialEndpointCatalog = {}
     try:
         rows = _fetch_live_rows(provider, route_model) if route_model else _fetch_live_rows(provider)
     except Exception as exc:
-        log.warning("Failed to fetch %s pricing catalog: %s", provider, exc)
-        rows = {}
+        log.warning("Failed to fetch %s pricing catalog (%s)", provider, type(exc).__name__)
+    finally:
+        observed_iso = utc_now_iso()
+        with _pricing_lock:
+            _pricing_fetch_in_progress.discard(key)
+            _cached_pricing[key] = rows
+            if rows:
+                _pricing_observed_at[key] = observed_iso
+            if rows and not isinstance(rows, PartialEndpointCatalog):
+                _pricing_fetched_at[key] = time.time()
+                _pricing_retry_after.pop(key, None)
+            else:
+                _pricing_fetched_at.pop(key, None)
+                # A missing or incomplete catalogue prices nothing. Avoid its outage delay
+                # on every dispatch, but retry on the short cooldown, not the tariff TTL.
+                _pricing_retry_after[key] = time.time() + 30.0
+            if provider == "cloudru":
+                _retain_cloudru_catalog(key)
+            _pricing_lock.notify_all()
+    return rows
+
+
+def cloudru_rows(catalog: Optional[CloudruCatalog], *, allow_live_fetch: bool = False,
+                 require_fresh: bool = False, probe_free: bool = False) -> PriceRows:
+    if catalog is None:
+        return {}
+    key = catalog.cache_key
     with _pricing_lock:
-        _pricing_fetch_in_progress.discard(key)
-        _cached_pricing[key] = rows
-        if rows and not isinstance(rows, PartialEndpointCatalog):
-            _pricing_fetched_at[key] = time.time()
-            _pricing_retry_after.pop(key, None)
-        else:
-            _pricing_fetched_at.pop(key, None)
-            # A missing or incomplete catalogue prices nothing. Avoid its outage delay
-            # on every dispatch, but retry on the short cooldown, not the tariff TTL.
-            _pricing_retry_after[key] = time.time() + 30.0
-        return rows
+        _cloudru_readers[key] += 1
+    try:
+        return _read_catalog(key, catalog, allow_live_fetch and (probe_free or catalog.rate is not None),
+                             require_fresh=require_fresh)
+    finally:
+        with _pricing_lock:
+            _cloudru_readers[key] -= 1
+            if not _cloudru_readers[key]:
+                del _cloudru_readers[key]
+            _retain_cloudru_catalog(key)
+
+
+def cloudru_request_tariff(request: Any, *, allow_ordinary_lookup: bool = False,
+                          allow_stale: bool = False) -> Optional[tuple]:
+    """The pinned or fresh quote; a passive review estimate can read an expired row offline."""
+    facts = request.cost_evidence or {}
+    if "cloudru_tariff" in facts:
+        return facts["cloudru_tariff"]
+    return cloudru_rows(request.cloudru_catalog, allow_live_fetch=request.allow_live_fetch and not allow_stale,
+                        require_fresh=not allow_stale, probe_free=allow_ordinary_lookup).get(
+                            normalize_model_identity(request.model))
+
+
+def pin_cloudru_request(request: Any) -> Any:
+    """Pin the physical reservation's quote once, allowing a bound read for free rows even without FX."""
+    if request.cloudru_catalog is None:
+        return request
+    return replace(request, cost_evidence={**(request.cost_evidence or {}), "cloudru_tariff":
+                   cloudru_request_tariff(request, allow_ordinary_lookup=True)})
+
+
+def tariff_read_pending(model: str, *, provider: Optional[str] = None, processing_mode: str = "",
+                        warm: bool = False, cloudru: Optional[CloudruCatalog] = None) -> bool:
+    """Whether this process is reading the catalog ``zero_tariff`` prices this route by. With ``warm``, a cold one (not
+    fresh, no read in flight, no failed read in its retry cooldown) is claimed here and read on one short-lived daemon
+    thread: the caller learns at once that it is pending and never reads the network itself (a supervisor-loop door
+    skips that work this tick). Nothing is stored beyond the cache the read fills."""
+    route = _route(model, provider)
+    read = ((cloudru.cache_key, cloudru) if cloudru else None) if route == "cloudru" else _catalog_key(
+        route, str(model or "").strip() if processing_mode else "")
+    if read is None:
+        return False
+    with _pricing_lock:
+        if read[0] in _pricing_fetch_in_progress:
+            return True
+        if not warm or any(_freshness(read[0])):
+            return False
+        _pricing_fetch_in_progress.add(read[0])
+    try:
+        threading.Thread(target=_fetch_claimed, args=read, daemon=True, name="pricing-warm").start()
+    except Exception:  # no thread: release the claim, and the price stays unknown
+        with _pricing_lock:
+            _pricing_fetch_in_progress.discard(read[0])
+            _pricing_lock.notify_all()
+        return False
+    return True
 
 
 def declared_token_limits(provider: str, model: str) -> Dict[int, Tuple[str, str]]:
@@ -165,7 +346,7 @@ def declared_token_limits(provider: str, model: str) -> Dict[int, Tuple[str, str
 
 # The tier a call asked, from a host tier or the native word its request carried; another word ("auto") prices
 # nothing. An explicit Standard (``default``) keeps every other tier out, a sort shortcut's admission included.
-# ``ordinary`` is no tier: see ``_ordinary_bound``.
+# ``ordinary`` is no tier: see ``_ordinary_pool``.
 _POOL_MODES = {"standard": "standard", "default": "standard", "fast": "fast", "priority": "fast",
                "economy": "economy", "flex": "economy", "ultrafast": "ultrafast"}
 # The endpoint tiers each asked tier may be served and billed by (OpenRouter's service-tier routing): Ultrafast and
@@ -183,15 +364,6 @@ def _no_dearer(row: tuple, ceiling: tuple) -> bool:
         if row[index] is not None and ceiling[index] is not None and float(row[index]) > float(ceiling[index]):
             return False
     return True
-
-
-def _rates_at(row: tuple, prompt_tokens: int) -> tuple:
-    """The rates ``row`` bills a prompt of ``prompt_tokens`` at: its last input-length tier reached, else its base."""
-    rates = row
-    for minimum, tier in getattr(row, "tiers", ()):
-        if prompt_tokens >= int(minimum):
-            rates = tier
-    return rates
 
 
 def processing_pool(endpoints: Mapping[str, tuple], mode: str, *, prompt_tokens: int = 0,
@@ -216,45 +388,91 @@ def processing_pool(endpoints: Mapping[str, tuple], mode: str, *, prompt_tokens:
     flex = [row for row in rows if tier(row) == "economy"] if mode == "economy" else []
     if flex:
         return flex + [row for row in rows if tier(row) not in (None, "economy") and any(
-            _no_dearer(row, ceiling) or _no_dearer(_rates_at(row, prompt), _rates_at(ceiling, prompt))
+            _no_dearer(row, ceiling) or _no_dearer(pricing_at_prompt(row, prompt), pricing_at_prompt(ceiling, prompt))
             for ceiling in flex)] + unknown
     return [row for row in rows if tier(row) in _POOL_TIERS[mode]] + unknown
 
 
+def _row_has_conditional_media(row: Any) -> bool:
+    from ouroboros.llm_pricing import OPENROUTER_MEDIA_METERS, classify_openrouter_tariff
+
+    if not row:
+        return False
+    if isinstance(row, Mapping):
+        charges = row.get("conditional_charges")
+        if charges is None and isinstance(row.get("pricing"), Mapping):
+            _, charges = classify_openrouter_tariff(row.get("pricing"))
+        return bool(OPENROUTER_MEDIA_METERS.intersection(charges or ()))
+    return bool(OPENROUTER_MEDIA_METERS.intersection(
+        getattr(row, "source", {}).get("conditional_charges") or ()))
+
+
+def _model_catalog_has_conditional_media(raw: str) -> bool:
+    from ouroboros.llm_pricing import openrouter_endpoint_slug
+
+    slug = openrouter_endpoint_slug(raw) or normalize_model_identity(raw)
+    norm = normalize_model_identity(raw)
+    cached = _read_catalog("openrouter", "", allow_live_fetch=False)
+    unpriced_media = getattr(cached, "unpriced_media_models", ())
+    if slug in unpriced_media or norm in unpriced_media:
+        return True
+    catalog, _ = display_tariffs("openrouter")
+    display_unpriced = getattr(catalog, "unpriced_media_models", ())
+    if slug in display_unpriced or norm in display_unpriced:
+        return True
+    return _row_has_conditional_media(catalog.get(slug) or catalog.get(norm))
+
+
+def openrouter_has_conditional_media(model: str) -> bool:
+    """Whether any known OpenRouter tariff for ``model`` carries a non-zero conditional media meter
+    (``image``, ``audio``, ``video``, etc.) that text-token rates do not bound."""
+    raw = str(model or "").strip()
+    if not raw:
+        return False
+    rows = _read_endpoint_catalog(raw, allow_live_fetch=False)
+    endpoint_rows = (list(rows.rows.values()) + list(rows.duplicates)
+                     if isinstance(rows, PartialEndpointCatalog) else list(rows.values()))
+    if any(_row_has_conditional_media(row) for row in endpoint_rows):
+        return True
+    return _model_catalog_has_conditional_media(raw)
+
+
+def _unpriced_for(row: Any, has_nontext_input: bool) -> bool:
+    """Whether an endpoint row's token rates cannot price this request: the tariff charges what they cannot carry
+    (``unpriced``, a media-metered "Price unknown" row included), or it states a conditional media meter that a
+    request carrying non-text input may incur. The estimate and the zero test read only this."""
+    return bool(getattr(row, "source", {}).get("unpriced")) or (has_nontext_input and _row_has_conditional_media(row))
+
+
 def _endpoint_cost(row: tuple, prompt_tokens: int, completion_tokens: int,
-                   cache_usage: Optional[Dict[str, Any]]) -> Optional[float]:
-    """One endpoint's whole cost for this call, or None when its token rates cannot price it."""
-    if getattr(row, "source", {}).get("unpriced"):
+                   cache_usage: Optional[Dict[str, Any]], *, has_nontext_input: bool = False) -> Optional[float]:
+    """One endpoint's whole cost for this call, or None when its token rates cannot price it (``_unpriced_for``)."""
+    if _unpriced_for(row, has_nontext_input):
         return None
     return _cost_from_pricing(row, prompt_tokens, completion_tokens, cache_usage, exact_cache_tiers=True)
 
 
-def _ordinary_bound(rows: Mapping[str, tuple], prompt_tokens: int, completion_tokens: int,
-                    cache_usage: Optional[Dict[str, Any]]) -> Optional[float]:
-    """``processing_mode="ordinary"``: an upper bound for a public OpenRouter call that carries no native tier, which
+def _ordinary_pool(rows: List[tuple]) -> Optional[List[tuple]]:
+    """``processing_mode="ordinary"``: what bounds a public OpenRouter call that carries no native tier, which
     a workspace default or preset the host cannot see may serve at ANY tier, Ultra included.
 
-    It prices every endpoint on the selected model's fresh list. Missing tier or billing evidence leaves
-    the bound unknown."""
-    if not rows or any(not getattr(row, "source", {}).get("processing") for row in rows.values()):
-        return None
-    costs = [_endpoint_cost(row, prompt_tokens, completion_tokens, cache_usage) for row in rows.values()]
-    return max(costs) if all(cost is not None for cost in costs) else None
+    It is every endpoint on the selected model's fresh list. Missing tier evidence leaves the bound unknown (None)."""
+    return rows if rows and all(getattr(row, "source", {}).get("processing") for row in rows) else None
 
 
 def _routing_pinned(route: str, *, flex: bool = False) -> bool:
-    """Whether OpenRouter provider routing for ``route`` as settings read NOW (``OUROBOROS_OR_PROVIDER`` merged with
-    its connection's own, ``llm_routing._resolve_or_provider``) may admit endpoints a tier pool leaves out
-    (``llm_routing.routing_admits_any_endpoint``). Only a figure with no candidate reads it: a candidate's own routing
-    (``AttemptRequest.provider_routing_pinned``) is what its send carries."""
+    """Whether OpenRouter provider routing for ``route`` (Settings floor composed with any active
+    standing/work serving preference) may admit endpoints a tier pool leaves out
+    (``llm_routing.routing_admits_any_endpoint``). Only a figure with no candidate reads it: a
+    candidate's own routing (``AttemptRequest.provider_routing_pinned``) is what its send carries."""
     from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.llm_routing import _resolve_or_provider, resolve_target, routing_admits_any_endpoint
+    from ouroboros.llm_routing import openrouter_chat_routing, resolve_target, routing_admits_any_endpoint
 
     try:
         target = resolve_target(route)
     except ConnectionUnavailable:
         return True  # the connection's routing cannot be read: only the whole list bounds its calls
-    return routing_admits_any_endpoint(_resolve_or_provider(target.get("provider_routing")), flex=flex)
+    return routing_admits_any_endpoint(openrouter_chat_routing(target, []), flex=flex)
 
 
 def wrapup_screen_bound(model: str, native_tier: str, output_limit: int, *,
@@ -283,8 +501,11 @@ def wrapup_screen_bound(model: str, native_tier: str, output_limit: int, *,
     cache_writes = normalize_model_identity(model).startswith("anthropic/")
     highest_output = 0.
     for row in pool:
-        if getattr(row, "source", {}).get("unpriced"):
+        source = getattr(row, "source", {})
+        if source.get("unpriced"):
             return float("inf") if mode == "economy" else None
+        if source.get("conditional_charges"):
+            return float("inf")
         for rates in (row, *(tier for _, tier in getattr(row, "tiers", ()))):
             input_rates = (rates[0], rates[1], rates[2], getattr(rates, "cache_write_1h", None)) if cache_writes else rates[:1]
             if any(rate != 0 for rate in input_rates) or rates[3] is None:
@@ -307,7 +528,8 @@ def endpoint_processing(catalog: PriceRows | PartialEndpointCatalog, only: Optio
     endpoints = catalog.rows if partial else catalog
     if only:
         endpoints = {tag: row for tag, row in endpoints.items() if tag in only}
-    listed = [{"tag": source["endpoint_tag"], **{key: source[key] for key in ("service_tier", "price") if key in source},
+    listed = [{"tag": source["endpoint_tag"],
+               **{key: source[key] for key in ("service_tier", "price", "conditional_charges") if key in source},
                **({"mode": source["processing"]} if source.get("processing") else {})}
               for source in (getattr(row, "source", {}) for row in endpoints.values()) if source.get("endpoint_tag")]
     seen = {row["mode"] for row in listed if "mode" in row}
@@ -362,7 +584,9 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
                            allow_live_fetch: bool = True,
                            provider: Optional[str] = None,
                            processing_mode: str = "",
-                           routing_pinned: Optional[bool] = None) -> Optional[float]:
+                           routing_pinned: Optional[bool] = None,
+                           has_nontext_input: bool = False,
+                           require_fresh: bool = False, openrouter_catalog=None) -> Optional[float]:
     """Estimate cost from exact provider/model data, preserving unknown as None.
 
     A received reply passes a text count it did not report as None (``_usage_response.text_token_counts``):
@@ -390,42 +614,143 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
     A named ``processing_mode`` (a host tier or its native word) uses an OpenRouter endpoint-pool upper estimate
     with literal tier prices (``processing_pool``); it is not an exact endpoint quote, and a missing tariff or a
     charge token rates cannot carry keeps the amount unknown. ``ordinary`` (only a public OpenRouter reservation or
-    preflight that carries no native tier asks it) bounds every tier on the selected model (``_ordinary_bound``).
+    preflight that carries no native tier asks it) bounds every tier on the selected model (``_ordinary_pool``).
     Empty mode keeps the legacy model-catalog estimate: a reference figure, no bound on the endpoint that serves the
     call, and it adds no per-model read. Provider-reported cost remains the settlement authority.
     ``routing_pinned`` is the priced candidate's own routing fact (``llm_routing.routing_admits_any_endpoint``);
-    None, for a figure with no candidate, reads the settings (``_routing_pinned``).
+    None, for a figure with no candidate, reads the settings (``_routing_pinned``). ``require_fresh`` (a binding
+    decision's quote) prices by no catalog past its TTL, as ``zero_tariff`` reads them: such a price is unknown.
+    A raised dispatch's ``openrouter_catalog`` is the result of this reservation's own lookup, even if it found nothing.
     """
-    raw_model = str(model or "").strip()
-    normalized = normalize_model_identity(raw_model)
-    route = str(provider or provider_for_model(raw_model) or "openrouter").strip().lower()
+    route = _route(model, provider)
     if route == "local":
         return 0.0
+    billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned, require_fresh=require_fresh,
+                          has_nontext_input=has_nontext_input, openrouter_catalog=openrouter_catalog)
+    if billed is None:
+        return None
+    _rows, pool, endpoint = billed
+    if not endpoint:
+        if route == "cloudru":
+            return cloudru_cost(pool(0)[0], prompt_tokens, completion_tokens, cache_usage or {}, nontext=has_nontext_input)
+        return _cost_from_pricing(pool(0)[0], prompt_tokens, completion_tokens, cache_usage)
+    costs = [_endpoint_cost(row, prompt_tokens, completion_tokens, cache_usage, has_nontext_input=has_nontext_input)
+             for row in pool(prompt_tokens) or ()]
+    return max(costs) if costs and all(cost is not None for cost in costs) else None
+
+
+def _route(model: Any, provider: Optional[str]) -> str:
+    route = provider_for_model(str(model or "").strip()) if provider is None else provider
+    return str(route or "").strip().lower() or "unknown"
+
+
+def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch: bool, routing_pinned: Optional[bool],
+                 *, require_fresh: bool = False,
+                 has_nontext_input: bool = False, openrouter_catalog=None) -> Optional[Tuple[List[tuple], Any, bool]]:
+    """The tariff rows a request of this shape is priced by before its size is known, the one selection
+    ``estimate_cost_optional`` and ``zero_tariff`` share: ``(rows, pool, endpoint)`` (every row of the catalog read;
+    ``pool(prompt_tokens)`` the rows a prompt of that length may be billed by, None when nothing bounds it; whether
+    they are endpoint tariffs), or None when nothing prices the route. A request with ``has_nontext_input`` is also
+    priced by nothing when an OpenRouter model-level tariff states a conditional media meter it may incur."""
+    raw_model = str(model or "").strip()
     if route == "openrouter":
         from ouroboros.llm_pricing import is_public_openrouter_route
 
         if not is_public_openrouter_route(raw_model):
             return None  # even the model-level reference tariff belongs only to the public API
-    if processing_mode:
-        from ouroboros.llm_pricing import openrouter_endpoint_slug
+    if not processing_mode:
+        fresh = {"require_fresh": True} if require_fresh else {}  # the estimate's read keeps its call shape
+        pricing = get_pricing(provider=route, allow_live_fetch=allow_live_fetch,
+                              **({"model": raw_model} if route == "cloudru" else {}), **fresh).get(
+            normalize_model_identity(raw_model))
+        if not pricing:
+            return None
+        if route == "openrouter" and has_nontext_input:
+            if _row_has_conditional_media(pricing) or openrouter_has_conditional_media(raw_model):
+                return None
+            cached_ep = _read_endpoint_catalog(raw_model, allow_live_fetch=False)
+            if not cached_ep or isinstance(cached_ep, PartialEndpointCatalog):
+                return None
+        return [pricing], lambda _prompt: [pricing], False
+    from ouroboros.llm_pricing import openrouter_endpoint_slug
 
-        mode = _POOL_MODES.get(processing_mode)
-        if (route != "openrouter" or not openrouter_endpoint_slug(raw_model)
-                or (mode is None and processing_mode != "ordinary")):
-            return None  # no public slug: nothing to price it by, and no scan of the whole catalogue
-        endpoints = get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
-        if mode is None:
-            return _ordinary_bound(endpoints, prompt_tokens, completion_tokens, cache_usage)
-        pinned = bool(endpoints) and (_routing_pinned(raw_model, flex=mode == "economy")
-                                      if routing_pinned is None else routing_pinned)
-        pool = processing_pool(endpoints, mode, prompt_tokens=prompt_tokens, pinned=pinned)
-        costs = [_endpoint_cost(row, prompt_tokens, completion_tokens, cache_usage) for row in pool]
-        return max(costs) if costs and all(cost is not None for cost in costs) else None
-    model_pricing = get_pricing(provider=route, allow_live_fetch=allow_live_fetch)
-    pricing = model_pricing.get(normalized)
-    if not pricing:
+    mode = _POOL_MODES.get(processing_mode)
+    if (route != "openrouter" or not openrouter_endpoint_slug(raw_model)
+            or (mode is None and processing_mode != "ordinary")):
+        return None  # no public slug: nothing to price it by, and no scan of the whole catalogue
+    endpoints = (get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
+                 if openrouter_catalog is None else openrouter_catalog)
+    if isinstance(endpoints, PartialEndpointCatalog):
         return None
-    return _cost_from_pricing(pricing, prompt_tokens, completion_tokens, cache_usage)
+    if has_nontext_input and _model_catalog_has_conditional_media(raw_model):
+        return None
+    rows = list(endpoints.values())
+    if mode is None:
+        return rows, lambda _prompt: _ordinary_pool(rows), True
+    pinned = bool(endpoints) and (_routing_pinned(raw_model, flex=mode == "economy")
+                                  if routing_pinned is None else routing_pinned)
+    return rows, lambda prompt: processing_pool(endpoints, mode, prompt_tokens=prompt, pinned=pinned), True
+
+
+def zero_tariff(model: str, *, provider: Optional[str] = None, processing_mode: str = "",
+                routing_pinned: Optional[bool] = None, cache_ttl: str = "", has_nontext_input: bool = False,
+                allow_live_fetch: bool = False, cloudru: Optional[CloudruCatalog] = None) -> Optional[bool]:
+    """Whether every call the estimate could bound for a request of this shape costs exactly $0, whatever its size.
+
+    True only when, at every prompt length and every change of pool membership (each tier threshold and the length
+    just past it: OpenRouter's ``min_prompt_tokens`` is exclusive for the pool's selector and the charge alike,
+    ``pricing_at_prompt``, so a band begins one token past its threshold), every row the request may be billed by
+    (``_billed_rows``) is priced and bills $0 for input and output and, with ``cache_ttl``, the cache read and the
+    write at that lifetime (the classes the reservation charges this model,
+    ``_usage_cache_splits.reservation_cache_write``). False once any of them is positive; None when the catalog is
+    missing, partial, unbound or past its TTL, or a class the request bills is unpriced. ``has_nontext_input`` meets
+    the estimate's own gate (``_billed_rows``, ``_unpriced_for``): a conditional media meter such a request may incur
+    leaves it unknown, while a text-only request is decided by its text meters. A cache rate the request never incurs
+    does not block a zero. ``local`` is True. ``allow_live_fetch`` reads a catalog this process does not hold fresh
+    (joining a read in flight); without it only fresh cached rows answer."""
+    route = _route(model, provider)
+    if route == "local":
+        return True
+    if route == "cloudru":
+        from ouroboros.llm_pricing import cloudru_catalog
+
+        rows = cloudru_rows(cloudru or cloudru_catalog(model), allow_live_fetch=allow_live_fetch,
+                           require_fresh=True, probe_free=True)
+        row = rows.get(normalize_model_identity(model))
+        if row is None or processing_mode:
+            return None
+        return True if not any(row) else None if has_nontext_input else False
+    billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned, require_fresh=True,
+                          has_nontext_input=has_nontext_input)
+    if billed is None:
+        return None
+    rows, pool, endpoint = billed
+    lengths = {0} | {length for row in rows for minimum, _rates in getattr(row, "tiers", ())
+                     for length in (int(minimum), int(minimum) + 1)}
+    verdicts: set = set()
+    for length in sorted(lengths):
+        priced = pool(length)
+        verdicts |= ({_zero_rates(row, length, cache_ttl, endpoint, has_nontext_input) for row in priced}
+                     if priced else {None})
+    return False if False in verdicts else None if None in verdicts else True
+
+
+def _zero_rates(row: tuple, prompt_tokens: int, cache_ttl: str, endpoint: bool,
+                has_nontext_input: bool = False) -> Optional[bool]:
+    """Whether ``row`` bills a prompt of this length $0 in every class the request is charged (``zero_tariff``): False
+    for a positive rate, None for an unpriced or unknown one, as ``_endpoint_cost`` and ``_cost_addends`` read it."""
+    if endpoint and _unpriced_for(row, has_nontext_input):
+        return None
+    rates = pricing_at_prompt(row, prompt_tokens)
+    if len(rates) != 4:
+        return None
+    charged = [rates[0], rates[3]]
+    if cache_ttl:
+        hourly = getattr(rates, "cache_write_1h", None) if not endpoint or _has_endpoint_price_source(rates) else None
+        charged += [rates[1], hourly if cache_ttl == "1h" else rates[2]]
+    if any(rate is not None and float(rate) > 0 for rate in charged):
+        return False
+    return None if any(rate is None or float(rate) != 0 for rate in charged) else True
 
 
 def pricing_at_prompt(pricing: tuple, prompt_tokens: int) -> tuple:
@@ -482,6 +807,17 @@ def _cost_from_pricing(pricing: tuple, prompt_tokens: Optional[int], completion_
     return addends[0] + addends[1] + addends[2] + addends[3] + addends[4]
 
 
+def cloudru_cost(tariff: Optional[tuple], prompt: Optional[int], completion: Optional[int],
+                 cache_usage: Dict[str, Any], *, nontext: bool = False) -> Optional[float]:
+    if tariff is None:
+        return None
+    if not any(tariff):
+        return 0.0
+    amount = None if nontext else _cost_from_pricing(tariff, prompt, completion, cache_usage)
+    # A nonzero tariff never proves a free send, even if only a $0 token class was counted or a product underflowed.
+    return amount if amount is not None and amount > 0 and isfinite(amount) else None
+
+
 COST_CLASSES = ("cache_write", "cache_read", "output", "uncached_input")
 
 
@@ -489,7 +825,7 @@ def display_tariffs(provider: Optional[str]) -> Tuple[Dict[str, tuple], str]:
     """The route's tariffs a price DISPLAY may use, never fetched: what this process holds, else what the install's
     dated catalogue record holds (OpenRouter; the server prices no call itself). Keys are
     ``normalize_model_identity`` names; the second value is the record's date when the record answered."""
-    route = str(provider or "openrouter").strip().lower()
+    route = str(provider or "").strip().lower()
     rows = get_pricing(provider=route, allow_live_fetch=False)
     if rows or route != "openrouter":
         return rows, ""
@@ -547,14 +883,17 @@ def write_lifetimes(usage: Dict[str, Any], writes: Optional[int] = None, *,
 
 
 def infer_api_key_type(model: str, provider: Optional[str] = None) -> str:
-    """Infer which API key is used: an explicit provider first, else the model name.
+    """An explicit provider's key type, unknown for an unrecognized provider.
 
     ``claudexor`` is explicit route evidence (#1578): a session's seat or observed
-    model text never relabels it as an OpenRouter or Anthropic key, empty model included."""
+    model text never relabels it as an OpenRouter or Anthropic key, empty model included.
+    Callers classifying a requested model may omit the provider to parse the route."""
     provider_name = str(provider or "").strip().lower()
     if provider_name in {"local", "openrouter", "openai", "anthropic", "openai-compatible", "cloudru", "gigachat",
-                         "minimax", "deepseek", "zai", "claudexor"}:
+                         "minimax", "deepseek", "zai", "aimlapi", "claudexor", "unknown"}:
         return provider_name
+    if provider_name:
+        return "unknown"
     raw_model = str(model or "").strip()
     route = parse_model_route(raw_model)
     if route.kind != "openrouter":
@@ -597,8 +936,7 @@ def infer_provider_from_model(model: str) -> str:
       gigachat::*           → "gigachat"
       anything else         → "openrouter"  (un-prefixed OpenRouter routing)
 
-    Used by review-pipeline emitters to ensure /api/cost-breakdown attribution
-    is correct regardless of which provider the model actually routes through.
+    This classifies requested routes, not missing evidence after a send.
     """
     provider = provider_for_model(model)
     # Historical billing attribution: local-suffixed ids billed as openrouter.
@@ -629,7 +967,7 @@ def infer_model_category(model: str) -> str:
 
 
 def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
-                         provider: str = "openrouter") -> tuple[Optional[float], str, str, bool]:
+                         provider: str = "unknown") -> tuple[Optional[float], str, str, bool]:
     """Project reported cash, estimating only absent prices; mutate the usage facts together.
 
     Callers pass normalized usage, including the host's ``cost_invalid`` marker.
@@ -643,7 +981,7 @@ def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
     raw_cost = usage.get("cost")
     cost = provider_cost_value(raw_cost)
     display_model = str(usage.get("resolved_model") or model)
-    provider = "local" if use_local else str(usage.get("provider") or provider)
+    provider = "local" if use_local else (str(usage.get("provider") or provider).strip().lower() or "unknown")
     estimated = bool(usage.get("cost_estimated"))
     if use_local:
         cost, estimated = 0.0, False
@@ -653,7 +991,7 @@ def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
         log.warning("Provider reported an invalid cost (type=%s) for %s; keeping unknown, skipping estimation",
                     type(raw_cost).__name__, display_model)
         usage["cost_invalid"] = True
-    elif (cost is None and provider != "claudexor" and not usage.get("provider_reported_cost_only")
+    elif (cost is None and provider not in {"claudexor", "cloudru", "unknown"} and not usage.get("provider_reported_cost_only")
           and any(counts := text_token_counts(usage))
           and not has_nontext_usage(usage) and not malformed_token_counts(usage)
           and usage.get("cost_coverage") != "partial"):
@@ -668,7 +1006,7 @@ def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
             provider=provider, **({"processing_mode": processing_mode} if processing_mode else {}),
         )
         estimated = cost is not None
-    usage.update(cost=cost, cost_estimated=estimated)
+    usage.update(provider=provider, cost=cost, cost_estimated=estimated)
     if cost is None or estimated:
         usage["cost_final"] = False
     return cost, display_model, provider, estimated
@@ -684,6 +1022,8 @@ def emit_llm_usage_event(
     provider: Optional[str] = None,
     source: str = "loop",
     cost_estimated: Optional[bool] = None,
+    *,
+    response_received_at: Optional[str] = None,
 ) -> None:
     """
     Emit llm_usage event to the event queue.
@@ -713,12 +1053,17 @@ def emit_llm_usage_event(
         except Exception:
             pass
         from ouroboros.event_usage import event_token_counts
+        from ouroboros.provider_connections import PROVIDER_KINDS
+        from ouroboros.provider_models import parse_model_route
 
-        resolved_provider = provider or str(usage.get("provider") or "") or (
-            "local" if str(model or "").endswith(" (local)") else "openrouter")
+        resolved_provider = str(provider or usage.get("provider") or "").strip().lower() or "unknown"
+        resolved_connection = str(usage.get("connection") or "").strip()
+        if not resolved_connection and resolved_provider in PROVIDER_KINDS:
+            resolved_connection = parse_model_route(str(model or ""), use_local=False).connection or "default"
         event_queue.put_nowait({
             "type": "llm_usage",
             "ts": utc_now_iso(),
+            **({"response_received_at": response_received_at} if response_received_at is not None else {}),
             "task_id": task_id,
             "root_task_id": root_task_id,
             "parent_task_id": parent_task_id,
@@ -726,6 +1071,7 @@ def emit_llm_usage_event(
             "api_key_type": infer_api_key_type(model, resolved_provider),
             "model_category": infer_model_category(model),
             "provider": resolved_provider,
+            **({"connection": resolved_connection} if resolved_connection else {}),
             "source": source,
             **{key: usage[key] for key in ("llm_call_id", "execution_id", "round_id", "round", "session_id")
                if key in usage},
@@ -750,32 +1096,38 @@ def emit_llm_usage_event(
 
 
 def price_source(provider: Any, settings: Optional[Mapping[str, Any]] = None, model: str = "", *,
-                 search: bool = False) -> str:
-    """How a route's price is known: ``local`` (no charge), ``subscription`` (the plan's time, not money),
-    ``catalog`` (its provider's live catalog, ``get_pricing``), ``unknown`` (a call adds nothing to known spend), or
-    only under a condition its published entry for ``model`` (or its ``search``) sets (DeepSeek,
+                 search: bool = False, full_route: str = "", live: bool = False, has_nontext_input: bool = False) -> str:
+    """How a route's price is known: ``local`` (no charge), ``subscription`` (the plan's time, not money), ``catalog``
+    (its provider's live catalog, ``get_pricing``), ``manual`` (the owner's own tariff for a route no catalog prices,
+    ``manual_pricing``; ``full_route`` names its connection), ``reported`` (AI/ML API: no catalog or owner's tariff
+    prices it, a call counts by the price its reply states, ``_usage_response.response_reported_price``, and adds
+    nothing to known spend when it states none), ``unknown`` (a call adds nothing to known spend), or only under a
+    condition its published entry for ``model`` (or its ``search``) sets (DeepSeek,
     ``pricing_catalog.price_condition``): ``off_peak_usd`` (a call wholly off-peak, on a key billed in USD) or
-    ``usd`` (a search on a key billed in USD)."""
+    ``usd`` (a search on a key billed in USD). Cloud.ru uses ``live`` only for Settings' current read;
+    a draft does not acquire a live dispatch revision. ``has_nontext_input`` needs a Cloud.ru free row."""
     kind = str(provider or "").strip().lower()
     if kind in ("local", "claudexor"):
         return "local" if kind == "local" else "subscription"
+    if kind == "aimlapi":
+        return "reported"
     if kind == "deepseek":
         from ouroboros.pricing_catalog import price_condition
 
         return price_condition(model, search=search) or "unknown"
     if kind == "cloudru":
-        read = settings.get if settings is not None else (lambda key: runtime_setting(key, ""))
-        try:
-            rate = float(read("OUROBOROS_RUB_USD_RATE") or 0)
-        except (TypeError, ValueError):
-            rate = 0.0
-        # One catalog for every Cloud.ru connection, read with the built-in one's key as the resolver finds it
-        # (llm_pricing.fetch_cloudru_pricing).
-        from ouroboros.provider_models import model_has_credentials, provider_has_credentials_in_settings
-        keyed = (provider_has_credentials_in_settings("cloudru", dict(settings)) if settings is not None
-                 else model_has_credentials("cloudru::"))
-        return "catalog" if rate > 0 and keyed else "unknown"
-    return "catalog" if kind in CATALOG_PROVIDERS else "unknown"
+        from ouroboros.llm_pricing import cloudru_catalog, saved_cloudru_catalog
+
+        route = full_route or model
+        catalog = saved_cloudru_catalog(route, settings) if live and settings is not None else cloudru_catalog(
+            route, settings=settings)
+        if catalog and ((catalog.rate is not None and not has_nontext_input) or zero_tariff(
+                route, provider=kind, cloudru=catalog, has_nontext_input=has_nontext_input) is True):
+            return "catalog"
+        return "unknown"
+    from ouroboros.manual_pricing import route_price_source  # OpenRouter's catalog, else the owner's tariff
+
+    return route_price_source(kind, full_route or model, settings, search=search, read_setting=runtime_setting)
 
 
 # The Models roles in their order, with the label Settings gives each.
@@ -796,28 +1148,51 @@ def _role_routes(settings: Mapping[str, Any], role: str) -> List[Tuple[str, bool
     return [following_route(role, read=read)]
 
 
-def _subagent_rows(value: Any) -> List[Mapping[str, Any]]:
-    """The catalog's rows: each enabled one can run even with the catalog switched off, since a review names any
-    enabled row (reviewer_slot_config.catalog_review_row)."""
+def _coverage_catalog(value: Any) -> Tuple[List[Mapping[str, Any]], bool]:
+    """Rows and whether they can inherit a helper's tier. Turning off delegation still permits named reviews."""
     if isinstance(value, str):
         try:
             value = json.loads(value or "null")
         except ValueError:
-            return []
+            return [], False
+    enabled = not isinstance(value, Mapping) or value.get("enabled") is not False
     items = value.get("items") if isinstance(value, Mapping) else value
-    return [row for row in items if isinstance(row, Mapping)] if isinstance(items, list) else []
+    rows = [row for row in items if isinstance(row, Mapping)] if isinstance(items, list) else []
+    return rows, enabled
 
 
-def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[List[str], List[Dict[str, str]]]:
+def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
+                   live: bool = False) -> Tuple[List[str], List[Dict[str, str]]]:
     """What spends money the limits cannot count, as Dashboard › Costs names it under them: ``(not counted,
     partly counted)``. Not counted: a role whose route has no known price, a catalog kind's route resolved to another
     endpoint included (``all model roles`` when none of the
     configured ones has; the Safety Supervisor only while a Safety mode asks it), a leg of built-in web search (a
     later one runs when the earlier fails, as a fallback model does), enabled API helpers (``Agents``;
-    ``subagents`` is the resolved list, else the document's). Partly counted, ``{name, condition}``: a group whose
-    every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``).
-    ``off_peak_usd`` prices text input alone, so Vision, whose every call carries an image, is not counted there."""
+    ``subagents`` is the resolved catalog, else the document's). Partly counted, ``{name, condition}``: a group whose
+    every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``;
+    ``reported``, a call whose reply states its price, stands beside either and beside an unpriced route, so such a
+    group is in both lists, its published condition kept): a group under two conditions is named once for each.
+    ``off_peak_usd`` and the owner's flat tariff (``manual``) price text alone, so Vision, whose every call carries an
+    image, is not counted there. Cloud.ru Vision needs a fresh free tariff; paid text rates cannot bound it.
+    Neither is a group whose calls on a route are sent in a special mode, the tier their dispatch resolves
+    (``special_mode``): a flat tariff does not cover it. The Main chat's own model joins Main's routes only while
+    the owner's tariff or its own replies price it (``manual``, ``reported``): with an empty table only an AI/ML API
+    chat changes what Main shows.
+    ``live``: ``settings`` is this installation's own read, so the retired environment tier its dispatch still reads
+    beneath every role resolves here too."""
+    from ouroboros.composer_cognition import main_chat_choice
+    from ouroboros.deployment_policy import checker
+    from ouroboros.manual_pricing import has_configured_tariffs
     from ouroboros.settings_scales import normalize_safety_mode
+
+    chat = main_chat_choice(settings)  # its tolerant readers keep an unreadable chat following Main
+    chat_tier, chosen = str(chat.get("processing_choice") or ""), chat.get("model_choice") or {}
+    # A tier confirmed for one destination answers there alone (``route_choice.task_processing``).
+    work_chat_tier = "" if "processing_route" in chat else chat_tier
+    chat_route = (chosen["model"], bool(chosen.get("use_local"))) if chosen.get("kind") == "model" else None
+    checks = any(normalize_safety_mode(settings.get(key)) != "off"
+                 for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
+    managed = checker() if checks else None
 
     def private_base(model: str) -> bool:
         """A route whose resolved endpoint is not its provider's public one is priced only by what that endpoint
@@ -830,28 +1205,112 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
         except Exception:
             return False
 
-    def source(model: str, local: Optional[bool]) -> str:
+    catalog_rows, helpers_enabled = _coverage_catalog(
+        subagents if subagents is not None else settings.get("OUROBOROS_SUBAGENTS"))
+    reserves = _role_routes(settings, "fallback")
+
+    def special_mode(model: str, local: Optional[bool], role: str, *, override: Optional[str] = None) -> bool:
+        """Check the tiers an actual dispatch can send on this route. Main, chat and Consciousness can carry
+        their work's tier to a fallback or helper; Vision and Light cannot. A named reviewer has no parent.
+        A chat chip takes precedence unless scoped to one destination (``model_slots.task_processing_preference``)."""
+        from ouroboros.llm_routing import resolve_target
+        from ouroboros.manual_pricing import ORDINARY_MODES
+        from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY, model_role_option,
+                                           resolve_processing_preference)
+        from ouroboros.transport_custody import apply_processing_preference, submitted_processing_mode
+
+        def tier(name: str, *, bound: bool = False) -> str:
+            return resolve_processing_preference(
+                name, override=override, settings=dict(settings), strict_retired=False, allow_env_fallback=live,
+                **({"model": model, "use_local": local} if bound else {}))
+
+        def entry(index: str, **route: Any) -> str:  # a chain entry's own tier, never a default beneath it
+            return str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, index, settings=dict(settings), **route)
+                       or "")
+
+        if role == "safety" and managed is not None:
+            return False  # the deployment pins ordinary processing on each of its checker routes
+        try:
+            base, here = resolve_target(model, dict(settings)), (model, bool(local))
+            works = (("main", ""), ("lead" if chat_route else "main", work_chat_tier), ("consciousness", ""))
+            if role.startswith("fallback:"):
+                own = entry(role, model=model, use_local=local)
+                tiers = [carried or own or tier(name) for name, carried in works]
+                # An unmanaged checker walks each distinct API route once, without inheriting the work's tier.
+                if checks and managed is None:
+                    earlier = reserves[:int(role.removeprefix("fallback:"))]
+                    if here not in _role_routes(settings, "safety") and here not in earlier:
+                        tiers.append(tier(role, bound=True))
+            elif role:
+                tiers = [tier(role, bound=True)] if here in _role_routes(settings, role) else []
+                if role == "main" and here == (chat_route or _role_routes(settings, "main")[0]):
+                    tiers.append(chat_tier or tier(works[1][0]))  # the Main chat's work where it runs
+            else:
+                # A named reviewer has no parent tier. The same row used as a helper may inherit its work's tier.
+                tiers = [tier("")]
+                if override is None and helpers_enabled:
+                    chain = [entry(f"fallback:{i}") for i in range(len(reserves))]
+                    tiers.extend(carried or own or tier(name) for own in ("", *chain) for name, carried in works)
+        except Exception:
+            return False
+        for value in tiers:
+            if not value:
+                continue
+            target, payload = {**base, "processing_preference": value}, {}
+            apply_processing_preference(target, payload)
+            if submitted_processing_mode(target, payload) not in ORDINARY_MODES:
+                return True
+        return False
+
+    def source(model: str, local: Optional[bool], *, role: str = "", override: Optional[str] = None) -> str:
         if not model:
             return "catalog"
         route = parse_model_route(model, use_local=local)
-        said = price_source(route.kind, settings, route.model)
-        return "unknown" if said == "catalog" and private_base(model) else said
+        said = price_source(route.kind, settings, route.model, full_route=model, live=live,
+                            has_nontext_input=role == "vision")
+        if said == "catalog" and route.kind != "cloudru" and (private_base(model) or (
+                role == "vision" and route.kind == "openrouter" and openrouter_has_conditional_media(route.model))):
+            return "unknown"
+        return "unknown" if said == "manual" and special_mode(model, local, role, override=override) else said
 
-    def condition(sources: List[str]) -> str:
-        return ("unknown" if "unknown" in sources else "off_peak_usd" if "off_peak_usd" in sources
-                else "usd" if "usd" in sources else "")
+    def conditions(sources: List[str]) -> List[str]:
+        # An unpriced route hides a published entry's condition unless a reply's own price keeps the group partly
+        # counted: then every condition its counted calls carry is said beside the gap.
+        published = [c for c in ("off_peak_usd", "usd") if c in sources][:1]
+        reported = ["reported"] if "reported" in sources else []
+        head = (["unknown"] + (published if reported else [])) if "unknown" in sources else published
+        return head + reported
 
-    checks = any(normalize_safety_mode(settings.get(key)) != "off"
-                 for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
-    routed = [(role, label, _role_routes(settings, role)) for role, label in _SPEND_ROLES if role != "safety" or checks]
-    routed = [(label, condition([("unknown" if said == "off_peak_usd" and role == "vision" else said)
-                                 for said in (source(model, local) for model, local in routes)]))
+    def joins_main(model: str, local: bool) -> bool:
+        route = parse_model_route(model, use_local=local)
+        return price_source(route.kind, settings, route.model, full_route=model) in ("manual", "reported")
+
+    def role_routes(role: str) -> List[Tuple[str, bool]]:
+        routes = _role_routes(settings, role)
+        # An empty table retains the original notice. Once configured, a missing price is a gap,
+        # never a reason to drop the deployment's reserve routes from its Safety group.
+        if role == "safety" and managed is not None:
+            reserves = [(model, local) for model, local, _account in managed.routes()]
+            # Without one, a reserve that only its reply prices (reported) still joins: Safety can send it.
+            return reserves if has_configured_tariffs(settings) else [
+                *routes, *(route for route in reserves if route not in routes and source(*route, role=role) == "reported")]
+        if role == "main" and chat_route and chat_route not in routes and joins_main(*chat_route):
+            return [*routes, chat_route]
+        return routes
+
+    routed = [(role, label, role_routes(role)) for role, label in _SPEND_ROLES if role != "safety" or checks]
+    routed = [(label, conditions([("unknown" if said in ("off_peak_usd", "manual") and role == "vision" else said)
+                                  for said in (source(model, local, role=f"fallback:{index}" if role == "fallback" else role)
+                                               for index, (model, local) in enumerate(routes))]))
               for role, label, routes in routed if any(model for model, _ in routes)]
     groups: List[Tuple[str, str]] = []
-    for kind in ("unknown", "off_peak_usd"):
-        roles = [label for label, said in routed if said == kind]
-        groups += [("all model roles", kind)] if len(roles) > 1 and len(roles) == len(routed) else [
-            (label, kind) for label in roles]
+    # Roles fold into `all model roles` only when each is counted alike; a role both unpriced and reported, or one
+    # under a condition the others lack, is named itself (one partly counted line), never folded and named again.
+    whole = len(routed) > 1 and all(said == routed[0][1] for _label, said in routed) and not (
+        len(routed[0][1]) > 1 and "unknown" in routed[0][1])
+    for kind in ("unknown", "off_peak_usd", "reported"):
+        roles = [label for label, said in routed if kind in said]
+        groups += [("all model roles", kind)] if whole and roles else [(label, kind) for label in roles]
     try:
         from ouroboros.search_routes import resolve_web_search_route
         legs = resolve_web_search_route(settings=settings).get("legs") or []
@@ -861,18 +1320,22 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
     search_prices = []
     for leg in legs:
         if (name := leg.get("source")) not in (None, "", "ddgs"):
-            price = price_source(name, settings, search=True)
             route = connection_id(name, leg.get("connection", "")) + "::" + (leg.get("model") or "search")
+            price = price_source(name, settings, search=True, full_route=route)
             search_prices.append("unknown" if price == "catalog" and private_base(route) else price)
-    said = condition(search_prices)
-    if said:
-        groups.append(("Web search", said))
-    routes = [row.get("route") for row in _subagent_rows(subagents if subagents is not None
-                                                        else settings.get("OUROBOROS_SUBAGENTS"))
-              if row.get("enabled", True) is not False and isinstance(row.get("route"), Mapping)]
-    said = condition([source(str(route.get("target_id") or ""), None) for route in routes  # a row's label is its lane
-                      if route.get("kind") == "api_model"])
-    if said:
-        groups.append(("Agents", said))
+    groups += [("Web search", said) for said in conditions(search_prices)]
+    rows = [row for row in catalog_rows
+            if row.get("enabled", True) is not False and isinstance(row.get("route"), Mapping)]
+    groups += [("Agents", said) for said in conditions([
+        source(str(route.get("target_id") or ""), None,  # a row's label is its lane
+               override=str(row.get("processing_preference") or "") or None)  # the row's own tier
+        for row in rows for route in (row["route"],) if route.get("kind") == "api_model"])]
+    if checks and managed is None:
+        from ouroboros.provider_models import claudexor_engine
+        recheck_raw = str(settings.get("OUROBOROS_MODEL_SAFETY_RECHECK") or "").strip()
+        if recheck_raw and not recheck_raw.endswith(" (local)") and not claudexor_engine(recheck_raw):
+            recheck_tier = str(settings.get("OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING") or "").strip() or None
+            groups += [("Safety second check", said) for said in conditions([
+                source(recheck_raw, False, override=recheck_tier)])]
     return ([name for name, kind in groups if kind == "unknown"],
             [{"name": name, "condition": kind} for name, kind in groups if kind != "unknown"])

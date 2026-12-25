@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import uuid
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
@@ -87,6 +87,7 @@ class CompanionDescriptor:
     stdout_cap: int = 2 * 1024 * 1024
     stderr_cap: int = 2 * 1024 * 1024
     skill_dir: Optional[str] = None  # installed payload, independent of the staged cwd
+    launch_scope: Optional[Callable[[], AbstractContextManager[Dict[str, str]]]] = field(default=None, repr=False)
     exited_cleanly: bool = field(default=False, init=False, repr=False, compare=False)  # this start only
     started_utc: str = field(default="", init=False, repr=False, compare=False)
 
@@ -167,6 +168,10 @@ def _as_read(outcome: str, env: Dict[str, str], expected: Optional[Mapping[str, 
     return outcome if expected is None or _carries(env, expected) else "settings_changed"
 
 
+class CompanionLaunchDeferred(RuntimeError):
+    """No process was started; ordinary reconciliation owns any next publication."""
+
+
 class CompanionSupervisor:
     """Owns process lifecycle for extension companions in the server process."""
 
@@ -194,6 +199,14 @@ class CompanionSupervisor:
         if not is_server_process():
             log.debug("Skipping companion start outside server process: %s/%s", descriptor.skill_name, descriptor.name)
             return False
+        if self._panic_requested:
+            return False
+        if descriptor.launch_scope is not None:
+            with descriptor.launch_scope() as env:
+                return self._start(replace(descriptor, env=env), only_if)
+        return self._start(descriptor, only_if)
+
+    def _start(self, descriptor: CompanionDescriptor, only_if: Optional[Callable[[], bool]]) -> bool:
         key = self._key(descriptor.skill_name, descriptor.name)
         with self._lock:
             if self._panic_requested or (only_if is not None and not only_if()):
@@ -320,6 +333,30 @@ class CompanionSupervisor:
                 return ""
             return "not_running" if _carries(self._last_descriptors[key].env, expected) else ""
 
+    def repair_host_service_bindings(self, drive, skill, names):
+        """A failed worker catalog may rotate the still-running companion's token before rollback."""
+        from ouroboros.extension_plugin_api import mint_skill_token
+        from ouroboros.gateway.host_service import AUTH_TOKEN_FILENAME
+        from ouroboros.skill_loader import skill_state_dir_path
+        from ouroboros.utils import read_json_dict
+
+        if not names:
+            return
+        state_dir = skill_state_dir_path(drive, skill.name)
+        record = read_json_dict(state_dir / AUTH_TOKEN_FILENAME) or {}
+        token = record.get("token")
+        if not isinstance(token, str) or not token:
+            return  # no positive observation of a rotated binding
+        key = "HOST_SERVICE_TOKEN"
+        for name in names:
+            with self._lock:
+                rt = self._runtimes.get(self._key(skill.name, name))
+                if (rt is None or rt.retiring or rt.death_known or rt.descriptor.launch_scope is None
+                        or _carries(rt.descriptor.env, {key: token})):
+                    continue
+            token = mint_skill_token(state_dir, skill.name, skill.skill_dir, verified_hash=skill.content_hash)
+            self.refresh(skill.name, name, lambda: {key: token}, compare_keys=(key,), still_valid=lambda: True)
+
     def refresh(
         self,
         skill_name: str,
@@ -335,8 +372,8 @@ class CompanionSupervisor:
     ) -> str:
         """Respawn one companion whose settings-derived environment changed; otherwise do nothing.
 
-        Only ``compare_keys`` (the manifest's ``env_from_settings``) decide a change: the Host Service token,
-        PATH, PYTHONPATH and other service values never restart a companion. A retained or unconfirmed
+        Only ``compare_keys`` decide a change: ordinary settings refresh passes manifest keys, never the
+        Host Service token, PATH, or PYTHONPATH. A retained or unconfirmed
         runtime is never replaced. The old process's death is observed before the environment is built
         again from the settings as they read then and the new one starts, so a save made while it stopped
         is the one applied. ``still_valid``, that environment, Panic and the start are one step inside
@@ -347,7 +384,7 @@ class CompanionSupervisor:
         read is the one applied; read again). Once refresh takes over replacement, a later refresh can finish it
         even when Settings read as the stopped companion carried them; a monitor cannot use that old environment.
         Outcomes: ``unchanged``, ``not_running``, ``not_started``, ``restarted``, ``started``, ``settings_changed``,
-        ``retained``, ``stop_unconfirmed``, ``refused``, ``panic``.
+        ``retained``, ``stop_unconfirmed``, ``refused``, ``not_desired`` (launch deferred), ``panic``.
         """
         key = self._key(skill_name, name)
         keys = tuple(dict.fromkeys(str(item) for item in compare_keys))
@@ -410,6 +447,8 @@ class CompanionSupervisor:
                 replacing = False
                 if not started and self._panic_requested:
                     return "panic"
+        except CompanionLaunchDeferred:
+            return "not_desired"
         except Exception:
             # The start this replacement stands in for: one it stopped, or one whose clean exit it found (no
             # monitor tells of that). A death it merely found stays its monitor's to tell.
@@ -594,6 +633,8 @@ class CompanionSupervisor:
             attempted_at = utc_now_iso()
             try:
                 started = self.start(descriptor, only_if=admit_restart)
+            except CompanionLaunchDeferred:
+                started = False  # the exit happened; no restart was attempted or charged
             except Exception:
                 log.warning("failed to restart companion %s/%s", descriptor.skill_name, descriptor.name, exc_info=True)
                 self._record_failure(key, runtime, returncode, observed_at, restart_attempted_at=attempted_at)
@@ -850,20 +891,70 @@ __all__ = [
 ]
 
 
+def companion_launch_scope(api, bundle, build_env, repo_path):
+    """Bind a registered command to the serving payload and grants for every physical spawn."""
+    from ouroboros.extension_import_staging import extension_import_identity
+    from ouroboros.extension_liveness import runtime_state_for_skill_name
+    from ouroboros.extension_reconcile_queue import request_extension_reconcile
+    from ouroboros.extension_registry_state import _lifecycle_lock_for, skill_use_lease
+    from ouroboros.skill_grant_follow import installation_token
+    from ouroboros.skill_install_record import activation_blocks_setup
+    from ouroboros.skill_loader import find_skill
+
+    drive, name = api._drive_root, api._skill
+    path, digest, installation = bundle.skill_dir, bundle.content_hash, bundle.installation
+    try:
+        runtime = bundle.runtime_identity or (pathlib.Path(bundle.import_root).name if bundle.import_root
+                                              else extension_import_identity(api._loaded_skill))
+    except OSError:
+        runtime = None  # the installation moved before we could bind the launch
+
+    def defer(reason):
+        try:
+            request_extension_reconcile(drive, name, reason=reason, source="companion")
+        except OSError:
+            log.warning("Could not defer companion launch for %s", name, exc_info=True)
+        raise CompanionLaunchDeferred(reason)
+
+    @contextmanager
+    def hold():
+        # Lifecycle before the supervisor lock, never while stopping a process. The lease also orders worker swaps.
+        with _lifecycle_lock_for(name), skill_use_lease(drive, name, reuse_owned_replacement=True) as refusal:
+            if not api._published_and_open():
+                raise CompanionLaunchDeferred("access_closed")
+            if refusal or activation_blocks_setup(drive, name):
+                defer(refusal or "activation_unsettled")
+            try:
+                skill = find_skill(drive, name, repo_path=repo_path)
+                # Compare the old publication (including one's original OOP registration), never just the name.
+                current = (str(skill.skill_dir.resolve()), skill.content_hash) if skill is not None else None
+                matches = (current == (path, digest) and api._loaded_skill.content_hash == digest
+                           and str(api._loaded_skill.skill_dir.resolve()) == path
+                           and (not installation or installation_token(drive, name, path) == installation)
+                           and runtime and extension_import_identity(skill) == runtime)
+            except OSError:
+                matches = False
+            if not matches:
+                defer("companion_publication_changed")
+            state = runtime_state_for_skill_name(name, drive, repo_path=repo_path, selected_skill=skill)
+            granted = frozenset(str(key).strip().upper()
+                                for key in (state.get("grant_status") or {}).get("granted_keys") or [])
+            if not state.get("desired_live") or granted != api._granted_upper:
+                defer("companion_authority_changed")
+            yield build_env(granted)
+
+    return hold
+
+
 def companion_spawn_env(
     spec: Dict[str, Any], token: str, *, env_allow: Any, granted_upper: Any,
     skill: str, skill_dir: Optional[pathlib.Path], state_dir: pathlib.Path,
     settings: Optional[Dict[str, Any]] = None, drive_root: Optional[pathlib.Path] = None,
 ) -> Dict[str, str]:
-    """The env one staged companion is spawned with (fix-round-6).
+    """Resolve settings, manifest overlay, bridge credentials and isolated dependency paths for one launch.
 
-    Built only inside ``PluginAPIImpl._publish_registrations``'s post-swap attach, after
-    the generation fence admitted the publication: the settings-derived
-    values (``_scrub_env`` -> ``load_settings``, a lock-free read that
-    persists nothing), the manifest env overlay, the Host
-    Service bridge URL/token and the isolated-dep PYTHONPATH are all
-    resolved HERE, so the pre-fence descriptor build stays purely
-    computational.
+    Descriptor registration stays computational. The post-publication start calls this under its skill lease;
+    settings refresh can compare an environment with no token or spawn before taking over the old process.
     """
     from ouroboros.contracts.plugin_api import FORBIDDEN_SKILL_SETTINGS
     from ouroboros.deployment_policy import child_policy_env, fixed_settings

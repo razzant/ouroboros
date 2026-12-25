@@ -107,8 +107,10 @@ def test_a_failed_attempt_points_to_its_retained_observation(clock, monkeypatch)
     attempt, note = previous.split(". My last note before it: ")
     source = clock.launches[1]["task"]["metadata"]["wake_observation"]["source"]
     path = source["read"]["arguments"]["path"]
+    from tests._source_store_helpers import read_retained_source_bytes
+
     assert attempt.endswith(f"; retained observation: read_file(root='runtime_data', path='{path}', start_line=1)")
-    data = clock.root.joinpath(path).read_bytes()
+    data = read_retained_source_bytes(clock.root, source.get("task_id") or clock.launches[1]["task"]["id"], path)
     assert hashlib.sha256(data).hexdigest() == source["sha256"] and json.loads(data.splitlines()[0])["kind"] == "wake_observation"
     assert "retained observation" not in note, "the latest deliberate note remains the continuation"
 

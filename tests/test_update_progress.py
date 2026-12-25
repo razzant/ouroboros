@@ -36,6 +36,8 @@ def isolated_progress(monkeypatch):
     monkeypatch.setattr(sup_state, "update_state", update_state)
     monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
     monkeypatch.setattr(progress, "_current", {})
+    monkeypatch.setattr(progress, "_boot_owner", None)
+    monkeypatch.setattr(progress, "_boot_deferred", [])
     monkeypatch.setattr(progress, "_boot_settled", threading.Event())
     server = SimpleNamespace(generation="server-a")
     monkeypatch.setattr(progress, "_generation", lambda: server.generation)
@@ -447,7 +449,7 @@ def test_each_lane_announces_its_repository_step_and_only_the_drain_names_active
         source = inspect.getsource(function)
         assert source.index('update_progress.advance("applying")') < source.index(step), function.__name__
     stop = inspect.getsource(control._stop_repo_writers)
-    drained = stop.index('return [f"active:{label}" for label in blocked]')
+    drained = stop.index("for label in drain_repo_writers()")
     assert drained < stop.index("prepare_owner_wait_handoffs(") < stop.index('update_progress.advance("stopping_workers")')
     assert stop.index('update_progress.advance("stopping_workers")') < stop.index("kill_workers_for_update(")
     assert stop.index('update_progress.advance("stopping_services")') < stop.index("kill_all_services(")
@@ -770,11 +772,13 @@ def test_the_client_phase_readings_mirror_the_supervisor_phases():
     # The restart readiness: the phase the restart admits, read with the two check values every lane writes and the
     # status projects, by one reader both surfaces call.
     assert re.search(r"const RESTART_READY_PHASE = '([a-z_]+)';", source).group(1) in _RESTARTABLE_UPDATE_PHASES
-    reader = re.search(r"export function updateRestartReadiness\(tx\) \{(.*?)\n\}", source, re.S).group(1)
+    reader = re.search(r"export function updateRestartReadiness\(tx, bootWaiting = ''\) \{(.*?)\n\}", source, re.S).group(1)
     checks = (update_merge._PRE_RESTART_SMOKE_PENDING, update_merge._PRE_RESTART_SMOKE_PASSED)
     assert set(re.findall(r"smoke === '([a-z]+)'", reader)) == set(checks)
     assert f'in ("{checks[0]}", "{checks[1]}")' in inspect.getsource(control._managed_update_payload)
-    assert "updateRestartReadiness(data.update_tx)" in updates and "updateRestartReadiness(bound)" in source
+    assert "updateRestartReadiness(data.update_tx)" in updates
+    assert "updateRestartReadiness(data.update_tx, data.boot_waiting)" in updates
+    assert "updateRestartReadiness(bound," in source
 
 
 # R4 (Astra, rl-20261125T100917-7711b6c1fd40): every lane records pending_boot_smoke BEFORE its dependency and import
@@ -804,14 +808,16 @@ def test_a_deferred_boot_is_this_serving_generations_status_fact_until_it_stops_
         isolated_progress, monkeypatch):
     """#4742 follow-up: a Colab boot that left Update alone tells a reader that missed its cue, through the passive
     status read itself. Not a conclusion of the attempt or the transaction; nothing is invented where it did not
-    happen: a fresh generation, a stopping one and one that admitted the next attempt report nothing."""
+    happen: a fresh generation, a stopping one and one that admitted the next attempt report nothing. Only an
+    outstanding finalizer takes a deferral: once it settled, a supervisor revived later defers nothing it would
+    retire, and a lifespan entered again starts its own (R4-17, #5136)."""
     import ouroboros.update_letter as update_letter
     from ouroboros.gateway.schema import contract_typed_dict, validate_ingress
     from supervisor import git_ops
 
     monkeypatch.setattr(progress, "_boot_deferred", [])
     monkeypatch.setattr(progress, "notify_changed", lambda: None)
-    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: {"managed": True, "available": False})
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: {"managed": True, "available": False})
     monkeypatch.setattr(update_letter, "runtime_status", lambda status: status)
     monkeypatch.setattr(update_letter, "project_letter_for_panel", lambda status: None)
 
@@ -825,13 +831,128 @@ def test_a_deferred_boot_is_this_serving_generations_status_fact_until_it_stops_
     progress.defer_boot(stopping.is_set)
     payload = status()
     assert payload["boot_deferred"] is True and not payload["update_progress"].get("outcome")  # no attempt concluded
+    assert "boot_waiting" not in payload
+    tx = {"attempt_id": "bound", "phase": "pending_boot_smoke", "merge_commit": "b" * 40}
+    pending = dict(tx)
+    monkeypatch.setattr(_update_merge, "active_update_tx", lambda: pending)
+    progress.defer_boot(stopping.is_set, queue_tx=(tx["attempt_id"], tx["merge_commit"]))
+    assert status()["boot_waiting"] == "saved_queue"
+    for mismatch in ({"attempt_id": "different"}, {"phase": "rolling_back"}, {"merge_commit": "a" * 40}):
+        pending.update(mismatch)
+        assert not {"boot_deferred", "boot_waiting"} & set(status()), "the earlier wait does not describe this marker"
+        pending.update(tx)
+    progress.observe_boot(lambda **_: {}, ready=True, bootstrap_ok=True)
+    assert not {"boot_deferred", "boot_waiting"} & set(status()), "the boot that waited is over"
+    progress.defer_boot(stopping.is_set, queue_tx=(tx["attempt_id"], tx["merge_commit"]))
+    assert not {"boot_deferred", "boot_waiting"} & set(status()), "no finalizer is out to retire it"
+    progress.finalizer_started()  # a lifespan entered again in this process: its own finalizer is out
+    progress.defer_boot(stopping.is_set, queue_tx=(tx["attempt_id"], tx["merge_commit"]))
     stopping.set()
-    assert "boot_deferred" not in status()
+    assert not {"boot_deferred", "boot_waiting"} & set(status())
     stopping.clear()
+    assert status()["boot_waiting"] == "saved_queue", "kept until the outcome, whatever the wait does meanwhile"
     progress.begin(base_sha="a" * 40, target_sha="b" * 40)
     assert "boot_deferred" not in status()
     progress.defer_boot(lambda: (_ for _ in ()).throw(RuntimeError("unreadable")))
     assert "boot_deferred" not in status()
+
+
+def test_a_returning_observer_cannot_clear_or_overwrite_the_new_boots_wait(isolated_progress, monkeypatch):
+    a, b = threading.Event(), threading.Event()
+    tx = {"attempt_id": "tx-1", "merge_commit": "c" * 40, "phase": "pending_boot_smoke"}
+    _restart_requested_attempt()
+    _next_server(isolated_progress, monkeypatch)
+    monkeypatch.setattr("ouroboros.server_process.server_source_baseline", lambda: tx["merge_commit"])
+    progress.finalizer_started(a)
+    assert progress.defer_boot(a.is_set, body_stop=a, queue_tx=("tx-1", tx["merge_commit"]))
+
+    def older_finalizer(**_kw):
+        a.set()
+        progress.finalizer_started(b)
+        assert progress.defer_boot(b.is_set, body_stop=b, queue_tx=("tx-1", tx["merge_commit"]))
+        return _seen("applied")
+
+    progress.observe_boot(older_finalizer, ready=True, bootstrap_ok=True, body_stop=a, halted=a.is_set)
+    assert progress.boot_status(tx, progress.snapshot(tx)) == {"boot_deferred": True, "boot_waiting": "saved_queue"}
+    assert not progress.snapshot(tx).get("outcome"), "A's conclusion cannot become B's"
+    assert not progress.defer_boot(a.is_set, body_stop=a), "a delayed A queue reader cannot replace B's wait"
+    progress.observe_boot(lambda **_: _seen("applied"), ready=True, bootstrap_ok=True, body_stop=b, halted=b.is_set)
+    assert progress.snapshot(tx)["outcome"] == "applied"
+    assert not progress.boot_status(tx, progress.snapshot(tx))
+    assert not progress.defer_boot(b.is_set, body_stop=b, queue_tx=("tx-1", tx["merge_commit"])), "Settings revival"
+
+
+@pytest.mark.parametrize("entry", ["observe", "before_observe"])
+def test_an_update_finalizer_exception_retires_its_wait_without_inventing_a_verdict(isolated_progress, monkeypatch, entry):
+    from ouroboros import server_boot
+
+    stop = threading.Event()
+    _restart_requested_attempt()
+    progress.finalizer_started(stop)
+    assert progress.defer_boot(stop.is_set, body_stop=stop, queue_tx=("tx-1", "c" * 40))
+
+    def fault(**_kw):
+        raise RuntimeError("fixture: finalizer could not observe the update")
+
+    def run():
+        if entry == "before_observe":
+            return fault()
+        return progress.observe_boot(fault, ready=True, bootstrap_ok=True, body_stop=stop, halted=stop.is_set)
+
+    _next_server(isolated_progress, monkeypatch)
+    assert not progress.snapshot({}).get("outcome"), "an outstanding boot can still conclude it"
+    server_boot._finish_boot_update(run, False, stop)
+    assert progress.snapshot({})["outcome"] == "unknown"
+    assert progress.boot_status(None, {}) == {"boot_deferred": True}
+    assert not progress.defer_boot(stop.is_set, body_stop=stop), "retired finalizer can no longer acquire a wait"
+
+
+def test_update_status_recovers_after_the_first_named_saved_queue_wait_cannot_read_the_marker(tmp_path, monkeypatch):
+    import time
+
+    from ouroboros import server_boot, server_process, update_letter
+    from ouroboros.server_liveness import BootDocument
+    from supervisor import git_ops
+
+    tx = {"attempt_id": "bound", "phase": "pending_boot_smoke", "merge_commit": "b" * 40}
+    reads, cues, clock, stop = [], [], [100.0], threading.Event()
+    monkeypatch.setattr(progress, "_boot_deferred", [])
+    monkeypatch.setattr(progress, "notify_changed", lambda: cues.append(True))
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: {"managed": True, "available": False})
+    monkeypatch.setattr(update_letter, "runtime_status", lambda status: status)
+    monkeypatch.setattr(update_letter, "project_letter_for_panel", lambda status: None)
+    monkeypatch.setattr(server_boot, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda elapsed: clock.__setitem__(0, clock[0] + elapsed)))
+    monkeypatch.setattr(server_boot, "start_held_boot_stops", lambda *_a: object())
+    monkeypatch.setattr(server_process, "server_source_baseline", lambda: tx["merge_commit"])
+
+    def marker():
+        reads.append(True)
+        return ("corrupt", {}) if len(reads) == 1 else ("valid", tx)
+
+    monkeypatch.setattr(_update_merge, "read_update_tx_strict", marker)
+    monkeypatch.setattr(_update_merge, "active_update_tx", lambda: tx)
+    status = lambda: control._managed_update_payload(fetch=False, include_tags=False)  # noqa: E731
+    doc = BootDocument()
+    doc.step_started("startup:queue_restore")
+    wait = server_boot.SavedQueueWait([clock[0], {}, time.thread_time(), None], stop.is_set, doc, drive_root=tmp_path)
+    clock[0] += wait.QUIET_SEC
+    assert wait("unreadable", "saved queue unavailable") and "boot_deferred" not in status()
+    assert wait("unreadable", "same reason, marker now readable")
+    assert status()["boot_waiting"] == "saved_queue" and status()["boot_deferred"] is True
+    assert wait("unreadable", "still waiting") and len(reads) == 2 and cues == [True]
+    stop.set()
+    assert not wait("unreadable", "stopped") and "boot_deferred" not in status()
+    # R4-17: the lifespan's one finalizer settled a failed init; a settings save then revives the supervisor, whose
+    # restore names a wait again. No deferral outlives that finalizer: the restart the failed boot needs stays said.
+    stop.clear()
+    progress.observe_boot(lambda **_: {}, ready=False, bootstrap_ok=True)
+    revived = server_boot.SavedQueueWait([clock[0], {}, time.thread_time(), None], stop.is_set, doc,
+                                         drive_root=tmp_path)
+    clock[0] += revived.QUIET_SEC
+    assert revived("unreadable", "the revived supervisor's restore") and len(reads) == 3
+    assert doc.snapshot()["steps"][0]["wait"] == {"code": "unreadable"}, "the start still says why it waits"
+    assert not {"boot_deferred", "boot_waiting"} & set(status())
 
 
 @pytest.fixture
@@ -850,7 +971,7 @@ def real_marker(isolated_progress, tmp_path, monkeypatch):
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", data)
     monkeypatch.setattr(update_merge, "active_update_tx", _ACTIVE_UPDATE_TX)
-    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: {
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: {
         "managed": True, "available": False, "current_sha": _BASE, "latest_sha": "", "update_channel": "stable"})
     monkeypatch.setattr(update_letter, "runtime_status", lambda status: status)
     monkeypatch.setattr(update_letter, "project_letter_for_panel", lambda status: None)
@@ -904,11 +1025,14 @@ def _executor(attempt, body):
 
 def test_ordinary_and_replace_lanes_offer_the_restart_only_after_their_own_check(real_marker, monkeypatch):
     from ouroboros import store_switch
-    from supervisor import git_ops, update_merge
+    from supervisor import git_ops, git_ops_rescue, update_merge
 
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(git_ops, "_collect_repo_sync_state", lambda: {})
+    # The progress fixture uses synthetic SHAs and checks real marker/UI consumers.
+    monkeypatch.setattr(git_ops_rescue, "checked_update_rescue", lambda _branch, _reason: ("fixture-rescue", ""))
     monkeypatch.setattr(update_merge, "destructive_apply_guard", lambda *_args: "")
+    checked = []
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal",
+                        lambda plan_commit, **_kw: checked.append(plan_commit) or "")
     monkeypatch.setattr(update_merge, "apply_managed_merge_update", lambda *_args: (True, ""))
     monkeypatch.setattr(update_merge, "update_restart_smoke", real_marker.checked(True))
     # The ordinary clean merge, from the clean-tree prologue's transaction (control._stash_local_work_fenced).
@@ -917,6 +1041,7 @@ def test_ordinary_and_replace_lanes_offer_the_restart_only_after_their_own_check
                 "attempt_id": "tx-merge", "stash_sha": "", "local_work_carrier": "none", "requested_at": "2026-11-25"}
     answer = _executor("tx-merge", lambda: control._apply_clean_merge_fenced(None, dict(_PLAN), dict(prologue)))
     assert json.loads(answer.body)["status"] == "restart_required"
+    assert checked == [_COMMIT]  # the late check cleared the exact merge commit first
     real_marker.status("merge:after")
     # The Replace lane, its check before the restart and its store-less form whose check waits for the next start.
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
@@ -934,6 +1059,7 @@ def test_ordinary_and_replace_lanes_offer_the_restart_only_after_their_own_check
         answer = control._apply_replace_recovery_fenced(None, expected_base_sha=_BASE, expected_target_sha=_TARGET)
         assert json.loads(answer.body)["status"] == "restart_required"
         real_marker.status(f"replace:{'deferred' if deferred else 'checked'}")
+    assert checked == [_COMMIT, _TARGET, _TARGET]
     statuses, seen = real_marker.statuses, real_marker.consumers()
     checking = [label for label in statuses if label.startswith("checking:")]
     assert len(checking) == 2, "the merge and the checked Replace each ran their check once; the deferred one none"

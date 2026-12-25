@@ -64,6 +64,22 @@ def _watch_reads(monkeypatch, chat_annotations):
     return tally
 
 
+@pytest.mark.parametrize("change", [
+    {"source_chat_id": 2, "source_row_address": "row:2@2026-11-29T00:00:00Z#010203040506"},
+    {"source_row_address": "row:1@2026-11-29T00:01:00Z#010203040506"},
+    {"target": "another-task"}, {"routing_token": "another-act"},
+], ids=["room", "source", "target", "token"])
+def test_read_receipt_does_not_settle_a_different_steer(tmp_path, change):
+    from ouroboros.chat_annotations import append_chat_annotation
+
+    act = {"action": "steer_task", "source_chat_id": 1, "source_row_address": "row:1@2026-11-29T00:00:00Z#010203040506",
+           "routing_token": "act", "target": "task"}
+    assert append_chat_annotation(tmp_path, "owner", status="read", **act)
+    retained = {}
+    assert append_chat_annotation(tmp_path, "owner", status="unconfirmed", retained_read=retained, **{**act, **change})
+    assert retained == {}
+
+
 def test_a_repeated_read_takes_no_bytes_of_an_unchanged_journal(tmp_path, monkeypatch):
     from ouroboros import chat_annotations
 

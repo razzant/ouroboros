@@ -120,16 +120,22 @@ def test_pinned_reader_admits_once_at_the_lane_without_storage_under_q(env, monk
     assert [task["id"] for task in delivered] == ["receipt-child"] and worker.busy_task_id == "receipt-child"
 
 
-@pytest.mark.parametrize(("control", "acting"), [("stop", False), ("pause", True)])
-def test_control_between_receipt_and_put_wins_and_settles_the_receipt_typed(env, monkeypatch, acting, control):
+@pytest.mark.parametrize(("control", "acting", "refusal"), [
+    ("stop", False, "recorded"), ("pause", True, "recorded"),
+    ("stop", False, "unrecorded"), ("pause", True, "unrecorded"), ("sealed", False, "unrecorded"),
+])
+def test_control_between_receipt_and_put_wins_and_settles_the_receipt_typed(env, monkeypatch, acting, control, refusal):
     from supervisor.events_budget import _set_root_budget_pause_locked
 
     event = request(env, acting)
     _worker, delivered = install_worker(env, monkeypatch)
     landed, proceed = threading.Event(), threading.Event()
     real = task_admission.write_task_result
+    unwritable = [refusal == "unrecorded"]  # live, after the receipt: the fixed refusal write fails, not contended
 
     def write(root, tid, status, **fields):
+        if tid == "receipt-child" and status == "failed" and unwritable[0]:
+            raise OSError("refusal write failed")
         result = real(root, tid, status, **fields)
         if tid == "receipt-child" and status == STATUS_SCHEDULED:
             landed.set()  # the receipt is durable; the put has not been entered
@@ -142,6 +148,8 @@ def test_control_between_receipt_and_put_wins_and_settles_the_receipt_typed(env,
     with queue._queue_lock:
         if control == "stop":
             task_lifecycle.CANCELLED_ROOT_FENCES["root"] = "2026-10-20T00:00:00Z"
+        elif control == "sealed":
+            monkeypatch.setitem(queue.ACCEPTANCE_FENCES, "root", {"status": "sealed"})
         else:
             _set_root_budget_pause_locked("root", {"cause": "owner_pause", "fence_id": "between-receipt-and-put"})
     proceed.set()
@@ -149,10 +157,38 @@ def test_control_between_receipt_and_put_wins_and_settles_the_receipt_typed(env,
     workers.assign_tasks()
     assert delivered == [] and env.pending_ids() == [] and queue.ADMISSION_RESERVATIONS == {}
     row = env.row("receipt-child")
+    if refusal == "recorded":
+        assert row["status"] == "failed" and row["admission_outcome"] == "never_admitted"
+        assert row["reason_code"] == ("root_cancelled" if control == "stop" else "root_owner_paused")
+        assert row[prep.MARKER]["phase"] == prep.REFUSED
+        assert any("not scheduled" in text for _, text, _ in env.ctx.sent)  # the parent is informed as today
+        return
+    # Unrecorded: the own unput receipt stays, its copy is kept, nothing was put or disposed.
+    assert row["status"] == STATUS_SCHEDULED and row[prep.MARKER]["phase"] == prep.ADMITTING and not prep._LIVE
+    resource = (row[prep.MARKER].get("resource") or {}).get("path")
+    assert bool(resource) == acting and (not resource or os.path.exists(resource))
+    (text, kw), = [(text, kw) for _chat, text, kw in env.ctx.sent if "not scheduled" in text]
+    meta, code = kw["progress_meta"], "scheduled_result_authority_unknown"
+    assert "recovery keeps the request" in text and "Another owner" not in text
+    assert text == "⚠️ " + meta["error"] and code not in text
+    notice = meta["notice"]
+    assert notice["template"] == meta["error"] and not notice["values"]
+    if control == "sealed":  # a dynamic cause stays out of the template, too
+        assert "sealed" not in text and "(sealed)" in notice["details"] and notice["details"].endswith(code)
+    else:
+        assert ("cancellation" if control == "stop" else "paused") in text and notice["details"] == code
+    # Once the saved queue is owned and the store writes again, recovery settles it once.
+    from supervisor import message_bus
+
+    monkeypatch.setattr(message_bus, "send_with_budget", lambda *args, **kwargs: None)
+    monkeypatch.setattr(queue_snapshot, "saved_queue_unowned", lambda: False)
+    unwritable[0] = False
+    report = prep.recover_interrupted_preparations(env.data)
+    assert report["settled"] == ["receipt-child"], report
+    row = env.row("receipt-child")
     assert row["status"] == "failed" and row["admission_outcome"] == "never_admitted"
-    assert row["reason_code"] == ("root_cancelled" if control == "stop" else "root_owner_paused")
-    assert row[prep.MARKER]["phase"] == prep.REFUSED
-    assert any("not scheduled" in text for _, text, _ in env.ctx.sent)  # the parent is informed as today
+    assert row[prep.MARKER]["phase"] == prep.REFUSED and not (resource and os.path.exists(resource))
+    assert env.pending_ids() == [] and prep.recover_interrupted_preparations(env.data)["settled"] == []
 
 
 def test_receipt_without_put_is_refused_by_recovery_once_the_saved_queue_is_owned(env, monkeypatch):
@@ -174,6 +210,24 @@ def test_receipt_without_put_is_refused_by_recovery_once_the_saved_queue_is_owne
     report = prep.recover_interrupted_preparations(env.data)
     assert report["uncertain"] == ["crash-put"] and env.row("crash-put")["status"] == STATUS_SCHEDULED
     monkeypatch.setattr(queue_snapshot, "saved_queue_unowned", lambda: False)
+    # Proven non-put, but the refusal write fails: the own receipt keeps its copy and claims no other owner.
+    from supervisor import message_bus
+
+    sent, real = [], task_admission.write_task_result
+    monkeypatch.setattr(message_bus, "send_with_budget", lambda chat_id, text, **kw: sent.append((text, kw)))
+
+    def unwritable(root, tid, status, **fields):
+        if tid == "crash-put" and status == "failed":
+            raise OSError("refusal write failed")
+        return real(root, tid, status, **fields)
+
+    monkeypatch.setattr(task_admission, "write_task_result", unwritable)
+    assert prep.recover_interrupted_preparations(env.data)["retained"] == ["crash-put"]
+    assert env.row("crash-put")[prep.MARKER]["phase"] == prep.ADMITTING and os.path.exists(resource)
+    (text, kw), = sent
+    assert "recovery keeps the request" in text and "Another owner" not in text
+    assert kw["progress_meta"]["notice"]["details"] == "scheduled_result_authority_unknown"
+    monkeypatch.setattr(task_admission, "write_task_result", real)
     report = prep.recover_interrupted_preparations(env.data)
     assert report["settled"] == ["crash-put"], report
     row = env.row("crash-put")

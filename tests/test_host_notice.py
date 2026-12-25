@@ -184,7 +184,7 @@ def test_a_read_never_offers_a_phrase_and_the_send_offers_its_template_in_its_ow
     assert not i18n_memory.pending_path(tmp_path, "ru").exists(), "a read writes nothing and wakes nothing"
     offered = []
     real = i18n_memory.record_missing
-    monkeypatch.setattr(i18n_memory, "record_missing", lambda root, tag, items: (
+    monkeypatch.setattr(i18n_memory, "record_missing", lambda root, tag, items, **_kwargs: (
         offered.append((root, [item["key"] for item in items])), {"accepted": 0, "dropped": 1, "pending": 0})[1])
     host_notice.view(row, drive_root=tmp_path, record_misses=True)
     host_notice.view(row, drive_root=tmp_path, record_misses=True)
@@ -214,6 +214,288 @@ def test_search_and_the_room_snapshot_carry_the_notice(tmp_path):
     assert found["notice"]["line"] == f"{phrase} {host_notice.STEPS['raise_total_budget']}"
     assert not validate_ingress(found, ChatSearchCandidate) and "notice" in typing.get_type_hints(ChatSearchCandidate)
     assert _row_projection(entry, "chat", 1)["notice"]["details"] == "setting: TOTAL_BUDGET"
+
+
+def test_parity_fixture_projects_the_notice_and_keeps_storage_literal(tmp_path):
+    from ouroboros import i18n_memory as memory
+    from ouroboros.gateway.reference_contracts import HostNotice
+
+    demo = json.loads((pathlib.Path(__file__).parent / "fixtures" / "host_notice_parity.json").read_text(encoding="utf-8"))
+    lang = demo["language"]
+    memory.update_memory(tmp_path, lang, lambda doc: (memory.apply_generated(doc, demo["entries"], model="mock"), doc)[1],
+                         create=True, plural_select=demo["plural_select"])
+    for case in demo["cases"]:
+        memory.update_memory(tmp_path, lang, lambda doc: {**doc, "plural_select": case.get("plural_select", demo["plural_select"])})
+        row = {"text": "🔔 " + case["text"], "notice": case["notice"], "role": "system"}
+        rendered = host_notice.view(row, lang=lang, drive_root=tmp_path)["notice"]
+        assert rendered["line"] == case["expected"]
+        assert not validate_ingress(rendered, HostNotice)
+        assert not {"line", "phrase", "step_text"} & host_notice.stored(row).keys()
+        assert not host_notice.is_coalescible_machine_notice(row, {"kind": "host"})
+        assert row["text"] == "🔔 " + case["text"]
+        assert host_notice.view(row, lang="fr", drive_root=tmp_path)["notice"]["line"] == " ".join(
+            filter(None, (case["text"], case["notice"].get("step_text"))))
+    no_step = {key: entry for key, entry in demo["entries"].items() if key != "code:notice.step.try_again"}
+    _seed(tmp_path, "de", no_step)
+    stepped = demo["cases"][1]
+    assert host_notice.notice_line(stepped, "de", drive_root=tmp_path) == "5 tasks await Low. You can try it again."
+    broken = {**rendered, "parts": [{"template": "{name}"}]}
+    assert validate_ingress(broken, HostNotice), "nested parts require their values map"
+
+
+@pytest.mark.parametrize('fixed', [False, True], ids=['template', 'constant'])
+def test_regenerate_reopens_send_offers_per_data_root_without_write_on_read(tmp_path, monkeypatch, fixed):
+    from ouroboros import i18n_memory as memory, ui_translation as generator
+    from ouroboros.gateway import ui_i18n
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    roots = [tmp_path / "a", tmp_path / "b"]
+    wake = []
+    monkeypatch.setattr(generator, "on_language_event", lambda *event: wake.append(event))
+    catalog = {key: item for key, item in generator.catalog_entries().items() if item["context"]["table"] == "notice.history"}
+    monkeypatch.setattr(generator, "catalog_entries", lambda: catalog)
+    if fixed:
+        text, said = "The restart was cancelled.", host_notice.fields("restart_cancelled")
+        translated = expected = "Перезапуск отменён."
+    else:
+        text, said = host_notice.phrase("fixture", "Restarting worker {worker}.", worker="secret-owner-value")
+        translated, expected = "Перезапуск {worker}.", "Перезапуск secret-owner-value."
+    source = said["notice"].get("template", text)
+    row = {"text": text, "role": "system", **said}
+    assert host_notice.is_coalescible_machine_notice(row, {"kind": "host"}) is fixed
+    for index, root in enumerate(roots):
+        assert host_notice.view(row, lang="ru", drive_root=root)["notice"]["line"] == text
+        assert not root.exists()
+        with memory._memory_lock(memory.pending_path(root, "ru")):
+            assert host_notice.view(row, lang="ru", drive_root=root, record_misses=True)["notice"]["line"] == text
+            assert len(wake) == index
+        for _ in range(2):
+            host_notice.view(row, lang="ru", drive_root=root, record_misses=True)
+        queued = memory.pending_path(root, "ru").read_text(encoding="utf-8")
+        assert "secret-owner-value" not in queued and json.loads(queued)["items"][memory.key_text(source)]["count"] == 1
+    assert wake == [("missing", root, "ru") for root in roots]
+
+    root = roots[0]
+    [(key, _pending)] = memory.take_pending(root, "ru", 1)
+    _seed(root, "ru", {key: {"text": translated}})
+    # An older translated entry with no producer stamp: only a proven legacy constant can be
+    # reconstructed without another send. A read of any row must still leave the queue alone.
+    assert host_notice.view(row, lang="ru", drive_root=root)["notice"]["line"] == expected
+    app = Starlette(routes=[Route("/regenerate", ui_i18n.api_ui_i18n_regenerate_post, methods=["POST"])])
+    app.state.drive_root = root
+    with TestClient(app) as client:
+        regenerated = client.post("/regenerate", json={"language": "ru"})
+    assert regenerated.status_code == 200 and regenerated.json()["removed"] == 1
+    def queue():
+        return json.loads(memory.pending_path(root, "ru").read_text(encoding="utf-8"))["items"]
+
+    requeued = set(catalog) | ({key} if fixed else set())
+    assert set(queue()) == requeued
+    assert host_notice.view(row, lang="ru", drive_root=root)["notice"]["line"] == text
+    assert set(queue()) == requeued
+    assert host_notice.view(row, lang="ru", drive_root=root, record_misses=True)["notice"]["line"] == text
+    assert set(queue()) == set(catalog) | {key}
+    assert len(wake) == (2 if fixed else 3)
+
+
+def test_live_reopen_and_search_use_the_serving_dictionary_without_writing_on_read(chat, monkeypatch):
+    from ouroboros import config, i18n_memory as memory
+    from ouroboros.gateway.chat_search import _candidate
+
+    monkeypatch.setattr(config, "DATA_DIR", chat.root / "wrong")
+    monkeypatch.setattr(memory, "current_language", lambda: "ru")
+    source = "Context switched to {mode}."
+    text, fields = host_notice.phrase("fixture", source, terms={"mode": {"text": "Low"}}, mode="Low")
+    _seed(chat.root, "ru", {source: {"text": "Выбран {mode}."}, "Low": {"text": "Низкий"}})
+    message_bus.send_with_budget(1, text, role="system", system_type="context_mode_changed", progress_meta=fields)
+    [frame] = [frame for frame in chat.frames if frame.get("notice")]
+    assert frame["content"] == text and frame["notice"]["line"] == "Выбран Низкий."
+    # Later dictionary update: the physical row still has its original source identity and English text.
+    memory.update_memory(chat.root, "ru", lambda doc: (memory.set_owner_entry(doc, "Low", {"text": "Короткий"}), doc)[1])
+    response = asyncio.run(make_chat_history_endpoint(chat.root)(SimpleNamespace(query_params={})))
+    [row] = [row for row in json.loads(response.body)["messages"] if row.get("notice")]
+    assert row["text"] == text and row["ts"] == frame["ts"] and row["notice"]["line"] == "Выбран Короткий."
+    assert _candidate(row, chat.root)["notice"] == row["notice"]
+    assert not memory.pending_path(chat.root, "ru").exists()
+
+
+def test_authored_signed_and_untyped_rows_never_become_a_miss_but_a_fixed_notice_offers_its_phrase(tmp_path, monkeypatch):
+    """A notice written before templates (``fields(code, ...)`` with its constant phrase as the row's text, as
+    ``Promotion to Stable failed.`` and the budget refusal still are) is offered by that phrase on a send, as before
+    templates; its details, an authored or signed row, and a bare row without a notice are never offered."""
+    from ouroboros import i18n_memory as memory
+
+    text = "Words signed by a source."
+    for tags in ({"role": "user"}, {"role": "assistant"}, {"role": "system", "narration": True},
+                 {"role": "system", "system_type": "agent_note_received"}, {"role": "system", "provenance": "agent_note"},
+                 {"role": "system", "system_type": "safety_notice"}, {"role": "system", "system_type": "skill_notice"}):
+        row = {"text": text, **tags, **host_notice.fields("fixture", template="Template visible to generator.")}
+        assert host_notice.view(row, lang="ru", drive_root=tmp_path, record_misses=True) == {}
+    untyped = {"text": "Owner value /private/path 12:00", "role": "system"}
+    assert host_notice.view(untyped, lang="ru", drive_root=tmp_path, record_misses=True) == {}
+    assert host_notice.notice_line(untyped, "ru", drive_root=tmp_path, record_misses=True) == untyped["text"]
+    assert not memory.pending_path(tmp_path, "ru").exists()
+
+    monkeypatch.setattr(memory, "current_language", lambda: "ru")
+    host_notice._MISSES.clear()
+    fixed = {"text": "Promotion to Stable failed.", "role": "system", "system_type": "promotion_notice",
+             **host_notice.fields("promotion_failed", details="origin: ref error /tmp/x")}
+    assert host_notice.view(fixed, lang="ru", drive_root=tmp_path)["notice"]["line"] == fixed["text"]
+    assert not memory.pending_path(tmp_path, "ru").exists(), "a read offers nothing"
+    sent = host_notice.view(fixed, lang="ru", drive_root=tmp_path, record_misses=True)["notice"]
+    assert sent["line"] == fixed["text"], "while the phrase has no translation the row stays English"
+    queue = json.loads(memory.pending_path(tmp_path, "ru").read_text(encoding="utf-8"))["items"]
+    assert list(queue) == ["Promotion to Stable failed."], "its phrase is offered, never its details"
+    budget = {"text": "The total budget is spent, so this turn did not start.", "role": "system",
+              **host_notice.fields("budget_exhausted", step="raise_total_budget")}
+    unpaused = {"text": "Paused: the authority could not be read.", "role": "system", "system_type": "task_pause_notice",
+                "pause_reason": "authority"}
+    offered = []
+    monkeypatch.setattr(memory, "record_missing", lambda root, tag, items, **_kw: (
+        offered.append([item["key"] for item in items]), {"accepted": 0, "dropped": 0, "pending": 0})[1])
+    # The phrase was bought by a later dictionary revision: the same row reads it, and a new phrase is offered again.
+    memory.update_memory(tmp_path, "ru", lambda doc: (memory.apply_generated(
+        doc, {"Promotion to Stable failed.": {"text": "Продвижение в Stable не удалось."}}, model="mock"), doc)[1], create=True)
+    assert host_notice.view(fixed, lang="ru", drive_root=tmp_path)["notice"]["line"] == "Продвижение в Stable не удалось."
+    other = {**fixed, "text": "Development is promoted to Stable.", **host_notice.fields("promoted", details="sha")}
+    for row in (other, budget):
+        host_notice.view(row, lang="ru", drive_root=tmp_path, record_misses=True)
+    assert offered == [["Development is promoted to Stable."],
+                      ["The total budget is spent, so this turn did not start.", "code:notice.step.raise_total_budget"]], (
+        "the phrase and its step, never a detail")
+    assert host_notice.view(unpaused, lang="ru", drive_root=tmp_path, record_misses=True) == {}, "a pause row has no notice to offer"
+
+
+def test_a_clause_of_only_slots_is_rendered_and_never_offered_and_sentinels_are_terms_by_origin(tmp_path, monkeypatch):
+    """``{setting}: {old} → {new}.`` has no word to translate: it is not sent to the generator and shows its values as
+    written; a side the app named itself (``empty``, ``not set``) is translated as a term, a value the owner wrote
+    that happens to say the same stays literal."""
+    from ouroboros import i18n_memory as memory
+    from ouroboros.gateway.owner_settings import settings_change_notice
+
+    monkeypatch.setattr(memory, "current_language", lambda: "ru")
+    host_notice._MISSES.clear()
+    text, said = settings_change_notice({"EXAMPLE_KEY": {"old": "owner-old-value", "new": ""}}, {"actor": "owner"})
+    row = {"text": text, "role": "system", **said}
+    assert text == "EXAMPLE_KEY: owner-old-value → empty. Changed by you."
+    _seed(tmp_path, "ru", {"Changed by you.": {"text": "Изменено вами."}, "empty": {"text": "пусто"},
+                          "not set": {"text": "не задано"}})
+    sent = host_notice.view(row, lang="ru", drive_root=tmp_path, record_misses=True)["notice"]
+    assert sent["line"] == "EXAMPLE_KEY: owner-old-value → пусто. Изменено вами."
+    assert sent["parts"][0]["terms"] == {"new": {"text": "empty"}}
+    offered = []
+    monkeypatch.setattr(memory, "record_missing", lambda root, tag, items, **_kw: (
+        offered.append(sorted(item["key"] for item in items)), {"accepted": 0, "dropped": 0, "pending": 0})[1])
+    host_notice.view(row, lang="de", drive_root=tmp_path, record_misses=True)
+    assert offered == [["Changed by you.", "empty"]], "the clause and the owner's value are no request; the app's word is"
+    same_words = {"text": "A: not set → empty.", "role": "system",
+                  **host_notice.fields("fixture", template="{setting}: {old} → {new}.",
+                                      values={"setting": "A", "old": "not set", "new": "empty"},
+                                      terms={"old": {"text": "not set"}, "new": {"text": "empty"}})}
+    assert host_notice.notice_line(same_words, "ru", drive_root=tmp_path) == "A: не задано → пусто."
+    copied = {**same_words, "notice": {**same_words["notice"], "terms": {}}}
+    assert host_notice.notice_line(copied, "ru", drive_root=tmp_path) == "A: not set → empty."
+
+
+def test_an_unchanged_skill_lifecycle_row_keeps_its_extra_message_as_written(tmp_path, monkeypatch):
+    """The virtual lifecycle row says its fixed phrase from the catalog in every language; the job's own message
+    follows as written, never a request to the generator."""
+    from ouroboros import i18n_memory as memory
+    from ouroboros.gateway import history
+    from ouroboros.skill_lifecycle_queue import LifecycleJob
+
+    monkeypatch.setattr(memory, "current_language", lambda: "ru")
+    host_notice._MISSES.clear()
+    _seed(tmp_path, "ru", {host_notice.HISTORY_TEMPLATES["skill_running"]: {"text": "Навык {kind}: `{target}` — идёт"},
+                           "review": {"text": "проверка"}, "alpha": {"text": "Имя не переводится"}})
+    import ouroboros.skill_lifecycle_queue as queue
+
+    job = LifecycleJob(id="job", kind="review", target="alpha", status="running", chat_id=1, message="Two words remain.")
+    monkeypatch.setattr(queue, "_active", job)
+    row = history._active_lifecycle_row(lambda chat_id, row: True, tmp_path)
+    assert row["text"] == "Skill review: `alpha` — running — Two words remain.", "the English row is as the reader knew it"
+    assert row["notice"]["code"] == "skill_lifecycle"
+    assert row["notice"]["parts"][0]["template"] == host_notice.HISTORY_TEMPLATES["skill_running"]
+    assert row["notice"]["line"] == "Навык проверка: `alpha` — идёт — Two words remain."
+    assert row["lifecycle"]["kind"] == "review"
+    assert not memory.pending_path(tmp_path, "ru").exists()
+    monkeypatch.setattr(queue, "_active", LifecycleJob(**{**vars(job), "error": "raw failure /tmp"}))
+    failed = history._active_lifecycle_row(lambda chat_id, row: True, tmp_path)
+    assert failed["notice"]["code"] == "skill_operation_error" and "Two words remain." not in failed["text"]
+    assert failed["notice"]["details"] == "raw failure /tmp"
+    assert failed["notice"]["line"] == "Навык проверка: `alpha` — идёт"
+    monkeypatch.setattr(queue, "_active", LifecycleJob(**{**vars(job), "kind": "unrecognized data"}))
+    unknown = history._active_lifecycle_row(lambda chat_id, row: True, tmp_path)
+    assert unknown["notice"]["line"] == "Навык unrecognized data: `alpha` — идёт — Two words remain."
+    assert "terms" not in unknown["notice"]["parts"][0]
+    assert not memory.pending_path(tmp_path, "ru").exists()
+
+
+@pytest.mark.parametrize(("message", "error", "started_at", "phase"), [
+    ("  enable {target}\twith\n  spaces  ", "", "", "running"),
+    (" \t ", "", "", "running"),
+    ("Do not include this", "enable\n  {target}", "", "running"),
+    ("  Pending  ", "", "2000-01-01T00:00:00Z", "stale"),
+])
+def test_the_same_dictionary_localizes_live_and_active_skill_progress(
+    chat, monkeypatch, message, error, started_at, phase,
+):
+    from ouroboros import i18n_memory, skill_lifecycle_queue
+    from supervisor import worker_chat_lane
+
+    monkeypatch.setattr(worker_chat_lane, "_WORKER_BUS", None)
+    frames, tmp_path = chat.frames, chat.root
+    language = "ru"
+    monkeypatch.setattr(i18n_memory, "current_language", lambda: language)
+    offers = []
+    monkeypatch.setattr(i18n_memory, "record_missing", lambda *a, **k: (
+        offers.append((a, k)), {"accepted": 0, "dropped": 0})[1])
+    scope = '[data-system-type="skill_lifecycle"]'
+    template = host_notice.HISTORY_TEMPLATES[f"skill_{phase}"]
+    label = {"running": "в работе", "stale": "без обновлений"}[phase]
+    translations = {template: {"text": f"Навык {{kind}}: `{{target}}` — {label}"},
+                    "enable": {"text": "другое значение"},
+                    f"enable{i18n_memory.SCOPE_SEPARATOR}{scope}": {"text": "включение"}}
+    _seed(tmp_path, language, translations)
+    job = skill_lifecycle_queue.LifecycleJob(
+        id="job-2", kind="enable", target="enable", status="running", chat_id=1,
+        message=message, error=error, started_at=started_at,
+        group_id="group-2", task_id="origin-2", root_task_id="root-2",
+        presentation_owner_task_id="root-2", origin_task_id="origin-2", origin_root_task_id="root-2",
+    )
+    monkeypatch.setattr(skill_lifecycle_queue, "_active", job)
+    skill_lifecycle_queue._notify_chat_progress(job, "running")
+    [frame] = [frame for frame in frames if frame.get("system_type") == "skill_lifecycle"]
+
+    def rows():
+        response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={})))
+        assert response.status_code == 200
+        return [row for row in json.loads(response.body)["messages"] if row.get("system_type") == "skill_lifecycle"]
+
+    read = rows()
+    [active] = [row for row in read if row.get("lifecycle_virtual")]
+    [stored] = [row for row in read if not row.get("lifecycle_virtual")]
+    suffix = "" if error else f" — {message}"
+    assert frame["content"] == stored["text"] == active["text"] == f"Skill enable: `enable` — {phase}{suffix}"
+    assert frame["notice"] == stored["notice"] == active["notice"]
+    assert active["notice"]["line"] == f"Навык включение: `enable` — {label}{suffix}"
+    assert all(row["task_id"] == "skill_lifecycle_enable_enable_job-2" for row in (frame, stored, active))
+    keys = ("id", "kind", "target", "chat_id", "group_id", "presentation_owner_task_id", "origin_task_id",
+            "origin_root_task_id", "task_id", "root_task_id", "status", "phase", "message", "error")
+    assert [{key: row["lifecycle"][key] for key in keys} for row in (frame, stored, active)] == [
+        {**{key: getattr(job, key) for key in keys if key != "phase"}, "phase": phase}] * 3
+    if error:
+        assert active["notice"]["details"] == error
+    else:
+        assert active["notice"]["parts"][1]["values"] == {"message": message}
+
+    # A room read with no dictionary does not offer misses, including for the virtual row.
+    language = "de"
+    assert all(row["notice"]["line"] == row["text"] for row in rows())
+    assert len(frames) == 1 and not offers
+    assert job.message == message and job.error == error
 
 
 def test_a_refused_turn_keeps_its_step_in_the_result_and_the_key_in_details():
@@ -254,7 +536,8 @@ def test_a_second_boot_after_a_rollback_and_a_deferred_rollback_say_what_happene
     monkeypatch.setattr(update_merge, "_log_supervisor", lambda _row: True)
     monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "")
     monkeypatch.setattr(update_merge, "clear_update_tx", lambda: True)
-    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("ok", {
+    monkeypatch.setattr(update_merge._checkout, "boot_checkout_refusal", lambda _repo: "")
+    monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("valid", {
         "phase": update_merge.MARKER_CLEANUP_RETRY_PHASE, "gate_blocked_reason": "rollback_restart_pending",
         "gate_blocked_detail": "rolled back to 0123456789ab", "attempt_id": "a1", "pre_update_sha": "0123456789ab"}))
     cleanup = update_merge._finalize_managed_update_locked(True)
@@ -368,6 +651,61 @@ def test_a_provider_outage_says_a_stable_phrase_with_its_diagnostic_behind_detai
     assert notice["step"] == "inspect_task" and diagnostic in notice["details"] and "task t-down" in notice["details"]
 
 
+def test_fixed_provider_and_restart_notices_regenerate_from_real_sent_rows(chat, monkeypatch):
+    from ouroboros import i18n_memory as memory, ui_translation as generator
+    from ouroboros.gateway import ui_i18n
+    from ouroboros.task_finalization import send_provider_death_notice
+    from supervisor import queue, worker_chat_lane
+
+    root = chat.root
+    monkeypatch.setattr(memory, "current_language", lambda: "ru")
+    monkeypatch.setattr(generator, "on_language_event", lambda *_: None)
+    monkeypatch.setattr(ui_i18n, "_LANGUAGE_HOOKS", [])
+    ctx = SimpleNamespace(DRIVE_ROOT=root, send_with_budget=message_bus.send_with_budget)
+    monkeypatch.setattr(worker_chat_lane, "_pool", lambda: ctx)
+    monkeypatch.setattr(queue, "enqueue_with_admission_receipt",
+                        lambda _task, *, durable: {"_admission_blocked": RAW})
+    worker_chat_lane._defer_chat_for_restart({"id": "retained-turn"}, 1, {"client_message_id": "owner-msg"})
+    for cause in ("bad_request", "request_too_large", "content_filter", "diagnostic:invalid_value", "local_capacity", "server_error"):
+        assert send_provider_death_notice(ctx, 1, "retained", {"terminal_origin": "model_final", "text": "retained answer",
+            "terminal_provider_cause": cause, "terminal_provider_notice": RAW})
+
+    live = [frame for frame in chat.frames if frame.get("notice")]
+    fixed, raw = live[:-1], live[-1]
+    assert [frame["notice"]["code"] for frame in fixed] == ["turn_not_accepted", "provider_request_refused",
+        "provider_request_too_large", "provider_content_refusal", "provider_request_refused", "local_model_capacity"]
+    assert all(RAW in frame["notice"]["details"] and RAW not in frame["content"] for frame in fixed)
+    assert raw["content"] == RAW and raw["notice"]["code"] == "provider_server_error"
+    steps = {f"code:notice.step.{step}" for frame in fixed if (step := frame["notice"].get("step"))}
+    keys = steps | {frame["content"] for frame in fixed}
+    queue_path = memory.pending_path(root, "ru")
+    queued = dict(memory.take_pending(root, "ru", 100))
+    assert set(queued) == keys and RAW not in json.dumps(queued) and "retained answer" not in json.dumps(queued)
+    assert all(item["count"] == 1 for item in queued.values())
+
+    # These older generated entries have no producer marks. After Regenerate the same stored rows can pick up
+    # fresh translations from the known catalog keys, without another send or a write triggered by history.
+    entries = {key: {"text": "Перевод: " + item["context"]["source"]} for key, item in queued.items()}
+    _seed(root, "ru", entries)
+    catalog = {key: item for key, item in generator.catalog_entries().items() if key in keys}
+    assert set(catalog) == keys
+    monkeypatch.setattr(generator, "catalog_entries", lambda: catalog)
+    regenerate = ui_i18n._regenerate_sync(root, {"language": "ru"})
+    assert regenerate.status_code == 200 and json.loads(regenerate.body)["removed"] == len(keys)
+    pending = queue_path.read_bytes()
+    assert set(json.loads(pending)["items"]) == keys and RAW not in pending.decode()
+    for translated in (False, True):
+        if translated:
+            _seed(root, "ru", entries)
+        response = asyncio.run(make_chat_history_endpoint(root)(SimpleNamespace(query_params={})))
+        rows = [row for row in json.loads(response.body)["messages"] if row.get("notice")]
+        assert [row["text"] for row in rows] == [frame["content"] for frame in live]
+        assert [row["notice"]["phrase"] for row in rows[:-1]] == [
+            entries[row["text"]]["text"] if translated else row["text"] for row in rows[:-1]]
+        assert rows[-1]["notice"]["phrase"] == RAW and queue_path.read_bytes() == pending
+    assert host_notice.is_coalescible_machine_notice(rows[0], {"kind": "host"})
+
+
 def test_a_full_local_slot_is_worded_as_local_capacity_never_a_provider_outage(tmp_path):
     """RVD4 10: the terminal's typed cause words the incident. The loop's own provider terminal over a full local model
     slot (nothing dispatched) stamps the install's capacity; with a retained model answer as the primary, the incident
@@ -389,6 +727,81 @@ def test_a_full_local_slot_is_worded_as_local_capacity_never_a_provider_outage(t
     assert "outage" not in local and "local model slot" in local
     assert local_kw["progress_meta"]["notice"]["code"] == "local_model_capacity"
     assert outage.startswith("A model-provider outage stopped this task") and outage_kw["progress_meta"]["notice"]["code"] == "provider_outage"
+
+
+def test_fixed_queue_boot_and_inline_sends_and_resume_vocabulary_regenerate(chat, monkeypatch):
+    from ouroboros import i18n_memory as memory, server_boot, ui_translation as generator, work_stop
+    from ouroboros.gateway import ui_i18n
+    from ouroboros.pause_notices import RESUME_REFUSAL_WORDS
+    from ouroboros.tools import review_change
+    from supervisor import inline_carrier, queue, state
+
+    root = chat.root
+    monkeypatch.setattr(memory, "current_language", lambda: "ru")
+    monkeypatch.setattr(generator, "on_language_event", lambda *_: None)
+    monkeypatch.setattr(ui_i18n, "_LANGUAGE_HOOKS", [])
+    monkeypatch.setattr(state, "load_state", lambda: {"owner_chat_id": 1})
+    monkeypatch.setattr(queue, "load_state", state.load_state)
+    monkeypatch.setattr(queue, "enqueue_with_admission_receipt", lambda *_a, **_k: {"_admission_blocked": RAW})
+    ctx = SimpleNamespace(DRIVE_ROOT=root, send_with_budget=message_bus.send_with_budget)
+    monkeypatch.setattr(inline_carrier, "_pool", lambda: ctx)
+
+    def bad_reviewer(_name):
+        raise review_change.ReviewChangeArgumentError(RAW)
+
+    monkeypatch.setattr(review_change, "system_review_row", bad_reviewer)
+    assert queue.queue_deep_self_review_task("check", force=True, chat_id=1, reviewer="invalid") is None
+    assert queue.queue_deep_self_review_task("check", force=True, chat_id=1) is None
+    server_boot.publish_boot_stash_notice({"finalized": True, "stash_restore_status": "preserved",
+                                         "stash_command": "git stash apply kept", "stash_note": RAW})
+    inline_carrier._disclose({"id": "t-inline", "chat_id": 1}, inline_carrier.EXECUTOR_INLINE_DEGRADED, RAW)
+
+    live = [frame for frame in chat.frames if frame.get("notice")]
+    assert [frame["notice"]["code"] for frame in live] == ["deep_self_review_unavailable", "deep_self_review_not_admitted",
+                                                        "managed_update_finalized", "conversation_degraded_executor"]
+    assert all(RAW in frame["notice"]["details"] and "template" not in frame["notice"] for frame in live)
+    sent = dict(memory.take_pending(root, "ru", 100))
+    phrases = {memory.key_text(frame["content"]) for frame in live}
+    assert set(sent) == phrases | {"code:notice.step.choose_reviewer", "code:notice.step.restore_kept_changes"}
+    assert RAW not in json.dumps(sent) and "git stash apply kept" not in json.dumps(sent)
+    for frame in live[:3]:
+        row = {"role": "system", "type": frame["system_type"], "text": frame["content"], "notice": frame["notice"]}
+        assert host_notice.is_coalescible_machine_notice(row, {"kind": "host"})
+
+    resume_keys = set()
+    control = {"hold": "same"}
+    for refusal, expected in (
+        *(({"error": error}, text) for error, text in RESUME_REFUSAL_WORDS.items()),
+        ({"error": "update_in_progress"}, "An update is in progress; press Resume after the restart."),
+        ({"error": "selection_owner_held"}, "A separate stop still holds this task. This selection does not release it."),
+        ({"error": "root_resume_grant_missing"}, "The helper is still paused."),
+        ({"error": "root_resume_grant_missing", "action": "resume_root_first"},
+         "The helper is still paused. Use Resume on the main task first."),
+        ({"error": "root_resume_grant_missing", "action": "resume_child_directly"},
+         "The helper is still paused. Use Resume on the helper's card if it is available."),
+        ({"error": "dispatch_outcome_unknown", "refusal_basis": "dispatch_unconfirmed"},
+         "An earlier assignment may already have reached a worker"),
+        ({"error": "lifetime_exhausted", "refusal_basis": "lifetime_exhausted"}, work_stop.APP_STOP_LIFETIME_DETAIL),
+    ):
+        outcome = work_stop.resume_outcome({"ok": False, **refusal})
+        attempt = work_stop.attempt_record(outcome, at="2026-12-18T10:00:00Z", answered_at="2026-12-18T10:00:01Z",
+                                           by={"actor": "owner"}, control=control)
+        assert outcome["message"] == "Resume refused: " + expected
+        assert work_stop.last_resume(attempt, control)["text"] == expected
+        resume_keys.update((memory.key_text(outcome["message"]), memory.key_text(expected)))
+
+    dynamic = work_stop.resume_outcome({"ok": False, "error": "external_runs_unsettled",
+                                        "runs": [{"run_id": "private-run-318", "state": "running"}]})["message"]
+    assert "private-run-318" in dynamic
+    catalog = generator.catalog_entries()
+    assert resume_keys <= catalog.keys() and memory.key_text(dynamic) not in catalog
+    _seed(root, "ru", {memory.key_text(dynamic): {"text": "Старый перевод."}})
+    regenerate = ui_i18n._regenerate_sync(root, {"language": "ru"})
+    assert regenerate.status_code == 200
+    pending = json.loads(memory.pending_path(root, "ru").read_bytes())["items"]
+    assert phrases | resume_keys <= pending.keys()
+    pending_json = json.dumps(pending)
+    assert all(private not in pending_json for private in (RAW, "git stash apply kept", "private-run-318"))
 
 
 def test_a_refused_evolution_start_says_a_phrase_with_its_lock_reason_behind_details(monkeypatch):
@@ -520,7 +933,7 @@ def test_the_duplicate_job_and_a_clipped_progress_row_keep_their_evidence(monkey
     assert Memory.summarize_progress(SimpleNamespace(), [long]).endswith("[whole row: progress:42]")
 
 
-def test_the_offer_memory_is_bounded(monkeypatch):
+def test_the_offer_memory_is_bounded(monkeypatch, tmp_path):
     """RV4 23: a process remembers a bounded number of offered phrases per language."""
     host_notice._MISSES.clear()
     monkeypatch.setattr(host_notice, "_MISSES_CAP", 3)
@@ -529,8 +942,9 @@ def test_the_offer_memory_is_bounded(monkeypatch):
     import ouroboros.ui_translation as ui_translation
     monkeypatch.setattr(ui_translation, "on_language_event", lambda *_a, **_k: None)
     for index in range(7):
-        host_notice._miss(f"phrase {index}", "ru", {}, pathlib.Path("/tmp"))
-    assert len(host_notice._MISSES["ru"]) <= 3
+        host_notice._offer_misses({f"phrase {index}": f"phrase {index}"}, tmp_path, "ru", 0,
+                                  host_template=True)
+    assert len(host_notice._MISSES[(str(tmp_path), "ru")][1]) <= 3
 
 
 def test_manual_actions_are_typed_steps_and_an_objective_is_never_the_phrase(monkeypatch, tmp_path):

@@ -437,6 +437,30 @@ def test_escalate_subagent_writes_parent_mailbox_frame(tmp_path, monkeypatch):
     assert quiz_states(tmp_path, "child-9") == {}
 
 
+def test_child_escalation_key_does_not_rejoin_unconfirmed_parent_mail(tmp_path, monkeypatch):
+    from ouroboros import owner_mailbox, task_status
+
+    monkeypatch.setattr(task_status, "load_effective_task_result", lambda *_: {"status": "running"})
+    ctx = _tool_ctx(tmp_path, task_id="child-9", parent="root-1")
+    args = {"question": "Which option?", "options": [], "assumption": "Continue the independent work.",
+            "request_id": "same-key"}
+    write = owner_mailbox.write_task_message
+
+    def write_then_lose_confirmation(*a, **kw):
+        assert write(*a, **kw)
+        return False
+
+    with monkeypatch.context() as fault:
+        fault.setattr(owner_mailbox, "write_task_message", write_then_lose_confirmation)
+        result = _escalate(ctx, **args)
+    assert result.startswith("⚠️ ESCALATE_UNWRITTEN:")
+    assert "Check with the parent before resending" in result and "only deduplicates cards" in result
+    assert _escalate(ctx, **args).startswith("OK: escalated to parent task root-1")
+    first, repeated = owner_mailbox.drain_owner_entries(tmp_path, "root-1", set())
+    assert first["text"] == repeated["text"] and first["msg_id"] != repeated["msg_id"]
+    assert quiz_states(tmp_path, "child-9") == {}
+
+
 def test_escalate_settled_parent_is_a_typed_dead_end(tmp_path, monkeypatch):
     import ouroboros.task_status as ts
 

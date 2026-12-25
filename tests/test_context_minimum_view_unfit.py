@@ -1,40 +1,13 @@
 """Both early refusal sites retain the ordinary fitter's numeric evidence."""
-from dataclasses import asdict
 import json
 import math
 from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context_fit as fit, memory_view
+from ouroboros import context_fit as fit
 from ouroboros.contracts.realtime import RouteFacts
-from tests import _memory_view_synthetic as syn
-
-
-FACTS = RouteFacts(conversation_window_tokens=92_000, working_reserve_tokens=10_000,
-                   source="synthetic retention measurement")
-
-
-def build_minimum_view(root, monkeypatch, shape, *, ratio=1.0, task=None, held=(), window_source=None):
-    """Real common fit over synthetic protected words; no provider or owner data. ``held``: held-note heads.
-    ``window_source``: ``(source, ts)`` the route's window evidence names instead of the catalogue's."""
-    words = {**syn.spoken(1, "human", 340_000 if shape == "memory" else 100),
-             "owner_side": True, "immune": True}
-    snapshot = syn.snapshot(room_facts=syn.room("1", lane1=[words]))
-    core = fit.ContextCore(base_prompt="SYSTEM", bible_md="BIBLE", body_map="# Architecture",
-        development_md="# Development",
-        semi_stable_text="IDENTITY " + "x" * {"fixed": 400_000, "work_room": 300_000}.get(shape, 0),
-        dynamic_text="", user_content_json=json.dumps("Open the call."), dynamic_sections=tuple(held),
-        memory_view_json=memory_view.snapshot_json(snapshot), section_root=str(root))
-    monkeypatch.setattr(fit, "main_output_reserve_tokens", lambda **_kw: 16_384)
-    monkeypatch.setattr(fit, "_route_calibration_ratio", lambda *_a, **_kw: ratio)
-    evidence = SimpleNamespace(route_fp="synthetic-account", status="confirmed", stale=False,
-                               window_tokens=92_000, route_facts=asdict(FACTS), source=FACTS.source)
-    if window_source is not None:
-        evidence.source, evidence.ts = window_source
-    return fit.build_context_fit_plan(SimpleNamespace(drive_root=root), core,
-        task or {"id": "minimum-view", "_is_direct_chat": True}, preferred_mode="nano", tool_schemas=[],
-        route_resolver=lambda *_a, **_kw: ({"provider": "synthetic", "model": "synthetic"}, evidence))
+from tests._context_start_testing import build_minimum_view, refused_call_window_line as _refused_call_window_line
 
 
 @pytest.mark.parametrize(("ratio", "shape"), [(1.0, "fixed"), (1.333, "memory")])
@@ -71,14 +44,16 @@ def test_the_refusal_a_person_reads_says_need_limit_and_next_step_without_intern
     assert "Ollama" not in text and "OLLAMA_CONTEXT_LENGTH" not in text
     threshold = error.estimated_input_tokens + error.response_reserve_tokens
     assert threshold > error.window_tokens, "the refusal's own comparison"
-    # Measured: about, rounded up. A frame refused before memory was priced knows a lower bound: at least, exactly.
-    needs = f"about {math.ceil(threshold / 1000) * 1000:,}" if shape == "memory" else f"at least {threshold:,}"
-    assert f"needs {needs} tokens" in text and f"the model's limit here is {error.window_tokens:,}" in text
-    assert "larger window" in text and "send the request again" in text and "Context Length" in text
-    # A room's own model outlives the default: the room's control is named first, the default as what it is.
-    assert text.index("model button under the message box") < text.index("default for chats that follow Main")
-    # A window is a role's setting; a chat with its own model has none, so the correction names Main's alone.
-    assert "If this chat follows Main and the model's real limit is higher, set Main's window" in text
+    assert "send the request again" in text
+    if shape == "memory":
+        assert error.retry_limit_tokens is not None and error.retry_limit_tokens >= threshold
+        assert f"total window of about {error.retry_limit_tokens:,} tokens" in text
+        assert f"{error.window_tokens:,}-token context window" in text
+    else:
+        assert f"needs at least {threshold:,} tokens" in text and f"{error.window_tokens:,}-token context window" in text
+        assert "set Context window" not in text
+        # A room's own model outlives the default: the room's control is named first.
+        assert text.index("model button under the message box") < text.index("default for chats that follow Main")
     # No promise the host cannot keep: Continue keeps the work's recorded model, and Nano was already tried.
     assert "Continue" not in text and "Context mode" not in text
     assert str(error) not in text and "=" not in text and "cannot fit" not in text
@@ -124,12 +99,12 @@ def test_the_pooled_refusal_says_at_least_when_memory_was_not_measured(tmp_path,
         build_minimum_view(tmp_path, monkeypatch, shape)
     text = _context_capacity_terminal(raised.value)[0]
     assert ("needs at least" in text and "memory not measured" in text) is (shape == "fixed")
-    assert ("needs about" in text) is (shape == "memory") and ("further memory" in text) is (shape == "memory")
+    assert ("further memory" in text) is (shape == "memory")
 
 
 def test_an_unmeasured_refusal_never_prints_its_memory_as_a_number(tmp_path, monkeypatch):
-    """The exception's own message (logged, and stored as a counterfactual arm) names an unpriced memory as not
-    measured, never as 0; a measured refusal still prints its number."""
+    """The exception's own message (logged) names an unpriced memory as not measured, never as 0; a measured refusal
+    still prints its number."""
     with pytest.raises(fit.MinimumViewUnfit) as raised:
         build_minimum_view(tmp_path / "fixed", monkeypatch, "fixed")
     assert raised.value.memory_measured is False
@@ -148,7 +123,7 @@ def test_an_unmeasured_lower_bound_just_over_the_limit_reads_above_the_limit():
                                  memory_tokens=0, reserve_tokens=10_000, window_tokens=80_000, ratio=1.0,
                                  memory_measured=False)
     text = _context_capacity_terminal(unfit)[0]
-    need = text.split("the start needs at least ", 1)[1].split(" tokens", 1)[0]
+    need = text.split("needs at least ", 1)[1].split(" tokens", 1)[0]
     assert int(need.replace(",", "")) > unfit.window_tokens
 
 
@@ -200,16 +175,16 @@ def test_a_text_turns_refused_start_is_the_same_named_outcome_on_every_carrier(t
     """#3206: a text turn a thread of the server carries (``inline_degraded``) ends as a worker's does. Its row says the
     phrase with the next step, its Details the measured parts, the model and the window; its attempt is kept."""
     with pytest.raises(fit.MinimumViewUnfit) as raised:
-        build_minimum_view(tmp_path / "fit", monkeypatch, "memory")
+        build_minimum_view(tmp_path / "fit", monkeypatch, "memory", window_source=("user_setting", ""))
     error = raised.value
     result, events = _drive_refused_start(tmp_path, monkeypatch, error, _is_direct_chat=True, _attempt=3, metadata={
         "_execution_owner": {"kind": "direct", "lane": "conversation", "executor": executor}})
     assert result["status"] == "failed" and result["reason_code"] == "context_capacity" and result["task_attempt"] == 3
     [row] = [event for event in events if event["type"] == "send_message"]
     notice = row["progress_meta"]["notice"]
-    # One line, never an error: the start's need against the window as its template says it, then a larger window.
+    # One translated line, not a Python error: all the carriers retain the same typed host phrase.
     assert row["text"] == notice["template"].format(**notice["values"]) and "\n" not in row["text"]
-    assert row["text"].startswith("This work's start needs about ") and notice["step"] == "larger_window"
+    assert row["text"].startswith("This work did not fit") and notice["step"] == "retry_main_window"
     assert notice["code"] == "context_capacity" and result["result"].endswith(notice["details"])
     for fact in (f"{error.estimated_input_tokens:,}", "Model: synthetic. ", "own request was not sent", "92,000"):
         assert fact in notice["details"], fact
@@ -241,19 +216,141 @@ def test_an_input_limit_is_named_in_its_own_unit():
                                      window_tokens=record.total_equivalent, ratio=1.0)
         return _context_capacity_terminal(refusal_route(unfit, {"model": "m"}, record))[1]["host_notice_row"]
 
-    row = notice("input", 272_000)
-    capped = row["record"]
-    assert "needs about 300,000 tokens of input" in row["text"] and "input limit here is 272,000" in row["text"]
-    assert "296,576" not in capped and "324,576" not in capped
-    assert "needs about 300,000 tokens of input, and the model's input limit here is 272,000." in capped
-    assert "reserve for the reply and the work 24,576 · input limit 272,000" in capped and "window 272,000 input" in capped
-    total = notice("total", 272_000)["record"]
-    assert "needs about 325,000 tokens (its input plus" in total and "the model's limit here is 272,000." in total
-    assert "input limit" not in total
-    tiny = notice("total", 4096, reserve=8192)
-    assert "needs about 309,000 tokens" in tiny["text"] and "context window here is 4,096" in tiny["text"]
-    assert "the model's limit here is 4,096." in tiny["record"]
-    assert "reserve for the reply and the work 8,192 · limit 4,096" in tiny["notice"]["details"]
+    for kind, limit, reserve in (("input", 272_000, 24_576), ("total", 272_000, 24_576), ("total", 4_096, 8_192)):
+        row = notice(kind, limit, reserve)
+        short, record, fields = row["text"], row["record"], row["notice"]
+        estimate = 300_000 if kind == "input" else 300_000 + reserve
+        label = "input limit" if kind == "input" else "context window"
+        details = fields["details"]
+        assert fields["values"] == {"limit": f"{limit:,}", "estimate": f"{estimate:,}"}
+        assert f"{limit:,}-token {label}" in short and f"was estimated at {estimate:,}" in short
+        record_opening = record.split("\n\n", 1)[0]
+        assert record_opening.startswith(f"⚠️ {short}")
+        assert ("input tokens" in short) is (kind == "input")
+        assert ("reserve for reply and work" in short) is (kind == "total")
+        assert "No reliable retry size is known." in short and "No reliable retry size is known." in record_opening
+        assert "needs about" not in short + record and "Estimated retry size" not in details
+        measured = f"reserve for the reply and the work {reserve:,} · {'input ' if kind == 'input' else ''}limit {limit:,}"
+        for body in (record, details):
+            assert "Measured, in tokens: input 300,000" in body and measured in body
+            assert f"window {limit:,} {kind}:" in body
+        if kind == "input":
+            assert all(total not in short + record + details for total in ("296,576", "324,576"))
+
+
+@pytest.mark.parametrize("contents", ['{"token_density": ["not a witness table"]}', '{"token_density": '],
+                         ids=["wrong_shape", "truncated_json"])
+def test_bad_density_evidence_does_not_replace_the_measured_refusal(tmp_path, monkeypatch, contents):
+    from ouroboros import capability_evidence as ce
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    path = ce._store_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(contents, encoding="utf-8")
+    with pytest.raises(fit.MinimumViewUnfit) as raised:
+        build_minimum_view(tmp_path, monkeypatch, "memory")
+    error = raised.value
+    assert error.memory_measured and error.deficit_tokens > 0 and error.retry_limit_tokens is None
+    text, usage, _trace = _context_capacity_terminal(error)
+    assert usage["reason_code"] == "context_capacity" and "No reliable retry size is known." in text
+    assert f"Measured, in tokens: input {error.estimated_input_tokens:,}" in text
+
+
+@pytest.mark.parametrize("route_kind, source, maximum, expected", [
+    ("builtin", "local_health", 0, "raise Context length in Settings › Models › Local model and restart the model"),
+    ("builtin", "user_setting", 0, ""),  # the loaded model's buffer did not refuse the start
+    ("cloud", "provider_metadata", 0, ""),
+    ("ollama", "server_metadata", 4_096, ""),  # an early bound has no advice trial, but /show already names the maximum
+])
+def test_start_refusal_without_estimate_gives_local_recovery_only_for_an_adjustable_buffer(route_kind, source, maximum, expected):
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+    from ouroboros.context_view_facts import refusal_route
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.host_notice import notice_line
+
+    unfit = fit.MinimumViewUnfit("Core, resident tools and reserve cannot fit before memory", fixed_tokens=8_000,
+                                 memory_tokens=0, reserve_tokens=2_000, window_tokens=4_096, ratio=1.0,
+                                 memory_measured=False)
+    route = {"model": "example", "use_local": route_kind == "builtin"}
+    load = None
+    if route_kind == "ollama":
+        from ouroboros.llm_ollama import _model_record
+
+        shown = {"model_info": {"general.architecture": "qwen35", "qwen35.context_length": maximum},
+                 "capabilities": ["completion"]}
+        route["_resolved_target"] = {"resolved_model": "example",
+                                     "ollama_record": _model_record(shown, "sha256:d", "0.40.16", "example")}
+        load = 0
+    record = WindowRecord("r", total=WindowLimit(4_096, "total", source), reserve=2_000, load=load)
+    text, usage, _ = _context_capacity_terminal(refusal_route(unfit, route, record))
+    row = usage["host_notice_row"]
+    line = notice_line(row, "en")
+    assert "Choose a model with a larger window" in line and "Settings › Models › Main" not in line
+    assert "Context length" not in line and "OLLAMA_CONTEXT_LENGTH" not in line
+    for body in (text, row["notice"]["details"]):
+        assert "Measured, in tokens:" in body and "was not sent" in body
+        assert "Settings › Models › Main" not in body and "OLLAMA_CONTEXT_LENGTH" not in body
+        if expected:
+            assert expected in body
+        else:
+            assert "Context length" not in body
+
+
+@pytest.mark.parametrize("route_kind, model, show_fields", [
+    pytest.param("builtin", "local-model", None, id="builtin-tied"),
+    pytest.param("cloud", "example:cloud", {}, id="ollama-cloud"),
+    pytest.param("cloud", "example:120b-cloud", {}, id="ollama-cloud-tag"),
+    pytest.param("cloud", "example:cloud", None, id="ollama-cloud-without-show"),
+    pytest.param("cloud", "example", {"remote_host": "https://ollama.com:443"}, id="ollama-proxy-host"),
+    pytest.param("cloud", "example", {"remote_model": "example:120b"}, id="ollama-proxy-model"),
+    pytest.param("local", "example:4b", {"model_info": {"general.architecture": "qwen35", "qwen35.context_length": 131_072},
+                                        "capabilities": ["completion"]}, id="ollama-local"),
+    pytest.param("unknown", "example", {}, id="ollama-auto"),
+    pytest.param("unknown", "example", {"remote_model": True}, id="ollama-unproven-proxy"),
+    pytest.param("unknown", "example", None, id="ollama-without-show"),
+])
+def test_start_notice_does_not_offer_a_one_setting_fix_for_the_wrong_window(route_kind, model, show_fields):
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+    from ouroboros.context_view_facts import refusal_route
+    from ouroboros.context_window import WindowLimit, WindowRecord
+
+    if route_kind == "builtin":
+        route = {"model": model, "use_local": True}
+        record = WindowRecord("r", total=WindowLimit(4_096, "total", "local_health"), reserve=2_000,
+                              declared=(WindowLimit(4_096, "total", "user_setting"),))
+    else:
+        from ouroboros.llm_ollama import _model_record
+
+        # /show can publish only a maximum. In that case the actual parser sets local_model=False too.
+        shown = None if show_fields is None else {"model_info": {"qwen35.context_length": 131_072}, **show_fields}
+        ollama = _model_record(shown, "sha256:d", "0.40.16", model)
+        if shown is not None:
+            assert ollama["local_model"] is (route_kind == "local")
+        else:
+            assert "local_model" not in ollama
+        target = {"resolved_model": model, "ollama_record": ollama}
+        route = {"model": f"openai-compatible::{model}", "provider": "openai-compatible", "_resolved_target": target}
+        # A bound window is not locality evidence; even a cloud tag can have a previously measured runner limit.
+        record = WindowRecord("r", total=WindowLimit(4_096, "total", "server_metadata"), reserve=2_000, load=0)
+    unfit = fit.MinimumViewUnfit("Start cannot fit", fixed_tokens=8_000, memory_tokens=0, reserve_tokens=2_000,
+                                 window_tokens=record.total_equivalent, ratio=1.0, memory_measured=False)
+    text, usage, _ = _context_capacity_terminal(refusal_route(unfit, route, record))
+    row = usage["host_notice_row"]
+    visible, details = row["text"], row["notice"]["details"]
+    assert row["notice"]["step"] == "larger_window"
+    if route_kind == "builtin":
+        assert "Context window and the built-in model's Context length both limit" in visible
+        assert "Raising only one won't help." in visible and "restart the model" not in details
+    elif route_kind == "cloud":
+        assert "Main's setting does not enlarge the provider's window." in visible
+        assert all(word not in text + details for word in ("reload", "restart", "OLLAMA_CONTEXT_LENGTH", "/api/ps"))
+    else:
+        assert "reload the model and use more memory" in visible
+        for body in (text, details):
+            assert "if this model runs locally and supports a larger window" in body
+            assert "raise OLLAMA_CONTEXT_LENGTH" in body and "restart Ollama and reload the model" in body
+            assert "/api/ps" in body and "start a new turn" in body
 
 
 @pytest.mark.parametrize("input_tokens,expected_kind,available,charged", [
@@ -326,8 +423,9 @@ def test_the_owners_line_is_one_template_per_form_and_only_its_numbers_vary():
     small, large = row(260_000), row(300_000)
     bound, book = row(260_000, 0, memory_measured=False), row(260_000, required_book_tokens=30_000)
     assert small["notice"]["template"] == large["notice"]["template"] and small["notice"]["values"] != large["notice"]["values"]
-    assert "about {need}" in small["notice"]["template"] and "at least {need}" in bound["notice"]["template"]
+    assert "was estimated at {estimate}" in small["notice"]["template"] and "at least {need}" in bound["notice"]["template"]
     assert "with the development handbook it requires" in book["notice"]["template"]
+    assert "was estimated at {estimate}" in book["notice"]["template"] and "need" not in book["notice"]["values"]
     assert [said["notice"]["step"] for said in (small, bound, book)] == ["larger_window", "larger_window", "required_book"]
     for said in (small, large, bound, book):
         notice = said["notice"]
@@ -336,7 +434,7 @@ def test_the_owners_line_is_one_template_per_form_and_only_its_numbers_vary():
         line = notice_line({"role": "system", "text": said["text"], "notice": notice}, "")
         assert line == f"{said['text']} {STEPS[notice['step']]}"
         assert "too small to start this work" not in notice["details"] and STEPS[notice["step"]] not in notice["details"]
-        assert notice["details"].count("Measured, in tokens: ") == 1 and said["record"].startswith("⚠️ This model's")
+        assert notice["details"].count("Measured, in tokens: ") == 1 and said["record"].startswith(f"⚠️ {said['text']}")
 
 
 def test_a_child_whose_start_cannot_fit_ends_as_context_capacity_and_its_parent_is_told(tmp_path, monkeypatch):
@@ -365,16 +463,6 @@ def test_a_child_on_an_ollama_that_cannot_keep_history_ends_with_its_own_upgrade
     assert result["result"] == sentence
     assert result["outcome_axes"]["execution"]["status"] == "infra_failed"
     assert result["loop_outcome"]["usage"]["total_rounds"] is None  # no loop ran: its evidence is absent, never a zero
-
-
-def _refused_call_window_line(unfit, facts):
-    """The Window line of the Details a call refused at preparation shows (``realtime_setup.preparation_refusal_notice``)."""
-    from ouroboros.realtime_setup import preparation_refusal_notice
-
-    turn = SimpleNamespace(engine="Voice", native_model="voice-1", spec=SimpleNamespace(model="voice-1"),
-                           catalog_model=SimpleNamespace(facts=facts))
-    details = preparation_refusal_notice(turn, unfit)["notice"]["details"]
-    return next(line for line in details.splitlines() if line.startswith("Window"))
 
 
 def test_the_fits_refusal_names_the_window_in_effect_with_its_own_source_and_date(tmp_path, monkeypatch):

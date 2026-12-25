@@ -27,7 +27,7 @@ def isolated_runtime(tmp_path, monkeypatch):
     state.init(tmp_path)
     queue.init(tmp_path)
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter: None)
+    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter, _data_dir: None)
     assert state.DRIVE_ROOT == queue.DRIVE_ROOT == tmp_path
 
 
@@ -635,7 +635,7 @@ def test_saved_delivery_warning_follows_its_attempt_across_history_pages(
                                   "shared-current-copy", "shared-old-copy"])
 def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp_path, monkeypatch, debt):
     from ouroboros.gateway import history_paging
-    from ouroboros.observability import preserve_salvaged_output
+    from ouroboros.observability import preserve_undelivered_output
     from ouroboros.terminal_outbox import _registry_document, _registry_path
     from ouroboros.terminal_projection import completion_notice
     from supervisor.terminal_delivery import delivery_id_for
@@ -645,7 +645,7 @@ def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp
     old_path, current_path = "saved/first.txt", "saved/second.txt"
     if debt.startswith(("shared-", "same-answer-")):
         copied = "First answer" if debt == "shared-old-copy" else "Second answer"
-        old_path = current_path = preserve_salvaged_output(tmp_path, f"{tid}.undelivered", copied)
+        old_path = current_path = preserve_undelivered_output(tmp_path, tid, copied)
     old_debt = {"state": "exhausted", "delivery_id": old_id, "preserved_path": old_path}
     old = {"status": "failed", "task_attempt": 2 if debt == "old-revision" else 1, "reason_code": "tool_error",
            "terminal_delivery": old_debt}
@@ -713,9 +713,43 @@ def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp
     assert "saved/first.txt" not in json.dumps(outcome) and "Second answer" not in json.dumps(outcome)
     if debt == "same-answer":
         path.write_text("{", encoding="utf-8")
-        assert outcomes()["terminal_delivery"] == {"state": "unknown"}
+        assert outcomes()["terminal_delivery"] == {"state": "unknown", "registry": "unreadable"}
         path.write_text(json.dumps(_registry_document({}, [], {})), encoding="utf-8")
         assert outcomes()["outcome_phase"] == "done"
+
+
+@pytest.mark.parametrize(("chat", "attempt", "fork_attempt", "unidentified"), [
+    pytest.param(1, 2, 2, True, id="own-room-other-words"),
+    pytest.param(4, 2, 2, False, id="other-room"),
+    pytest.param(1, 1, 2, False, id="other-attempt"),
+    pytest.param(1, 2, 1, False, id="fork-lends-no-words"),
+])
+def test_a_forks_page_claims_only_a_debt_whose_answer_is_unproven(tmp_path, chat, attempt, fork_attempt, unidentified):
+    """The page shows a fork's words and one other answer of the task ran out of delivery attempts. In this room and
+    attempt it may be either revision's, so the task's card says so without naming an answer or its copy. Addressed to
+    another room or attempt it is a known different debt. A fork of an earlier attempt lends no words: the page names
+    the canonical answer, so a debt for other words belongs to a known different answer."""
+    from ouroboros.terminal_outbox import _registry_document, _registry_path
+    from supervisor.terminal_delivery import delivery_id_for
+
+    tid, words, replica = "forked-debt", "First answer", tmp_path / "child-drive"
+    write(tmp_path / "logs/chat.jsonl", [row(1, direction="system", type="task_summary", task_id=tid, task_outcome={
+        "status": "failed", "task_attempt": 1, "reason_code": "tool_error"})])
+    current = {"chat_id": 1, "task_attempt": 2, "status": "completed", "reason_code": "final_message",
+               "result": "Second answer", "drive_root": str(replica)}
+    seed_result(replica, tid, {**current, "task_attempt": fork_attempt, "result": "Answer from the replica"})
+    seed_result(tmp_path, tid, current)
+    _registry_path(tmp_path).write_text(json.dumps(_registry_document({}, [], {}, exhausted={delivery_id_for(tid, words): {
+        "task_id": tid, "chat_id": chat, "text": words, "preserved_path": "saved/first.txt",
+        "progress_meta": {"task_attempt": attempt}, "exhausted_at": "2026-11-10T12:00:00Z"}})), encoding="utf-8")
+    code, payload = request(tmp_path)
+    assert code == 200
+    [summary] = [r for r in payload["messages"] if r.get("task_id") == tid]
+    outcome = summary["current_outcome"]
+    assert outcome["task_attempt"] == 2
+    assert outcome.get("terminal_delivery") == ({"state": "exhausted", "scope": "task"} if unidentified else None)
+    assert outcome["outcome_phase"] == ("warn" if unidentified else "done")
+    assert "saved/first.txt" not in json.dumps(summary)
 
 
 @pytest.mark.parametrize("current", ["delivered", "saved", "overwritten"])
@@ -819,9 +853,9 @@ def test_source_delivery_across_project_main_late_card_and_history(tmp_path, mon
     registry.write_text(json.dumps(data), encoding="utf-8")
     assert all(outcome.get("terminal_delivery") == expected for outcome in revised())
     if current == "saved":
-        from ouroboros.observability import preserve_salvaged_output
+        from ouroboros.observability import preserve_undelivered_output
 
-        assert preserve_salvaged_output(tmp_path, f"{tid}.undelivered", old["text"]) == shared
+        assert preserve_undelivered_output(tmp_path, tid, old["text"]) == shared
         for outcome in revised():
             assert outcome["terminal_delivery"] == {**expected, "preserved_path": None}
             assert shared not in completion_notice(outcome)["detail"]
@@ -1036,7 +1070,11 @@ def test_lineage_an_open_result_lends_a_legacy_final_is_sent_again_by_the_older_
     assert any(message.get("task_id") == "parent" for page in loaded[1:] for message in page["messages"])
 
 
-def test_archived_media_and_folded_review_attempts_use_the_same_projection(tmp_path):
+def test_archived_media_and_split_review_attempts_use_the_same_projection(tmp_path, monkeypatch):
+    from ouroboros.gateway import history_paging
+
+    monkeypatch.setattr(history_paging, "_RECENT_WINDOW_ROWS", 4)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 3)
     old = [row(0, direction="out", type="document", task_id="old-task", filename="report.pdf",
                download_url="/api/tasks/old-task/artifacts/report.pdf", size_bytes=256),
            row(1, direction="out", type="photo", task_id="old-task", mime="image/png",
@@ -1046,16 +1084,17 @@ def test_archived_media_and_folded_review_attempts_use_the_same_projection(tmp_p
                    group_id="task:old-task:alpha", skill="alpha", job_id=f"old-job-{index}", status="clean")
                for index in range(4))
     write(tmp_path / "archive" / "chat_20260901T000000.jsonl", old)
-    for segment in range(1, 6):
-        write(tmp_path / "archive" / f"chat_20260901T00000{segment}.jsonl",
-              [row(segment * 50 + index) for index in range(50)])
-    messages = [message for page in pages(tmp_path) for message in page["messages"]]
+    write(tmp_path / "logs" / "chat.jsonl", [row(index) for index in range(8)])
+    loaded = list(pages(tmp_path, n_human="4"))
+    messages = [message for page in loaded for message in page["messages"]]
     document = next(message for message in messages if message.get("msg_type") == "document")
     photo = next(message for message in messages if message.get("msg_type") == "photo")
     assert document["filename"] == "report.pdf" and document["size_bytes"] == 256
     assert photo["download_url"].endswith("image.png")
-    attempts = [attempt for message in messages if message.get("review_group") for attempt in message["review_group"]["attempts"]]
-    assert {attempt["job_id"] for attempt in attempts} == {f"old-job-{index}" for index in range(4)}
+    groups = [message["review_group"] for message in messages if message.get("review_group")]
+    assert len(groups) >= 2
+    attempts = [attempt for group in groups for attempt in group["attempts"]]
+    assert sorted(attempt["job_id"] for attempt in attempts) == [f"old-job-{index}" for index in range(4)]
     assert all(attempt.get("history_id", "").startswith("chat:") for attempt in attempts)
 
 

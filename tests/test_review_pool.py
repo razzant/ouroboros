@@ -475,7 +475,8 @@ def test_plan_review_rows_are_the_pool_rows_and_duplicate_models_stay_distinct(t
     ran_as: list = []
     findings = [{"item": "x", "verdict": "PASS", "severity": "advisory", "reason": "checked"}]
 
-    def run(request, *, slots, drive_root, llm, usage_ctx=None):
+    def run(request, *, slots, drive_root, llm, usage_ctx=None, reserved_operations=None):
+        assert reserved_operations == {"dup-b": "dup-b-operation"}
         ran_as.extend(slot.slot_id for slot in slots)
         return SimpleNamespace(actors=[{
             "slot_id": slot.slot_id, "model": slot.model, "status": "ok", "raw_text": json.dumps(findings),
@@ -491,7 +492,8 @@ def test_plan_review_rows_are_the_pool_rows_and_duplicate_models_stay_distinct(t
     slots = plan_review_runtime.plan_review_slots()
     assert [s.slot_id for s in slots] == ["dup-a", "dup-b"]
     raw = asyncio.run(plan_review_runtime.run_plan_review_slots(
-        ctx, slots, system_prompt="system prompt", user_content="user content"))
+        ctx, slots, system_prompt="system prompt", user_content="user content",
+        reserved_operations={"dup-b": "dup-b-operation"}))
     assert ran_as == ["dup-a", "dup-b"], ran_as
     assert [r.get("model") for r in raw] == ["m/dup", "m/dup"]
     assert [r.get("slot_id") for r in raw] == ["dup-a", "dup-b"]

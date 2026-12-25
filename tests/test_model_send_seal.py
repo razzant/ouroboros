@@ -26,6 +26,7 @@ from ouroboros.llm import LLMClient, _canonical_candidate_bytes
 from tests._context_reports import (
     _dispatch, _payload, _rejected_then_answered, _Response, _rows, _scope, _settle_abandoned, _target,
 )
+from tests._source_store_helpers import delete_source
 
 
 @pytest.fixture
@@ -42,6 +43,19 @@ def data_root(tmp_path, monkeypatch):
 
 def _manifest(final: Dict[str, Any]) -> Dict[str, Any]:
     return json.loads(pathlib.Path(final["candidate_manifest_ref"]["path"]).read_text())
+
+
+def _replace_view_skeleton(data_root, task_id, sha256, change):
+    """Store ``change(skeleton)`` in place of a request view's skeleton row in the task's private call container
+    (where the record of a task's send lives); return the skeleton it held."""
+    from ouroboros import observability, task_source_store as tss
+
+    name = observability.call_body_name(sha256, "json", shared=True)
+    container = tss.call_container_path(data_root, task_id)
+    skeleton = tss.get_source_bytes(data_root, task_id, name, container_path=container)
+    assert skeleton is not None and delete_source(data_root, task_id, name, container_path=container)
+    observability._store_bodies(data_root, task_id, {name: change(skeleton)})
+    return skeleton
 
 
 def test_local_request_reader_selects_one_sealed_attempt(data_root, capsys, monkeypatch):
@@ -105,13 +119,9 @@ def test_local_request_reader_selects_one_sealed_attempt(data_root, capsys, monk
     assert f"over_limit; --max-bytes {details['recorded_bytes']}" in gap.err
     assert main([*bound, '--max-bytes', str(details['recorded_bytes'])]) == 0
     assert 'Different request' in capsys.readouterr().out
-    # An otherwise admitted ref to truncated gzip must not print partial request bytes.
-    blob = pathlib.Path(_manifest(first)['redacted_projection_ref']['path'])
-    from ouroboros.evidence_packs import SHARED_PLACEMENT_SUFFIX
-
-    if not blob.exists():
-        blob = blob.with_name(blob.name.removesuffix('.gz') + SHARED_PLACEMENT_SUFFIX)
-    blob.write_bytes(blob.read_bytes()[:12])
+    # An otherwise admitted ref to truncated stored bytes must not print partial request bytes.
+    _replace_view_skeleton(data_root, 'reader-test', _manifest(first)['redacted_projection_ref']['sha256'],
+                           lambda skeleton: skeleton[:12])
     assert main([*args, '--attempt', first['attempt_id']]) == 2
     failed = capsys.readouterr()
     assert not failed.out and 'unavailable' in failed.err
@@ -181,14 +191,13 @@ def test_local_request_reader_logical_bound_is_not_shared_skeleton_bound(data_ro
     import hashlib
 
     from ouroboros import context_attempt_reader as reader, observability
-    from ouroboros.evidence_packs import shared_placement_path
 
     attempt = _dispatch(data_root, 'short-reader-test', payload={
         'model': 'gpt-x', 'messages': [{'role': 'user', 'content': 'go'}],
     })
     ref = _manifest(attempt)['redacted_projection_ref']
-    placement = shared_placement_path(data_root, ref['sha256'])
-    assert len(gzip.decompress(placement.read_bytes())) > ref['size']
+    skeleton = _replace_view_skeleton(data_root, 'short-reader-test', ref['sha256'], lambda same: same)
+    assert len(skeleton) > ref['size']
     raw = observability.read_blob_ref(data_root, ref, max_bytes=ref['size'], raw_bytes=True)
     assert hashlib.sha256(raw).hexdigest() == ref['sha256'] and len(raw) == ref['size']
     with pytest.raises(ValueError, match='byte limit'):
@@ -205,18 +214,21 @@ def test_local_request_reader_logical_bound_is_not_shared_skeleton_bound(data_ro
 @pytest.mark.parametrize('damage', ['missing', 'damaged'])
 def test_local_request_reader_reads_a_packed_request_from_its_task_pack(data_root, capsys, damage):
     """Once its task is packed, an attempt's request is read from the task's own pack: a missing or damaged shared
-    evidence index neither stops the export nor is rebuilt or marked by it (the packing pass owns that index)."""
-    from ouroboros import evidence_packer, evidence_packs, store
+    evidence index neither stops the export nor is rebuilt or marked by it (the ``evidence_index`` job owns that
+    index)."""
+    from ouroboros import evidence_packs, store
     from ouroboros.context_attempt_reader import main
     from ouroboros.utils import utc_now_iso
+    from tests import _legacy_packs as legacy
 
     attempt = _dispatch(data_root, 'packed-reader-test')
-    with store.open_store(data_root, write=True) as txn:  # a finished task, which the packing pass packs
+    legacy.as_an_earlier_body_wrote_it(data_root)  # the bodies an earlier body packed
+    with store.open_store(data_root, write=True) as txn:  # a finished task, which an earlier body's packer packed
         txn.store_task({'task_id': 'packed-reader-test', 'status': 'completed', '_schema_version': 1,
                         'updated_at': utc_now_iso()})
     evidence_packs._READERS.clear()
     try:
-        evidence_packer.run_pass(data_root)
+        assert legacy.pack_settled(data_root)['packed'] >= 1
         ref = _manifest(attempt)['redacted_projection_ref']
         assert not pathlib.Path(ref['path']).exists()
         assert not evidence_packs.shared_placement_path(data_root, ref['sha256']).exists()
@@ -673,6 +685,7 @@ def test_a_known_candidate_is_still_sealed_before_the_send_with_the_whole_walks_
     manifest = _manifest(final)
     (candidate, present), = sent
     assert pathlib.Path(final["candidate_manifest_ref"]["path"]).name in present, "sealed before the send"
+    assert not pathlib.Path(manifest["full_payload_ref"]["path"]).exists(), "the record lives in the call container"
     stored, intact = seal_mod._read_blob_bytes(manifest)
     assert intact and stored == seal_mod._reconstruct_blob_bytes(candidate)
     rows = [row for row in manifest["model_send_seal"]["exclusions"] if row["class"] == "secret_redaction"]
@@ -778,14 +791,11 @@ def _tampering_persist(monkeypatch, tamper):
 
 def test_corrupted_blob_yields_reconstruction_fact_and_does_not_block(data_root, monkeypatch):
     def corrupt_blob(manifest_path: pathlib.Path):
-        from ouroboros.evidence_packs import shared_placement_path
-
         manifest = json.loads(manifest_path.read_text())
-        # The view is stored once: its durable record is the skeleton placement, not the canonical loose name.
-        blob = shared_placement_path(data_root, manifest["full_payload_ref"]["sha256"])
-        assert blob.is_file() and not pathlib.Path(manifest["full_payload_ref"]["path"]).exists()
-        with gzip.open(blob, "wb") as handle:
-            handle.write(b'{"tampered": true}')
+        # The view is stored once: its durable record is the skeleton row, not the canonical loose name.
+        assert not pathlib.Path(manifest["full_payload_ref"]["path"]).exists()
+        _replace_view_skeleton(data_root, manifest["task_id"], manifest["full_payload_ref"]["sha256"],
+                               lambda _skeleton: b'{"tampered": true}')
 
     _tampering_persist(monkeypatch, corrupt_blob)
     final = _dispatch(data_root, "task-corrupt-blob")

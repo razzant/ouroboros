@@ -262,7 +262,7 @@ def test_an_untrusted_computer_takes_no_new_session(host, tmp_path):
 def test_an_ignored_output_comes_home_before_the_host_copy_may_go_and_a_large_one_holds_it(host, tmp_path):
     from types import SimpleNamespace
 
-    from ouroboros import remote_returns, remote_workspace
+    from ouroboros import remote_retirement, remote_returns, remote_workspace
 
     copy = _copy(tmp_path)
     (copy / ".gitignore").write_text("build/\n.env\nnode_modules/\n")
@@ -301,8 +301,8 @@ def test_an_ignored_output_comes_home_before_the_host_copy_may_go_and_a_large_on
     assert remote_returns.hold("inv-out") == "files_not_returned"
     row = SimpleNamespace(settled=True, snapshot_id="", patch_disposed=True, superseded_by="", patch_captured=True,
                           invocation_id="inv-out")
-    assert remote_workspace._row_hold(row) == "files_not_returned"
-    assert remote_returns.release("inv-out") == 1 and remote_workspace._row_hold(row) == ""
+    assert remote_retirement._row_hold(row) == "files_not_returned"
+    assert remote_returns.release("inv-out") == 1 and remote_retirement._row_hold(row) == ""
 
 
 def test_a_queued_session_is_renewed_too_and_expires_unstarted_without_renewals(host, tmp_path):

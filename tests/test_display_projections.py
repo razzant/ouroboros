@@ -20,6 +20,7 @@ import logging
 import queue
 import threading
 import time
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -42,7 +43,7 @@ def _pass_ended() -> None:
 
 
 def _loop_turns_while_held(monkeypatch, tmp_path, holding, mark, install=lambda: None, turns=4):
-    """The REAL ``server._run_supervisor`` for ``turns`` turns, the last a Stop. Each turn's maintenance look
+    """The REAL ``server._run_supervisor`` for ``turns`` turns followed by Stop. Each turn's maintenance look
     calls ``mark(ctx, turn)`` (what that turn's events marked) and dispatches the display projections as the
     production look does; every turn after the first takes owner input only once the pass the first turn
     started stands in its held seam, and records whether it still stands. Returns the loop's event context and
@@ -50,7 +51,7 @@ def _loop_turns_while_held(monkeypatch, tmp_path, holding, mark, install=lambda:
     import server
     from tests.test_server_shutdown import _run, _supervisor_harness
 
-    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * (turns - 1) + ["stop"])
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * turns + ["stop"])
     install()
     contexts, taken = [], []
 
@@ -178,6 +179,7 @@ def test_the_loop_serves_owner_input_and_stop_while_the_after_update_state_repla
         counts = update_generation_facts.sample()["duty_overruns"]
         hold()
         published.append(counts)
+        return True
 
     def mark(_ctx, turn):  # the watchdog found one more duty past its cadence this turn
         duty = {"name": f"duty-{turn}", "ident": None, "since": time.time() - 61, "alerted": False}
@@ -206,6 +208,503 @@ def test_the_loop_serves_owner_input_and_stop_while_the_after_update_state_repla
     assert all(row["stack"] == [row["duty"].replace("duty", "frame")] for row in rows if row["type"] == "host_duty_stall")
 
 
+_OLD_ACTIVITY = "2026-11-30T10:00:00+00:00"
+_FIRST_ACTIVITY = "2026-11-30T10:01:00+00:00"
+_NEXT_ACTIVITY = "2026-11-30T10:02:00+00:00"
+_ORIGINAL_ZONE_TIME = "2026-11-30T10:00:30+00:00"
+_LAST_ACTIVITY = "2026-11-30T10:03:00+00:00"
+_ZONE_KEY = "owner_last_reported_zone"
+
+
+@pytest.fixture
+def owner_activity_intake(tmp_path, monkeypatch):
+    import server
+    from ouroboros.owner_relay import owner_row_source
+    from supervisor import message_bus, state
+
+    state.save_state({"owner_id": 7, "owner_chat_id": 42, "owner_external_id": 7,
+                      "owner_external_chat_id": 42, "last_owner_message_at": _OLD_ACTIVITY}, drive_root=tmp_path)
+    routed, frames = [], []
+    bridge = SimpleNamespace(push_log=frames.append, broadcast=lambda _frame: None)
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, bridge=bridge, RUNNING={},
+                          load_state=partial(state.load_state, drive_root=tmp_path),
+                          update_state=partial(state.update_state, drive_root=tmp_path),
+                          append_jsonl=lambda *_args: None)
+    for key, value in (("_CONTEXT", ctx), ("_CLOSED", threading.Event()), ("_ACTIVITY", None), ("_ACTIVITY_RETRY_AT", 0.0),
+                       ("_ROWS", collections.deque()), ("LATCH", threading.Lock())):
+        # The activity slots exist only on the candidate. The paired progress
+        # control should fail for the blocked input on the old code, not here.
+        monkeypatch.setattr(display_projections, key, value, raising=not key.startswith("_ACTIVITY"))
+    monkeypatch.setattr(update_generation_facts, "pending", lambda: False)
+    monkeypatch.setattr(update_generation_facts, "publish_pending", lambda: None)
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(server, "_route_owner_message", lambda _bridge, _ctx, incoming: routed.append(incoming["text"]))
+
+    def intake(offset, *, accepted_at=None, accepted_zone=None, **overrides):
+        msg = {"chat": {"id": 42}, "from": {"id": 7}, "source": "skill:telegram-bridge", "text": f"message {offset}"}
+        if accepted_at is not None:
+            client_id = f"web-{offset}"
+            surface = {"timezone": accepted_zone} if accepted_zone is not None else {"received_at": accepted_at}
+            row = message_bus.accept_chat(42, 1, msg["text"], drive_root=tmp_path, ts=accepted_at, source="web",
+                                          client_message_id=client_id, client_surface=surface).row
+            msg.update(source="web", client_message_id=client_id,
+                       accepted_source_row=row, accepted_source_ref=owner_row_source(row)[0])
+            msg["from"] = {"id": 1}
+        event = {"update_id": offset, "message": {**msg, **overrides}}
+        assert server._handle_bridge_update_batch(bridge, [event], offset, ctx, [0]) == offset + 1
+        return msg.get("accepted_source_ref")
+
+    return ctx, intake, routed, frames
+
+
+@pytest.mark.parametrize("held_file", ["state.json", "state.last_good.json"])
+@pytest.mark.parametrize("zoned", [False, True], ids=["no-zone", "known-zone"])
+def test_a_held_owner_activity_replace_does_not_stop_other_ingress_or_heartbeats(
+        tmp_path, monkeypatch, owner_activity_intake, held_file, zoned):
+    """The real bridge consumer, state pair, display duty and event drain; only the replace waits."""
+    import server
+    from ouroboros import server_liveness, utils
+    from supervisor import state
+    from supervisor.event_observation import ObservedEventQueue
+
+    ctx, intake, routed, frames = owner_activity_intake
+    if zoned:
+        ctx.update_state(lambda live: live.update({_ZONE_KEY: {"zone": "Europe/Berlin", "at": _OLD_ACTIVITY}}))
+    stamps = iter((_FIRST_ACTIVITY, _NEXT_ACTIVITY, _LAST_ACTIVITY))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: next(stamps))
+    held, release, hold, _holding = _held_seam()
+    advanced, errors, loop_writes, source = threading.Event(), [], [], []
+    real_replace = utils.replace_atomic
+    real_update = ctx.update_state
+
+    def update(mutator, **kwargs):
+        if threading.current_thread().name == "test-supervisor-intake":
+            loop_writes.append(True)
+        return real_update(mutator, **kwargs)
+
+    ctx.update_state = update
+
+    def replace(src, dst, **kwargs):
+        if dst == tmp_path / "state" / held_file:
+            hold()
+        return real_replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(utils, "replace_atomic", replace)
+    bus = ObservedEventQueue()
+    ctx.RUNNING["neighbour"] = {"started_at": 1.0, "task": {"id": "neighbour", "chat_id": 1}}
+
+    def two_turns():
+        try:
+            intake(0, accepted_at=_FIRST_ACTIVITY)
+            server_maintenance.dispatch_display_projections(ctx)
+            assert held.wait(5), "the actual state pair never entered the held replace"
+            bus.put({"type": "task_heartbeat", "task_id": "neighbour", "ts": _OLD_ACTIVITY})
+            liveness = [time.monotonic(), {}, time.thread_time(), None]
+            server_liveness.drain_worker_events(bus, ctx, liveness, on_restart=lambda *_a: None)
+            source.append(intake(1, accepted_at=_ORIGINAL_ZONE_TIME, accepted_zone="Europe/Berlin" if zoned else None))
+            if zoned:
+                intake(2, accepted_at=_LAST_ACTIVITY)  # the later activity cannot erase the pending zone's actual source
+            advanced.set()
+        except Exception as exc:
+            errors.append(exc)
+
+    loop = threading.Thread(target=two_turns, name="test-supervisor-intake")
+    loop.start()
+    try:
+        assert held.wait(5)
+        assert advanced.wait(4), f"input was still held behind replace; routed={routed}, errors={errors}"
+        assert routed == (["message 0", "message 1", "message 2"] if zoned else ["message 0", "message 1"])
+        assert not loop_writes and not release.is_set()
+        assert ctx.RUNNING["neighbour"]["last_heartbeat_at"] > 1
+        assert any(row["type"] == "task_heartbeat" and row["task_id"] == "neighbour" for row in frames)
+        # The read observes the already published primary, not a writer-lock
+        # barrier. A real control write still needs that lock.
+        assert ctx.load_state()["last_owner_message_at"] == (
+            _OLD_ACTIVITY if held_file == "state.json" else _FIRST_ACTIVITY)
+        if zoned:
+            wake = display_projections.owner_clock_state(tmp_path, ctx.load_state)
+            assert wake[_ZONE_KEY] == {"zone": "Europe/Berlin", "at": _ORIGINAL_ZONE_TIME, "message": source[0]}
+        with pytest.raises(state.StateUnavailable) as contention:
+            ctx.update_state(lambda live: live.update(owner_control="never written"), lock_timeout_sec=0)
+        assert contention.value.reason == "lock_timeout"
+    finally:
+        release.set()
+        loop.join(10)
+        _pass_ended()
+    assert not loop.is_alive() and not errors
+    assert display_projections.drain(time.monotonic() + 10)
+    primary, backup = [json.loads((tmp_path / "state" / name).read_bytes())
+                       for name in ("state.json", "state.last_good.json")]
+    assert primary == backup and primary["last_owner_message_at"] == (_LAST_ACTIVITY if zoned else _NEXT_ACTIVITY)
+    assert "owner_control" not in primary
+    if zoned:
+        assert primary[_ZONE_KEY] == {"zone": "Europe/Berlin", "at": _ORIGINAL_ZONE_TIME, "message": source[0]}
+    else:
+        assert _ZONE_KEY not in primary
+
+
+def test_first_owner_binding_and_zone_report_are_not_deferred(owner_activity_intake):
+    from ouroboros import consciousness_clock
+
+    ctx, intake, routed, _frames = owner_activity_intake
+    ctx.update_state(lambda live: live.update(owner_id=None, owner_chat_id=None))
+    intake(0)
+    state = ctx.load_state()
+    assert (state["owner_id"], state["owner_chat_id"]) == (7, 42)
+    intake(1, task_metadata={"client_surface": {"timezone": "Europe/Berlin"}})
+    assert ctx.load_state()[consciousness_clock.OWNER_ZONE_STATE_KEY]["zone"] == "Europe/Berlin"
+    intake(2, task_metadata={"client_surface": {"timezone": "Asia/Tokyo"}})
+    assert ctx.load_state()[_ZONE_KEY]["zone"] == "Asia/Tokyo"
+    assert routed == ["message 0", "message 1", "message 2"]
+    assert display_projections.take(ctx) is None  # all three facts stood before any display pass
+
+
+@pytest.mark.parametrize("changed_at", [_OLD_ACTIVITY, _ORIGINAL_ZONE_TIME, _FIRST_ACTIVITY],
+                         ids=["older", "same-time-later-ingress", "newer"])
+def test_a_delayed_zone_refresh_does_not_reorder_a_distinct_owner_zone(monkeypatch, owner_activity_intake, changed_at):
+    import server
+
+    ctx, intake, routed, _frames = owner_activity_intake
+    ctx.update_state(lambda live: live.update({_ZONE_KEY: {"zone": "Europe/Berlin", "at": _OLD_ACTIVITY}}))
+    stamps = iter((_FIRST_ACTIVITY, _NEXT_ACTIVITY))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: next(stamps))
+    # The new tab's retry metadata must not supersede the accepted report or its original time.
+    berlin = intake(0, accepted_at=_ORIGINAL_ZONE_TIME, accepted_zone="Europe/Berlin",
+                    task_metadata={"client_surface": {"timezone": "Asia/Tokyo"}})
+    work = display_projections.take(ctx)
+    assert work.activity is not None and ctx.load_state()[_ZONE_KEY]["at"] == _OLD_ACTIVITY
+    tokyo = intake(1, accepted_at=changed_at, accepted_zone="Asia/Tokyo")
+    expected = ({"zone": "Europe/Berlin", "at": _ORIGINAL_ZONE_TIME, "message": berlin} if changed_at == _OLD_ACTIVITY
+                else {"zone": "Asia/Tokyo", "at": changed_at, "message": tokyo})
+    assert ctx.load_state()[_ZONE_KEY] == expected  # different zone is decided synchronously against the pending report
+    display_projections.project(work)
+    assert ctx.load_state()[_ZONE_KEY] == expected and routed == ["message 0", "message 1"]
+    assert ctx.load_state()["last_owner_message_at"] == _NEXT_ACTIVITY
+
+
+def test_delayed_owner_activity_does_not_replace_a_newer_state_stamp(monkeypatch, owner_activity_intake):
+    import server
+
+    ctx, intake, routed, _frames = owner_activity_intake
+    monkeypatch.setattr(server, "utc_now_iso", lambda: _FIRST_ACTIVITY)
+    intake(0)
+    work = display_projections.take(ctx)
+    assert work.activity is not None and ctx.load_state()["last_owner_message_at"] == _OLD_ACTIVITY
+    ctx.update_state(lambda live: live.update(last_owner_message_at="2026-11-30T11:02:00+01:00"))
+    display_projections.project(work)
+    assert ctx.load_state()["last_owner_message_at"] == "2026-11-30T11:02:00+01:00"
+    assert routed == ["message 0"] and display_projections.take(ctx) is None
+
+
+def test_synchronous_zone_change_does_not_move_the_activity_date_back(monkeypatch, owner_activity_intake):
+    import server
+
+    ctx, intake, routed, _frames = owner_activity_intake
+    ctx.update_state(lambda live: live.update(last_owner_message_at=_NEXT_ACTIVITY,
+                                              **{_ZONE_KEY: {"zone": "Europe/Berlin", "at": _OLD_ACTIVITY}}))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: _FIRST_ACTIVITY)
+    tokyo = intake(0, accepted_at=_ORIGINAL_ZONE_TIME, accepted_zone="Asia/Tokyo")
+    live = ctx.load_state()
+    assert live["last_owner_message_at"] == _NEXT_ACTIVITY
+    assert live[_ZONE_KEY] == {"zone": "Asia/Tokyo", "at": _ORIGINAL_ZONE_TIME, "message": tokyo}
+    assert routed == ["message 0"] and display_projections.take(ctx) is None
+
+
+@pytest.mark.parametrize("held_file", ["state.json", "state.last_good.json"])
+def test_a_refused_zone_change_outlives_the_older_held_state_replace(monkeypatch, owner_activity_intake, held_file):
+    """One real Berlin save holds STATE_LOCK; Tokyo still tries it, and only its report has to retry."""
+    import server
+    from ouroboros import utils
+    from supervisor import state
+
+    ctx, intake, routed, _ = owner_activity_intake
+    last = "2026-11-30T10:04:00+00:00"
+    stamps = iter((_FIRST_ACTIVITY, _NEXT_ACTIVITY, _LAST_ACTIVITY, last))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: next(stamps))
+    intake(0, accepted_at=_OLD_ACTIVITY, accepted_zone="Europe/Berlin")
+    berlin = intake(1, accepted_at=_ORIGINAL_ZONE_TIME, accepted_zone="Europe/Berlin")
+    held, release, hold, _ = _held_seam()
+    real_replace = utils.replace_atomic
+
+    def replace(src, dst, **kwargs):
+        if dst == ctx.DRIVE_ROOT / "state" / held_file:
+            hold()
+        return real_replace(src, dst, **kwargs)
+
+    real_update = ctx.update_state
+    calls, refused = [], []
+    ingress_thread = threading.current_thread()
+
+    def update(mutator):
+        if threading.current_thread() is not ingress_thread:
+            return real_update(mutator)
+        calls.append(True)
+        try:
+            return real_update(mutator, lock_timeout_sec=0)
+        except state.StateUnavailable as exc:
+            refused.append(exc.reason)
+            raise
+
+    monkeypatch.setattr(utils, "replace_atomic", replace)
+    ctx.update_state = update
+    server_maintenance.dispatch_display_projections(ctx)
+    try:
+        assert held.wait(5), "the older Berlin writer never reached the real replace"
+        # Same recorded timestamp, different reports: actual intake orders the tie. The canonical
+        # source row takes precedence over metadata carried along by a retry from another device.
+        tokyo = intake(2, accepted_at=_ORIGINAL_ZONE_TIME, accepted_zone="Asia/Tokyo",
+                       task_metadata={"client_surface": {"timezone": "Europe/Berlin"}})
+        assert calls == [True] and refused == ["lock_timeout"]
+        intake(3, accepted_at=_LAST_ACTIVITY)  # latest date, no zone
+        assert calls == [True] and routed == ["message 0", "message 1", "message 2", "message 3"]
+        expected = {"zone": "Asia/Tokyo", "at": _ORIGINAL_ZONE_TIME, "message": tokyo}
+        assert ctx.load_state()[_ZONE_KEY]["zone"] == "Europe/Berlin"
+        assert display_projections.owner_clock_state(ctx.DRIVE_ROOT, ctx.load_state)[_ZONE_KEY] == expected
+    finally:
+        release.set()
+        _pass_ended()
+
+    assert ctx.load_state()[_ZONE_KEY] == {"zone": "Europe/Berlin", "at": _ORIGINAL_ZONE_TIME, "message": berlin}
+    server_maintenance.dispatch_display_projections(ctx)
+    _pass_ended()
+    primary, backup = [json.loads((ctx.DRIVE_ROOT / "state" / name).read_bytes())
+                       for name in ("state.json", "state.last_good.json")]
+    assert primary == backup and primary[_ZONE_KEY] == expected
+    assert primary["last_owner_message_at"] == last
+
+
+@pytest.mark.parametrize("failed_file", ["state.json", "state.last_good.json"])
+def test_a_failed_synchronous_pair_keeps_the_newest_dated_report(monkeypatch, owner_activity_intake, failed_file):
+    import server
+    from supervisor import state
+
+    ctx, intake, _, _ = owner_activity_intake
+    stamps = iter((_FIRST_ACTIVITY, _NEXT_ACTIVITY, _LAST_ACTIVITY))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: next(stamps))
+    intake(0, accepted_at=_OLD_ACTIVITY, accepted_zone="Europe/Berlin")
+    real_write = state.atomic_write_text
+    failures = []
+
+    def write(path, payload):
+        if path.name == failed_file:
+            failures.append(json.loads(payload)[_ZONE_KEY])
+            raise OSError(errno.EIO, "injected state write failure")
+        return real_write(path, payload)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(state, "atomic_write_text", write)
+        tokyo = intake(1, accepted_at=_FIRST_ACTIVITY, accepted_zone="Asia/Tokyo")
+        expected = {"zone": "Asia/Tokyo", "at": _FIRST_ACTIVITY, "message": tokyo}
+        assert failures == [expected], "the changed timezone still tried a synchronous save"
+        assert ctx.load_state()[_ZONE_KEY]["zone"] == (
+            "Europe/Berlin" if failed_file == "state.json" else "Asia/Tokyo")
+        assert display_projections.owner_clock_state(ctx.DRIVE_ROOT, ctx.load_state)[_ZONE_KEY] == expected
+        # Reordered older input on another device can neither overwrite a pending Tokyo nor erase it.
+        intake(2, accepted_at=_ORIGINAL_ZONE_TIME, accepted_zone="America/New_York")
+        assert failures == [expected, expected]
+    assert display_projections.drain(time.monotonic() + 10)
+    primary, backup = [json.loads((ctx.DRIVE_ROOT / "state" / name).read_bytes())
+                       for name in ("state.json", "state.last_good.json")]
+    assert primary == backup and primary[_ZONE_KEY] == expected and primary["last_owner_message_at"] == _LAST_ACTIVITY
+
+
+@pytest.mark.parametrize("quality", ["recovered-primary", "unconfirmed-owner", "transient-backup"])
+def test_only_a_current_primary_with_a_proven_owner_can_defer(monkeypatch, owner_activity_intake, quality):
+    import server
+    from supervisor import state
+
+    ctx, intake, routed, _ = owner_activity_intake
+    if quality == "transient-backup":
+        (ctx.DRIVE_ROOT / "state" / "state.json").unlink()
+    else:
+        key = "owner_chat_id" if quality == "unconfirmed-owner" else "bg_consciousness_enabled"
+        ctx.update_state(lambda live: state.mark_unconfirmed(live, key))
+    seen = ctx.load_state()
+    assert seen[state.STATE_READ_KEY]["source"] == ("backup" if quality == "transient-backup" else "primary")
+    assert state.control_value(seen, "owner_chat_id")[0] is (quality != "unconfirmed-owner")
+
+    monkeypatch.setattr(server, "utc_now_iso", lambda: _NEXT_ACTIVITY)
+    intake(0)
+    assert routed == ["message 0"]
+    pending = display_projections.take(ctx)
+    if quality == "recovered-primary":
+        assert pending is not None and ctx.load_state()["last_owner_message_at"] == _OLD_ACTIVITY
+        display_projections.project(pending)
+        assert state.control_value(ctx.load_state(), "bg_consciousness_enabled") == (False, None)
+    else:
+        assert pending is None  # fall back to the same synchronous stamp/recovery as before
+    assert ctx.load_state()["last_owner_message_at"] == _NEXT_ACTIVITY
+
+
+def test_telegram_first_defers_the_exact_primary_pairs_date_without_registering_commands(monkeypatch, owner_activity_intake):
+    import server
+
+    ctx, intake, routed, _ = owner_activity_intake
+    ctx.update_state(lambda live: live.update(owner_id=None, owner_chat_id=None, owner_external_id=None,
+                                              owner_external_chat_id=None))
+    stamps = iter((_FIRST_ACTIVITY, _NEXT_ACTIVITY, _LAST_ACTIVITY))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: next(stamps))
+    telegram = {"source": "skill:telegram", "from": {"id": 42}}
+    intake(0, **telegram)  # native Telegram relays from the paired private chat, where user and chat ids match
+    assert (ctx.load_state()["owner_id"], ctx.load_state()["owner_chat_id"]) == (42, 42)
+    assert ctx.load_state()["last_owner_message_at"] == _FIRST_ACTIVITY and display_projections.take(ctx) is None
+    intake(1, task_metadata={"client_surface": {"timezone": "Asia/Tokyo"}}, **telegram)
+    assert ctx.load_state()["last_owner_message_at"] == _FIRST_ACTIVITY and routed == ["message 0", "message 1"]
+    pending = display_projections.take(ctx)
+    assert pending is not None
+    display_projections.project(pending)
+    live = ctx.load_state()
+    assert live["last_owner_message_at"] == _NEXT_ACTIVITY and _ZONE_KEY not in live
+    assert live["owner_external_id"] is live["owner_external_chat_id"] is None
+
+    replies = []
+    ctx.send_with_budget = lambda chat, text, **_: replies.append((chat, text))
+    intake(2, text="/status", **telegram)
+    assert ctx.load_state()["last_owner_message_at"] == _LAST_ACTIVITY
+    assert (ctx.load_state()["owner_external_id"], ctx.load_state()["owner_external_chat_id"]) == (42, 42)
+    assert replies == [(42, "✅ Owner chat registered. Send the command again to execute it.")]
+    assert display_projections.take(ctx) is None
+
+
+@pytest.mark.parametrize("sender", [7, 8, None, "7"], ids=["other-chat", "other-sender", "missing", "coerced"])
+def test_primary_only_activity_does_not_defer_a_partial_or_coerced_pair(monkeypatch, owner_activity_intake, sender):
+    import server
+
+    ctx, intake, _, _ = owner_activity_intake
+    ctx.update_state(lambda live: live.update(owner_external_id=None, owner_external_chat_id=None))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: _NEXT_ACTIVITY)
+    chat = 43 if sender == 7 else 42
+    intake(0, source="skill:telegram", chat={"id": chat}, **{"from": {"id": sender}})
+    assert display_projections.take(ctx) is None and ctx.load_state()["last_owner_message_at"] == _NEXT_ACTIVITY
+    assert ctx.load_state()["owner_external_id"] is None and _ZONE_KEY not in ctx.load_state()
+
+
+@pytest.mark.parametrize("failed_file", ["state.json", "state.last_good.json"])
+def test_a_refused_start_and_a_failed_pair_write_keep_the_same_activity_due(
+        caplog, monkeypatch, owner_activity_intake, failed_file):
+    import server
+    from supervisor import state
+
+    ctx, intake, routed, _frames = owner_activity_intake
+    ctx.update_state(lambda live: live.update({_ZONE_KEY: {"zone": "Europe/Berlin", "at": _OLD_ACTIVITY}}))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: _FIRST_ACTIVITY)
+    ref = intake(0, accepted_at=_ORIGINAL_ZONE_TIME, accepted_zone="Europe/Berlin")
+
+    def refused(latch, *_args):
+        latch.release()
+        return False
+
+    display_projections.dispatch(ctx, refused, lambda *_a: pytest.fail("latch already occupied"))
+    assert routed == ["message 0"] and ctx.load_state()["last_owner_message_at"] == _OLD_ACTIVITY
+    real_write = state.atomic_write_text
+
+    def write(path, payload):
+        if path.name == failed_file:
+            raise OSError(errno.EIO, "injected state write failure")
+        return real_write(path, payload)
+
+    work = display_projections.take(ctx)
+    assert work.activity is not None
+    with monkeypatch.context() as failing:
+        failing.setattr(state, "atomic_write_text", write)
+        display_projections.project(work)
+    primary_written = failed_file == "state.last_good.json"
+    assert ("backup_write_failed" if primary_written else "primary_write_failed") in caplog.text
+    assert f"primary_written={primary_written}" in caplog.text
+    assert ctx.load_state()["last_owner_message_at"] == (_FIRST_ACTIVITY if primary_written else _OLD_ACTIVITY)
+    assert display_projections.take(ctx) is None  # the duty's retry cadence, not apparent success
+    # No new input supplies the missing fact. The existing bounded final pass repairs the pair.
+    assert display_projections.drain(time.monotonic() + 10)
+    primary, backup = [json.loads((ctx.DRIVE_ROOT / "state" / name).read_bytes())
+                       for name in ("state.json", "state.last_good.json")]
+    assert primary == backup and primary["last_owner_message_at"] == _FIRST_ACTIVITY
+    assert primary[_ZONE_KEY] == {"zone": "Europe/Berlin", "at": _ORIGINAL_ZONE_TIME, "message": ref}
+    assert routed == ["message 0"]
+
+
+@pytest.mark.parametrize("finish", ["retry", "drain"])
+def test_activity_waits_for_retry_when_the_state_recovery_log_fails(
+        caplog, monkeypatch, owner_activity_intake, finish):
+    import server
+
+    ctx, intake, routed, _ = owner_activity_intake
+    ctx.update_state(lambda live: live.update({_ZONE_KEY: {"zone": "Europe/Berlin", "at": _OLD_ACTIVITY}}))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: _FIRST_ACTIVITY)
+    now = [1000.0]
+    monkeypatch.setattr(display_projections, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    ref = intake(0, accepted_at=_ORIGINAL_ZONE_TIME, accepted_zone="Europe/Berlin")
+    root = ctx.DRIVE_ROOT
+    primary_path = root / "state" / "state.json"
+    primary_path.unlink()  # lost after intake; the deferred writer has a real last-good copy to restore
+    mkdir = type(root).mkdir
+
+    def unavailable(path, *args, **kwargs):
+        if path == root / "logs":
+            raise PermissionError(errno.EACCES, "recovery log directory unavailable", str(path))
+        return mkdir(path, *args, **kwargs)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(type(root), "mkdir", unavailable)
+        with caplog.at_level(logging.WARNING, logger=display_projections.log.name):
+            display_projections.project(display_projections.take(ctx))
+    (failure,) = [r for r in caplog.records if r.getMessage() == "Display projection step failed: owner activity"]
+    assert isinstance(failure.exc_info[1], PermissionError) and failure.exc_info[1].errno == errno.EACCES
+    assert json.loads(primary_path.read_bytes())["last_owner_message_at"] == _OLD_ACTIVITY
+    expected = {"zone": "Europe/Berlin", "at": _ORIGINAL_ZONE_TIME, "message": ref}
+    assert display_projections.owner_clock_state(root, ctx.load_state)[_ZONE_KEY] == expected
+    now[0] += display_projections.BUDGET_PROJECTION_RETRY_SEC - 1
+    assert display_projections.take(ctx) is None, "a failed recovery must not re-arm the next tick"
+    if finish == "drain":
+        assert display_projections.drain(now[0] + 5)
+    else:
+        now[0] += 1
+        work = display_projections.take(ctx)
+        assert work is not None and work.activity is not None
+        display_projections.project(work)
+    primary, backup = [json.loads(path.read_bytes()) for path in
+                       (primary_path, primary_path.with_name("state.last_good.json"))]
+    assert primary == backup and primary["last_owner_message_at"] == _FIRST_ACTIVITY and primary[_ZONE_KEY] == expected
+    assert routed == ["message 0"] and display_projections.take(ctx) is None
+
+
+@pytest.mark.parametrize("zone", ["Europe/Berlin", "Asia/Tokyo"], ids=["refresh", "refused-change"])
+def test_refresh_cannot_cross_reset_identity_or_reopen_without_grace(tmp_path, monkeypatch, owner_activity_intake, zone):
+    import server
+    from supervisor import message_bus, state
+
+    ctx, intake, routed, _frames = owner_activity_intake
+    ctx.update_state(lambda live: live.update({_ZONE_KEY: {"zone": "Europe/Berlin", "at": _OLD_ACTIVITY}}))
+    original, successor = tmp_path, tmp_path / "reset"
+    state.save_state({"owner_id": 7, "owner_chat_id": 42, "last_owner_message_at": _OLD_ACTIVITY,
+                      _ZONE_KEY: ctx.load_state()[_ZONE_KEY]}, drive_root=successor)
+    assert ctx.load_state()["initialization_id"] != state.load_state(drive_root=successor)["initialization_id"]
+    target = original
+    ctx.update_state = lambda mutate: state.update_state(mutate, drive_root=target)
+    stamps = iter((_FIRST_ACTIVITY, _NEXT_ACTIVITY))
+    monkeypatch.setattr(server, "utc_now_iso", lambda: next(stamps))
+    with monkeypatch.context() as failing:
+        if zone == "Asia/Tokyo":
+            failing.setattr(state, "acquire_file_lock", lambda *_a, **_k: None)
+        intake(0, accepted_at=_ORIGINAL_ZONE_TIME, accepted_zone=zone)
+    work = display_projections.take(ctx)
+    assert work.activity is not None
+    target = successor  # the same writer finds a different installation after acquiring its state lock
+    wake = display_projections.owner_clock_state(original, lambda: state.load_state(drive_root=successor))
+    assert wake[_ZONE_KEY] == {"zone": "Europe/Berlin", "at": _OLD_ACTIVITY}
+    display_projections.project(work)
+    assert state.load_state(drive_root=successor)[_ZONE_KEY]["at"] == _OLD_ACTIVITY
+    assert state.load_state(drive_root=successor)["last_owner_message_at"] == _OLD_ACTIVITY
+    target = original
+    intake(1, accepted_at=_NEXT_ACTIVITY)
+    assert display_projections.drain(None)  # the exit had no grace; no activity write starts
+    display_projections.reopen()
+    display_projections.bind(ctx)
+    assert display_projections.take(ctx) is None
+    assert ctx.load_state()["last_owner_message_at"] == _OLD_ACTIVITY
+    assert message_bus.accepted_chat_message(original, 42, "web-1")["text"] == "message 1"
+    assert routed == ["message 0", "message 1"]
+
+
 @pytest.mark.parametrize("ending", ["restart_turn", "restart_during_intake", "stop_during_intake"])
 def test_a_turn_a_stop_or_restart_ends_leaves_its_marks_to_the_exits_last_pass(monkeypatch, tmp_path, ending):
     """The turn whose drain marked the budget can end before its maintenance look dispatches: a restart seen
@@ -217,13 +716,15 @@ def test_a_turn_a_stop_or_restart_ends_leaves_its_marks_to_the_exits_last_pass(m
     from supervisor import state as state_mod
     from tests.test_server_shutdown import _run, _supervisor_harness
 
-    rec = _supervisor_harness(monkeypatch, tmp_path, ["restart"] if ending == "restart_turn" else ["ok"])
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"])
     writes = []
     monkeypatch.setattr(state_mod, "update_budget_from_usage",
                         lambda usage: writes.append(threading.current_thread().name) or True)
 
     def drain(_queue, ctx, *_args, **_kwargs):
-        ctx.budget_projection_dirty = True  # the turn drained one llm_usage event
+        display_projections.mark_budget_dirty(ctx)  # the turn drained one llm_usage event
+        if ending == "restart_turn":
+            rec.restart.set()
         return False
 
     def intake(_bridge, offset, _ctx, **_kwargs):
@@ -251,6 +752,59 @@ def test_a_turn_a_stop_or_restart_ends_leaves_its_marks_to_the_exits_last_pass(m
     assert writes == [last] and ctx.budget_projection_dirty is True, "nothing starts after the last pass"
 
 
+def test_usage_mark_cannot_arrive_between_budget_take_and_clear():
+    checking, clear, mark_attempt, marked = (threading.Event() for _ in range(4))
+    taken, writes = [], []
+
+    class Context:
+        dirty = False
+
+        @property
+        def budget_projection_dirty(self):
+            held = self.dirty
+            if threading.current_thread().name == "projection-test-take":
+                checking.set()
+                clear.wait(5)
+            return held
+
+        @budget_projection_dirty.setter
+        def budget_projection_dirty(self, value):
+            self.dirty = value
+
+        def update_budget_from_usage(self, _usage):
+            writes.append(True)
+            return True
+
+    ctx = Context()
+    display_projections.mark_budget_dirty(ctx)
+    taker = threading.Thread(target=lambda: taken.append(display_projections._take_budget_mark(ctx)),
+                             name="projection-test-take")
+
+    def mark_again():
+        mark_attempt.set()
+        display_projections.mark_budget_dirty(ctx)
+        marked.set()
+
+    producer = threading.Thread(target=mark_again)
+    taker.start()
+    try:
+        assert checking.wait(5)
+        producer.start()
+        assert mark_attempt.wait(5) and not marked.wait(0.1)
+    finally:
+        clear.set()
+        taker.join(5)
+        if producer.ident is not None:
+            producer.join(5)
+    assert not taker.is_alive() and not producer.is_alive() and marked.is_set()
+    [older] = taken
+    older()
+    assert ctx.budget_projection_dirty and len(writes) == 1
+    later = display_projections._take_budget_mark(ctx)
+    later()
+    assert not ctx.budget_projection_dirty and writes == [True, True]
+
+
 @pytest.mark.parametrize("first", ["census", "teardown"])
 @pytest.mark.parametrize("stands", [True, False], ids=["pass-stands", "pass-ends"])
 def test_the_restart_census_takes_the_last_pass_before_the_store_switch(tmp_path, monkeypatch, stands, first):
@@ -263,9 +817,11 @@ def test_the_restart_census_takes_the_last_pass_before_the_store_switch(tmp_path
     the switch; a pass that ended lets the switch run. No pass starts after the census either way."""
     import server
     from ouroboros import server_control, store_switch
+    from tests._workspace_git import git_repository
 
     root = tmp_path / "data"
     root.mkdir()
+    repo = git_repository(tmp_path / "repo")  # checkout proof precedes the quiescence check
     grace = [None]
     monkeypatch.setattr("ouroboros.owned_shutdown.stop_deadline", lambda: grace[0])
     monkeypatch.setattr(server, "DATA_DIR", root)
@@ -311,7 +867,7 @@ def test_the_restart_census_takes_the_last_pass_before_the_store_switch(tmp_path
                             lambda *_: lambda intent: (switches.append(intent) or True, "switched"))
         store_switch.record_switch_intent(root, target_sha="example-target", target_ref="example", reason="test",
                                           door="ui_rollback")
-        outcome = store_switch.switch_at_restart(root, root, cleanup)
+        outcome = store_switch.switch_at_restart(root, repo, cleanup)
         if stands:
             assert (outcome["status"], outcome["reason"]) == ("refused", "quiescence_unconfirmed")
             assert outcome["blockers"] == ["display_pass_alive"] and switches == []
@@ -364,7 +920,7 @@ def test_each_lifespan_of_an_imported_host_takes_its_last_pass_and_hands_its_soc
     monkeypatch.setattr(srv.app.app.state, "drive_root", drive_root)
     monkeypatch.setattr(srv.app.app.state, "repo_dir", tmp_path / "repo")
     _patch_lifespan_for_drive_root_test(monkeypatch, srv, {}, request)
-    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda: None)
+    monkeypatch.setattr(srv, "_boot_managed_update_tasks", lambda *_: None)
     monkeypatch.setattr("ouroboros.config.get_skills_repo_path", lambda: "")
     monkeypatch.setattr("supervisor.workers.kill_workers", lambda **_kw: None)
     grace_end = time.monotonic() + 60
@@ -685,7 +1241,7 @@ def test_the_exit_takes_one_last_pass_with_the_queued_rows_and_the_bound_mark_an
     rows, writes = [], []
     monkeypatch.setattr("supervisor.state.append_jsonl", lambda _path, row: rows.append(row) or True)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     running = {"name": "cold-custody", "ident": None, "since": time.time() - 700, "alerted": False}
 
     def write(_usage):  # the last pass's budget write; meanwhile the watchdog alerts the overrunning cold-custody pass
@@ -812,7 +1368,8 @@ def test_a_backup_write_failure_is_typed_and_the_pair_converges_after_another_wr
     import ouroboros.usage_accounting as accounting
     from supervisor import state
 
-    state.init(tmp_path, total_budget_limit=0.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
 
     def settle(task: str) -> None:
@@ -874,7 +1431,7 @@ def test_the_last_pass_writes_the_closing_row_an_overrunning_display_pass_queued
     rows = []
     monkeypatch.setattr("supervisor.state.append_jsonl", lambda _path, row: rows.append(row) or True)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     held, release, hold, _holding = _held_seam()
     ctx = SimpleNamespace(DRIVE_ROOT=None, RUNNING={}, budget_projection_dirty=True,
                           update_budget_from_usage=lambda usage: hold() or True)
@@ -916,7 +1473,7 @@ def test_a_duty_that_ends_after_the_last_pass_writes_its_own_closing_row_and_lea
     journal.parent.mkdir()
     monkeypatch.setattr(display_projections, "DATA_DIR", tmp_path)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     grace_end = time.monotonic() + 10.0
     monkeypatch.setattr(owned_shutdown, "stop_deadline", lambda: grace_end)
     held, release, hold, _holding = _held_seam()
@@ -976,7 +1533,7 @@ def test_a_duty_that_ends_during_the_last_pass_waits_for_the_row_that_pass_is_wr
 
     monkeypatch.setattr("supervisor.state.append_jsonl", append)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     duty = {"name": "cold-custody", "ident": None, "since": time.time() - 700, "alerted": False}
     display_projections.journal_duty_stall(duty, 600.0, [], {})
     drained = []
@@ -1019,7 +1576,7 @@ def test_an_alerted_display_pass_ending_after_the_close_writes_its_rows_with_its
 
     monkeypatch.setattr("supervisor.state.append_jsonl", append)
     monkeypatch.setattr(update_generation_facts, "_duties", {})
-    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: None)
+    monkeypatch.setattr(update_generation_facts, "_publish_after", lambda: True)
     grace_end = time.monotonic() + 0.6
     monkeypatch.setattr(owned_shutdown, "stop_deadline", lambda: grace_end)
     held, release, hold, _holding = _held_seam()

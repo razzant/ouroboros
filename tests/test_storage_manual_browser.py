@@ -158,9 +158,10 @@ def drive(page, url, stub, evidence, errors):
     capsule = tray.locator("[data-free-manual-go]")
     expect(capsule).to_have_text("Discard 1 copy")
     assert "btn-danger" in capsule.get_attribute("class")
-    tray.locator('details[data-key="manual-paths-1"] > summary').click()
-    expect(tray.locator('details[data-key="manual-paths-1"] .storage-largest-item')).to_have_count(50)
-    expect(tray.locator('details[data-key="manual-paths-1"]')).to_contain_text("11 more are not listed.")
+    paths = tray.locator('[data-free-manual-item="many"] details[data-key^="manual-paths-"]')  # keyed by the copy's id
+    paths.locator(":scope > summary").click()
+    expect(paths.locator(".storage-largest-item")).to_have_count(50)
+    expect(paths).to_contain_text("11 more are not listed.")
     _no_overflow(page, "paths open")
     page.screenshot(path=str(evidence / "manual-chosen-paths-open.png"))
 

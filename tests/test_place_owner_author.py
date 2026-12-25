@@ -46,6 +46,280 @@ def _place_row(place_id, actor_id="anton", *, text="Ship the long answer, the en
             "transport": transport, "presence_provenance": {"place_id": place_id}, "place_id": place_id, **extra}
 
 
+def _selected_place_start(tmp_path, monkeypatch, place):
+    """My human's message at ``place``, held by a Main turn that selected it to open new work."""
+    from ouroboros.owner_relay import owner_row_address, owner_row_source, retain_owner_message
+    from ouroboros.presence_admission import admit_presence_turn
+    from ouroboros.presence_runner import PresenceTurnEvent, capture_presence_event
+    from ouroboros.tools.control import _start_task
+    from tests.test_continue_quiz_origin import _owner_turn
+
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(tmp_path / "projects"))
+    _, workers, turn, _, _, _ = _owner_turn(tmp_path, monkeypatch, "words_and_file")
+    admission = admit_presence_turn(drive_root=tmp_path, authenticated_transport_skill="bridge", binding_id=place.place_id,
+                                    provider="chat", account_id="qa", conversation_id="design")
+    event = PresenceTurnEvent("label-1", "chat", "qa", "design", "", "chat:qa:design:0",
+                              {"platform_actor_id": "anton", "display_name": "Anton"}, {}, {},
+                              "Leave the green label beside the index.")
+    capture_presence_event(admission, event, drive_root=tmp_path)
+    [physical] = [entry.row for entry in dialogue_store.rows_by_client_id(tmp_path, event.source_event_id)]
+    address = owner_row_address(physical)
+    ref, words = owner_row_source(physical)
+    assert retain_owner_message(turn, physical)
+    assert _start_task(turn, "Sort the label index", title="Label index", workspace="none", owner_source=address).startswith("OK: task")
+    [first] = workers.PENDING
+    return workers, turn, physical, address, ref, words, first
+
+
+@pytest.mark.parametrize("when", ["confirmed", "revoked_after_hold", "revoked_before_hold"])
+def test_the_selected_place_opening_keeps_its_identity_without_stale_attribution(tmp_path, monkeypatch, place, when):
+    from ouroboros import project_dialogue
+    from ouroboros.owner_held_state import capture_held_rows, restore_held_rows
+    from ouroboros.owner_relay import held_owner_messages, quote_rows
+    from ouroboros.owner_words import _tree_words, carried_owner_corpus, owner_words_contain, safety_sources, task_owner_projection
+    from ouroboros.safety_evidence import UNCONFIRMED_PLACE_MAIL
+    from ouroboros.safety_records import OwnerView, owner_rows_with_ids
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import read_document
+    from supervisor.continuation_admission import admit_continuation
+    from tests.test_continue_quiz_origin import _resumed_reading
+
+    workers, _, _, address, ref, words, first = _selected_place_start(tmp_path, monkeypatch, place)
+    account = dict(author="owner", platform_actor_id="anton", account_id="qa")
+    if when == "revoked_before_hold":
+        places.edit_place(tmp_path, place.place_id, "revoke_owner_account", **account)
+    reader = _resumed_reading(tmp_path, first)
+    held = held_owner_messages(reader)
+    assert (address in held) is (when != "revoked_before_hold")
+    assert first["origin_message_ref"] == ref and first["metadata"]["origin_message_snapshot"]["projectable"] is False
+    if when == "revoked_after_hold":
+        places.edit_place(tmp_path, place.place_id, "revoke_owner_account", **account)
+    revoked = when != "confirmed"
+    quotes, refusal = quote_rows(reader, [address])
+    assert bool(quotes) is not revoked and bool(refusal) is revoked
+    digest = ref["row_sha256"]
+
+    # A new worker builds its quote handles before restoring the checkpoint's maps. The already read Place
+    # opening still supplies attribution when the parked map is empty, without giving the row a quote handle.
+    restarted = _resumed_reading(tmp_path, first)
+    held_owner_messages(restarted)
+    restore_held_rows(restarted, {"task_id": first["id"], **capture_held_rows(reader)})
+    assert (address in held_owner_messages(restarted)) is (when != "revoked_before_hold")
+
+    def no_opening_lookup(*args, **kwargs):
+        pytest.fail("Safety must use the opening the receiver already read")
+
+    with monkeypatch.context() as check:
+        check.setattr(project_dialogue, "owner_message_entry", no_opening_lookup)
+        for current in (reader, restarted):
+            assert any(item.get("row_sha256") == digest for item in _tree_words(current)[0]) is not revoked
+            assert owner_words_contain(current, words) is not revoked
+            view = OwnerView(current)
+            [reading] = [item for item in safety_sources(view, _private=True) if item.get("row_sha256") == digest]
+            assert reading["content"] == words
+            assert reading["source"] == (UNCONFIRMED_PLACE_MAIL if revoked else "origin_message")
+            assert any(item.get("row_sha256") == digest for item, _ in owner_rows_with_ids(view)) is not revoked
+
+    inherited = carried_owner_corpus(reader, first["origin_message_text"])
+    assert any(item.get("row_sha256") == digest for item in inherited) is not revoked
+
+    workers.PENDING.clear()
+    write_task_result(tmp_path, first["id"], "cancelled", result="interrupted", chat_id=first["chat_id"],
+                      root_task_id=first["id"], metadata=first["metadata"], origin_message_ref=ref,
+                      origin_message_text=words, held_owner_messages=held, owner_mailbox={"read_complete": True, "rows": []},
+                      cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+    saved_task = read_document(tmp_path, first["id"])
+    with monkeypatch.context() as check:
+        fetch, reads = project_dialogue.owner_message_entry, []
+
+        def record_opening_lookup(root, ref, **kwargs):
+            reads.append(ref)
+            return fetch(root, ref, **kwargs)
+
+        check.setattr(project_dialogue, "owner_message_entry", record_opening_lookup)
+        owner_rows, _, _ = task_owner_projection(tmp_path, first["id"], task=saved_task, include_mailbox=False)
+        assert any(item.get("row_sha256") == digest for item in owner_rows) is not revoked
+        assert reads == ([ref] if when == "revoked_before_hold" else [])
+    assert read_document(tmp_path, first["id"]) == saved_task
+
+    ack = admit_continuation(first["id"], action_nonce="continue-label-index")
+    assert ack["ok"], ack
+    [continued] = workers.PENDING
+    metadata = continued["metadata"]
+    saved = metadata["continuation"]["owner_sources"]
+    assert saved["original"]["origin_message_ref"] == ref and metadata["origin_message_text"] == words
+    assert saved["held_owner_messages"].get(address) == held.get(address)
+    assert ("Recorded opening from a place (owner account unconfirmed):\n" + words in continued["text"]) is revoked
+    assert ("Owner's original instruction (verbatim):\n" + words in continued["text"]) is not revoked
+    assert any(item.get("row_sha256") == ref["row_sha256"] for item in metadata["owner_corpus"]) is not revoked
+
+
+def test_unreadable_place_opening_needs_source_evidence_not_just_visibility(tmp_path, place):
+    from ouroboros.owner_relay import origin_snapshot
+    from ouroboros.owner_words import unconfirmed_place_rows
+
+    row = _place_row(place.place_id)
+    origin = row_address(row)
+    opaque = {"projectable": False}
+    # Older Place stamps can be separate from the source string. Only the fact of the channel is needed here.
+    stamped = origin_snapshot({**row, "source": ""}, tmp_path)
+    assert stamped["from_place"] is True
+    for snapshot, expected in [(opaque, False), ({**opaque, "source": "web"}, False),
+                               ({**opaque, "source": "presence:chat"}, True), (stamped, True)]:
+        metadata = {"origin_message_ref": origin, "origin_message_snapshot": snapshot}
+        assert (origin["row_sha256"] in unconfirmed_place_rows({}, tmp_path, metadata=metadata)) is expected
+
+
+@pytest.mark.parametrize("failure", ["missing", "transient", "missing_and_cited"])
+def test_a_place_opening_the_started_work_cannot_read_is_never_my_humans_words(tmp_path, monkeypatch, place, failure):
+    """The started work cannot read the selected Place message when it first holds its sources: the row is missing
+    there (or kept in another store), or the lookup fails while its archive imports. Its start recorded the message's
+    place, so every reader withholds the formerly confirmed words instead of passing them on as my human's, and fresh
+    Safety reads nothing to do so."""
+    from ouroboros import project_dialogue
+    from ouroboros.owner_relay import held_owner_messages
+    from ouroboros.owner_words import (FIELD, OWNER_SOURCES, PLACE_CONFIRMED, _tree_words, carried_owner_corpus,
+                                       cited_owner_basis, directive_owner_rows, governing_words_for_schedule,
+                                       owner_words_contain, safety_sources, task_owner_projection)
+    from ouroboros.safety_evidence import UNCONFIRMED_PLACE_MAIL
+    from ouroboros.safety_records import OwnerView, owner_rows_with_ids
+    from ouroboros.store import StoreError
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import read_document
+    from supervisor.continuation_admission import admit_continuation
+    from tests.test_continue_quiz_origin import _resumed_reading
+
+    workers, turn, _, address, ref, words, first = _selected_place_start(tmp_path, monkeypatch, place)
+    if failure == "missing_and_cited":
+        from ouroboros.tools.control import _start_task
+
+        origin = _resumed_reading(tmp_path, first)
+        origin.pending_events, origin.event_queue = [], turn.event_queue
+        assert address in held_owner_messages(origin)
+        workers.PENDING.clear()
+        assert _start_task(origin, "Verify the index", title="Index", workspace="none",
+                           owner_source=address, owner_words=words).startswith("OK: task")
+        [first] = workers.PENDING
+        assert any(row.get("basis") == "cited" for row in first["metadata"]["owner_corpus"])
+    digest, snapshot = ref["row_sha256"], first["metadata"]["origin_message_snapshot"]
+
+    def unavailable(real, error=None):
+        def lookup(root, source, *args, **kwargs):
+            if isinstance(source, dict) and source.get("row_sha256") == digest:
+                if error is not None:
+                    raise error
+                return None
+            return real(root, source, *args, **kwargs)
+        return lookup
+
+    resolve = project_dialogue.resolve_owner_message_source
+    monkeypatch.setattr(project_dialogue, "owner_message_entry", unavailable(project_dialogue.owner_message_entry))
+    monkeypatch.setattr(project_dialogue, "resolve_owner_message_source",
+                        unavailable(resolve, StoreError("archive importing") if failure == "transient" else None))
+    reader = _resumed_reading(tmp_path, first)
+    held = held_owner_messages(reader)
+    assert address not in held and getattr(reader, "_unheld_place_opening", None) is None
+    monkeypatch.setattr(project_dialogue, "resolve_owner_message_source", unavailable(resolve))  # still unreadable
+
+    def no_opening_lookup(*args, **kwargs):
+        pytest.fail("Safety must decide from what the receiver already read")
+
+    def owners(rows):
+        return [row for row in rows if row.get("source") in OWNER_SOURCES | {PLACE_CONFIRMED}
+                and words in str(row.get("content") or row.get("text") or "")]
+
+    with monkeypatch.context() as check:
+        check.setattr(project_dialogue, "owner_message_entry", no_opening_lookup)
+        view = OwnerView(reader)
+        readings = safety_sources(view, _private=True)
+        renderings = {"tree": _tree_words(reader)[0], "directives": directive_owner_rows(reader), "safety": readings,
+                      "safety_ids": [row for row, _ in owner_rows_with_ids(view)]}
+        assert not owner_words_contain(reader, words)
+    renderings.update(schedule=governing_words_for_schedule(reader).get(FIELD, []),
+                      carried=carried_owner_corpus(reader, first["origin_message_text"]))
+    assert {name: bool(owners(rows)) for name, rows in renderings.items()} == dict.fromkeys(renderings, False)
+    assert not cited_owner_basis(reader, words)[0]
+    assert snapshot["from_place"] is True and "attachments" not in snapshot and "source" not in snapshot
+    [reading] = [item for item in readings if item.get("row_sha256") == digest]
+    assert reading["content"] == words and reading["source"] == UNCONFIRMED_PLACE_MAIL
+
+    workers.PENDING.clear()
+    write_task_result(tmp_path, first["id"], "cancelled", result="interrupted", chat_id=first["chat_id"],
+                      root_task_id=first["id"], metadata=first["metadata"], origin_message_ref=ref,
+                      origin_message_text=words, held_owner_messages=held, owner_mailbox={"read_complete": True, "rows": []},
+                      cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
+    owner_rows, _, _ = task_owner_projection(tmp_path, first["id"], task=read_document(tmp_path, first["id"]),
+                                             include_mailbox=False)
+    assert not owners(owner_rows)
+
+    ack = admit_continuation(first["id"], action_nonce="continue-unread-label-index")
+    assert ack["ok"], ack
+    [continued] = workers.PENDING
+    assert "Recorded opening from a place (owner account unconfirmed):\n" + words in continued["text"]
+    assert "Owner's original instruction (verbatim):\n" + words not in continued["text"]
+    assert not owners(continued["metadata"]["owner_corpus"])
+
+
+@pytest.mark.parametrize("withdrawn", [False, True], ids=["confirmed", "revoked"])
+def test_a_cited_copy_of_the_place_opening_follows_the_current_confirmation(tmp_path, monkeypatch, place, withdrawn):
+    """Work opened by a Place message and citing it too carries two copies of it. A helper and fresh Safety read both
+    as my human's words only while the sender's account is still confirmed; the message itself stays on record."""
+    from ouroboros.owner_relay import held_owner_messages, owner_text, quote_rows
+    from ouroboros.owner_words import (FIELD, OWNER_SOURCES, PLACE_CONFIRMED, _tree_words, carried_owner_corpus,
+                                       cited_owner_basis, directive_owner_rows, governing_words_for_schedule,
+                                       owner_words_contain, safety_sources, task_owner_projection, work_words)
+    from ouroboros.safety_evidence import UNCONFIRMED_PLACE_MAIL
+    from ouroboros.safety_records import OwnerView, owner_rows_with_ids
+    from ouroboros.tools.control import _start_task
+    from tests.test_continue_quiz_origin import _resumed_reading
+
+    workers, turn, physical, address, ref, words, first = _selected_place_start(tmp_path, monkeypatch, place)
+    reader = _resumed_reading(tmp_path, first)
+    reader.pending_events, reader.event_queue = [], turn.event_queue
+    assert address in held_owner_messages(reader)
+    workers.PENDING.clear()
+    assert _start_task(reader, "Check the label index again", title="Label recheck", workspace="none",
+                       owner_source=address, owner_words=words).startswith("OK: task")
+    [second] = workers.PENDING
+    corpus = second["metadata"]["owner_corpus"]
+    assert any(row.get("row_sha256") == ref["row_sha256"] for row in corpus)
+    [cited] = [row for row in corpus if row.get("basis") == "cited"]
+    assert cited["content"] == words
+    if withdrawn:
+        places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner",
+                          platform_actor_id="anton", account_id="qa")
+
+    helper = _resumed_reading(tmp_path, second)
+    held = held_owner_messages(helper)
+    assert (address in held) is not withdrawn
+    assert any(owner_text(row) == words for row in held.values()) is not withdrawn
+    assert bool(quote_rows(helper, [address])[0]) is not withdrawn
+
+    authored = OWNER_SOURCES | {PLACE_CONFIRMED}
+
+    def owners(rows):
+        return [row for row in rows
+                if row.get("source") in authored and words in str(row.get("content") or row.get("text") or "")]
+
+    view = OwnerView(helper)
+    readings = safety_sources(view, _private=True)
+    renderings = {
+        "tree": _tree_words(helper)[0],
+        "directives": directive_owner_rows(helper),
+        "schedule": governing_words_for_schedule(helper).get(FIELD, []),
+        "work": work_words(helper)[0],
+        "carried": carried_owner_corpus(helper, second["origin_message_text"]),
+        "projection": task_owner_projection(tmp_path, second["id"], task=second, include_mailbox=False)[0],
+        "safety": readings,
+        "safety_ids": [row for row, _ in owner_rows_with_ids(view)],
+    }
+    assert {name: bool(owners(rows)) for name, rows in renderings.items()} == dict.fromkeys(renderings, not withdrawn)
+    assert owner_words_contain(helper, words) is not withdrawn
+    assert bool(cited_owner_basis(helper, words)[0]) is not withdrawn
+    assert any(row["source"] == UNCONFIRMED_PLACE_MAIL and row["content"] == words for row in readings) is withdrawn
+    assert [entry.row for entry in dialogue_store.rows_by_client_id(tmp_path, "label-1")] == [physical]
+
+
 def test_the_confirmed_account_is_my_human_on_the_row_and_on_its_stored_facts(tmp_path, place):
     accounts = place_owner_accounts(tmp_path)
     owner, participant = _place_row(place.place_id), _place_row(place.place_id, "sasha")
@@ -368,3 +642,42 @@ def test_review_evidence_signs_a_place_row_by_the_snapshot_without_an_activated_
     assert source is not None
     [stored] = [line for line in source["rows"] if line.get("text") == row["text"]]
     assert stored["author"] == author, "the room source reads the same author"
+
+
+@pytest.mark.parametrize("carrier", ["field", "corpus", "opening"])
+def test_task_owner_projection_rechecks_held_place_digest(tmp_path, place, carrier):
+    from copy import deepcopy
+
+    from ouroboros.owner_held_state import held_copy, owner_row_identity
+    from ouroboros.owner_words import FIELD, task_owner_projection
+
+    row = _place_row(place.place_id, text="Keep this restriction.")
+    origin = {**owner_row_identity(row), "client_message_id": row["client_message_id"]}
+    digest = origin["row_sha256"]
+    # Identical words said through the owner door remain attached to their own physical row.
+    main = {"ts": row["ts"], "direction": "in", "chat_id": 1, "text": row["text"], "client_message_id": "direct"}
+    held = {key: held_copy(source, tmp_path) for key, source in (("place", row), ("main", main))}
+    record = {"held_owner_messages": held, "origin_message_text": "An unused fallback."}
+    if carrier == "field":
+        record[FIELD] = [{"source": "owner_mailbox", "carrier": "mailbox", "text": row["text"], "row_sha256": digest}]
+    elif carrier == "corpus":
+        record["owner_corpus"] = [{"source": "owner_mailbox", "content": row["text"], "row_sha256": digest}]
+    else:
+        record.update(origin_message_ref=origin, origin_message_text=row["text"])
+        record["owner_corpus"] = [{"source": "origin_message", "content": row["text"]}]
+    saved = deepcopy(record)
+
+    def digests(task):
+        rows, absent, restrictions = task_owner_projection(tmp_path, "saved-work", task=task, include_mailbox=False)
+        assert absent == "" and restrictions == []
+        assert rows and all(word["text"] == row["text"] for word in rows), "no switch to an unused fallback"
+        return {word["row_sha256"] for word in rows if word.get("row_sha256")}
+
+    main_digest = owner_row_identity(main)["row_sha256"]
+    assert digests(record) == {digest, main_digest}
+    places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner",
+                      platform_actor_id="anton", account_id="qa")
+    assert digests(record) == {main_digest}
+    assert record == saved
+    assert digests({**record, "held_owner_messages": {"main": held["main"]}}) == {digest, main_digest}, (
+        "without the exact retained Place source, the reader does not infer revocation from by-value text")

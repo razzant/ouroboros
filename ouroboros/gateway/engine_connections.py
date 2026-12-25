@@ -153,23 +153,32 @@ async def api_engine_connection_ssh_hosts(_request: Request) -> JSONResponse:
     return JSONResponse({"hosts": await asyncio.to_thread(ssh_config_hosts)})
 
 
-def _remote_impact(target: str) -> Dict[str, Any]:
+def _remote_impact(target: str, *, engine: bool = False) -> Dict[str, Any]:
     """The report every code-changing door says in Main, for a dialog before it is confirmed: ``supported`` when the
     target tree knows connected computers (nothing changes for them), else the report's lines. An unresolvable or
-    absent target is not known to support them."""
+    absent target is not known to support them. ``engine``, asked only by Restore's dialog (Update and Replace say the
+    engine from their own preflight and pay no second handshake), adds the same target's effect on this computer's
+    own engine (``update_impact.engine_impact``), computed apart from that report: ``supported`` and ``lines`` speak
+    of connected computers alone, and a target that knows them all skips the report
+    (``store_switch._prepare_remote_switch``). A named target that does not resolve is said there as such."""
     from ouroboros import config, remote_engines
+    from ouroboros.update_impact import engine_impact
     from supervisor.git_ops import git_capture
 
-    sha = ""
+    sha = unresolved = ""
     if target:
-        rc, out, _error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
+        rc, out, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
         sha = out.strip() if rc == 0 else ""
+        unresolved = "" if sha else f"{target} did not resolve to a commit: {error.strip() or f'git exited {rc}'}"
     lines = remote_engines.downgrade_report(remote_engines.target_kinds(config.REPO_DIR, sha) if sha else None)["lines"]
-    return {"target": sha, "supported": not lines, "lines": lines}
+    answer = {"target": sha, "supported": not lines, "lines": lines}
+    return {**answer, "engine": engine_impact(config.REPO_DIR, sha, unresolved=unresolved)} if engine else answer
 
 
 async def api_update_remote_impact(request: Request) -> JSONResponse:
-    return JSONResponse(await asyncio.to_thread(_remote_impact, str(request.query_params.get("target") or "")))
+    query = request.query_params
+    return JSONResponse(await asyncio.to_thread(_remote_impact, str(query.get("target") or ""),
+                                                engine=query.get("engine") == "1"))
 
 
 TEST_PROMPT = "Reply with the single word READY."
@@ -189,8 +198,8 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     stops its run; only its one-file copy lives apart (``state/remote_engines/<name>/test-session``). A start whose
     answer is lost stays pending, watched on its store; one accepted whose end is not read here stays an open run
     there, read, settled and, after Panic, stopped by that sweep; its permission ends only once its end is known. Its
-    one-file copy goes, here and, once the session ended there, on the host the way every staged copy is retired
-    (``remote_workspace.retire_staged``); ``host_copy`` says which (``removed``, ``kept`` with where, or ``none``)."""
+    one-file copy goes here; a claimed start's proven refusal leaves its permission and staged copy to ordinary
+    maintenance. ``host_copy`` names a confirmed removal or where a copy may remain."""
     import pathlib
     import shutil
     import subprocess
@@ -200,7 +209,9 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     from ouroboros import config, remote_deadline, remote_engines, remote_stops
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_custody import TERMINAL_STATES  # the engine's own terminal words
+    from ouroboros.delegate_engine_claims import armed, start_claim_policy
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.owner_pause import OwnerPauseRefused, run_operation
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     invocation = f"test-{uuid.uuid4().hex[:12]}"
@@ -234,29 +245,45 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
               "category": "connection_test"}
     operation = UsageScope(task_id=invocation, root_task_id=invocation, category="connection_test",
                            non_task_operation=True, source=remote_stops.SWEEP_OWNED_SOURCE)
-    state, detail, handle = "", {}, {}
-    try:
-        try:  # its durable start intent, before anything leaves (``record_start_requested``)
-            with usage_scope(operation):
-                landed, why = custody.record_start_requested(data, run_id="", **record), ""
+
+    def register():
+        why = ""
+        try:
+            landed = custody.record_start_requested(data, run_id="", **record, **claim_fields)
         except Exception as exc:
             landed, why = False, f" ({type(exc).__name__})"
         if not landed:
-            return {"name": name, "harness": harness, "ok": False, "code": "test_start_unrecorded", "message": (
-                f"This test's start could not be recorded on this computer first{why}, so nothing was sent.")}
+            raise ClaudexorUnavailable("test_start_unrecorded",
+                f"This test's start could not be recorded on this computer first{why}, so nothing was sent.")
+
+    state, detail, handle = "", {}, {}
+    try:
+        # ``gateway`` already handshook this tunnel. A claimed probe publishes inside its send lease.
+        claim_fields, claimed = start_claim_policy(client, first=True)
         try:
-            handle = client.start_run(request, idempotency_key=invocation)
-        except ClaudexorUnavailable as exc:
-            if getattr(exc, "unsent", False):  # this start call never let its POST leave: no session there
+            if claimed:
+                send = armed(data, invocation, invocation, client.start_run, first=True, required=True, register=register)
+                with usage_scope(operation):
+                    handle = run_operation(operation, send, request, idempotency_key=invocation)
+            else:
+                with usage_scope(operation):
+                    register()
+                handle = client.start_run(request, idempotency_key=invocation)
+        except (ClaudexorUnavailable, OwnerPauseRefused) as exc:
+            code = getattr(exc, "code", str(exc) or "test_start_held")
+            if code == "test_start_unrecorded":
+                return {"name": name, "harness": harness, "ok": False, "code": code, "message": str(exc)}
+            if not claimed and getattr(exc, "unsent", False):
                 remote_stops.resolve_unsent_start(data, record, basis="its start was refused before its POST left",
                                                   expected_phase=None)  # proven by this very call, not by an old read
                 remote_deadline.end(invocation, "test_session")
-            elif getattr(exc, "definite_refusal", False) and not remote_deadline.accepted_job(exc)[0]:
+            elif (not claimed and getattr(exc, "definite_refusal", False)
+                  and not remote_deadline.accepted_job(exc)[0]):
                 custody.emit(data, custody.START_FAILED, {"run_id": "", "task_id": invocation, "project_id": "",
                                                           "invocation_id": invocation, "definite": True,
-                                                          "reason": f"remote_start_refused_{exc.code}"})
+                                                          "reason": f"remote_start_refused_{code}"})
             # Any other answer may hide an accepted start: it stays pending, looked for on its own store by the sweep.
-            return {"name": name, "harness": harness, "ok": False, "code": exc.code, "message": str(exc)[:600],
+            return {"name": name, "harness": harness, "ok": False, "code": code, "message": str(exc)[:600],
                     **_host_copy(client, invocation, handle, ended=False)}
         run = _bind_test_run(data, client, record, handle)
         run_id = str(handle.get("runId") or handle.get("jobId") or "")
@@ -320,7 +347,8 @@ def _host_copy(client: Any, invocation: str, handle: Any, *, ended: bool) -> Dic
     run in it then), else kept where it is, named (its deadline still stops the session); ``none`` when no POST left."""
     from ouroboros import remote_deadline
     from ouroboros.remote_engines import remote_ref
-    from ouroboros.remote_workspace import retire_staged, run_folder
+    from ouroboros.remote_retirement import retire_staged
+    from ouroboros.remote_workspace import run_folder
 
     record = remote_deadline.read(invocation) or {}
     ref = remote_ref(client.tunnel)
@@ -370,23 +398,59 @@ _UNKNOWN_INSTALLS: Dict[str, Dict[str, Any]] = {}
 _INSTALLING: set = set()  # names whose install is running now: a second press is refused, not queued
 
 
+def _installer() -> Tuple[List[str], str]:
+    """This Mac's Claudexor CLI for a remote engine's Check or Install (this version's pinned one), and what failed when
+    there is none (``""`` when found). Both presses are explicit owner actions, so a missing CLI is prepared here, once
+    per press: the runtime manager's ``ensure`` of this version's pin, which an attach to a newer engine no longer makes
+    on its own; never in a process that only attaches (an isolated review prepares no engine)."""
+    from ouroboros.claudexor_runtime import ClaudexorRuntimeError, get_runtime_manager
+    from ouroboros.review_run_isolation import attach_home, run_cap_from_env
+
+    manager = get_runtime_manager()
+    command = manager.resolve_cli_command(require_npm=False)
+    if command:
+        return command, ""
+    if attach_home() is not None or run_cap_from_env() is not None:
+        return [], "an isolated review prepares no engine"
+    try:
+        manager.ensure()
+    except ClaudexorRuntimeError as exc:
+        return [], f"{exc.code}: {str(exc)[:300]}"
+    command = manager.resolve_cli_command(require_npm=False)
+    return command, ("" if command else "the prepared runtime offers no Claudexor CLI")
+
+
+def _installer_unready(failure: str) -> str:
+    """The press's refusal when this Mac's Claudexor installer could not be prepared (``failure``: what failed): nothing
+    ran on the server, and the ways that remain: a separate install there and, below the release that served this
+    computer's engine data (``claudexor_served_runtime.engine_standing``), an update to a version that pins it."""
+    from ouroboros.claudexor_served_runtime import engine_standing
+
+    try:
+        standing = engine_standing()
+    except Exception:  # unreadable: the way that holds either way
+        log.debug("The engine standing is unreadable for the installer's words", exc_info=True)
+        standing = {}
+    served = standing["record"]["version"] if standing.get("relation") in ("below", "major_differs") else ""
+    return (f"The Claudexor installer could not be prepared on this computer: {failure}. Nothing was run on the server. "
+            "You can install Claudexor separately on the server" + (
+                f", or update Ouroboros to a version that pins Claudexor {served} or newer" if served else "") + ".")
+
+
 def _cli(name: str, args: List[str], wait_sec: float, *, effect: bool = False) -> Dict[str, Any]:
     """One run of this Mac's Claudexor CLI (``claudexor remote …``, its pinned managed command, no shell, a tracked
-    child) answering JSON. A missing CLI or a read that is not its JSON is a typed refusal, never a success. With
-    ``effect`` (the install) a command that ran but gave no readable answer (killed at its time limit, stopped, not
-    its JSON) is ``install_outcome_unknown``: something may have been installed."""
+    child) answering JSON. A missing CLI is prepared by this press first (``_installer``); one that cannot be, or a read
+    that is not its JSON, is a typed refusal, never a success. With ``effect`` (the install) a command that ran but
+    gave no readable answer (killed at its time limit, stopped, not its JSON) is ``install_outcome_unknown``: something
+    may have been installed."""
     import json
 
     from ouroboros import remote_engines
-    from ouroboros.claudexor_runtime import ClaudexorRuntimeManager
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
-    command = ClaudexorRuntimeManager().resolve_cli_command(require_npm=False)
+    command, failure = _installer()
     if not command:
-        return {"ok": False, "code": "engine_install_unavailable", "message": (
-            "The Claudexor installer is not ready on this computer. Open Settings → Accounts and keys → Codex and press "
-            "‘Check accounts (starts the agent daemon)’. No sign-in is needed for this step. Return here and press "
-            "Check again. You can also install Claudexor separately on the server.")}
+        return {"ok": False, "code": "engine_install_unavailable", "message": _installer_unready(failure)}
     try:
         answer = remote_engines.run_tracked([*command, "remote", *args, "--json"], timeout_sec=wait_sec,
                                             what=f"Claudexor's {args[0]} for {name}", check=False)
@@ -855,7 +919,10 @@ def _catalog(name: str) -> Dict[str, Any]:
 
 def _roster(client: Any) -> Dict[str, Any]:
     """The remote engine's own accounts (``GET /v2/credential-profiles``, judged by the reader the local roster uses):
-    ``accounts_state`` ``ok`` with the rows, or ``unread`` with the engine's code, never an empty list for unread."""
+    ``accounts_state`` ``ok`` with the rows, or ``unread`` with the engine's code, never an empty list for unread.
+    A row carries ``location_refused`` only where that engine types Google's refusal of a signed-in Antigravity account
+    where it runs on a status it does not call ``stale`` (Claudexor #793, the reader the browser applies to its own
+    rows); its words stay with that engine."""
     from ouroboros.gateway.claudexor_passive import roster_error
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
@@ -868,11 +935,16 @@ def _roster(client: Any) -> Dict[str, Any]:
     accounts = []
     for wrapper in roster["profiles"]:
         profile, status = wrapper["profile"], wrapper.get("status") if isinstance(wrapper.get("status"), dict) else {}
+        refused = (profile["harness_id"] == "agy" and bool(profile["profile_id"]) and status.get("harness_id") == "agy"
+                   and status.get("profile_id") == profile["profile_id"] and status.get("availability") == "available"
+                   and status.get("verification") == "failed" and status.get("verification_source") == "vendor"
+                   and status.get("verification_reason") == "unsupported_location" and status.get("stale") is not True)
         accounts.append({"harness_id": profile["harness_id"], "profile_id": profile["profile_id"],
                          "label": str(profile.get("display_name") or profile["profile_id"]),
                          "enabled": profile.get("enabled") is not False,
                          "verification": str(status.get("verification") or "unknown"),
-                         "availability": str(status.get("availability") or "unknown")})
+                         "availability": str(status.get("availability") or "unknown"),
+                         **({"location_refused": True} if refused else {})})
     return {"accounts_state": "ok", "accounts": accounts}
 
 

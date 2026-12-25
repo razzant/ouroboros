@@ -15,6 +15,8 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from ouroboros.gateway.tasks import api_task_get, api_tasks_list
 from ouroboros.store_import import ensure_current_store
 from ouroboros.task_results import write_task_result
@@ -88,6 +90,34 @@ def test_slice_by_raw_ts_then_resort_by_effective_ts(tmp_path):
     # promoted's EFFECTIVE ts (04:00) is newer — the slice is a raw-ts slice.
     top_one = _get_tasks(data, limit=1)["tasks"]
     assert [row["task_id"] for row in top_one] == ["plain"]
+
+
+@pytest.mark.parametrize("status", [None, "completed"])
+def test_tasks_list_retries_when_a_child_drive_is_fenced(tmp_path, status):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import headless, store
+
+    data = tmp_path / "data"
+    task_id = "list-drained-child"
+    child = headless.prepare_task_drive(data, task_id, "empty")
+    write_task_result(child, task_id, "completed", result="from the child drive")
+    write_task_result(data, task_id, "completed", child_drive_root=str(child), result="canonical result")
+    app = Starlette(routes=[Route("/api/tasks", api_tasks_list)])
+    app.state.drive_root = data
+    params = {"limit": 0, **({"status": status} if status else {})}
+    with TestClient(app, raise_server_exceptions=False) as client:
+        with store.drained_connections_under(child):
+            refused = client.get("/api/tasks", params=params)
+            assert refused.status_code == 503 and refused.json() == {"error": "task results are unavailable"}
+            queue_only = client.get("/api/tasks", params={**params, "queue_only": 1})
+            assert queue_only.status_code == 200 and queue_only.json()["tasks"] == []
+        ready = client.get("/api/tasks", params=params)
+    assert ready.status_code == 200
+    [row] = ready.json()["tasks"]
+    assert row["task_id"] == task_id and row["status"] == "completed"
 
 
 def test_rows_without_raw_ts_sort_last_with_filename_tiebreak(tmp_path):

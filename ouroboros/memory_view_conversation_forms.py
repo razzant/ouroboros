@@ -24,10 +24,6 @@ def owner_pointer(word: Mapping[str, Any]) -> str:
 
 # --- the floor's elements and the rendering --------------------------------------------------------
 
-def _unread(word):
-    return word.get("rank") == 2 and word.get("kind") == "human" and not word.get("again") and not _whole_owner(word)
-
-
 def _gist_records(group):
     found = {}
     folded = {fold.get("task") for room in group["rooms"] for fold in folds(room)}
@@ -67,15 +63,20 @@ def _latest_unread(words, *, first_line=True):
     latest = max(words, key=lambda word: word["pos"])
     text = str(latest.get("text") or "").strip()
     opening = (' '.join(text.splitlines()[:1]) if first_line else text)[:160]
-    author = latest.get("author") or latest["head"].split(";", 2)[1].strip()
+    # A view captured before words kept their author (11 Nov): its recorded speaker, else the label its head prints
+    # after the time it then led with (``memory_view._row_head``), a ";" inside the label included, never nobody.
+    author = latest.get("author") or (latest.get("speaker") or [""])[-1]
+    if not author:
+        author = latest["head"].removeprefix("[").removesuffix(f"; {latest.get('address')}]").removeprefix(
+            f"{latest.get('ts') or 'time not recorded'}; ")
     return latest, author, f"«{opening}»" if opening else "no text of their own"
 
 
 def _unread_line(words):
-    from ouroboros.memory_view_work import row_range
-    latest, author, opening = _latest_unread(words)
-    first = min(words, key=lambda word: word["pos"])
-    return (f"No recorded consideration: {len(words)} words; [{row_range(first['address'], latest['address'])}; "
+    from ouroboros.memory_view_work import row_range, stored_row_extents
+    _latest, author, opening = _latest_unread(words)
+    (_, first), (_, last) = stored_row_extents(words)
+    return (f"No recorded consideration: {len(words)} words; [{row_range(first, last)}; "
             f"latest by {author}] {opening}")
 
 
@@ -112,15 +113,16 @@ def fold_drawn(room):
     if not held:
         return []
     newest, earlier = held[-1], held[:-1]
-    first, last = newest.get("stored_bounds") or (newest["from"], newest["to"])  # the reader reads stored order
-    span = row_range(newest["from"], newest["to"])
-    if any(address.partition("@")[0] != "row:" + str(room["room_id"]) for address in (newest["from"], newest["to"])):
-        # Bounds are stream positions; membership belongs to the block's room,
-        # even when its related rows were originally written in other rooms.
+    display = newest["from"], newest["to"]
+    first, last = newest.get("stored_bounds") or display
+    span = row_range(*display)
+    # The header makes every printed range a reader. Imported send times can reverse its bounds.
+    if display != (first, last) or any(
+            address.partition("@")[0] != "row:" + str(room["room_id"]) for address in (first, last)):
         span = f"memory_read(room_id='{room['room_id']}', rows=true, from='{first}', to='{last}')"
     drawn = [(f"[{span}] «{newest['sentence']}»: {newest['count']} words read and folded", (first, last))]
     if earlier:
-        span = [fold.get("stream_span") or (n, n) for n, fold in enumerate(earlier)]  # stored order of their rows
+        span = [fold.get("stored_rank") or fold.get("stream_span") or (n, n) for n, fold in enumerate(earlier)]
         low = earlier[min(range(len(earlier)), key=lambda n: span[n][0])]
         high = earlier[max(range(len(earlier)), key=lambda n: span[n][1])]
         lo, hi = (low.get("stored_bounds") or (low["from"],))[0], (high.get("stored_bounds") or (None, high["to"]))[1]
@@ -196,7 +198,7 @@ def _kind(word):
 
 
 def _sources(group):
-    from ouroboros.memory_view_work import row_range
+    from ouroboros.memory_view_work import row_range, word_reader_rank
     words, kinds, rooms, owners, ids = [], {}, {}, [], set()
     replies, held = {}, {}  # a work's reply bounds per chat they were written in, and per room showing them
     untold = 0
@@ -213,10 +215,11 @@ def _sources(group):
             key = word.get("work_id") or word.get("task_id")
             if word.get("kind") == "ouroboros" and key and word.get("gist"):
                 chat = word["address"].partition("@")[0]  # a range per written chat, as the gist line shows it
+                rank = word_reader_rank(word)
                 for spans, span in ((replies, (key, chat)), (held, (key, chat, room["room_id"]))):
                     first, last = spans.get(span, (word, word))
-                    spans[span] = (word if word["pos"] < first["pos"] else first,
-                                   word if word["pos"] > last["pos"] else last)
+                    spans[span] = (word if rank < word_reader_rank(first) else first,
+                                   word if rank > word_reader_rank(last) else last)
             if kind == "owner":
                 owners.append(word)
             elif kind == "untold":
@@ -376,7 +379,8 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
             else:  # a saved view from before event facts were captured
                 lines += emit([f"- {room['label']}; {room['silent']}"], "conversation_room", [{"room_id": room["room_id"]}], "facts")
         else:
-            lines += emit([f"{'#### ' + room['label'] + ' — ' if len(group['rooms']) > 1 else ''}{_facts_text(room['facts'], 'that room')}; "
+            via = f"; rows via [{room['via']}] unless a row names its own" if room.get("via") else ""
+            lines += emit([f"{'#### ' + room['label'] + ' — ' if len(group['rooms']) > 1 else ''}{_facts_text(room['facts'], 'that room')}{via}; "
                          f"memory_read(room_id='{room['room_id']}', rows=true)"], "conversation_room", [room["facts"]], "facts", room["room_id"])
         for note in room["notes"]:
             lines += emit(_note_lines([note]), "conversation_note", [note], "whole", room["room_id"])
@@ -390,14 +394,14 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
                 lines += emit([owner_pointer(word)], "conversation_row", [word], "address", room["room_id"])
             elif word.get("again"):
                 lines += emit([word["line"]], "conversation_row", [word], "delivered_again", room["room_id"])
-            elif word["id"] not in gone:
-                lines += emit([word["line"]], "conversation_row", [word], "whole", room["room_id"])
+            elif word["id"] not in gone or word["kind"] in ("place_fact", "host"):
+                form = ("address" if word.get("program_source") == "late_result" else
+                        "reaction_excerpt_omitted" if word.get("reaction_excerpt_omitted") else "whole")
+                lines += emit([word["line"]], "conversation_row", [word], form, room["room_id"])
             elif data["kinds"][word["id"]] == "untold":
                 render = _row_pointer if word["id"] in bare else _row_opening
                 lines += emit([render(word, "my reply" if word["kind"] == "ouroboros" else "words")],
                               "conversation_row", [word], "address" if word["id"] in bare else "opening", room["room_id"])
-            elif word["kind"] in ("place_fact", "host"):
-                lines += emit([word["line"]], "conversation_row", [word], "whole", room["room_id"])
         for item in tasks[room["room_id"]]:
             lines += emit([item[0]], "conversation_task", [item[1]], item[2], room["room_id"]) if part else [item]
     lines += _gist_lines(group, gists=_visible_gists(group, data, gone), part=part)
@@ -491,6 +495,22 @@ def pieces(groups: List[Mapping[str, Any]], gone: Mapping[str, Iterable[str]],
                 f"{kinds['silent']} other rooms; memory_read(room_id='*') lists every open room.")
     parts.append(piece(("conversations", "foot"), foot))
     return parts
+
+
+def drawn_whole(snapshot, gone: Mapping[str, Iterable[str]]) -> Dict[str, List[int]]:
+    """``{room: stream positions}`` of the words of my other conversations a view at the forms ``gone`` draws whole,
+    by the renderer's own account of each row (``render_group``: a ``conversation_row`` in the form ``whole``). A
+    word drawn as its opening or address, counted, folded, or named as delivered again is not among them."""
+    found: Dict[str, List[int]] = {}
+
+    def part(lines, kind="framing", sources=(), form="whole", room_id=None):
+        if kind == "conversation_row" and form == "whole" and room_id is not None:
+            found.setdefault(str(room_id), []).extend(
+                word["pos"] for word in sources if isinstance(word.get("pos"), int))
+        return lines
+
+    pieces(list(snapshot.conversations), gone, lambda _key, draw: draw(), index=source_index(snapshot), part=part)
+    return found
 
 
 def _owing(word) -> bool:

@@ -10,17 +10,20 @@ where Q is held. A due row still fires, and admits, through the real duty.
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import time
 from types import SimpleNamespace
 
+import pytest
 
 from ouroboros.runtime_limits import BODY_MAINTENANCE_INTERVAL_SEC
 from ouroboros.task_results import write_task_result
+from tests.test_g1_followup_policy import world as _world
 from tests.test_schedule_occurrence import _row, _rows
 from tests.test_schedule_occurrence import q as _q
 
-q = _q
+q, world = _q, _world
 
 
 def _iso(epoch: float) -> str:
@@ -87,7 +90,7 @@ def test_a_due_row_its_previous_run_still_blocks_waits_on_that_run_not_the_clock
     assert _due(q, end + BODY_MAINTENANCE_INTERVAL_SEC)
 
 
-def test_the_snapshot_takes_no_lock_and_only_the_deciding_read_holds_q(q, monkeypatch):
+def test_a_quiet_sweep_never_decodes_the_table_under_q(q, monkeypatch):
     from supervisor import queue as queue_module
     from supervisor import queue_schedules
 
@@ -102,7 +105,88 @@ def test_the_snapshot_takes_no_lock_and_only_the_deciding_read_holds_q(q, monkey
     _edit(q, "s1", next_run_at=_iso(time.time() + 3600))
     monkeypatch.setattr(queue_schedules, "load_schedule_store", load)
     _pass(q)
-    assert held == [False, True]
+    assert held == [False]
+
+
+@pytest.mark.parametrize("miss", ["inventory", "receipt"])
+def test_disabled_legacy_unrun_binding_keeps_its_wake_after_a_busy_read(world, monkeypatch, miss):
+    from ouroboros import store, task_results, task_store
+    from supervisor import queue, queue_schedules as schedules, schedule_time
+    from tests.test_g1_followup_policy import register
+    _, root, pending = world
+    register(world)
+    q = SimpleNamespace(root=root, queue=queue, pending=pending)
+    _pass(q)
+    [task] = pending
+    tid = task["id"]
+    [row] = schedules.load_schedule_store(root)["tasks"]
+    row.pop("occurrence")
+    assert row["enabled"] is False and row["last_task_id"] == tid
+    row["last_outcome"] = {"task_id": tid, "report_only": False}  # no separate outcome-observation wake
+    schedules._write_scheduled_tasks({"tasks": [row]}, root)
+    receipt = task_results.load_task_result(root, tid)["schedule_admission"]
+    frozen = copy.deepcopy(receipt["task"])
+    frozen["metadata"]["followup_relation"] = {"kind": "unknown"}
+    task["metadata"]["followup_relation"] = {"kind": "unknown"}
+    task_results.write_task_result(root, tid, "scheduled", metadata=frozen["metadata"],
+                                  schedule_admission={**receipt, "task": frozen})
+
+    def busy(*_a, **_kw):
+        raise store.StoreBusy("temporary legacy observation gap", reason="contention")
+
+    real = task_results.load_task_result
+    with monkeypatch.context() as scoped:
+        if miss == "inventory":
+            scoped.setattr(task_store, "task_versions", busy)
+        else:
+            scoped.setattr(task_results, "load_task_result", lambda drive, task_id, **kw:
+                           busy() if task_id == tid and kw.get("signed") else real(drive, task_id, **kw))
+        _pass(q)
+    assert pending == [task] and task["metadata"]["followup_relation"]["kind"] == "unknown"
+    assert _rows(q)[row["id"]] == row
+    now = schedule_time._WAKES[str(root)]["at"]
+    assert not _due(q, now) and _due(q, now + BODY_MAINTENANCE_INTERVAL_SEC)
+    _pass(q)
+    assert [p["id"] for p in pending] == [tid]
+    saved = real(root, tid)["schedule_admission"]
+    assert saved["token"] == receipt["token"] and saved["task"]["metadata"] == task["metadata"]
+    assert task["metadata"]["followup_relation"] == row["followup_relation"]
+
+
+def test_a_malformed_legacy_occurrence_cannot_delay_a_healthy_row(q):
+    from tests.test_schedule_occurrence import _store_rows
+
+    _store_rows(q, {"id": "legacy", "enabled": False, "source": "owner", "occurrence": {"phase": "admitted"}})
+    _row(q, "healthy", intent={"kind": "system_repo"})
+    _pass(q)
+    assert [task["metadata"]["schedule_id"] for task in q.pending] == ["healthy"]
+    bad = _rows(q)["legacy"]
+    assert bad["occurrence"] == {"phase": "admitted"} and bad["hold"]["reason"] == "occurrence_evidence_missing"
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["all-quiet", "with-due-row"])
+def test_edit_during_preparation_is_not_acknowledged_as_a_decided_version(q, monkeypatch, mixed):
+    from supervisor import queue_schedules, schedule_occurrence
+
+    _row(q, "edited", cron=True, intent={"kind": "system_repo"})
+    _edit(q, "edited", next_run_at=_iso(time.time() + 3600))
+    _pass(q)
+    assert not _due(q)
+    if mixed:
+        _row(q, "other", intent={"kind": "system_repo"})
+    real = schedule_occurrence.prepare_receipts
+
+    def edit_after_read(*args, **kwargs):
+        with queue_schedules.schedule_table_transaction(q.root):
+            _edit(q, "edited", next_run_at="2000-01-01T00:00:00+00:00")
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(schedule_occurrence, "prepare_receipts", edit_after_read)
+        _pass(q)
+    assert not q.pending and _due(q), "another writer's version is still due for a complete decision"
+    _pass(q)
+    assert [task["metadata"]["schedule_id"] for task in q.pending] == (["edited", "other"] if mixed else ["edited"])
 
 
 def test_a_due_occurrence_still_admits_through_the_gate(q):

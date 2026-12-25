@@ -4,6 +4,7 @@ Readiness, smoke checks and restart exit are controlled boundaries; no native
 restart is claimed. All storage and Git work belong to replace_scene.
 """
 import json
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -475,13 +476,12 @@ def test_failed_boot_unwind_is_a_known_failure_until_the_restored_generation(
 
     scene = replace_scene
     tx = _resolver_started(scene, "unwind")
+    assert not (scene.repo / ".git" / "MERGE_HEAD").exists()
     operation = retained_attempt.saved()["operation_id"]
     stops = []
     monkeypatch.setattr(update_candidate, "_boot_resolver_ready", lambda _wait: False)
     # An unproven stop is disclosed with the outcome, never a veto: the rollback still runs.
     monkeypatch.setattr(workers, "kill_workers_for_update", lambda **_kw: stops.append(True) or ["worker:4242"])
-    monkeypatch.setattr(update_merge, "_assisted_head_state", lambda _tx: "in_progress")
-    monkeypatch.setattr(update_merge, "_merge_head_sha", lambda: "")
     monkeypatch.setattr(git_ops, "_clear_update_intent", lambda: False)
 
     # Served source differs from every commit the transaction names: a known failure needs none.
@@ -599,7 +599,8 @@ def test_a_raised_rollback_is_reported_without_reclassifying_other_boot_failures
         assert status["update_progress"]["reason"] == "rollback_incomplete"
         assert "No space left on device" in status["update_progress"]["error"]
     else:
-        assert result == {"finalized": False, "error": "exception"}
+        assert result["reason"] == "unknown_assisted_state"
+        assert status["update_tx"]["assisted_recovery_held"] is True
         assert status["update_progress"]["outcome"] == ""  # no rollback was attempted
 
 
@@ -616,7 +617,7 @@ def test_a_failed_rematerialization_keeps_its_cause_apart_from_the_rollback_fail
     monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", lambda: None)
     monkeypatch.setattr(git_ops, "rescue_into_tx", lambda *_a, **_kw: {})
     monkeypatch.setattr(update_merge, "materialize_assisted_merge_live",
-                        lambda *_a: (False, "fixture conflicts could not be staged", ""))
+                        lambda *_a, **_kw: (False, "fixture conflicts could not be staged", ""))
     monkeypatch.setattr(update_merge, "rollback_managed_update",
                         lambda *_a, **_kw: (False, "fixture rollback refused"))
 
@@ -641,7 +642,7 @@ def test_a_boot_smoke_rollback_door_that_raises_is_a_known_failure(replace_scene
     def exhausted(*_args, **_kwargs):
         raise OSError(24, "Too many open files")
 
-    monkeypatch.setattr(store_switch, "subprocess", SimpleNamespace(run=exhausted))
+    monkeypatch.setattr(store_switch, "subprocess", SimpleNamespace(run=exhausted, TimeoutExpired=subprocess.TimeoutExpired))
     result = retained_attempt.boot("server-b")
     assert result.get("error") != "exception" and result["rolled_back"] is False and resets == []
     assert result["observed"] == {"outcome": "failed", "attempt_id": tx["attempt_id"], "reason": "rollback_incomplete"}

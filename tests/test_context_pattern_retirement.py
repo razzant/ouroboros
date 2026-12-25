@@ -57,7 +57,11 @@ def _files(root):
 
 
 def test_every_mode_keeps_the_summary_without_a_resident_register(tmp_path, monkeypatch):
+    from ouroboros import knowledge
+
     env, memory = _world(tmp_path, monkeypatch)
+    with knowledge.knowledge_write_lock(env.drive_root / "memory" / "knowledge"):
+        pass  # the writers' one empty lock sidecar; the start pins the shelf's publication under it, so it stands before
     before = _files(env.drive_root)
     core, plan = _plan(env, memory)
     for mode in ("max", "low", "nano"):

@@ -28,6 +28,8 @@ from ouroboros.consciousness import (
     APPOINTMENT_STATE_KEY,
     BackgroundConsciousness,
     INTERVAL_STATE_KEY,
+    LAST_SKIP_STATE_KEY,
+    NEXT_WAKE_STATE_KEY,
     OBSERVATION_STATE_KEY,
     OWN_WAKE_STATE_KEY,
 )
@@ -184,6 +186,395 @@ def _events(root):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
 
+def test_current_funded_background_wake_admits_through_the_real_lane(race, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+    race.clock.tick_background(race.start, stopping=lambda: False)
+    assert _wait_for(lambda: not clock_module.tick_in_flight())
+    wake_id, = queued_wakes()
+    assert race.ran == [] and race.state.load_state()[OWN_WAKE_STATE_KEY]["task_id"] == wake_id
+    task = _run_wake(race)
+    assert task["id"] == wake_id and race.ran == [task] and queued_wakes() == []
+    assert task["metadata"]["root_cost_ceiling_usd"] == AVAILABLE["remaining_usd"]
+    stored = race.state.load_state()
+    assert stored[OWN_WAKE_STATE_KEY]["finished"] is True and stored[OBSERVATION_STATE_KEY]["task_id"] == wake_id
+    assert [row["task_id"] for row in _events(race.root) if row["type"] == "consciousness_wake_started"] == [wake_id]
+
+
+@pytest.mark.parametrize("change_at", ["before_bind", "inside_write"])
+def test_restored_limit_does_not_admit_a_wake_whose_input_binding_was_skipped(race, monkeypatch, change_at):
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+    real = race.runtime.workers.handle_wake_direct
+    attempted = []
+
+    def restore_before_admission(*args, bind_input, **kwargs):
+        def bind(seed):
+            write = race.state.update_state
+            changed = []
+
+            def invalidate(mutator, **options):
+                def locked(st):
+                    with monkeypatch.context() as temporary:
+                        temporary.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "0")
+                        changed.append(seed["id"])
+                        return mutator(st)
+                return write(locked, **options)
+
+            with monkeypatch.context() as patch:
+                if change_at == "inside_write":
+                    patch.setattr(race.state, "update_state", invalidate)
+                else:
+                    patch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "0")
+                bind_input(seed)
+                attempted.append((seed["id"], "_wake_prepare" in seed, changed))
+            # The real queue gate now sees the original, funded limit again.
+        return real(*args, bind_input=bind, **kwargs)
+
+    due = race.clock.next_wake_at
+    with monkeypatch.context() as patch:
+        patch.setattr(race.runtime.workers, "handle_wake_direct", restore_before_admission)
+        race.clock.tick_background(race.start, stopping=lambda: False)
+        assert _wait_for(lambda: not clock_module.tick_in_flight())
+    [(skipped_id, prepared, changed)] = attempted
+    assert changed == ([skipped_id] if change_at == "inside_write" else [])
+    assert skipped_id and not prepared and race.clock.next_wake_at == due
+    assert _refusal_facts(race, tick="observed") == {**_refused(), "tick": "observed", "outcome": ""}
+    assert not any(row["type"] == "consciousness_wake_started" for row in _events(race.root))
+
+    race.clock.tick_background(race.start, stopping=lambda: False)
+    assert _wait_for(lambda: not clock_module.tick_in_flight())
+    wake_id, = queued_wakes()
+    assert wake_id != skipped_id and race.state.load_state()[OWN_WAKE_STATE_KEY]["task_id"] == wake_id
+    task = _run_wake(race)
+    assert task["id"] == wake_id and OWNER_LINE in _observed(race.root, task)
+    assert race.state.load_state()[OBSERVATION_STATE_KEY]["task_id"] == wake_id
+
+
+@pytest.mark.parametrize("at", ["allowance", "provisional_binding", "terminal_read"])
+def test_late_cancelled_wake_settlement_invalidates_a_due_background_pass(race, monkeypatch, at):
+    """A stopped wake has left RUNNING. Its terminal can reach the clock after the next seed already has an ID."""
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+
+    def cancel(task):
+        race.ran.append(task)
+        write_task_result(race.root, task["id"], "cancelled", chat_id=task["chat_id"], _is_direct_chat=True,
+                          metadata=task["metadata"], execution_owner=task["_execution_owner"], _cancel_observed=True)
+        return []
+
+    complete, race.actor.handle_task = race.actor.handle_task, cancel
+    assert race.clock.tick(race.start) == "launched"
+    _carry(race)
+    task, = race.ran
+    assert load_task_result(race.root, task["id"])["status"] == "cancelled"
+    race.runtime.workers.RUNNING.pop(task["id"])
+    assert not race.clock.live_wake()
+    boundary = task["metadata"]["wake_observation"]["accepted_boundary"]
+
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_check():
+        entered.set()
+        assert release.wait(10)
+
+    real = race.runtime.workers.handle_wake_direct
+
+    def hold_after_binding(*args, bind_input, **kwargs):
+        def bind(seed):
+            bind_input(seed)
+            assert seed["id"] != task["id"] and seed["id"] not in race.runtime.workers.RUNNING
+            assert race.state.load_state()[OWN_WAKE_STATE_KEY]["task_id"] == seed["id"]
+            hold_check()
+        return real(*args, bind_input=bind, **kwargs)
+
+    reading, release_read = threading.Event(), threading.Event()
+    terminal = threading.Thread(target=_settle, args=(race, task["id"]), daemon=True)
+
+    def hold_terminal_read(root, task_id, **kwargs):
+        if threading.current_thread() is terminal and task_id == task["id"]:
+            reading.set()  # the callback has matched the predecessor; the successor still has no RUNNING row
+            assert release_read.wait(10)
+        return load_task_result(root, task_id, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if at == "allowance":
+            patch.setattr(clock_module, "allowance_window", lambda *a, **k: hold_check() or dict(AVAILABLE))
+        else:
+            patch.setattr(race.runtime.workers, "handle_wake_direct", hold_after_binding)
+        race.clock.tick_background(race.start, stopping=lambda: False)
+        try:
+            assert entered.wait(5), "the cancelled row should still await its task_done"
+            if at == "terminal_read":
+                patch.setattr("ouroboros.task_results.load_task_result", hold_terminal_read)
+                terminal.start()
+                try:
+                    assert reading.wait(5)
+                    assert race.clock._lock.acquire(blocking=False), "result I/O took the clock lock"
+                    race.clock._lock.release()
+                    release.set()  # the checker reaches the real admission gate before the terminal read can finish
+                    assert _wait_for(lambda: not clock_module.tick_in_flight())
+                    assert queued_wakes() == [] and not race.spare.in_q
+                finally:
+                    release_read.set()
+                    terminal.join(10)
+                assert not terminal.is_alive()
+            else:
+                _settle(race, task["id"])
+            next_at = race.clock.next_wake_at
+            assert race.finished.is_set() and next_at > race.start
+        finally:
+            release.set()
+            assert _wait_for(lambda: not clock_module.tick_in_flight())
+    stored = race.state.load_state()
+    assert race.clock.next_wake_at == stored[NEXT_WAKE_STATE_KEY] == next_at
+    assert stored[OWN_WAKE_STATE_KEY]["task_id"] == task["id"] and stored[OWN_WAKE_STATE_KEY]["finished"]
+    assert stored[OBSERVATION_STATE_KEY] == boundary
+    assert not race.clock.live_wake() and _wake_rows(race) == [task["id"]]
+    assert not race.spare.in_q and race.ran == [task]
+    assert [row["task_id"] for row in _events(race.root) if row["type"] == "consciousness_wake_started"] == [task["id"]]
+
+    race.actor.handle_task = complete
+    race.clock.tick_background(next_at, stopping=lambda: False)
+    assert _wait_for(lambda: not clock_module.tick_in_flight())
+    next_task = _run_wake(race)
+    assert next_task["id"] != task["id"] and race.ran == [task, next_task]
+
+
+def test_terminal_before_the_lane_receipt_is_settled_once(race, monkeypatch):
+    dispatch = conversation_lane.dispatch_admitted_turn
+
+    def finish_before_receipt(meta):
+        dispatch(meta)
+        task_id = meta["task"]["id"]
+        assert race.runtime.workers.RUNNING[task_id] is meta
+        _carry(race)
+        _settle(race, task_id)
+
+    monkeypatch.setattr(conversation_lane, "dispatch_admitted_turn", finish_before_receipt)
+    assert race.clock.tick(race.start) == "launched"
+    task, = race.ran
+    after = race.state.load_state()
+    assert after[OWN_WAKE_STATE_KEY]["task_id"] == task["id"] and after[OWN_WAKE_STATE_KEY]["finished"]
+    assert after[OBSERVATION_STATE_KEY]["task_id"] == task["id"] and queued_wakes() == []
+    _settle(race, task["id"])
+    assert race.state.load_state()[NEXT_WAKE_STATE_KEY] == after[NEXT_WAKE_STATE_KEY]
+
+
+def test_settlement_preserves_a_start_saved_before_its_memory_update(race, monkeypatch):
+    from ouroboros.consciousness_clock import WAKE_TARGET_STATE_KEY
+
+    monkeypatch.setattr("ouroboros.consciousness_allowance.allowance_window", lambda *a, **k: dict(AVAILABLE))
+    assert race.clock.tick(race.start) == "launched"
+    _carry(race)
+    task, = race.ran
+    race.runtime.workers.RUNNING.pop(task["id"])
+    race.clock.stop(source=clock_module.OWNER_STOP)
+    race.state.update_state(lambda st: st.__setitem__(WAKE_TARGET_STATE_KEY, {"at": clock_module._iso(race.start - 1)}))
+
+    pending_terminal, let_terminal_write, terminal_saved = (threading.Event() for _ in range(3))
+    start_saved, let_start_apply, chosen = threading.Event(), threading.Event(), []
+    write = race.state.update_state
+
+    def interleave(mutator, **kwargs):
+        if mutator.__name__ == "settle":
+            pending_terminal.set()  # provisional time is already in memory
+            assert let_terminal_write.wait(10)
+            st = write(mutator, **kwargs)
+            terminal_saved.set()
+            return st
+        st = write(mutator, **kwargs)
+        if mutator.__name__ == "enable":
+            chosen.append(st[NEXT_WAKE_STATE_KEY])
+            start_saved.set()
+            assert let_start_apply.wait(10)  # state lock is free; Start still holds the clock lock
+        return st
+
+    monkeypatch.setattr(race.state, "update_state", interleave)
+    terminal = threading.Thread(target=_settle, args=(race, task["id"]), daemon=True)
+    replies = []
+    start = threading.Thread(target=lambda: replies.append(race.clock.start()), daemon=True)
+    terminal.start()
+    try:
+        assert pending_terminal.wait(5)
+        provisional = race.clock.next_wake_at
+        write(lambda st: st.__setitem__(INTERVAL_STATE_KEY, DEFAULT + 600))  # an old settlement would now retime Start
+        start.start()
+        assert start_saved.wait(5) and chosen == [provisional]
+        let_terminal_write.set()
+        assert terminal_saved.wait(5), "terminal writer waited for Start while holding state"
+        stored = race.state.load_state()
+        assert stored[NEXT_WAKE_STATE_KEY] == stored[APPOINTMENT_STATE_KEY] == chosen[0]
+        assert stored[OWN_WAKE_STATE_KEY]["finished"] is True
+        assert stored[OBSERVATION_STATE_KEY]["task_id"] == task["id"]
+        assert WAKE_TARGET_STATE_KEY not in stored
+    finally:
+        let_start_apply.set()
+        let_terminal_write.set()
+        if start.ident is not None:
+            start.join(10)
+        terminal.join(10)
+    assert not terminal.is_alive() and not start.is_alive()
+    assert race.clock.enabled and replies[0].startswith("Consciousness on:")
+    assert race.clock.next_wake_at == race.state.load_state()[NEXT_WAKE_STATE_KEY] == chosen[0]
+
+
+def test_an_unpublished_successor_leaves_its_predecessor_in_the_clock(race, monkeypatch):
+    assert race.clock.tick(race.start) == "launched"
+    predecessor = _run_wake(race)
+    original = race.state.load_state()
+    with monkeypatch.context() as patch:
+        patch.setattr(conversation_lane, "publish_awaiting_rows", lambda: None)
+        assert race.clock.tick(race.clock.next_wake_at) == "rejected:admission_failed"
+    stored = race.state.load_state()
+    assert stored[OWN_WAKE_STATE_KEY] == original[OWN_WAKE_STATE_KEY]
+    assert stored[OBSERVATION_STATE_KEY] == original[OBSERVATION_STATE_KEY]
+    assert queued_wakes() == [] and not race.spare.in_q and race.ran == [predecessor]
+    assert race.clock.tick(race.clock.next_wake_at) == "launched"
+    assert _run_wake(race)["id"] != predecessor["id"]
+
+
+@pytest.mark.parametrize("failure", ["superseded", "store_error"])
+def test_start_saves_a_coherent_skip_basis_when_the_alarm_save_did_not_land(race, monkeypatch, failure):
+    """Off→On must not inherit a superseded delay; a genuine store failure keeps local pacing and its basis."""
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+    resets = int(race.start) + 24 * 3600
+    exhausted = {**AVAILABLE, "status": "exhausted", "remaining_usd": 0.0, "resets_at": clock_module._iso(resets)}
+    monkeypatch.setattr(clock_module, "allowance_window", lambda *args, **kwargs: dict(exhausted))
+    # Start takes its own short display read through the allowance module.
+    monkeypatch.setattr("ouroboros.consciousness_allowance.allowance_window", lambda *args, **kwargs: dict(exhausted))
+    write, entered, release, start_writes = race.state.update_state, threading.Event(), threading.Event(), []
+
+    def blocked_write(mutator, **kwargs):
+        if threading.current_thread().name == "consciousness-tick":
+            entered.set()
+            assert release.wait(10)
+            if failure == "store_error":
+                raise race.state.StateUnavailable("lock_timeout", "update")
+            return write(mutator, **kwargs)
+
+        def witness(st):
+            keys = ("bg_consciousness_enabled", NEXT_WAKE_STATE_KEY, APPOINTMENT_STATE_KEY, LAST_SKIP_STATE_KEY)
+            before = {key: st.get(key) for key in keys}
+            mutator(st)
+            changed = {key: st.get(key) for key in keys if before[key] != st.get(key)}
+            if changed and st["bg_consciousness_enabled"]:
+                start_writes.append(changed)
+
+        return write(witness, **kwargs)
+
+    monkeypatch.setattr(race.state, "update_state", blocked_write)
+    race.clock.tick_background(race.start, stopping=lambda: False)
+    try:
+        assert entered.wait(5)
+        if failure == "store_error":
+            release.set()
+            assert _wait_for(lambda: not clock_module.tick_in_flight())
+            assert race.clock.next_wake_at == resets and LAST_SKIP_STATE_KEY not in race.state.load_state()
+        race.clock.stop(source=clock_module.OWNER_STOP)
+        assert race.clock.start().startswith("Consciousness on, but its allowance for the last 24 hours is spent:")
+    finally:
+        release.set()
+        assert _wait_for(lambda: not clock_module.tick_in_flight())
+
+    stored = race.state.load_state()
+    assert start_writes == [{"bg_consciousness_enabled": True, NEXT_WAKE_STATE_KEY: stored[NEXT_WAKE_STATE_KEY],
+                             APPOINTMENT_STATE_KEY: stored[APPOINTMENT_STATE_KEY],
+                             **({LAST_SKIP_STATE_KEY: stored[LAST_SKIP_STATE_KEY]} if failure == "store_error" else {})}]
+    assert stored[NEXT_WAKE_STATE_KEY] == race.clock.next_wake_at
+    skips = [row for row in _events(race.root) if row["type"] == "consciousness_wake_skipped"]
+    if failure == "superseded":
+        assert stored[NEXT_WAKE_STATE_KEY] < resets and LAST_SKIP_STATE_KEY not in stored and not skips
+    else:
+        skip = stored[LAST_SKIP_STATE_KEY]
+        assert stored[NEXT_WAKE_STATE_KEY] == resets and skip["next_wake_at"] == clock_module._iso(resets)
+        assert skip["allowance"]["limit_usd"] == 20 and len(skips) == 1
+
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "50")
+    booted = race.start + 20
+    alarm = BackgroundConsciousness(race.root, race.root / "repo", lambda: 7, now=booted)
+    assert alarm._due_at() == booted + FLOOR
+
+
+def test_older_stop_waiting_for_grants_cannot_persist_over_start(race, monkeypatch):
+    from supervisor import panic_choice
+
+    entered, release = threading.Event(), threading.Event()
+    settle = panic_choice.settle_grants
+
+    def settle_later():
+        entered.set()
+        assert release.wait(10)
+        settle()
+
+    monkeypatch.setattr(panic_choice, "settle_grants", settle_later)
+    stop = threading.Thread(target=race.clock.stop, kwargs={"source": clock_module.OWNER_STOP}, daemon=True)
+    stop.start()
+    try:
+        assert entered.wait(5) and not race.clock.enabled
+        assert race.clock.start().startswith("Consciousness on:")
+    finally:
+        release.set()
+        stop.join(10)
+    assert not stop.is_alive() and race.clock.enabled
+    assert race.state.load_state()["bg_consciousness_enabled"] is True
+
+
+@pytest.mark.parametrize("changed", ["generation", "daily_limit"])
+def test_background_wake_rechecks_after_binding_at_the_real_queue_gate(race, monkeypatch, changed):
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+    gate, stopped, seen = lane.wake_gate_refusal, threading.Event(), []
+
+    def close_last_gate():
+        result = gate()
+        if race.runtime.queue._queue_lock._is_owned():
+            seen.append(bool(race.clock._binding))
+            if changed == "generation":
+                stopped.set()
+            else:
+                monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "0")
+        return result  # the ordinary repo/Restart gate is open; this pass no longer is
+
+    monkeypatch.setattr(lane, "wake_gate_refusal", close_last_gate)
+    due = race.clock.next_wake_at
+    race.clock.tick_background(race.start, stopping=stopped.is_set)
+    assert _wait_for(lambda: not clock_module.tick_in_flight())
+    assert seen == [True] and race.clock.next_wake_at == due
+    facts = _refusal_facts(race, tick="observed")
+    assert facts == {**_refused(), "tick": "observed", "outcome": ""}
+    assert not any(row["type"] == "consciousness_wake_started" for row in _events(race.root))
+
+
+def test_background_wake_bound_before_off_cannot_start_after_on(race, monkeypatch):
+    from supervisor import consciousness_carriers
+
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+    real = race.runtime.workers.handle_wake_direct
+    bound, release = threading.Event(), threading.Event()
+    cancels = []
+    monkeypatch.setattr(consciousness_carriers, "stop_pooled_wake", cancels.append)
+
+    def pause_before_queue(*args, bind_input, **kwargs):
+        def bind(task):
+            bind_input(task)
+            bound.set()
+            assert release.wait(10)
+        return real(*args, bind_input=bind, **kwargs)
+
+    monkeypatch.setattr(race.runtime.workers, "handle_wake_direct", pause_before_queue)
+    race.clock.tick_background(race.start, stopping=lambda: False)
+    try:
+        assert bound.wait(5)
+        assert race.state.load_state()[OWN_WAKE_STATE_KEY]["task_id"]
+        race.clock.stop(source=clock_module.OWNER_STOP)
+        assert not race.clock.enabled and race.state.load_state()["bg_consciousness_enabled"] is False
+        race.clock.start()
+        assert race.clock.enabled and race.state.load_state()["bg_consciousness_enabled"] is True
+        next_at = race.clock.next_wake_at
+    finally:
+        release.set()
+        assert _wait_for(lambda: not clock_module.tick_in_flight())
+    assert race.clock.next_wake_at == next_at and not cancels
+    assert _refusal_facts(race, tick="observed") == {**_refused(), "tick": "observed", "outcome": ""}
+
+
 def test_a_restart_before_the_row_is_a_refusal_and_leaves_the_window_to_the_next_wake(race, monkeypatch):
     """Nothing it did reads as an owner turn, a failed model run or a consumed observation."""
     _accept_before_the_row(race, monkeypatch)
@@ -223,9 +614,9 @@ def test_a_restart_accepted_after_the_row_finds_a_started_wake(race, monkeypatch
     elif window == "binding":
         bind = consciousness_wake.bind_wake_observation
 
-        def accept_then_bind(root, task, observation, render):
+        def accept_then_bind(root, task, observation, render, *, opening, safety):
             accepted()
-            return bind(root, task, observation, render)
+            return bind(root, task, observation, render, opening=opening, safety=safety)
 
         monkeypatch.setattr(consciousness_wake, "bind_wake_observation", accept_then_bind)
     assert race.clock.tick(race.start) == "launched"
@@ -275,6 +666,7 @@ def test_a_wake_on_the_degraded_executor_settles_the_clock_like_a_carried_one(ra
 @pytest.mark.parametrize(("delivery", "outcome"), [
     ("task_done_reported", "ok"),
     ("terminal_unreported", "runner_failure"),
+    ("terminal_background", "runner_failure"),
 ])
 def test_a_started_wake_settles_once_however_its_terminal_reaches_the_clock(race, monkeypatch, delivery, outcome):
     """The task_done handler delivers the terminal (``finish_pooled_wake``), or — the event lost, the row
@@ -302,7 +694,11 @@ def test_a_started_wake_settles_once_however_its_terminal_reaches_the_clock(race
     else:
         race.runtime.workers.RUNNING.pop(task["id"])  # the row released, the clock never told
         assert not race.finished.is_set()
-        assert race.clock.tick(race.start) == "not_due"  # settled here; the next wake is now scheduled
+        if delivery == "terminal_background":
+            race.clock.tick_background(race.start, stopping=lambda: False)
+            assert _wait_for(lambda: not clock_module.tick_in_flight())
+        else:
+            assert race.clock.tick(race.start) == "not_due"  # settled here; the next wake is now scheduled
     assert race.finished.is_set()
     backoff = 2 if outcome == "runner_failure" else 1
     assert race.clock._backoff == backoff and race.clock.live_wake() == ""
@@ -455,9 +851,9 @@ def test_no_task_result_or_frame_exists_before_the_carrier_binds_and_the_title_i
     bind = consciousness_wake.bind_wake_observation
     at_binding = {}
 
-    def witness(root, task, observation, render):
+    def witness(root, task, observation, render, *, opening, safety):
         at_binding.update(row=load_task_result(root, task["id"]), bus=list(race.bus.queue), frames=list(race.frames))
-        return bind(root, task, observation, render)
+        return bind(root, task, observation, render, opening=opening, safety=safety)
 
     def handle_task(task):
         at_handle = load_task_result(race.root, task["id"])

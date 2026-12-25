@@ -218,11 +218,16 @@ class RouteStreamResponse(Response):
     @contextlib.asynccontextmanager
     async def _child_scope(self):
         """The existing process context stays owned while startup runs off-loop."""
+        from ouroboros.contracts.plugin_api import ExtensionRegistrationError
+        from ouroboros.extension_process_runner import PAYLOAD_REPLACED, ExtensionProcessError
         from ouroboros.extension_registry_state import extension_work_scope
 
         stack = contextlib.ExitStack()
         def start():
-            stack.enter_context(extension_work_scope(self.spec, self, call_work=False))
+            try:
+                stack.enter_context(extension_work_scope(self.spec, self, call_work=False))
+            except ExtensionRegistrationError as exc:
+                raise ExtensionProcessError(str(exc), failure_kind=PAYLOAD_REPLACED) from exc
             if self.cancelled:
                 raise asyncio.CancelledError
             return stack.enter_context(self.child_factory())
@@ -305,6 +310,7 @@ class RouteStreamResponse(Response):
     async def __call__(self, scope, receive, send):
         from ouroboros.extension_process_runner import (
             _drain, _STDERR_CAP, _publish_child_facts, _format_child_returncode, ExtensionProcessError,
+            _INTERACTION_REFUSALS, _interaction_refusal,
         )
 
         self.loop, self.task = asyncio.get_running_loop(), asyncio.current_task()
@@ -379,11 +385,7 @@ class RouteStreamResponse(Response):
                         try:
                             proc.wait(timeout=EXTENSION_CHILD_CLEANUP_GRACE_SEC)
                         except Exception:
-                            from ouroboros.tools.shell import _kill_process_group
-                            _kill_process_group(proc)
-                            killed_by_host = True
-                            with contextlib.suppress(Exception):
-                                proc.wait(timeout=EXTENSION_CHILD_CLEANUP_GRACE_SEC)
+                            killed_by_host = child.stop()
                         read_thread.join(EXTENSION_CHILD_CLEANUP_GRACE_SEC)
                         err_thread.join(EXTENSION_CHILD_CLEANUP_GRACE_SEC)
                     try:
@@ -411,6 +413,10 @@ class RouteStreamResponse(Response):
                 if discloses_failure(self.spec.get("skill")):
                     raise
                 raise ExtensionProcessError(failure_words(self.spec.get("skill"), exc)) from None
+            elif isinstance(exc, ExtensionProcessError) and exc.failure_kind in _INTERACTION_REFUSALS:
+                refusal = _interaction_refusal(str(self.spec.get("skill") or ""), exc)
+                self.status_code = refusal.status_code
+                await refusal(scope, receive, send)
             else:
                 self.status_code = 502
                 await JSONResponse({"error": failure_words(self.spec.get("skill"), exc)}, status_code=502)(scope, receive, send)

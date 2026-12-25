@@ -6,7 +6,6 @@ never refuses a start a completed capture of the same state would fit: ``test_th
 """
 from __future__ import annotations
 
-import datetime
 import json
 import math
 import threading
@@ -17,6 +16,10 @@ import pytest
 
 from ouroboros import capability_evidence as ce, context, context_fit as fit, context_start_bound as bound
 from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
+from tests._context_start_testing import (
+    build, distinct_routes as _distinct_routes, refused_call_window_line as _refused_call_window_line,
+    route_at, witness as _witness,
+)
 from tests import _memory_scale_fixture as scale
 
 RESERVE = max(min(NANO_MIN_HEADROOM_TOKENS, 16_384), 10_000)  # Nano's reply reserve on these routes
@@ -35,7 +38,7 @@ def resolver(*windows, basis="estimator", calls=None):
         if calls is not None:
             calls.append((allow_fetch, bool(task.get("route_start_read")), bool(task.get("route_read_again"))))
         window = answers.pop(0) if len(answers) > 1 else answers[0]
-        return {"provider": "synthetic", "model": "synthetic"}, evidence(window, basis)
+        return {"provider": "synthetic", "model": "synthetic", "density_scope": "tokenizer-v1:endpoint:fixture"}, evidence(window, basis)
     return resolve
 
 
@@ -46,21 +49,18 @@ def drive(tmp_path, monkeypatch):
     return scale.install(tmp_path / "drive")
 
 
-def build(drive, route_resolver, *, text="Continue in this room.", mode="nano", ctx=None, task=None, tool_registry=None):
-    env, memory = scale.env_on(drive)
-    task = task or {"id": "start", "type": "task", "chat_id": 1, "text": text, "_is_direct_chat": True}
-    return context.build_context_fit_plan(env, memory, task, preferred_mode=mode, ctx=ctx, tool_schemas=scale.tools(),
-                                          route_resolver=route_resolver, tool_registry=tool_registry)
-
-
 def test_start_prices_the_same_capped_catalog_and_notice_as_main(drive, monkeypatch):
     from ouroboros import loop_model_call
     from ouroboros.tools.registry import ToolContext
     from tests.test_route_tool_schema_limit import OPENAI_MAIN, _catalog, _round_ctx
 
     catalog = _catalog(129)
-    catalog[next(i for i, item in reversed(list(enumerate(catalog)))
-                 if item["function"]["name"].startswith("extra_"))]["function"]["description"] = "Large schema. " + "x" * 1_600_000
+    # The schema left out is large by its parameters: a displaced tool's description reaches the notice whole (#4833),
+    # so its bulk here is what the capped request leaves out, not what the notice carries.
+    large = catalog[next(i for i, item in reversed(list(enumerate(catalog)))
+                         if item["function"]["name"].startswith("extra_"))]["function"]
+    large["description"] = "Large schema."
+    large["parameters"] = {"type": "object", "properties": {"blob": {"type": "string", "enum": ["x" * 1_600_000]}}}
     sample = _round_ctx(catalog)
     monkeypatch.setattr(context, "_connections", lambda *_args: ("", ""))
     seen = []
@@ -177,26 +177,6 @@ def test_a_frame_just_under_the_window_reaches_the_ordinary_fit_unchanged(drive,
             assert outcome(window) == with_bound
 
 
-def _distinct_routes():
-    """The shipped call routes (``skills/*/plugin.py``) without rows that repeat one case, plus a hard 85k text route:
-    ``(label, provider, RouteFacts or None)``. Two models with the same provider and facts are one case."""
-    rows, seen = [], set()
-    for skill, model, facts in scale.call_routes():
-        key = (skill, facts.basis, facts.working_reserve_tokens)
-        if key not in seen:
-            seen.add(key)
-            rows.append((f"{skill}:{model}", skill, facts))
-    return rows + [("text:85k", "synthetic", None)]
-
-
-def route_at(provider, facts, window):
-    """The route of one row, answering ``window``: its provider, unit basis and working reserve from its facts."""
-    if facts is None:
-        return scale.route_resolver(window, "provider", None)
-    return scale.route_resolver(window, facts.basis, facts.working_reserve_tokens, provider=provider,
-                                facts=replace(facts, conversation_window_tokens=window, accepted_input_tokens=None))
-
-
 REVERSED = ('"' * 400_000, "a" * 400_100)  # the raw-shorter connections form is the one with more escaped characters
 
 
@@ -217,6 +197,7 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
     servers with long instructions (every map carries them); and a text route's
     question with no key (read without fetching, decided on the fit's own read)."""
     label, provider, facts = row
+    tokenizer = "tokenizer-v1:endpoint:gemini-start-fixture" if facts == "witness" else ""
     registry, keyless = None, facts == "keyless"
     monkeypatch.setattr(fit, "main_output_reserve_tokens", lambda **_kw: 16_384)
     evidence_root = tmp_path / "evidence"
@@ -228,9 +209,9 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
         path.parent.mkdir(parents=True)
         pairs = [_witness(0.8, 40_000, hours=5, fp="gemini_live-route"),
                  _witness(0.95, 400_000, hours=1, fp="gemini_live-route")]
-        path.write_text(json.dumps({"token_density": {"gemini_live": {"pairs": pairs}}}), encoding="utf-8")
+        path.write_text(json.dumps({"token_density": {tokenizer: {"pairs": pairs}}}), encoding="utf-8")
         assert ce.lowest_main_token_density(evidence_root, "gemini_live-route", "gemini_live",
-                                            view_kind="owner_turn") == pytest.approx(0.8)
+                                            view_kind="owner_turn", tokenizer=tokenizer) == pytest.approx(0.8)
     elif facts == "reversed":
         facts = None
         monkeypatch.setattr(context, "_connections", lambda *_a, **_kw: REVERSED)
@@ -246,6 +227,13 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
             if not bounded:
                 patch.setattr(bound, "refuse_before_capture", lambda *_a, **_kw: None)
             route = route_at(provider, facts, window)
+            if tokenizer:
+                resolved = route
+
+                def route(*args, **kwargs):
+                    fields, proof = resolved(*args, **kwargs)
+                    return {**fields, "density_scope": tokenizer}, proof
+
             return build(drive, fit.RouteQuestion({"id": "start"}, route) if keyless else route, mode=mode,
                          tool_registry=registry)
 
@@ -261,23 +249,42 @@ def test_the_bound_never_exceeds_the_fitted_minimum(tmp_path, monkeypatch, shape
     core_alone = refusal(20_000)
     assert not core_alone.memory_measured
     assert unfit_bound.measurement_density <= core_alone.measurement_density, label
-    minimum = refusal(core_alone.fixed_input_tokens + core_alone.response_reserve_tokens)
-    admit = minimum.estimated_input_tokens + minimum.response_reserve_tokens
-    if not minimum.memory_measured:  # that core was refused for the work room it wants beside it, before memory
-        assert minimum.work_room_deficit_tokens > 0, label
-        admit += minimum.work_room_tokens
+    # Start from the lowest density the bound can observe so a density-band drop between 20k and core_alone's window
+    # does not overshoot the fitted minimum, and step until memory is measured or the fitted window starts cleanly.
+    admit = math.ceil(core_alone.raw_input_tokens * unfit_bound.measurement_density) + core_alone.response_reserve_tokens
+    minimum = None
+    for _ in range(4):
         try:
             minimum = refusal(admit)
-            admit = minimum.estimated_input_tokens + minimum.response_reserve_tokens
         except pytest.fail.Exception:  # the core with its work room starts: that window is the fitted minimum
             minimum = None
+            break
+        admit = minimum.estimated_input_tokens + minimum.response_reserve_tokens
+        if minimum.memory_measured:
+            break
+        assert minimum.work_room_deficit_tokens > 0, label
+        admit += minimum.work_room_tokens
     if minimum is not None:
         assert minimum.memory_measured and minimum.memory_view_tokens > 0, label
         assert unfit_bound.raw_input_tokens <= minimum.raw_input_tokens, label
         assert unfit_bound.measurement_density <= minimum.measurement_density, label
         assert math.ceil(unfit_bound.raw_input_tokens * unfit_bound.measurement_density) <= minimum.estimated_input_tokens
     # The admitted control: the window that holds the fitter's own minimum with its reserve starts, bound enabled.
-    plan = outcome(admit, bounded=True)
+    # A window past the edge of a witness's band is priced at another density (a witness speaks for sizes near its
+    # own): the fitter's refusal there names the next window on that density, and that one is the control. A refusal
+    # at the density the window was derived at is the defect this row exists to catch.
+    priced = minimum.measurement_density if minimum is not None else None
+    for _ in range(3):
+        try:
+            plan = outcome(admit, bounded=True)
+            break
+        except fit.MinimumViewUnfit as again:
+            assert priced is not None and again.measurement_density != priced, label
+            priced = again.measurement_density
+            admit = again.estimated_input_tokens + again.response_reserve_tokens
+            admit += 0 if again.memory_measured else again.work_room_tokens
+    else:
+        pytest.fail(f"{label}: no window the fitter named started")
     assert plan.initial_mode in {"max", "low", "nano"}, label
 
 
@@ -419,22 +426,21 @@ def test_marks_count_only_when_the_chronicle_is_already_active(tmp_path, monkeyp
     assert not activated
 
 
-def _witness(density, chars, *, hours, fp="synthetic-route", view="owner_turn"):
-    observed = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
-    return {"prompt_chars": chars, "prompt_tokens": int(density * chars / 4), "observed_at": observed.isoformat(),
-            "basis": ce.MAIN_DENSITY_BASIS, "route_fp": fp, "view_kind": view}
-
-
 def test_a_provider_route_uses_the_lowest_fresh_witness_capped_at_one(drive, monkeypatch, tmp_path):
     root = tmp_path / "evidence"
     path = ce._store_path(root)
     path.parent.mkdir(parents=True)
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: root)
     assert ce.lowest_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn") == 1.0  # no store
-    store = {"token_density": {"synthetic": {"pairs": [_witness(0.8, 40_000, hours=5), _witness(1.2, 400_000, hours=1)]}}}
+    tokenizer = "tokenizer-v1:endpoint:fixture"
+    foreign = [_witness(0.55, 40_000, hours=0)]
+    store = {"token_density": {
+        tokenizer: {"pairs": [_witness(0.8, 40_000, hours=5), _witness(1.2, 400_000, hours=1)]},
+        "tokenizer-v1:owned:foreign": {"pairs": foreign}, "synthetic": {"pairs": foreign},
+    }}
     path.write_text(json.dumps(store), encoding="utf-8")
-    assert ce.lowest_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn") == pytest.approx(0.8)
-    assert ce.resolve_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn")[0] == pytest.approx(1.2)
+    assert ce.lowest_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn", tokenizer=tokenizer) == pytest.approx(0.8)
+    assert ce.resolve_main_token_density(root, "synthetic-route", "synthetic", view_kind="owner_turn", tokenizer=tokenizer)[0] == pytest.approx(1.2)
 
     first = refused_by_bound(drive, monkeypatch)  # estimator basis: density 1.0
     frame = first.raw_input_tokens
@@ -539,19 +545,21 @@ def _keyless(monkeypatch, route):
 
 def test_a_key_less_text_route_is_refused_before_the_capture_on_the_fits_own_read(drive, monkeypatch):
     """DISPOSITIONS F06: the route's cached facts are read without fetching; a refusal stands on the second answer,
-    the fit's own read (``route_start_read``), and carries the serving program the fit's refusal would name (F08)."""
+    the fit's own read (``route_start_read``), and carries that read's Ollama locality and maximum (F08)."""
     calls = []
     plain = resolver(25_000, calls=calls)
 
     def ollama(task, *, allow_fetch):
         route, evidence = plain(task, allow_fetch=allow_fetch)
-        return {**route, "_resolved_target": {"ollama_record": {"protocol": "ollama"}}}, evidence
+        record = {"protocol": "ollama", "shown_at": ce.utc_now_iso(), "cloud_proxy": not allow_fetch,
+                  "local_model": allow_fetch, "maximum": 80_000 if allow_fetch else 40_000}
+        return {**route, "_resolved_target": {"ollama_record": record}}, evidence
     capture_spy(monkeypatch, fail=True)
     with pytest.raises(fit.MinimumViewUnfit) as raised:
         build(drive, _keyless(monkeypatch, ollama))
     assert raised.value.memory_measured is False and raised.value.window_tokens == 25_000
     assert calls == [(False, False, False), (True, True, False)]  # a cached read, then the fit's own read
-    assert raised.value.server_program == "ollama"
+    assert raised.value.ollama_may_run_locally is True and raised.value.ollama_maximum == 80_000
 
 
 def test_a_key_less_route_whose_own_read_holds_the_frame_is_not_refused_early(drive, monkeypatch):
@@ -576,7 +584,6 @@ def test_the_early_refusal_names_the_window_in_effect_with_its_own_source_and_da
     """Both directions on the early bound's raise site (no capture runs): the refusal carries the projection of the
     window it refused on; a call whose catalogue declares that number credits the catalogue (every shipped engine),
     one whose catalogue declares none names the window's own source and date, never "not recorded"."""
-    from tests.test_context_minimum_view_unfit import _refused_call_window_line
     from ouroboros.contracts.realtime import RouteFacts
 
     def dated(task, *, allow_fetch):
@@ -613,7 +620,6 @@ def test_a_refusal_names_the_window_record_of_the_mode_that_binds(drive, monkeyp
     Nano's record (Nano's reserve), whose binding limit can be another source than Max's; Details say that source
     in a person's words and whether its number is an input limit or a total. With one source (the other direction)
     the credit is that source, a total."""
-    from tests.test_context_minimum_view_unfit import _refused_call_window_line
     from ouroboros.contracts.realtime import RouteFacts
 
     record = _two_sources() if sources == "two" else replace(_two_sources(), input=None)

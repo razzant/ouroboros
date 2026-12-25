@@ -482,7 +482,7 @@ def test_a_main_message_into_a_records_only_turn_keeps_the_owed_reply(records_ro
 
 
 def test_a_silent_records_only_place_keeps_the_held_draft(records_room):
-    """R4: a Silent place still shows the owner the draft it would have posted; records-only applies to Active only."""
+    """R4: Silent keeps the draft in its own task, not in the room; records-only applies to Active only."""
     from ouroboros import dialogue_store
     room = records_room
 
@@ -494,7 +494,8 @@ def test_a_silent_records_only_place_keeps_the_held_draft(records_room):
     view, stored = settle(room, turn(room))
     assert (view["outcome"], view["text"]) == ("silent", "") and room.h.calls == 1
     held = [entry.row for entry in dialogue_store.iter_rows(room.data, "chat") if entry.row.get("held")]
-    assert [row["held_text"] for row in held] == [FINAL] and held[0]["text"].startswith("Reply held:")
+    assert [row["text"] for row in held] == ["Reply held."] and "held_text" not in held[0]
+    assert stored["result"] == FINAL
     assert RECORD_NOTE not in json.dumps(room.h.inputs, ensure_ascii=False)
 
 
@@ -613,8 +614,8 @@ def test_current_place_state_and_safety_still_govern_a_final_after_an_ack(room, 
     assert (view["outcome"], view["text"]) == ("silent", "") and room.transport.texts() == [ACK]
     assert checked == [] and room.h.calls == 2
     held = [entry.row for entry in dialogue_store.iter_rows(room.data, "chat") if entry.row.get("held")]
-    assert [row["held_text"] for row in held] == [FINAL]
-    assert held[0]["text"].startswith("Reply held:")
+    assert [row["text"] for row in held] == ["Reply held."] and "held_text" not in held[0]
+    assert stored["result"] == FINAL
     assert stored["metadata"]["presence_outcome"] == "silent"
 
 
@@ -652,13 +653,16 @@ class WorkerDeath(BaseException):
     """The worker process dies here: nothing after it runs."""
 
 
-def promoted_root(room, monkeypatch, responses, *, chat_id=1, project=None, crash=False, turn_script=None):
+def promoted_root(room, monkeypatch, responses, *, chat_id=1, project=None, crash=False, turn_script=None,
+                  physical_attempt=None):
     """A root promoted from this conversation keeps the speaker carrier: the real loop and pipeline run it.
 
     A response may be a callable of the messages, like a turn's script; ``None`` is a provider that returns nothing.
     ``chat_id`` is the room it was admitted in (``"place"``: the conversation's own room); ``project`` binds it
     there, as admission does. ``pending`` holds the pipeline's events for the supervisor. ``crash``: the worker
-    dies inside the result store, after its answer was owed. ``turn_script`` replaces the source turn's one finish."""
+    dies inside the result store, after its answer was owed. ``turn_script`` replaces the source turn's one finish.
+    ``physical_attempt`` supplies the admitted worker's attempt when exercising the terminal proof; omitted keeps
+    the helper's original unnumbered fixture."""
     import queue
 
     from ouroboros import agent_task_pipeline as pipeline, loop
@@ -683,8 +687,15 @@ def promoted_root(room, monkeypatch, responses, *, chat_id=1, project=None, cras
                                 timeout_sec=30, safety_policy="skip"))
     task = {"id": root_id, "type": "task", "chat_id": chat_id, "text": "Compile the report", "metadata": metadata,
             "delegation_role": "root", "_skip_post_task_synthesis": True}
+    admission = {}
+    if physical_attempt is not None:
+        from ouroboros.task_status import execution_owner_record
+
+        task["_attempt"] = physical_attempt
+        task["_execution_owner"] = execution_owner_record(room.data, task, "pooled")
+        admission.update(task_attempt=physical_attempt, execution_owner=task["_execution_owner"])
     write_task_result(room.data, root_id, "running", metadata=metadata, delegation_role="root", root_task_id=root_id,
-                      chat_id=chat_id)
+                      chat_id=chat_id, **admission)
     responses, inputs = iter(responses), []
 
     def respond(_llm, messages, *_a, **_kw):

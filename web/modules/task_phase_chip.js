@@ -1,6 +1,6 @@
 import { isTerminalTaskDetail, taskPresentation, taskTerminalSummary } from './log_events.js';
 import { cardExecutorChip } from './executor_card_facts.js';
-import { fmt, tr, tx } from './i18n.js';
+import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
 import { waitFacts } from './question_presentation.js';
 import { strokeIcon } from './page_icons.js';
 import { createStatusMark, markView, paintStatusMark } from './status_mark.js';
@@ -20,44 +20,62 @@ export function liveCardCountBits(notes, children) {
 
 // The count beside Details says those bits for the card's own notes and its direct child cards (a nested card
 // counts its own), written only on change.
+export const isSubagentCard = card => card.classList?.contains('chat-live-card') && card.classList.contains('subagent');
 function directSubagentCount(record) {
-    return record?.subagentsEl?.querySelectorAll(':scope > .chat-live-card.subagent').length || 0;
+    let count = 0;
+    // A progress frame can arrive per saved line: the card's subtree grows, its immediate team need not.
+    for (const card of record?.subagentsEl?.children || []) if (isSubagentCard(card)) count++;
+    return count;
 }
 
 export function updateLiveCardCount(record) {
     if (!record?.countEl) return;
     const children = directSubagentCount(record);
-    // Children keep the card's opened facts and notes short (style.css), so they stay in reach below them.
+    // Children keep the card's opened facts and notes short (style.css), so they stay in reach below them. A card its
+    // reader holds (held) takes that height when the hold ends (afterHold): a first child never moves a held command.
     const flagged = 'children' in record.root.dataset;
-    if (children > 0 && !flagged) record.root.dataset.children = '1';
-    else if (!children && flagged) delete record.root.dataset.children;
+    if (Boolean(children) !== flagged && !held(record)) {
+        if (children) record.root.dataset.children = '1'; else delete record.root.dataset.children;
+    }
     const bits = liveCardCountBits(record.items.length, children);
     const hidden = bits.length === 0;
     const text = bits.join(' · ');
     if (record.countEl.hidden !== hidden) record.countEl.hidden = hidden;
     if (record.countEl.textContent !== text) record.countEl.textContent = text;
+    // Beside a subagent map its number of notes stands after Details (`Details 36`, style.css), the words above its name.
+    const notes = record.items.length >= 2 ? String(record.items.length) : '';
+    let shown = record.toggleEl?.nextElementSibling;
+    if (!shown?.classList.contains('chat-live-notes')) {
+        if (!notes || !record.toggleEl) return;
+        shown = document.createElement('span');
+        shown.className = 'chat-live-notes';
+        shown.setAttribute('aria-hidden', 'true');
+        record.toggleEl.after(shown);
+    }
+    if (shown.textContent !== notes) shown.textContent = notes;
 }
+const translateChip = tr;
 const CHIP = {
-    finalizing: () => tr('task.chip.finalizing', 'Finalizing…'),
-    cancelling: () => tr('task.chip.cancelling', 'Cancelling…'),
-    paused: () => tr('task.chip.paused', 'Paused'),
-    pausing: () => tr('task.chip.pausing', 'Pausing…'),
-    waiting: () => tr('task.chip.waiting', 'Waiting'),
-    unconfirmed: () => tr('task.chip.activity_unconfirmed', 'Activity unconfirmed'),
+    finalizing: (tr = translateChip) => tr('task.chip.finalizing', 'Finalizing…'),
+    cancelling: (tr = translateChip) => tr('task.chip.cancelling', 'Cancelling…'),
+    paused: (tr = translateChip) => tr('task.chip.paused', 'Paused'),
+    pausing: (tr = translateChip) => tr('task.chip.pausing', 'Pausing…'),
+    waiting: (tr = translateChip) => tr('task.chip.waiting', 'Waiting'),
+    unconfirmed: (tr = translateChip) => tr('task.chip.activity_unconfirmed', 'Activity unconfirmed'),
     waitingAccess: () => tr('task.chip.waiting_for_access', 'Waiting for access'),
-    working: () => tr('task.chip.working', 'Working'),
-    preparing: () => tr('task.chip.preparing', 'Preparing'),
-    sending: () => tr('task.chip.sending', 'Sending'),
-    rejoining: () => tr('task.chip.rejoining', 'Rejoining'),
-    thinking: () => tr('task.chip.thinking', 'Thinking'),
-    queued: () => tr('task.chip.queued', 'Queued'),
-    ownerWait: () => tr('task.chip.waiting_for_answer', 'Waiting for your answer'),
+    working: (tr = translateChip) => tr('task.chip.working', 'Working'),
+    preparing: (tr = translateChip) => tr('task.chip.preparing', 'Preparing'),
+    sending: (tr = translateChip) => tr('task.chip.sending', 'Sending'),
+    rejoining: (tr = translateChip) => tr('task.chip.rejoining', 'Rejoining'),
+    thinking: (tr = translateChip) => tr('task.chip.thinking', 'Thinking'),
+    queued: (tr = translateChip) => tr('task.chip.queued', 'Queued'),
+    ownerWait: (tr = translateChip) => tr('task.chip.waiting_for_answer', 'Waiting for your answer'),
     ownerHurry: () => tr('task.chip.owner_hurry_applied', 'Owner hurry applied'),
     background: () => tr('task.fact.in_background', 'in background'),
 };
 
-/** One chip word by its name (the room and the work rows say the cards' own words). */
-export const chipWord = (name) => CHIP[name]?.() || '';
+/** One chip word by its name; the room bar can carry its source and ownership. */
+export const chipWord = (name, say) => CHIP[name]?.(say) || '';
 
 // A census pause says its word alone: who or what holds the work is its reason, said beside the word on the work's
 // line (work_status.workLine); the census's `owner` cause cannot even tell the owner's Pause from Ouroboros's. A cold
@@ -105,9 +123,10 @@ export function outcomeTone(outcome) {
 }
 
 // A chip's look beside its words: `mark` its shape, `tone` its body (the live word crimson, the owner's move amber, an
-// outcome in its tone, anything else neutral), `owner` whether the owner's amber dot replaces the mark.
-function phaseView(phase, text, classes = phase, { mark = 'none', tone = 'neutral', owner = false, waiting = false } = {}) {
-    return { phase, text, className: `chat-live-phase ${classes}`, mark, tone, owner, waiting };
+// outcome in its tone, anything else neutral), `owner` whether the owner's amber dot replaces the mark; `pausing` a Pause
+// still ending its work, which moves as work does (the typed fact the chip keeps for what counts it, paintTaskPhase).
+function phaseView(phase, text, classes = phase, { mark = 'none', tone = 'neutral', owner = false, waiting = false, pausing = false } = {}) {
+    return { phase, text, className: `chat-live-phase ${classes}`, mark, tone, owner, waiting, ...(pausing ? { pausing } : {}) };
 }
 
 // The live word: crimson, in its phase's shape (a model call that works is `LIVE`).
@@ -184,7 +203,8 @@ export function taskActivityPresentation({ phase = 'working', outcome = '', ende
     }
     // The card of a work's current episode says the work's word and its line (work_status.cardWorkView).
     else if (workView && !holdSpeaks) current = { ...phaseView(workView.phase, workView.text, workView.classes, { mark: work?.mark,
-        tone: workView.tone, waiting: workView.waiting }), ...(workView.secondary ? { secondary: workView.secondary } : {}),
+        tone: workView.tone, waiting: workView.waiting, pausing: workView.pausing === true }),
+        ...(workView.secondary ? { secondary: workView.secondary } : {}),
         // The exact call still explains the work's word in the card's details where both say the same word; a held
         // work's latest refused Resume (`note`, already dated and attributed) explains it there too.
         ...(modelPhase?.detail && modelPhase.text === workView.text ? { detail: modelPhase.detail } : {}),
@@ -197,7 +217,8 @@ export function taskActivityPresentation({ phase = 'working', outcome = '', ende
         // A cold sleep wakes by itself: it waits, it is not paused.
         const mark = phase === 'budget_paused' && pauseCause === 'sleep' ? 'still' : CENSUS_MARKS[phase];
         current = withOwner(phaseView(phase === 'budget_paused' ? 'paused' : 'working', pausePhaseLabel(phase, pauseCause),
-            phase === 'budget_paused' ? 'warn' : 'working waiting', { mark, waiting: true }), resumeAction);
+            phase === 'budget_paused' ? 'warn' : 'working waiting', { mark, waiting: true, pausing: phase === 'budget_pausing' }),
+            resumeAction);
         if (beside.length) current.secondary = beside.join(' · ');
     } else if (ownerWait === 'owner_wait') {
         current = phaseView('waiting', CHIP.ownerWait(), 'warn', { mark: 'still', tone: 'owner', owner: true, waiting: true });
@@ -253,9 +274,120 @@ export function censusTaskPhase(activity, detail = null, connected = true, { wai
     });
 }
 
+// While a root's subagent map stands beside its words (fork) or under them (team), its line leaves its team's tails to
+// the map (work_status.js projectedCardView): its telemetry line counts its external runs, and the fork and the Team door
+// name its helpers once the map has placed a card for each helper the server counts, at any depth; until then (a helper's
+// first frame not here yet, an earlier episode's, a card come while a hold keeps the map's paint) its line keeps the
+// server's count, which the map's paint placing them drops (task_map.js render). Read in memory, never from history.
+const mappedRoot = (record) => !record.isSubagent && /^(fork|team)$/.test(record.root?.dataset?.taskMap || '');
+function mappedLine(record, view) {
+    if (typeof view.unmapped !== 'string') return view.beside;
+    const ids = Array.isArray(view.helpers) ? view.helpers : [];
+    const cards = record.subagentsEl?.querySelectorAll?.('.chat-live-card.subagent[data-map-place]') || [];
+    const placed = new Set([...cards].map((card) => card.dataset.taskId));
+    return ids.length && ids.every((id) => placed.has(id)) ? view.beside : view.unmapped;
+}
+
+// A reader holds a card's layout while a press stands on a control of its work card, the top card holding it (the root's,
+// a member's or the map's own: task_map.js holdPress), or while a popup opened from that work card's commands or its
+// team's is open, as its trigger says. A root and its team are one layout in one feed, so a hold on either holds both:
+// what it keeps of each (its height for a first child, its line's form and box) is owed until no hold stands (afterHold).
+const OPENED = ':scope > .chat-live-foot [aria-haspopup][aria-expanded="true"], :scope > .chat-subagents [aria-haspopup][aria-expanded="true"]';
+const pressedCards = new WeakSet(), owed = new Set(), owedLocale = new WeakSet();
+const workCard = (record) => record?.root?.closest?.('.chat-live-card:not(.subagent)') || record?.root;
+function held(record) {
+    const card = workCard(record), open = card?.querySelector?.(OPENED);
+    if (open) wakeOnClose(record, open);
+    else if (!pressedCards.has(card)) return false;
+    owed.add(record);
+    return true;
+}
+/** A press on a control of the work card `card` began, or ended (task_map.js). */
+export function holdPress(card, on) { if (card) pressedCards[on ? 'add' : 'delete'](card); }
+
+// A root its reader holds keeps the form of its line it shows, with or without its helpers' count, while its work's own
+// sentence is the one that line was said with (`lineCores`, the last few lines said, a work-list row's too): a count of
+// helpers coming before their cards, or one falling to helpers the map already shows, would wrap or unwrap the words
+// above the held control. Every other fact says its present at once: a count shown its live number while the server
+// counts any (one it no longer counts goes, its box alone kept), external runs on a root with no map, the work's word and
+// own sentence.
+function rootLine(record, own) {
+    const core = typeof own.beside === 'string' ? own.beside : own.secondary;
+    const mapped = typeof own.beside === 'string' && mappedRoot(record);
+    // Its line with or without its helpers' count: beside a map its runs are its telemetry's, else its line's.
+    const form = (helpers) => (mapped ? (helpers ? own.unmapped ?? own.beside : own.beside)
+        : helpers ? own.secondary : own.alone ?? own.secondary);
+    const fresh = mapped ? mappedLine(record, own) : own.secondary;
+    let helpers = fresh !== form(false);
+    // Shown its own sentence alone, it says no helpers, whoever wrote it: a plain work has no view to say its empty line
+    // here (work_status.js cardWorkView), and a detached one says `in background` in its place (desiredLiveCardPhase).
+    const drawn = phaseSecondaryElement(record)?.textContent, said = drawn === CHIP.background() ? '' : drawn;
+    const cores = record.lineCores ||= new Map(), was = said === core ? { core, helpers: false } : cores.get(said);
+    if (held(record) && typeof said === 'string' && (was ? was.core === core : [form(true), form(false)].includes(said))) {
+        helpers = was ? was.helpers : said !== form(false);
+    }
+    const line = form(helpers);
+    cores.delete(line);
+    cores.set(line, { core, helpers });
+    if (cores.size > 4) cores.delete(cores.keys().next().value);
+    return line === own.secondary ? own : { ...own, secondary: line };
+}
+
+// A popup's close says what it held once the event that closed it is over (a timer, never inside that event's dispatch:
+// a press on another control of the card closes it before the feed takes that press), however it closes, also with no map
+// watching the card yet (a census may count helpers before their cards): one observer on its trigger alone, gone at its
+// close. A press's end is the map's (task_map.js letGo); either ends in afterHold.
+function wakeOnClose(record, trigger) {
+    if (record.lineWake?.trigger === trigger || typeof MutationObserver !== 'function') return;
+    record.lineWake?.mo.disconnect();
+    const mo = new MutationObserver(() => {
+        if (trigger.getAttribute('aria-expanded') === 'true') return;
+        mo.disconnect();
+        record.lineWake = null;
+        setTimeout(afterHold);
+    });
+    mo.observe(trigger, { attributes: true, attributeFilter: ['aria-expanded'] });
+    record.lineWake = { trigger, mo };
+}
+
+// Words a held line no longer says leave it at once, and its chip's name with them; the box they took stays with it until
+// the hold ends, so the status row keeps its lines and a control held at the feed's end its place (style.css `data-held`).
+function keepBox(record, line, text) {
+    if (!line || line.hidden || line.textContent === text || line.dataset?.held || !held(record)) return;
+    const { width, height } = line.getBoundingClientRect?.() || {};
+    if (!height) return;   // a member's the map keeps out of view
+    line.style.setProperty('--held-inline', `${width}px`);
+    line.style.setProperty('--held-block', `${height}px`);
+    line.dataset.held = '1';
+}
+function freeBox({ phaseSecondaryEl: line, phaseEl }) {
+    if (!line?.dataset?.held) return;
+    delete line.dataset.held;
+    line.removeAttribute('style');
+    paintPhaseSecondary(line, line.textContent, phaseEl.hidden);
+}
+
+/** A hold's end: each card it kept says the present, its height for a first child and its line's form and box, in its
+ *  feed's own write (`record.write`, chat.js), before the maps a hold kept paint and measure under them (task_map.js); a
+ *  card another hold keeps (a new press, a popup still open) waits for that one. */
+export function afterHold() {
+    for (const record of [...owed]) {
+        const shown = Boolean(record.root?.isConnected);
+        if (shown && held(record)) continue;
+        owed.delete(record);
+        if (!shown) { freeBox(record); continue; }
+        (record.write || ((fn) => fn()))(() => {
+            freeBox(record);
+            if (owedLocale.has(record)) withPassiveLookups(() => resayLiveCardPhase(record));
+            else { updateLiveCardCount(record); repaintMappedLine(record); }
+        });
+    }
+}
+
 function recordPhase(record = {}, terminalPhase = 'done') {
     const finishingChild = record.isSubagent && record.finalizingHold;
-    const view = finishingChild && !record.workView?.finalizing ? null : record.workView;
+    const own = finishingChild && !record.workView?.finalizing ? null : record.workView;
+    const view = own && !record.isSubagent ? rootLine(record, own) : own;
     if (!record.finished && record.root?.dataset?.portal === '1' && record.parkedPhase === 'unknown'
         && !record.finalizingHold && record.observedOutcome && !record.cancelPendingPolicy) return outcomeView(record.observedOutcome);
     const phase = record.isSubagent ? view?.phase || record.censusPhase || '' : record.censusPhase || 'working';
@@ -280,6 +412,29 @@ function recordPhase(record = {}, terminalPhase = 'done') {
         finishingReviews: Boolean(record.finishingReviews),
         modelActivity: record.modelActivity, workView: view, work: finishingChild && !view ? null : record.workLook,
     });
+}
+
+/** The external runs a root's telemetry line counts beside its standing map (chat_activity.js renderLiveCardMeta, which
+ *  keeps what it said in `runsSaid`): its work's, while its chip says its work's word, by the chip's typed phase (never
+ *  its translated word); a word that confirms no work (the connection lost, Activity unconfirmed: `unknown`), an outcome
+ *  or a Stop on its way counts none. `followRuns` repaints that line when the two part. */
+export function mappedRuns(record) {
+    const view = record?.workView;
+    return mappedRoot(record) && !record.finished && view?.runs && !record.cancelPendingPolicy
+        && record.phaseEl?.dataset?.phase === view.phase ? view.runs : '';
+}
+export function followRuns(record) {
+    if (record && (record.runsSaid || '') !== mappedRuns(record)) record.paintMeta?.();
+}
+
+/** A root's subagent map came or went, or its members did (task_map.js): its chip's line follows (recordPhase), when
+ *  the chip says what its record's view says; a word another path holds (a Stop on its way, a review anchor) keeps its own. */
+export function repaintMappedLine(record) {
+    if (!record?.phaseEl || record.finished || record.phaseEl.hidden || record.isSubagent) return false;
+    const desired = desiredLiveCardPhase(record);
+    const words = record.phaseEl.lastChild;
+    if (record.phaseEl.dataset.phase !== desired.phase || words?.nodeType !== 3 || words.data !== desired.text) return false;
+    return setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary);
 }
 
 // The private chat record is an adapter, never the shared task-fact contract.
@@ -491,15 +646,20 @@ export function paintTaskPhase(phaseEl, view, secondaryEl = null, isSubagent = f
     // The owner's move is said in words too, unless the word already says it: the mark is decorative.
     const said = `${activeText} ${secondaryText}`.includes(CHIP.ownerWait());
     const ownerNote = view.owner && !said ? view.ownerNote || tr('work.amber.action', 'Something here waits for you') : '';
-    const activeLabel = `${isSubagent ? 'Subagent' : 'Task'} status: ${activeText}`
+    const activeLabel = fmt(isSubagent ? 'Subagent status: {status}' : 'Task status: {status}', { status: activeText })
         + (secondaryText ? `, ${secondaryText}` : '') + (ownerNote ? ` · ${ownerNote}` : '');
     const secondaryChanged = paintPhaseSecondary(secondaryEl, secondaryText, phaseEl.hidden);
     const { mark, words } = chipParts(phaseEl);
     const markChanged = paintStatusMark(mark, markView({ mark: view.mark, owner: view.owner, outcome: view.outcome }));
+    // A Pause still ending its work is typed beside its word for what counts it (task_map_facts.js): every paint says it.
+    const transition = view.pausing ? 'pausing' : '';
     const changed = phaseEl.dataset.phase !== activePhase
         || phaseEl.dataset.chipTone !== tone
         || phaseEl.className !== activeClassName
-        || words.data !== activeText;
+        || words.data !== activeText
+        || (phaseEl.dataset.transition || '') !== transition;
+    if (!transition) delete phaseEl.dataset.transition;
+    else if (phaseEl.dataset.transition !== transition) phaseEl.dataset.transition = transition;
     if (phaseEl.dataset.phase !== activePhase) phaseEl.dataset.phase = activePhase;
     if (phaseEl.dataset.chipTone !== tone) phaseEl.dataset.chipTone = tone;
     if (phaseEl.className !== activeClassName) phaseEl.className = activeClassName;
@@ -522,11 +682,17 @@ export function markOwnerHurry(record) {
     const mark = root.querySelector('[data-live-hurry]');
     if (mark) {
         mark.innerHTML = strokeIcon('<polygon points="13 19 22 12 13 5 13 19"></polygon><polygon points="2 19 11 12 2 5 2 19"></polygon>', 14);
-        mark.setAttribute('aria-label', CHIP.ownerHurry());
-        mark.title = CHIP.ownerHurry();
+        sayOwnerHurry(mark);
         mark.hidden = false;
     }
     return true;
+}
+
+function sayOwnerHurry(mark) {
+    if (!mark) return;
+    const words = CHIP.ownerHurry();
+    if (mark.getAttribute('aria-label') !== words) mark.setAttribute('aria-label', words);
+    if (mark.title !== words) mark.title = words;
 }
 
 // A phase painted without its record's view speaking for it (a reused card's first word, a review anchor let go):
@@ -540,15 +706,38 @@ function plainView(phase) {
 // speaks for the painted phase.
 export function setLiveCardPhase(record, phase = 'working', text = '', className = '', secondary = '') {
     if (!record?.phaseEl) return false;
-    const view = recordPhase(record, phase);
+    const view = recordPhase(record, phase), line = phaseSecondaryElement(record);
+    keepBox(record, line, secondary);
     const changed = paintTaskPhase(record.phaseEl, {
         phase, text, className, secondary, ...chipLook(view.phase === phase ? view : plainView(phase)),
-    }, phaseSecondaryElement(record), record.isSubagent);
+        pausing: Boolean(view.pausing) && view.phase === phase && view.text === text,
+    }, line, record.isSubagent);
     // The exact phase rides with the chip word it explains, never beside another one; so does a held work's note.
     const detail = view.text !== text ? '' : view.detail ? fmt('Model call: {detail}', { detail: view.detail })
         : view.note || '';
     const detailChanged = paintLiveDetail(record, 'livePhaseDetail', detail);
+    if (!record.isSubagent) followRuns(record);
     return changed || detailChanged;
+}
+
+// A locale repaint reads the accepted phase, including a settled outcome, without changing any lifecycle fact.
+export function resayLiveCardPhase(record) {
+    if (!record.phaseEl) return;
+    if (record.root?.getAttribute?.('data-owner-hurry') === '1') sayOwnerHurry(record.root.querySelector('[data-live-hurry]'));
+    // Fonts and lengths can change with the language even when the phase did not.
+    if (held(record)) { owedLocale.add(record); return; }
+    owedLocale.delete(record);
+    const { phase, text, className, secondary } = desiredLiveCardPhase(record, replayTerminalPhase(record));
+    setLiveCardPhase(record, phase, text, className, secondary);
+    updateLiveCardCount(record);
+}
+
+// An owner's pending Stop outranks a post-task hold until the stop settles.
+export function markCancelPending(record, soft) {
+    if (!record || record.finished || !record.phaseEl) return false;
+    record.cancelPendingPolicy = soft ? 'finalize' : 'immediate';
+    record.finalizingHold = false;
+    return setLiveCardPhase(record, 'working', chipWord(soft ? 'finalizing' : 'cancelling'), 'chat-live-phase working cancelling');
 }
 
 // One line of a card's OWN details block (a nested child card carries its own): what the
@@ -588,9 +777,10 @@ function phaseSecondaryElement(record) {
 
 // The secondary chip is another fact beside the outcome: quiet meta text that never
 // moves. The primary chip's accessible name states both so the pair is read as one status.
+// An empty one is hidden, unless a hold keeps its box (keepBox).
 function paintPhaseSecondary(el, text, primaryHidden) {
     if (!el) return false;
-    const hidden = !text || Boolean(primaryHidden);
+    const hidden = (!text && !el.dataset?.held) || Boolean(primaryHidden);
     const changed = el.textContent !== text || el.hidden !== hidden;
     if (el.textContent !== text) el.textContent = text;
     if (el.hidden !== hidden) el.hidden = hidden;
@@ -607,6 +797,7 @@ export function setInertCardPresentation(record, enabled) {
     paintTaskPhase(record.phaseEl, { phase, secondary: view.secondary,
         text: record.phaseEl.textContent || view.text,
         className: record.phaseEl.className || view.className,
+        pausing: record.phaseEl.dataset.transition === 'pausing',
         ...chipLook(view.phase === phase ? view : plainView(phase)) },
         phaseSecondaryElement(record), record.isSubagent);
     if (record.root?.dataset) record.root.dataset.inert = enabled ? '1' : '0';

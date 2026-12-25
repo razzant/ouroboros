@@ -91,26 +91,47 @@ export function caretRowShown({ top, height }, y, line) {
     return Math.min(y + line, top + height) - Math.max(y, top) >= line / 2;
 }
 
+// Scrolls the field just enough to show the caret's whole line: `y` its top, null for the draft's last line.
+function showCaretLine(input, { top, height, scrollHeight }, y, style, line) {
+    const pad = px(style.paddingBottom);
+    if (y === null) {
+        if (scrollHeight - top - height > pad + 1) input.scrollTop = scrollHeight;
+    } else if (y < top - 1) input.scrollTop = y - px(style.paddingTop);
+    else if (y + line > top + height + 1) input.scrollTop = Math.ceil(y + line + pad - height);
+}
+
 function keepVisibleCaret(input, before, now) {
     if (!samePlace(before, now)) return;
-    const { height, width, top, scrollHeight } = now;
+    const { height, width, scrollHeight } = now;
     // A wider field rewraps too: fewer rows above a middle caret lift it out of an unchanged scroll place.
     if (!height || (height >= before.height && width === before.width && scrollHeight === before.scrollHeight)) return;
     const style = getComputedStyle(input), pad = px(style.paddingBottom), line = px(style.lineHeight);
     // Only a caret the reader saw is kept, then in full; reading higher in a long draft leaves the same scroll place.
     if (before.at === input.value.length) {
-        if (caretRowShown(before, before.scrollHeight - pad - line, line)
-            && scrollHeight - top - height > pad + 1) input.scrollTop = scrollHeight;
+        if (caretRowShown(before, before.scrollHeight - pad - line, line)) showCaretLine(input, now, null, style, line);
         return;
     }
     const y = caretLineTop(input, before.at, width, style, line);
     // A fold narrows the field frame by frame: the frame before measured this caret's line at the width it had then.
     const oldY = width === before.width ? y : before.lineTop ?? caretLineTop(input, before.at, before.width, style, line);
     now.lineTop = y;
-    if (!caretRowShown(before, oldY, line)) return;
-    if (y < top - 1) input.scrollTop = y - px(style.paddingTop);
-    else if (y + line > top + height + 1) input.scrollTop = Math.ceil(y + line + pad - height);
+    if (caretRowShown(before, oldY, line)) showCaretLine(input, now, y, style, line);
 }
+
+// A field a program gave its focus back shows its caret's line once, wherever the caret lies.
+function revealCaretLine(input, now) {
+    if (!now?.height) return;
+    const style = getComputedStyle(input), line = px(style.lineHeight);
+    const y = now.at === input.value.length ? null : (now.lineTop = caretLineTop(input, now.at, now.width, style, line));
+    showCaretLine(input, now, y, style, line);
+}
+
+const caretReveals = new WeakMap();
+/** A program gave the caret-following field its focus back (Reply, a reply's cancel, leaving a dictation's offer) or
+ * put words in at its caret (composer.js `insertAtCursor`): its next frame shows the caret's line once, from the
+ * selection the engine restored with the focus (WebKit reads none at `focusin` and announces none), scrolling the field
+ * alone. What the reader scrolls afterwards stays theirs. */
+export const revealCaret = (input) => caretReveals.get(input)?.();
 
 export function attachChatInputSizing(input, { followCaret = false } = {}) {
     const mode = chatInputSizingMode();
@@ -127,6 +148,8 @@ export function attachChatInputSizing(input, { followCaret = false } = {}) {
     let frame = 0;
     // The last field geometry, after any correction. A later CSS wrap can hide the same caret without shrinking the box.
     let caretLayout = null;
+    // A program's focus return asked the next frame to show the caret (`revealCaret`).
+    let reveal = false;
     const readCaret = () => followCaret ? caretViewport(input) : null;
     input.dataset.sizing = measured ? 'fit' : 'content';
 
@@ -185,7 +208,9 @@ export function attachChatInputSizing(input, { followCaret = false } = {}) {
             const rewrapped = stale;  // a loaded font or a new placeholder: the same width wraps anew
             if (style && (stale || px(style.width) !== width || style.maxHeight !== capAt)) measure(false);
             const now = readCaret();
-            keepVisibleCaret(input, caretLayout, now);
+            if (reveal) revealCaretLine(input, now);
+            else keepVisibleCaret(input, caretLayout, now);
+            reveal = false;
             if (now) now.top = input.scrollTop;
             caretLayout = rewrapped ? now : keepLine(caretLayout, now);
         });
@@ -225,6 +250,8 @@ export function attachChatInputSizing(input, { followCaret = false } = {}) {
         const now = readCaret();
         if (!now || !caretLayout || sameBox(caretLayout, now)) caretLayout = keepLine(caretLayout, now);
     };
+    const askReveal = () => { if (!disposed) { reveal = true; remeasure(); } };
+    if (followCaret) caretReveals.set(input, askReveal);
     const doc = input.ownerDocument;
     const caretEvents = followCaret ? ['keyup', 'pointerup', 'scroll'] : [];
     for (const type of caretEvents) input.addEventListener?.(type, noteCaret, { passive: true });
@@ -267,6 +294,7 @@ export function attachChatInputSizing(input, { followCaret = false } = {}) {
         dispose() {
             disposed = true;
             caretLayout = null;
+            if (caretReveals.get(input) === askReveal) caretReveals.delete(input);
             observer?.disconnect();
             observer = null;
             placeholder?.disconnect();

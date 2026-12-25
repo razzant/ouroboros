@@ -153,6 +153,38 @@ def test_catalog_read_failure_does_not_guess_unsupported_or_dispatch(setup, monk
     assert [(row["state"], row["revision"]) for row in ledger(root)] == [("released", 2)]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_an_unreadable_catalog_withholds_only_the_optional_evidence_flags(setup, monkeypatch, asynchronous):
+    root, gateway, client = setup
+
+    def unreadable_catalog(**_bounds):
+        raise ClaudexorUnavailable("malformed_response", "operation catalog is not a list", status_code=200)
+
+    monkeypatch.setattr(gateway, "operations", unreadable_catalog)
+    call(client, asynchronous, model_role="main")
+    assert gateway.capture_requests == [{}] and len(gateway.creates) == 1  # dispatched, nothing negotiated
+    manifest = json.loads(next((root / "observability/calls/task-one").glob("*_model_request.json")).read_text())
+    assert manifest["capture_failure_evidence"] is False and manifest["capture_effort_evidence"] is False
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_503_malformed_refusal_of_the_catalog_is_reported_and_never_dispatched(setup, monkeypatch, asynchronous):
+    """Synthetic: an HTTP 503 whose body code is ``malformed_response`` is the engine's refusal, not the unreadable 200
+    above: the call reports it as received, uploads and creates nothing, and waits on no retry."""
+    root, gateway, client = setup
+
+    def refused_catalog(**_bounds):
+        raise ClaudexorUnavailable("malformed_response", "synthetic engine refusal", status_code=503)
+
+    monkeypatch.setattr(gateway, "operations", refused_catalog)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        call(client, asynchronous, timeout=5)
+    assert caught.value.code == "malformed_response"
+    assert caught.value.physical_attempt_capture.state == "released"
+    assert not gateway.uploads and not gateway.creates and not gateway.capture_requests
+    assert [(row["state"], row["revision"]) for row in ledger(root)] == [("released", 2)]
+
+
 @pytest.mark.parametrize(("has_problem", "outcome", "asynchronous"), [
     (False, "completed", False),
     (True, "incomplete", True),

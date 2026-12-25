@@ -20,6 +20,35 @@ from ouroboros.llm_stream import (
 from ouroboros.transport_custody import ProviderNotDispatched
 
 
+def _version_number(doc):
+    version = (doc or {}).get("version")
+    if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?", version):
+        return version
+    return ""
+
+
+# Wire fact (External facts, docs/development/02-naming-and-boundaries.md): the lower bound 0.12.6 comes
+# from ollama/ollama#12582, the release whose /api/chat takes truncate:false and shift:false (sent by us).
+# The dated link, api/types.go at v0.40.16 (https://github.com/ollama/ollama/blob/v0.40.16/api/types.go),
+# read 2026-11-18, is documentation of the wire shape: not a new live observation and not proof for the
+# exact server. Separately, a reply's prompt_eval_cached_count is read and validated when present
+# (llm_ollama_wire.Reply._terminal_usage) but proves nothing about input being kept.
+# Re-check: a native send refreshes version and /api/ps; _load_window re-reads /api/show when the version
+# or digest changed, the digest is unconfirmed or the record is stale. Stale support risks silent input
+# loss or a wrong window/reasoning mode; stale absence can refuse a working server.
+GUARD_SINCE = "0.12.6"  # the first release whose /api/chat takes truncate:false and shift:false
+
+
+def _supports_guard(version):
+    release, since = (tuple(map(int, re.match(r"\d+\.\d+\.\d+", text)[0].split("."))) for text in (version, GUARD_SINCE))
+    return release > since or release == since and "-" not in version.partition("+")[0]
+
+
+def update_to(version):
+    """The release an Ollama version read must reach for that guard: '' when it has it, or is no version."""
+    return "" if not _version_number({"version": version}) or _supports_guard(version) else GUARD_SINCE
+
+
 # Only the native /api/chat boundary types these protocol errors. Generic
 # OpenAI-compatible prose is still classified solely by context_budget.
 _NATIVE_CONTEXT_ERROR = re.compile(
@@ -58,6 +87,9 @@ class OllamaRouteUnsettledError(OllamaIntegrityError, ProviderNotDispatched):
 class OllamaUnsupportedRequest(OllamaIntegrityError, ProviderNotDispatched):
     """A request shape the native API cannot carry without losing part of it."""
     code, kind = "ollama_unsupported_request", "bad_request"
+
+
+TEXT_JOIN = "\n"  # what a native row's text parts are joined with (``_content_rows``); a tool result's go without one
 
 
 def _content_rows(role, content, image_urls, notice_part=False, paired=False):
@@ -100,15 +132,17 @@ def _content_rows(role, content, image_urls, notice_part=False, paired=False):
             # that image's row, so it adds no row of its own and the other parts keep their rows and order.
             return [{**parts[1], "content": parts[0]["content"]}, *parts[2:]]
         return parts
-    separator = "" if role == "tool" else "\n"
+    separator = "" if role == "tool" else TEXT_JOIN
     return [{"role": role, "content": separator.join(part["content"] for part in parts)}]
 
 
-def native_messages(messages, image_urls=None, *, notice=None, paired=False):
+def native_messages(messages, image_urls=None, *, notice=None, paired=False, notes=None):
     """``notice``: the local projection's insertion fact (``llm_messages.project_local_system_prefix``), the one
-    witness of a notice the host put in; a message quoting one is the person's text. ``paired``: as ``_content_rows``."""
+    witness of a notice the host put in; a message quoting one is the person's text. ``paired``: as ``_content_rows``.
+    ``notes``: a list given the positions of the native rows that stand for a capsule (``llm_messages.note_row``)."""
     from ouroboros.llm_messages import (
-        _decode_strict_json, _strict_json_value_ok, normalize_tool_call_arguments_object, project_wire_messages,
+        _decode_strict_json, _strict_json_value_ok, normalize_tool_call_arguments_object, note_row,
+        project_wire_messages,
     )
 
     result, names = [], {}
@@ -169,8 +203,18 @@ def native_messages(messages, image_urls=None, *, notice=None, paired=False):
                 part["tool_name"] = name
                 if message.get("tool_call_id"):
                     part["tool_call_id"] = message["tool_call_id"]
+        if notes is not None and note_row(messages[index]):
+            notes.extend(range(len(result), len(result) + len(parts)))
         result.extend(parts)
     return result
+
+
+def ollama_exposure(candidate):
+    """Native thinking is the canonical reasoning field after translation; never rewrite the send."""
+    from ouroboros.model_send_seal import counted_wire_exposure
+
+    rows = [{**row, "reasoning": row["thinking"]} if "thinking" in row else row for row in candidate["messages"]]
+    return counted_wire_exposure({"messages": rows})
 
 
 def image_context(payload, urls):
@@ -200,29 +244,46 @@ def names_go_template(target):
     return bool(source) and source != GGUF_TEMPLATE
 
 
-def native_copy(target, messages, image_urls=None, alternating=None):
+def native_copy(target, messages, image_urls=None, alternating=None, paged=False):
     """``(projected messages, native rows)`` this lane sends for ``messages``: the local system projection (its
     insertion fact on ``target``'s ``wire_layout``), each row native and, where the route's record asks (or
     ``alternating``), each image paired with the text before it and the turns alternating, the fact beside
-    (``local_role_order``)."""
-    from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, alternating_turns, project_local_system_prefix
+    (``local_role_order``). ``paged``: the paged form (``local_request_pages``) where neither that order nor a Go
+    template (which takes no checkpoint at a message's start) stands against it."""
+    from ouroboros.llm_messages import (
+        ALTERNATING_TURNS_KEY, NOTE_ROWS_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns, project_local_system_prefix,
+        system_spans,
+    )
+    from ouroboros.local_request_pages import pages_allowed
     from ouroboros.local_role_order import alternating_route
 
-    messages, moved, notice = project_local_system_prefix(messages)  # a local server: its cache resumes at message boundaries
+    go = names_go_template(target)
+    strict = alternating if alternating is not None else not go and alternating_route(target, "ollama/chat")
+    declared = (messages[0] if messages and isinstance(messages[0], dict) else {}).get(STABLE_PREFIX_BLOCKS_KEY)
+    # a local server: its cache resumes at message boundaries
+    messages, moved, notice = project_local_system_prefix(messages, layered=paged and not go and pages_allowed(strict))
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's notice
-    if moved:  # the per-call target carries the shape into usage (``llm_ollama._result``)
-        target["wire_layout"] = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice}
-    strict = alternating if alternating is not None else not names_go_template(target) and alternating_route(
-        target, "ollama/chat")
-    rows = native_messages(messages, image_urls, notice=notice, paired=strict)
+    layout = {"local_stable_prefix": True, "moved_blocks": moved, "notice": notice} if moved else {}
+    if spans := system_spans(messages[0] if messages else None, TEXT_JOIN):  # its system row, before roles go
+        layout["system_spans"] = spans
+        if notice is not None:  # C's head, if any, is the range after the stable blocks
+            notice["stable_blocks"] = int(declared)
+    if layout:  # the per-call target carries the shape into usage (``llm_ollama._result``)
+        target["wire_layout"] = layout
+    found = []
+    rows = native_messages(messages, image_urls, notice=notice, paired=strict, notes=found)
+    notes = [index - len(rows) for index in found]  # counted from the end, as ``llm_messages.note_rows``
+    if notes:  # each a string of its own on any copy of these rows (``alternating_turns``)
+        target["wire_layout"] = {**(target.get("wire_layout") or {}), NOTE_ROWS_KEY: notes}
     if strict:
-        rows, fact = alternating_turns(rows)
+        rows, fact = alternating_turns(rows, notes)
         target["wire_layout"] = {**(target.get("wire_layout") or {}), ALTERNATING_TURNS_KEY: fact}
     return messages, rows
 
 
 def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                *, stream, response_format, window, image_urls=None, alternating=None, tools_optional=False):
+                *, stream, response_format, window, image_urls=None, alternating=None, tools_optional=False,
+                defer_reply=False):
     """``alternating``: send the copy a strict template accepts (a Jinja template Ollama took from a GGUF refused the
     ordinary one, ``local_role_order``); None asks the route's record. Go templates join turns themselves.
 
@@ -236,10 +297,18 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
     model's turns go to the Fallback models (``tools_refused``, ``llm_ollama._stamp_refusal``), told once per route.
     The messages, the effort and the reply format are as they were; a required or named choice is refused before as
     always, and ``none`` sends no catalogue as before."""
-    from ouroboros.llm_attempt import bound_reply_allowance
+    from ouroboros.llm_attempt import bound_reply_allowance, pages_fit
     from ouroboros.local_role_order import NO_WALK, OLLAMA, REFUSED, ROUTED, template_caution, tool_rows
     from ouroboros.openai_chat_dispatch import sanitize_function_tools
-    messages, rows = native_copy(target, messages, image_urls, alternating)
+    source, start = messages, len(image_urls or ())
+    messages, rows = native_copy(target, source, image_urls, alternating, paged=True)
+    sent = tools if tools and tool_choice != "none" and not (
+        tools_optional and target.get("ollama_tools") is False) else []
+    if "pieces" in ((target.get("wire_layout") or {}).get("notice") or {}) and not pages_fit(
+            target, {"messages": messages, "tools": sent, "max_tokens": max_tokens}):  # the catalogue it will carry
+        if image_urls is not None:
+            del image_urls[start:]  # the one notice's copy collects its images again
+        messages, rows = native_copy(target, source, image_urls, alternating)
     logical = {"model": target["resolved_model"], "messages": messages, "max_tokens": max_tokens}
     if tools and tool_choice != "none":
         if tool_choice != "auto":
@@ -253,11 +322,14 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             if target.get("ollama_tools") is False:  # Ollama refuses it; the caller's other routes take the round
                 target["tools_refused"] = template_caution(REFUSED if NO_WALK.get() else ROUTED, target,
                                                            target.get("ollama_selected") or target["resolved_model"])
-    logical = bound_reply_allowance(target, logical)
+    if not defer_reply:  # only raised Main limits wait for the clock-stamped native copy
+        logical = bound_reply_allowance(target, logical)
     payload = {"model": logical["model"], "messages": rows, "stream": bool(stream),
                "truncate": False, "shift": False, "options": {"num_predict": logical["max_tokens"]}}
     if window:
         payload["options"]["num_ctx"] = window
+    if target.get("ollama_keep_alive"):  # the owner's choice; each chat starts Ollama's unload timer anew
+        payload["keep_alive"] = target["ollama_keep_alive"]
     if temperature is not None:
         payload["options"]["temperature"] = temperature
     mode = target.get("ollama_thinking_mode")

@@ -23,7 +23,7 @@ import functools
 import json
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, NamedTuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_progress as progress
@@ -34,12 +34,12 @@ from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _replace_tool_result
 from ouroboros.subagent_work_order import (  # noqa: F401 - compatibility re-export
     assignment_instructions as _assignment_instructions,
+    host_instructions as _host_instructions,
     session_design_navigation,
-    session_host_references,
     start_assignment, start_owner_evidence,
 )
 from ouroboros.subagent_work_order import (
-    in_place_scratch, knowledge_notes_parameter, session_host_sources, session_service_directories,
+    bind_continuation_memory, in_place_scratch, knowledge_notes_parameter, prepare_start_prompt, session_host, session_service_directories,
 )
 from ouroboros.delegate_source_coverage import (
     add_terminal_source_verification,  # noqa: F401  (leaf reads it through _delegate() at call time)
@@ -47,18 +47,10 @@ from ouroboros.delegate_source_coverage import (
     record_started_custody,
 )
 from ouroboros.delegate_reply import REPLY_TO_SCHEMA
-from ouroboros.subscription_census import note_limit_failure
+from ouroboros.subagent_route_health import check_start_route
 from ouroboros.delegate_supervision import delegate_wait_entry as _delegate_wait_entry
 from ouroboros.delegate_start_instructions import (
-    HOST_FACTS_INSTRUCTION as _HOST_FACTS_INSTRUCTION,
-    HOST_INSTRUCTIONS as _HOST_INSTRUCTIONS,
-    SHARED_ENVIRONMENT_INSTRUCTION as _SHARED_ENVIRONMENT_INSTRUCTION,
-    UNPROVEN_BOUNDARY_INSTRUCTION as _UNPROVEN_BOUNDARY_INSTRUCTION,
-    access_instruction,
-    append_coordination_context,
-    directory_copy_binding_instruction,
-    execution_binding_fingerprint,
-    execution_binding_text,
+    start_copy_binding,
 )
 from ouroboros.subagent_runtime import (  # noqa: F401 - shared primitive re-export
     delegate_start_entry as _delegate_start_entry,
@@ -101,15 +93,18 @@ from ouroboros.delegate_interactions import (  # noqa: F401 - the interactive-qu
 )
 from ouroboros.deadline_utils import deadline_expired
 from ouroboros.delegate_directory import (
-    blocked_geometry_refusal, directory_execution_refusal, git_directory_options_refusal, in_place_refusal,
+    blocked_geometry_refusal, directory_execution_refusal, git_start_geometry_refusal, in_place_refusal,
     in_place_start, is_in_place_run, prepare_directory_execution, snapshot_checkout, started_receipt)
 from ouroboros.delegate_accepted import APART, apart_note, custody_lead, ended_note, held_apart, recorded_end
+from ouroboros.delegate_engine_claims import claim_error_facts, ordinary_sender, start_claim_policy
 from ouroboros.delegate_registration_policy import confirm_registration, minted_root, resolve_for_start, retire_unstarted
 from ouroboros.delegate_start_claims import PENDING_START_RETRY as _RETRY_HINT, claim_refusal_fields, use_delegate_computer
 from ouroboros.delegate_workspace_hold import start_workspace
 from ouroboros.delegate_documents import NO_DOCUMENTS, attach_selected_documents, attachment_parameters
+from ouroboros.delegate_git_range import STAGED_INDEX
 from ouroboros.delegate_readonly_inputs import NO_INPUTS, input_files_parameter, replayed_lineage, start_inputs
-from ouroboros.helper_receipt import build as build_receipt, render as render_receipt, start_facts
+from ouroboros.helper_receipt import (
+    build as build_receipt, recorded_beside, render as render_receipt, service_gap_fact, start_facts)
 from ouroboros.delegate_shared import (  # noqa: F401
     _emit,
     _fail,
@@ -119,7 +114,14 @@ from ouroboros.delegate_shared import (  # noqa: F401
     refusal_host_code,
 )
 from ouroboros.engine_facts import engine_pool_line
-from ouroboros.delegate_continuation import NO_CONTINUATION, payload_predecessor, start_binding, with_run_binding
+from ouroboros.delegate_continuation import NO_CONTINUATION, continuation_floors, floor_refusal, payload_predecessor, start_binding
+from ouroboros.delegate_plan import bind_start, plan_facts, start_full_access, start_uses_thread
+from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, submit_start
+from ouroboros.delegate_start_claims import (
+    _CLAUDEXOR_MAX_SECONDS as _CLAUDEXOR_MAX_SECONDS, MaxSecondsBound as MaxSecondsBound,
+    admit_fresh_credit_claim, bounded_max_seconds, claimed_start_request, freeze_start_cap,
+)
+from ouroboros.persistent_reasoning import persistent_parameter, sent_fact, start_request
 # The C1 integration seam: mutation authority, execution snapshots, retry binding, terminal patch capture.
 from ouroboros.tools.delegate_integration import (  # noqa: F401
     _CAPTURE_DELEGATED_SNAPSHOT,
@@ -136,8 +138,6 @@ from ouroboros.tools.delegate_integration import (  # noqa: F401
     _snapshot_facts,
     _validated_invocation,
     accepted_refused_start,
-    claimed_start_request,
-    payload_host_instructions,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -156,46 +156,21 @@ from ouroboros.delegate_containment import (  # noqa: E402
     home_nested_under_operator_home,  # noqa: F401  (leaf reads it through _delegate() at call time)
 )
 from ouroboros.delegate_containment import granted_shape, halt_breached  # noqa: E402
-# Claudexor's own schema bound on maxSeconds (packages/schema/src/control.ts).
-_CLAUDEXOR_MAX_SECONDS = 604_800
-
 # The process-local memo of the durable custody rows (the authority lives in the module
 # above); re-bound here because sibling code and tests name it on this surface.
 _CUSTODY = custody._CUSTODY
 
 
-def _held_start(code, invocation_id):
-    """Custody held the handoff: busy or unreadable sent nothing; a changed record is read, not replayed."""
+def _held_start(code, invocation_id, beside):
+    """Custody held the handoff: busy or unreadable sent nothing; a changed record is read, not replayed. Each
+    leaves the start pending, so each repeats the preparation it recorded as failed (``beside``)."""
+    pending = {"pending_invocation_id": invocation_id, **service_gap_fact(beside)}
+    if code == RETRY_INPUTS_UNVERIFIED:
+        return _fail("delegate_start", code, "Nothing was re-sent: the recorded linked inputs are not proven current. "
+                     "The original invocation stays pending; retry_of can still look it up.", **pending)
     if code in {START_BUSY, START_UNREADABLE}:
-        return _fail("delegate_start", code, "Nothing was sent; the request stays pending.",
-                     pending_invocation_id=invocation_id, retry_hint=_RETRY_HINT)
-    return _fail("delegate_start", code, "Start custody changed before submission. Read the recorded invocation.",
-                 pending_invocation_id=invocation_id)
-
-
-def _host_instructions(authority: "DelegatedRunShape", assignment: str = "",
-                       payload_skill: str = "", coordination_context: str = "") -> str:
-    """The system-prompt text this run's shape earns. One builder, no dialect.
-
-    ``assignment`` is the host-authored contract block (``_assignment_instructions``);
-    appended last so the prohibitions stay the opening statement. A payload run
-    (``payload_skill`` non-empty) gets the truthful variant: editing the selected
-    skill's user-authored files IS the assignment (gate fix 3).
-    """
-    text = payload_host_instructions(_HOST_INSTRUCTIONS, payload_skill) if payload_skill else _HOST_INSTRUCTIONS
-    text += _HOST_FACTS_INSTRUCTION  # the engine's host facts, once, for every delegated session
-    text += "\n\n" + _SHARED_ENVIRONMENT_INSTRUCTION
-    if authority.delegated:
-        text += (
-            " No filesystem sandbox is requested; scoped HOME selects native state "
-            "and credentials, not filesystem confinement. Report actual access "
-            "honestly and do not claim to be sandboxed."
-            if authority.access == "full" else _UNPROVEN_BOUNDARY_INSTRUCTION
-        )
-    text += access_instruction(authority.access, investigation=authority.investigation)  # powers, not a wider assignment
-    if assignment:
-        text += "\n\n" + assignment
-    return append_coordination_context(text, coordination_context)
+        return _fail("delegate_start", code, "Nothing was sent; the request stays pending.", retry_hint=_RETRY_HINT, **pending)
+    return _fail("delegate_start", code, "Start custody changed before submission. Read the recorded invocation.", **pending)
 
 
 def _derive_authority(ctx: ToolContext, access: str = "workspace_write") -> "DelegatedRunShape":
@@ -214,6 +189,7 @@ def _derive_authority(ctx: ToolContext, access: str = "workspace_write") -> "Del
     """
     from ouroboros.subagents import delegated_run_shape
     from ouroboros.tool_access import _TOP_LEVEL_PRINCIPAL_PROFILES, active_tool_profile, project_room_lens_dir
+    from ouroboros.tool_access_roots import RoomFolderUnavailable
     from ouroboros.consciousness_authority import is_observe_origin
     from ouroboros.presence_authority import presence_ceiling_allows_delegated_surface, presence_ceiling_from_context
 
@@ -222,9 +198,12 @@ def _derive_authority(ctx: ToolContext, access: str = "workspace_write") -> "Del
         # Observe can use the delegated harness for research, but never turns it
         # into an in-place writer merely because the caller omitted/raised access.
         return delegated_run_shape(False, "readonly")
-    mutating = profile in ("acting_subagent", "external_workspace_task") or (
-        profile in _TOP_LEVEL_PRINCIPAL_PROFILES and project_room_lens_dir(ctx) is not None
-    )
+    mutating = profile in ("acting_subagent", "external_workspace_task")
+    if not mutating and profile in _TOP_LEVEL_PRINCIPAL_PROFILES:
+        try:
+            mutating = project_room_lens_dir(ctx) is not None
+        except RoomFolderUnavailable:
+            pass  # A denied room grants no write target; it does not govern observation of an existing run.
     if mutating:
         constraint = getattr(ctx, "task_constraint", None)
         surface = str(getattr(constraint, "surface", "") or "external_workspace")
@@ -294,10 +273,11 @@ def _start_request(ctx: ToolContext, route: "DelegationRoute", authority: "Deleg
     # credentialProfileId is the account pin (D-U5), reviewer-slot wire contract; strict
     # (D-U6). In the stored canonical body, so a retry_of replay stays byte-identical. A
     # level the model slug encodes is the route's identity: no different effort rides beside it.
-    from ouroboros.route_spec import harness_model_named_effort
-
-    effort = harness_model_named_effort(target.provider_route, target.model_id) or target.effort
-    for key, value in (("model", target.model_id), ("effort", effort), ("credentialProfileId", target.credential_ref)):
+    from ouroboros.route_spec import is_model_context_selector, session_model_named_effort
+    harness, model = target.provider_route, target.model_id  # the harness this start names reads its model
+    effort = session_model_named_effort(harness, model) or target.effort
+    for key, value in (("model", model), ("effort", effort), ("credentialProfileId", target.credential_ref),
+                       ("strictModel", is_model_context_selector(harness, model))):  # a chosen window, or no run
         if value:
             request[key] = value
     if seconds:
@@ -306,27 +286,24 @@ def _start_request(ctx: ToolContext, route: "DelegationRoute", authority: "Deleg
     return request
 
 
-def _prompt_cache_ttl_request(request, route, gateway, drive, continuation_token):
-    """The prompt-cache lifetime this start negotiates; a continuation carries the one its run had."""
+def _prompt_cache_ttl_request(request, route, catalog, drive, continuation_token):
+    """Negotiate against this start's admitted catalog; a continuation carries its run's lifetime."""
     from ouroboros.delegate_custody_current import run as current_custody_run
     from ouroboros.effort_evidence import session_prompt_cache_ttl_request
 
     return session_prompt_cache_ttl_request(
-        request, route_id=route.route_id, gateway=gateway,
+        request, route_id=route.route_id, capabilities=catalog,
         continuation_from=current_custody_run(drive, continuation_token) if continuation_token else None)
 
 
-def _processing_start_request(request, actor, gateway, route):
-    """Carry only captured actor intent on a route advertising the wire field."""
+def _processing_start_request(request, actor, catalog, route):
+    """Carry only captured actor intent supported by this start's admitted catalog."""
+    start_request(request, actor)  # its reasoning mode passed check_start_route before preparation
     preference = str(actor.get("processing_preference") or "")
     if not preference:
         return request, {"requested": ""} if "processing_preference" in actor else {}
-    try:
-        catalog = gateway.agent_capabilities()
-        row = next((item for item in catalog.get("harnesses", [])
-                    if isinstance(item, dict) and item.get("id") == route.route_id), {})
-    except Exception:
-        row = {}
+    row = next((item for item in (catalog or {}).get("harnesses") or []
+                if isinstance(item, dict) and item.get("id") == route.route_id), {})
     if preference in (row.get("processingPreferences") or []):
         request["processingPreference"] = preference
     return request, {"requested": preference, "submitted": request.get("processingPreference"),
@@ -334,8 +311,8 @@ def _processing_start_request(request, actor, gateway, route):
                      "reason": "submitted" if "processingPreference" in request else "processing_not_submitted"}
 
 
-def _start_argument_refusal(ctx: ToolContext, text: str, selector_root: str, retry_of: Any,
-                            bucket: Any, skill_name: Any, continue_from: Any,
+def _start_argument_refusal(ctx: ToolContext, text: str, selector_root: str, retry_of: str,
+                            bucket: Any, skill_name: Any, continue_from: str,
                             continue_carrier: Any = None, mode=None, override_plan_readiness=None):
     """``(continuation_token, payload_predecessor, refusal)``: argument and selector checks before
     the daemon is touched, in their historical order. Each is a definite no-run: an
@@ -352,10 +329,9 @@ def _start_argument_refusal(ctx: ToolContext, text: str, selector_root: str, ret
         return "", None, _fail("delegate_start", "retry_selector_conflict", "Replay the recorded mode and readiness choice; omit overrides.", definitely_unrun=True)
     if override_plan_readiness is not None and (mode != "agent" or not continue_from):
         return "", None, _fail("delegate_start", "plan_override_conflict", "override_plan_readiness requires continue_from and mode=agent.", definitely_unrun=True)
-    if not text.strip() and not str(continue_from or "").strip() and not str(retry_of or "").strip():
+    if not text.strip() and not (continue_from or retry_of):
         return "", None, _fail("delegate_start", "empty_prompt", "prompt is required")
-    if continue_carrier is not None and (not str(continue_from or "").strip()
-                                         or continue_carrier not in ("auto", "packet")):
+    if continue_carrier is not None and (not continue_from or continue_carrier not in ("auto", "packet")):
         return "", None, _fail("delegate_start", "continuation_carrier_invalid",
                          "continue_carrier is 'auto' or 'packet' and applies only with continue_from.",
                          definitely_unrun=True)
@@ -369,13 +345,12 @@ def _start_argument_refusal(ctx: ToolContext, text: str, selector_root: str, ret
             "would outlive it by design. Finalize with what you have — do not start "
             "new work a deadline has already closed.", definitely_unrun=True,
         )
-    token = str(continue_from or "").strip()
-    if token and str(retry_of or "").strip():
-        return token, None, _fail("delegate_start", "continuation_selector_conflict",
+    if continue_from and retry_of:
+        return continue_from, None, _fail("delegate_start", "continuation_selector_conflict",
                             "continue_from starts a NEW run bound to a finished predecessor; retry_of replays a "
                             "pending invocation. Supply one of them.", definitely_unrun=True)
-    prior, refusal = payload_predecessor(ctx, custody.custody_root(ctx), token, selector_root, bucket, skill_name) if token else (None, None)
-    return token, prior, refusal
+    prior, refusal = payload_predecessor(ctx, custody.custody_root(ctx), continue_from, selector_root, bucket, skill_name) if continue_from else (None, None)
+    return continue_from, prior, refusal
 
 
 def _start_actor_binding(ctx, drive, retry_token, continuation_token, text, canonical, source_request):
@@ -399,6 +374,33 @@ def _start_actor_binding(ctx, drive, retry_token, continuation_token, text, cano
     return actor, actor_facts, None
 
 
+def _start_authority(ctx, drive, actor, prior, selector_root, bucket, skill_name, resolved):
+    """Bind the payload's authority or derive the task's ceiling from the selected row and Presence."""
+    access = actor.get("access", "workspace_write")
+    if selector_root := ("skill_payload" if prior else selector_root):
+        return (selector_root, *_payload_mutation_authority(ctx, drive, bucket, skill_name, resolved, access, prior=prior))
+    return selector_root, _derive_authority(ctx, access), None, _presence_delegate_read_refusal(ctx)
+
+
+def _start_target(ctx, drive, actor, ceiling, payload_auth, token, mode, canonical):
+    """Shape the run under its ceiling and bind the target and continuation floors before reaching the engine.
+
+    The caller returns a continuation refusal immediately; a fresh start reports a target refusal only after
+    checking its route. Plan threads retain the write ceiling in their binding while the turn reads only.
+    """
+    from ouroboros.subagents import delegated_run_shape
+
+    authority = ceiling if mode is None else delegated_run_shape(not ceiling.investigation, ceiling.access, mode)
+    preparation = ceiling if authority.mode == "plan" else authority
+    record, refusal = (payload_auth, None) if payload_auth is not None else _mutation_authority(ctx, preparation)
+    if token and not refusal:
+        _prior, _facts, code, detail = continuation_floors(
+            ctx, drive, token, actor=actor, route=actor["route"], authority=authority, requested_mode=mode,
+            target_root=str(record.get("target_root") or ""), canonical_work_order_fingerprint=canonical)
+        refusal = floor_refusal(ctx, token, code, detail) if code else None
+    return authority, preparation, record, refusal
+
+
 def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = None,
                     retry_of: Optional[str] = None, root: Optional[str] = None,
                     bucket: Optional[str] = None, skill_name: Optional[str] = None,
@@ -406,35 +408,29 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                     continue_from: Optional[str] = None, continue_carrier: Optional[str] = None,
                     workspace: Optional[str] = None, _resolved_binding: Any = None,
                     _canonical_work_order_fingerprint: str = "", _work_order_source_request: Any = None,
-                    _coordination_context: str = "", _initial_bootstrap: bool = False, mode: Optional[str] = None,
-                    override_plan_readiness: Optional[bool] = None, _plan_answers: Any = None,
+                    _coordination_context: str = "", _initial_bootstrap: bool = False, _after_initial_refusal: str = "",
+                    mode: Optional[str] = None, override_plan_readiness: Optional[bool] = None, _plan_answers: Any = None,
                     attachment_paths: Optional[list] = None, _document_intent: str = "", _document_first_start: bool = False,
                     input_files: Optional[list] = None, _prepared_inputs: Optional[list] = None, _named_notes: tuple = ("", None)) -> ToolResult:
     from ouroboros.execution_domain import start_engine
-    from ouroboros.delegate_evidence import record_start_blocked
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
-    from ouroboros.subagents import delegated_execution_workspace_root, delegated_run_shape, resolve_subagent_executor, route_health
-    from ouroboros.delegate_plan import bind_start, plan_facts
+    from ouroboros.subagents import delegated_execution_workspace_root, resolve_subagent_executor
     text = str(prompt or "")
     selector_root = str(root or "").strip()
+    retry_token = retry_of or ""  # selectors reached this transport via exact_start
     continuation_token, prior, argument_refusal = _start_argument_refusal(
-        ctx, text, selector_root, retry_of, bucket, skill_name, continue_from, continue_carrier, mode, override_plan_readiness)
+        ctx, text, selector_root, retry_token, bucket, skill_name, continue_from or "", continue_carrier, mode, override_plan_readiness)
     if argument_refusal:
         return _replace_tool_result(argument_refusal, meta_updates={"operation_outcome": "completed_no_effect"})
-    retry_token = str(retry_of or "").strip()
     recovering, seconds_basis = bool(retry_token), ""
-    if not recovering:
-        # Decided BEFORE the daemon is touched: a spent lifetime or a sub-second
-        # deadline is a definite no-run, and the basis rides both custody rows.
-        bound = bounded_max_seconds(ctx, max_seconds)
-        if bound.refusal_code:
-            return _fail("delegate_start", bound.refusal_code, bound.refusal_detail, definitely_unrun=True)
-        seconds, seconds_basis = bound.seconds, bound.basis
+    if not recovering and (bound := bounded_max_seconds(ctx, max_seconds)).refusal_code:
+        return _fail("delegate_start", bound.refusal_code, bound.refusal_detail, definitely_unrun=True)
     drive = custody.custody_root(ctx)
     owned_project_id, project_persistent, readonly_root, registration_resolution = "", False, "", None
     invocation_id = snapshot_id = baseline_sha = target_root = authority_source = key = ""
-    binding_fingerprint, held, named, request_body = "", None, _named_notes[1], None
-    processing_info: Dict[str, Any] = {}
+    binding_fingerprint, held, beside, service, request_body = "", None, {}, None, None
+    mode_fact: Dict[str, Any] = {}
+    linked_sources, replay_evidence = {}, None
     resource_ref, directory_options, continuation, documents, inputs = {}, {}, NO_CONTINUATION, NO_DOCUMENTS, NO_INPUTS
     if recovering:  # the owned recorded request is validated before any fingerprint (#1614)
         binding, refusal = _resolve_retry_invocation(
@@ -451,36 +447,33 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         (request_body, route, authority, root, key, project_id, owned_project_id,
          project_persistent, seconds, snapshot_id, target_root, baseline_sha,
          authority_source, resource_ref, processing_info, binding_fingerprint,
-         seconds_basis, continuation, ttl_info, retained_inputs, row_processing, named, used_workspace) = binding
+         seconds_basis, continuation, ttl_info, retained_inputs, row_processing, beside, mode_fact, used_workspace, replay_evidence) = binding
         invocation_id, inputs = retry_token, inputs._replace(selected=retained_inputs)
     else:
         route, row_processing = actor["route"], actor.get("row_processing")  # the row's own tier: custody, never the request
-        if selector_root := ("skill_payload" if prior else selector_root):
-            authority, payload_auth, payload_error = _payload_mutation_authority(
-                ctx, drive, bucket, skill_name, _resolved_binding, actor.get("access", "workspace_write"), prior=prior)
-            if payload_error:
-                return payload_error
-        else:
-            authority = _derive_authority(ctx, actor.get("access", "workspace_write"))
-            payload_auth = None
-            if refusal := _presence_delegate_read_refusal(ctx):
-                return refusal
-    if refusal := (blocked_geometry_refusal(ctx, authority, selector_root, directory_strategy, scope_paths)
+        selector_root, authority, payload_auth, refusal = _start_authority(
+            ctx, drive, actor, prior, selector_root, bucket, skill_name, _resolved_binding)
+        if refusal:
+            return refusal
+    if refusal := (blocked_geometry_refusal(ctx, authority, selector_root, directory_strategy, scope_paths,
+                                            mode=mode, continuing=bool(continuation_token), workspace=workspace)
                    or in_place_refusal(authority, selector_root, workspace, mode, directory_strategy, scope_paths)):
         return refusal
-    ceiling_authority = authority
     if not recovering:
-        if mode is not None:
-            authority = delegated_run_shape(not authority.investigation, authority.access, mode)
+        ceiling_authority = authority
+        authority, preparation, record_auth, target_refusal = _start_target(
+            ctx, drive, actor, ceiling_authority, payload_auth, continuation_token, mode, _canonical_work_order_fingerprint)
+        if continuation_token and target_refusal:
+            return target_refusal
         payload_skill = (payload_auth or {}).get("resource_ref", {}).get("skill_name", "") if ceiling_authority.access != "readonly" and authority.mode != "ask" else ""
-    start_attempted, requested = recovering, False  # Recovery may already own a physical run.
+    start_attempted, requested, claimed = recovering, False, False  # Recovery may already own a physical run.
     registry_preparation = ExitStack()
     try:  # a retry or continuation keeps its recorded engine; a fresh start the domain's (``execution_domain``)
         engine, gateway = start_engine(drive, retry_token, continuation_token, route, **({"placement": actor["placement"]} if "placement" in actor else {}))
     except ClaudexorUnavailable as exc:
         resolution = resolve_subagent_executor("harness", route=route, unavailable_reason=exc.code)
         return _fail("delegate_start", exc.code, str(exc), executor=resolution.executor,
-                     **({"pending_invocation_id": invocation_id, "retry_hint": _RETRY_HINT} if recovering else {"definitely_unrun": True} if exc.code == "computer_recipient_changed" else {}))
+                     **({"pending_invocation_id": invocation_id, "retry_hint": _RETRY_HINT, **service_gap_fact(beside)} if recovering else {"definitely_unrun": True} if exc.code == "computer_recipient_changed" else {}))
     history_facts = session_request_facts(
         request_body if recovering else {"model": route.model, "credentialProfileId": route.profile_id,
                                         "effort": route.effort, "access": authority.access},
@@ -488,71 +481,53 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         route=route.route_id, processing=processing_info if recovering else {"requested": actor.get("processing_preference")},
         row_effort=None if recovering else actor.get("row_effort"), row_processing=row_processing)
     try:
-        # Health checks the stored route/confinement shape on retries, never current
-        # environment defaults; blockers stay typed instead of falling through to API spend.
-        unavailable, reset_at = route_health(
-            gateway, route.route_id, authority, route_model=route.model, pinned_profile=route.profile_id)
-        resolution = resolve_subagent_executor(
-            "harness", route=route, unavailable_reason=unavailable, reset_at=reset_at,
-        )
-        if resolution.blocked:
-            record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), resolution.reason)
-            note_limit_failure(resolution.reason)  # a start refused on a spent route asks the census for a read
-            return _fail(
-                "delegate_start", resolution.reason,
-                "The delegated route cannot run now. This is a typed blocker: do NOT "
-                "silently fall back onto metered API spend — decide explicitly "
-                "(wait for the reset, deliver partial work, or ask the parent).",
-                executor="blocked", reset_at=resolution.reset_at, route=route.route_id,
-                **({"pending_invocation_id": invocation_id, "retry_hint": _RETRY_HINT} if recovering else {"definitely_unrun": True}),
-            )
-        snapshot = None
+        refusal, catalog = check_start_route(ctx, gateway, route, authority, retry_token, beside, actor=actor, request=request_body)
+        if refusal:
+            return refusal
+        snapshot, snap_error = None, None
         if not recovering:
-            if payload_auth is not None:
-                record_auth = payload_auth
-            else:
-                record_auth, root_error = _mutation_authority(ctx, ceiling_authority if authority.mode == "plan" else authority)
-                if root_error:
-                    return root_error
+            if target_refusal:
+                return target_refusal
+            run_binding = ""
             invocation_id = custody.new_invocation_id()
             root = record_auth["target_root"]
             if continuation_token:  # gated from durable custody, before any snapshot exists
-                continuation, refusal = start_binding(
+                continuation, binding_error = start_binding(
                     ctx, drive, continuation_token, gateway=gateway, actor=actor, route=route, authority=authority,
                     target_root=str(record_auth.get("target_root") or ""), invocation_id=invocation_id, text=text,
                     coordination_context=_coordination_context, carrier=continue_carrier, source_binding=actor_facts,
                     canonical_work_order_fingerprint=str(_canonical_work_order_fingerprint or ""), requested_mode=mode,
                     override_plan_readiness=override_plan_readiness, plan_answers=_plan_answers)
-                if refusal:
+                if refusal := binding_error or (continuation.snapshot and git_start_geometry_refusal(
+                        ctx, root, directory_strategy, scope_paths, git_workspace=True)):
                     return refusal
-            assignment, start_rows = start_assignment(ctx, text, actor, actor_facts, continuation.owner_rows)
+            start_prompt, assignment, start_rows = start_assignment(ctx, text, actor, actor_facts, continuation.owner_rows if continuation_token else None)
             instructions = _host_instructions(
                 authority, assignment, payload_skill=payload_skill, coordination_context="" if continuation_token else _coordination_context)
-            inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")))
+            inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, actor=actor, scope_paths=scope_paths if directory_strategy != "direct" else None)
             if refusal:
                 return refusal
             readonly_root, root, instructions = inputs.scope_root, inputs.scope_root or root, instructions + inputs.instruction
-            preparation, run_binding = (ceiling_authority if authority.mode == "plan" else authority), ""
             if preparation.access in SESSION_ACCESS_PROFILES or continuation.snapshot:
                 target_root = record_auth["target_root"]
                 authority_source = record_auth["source"]
                 if workspace == "in_place":
-                    snapshot, snap_error, resource_ref, run_binding = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root))
+                    snapshot, snap_error, resource_ref, run_binding, service = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root))
                 elif continuation.snapshot:
-                    snapshot, snap_error = continuation.snapshot, None
+                    snapshot = continuation.snapshot
                 elif authority_source == "skill_payload":
                     snapshot, snap_error = _provision_payload_snapshot(
                         ctx, drive, record_auth, invocation_id)
-                elif not (checkout := snapshot_checkout(ctx, target_root, preparation)):
+                elif (readonly_root and authority.investigation and continuation.folder is None
+                      or not (checkout := snapshot_checkout(ctx, target_root, preparation))):
                     try:
                         authority, directory_options, resource_ref = prepare_directory_execution(
-                            ctx, gateway, target_root, authority, directory_strategy, scope_paths, readonly_root)
+                            ctx, gateway, target_root, authority, directory_strategy, scope_paths, inputs)
                     except ValueError as exc:
-                        return directory_execution_refusal(exc)
-                    snapshot, snap_error = None, ""
+                        return directory_execution_refusal(exc, ctx=ctx)
                 else:
-                    if error := git_directory_options_refusal(checkout, directory_strategy, scope_paths):
-                        return _fail("delegate_start", "directory_execution_unavailable", error, definitely_unrun=True)
+                    if refusal := git_start_geometry_refusal(ctx, checkout, directory_strategy, scope_paths):
+                        return refusal
                     snapshot, snap_error = _provision_snapshot(ctx, drive, checkout, invocation_id, start=target_root)
                 if snap_error:
                     _settle_refused_provision(ctx, gateway, snap_error, invocation_id, history_facts)
@@ -566,17 +541,15 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 target_root, authority_source = record_auth["target_root"], "readonly"
             execution_root = (root if directory_options.get("isolation") == "live" else "") if directory_options else delegated_execution_workspace_root(gateway, authority, root)
             scope_root = (readonly_root or target_root) if execution_root or directory_options or (snapshot and authority.mode == "plan") else root
-            service = session_service_directories(ctx, gateway, route, authority, snapshot=snapshot, payload=authority_source == "skill_payload", execution_root=execution_root or root)
-            if snapshot is not None:
-                binding_fingerprint = execution_binding_fingerprint(execution_root or root, target_root)
-                run_binding = execution_binding_text(execution_root or root, target_root, binding_fingerprint,
-                                                     evidence_root="" if authority_source == "skill_payload" else None, granted_scratch=service.scratch)
-            elif directory_options and directory_options.get("isolation") == "envelope":
-                binding_fingerprint = execution_binding_fingerprint("", target_root, "directory_copy")
-                run_binding = directory_copy_binding_instruction(target_root, binding_fingerprint, investigation=authority.investigation)
+            sticky = start_uses_thread(continuation, authority, directory_options)
+            service = service or session_service_directories(  # one preparation per start: an in-place one is made above
+                ctx, gateway, route, authority, snapshot=snapshot, payload=authority_source == "skill_payload", execution_root=execution_root or root, thread=sticky)
+            beside = recorded_beside({**(actor.get("effort_fact") or {}),
+                                      "named_notes": _named_notes[1], "service_gap": service.limitation})
+            binding_fingerprint, run_binding = start_copy_binding(authority, execution_root or root, target_root, snapshot, directory_options,
+                                                                  resource_ref, payload=authority_source == "skill_payload", service=service,
+                                                                  gateway=gateway) or (binding_fingerprint, run_binding)
             instructions += run_binding  # and the same text in a continuation's prompt, which a resumed session reads (#2513)
-            continuation = with_run_binding(continuation, authority, run_binding, execution_root or scope_root, inputs.selection_note, named_notes=_named_notes[0])
-            sticky = authority.mode == "plan" or bool(continuation.custody.get("thread_id"))
             # The one workspace fact its preparation, claim, retry and readers share: the body's execution folder, else
             # the recorded execution root, else its thread's folder: a continued thread's own record, a new plan's
             # in-place scope root (body, access and route unchanged).
@@ -592,15 +565,29 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 persistent=bool(directory_options or is_in_place_run({"resource_ref": resource_ref})),
                 task_id=str(getattr(ctx, "task_id", "") or ""), invocation_id=invocation_id, preparation=registry_preparation,
                 used_workspace=used_workspace)
-            if authority.access == "full":
-                gateway.ensure_full_access(scope_root)
+            if authority.access == "full":  # a delegated run's own temporary scope is read, never granted
+                start_full_access(gateway, drive, continuation, authority, scope_root, readonly_root, root if snapshot else "")
             documents = attach_selected_documents(ctx, gateway, route.route_id, attachment_paths, _document_intent, _document_first_start)
-            instructions += session_host_references(ctx, target_root=record_auth["target_root"], source_root=root, private_copy=snapshot is not None, payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0])
-            held = getattr(ctx, "_session_held_heads", None)
-            request_body = _start_request(ctx, route, authority, scope_root, continuation.prompt if continuation.facts else text,
-                                          seconds, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
-                                          **({"directory_options": directory_options} if directory_options else {}))
-            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **session_host_sources(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, payload_skill=payload_skill, snapshot=snapshot)}, actor, gateway, route)
+            from ouroboros.held_note_sources import session_selection
+
+            memory = session_selection(ctx)  # one final read after preparation, never on retry_of
+            references, host_sources = session_host(ctx, gateway, inputs, target_root=record_auth["target_root"], source_root=root, snapshot=snapshot, reference=resource_ref,
+                                                    payload_skill=payload_skill, service=service, start_owner_rows=None if continuation_token else start_rows, named_notes="" if continuation_token else _named_notes[0],
+                                                    prompt_heads=continuation.heads, selection=memory)
+            instructions += references
+            held = getattr(ctx, "_session_held_heads", None)  # a continuation's prompt prints them, after its instructions are whole
+            if continuation.facts:
+                # One-shot continueFrom may add packet framing outside the catalog's ordinary ASK budget, and
+                # a carrier preference is not proof of retained rows. Plan continuations aren't ASK turns.
+                continuation = bind_continuation_memory(ctx, drive, continuation, authority, run_binding,
+                    execution_root or scope_root, inputs.selection_note, _named_notes[0], memory, linked_sources)
+                start_prompt = continuation.prompt
+            request_body = _start_request(ctx, route, authority, scope_root, start_prompt,
+                                          0, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
+                                          directory_options=directory_options)
+            request_body, processing_info = _processing_start_request({**request_body, **documents.request, **host_sources}, actor, catalog, route)
+            if not continuation.facts:
+                prepare_start_prompt(ctx, request_body, gateway, selection=memory, bindings=linked_sources)
             if sticky:  # typed checks under the project lock, released before the thread creation below
                 confirm_registration(drive, gateway, {"project_id": project_id, "request": request_body, "invocation_id": invocation_id,
                                                       "registration_workspace": used_workspace}, registration_resolution)
@@ -608,65 +595,83 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             project_persistent = project_persistent or sticky
             continuation = bind_start(gateway, request_body, route, invocation_id, continuation, authority,
                                       ceiling_authority, actor_facts, target_root, root if snapshot else "")
-            ttl_info = _prompt_cache_ttl_request(request_body, route, gateway, drive, continuation_token)
+            ttl_info = _prompt_cache_ttl_request(request_body, route, catalog, drive, continuation_token)
+            seconds, seconds_basis = freeze_start_cap(ctx, gateway, request_body, max_seconds, bound)
             history_facts["access"] = request_body["access"]
             key = custody.idempotency_key(getattr(ctx, "task_id", ""), route.route_id,
                                           authority.access, authority.mode, authority.isolation,
                                           root, request_body["prompt"], request_body["instructions"])
-        lineage = getattr(ctx, "task_metadata", {}) or {}
-        lineage = lineage if isinstance(lineage, dict) else {}
+            mode_fact = sent_fact(request_body, actor)
+        lineage = meta if isinstance(meta := getattr(ctx, "task_metadata", None), dict) else {}
         snapshot_facts = dict(snapshot_id=snapshot_id, baseline_sha=baseline_sha, target_root=target_root,
                               authority_source=authority_source, resource_ref=resource_ref,
                               execution_binding_fingerprint=binding_fingerprint, **continuation.custody, **engine)
-        requested, claim_refusal = claimed_start_request(
-            drive, actor_ctx=ctx, initial_bootstrap=_initial_bootstrap and not recovering,
-            serving_store_id=str(getattr(gateway, "store_identity", "") or ""), gateway=gateway,
-            registration_resolution=registration_resolution, first_start=not recovering,  # a replay keeps its record
-            run_id="", task_id=str(getattr(ctx, "task_id", "") or ""),
-            idempotency_key=key, invocation_id=invocation_id,  # claimed_start_request records store observations, not admission
-            max_seconds=seconds, max_seconds_basis=seconds_basis, request=request_body, project_id=project_id,
-            project_owned=bool(owned_project_id), project_persistent=project_persistent, route=route.route_id,
-            root_task_id=str(lineage.get("root_task_id") or ""), parent_task_id=str(lineage.get("parent_task_id") or ""),
-            **snapshot_facts,
-            execution_root=(root if snapshot_id or resource_ref.get("strategy") in ("direct", "in_place") else ""),
-            registration_workspace=used_workspace or "",  # "" (an older retried row): derived from body and root
-            # Recovery proves the original actor and compiled brief before adoption.
-            **actor_facts,
-            processing=processing_info, **({"row_processing": row_processing} if isinstance(row_processing, str) else {}),
-            prompt_cache_ttl=ttl_info, **documents.custody, **inputs.custody, **({"held_heads": held} if held else {}), **({"named_notes": named} if named else {}),
-            **start_owner_evidence(None if recovering else continuation.owner_rows if continuation_token else start_rows))
-        registry_preparation.close()  # A landed START_REQUESTED takes over the preparation's hold.
-        if not requested or claim_refusal:
-            reason, detail, facts = claim_refusal_fields(claim_refusal, invocation_id if recovering else "")
-            if reason == "registration_replaced":
-                owned_project_id = ""  # the old id no longer names this folder
-            settlement = _retire_orphaned_registration(
-                ctx, gateway, owned_project_id, project_persistent=project_persistent, history_facts=history_facts,
-                definite_refusal=not recovering, resolution=registration_resolution, reason=reason,
-                invocation_id=invocation_id, snapshot_id="" if recovering else snapshot_id)
-            return _fail("delegate_start", reason, detail, **facts, **settlement)
-        def submit():
-            nonlocal start_attempted
-            start_attempted = True  # The durable request is not physical submission.
-            return gateway.start_run(request_body, idempotency_key=invocation_id, **(
-                {"recovering": True} if recovering and getattr(gateway, "stages_workspace", False) else {}))
-        handle = run_operation(ctx, checked_start(drive, str(ctx.task_id), invocation_id, submit))
+        claim_mode, claimed = start_claim_policy(gateway, first=not recovering)
+        with ordinary_sender(drive, invocation_id, str(ctx.task_id), claim_mode) as (sender, claim_fields):
+            requested, claim_refusal = claimed_start_request(
+                drive, actor_ctx=ctx, initial_bootstrap=_initial_bootstrap and not recovering,
+                after_initial_refusal=_after_initial_refusal if not recovering else "",
+                serving_store_id=str(getattr(gateway, "store_identity", "") or ""), gateway=gateway,
+                registration_resolution=registration_resolution, first_start=not recovering,  # a replay keeps its record
+                run_id="", task_id=str(getattr(ctx, "task_id", "") or ""),
+                idempotency_key=key, invocation_id=invocation_id,  # claimed_start_request records store observations, not admission
+                max_seconds=seconds, max_seconds_basis=seconds_basis, request=request_body, project_id=project_id,
+                project_owned=bool(owned_project_id), project_persistent=project_persistent, route=route.route_id,
+                root_task_id=str(lineage.get("root_task_id") or ""), parent_task_id=str(lineage.get("parent_task_id") or ""),
+                **snapshot_facts, **claim_fields,
+                execution_root=(root if snapshot_id or resource_ref.get("strategy") in ("direct", "in_place") else ""),
+                registration_workspace=used_workspace or "",  # "" (an older retried row): derived from body and root
+                **actor_facts,  # Recovery proves the original actor and compiled brief before adoption.
+                **({"independent_start": True} if not (recovering or continuation_token or actor.get("compiled_work_order"))
+                   and isinstance(getattr(ctx, "_configured_actor_bootstrap", None), dict) else {}),
+                processing=processing_info, **({"row_processing": row_processing} if isinstance(row_processing, str) else {}), **mode_fact,
+                prompt_cache_ttl=ttl_info, **documents.custody, **inputs.custody, **({"held_heads": held} if held else {}), **beside,
+                **({"linked_source_bindings": linked_sources} if linked_sources else {}),
+                **start_owner_evidence(None if recovering else continuation.owner_rows if continuation_token else start_rows))
+            registry_preparation.close()  # A landed START_REQUESTED takes over the preparation's hold.
+            if not requested or claim_refusal:
+                reason, detail, facts = claim_refusal_fields(claim_refusal, invocation_id if recovering else "", beside)
+                if reason == "registration_replaced":
+                    owned_project_id = ""  # the old id no longer names this folder
+                settlement = _retire_orphaned_registration(
+                    ctx, gateway, owned_project_id, project_persistent=project_persistent, history_facts=history_facts,
+                    definite_refusal=not recovering, resolution=registration_resolution, reason=reason,
+                    invocation_id=invocation_id, snapshot_id="" if recovering else snapshot_id)
+                return _fail("delegate_start", reason, detail, **facts, **settlement)
+            def submit():
+                nonlocal start_attempted
+                if not recovering and "creditApproval" in request_body:
+                    admit_fresh_credit_claim(ctx, invocation_id, request_body, max_seconds, seconds, claimed=claimed)
+                start_attempted = True  # The durable request is not physical submission.
+                return submit_start(ctx, drive, gateway, invocation_id, request_body, recovering=recovering,
+                    evidence=replay_evidence, held=held, linked=linked_sources, workspace=root if snapshot_id else "")
+            handle = run_operation(ctx, checked_start(drive, str(ctx.task_id), invocation_id, submit, first=not recovering,
+                                                       claimed=claimed, history=history_facts, ordinary=sender))
         run_id = str(handle.get("runId") or handle.get("jobId") or "")
         if not run_id:
-            return _fail("delegate_start", "queued_without_run_id",
+            from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+
+            return _fail("delegate_start", QUEUED_WITHOUT_RUN_ID,
                          f"Claudexor returned a queued handle without a run id: {handle!r}",
                          pending_invocation_id=invocation_id, retry_hint=_RETRY_HINT,
+                         **service_gap_fact(beside),
                          **_retire_orphaned_registration(ctx, gateway, owned_project_id, project_persistent=project_persistent, history_facts=history_facts,
-                             definite_refusal=False, reason="queued_without_run_id", invocation_id=invocation_id))
-    except StartHeld as exc:
-        return _held_start(str(exc), invocation_id)
+                             definite_refusal=False, reason=QUEUED_WITHOUT_RUN_ID, invocation_id=invocation_id))
     except BaseException as exc:
         registry_preparation.close()
+        # A refused legacy executor admission can close its own new, unsubmitted credit request.
+        # Claim-mode exits keep their own durable disposition; a filled slot needs engine proof.
+        preworker_credit_refusal = (isinstance(exc, StartHeld) and not claimed and not start_attempted and requested
+            and str(exc) in {START_BUSY, START_UNREADABLE} and "creditApproval" in (request_body or {}))
+        if isinstance(exc, StartHeld) and not (preworker_credit_refusal or getattr(exc, "claim_create_error", None)
+                                               or getattr(exc, "engine_claim", "") == "unsent"):
+            return _held_start(str(exc), invocation_id, beside)
         return _settle_failed_start(
             ctx, gateway, exc, recovering=recovering, start_attempted=start_attempted, requested=requested,
             invocation_id=invocation_id, owned_project_id=owned_project_id, project_persistent=project_persistent,
             history_facts=history_facts, registration_resolution=registration_resolution, snapshot_id=snapshot_id,
-            request_body=request_body, engine=engine, idempotency_key=key, drive=drive, authority=authority, inputs=inputs, named=named)
+            request_body=request_body, engine=engine, idempotency_key=key, drive=drive, authority=authority,
+            inputs=inputs, beside={**beside, **mode_fact}, preworker_credit_refusal=preworker_credit_refusal)
     finally:
         gateway.close()
     # The id custody holds (a read's earlier binding keeps its name); a row that did not land is started_uncustodied.
@@ -682,19 +687,19 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
         capture_mode=("engine_directory" if resource_ref.get("workspace_kind") == "directory" else
                       _CAPTURE_DELEGATED_SNAPSHOT if snapshot_id else resource_ref.get("strategy", "")),
         max_seconds_basis=seconds_basis, row_effort=None if recovering else actor.get("row_effort"),
-        row_processing=row_processing, held_out=adopted,
+        row_processing=row_processing, held_out=adopted, beside=beside, **mode_fact,
     )
     from ouroboros.tools.control import maybe_emit_delegated_run_fanout
     maybe_emit_delegated_run_fanout(ctx, run_id=run_id, route_id=route.route_id, objective=text, durable=durable)
     return _started_payload(handle, run_id, route, authority.access, authority, root,
                             durable=durable, recovering=recovering, invocation_id=invocation_id,
                             snapshot_id=snapshot_id, target_root=target_root, baseline_sha=baseline_sha,
-                            resource_ref=resource_ref, processing=processing_info, prompt_cache_ttl=ttl_info,
+                            resource_ref=resource_ref, processing=processing_info, prompt_cache_ttl=ttl_info, **mode_fact,
                             continuation=continuation.facts, plan=plan_facts(continuation.custody),
                             max_seconds=seconds, max_seconds_basis=seconds_basis,
                             engine_version=str(getattr(gateway, "engine_version", "") or ""),
                             snapshot_facts=_snapshot_facts(snapshot), documents=documents.facts, input_files=inputs.selected,
-                            effort_fact=({} if recovering else actor.get("effort_fact")), receipt=start_facts(request_body, _start_lineage(request_body, invocation_id, authority, inputs, recovering), named),
+                            effort_fact=({} if recovering else actor.get("effort_fact")), receipt=start_facts(request_body, _start_lineage(request_body, invocation_id, authority, inputs, recovering), beside),
                             held=adopted, keyed=not getattr(gateway, "stages_workspace", False))
 
 
@@ -709,7 +714,7 @@ def _started_payload(handle: Dict[str, Any], run_id: str, route: Any, access: st
                      authority: "DelegatedRunShape", root: str, *, durable: bool,
                      recovering: bool, invocation_id: str, snapshot_id: str, target_root: str,
                      baseline_sha: str, engine_version: str = "", resource_ref=None, processing=None,
-                     prompt_cache_ttl=None, continuation=None, max_seconds: int = 0, max_seconds_basis: str = "",
+                     prompt_cache_ttl=None, persistent=None, continuation=None, max_seconds: int = 0, max_seconds_basis: str = "",
                      snapshot_facts=None, effort_fact=None, plan=None, documents=None, input_files=None,
                      receipt=None, held=None, keyed=True) -> ToolResult:
     """The one author of delegate_start's started result (note + payload).
@@ -774,9 +779,10 @@ def _started_payload(handle: Dict[str, Any], run_id: str, route: Any, access: st
         payload["pending_invocation_id"] = str(invocation_id or "")
     # Optional receipts expose the captured processing, continuation and snapshot
     # facts; copy the continuation binding before publishing it to the nanny.
-    for key, value in (("processing", processing), ("prompt_cache_ttl", prompt_cache_ttl),
+    for key, value in (("processing", processing), ("prompt_cache_ttl", prompt_cache_ttl), ("persistent", persistent),
                        ("continuation", dict(continuation or {})), ("snapshot", snapshot_facts), ("documents", documents),
-                       ("named_notes", facts.get("knowledge_notes")), ("input_files", input_files)):
+                       ("named_notes", facts.get("knowledge_notes")), ("service_gap", facts.get("service_gap")),
+                       ("persistent_replacement", facts.get("persistent_replacement")), ("input_files", input_files)):
         if value or (key == "input_files" and value is not None):
             payload[key] = value
     if snapshot_id:
@@ -883,7 +889,8 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
                          project_persistent: bool, history_facts: Optional[dict],
                          registration_resolution: Any, snapshot_id: str, request_body: Any = None,
                          engine: Optional[dict] = None, idempotency_key: str = "",
-                         drive: Any = None, authority: Any = None, inputs: Any = None, named: Any = None) -> ToolResult:
+                         drive: Any = None, authority: Any = None, inputs: Any = None, beside: Any = None,
+                         preworker_credit_refusal: bool = False) -> ToolResult:
     """The settlement every start that fails between its route check and its POST reaches once: an entered POST its
     engine may have accepted (not ``remote_deadline.start_proven_unrun``) checks for an accepted run first
     (``accepted_refused_start``); a fresh ordinary continuation rejected pre-admission by a verified producer after
@@ -898,17 +905,19 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     from ouroboros.remote_deadline import start_proven_unrun
 
     read_info: Dict[str, Any] = {}  # what the accepted-start read saw (``read_out``): a lookup, a binding elsewhere
-    remote_definite = (start_attempted and getattr(gateway, "stages_workspace", False)
-                       and start_proven_unrun(exc, recovering=recovering))
-    if (start_attempted and isinstance(exc, ClaudexorUnavailable) and not remote_definite
+    claim_fate = getattr(exc, "engine_claim", "")
+    remote_definite = start_attempted and start_proven_unrun(exc, recovering=recovering,
+                                                             staged=getattr(gateway, "stages_workspace", False))
+    lookup_error = getattr(exc, "claim_create_error", exc)
+    if (start_attempted and isinstance(lookup_error, ClaudexorUnavailable) and not remote_definite
             and drive is not None and inputs is not None and (accepted := accepted_refused_start(
-                drive, gateway, invocation_id, exc, request_body, inputs.selected,
-                _start_lineage(request_body, invocation_id, authority, inputs, recovering), named,
+                drive, gateway, invocation_id, lookup_error, request_body, inputs.selected,
+                _start_lineage(request_body, invocation_id, authority, inputs, recovering), beside,
                 read_out=read_info)) is not None):
         return accepted
     typed = isinstance(exc, (ClaudexorUnavailable, OwnerPauseRefused))
     code = getattr(exc, "code", str(exc)) if typed else f"pre_custody_exit_{type(exc).__name__}"
-    if start_attempted and requested and not recovering and isinstance(exc, ClaudexorUnavailable):
+    if start_attempted and requested and not recovering and not claim_fate and isinstance(exc, ClaudexorUnavailable):
         meta = getattr(ctx, "task_metadata", None)
         settled = settle_pre_admission_continuation_rejection(
             custody.custody_root(ctx), task_id=str(getattr(ctx, "task_id", "") or ""),
@@ -920,19 +929,22 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
         if settled is not None:
             return _fail("delegate_start", code, str(exc), executor="blocked",
                          reset_at=getattr(exc, "reset_at", ""), **settled)
-    definite = not start_attempted or remote_definite  # sent != unsent past the branch above; recovery keeps its fate
-    sent = bool(remote_definite) and getattr(exc, "unsent", None) is not True  # its engine refused what it received
-    if definite and requested:
+    claim_closed = claim_fate in ("refused", "unsent")
+    definite = claim_closed or not start_attempted or remote_definite  # sent != unsent; a replay retains the earlier fate
+    sent = bool(remote_definite) and not claim_fate and getattr(exc, "unsent", None) is not True
+    if definite and requested and not claim_closed:  # its claim's receipt already closed it
         drive_root, member = custody.custody_root(ctx), str(ctx.task_id)
         definite = (close_sent_refusal(drive_root, member, invocation_id, code, history_facts) if sent
                     else close_unsent_start(drive_root, member, invocation_id, code))
+    if preworker_credit_refusal and not definite:
+        return _held_start(code, invocation_id, beside)  # no cleanup until the unsent closure lands
     try:
-        cleanup = _retire_orphaned_registration(  # a sent refusal's own row is its one outcome: no second failure row
+        cleanup = ({} if claim_closed else _retire_orphaned_registration(
             ctx, gateway, owned_project_id, project_persistent=project_persistent,
             history_facts={**(history_facts or {}), **({"start_sent": True} if sent else {})},
             definite_refusal=definite, reason=code, resolution=registration_resolution,
             invocation_id="" if sent and definite and not owned_project_id else invocation_id,
-            snapshot_id=("" if recovering else snapshot_id))
+            snapshot_id=("" if recovering else snapshot_id)))
     except Exception:
         log.warning("Start cleanup failed for %s", invocation_id, exc_info=True)
         cleanup = {"project_id": owned_project_id, "project_retired": False,
@@ -943,117 +955,12 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     # identity next). A definitely refused claim of the run's folder (its hold or registration) never prepared it.
     folder = definite and getattr(exc, "registration_claim_refused", False) is True
     fate = ({"definitely_unrun": True, **({"workspace_unprepared": True} if folder else {})} if definite else
-            {"pending_invocation_id": invocation_id, "retry_hint": _RETRY_HINT, **{key: read_info[key] for key in APART if key in read_info}} if invocation_id else {})
-    return _fail("delegate_start", code, " ".join(filter(None, (str(exc), apart_note(read_info)))), executor="blocked",
-                 reset_at=getattr(exc, "reset_at", ""), **fate, **cleanup)
-
-
-class MaxSecondsBound(NamedTuple):
-    """One decided ``maxSeconds``: the seconds, HOW they were decided
-    (``delegate_registration_policy.CAP_BASIS_*``), or the typed refusal."""
-
-    seconds: int
-    basis: str
-    refusal_code: str = ""
-    refusal_detail: str = ""
-
-
-def bounded_max_seconds(ctx: ToolContext, requested: Optional[int]) -> MaxSecondsBound:
-    """Narrow-only: the delegated run may never outlive the nanny's own deadline
-    or its finite lifetime, and the decision is RECORDED beside the number.
-
-    A caller must ask ``deadline_expired`` FIRST: an expired deadline cannot
-    produce an honest bound at all. Less than one second of deadline or of
-    lifetime is refused typed (``task_deadline_too_close`` /
-    ``task_lifetime_exhausted``): ``int()`` would truncate it to 0, which the
-    fallback branch read as "no bound" and answered with hours of delegated
-    work. An explicit ask is ``requested`` unless the deadline, the lifetime or
-    the engine's schema bound narrowed it (each named); an omitted ask derives
-    from the tighter of deadline and lifetime, else no cap (``seconds`` 0).
-    """
-    from ouroboros.config import resolve_task_execution_timeout_sec
-    from ouroboros.deadline_utils import deadline_remaining_sec, has_deadline
-    from ouroboros.delegate_registration_policy import (
-        CAP_BASIS_DEADLINE_DERIVED, CAP_BASIS_LIFETIME_DERIVED, CAP_BASIS_REQUESTED,
-        CAP_BASIS_REQUESTED_CLAMPED_DEADLINE, CAP_BASIS_REQUESTED_CLAMPED_LIFETIME,
-        CAP_BASIS_REQUESTED_CLAMPED_SCHEMA, CAP_BASIS_UNBOUNDED,
-    )
-
-    try:
-        asked = max(0, int(requested)) if requested is not None else 0
-    except (TypeError, ValueError):
-        asked = 0
-    deadline_left: Optional[float] = None
-    if has_deadline(ctx):
-        deadline_left = float(deadline_remaining_sec(ctx))
-        if deadline_left < 1.0:
-            return MaxSecondsBound(0, "", "task_deadline_too_close",
-                                   "Less than one second of this task's deadline remains: no delegated run "
-                                   "can be started under it. Finalize with what you have.")
-    # Seconds of the task's FINITE execution bound still unspent (``None`` = unlimited):
-    # the narrower of its API/CLI ``execution_timeout_sec`` and the global ceiling (#939).
-    # Cumulative EXECUTION time decides, never a reset clock: the live model-wait
-    # owner's window (offset plus elapsed minus the quota union minus the budget-paused
-    # carrier) when this task's is bound, else the same arithmetic over the
-    # original ``task_started_at`` and the paused carrier the resume handed over
-    # (quota waits unknown here count as execution — the narrower direction).
-    # No recorded start uses the operation-bounded ceiling; a failed clock read
-    # is a typed unknown-lifetime refusal, never a fresh finite window.
-    metadata = getattr(ctx, "task_metadata", None)
-    metadata = metadata if isinstance(metadata, dict) else {}
-    lifetime_left: Optional[float] = resolve_task_execution_timeout_sec(metadata)
-    if lifetime_left is not None:
-        try:
-            from ouroboros.model_wait import current_model_wait, execution_elapsed_seconds
-
-            waiter = current_model_wait()
-            remaining = None
-            if (waiter is not None
-                    and str(getattr(waiter, "task_id", "") or "") == str(getattr(ctx, "task_id", "") or "")):
-                remaining = waiter.execution_window_remaining()
-            started = getattr(ctx, "task_started_at", None)
-            if remaining is not None:
-                lifetime_left = float(remaining)
-            elif started:
-                paused = getattr(ctx, "_budget_paused_sec", None)
-                if paused is None:
-                    paused = (getattr(ctx, "budget_pause_resume", None) or {}).get("paused_duration_sec")
-                executed = execution_elapsed_seconds(
-                    {"_execution_consumed_sec": metadata.get("_execution_consumed_sec"),
-                     "started_at": float(started), "budget_paused_sec": float(paused or 0.0),
-                     "model_wait_quota_clock": {}}, time.time())
-                lifetime_left = max(0.0, float(lifetime_left) - executed)
-            else:
-                lifetime_left = float(lifetime_left)
-        except Exception:
-            return MaxSecondsBound(0, "", "task_lifetime_unknown",
-                                   "This task's remaining finite lifetime could not be established; no delegated run started.")
-    if lifetime_left is not None and lifetime_left < 1.0:
-        return MaxSecondsBound(0, "", "task_lifetime_exhausted",
-                               "This task's finite lifetime is spent (cumulative execution time, the "
-                               "paused interval excluded): no delegated run can be started. Finalize.")
-    if asked > 0:
-        seconds, basis = asked, CAP_BASIS_REQUESTED
-        if deadline_left is not None and int(deadline_left) < seconds:
-            seconds, basis = int(deadline_left), CAP_BASIS_REQUESTED_CLAMPED_DEADLINE
-        if lifetime_left is not None and int(lifetime_left) < seconds:
-            seconds, basis = int(lifetime_left), CAP_BASIS_REQUESTED_CLAMPED_LIFETIME
-        if seconds > _CLAUDEXOR_MAX_SECONDS:
-            # Clamp HERE too, not only on the fallback below: `max_seconds` is a model-supplied
-            # tool argument with no maximum in its schema (control.ts `.max(604_800)`).
-            seconds, basis = _CLAUDEXOR_MAX_SECONDS, CAP_BASIS_REQUESTED_CLAMPED_SCHEMA
-        return MaxSecondsBound(max(1, seconds), basis)
-    candidates = []
-    if deadline_left is not None:
-        candidates.append((int(deadline_left), CAP_BASIS_DEADLINE_DERIVED))
-    if lifetime_left is not None:
-        candidates.append((int(lifetime_left), CAP_BASIS_LIFETIME_DERIVED))
-    if candidates:
-        seconds, basis = min(candidates, key=lambda item: item[0])
-        return MaxSecondsBound(max(1, min(_CLAUDEXOR_MAX_SECONDS, seconds)), basis)
-    # Neither a deadline nor a finite lifetime: no cap. `maxSeconds` is omitted, which the pinned
-    # engine reads as its run clock off; Stop, money and custody (the start row plus reconciliation) remain.
-    return MaxSecondsBound(0, CAP_BASIS_UNBOUNDED)
+            {"pending_invocation_id": invocation_id, "retry_hint": _RETRY_HINT, **{key: read_info[key] for key in APART if key in read_info},
+             **service_gap_fact(beside)} if invocation_id else {})
+    detail = ("The start was refused before submission and its request was closed. A new invocation may be used."
+              if preworker_credit_refusal else str(exc))
+    return _fail("delegate_start", code, " ".join(filter(None, (detail, apart_note(read_info)))), executor="blocked",
+                 reset_at=getattr(exc, "reset_at", ""), **fate, **cleanup, **claim_error_facts(exc))
 
 
 def _halt_breached_run(ctx: ToolContext, gateway: Any, entry: _RunCustody,
@@ -1099,7 +1006,7 @@ def _read_run(ctx: ToolContext, run_id: str, since_seq: Optional[int] = None, *,
     recorded grants. Rows without a grant use the live derivation here. An unanswered observation remains pending.
     """
     from ouroboros.deadline_utils import parse_deadline_ts, window_within_deadline
-    from ouroboros.execution_domain import run_gateway
+    from ouroboros.execution_domain import run_gateway, run_store_refusal
     from ouroboros.gateways.claudexor import (
         _READ_TIMEOUT_SEC,
         ClaudexorGateway,
@@ -1136,6 +1043,8 @@ def _read_run(ctx: ToolContext, run_id: str, since_seq: Optional[int] = None, *,
             gateway = run_gateway(entry, ClaudexorGateway, timeout_sec=progress.poll_bound(bound()))  # its engine
         if not getattr(gateway, "engine_version", ""):
             gateway.handshake(timeout_sec=progress.poll_bound(bound()))
+        if refusal := run_store_refusal(gateway, entry):
+            raise refusal
         facts = progress.timeline_facts_request(gateway)
         detail = progress.bounded_poll(gateway, rid, bound(), timeline_facts=facts == "requested")
         summary = custody.summary_of(detail)
@@ -1300,28 +1209,27 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("delegate_start", {
             "name": "delegate_start",
             "description": (
-                "Supervise a configured agent-session as NANNY; use schedule_subagent for API actors. Subscription "
-                "is requested, not guaranteed free: expired auth, paid routes or fallback may bill. Read terminal "
-                "cost in delegate_wait (zero, billed, estimated, undisclosed); time, quota and a worker slot also count. "
-                "Root and route cannot widen authority; access only lowers native rights. In engine-scoped state "
-                "a run may not see owner sessions and is no courier to them. Read-only runs only read and answer; "
-                "input_files can pin a git_range; omit folder options. Git writers never commit; use a PRIVATE SNAPSHOT "
-                "unless workspace='in_place' (your write root). Folders: directory_strategy=direct (default; "
-                "edits land there, no full rollback) or copy with scope_paths. Inspect delegate_wait.workspace_capture "
-                "(full manifest and bytes). Only integrate_delegated_patch applies copies; reject there too. "
-                "Only a top-level task can edit one existing user-managed skill (root='skill_payload', bucket, "
-                "skill_name) in a private snapshot. Apply changes the live payload and stales review. "
-                "New skills need a manifest first. Seeded native: system repo; markerless "
-                "native: external. knowledge_notes sends whole notes by knowledge_read address, even declared. "
-                "A scheduled child's first start defaults to its selection. Continue or replace: reselect or send none; "
-                "[] does not erase history. Unknown start: retry_of without selectors; look up or replay the saved request and receipt. "
-                "Direct starts need subagent_id. For fresh configured work the host attempts a start before the first round; "
-                "read its receipt. Restores follow the continuation receipt. New prompt, new run. Empty-prompt replacement needs verified "
-                "terminal settlement or typed proof no run exists. Continue via continue_from. Returns run_id for delegate_wait/"
-                "delegate_cancel. Verify output; host verification receipts are yours. Route refused? Pick a configured "
-                "alternative, wait, narrow or report blocked. No extra Claudexor review panel (ordinary default is none on 3.9.8+; "
-                "older/recovered runs may retain review; receipt names engine_version). Engine review, execution, integration "
-                "and Ouroboros review differ."
+                "Start a configured session. schedule_subagent runs API actors or adds a nanny with its own view. "
+                "Rounds send your whole view (round facts); time, quota, slots count. Subscription is requested; expired auth, "
+                "paid routes or fallback may bill. delegate_wait terminal cost: zero, billed, estimated, undisclosed. "
+                "Root/route never widen authority; access only narrows. Engine-scoped runs may not see owner sessions or relay to them. "
+                "Read-only: answer; omit folder options. Git writers: no commits; PRIVATE SNAPSHOT unless workspace='in_place' "
+                "(your write root). Folders: directory_strategy=direct (default; edits land there, no full rollback) "
+                "or copy with nonempty scope_paths. No folder: scope_paths names staged paths or fresh outputs; copy source "
+                f"files with input_files (pins git_range; {STAGED_INDEX} at either end). Read delegate_wait.workspace_capture "
+                "(full manifest/bytes). Only integrate_delegated_patch applies copies; reject there too. "
+                "Only a top-level task can edit one existing user-managed skill (root='skill_payload', bucket, skill_name) in a private snapshot. "
+                "Apply updates live payload, stales review. New skills need a manifest. Seeded native: system repo; markerless: external. "
+                "knowledge_notes sends whole notes by knowledge_read address, even declared. A scheduled first start uses saved notes by default. "
+                "Continue/replace: reselect or send none; [] does not erase history. Unknown start: retry_of without selectors; look up or replay the saved request and receipt. "
+                "Direct: subagent_id. Fresh direct start: persistent needs my human's verbatim opt-in. "
+                "For Persistent, use one concrete Auto-effort model (ask/agent); omit effort. No fallback. "
+                "New assignment: the host attempts a start before the first round; read its receipt. Restores follow the continuation receipt. "
+                "New prompt, new run. Empty-prompt replacement needs verified terminal settlement or typed no-run proof. "
+                "Continue: continue_from. run_id: delegate_wait/delegate_cancel. Verify output; host verification receipts are yours. "
+                "Ordinary refusal: pick a configured alternative, wait, narrow or report blocked. "
+                "No extra Claudexor review by default on 3.9.8+ (older/recovered runs may retain it; see engine_version). "
+                "Engine review, execution, integration and Ouroboros review differ."
             ),
             "parameters": {
                 "type": "object",
@@ -1330,9 +1238,12 @@ def get_tools() -> List[ToolEntry]:
                 "prompt": {"type": "string", "description":
                     "Direct start: a complete standalone task (why the work exists, decisions, material paths); "
                     "the session receives my human's words verbatim, marks, the knowledge outline and notes selected "
-                    "with knowledge_notes. Only shared input adds the heads of room-claiming notes and their linked "
-                    "heads; none of my other memory goes along. The run starts in my write root; "
-                    "a path named here does not move it: for another repository, schedule a child whose workspace is that repository. "
+                    "with knowledge_notes. Shared input adds claimed and linked note heads, not the whole room. Each "
+                    "new start or Continue can carry eligible linked sources' whole rows since their recorded link "
+                    "positions, including other people's words as context; the input can grow and repeat. Only a fresh "
+                    "ASK start checks a matching catalog text limit and refuses with ranges rather than cutting rows. "
+                    "Otherwise the engine can refuse the complete input. The host binds the working directory; "
+                    "a path here cannot move it. For another repository, schedule a child there. "
                     "Direct retry_of: omit or pass '' to replay the recorded request; other text must equal "
                     "the original call's. Configured-session retry/replacement: optional advisory coordination "
                     "only, never sent with retry_of; the host supplies the canonical work order."},
@@ -1341,19 +1252,18 @@ def get_tools() -> List[ToolEntry]:
                     "Omit for the configured snapshot and retry_of."},
                 **computer_request_parameters(),
                 "mode": {"type": "string", "enum": ["ask", "plan", "agent"], "description":
-                    "Omit for access-derived execution. ask/plan are read-only. Plan artifacts return questions to the starter; "
-                    "continue_from with mode=plan clarifies, mode=agent implements the frozen plan within its recorded ceiling."},
+                    "Omit to follow access except on fresh assigned starts or when continuing Plan or assigned readonly Agent. "
+                    "Ask/Plan are readonly. Plans return questions; clarify with plan, implement with explicit agent within the ceiling."},
                 "override_plan_readiness": {"type": "boolean", "description":
                     "Explicitly implement despite open or unverified plan questions; only with continue_from and mode=agent. Recorded before send."},
                 "access": {"type": "string", "enum": list(SESSION_ACCESS_LOWERING), "description":
-                    "Lower native access to readonly or workspace_write; omit to inherit the captured profile (new mutating "
-                    "sessions default full; ordinary continue_from keeps the narrower prior access). Plan implementation uses its recorded ceiling. Explicit readonly "
-                    "authority wins. Omit on retry_of."},
+                    "Lower native access. Omit to inherit the captured profile (full for new mutating sessions; ordinary "
+                    "continue_from keeps narrower prior access). Plan implementation uses its recorded ceiling. Explicit readonly authority wins. Omit on retry_of."},
                 "effort": {"type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto", "description":
-                    "The run's reasoning effort: auto/omitted = this room's primary clamped into its helper "
-                    "bounds. A level in the model name always holds; otherwise in Cyber Pro my request is applied as asked; "
-                    "otherwise a row my human pinned keeps its level; otherwise a request beyond the bounds runs at the "
-                    "nearest bound. The receipt says so. Omit on retry_of."},
+                    "Model-named effort wins. Otherwise Cyber Pro applies an explicit request as asked; other modes honor the "
+                    "owner pin or clamp to helper bounds. auto/omitted keeps the pin or inherits the delegating work's level "
+                    "within bounds. The receipt says so. Omit on retry_of."},
+                "persistent": persistent_parameter(),
                 "root": {"type": "string", "enum": ["active_workspace", "skill_payload"],
                     "default": "active_workspace", "description":
                     "active_workspace (default/omitted): ordinary delegation. skill_payload: one installed "
@@ -1369,47 +1279,40 @@ def get_tools() -> List[ToolEntry]:
                     "nothing there yourself: its edits land at once, nothing is captured for apply or reject, undo is "
                     "through git, and two in-place writers in one folder mix their edits."},
                 "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description":
-                    "Ordinary folders: direct (default) edits the selected folder; copy prepares scope_paths separately "
-                    "for explicit application. Choose by task/owner preference. Read-only callers omit this and "
-                    "scope_paths; direct without scope equals omission."},
+                    "Folder writers: direct (default; scope optional) edits source without full rollback; copy needs nonempty scope_paths. "
+                    "Investigations only copy. Omit geometry for read-only, Ask or Plan."},
                 "scope_paths": {"type": "array", "items": {"type": "string"}, "description":
-                    "Relative copy inputs or direct-work capture paths, including future outputs; ['.'] selects the "
-                    "whole folder. Copy requires nonempty scope. "
-                    "Unselected large inputs stay at source. Direct work without selected/observed paths cannot "
-                    "claim a complete changed-file list."},
+                    "Relative inputs or capture paths; future outputs allowed. ['.'] selects all; so do omission and [] for investigations. "
+                    "Without nonempty input_files, a folderless copy can include eligible lineage. Direct capture needs a footprint to claim completeness."},
                 "max_seconds": {"type": "integer", "description":
                     "Optional wall-clock ceiling, narrowed by the task deadline and remaining finite execution time; "
                     "omit for no extra ceiling. Reaching it can interrupt useful work; inspect without ending the "
                     "run via a delegate_wait checkpoint. Stop, money and custody stay separate."},
                 "continue_from": {"type": "string", "description":
-                    "Continue a finished run after cap, subscription limit, crash/restart, cancel or input_required. "
-                    "Prefer this when work is worth keeping. It must belong to your task line: yours, your confirmed "
-                    "retry predecessor's, or the predecessor's task tree in an owner-created Continue root. "
-                    "The engine reuses the session where possible, else briefs a new one with retained evidence; "
-                    "some work may need repeating. A writer keeps its undisposed private snapshot as one cumulative "
-                    "patch, superseding the old capture. Payload continuations keep the original target and baseline; omit "
-                    "the selector or repeat its exact bucket and name. prompt carries only new work/answers/corrections and may "
-                    "be empty. For resumable pool_exhausted or a limit with resetsAt, use "
-                    "await_messages(wake_at=resetsAt) before continuing. Needs an observed terminal (not settled "
-                    "money), not superseded, no ambiguous apply. Ordinary continuations never widen; plan implementation requires the starter's recorded ceiling. "
-                    "Never combine with retry_of."},
+                    "Continue a terminal run worth keeping after cap, quota, crash/restart, cancel or input_required. "
+                    "Use your run, a confirmed retry predecessor's, or the predecessor tree's in an owner-created Continue root. "
+                    "Requires observed terminal (not settled money), no successor or ambiguous apply. Access never widens except for "
+                    "plan implementation under the starter's recorded ceiling. A writer keeps its undisposed private snapshot as "
+                    "one cumulative patch replacing the old capture. Payload target/baseline stay; omit selector or repeat exact bucket/name. "
+                    "Reuses the session if possible, else briefs a new one with retained evidence; work may repeat. "
+                    "Persistent keeps harness and model, even by packet; omit persistent and effort. "
+                    "prompt: only new work/answers/corrections; may be empty. For resumable pool_exhausted or a limit with resetsAt, "
+                    "await_messages(wake_at=resetsAt) first. Never with retry_of."},
                 "continue_carrier": {"type": "string", "enum": ["auto", "packet"], "description":
                     "With continue_from: auto (default) reuses the session where possible; packet starts a new "
                     "session with retained evidence when the old session has gone astray. Omit for plan threads."},
-                **attachment_parameters("Until a scheduled child's first run starts, omitted attachment_paths keep its parent's selection. A continuation or replacement inherits none: pass them again. Omit both with retry_of."),
+                **attachment_parameters("On the scheduled work order's first start, omitted attachment_paths keep the parent's selection. Reselect for continuations and replacements. Omit both with retry_of."),
                 **input_files_parameter("continue_from retains its own new selection; nothing is inherited. Omit with retry_of: its result returns the original receipt."),
                 **knowledge_notes_parameter(
                     "Checked before sending. This start includes whole current notes, even with declared input. "
-                    "The first start of a scheduled child defaults to its saved selection. Continuations and "
+                    "The scheduled work order's first start defaults to its saved selection. Continuations and "
                     "replacements do not inherit it. [] selects none for this start; older text may remain in the "
                     "session. Omit with retry_of: it uses the recorded request and receipt, with no fresh read."),
                 "retry_of": {"type": "string", "description":
-                    "pending_invocation_id from an unknown start outcome (transport failure/lost response). "
-                    "Looks up the accepted run. A Resume risk decision makes it lookup-only. Otherwise it may replay "
-                    "the original request byte-identically under the same key. Omit subagent_id or receive a typed "
-                    "conflict: a retry keeps the actor it recorded. Prompt is optional. Other arguments keep their "
-                    "recorded values; a conflicting value is refused. Use a plain call for intended new work. "
-                    "It creates a new invocation even with identical prompt."},
+                    "pending_invocation_id from unknown start (transport failure/lost response). Looks up the accepted run; "
+                    "a Resume risk decision makes it lookup-only. Otherwise may replay original bytes under the same key. "
+                    "Omit subagent_id or receive a typed conflict; omit persistent too. The recorded actor and arguments "
+                    "stay fixed. Prompt is optional. A plain call starts a new invocation even with identical text."},
                 },
             },
         }, _published_entry(_delegate_start_entry),
@@ -1417,51 +1320,51 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("delegate_wait", {
             "name": "delegate_wait",
             "description": (
-                "Sleep on ordinary delegated runs until one ends, asks a question or needs you. Selecting a reviewer run "
-                "refuses the whole wait and points to its review surface. What is already there (its "
-                "terminal, a new question, an unacknowledged earlier wake) answers in this result at once; mail ends "
-                "it at once too and reaches your next request as its sender's own row, not inside this result. "
-                "Otherwise a sleep returns sleep_armed: it starts after this tool batch and yields acting capacity; "
-                "with no sleep_mode your process is released after state/obligations save unless named live custody "
-                "or a conversation turn keeps it warm. Explicit in_slot keeps the process and same-call result "
-                "while yielding acting capacity; warm/cold choose the sleep mode (warm keeps your process, cold releases it). The body "
-                "observes the runs; their progress streams to the human without waking you, and an unreachable "
-                "daemon is told to the owner once per outage. A selected run's terminal, a new question from any "
-                "run you own, addressed owner/task mail, a direct child's attention/terminal, a cancel, your "
-                "deadline or the one-shot checkpoint wakes you, and this wait's result is then owed to your next "
-                "model request: it arrives there as a host notice, with no further call. Each wake is delivered "
-                "once and counts as shown only when shown whole. There is no wait window: a wait_sec an old "
-                "transcript passes is accepted and sizes nothing. A live run's answered read, a question's too, adds observed_activity: its snapshot's tool rows and completed compactions, counted; typed where a catalog already read announces it, else typed_fields says why. No count means unreported; unshown rows are counted, whole at tool_rows_source, or a state says where. A checkpoint keeps its read's facts (observed_status) or refusal whole (inspection_checkpoint). Without a continuation owner an omitted or in_slot mode waits in-process on the same sources, and warm or cold answers only what is already there. Context-only place arrivals stay unread until a genuine wake. "
-                "A host-confirmed retry successor may retrieve a predecessor's proven terminal result; live control stays with its starter. "
-                "Usable terminal output returns before pending host capture/accounting; "
-                "rereading it is immediate, not a wait for that preparation. A wake's leaf_live_input is the "
-                "route's declared live-input capability ('unknown' when unread). A run that asks its "
-                "user a question returns IMMEDIATELY as status='waiting_on_user' with "
-                "the full question set (interaction/question ids ride WHOLE, never "
-                "truncated): answer it with delegate_answer, or raise it with the "
-                "escalate verb (parent-first) and keep waiting (a question with a "
-                "timeout_at benign-declines "
-                "at the engine timeout; timeout_at=null waits until answered); the "
-                "payload's continuation=same_session fact means an answer (free_text "
-                "included, e.g. a peer's original you relay) resumes THIS session, each "
-                "resumed turn a paid round. async_questions_only=true marks questions that hold nothing: the agent keeps working, an answer reaches it as its next user message (delivered is that handoff, not proof it was read), and an unanswered one closes at its timeout_at with nothing sent; an input_required terminal names "
-                "continuation=new_physical_run: answer it with delegate_start(subagent_id=..., continue_from=<run_id>, "
-                "prompt=<the answers>). An unfinished "
-                "terminal carries the engine's resumable block (cause, resetsAt, carriers) and one continuity line "
-                "per continued try. A "
-                "large terminal result is delivered as a bounded preview plus an "
-                "artifact: read output_delivery and finish reading the artifact before "
-                "you rely on it. A delegate_message receipt is reconciled HERE: timeline "
-                "rows with its messageId (message.* receipts, or the harness status row "
-                "reading delivered) carry its outcome."
+                'Wait for ordinary delegated runs ending, asking a question or needing attention. Selecting any reviewer run '
+                'refuses the entire wait and names its review surface. An existing terminal, new question or unacknowledged wake '
+                'answers immediately. Mail ends the wait and arrives separately at the next request as its sender\'s row. '
+                'Otherwise a sleep returns sleep_armed: it starts after this tool batch and yields acting capacity; with no '
+                'sleep_mode your process is released after state/obligations save unless named live custody or a conversation '
+                'turn keeps it warm. Explicit in_slot keeps the process and same-call result while yielding acting capacity; '
+                'warm/cold choose the sleep mode (warm keeps your process, cold releases it). The body observes the runs; their '
+                'progress streams to the human without waking you, and an unreachable daemon is told to the owner once per '
+                'outage. A selected run\'s terminal, a new question from any run you own, addressed owner/task mail, a direct '
+                'child\'s attention/terminal, a cancel, your deadline or the one-shot checkpoint wakes you, and this wait\'s '
+                'result is then owed to your next model request: it arrives there as a host notice, with no further call. Each '
+                'wake is delivered once and counts as shown only when shown whole. There is no wait window: a wait_sec an old '
+                'transcript passes is accepted and sizes nothing. A live run\'s answered read, a question\'s too, adds '
+                'observed_activity: its snapshot\'s tool rows and completed compactions, counted; typed where a catalog already '
+                'read announces it, else typed_fields says why. No count means unreported; unshown rows are counted, whole at '
+                'tool_rows_source, or a state says where. A checkpoint keeps its read\'s facts (observed_status) or refusal '
+                'whole (inspection_checkpoint). Without a continuation owner an omitted or in_slot mode waits in-process on the '
+                'same sources, and warm or cold answers only what is already there. Context-only place arrivals stay unread '
+                'until a genuine wake. A host-confirmed retry successor may retrieve a predecessor\'s proven terminal result; '
+                'live control stays with its starter. Usable terminal output returns before pending host capture/accounting; '
+                'rereading it is immediate, not a wait for that preparation. A wake\'s leaf_live_input is the route\'s declared '
+                "live-input capability ('unknown' when unread). A run that asks its user a question returns IMMEDIATELY as "
+                "status='waiting_on_user' with the full question set (interaction/question ids ride WHOLE, never truncated): "
+                'answer it with delegate_answer, or raise it with the escalate verb (parent-first) and keep waiting (a question '
+                'with a timeout_at benign-declines at the engine timeout; timeout_at=null waits until answered); the payload\'s '
+                'continuation=same_session fact means an answer (free_text included, e.g. a peer\'s original you relay) resumes '
+                'THIS session, each resumed turn a paid round. async_questions_only=true marks questions that hold nothing: the '
+                'agent keeps working, an answer reaches it as its next user message (delivered is that handoff, not proof it '
+                'was read), and an unanswered one closes at its timeout_at with nothing sent; an input_required terminal names '
+                'continuation=new_physical_run: answer it with delegate_start(subagent_id=..., continue_from=<run_id>, '
+                'prompt=<the answers>). An unfinished terminal carries the engine\'s resumable block (cause, resetsAt, '
+                'carriers) and one continuity line per continued try. A large terminal result is delivered as a bounded preview '
+                'plus an artifact: read output_delivery and finish reading the artifact before you rely on it. A '
+                'delegate_message receipt is reconciled HERE: timeline rows with its messageId (message.* receipts, or the '
+                'harness status row reading delivered) carry its outcome.'
             ),
             "parameters": {"type": "object", "properties": {
                 "run_id": {"type": "string", "description": "One run id; exclusive with runs."},
                 "runs": {"type": "array", "items": {"type": "string"}, "description": "Ordinary run ids to supervise; wake on any. Exclusive with run_id."},
                 "since_seq": {"type": "integer", "description": "Event cursor: advances past it are recorded as progress."},
                 "checkpoint_after_sec": {"type": "integer", "description":
-                    "Optional one-shot future inspection time. Requires checkpoint_reason; "
-                    "a real earlier wake consumes it. Omit both for no checkpoint (0 with an empty reason also means none)."},
+                    (
+                        'One-shot future inspection with checkpoint_reason. An earlier wake consumes it. Omit both or use 0 '
+                        'with empty reason for none.'
+                    )},
                 "checkpoint_reason": {"type": "string", "description":
                     "Why one proactive inspection is worth a model call. No repeating cadence."},
                 "sleep_mode": {"type": "string", "enum": list(SLEEP_MODES), "description": (
@@ -1489,33 +1392,24 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("delegate_answer", {
             "name": "delegate_answer",
             "description": (
-                "Answer a delegated run's pending interactive question — the "
-                "status='waiting_on_user' payload from delegate_wait names the "
-                "interaction_id and its questions. For terminal plan artifacts omit interaction_id; this creates a new plan answer turn on the same thread. Only the task that started the run "
-                "may answer. A disconnected linked Ouroboros refuses with channel_unavailable; nothing is sent or queued. "
-                "Policy: answer from the task context you already hold; a "
-                "question ABOVE your authority (spending money, changing scope, "
-                "external actions) is not yours to guess — escalate it with the "
-                "escalate verb (parent-first; the reply reaches your mailbox on a "
-                "later round and you relay it back here) and keep waiting; an "
-                "unanswered question with a "
-                "timeout_at benign-declines at the engine timeout (the run continues "
-                "on stated assumptions), while timeout_at=null waits until answered. An async question (async_questions_only=true, delivery=async) holds nothing: the agent keeps working, delivered hands the answer to its next user message (not proof it was read, so it confirms no source_response), and unanswered it closes at its timeout_at with nothing sent. "
-                "Typed outcomes: delivered; already_resolved (the run moved on — do "
-                "not re-post); not_found; rejected (a definite engine refusal of "
-                "these rows — HTTP 400/409/413/422 only — fix them); "
-                "subscription_window_exhausted (a distinct outcome carrying reset_at "
-                "— the answer did NOT land; retry the SAME answers after reset_at); "
-                "delivery_unknown "
-                "(transport died mid-answer — re-check with delegate_wait and NEVER "
-                "post a different answer for the same interaction). A run on a route "
-                "without a mid-run question channel that ENDS needing input "
-                "(outcome_facts.reason=input_required) is answered with "
-                "delegate_start(subagent_id=..., continue_from=<run_id>, prompt=<the answers>) "
-                "— there is no rerun/decision verb, and custody stays with you."
-                " For an over-budget work order, pass the host-verified "
-                "source_response envelope alongside the ordinary answer; the host "
-                "checks its exact canonical range before recording coverage."
+                "Answer a delegated run's pending interactive question — the status='waiting_on_user' payload from "
+                'delegate_wait names the interaction_id and its questions. For terminal plan artifacts omit interaction_id; '
+                'this creates a new plan answer turn on the same thread. Only the task that started the run may answer. A '
+                'disconnected linked Ouroboros refuses with channel_unavailable; nothing is sent or queued. Answer from held '
+                'task context. For a question above your authority (spend, scope, external action), use escalate parent-first, '
+                'keep waiting and relay the later mailbox reply here. At timeout_at an unanswered blocking question '
+                'benign-declines and the run continues on stated assumptions. Null waits for an answer. '
+                'async_questions_only=true, delivery=async: the agent works on. Delivered means handoff as its next user '
+                'message; no proof of reading or confirmed source_response. Unanswered async questions close at timeout_at '
+                'without sending. Typed outcomes: delivered; already_resolved (the run moved on — do not re-post); not_found; '
+                'rejected (a definite engine refusal of these rows — HTTP 400/409/413/422 only — fix them); '
+                'subscription_window_exhausted (a distinct outcome carrying reset_at — the answer did NOT land; retry the SAME '
+                'answers after reset_at); delivery_unknown (transport died mid-answer — re-check with delegate_wait and NEVER '
+                'post a different answer for the same interaction). A run on a route without a mid-run question channel that '
+                'ENDS needing input (outcome_facts.reason=input_required) is answered with delegate_start(subagent_id=..., '
+                'continue_from=<run_id>, prompt=<the answers>) — there is no rerun/decision verb, and custody stays with you. '
+                'For an over-budget work order, pass the host-verified source_response envelope alongside the ordinary answer; '
+                'the host checks its exact canonical range before recording coverage.'
             ),
             "parameters": {"type": "object",
                            "required": ["run_id", "answers"],

@@ -113,13 +113,14 @@ def emit_cognitive_operation_event(
             "operation_id": str(operation_id or ""),
             "phase": str(phase or ""),
             "kind": str(kind or ""),
+            "ts": utc_now_iso(),  # The supervisor dates progress by the producer's clock.
             **payload,
         }
         if task_attempt is not None:
             event["task_attempt"] = task_attempt
         if lease_until is not None:
             event["lease_until"] = float(lease_until)
-        if str(phase or "").strip().lower() == "started":
+        if event["phase"].strip().lower() == "started":
             event_queue.put(event)
         else:
             event_queue.put_nowait(event)
@@ -297,21 +298,18 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
         raise
 
 
-def _write_fd_fully(fd: int, data: bytes, target: pathlib.Path) -> None:
-    """``os.write`` until every byte lands.
-
-    A single call may write SHORT (POSIX permits partial writes — signals,
-    quota edges, some filesystems), and treating its return as done truncates
-    the record silently: the atomic lanes would publish a half document behind
-    a successful rename, and the append lane a TORN line behind a successful
-    append. One loop for every durable writer in this module.
-    """
+def _write_fully(write: Callable[[memoryview], Optional[int]], data: bytes, target: pathlib.Path) -> None:
+    """Finish short writes before a rename or an append acknowledgement."""
     view = memoryview(data)
     while view:
-        written = os.write(fd, view)
-        if written <= 0:
+        written = write(view)
+        if written is None or not 0 < written <= len(view):
             raise OSError(f"short write to {target}")
         view = view[written:]
+
+
+def _write_fd_fully(fd: int, data: bytes, target: pathlib.Path) -> None:
+    _write_fully(lambda chunk: os.write(fd, chunk), data, target)
 
 
 def write_bytes_atomic(path: pathlib.Path, content: bytes, *, fsync: bool = False,
@@ -346,7 +344,7 @@ def write_owner_only_bytes(path: pathlib.Path, content: bytes, *, landing: str =
     owner (``platform_layer.restrict_to_owner``), before any byte lands: no window shows the content
     under a wider mode, and an existing file's mode is never carried over (unlike ``write_bytes_atomic``).
     ``landing`` names that temporary ``.<name>.tmp.<landing>`` for a caller that must find exactly it after a
-    stop between its creation and the replace (``peer_links``); without it the name is unique per call."""
+    stop between its creation and the replace (``peer_link_store``); without it the name is unique per call."""
     from ouroboros import platform_layer
     path = pathlib.Path(path)
     assert_test_data_path(path)
@@ -417,12 +415,12 @@ def json_dumps_utf8(value: Any, **kwargs: Any) -> str:
 
 
 def path_for_prose(path: str) -> str:
-    """Use an exact JSON string literal for POSIX byte names in UTF-8 prose.
+    """Use an exact JSON string literal for POSIX byte names and names with a C0 control character in UTF-8 prose.
 
-    Reserve the opening quote for that literal, so a real name cannot mimic it.
+    Reserve the opening quote for that literal, so a real name cannot mimic it; a tab, CR or LF stays one line.
     Ordinary paths keep their spelling; filesystem lookups use the original value.
     """
-    return json_dumps_utf8(path, ensure_ascii=False) if path.startswith('"') or _POSIX_SURROGATE_RE.search(path) else path
+    return json_dumps_utf8(path, ensure_ascii=False) if path.startswith('"') or _re.search(r"[\x00-\x1f\udc80-\udcff]", path) else path
 
 
 def machine_json(payload: Any) -> str:
@@ -635,40 +633,55 @@ def assert_test_data_path(path: pathlib.Path) -> None:
         raise RuntimeError(f"PYTEST_LIVE_DATA_WRITE_BLOCKED: {target}")
 
 
+def _open_jsonl_append(path: pathlib.Path) -> int | io.FileIO:
+    """Retry only acquisition of a byte-exact append handle."""
+    attempts_per_path = 3
+    for attempt in range(2 * attempts_per_path):
+        try:
+            if attempt < attempts_per_path:
+                return os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
+            return path.open("ab", buffering=0)
+        except OSError:
+            if attempt == 2 * attempts_per_path - 1:
+                raise
+            retry = attempt % attempts_per_path
+            if retry < attempts_per_path - 1:
+                time.sleep(0.01 * (2 ** retry))
+
+
 def append_jsonl(
     path: pathlib.Path, obj: Dict[str, Any], *, ensure_record_boundary: bool = False,
     require_lock: bool = False, lock_timeout_sec: float = 2.0, live: bool = True, lock_held: bool = False,
+    outcome: Optional[Dict[str, Any]] = None, record_integrity: bool = False,
 ) -> bool:
     """Append a JSON object as a line to a JSONL file (concurrent-safe).
 
-    ``ensure_record_boundary`` repairs a missing final newline before this
-    append; it is opt-in so high-volume event logs keep their established path.
-    ``require_lock`` is reserved for authority streams that also have atomic
-    whole-file reconciliation: unlike high-volume observational logs, they may
-    not fall back to an unlocked append after lock timeout. Both lanes take the
-    shared owner-aware lock primitive, so a live holder is never displaced.
-    ``lock_timeout_sec=0`` takes one attempt without a contention wait, for
-    shutdown callers whose grace has expired; unlocked fallback is unchanged.
-    ``lock_held``: the caller already holds this file's append lock (a read of
-    the stream and this append under one hold), so none is taken again.
-    Runtime ``logs/*.jsonl`` rows are streamed to the ``set_log_sink`` sink, minus
-    types with a dedicated live owner (``WORKER_LOG_SINK_SUPPRESSED_TYPES``, server
-    superset ``SERVER_LOG_SINK_SUPPRESSED_TYPES``): one event, one live frame, so a
-    durable replica of a row its writer already streamed passes ``live=False``.
-    Returns ``True`` on successful write, ``False`` when all retries
-    failed (which is also logged at WARNING). Important events
-    (``task_done``, ``llm_round``, escalation messages) need that signal
-    so the caller can fall back to an in-memory queue or stderr instead
-    of pretending the write succeeded.
+    ``ensure_record_boundary`` separates an unfinished line without changing its bytes.
+    Authority streams use ``require_lock`` rather than appending unlocked on contention;
+    ``lock_timeout_sec=0`` gives shutdown callers one attempt without a wait, and
+    ``lock_held`` borrows the caller's hold for a read-and-append transaction.
+    Runtime logs stream to the sink after confirmation; their dedicated live owners
+    suppress duplicates and durable replicas pass ``live=False``.
+
+    ``True`` confirms the full write, handle close and return from releasing any owned
+    lock. ``False`` is unconfirmed and logged; some or all bytes may be present.
+    Only opens are retried. If supplied, ``outcome['write_attempted']`` starts false
+    and flips immediately before the write, so a caller can distinguish a refusal
+    before writing from a call it must not blindly replay.
+
+    ``record_integrity`` is for a receipt that gates deleting a unique file: an unlocked
+    writer can still append while we hold the sidecar lock, so on either lane the row is
+    confirmed only when the journal end on the ACTUAL append descriptor matches the size
+    the boundary read saw before the write and grew by exactly this row's bytes after it
+    (including a prepended boundary newline). Anything else is unconfirmed, never retried.
     """
+    if outcome is not None:
+        outcome["write_attempted"] = False
     if not isinstance(path, pathlib.Path):
         raise TypeError(f"append_jsonl: path must be pathlib.Path, got {type(path).__name__}")
     assert_test_data_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (machine_json(obj) + "\n").encode("utf-8")
-
-    write_retries = 3
-    retry_sleep_base_sec = 0.01
 
     from ouroboros.platform_layer import (
         acquire_exclusive_file_lock,
@@ -676,9 +689,6 @@ def append_jsonl(
     )
 
     lock_path = jsonl_append_lock_path(path)
-    lock_fd = None
-    _written = False
-
     try:
         # Both lanes wait out a live lock holder, never displacing it;
         # the non-required lane then appends unlocked.
@@ -689,93 +699,59 @@ def append_jsonl(
             poll_sec=0.01,
             owner_aware_stale=True,
         )
-
         if require_lock and lock_fd is None and not lock_held:
             log.warning("append_jsonl: required lock unavailable for %s", path)
             return False
-
-        append_data = data
-        if ensure_record_boundary:
-            # A crashed receipt writer may leave its final object without a
-            # separator. Preserve those bytes while keeping this append a new
-            # record. Ordinary high-volume logs retain their existing fast path.
-            try:
-                size = path.stat().st_size
-            except FileNotFoundError:
-                size = 0  # First append; there is no previous record to separate.
-            except OSError:
-                log.warning("append_jsonl: record boundary unavailable for %s", path, exc_info=True)
-                return False
-            if size:
+        try:
+            seen_size = 0
+            if ensure_record_boundary or record_integrity:
                 try:
-                    with path.open("rb") as existing:
-                        existing.seek(-1, os.SEEK_END)
-                        last_byte = existing.read(1)
-                except OSError:
-                    log.warning("append_jsonl: record boundary unreadable for %s", path, exc_info=True)
-                    return False
+                    seen_size = path.stat().st_size
+                except FileNotFoundError:
+                    seen_size = 0
+            if ensure_record_boundary and seen_size:
+                with path.open("rb") as existing:
+                    existing.seek(-1, os.SEEK_END)
+                    last_byte = existing.read(1)
                 if len(last_byte) != 1:
-                    log.warning("append_jsonl: record boundary changed while reading %s", path)
-                    return False
+                    raise OSError("record boundary changed while reading")
                 if last_byte != b"\n":
-                    append_data = b"\n" + data
-
-        for attempt in range(write_retries):
+                    data = b"\n" + data
+            handle = _open_jsonl_append(path)
             try:
-                # Byte-exact: a Windows descriptor is text mode without O_BINARY and would write CRLF.
-                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
-            except Exception:
-                if attempt < write_retries - 1:
-                    time.sleep(retry_sleep_base_sec * (2 ** attempt))
-                continue
-            try:
-                # One bare ``os.write`` may land SHORT: trusting its return
-                # published a TORN line as a successful append (the class the
-                # atomic writers already fixed). Share their full-write loop.
-                _write_fd_fully(fd, append_data, path)
-                _written = True
-                return True
-            except Exception:
-                # Bytes of this record may already be in the file; re-appending
-                # the whole line would duplicate that prefix. Report the failure
-                # (the caller owns the fallback) and let the next append's
-                # ``ensure_record_boundary`` start a clean record — a partially
-                # landed record is never retried whole.
-                log.warning("append_jsonl: torn write to %s", path, exc_info=True)
-                return False
+                if record_integrity:
+                    fd = handle if isinstance(handle, int) else handle.fileno()
+                    start = os.fstat(fd).st_size
+                    if start != seen_size:
+                        raise OSError("record integrity: another writer appended before this row")
+                if outcome is not None:
+                    outcome["write_attempted"] = True
+                if isinstance(handle, int):
+                    _write_fd_fully(handle, data, path)
+                else:
+                    _write_fully(handle.write, data, path)
+                if record_integrity and os.fstat(fd).st_size != start + len(data):
+                    raise OSError("record integrity: this row is not contiguous at the journal end")
             finally:
-                os.close(fd)
-
-        for attempt in range(write_retries):
-            try:
-                with path.open("ab") as f:
-                    f.write(append_data)
-                _written = True
-                return True
-            except Exception:
-                if attempt < write_retries - 1:
-                    time.sleep(retry_sleep_base_sec * (2 ** attempt))
+                if isinstance(handle, int):
+                    os.close(handle)
+                else:
+                    handle.close()
+        finally:
+            if lock_fd is not None:
+                release_exclusive_file_lock(lock_path, lock_fd)
     except Exception:
-        log.warning("append_jsonl: all write attempts failed for %s", path, exc_info=True)
-    finally:
-        release_exclusive_file_lock(lock_path, lock_fd)
-        # Live-stream only runtime LOG files: chat.jsonl has its own live channel,
-        # and state/memory/receipt stores are durable data, not a log feed.
-        if (
-            _written
-            and live
-            and _log_sink is not None
-            and path.parent.name == "logs"
-            and path.suffix == ".jsonl"
-            and path.name != "chat.jsonl"
-        ):
-            try:
-                _log_sink(obj)
-            except Exception:
-                pass
-    if not _written:
-        log.warning("append_jsonl: all write attempts failed for %s", path)
-    return _written
+        log.warning("append_jsonl: write not confirmed for %s", path, exc_info=True)
+        return False
+
+    # Chat has its own channel; state/memory/receipt streams have no live log feed.
+    if (live and _log_sink is not None and path.parent.name == "logs"
+            and path.suffix == ".jsonl" and path.name != "chat.jsonl"):
+        try:
+            _log_sink(obj)
+        except Exception:
+            pass
+    return True
 
 
 def jsonl_window(handle: Any, size: int, tail_bytes: Optional[int] = None) -> bytes:
@@ -839,7 +815,6 @@ def iter_jsonl_objects(
     except FileNotFoundError:
         if _handle is not None:
             raise
-        return
 
 
 class JsonlChainUnreadable(OSError):
@@ -873,11 +848,9 @@ def jsonl_archive_segments(
     an absent one is still positively empty on both paths.
     """
     path = pathlib.Path(path)
-    archive_dir = path.parent.parent / "archive"
-    stem = path.name[:-len(".jsonl")] if path.name.endswith(".jsonl") else path.stem
-    prefix = f"{stem}_"
+    prefix = f"{path.stem}_"
     try:
-        with os.scandir(archive_dir) as entries:
+        with os.scandir(path.parent.parent / "archive") as entries:
             found = [
                 pathlib.Path(entry.path)
                 for entry in entries
@@ -903,30 +876,36 @@ def _closed_segments(path: pathlib.Path, live_stat: Any, *, strict: bool,
                      listing: Optional[Callable] = None, stat: Optional[Callable] = None,
                      directory_revision: Optional[tuple] = None) -> List[Tuple[pathlib.Path, Any]]:
     """A chain's rotated segments with their stats, oldest first, without the live file's alias; a complete
-    listing is reused while the live inode and ``archive/``'s mtime hold, the newest archive re-stat'ed.
-    Confined readers supply the held directory's revision and IO seams; their cache key cannot reuse
-    an ordinary path-based capture. Both use this existing per-chain metadata cache, never a body cache."""
+    listing is reused while the live inode and ``archive/``'s mtime hold, the newest archive re-stat'ed; once either
+    moves, names are listed again and only that newest, the names not captured before and a kept stat naming the live
+    inode are stat'ed. A reused stat is the one taken when its name was first listed: its size is exact (a closed
+    segment's bytes never change; compression keeps them), its identity may predate a re-identification in place (macOS
+    compression: ``ditto`` + ``os.replace``), so a consumer that compares physical identity verifies with ``fstat``.
+    Confined readers supply the held directory's revision and IO seams; their cache key cannot reuse an ordinary
+    path-based capture. Both use this existing per-chain metadata cache, never a body cache."""
     inspect = stat or pathlib.Path.stat
     cache_name = str(path) if directory_revision is None else (str(path), "confined")
     try:  # the live identity first: without a live file the archive is not stat'ed (the boot's cost contract)
         live = (live_stat.st_dev, live_stat.st_ino)
-        revision = (os.stat(path.parent.parent / "archive").st_mtime_ns if directory_revision is None
-                    else ("confined", *directory_revision))
-        key = (*live, revision)
+        key = (*live, os.stat(path.parent.parent / "archive").st_mtime_ns if directory_revision is None
+               else ("confined", *directory_revision))
     except (AttributeError, OSError):
         key = None
-    if key is not None and (cached := _CLOSED_SEGMENTS.get(cache_name)) is not None and cached[0] == key:
+    if (cached := key and _CLOSED_SEGMENTS.get(cache_name)) and cached[0] == key:
         with contextlib.suppress(OSError):
             return [*cached[1][:-1], *((segment, inspect(segment)) for segment, _stat in cached[1][-1:])]
-    try:  # a listing that skipped anything is never reused
-        segments, complete, closed = (listing or jsonl_archive_segments)(path, strict=True), True, []
+    try:  # a listing that failed or skipped anything is never reused
+        segments = (listing or jsonl_archive_segments)(path, strict=True)
     except JsonlChainUnreadable:
         if strict:
             raise
-        segments, complete, closed = [], False, []
+        return []
+    # kept stats, never the last newest; one naming the live inode may be this reader's own renamed file: re-stat'ed
+    known = {name: seen for name, seen in cached[1][:-1] if (seen.st_dev, seen.st_ino) != key[:2]} if cached else {}
+    complete, closed = True, []
     for segment in segments:
         try:
-            observed = inspect(segment)
+            observed = known.get(segment) or inspect(segment)
         except OSError as exc:
             if strict and not isinstance(exc, FileNotFoundError):
                 raise JsonlChainUnreadable(f"cannot stat {segment}: {exc}") from exc
@@ -1011,9 +990,8 @@ def jsonl_chain_handles(
                     raise JsonlChainUnreadable(f"cannot open or stat {path}: {exc}") from exc
                 live_stat = None
             entries, ends, total = [], [], 0
-            for segment, stat in [*segments(path, live_stat, strict=strict), (path, live_stat)]:
-                if stat is None:
-                    continue
+            live_pair = [(path, live_stat)] if live_stat is not None else []  # no live file: the archives alone
+            for segment, stat in [*segments(path, live_stat, strict=strict), *live_pair]:
                 total += stat.st_size
                 entries.append([segment, stat, segment == path])
                 ends.append(total)
@@ -1065,8 +1043,7 @@ def jsonl_chain_handles(
         def one_at_a_time() -> Iterator[Tuple[pathlib.Path, Any]]:
             for index in range(first, stop):
                 with contextlib.ExitStack() as owner:
-                    pair = opened(index, owner)
-                    if pair:
+                    if pair := opened(index, owner):
                         yield pair
 
         if sequential:
@@ -1314,19 +1291,15 @@ def run_cmd(
 
 def get_git_info(repo_dir: pathlib.Path) -> tuple[str, str]:
     """Best-effort retrieval of (git_branch, git_sha)."""
-    branch = ""
-    sha = ""
-    try:
-        branch = run_cmd(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=repo_dir, timeout=2,
-        )
-    except Exception:
-        log.debug("Failed to get git branch", exc_info=True)
-    try:
-        sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, timeout=2)
-    except Exception:
-        log.debug("Failed to get git SHA", exc_info=True)
+    def read_head(args: List[str], label: str) -> str:
+        try:
+            return run_cmd(["git", "rev-parse", *args, "HEAD"], cwd=repo_dir, timeout=2)
+        except Exception:
+            log.debug("Failed to get git %s", label, exc_info=True)
+            return ""
+
+    branch = read_head(["--abbrev-ref"], "branch")
+    sha = read_head([], "SHA")
     return branch, sha
 
 def sanitize_task_for_event(
@@ -1392,7 +1365,6 @@ def sanitize_task_for_event(
                 sanitized["text_full_path"] = f"tasks/{filename}"
             except Exception:
                 log.debug("Failed to persist full task text to Drive during sanitization", exc_info=True)
-                pass
         else:
             sanitized["text_truncated"] = False
 
@@ -1433,7 +1405,7 @@ _SECRET_PATTERNS = _re.compile(
     r'|gsk_[A-Za-z0-9]{30,}'      # Groq API key
     r'|sk-[A-Za-z0-9]{40,}'       # OpenAI API key
     r'|(?:(?<=bot)|\b)[0-9]{8,}:[A-Za-z0-9_\-]{20,}\b'  # Telegram bot token (digits:secret; matches the /bot<id>:<secret>/ URL form — no \b exists between 'bot' and a digit)
-    r'|' + (OUROBOROS_INVITE_PATTERN := r'\bouroboros-invite:[12]:[A-Za-z0-9_\-]{16,}')  # shared with secret_masking
+    r'|' + (OUROBOROS_INVITE_PATTERN := r'\bouroboros-invite:[123]:[A-Za-z0-9_\-]{16,}')  # shared with secret_masking
 )
 _SECRET_URL_CREDENTIAL_RE = _re.compile(
     r'(?i)\b(?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis)://[^/\s:@]+:[^/\s@]+@'
@@ -1497,10 +1469,10 @@ def sanitize_tool_result_for_log(result: str, *, walk=None, strict: bool = False
         return result
     if not strict and len(result) < 20:
         return result
-    from ouroboros.secret_masking import MaskingFailed
+    from ouroboros.secret_masking import MaskingFailed, redact_pem_private_keys
 
     replace = walk.substitute if walk is not None else (lambda pattern, repl, text: pattern.sub(repl, text))
-    redacted = replace(_SECRET_PATTERNS, "***REDACTED***", result)
+    redacted = replace(_SECRET_PATTERNS, "***REDACTED***", redact_pem_private_keys(result, walk=walk))
     redacted = replace(_SECRET_URL_CREDENTIAL_RE,
                        lambda match: match.group(0).split("://", 1)[0] + "://***REDACTED***@", redacted)
     try:
@@ -1550,11 +1522,11 @@ def sanitize_tool_args_for_log(
             return {"_repr": sanitize_tool_result_for_log(repr(value))}
 
     try:
-        from ouroboros.observability import redact_projection
+        from ouroboros.redaction import redact_call_projection
 
-        # Redact with the complete nested key context before limiting depth,
-        # list length or field size; a value alone loses DB_PASSWORD's meaning.
-        projected = redact_projection(args).value
+        # Redact with the complete nested key context and the tool's own field rules before limiting
+        # depth, list length or field size; a value alone loses DB_PASSWORD's (or a form fill's) meaning.
+        projected = redact_call_projection(args, tool=fn_name).value
         return {k: _sanitize_value(k, v, 0) for k, v in projected.items()}
     except Exception:
         log.debug("Failed to sanitize tool arguments for logging", exc_info=True)

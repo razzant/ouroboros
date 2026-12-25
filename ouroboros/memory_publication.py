@@ -63,8 +63,8 @@ def publish_memory_file(path: Path, expected_revision: str | None, render: Calla
 
     A read error is never treated as an empty source. Conflicts publish neither
     source nor journal. Successful history retains both versions and origin; the
-    row precedes the replacement and its append is checked (``history_unavailable``
-    publishes nothing). A row whose replacement then fails names a version that
+    row precedes the replacement (``history_unavailable`` leaves the file untouched
+    even if the append landed). A row whose replacement then fails names a version that
     never landed, as a knowledge capture does.
     """
     with _publication_lock(path):
@@ -94,8 +94,8 @@ def publish_memory_file(path: Path, expected_revision: str | None, render: Calla
 def publication_refusal(result: Publication, path: str) -> str:
     if result.reason == "history_unavailable":
         return (f"⚠️ RESOURCE_CONSTRAINT_BLOCKED: history_unavailable; current_revision={result.revision!r}. "
-                f"Its history journal could not record this version, so {path} was not changed; "
-                "the same call can be retried.")
+                f"The history journal write was not confirmed, so {path} was not changed. "
+                "Check the history before retrying; repeating the call may add a duplicate entry.")
     return (f"⚠️ RESOURCE_CONSTRAINT_BLOCKED: {result.reason}; current_revision={result.revision!r}. "
             f"Read {path}, reconcile your change, then retry with expected_revision from that read.")
 
@@ -150,7 +150,7 @@ def publish_text(source: Any, expected_revision: str | None, prepare: Callable[[
     journal's tail that published it) and, for a source that stores changes, its verified base
     (``knowledge_rows``); append the row (checked, locked, record boundary) and only then replace the file
     atomically. A row whose replacement fails names a version that never landed, as a knowledge capture
-    does; the file keeps its previous bytes and the same call can be retried. No new durability:
+    does; the file keeps its previous bytes. Check history before retrying either failure. No new durability:
     ``append_jsonl`` does not fsync and the atomic replacement's fsync is not asked for.
 
     Current bytes that are not UTF-8 text (only an outside write leaves them) are no text to edit, revert over

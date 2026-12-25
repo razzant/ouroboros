@@ -6,6 +6,7 @@ without creating a test-to-test import dependency.
 
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 import pathlib
 import subprocess
@@ -87,7 +88,7 @@ def booked(core, root: pathlib.Path, *, headings: int = 150, body: str = "", dev
 
 def map_saving(core) -> int:
     """What the Body Map of ``core`` saves at its parts and addresses beside a retained reader's receipt
-    (``relocated_text``): the lawful step of a lowered frame (``memory_floor.lowered_maps``)."""
+    (``relocated_text``): the lawful step of a lowered frame (``section_floor.lowered_maps``)."""
     from ouroboros import context_layout, memory_floor
     from ouroboros.section_floor import relocated_text
 
@@ -110,8 +111,8 @@ def _core(root, *, required=False, book_tokens=40_000, assignment="Do the work."
           arch_words=4_000, page_chars=16_000):
     """A real capture shape over synthetic memory: pages, rows and task lines the floor can walk. ``arch_words`` sizes
     the resident Body Map; its parts and addresses are short, and the capture keeps a reader for its full text
-    (``section_root``), so a frame the window lowered from Max may stand it at its parts (``memory_floor.lowered_maps``)."""
-    from ouroboros import context_fit as fit, memory_view
+    (``section_root``), so a frame the window lowered from Max may stand it at its parts (``section_floor.lowered_maps``)."""
+    from ouroboros import context_fit as fit
     from tests import _memory_view_synthetic as syn
 
     lane = [*(syn.spoken(i, "ouroboros", 8_000) for i in range(2, 8)),
@@ -124,4 +125,4 @@ def _core(root, *, required=False, book_tokens=40_000, assignment="Do the work."
         development_md="# Development\n\n## Review\n\n" + "handbook " * (book_tokens * 4 // 9),
         semi_stable_text="IDENTITY", dynamic_text="", user_content_json=json.dumps(assignment),
         development_required=required, section_root=str(root), section_task_id="t",
-        memory_view_json=memory_view.snapshot_json(snapshot) if memory else "")
+        memory_view=canonical_view(snapshot) if memory else None)

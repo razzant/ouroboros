@@ -244,16 +244,20 @@ def deep_review_unavailable_text(reason: str) -> str:
 
 def deep_review_unavailable(reason: str) -> Tuple[str, Dict[str, Any]]:
     """A review that cannot run on the named row: its record and the notice its row says (``_failed``)."""
+    from ouroboros.host_notice import fixed_source
+
     return _failed(deep_review_unavailable_text(reason), reason_code="deep_self_review_unavailable",
-                   phrase="Deep self-review cannot run on this reviewer row.", step="choose_reviewer", details=reason)
+                   phrase=fixed_source("deep_self_review_unavailable"), step="choose_reviewer", details=reason)
 
 
 def deep_review_error(exc: BaseException, usage: Optional[Dict[str, Any]] = None) -> Tuple[str, Dict[str, Any]]:
     """A review an unexpected exception ended: its record keeps the error; its row says the phrase with it behind
     Details (``_failed``)."""
+    from ouroboros.host_notice import fixed_source
+
     raw = f"{type(exc).__name__}: {exc}"
     return _failed(f"Deep self-review failed: {raw}", reason_code="deep_self_review_error", usage=usage,
-                   phrase="Deep self-review stopped on an unexpected error.", details=raw)
+                   phrase=fixed_source("deep_self_review_error"), details=raw)
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +491,15 @@ def _provenance_header(delivery: str, model: str, usage: Dict[str, Any], memory:
     )
 
 
+def _start_gap(usage: Dict[str, Any]) -> Tuple[Dict[str, str], str]:
+    """A session start's failed host preparation (DELEGATED_ADMISSION §2) as its receipts say it, for this report and
+    its system row: the bare ``service_gap`` fact and its sentence; ``({}, "")`` where none was recorded (API episodes)."""
+    from ouroboros.helper_receipt import service_gap_fact, service_gaps
+
+    gap = service_gap_fact(usage.get("review_source_delivery"))
+    return gap, "".join(service_gaps(gap.get("service_gap")))
+
+
 def _memory_line(memory: Dict[str, Any]) -> str:
     """The human half of the memory fact: `memory 3/7 inlined (omitted: …)`."""
     omitted = [f"{rel.rsplit('/', 1)[-1]} {d}" for rel, d in memory["dispositions"].items() if d != "inlined"]
@@ -507,6 +520,8 @@ def _failed(text: str, *, reason_code: str, usage: Optional[Dict[str, Any]] = No
 
     out = dict(usage or {})
     out.update({"execution_status": "infra_failed", "reason_code": reason_code})
+    if said := _start_gap(out)[1]:  # the start's failed preparation: in the record and behind Details, never the phrase
+        text, details = f"{text}\n{said}", "; ".join(part for part in (details, said) if part)
     if phrase:
         out.update(terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE,
                    host_notice_row={"text": phrase, "record": text, **fields(reason_code, step=step, details=details)})
@@ -670,6 +685,7 @@ def _run_retrieving_review(
     from ouroboros.review_native_episode import review_native_transcript_bound
     from ouroboros.review_session_preparation import review_first_start_window
     from ouroboros.review_substrate import ReviewRequest
+    from ouroboros.reviewer_window import reviewer_window_binding
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
     sendable = str(model or row.target_id)
@@ -681,9 +697,7 @@ def _run_retrieving_review(
     task_text, task_facts = _retrieving_task(
         repo_dir, drive_root, required_sources=required_sources, required_sources_ref=required_sources_ref,
         usable_window_tokens=review_native_transcript_bound(
-            sendable, output_reserve=_DEEP_MAX_OUTPUT_TOKENS, use_local=row.use_local,
-            model_role=f"reviewer:{row.slot_id}",
-            credential_profile_id=row.profile_id or None) // 4,
+            sendable, output_reserve=_DEEP_MAX_OUTPUT_TOKENS, **reviewer_window_binding(row)) // 4,
         ask=ask)
     policy = {"output_contract": _REPORT_CONTRACT, "native_data_root": str(drive_root)}
     policy.update(native_required_sources=task_facts["required_sources"],
@@ -715,7 +729,7 @@ def _run_retrieving_review(
         slot_id=row.slot_id, model=sendable, effort=row_effort(row),
         timeout_sec=window, max_tokens=_DEEP_MAX_OUTPUT_TOKENS,
         role_hint="deep self-reviewer",
-        use_local=row.use_local if row.use_local is not None else review_model_uses_local(sendable),
+        use_local=not row.is_session and (row.use_local if row.use_local is not None else review_model_uses_local(sendable)),
         route=ReviewRouteKind.AGENT_SESSION if row.is_session else ReviewRouteKind.API_CHAT,
         session_target=row.session_target, session_profile=row.profile_id,
         session_access=row.access if row.is_session else "", engine=row.engine if row.is_session else "",
@@ -723,11 +737,14 @@ def _run_retrieving_review(
     )
     from ouroboros.review_checking import wave_checking_source
     from ouroboros.observability import new_call_id
+    from ouroboros.delegate_custody import custody_root
 
-    request.checking_source = wave_checking_source(repo_dir, [slot], data_root=drive_root)
+    # The payer keeps the run and bill; only the task's own drive supplies its memory.
+    session_root = custody_root(usage_ctx) if getattr(usage_ctx, "drive_root", None) else pathlib.Path(drive_root)
+    request.checking_source = wave_checking_source(repo_dir, [slot], data_root=session_root)
     assignment = ReviewAssignment(
         request=request, slot=slot, call_id=new_call_id("deep_self_review"),
-        call_type="deep_self_review", custody_root=pathlib.Path(drive_root),
+        call_type="deep_self_review", custody_root=session_root,
     )
     if row.is_session:
         executor = _review_route_executor(assignment, llm=llm)
@@ -825,6 +842,7 @@ def _run_retrieving_review(
         gap = str(earlier.get("official_final_unavailable") or "")
         error = f"the report could not be read whole ({gap})" if gap else "empty response"
         _record_execution(slot, usage, status="error", error=error, keep_on=usage_ctx)
+        from ouroboros.host_notice import fixed_source
         from ouroboros.triad_review import emit_review_execution_error
 
         emit_review_execution_error(usage_ctx, assignment, error, usage=usage, prompt_ref=prompt_ref)
@@ -834,9 +852,9 @@ def _run_retrieving_review(
             hint = earlier_session_report_hint(keep_response() if earlier.get("text") else None,
                                                gap=str(earlier.get("unavailable") or earlier.get("unknown") or ""))
             return _failed(f"⚠️ Deep self-review: {error}.{hint}", reason_code="deep_self_review_error", usage=usage,
-                           phrase="The deep self-review ended without a readable report.", details=error)
+                           phrase=fixed_source("deep_self_review_error", 1), details=error)
         return _failed("⚠️ Model returned an empty response for the deep self-review.", reason_code="deep_self_review_error",
-                       usage=usage, phrase="The deep self-review ended without a report: its model answered with nothing.",
+                       usage=usage, phrase=fixed_source("deep_self_review_error", 2),
                        details="empty response")
     if delivery == "native_tool_rounds":
         detail = _native_read_coverage(usage, repo_dir)
@@ -864,15 +882,24 @@ def _run_retrieving_review(
     response_ref = keep_response()
     if not usage.get("capability_delta"):
         usage.pop("capability_delta", None)  # an empty list is not a disclosure
-    if not usage.get("resolved_model"):
+    # A family or context request names no model that ran: what ran stays unreported until the engine observes it.
+    from ouroboros.route_spec import is_engine_model_selector
+    from ouroboros.subagents import parse_subagent_harness
+
+    target = parse_subagent_harness(row.session_target) if row.session_target else None  # its harness reads it
+    family = is_engine_model_selector("", sendable) or bool(target) and is_engine_model_selector(
+        target.route_id, str(target.model or ""))
+    if not usage.get("resolved_model") and not family:
         usage["resolved_model"] = sendable
     incomplete = _delivery_incomplete(delivery, usage)
-    model = str(usage.get("resolved_model") or sendable)
+    model = str(usage.get("resolved_model") or ("unreported" if family else sendable))
     # Every external value on the HUMAN line is bounded and sanitized too.
     shown_model, shown_reason = _header_value(model), _header_value(incomplete)
     shown_target = _header_value(row.session_target or row.target_id)
     completeness = "complete" if incomplete == "none" else (
         "completeness not host-observed" if incomplete == "unobserved" else f"INCOMPLETE ({shown_reason})")
+    start_gap, said = _start_gap(usage)  # the human line says it after completeness; the comment keeps its bare code
+    completeness += f"; {said}" if said else ""
     if delivery == "native_tool_rounds":
         reads = []
         for rel, c in detail.items():
@@ -899,7 +926,8 @@ def _run_retrieving_review(
                 response_ref if earlier.get("text") else None,
                 gap=str(earlier.get("unavailable") or earlier.get("unknown") or ""))
     emit_progress(f"Deep self-review complete ({len(text):,} chars; {delivery}, incomplete={incomplete}).")
-    return _provenance_header(delivery, model, usage, task_facts["memory"], coverage, human, incomplete=incomplete) + text, usage
+    return _provenance_header(delivery, model, usage, task_facts["memory"], coverage, human, incomplete=incomplete,
+                              extra=start_gap) + text, usage
 
 
 def run_deep_self_review(

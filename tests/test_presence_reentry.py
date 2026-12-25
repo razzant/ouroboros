@@ -129,11 +129,13 @@ def test_reentry_reader_preserves_task_scope_and_integrity(tmp_path):
         **arguments, "source_start_char": -1, "source_end_char": 20,
     }))["presence_reentry_source"]
     assert invalid["reason"] == "source_range_invalid" and "text" not in invalid
-    from ouroboros.artifacts import task_artifact_dir_path
+    from tests._source_store_helpers import corrupt_retained_source
 
-    path = task_artifact_dir_path(tmp_path, ctx.task_id, create=False) / (
-        f"source_handles/context_checkpoints/presence-reentry-{arguments['presence_reentry_sha256']}.json")
-    path.write_text("tampered", encoding="utf-8")
+    corrupt_retained_source(
+        tmp_path, ctx.task_id,
+        f"source_handles/context_checkpoints/presence-reentry-{arguments['presence_reentry_sha256']}.json",
+        b"tampered",
+    )
     bad = json.loads(registry.execute("get_task_result", arguments))["presence_reentry_source"]
     assert bad["reason"] == "source_identity_mismatch" and "text" not in bad
 

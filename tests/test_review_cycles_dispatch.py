@@ -236,10 +236,8 @@ def test_history_compaction_never_strips_active_roster_or_invocation_tokens(tmp_
 # F2 / P3-3 — the write-ahead paid stamp on the real stage cycle
 
 
-def _stage_cycle_harness(tmp_path, monkeypatch, *, fingerprint):
-    """A REAL git repo with a stageable change plus the heavy collaborators
-    (advisory gate, binding, fingerprint) pinned, so _run_reviewed_stage_cycle
-    runs its true order: free gate -> advisory gate -> dispatch."""
+def _stage_cycle_harness(tmp_path, monkeypatch):
+    """Stage a real change and bind its parent, tree and patch before the simulated dispatch."""
     import ouroboros.tools.git as git_mod
 
     repo = pathlib.Path(tmp_path) / "repo"
@@ -270,12 +268,7 @@ def _stage_cycle_harness(tmp_path, monkeypatch, *, fingerprint):
         _review_degraded_reasons=[],
     )
     monkeypatch.setattr(git_mod, "commit_review_contract_fingerprint", lambda: "cf-1")
-    monkeypatch.setattr(
-        git_mod, "_fingerprint_staged_diff",
-        lambda repo_dir: {"ok": True, "fingerprint": fingerprint},
-    )
     monkeypatch.setattr(git_mod, "_preflight_and_tests_gate", lambda *a, **k: None)
-    monkeypatch.setattr(git_mod, "_review_binding_precondition_error", lambda *a, **k: "")
     return git_mod, ctx, progress
 
 
@@ -302,7 +295,7 @@ def test_all_assembly_refused_attempt_stays_unpaid(tmp_path, monkeypatch):
     ceiling cycle — with the default cap this used to exhaust a root for free."""
     from ouroboros.tools.commit_gate import count_paid_review_cycles
 
-    git_mod, ctx, _progress = _stage_cycle_harness(tmp_path, monkeypatch, fingerprint="fp-a")
+    git_mod, ctx, _progress = _stage_cycle_harness(tmp_path, monkeypatch)
     monkeypatch.setattr(git_mod, "_run_parallel_review", _overflow_wave(dispatch=False))
     outcome = git_mod._run_reviewed_stage_cycle(ctx, "msg", 0.0)
     assert outcome["status"] == "reviewed"  # the failed review returns to the author, unpaid
@@ -319,7 +312,7 @@ def test_one_side_dispatched_attempt_counts_as_paid(tmp_path, monkeypatch):
     overflows at assembly — any side dispatching makes the cycle paid."""
     from ouroboros.tools.commit_gate import count_paid_review_cycles
 
-    git_mod, ctx, _progress = _stage_cycle_harness(tmp_path, monkeypatch, fingerprint="fp-b")
+    git_mod, ctx, _progress = _stage_cycle_harness(tmp_path, monkeypatch)
     monkeypatch.setattr(git_mod, "_run_parallel_review", _overflow_wave(dispatch=True))
     monkeypatch.setenv(KEY, "2")
     outcome = git_mod._run_reviewed_stage_cycle(ctx, "msg", 0.0)
@@ -343,9 +336,10 @@ def test_the_ceiling_replay_drives_the_stage_cycle_to_a_disclosed_outcome(tmp_pa
     """The spent allowance's free replay returns the outcome before an author choice;
     its precise reason and no-new-dispatch disclosure remain durable."""
     from ouroboros.review_state import CommitAttemptRecord, make_repo_key, update_state, _utc_now
+    from ouroboros.tools.git_review_cycle import commit_binding_digest
 
     expected_reason, expected_note_part = "review_cycles_exhausted", "no review outcome"
-    git_mod, ctx, progress = _stage_cycle_harness(tmp_path, monkeypatch, fingerprint="fp-r")
+    git_mod, ctx, progress = _stage_cycle_harness(tmp_path, monkeypatch)
     monkeypatch.setattr(
         git_mod, "_run_parallel_review",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("free replay must not dispatch")),
@@ -360,7 +354,7 @@ def test_the_ceiling_replay_drives_the_stage_cycle_to_a_disclosed_outcome(tmp_pa
 
     outcome = git_mod._run_reviewed_stage_cycle(ctx, "msg", 0.0)
     assert outcome["status"] == "reviewed"
-    assert outcome["review_reference"]["pre_review_fingerprint"] in {"fp-r", "fp-m"}
+    assert outcome["review_reference"]["pre_review_fingerprint"] == commit_binding_digest(outcome["pre_fingerprint"]["binding"])
     allowance = json.loads(outcome["message"].rsplit("\n", 1)[1])["code_review_allowance"]
     assert (allowance["paid"], allowance["cap"], allowance["remaining"]) == (1, 1, 0), allowance
     notes = [n for n in progress if "Max Review Cycles" in n]
@@ -387,16 +381,10 @@ def test_managed_advisory_ceiling_replay_survives_stale_subject_trees(
     still exhausted -> replay again -> same stale set: the managed update
     dead-ended). The stage cycle now resets the set at every attempt start."""
     from ouroboros.review_state import CommitAttemptRecord, make_repo_key, update_state, _utc_now
+    from ouroboros.tools.git_review_cycle import commit_binding_digest
 
     monkeypatch.setenv(KEY, "1")
-    git_mod, ctx, progress = _stage_cycle_harness(tmp_path, monkeypatch, fingerprint="fp-m")
-    monkeypatch.setattr(
-        git_mod, "_fingerprint_staged_diff",
-        lambda repo_dir: {
-            "ok": True, "fingerprint": "fp-m",
-            "binding": {"tree_sha": "tree-NEW"},
-        },
-    )
+    git_mod, ctx, progress = _stage_cycle_harness(tmp_path, monkeypatch)
     monkeypatch.setattr(git_mod, "_authorized_managed_update_resolver", lambda c: True)
     monkeypatch.setattr(
         git_mod, "_run_parallel_review",
@@ -415,7 +403,7 @@ def test_managed_advisory_ceiling_replay_survives_stale_subject_trees(
     outcome = git_mod._run_reviewed_stage_cycle(ctx, "resolve", 0.0)
 
     assert outcome["status"] == "reviewed"
-    assert outcome["review_reference"]["pre_review_fingerprint"] in {"fp-r", "fp-m"}, outcome
+    assert outcome["review_reference"]["pre_review_fingerprint"] == commit_binding_digest(outcome["pre_fingerprint"]["binding"])
     assert any("paid-cycle ceiling exhausted" in n for n in progress)
 
 
@@ -424,14 +412,7 @@ def test_managed_in_attempt_subject_mismatch_still_blocks(tmp_path, monkeypatch)
     subject tree recorded DURING the attempt that diverges from the binding
     tree still blocks with the typed mismatch (and only in-attempt trees are
     asserted: pre-attempt residue never reaches the message)."""
-    git_mod, ctx, _progress = _stage_cycle_harness(tmp_path, monkeypatch, fingerprint="fp-c")
-    monkeypatch.setattr(
-        git_mod, "_fingerprint_staged_diff",
-        lambda repo_dir: {
-            "ok": True, "fingerprint": "fp-c",
-            "binding": {"tree_sha": "tree-REAL"},
-        },
-    )
+    git_mod, ctx, _progress = _stage_cycle_harness(tmp_path, monkeypatch)
     monkeypatch.setattr(git_mod, "_authorized_managed_update_resolver", lambda c: True)
     ctx._last_review_subject_trees = {"tree-STALE-RESIDUE"}  # must be irrelevant
 
@@ -449,6 +430,7 @@ def test_managed_in_attempt_subject_mismatch_still_blocks(tmp_path, monkeypatch)
     assert outcome["status"] == "blocked"
     assert outcome["block_reason"] == "review_subject_binding_mismatch"
     assert "tree-WRONG" in outcome["message"]
+    assert outcome["pre_fingerprint"]["binding"]["tree_sha"] in outcome["message"]
     assert "tree-STALE-RESIDUE" not in outcome["message"]
 
 

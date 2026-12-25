@@ -1,5 +1,6 @@
 import { backrefs } from './dom_backrefs.js';
 import { ResizeObserverStub } from './helpers/resize_observer.js';
+import { domDouble } from './dom_double.js';
 
 // The proven data profile a core-served document names before the chat mounts (server_web.chat_preview_scope):
 // the saved preview keys its rooms by this fact, so a test document that never says it opens cold.
@@ -100,9 +101,9 @@ export class ElementStub {
             }
             stack.at(-1).appendChild(node);
             if (node.id) this.ownerDocument.byId.set(node.id, node);
-            // Card templates stay flat in this stub. A media figure needs its
-            // real descendants: its actions are bound to that item, not the bubble.
-            if ((stack.length > 1 || node.tagName === 'FIGURE') && !/\/\s*$/.test(attrs)
+            // Preserve the subtrees the client queries: media actions, checkbox labels and the latest button's dot.
+            if ((stack.length > 1 || ['FIGURE', 'LABEL'].includes(node.tagName) || node.classList.contains('chat-scroll-bottom-btn'))
+                && !/\/\s*$/.test(attrs)
                 && !['AREA', 'BASE', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'LINK', 'META',
                     'PARAM', 'SOURCE', 'TRACK', 'WBR'].includes(node.tagName)) stack.push(node);
         }
@@ -117,6 +118,8 @@ export class ElementStub {
     getAttribute(name) { return this.attributes.get(name) || ''; }
     removeAttribute(name) { this.attributes.delete(name); }
     hasAttribute(name) { return this.attributes.has(name); }
+    toggleAttribute(name, force = !this.hasAttribute(name)) { if (force) this.setAttribute(name, ''); else this.removeAttribute(name); return Boolean(force); }
+    scrollBy(x, y) { this.scrollTop += (typeof x === 'object' ? x?.top : y) || 0; }
     appendChild(node) { return this.insertBefore(node, null); }
     // As in a browser, each string becomes one text node, mounted in the given order.
     append(...nodes) { nodes.forEach((node) => this.appendChild(typeof node === 'string' ? new TextStub(node) : node)); }
@@ -178,14 +181,16 @@ export class ElementStub {
         if (id) return descendants.filter((child) => child.id === id);
         const data = selector.match(/\[data-([a-z0-9-]+)(?:="([^"]*)")?\]/i);
         const classes = selector.startsWith('.') ? selector.slice(1).split(/[ :>\[]/)[0].split('.') : [];
-        const tag = /^[a-z][a-z0-9-]*$/i.test(selector) ? selector.toUpperCase() : '';
+        // Match simple tag lists (e.g. the waiting card's controls) in document order.
+        const tags = /^[a-z][a-z0-9-]*(?:,\s*[a-z][a-z0-9-]*)*$/i.test(selector)
+            ? selector.toUpperCase().split(/,\s*/) : [];
         return descendants.filter((child) => {
             if (classes.some((name) => !child.classList.contains(name))) return false;
             if (data) {
                 const key = data[1].replace(/-([a-z])/g, (_all, char) => char.toUpperCase());
                 if (!Object.hasOwn(child.dataset, key) || (data[2] !== undefined && child.dataset[key] !== data[2])) return false;
             }
-            return classes.length > 0 || Boolean(data) || (tag && child.tagName === tag);
+            return classes.length > 0 || Boolean(data) || tags.includes(child.tagName);
         });
     }
     matches(selector) { return selector.split(',').some((part) => part.trim().startsWith('.')
@@ -194,20 +199,146 @@ export class ElementStub {
         if (selector === '.page.active' && this.classList.contains('page') && this.classList.contains('active')) return this;
         return this.parentElement?.closest?.(selector) || null;
     }
-    getBoundingClientRect() { return { top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20 }; }
+    // Every box is drawn the same (20 px high, the feed's too, for its 400 px client height) at any scroll, but the rows of
+    // a feed laid out (layOut): a scroll since moves them by as much, in its drawn px.
+    getBoundingClientRect() {
+        const rect = { top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20 };
+        const laid = this.ownerDocument?.laidOut;
+        if (!laid || laid.feed === this || !laid.feed.contains(this)) return rect;
+        const shift = (laid.feed.scrollTop - laid.top) * rect.height / laid.feed.clientHeight;
+        return { ...rect, top: rect.top - shift, bottom: rect.bottom - shift };
+    }
     getClientRects() { return [this.getBoundingClientRect()]; }
     focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
     // Like a browser, a disabled button dispatches no click.
     click() { if (!this.disabled) for (const fn of this.listeners.get('click') || []) fn({ target: this }); }
 }
-export function installDom(fetchImpl = async () => ({ ok: true, json: async () => ({ active_direct_turns: [] }) })) {
+/** A browser's animation frames. A callback asked for runs after the code that asked has finished, so its handle (never
+ *  0, never reused) is kept by then; a handle given back cancels it; a callback asked for by a frame runs in the next.
+ *  Frames run by themselves once the asking code is done, or when a test runs the next one (`flush`). A page that asks a
+ *  frame from every frame fails loudly instead of holding the test's thread. The frames of a page taken down
+ *  (`restoreDom`) are dropped, as a browser drops an unloaded document's. A callback's error is reported once the
+ *  frame's other callbacks have run. */
+export function frameQueue(limit = 100) {
+    const waiting = new Map();
+    let last = 0, queued = false, chained = 0;
+    const flush = () => {
+        queued = false;
+        let failure = null;
+        for (const id of [...waiting.keys()]) {
+            const fn = waiting.get(id);
+            if (!fn) continue;  // cancelled by a callback before it in this frame
+            waiting.delete(id);
+            try { fn(performance.now()); } catch (error) { failure ??= error; }
+        }
+        if (failure) throw failure;
+    };
+    // Frames running by themselves run back to back until the test's thread is free again (a task later).
+    const due = () => {
+        if (!queued) return;
+        if (chained++ === 0) setImmediate(() => { chained = 0; });
+        if (chained > limit) {
+            waiting.clear(); queued = false;
+            throw new Error(`the page asked for a frame from each of ${limit} frames`);
+        }
+        flush();
+    };
+    return {
+        request(fn) {
+            waiting.set(++last, fn);
+            if (!queued) { queued = true; queueMicrotask(due); }
+            return last;
+        },
+        cancel(id) { waiting.delete(id); },
+        flush,
+        drop() { waiting.clear(); queued = false; },
+        get size() { return waiting.size; },
+    };
+}
+/** Lays the rows of `feed` out where they are drawn now: a scroll since moves them by as much, as a browser draws what it
+ *  scrolls. Without it a reader's scroll reads to the reading owner as the rows moving, taken back as any. */
+export function layOut(feed) { feed.ownerDocument.laidOut = { feed, top: feed.scrollTop }; }
+let installed = null;  // the frames of the page installDom stands up
+/** The standing page's next frame: what a test reads after it is what that frame painted. */
+export function nextFrame() { installed?.flush(); }
+
+// Give the chrome under test real text nodes and a reflected title; do not model the whole browser's mutation stream.
+export function modelChromeOverlay(doc, controls, textControls = []) {
+    const select = doc.body.querySelectorAll.bind(doc.body);
+    doc.body.querySelectorAll = selector => selector === '[placeholder],[title],[aria-label]'
+        ? controls.filter(el => ['placeholder', 'title', 'aria-label'].some(attr => el.hasAttribute(attr))) : select(selector);
+    for (const el of controls) {
+        el.nodeType = 1;
+        const hadTitle = el.title;
+        el.getAttribute = key => el.attributes.get(key) ?? null;
+        Object.defineProperty(el, 'title', { configurable: true,
+            get() { return this.getAttribute('title') ?? ''; }, set(value) { this.setAttribute('title', value); } });
+        if (hadTitle !== undefined) el.title = hadTitle;
+    }
+    for (const el of textControls) {
+        const first = el.textContent;
+        Object.defineProperty(el, 'textContent', { configurable: true,
+            get() { return this.firstChild?.nodeValue || ''; },
+            set(value) {
+                const node = doc.createTextNode(value);
+                Object.defineProperty(node, 'nodeValue', { get() { return this.data; }, set(text) { this.data = text; } });
+                this.replaceChildren(node);
+            } });
+        el.textContent = first;
+    }
+}
+
+// Only timeline rows need text nodes for the keyed patcher. Keep the flat fixture's other markup as before.
+function includeTimelineText(document) {
+    const { doc } = domDouble({ parseHtml: true });
+    const create = document.createElement;
+    const html = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'innerHTML');
+    function copy(source) {
+        const node = create(source.tagName);
+        node.className = source.className;
+        node.hidden = source.hidden;
+        Object.assign(node.dataset, source.dataset);
+        for (const [key, value] of source.attrs) node.setAttribute(key, value);
+        node.matches = selector => source.matches(selector);
+        node.closest = selector => node.matches(selector) ? node : node.parentNode?.closest?.(selector);
+        node.attributes[Symbol.iterator] = function* () { for (const [name, value] of this.entries()) yield { name, value }; };
+        Object.defineProperties(node, {
+            nodeType: { value: 1 },
+            nodeName: { value: node.tagName },
+            outerHTML: { get: () => JSON.stringify([node.tagName, node.className, node.dataset, [...node.attributes],
+                node.childNodes.map(child => child.outerHTML ?? child.nodeValue)]) },
+            textContent: { get: () => node.childNodes.map(child => child.textContent).join('') },
+        });
+        if (source._text) {
+            const text = document.createTextNode(source._text);
+            Object.defineProperty(text, 'nodeValue', { get: () => text.data, set: value => { text.data = value; } });
+            node.appendChild(text);
+        }
+        node.append(...source.children.map(copy));
+        return node;
+    }
+    document.createElement = tag => {
+        const el = create(tag);
+        Object.defineProperty(el, 'innerHTML', { ...html, set(source) {
+            if (!/^\s*<div\b[^>]*\bclass="chat-live-line(?:\s|")/.test(source)) return html.set.call(this, source);
+            const box = doc.createElement('div');
+            box.innerHTML = source;
+            this.replaceChildren(...box.children.map(copy));
+        } });
+        return el;
+    };
+}
+
+export function installDom(fetchImpl = async () => ({ ok: true, json: async () => ({ active_direct_turns: [] }) }), { windowEvents = false, timelineText = false } = {}) {
     const prior = {
         document: globalThis.document, window: globalThis.window,
         sessionStorage: globalThis.sessionStorage, localStorage: globalThis.localStorage, fetch: globalThis.fetch,
         ResizeObserver: globalThis.ResizeObserver,
-        requestAnimationFrame: globalThis.requestAnimationFrame,
+        requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
         getComputedStyle: globalThis.getComputedStyle,
     };
+    const frames = installed = frameQueue();
+    Object.defineProperty(prior, 'frames', { value: frames });  // not copied back by restoreDom: its frames are dropped
     const document = {
         byId: new Map(), hidden: false, activeElement: null,
         createElement(tag) { return new ElementStub(tag, document); },
@@ -246,6 +377,7 @@ export function installDom(fetchImpl = async () => ({ ok: true, json: async () =
     };
     // A mounted chat has a body (room visibility/toasts) and a document root
     // (language changes). The overlay walks text nodes, not the HTML strings.
+    if (timelineText) includeTimelineText(document);
     document.documentElement = new ElementStub('html', document);
     document.documentElement.isConnected = true;
     document.body = new ElementStub('body', document);
@@ -254,12 +386,19 @@ export function installDom(fetchImpl = async () => ({ ok: true, json: async () =
     document.body.appendChild(mount);
     document.byId.set('content', mount);
     const storage = new Map();
+    const events = windowEvents ? new EventTarget() : null;
     globalThis.getComputedStyle = () => ({ lineHeight: '24px', height: '168px', getPropertyValue: () => '7' });
     globalThis.document = document;
     globalThis.window = {
         document, location: { href: 'http://local/' }, history: { replaceState() {} },
-        addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
-        getSelection: () => null, innerHeight: 800, CSS: { escape: (value) => value },
+        addEventListener: events ? events.addEventListener.bind(events) : () => {},
+        removeEventListener: events ? events.removeEventListener.bind(events) : () => {},
+        dispatchEvent: events ? events.dispatchEvent.bind(events) : () => {},
+        // An engine that supports what the page asks. This stub has no layout (every box is drawn the same at any scroll):
+        // the reading owner, which keeps the reader's place in every engine (chat_reading_position.js), reads a row's place
+        // as where it is drawn plus the scroll, so a test whose reader scrolls a feed with a place kept lays it out first.
+        getSelection: () => null, innerHeight: 800, CSS: { escape: (value) => value, supports: () => true },
+        requestAnimationFrame: frames.request, cancelAnimationFrame: frames.cancel,
     };
     globalThis.sessionStorage = {
         getItem: (key) => storage.get(key) || null,
@@ -270,10 +409,13 @@ export function installDom(fetchImpl = async () => ({ ok: true, json: async () =
     globalThis.localStorage = memoryStorage();
     globalThis.fetch = fetchImpl;
     globalThis.ResizeObserver = ResizeObserverStub;
-    globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
-    return { prior, mount };
+    globalThis.requestAnimationFrame = frames.request;
+    globalThis.cancelAnimationFrame = frames.cancel;
+    return { prior, mount, frames };
 }
 export function restoreDom(prior) {
+    prior.frames?.drop();
+    if (installed === prior.frames) installed = null;
     Object.assign(globalThis, prior);
 }
 

@@ -20,6 +20,18 @@ log = logging.getLogger(__name__)
 PROMOTE_CONFIRM_POLL_SEC = 0.05
 
 
+def routing_contract_for_turn(*, source_lane: str, source_chat_id: int | None = None,
+                              live_roots_gap: str = "") -> dict:
+    """The turn's stable routing vocabulary, independent of routing observations or receipts."""
+    return {
+        "llm_first": True,
+        "source_lane": source_lane,
+        **({"source_chat_id": source_chat_id} if source_chat_id is not None else {}),
+        "valid_actions": ["answer_inline", "tell_task", "start_task", "move_to_project", "continue_task"],
+        **({"live_roots_unavailable": live_roots_gap} if live_roots_gap else {}),
+    }
+
+
 def is_own_admission_stub(result: Any, routing_token: str) -> bool:
     """The admission gates' form: a stub is read around ONLY by the token that wrote
     it. No token is no claim, so a tokenless admission meets any stub as a row that
@@ -105,12 +117,22 @@ def wait_for_promotion_admission(
     client_message_id: str = "",
     timeout_sec: float | None = None,
     poll_sec: float = PROMOTE_CONFIRM_POLL_SEC,
+    after: Dict[str, Any] | None = None,
+    source_chat_id: int | None = None,
+    source_row_address: str = "",
 ) -> Dict[str, Any]:
     """Wait for matching-token admission in the canonical task-result SSOT. A timeout carries
     the wait it measured (``waited_sec``, monotonic): reads can overrun the configured bound.
-    A ``scheduled`` outcome also carries the files that admission recorded (``admitted_files``)."""
+    A ``scheduled`` outcome also carries the files that admission recorded (``admitted_files``).
+
+    ``after`` (a picker's claim fields, on the claim's source): the negative fallback reads only a
+    receipt in order after that claim (``_receipt_after``), since a refusal of the same derived token
+    written before it answered an earlier dispatch; ``{}`` once another act follows the claim. The
+    task-result admission stays first: it is final for its token."""
     from ouroboros.task_results import load_task_result
 
+    act = {"client_message_id": str(client_message_id or ""), "routing_token": routing_token,
+           "source_chat_id": source_chat_id, "source_row_address": source_row_address}
     started = time.monotonic()
     deadline = started + _confirm_wait_sec(timeout_sec)
     while True:
@@ -142,7 +164,9 @@ def wait_for_promotion_admission(
 
             receipt = chat_annotation_receipt(
                 root, str(client_message_id), routing_token
-            )
+            ) if after is None else _receipt_after(root, act, after)
+            if receipt is False:
+                return {}
             if str(receipt.get("status") or "") in {
                 "needs_manual_target",
                 "rejected",
@@ -186,6 +210,24 @@ def recorded_act_receipt(root: Path, act: Dict[str, Any]) -> Dict[str, Any]:
                                    **scope)
 
 
+def _receipt_after(root: Path, act: Dict[str, Any], claim: Dict[str, Any]) -> Any:
+    """``act``'s receipt only once it follows ``claim``, the exact row that dispatched it (its one-time ``claim_id``
+    included, ``""`` for a row written before claims had one), on the claim's source: a receipt of the same derived
+    token written before the claim is an earlier dispatch's outcome. ``{}`` while the claim is still the newest act;
+    False once another act follows it, so the caller reads back the card's state."""
+    from ouroboros.chat_annotations import latest_picker_annotation
+
+    room, newest, prior = latest_picker_annotation(root, act["client_message_id"], claim["routing_token"])
+
+    def exact(row):
+        return (room == act["source_chat_id"] and row.get("source_row_address") == act["source_row_address"]
+                and all(row.get(key, "") == value for key, value in claim.items()))
+
+    if exact(newest):
+        return {}
+    return newest if exact(prior) and newest.get("routing_token") == act["routing_token"] else False
+
+
 def wait_for_routing_annotation(
     root: Path,
     client_message_id: str,
@@ -195,6 +237,7 @@ def wait_for_routing_annotation(
     poll_sec: float = PROMOTE_CONFIRM_POLL_SEC,
     source_chat_id: int | None = None,
     source_row_address: str = "",
+    after: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Wait for an exact existing chat-annotation receipt (manual/steer). ``source_chat_id``: the room of the
     message the act keys its receipt on, when the waiter knows it (an act quoting two rooms' same-id messages).
@@ -207,6 +250,9 @@ def wait_for_routing_annotation(
     CONFIRMED when the host had confirmed the opposite, and the model was invited
     to retry a steer the host will refuse again. The timeout keeps its one
     meaning: no matching receipt exists yet.
+
+    ``after`` (a picker's claim fields) reads the receipt in order after that claim (``_receipt_after``) and
+    returns ``{}`` once another act follows the claim.
     """
     if not str(client_message_id or "").strip():
         return {"status": "unconfirmed", "reason": "client_message_id_missing"}
@@ -214,7 +260,9 @@ def wait_for_routing_annotation(
            "source_chat_id": source_chat_id, "source_row_address": source_row_address}
     deadline = time.monotonic() + _confirm_wait_sec(timeout_sec)
     while True:
-        receipt = recorded_act_receipt(root, act)
+        receipt = recorded_act_receipt(root, act) if after is None else _receipt_after(root, act, after)
+        if receipt is False:
+            return {}
         status = str(receipt.get("status") or "")
         if status in {"delivered", "read", "needs_manual_target", "rejected", "unconfirmed"}:
             return receipt

@@ -299,6 +299,229 @@ def test_an_interrupted_preparation_is_not_read_as_a_running_panel(task, monkeyp
     assert review_state.load_state(task.drive_root).attempts[-1] == before
 
 
+def _died_before_any_send(task, monkeypatch, *, reviewers=None, review_only=False, **fields):  # noqa: F811
+    """A commit call killed inside its wave's preparation leaves a keyed, unpaid ``reviewing`` row with no seat;
+    ``fields`` then rewrite that stored row. Returns ``(git module, stored row, reviewer calls)``: each reviewer
+    call appends whether it would send (``False`` when it only reconciles the frozen roster)."""
+    import dataclasses
+
+    from ouroboros import review_state
+    from ouroboros.review_custody import prepare_frozen_review_reconciliation
+    from ouroboros.review_ledger import CouplingOutcome
+
+    class _Killed(BaseException):
+        """The shape of a kill the pipeline does not catch."""
+
+    git_mod = _get_git_module()
+    _baseline(task)
+    (task.repo_dir / "own.txt").write_text("product change\n", encoding="utf-8")
+    monkeypatch.setattr(git_mod, "_run_review_preflight_tests", lambda *_a, **_kw: None)
+
+    def killed(*_args, **_kwargs):
+        raise _Killed("the worker was killed while the wave was being prepared")
+
+    monkeypatch.setattr(git_mod, "_run_parallel_review", killed)
+    call = git_mod._run_non_committing_review_cycle if review_only else git_mod._repo_commit_push
+    with pytest.raises(_Killed):
+        call(task, "candidate", skip_advisory_review=True, reviewers=reviewers,
+             reason="Bounded test panel" if reviewers else "")
+    state = review_state.load_state(task.drive_root)
+    left = state.attempts[-1]
+    assert (left.status, left.paid, left.triad_raw_results, bool(left.review_retry_key)) == (
+        "reviewing", False, [], True)
+    state.attempts[-1] = dataclasses.replace(left, **fields)
+    review_state.save_state(task.drive_root, state)
+    sent = []
+
+    def reviewer(ctx, *_a, **_kw):
+        reconcile = bool(getattr(ctx, "_review_reconcile_only", False))
+        sent.append(not reconcile)
+        if reconcile:  # what ``run_parallel_review`` does first on a rejoin; it sends nothing
+            prepare_frozen_review_reconciliation(ctx, getattr(ctx, "_pending_review_attempt", None))
+            return None, CouplingOutcome(), "", []
+        ctx._last_triad_raw_results = [{"slot_id": "s1", "status": "responded", "raw_text": "[]"}]
+        return None, CouplingOutcome(verdict="PASS", status="responded"), "", []
+
+    monkeypatch.setattr(git_mod, "_run_parallel_review", reviewer)
+    return git_mod, review_state.load_state(task.drive_root).attempts[-1], sent
+
+
+@pytest.mark.parametrize("shape", ["paid", "reserved", "partly_answered"])
+def test_an_unsettled_live_index_reader_keeps_its_custody(task, monkeypatch, shape):  # noqa: F811
+    """The overlap check still rejoins paid, reserved, or partly answered work on the live index."""
+    from ouroboros import review_state
+    from ouroboros.review_custody import empty_roster_placeholder
+    from ouroboros.tools import commit_gate
+
+    reserved = {"slot_id": "slot_1", "status": "pending", "operation_state": "in_flight", "operation_id": "op-1"}
+    answers = [{"slot_id": f"answer-{n}", "status": "responded"} for n in range(3)]
+    roster = {"paid": [empty_roster_placeholder()], "reserved": [reserved],
+              "partly_answered": [*answers, reserved]}
+    git_mod, left, sent = _died_before_any_send(task, monkeypatch, paid=shape != "reserved",
+                                                late_result_pending=True, triad_raw_results=roster[shape])
+    monkeypatch.setattr("ouroboros.tools.commit_gate._readers_frozen", lambda *_a: False)
+    assert commit_gate._check_overlapping_review_attempt(task) is None and task._review_resume_pending
+    assert task._pending_review_attempt.attempt == left.attempt
+    git_mod._repo_commit_push(task, "candidate", skip_advisory_review=True)
+
+    state = review_state.load_state(task.drive_root)
+    stored = next(item for item in state.attempts if item.attempt == left.attempt)
+    assert True not in sent, "nothing is sent a second time in any case"
+    assert stored.late_result_pending and stored.paid is (shape != "reserved")
+
+
+def test_an_attempt_that_sent_nothing_is_not_a_collected_wave(task, monkeypatch):  # noqa: F811
+    """``collected_open_peer`` keeps a retained composition only for a wave to collect: an exact open peer that
+    sent nothing is none; the same peer paid, or unpaid with a reserved seat, is."""
+    import dataclasses
+
+    from ouroboros.tools import git as git_mod
+    from ouroboros.tools import review_collection
+
+    _git_mod, left, _sent = _died_before_any_send(task, monkeypatch)
+    monkeypatch.setattr(git_mod, "_fingerprint_staged_diff", lambda _repo: {"fingerprint": left.pre_review_fingerprint})
+    monkeypatch.setattr(review_collection, "subject_moves", lambda *_a: False)
+    reserved = dataclasses.replace(left, triad_raw_results=[{"slot_id": "slot_1", "status": "pending"}])
+    for peer, collected in ((left, False), (dataclasses.replace(left, paid=True), True), (reserved, True)):
+        task._review_open_peers = [peer]
+        exact, moved = review_collection.collected_open_peer(task, "candidate", "", "", "", None)
+        assert (exact is peer) is collected and not moved
+
+
+@pytest.mark.parametrize("frozen,mode", [(False, "pro"), (True, "pro"), (False, "cyber_pro")])
+def test_the_age_rule_not_the_retained_checkout_ends_an_empty_preparation(task, monkeypatch, frozen, mode):  # noqa: F811
+    """The retained-checkout consumer (``_readers_frozen`` feeding ``collected_open_peer`` and ``exact_open_peer``)
+    reads the open peers only after the overlap check's own mutation has run the age rule, and the commit gate
+    rejoins no row that sent nothing. Inside the window, with no verdict of that request to reuse, the identical
+    retry therefore sends nothing, changes nothing on the row and is refused with the wait that remains; past the
+    window that same mutation closes the row before any consumer can reach it, and the identical retry is an
+    ordinary review exactly once."""
+    import datetime as dt
+
+    from ouroboros import review_state
+    from ouroboros.review_custody import empty_roster_placeholder
+
+    now = dt.datetime(2026, 12, 1, 12, tzinfo=dt.timezone.utc)
+    clock = [now]
+    monkeypatch.setattr(review_state, "_utc_now", lambda: clock[0].isoformat())
+    stuck = dict(late_result_pending=True, triad_raw_results=[empty_roster_placeholder()], phase="late_wait",
+                 block_reason="review_custody_lost", review_record_id="rl-lost",
+                 block_details="⚠️ REVIEW_CUSTODY_LOST: the paid review wave is still unresolved")
+    git_mod, left, sent = _died_before_any_send(task, monkeypatch, started_ts=now.isoformat(), **stuck)
+    monkeypatch.setattr("ouroboros.tools.commit_gate._readers_frozen", lambda *_a: frozen)
+    monkeypatch.setattr("ouroboros.config.get_runtime_mode", lambda: mode)
+
+    inside = git_mod._repo_commit_push(task, "candidate", skip_advisory_review=True)
+    rows = review_state.load_state(task.drive_root).attempts
+    assert sent == [] and "2026-12-01T12:32:00+00:00" in str(inside), inside
+    assert next(row for row in rows if row.attempt == left.attempt) == left, "the empty row is left exactly as it lies"
+    assert not [row for row in rows if row.paid], "no second panel is bought beside an empty preparation"
+
+    clock[0] = now + dt.timedelta(seconds=1921)
+    git_mod._repo_commit_push(task, "candidate", skip_advisory_review=True)
+    rows = review_state.load_state(task.drive_root).attempts
+    closed = next(row for row in rows if row.attempt == left.attempt)
+    assert (closed.status, closed.phase) == ("failed", "expired"), "the age rule closed the row first"
+    assert sent == [True], "past the window the identical retry is an ordinary review exactly once"
+    assert [row.attempt for row in rows if row.status == "reviewed"] == [left.attempt + 1]
+
+
+def test_only_the_same_panel_waits_on_an_empty_preparation(task, monkeypatch):  # noqa: F811
+    """Two explicit compositions over the same bytes and intent: only the first still owes its wait."""
+    from ouroboros import review_state
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    set_review_pool(monkeypatch, pool_roster(
+        pool_seat("first", "openai/gpt-5", delivery="native"),
+        pool_seat("second", "anthropic/claude-x", delivery="native")))
+    git_mod, left, sent = _died_before_any_send(task, monkeypatch, reviewers=["first"])
+
+    def call(seat):
+        return git_mod._repo_commit_push(task, "candidate", reviewers=[seat], reason="Bounded test panel",
+                                         skip_advisory_review=True)
+
+    waiting = call("first")
+    assert "REVIEWED_ATTEMPT_IN_PROGRESS" in waiting and not sent, waiting
+    new_panel = call("second")
+    rows = review_state.load_state(task.drive_root).attempts
+    assert sent == [True], new_panel
+    assert len(rows) == 2 and rows[0] == left
+    assert rows[1].review_contract_fingerprint != left.review_contract_fingerprint
+
+
+@pytest.mark.parametrize("review_only", [False, True])
+def test_an_empty_preparation_expires_at_admission_when_the_clock_crossed_under_lock(task, monkeypatch, review_only):  # noqa: F811
+    """Both gates may read the row at 31:59 and reach the paid decision at 32:00. The first read cannot extend it."""
+    import datetime as dt
+
+    from ouroboros import review_state
+
+    started = dt.datetime(2026, 12, 1, 12, tzinfo=dt.timezone.utc)
+    deadline = started + dt.timedelta(minutes=32)
+    clock = [started]
+    monkeypatch.setattr(review_state, "_utc_now", lambda: clock[0].isoformat())
+    git_mod, empty, sends = _died_before_any_send(task, monkeypatch, started_ts=started.isoformat(), review_only=review_only)
+    call = git_mod._run_non_committing_review_cycle if review_only else git_mod._repo_commit_push
+    clock[0] = deadline - dt.timedelta(seconds=1)
+    before = call(task, "candidate", skip_advisory_review=True)
+    assert deadline.isoformat() in str(before) and not sends
+    assert review_state.load_state(task.drive_root).attempts == [empty]
+
+    gate = git_mod._free_cycle_gate
+
+    def exact_boundary(*args, **kwargs):
+        clock[0] = deadline
+        return gate(*args, **kwargs)
+
+    monkeypatch.setattr(git_mod, "_free_cycle_gate", exact_boundary)
+    after = call(task, "candidate", skip_advisory_review=True)
+    original, successor = review_state.load_state(task.drive_root).attempts
+    assert (original.status, original.phase, original.finished_ts, original.paid) == (
+        "failed", "expired", deadline.isoformat(), False), after
+    assert successor.attempt != empty.attempt and successor.status == "reviewed" and sends == [True], after
+
+
+@pytest.mark.parametrize("review_only", [False, True])
+def test_a_waiting_gate_observes_paid_live_index_custody_before_staging(task, monkeypatch, review_only):  # noqa: F811
+    """The prior holder dispatches just before the Git lock passes to a new author. Neither gate can restage
+    the index beneath the first panel or send a panel of its own."""
+    from dataclasses import replace
+
+    from ouroboros import review_state
+    from ouroboros.review_state_model import attempt_sent_nothing
+    from ouroboros.tools.registry import ToolContext
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    git_mod, empty, sent = _died_before_any_send(task, monkeypatch)
+    assert attempt_sent_nothing(empty)
+    repo = task.repo_dir
+    _git(repo, "add", "own.txt")
+    current = _git(repo, "ls-files", "-s")
+    (repo / "own.txt").write_text("next author's bytes\n", encoding="utf-8")
+    second = ToolContext(repo_dir=repo, drive_root=task.drive_root, task_id="next-author")
+    second.branch_dev = task.branch_dev
+    acquire = git_mod._acquire_git_lock
+    admitted = replace(empty, paid=True, late_result_pending=True, triad_raw_results=[{
+        "slot_id": "slot-1", "status": "pending", "operation_state": "in_flight", "operation_id": "seat-1",
+    }])
+
+    def previous_holder_dispatches(ctx):
+        state = review_state.load_state(ctx.drive_root)
+        state.attempts[0] = admitted
+        review_state.save_state(ctx.drive_root, state)
+        return acquire(ctx)
+
+    monkeypatch.setattr(git_mod, "_acquire_git_lock", previous_holder_dispatches)
+    call = git_mod._run_non_committing_review_cycle if review_only else git_mod._repo_commit_push
+    result = call(second, "other candidate", skip_advisory_review=True)
+
+    assert "REVIEWED_ATTEMPT_IN_PROGRESS" in str(result), result
+    assert not sent and _git(repo, "ls-files", "-s") == current
+    rows = review_state.load_state(task.drive_root).attempts
+    assert rows[0] == admitted and sum(row.paid for row in rows) == 1
+
+
 def test_a_recorded_wave_or_a_saved_error_keeps_its_own_reading(task, monkeypatch):  # noqa: F811
     """The unconfirmed reading belongs to a preparation row alone. A row that records a reviewer operation (a wave
     that ran) and a row that recorded a saved error keep the readings they had: neither is rewritten into an

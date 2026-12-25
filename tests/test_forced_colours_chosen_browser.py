@@ -257,3 +257,40 @@ def test_the_readers_chosen_view_underlines_its_word_alone(forced_ui):
     finally:
         setup_browser.capture(page, f"forced-chosen-reader-{forced_ui['engine']}")
         page.close()
+
+
+# The field that takes a dragged file: whether its edge is the system highlight at rest, while a file is held over the
+# window (a files drag dispatched at the sidebar, as a desktop's drag reaches it) and once the file has left it.
+LIT_FIELD = """() => {
+    const probe = document.createElement('i');
+    probe.style.color = 'Highlight';
+    document.body.append(probe);
+    const highlight = getComputedStyle(probe).color;
+    probe.remove();
+    const field = document.querySelector('#page-chat .chat-field'), at = document.querySelector('#primary-sidebar');
+    const edged = () => { const style = getComputedStyle(field);
+        return style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0 && style.outlineColor === highlight; };
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['dropped'], 'dropped.txt', {type: 'text/plain'}));
+    const fire = (type) => at.dispatchEvent(new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: transfer}));
+    const rest = edged();
+    fire('dragenter');
+    fire('dragover');
+    const held = {lit: Boolean(field.closest('.drag-active')), edged: edged()};
+    fire('dragleave');
+    return {rest, held, after: {lit: Boolean(field.closest('.drag-active')), edged: edged()}};
+}"""
+
+
+def test_the_field_that_takes_a_dragged_file_is_edged_in_the_highlight(forced_ui):
+    """The field that receives a dragged file is lit by a fill (docs/DESIGN.md "Composer owner controls"), which
+    forced colours drop: while the file is held over the window the field is edged in the system highlight instead,
+    and at rest and once the file has left it keeps its ordinary edge."""
+    page, _sync = open_app(forced_ui, 1230, 838, snapshot())
+    try:
+        forced(page)
+        seen = page.evaluate(LIT_FIELD)
+        assert seen == {"rest": False, "held": {"lit": True, "edged": True}, "after": {"lit": False, "edged": False}}, seen
+    finally:
+        setup_browser.capture(page, f"forced-lit-field-{forced_ui['engine']}")
+        page.close()

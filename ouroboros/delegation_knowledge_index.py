@@ -45,11 +45,9 @@ def _start_held_knowledge(ctx: Any) -> bool:
     core = getattr(getattr(ctx, "context_fit_plan", None), "core", None)
     if core is None:
         return True
-    if not core.memory_view_json:  # a declared-input child: no memory view, no knowledge
+    if core.memory_view is None:  # a declared-input child: no memory view, no knowledge
         return False
-    from ouroboros.memory_view import snapshot_from_json
-
-    return bool(snapshot_from_json(core.memory_view_json).spec.knowledge)
+    return bool(core.memory_view.spec.knowledge)
 
 
 def _with_index(row: Dict[str, Any], ctx: Any) -> Dict[str, Any]:

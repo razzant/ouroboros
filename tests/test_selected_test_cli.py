@@ -13,6 +13,7 @@ from ouroboros import test_selection
 from ouroboros.preflight_inventory import MODULE
 from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
 from tests.ci_verdicts import SESSION_UNAVAILABLE
+from tests._shared import suite_python
 from tests.test_preflight_runner import _make_repo
 
 WINDOWS_COMMAND_LINE = 32_767  # CreateProcess takes a command line shorter than this, terminator included
@@ -331,7 +332,7 @@ def test_cli_wrapper_owns_a_selected_run_and_keeps_its_full_inventory(tmp_path):
     env = {**os.environ, "OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS": "1", "OUROBOROS_PREFLIGHT_REQUIRE_NODE": "1",
            "FIXTURE_API_KEY": "must-not-cross", "OUROBOROS_TEST_EVIDENCE_ROOT": str(evidence),
            "OUROBOROS_PREFLIGHT_TEST_WORKERS": "2", "OURO_TEST_WORKER_BUDGET": "2"}
-    result = subprocess.run([sys.executable, str(repo / "scripts/run_tests.py"), "--selected", "--base", "HEAD"],
+    result = subprocess.run([suite_python(), str(repo / "scripts/run_tests.py"), "--selected", "--base", "HEAD"],
                             cwd=repo, env=env, capture_output=True, text=True, timeout=300)
     (evidence / "launcher.stdout").write_text(result.stdout, encoding="utf-8")
     (evidence / "launcher.stderr").write_text(result.stderr, encoding="utf-8")
@@ -432,30 +433,94 @@ def test_a_deferred_record_names_the_origin_that_wrote_it(tmp_path, monkeypatch)
         assert cli._system() == system
 
 
-def test_a_warm_interrupted_before_its_passes_leaves_the_node_outcome_on_disk(tmp_path, monkeypatch):
+def test_a_warm_interrupted_before_its_passes_leaves_the_node_outcome_on_disk(tmp_path, monkeypatch, capsys):
     """The typed Node outcome reaches selection.json before the warm runs. A warm interrupted on its way (its
     memory wait, its walk) ends the run before any pass writes the record again, and the red the lane observed
     stays on disk for the reader that picks the run up — the post-merge leg's --keep-going can meet exactly
-    this interruption between its Node lane and its passes."""
+    this interruption between its Node lane and its passes. #5253: that lane runs what `test_selection.node_scope`
+    chose, its record and progress line say which, and a full escalation deferred to the landed matrix
+    (--defer-full) keeps every web test."""
     spec = importlib.util.spec_from_file_location("selected_cli", Path(__file__).resolve().parents[1] / "scripts/run_tests.py")
     cli = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli)
-    module = "tests/test_fixture.py"
-    chosen = test_selection.TestSelection("selected", "base", (module,), (), (), "policy", 1)
-    monkeypatch.setattr(test_selection, "select_tests", lambda *a, **k: chosen)
+    module, floor = "tests/test_fixture.py", tuple(sorted(test_selection.NODE_FLOOR_TESTS))
     monkeypatch.setattr(test_selection, "FLOOR_TESTS", {module: "fixture floor"})
-    monkeypatch.setattr(cli, "_node_lane", lambda: (2, "node"))  # a red lane that named the Node it ran
+    lanes = []  # what each run handed the lane: a red one that named the Node it ran
+    monkeypatch.setattr(cli, "_node_lane", lambda files=None: lanes.append(files) or (2, "node"))
 
     def interrupted_warm(files=(), evidence=None):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "_warm_bytecode", interrupted_warm)
     monkeypatch.setattr(cli, "_run", lambda label, argv, cwd, node="": pytest.fail("a pass must not start"))
-    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
-    monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
-    evidence = tmp_path / "evidence"
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(["--selected", "--keep-going", "--evidence-dir", str(evidence)])
-    row = json.loads((evidence / "selection.json").read_text(encoding="utf-8"))
-    assert row["node"] == "failure"
-    assert row["node_problem"] == "the complete Node lane did not run to completion (runner exit 2)"
+    for name in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "OUROBOROS_PREFLIGHT_SERIAL"):
+        monkeypatch.delenv(name, raising=False)
+    for index, (tier, node_tests, flags, lane) in enumerate((("selected", None, [], "complete Node lane"),
+                                                             ("selected", floor, [], f"Node floor of {len(floor)}"),
+                                                             ("full", None, ["--defer-full"], "complete Node lane"))):
+        chosen = test_selection.TestSelection(tier, "base", (module,), (), (), "policy", 1, node_tests=node_tests)
+        monkeypatch.setattr(test_selection, "select_tests", lambda *a, chosen=chosen, **k: chosen)
+        evidence = tmp_path / str(index)
+        with pytest.raises(KeyboardInterrupt):
+            cli.main(["--selected", "--keep-going", *flags, "--evidence-dir", str(evidence)])
+        row = json.loads((evidence / "selection.json").read_text(encoding="utf-8"))
+        assert row["node"] == "failure" and lanes[-1] == node_tests
+        assert row["node_tests"] == (list(floor) if node_tests else None)
+        assert row["node_problem"] == f"the {lane} did not run to completion (runner exit 2)"
+        assert lane in capsys.readouterr().out
+
+
+def test_a_selected_leg_hands_node_its_floor_and_a_defer_full_or_each_commit_leg_every_web_test(tmp_path, monkeypatch):
+    """#5253 through `main` and a real selection of a candidate holding the six floor web tests and a red seventh,
+    changed outside the lane's inputs: plain --selected starts Node on the six; --defer-full alone (no escalation, no
+    --each-commit) and --each-commit on all seven, and the records say which. With no web test the record names
+    none, never the whole lane. Node itself is not started: the argv `_node_lane` gives it is the evidence."""
+    import types
+
+    from ouroboros import preflight_node
+
+    spec = importlib.util.spec_from_file_location("selected_cli", Path(__file__).resolve().parents[1] / "scripts/run_tests.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    floor, red = sorted(test_selection.NODE_FLOOR_TESTS), "tests/zz_red.test.js"
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_floor.py": "minimal witness"})
+    monkeypatch.setattr(preflight_node, "resolve_node", lambda: "node")
+    monkeypatch.setattr(preflight_node, "probe_node_version", lambda node: "24.0.0")
+    handed = []
+
+    def node_verdict(label, argv, cwd, node):  # what Node would answer for the files the lane starts it with
+        files = argv(types.SimpleNamespace(workers=1))
+        handed.append(files[files.index("--test-concurrency=1") + 1:])
+        return int(red in handed[-1])
+
+    def stop_at_the_warm(*_args):  # the record is on disk before the warm; no Python pass runs here
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_run", node_verdict)
+    monkeypatch.setattr(cli, "_warm_bytecode", stop_at_the_warm)
+    for name in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "OUROBOROS_PREFLIGHT_SERIAL"):
+        monkeypatch.delenv(name, raising=False)
+    base = {"tests/conftest.py": "", "tests/test_floor.py": "def test_floor(): pass\n", "leaf.py": "value = 1\n"}
+    web = {**{f"web/{path}": "// green\n" for path in floor}, f"web/{red}": "// red\n"}
+
+    def candidate(name, files):
+        (tmp_path / name).mkdir()
+        repo = _make_repo(tmp_path / name, files)
+        (repo / "leaf.py").write_text("value = 2\n", encoding="utf-8")  # no input of the Node lane
+        return repo
+
+    def leg(repo, name, *flags):  # its evidence outside the checkout: a later leg reads the same changes
+        monkeypatch.setattr(cli, "REPO", repo)
+        with pytest.raises(KeyboardInterrupt):
+            cli.main(["--selected", "--keep-going", *flags, "--evidence-dir", str(tmp_path / name)])
+        return json.loads((tmp_path / name / "selection.json").read_text(encoding="utf-8"))
+
+    suite = candidate("suite", {**base, **web})
+    for name, flags, ran, recorded in (("plain", [], floor, floor), ("defer", ["--defer-full"], [*floor, red], None),
+                                        ("each", ["--each-commit"], [*floor, red], None)):
+        row = leg(suite, name, *flags)
+        assert handed[-1] == ran and (row["tier"], row["node_tests"]) == ("selected", recorded), name
+        assert row["node"] == ("failure" if red in ran else "success"), name
+    started = len(handed)
+    row = leg(candidate("bare", base), "bare", "--defer-full")
+    assert len(handed) == started and (row["node"], row["node_tests"]) == ("success", [])

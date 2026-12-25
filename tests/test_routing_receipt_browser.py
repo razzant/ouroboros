@@ -26,9 +26,18 @@ LINE = """selector => {
     if (!note) return null;
     const lead = note.querySelector(':scope > span');
     const reference = note.querySelector('[data-intent="open-project"]');
+    const refusal = note.dataset.annotationStatus === 'needs_manual_target';
+    const range = document.createRange();
+    range.selectNodeContents(lead || note);
+    const bounds = note.getBoundingClientRect();
+    const textRects = Array.from(range.getClientRects());
     return { lead: lead?.textContent || '', reference: reference?.getAttribute('aria-label') || '',
              name: reference?.querySelector('.chat-live-project-name')?.textContent || '',
              cut: [note, lead].filter(Boolean).some((node) => node.scrollWidth > node.clientWidth + 1),
+             ...(refusal ? { words: note.textContent, lines: new Set(textRects.map(rect => rect.top)).size,
+                  textOutside: bounds.left < -1 || bounds.right > document.documentElement.clientWidth + 1
+                      || textRects.some(rect => rect.left < bounds.left - 1 || rect.right > bounds.right + 1
+                          || rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1) } : {}),
              status: note.dataset.annotationStatus || '' };
 }"""
 
@@ -131,6 +140,53 @@ def test_a_routed_message_receipt_reads_the_same_live_and_after_reload(
     assert live == {"lead": f"Passed on to «{TITLE}» in", "reference": "Open project Blog", "name": "Blog",
                     "cut": False, "status": "delivered"}, live
     assert replay == live
+    assert not ui["errors"].unexpected(), ui["errors"].report()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_first_task_folder_refusal_wraps_its_full_repair_step(subscription_ui, tmp_path, monkeypatch, theme):
+    from ouroboros.projects_registry import create_project
+    from supervisor import message_bus
+    from supervisor.events_project_routing import _emit_routing_receipt
+
+    ui, out = subscription_ui, _evidence(tmp_path)
+    page = ui["page"]
+    bridge, frames = _host(tmp_path, monkeypatch)
+    cmid = "first-task-folder-refusal"
+    project = create_project(tmp_path, "blog", name="Blog")
+    room = dict(id="blog", name="Blog", chat_id=project["chat_id"], lifecycle="active", visible_revision=0)
+    message_bus.log_chat("in", 1, 7, "Start the first project task.", source="web", client_message_id=cmid,
+                         drive_root=tmp_path)
+    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
+    mounted = mount_sidebar(ui, 390, theme, False, [room], [])
+    page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+    wait_drawer_closed(page)
+    selector = f'.chat-bubble.user[data-client-message-id="{cmid}"]'
+    bubble = page.locator(selector)
+    bubble.wait_for()
+
+    sent = len(frames)
+    _emit_routing_receipt(SimpleNamespace(DRIVE_ROOT=tmp_path, bridge=bridge),
+                          {"client_message_id": cmid, "routing_token": "first-task-refusal", "chat_id": 1},
+                          action="route_to_project", target="work-1", status="needs_manual_target",
+                          reason="workspace_provisioning_failed", detail="Synthetic disk error")
+    _push(mounted, frames, sent)
+
+    def painted(phase):
+        bubble.locator('.msg-routing-annotation[data-annotation-status="needs_manual_target"]').wait_for()
+        bubble.scroll_into_view_if_needed()
+        page.evaluate(FRAMES)
+        bubble.screenshot(path=str(out / f"folder-refusal-{theme}-{phase}.png"), animations="disabled")
+        return page.evaluate(LINE, selector)
+
+    live = painted("live")
+    ui["errors"].watch(page)
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("() => window.__ouroWs?.ws?.readyState === WebSocket.OPEN")
+    assert painted("reload") == live
+    assert live["words"] == ("Not started: no working folder could be created for the project. "
+                             "Open the project's Working folder"), live
+    assert live["lines"] >= 2 and not live["cut"] and not live["textOutside"], live
     assert not ui["errors"].unexpected(), ui["errors"].report()
 
 

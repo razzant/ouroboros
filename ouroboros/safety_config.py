@@ -1,9 +1,14 @@
 """Resolved Safety Supervisor settings authority and one-time upgrade persistence."""
 
 import os
+from typing import Any, Mapping, Optional, Sequence
 
 OWNER_COVERAGE_KEY = "OUROBOROS_SAFETY_MODE"
 OWN_LIFE_COVERAGE_KEY = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"
+SAFETY_RECHECK_MODEL_KEY = "OUROBOROS_MODEL_SAFETY_RECHECK"
+SAFETY_RECHECK_ACCOUNT_KEY = "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT"
+SAFETY_RECHECK_PROCESSING_KEY = "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING"
+SAFETY_RECHECK_KEYS = (SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY)
 SUPERVISOR_AXES = {OWNER_COVERAGE_KEY: "supervisor", OWN_LIFE_COVERAGE_KEY: "consciousness_supervisor"}
 
 
@@ -28,8 +33,6 @@ def safety_configuration(settings: dict) -> tuple:
 
 
 def _resolved_safety_configuration(values: dict) -> tuple:
-    from ouroboros.configured_subagents import parse_configured_subagents
-    from ouroboros.deployment_policy import checker
     from ouroboros.settings_scales import normalize_safety_mode
     from ouroboros.model_slots import (model_role_option, normalize_model_role_options, safety_route,
                                       MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY)
@@ -46,21 +49,41 @@ def _resolved_safety_configuration(values: dict) -> tuple:
         saved_accounts, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, values.get(MODEL_ACCOUNTS_KEY))
         account = saved_accounts.get("safety", "")
     options = (account, option(MODEL_CONTEXT_WINDOWS_KEY), option(MODEL_PROCESSING_PREFERENCES_KEY))
-    raw = values.get("OUROBOROS_SUBAGENTS")
-    recheck = ()
-    if (managed := checker()) is not None:
-        recheck = ("deployment_policy", managed.routes())
-    elif raw:
-        try:
-            catalog = parse_configured_subagents(raw)
-            recheck = tuple((row.subagent_id, row.route, row.effort, row.processing_preference,
-                             row.enabled, catalog.enabled) for row in catalog.items if row.rechecks_flags)
-        except ValueError:
-            recheck = ("invalid", str(raw))
+    recheck = _resolved_recheck_signature(values)
     return (model, local, options, recheck,
             normalize_safety_mode(values["OUROBOROS_SAFETY_MODE"]),
             normalize_safety_mode(values["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]),
             str(values.get("OUROBOROS_SAFETY_OWNER_RULES") or ""))
+
+
+def _resolved_recheck_signature(values: Mapping) -> tuple:
+    """Stable signature of the resolved optional second checker for owner-write comparison, covering deployment policy,
+    dedicated top-level Safety recheck keys, and any legacy subagent mark with its effective placement eligibility."""
+    from ouroboros.configured_subagents import parse_configured_subagents
+    from ouroboros.deployment_policy import checker
+    from ouroboros.remote_placement import second_check_refusal
+
+    if (managed := checker()) is not None:
+        return ("deployment_policy", managed.routes())
+    dedicated = tuple(str(values.get(key) or "").strip() for key in SAFETY_RECHECK_KEYS)
+    legacy = ()
+    if raw := values.get("OUROBOROS_SUBAGENTS"):
+        try:
+            catalog = parse_configured_subagents(raw)
+            legacy = tuple((row.subagent_id, row.route, row.effort, row.processing_preference,
+                            row.enabled, catalog.enabled, second_check_refusal(row, values))
+                           for row in catalog.items if row.rechecks_flags)
+        except ValueError:
+            legacy = ("invalid", str(raw))
+    return ("dedicated", dedicated, legacy) if any(dedicated) else legacy
+
+
+def resolve_safety_second_check(settings: Optional[Mapping] = None, *, authored_keys: Optional[Sequence[str]] = None,
+                                declined_ids: Any = (), reader: Any = None) -> dict:
+    """Re-exported from protected ``ouroboros.safety_evidence`` so second-check admission stays on the protected side."""
+    from ouroboros.safety_evidence import resolve_safety_second_check as _resolve
+
+    return _resolve(settings, authored_keys=authored_keys, declined_ids=declined_ids, reader=reader)
 
 
 def safety_configuration_requires_owner(previous: dict, settings: dict, *, before: dict | None = None,
@@ -70,8 +93,9 @@ def safety_configuration_requires_owner(previous: dict, settings: dict, *, befor
     Only new provider proposals for still-unauthored slots may explain a changed
     checker. Keep every other checker input at its previous resolved value, so
     this exception never authorizes an explicit model, route, mark or rules edit.
-    The gateway supplies effective snapshots to retain operator environment input;
-    the documents still own whether a slot was authored. An unauthored slot the save
+    The gateway and the shared guard for inherited tiers supply effective
+    snapshots to retain operator environment input; the documents still own
+    whether a slot was authored. An unauthored slot the save
     leaves as it was read (an operator's variable) is effective state on both sides,
     never replaced by a proposal it did not take.
     """
@@ -84,9 +108,16 @@ def safety_configuration_requires_owner(previous: dict, settings: dict, *, befor
     if _resolved_safety_configuration(expected) == resolved_after:
         return False
     proposals = provider_slot_proposals(_proposal_input(previous, settings, proposed, before, after))
+    taken = {}
     for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT"):
         if key not in previous and key not in settings and expected[key] != values_after[key]:
-            expected[key] = proposals[key]
+            expected[key] = taken[key] = proposals[key]
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, retained_processing_pair
+    if taken and retained_processing_pair(previous):  # a kept old tier fills a role such a proposal makes its own
+        from ouroboros import config
+        integrity = config._settings_integrity  # read as the saved routes' map is: with launch inputs, no mirror
+        with integrity.settings_read_environ(integrity.skill_environ()):
+            expected[tiers] = config.settings_of_document({**previous, **taken})[tiers]
     return _resolved_safety_configuration(expected) != resolved_after
 
 
@@ -107,16 +138,49 @@ def _proposal_input(previous: dict, settings: dict, proposed: dict, before: dict
     return base
 
 
-def _guard_safety_configuration(settings: dict, *, owner_write: bool = False) -> None:
+def _guard_safety_configuration(settings: dict, *, stored: dict | None, owner_write: bool = False,
+                                unset: Sequence[str] = ()) -> None:
     from ouroboros import config as cfg
     rules = settings.get("OUROBOROS_SAFETY_OWNER_RULES", "")
     if not isinstance(rules, str) or len(rules.encode("utf-8")) > 64_000:
         raise ValueError("Safety owner rules must be text of at most 64,000 UTF-8 bytes")
     if owner_write or cfg.runtime_mode_at_least(cfg.get_runtime_mode(), "cyber_pro"):
         return
-    previous = normalize_consciousness_safety(
-        cfg._settings_integrity.read_settings_json_verified(cfg.SETTINGS_PATH) or {})
-    if safety_configuration_requires_owner(previous, settings):
+    # A copy: the retirement below must not take the old tier out of the pre-image the rooms' seed reads afterwards.
+    previous = normalize_consciousness_safety(dict(stored or {}))
+    from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY as accounts, MODEL_CONTEXT_WINDOWS_KEY as windows,
+                                       MODEL_PROCESSING_PREFERENCES_KEY as tiers,
+                                       migrate_retired_processing_preference, retained_processing_pair)
+    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
+    from ouroboros.settings_launch_inputs import has_role_map_layer, without_unset
+    integrity = cfg._settings_integrity
+    environ = integrity.skill_environ()
+    maps = {accounts, tiers, windows}
+    if (retained_processing_pair(previous) or retained_processing_pair(settings) or maps.intersection(unset)
+            or any(has_role_map_layer(document, key) for document in (previous, settings) for key in maps)
+            or any(environ.get(key) and (key not in previous or key not in settings) for key in maps)):
+        # An absent role map can inherit launch choices. Judge both sides with the same operator inputs
+        # (not our mirrors) and omit explicit unsets from the document that would land.
+        landed = without_unset(settings, unset)
+        with integrity.settings_read_environ(environ):
+            before = cfg.settings_of_document(stored, present=stored is not None)
+            after = cfg.settings_of_document(landed)
+            # Coverage is judged from the documents, as on the ordinary path: a level variable is no change of the
+            # write, and the creating write's saved own-life Full is the install's level, whatever the variable says.
+            # A saved level the write unsets is replaced by what the landed document reads (a launch variable or
+            # the existing-document default), as ``supervisor_levels`` reports it for new work.
+            removed = [key for key in SUPERVISOR_AXES if key in unset and key in (stored or {})]
+            levels = supervisor_levels(normalize_consciousness_safety(landed), environ=environ) if removed else {}
+            for key in SUPERVISOR_AXES:
+                before[key] = previous.get(key, SETTINGS_DEFAULTS[key])
+                after[key] = levels[key].get("next_task", before[key]) if key in removed else landed.get(key, before[key])
+            refused = safety_configuration_requires_owner(previous, landed, before=before, after=after)
+    else:
+        settings = dict(settings)
+        for document in (previous, settings):
+            migrate_retired_processing_preference(document)
+        refused = safety_configuration_requires_owner(previous, settings)
+    if refused:
         raise SupervisorOwnerRefusal("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model, safety-mode or safety-rules.")
 
 
@@ -180,11 +244,22 @@ def get_safety_mode(kind: str = "owner") -> str:
     Ordinary modes use the owner writer; Cyber may configure subsequent work
     through the same settings owner. Coverage is separate from Cyber's advisory
     decision authority and from the facts of a saved physical request.
+
+    The environment answers first (a saved level projected into it, or an operator's variable), inside a task the
+    one the task captured. Without it, owner work reads the settings its task captured, and outside a task the
+    saved level, else this install's default: ``light`` without a settings file, ``full`` once a file omits it. A
+    task never reads the live file. My own life reads ``full`` without it. The deployment floor applies last.
     """
     from ouroboros import config as cfg
+    from ouroboros.deployment_policy import effective_value
+    from ouroboros.settings_integrity import _TASK_SETTINGS
+
     key = OWN_LIFE_COVERAGE_KEY if kind == "consciousness" else OWNER_COVERAGE_KEY
-    default_val = str(cfg.SETTINGS_DEFAULTS[key])
-    return cfg.normalize_safety_mode(cfg.runtime_setting(key, default_val) or default_val)
+    snapshot = _TASK_SETTINGS.get()
+    chosen = (os.environ if snapshot is None else snapshot.environ).get(key)  # saved (projected) or forwarded
+    if not chosen and key == OWNER_COVERAGE_KEY:
+        chosen = cfg._saved_or_default(key) if snapshot is None else snapshot.settings.get(key)
+    return effective_value(key, cfg.normalize_safety_mode(chosen))
 
 
 def supervisor_process_inputs() -> dict:
@@ -202,6 +277,7 @@ def supervisor_levels(raw: dict | None, *, environ: dict, unreadable: bool = Fal
     from ouroboros.settings_integrity import SETTINGS_INTEGRITY_ENV
 
     seed = _own_life_upgrade_seed(raw, pinned=bool(environ.get(SETTINGS_INTEGRITY_ENV)))
+    absent = cfg.defaults_for_settings_document(raw is not None)  # what a silent file and environment read
     result = {}
     for key in SUPERVISOR_AXES:
         if effective_value(key, "off") == "full":
@@ -215,7 +291,7 @@ def supervisor_levels(raw: dict | None, *, environ: dict, unreadable: bool = Fal
             chosen, source = environ.get(key), "environment"
         if str(chosen or "").strip().lower() not in cfg.VALID_SAFETY_MODES:
             source = "default"
-        wanted = cfg.normalize_safety_mode(chosen)
+        wanted = cfg.normalize_safety_mode(chosen or absent[key])
         level = effective_value(key, wanted)
         if key == OWN_LIFE_COVERAGE_KEY and seed is not None:
             upgraded = effective_value(key, seed)
@@ -239,7 +315,8 @@ def supervisor_settings_view(settings: dict, *, raw: dict | None, unreadable: bo
     result = {}
     for key, name in SUPERVISOR_AXES.items():
         choice = choices[key]
-        now = effective_value(key, normalize_safety_mode(environ.get(key)))
+        now = effective_value(key, normalize_safety_mode(  # as ``get_safety_mode`` reads outside a task, on this read
+            environ.get(key) or (settings.get(key) if key == OWNER_COVERAGE_KEY else None)))
         result[name] = {**choice, "effective": now, "current_process": now, "applies": "next_task",
                         "active_task_snapshot": running, "pending": running or choice.get("next_task", now) != now}
         if not unreadable:
@@ -294,12 +371,12 @@ def organization_rules_section(*, session: bool = False) -> str:
     return head + frame + "\n\n" + rules
 
 
-def _owner_rules(session: bool) -> str:
+def _owner_rules(session: bool, *, settings: Optional[Mapping] = None) -> str:
     from ouroboros import config as cfg
     head = ("\n\nOWNER RULES DELIVERY (host instructions, separate from canonical work order)\n" if session
             else "## My human's standing rules\n\n")
     try:
-        rules = str(cfg.runtime_setting(OWNER_RULES_KEY, "") or "")
+        rules = str((settings.get(OWNER_RULES_KEY) if settings is not None else cfg.runtime_setting(OWNER_RULES_KEY, "")) or "")
     except Exception as exc:
         return head + f"Unreadable now ({type(exc).__name__}); they live in {_RULES_ADDRESS}."
     reach = ("every Safety check and delegated session reads them, while my marks reach only my own work and the "

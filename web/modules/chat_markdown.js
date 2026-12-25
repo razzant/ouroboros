@@ -2,18 +2,23 @@
 
 import { safeExternalHrefAttr, safeExternalUrl } from './utils.js';
 import { copyTextToClipboard } from './ui_helpers.js';
-import { tr } from './i18n.js';
+import { tr, tx } from './i18n.js';
 import { isRestoringFocus, measureEdges, revealPastFade, syncFoldTabIndex } from './scroll_fade.js';
 import { applyChartTheme, onThemeChange } from './theme_palette.js';
 import { writeUnselected } from './selection_lifecycle.js';
 import { measure } from './layout_batch.js';
+import {
+    MAX_RICH_BLOCK_SOURCE_LENGTH, MERMAID_CONFIG, mermaidReading, prepareMarkdownSource,
+    protectLatexDelimiters, richSourceTooLong, sourceReaders,
+} from './chat_markdown_source.js';
+
+export { prepareMarkdownSource };
 
 const CHART_TYPES = new Set([
     'bar', 'line', 'pie', 'doughnut', 'polarArea', 'radar', 'scatter', 'bubble',
 ]);
 const MAX_CHART_DATASETS = 24;
 const MAX_CHART_POINTS = 500;
-const MAX_RICH_BLOCK_SOURCE_LENGTH = 32768;
 const MERMAID_SCRIPT_ID = 'chat-mermaid-library';
 const ROOT_STATE = new WeakMap();
 const CHART_AUTHORED = new WeakMap();
@@ -25,40 +30,13 @@ const writeDirectly = (mutate) => mutate();
 const markdownParsers = new Map();
 let mermaidLoadPromise = null;
 let mermaidInitialized = false;
+let mermaidDrawings = 0;
 
 function escapeText(value) {
     return String(value ?? '')
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
-}
-
-/**
- * Parser input whose raw HTML stays literal. `<` is the only character that
- * opens HTML in marked's grammar, so it becomes `lessThan`: a decimal reference
- * the message does not already contain. Prose therefore still reads `<`, and
- * code maps each one back to the author's byte. `&` stays the author's: marked
- * decodes one entity layer in prose (the legacy stored-entity reading) and keeps
- * fenced and inline code literal. An entity never creates Markdown structure.
- * The one `<` kept opens an autolink to an address a link may carry
- * (`<https://…>`, `<mailto:…>`): it opens no HTML, and without it marked's bare
- * URL rule would take the closing `>` into the destination.
- * An escaped `\<` (backslashes paired left to right, as marked pairs them)
- * becomes `escapedLessThan`, a second unused reference that takes the backslash
- * too: a `\` left before a reference escapes its `&`, and prose would show the
- * reference. Prose reads `<` there, as marked reads `\<`; code maps it back.
- */
-export function prepareMarkdownSource(text) {
-    const raw = String(text ?? '');
-    const unused = (reference) => {
-        while (raw.includes(reference)) reference = reference.replace('&#', '&#0');
-        return reference;
-    };
-    const lessThan = unused('&#60;');
-    const escapedLessThan = unused(lessThan.replace('&#', '&#0'));
-    const source = raw.replace(/(\\?<)(?!(?:https?|mailto):[^\s<>]*>)|\\[\s\S]/gi, (match, opener) => (
-        opener === '<' ? lessThan : opener ? escapedLessThan : match));
-    return { source, lessThan, escapedLessThan };
 }
 
 // Attribute text in marked's own manner: an entity (including `lessThan`) stays
@@ -78,159 +56,34 @@ function renderImageReference({ href, title, tokens, text }) {
     try { address = encodeURI(String(href ?? '')).replace(/%25/g, '%'); } catch { address = ''; }
     const titleAttr = title ? ` title="${attributeText(title)}"` : '';
     return `<span class="md-image-ref" data-md-image-href="${attributeText(address)}"${titleAttr}>`
-        + `<span class="md-image-label">Image${alt ? ': ' : ''}</span>${alt}</span>`;
+        + `<span class="md-image-label"${alt ? ' data-has-alt' : ''}>${escapeText(imageReferenceLabel(Boolean(alt)))}</span>${alt}</span>`;
+}
+const imageReferenceLabel = hasAlt => `${tx('Image')}${hasAlt ? ': ' : ''}`;
+
+// `[words](row:<chat>@<ts>#<hex>)`: a saved row by memory_read's address (chat_chain.parse_address), kept as written:
+// a longer digest names one once the host's read matched it all (chat_history_reveal.js `exact`); only a room follows it.
+const ROW_LINK = /^row:-?\d+@[^\s#]*#[0-9a-f]{12,64}$/;
+
+function renderRowLink({ href, tokens, text }) {
+    const address = String(href ?? '').trim();  // any other destination is marked's own link (`false`)
+    return ROW_LINK.test(address) && `<span data-md-row-href="${attributeText(address)}">${tokens ? this.parser.parseInline(tokens) : attributeText(text)}</span>`;
+}
+
+// A fence's language reaches the page as the author wrote it, the word the server's Mermaid check reads (`isDiagram`):
+// marked keeps a reference in the class it writes and the page would decode it, drawing `&#109;ermaid` unchecked.
+function literalLanguage(token) {
+    if (token.type === 'code' && token.lang) token.lang = String(token.lang).replace(/&/g, '&amp;');
 }
 
 function getMarkdownParser(breaks = true) {
     if (markdownParsers.has(breaks)) return markdownParsers.get(breaks);
     const Marked = globalThis.marked?.Marked;
     if (typeof Marked !== 'function') return null;
-    const parser = new Marked({ gfm: true, breaks, renderer: { image: renderImageReference } });
+    const parser = new Marked({
+        gfm: true, breaks, renderer: { image: renderImageReference, link: renderRowLink }, walkTokens: literalLanguage,
+    });
     markdownParsers.set(breaks, parser);
     return parser;
-}
-
-// Inside a block marked did not read as code, its one code construct: marked's own
-// code span, from a whole run of backticks (its first not escaped) to the next run
-// of the same length, across lines. The caller cuts the text where a span must end.
-const INLINE_CODE = /(?<!(?<!\\)(?:\\\\)*[\\`])(`+)(?!`)(?:[^`]|[^`][\s\S]*?[^`])\1(?!`)/g;
-// A line whose ``` could still open a fence: the run leads it, after only a quote's or
-// list item's marks (marked reads a task box's text as inline), and no backtick follows.
-const FENCE_LEAD = /^(?:[ \t]*(?:>|(?:[-+*]|\d{1,9}[.)])[ \t]))*[ \t]*`{3,}[^`]*$/;
-// The code elements marked writes; their text holds no raw `<`.
-const RENDERED_CODE = /(<code\b[^>]*>[\s\S]*?<\/code>)/;
-const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-
-// Code marked read inside a quote or list item, as [first line, its lines] of the
-// top-level block's raw; every other block in it, and each table row, as [first
-// line], since a code span never leaves one. marked strips a container's marks
-// line by line and lexes what is left, so the children spell that text and its
-// line N is raw line N. false when a child cannot be placed so: the caller then
-// keeps the whole block literal.
-// A task item's text has lost its `[ ] ` box, which marked keeps as the first child
-// (a loose item's first paragraph starts with it): the children spell box + text.
-function nestedCode(token, line, found) {
-    const children = token.type === 'list' ? token.items
-        : token.type === 'blockquote' || token.type === 'list_item' ? token.tokens : [];
-    const box = token.type === 'list_item' && token.task
-        ? [children?.[0], children?.[0]?.tokens?.[0]].find((child) => child?.type === 'checkbox') : null;
-    const text = String(box?.raw ?? '') + String((token.type === 'list' ? token.raw : token.text) ?? '');
-    if (token.type === 'table') token.raw.split('\n').forEach((_, row) => found.push([line + row]));
-    let offset = 0;
-    for (const child of children || []) {
-        if (typeof child?.raw !== 'string' || !text.startsWith(child.raw, offset)) return false;
-        if (child.type === 'code') {
-            found.push([line, child.raw.replace(/\n+$/, '').split('\n')]);
-        } else {
-            found.push([line]);
-            if (!nestedCode(child, line, found)) return false;
-        }
-        offset += child.raw.length;
-        line += child.raw.split('\n').length - 1;
-    }
-    return true;
-}
-
-// The author's text split into [text, isCode] runs: every code block (fenced or
-// indented, top-level or nested in a quote or list item) as marked's own lexer
-// reads it, then the code spans inside the rest, each within its own block. Adjacent
-// prose runs join, so math may still span them, but never across a code block.
-function splitAuthorCode(source, parser) {
-    const blocks = typeof parser?.lexer === 'function' ? parser.lexer(source) : [{ raw: source }];
-    const runs = [];
-    const push = (text, code) => {
-        if (!code && runs.length && !runs.at(-1)[1]) runs.at(-1)[0] += text;
-        else runs.push([text, code]);
-    };
-    const pushProse = (text) => {
-        let last = 0;
-        for (const match of text.matchAll(INLINE_CODE)) {
-            push(text.slice(last, match.index), false);
-            push(match[0], true);
-            last = match.index + match[0].length;
-        }
-        push(text.slice(last), false);
-    };
-    for (const block of blocks) {
-        if (block.type === 'code') { push(block.raw, true); continue; }
-        const found = [];
-        const lines = block.raw.split('\n');
-        // Each nested code line must end its raw line (after the container's marks).
-        if (!nestedCode(block, 0, found)
-            || found.some(([at, code = []]) => code.some((text, k) => !lines[at + k]?.endsWith(text)))) {
-            push(block.raw, true);
-            continue;
-        }
-        const starts = [0];
-        for (const text of lines) starts.push(starts.at(-1) + text.length + 1);
-        let last = 0;
-        for (const [at, code = []] of found) {
-            if (starts[at] < last) continue; // it opens on the last line of the code before it
-            pushProse(block.raw.slice(last, starts[at]));
-            last = code.length ? starts[at + code.length] - 1 : starts[at];
-            if (code.length) push(block.raw.slice(starts[at], last), true);
-        }
-        pushProse(block.raw.slice(last));
-    }
-    return runs;
-}
-
-// Math is parked only outside the author's code, and each block comes back as
-// marked would write that same text where it landed: code encodes every `&`,
-// prose keeps an entity an entity (the one layer it reads). No `<` returns raw.
-// Parked math skips marked's escapes, so `authorText` gives it back its `\<`.
-function protectLatexDelimiters(source, parser, authorText = (text) => text) {
-    const rawSource = String(source).replace(/\r\n?/g, '\n'); // marked's own first step
-    let tokenStem = 'OUROBOROSLATEX';
-    while (rawSource.includes(tokenStem)) tokenStem += 'X';
-    const replacements = [
-        ['\\(', `${tokenStem}OPENINLINE`],
-        ['\\)', `${tokenStem}CLOSEINLINE`],
-        ['\\[', `${tokenStem}OPENBLOCK`],
-        ['\\]', `${tokenStem}CLOSEBLOCK`],
-    ];
-    const displayBlocks = [];
-    // Without a math delimiter there is nothing to park and no second lex to pay.
-    const runs = /\$\$|\\[()[\]]/.test(rawSource) ? splitAuthorCode(rawSource, parser) : [[rawSource, true]];
-    // What marked will read of the line being written: the code before it and the
-    // math already parked on it count, since a code span or math may cross lines.
-    let line = '';
-    const write = (text) => {
-        const end = text.lastIndexOf('\n');
-        line = end < 0 ? line + text : text.slice(end + 1);
-        return text;
-    };
-    const protectedSource = runs
-        .map(([part, code]) => {
-            if (code) return write(part);
-            let last = 0;
-            const withProtectedBlocks = part.replace(/\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]/g, (block, at) => {
-                write(part.slice(last, at));
-                last = at + block.length;
-                // After a ``` that could open a fence, math keeps that line's backticks in view:
-                // marked read the line as text for one of them, and parking it would open a fence.
-                if (/^[^\n]*`/.test(block) && FENCE_LEAD.test(line)) return write(block);
-                const token = `${tokenStem}DISPLAY${displayBlocks.length}`;
-                displayBlocks.push([token, authorText(block)]);
-                return write(token);
-            });
-            write(part.slice(last));
-            return replacements.reduce(
-                (value, [delimiter, token]) => value.split(delimiter).join(token),
-                withProtectedBlocks,
-            );
-        })
-        .join('');
-    return {
-        protectedSource,
-        restore: (html) => String(html).split(RENDERED_CODE).map((part, index) => {
-            const escape = index % 2 === 1 ? /[&<>"']/g : /[<>"']|&(?!#?\w+;)/g;
-            return displayBlocks.reduceRight(
-                (value, [token, block]) => value.split(token).join(block.replace(escape, (char) => HTML_ESCAPES[char])),
-                replacements.reduce((value, [delimiter, token]) => value.split(token).join(delimiter), part),
-            );
-        }).join(''),
-    };
 }
 
 function validDownloadPath(path) {
@@ -240,7 +93,8 @@ function validDownloadPath(path) {
     return segments.every((segment) => segment && segment !== '.' && segment !== '..');
 }
 
-/** Chat-only URL policy: external links plus the exact relative file-download route. */
+/** Chat-only URL policy: external links, the exact relative file-download route and a task's delivered file as send_file
+ * names it (core_artifacts.py): `/api/tasks/<task>/artifacts/<name>`, both quoted, with no selector, one plain file name. */
 export function chatMarkdownUrl(value) {
     const text = String(value ?? '').trim();
     if (!text) return '';
@@ -248,9 +102,11 @@ export function chatMarkdownUrl(value) {
         try {
             const parsed = new URL(text, 'https://chat.invalid');
             const params = [...parsed.searchParams.entries()];
-            if (parsed.origin !== 'https://chat.invalid'
-                || parsed.pathname !== '/api/files/download'
-                || parsed.hash
+            const file = /^\/api\/tasks\/([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\/artifacts\/([^/]+)$/.exec(parsed.pathname);
+            const name = file && !parsed.search && decodeURIComponent(file[2]);  // the task id as the server accepts it
+            if (parsed.origin !== 'https://chat.invalid' || parsed.hash) return '';
+            if (file) return name && validDownloadPath(name) && !name.includes('/') ? `/api/tasks/${file[1]}/artifacts/${encodeURIComponent(name)}` : '';
+            if (parsed.pathname !== '/api/files/download'
                 || params.length !== 1
                 || params[0][0] !== 'path'
                 || !validDownloadPath(params[0][1])) return '';
@@ -360,6 +216,15 @@ function codeLanguage(code) {
     return languageClass.replace(/^language-/, '');
 }
 
+function sayCodeCopy(button) {
+    const label = tr('code.copy_code', 'Copy code');
+    if (button.title !== label) button.title = label;
+    if (button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
+    if (button.classList.contains('is-copied')) return;
+    const words = button.dataset.codeCopyFailed ? tr('code.copy_failed', 'Copy failed') : tr('code.copy', 'Copy');
+    if (button.textContent !== words) button.textContent = words;
+}
+
 function createCodeBlock(source, language = '') {
     const block = document.createElement('div');
     block.className = 'md-code-block';
@@ -370,9 +235,7 @@ function createCodeBlock(source, language = '') {
     copy.type = 'button';
     copy.className = 'btn btn-ghost btn-sm md-code-copy';
     copy.dataset.codeCopy = '';
-    copy.setAttribute('aria-label', tr('code.copy_code', 'Copy code'));
-    copy.title = tr('code.copy_code', 'Copy code');
-    copy.textContent = tr('code.copy', 'Copy');
+    sayCodeCopy(copy);
     const pre = document.createElement('pre');
     pre.className = 'scroll-fade-x';
     const code = document.createElement('code');
@@ -383,7 +246,7 @@ function createCodeBlock(source, language = '') {
     return block;
 }
 
-function transformRenderedMarkdown(fragment, literal) {
+function transformRenderedMarkdown(fragment, literal, rowLinks = false) {
     // Levels 4+ carry the smallest label class, as the compact renderMarkdown
     // demotes them; chat bubbles still size h4-h6 by element (DESIGN.md §5).
     fragment.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((heading) => {
@@ -396,7 +259,7 @@ function transformRenderedMarkdown(fragment, literal) {
         // A refused address stays plain text, never a link-styled anchor without
         // a destination. Inside an authored link, or around one in its own words,
         // that link is already the destination: anchors never nest.
-        if (!address || reference.closest('a') || reference.querySelector('a')) return;
+        if (!address || reference.closest('a, [data-md-row-href]') || reference.querySelector('a')) return;
         const link = document.createElement('a');
         link.className = 'md-image-ref';
         link.setAttribute('href', address);
@@ -406,10 +269,18 @@ function transformRenderedMarkdown(fragment, literal) {
     });
     fragment.querySelectorAll('a').forEach((link) => {
         const safe = chatMarkdownUrl(link.getAttribute('href') || '');
-        if (safe) link.setAttribute('href', safe); else link.removeAttribute('href');
+        if (!safe) { link.replaceWith(...link.childNodes); return; }  // refused: its words, as a refused image reference's
+        link.setAttribute('href', safe);
         link.classList.add('md-link');
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
+        Object.assign(link, { target: '_blank', rel: 'noopener noreferrer' });
+    });
+    fragment.querySelectorAll('[data-md-row-href]').forEach((reference) => {
+        // Not a URL (`#` names a page here): keyboard and pointer reach it as a link, answered by its room's jump.
+        const control = Object.assign(document.createElement('a'), { className: 'md-link md-row-link', tabIndex: 0 });
+        control.setAttribute('role', 'link');
+        control.dataset.rowLink = reference.getAttribute('data-md-row-href');
+        control.append(...reference.childNodes);
+        reference.replaceWith(...(rowLinks ? [control] : control.childNodes));  // anywhere else, its words alone
     });
     fragment.querySelectorAll('code:not(pre code)').forEach((code) => {
         code.textContent = literal(code.textContent);
@@ -433,7 +304,7 @@ function transformRenderedMarkdown(fragment, literal) {
         wrap.appendChild(table);
     });
     fragment.querySelectorAll('pre > code').forEach((code) => {
-        const language = codeLanguage(code);
+        const language = literal(codeLanguage(code));  // its `<` came back as its stand-in, like the code's text
         const source = literal(code.textContent || '');
         if (language === 'mermaid' || language === 'chart') {
             const richBlock = document.createElement('div');
@@ -446,17 +317,17 @@ function transformRenderedMarkdown(fragment, literal) {
     });
 }
 
-/** Return sanitized, presentation-ready HTML for a chat message, or with
- * `softBreaks` for a delivered document (DESIGN "Document reading"). */
-export function renderChatMarkdown(text, { softBreaks = false, onPlain = null } = {}) {
+/** Return sanitized, presentation-ready HTML for a chat message, or with `softBreaks` for a delivered document
+ * (DESIGN "Document reading"); `rowLinks`: a room's own message, whose links to saved rows are its jumps. */
+export function renderChatMarkdown(text, { softBreaks = false, onPlain = null, rowLinks = false } = {}) {
     // Without the parser the message reads as the author's exact text; `onPlain` tells the caller it was not rendered.
     const plain = () => { onPlain?.(); return escapeText(text).replace(/\n/g, '<br>'); };
     const parser = getMarkdownParser(!softBreaks);
     if (!parser || !globalThis.DOMPurify || typeof document === 'undefined') return plain();
     try {
-        const { source, lessThan, escapedLessThan } = prepareMarkdownSource(text);
-        const authorText = (value) => String(value).split(escapedLessThan).join(`\\${lessThan}`);
-        const latex = protectLatexDelimiters(source, parser, authorText);
+        const prepared = prepareMarkdownSource(text);
+        const { authorText, literal } = sourceReaders(prepared);
+        const latex = protectLatexDelimiters(prepared.source, parser, authorText);
         const parsed = latex.restore(parser.parse(latex.protectedSource, { async: false }));
         const safe = globalThis.DOMPurify.sanitize(parsed, {
             USE_PROFILES: { html: true },
@@ -468,7 +339,7 @@ export function renderChatMarkdown(text, { softBreaks = false, onPlain = null } 
         template.innerHTML = safe;
         // Code text still holds `lessThan` where the author wrote `<` and
         // `escapedLessThan` where they wrote `\<`, and only there.
-        transformRenderedMarkdown(template.content, (value) => authorText(value).split(lessThan).join('<'));
+        transformRenderedMarkdown(template.content, literal, rowLinks);
         return template.innerHTML;
     } catch (error) {
         console.warn('renderChatMarkdown: markdown render failed', error);
@@ -531,7 +402,7 @@ export function renderLatexIn(root) {
 }
 
 function loadMermaid() {
-    if (globalThis.mermaid?.initialize && globalThis.mermaid?.run) {
+    if (globalThis.mermaid?.initialize && globalThis.mermaid?.render) {
         return Promise.resolve(globalThis.mermaid);
     }
     if (mermaidLoadPromise) return mermaidLoadPromise;
@@ -544,7 +415,7 @@ function loadMermaid() {
             reject(new Error(message));
         };
         const loaded = () => {
-            if (globalThis.mermaid?.initialize && globalThis.mermaid?.run) resolve(globalThis.mermaid);
+            if (globalThis.mermaid?.initialize && globalThis.mermaid?.render) resolve(globalThis.mermaid);
             else rejectLoad('diagram library did not initialize');
         };
         const failed = () => rejectLoad('diagram library failed to load');
@@ -589,9 +460,7 @@ function initializeMermaid(api) {
         : null;
     const diagramToken = (name, fallback) => rootStyle?.getPropertyValue(name).trim() || fallback;
     api.initialize({
-        startOnLoad: false,
-        securityLevel: 'strict',
-        theme: 'base',
+        ...MERMAID_CONFIG,
         themeVariables: {
             fontFamily: diagramToken('--diagram-font', 'Inter, system-ui, sans-serif'),
             background: diagramToken('--diagram-bg', '#131415'),
@@ -606,12 +475,28 @@ function initializeMermaid(api) {
     mermaidInitialized = theme;
 }
 
-function degradeMermaid(node, source, message) {
+const diagramFailureWords = reason => reason === 'library'
+    ? tx('Diagram library failed to load.') : tx('Diagram could not be rendered.');
+
+export function resayMarkdownChrome(root) {
+    for (const note of root.querySelectorAll('.md-diagram-error-note[data-diagram-failure]')) {
+        const words = diagramFailureWords(note.dataset.diagramFailure);
+        if (note.textContent !== words) note.textContent = words;
+    }
+    for (const label of root.querySelectorAll('.md-image-ref > .md-image-label')) {
+        const words = imageReferenceLabel(label.hasAttribute('data-has-alt'));
+        if (label.textContent !== words) label.textContent = words;
+    }
+    for (const button of root.querySelectorAll('.md-code-copy')) sayCodeCopy(button);
+}
+
+function degradeMermaid(node, source, reason) {
     const block = createCodeBlock(source, 'mermaid');
     block.classList.add('md-mermaid-error');
     const note = document.createElement('div');
     note.className = 'md-diagram-error-note';
-    note.textContent = message;
+    note.dataset.diagramFailure = reason;
+    note.textContent = diagramFailureWords(reason);
     block.prepend(note);
     node.replaceWith(block);
 }
@@ -638,12 +523,12 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
     }, stale);
     for (const node of foundNodes) {
         const source = mermaidSourceOf(node);
-        if (source.length > MAX_RICH_BLOCK_SOURCE_LENGTH) {
+        if (richSourceTooLong(source)) {
             // Park before the guarded degrade: a theme event while the fallback
             // waits on a selection must leave the repaint selector a fence to
             // find, or the epoch it discards takes the fallback with it.
             node.dataset.mermaidSource = source;
-            fail(node, source, 'Diagram could not be rendered.');
+            fail(node, source, 'render');
         } else {
             // Park before awaiting the library: a theme event during its first
             // load must discover this fence and schedule a replacement pass.
@@ -656,7 +541,7 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
     try {
         api = await loadMermaid();
     } catch {
-        for (const node of nodes) fail(node, mermaidSourceOf(node), 'Diagram library failed to load.');
+        for (const node of nodes) fail(node, mermaidSourceOf(node), 'library');
         return;
     }
     if (stale()) return;
@@ -669,8 +554,6 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
         // Reset only a new stage node. The mounted source or SVG stays readable/selectable until replacement.
         const rendered = node.cloneNode(false);
         rendered.classList.remove('is-rendered');
-        rendered.removeAttribute('data-processed');
-        rendered.textContent = source;
         const stage = document.createElement('div');
         stage.className = 'md-mermaid-stage';
         stage.setAttribute('aria-hidden', 'true');
@@ -685,7 +568,14 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
         stage.append(rendered);
         document.body.append(stage);
         try {
-            await api.run({ nodes: [rendered], suppressErrors: true });
+            // A rejected diagram throws (no error picture is drawn: MERMAID_CONFIG): it reads as its source, as code.
+            // Each drawing gets a name this page gives once: run names it mermaid-<Date.now()> and Mermaid draws into
+            // the page's first element of that name, so two passes in one millisecond painted into each other.
+            const name = `md-mermaid-${++mermaidDrawings}`;
+            const drawing = await api.render(name, mermaidReading(source, document), rendered);
+            if (drawing.diagramType === 'error') throw new Error('Mermaid drew its own error diagram');  // never mounted
+            rendered.innerHTML = drawing.svg;
+            drawing.bindFunctions?.(rendered);
             hardenMermaidLinks(rendered);
             stage.remove();
             // A theme switch during this await started a fresh pass; drop the old palette's SVG.
@@ -703,7 +593,7 @@ async function renderMermaidNodes(root, state, onDomWrite, repaint = false) {
             }, stale);
         } catch {
             stage.remove();
-            fail(node, source, 'Diagram could not be rendered.');
+            fail(node, source, 'render');
         }
     }
 }
@@ -796,12 +686,25 @@ function bindMarkdownScrollers(rootEl, selectors, bindings = null, marker = '') 
     const existing = bindings?.get(rootEl);
     if (existing) return existing;
     const tracked = new Map();
+    // A box resized or scrolled has its overflow measured and marked on its frame, once (where there are frames).
+    // Measured inside the observer's delivery, WebKit lays out the scrollbar the box just gained: the row it sits in grows
+    // after the reading owner heard it in that delivery (a ResizeObserver loop, the line read kept a frame late). Laid out
+    // inside its scroll event, WebKit can drop that box's own scroll anchoring.
+    const due = new Set();
+    let dueFrame = null, focusFrame = null;
     const hostOf = (target) => tracked.has(target) ? target
         : selectors.map((sel) => target?.closest?.(sel)).find((host) => host && tracked.has(host)) || null;
-    const sizes = new ResizeObserver((entries) => {
-        const due = new Set(entries.map((entry) => hostOf(entry.target)).filter(Boolean));
-        [...due].map(measureOverflow).filter(Boolean).forEach(applyOverflow);
-    });
+    const markDue = () => {
+        dueFrame = null;
+        const boxes = [...due].filter((el) => tracked.has(el));
+        due.clear();
+        boxes.map(measureOverflow).filter(Boolean).forEach(applyOverflow);
+    };
+    const mark = (boxes) => {
+        for (const el of boxes) due.add(el);
+        if (due.size) dueFrame ??= globalThis.requestAnimationFrame?.(markDue) ?? markDue();
+    };
+    const sizes = new ResizeObserver((entries) => mark(entries.map((entry) => hostOf(entry.target)).filter(Boolean)));
     const observe = (el) => {
         const child = el.firstElementChild || null;
         if (tracked.has(el)) {
@@ -832,8 +735,7 @@ function bindMarkdownScrollers(rootEl, selectors, bindings = null, marker = '') 
         }
     }) : null;
     writes?.observe(rootEl, { childList: true, subtree: true, attributeFilter: SCROLL_ATTRS });
-    const onScroll = (event) => { if (tracked.has(event?.target)) markOverflow(event.target); };
-    let focusFrame = null;
+    const onScroll = ({ target } = {}) => { if (tracked.has(target)) mark([target]); };
     const onFocus = (event) => {
         const row = event.target;
         const scroller = hostOf(row);
@@ -850,8 +752,11 @@ function bindMarkdownScrollers(rootEl, selectors, bindings = null, marker = '') 
     rootEl.addEventListener?.('focusin', onFocus);
     const dispose = () => {
         if (bindings && bindings.get(rootEl) !== dispose) return;
+        // A frame still due lets its boxes go unmeasured.
+        for (const frame of [dueFrame, focusFrame]) if (frame != null) globalThis.cancelAnimationFrame?.(frame);
+        dueFrame = null;
+        due.clear();
         bindings?.delete(rootEl); sizes.disconnect(); writes?.disconnect(); tracked.clear();
-        if (focusFrame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(focusFrame);
         rootEl.removeEventListener?.('scroll', onScroll, true);
         rootEl.removeEventListener?.('focusin', onFocus);
         if (marker) rootEl.removeAttribute?.(marker);
@@ -910,17 +815,21 @@ export function enhanceChatMarkdown(rootEl, { onDomWrite = writeDirectly, onThem
             // The code block is the anchor: inside the document reader's modal it names the dialog that owns the selection.
             await copyTextToClipboard(code.textContent || '', { anchor: code });
             if (state.destroyed) return;
+            delete button.dataset.codeCopyFailed;
             button.classList.add('is-copied');
             button.textContent = tr('code.copied', 'Copied');
             const timer = setTimeout(() => {
                 state.timers.delete(timer);
                 if (state.destroyed || button.isConnected === false) return;
                 button.classList.remove('is-copied');
-                button.textContent = tr('code.copy', 'Copy');
+                sayCodeCopy(button);
             }, 1200);
             state.timers.add(timer);
         } catch {
-            if (!state.destroyed) button.textContent = tr('code.copy_failed', 'Copy failed');
+            if (!state.destroyed) {
+                button.dataset.codeCopyFailed = '1';
+                button.textContent = tr('code.copy_failed', 'Copy failed');
+            }
         }
     };
     ROOT_STATE.set(rootEl, state);

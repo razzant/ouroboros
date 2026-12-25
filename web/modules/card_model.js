@@ -1,38 +1,46 @@
 /**
- * A work's model on its card (docs/DESIGN.md "A work's model on its card"): the first fact of the card's meta line,
- * said from the server's published fact (CLIENT_CONTRACT §5: `works[].lead`, and `active_chat_activities[].lead` for a
- * direct turn). The line itself is rebuilt as one string by chat_activity.js, so the fact stands in a node of its
- * own before it: the rest of the line moves into a wrapper the card's record then writes to, a repaint of the line
- * never touches the fact, and an open popover keeps its anchor. A card whose work publishes no such fact (an older
- * record, a child, a portal) keeps the line it has today.
+ * A work's model on its card (docs/DESIGN.md "A work's model on its card"): the first fact of the card's facts row, in
+ * its own slot (`data-live-model`) just before the telemetry line, said from the server's published fact
+ * (CLIENT_CONTRACT §5: `works[].lead`, and `active_chat_activities[].lead` for a direct turn). Because the slot is
+ * separate from `data-live-meta`, a repaint of the telemetry line never touches the model fact, and an open sheet
+ * keeps its anchor. A finished card or child names its known model in telemetry. A Main portal omits model details;
+ * its work's model is on the card in the Project room.
  *
- * Where the server offers the work's `model` control the fact is a button. It opens the Model sheet the composer's
- * capsule opens (model_sheet.js): its Main row is the one way to follow Main, and its facts say so; while the work runs
- * on a fallback its three exits stand above the list: Return, Wait and Keep; at its foot this work's processing tier,
- * from its next call. Each press is one `POST /api/tasks/{id}/model` (CLIENT_CONTRACT §5) whose answer says when it
+ * Where the server offers the work's `model` control the fact is the shared quiet control, `.btn.btn-sm.btn-ghost`
+ * (`.btn-warn` on an unfinished fallback). It opens the Model sheet the composer's capsule opens (model_sheet.js): its
+ * Main row is the one way to follow Main, and its facts say so; while the work runs on a fallback its exits stand above
+ * the list: Return, Wait (when the turn's surface allows waits) and Keep; at its foot this work's processing tier, from
+ * its next call. Each press is one `POST /api/tasks/{id}/model` (CLIENT_CONTRACT §5) whose answer says when it
  * applies; a tier press is its own act and moves nothing else. A refusal is said in the sheet in the owner's words,
  * and one whose decision the server saved (a 503) offers the same request again. Without the control the fact is plain
- * text: a control is the server's decision and is never guessed here. Beside the model the fact names the work's tier
- * when it is not Standard, and what its newest call came to when that differs (`works[].processing`). The sheet's
- * strip uses the same next route as the chosen row and endpoint read: Main's bound account for a follower, Auto
- * for an explicit lead, otherwise no account assumed.
+ * text: a control is the server's decision and is never guessed here. Inside a non-fallback fact stands the compact
+ * tier word when not Standard (and the remote server glyph when on another computer). Beside it the face says only
+ * what changes the reader's next step (DESIGN principle 7): a choice that is not inherited, what a fallback left and a
+ * pending switch. What the newest call was asked, sent and served as is a receipt, never the face's: it stays whole in
+ * the sheet's receipt line and Details' Processing row (`receiptWords`). The one receipt that reaches the face is a
+ * repeat on Standard the server proved, a short mark of its own in the facts row (standard_retry.js). The basis of an
+ * inherited model is the sheet's head, the fact's accessible name and Details' Agent row.
  */
 import { taskModel } from './api_client.js';
 import { renderLiveCardMeta } from './chat_activity.js';
 import { clampWithToggle, releaseClampFade } from './chat_reply_quote.js';
 import { observeLayout } from './capsule.js';
+import { computerMarkHtml } from './computers.js';
 import { fmt, tr, translateString } from './i18n.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
-import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
+import { modelCatalog } from './model_catalog_store.js';
 import { closeModelSheet, openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
-import { receiptWords, resolvedTier, routeTiers, servedWords, tierNamed, tierWord } from './processing_choice.js';
-import { modelWaitReasonLabel, modelWaitRoleLabel } from './model_wait.js';
+import { receiptWords, resolvedTier, routeTiers, tierNamed, tierWord } from './processing_choice.js';
+import { apiKeyRefusalLabel, modelWaitReasonLabel, modelWaitRoleLabel } from './model_wait.js';
 import { controlIcon } from './page_icons.js';
+import { bindScrollFade } from './scroll_fade.js';
+import { writeTextInPlace } from './selection_lifecycle.js';
 import { modalNotice, showToast } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
-import { describeRoute, normalizeRoute, routeKey, routeSource, sameRoute, shortName } from './chat_model_routes.js';
+import { cardFaceSourcePrefix, describeRoute, normalizeRoute, routeKey, routeSource, sameRoute, shortName, shortSourceLabel } from './chat_model_routes.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
+import { clockTime } from './utils.js';
 
 // When a change of a work's model takes effect, in the answer's own code (`applied`).
 export const APPLIED_WORDS = Object.freeze({
@@ -50,13 +58,21 @@ const BASIS_WORDS = Object.freeze({
     mind: ['model.basis.mind', 'Ouroboros switched to it'],
     place: ['model.basis.place', 'its place\'s model'],
     circle: ['model.basis.circle', 'its circle\'s model'],
+    presence: ['model.basis.presence', 'started on Light'],
 });
+// The bases a card's face names: a model somebody chose for this work. An inherited one (Main, its room, place or
+// circle, a role it follows, Presence's Light) is the routine case, so its words stay in the sheet, the fact's
+// accessible name and Details.
+const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind']);
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
-// already names are said in its words (model_wait.js). No card waits for a server engine this computer may not send to
-// yet, so that condition has its own words here; any other code is shown as the server gave it.
+// already names are said in its words (model_wait.js), an API key's own refusal in its card's title. No card waits for
+// a server engine this computer may not send to yet, nor for a model that declined the request under its content
+// policy (no wait cures that), so those two conditions have their own words here; any other code is shown as the
+// server gave it.
 const CAUSE_WAIT_REASONS = Object.freeze({ subscription_window_exhausted: 'quota', quota_exhausted: 'quota',
     auth_error: 'auth', auth_required: 'auth', connection_unavailable: 'connection_unavailable' });
-const CAUSE_WORDS = Object.freeze({ remote_scope_unconfirmed: 'Sending to the server engine is not confirmed here' });
+const CAUSE_WORDS = Object.freeze({ remote_scope_unconfirmed: 'Sending to the server engine is not confirmed here',
+    codex_content_policy_denied: 'An earlier model declined the request under the Codex content policy' });
 // The two causes the fact's own words already say: a fallback with no failure code, and the mind's own switch.
 const CAUSES_SAID = new Set(['configured fallback', 'switch_model']);
 // A refused act by the server's `reason_code`. The last three are 503s: the decision is saved and only its delivery
@@ -66,13 +82,15 @@ const REFUSAL_WORDS = Object.freeze({
     request_id_required: 'The request was incomplete. Try again.',
     task_not_live: 'This work has already ended.',
     presence_model_unsupported: 'A place\'s model is set in its place sheet.',
+    live_call_model_unsupported: 'A live call keeps the model it started with.',
+    wait_model_unsupported: 'This turn cannot wait for a model.',
     not_a_root_task: 'A subagent keeps the model and tier it started with; a change on its work\'s card reaches only that work\'s next steps and its new subagents.',
     model_control_unavailable: 'This work has no saved record yet, so its model cannot be changed.',
     cancel_pending: 'This work is stopping; its model stays as it is.',
-    model_action_state: 'This work is not running on a fallback now.',
+    model_action_state: 'This work\'s model or fallback changed before your choice landed. Check the current model and try again.',
     model_recents_pending: 'Your choice is saved, but the list of recent models could not be updated yet.',
     model_queue_publish_failed: 'Your choice is saved, but the queue could not be updated yet.',
-    model_wake_failed: 'Your choice is saved, but the work could not be told yet.',
+    model_wake_failed: 'Your choice is saved. Delivery to the work is not confirmed.',
 });
 // How many recent models the sheet offers under Main and the pinned ones.
 const RECENT_ROWS = 3;
@@ -86,18 +104,18 @@ export function causeWords(cause) {
     const code = String(cause || '').trim();
     if (!code || CAUSES_SAID.has(code)) return '';
     const reason = CAUSE_WAIT_REASONS[code];
-    const words = reason ? modelWaitReasonLabel(reason) : CAUSE_WORDS[code];
+    const words = apiKeyRefusalLabel(code) || (reason ? modelWaitReasonLabel(reason) : CAUSE_WORDS[code]);
     return words ? translateString(words) : code;
 }
 
 /**
- * One act on a work's model. A `set` on a server engine is first refused with what this work's conversation would send
- * there; the owner's answer in the shared dialog sends the same act again with it (recipient_disclosure.js), and a
- * declined one sends nothing more. Every other act is sent as it is.
+ * One act on a work's model. A `set` or `keep` on a server engine is first refused with what this work's conversation
+ * would send there; the owner's answer in the shared dialog sends the same act again with it (recipient_disclosure.js),
+ * and a declined one sends nothing more. Every other act is sent as it is.
  */
 export function sendAct(act, target, requestId, body, { ask = (preview) => confirmRecipients({ preview,
-    confirmLabel: 'Confirm and switch' }) } = {}) {
-    if (body.action !== 'set') return act(target, requestId, body);
+    confirmLabel: body.action === 'keep' ? 'Confirm and keep' : 'Confirm and switch' }) } = {}) {
+    if (body.action !== 'set' && body.action !== 'keep') return act(target, requestId, body);
     return withRecipients((confirmation) => act(target, requestId, confirmation
         ? { ...body, [CONFIRMATION_FIELD]: confirmation } : body), { ask });
 }
@@ -109,7 +127,8 @@ export function sendAct(act, target, requestId, body, { ask = (preview) => confi
 export function refusalWords(error) {
     const code = String(error?.body?.reason_code || '');
     const known = REFUSAL_WORDS[code];
-    return { words: known ? tr(`model.refused.${code}`, known) : String(error?.message || error || ''),
+    const key = code === 'model_wake_failed' ? 'model.wake.unconfirmed' : `model.refused.${code}`;
+    return { words: known ? tr(key, known) : String(error?.message || error || ''),
         retry: Number(error?.status) === 503 };
 }
 const nodeOf = (doc, tag, className, text) => {
@@ -133,7 +152,9 @@ export function basisWords(basis) {
  * viewer's clock ('' when it has none). Null for a fact that names no model.
  *   name     what the fact shows: the source and the model, or the amber line of a fallback; `parts` is the same
  *            line as the fact lays it out (what leads, the model, what trails), joined by its real separators
- *   why      the words after it: why this model, or what a fallback left; '' for a work that follows Main
+ *   why      why this model, or what a fallback left; '' for a work that follows Main (the sheet's head)
+ *   faceWhy  the part of `why` the card's face says: a choice (FACE_BASES) and what a fallback left, never an
+ *            inherited basis
  *   pending  the route the next step uses when it differs, with when the change lands
  */
 export function leadView(lead, { index = null, since = '', queued = false } = {}) {
@@ -146,24 +167,47 @@ export function leadView(lead, { index = null, since = '', queued = false } = {}
     // A newly accepted primary can be published before the acting call changes (CLIENT_CONTRACT §5).
     const awaitingPrimary = sameRoute(primary, pending) && (!sameRoute(pending, said.route)
         || Boolean(lead.pending.basis && lead.pending.basis !== basis));
+    const hasPending = Boolean(pending && !sameRoute(pending, said.route));
+    const pendingSaid = hasPending ? describeRoute(index, pending) : null;
+    const primarySaid = primary && !awaitingPrimary ? describeRoute(index, primary) : null;
+    const pendingCollides = Boolean(pendingSaid && pendingSaid.short === said.short);
+    const primaryCollides = Boolean(primarySaid && !sameRoute(primary, said.route) && primarySaid.short === said.short);
+    const forceDisambiguate = pendingCollides || primaryCollides;
+    const sameSourceCollision = (other) => Boolean(other && shortSourceLabel(said, index) === shortSourceLabel(other, index)
+        && said.id !== other.id);
+    const useFullId = (pendingCollides && sameSourceCollision(pendingSaid))
+        || (primaryCollides && sameSourceCollision(primarySaid));
+    const displayModel = useFullId ? said.id : said.short;
+    const qualifyShort = (described, qualify, other = null) => {
+        if (!described) return '';
+        if (!qualify) return described.short;
+        const source = shortSourceLabel(described, index);
+        const otherSource = other ? shortSourceLabel(other, index) : '';
+        const name = other && source === otherSource && described.id !== other.id ? described.id : described.short;
+        return source ? `${source} · ${name}` : name;
+    };
     // What the acting route left: Main for a work that followed it, else the model that was the work's own.
     const leftMain = primary && lead.primary.basis === 'main';
-    const leftName = primary ? (leftMain ? 'Main' : shortName(primary)) : '';
-    const left = primary && !awaitingPrimary ? (leftMain ? fmt('left Main ({model})', { model: shortName(primary) })
+    const primaryLabel = primary ? qualifyShort(primarySaid || describeRoute(index, primary), primaryCollides, said) : '';
+    const leftName = primary ? (leftMain ? 'Main' : primaryLabel) : '';
+    const left = primary && !awaitingPrimary ? (leftMain ? fmt('left Main ({model})', { model: primaryLabel })
         : fmt('left {model}', { model: leftName })) : '';
     const origin = tr('model.fallback.settings', 'fallback from Settings');
     // CLIENT_CONTRACT §5: on the primary the cite rides the lead; away from it, the primary it names.
     const quote = primary ? lead.primary.cited : lead.cited;
     const cited = typeof quote?.text === 'string' && quote.text.length ? { text: quote.text, clipped: quote.clipped === true } : null;
-    const parts = [fallback ? origin : said.sourceLabel, said.short, fallback && since ? fmt('since {time}', { time: since }) : ''];
+    const facePrefix = cardFaceSourcePrefix(said, index, { forceDisambiguate });
+    const modelWord = fallback && facePrefix ? `${facePrefix} · ${displayModel}` : displayModel;
+    const parts = [fallback ? origin : facePrefix, modelWord, fallback && since ? fmt('since {time}', { time: since }) : ''];
     // The basis the words name: a room's model nobody chose there is its initial one (`lead.copied`).
     const basisKey = basis === 'room' && lead.copied === true ? 'copied' : basis;
     return {
         said, basis, basisKey, fallback, primary, awaitingPrimary, leftMain, leftName, since, parts, cited,
         name: parts.filter(Boolean).join(' · '),
         why: fallback ? left : [basis === 'main' ? '' : basisWords(basisKey), left].filter(Boolean).join(' · '),
-        pending: pending && !sameRoute(pending, said.route)
-            ? fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: shortName(pending) }) : '',
+        faceWhy: fallback ? left : [FACE_BASES.has(basisKey) ? basisWords(basisKey) : '', left].filter(Boolean).join(' · '),
+        pending: hasPending
+            ? fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: qualifyShort(pendingSaid, pendingCollides, said) }) : '',
         cause: causeWords(lead.cause),
     };
 }
@@ -171,48 +215,30 @@ export function leadView(lead, { index = null, since = '', queued = false } = {}
 /* --- the fact's node: built once, written in place, taken away with its work's fact --- */
 
 function buildFact(record, deps) {
-    const meta = record.metaEl;
-    const doc = meta.ownerDocument || globalThis.document;
+    const host = record.modelEl || record.metaEl;
+    const doc = host.ownerDocument || globalThis.document;
     const part = nodeOf(doc, 'span', 'chat-live-meta-part card-model');
     part.dataset.cardModel = '';
-    const why = nodeOf(doc, 'span', 'chat-live-meta-text card-model-why');
-    why.dataset.i18nSkip = '';  // said through tr()/fmt() here: it may name a model
-    const whyWords = nodeOf(doc, 'span', 'card-model-words');
-    why.append(whyWords);
-    const pending = nodeOf(doc, 'span', 'chat-live-meta-text card-model-pending');
-    pending.dataset.i18nSkip = '';
-    const pendingWords = nodeOf(doc, 'span', 'card-model-words');
-    pending.append(pendingWords);
-    // The work's tier when it is not Standard, and what its newest call was served as when that differs.
-    const tier = nodeOf(doc, 'span', 'chat-live-meta-text card-model-tier');
-    tier.dataset.i18nSkip = '';
-    const tierWords = nodeOf(doc, 'span', 'card-model-words');
-    tier.append(tierWords);
-    const sep = nodeOf(doc, 'span', 'chat-live-meta-sep');
-    sep.innerHTML = '&nbsp;· ';
-    // The rest of the line, as chat_activity.js writes it: its parts stay items of the line itself (style.css).
-    const rest = nodeOf(doc, 'span', 'card-model-rest');
-    rest.append(...[...meta.children]);
-    meta.append(part, rest);
-    const state = { meta, part, fact: null, factGroup: null, mark: null, name: null, why, whyWords, pending,
-        pendingWords, tier, tierWords, sep, rest, doc, deps, view: null, input: null, markKey: null, pressable: null, watch: null };
+    const run = nodeOf(doc, 'span', 'card-model-run');
+    // The narrow card can place any of these words on a separate line; a gap separates them in either arrangement.
+    const piece = (name) => {
+        const made = nodeOf(doc, 'span', `chat-live-meta-text card-model-${name}`);
+        made.dataset.i18nSkip = '';
+        const words = nodeOf(doc, 'span', 'card-model-words');
+        made.append(words);
+        return [made, words];
+    };
+    const [tier, tierWords] = piece('tier');
+    const [why, whyWords] = piece('why');
+    const [pending, pendingWords] = piece('pending');
+    part.append(run, why, tier, pending);
+    host.append(part);
+    if (record.modelEl) record.modelEl.hidden = false;
+    const state = { host, ownsSlot: Boolean(record.modelEl), part, run, fact: null, mark: null, name: null,
+        pillTier: null, computer: null, why, whyWords, pending, pendingWords, tier, tierWords, doc, deps, view: null,
+        markKey: null, computerKey: '', pressable: null, pendingRetry: null };
     record.cardModel = state;
-    record.metaEl = rest;
-    // The separator is real text (a copied line keeps it), so it is shown only while something follows the fact.
-    const Observer = doc.defaultView?.MutationObserver || globalThis.MutationObserver;
-    if (typeof Observer === 'function') {
-        state.watch = new Observer(() => syncSeparator(state));
-        state.watch.observe(rest, { childList: true });
-    }
     return state;
-}
-
-function syncSeparator(state) {
-    const alone = !state.rest.children.length;
-    if (state.sep.hidden !== alone) state.sep.hidden = alone;
-    // Like chat_activity's other meta parts, the dot stays with the last fact, never on a line of its own.
-    const last = !state.tier.hidden ? state.tier : !state.pending.hidden ? state.pending : !state.why.hidden ? state.why : state.factGroup;
-    if (state.sep.parentNode !== last) last.append(state.sep);
 }
 
 // The fact as a button (the server offers the control) or as text (it does not); swapped only when that changes.
@@ -221,7 +247,8 @@ function shapeFact(record, state, pressable) {
     if (openPopover?.record === record) openPopover.close({ focus: false });  // its anchor goes with the control
     state.pressable = pressable;
     const { doc } = state;
-    const fact = nodeOf(doc, pressable ? 'button' : 'span', pressable ? 'card-model-fact ui-hit-area' : 'card-model-fact');
+    const fact = nodeOf(doc, pressable ? 'button' : 'span',
+        pressable ? 'card-model-fact btn btn-sm btn-ghost' : 'card-model-fact');
     if (pressable) {
         fact.setAttribute('type', 'button');
         fact.setAttribute('aria-haspopup', 'dialog');
@@ -234,23 +261,26 @@ function shapeFact(record, state, pressable) {
     }
     const mark = nodeOf(doc, 'span', 'card-model-mark');
     mark.setAttribute('aria-hidden', 'true');
-    // What leads (the source, or where a fallback came from), the model, what trails: three spans of one line, so
-    // the lead gives way before the model's name on a narrow card (style.css). Their separators are real text.
+    // Source, model and fallback time are separate spans: a source can give way without clipping a short model name.
     const name = nodeOf(doc, 'span', 'card-model-name');
     name.dataset.i18nSkip = '';
     name.append(nodeOf(doc, 'span', 'card-model-lead'), nodeOf(doc, 'span', 'card-model-id'), nodeOf(doc, 'span', 'card-model-tail'));
-    fact.append(mark, name);
+    const pillTier = nodeOf(doc, 'span', 'card-model-pill-tier');
+    pillTier.dataset.i18nSkip = '';
+    pillTier.hidden = true;
+    const computer = nodeOf(doc, 'span', 'card-model-computer');
+    computer.dataset.i18nSkip = '';
+    computer.hidden = true;
+    fact.append(mark, name, pillTier, computer);
     if (pressable) {
         const caret = nodeOf(doc, 'span', 'card-model-caret');
         caret.setAttribute('aria-hidden', 'true');
         caret.innerHTML = controlIcon('chevron', 11);
         fact.append(caret);
     }
-    const factGroup = nodeOf(doc, 'span', 'card-model-fact-group');
-    factGroup.append(fact);
     state.fact?.remove();
-    Object.assign(state, { fact, factGroup, mark, name, markKey: null });
-    state.part.replaceChildren(factGroup, state.why, state.pending, state.tier);
+    Object.assign(state, { fact, mark, name, pillTier, computer, markKey: null, computerKey: '' });
+    state.run.replaceChildren(fact);
 }
 
 // A subscription's mark is drawn from the catalog's descriptor (model_source_mark.js), which only a read brings:
@@ -272,38 +302,44 @@ function removeFact(record, { teardown = false } = {}) {
     const state = record?.cardModel;
     if (!state) return false;
     if (openPopover?.record === record) openPopover.close({ focus: false });
-    state.watch?.disconnect();
-    record.metaEl = state.meta;
     record.cardModel = null;
     record.lead = null;
+    record.leadModelDetail = '';
+    record.processingDetail = '';
     if (teardown) return true;  // the card itself goes: its nodes are released with it, its line needs no rewrite
     state.part.remove();
-    state.meta.append(...[...state.rest.children]);
-    state.rest.remove();
+    if (state.ownsSlot) state.host.hidden = true;
     state.deps.rerender(record);  // the line names the model itself again
     return true;
 }
 
-/** Releases a card's model fact when the card itself is torn down (chat.js disposeLiveCard): the open popover and
- *  the line's observer stop, and the line is not rewritten — the card's own nodes are released right after. */
+/** Releases a card's model fact when the card itself is torn down (chat.js disposeLiveCard): the open popover
+ *  stops, and the line is not rewritten — the card's own nodes are released right after. */
 export function disposeCardModel(record) {
     return removeFact(record, { teardown: true });
 }
 
-/** The room's repaint when its catalogue changes, so a descriptor that arrives late reaches a subscription
- *  fact's mark: one watch for the room's life, over the room's OWN live record map (`records`), each pass inside
- *  the room's stable-viewport seam (`viewport`, chat.js). Only a new catalogue can move a mark, so the store's own
- *  watch says when: a pin press or a tier announce enters the seam no time. Only records the room still holds are
- *  repainted — its own teardown (disposeLiveCard: disposeCardModel, then the map's removal) took the disposed ones,
- *  and a card detached only for a remount or a reveal stays on the map and repaints. The same view object goes back
- *  in, so a repaint adopts no tiers (paintCardModel) and asks no read. Returns the disposer. */
+/** The room's repaint when its catalogue changes, so a descriptor or cross-lane collision that arrives late reaches
+ *  mounted cards: one watch for the room's life, over the room's OWN live record map (`records`), each pass inside
+ *  the room's stable-viewport seam (`viewport`, chat.js). Only a new catalogue can move a mark or cross-lane label,
+ *  so the store's own watch says when: a pin press or a tier announce enters the seam no time. Only records the room
+ *  still holds are repainted — its own teardown (disposeLiveCard: disposeCardModel, then the map's removal) took the
+ *  disposed ones, and a card detached only for a remount or a reveal stays on the map and repaints. The same view
+ *  object goes back in, so a repaint adopts no tiers (paintCardModel) and asks no read. Returns the disposer. */
 export function followCardCatalogue({ store = modelCatalog, records, viewport = (write) => write() } = {}) {
     if (!records || typeof store?.subscribe !== 'function') return () => {};
-    const mounted = () => [...records.values()].filter((record) => {
-        const state = record?.cardModel;
-        return Boolean(state?.view?.lead) && state.view.said?.said?.lane === 'subscription';
-    });
-    return watchModelCatalog(() => {
+    const mounted = () => [...records.values()].filter((record) => Boolean(record?.cardModel?.view?.lead));
+    let lastCatalog = store.catalog?.();
+    let lastRemote = store.remoteEngines?.();
+    let lastConnections = store.connections?.();
+    return store.subscribe(() => {
+        const catalog = store.catalog?.();
+        const remote = store.remoteEngines?.();
+        const connections = store.connections?.();
+        if (catalog === lastCatalog && remote === lastRemote && connections === lastConnections) return;
+        lastCatalog = catalog;
+        lastRemote = remote;
+        lastConnections = connections;
         const cards = mounted();
         if (!cards.length) return;  // nothing to repaint: the seam is not entered
         viewport(() => {
@@ -312,7 +348,7 @@ export function followCardCatalogue({ store = modelCatalog, records, viewport = 
                 if (state) paintCardModel(record, state.view);
             }
         });
-    }, store);
+    });
 }
 
 /**
@@ -335,67 +371,125 @@ function nextChoice({ lead, said, main }) {
         explicit: EXPLICIT_LEADS.has(basis) && Boolean(pending || lead.cause !== 'wait_card') };
 }
 
+function cardLeadView(lead, view, index) {
+    return leadView(lead, { index, since: clockTime(view.sinceMs), queued: Boolean(view.queued) });
+}
+
 /**
- * Paints one card's model fact. `view` is `{ lead, target, main, queued, since, processing, tiers }`: the published
- * fact, the task id the server's `model` control acts on ('' when it offers none), Main's route, whether the work has
- * not started, the fact's `since` in the viewer's clock, the work's tier fact (`works[].processing`) and the tiers
- * Main and a lead take (`processing_tiers`); null (or a fact without a model) takes the fact away. Returns whether a
- * fact stands on the card.
+ * Paints one card's model fact. `view` is `{ lead, target, canWait, main, queued, sinceMs, processing, tiers }`: the published
+ * fact, the task id the server's `model` control acts on ('' when it offers none), whether the turn's surface allows
+ * `Wait`, Main's route, whether the work has not started, the fact's `since` in epoch milliseconds, the work's tier fact
+ * (`works[].processing`) and the tiers Main and a lead take (`processing_tiers`); null (or a fact without a model) takes
+ * the fact away. Returns whether a fact stands on the card.
  */
 export function paintCardModel(record, view, deps = {}) {
-    if (!record?.metaEl) return false;
+    if (!record?.modelEl && !record?.metaEl) return false;
     const lead = normalizeRoute(view?.lead) ? view.lead : null;
     if (!lead) { removeFact(record); return false; }
     const fresh = !record.cardModel;
     const state = record.cardModel || buildFact(record, { store: modelCatalog, act: taskModel, toast: showToast,
         rerender: renderLiveCardMeta, coarse: isCoarsePointer, stack: isStackLayout,
         place: (popup, anchor) => bindPopoverPosition(popup, { anchor, align: 'start' }), ...deps });
-    const said = leadView(lead, { index: state.deps.store.index(), since: view.since || '', queued: Boolean(view.queued) });
+    const said = cardLeadView(lead, view, state.deps.store.index());
     // A repaint of the view a card already holds brings no new tiers, so it adopts none; only a view from the server does.
     const replay = view === state.view;
-    state.view = { ...view, lead, target: String(view.target || ''), main: normalizeRoute(view.main), said };
+    const nextTarget = String(view.target || '');
+    if (state.view && state.view.target !== nextTarget) state.pendingRetry = null;
+    state.view = { ...view, lead, target: nextTarget, canWait: view.canWait !== false,
+        main: normalizeRoute(view.main), said };
     if (view.tiers && !replay) state.deps.store.adoptTiers?.(view.tiers);
     record.lead = lead;
-    shapeFact(record, state, Boolean(state.view.target));
+    if (state.ownsSlot && state.host.hidden) state.host.hidden = false;
+    const pressable = Boolean(state.view.target);
+    shapeFact(record, state, pressable);
     // The mark itself is the identity: what it is drawn from (a subscription's `credentialHarness`) can arrive
     // after the words it stands beside, and a key of hand-picked fields would hide that change.
     const mark = sourceMark(said.said);
     if (mark !== state.markKey) { state.markKey = mark; state.mark.innerHTML = mark; }
-    if (said.said.lane === 'subscription') askCatalog(state.deps.store);
+    if (said.said.lane === 'subscription' || said.said.lane === 'remote' || said.said.kind === 'openai') {
+        askCatalog(state.deps.store);
+    }
+    const where = said.said.computer ? (said.said.computerLabel || said.said.computer) : '';
+    const computerKey = said.said.computer ? `${said.said.computer}\0${where}` : '';
+    if (computerKey !== state.computerKey) {
+        state.computerKey = computerKey;
+        state.computer.innerHTML = said.said.computer
+            ? `·${computerMarkHtml(said.said.computer, { engines: [{ name: said.said.computer, label: where }] }, { size: 12 })}`
+            : '';
+    }
+    state.computer.hidden = !said.said.computer;
+    // Whose model this is rides the node as its look: the default is quiet, a choice stronger, a fallback amber.
+    state.part.dataset.basis = said.fallback ? 'fallback' : said.basis === 'main' ? 'main' : 'own';
+    state.fact.classList.toggle('model-fallback', said.fallback);
+    if (pressable) {
+        state.fact.classList.toggle('btn-warn', said.fallback);
+        state.fact.classList.toggle('btn-ghost', !said.fallback);
+    }
+    if (sayCardModel(record, state, where) || fresh) state.deps.rerender(record);
+    if (openPopover?.record === record) openPopover.sync();
+    return true;
+}
+
+// A dictionary arrival changes the mounted face and the derived Details, not the offer or its gesture.
+// The sheet has separate reads and can rebuild its controls in sync(); a passive repaint must not call it.
+export function resayCardModel(record, retained) {
+    const state = record?.cardModel, view = state?.view;
+    if (!view) return;
+    const said = cardLeadView(view.lead, view, state.deps.store.index());
+    if (!said) return;
+    state.view = { ...view, said };  // an in-flight press can still hold the prior snapshot
+    sayCardModel(record, state, said.said.computer ? (said.said.computerLabel || said.said.computer) : '', retained);
+}
+
+function sayCardModel(record, state, where, retained) {
+    const { said } = state.view;
+    const say = (node, words) => writeTextInPlace(node, words, retained);
     const [leads, id, tail] = state.name.children;
-    // A separator rides at the end of the span before it, so a wrapped line never starts with one.
-    write(leads, `${said.parts[0]}\u00a0·`);
-    write(id, `\u00a0${said.parts[1]}${said.parts[2] ? '\u00a0·\u00a0' : ''}`);
-    write(tail, said.parts[2]);
-    write(state.whyWords, said.why);
-    write(state.pendingWords, said.pending);
-    state.why.hidden = !said.why;
-    state.pending.hidden = !said.pending;
+    // The amber line wraps; ordinary source and model words are kept together.
+    say(leads, said.parts[0] ? `${said.parts[0]}${said.fallback ? ' ' : '\u00a0· '}` : '');
+    leads.hidden = !said.parts[0];
+    say(id, said.parts[1]);
+    say(tail, said.parts[2] ? ` ${said.parts[2]}` : '');
+    tail.hidden = !said.parts[2];
     const tier = workTier(state.view);
-    const tierText = [tierNamed(tier) ? tierWord(tier) : '', servedWords(state.view.processing?.last)].filter(Boolean).join(' · ');
-    // After the words of why or what comes next, the tier follows a real separator (a copied line keeps it).
-    write(state.tierWords, tierText && (said.why || said.pending) ? `·\u00a0${tierText}` : tierText);
-    state.tier.hidden = !tierText;
-    // The receipt in full (asked, sent, served, a provider's own words) is the card's Details line, not the meta line's.
+    const namedTier = tierNamed(tier) ? tierWord(tier) : '';
+    const inPillTier = !said.fallback ? namedTier : '';
+    say(state.pillTier, inPillTier ? ` ·\u00a0${inPillTier}` : '');
+    state.pillTier.hidden = !inPillTier;
+    say(state.whyWords, said.faceWhy);
+    say(state.pendingWords, said.pending);
+    state.why.hidden = !said.faceWhy;
+    state.pending.hidden = !said.pending;
+    // A fallback's named tier follows what it left; a gap parts it from the other facts, so a wrap strands no separator.
+    // The newest call's receipt is Details' (below), never the face's.
+    const outsideTier = said.fallback ? namedTier : '';
+    say(state.tierWords, outsideTier);
+    state.tier.hidden = !outsideTier;
+    // Full model/source/basis provenance rides into the existing Agent model row in Details; receipt rides in Processing.
+    const leadDetail = [
+        said.said.sourceLabel,
+        said.said.id,
+        where ? fmt('on {where}', { where }) : '',
+        basisWords(said.basisKey),
+    ].filter(Boolean).join(' · ');
+    const leadDetailChanged = (record.leadModelDetail || '') !== leadDetail;
+    record.leadModelDetail = leadDetail;
     const receipt = receiptWords(state.view.processing?.last);
     const detail = receipt ? fmt('{tier} · last call: {receipt}', { tier: state.view.processing?.choice || !tier ? tierWord(tier)
         : fmt('Default · {tier}', { tier: tierWord(tier) }), receipt }) : '';
     const detailChanged = (record.processingDetail || '') !== detail;
     record.processingDetail = detail;
-    // Whose model this is rides the node as its look: the default is quiet, a choice stronger, a fallback amber.
-    state.part.dataset.basis = said.fallback ? 'fallback' : said.basis === 'main' ? 'main' : 'own';
-    state.fact.classList.toggle('model-fallback', said.fallback);
-    if (state.view.target) {
-        // Set only when its words change: the room repaints every live card on each catalog notify, and an
-        // unchanged label is no announcement (DESIGN §4).
-        const label = [fmt('This work\'s model: {model}, {source}', { model: said.said.short, source: said.said.sourceLabel }),
-            said.fallback ? said.name : basisWords(said.basisKey)].filter(Boolean).join(', ');
+    if (state.pressable) {
+        // WCAG 2.5.3 Label in Name: begin with every visible word inside the pill in order, then full route, basis & role.
+        const visible = [said.fallback ? said.parts.filter(Boolean).join(' ') : said.name, inPillTier, where].filter(Boolean).join(' · ');
+        const fullId = said.said.id && said.said.id !== said.said.short && !visible.includes(said.said.id) ? said.said.id : '';
+        const extraSource = said.said.sourceLabel && said.parts[0] !== said.said.sourceLabel
+            && !said.parts[1].startsWith(`${said.said.sourceLabel} · `) ? said.said.sourceLabel : '';
+        const extraBasis = said.fallback ? '' : basisWords(said.basisKey);
+        const label = [visible, fullId, extraSource, extraBasis, tr('model.card.aria_role', "this work's model")].filter(Boolean).join(', ');
         if (state.fact.getAttribute('aria-label') !== label) state.fact.setAttribute('aria-label', label);
     }
-    syncSeparator(state);
-    if (fresh || detailChanged) state.deps.rerender(record);  // the fact names the model now; Details say its last call
-    if (openPopover?.record === record) openPopover.sync();
-    return true;
+    return detailChanged || leadDetailChanged;
 }
 
 const sameFact = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
@@ -413,7 +507,7 @@ function adoptAnswer(record, state, before, { lead = null, processing = null } =
     const next = { ...now };
     let took = false;
     if (normalizeRoute(lead) && sameFact(now.lead, before.lead)) {
-        Object.assign(next, { lead, since: lead.since === now.lead.since ? now.since : '' });
+        Object.assign(next, { lead, sinceMs: lead.since === now.lead.since ? now.sinceMs : null });
         if (next.processing) {
             next.processing = { ...next.processing };
             delete next.processing.resolved; // the prior acting route's resolution is no longer this route's
@@ -436,6 +530,9 @@ function adoptAnswer(record, state, before, { lead = null, processing = null } =
 
 /* --- the popover: this work's acts, then the capsule's list of models --- */
 
+// A full receipt with the longest tier name; it sizes the slot at this width and language, even before a reply.
+const RECEIPT_SIZER = () => receiptWords({ requested: 'ultrafast', submitted: '', observed: '', observedNative: ['auto'] });
+
 /** Opens the Model sheet of a card whose fact is pressable; null when the server offers no control for it. */
 export function openCardModel(record) {
     const state = record?.cardModel;
@@ -457,19 +554,43 @@ export function openCardModel(record) {
     const retry = nodeOf(doc, 'button', 'btn btn-sm btn-default card-model-retry', 'Retry');
     retry.setAttribute('type', 'button');
     refusal.append(refusalText, retry);
-    // What this work's newest call was served as, beside its tier (the whole receipt is in Details): above the field,
-    // its line held while a receipt may come, so one arriving with the sheet open never moves the list or the strip.
-    const served = nodeOf(doc, 'p', 'card-model-served');
+    // The hidden example sizes the slot; the actual receipt can scroll without moving the choices beneath it.
+    const servedBox = nodeOf(doc, 'div', 'card-model-servedbox');
+    const served = nodeOf(doc, 'div', 'card-model-served scroll-fade-y');
     served.dataset.i18nSkip = '';
-    served.hidden = true;
-    head.append(title, served, refusal, acts);
+    const servedSizer = nodeOf(doc, 'p', 'card-model-served-sizer');
+    servedSizer.dataset.i18nSkip = '';
+    servedSizer.setAttribute('aria-hidden', 'true');
+    servedBox.append(served, servedSizer);
+    head.append(title, servedBox, refusal, acts);
+    // The attribute overlay keeps this chrome label current when the interface language changes.
+    const disposeServedFade = bindScrollFade(served, { region: 'Call receipt' });
     let busy = false;
     let closed = false;
     let actsKey = null;
     let headKey = null;
     let unwatchHead = () => {};
     let sheet = null;
-    let again = null;  // the refused request a 503 may send again, under its own id
+    // Unified saved-503 retry state on the owning card (`state.pendingRetry`), surviving focus dismissal,
+    // repeated 503s, and out-of-order completions (`state.actSeq`), and keeping the original press's view
+    // (`origin`) so a replayed historical receipt never overwrites newer published server state (`adoptAnswer`).
+    let transientRefusal = '';
+    function paintRefusal() {
+        if (state.pendingRetry && state.pendingRetry.target !== state.view?.target) state.pendingRetry = null;
+        if (state.pendingRetry) {
+            write(refusalText, state.pendingRetry.words);
+            retry.hidden = false;
+            refusal.hidden = false;
+        } else if (transientRefusal) {
+            write(refusalText, transientRefusal);
+            retry.hidden = true;
+            refusal.hidden = false;
+        } else {
+            retry.hidden = true;
+            refusal.hidden = true;
+        }
+    }
+    paintRefusal();
     let unsubscribe = () => {};
     let detailAsked = null;  // the routed value whose own endpoints this sheet asked for
     const view = () => state.view;
@@ -484,44 +605,50 @@ export function openCardModel(record) {
     const follows = () => next().follows;
 
     async function run(action, route = null, requestId = globalThis.crypto?.randomUUID?.() || `card-model-${Date.now()}-${++serial}`,
-        tier = undefined) {
+        tier = undefined, retryOrigin = null) {
         if (busy || closed) return;
         busy = true;
-        again = null;
+        const mySeq = (state.actSeq = (state.actSeq || 0) + 1);
+        state.pendingRetry = null;
+        transientRefusal = '';
         const say = modalNotice(sheet?.el, deps.toast);  // named at the press: a tier's answer stands in the sheet it leaves open
-        refusal.hidden = true;
+        paintRefusal();
         sheet?.el.setAttribute('aria-busy', 'true');
         sheet?.paint();
-        const before = view();
+        const origin = retryOrigin || view();
         try {
-            const reply = await sendAct(deps.act, before.target, requestId, { action,
+            const reply = await sendAct(deps.act, origin.target, requestId, { action,
                 ...(route ? { model: route.model, use_local: route.use_local } : {}),
                 ...(action === 'processing' ? { processing: tier } : {}) }, deps.confirm ? { ask: deps.confirm } : {});
-            const kept = before.said.said.short;
+            if (state.actSeq !== mySeq) return;
+            const kept = origin.said.said.short;
             if (action === 'processing') {
                 const words = tier ? fmt('{tier} for this work.', { tier: tierWord(tier) }) : tr('model.tier.default_work', 'Default tier for this work.');
                 say(`${words} ${APPLIED_WORDS[reply?.applied] || ''}`.trim(), 'ok');
                 // The answer's own tier stands on the card until the next state body says it again.
-                adoptAnswer(record, state, before, { processing: reply?.processing });
+                adoptAnswer(record, state, origin, { processing: reply?.processing });
                 return;
             }
-            deps.toast(action === 'wait' ? fmt('Waits for {model}: no paid calls until it answers.', { model: before.said.leftName || kept })
+            deps.toast(action === 'wait' ? fmt('Waits for {model}: no paid calls until it answers.', { model: origin.said.leftName || kept })
                 : action === 'keep' ? fmt('Stays on {model}: your choice from now on.', { model: kept })
                     : APPLIED_WORDS[reply?.applied] || 'The model was changed.', 'ok');
             // The answer's own fact stands on the card until the next state body says it again.
-            adoptAnswer(record, state, before, { lead: reply?.lead });
+            adoptAnswer(record, state, origin, { lead: reply?.lead });
             void store.readRecents();  // the server wrote this act into the recent models
             close({ focus: true });
         } catch (error) {
-            if (error?.declined) return;  // the owner declined what would go to a server engine: nothing changed
+            if (error?.declined || state.actSeq !== mySeq) return;  // declined or superseded: leave newer state untouched
             const said = refusalWords(error);
-            if (closed) deps.toast(said.words, 'error');  // its sheet went while the answer was on its way
-            else {
-                again = said.retry ? { action, route, requestId, tier } : null;
-                write(refusalText, said.words);
-                retry.hidden = !again;
-                refusal.hidden = false;
+            state.pendingRetry = said.retry
+                ? { target: origin.target, action, route, requestId, tier, words: said.words, origin } : null;
+            if (!closed) {
+                transientRefusal = said.retry ? '' : said.words;
+                paintRefusal();
                 sheet?.reposition();
+            } else if (said.retry && openPopover?.record === record) {
+                openPopover.sync();  // sheet was already reopened while this saved 503 was in flight
+            } else {
+                deps.toast(said.words, 'error');  // its sheet went while the answer was on its way
             }
         } finally {
             busy = false;
@@ -584,16 +711,16 @@ export function openCardModel(record) {
                 });
             }
         }
-        const last = servedWords(now.processing?.last);
-        write(served, last);
-        // Reserved (empty, one line high) while the work runs on a named tier: its receipt may arrive with the sheet open.
-        served.hidden = !last && !tierNamed(workTier(now));
+        write(served, receiptWords(now.processing?.last));
+        write(servedSizer, RECEIPT_SIZER());
         const mainName = now.main ? shortName(now.main) : '';
-        // A fallback's three exits; any other work is moved from the list alone (its Main row follows Main).
+        // A fallback's exits (`wait` is omitted when the turn's surface cannot park on a wait card); any other work
+        // is moved from the list alone (its Main row follows Main).
         const offered = said.fallback ? [
             ['return', fmt('Return to {model}', { model: said.leftName || mainName }),
                 said.leftMain && mainName ? fmt('{model} · at the next step', { model: mainName }) : tr('model.act.return.sub', 'at the next step')],
-            ['wait', fmt('Wait for {model}', { model: said.leftName || mainName }), tr('model.act.wait.sub', 'no paid calls until it answers')],
+            ...(now.canWait === false ? [] : [['wait', fmt('Wait for {model}', { model: said.leftName || mainName }),
+                tr('model.act.wait.sub', 'no paid calls until it answers')]]),
             ['keep', fmt('Keep on {model}', { model: said.said.short }), tr('model.act.keep.sub', 'your choice from now on')],
         ] : [];
         const key = JSON.stringify(offered);
@@ -634,19 +761,27 @@ export function openCardModel(record) {
         return { choice: own, resolved: tier, busy, scope: `${stated} · ${scope}`, ...here };
     };
 
+    const keepFocus = (event) => { if (event.target?.closest?.('button')) event.preventDefault(); };
     const onActs = (event) => {
         const made = event.target?.closest?.('.card-model-act');
         if (made) run(made.dataset.act);
     };
-    const onRetry = () => { if (again) run(again.action, again.route, again.requestId, again.tier); };
+    const onRetry = () => {
+        const pending = state.pendingRetry;
+        if (pending && pending.target === state.view?.target) {
+            run(pending.action, pending.route, pending.requestId, pending.tier, pending.origin);
+        }
+    };
     function close({ focus = false } = {}) {
         if (closed) return;
         closed = true;
+        head.removeEventListener('mousedown', keepFocus);
         acts.removeEventListener('click', onActs);
         retry.removeEventListener('click', onRetry);
         unsubscribe();
         unwatchHead();
         releaseClampFade(title.querySelector('.card-model-pop-line'));
+        disposeServedFade();
         sheet?.close({ focus: false });
         if (openPopover === handle) openPopover = null;
         if (state.pressable) state.fact.setAttribute('aria-expanded', 'false');
@@ -661,7 +796,9 @@ export function openCardModel(record) {
             if (!state.view?.target || record.cardModel !== state) { close({ focus: false }); return; }
             readTierDetail();
             paintHead();
+            paintRefusal();
             sheet?.paint();
+            if (!refusal.hidden) sheet?.reposition();
         },
     };
     paintHead();
@@ -691,6 +828,7 @@ export function openCardModel(record) {
     void store.readRecents();
     unsubscribe = store.subscribe(() => { if (!closed) { readTierDetail(); paintHead(); sheet?.paint(); } });
     readTierDetail();
+    head.addEventListener('mousedown', keepFocus);
     acts.addEventListener('click', onActs);
     retry.addEventListener('click', onRetry);
     state.fact.setAttribute('aria-expanded', 'true');

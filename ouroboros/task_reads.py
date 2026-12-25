@@ -85,6 +85,9 @@ class TaskReads:
         self.replica_results: set[str] = set()  # effective reads that loaded a noncanonical task document
         self._view_seqs: Dict[Tuple[str, str], Optional[int]] = {}  # (root, task id) -> the revision its view was read at
         self._ending_words: Dict[Tuple[str, str], Optional[str]] = {}  # one dropped field, read back by address
+        self._manifests: Dict[Tuple[str, str], Optional[list]] = {}  # capture-selection facts, by address
+        self._answer_sources: Dict[str, Tuple[str, str]] = {}  # task id -> the replica view that lent its answer
+        self._replica_roots: Dict[str, str] = {}  # task id -> last successful load's key, absent for our own root
         self._successors: Dict[str, str] = {}  # canonical task id -> the successor its projection overlays
         self.store_reads = 0  # store transactions this read opened (cost evidence for tests)
         self.failed = False  # a read the store could not answer: what this page shows is not known to be current
@@ -139,7 +142,7 @@ class TaskReads:
             log.debug("Batched task facts unavailable; reading per task", exc_info=True)
 
     def _prefetch(self, task_ids: Iterable[str]) -> None:
-        from ouroboros.task_results import cancellation_blocks_child_result
+        from ouroboros.task_results import cancellation_blocks_child_result, task_result_ended
         from ouroboros.task_status import _child_drive_candidates
 
         frontier = {str(task_id) for task_id in task_ids if str(task_id or "").strip()}
@@ -166,6 +169,9 @@ class TaskReads:
                     replicas.setdefault(child, set()).add(task_id)
         for child, ids in replicas.items():
             self._fetch(child, ids)
+        # Whether an ended replica's capture is withdrawn needs its canonical row's history: one read for the page.
+        self._read_manifests(self.root, {tid for child, ids in replicas.items() for tid in ids
+                                         if task_result_ended(self._peek(child, tid))})
 
     def overlaid(self, task_ids: Iterable[str]) -> set:
         """``task_ids`` and the canonical successors their effective projections overlay, as far as
@@ -189,12 +195,17 @@ class TaskReads:
         now when no batch held it."""
         from ouroboros.task_results import _normalize_swarm_efficiency
 
-        root = pathlib.Path(root)
-        if (str(root), str(task_id)) not in self._documents:
-            self._fetch(root, [str(task_id)])
-        text = self._documents.get((str(root), str(task_id)))
-        if root != self.root and text is not None:
-            self.replica_results.add(str(task_id))
+        root, task_id = pathlib.Path(root), str(task_id)
+        key = (str(root), task_id)
+        if key not in self._documents:
+            self._fetch(root, [task_id])
+        text = self._documents.get(key)
+        if text is not None:
+            if root == self.root:
+                self._replica_roots.pop(task_id, None)
+            else:
+                self.replica_results.add(task_id)
+                self._replica_roots[task_id] = key[0]
         return _normalize_swarm_efficiency(json.loads(text)) if text is not None else None
 
     def absent(self, task_id: str) -> bool:
@@ -214,7 +225,7 @@ class TaskReads:
 
     # -- the ending a display view may lend --------------------------------------------------
     def replica_overlay(self, canonical: Dict[str, Any], replica: Dict[str, Any],
-                        canonical_root: Any, replica_root: Any) -> Dict[str, Any]:
+                        canonical_root: Any, task_id: str) -> Dict[str, Any]:
         """The replica overlay the WHOLE documents would give, from the views one page read.
 
         ``post_task_checkpoint.canonical_keeps_replica_ending`` settles a same-attempt pair of contrary
@@ -234,6 +245,8 @@ class TaskReads:
             canonical_keeps_replica_ending, project_replica_task_result_fields,
         )
 
+        # read_replica can load a different spelling than the candidate, even if it refuses the capture.
+        replica_root = self._replica_roots.get(task_id, str(self.root))
         pair = (canonical, replica)
         if self._views_may_contradict(canonical, replica):
             held = self._answer_words(canonical_root, canonical)
@@ -246,7 +259,43 @@ class TaskReads:
             overlay.pop("result", None)  # a field injected to settle an ending is no page content
         if "_result_text_present" in overlay and canonical_keeps_replica_ending(*pair):
             overlay.pop("_result_text_present", None)  # the answer's existence follows the ending that won
+        self._note_answer_source(task_id, replica, overlay, replica_root)
         return overlay
+
+    def _note_answer_source(self, task_id: str, replica: Dict[str, Any],
+                            overlay: Dict[str, Any], replica_root: str) -> None:
+        """Which document's words are the effective answer this overlay gives: the replica's when it lends the
+        answer (its presence bit or the words) and is itself settled, since ``effective_task_result`` keeps the
+        canonical answer over a non-final replica (a stale copy, a live pause); the canonical one otherwise."""
+        from ouroboros.task_status import FINAL_STATUSES
+
+        if ("_result_text_present" in overlay or "result" in overlay) and replica.get("status") in FINAL_STATUSES:
+            self._answer_sources[task_id] = (replica_root, task_id)
+        else:
+            self._answer_sources.pop(task_id, None)
+
+    def answer_pin(self, task_id: str, attempt: Any) -> Optional[Tuple[str, str, int]]:
+        """``(root, task id, revision)`` of the stored words that are ``task_id``'s effective answer on this page: the
+        canonical view's, or the replica view whose answer its effective read lent (``replica_overlay``), each at the
+        revision its own view was read at, so ``task_store.result_text_at`` returns those bytes or nothing once the row
+        moved. ``None`` where that view's revision was not captured or the view records another attempt than
+        ``attempt`` (the card's): never another document's revision or another attempt's words in its place."""
+        from ouroboros.project_completion_facts import recorded_attempt
+
+        tid = str(task_id or "")
+        root, view_id = self._answer_sources.get(tid, (str(self.root), tid))
+        seq = self._view_seqs.get((root, view_id))
+        if not tid or seq is None or recorded_attempt(self._peek(root, view_id) or {"task_id": view_id}) != attempt:
+            return None
+        return root, view_id, seq
+
+    def answer_words_at(self, pin: Tuple[str, str, int]) -> Optional[str]:
+        """The words ``answer_pin`` names, read at most once per page (shared with ``replica_overlay``'s own read of
+        the same view); ``None`` when the row moved or the store cannot answer."""
+        root, task_id, seq = pin
+        if self._view_seqs.get((root, task_id)) != seq:
+            return None  # a pin this read did not take
+        return self._answer_words(root, {"task_id": task_id})
 
     def _views_may_contradict(self, canonical: Dict[str, Any], replica: Dict[str, Any]) -> bool:
         """Whether the answer's words could still change this pair's ending: a display pair the views
@@ -287,6 +336,47 @@ class TaskReads:
                     log.debug("Answer words unavailable for %s", key[1], exc_info=True)
             self._ending_words[key] = words
         return self._ending_words[key]
+
+    def manifest_rows(self, document: Dict[str, Any], root: Any) -> Optional[Iterable[Any]]:
+        """Capture-selection facts at this view's own revision, never page content. Canonical rows of ended replicas
+        are batched; producer rows are read only when selection needs them, once per page. ``None`` means the row's
+        revision moved or is unknown, or the store cannot answer; ``[]`` confirms no capture facts at that revision."""
+        if "_result_text_present" not in document:
+            return document.get("artifacts") or ()
+        key = (str(pathlib.Path(root)), str(document.get("task_id") or ""))
+        if key not in self._manifests:
+            self._read_manifests(pathlib.Path(root), {key[1]})
+        return self._manifests[key]
+
+    def _read_manifests(self, root: pathlib.Path, task_ids: Iterable[str]) -> None:
+        from ouroboros.task_store import manifest_rows_at
+
+        key = str(root)
+        wanted = {tid for tid in task_ids if (key, tid) not in self._manifests}
+        pins = {tid: seq for tid in wanted if tid and (seq := self._view_seqs.get((key, tid))) is not None}
+        found: Dict[str, list] = {}
+        if pins:
+            self.store_reads += 1
+            try:
+                found = manifest_rows_at(root, pins)
+            except Exception:
+                log.debug("Manifest rows unavailable in %s", key, exc_info=True)
+        self._manifests.update({(key, tid): found.get(tid) for tid in wanted})
+
+    @property
+    def effective_read_complete(self) -> bool:
+        """A reusable state needs the selection evidence too. None means unavailable at the pinned revision;
+        an empty list confirms no capture. A replica manifest compared against capture history can depend on
+        filesystem address evidence outside those revisions. History's document-failure flag is unchanged."""
+        from ouroboros.workspace_capture_result import _has_manifest
+
+        if self.failed or None in self._manifests.values() or None in self._ending_words.values():
+            return False
+        canonical = str(self.root)
+        return not any(root != canonical and _has_manifest(rows) and any(
+            row.get("kind") == "workspace_capture_history" and row.get("path")
+            for row in self._manifests.get((canonical, task_id), ()))
+            for (root, task_id), rows in self._manifests.items())
 
     # -- once-per-read facts ----------------------------------------------------------------
     def queue_snapshot(self, root: Any) -> Dict[str, Any]:

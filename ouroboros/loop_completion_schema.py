@@ -7,6 +7,7 @@ back as a narrow adapter of the ordinary completion request: the report its auth
 record. It grants no other tool, sends nothing and leaves every other task, chat or Presence turn as it was.
 """
 from __future__ import annotations
+import hashlib
 import json
 from typing import Any
 
@@ -255,6 +256,155 @@ def resolve_completion_selection(tools: Any, limit_ctx: Any, content: Any, *, em
                                                         emit_progress=emit_progress)
 
 
+def _draft_hold_cause(ctx: Any, request: dict, error: str, *, source_moved: bool, subject_refused: bool) -> str:
+    """A hold for dialogue, not just the loss or movement of a completion fence."""
+    from ouroboros.loop_messages import ACK_OWNER_INPUT_UNREAD, ACK_OWNER_SOURCE_CHANGED
+    from ouroboros.owner_mailbox import KIND_OWNER_TEXT, KIND_TASK_MESSAGE
+    from ouroboros.owner_words import OWNER_WORD_SOURCES
+    from ouroboros.safety_evidence import stamp_voice
+
+    observation = request.get("observation") or {}
+    if source_moved:
+        cause = "owner_input_changed"
+    elif subject_refused:
+        ack = getattr(ctx, "_acceptance_source_ack", None)
+        if ack is None or not error.startswith(ack.cause + " "):
+            return ""
+        if ack.cause == ACK_OWNER_INPUT_UNREAD:
+            dialogue = {"direct_incoming", KIND_OWNER_TEXT, f"{KIND_TASK_MESSAGE}:ancestor_task"}
+            if dialogue.intersection(ack.facts.get("pending_kinds") or ()):
+                return ack.cause
+            # A quiz answer's kind alone cannot tell a comment from a bare press: the typed snapshot does.
+            return ack.cause if ack.facts.get("pending_quiz_comment") else ""
+        if ack.cause != ACK_OWNER_SOURCE_CHANGED:
+            return ""
+        observation, cause = observation.get("subject") or {}, ack.cause
+    else:
+        return ""
+    # A corpus comparison can also differ after a press, read receipt, or generation-only change.
+    # Look only at addressed words actually added since the observation; old snapshots offer nothing new.
+    count = observation.get("owner_row_count")
+    if type(count) is not int or count < 0:
+        return ""
+    rows = (getattr(ctx, "_owner_directives", None) or [])[count:]
+    return cause if any(isinstance(row, dict) and not row.get("carried") and (
+        row.get("source") == "principal_task_message"
+        or row.get("source") in OWNER_WORD_SOURCES and stamp_voice(row) == "owner"
+    ) for row in rows) else ""
+
+
+def acceptance_subject_error(subject: Any, count: int, default_indices: Any) -> str:
+    """Validate a subject's arguments without recording any acknowledgement."""
+    if not isinstance(subject, dict) or getattr(subject, "duplicate_keys", set()) or set(subject) - {
+        "owner_source_sha256", "effective_criteria", "material_tool_indices",
+    }:
+        return "acceptance_subject requires an exact owner source and optional criteria/tool indices"
+    if "effective_criteria" in subject and (not isinstance(subject["effective_criteria"], str)
+                                            or not subject["effective_criteria"].strip()):
+        return "effective_criteria must state the complete current requirements"
+    indices = subject.get("material_tool_indices", default_indices)
+    if not isinstance(indices, (list, tuple)) or any(type(i) is not int or not 0 <= i < count for i in indices):
+        return "material_tool_indices must address tool results available to this Main turn"
+    if not isinstance(subject.get("owner_source_sha256"), str):
+        return "acceptance_subject.owner_source_sha256 must be the observed selector's sha256 string"
+    return ""
+
+
+def offer_refused_answer(ctx: Any, request: dict, text: str | None, error: str, conflict: Any, *,
+                         source_moved: bool, subject_refused: bool) -> str:
+    """Keep the whole answer a ``finish_task`` call offered when new owner-authority input held it (#4469), and name it.
+
+    The fence stays: these bytes are not selected, retained, published or shown, and an earlier candidate keeps its
+    bytes, revision, control and silence. After reading the input the author's next explicit selection may name them
+    by ``answer_sha256`` (``offered_selection``) and passes every check a selection passes; a later refusal of this
+    kind offers its own call's bytes instead, and an accepted selection ends the offer. Returns the sentence the hold
+    notice adds, or "" where the call offered no whole answer of its own (a hash selection, silence without words,
+    contradictory or unknown sibling requests) or another cause held it, leaving an earlier offer as it was."""
+    if (conflict is not False or request.get("source") != "finish_task" or request.get("action") != "finish"
+            or "answer" not in request or not isinstance(text, str) or not text.strip()):
+        return ""
+    # A corpus move is checked before the ordinary acknowledgement. It cannot turn an independently
+    # invalid subject into an eligible literal draft.
+    observed = (request.get("observation") or {}).get("subject") or {}
+    subject = request.get("acceptance_subject")
+    if subject is not None and (acceptance_subject_error(
+            subject, int(observed.get("tool_count") or 0), getattr(ctx, "_delivery_material_tool_indices", ()))
+            or subject["owner_source_sha256"] != observed.get("owner_source_sha256")):
+        return ""
+    if not (code := _draft_hold_cause(ctx, request, error, source_moved=source_moved, subject_refused=subject_refused)):
+        return ""
+    sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    # ``author``: the send that wrote it, alone able to repair it once chosen (``mermaid_repair.authoring_route``);
+    # ``attempt``: the attempt whose call wrote these bytes, when known (``delivery_facts.note_author``)
+    ctx._completion_offered = {"answer_sha256": sha256, "answer": text, "refusal": code,
+                               "author": request.get("_answer_route", {}),
+                               **({"attempt": staged} if (staged := written_by(ctx, request, "answer")) is not None
+                                  else {})}
+    return ("; the whole answer this call offered is kept unselected as answer_sha256=" + sha256
+            + ": after reading the new input, select it by that hash with the fresh owner-source selector, "
+              "or supply complete bytes")
+
+
+def offered_selection(offered: Any, selector: Any) -> tuple[str, str] | None:
+    """``(bytes, "")`` when ``selector`` names the unselected answer a held call offered (``offer_refused_answer``)."""
+    text = offered.get("answer") if isinstance(offered, dict) else None
+    if (selector and isinstance(text, str) and offered.get("answer_sha256") == selector
+            and hashlib.sha256(text.encode("utf-8")).hexdigest() == selector):
+        return text, ""
+    return None
+
+
+def completion_offer_selection(ctx: Any, request: dict) -> tuple[str | None, str] | None:
+    """Resolve the offered bytes, not their authority. Both rails must still validate the subject."""
+    if request.get("source", "finish_task") != "finish_task" or request.get("action") != "finish":
+        return None
+    if offered := offered_selection(getattr(ctx, "_completion_offered", None), request.get("answer_sha256")):
+        return offered if request.get("acceptance_subject") is not None else (
+            None, "selection_requires_source: use the fresh acceptance_subject.owner_source_sha256 with this draft")
+    return None
+
+
+def apply_forced_completion_subject(live: Any, ctx: Any, trace: dict | None, parsed: Any, candidate: Any) -> bool:
+    """An offered hash requires fresh ingress acknowledgement even on a hard rail.
+
+    An acknowledgement alone leaves a retained hash bound to its earlier material; the final sample checks it.
+    A refused subject still degrades a literal or retained selection's binding."""
+    from ouroboros.loop_delivery import DeliveryCandidate, _forced_unaccepted_binding, apply_delivery_subject_decision
+    from ouroboros.outcomes import REASON_DELIVERY_CONTROL_DEGRADED
+
+    if not isinstance(parsed, dict) or (subject := parsed.get("acceptance_subject")) is None:
+        return True
+    applied, error = (apply_delivery_subject_decision(ctx.tools, ctx, trace, subject)
+                      if ctx is not None and trace is not None else
+                      (False, "forced subject has no current source observation context"))
+    if trace is not None:
+        trace["forced_acceptance_subject"] = {"applied": applied, "reason": error}
+    if not applied:
+        verdict = getattr(live, "_forced_completion", None) or {}
+        if (verdict.get("request") or {}).get("_requires_offered_source"):
+            live._forced_completion = {"request": None, "error": error}
+        elif ctx is not None and trace is not None and isinstance(candidate, DeliveryCandidate):
+            candidate.acceptance_binding = _forced_unaccepted_binding(ctx.tools, candidate, REASON_DELIVERY_CONTROL_DEGRADED)
+    return applied
+
+
+def selected_completion_text(request: dict, candidate: Any, messages: list,
+                             held_sha256: str = "") -> tuple[str | None, str]:
+    """Resolve exact literal, retained, or whole held prose bytes on the ordinary and forced paths."""
+    if "answer" in request:
+        text = request["answer"]
+        return (text, "") if isinstance(text, str) and (text.strip() or request.get("allow_empty")) else (None, "answer_unavailable")
+    selector = request.get("answer_sha256")
+    if candidate is not None and selector == candidate.content_sha256:
+        return candidate.full_text, ""
+    if selector and selector == held_sha256:
+        for row in reversed(messages):
+            text = row.get("content")
+            if row.get("role") == "assistant" and isinstance(text, str) and hashlib.sha256(text.encode("utf-8")).hexdigest() == selector:
+                return text, ""
+    return None, "selection_unavailable: select the current retained/whole held answer or supply complete bytes"
+
+
 def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, drain=None) -> dict:
     """Round-top mail comes before either a retained prose answer or its saved tool tail."""
     from ouroboros.delivery_seal import _release_for_owner_followup
@@ -276,16 +426,30 @@ def drain_before_completion(tools: Any, ctx: Any, *, pending_candidate: bool, dr
             live._restored_owner_revision = None  # nothing prepared waits to be revised (``ends_before_revision``)
         return controls
 
+    offer = ""
+    if isinstance(staged, dict) and not selected:
+        from ouroboros.tool_capabilities import completion_observation_calls
+
+        observation = staged.get("observation") or {}
+        calls = (ctx.llm_trace.get("tool_calls") or [])[int(observation.get("tool_count") or 0):]
+        if observation.get("owner_source_sha256") and not completion_observation_calls(calls):
+            offer = offer_refused_answer(live, staged, staged.get("answer"), "owner_input_changed",
+                                        getattr(live, "_completion_conflict", None),
+                                        source_moved=True, subject_refused=False)
     live._completion_request = live._completion_selected = None
     live._completion_conflict = live._presence_completion_accepted = False
     _void_presence_completion(live, ctx.messages)
+    if offer:
+        _append_or_merge_user_message(ctx.messages, "[SYSTEM NOTICE] Completion held: My human wrote after this "
+                                      "answer was prepared. Consider their update before selecting an answer again."
+                                      + offer, slot=live)
     if candidate is not None:
         candidate.finalization_control = "owner_revision_required"
     if not pending_candidate or controls.get("agent_note"):  # neither reaches the restored candidate's hold in the loop
         _release_for_owner_followup(live, ctx.llm_trace)
         if selected or getattr(candidate, "control_episode_seen", False):
             _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required")
-        else:
+        elif not offer:
             _append_or_merge_user_message(ctx.messages, "[SYSTEM NOTICE] Completion held: My human wrote after this "
                 "answer was prepared. Consider their update before selecting an answer again.", slot=live)
         observe_completion_hold(tools, ctx, "resume" if pending_candidate else "selection", "owner_input_changed")
@@ -319,16 +483,44 @@ def ends_before_revision(tool_ctx: Any, candidate: Any, reason_code: str, deadli
         reason_code in {"deadline_local", "finalization_grace"} or owner_deadline_exhausted(deadline_ts=deadline_ts))
 
 
-def fixed_arguments(ctx: Any) -> list[str]:
-    """The selection arguments the ceiling fixes on this schedule's door: a fixed report is never the author's act.
-    Any other frozen binding (the older call's ``outcome``) is applied at dispatch like a Presence call's."""
+def fixed_arguments(ctx: Any, tool: str = SCHEDULE_DOOR, names: Any = _SELECTION_ARGUMENTS) -> list[str]:
+    """The ``names`` among ``tool``'s arguments the frozen ceiling fixes (by default the selection arguments of this
+    schedule's door): a fixed value is never the author's act, so the door refuses it and no writer is named for it
+    (``written_by``, ``owner_delivery.own_words``). Any other frozen binding (the older call's ``outcome``) is
+    applied at dispatch like a Presence call's."""
     from ouroboros.contracts.task_contract import canonical_tool_name
     from ouroboros.presence_authority import presence_ceiling_from_context
 
     ceiling = presence_ceiling_from_context(ctx)
     return sorted({str(binding.argument_path[0]) for grant in (ceiling.tool_grants if ceiling else ())
-                   if canonical_tool_name(grant.name) == SCHEDULE_DOOR for binding in grant.bindings
-                   if binding.argument_path and binding.argument_path[0] in _SELECTION_ARGUMENTS})
+                   if canonical_tool_name(grant.name) == tool for binding in grant.bindings
+                   if binding.argument_path and binding.argument_path[0] in names})
+
+
+def staged_selection(ctx: Any, checked: dict, *, source: str, reply_later: bool) -> dict:
+    """Freeze the selection and its writer before the batch can park. Only an authored literal can carry this
+    send: a hash chooses another offer; a fixed answer belongs to the host. The private send stays in continuation
+    state, not in the refusal trace (``loop_delivery.consume_completion_request``)."""
+    from copy import deepcopy
+
+    from ouroboros import mermaid_check, mermaid_repair
+
+    staged = {**checked, "source": source, "reply_later": reply_later,
+              **({"_staged_by": by} if type(by := getattr(ctx, "authoring_attempt", None)) is int else {}),
+              "observation": deepcopy(getattr(ctx, "_completion_observation", {}))}
+    if (source == "finish_task" and mermaid_check.names_mermaid(checked.get("answer"))
+            and not fixed_arguments(ctx, source, {"answer"}) and (route := mermaid_repair.authoring_route(ctx))):
+        staged["_answer_route"] = route
+    return staged
+
+
+def written_by(ctx: Any, request: Any, argument: str) -> int | None:
+    """The attempt that staged ``request`` (``_staged_by``) as the writer of its ``argument`` (``answer``, ``summary``),
+    unless the frozen ceiling fixed that argument of the staging tool: the host's words name no writer."""
+    staged = request.get("_staged_by") if isinstance(request, dict) else None
+    if type(staged) is not int or fixed_arguments(ctx, str(request.get("source") or "finish_task"), {argument}):
+        return None
+    return staged
 
 
 def fixed_refusal(ctx: Any) -> Any:

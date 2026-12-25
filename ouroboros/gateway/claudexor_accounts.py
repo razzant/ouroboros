@@ -23,7 +23,9 @@ poll/cancel/reconcile; typed 409 passes through only for input and reconcile,
 with stable ``code`` plus ``required_actions`` when the engine names the
 continuation. A create-time daemon 400/409 — or the frozen retryable 503
 terminal-transport probe verdict — passes through with its status, code,
-actions and the engine's own sentence. Connect maintenance problems also keep
+actions and the engine's own sentence; an untyped create 409 adds
+``context.active_login`` when the same daemon reads back exactly one current
+login job of that harness (#5499). Connect maintenance problems also keep
 the engine's status, context and retryability. Outside that maintenance branch,
 transport/discovery failures, other daemon 5xx and untyped poll/cancel conflicts
 collapse to this proxy's honest 503.
@@ -51,6 +53,7 @@ import asyncio
 import copy
 import datetime
 import logging
+import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
@@ -103,11 +106,11 @@ _SETUP_LOGIN_TRANSPORTS = {
     "external_terminal": "client_pty",
 }
 
-# Claudexor 3.6.0 assigned the generic ``internal_error`` code to a duplicate
-# profile's HTTP 409. Neither spelling is sufficient on its own: only the
-# canonical exact-row read below can turn one of these legacy conflicts into
-# an idempotent retry.
-_LEGACY_PROFILE_CONFLICT_CODES = {"http_409", "internal_error"}
+# An HTTP 409 the engine did not type: Claudexor 3.6.0's duplicate profile,
+# and setup-create's refusal beside another active login job of the harness.
+# Neither spelling says which; only an exact read from the same daemon explains
+# one (the profile row below, ``_active_login`` for setup-create), never prose.
+_UNTYPED_CONFLICT_CODES = {"http_409", "internal_error"}
 
 
 def _harness_setup_login(capabilities: Dict[str, Any], harness: str) -> Tuple[str, str]:
@@ -292,7 +295,7 @@ def _account_profile_visible(wrapper: Any, capable) -> bool:
 _STATUS_LOCK = threading.Lock()
 _ACCOUNT_WRITE_LOCK = threading.Lock()  # RPC + confirmation order, never held by a reader
 _STATUS_IN_FLIGHT: Dict[tuple, Future] = {}
-_ACCOUNTS_REVISION = 0  # raised only by _account_changed, under _STATUS_LOCK; the fence reads it lock-free
+_ACCOUNTS_REVISION = 0  # raised under _STATUS_LOCK by an account change or a sign-in seen settled; read lock-free
 _STATUS_READ_SEQUENCE = 0
 _FACET_MEMORY: Dict[Tuple[str, str, bool], Dict[str, Any]] = {}
 _FACET_FIELDS = {"catalog": ("harnesses",), "accounts": ("profiles",),
@@ -300,8 +303,8 @@ _FACET_FIELDS = {"catalog": ("harnesses",), "accounts": ("profiles",),
 
 
 def _status_payload(include_models: bool, *, join: bool = True) -> Dict[str, Any]:
-    """The status answer: joins a read of the same variant already in flight (an owner
-    wake passes ``join=False`` and reads anew); every caller gets its own copy."""
+    """Join the same variant in flight unless the caller needs a post-event read.
+    Every caller gets its own copy."""
     from ouroboros.claudexor_daemon import owned_config_dir
 
     global _STATUS_READ_SEQUENCE
@@ -387,6 +390,26 @@ def _account_changed(harness: str, profile_id: str, enabled=None, *, home: str |
     from ouroboros.subscription_census import account_changed
 
     account_changed(enabled)  # a removal or disable marks the census pending; every change asks for a read
+
+
+_LOGIN_SETTLED = frozenset({"succeeded", "failed", "cancelled", "timed_out", "interrupted_unknown", "not_supported"})
+
+
+def _advance_accounts_revision() -> None:
+    global _ACCOUNTS_REVISION
+    with _STATUS_LOCK:
+        _ACCOUNTS_REVISION += 1
+
+
+def _login_seen(envelope: Dict[str, Any]) -> Dict[str, Any]:
+    """A sign-in job seen settled may have changed what the engine says of its account (Claudexor #793: Google can
+    refuse a signed-in account where it runs). Reads begun before this answer cannot speak for that roster: the
+    revision moves, so a full or passive read asked after it, from any window, never joins an older one, and one that
+    crosses it is discarded (``coherent_accounts``). The held roster is not edited: no account was written."""
+    job = envelope.get("job") if isinstance(envelope, dict) else None
+    if isinstance(job, dict) and job.get("state") in _LOGIN_SETTLED:
+        _advance_accounts_revision()
+    return envelope
 
 
 def _with_facet_memory(payload: Dict[str, Any], include_models: bool = False,
@@ -553,19 +576,23 @@ def _read_status_payload(include_models: bool) -> Dict[str, Any]:
                 return {"snapshots": gateway.quota_snapshots(), "absences": []}
 
             def _capability_marks() -> Dict[str, Any] | None:
-                from ouroboros.gateways.claudexor_routing import capability_marks_supported, read_capability_marks
+                from ouroboros.gateways.claudexor_routing import (
+                    capability_marks_supported, observation_marks_supported, read_capability_marks,
+                )
                 from ouroboros.utils import utc_now_iso
 
                 # Optional and passive: an engine that does not advertise the rows (or
                 # whose catalog is unreadable: resource_capabilities_read owns that) is
                 # not asked, and a failed read is one dated fact, never "no marks".
                 try:
-                    if not capability_marks_supported(operations_call.result()):
+                    ops = operations_call.result()
+                    if not capability_marks_supported(ops):
                         return None
+                    include_obs = observation_marks_supported(ops)
                 except Exception:
                     return None
                 try:
-                    return {"evidence": read_capability_marks(gateway)}
+                    return {"evidence": read_capability_marks(gateway, include_observations=include_obs)}
                 except Exception:
                     return {"failed_at": utc_now_iso()}
             # The catalog, profile and quota reads are INDEPENDENT GETs over one
@@ -718,17 +745,26 @@ def _read_status_payload(include_models: bool) -> Dict[str, Any]:
     return payload
 
 
-def _harness_models(gateway, harness_id, per_account, profile_id=""):
-    """The native program inventory for one agent session, on Auto or its exact credential."""
+def _harness_models(gateway, harness_id, per_account, profile_id="", families="unread", contexts="", route=""):
+    """The native program inventory for one agent session, on Auto or its exact credential. ``families`` is the
+    serving catalog's ``model_families_declaration``, returned as the row's ``model_families``: only ``declared``
+    asks each account catalog for the ``family/<key>`` selectors the engine resolves for it (``[]`` = none, an
+    account without the field = not read); ``undeclared`` is an engine without families; ``unread`` says nothing.
+    ``contexts`` is ``model_contexts_declaration``, given only by an explicit read of the context offers: its
+    ``declared`` asks for ``modelContexts`` the same way. ``route`` narrows the accounts view to one credential route
+    (``local_session`` hides the api-key accounts' rows): the caller negotiates that declaration first."""
     from ouroboros.gateway.models import account_catalog_models
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     if not per_account:
         if profile_id:
             raise ClaudexorUnavailable("profile_catalog_unsupported", "This engine cannot list models for a pinned agent account.")
-        return {"models": gateway.harness_models(harness_id)}
+        return {"models": gateway.harness_models(harness_id), "model_families": families}
     catalog = gateway.harness_model_catalog(harness_id, view="accounts",
-                                           **({"credential_profile_id": profile_id} if profile_id else {}))
+                                           **({"credential_profile_id": profile_id} if profile_id else {}),
+                                           **({"route": route} if route else {}),
+                                           **({"include_model_families": True} if families == "declared" else {}),
+                                           **({"include_model_contexts": True} if contexts == "declared" else {}))
     models = [
         {**model, "credential_profile_id": account.get("credentialProfileId"),
          "availability": account.get("availability"), "problem": account.get("problem"),
@@ -736,30 +772,53 @@ def _harness_models(gateway, harness_id, per_account, profile_id=""):
          "catalog_source": source.get("source")}
         for account, source, model in account_catalog_models(catalog)
     ]
-    return {"models": models, "model_catalog": catalog}
+    return {"models": models, "model_catalog": catalog, "model_families": families}
 
 
-def session_model_catalog(harness_id, profile_id):
-    """Read one native session inventory on demand, without asking other programs or waking the engine."""
+def session_model_catalog(harness_id, profile_id, contexts=False):
+    """Read one native session inventory on demand, without asking other programs or waking the engine. ``contexts``
+    reads the account-scoped offers on the engine that serves local native runs; ordinary discovery stays on the
+    owned engine. A work-scope answer must not be joined with the owned account roster, even for equal profile IDs.
+    The unpinned offers read is route-scoped to ``local_session`` where the serving operation declares the filter:
+    a mixed roster's api-key account never answers that read (the engine reads its rows generation-free), so its row
+    alone would leave every subscription's windows unconfirmed in Auto. A pinned read stays unscoped: its pin names
+    the one account asked."""
+    from ouroboros import execution_domain
     from ouroboros.claudexor_daemon import read_owned_gateway
-    from ouroboros.gateways.claudexor import account_catalog_supported
+    from ouroboros.gateways.claudexor_metadata import (
+        HARNESS_MODELS_PATH, account_catalog_supported, model_contexts_declaration, model_families_declaration,
+        operation_query_supported,
+    )
 
-    row = {"id": harness_id}
+    row = {"id": harness_id, "model_families": "unread", **({"model_contexts": "unread"} if contexts else {})}
     result = {"items": [], "model_sources": [], "errors": [], "session_catalog": row}
     try:
-        with read_owned_gateway() as gateway:
+        # Name the requested scope even when its engine does not answer. Routing and store validation stay
+        # with execution_domain, which reads the same generation-pinned policy.
+        if contexts and execution_domain.current() is not None:
+            row["context_account_scope"] = "work"
+        with (execution_domain.native_gateway(start_owned=False) if contexts else read_owned_gateway()) as gateway:
             try:
                 operations = gateway.operations()
             except Exception:
                 operations = []  # An engine without account-view support can still serve its native Auto catalog.
-            row.update(_harness_models(gateway, harness_id,
-                account_catalog_supported(operations, "/v2/harnesses/:id/models"), profile_id))
+            # What the operation catalog declares about families is its own fact: a failed model read keeps it.
+            row["model_families"] = model_families_declaration(operations)
+            if contexts:
+                row["model_contexts"] = model_contexts_declaration(operations)
+            route = ("local_session" if not profile_id and row.get("model_contexts") == "declared"
+                     and operation_query_supported(operations, method="GET", path=HARNESS_MODELS_PATH,
+                                                   name="route", value="local_session") else "")
+            row.update(_harness_models(gateway, harness_id, account_catalog_supported(operations, HARNESS_MODELS_PATH),
+                                       profile_id, row["model_families"], row.get("model_contexts", ""), route))
             if row.get("model_catalog", {}).get("partial"):
                 result["partial"] = True
     except Exception as exc:
         code = str(getattr(exc, "code", "catalog_unavailable"))
         row.update(models=[], models_error=code)
-        result["errors"].append({"provider_id": "claudexor", "harness_id": harness_id, "code": code, "error": str(exc)})
+        # Work engine discovery errors can carry the administrator's descriptor path. Keep the typed cause.
+        message = "Could not read the deployment's work engine catalog." if row.get("context_account_scope") else str(exc)
+        result["errors"].append({"provider_id": "claudexor", "harness_id": harness_id, "code": code, "error": message})
     return result
 
 
@@ -773,19 +832,23 @@ def _attach_model_catalogs(gateway: Any, rows: List[Dict[str, Any]], operations:
     every read ends while the client is open, and the rows are filled in catalog
     order. A refused read stays that row's ``models_error``; any other failure
     leaves the status read."""
-    from ouroboros.gateways.claudexor import ClaudexorUnavailable, account_catalog_supported
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.gateways.claudexor_metadata import (
+        HARNESS_MODELS_PATH, account_catalog_supported, model_families_declaration,
+    )
 
     targets = [row for row in rows if row["id"]]
     if not targets:
         return
-    per_account = account_catalog_supported(operations, "/v2/harnesses/:id/models")
+    per_account = account_catalog_supported(operations, HARNESS_MODELS_PATH)
+    families = model_families_declaration(operations)
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-        calls = [(row, pool.submit(_harness_models, gateway, row["id"], per_account)) for row in targets]
+        calls = [(row, pool.submit(_harness_models, gateway, row["id"], per_account, "", families)) for row in targets]
     for row, call in calls:
         try:
             row.update(call.result())
-        except ClaudexorUnavailable as exc:
-            row.update(models=[], models_error=exc.code)
+        except ClaudexorUnavailable as exc:  # the catalog's family declaration stays: only the model list failed
+            row.update(models=[], models_error=exc.code, model_families=families)
 
 
 
@@ -905,12 +968,20 @@ async def api_claudexor_restart(request: Request) -> JSONResponse:
     not an error that hides the stop). A preview that no longer holds is 409
     ``restart_preview_stale`` with the fresh ``preview``; nothing was stopped.
     """
+    from ouroboros.claudexor_daemon import owned_config_dir
     from ouroboros.claudexor_restart import RestartRefused, restart_engine, restart_preview
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     def _restart(token: str) -> Dict[str, Any]:
         receipt = restart_engine(token)
         try:
+            if receipt.get("stop") in ("stopped", "nothing_to_stop"):
+                # Existing callers keep their Future; later GETs must not join it,
+                # even when the restart's own status read fails.
+                home = str(owned_config_dir())
+                with _STATUS_LOCK:
+                    for key in [key for key in _STATUS_IN_FLIGHT if key[0] == home]:
+                        del _STATUS_IN_FLIGHT[key]
             status = _status_payload(include_models=False, join=False)
         except Exception as exc:  # the restart happened: its receipt is never answered as a refusal
             log.exception("api_claudexor_restart: the status read after the restart failed")
@@ -1002,6 +1073,35 @@ def _is_immediate_missing_cli_job(job: Dict[str, Any], harness: str) -> bool:
             and job.get("authorization") is None and job.get("nativeCommand") is None)
 
 
+_SETUP_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_ACTIVE_SETUP_STATES = ("queued", "running", "waiting_for_input")
+
+
+def _active_login(gateway: Any, harness: str) -> Optional[Dict[str, Any]]:
+    """What an untyped setup-create 409 may stand beside (#5499): the ONE current
+    login job of this harness, read once from the same daemon. Two jobs, an
+    unanswered read or any field outside the wire contract answer None, and the
+    refusal stays exactly as received. A fact beside the refusal, not its proven
+    cause; the engine's sentence is never parsed. A bound profile is the
+    registry's own id (any nonempty one, hand-written rows included), kept
+    verbatim to be shown escaped; only the job id ever reaches a path."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    try:
+        jobs = gateway.active_login_jobs(harness, limit=2).get("jobs")
+    except ClaudexorUnavailable:
+        return None
+    job = jobs[0] if isinstance(jobs, list) and len(jobs) == 1 and isinstance(jobs[0], dict) else {}
+    job_id, profile, transport = job.get("jobId"), job.get("profileId"), job.get("transport", "daemon")
+    if not (job.get("harness") == harness and job.get("action") == "login"
+            and job.get("state") in _ACTIVE_SETUP_STATES and transport in ("daemon", "client_pty")
+            and isinstance(job_id, str) and _SETUP_JOB_ID.fullmatch(job_id)
+            and (profile is None or (isinstance(profile, str) and 0 < len(profile) <= 256
+                                     and profile.isprintable()))):
+        return None
+    return {"job_id": job_id, "profile_id": profile, "transport": transport, "state": job["state"]}
+
+
 def _login_create(body: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.claudexor_daemon import (
         attach_login_command,
@@ -1091,7 +1191,7 @@ def _login_create(body: Dict[str, Any]) -> Dict[str, Any]:
                 if exc.code == "credential_profile_exists":
                     pass
                 elif (int(getattr(exc, "status_code", 0) or 0) == 409
-                      and exc.code in _LEGACY_PROFILE_CONFLICT_CODES):
+                      and exc.code in _UNTYPED_CONFLICT_CODES):
                     # Claudexor 3.6.0 did not have the typed duplicate code.
                     # Its generic conflict is idempotent only after the daemon's
                     # exact read proves this same harness/profile row exists.
@@ -1121,6 +1221,9 @@ def _login_create(body: Dict[str, Any]) -> Dict[str, Any]:
                 # the endpoint forwards). A handshake or discovery 400 earlier in
                 # this block is engine/protocol trouble and stays the honest 503.
                 exc.login_create_verdict = True
+                if (int(getattr(exc, "status_code", 0) or 0) == 409
+                        and exc.code in _UNTYPED_CONFLICT_CODES):
+                    exc.login_active = _active_login(gateway, harness)
                 raise
 
         job = _create()
@@ -1147,7 +1250,7 @@ def _login_create(body: Dict[str, Any]) -> Dict[str, Any]:
         # inside the builder, not in the caller's local variable).
         metadata["attach_command"] = attach_login_command(job_id, argv=attach_argv)
         metadata["attach_shell"] = attach_login_shell()
-    return _login_job_response(job, **metadata)
+    return _login_seen(_login_job_response(job, **metadata))
 
 
 async def api_claudexor_login(request: Request) -> JSONResponse:
@@ -1190,6 +1293,10 @@ async def api_claudexor_login(request: Request) -> JSONResponse:
             actions = tuple(getattr(exc, "required_actions", ()) or ())
             if actions:
                 extra["required_actions"] = list(actions)
+            if getattr(exc, "login_active", None):
+                # The one current login of the harness beside an untyped create
+                # 409, so the card can show and offer to finish or cancel it.
+                extra["context"] = {"active_login": exc.login_active}
             browser_status = status if 400 <= status < 500 else 503
             return json_error(str(exc), browser_status, **extra)
         return json_error(f"{exc.code}: {exc}", 503)
@@ -1207,17 +1314,23 @@ def _login_job_call(job_id: str, op: str, value: str = "") -> Dict[str, Any]:
     only from create); every bare-job answer is wrapped exactly once by
     ``_login_job_response``."""
     from ouroboros.claudexor_daemon import owned_config_dir
-    from ouroboros.gateways.claudexor import ClaudexorGateway, discover_daemon_at
+    from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable, discover_daemon_at
 
     endpoint = discover_daemon_at(owned_config_dir())
     with ClaudexorGateway(endpoint) as gateway:
         gateway.handshake()
-        answer = gateway.setup_job_call(job_id, op, value=value)
+        try:
+            answer = gateway.setup_job_call(job_id, op, value=value)
+        except ClaudexorUnavailable as exc:
+            if op != "input" and exc.status_code in (404, 410):
+                # Missing record, not proof of sign-in or process exit. Fence the next account check anyway.
+                _advance_accounts_revision()
+            raise
     if op == "snapshot":
-        return answer
+        return _login_seen(answer)
     if op == "input":
-        return _login_job_response(answer, ok=True)
-    return _login_job_response(answer)
+        return _login_seen(_login_job_response(answer, ok=True))
+    return _login_seen(_login_job_response(answer))
 
 
 def _login_job_problem(exc: Any, op: str) -> JSONResponse:

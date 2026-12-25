@@ -114,6 +114,64 @@ def test_live_answer_mailbox_failure_then_terminal_recovers_through_accepted_ing
     assert chat_rows(runtime.root)[:len(original_history)] == original_history
 
 
+@pytest.mark.parametrize("mail_time,releases", [(None, False), ("08:01:00", False), ("08:00:00", False), ("07:59:00", True), ("unknown", False)],
+                         ids=["physical-row", "mailbox-only", "tied", "fresh-approval", "unknown"])
+def test_owner_withdrawal_stays_later_than_delayed_live_answer(runtime, monkeypatch, mail_time, releases):
+    from types import SimpleNamespace
+
+    from ouroboros import loop_round_limits, owner_mailbox, owner_quiz
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.review_evidence_sections import _accept_owner_directives
+    from ouroboros.safety_records import owner_card
+
+    prepare(runtime)
+    root, task_id, accepted = runtime.root, runtime.task["id"], "2005-01-01T08:00:00Z"
+    real_log = message_bus.log_chat
+
+    def missing_answer_row(*args, **kwargs):
+        if kwargs.get("record_type") == "quiz_answer":
+            raise OSError("not published yet")
+        return real_log(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(owner_quiz, "utc_now_iso", lambda: accepted)
+        m.setattr(message_bus, "log_chat", missing_answer_row)
+        status, reply = _answer(runtime, "q", request_id="delayed-card", index=1)
+    assert status == 503 and reply["state"] == "answered"
+    when = "08:01:00" if mail_time in (None, "unknown") else mail_time
+    correction = real_log("in", 1, 1, "Don't do it", ts=f"2005-01-01T{when}Z", client_message_id="change-of-mind")
+    ref, _ = owner_row_source(correction)
+    with monkeypatch.context() as m:
+        if mail_time is not None:
+            # Receipt can be delayed past the approval. It must not stand in for the original acceptance.
+            m.setattr(owner_mailbox, "utc_now_iso", lambda: "2005-01-01T08:02:00Z")
+        assert write_owner_message(root, correction["text"], task_id, msg_id="later-withdrawal",
+                                   client_message_id="change-of-mind", origin_message_ref=None if mail_time == "unknown" else ref)
+    due(runtime)
+    assert recover(runtime)["attempted"] == 1
+    ctx = SimpleNamespace(task_id=task_id, drive_root=root, budget_drive_root=str(root), task_metadata={}, _owner_directives=[])
+    real_stamp = loop_round_limits._stamp_row
+    with monkeypatch.context() as m:
+        if mail_time is not None:
+            m.setattr(loop_round_limits, "_stamp_row", lambda owner, row:
+                      None if row.get("msg_id") == "later-withdrawal" else real_stamp(owner, row))
+        _drain_incoming_messages([], queue_module.Queue(), root, task_id, None, set(), owner_ctx=ctx)
+    word, answer = ctx._owner_directives
+    assert word["content"] == correction["text"]
+    assert word.get("ts") == (None if mail_time == "unknown" else correction["ts"])
+    if mail_time == "unknown":
+        assert word["received"] == "2005-01-01T08:02:00Z"
+    # The live answer history is dated at acceptance even when it was written and delivered later.
+    assert answer[ANSWER_ACCEPTED_AT] == accepted == answer["ts"]
+    [captured] = [row for row in _accept_owner_directives(ctx, root, task_id) if row.get("quiz_id") == "q"]
+    assert captured[ANSWER_ACCEPTED_AT] == accepted
+    found, stale = owner_card(ctx, lambda: ("Choose for q?", [], True, []), with_stale=True)
+    assert bool(found) is releases and stale is not releases
+
+
 def test_a_file_alone_answer_whose_first_letter_failed_recovers_with_its_staged_copy(runtime, monkeypatch):
     """The asker's first mailbox write failed: recovery replays the recorded winner (no words, its one file) and the
     letter it writes names a copy that exists in the reader's store."""
@@ -379,7 +437,7 @@ def test_a_closure_no_room_shows_retires_its_note_and_leaves_current_questions(r
     assert status == 200 and reply["question_delivery"]["reason_code"] == "publication_address_unknown"
     due(runtime, "closed")
     if attempt == "this_body":
-        recover(runtime)  # the closure's attempt finds no address and reads the import's verdict
+        recover(runtime)  # the closure's attempt finds no address and rechecks the import's verdict
     else:  # an older body's attempt left the note owed, and its watermarks know no such retirement
         record_quiz_delivery_failure(runtime.root, tid, "closed", "publication_address_unknown")
         marks = startup_migrations.watermarks(runtime.root)
@@ -411,6 +469,268 @@ def test_a_closure_no_room_shows_retires_its_note_and_leaves_current_questions(r
     with monkeypatch.context() as patch:
         patch.setattr(obligations, "members", lambda *_a: pytest.fail("a stamped boot reads no row"))
         assert startup_migrations.prepare_startup_state(runtime.root)["question_publications"] == {}
+
+
+@pytest.mark.parametrize("fault", ["legacy-stat", "stream-moved", "rollback-tail", "rollback-tail-conflict",
+                                    "rollback-tail-indexed-conflict"])
+def test_full_import_never_retires_a_closure_on_a_false_empty_horizon(runtime, monkeypatch, fault):
+    import errno
+    from pathlib import Path
+
+    from ouroboros import dialogue_import, dialogue_store as ds, obligations, server_maintenance, startup_migrations
+    from ouroboros.memory import Memory
+    from ouroboros.owner_quiz import record_quiz_delivery_failure
+    from ouroboros.utils import append_jsonl
+    from tests.test_main_decisions import older_body_ask
+
+    root, tid, qid = runtime.root, runtime.task["id"], "closing"
+    key = f"question:{tid}:{qid}"
+    indexed = fault == "rollback-tail-indexed-conflict"
+    conflict = fault.endswith("-conflict")
+    older_body_ask(root, tid, qid, chat_id=1)
+    if indexed:  # an indexed recheck needs an incumbent hold, created before closing the ask
+        assert startup_migrations.prepare_startup_state(root)["question_publications"] == {"bound": 0, "unknown": 1}
+        held = obligations.members(root, "unknowns")
+        assert held[key]["reason"] == "publication_address_missing"
+    assert record_closed(root, tid, quiz_id=qid, reason="Withdrawn", actor_task_id=tid)["ok"]
+    record_quiz_delivery_failure(root, tid, qid, "publication_address_unknown")
+    card = {"direction": "out", "type": "quiz", "task_id": tid, "chat_id": 4, "quiz": {"quiz_id": qid}}
+    with monkeypatch.context() as patch:
+        if fault == "legacy-stat":
+            live = root / "logs/chat.jsonl"
+            assert not ds.present(root) and append_jsonl(live, card)
+            stat, failed = Path.stat, []
+
+            def unreadable(path, *args, **kwargs):
+                if path == live and not failed:
+                    failed.append(path)
+                    raise OSError(errno.EIO, "the legacy chat could not be measured")
+                return stat(path, *args, **kwargs)
+
+            patch.setattr(Path, "stat", unreadable)
+        elif fault == "stream-moved":
+            capture = Memory.read_chat_generations
+
+            def moving(self, **kwargs):
+                result = capture(self, **kwargs)
+                ds.append(root, "chat", card)
+                return result
+
+            patch.setattr(Memory, "read_chat_generations", moving)
+        else:
+            earlier = ({**card, "chat_id": 2} if conflict else
+                       {"direction": "out", "type": "message", "chat_id": 1, "text": "Earlier row"})
+            ds.append(root, "chat", earlier)
+            dialogue_import.export_for_older_body(root)
+            assert append_jsonl(root / "logs/chat.jsonl", card)  # the older body still writes the file
+        if indexed:
+            patch.setattr(Memory, "read_chat_generations", lambda *_a, **_kw: pytest.fail("full history reread"))
+            startup_migrations.recheck_question_gaps(root, held)
+            assert obligations.members(root, "unknowns") == held
+        else:
+            report = startup_migrations.prepare_startup_state(root)["question_publications"]
+            assert report == {"bound": 0, "unknown": 1}
+    assert fault != "legacy-stat" or failed == [live]
+    assert "publication_chat_id" not in block(runtime, qid)
+    assert block(runtime, qid)["delivery"]["state"] == "owed"
+    if not indexed:
+        assert obligations.members(root, "unknowns")[key]["reason"] == (
+            "publication_history_unavailable" if fault == "legacy-stat" else "publication_history_unstable")
+    if fault.startswith("rollback-tail"):
+        dialogue_import.cutover(root)  # the server opens dialogue between store import and addressed recovery
+    monkeypatch.setattr(Memory, "read_chat_generations", lambda *_a, **_kw: pytest.fail("full history reread"))
+    recovery = server_maintenance._run_startup_task_recovery(root, root, skip_live_data=False, prior_worker_pids=set())
+    assert not recovery["errors"]
+    if conflict:
+        assert obligations.members(root, "unknowns")[key]["reason"] == "publication_address_ambiguous"
+        assert "publication_chat_id" not in block(runtime, qid) and block(runtime, qid)["delivery"]["state"] == "owed"
+        return
+    assert tid not in recovery["script_blockers"]
+    assert block(runtime, qid)["publication_chat_id"] == 4
+    assert key not in obligations.members(root, "unknowns")
+
+
+@pytest.mark.parametrize("door", ["first-boot", "dispatch"])
+@pytest.mark.parametrize("witness", ["missing-generation", "card"])
+def test_legacy_absence_verdict_needs_a_fresh_closure_proof(runtime, monkeypatch, door, witness):
+    from ouroboros import dialogue_store as ds, obligations, startup_migrations
+    from ouroboros.memory import Memory
+    from ouroboros.owner_quiz import record_quiz_delivery_failure
+    from tests.test_main_decisions import older_body_ask
+
+    root, tid, qid = runtime.root, runtime.task["id"], "closing"
+    key = f"question:{tid}:{qid}"
+    older_body_ask(root, tid, qid, chat_id=1)
+    assert startup_migrations.prepare_startup_state(root)["question_publications"] == {"bound": 0, "unknown": 1}
+    assert obligations.members(root, "unknowns")[key]["reason"] == "publication_address_missing"
+    assert record_closed(root, tid, quiz_id=qid, reason="Withdrawn", actor_task_id=tid)["ok"]
+    record_quiz_delivery_failure(root, tid, qid, "publication_address_unknown")
+    if witness == "missing-generation":
+        # The old reader could issue its clean verdict while this cursor was unreadable.
+        (root / "memory").mkdir(exist_ok=True)
+        (root / "memory/dialogue_meta.json").write_text('{"last_consolidated_offset": 10}', encoding="utf-8")
+    else:
+        ds.append(root, "chat", {"direction": "out", "type": "quiz", "task_id": tid,
+                                 "chat_id": 4, "quiz": {"quiz_id": qid}})
+    monkeypatch.setattr(Memory, "read_chat_generations", lambda *_a, **_kw: pytest.fail("full history reread"))
+    if door == "first-boot":
+        startup_migrations.stamp(root, closures_owed_nowhere_generation=None)
+        assert startup_migrations.prepare_startup_state(root)["question_publications"] == {}
+    else:
+        # Rejoin the actual delivery consumer; automatic retries already wait for the missing address.
+        from types import SimpleNamespace
+        from supervisor.events_chat_delivery import _handle_send_quiz_state
+        _handle_send_quiz_state({"task_id": tid, "quiz_id": qid, "owner_retry": True},
+                                SimpleNamespace(DRIVE_ROOT=root, bridge=runtime.bridge))
+    closed, held = block(runtime, qid), obligations.members(root, "unknowns")
+    assert closed["delivery"]["state"] == "owed"
+    if witness == "missing-generation":
+        assert [gap["kind"] for gap in held[key]["history_gaps"]] == ["consolidation_cursor_generation_missing"]
+        assert "publication_chat_id" not in closed
+    else:
+        assert key not in held and closed["publication_chat_id"] == 4
+        due(runtime, qid)
+        assert recover(runtime)["delivered"] == 1
+        assert [row["chat_id"] for row in chat_rows(root) if row["type"] == "quiz_closed"] == [4]
+
+
+@pytest.mark.parametrize("repair", ["positive-witness", "full-coverage"])
+@pytest.mark.parametrize("kind,history", [
+    (kind, history)
+    for kind in ("consolidation_cursor_generation_missing", "durable_consolidation_gap")
+    for history in ("prior-verdict", "first-confirming-read-busy", "first-verdict-write-busy", "full-retry-busy")
+] + [
+    ("consolidation_cursor_generation_missing", "full-meta-eio"),
+    ("consolidation_cursor_generation_missing", "indexed-meta-eio"),
+    ("consolidation_cursor_missing", "prior-verdict"),
+    ("durable_consolidation_gap", "invalid-blocks"),
+])
+def test_addressed_boot_cannot_retire_closure_over_a_non_indexed_history_gap(runtime, monkeypatch, kind, repair, history):
+    import errno
+    from pathlib import Path
+
+    from ouroboros import dialogue_store as ds, maintenance_jobs, obligations, server_maintenance, startup_migrations
+    from ouroboros import store, task_results
+    from ouroboros.memory import Memory
+    from ouroboros.owner_quiz import reconcile_terminal, record_quiz_delivery_failure
+    from ouroboros.store_import import run_legacy_reconcile
+    from tests.test_main_decisions import older_body_ask
+
+    tid, qid = runtime.task["id"], "closed"
+    key = f"question:{tid}:{qid}"
+    older_body_ask(runtime.root, tid, qid, chat_id=1)
+    memory = runtime.root / "memory"
+    memory.mkdir(exist_ok=True)
+    if kind == "consolidation_cursor_generation_missing":
+        source, data = memory / "dialogue_meta.json", {"last_consolidated_offset": 10}
+    elif kind == "consolidation_cursor_missing":
+        # The retired consolidator wrote this ordinary block before its first cursor commit.
+        source, data = memory / "dialogue_blocks.json", [{"type": "summary", "content": "Earlier dialogue"}]
+    else:
+        source, data = memory / "dialogue_blocks.json", [{"gap_id": "missing history"}]
+        (memory / "dialogue_meta.json").write_text('{"last_consolidated_offset":0}', encoding="utf-8")
+    source.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(queue, "RUNNING", {})
+    write_task_result(runtime.root, tid, "completed", result="finished")
+    reconcile_terminal(runtime.root, tid)
+    assert record_closed(runtime.root, tid, quiz_id=qid, reason="Withdrawn", actor_task_id="closer")["ok"]
+    record_quiz_delivery_failure(runtime.root, tid, qid, "publication_address_unknown")
+    owed = block(runtime, qid)
+
+    def busy(*_a, **_kw):
+        raise store.StoreBusy("synthetic question recovery contention")
+
+    if history.startswith("first-") or history == "indexed-meta-eio":
+        read, signed = task_results.load_task_result, []
+        put = obligations.put_gap
+
+        def confirming_read(base, task_id, **kwargs):
+            if base == runtime.root and task_id == tid and kwargs.get("signed"):
+                signed.append(task_id)
+                if len(signed) == 2:
+                    busy()
+            return read(base, task_id, **kwargs)
+
+        def confirming_write(txn, identity, facts):
+            return busy() if identity == key else put(txn, identity, facts)
+
+        with monkeypatch.context() as fault:
+            if history == "first-confirming-read-busy":
+                fault.setattr(task_results, "load_task_result", confirming_read)
+            else:
+                fault.setattr(obligations, "put_gap", confirming_write)
+            report = startup_migrations.prepare_startup_state(runtime.root)
+        assert report["question_publications"] == {"bound": 0, "unknown": 1}
+        assert history != "first-confirming-read-busy" or len(signed) >= 2
+        assert set(obligations.members(runtime.root, "unknowns")) == {f"question-document:{tid}"}
+    else:
+        startup_migrations.prepare_startup_state(runtime.root)
+        hold = obligations.members(runtime.root, "unknowns")[key]
+        assert hold["reason"] == "publication_address_missing"
+        assert [gap["kind"] for gap in hold["history_gaps"]] == [kind]
+
+    failed = []
+    open_file = Path.open
+
+    def unreadable_source(path, *args, **kwargs):
+        if path == source and not failed:
+            failed.append(path)
+            raise OSError(errno.EIO, "synthetic consolidation source read failure", str(path))
+        return open_file(path, *args, **kwargs)
+
+    if history in {"full-retry-busy", "full-meta-eio", "invalid-blocks"}:
+        maintenance_jobs.record(runtime.root, "legacy_reconcile", state="pending", cursor=None, done=0)
+        if history == "invalid-blocks":
+            source.write_text("{}", encoding="utf-8")  # present valid JSON, but no block array
+        with monkeypatch.context() as fault:
+            if history == "full-meta-eio":
+                fault.setattr(Path, "open", unreadable_source)
+            elif history == "full-retry-busy":
+                fault.setattr(Memory, "read_chat_generations", busy)
+            assert run_legacy_reconcile(runtime.root)["question_publications"] == {"bound": 0, "unknown": 1}
+        assert history != "full-meta-eio" or failed == [source]
+        hold_after_busy = obligations.members(runtime.root, "unknowns")[key]
+        assert {gap["kind"] for gap in hold_after_busy["history_gaps"]} == {kind, "generation_unreadable"}
+        assert block(runtime, qid) == owed
+        if history == "invalid-blocks":
+            source.write_text(json.dumps(data), encoding="utf-8")
+
+    def reboot():
+        with monkeypatch.context() as indexed:
+            indexed.setattr(Memory, "read_chat_generations", lambda *_a, **_kw: pytest.fail("history scanned on boot"))
+            return server_maintenance._run_startup_task_recovery(runtime.root, runtime.root,
+                                                                skip_live_data=False, prior_worker_pids=set())
+
+    if history == "indexed-meta-eio":
+        with monkeypatch.context() as fault:
+            fault.setattr(Path, "open", unreadable_source)
+            reboot()
+        assert failed == [source]
+        held = obligations.members(runtime.root, "unknowns")[key]
+        assert held["reason"] == "publication_history_unavailable"
+        assert [gap["kind"] for gap in held["history_gaps"]] == ["generation_unreadable"]
+        assert block(runtime, qid) == owed
+    recovery = reboot()
+    assert not recovery["errors"] and tid not in recovery["script_blockers"]
+    gaps = obligations.members(runtime.root, "unknowns")
+    assert set(gaps) == {key}
+    assert [gap["kind"] for gap in gaps[key]["history_gaps"]] == [kind]
+    if history == "prior-verdict":
+        assert gaps[key] == hold
+    assert block(runtime, qid) == owed and tid in obligations.members(runtime.root, "owner_questions")
+    if repair == "positive-witness":
+        source.write_text("[malformed", encoding="utf-8")  # known address does not need the negative proof
+        ds.append(runtime.root, "chat", {"direction": "out", "type": "quiz", "task_id": tid,
+                                        "chat_id": 1, "quiz": {"quiz_id": qid}})
+        reboot()
+        assert (block(runtime, qid)["publication_chat_id"], block(runtime, qid)["publication_evidence"]) == (1, "history")
+        assert block(runtime, qid)["delivery"]["state"] == "owed"
+    else:
+        source.unlink()  # The full reader, not the indexed probe, can now establish no target.
+        maintenance_jobs.record(runtime.root, "legacy_reconcile", state="pending", cursor=None, done=0)
+        assert run_legacy_reconcile(runtime.root)["question_publications"]["retired"] == 1
+        assert block(runtime, qid)["delivery"]["state"] == "no_target"
+    assert key not in obligations.members(runtime.root, "unknowns")
 
 
 @pytest.mark.parametrize("author", ["running", "finished"])

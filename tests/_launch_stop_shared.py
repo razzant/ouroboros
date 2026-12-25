@@ -28,6 +28,16 @@ import pytest
 _PATIENCE = 120.0  # a bound on causal waits (an interpreter starting on a loaded host), never a pacing sleep
 
 
+def _marker_child(root, task_id) -> subprocess.Popen:
+    """Test-owned child with a task marker and no recorded group (a POSIX setsid escape)."""
+    from ouroboros.process_scope import task_scope_marker
+
+    marker = task_scope_marker(root, task_id)
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env={**os.environ, marker: "1"},
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+
+
 SERVER = r'''
 import os, socket, sys
 sock = socket.socket()

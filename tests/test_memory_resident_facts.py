@@ -5,6 +5,7 @@ is named, never printed as a number; the ``memory_mark`` receipt states the mark
 what the next view renders. No advice, threshold or action rides on any number."""
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import re
 from types import SimpleNamespace
@@ -42,7 +43,7 @@ def test_the_facts_row_names_what_my_marks_accounts_and_room_cost_on_a_mature_in
     line = memory_facts(plan, plan.initial_mode)
     found = _RESIDENT.search(line)
     assert found and found["basis"] == RESIDENT_BASIS, line
-    snapshot = mv.snapshot_from_json(plan.core.memory_view_json)
+    snapshot = plan.core.memory_view
     level = mf.kept_level(snapshot, plan.projection(plan.initial_mode).memory_facts)
     pieces, accounts = _pieces(snapshot, level), [e for e in snapshot.story if e["kind"] == "account"]
     marks = [m for m in snapshot.marks if not m.get("late_review")]
@@ -100,7 +101,7 @@ def test_the_mark_receipt_states_the_marks_total_the_next_view_renders(tmp_path)
         ordinary = [m for m in snapshot.marks if not m.get("late_review")]
         return len(ordinary), mf.tokens_of(mv.json_chars(mv._marks_text(ordinary))) if ordinary else 0
 
-    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view_json=mv.snapshot_json(
+    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view=canonical_view(
         mv.capture_memory_view(tmp_path, task, spec))))
     added = json.loads(_memory_mark(ctx, text="Keep the count before promising. " * 6, node_id=a1, scope="global"))
     assert added["ok"] and added["resident_marks"]["basis"].startswith(RESIDENT_BASIS)
@@ -128,7 +129,7 @@ def test_a_failed_read_after_a_saved_mark_keeps_its_receipt(tmp_path, monkeypatc
     task = {"id": "turn0001", "chat_id": 1}
     spec = mv.view_spec_for_task(task, tmp_path)
     ctx = _ctx(tmp_path)
-    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view_json=mv.snapshot_json(
+    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view=canonical_view(
         mv.capture_memory_view(tmp_path, task, spec))))
     before = len(mv.capture_memory_view(tmp_path, task, spec).marks)
 

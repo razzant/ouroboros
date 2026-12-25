@@ -96,7 +96,7 @@ def test_drive_settlement_holds_a_busy_read_for_the_next_pass_and_an_unreadable_
     """A busy store is contention, no fact about the row: the drive is held as ``store_busy`` and that pass
     leaves the layout no rest, so the next pass reads it again and settles it; a row the store cannot serve
     holds its drive as ``task_result_unreadable``."""
-    from ouroboros import headless
+    from ouroboros import drive_pruning
     from ouroboros.store import StoreBusy, StoreError
 
     data = tmp_path / "data"
@@ -109,7 +109,7 @@ def test_drive_settlement_holds_a_busy_read_for_the_next_pass_and_an_unreadable_
         drive = data / "task_drives" / task
         drive.mkdir(parents=True)
         seed_result(data, task, {"status": "completed", "ts": OLD, "child_drive_root": str(drive)})
-    real, busy = headless.load_task_result, {"busy"}
+    real, busy = drive_pruning.load_task_result, {"busy"}
 
     def strict_read(root, task_id, *args, **kwargs):  # the pass's strict row read, which decides eligibility
         if kwargs.get("strict") and task_id in busy:
@@ -118,11 +118,12 @@ def test_drive_settlement_holds_a_busy_read_for_the_next_pass_and_an_unreadable_
             raise StoreError("simulated unreadable row: torn")
         return real(root, task_id, *args, **kwargs)
 
-    monkeypatch.setattr(headless, "load_task_result", strict_read)
+    monkeypatch.setattr(drive_pruning, "load_task_result", strict_read)
     server_maintenance._run_drive_custody_pass()
     row = maintenance_jobs.job(data, "drive_settlement")
     assert [(hold["class"], hold["example"]) for hold in row["holds"]] == [("store_busy", "busy"), ("task_result_unreadable", "torn")]
-    assert (data / "task_drives" / "busy").is_dir() and not row["rest"]["direct"], "a busy read leaves the layout no rest"
+    assert (data / "task_drives" / "busy").is_dir()
+    assert row["rest"]["direct"] == {"waiting": ["busy", "torn"]}, "retry both drives without a resting basis"
     busy.clear()  # the contention passed
     server_maintenance._run_drive_custody_pass()
     row = maintenance_jobs.job(data, "drive_settlement")
@@ -144,7 +145,7 @@ def _root(tmp_path: pathlib.Path, name: str) -> pathlib.Path:
 
 
 def _layout(name: str, young: int, **fields) -> Dict:
-    """A layout's report shaped as ``headless._prune_drives`` returns it: ``young`` young drives interleaved with
+    """A layout's report shaped as ``drive_pruning._prune_drives`` returns it: ``young`` young drives interleaved with
     the drives the event keeps naming (a live one, a retained verdict with its reason, one not terminal)."""
     not_terminal = "parent_not_terminal" if name == "headless" else "task_not_terminal"
     named = [{"task_id": f"{name}-held", "reason": "task_live"},
@@ -258,19 +259,31 @@ def test_copy_retirement_releases_a_finished_copy_and_holds_a_live_one(tmp_path,
     root.mkdir()
     store_import.ensure_current_store(root)
     paths = {}
-    for task in ("done", "live"):
+    for task in ("done", "live", "nested", "stuck"):
         paths[task] = trees.provision_worktree(repo_dir=repo, task_id=task, worktree_root=wtroot, data_dir=root).path
         seed_result(root, task, document(task, "completed"))
-    reasons: Dict[str, str] = {}
-    report = trees.prune_orphans(worktree_root=wtroot, data_dir=root, retention_days=0, live=_probe("live"), reasons=reasons)
-    holds = maintenance_jobs.Holds()
-    for path, reason in sorted(reasons.items()):
-        holds.note(reason, path)
-    assert report["removed"] == 1 and not pathlib.Path(paths["done"]).exists() and pathlib.Path(paths["live"]).is_dir()
+    _init_repo(pathlib.Path(paths["nested"]) / "vendored")  # work no capture can take
+    remove = trees._force_rmtree
+    monkeypatch.setattr(trees, "_force_rmtree", lambda path: None if str(path) == paths["stuck"] else remove(path))
+
+    def swept():
+        reasons: Dict[str, str] = {}
+        report = trees.prune_orphans(worktree_root=wtroot, data_dir=root, retention_days=0, live=_probe("live"), reasons=reasons)
+        holds = maintenance_jobs.Holds()
+        for path, reason in sorted(reasons.items()):
+            holds.note(reason, path)
+        return report["removed"], holds
+
+    released, holds = swept()
+    assert released == 1 and not pathlib.Path(paths["done"]).exists() and pathlib.Path(paths["live"]).is_dir()
     # The copies' proof is one predicate (terminal row, negative probe, no lineage process): its hold is that predicate's name.
-    assert [(row["class"], row["count"], row["example"]) for row in holds.rows()] == [("not_proven_over", 1, str(paths["live"]))]
-    first = record_pass(root, "copy_retirement", maintenance_jobs.pass_report(report["removed"], holds))
-    assert first["released"] == 1 and first["holds"][0]["class"] == "not_proven_over"
+    # A copy kept for its work is named too, and a removal that failed stays named while this process does not try again.
+    named = [("capture_unproven", 1, str(paths["nested"])), ("not_proven_over", 1, str(paths["live"])), ("other", 1, str(paths["stuck"]))]
+    assert [(row["class"], row["count"], row["example"]) for row in holds.rows()] == named
+    first = record_pass(root, "copy_retirement", maintenance_jobs.pass_report(released, holds))
+    assert first["released"] == 1 and [row["class"] for row in first["holds"]] == [row[0] for row in named]
+    released, holds = swept()
+    assert (released, [(row["class"], row["count"], row["example"]) for row in holds.rows()]) == (0, named)
     assert record_pass(root, "copy_retirement", maintenance_jobs.pass_report(0, holds)) is None
 
 

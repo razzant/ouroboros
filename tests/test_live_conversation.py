@@ -4,6 +4,7 @@ Run through scripts/safe_test.py. Echoes prove our consumers, not vendor accepta
 Raw wire/ledger receipts are exported even when assertions fail.
 """
 from __future__ import annotations
+from ouroboros.memory_view_job import canonical_view
 import asyncio
 import base64
 import copy
@@ -301,7 +302,8 @@ def test_provider_density_uses_only_selected_text_and_estimator_stays_raw(host_w
     host.response_done('density', usage={'text_input_tokens': estimate * 2,
         'audio_input_tokens': 99999, 'image_input_tokens': 88888, 'video_input_tokens': 77777},
         raw_usage={'input_tokens_details': {'text_tokens': estimate * 2, 'audio_tokens': 99999}}, status='completed')
-    assert resolve_main_token_density(host.ctx.drive_root, host.plan.route_fp, host.turn.model, view_kind=host.plan.view_kind)[0] == 2
+    assert resolve_main_token_density(host.ctx.drive_root, host.plan.route_fp, host.turn.model, view_kind=host.plan.view_kind,
+                                      tokenizer=host.plan.density_scope)[0] == 2
     _, warm, _ = session_candidate(host, host_world.provider['session'], options)
     assert warm.physical_context.measurement_density == 2
     assert warm.prompt_tokens_estimate == warm.prompt_tokens_bounded_estimate * 2
@@ -315,7 +317,8 @@ def test_provider_density_uses_only_selected_text_and_estimator_stays_raw(host_w
     host.model = replace(host.model, facts=replace(host.model.facts, basis='provider'))
     host.response_started('audio-only')
     host.response_done('audio-only', usage={'audio_input_tokens': estimate * 4}, raw_usage={}, status='completed')
-    assert resolve_main_token_density(host.ctx.drive_root, host.plan.route_fp, host.turn.model, view_kind=host.plan.view_kind)[0] == 2
+    assert resolve_main_token_density(host.ctx.drive_root, host.plan.route_fp, host.turn.model, view_kind=host.plan.view_kind,
+                                      tokenizer=host.plan.density_scope)[0] == 2
 
 
 def test_instructions_and_provider_language_sentence_are_inside_fit(host_world):
@@ -381,6 +384,22 @@ def test_captions_are_crash_durable_but_checkpoint_at_completed_turn(host_world,
     assert checkpoints == ['ready']
 
 
+def test_a_spoken_row_records_the_attempt_of_its_call_and_no_heard_row_does(host_world):
+    """What I said in a call records which attempt of the call's work generated it, by that attempt's host-stamped
+    owner (a first launch's is 0); my human's caption and words the call only heard record none."""
+    from ouroboros.dialogue_store import iter_rows
+    host = host_world.host
+    host.ctx.task_metadata['_execution_owner'] = {'kind': 'direct', 'task_id': host.ctx.task_id, 'task_attempt': 0}
+    async def run():
+        await host.caption('owner', 'What I asked.', 'owner-9')
+        await host.caption('owner', 'What the room said.', 'room-9', heard=True)
+        await host.caption('ouroboros', 'What I answered.', 'answer-9', completed=True)
+    asyncio.run(run())
+    said = {entry.row['text']: entry.row.get('reply_attempt', 'none') for entry in iter_rows(host.ctx.drive_root, 'chat')
+            if entry.row.get('source') == 'live_call'}
+    assert said == {'What I asked.': 'none', 'Heard in the call: What the room said.': 'none', 'What I answered.': 0}
+
+
 def test_finished_call_both_halves_reach_later_turn_memory(host_world):
     from tests._memory_view_context import room_text
     host = host_world.host
@@ -425,9 +444,11 @@ def test_active_call_reload_waits_and_owner_disable_cancels(host_world, monkeypa
     from ouroboros.contracts.live_conversation import LiveOptions
     host = host_world.host
     provider_name, feature_name = 'fixture', 'fixture-feature'
+    api_instances = registry._extensions[provider_name].api_instances  # a loaded skill's api carries its drive root
     provider_bundle = registry._ExtensionRegistrations(generation_digest='generation',
-        realtime_providers=['fixture:voice'], api_instances=registry._extensions[provider_name].api_instances)
-    feature_bundle = registry._ExtensionRegistrations(generation_digest='generation', conversation_features=['fixture:call'])
+        realtime_providers=['fixture:voice'], api_instances=api_instances)
+    feature_bundle = registry._ExtensionRegistrations(generation_digest='generation',
+        conversation_features=['fixture:call'], api_instances=api_instances)
     monkeypatch.setitem(registry._extensions, provider_name, provider_bundle)
     monkeypatch.setitem(registry._extensions, feature_name, feature_bundle)
     monkeypatch.setitem(host.turn.feature, 'skill', feature_name)
@@ -551,6 +572,11 @@ def test_the_opening_is_the_cue_plus_the_engine_line_and_the_turn_tells_its_visi
     assert host.turn.supports_images is host.turn.catalog_model.vision is True
 
 
+def _stored(*_args, **_kwargs):
+    """The store's answer for a stubbed Presence write: its row's sequence and the row (the host keeps its address)."""
+    return [SimpleNamespace(seq=1, row={'chat_id': 1, 'ts': 'synthetic', 'text': 'stored'})]
+
+
 @pytest.mark.parametrize('kind', ['own', 'heard', 'presence'])
 def test_only_the_owners_own_call_speech_can_be_cited(host_world, monkeypatch, kind):
     from ouroboros.owner_words import cited_owner_basis, carried_owner_corpus
@@ -561,7 +587,7 @@ def test_only_the_owners_own_call_speech_can_be_cited(host_world, monkeypatch, k
         host.turn.spec = replace(host.turn.spec, presence_binding_id='place')
         host.task['metadata']['presence'] = {'event': {'source_event_id': 'call-event'}}
         monkeypatch.setattr('ouroboros.presence_call.record_call_utterance', lambda *a, **kw: True)
-        monkeypatch.setattr('ouroboros.dialogue_store.rows_by_client_id', lambda *a, **kw: [SimpleNamespace(seq=1)])
+        monkeypatch.setattr('ouroboros.dialogue_store.rows_by_client_id', _stored)
     asyncio.run(host.caption('owner', words, 'citation-item', heard=kind == 'heard'))
     assert cited_owner_basis(host.ctx, 'Use the other one')[0] is None
     basis, _error = cited_owner_basis(host.ctx, 'Use the other one', call_speech=True)
@@ -569,6 +595,25 @@ def test_only_the_owners_own_call_speech_can_be_cited(host_world, monkeypatch, k
     if basis:
         assert basis['cited'] == 'Use the other one' and basis['source'] == 'live_call'
     assert carried_owner_corpus(host.ctx) == before
+
+
+@pytest.mark.parametrize('played_by,completed,confirmed', [('meeting', True, True), ('owner', True, False),
+                                                           ('meeting', False, False), ('', True, False)])
+def test_only_a_meeting_peers_reported_playback_makes_my_spoken_words_delivered(host_world, monkeypatch, played_by,
+                                                                                completed, confirmed):
+    """A Presence call's spoken caption is ``authored``; only a completed answer the meeting peer reported played reaches
+    the receipt as ``delivered`` (its ``played_ms``). An interrupted answer, the owner's own peer, or no report confirms
+    nothing, whatever the caption says."""
+    host, recorded = host_world.host, []
+    host.turn.spec = replace(host.turn.spec, presence_binding_id='place')
+    host.task['metadata']['presence'] = {'event': {'source_event_id': 'call-event'}}
+    monkeypatch.setattr('ouroboros.presence_call.record_call_utterance', lambda *a, **kw: recorded.append(kw) or True)
+    monkeypatch.setattr('ouroboros.dialogue_store.rows_by_client_id', _stored)
+    asyncio.run(host.caption('ouroboros', 'The agenda comes first.', 'said-1', played_ms=900, interrupted=not completed,
+                             completed=completed, played_by=played_by, played_peer='peer-7' if played_by else ''))
+    [kwargs] = recorded
+    assert kwargs['direction'] == 'out' and kwargs['played_ms'] == (900 if confirmed else 0)
+    assert kwargs['played_peer'] == ('peer-7' if played_by else '')
 
 
 
@@ -586,7 +631,7 @@ def test_primary_voice_start_room_policy_pays_its_frames_keeps_opened_sessions_u
     kept) is paid by the old pages' written beginnings and the Body Map stays whole; the same preparation without the
     ``unsent_start`` that ``session_candidate`` hands its floor rung keeps the Map whole too, while this window holds
     my tellings beside it. An opened session whose request fits asks no start room and is not touched."""
-    from ouroboros import context_fit as fit, memory_view
+    from ouroboros import context_fit as fit
     from ouroboros.contracts.live_conversation import LiveOptions
     from ouroboros.realtime_setup import measure_session_wire, session_candidate
     from tests import _memory_view_synthetic as syn
@@ -597,7 +642,7 @@ def test_primary_voice_start_room_policy_pays_its_frames_keeps_opened_sessions_u
              for n, page in enumerate(syn.pages(80, 0))]
     real = host.plan.core
     assert real.body_map_parts and real.section_root and real.section_task_id  # the Map can step to its parts here
-    core = replace(real, memory_view_json=memory_view.snapshot_json(syn.snapshot(story=story)))
+    core = replace(real, memory_view=canonical_view(syn.snapshot(story=story)))
     base = fit.build_context_fit_plan(host_world.env, core, host_world.task, preferred_mode='max', tool_schemas=host.schemas,
                                       nano_base=host.plan.start_nano_base, route_resolver=host.turn.resolve_route)
     options = LiveOptions(instructions='Call feature instructions. ' * 20, languages=('en-US',))

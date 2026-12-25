@@ -681,7 +681,8 @@ def test_verify_executes_resolved_argv_but_receipt_keeps_original_check(
         expected="v24",
     )
 
-    assert "PASS" in result
+    assert "recorded: exit=0" in result
+    assert "PASS" not in result
     assert seen["cmd"] == [bundled, "--version"]
     assert seen["env"]["PATH"].startswith(f"{pathlib.Path(bundled).parent}{PATH_SEP}")
     receipts = verification_receipts_path(ctx.drive_root, "node-resolver-test")

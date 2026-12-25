@@ -126,7 +126,7 @@ def test_evolution_after_a_recovery_waits_for_the_owner_then_resumes(root, monke
     state.update_state(lambda live: live.__setitem__("last_owner_message_at", "now"))  # the recovery write
     pending = []
     queue.init_queue_refs(pending, {}, {"value": 0})
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(queue, "send_with_budget", lambda *a, **k: None)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "")
     queue.enqueue_evolution_task_if_needed()
@@ -253,7 +253,9 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
     from ouroboros import projects_registry
 
     assert state.init_state().quality == "current"
-    projects_registry.create_project(root, "example", name="Example")
+    old_room = projects_registry.create_project(root, "example", name="Example")
+    saved_room = projects_registry.update_project(root, "example", pinned=True)
+    assert saved_room["pinned"] is True
     _write(root / "memory/identity.md", b"invented previous memory")
     note = root / "projects/example/knowledge/note.md"
     _write(note, b"invented project note")
@@ -292,6 +294,10 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
         assert registry.registry_path(root).stat().st_ino == prior.st_ino
     assert (root / receipt_data["projects_set_aside"] / "example/knowledge/note.md").read_bytes() == (
         b"invented project note")
+    new_room = projects_registry.create_project(root, "example", name="Example")
+    assert new_room["chat_id"] == old_room["chat_id"]
+    assert new_room["routing_incarnation"] != old_room["routing_incarnation"]
+    assert projects_registry.get_project(root, "example", strict=True)["pinned"] is False
 
 
 def _hand_off(root):
@@ -1273,8 +1279,8 @@ def test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop(root, mo
         sweeps.append((live, how["gateway_factory"], how["observe_pending"]()))
         return []
 
-    def observe(drive_root, gateway, record):  # the engine's accepted answer for this one invocation
-        reads.append((record["invocation_id"], record.get("source")))
+    def observe(drive_root, gateway, record, *, settle):  # the engine's accepted answer for this one invocation
+        reads.append((record["invocation_id"], record.get("source"), settle))
         state_now.update(pending=[], open=[run])  # bound once: an open run now
         return {"invocation_id": record["invocation_id"], "task_id": record["task_id"],
                 "action": "accepted_start_bound", "run_id": run.run_id}
@@ -1293,19 +1299,22 @@ def test_a_review_start_the_reset_read_bound_gets_the_normal_owner_stop(root, mo
     assert state_initialization._delegated_run_blockers(root, cleared=False) == []
     # The read reached the review start through the same attach-only seam, the sweep kept out of
     # it, and the bound run left through the normal owner Stop with the Reset's attach-only transport.
-    assert reads == [("invented-review-start", "review_substrate:seat")]
+    assert reads == [("invented-review-start", "review_substrate:seat", True)]
     assert sweeps == [(set(), attach_only, True)]
     assert stops == [("invented-reviewed-root", attach_only)]
 
     # Incomplete evidence preserves the interrupted Reset: a review start the read could not bind
     # stays pending — no answer about it ever reads as absence of work.
-    def miss(drive_root, gateway, record):
+    def miss(drive_root, gateway, record, *, settle):
+        assert settle is True
         return {"invocation_id": record["invocation_id"], "task_id": record["task_id"],
                 "action": "invocation_retained", "reason": "accepted_start_not_found"}
 
     monkeypatch.setattr(runs, "_observe_pending_invocation", miss)
     state_now.update(pending=[start], open=[])
     assert state_initialization._delegated_run_blockers(root, cleared=False) == ["delegated_starts_unknown:1"]
+    assert state_now == {"pending": [start], "open": []}
+    assert stops == [("invented-reviewed-root", attach_only)]
 
 
 def test_a_missing_store_does_not_settle_legacy_delegated_custody(root):
@@ -1625,8 +1634,10 @@ def test_an_owner_restart_never_replaces_a_panic_flag_still_owed_its_controls(ro
     assert flag.read_text() == "panic" and active_restart_transaction(root)["door"] == "owner_restart"
     monkeypatch.setattr(worker_chat_lane, "_pool", lambda: SimpleNamespace(DRIVE_ROOT=root, load_state=state.load_state))
     state.save_state(_prior())
+    from ouroboros.installation_stop import hold_input, panic_input
+    hold_input(root, panic_input(root))  # what this boot's queue restore held its work by
     worker_chat_lane.auto_resume_after_restart()  # the owner-restart boot still settles the Panic debt
-    assert not flag.exists()
+    assert flag.read_bytes() == b""
     assert state.control_value(state.load_state(), "bg_consciousness_enabled") == (True, False)
 
 
@@ -1640,13 +1651,15 @@ def test_boot_consumes_the_panic_flag_only_after_its_controls_are_durable(root, 
     state.STATE_LAST_GOOD_PATH.unlink()
     flag = root / "state" / "panic_stop.flag"
     _write(flag, b"panic")
+    from ouroboros.installation_stop import hold_input, panic_input
+    hold_input(root, panic_input(root))  # what this boot's queue restore held its work by
     worker_chat_lane.auto_resume_after_restart()  # initialized state unavailable: controls not durable
-    assert flag.exists()
+    assert flag.read_bytes() == b"panic"
     # The retained queue is now prior history: repair known state, never mint defaults.
     state.STATE_PATH.write_bytes(primary)
     state.STATE_LAST_GOOD_PATH.write_bytes(backup)
     worker_chat_lane.auto_resume_after_restart()
-    assert not flag.exists()
+    assert flag.read_bytes() == b""
     live = state.load_state()
     for key, value in (("evolution_mode_enabled", False), ("bg_consciousness_enabled", False),
                        ("evolution_owner_stopped", True)):
@@ -1968,6 +1981,37 @@ def test_recovery_uses_existing_owner_stop_evidence_without_reset(root):
     assert state.control_value(restored, "owner_chat_id") == (True, _prior()["owner_chat_id"])
 
 
+@pytest.mark.parametrize("mark", [{"source": "backup"}, {"source": "backup", "unconfirmed": "owner_id"},
+                                  {"unconfirmed": ["owner_id", 7]}, "backup", None], ids=json.dumps)
+@pytest.mark.parametrize("writer", ["none", "routine", "mark", "confirm", "missing", "save", "boot"])
+def test_no_writer_proves_a_control_out_of_a_recovery_mark_that_lists_none(root, writer, mark):
+    """#5015 F2: a present recovery mark that is not an object with a list of names proves no control to a reader, and
+    every writer that carries it on keeps them all unknown but the ones it decides itself."""
+    from supervisor import evolution_lifecycle as lifecycle
+
+    state.save_state(_prior())
+    saved = json.loads(state.STATE_PATH.read_bytes())
+    if writer == "missing":
+        saved.pop("owner_id")
+    _write(state.STATE_PATH, {**saved, "panic_ingress_receipt": {"inode": 1}, state.RECOVERY_KEY: mark})
+    decided = set()
+    if writer == "mark":
+        state.update_state(lambda live: state.mark_unconfirmed(live, "owner_chat_id"))
+    elif writer == "confirm":
+        decided = {"evolution_owner_stopped"}
+        state.update_state(lambda live: live.update(evolution_owner_stopped=True), confirm=tuple(decided))
+    elif writer == "save":
+        state.save_state(_prior(panic_ingress_receipt={"inode": 1}))
+    elif writer == "boot":
+        assert lifecycle.record_evolution_stop_intent("owner", "fixture stop")
+        decided = {"evolution_mode_enabled", "evolution_owner_stopped", "evolution_stop_source", "post_task_autostop"}
+        state.init_state()
+    elif writer != "none":
+        state.update_state(lambda live: live.update(last_owner_message_at="now"))
+    for shown in (state.load_state(), json.loads(state.STATE_PATH.read_bytes())):
+        assert {key for key in state.CONTROL_KEYS if state.control_value(shown, key)[0]} == decided
+
+
 def test_raw_campaign_and_state_errors_do_not_skip_actual_stop_cancellation(root, monkeypatch):
     import ouroboros.server_owner_routing as routing
     from supervisor import evolution_lifecycle, queue
@@ -1982,11 +2026,15 @@ def test_raw_campaign_and_state_errors_do_not_skip_actual_stop_cancellation(root
     monkeypatch.setattr(evolution_lifecycle, "record_evolution_stop_intent", fail_campaign)
     monkeypatch.setattr(state, "update_state", fail_state)
     monkeypatch.setattr(queue, "stop_evolution_tasks", lambda *_: attempts.append("cancel") or {})
-    monkeypatch.setattr(queue, "evolution_stop_report", lambda _: ([], True))
     ctx = SimpleNamespace(DRIVE_ROOT=root, sort_pending=lambda: None, persist_queue_snapshot=lambda **_: None)
-    routing._owner_evolution_stop(ctx, 1)
+    text, status, said = routing._owner_evolution_stop(ctx, 1, said=True)
     assert attempts[:3] == ["campaign", "state", "cancel"]
     assert evolution_lifecycle._STOP_LATCH["stopped"] is True
+    # The owner command's reply: what did not persist stays in it, and it is settled (``completed``) as it always was.
+    assert status == "completed" and text.startswith("🧬 Evolution campaign: OFF — post-task auto-evolution also paused until /evolve start")
+    assert "campaign stop intent (OSError) and runtime state (OSError) did not persist" in text
+    assert said["notice"]["code"] == "evolution_campaign_off" and said["notice"]["values"] == {
+        "campaign_error": "OSError", "reason": "OSError"}
 
 
 def test_the_saved_working_folder_proof_guides_a_repeat_after_the_clear(root, monkeypatch, tmp_path_factory):

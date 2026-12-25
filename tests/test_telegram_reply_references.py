@@ -296,14 +296,18 @@ def test_silent_mode_replaces_progress_only_within_its_episode_and_reply_origin(
     assert _state(b.plugin)._reply_reference(b.api, "", 42, 104) == "row-origin"
 
 
-def test_silent_mode_starts_new_message_when_native_reply_anchor_changes(bridge):
+@pytest.mark.parametrize("journal", [False, True])
+def test_silent_mode_starts_new_message_when_native_reply_anchor_changes(bridge, journal):
     b = bridge
     handle = _quiet(b, TELEGRAM_MIRROR_PROGRESS="on")
     ref = _accept_owner(b, 10)
-    event = _note("First note", "same-episode", reply_to=ref)
+    event = _root_activity(12, reply_to=ref) if journal else _note("First note", "same-episode", reply_to=ref)
     asyncio.run(handle(event))
     _state(b.plugin)._owner_message_seen(b.api, "", 42, 11)
-    asyncio.run(handle({**event, "text": "More about the earlier request"}))
+    second = _root_activity(4, reply_to=ref) if journal else {**event, "text": "More about the earlier request"}
+    asyncio.run(handle(second))
+    if journal:
+        asyncio.run(handle(_root_activity(2, reply_to=ref)))  # now stale in the new anchor's episode
     assert [method for method, _ in b.calls] == ["sendMessage", "sendMessage"]
     assert "reply_to_message_id" not in b.calls[0][1] and b.calls[1][1]["reply_to_message_id"] == 10
 
@@ -329,7 +333,7 @@ def test_every_authored_message_and_the_final_answer_stay_their_own_messages(bri
     assert [data["text"] for _, data in b.calls] == _REPLIES
     # Silent mode means no sound; it never means fewer messages.
     assert [data.get("disable_notification") for _, data in b.calls] == [True if silent == "on" else None] * 3
-    assert b.plugin._get_silent_msg(b.api, "", 42) == 0
+    assert _state(b.plugin)._get_silent_msg(b.api, "", 42) == 0
 
 
 def test_progress_replaces_progress_but_never_a_reply_or_the_final_answer(bridge):
@@ -355,7 +359,7 @@ def test_progress_replaces_progress_but_never_a_reply_or_the_final_answer(bridge
     assert list(visible.values()) == [_REPLIES[0], "Building a trial PDF.", _REPLIES[1],
                                       "Checking table wrapping.", _REPLIES[2]]
     assert all(data.get("disable_notification") is True for method, data in b.calls if method == "sendMessage")
-    assert b.plugin._get_silent_msg(b.api, "", 42) == 0, "the final answer ends the progress run"
+    assert _state(b.plugin)._get_silent_msg(b.api, "", 42) == 0, "the final answer ends the progress run"
 
 
 def test_a_split_progress_note_is_never_replaced(bridge):
@@ -406,6 +410,108 @@ def _host_note(text, task_id="episode-1", **fields):
     return {**_note(text, task_id, **fields), "role": "system", "system_type": "host_progress"}
 
 
+def _root_activity(seq, *, run="run-a", task_id="episode-1", fence=20, text=None, **fields):
+    return _host_note(text if text is not None else f"{run} step {seq}", task_id, markdown=False,
+                      delegated_activity={"v": 1, "task_id": task_id, "run_id": run,
+                                          "after_seq": seq - 1, "through_seq": fence,
+                                          "source": {"kind": "run_events", "read_through": seq},
+                                          "parts": [{"kind": "message", "text": f"Step {seq}", "seq": seq}]},
+                      **fields)
+
+
+@pytest.mark.parametrize("evict_reply", [False, True])
+def test_silent_root_progress_keeps_confirmed_positions_across_runs_and_reload(bridge, monkeypatch, evict_reply):
+    b = bridge
+    handle = _quiet(b, TELEGRAM_MIRROR_PROGRESS="on")
+    asyncio.run(handle(_root_activity(12)))
+    asyncio.run(handle(_root_activity(1, run="run-b")))
+    asyncio.run(handle(_note("An ordinary progress note.")))
+    assert [(method, data["text"]) for method, data in b.calls] == [
+        ("sendMessage", "run-a step 12"), ("editMessageText", "run-b step 1"),
+        ("editMessageText", "An ordinary progress note.")]
+    plugin, _ = _load_skill()
+    state = _state(plugin)
+    handle = plugin._make_outbound(b.api)
+    if evict_reply:  # the separate Reply index must not force a stale fallback send
+        monkeypatch.setattr(state, "_MAX_MESSAGE_REFS", 1)
+        state._remember_message(b.api, "", 42, 42, {"task_id": "another-work"})
+        assert state._message_ref(b.api, "", 42, 101) == {}
+
+    prior = list(b.calls)
+    asyncio.run(handle(_root_activity(4)))
+    asyncio.run(handle(_root_activity(8, text="Recovered notes. " * 400)))
+    assert b.calls == prior
+    asyncio.run(handle(_root_activity(13)))
+    asyncio.run(handle(_root_activity(2, run="run-b")))
+    assert [(method, data["text"]) for method, data in b.calls[3:]] == [
+        ("sendMessage" if evict_reply else "editMessageText", "run-a step 13"),
+        ("editMessageText", "run-b step 2")]
+    asyncio.run(handle({"text": "Finished", "task_id": "episode-1"}))
+    assert state._get_silent_msg(b.api, "", 42) == 0
+    asyncio.run(handle(_root_activity(1, task_id="episode-2")))
+    assert [method for method, _ in b.calls[-2:]] == ["sendMessage", "sendMessage"]
+
+
+@pytest.mark.parametrize("refuse_edit", [False, True])
+def test_silent_outbox_unknown_keeps_only_previously_confirmed_position(bridge, monkeypatch, refuse_edit):
+    from importlib import import_module
+    from unittest.mock import AsyncMock
+
+    b = bridge
+    handle = _quiet(b, TELEGRAM_MIRROR_PROGRESS="on")
+    module = import_module(b.plugin.__package__ + ".lib.telegram_outbox")
+    outbox = module.Outbox(b.api)
+    monkeypatch.setattr(outbox, "_save", AsyncMock(return_value=True))
+    state_path = b.api.state_dir / "silent_state.json"
+
+    async def run():
+        await handle(_root_activity(10))
+        before = state_path.read_bytes()
+        event = _root_activity(12)
+        assert not await outbox._decide(handle, _root_activity(4))
+        assert await outbox._decide(handle, event)
+        assert len(b.calls) == 1 and state_path.read_bytes() == before
+        if refuse_edit:
+            b.replies.append((400, {"ok": False, "description": "Bad Request: message to edit not found"}))
+        b.replies.append(httpx.ReadTimeout("no receipt"))
+        record = {"parts": []}
+        for _ in range(2):  # the second entry replays the recorded parts without another wire request
+            token = b.transport.OUTBOUND_JOURNAL.set(module._Operation(outbox, "chat.outbound", event, record))
+            try:
+                await handle(event)
+            finally:
+                b.transport.OUTBOUND_JOURNAL.reset(token)
+        expected = [("editMessageText", "refused"), ("sendMessage", "unknown")] if refuse_edit else [
+            ("editMessageText", "unknown")]
+        assert [(part["method"], part["state"]) for part in record["parts"]] == expected
+        assert len(b.calls) == 1 + len(expected) and state_path.read_bytes() == before
+        await handle(_root_activity(4))  # neither the unknown edit nor its unknown fallback reset the episode
+        assert len(b.calls) == 1 + len(expected)
+        await handle(_root_activity(11))  # a true advance from 10, even though 12 might have arrived
+        assert b.calls[-1][0] == "editMessageText" and b.calls[-1][1]["message_id"] == "101"
+        assert b.calls[-1][1]["text"] == "run-a step 11"
+
+    asyncio.run(run())
+
+
+def test_confirmed_silent_edit_does_not_revive_an_episode_ended_during_delivery(bridge, monkeypatch):
+    b = bridge
+    handle = _quiet(b, TELEGRAM_MIRROR_PROGRESS="on")
+    state = _state(b.plugin)
+    request = b.transport.TelegramClient.request
+
+    async def end_episode(client, method, **kwargs):
+        if method == "editMessageText":
+            state._clear_silent_msg(b.api, 42)  # a new Telegram intake while the edit is in flight
+        return await request(client, method, **kwargs)
+
+    monkeypatch.setattr(b.transport.TelegramClient, "request", end_episode)
+    asyncio.run(handle(_root_activity(12)))
+    asyncio.run(handle(_root_activity(13)))
+    assert [method for method, _ in b.calls] == ["sendMessage", "editMessageText"]
+    assert state._get_silent_msg(b.api, "", 42) == 0
+
+
 def test_silent_mode_mutes_and_replaces_the_hosts_technical_progress_but_not_its_problems(bridge):
     """Owner's choice, 27 Oct: A, every message muted. The host's typed technical notes are progress like the
     model's own: muted, and the next note of the episode replaces the last. A typed incident is a problem: it
@@ -426,45 +532,55 @@ def test_silent_mode_mutes_and_replaces_the_hosts_technical_progress_but_not_its
     assert b.calls[1][1]["message_id"] == b.calls[3][1]["message_id"] == b.calls[4][1]["message_id"] == "101"  # the first note, form-encoded
 
 
-def test_the_agents_host_progress_reaches_the_phone_muted_and_replaced(phone, monkeypatch):  # noqa: F811
+@pytest.fixture
+def progress_phone(phone, monkeypatch):  # noqa: F811
+    from supervisor import events_chat_delivery, queue
+
+    monkeypatch.setattr(events_chat_delivery, "_bound_project_chat_id", lambda *_: 0)
+    # Production's handler context and the bridge read the same canonical RUNNING map.
+    monkeypatch.setattr(queue, "RUNNING", phone.ctx.RUNNING)
+    phone.ctx.RUNNING["task-1"] = {"task": {"id": "task-1", "_attempt": 0}}
+    return phone
+
+
+def test_the_agents_host_progress_reaches_the_phone_muted_and_replaced(progress_phone):
     """The real chain: ``OuroborosAgent._emit_progress`` → the supervisor's send_message delivery → the bus →
     this bridge. In Silent mode the host's technical note rings no sound and the next one replaces it; the
     incident note the same producer types keeps its sound."""
     from supervisor import events_chat_delivery
     from tests.test_progress_narration_voice import _agent, _emit
 
-    phone.plugin.merge_settings(phone.api.state_dir, {"TELEGRAM_SILENT_MODE": "on", "TELEGRAM_MIRROR_PROGRESS": "on"})
-    monkeypatch.setattr(events_chat_delivery, "_bound_project_chat_id", lambda *_: 0)
-    phone.ctx.RUNNING["task-1"] = {"task": {"id": "task-1", "_attempt": 0}}
+    progress_phone.plugin.merge_settings(
+        progress_phone.api.state_dir, {"TELEGRAM_SILENT_MODE": "on", "TELEGRAM_MIRROR_PROGRESS": "on"})
     agent, events = _agent()
     _emit(agent, "Checkpoint 3 at round 12")
     _emit(agent, "Running the tests")
     _emit(agent, "Fallback: trying other/model", incident={"task_incident": "model_lane_attempt", "toast_once": "lane"})
     _emit(agent, "Fallback: other/model is now the active route; it answered.")  # ordinary progress: Silent mutes it
     for _ in range(4):
-        assert events_chat_delivery._handle_send_message(events.get_nowait(), phone.ctx) is True
-    assert [(method, data.get("disable_notification")) for method, data in phone.calls] == [
+        assert events_chat_delivery._handle_send_message(events.get_nowait(), progress_phone.ctx) is True
+    assert [(method, data.get("disable_notification")) for method, data in progress_phone.calls] == [
         ("sendMessage", True), ("editMessageText", None), ("sendMessage", None), ("editMessageText", None)]
 
 
-def test_with_silent_mode_off_mirrored_route_rows_keep_the_phones_own_sound(phone, monkeypatch):  # noqa: F811
+def test_with_silent_mode_off_mirrored_route_rows_keep_the_phones_own_sound(progress_phone):
     """The same real chain with Silent mode off and progress mirrored, the owner's other existing choice: every
     note, the walk's ordinary outcome row included, is its own message with the phone's own notification. The
     outcome row adds no incident or toast; it is not promised silence."""
     from supervisor import events_chat_delivery
     from tests.test_progress_narration_voice import _agent, _emit
 
-    phone.plugin.merge_settings(phone.api.state_dir, {"TELEGRAM_SILENT_MODE": "off", "TELEGRAM_MIRROR_PROGRESS": "on"})
-    monkeypatch.setattr(events_chat_delivery, "_bound_project_chat_id", lambda *_: 0)
-    phone.ctx.RUNNING["task-1"] = {"task": {"id": "task-1", "_attempt": 0}}
+    progress_phone.plugin.merge_settings(
+        progress_phone.api.state_dir, {"TELEGRAM_SILENT_MODE": "off", "TELEGRAM_MIRROR_PROGRESS": "on"})
     agent, events = _agent()
     _emit(agent, "Running the tests")
     _emit(agent, "Fallback: trying other/model", incident={"task_incident": "model_lane_attempt", "toast_once": "lane"})
     _emit(agent, "Fallback: other/model is now the active route; it answered.")
     for _ in range(3):
-        assert events_chat_delivery._handle_send_message(events.get_nowait(), phone.ctx) is True
-    assert [(method, data.get("disable_notification")) for method, data in phone.calls] == [("sendMessage", None)] * 3
-    assert phone.calls[-1][1]["text"].endswith("other/model is now the active route; it answered.")
+        assert events_chat_delivery._handle_send_message(events.get_nowait(), progress_phone.ctx) is True
+    assert [(method, data.get("disable_notification")) for method, data in progress_phone.calls] == [
+        ("sendMessage", None)] * 3
+    assert progress_phone.calls[-1][1]["text"].endswith("other/model is now the active route; it answered.")
 
 
 def test_silent_mode_setting_explains_sound_not_replacement(tmp_path):
@@ -583,8 +699,9 @@ def test_owner_message_reaches_host_when_reference_map_cannot_be_saved(bridge, m
 @pytest.mark.parametrize("operation,code", _MAP_FAULTS)
 def test_every_outbound_chunk_is_sent_when_reference_map_cannot_be_saved(bridge, monkeypatch, operation, code):
     text = "All words must reach the owner. " * 700
-    expected = bridge.transport._chunk_raw_text(text.strip())  # the bridge strips before chunking
+    expected = bridge.transport._chunk_raw_text(text)
     assert len(expected) > 2
+    assert " ".join(expected) == text  # Each split replaces one space in this single line.
     _fail_reference_map(monkeypatch, operation, code)
     asyncio.run(bridge.plugin._make_outbound(bridge.api)({"text": text, "chat_id": 1, "task_id": "reply-work",
                 "markdown": False, "row_address": "row:1@2026-10-17T08:00:00Z#123456789abc"}))
@@ -852,7 +969,8 @@ def test_a_reply_about_a_helper_runs_in_its_project_and_quotes_that_helpers_card
     assert _helper_card(chain, "running", "🟡 reviewer — running") == old_card, "an edit keeps its bubble"
     card = _helper_card(chain, "progress", "🟡 reviewer — reading the tables", fail_edit=True)
     assert card not in (0, old_card)
-    chain.state._save_subagent_state(chain.api, {})  # the card index let it go; the larger reply map still holds it
+    # The card index let it go; the larger reply map still holds it.
+    chain.state._save_editable_state(chain.api, chain.state._SUBAGENT_STATE, {}, {})
     write_task_result(chain.data, "project-root", "completed", root_task_id="project-root", chat_id=1,
                       origin_message_ref=chain.origin)  # a helper's own notice reaches the phone once its root ended
     incident = project_terminal_result_event(chain.data, load_task_result(chain.data, "helper"), "helper",
@@ -1133,7 +1251,8 @@ def test_long_quiz_keeps_answer_door_and_earlier_parts_carry_references(owner_bo
         ("/chat/decision", "quiz:project-root:q-long", "B")]
 
 
-def test_an_exact_replys_progress_goes_where_its_answer_does_without_its_anchor(owner_bot, monkeypatch):
+@pytest.mark.parametrize("explicit", [False, True], ids=["reply-address", "explicit-transport"])
+def test_an_exact_replys_progress_goes_where_its_answer_does_without_its_anchor(owner_bot, monkeypatch, explicit):
     """Its room is another connector's: the turn's progress still reaches the phone through the bot and chat that took
     the Reply, as a progress note (no strict anchor, so Silent mode's replacement and the progress toggle hold)."""
     from ouroboros.event_bus import CHAT_OUTBOUND
@@ -1150,10 +1269,78 @@ def test_an_exact_replys_progress_goes_where_its_answer_does_without_its_anchor(
                                                "metadata": dict(kwargs["task_metadata"])}}
     chain.bus.activate_update_transport({"chat_id": room, "transport": {"kind": "slack", "conversation_id": "C1"}})
     before, published = len(chain.calls), len(chain.events)
-    send_with_budget(room, "Reading the orders table.", is_progress=True, task_id="turn-progress")
+    bare = {**_ROOT_ADDRESS, "host_address": "reply"}
+    other = {**bare, "bot_id": "999"}
+    send_with_budget(room, "Reading the orders table.", is_progress=True, task_id="turn-progress",
+                     progress_meta={"transport": other} if explicit else {})
     [event] = [event for topic, event in chain.events[published:] if topic == CHAT_OUTBOUND]
-    assert event["transport"] == {**_ROOT_ADDRESS, "host_address": "reply"}, "its bot and chat, never the anchor"
+    assert event["transport"] == (other if explicit else bare), "explicit transport, else its bot and chat without the anchor"
+    if explicit:
+        assert chain.calls[before:] == []  # this bot was not addressed, even in all-mirror mode
+        return
     [(method, form, _mid)] = chain.calls[before:]
+    assert (method, form["chat_id"], "reply_to_message_id" in form) == ("sendMessage", "42", False)
+
+
+def test_a_promoted_replys_retried_delegated_progress_keeps_its_bot_and_chat_after_stop(owner_bot, monkeypatch):
+    import time
+
+    from ouroboros import delegate_feed, server_liveness, store, store_bindings, task_results
+    from ouroboros.event_bus import CHAT_OUTBOUND
+    from supervisor import events_chat_delivery, message_bus, queue, workers
+    from supervisor.event_observation import ObservedEventQueue
+
+    chain, tid = owner_bot, "promoted-progress"
+    room = chain.project["chat_id"]
+    card = _helper_card(chain, "scheduled", "Scheduled subagent helper: compare tables")
+    [(_, kwargs)], source = _dispatch(chain, chain.says(70, "Continue as work here", reply=card), monkeypatch)
+    # Managed roots promoted from this owner turn keep its address under metadata (worker_promotion); no live inline
+    # carrier, no subagent card route, and a different room binding must never stand in for the exact Reply's address.
+    facts = {"chat_id": room, "root_task_id": tid, "origin_message_ref": source,
+             "metadata": dict(kwargs["task_metadata"])}
+    task_results.write_task_result(chain.data, tid, "running", **facts)
+    queue.RUNNING[tid] = {"task": {"id": tid, **facts}}
+    slack = {"kind": "slack", "conversation_id": "C1"}
+    chain.bus.activate_update_transport({"chat_id": room, "transport": slack})
+    chain.plugin.merge_settings(Path(chain.api.get_state_dir()), {"TELEGRAM_MIRROR_PROGRESS": "on"})
+    bus = ObservedEventQueue()
+    monkeypatch.setattr(workers, "get_event_q", lambda *_a, **_kw: bus)
+    monkeypatch.setattr(delegate_feed, "_bus", lambda: bus)
+    monkeypatch.setattr(events_chat_delivery, "_bound_project_chat_id", lambda *_: 0)
+    ctx = SimpleNamespace(DRIVE_ROOT=chain.data, RUNNING=queue.RUNNING, send_with_budget=message_bus.send_with_budget,
+                          append_jsonl=lambda *_a, **_kw: pytest.fail("delivery raised"))
+    delegate_feed.publisher(tid, delegate_feed.live_tasks([tid])[tid])("Comparing.", delegated_activity={
+        "v": 1, "task_id": tid, "run_id": "run-promoted", "after_seq": 0, "through_seq": 2, "gaps": [],
+        "source": {"kind": "run_events", "read_through": 2}, "parts": [{"kind": "message", "text": "Comparing."}]})
+
+    sent, seen = len(chain.calls), len(chain.events)
+    read_bindings, waits = store_bindings._current, []
+
+    def busy(*args, **kwargs):
+        waits.append(store.bounded_wait(1))
+        if len(waits) == 1:
+            raise store.StoreBusy("database is locked", reason="contention")
+        assert len(chain.events) == seen and len(chain.calls) == sent
+        queue.RUNNING.pop(tid)
+        task_results.write_task_result(chain.data, tid, "cancelled", result="Stopped.")
+        return read_bindings(*args, **kwargs)
+
+    monkeypatch.setattr(store_bindings, "_current", busy)
+    real, reads = task_results.load_task_result, []
+
+    def read(root, task_id, **kwargs):
+        reads.append((task_id, kwargs.get("strict")))
+        return real(root, task_id, **kwargs)
+
+    monkeypatch.setattr(task_results, "load_task_result", read)
+    server_liveness.drain_worker_events(bus, ctx, [time.monotonic(), {}, time.thread_time(), None],
+                                        on_restart=lambda *_: pytest.fail("no restart here"))
+    assert bus.qsize() == 0 and waits == [0, 0.25] and reads == [(tid, True)], "one saved turn supplies audience and destination"
+    [(topic, event)] = chain.events[seen:]
+    assert (topic, event["chat_id"], event["role"], event["transport"]) == (
+        CHAT_OUTBOUND, room, "system", {**_ROOT_ADDRESS, "host_address": "reply"})
+    assert event["delegated_activity"]["task_id"] == tid and chain.bus.chat_transport(room) == slack
+    [(method, form, _mid)] = chain.calls[sent:]
     assert (method, form["chat_id"], "reply_to_message_id" in form) == ("sendMessage", "42", False)
 
 
@@ -1165,6 +1352,25 @@ def test_a_helpers_card_reaches_the_phone_beside_another_connectors_binding_of_i
     card = _helper_card(chain, "scheduled", "🗓️ Scheduled subagent helper (reviewer): check the tables")
     assert _sent_card(chain)["transport"] == {**slack, "telegram_root": _ROOT_ADDRESS}, "the binding keeps its card"
     assert card and chain.calls[-1][1]["chat_id"] == "42", "and the phone gets it where the work's first message was"
+    assert chain.bus.chat_transport(room) == slack
+
+
+def test_delegated_activity_keeps_the_room_binding_and_parallel_phone_address(owner_bot):
+    from ouroboros.subagent_messages import subagent_message_meta
+    from ouroboros.task_results import load_task_result
+    from supervisor.message_bus import send_with_budget
+
+    chain = owner_bot
+    room = chain.project["chat_id"]
+    slack = {"kind": "slack", "conversation_id": "C1"}
+    chain.bus.activate_update_transport({"chat_id": room, "transport": slack})
+    meta = subagent_message_meta(load_task_result(chain.data, "helper"), task_id="helper", event="progress")
+    meta["delegated_activity"] = {
+        "v": 1, "task_id": "helper", "run_id": "run-1", "after_seq": 0, "through_seq": 1, "gaps": [],
+        "source": {"kind": "run_events", "read_through": 1}, "parts": [{"kind": "message", "text": "Comparing."}]}
+    send_with_budget(room, "Comparing.", is_progress=True, task_id="helper", progress_meta=meta,
+                     role="system", system_type="host_progress")
+    assert _sent_card(chain)["transport"] == {**slack, "telegram_root": _ROOT_ADDRESS}
     assert chain.bus.chat_transport(room) == slack
 
 

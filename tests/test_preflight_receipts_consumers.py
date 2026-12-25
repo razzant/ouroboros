@@ -310,6 +310,8 @@ def test_a_managed_wave_shows_every_seat_the_full_tested_tree_while_it_reviews_t
     exhibit = record["preflight_execution"]
     assert (exhibit["status"], exhibit["tested"]["index_tree"], record["subject"]["tree_sha"]) == (
         "passed", full_s, full_s)
+    assert record["tests"]["tested"] == exhibit["tested"]
+    assert exhibit["tested"]["worktree_vs_index"] == "same_git_tree"
     section = receipts.execution_section(exhibit)
     assert sorted(brief["slot_id"] for brief in briefs) == ["s1", "t1", "t2"]
     for brief in briefs:
@@ -337,6 +339,8 @@ def test_the_contributor_lane_hands_every_seat_its_tested_base_before_dispatch(t
     assert exhibit["tested"]["tree"] == run.fixture["head_tree_sha"]
     record = review_ledger.load_record(run.drive, call["record_id"])
     assert record["preflight_execution"] == exhibit
+    assert record["tests"]["tested"] == exhibit["tested"]
+    assert exhibit["tested"]["worktree_vs_subject"] == "same_git_inputs"
     section = receipts.execution_section(exhibit)
     # The stand-in runner disclosed no lane outcome, so no lane is claimed green.
     assert exhibit["lanes"] == [] and "passed; which of its lanes ran tests is not disclosed." in section
@@ -369,8 +373,11 @@ def test_a_contributor_rerun_on_the_same_review_drive_reuses_the_proposals_run(t
     assert refusal == {} and len(physical_passes) == 2
 
     assert (first["preflight_execution"]["evidence"], again["preflight_execution"]["evidence"]) == ("executed", "receipt")
-    for exhibit in (first["preflight_execution"], again["preflight_execution"]):
-        assert (exhibit["tested"]["head"], exhibit["tested"]["tree"]) == (base, head_tree)
+    for receipt in (first, again):
+        tested = receipt["preflight_execution"]["tested"]
+        assert receipt["tests"]["tested"] == tested == {
+            "head": base, "tree": head_tree, "index_tree": head_tree, "file_surface": "worktree",
+            "worktree_vs_index": "same_git_tree", "worktree_vs_subject": "same_git_inputs"}
 
 
 def _foreign_review(tmp_path, monkeypatch):
@@ -499,13 +506,13 @@ def _red_body(tmp_path):
     return repo
 
 
-def test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fact_stays_not_run(
+def test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fact_records_it_failed(
         tmp_path, monkeypatch):
     """Cyber Pro continues past a red hermetic run to the panel. What the runner observed
     (a red lane on these bytes and its whole diagnosis, which names the decisive failing
     test past a preview-sized prefix) reaches every seat of the wave, packet, native and
-    session alike, inside the frozen exhibit; the proof status and the record's tests
-    fact stay NOT_RUN. The gate's scratch root its pytest printed reads ``<test scratch>``.
+    session alike, inside the frozen exhibit; the proof status stays NOT_RUN and the record's
+    tests fact says what this call's gate observed, a failed run (#5180), never a pass. The gate's scratch root its pytest printed reads ``<test scratch>``.
     The body's own suite exports no pass-owned pytest evidence, so the seats read the
     reading's gap beside the gate's cause, its counts unknown and no list of failed tests."""
     import ouroboros.review_substrate as substrate
@@ -530,8 +537,9 @@ def test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fac
     record = review_ledger.load_record(ctx.drive_root, record_id)
     exhibit = record["preflight_execution"]
     assert (exhibit["status"], exhibit["reason"]) == ("not_run", "tests preflight did not pass")
-    assert record["tests"] == {"policy": "NOT_RUN", "result": "unknown"}
     [run] = exhibit["observed"]
+    assert record["tests"] == {"policy": "run", "result": "failed", "reason": "tests_preflight_blocked",
+                               **{key: run[key] for key in ("tested", "relation", "compared_with", "differs")}}
     assert (run["outcome"], run["tier"], run["relation"], run["tested"]["head"]) == ("failed", "full", "same_bytes", head)
     public, printed, terminal = _public_diagnosis(run)
     assert run["terminal"] == "read" and run["diagnosis"] == public and run["masked_locations"] == ["<test scratch>"]
@@ -542,7 +550,7 @@ def test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fac
     assert not any(key in run for key in ("failed_tests", "worker_lost_tests", "unclassified_failed"))
     assert any(lane.get("returncode") not in (0, None) for lane in run["lanes"])
     section = receipts.execution_section(exhibit)
-    assert "FAILED: a lane exited red, on the bytes of this candidate" in section
+    assert "FAILED: a lane exited red; recorded Git inputs match the live checkout" in section
     assert 'cause "pytest_exit"; structured reading UNAVAILABLE' in section and "failed unknown" in section
     assert gap in section and "<test scratch>" in section and "Failed tests (" not in section
     assert "running" not in json.dumps(exhibit)
@@ -597,8 +605,8 @@ def test_a_selected_red_run_of_earlier_bytes_reaches_a_public_review_as_their_hi
     assert record["tests"]["policy"] == "NOT_RUN"
     section = receipts.execution_section(exhibit)
     assert "Failed tests (1 of 1 the selection inventory listed)" in section
-    assert "FAILED: a lane exited red, on OTHER bytes (differs: tree)" in section
-    assert "not a result of this candidate" in section and "PASS" not in section
+    assert "FAILED: a lane exited red; recorded Git inputs differ from the review subject" in section
+    assert "differs from the review checkout's starting HEAD or Git tree" in section and "PASS" not in section
     assert sorted(brief["slot_id"] for brief in briefs) == ["s1", "t1", "t2"]
     assert all(_brief_text(brief).count(section) == 1 for brief in briefs)
 
@@ -725,6 +733,11 @@ def test_an_observation_of_another_repository_is_left_out_and_a_public_one_stays
     bound = receipts.bind_execution_exhibit({**exhibit, "observed": [foreign, earlier]}, frozen, public=True)
     assert [(entry["tested"]["head"], entry["relation"], entry["differs"]) for entry in bound["observed"]] == [
         (project_head, "other_bytes", ["tree"])]
+    # A green run of another subject is rebound as not run; the author's request travels with it unchanged.
+    request = {"skip_tests": False, "extra_tests": ["tests/test_a.py"], "full_tests": False, "test_reason": "why"}
+    green = {"status": "passed", "tested": {"head": project_head, "tree": project_tree}, "author_request": request}
+    rebound = receipts.bind_execution_exhibit(green, frozen)
+    assert (rebound["status"], rebound["author_request"]) == ("not_run", request)
 
 
 @pytest.mark.parametrize("stop", ["plugins_missing", "lane_never_returned", "nothing_left"])
@@ -756,6 +769,8 @@ def test_a_run_that_minted_no_proof_states_what_its_runner_observed_and_never_ru
     assert run["evidence"] == ctx._preflight_test_evidence
     assert run["terminal"] == "read" if result.exists() else run["terminal"].startswith("unavailable")
     assert (run["relation"] == "unknown") is (stop in ("plugins_missing", "terminal_only", "nothing_left"))
+    if stop == "lane_never_returned":
+        assert run["tested"]["file_surface"] == "worktree"
     assert ("diagnosis" in run) is result.exists()
     assert "running" not in json.dumps(exhibit) and exhibit["status"] == "not_run"
     section = receipts.execution_section(exhibit)
@@ -856,11 +871,18 @@ def test_a_first_lane_whose_launch_failed_is_never_reported_started_or_passed(tm
     exhibit = receipts.execution_exhibit(ctx, otherwise="tests preflight did not pass")
     [run] = exhibit["observed"]
     assert (exhibit["status"], run["outcome"], run["tier"]) == ("not_run", outcome, tier)
+    assert "file_surface" not in run.get("tested", {})
     section = receipts.execution_section(exhibit)
     assert {"not_started": "NOT STARTED", "start_unknown": "START UNKNOWN", "interrupted": "INTERRUPTED"}[outcome] in section
     assert "PASSED" not in section
     if lane != "pytest":
         assert "INTERRUPTED" not in section and "a lane process started" not in section
+    if lane == "node":
+        (pathlib.Path(ctx._preflight_test_evidence) / "result.json").unlink()
+        missing = receipts.execution_exhibit(ctx, otherwise="tests preflight did not pass")
+        [run] = missing["observed"]
+        assert (missing["status"], run["outcome"], ctx._preflight_test_disclosure["execution"]) == ("not_run", outcome, execution)
+        assert run["terminal"].startswith("unavailable") and "file_surface" not in run.get("tested", {})
 
 
 @pytest.mark.parametrize("lane,tier", [("node", "full")])
@@ -886,14 +908,25 @@ def test_a_lane_that_started_and_then_timed_out_is_interrupted_never_passed(tmp_
     verdict = _tier_run(repo, ctx, monkeypatch, tier, timeout=8)
 
     assert verdict and "timed out" in verdict, verdict
-    terminal = json.loads((pathlib.Path(ctx._preflight_test_evidence) / "result.json").read_text(encoding="utf-8"))
+    result = pathlib.Path(ctx._preflight_test_evidence) / "result.json"
+    terminal = json.loads(result.read_text(encoding="utf-8"))
     assert terminal["execution"] == "executed" and [entry["lane"] for entry in terminal["lanes"]] == [lane]
-    assert terminal["lanes"][0]["returncode"] is None and ctx._preflight_test_disclosure["outcome"] == "interrupted"
+    attempt = ctx._preflight_test_disclosure
+    assert terminal["lanes"][0]["returncode"] is None and attempt["outcome"] == "interrupted"
     assert getattr(ctx, "_preflight_tests_passed", None) is not True and getattr(ctx, "_preflight_test_proof", None) is None
-    exhibit = receipts.execution_exhibit(ctx, otherwise="tests preflight did not pass")
-    section = receipts.execution_section(exhibit)
-    assert exhibit["status"] == "not_run" and "INTERRUPTED" in section
-    assert "NOT STARTED" not in section and "START UNKNOWN" not in section and "PASSED" not in section
+    for expected_terminal in ("read", "unavailable (FileNotFoundError)"):
+        if expected_terminal != "read":
+            result.unlink()
+        exhibit = receipts.execution_exhibit(ctx, otherwise="tests preflight did not pass",
+                                             subject=(attempt["head"], attempt["candidate"]))
+        [run] = exhibit["observed"]
+        assert (run["outcome"], run["terminal"]) == ("interrupted", expected_terminal)
+        assert (run["tested"]["file_surface"], run["tested"]["worktree_vs_subject"]) == ("worktree", "same_git_inputs")
+        section = receipts.execution_section(exhibit)
+        assert exhibit["status"] == "not_run" and "INTERRUPTED" in section
+        assert "Test checkout (working files" in section
+        assert "NOT STARTED" not in section and "START UNKNOWN" not in section and "PASSED" not in section
+    assert attempt["execution"] == "executed"
 
 
 def test_a_pending_wave_rejoins_with_the_whole_runner_diagnosis_its_seats_were_sent(tmp_path, monkeypatch):

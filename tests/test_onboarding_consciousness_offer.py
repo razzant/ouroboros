@@ -24,6 +24,7 @@ from ouroboros.settings_setup_contract import (
     ONBOARDING_COMPLETED_KEY, ONBOARDING_CONSCIOUSNESS_KEY, build_setup_bootstrap, completion_facts, consciousness_offer,
 )
 from tests.test_onboarding_complete_endpoint import WIZARD_PAYLOAD, onboarding as onboarding
+from tests.test_onboarding_complete_endpoint import _stub_setup_read
 
 def _forget_state(root):
     """Remove exactly the two state copies and the witness, as a new data root has none. Everything else under
@@ -121,9 +122,7 @@ def test_the_completion_carries_the_switch_only_while_a_first_state_is_to_come()
 
 
 def test_the_page_reads_the_control_and_writes_nothing(monkeypatch, tmp_path):
-    from ouroboros.gateway import onboarding_host
-
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
     before = _tree(tmp_path)
     with _client(tmp_path) as client:
         fresh = client.get("/api/onboarding/bootstrap").json()["bootstrap"]
@@ -145,7 +144,7 @@ def test_the_page_reads_the_control_and_writes_nothing(monkeypatch, tmp_path):
         assert _tree(tmp_path) == seeded, "reading the control wrote state"
 
     _forget_state(tmp_path)
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {ONBOARDING_COMPLETED_KEY: "2026-11-04T10:00:00+00:00"})
+    _stub_setup_read(monkeypatch, {ONBOARDING_COMPLETED_KEY: "2026-11-04T10:00:00+00:00"})
     with _client(tmp_path) as client:
         assert client.get("/api/onboarding/bootstrap").json()["bootstrap"]["consciousnessOffer"]["offered"] is False
 
@@ -158,10 +157,9 @@ def test_only_a_root_the_next_boot_would_mint_counts_as_no_state_yet(minted, mon
     ``test_a_copy_that_cannot_be_read_is_a_state_that_exists_on_a_root_due_its_first_state``. An owner Reset's pending
     witness is read only where a Reset really ran: tests/test_settings_policy_browser.py
     ``test_reset_from_about_shows_the_successors_completed_receipt_in_the_same_tab``.)"""
-    from ouroboros.gateway import onboarding_host
     from supervisor.state_initialization import first_state_pending
 
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
     seeded = _tree(tmp_path)
     assert first_state_pending(tmp_path) is True
     with _client(tmp_path) as client:
@@ -188,9 +186,7 @@ def _embedded_bootstrap(page: str) -> dict:
 def test_the_readiness_probe_body_is_the_same_live_setup(monkeypatch, tmp_path):
     """`GET /api/onboarding` answers a not-ready install with the wizard itself. Its body embeds the one live Setup
     bootstrap, so a control already on shows as on (with no step) and an unreadable state stays unknown."""
-    from ouroboros.gateway import onboarding_host
-
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
     for stored, shown in (({"bg_consciousness_enabled": True}, True), ({"bg_consciousness_enabled": False}, False)):
         _initialized_state(tmp_path, stored)
         seeded = _tree(tmp_path)
@@ -208,9 +204,7 @@ def test_the_readiness_probe_body_is_the_same_live_setup(monkeypatch, tmp_path):
 
 
 def test_an_unreadable_state_offers_no_step_and_the_page_still_serves(monkeypatch, tmp_path):
-    from ouroboros.gateway import onboarding_host
-
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
     (tmp_path / "state").mkdir()
     (tmp_path / "state" / "state.json").write_text("{not json", encoding="utf-8")
     with _client(tmp_path) as client:
@@ -229,11 +223,10 @@ def test_a_copy_that_cannot_be_read_is_a_state_that_exists_on_a_root_due_its_fir
     is due again. (Bytes that are no JSON, in the test above, read as invalid, with no such control.) Beside an owner
     Reset's pending witness the refusal is a clause of its own, asked after a real Reset with an unreadable answer
     supplied to the predicate's reader and no entry on disk: tests/test_settings_policy_browser.py."""
-    from ouroboros.gateway import onboarding_host
     from supervisor.state import read_state_copy
     from supervisor.state_initialization import first_state_pending
 
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
     assert first_state_pending(tmp_path) is True
     (tmp_path / "state" / "state.json").mkdir(parents=True)
     assert read_state_copy(tmp_path / "state" / "state.json")[0] == "unreadable"
@@ -341,7 +334,7 @@ def test_a_panic_pending_at_finish_on_a_fresh_root_holds_through_a_second_finish
     supervisor that Finish starts mints the state and receives Panic before the request goes on; Finish answers 200,
     the state is off with Panic's source, and a second Finish with the untouched default lifts nothing."""
     import ouroboros.gateway.settings as gw_settings
-    from ouroboros.installation_stop import PANIC_RECEIPT, panic_input, remove_received_panic
+    from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, panic_input
     from ouroboros.server_control import PANIC_CONTROL_KEYS, _panic_controls
     from supervisor import state
 
@@ -351,14 +344,14 @@ def test_a_panic_pending_at_finish_on_a_fresh_root_holds_through_a_second_finish
         if identity:
             state.update_state(_panic_controls, confirm=PANIC_CONTROL_KEYS)
             state.update_state(lambda st: st.update({PANIC_RECEIPT: identity}))
-            remove_received_panic(tmp_path, identity)
+            extinguish_input(tmp_path, identity)
         return True
 
     monkeypatch.setattr(gw_settings, "_start_supervisor_if_needed_for_request", supervisor_receiving_panic)
     (tmp_path / "state").mkdir(exist_ok=True)
     (tmp_path / "state" / "panic_stop.flag").write_text("panic", encoding="utf-8")
     assert _complete(minted, consciousness=True)["ok"] is True
-    assert not (tmp_path / "state" / "panic_stop.flag").exists(), "the supervisor received Panic during Finish"
+    assert (tmp_path / "state" / "panic_stop.flag").read_bytes() == b"", "the supervisor received Panic during Finish"
     assert _boot_control() == (False, "panic")
     assert _complete(minted, consciousness=True)["ok"] is True  # the same wizard, finished again
     assert _boot_control() == (False, "panic")

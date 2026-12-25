@@ -21,6 +21,9 @@ adds no store or scheduler; quiz/review waits never transfer by analogy.
   the stop revokes it back to the pause (the next Resume mints a fresh one).
 - ``request_only``: ``pausing`` without a source — pause INTENT that never
   reached its checkpoint. The stop interrupts it; it is never an exact Resume.
+  When the dead attempt's own working state could complete it but its archive
+  cannot answer now, that attempt waits in PENDING as a settling pause
+  (``settling_row``) for the archive recovery duty.
 - ``""``: anything else, including a consumed grant (running work) and an
   unreadable row (no pause is invented from an unknown).
 
@@ -37,9 +40,11 @@ import logging
 import os
 import pathlib
 import time
+from functools import partial
 from typing import Any, Dict, Iterable, List, Optional
 
 from ouroboros.utils import utc_now_iso
+from supervisor.restart_returns import record_named_returns
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +54,8 @@ PAUSE_REQUEST_ONLY = "request_only"
 RETAIN_SLEEP = "saved_sleep"
 RETAIN_OWNER_PAUSE = "saved_owner_pause_park"
 HOLD_SAVED_SLEEP_RECOVERY = "saved_sleep_recovery"
+PAUSE_SOURCE_SETTLING = "pause_source_settling"
+REFUSAL_UNSAID = "_archive_refusal_unsaid"  # the attempt and exact refusal still owed to its stored result
 
 
 def exact_pause_row(task: Any) -> bool:
@@ -59,15 +66,18 @@ def exact_pause_row(task: Any) -> bool:
     return isinstance(pause, dict) and pause.get("exact_continuation") is True
 
 
-def conserve_unreadable_pending(task: dict) -> bool:
-    """Live and restored saved work survives a failed result observation under its own hold."""
+def conserve_unreadable_pending(task: dict, *, orphaned: bool = False) -> bool:
+    """Keep saved holds and owed archive reads; a new Pause can replace a door without replacing the checkpoint."""
     from ouroboros.project_admission import hold_unreadable_result
-    from ouroboros.work_stop import hold_fact
+    from ouroboros.work_stop import archive_source_state, held_for_release, hold_fact
 
-    # An app-stopped working checkpoint already has a hold. An unreadable result
-    # keeps it there for a later verified Resume, never a failed terminalization.
-    return bool(exact_pause_row(task) or hold_unreadable_result(task) or task.get("_owner_wait_resume")
-                or (isinstance(task.get("_working_recovery"), dict) and (hold_fact(task) or {}).get("door") == "app_stop"))
+    recovery = task.get("_working_recovery")
+    source = recovery.get("source_ref") if isinstance(recovery, dict) else None
+    if (exact_pause_row(task) or hold_unreadable_result(task) or task.get("_owner_wait_resume")
+            or (isinstance(recovery, dict) and (hold_fact(task) or {}).get("door") == "app_stop")):
+        return True
+    return not orphaned and (archive_source_state(task) == "waiting" or held_for_release(task)
+                             and (never_started(task) or isinstance(source, dict) and bool(source)))
 
 
 def saved_sleep_hold_reason(result_root: Any, *, owner_restart: bool = False) -> str:
@@ -93,52 +103,51 @@ def panic_recorded(result_root: Any) -> bool:
 def pause_retention(result_root: Any, task_id: str, attempt: Optional[int] = None, *, strict: bool = False) -> str:
     """Classify ``task_id``'s durable pause row for a stop (see module docstring). ``strict``, for a
     caller that reads again later: a busy store raises instead of reading as no pause to keep."""
-    from ouroboros.budget_pause import (
-        STATE_PAUSED, STATE_PAUSING, STATE_RESUME_GRANTED, budget_pause_row,
-    )
+    return observe_pause_retention(result_root, task_id, attempt, strict=strict)[0]
+
+
+def observe_pause_retention(result_root, task_id, attempt, *, strict=False, warm="") -> tuple[str, dict]:
+    """Reuse a warm wait observed for this attempt; Stop still wins, and a strict busy read raises."""
+    from ouroboros.budget_pause import STATE_PAUSED, STATE_PAUSING, STATE_RESUME_GRANTED, budget_pause_row
+    from ouroboros.owner_wait import saved_sleep_checkpoint
     from ouroboros.store import StoreBusy
 
+    root, tid = pathlib.Path(result_root), str(task_id)
     try:
-        from ouroboros.owner_wait import saved_sleep_checkpoint
-
-        wait, _state = saved_sleep_checkpoint(pathlib.Path(result_root), str(task_id), attempt)
-        if wait and not _cancel_intent_active(result_root, task_id):
-            return RETAIN_SLEEP
-        if _owner_pause_park(result_root, task_id, attempt) and not _cancel_intent_active(result_root, task_id):
-            return RETAIN_OWNER_PAUSE
+        if not warm:
+            wait, _ = saved_sleep_checkpoint(root, tid, attempt)
+            warm = RETAIN_SLEEP if wait else RETAIN_OWNER_PAUSE if owner_pause_park(root, tid, attempt) else ""
+        if warm:
+            return (warm, {}) if not _cancel_intent_active(root, tid) else ("", {})
     except Exception as exc:
         if strict and isinstance(exc, StoreBusy):
             raise
-        log.debug("Warm sleep source unreadable for %s at a stop", task_id, exc_info=True)
+        log.debug("Warm wait source unreadable for %s at a stop", tid, exc_info=True)
     try:
-        row = budget_pause_row(pathlib.Path(result_root), str(task_id))
+        row = budget_pause_row(root, tid)
     except Exception as exc:
         if strict and isinstance(exc, StoreBusy):
             raise
-        log.debug("Pause row unreadable for %s at a stop", task_id, exc_info=True)
-        return ""
-    if not row:
-        return ""
+        log.debug("Pause row unreadable for %s at a stop", tid, exc_info=True)
+        return "", {}
+    if not row or attempt is not None and int(row.get("task_attempt") or 0) != int(attempt):
+        return "", {}
     state = str(row.get("state") or "")
-    if attempt is not None and int(row.get("task_attempt") or 0) != int(attempt):
-        return ""
     if not row.get("source_ref"):
-        return PAUSE_REQUEST_ONLY if state == STATE_PAUSING else ""
-    if _cancel_intent_active(result_root, task_id):
-        return ""
+        return (PAUSE_REQUEST_ONLY, row) if state == STATE_PAUSING else ("", {})
+    if _cancel_intent_active(root, tid):
+        return "", {}
     if state in {STATE_PAUSING, STATE_PAUSED}:
-        return RETAIN_SAVED
+        return RETAIN_SAVED, row
     grant = row.get("grant") if isinstance(row.get("grant"), dict) else {}
-    if state == STATE_RESUME_GRANTED and not grant.get("consumed_at"):
-        return RETAIN_UNUSED_GRANT
-    return ""
+    return (RETAIN_UNUSED_GRANT, row) if state == STATE_RESUME_GRANTED and not grant.get("consumed_at") else ("", {})
 
 
-def _owner_pause_park(result_root: Any, task_id: str, attempt: Optional[int]) -> Dict[str, Any]:
+def owner_pause_park(result_root: Any, task_id: str, attempt: Optional[int], *, stored=None) -> Dict[str, Any]:
     """A WARM owner-Pause park (its stack died with this stop): its exact wait row, else ``{}``."""
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 
-    row = load_task_result(pathlib.Path(result_root), str(task_id), strict=True) or {}
+    row = stored if stored is not None else (load_task_result(pathlib.Path(result_root), str(task_id), strict=True) or {})
     wait = row.get("owner_wait") if isinstance(row.get("owner_wait"), dict) else {}
     if (row.get("status") in _TRULY_TERMINAL_STATUSES or wait.get("state") != "waiting"
             or wait.get("reason") != "owner_pause" or not wait.get("source_ref")
@@ -164,7 +173,7 @@ def retain_owner_pause_park(root: pathlib.Path, task_id: str, attempt: int) -> D
     )
     from ouroboros.deadline_utils import parse_deadline_ts
 
-    wait = _owner_pause_park(root, task_id, attempt)
+    wait = owner_pause_park(root, task_id, attempt)
     if not wait:
         raise ValueError("owner_pause_park_unavailable")
     state = json.loads(read_actor_source_bytes(root, task_id, wait["source_ref"]))
@@ -194,6 +203,7 @@ def retain_owner_pause_park(root: pathlib.Path, task_id: str, attempt: int) -> D
              "paused_at": wait.get("sleep_started_at") or (parked_at.timestamp() if parked_at else time.time()),
              "paused_duration_sec": float(wait.get("budget_paused_sec") or 0),
              "model_wait_quota_clock": wait.get("model_wait_quota_clock") or {},
+             "is_direct_chat": wait.get("is_direct_chat") is True,
              "exact_continuation": True, "auto_resume": False, "replay_safe": False}
     return set_budget_pause(root, task_id, pause, expected_owner_wait=wait,
         expected_pause_id=str(old.get("pause_id") or ""), expected_state=str(old.get("state") or ""),
@@ -261,7 +271,8 @@ def _latch_unseen_pause(task: Dict[str, Any], revoked=None) -> None:
 
 
 def park_saved_pause(task: Dict[str, Any], attempt: int, result_root: Any, *, pause_source: str,
-                     sleep_hold_reason: str = HOLD_SAVED_SLEEP_RECOVERY, strict: bool = False) -> Optional[Dict[str, Any]]:
+                     sleep_hold_reason: str = HOLD_SAVED_SLEEP_RECOVERY, strict: bool = False,
+                     observed: Optional[tuple[str, dict]] = None) -> Optional[Dict[str, Any]]:
     """Return ``task`` as a PENDING row under its exact pause marker, or ``None``.
 
     Shared by ``kill_workers`` (a RUNNING row whose checkpoint landed before its
@@ -269,17 +280,17 @@ def park_saved_pause(task: Dict[str, Any], attempt: int, result_root: Any, *, pa
     running list). The final publication confirms a source-backed ``pausing`` row. An
     unused grant is revoked first, and a revocation that cannot be written
     keeps the row parked under a typed hold. Nothing here is a terminal.
-    ``strict`` is ``pause_retention``'s.
+    ``strict`` is ``pause_retention``'s; boot reuses a positive ``observed`` pause (no second
+    classification), and a warm wait still transfers by CAS.
     """
     from ouroboros.budget_pause import (
-        STATE_PAUSED, STATE_PAUSING, STATE_RESUME_GRANTED, budget_pause_row, exact_pause_marker,
-        set_budget_pause,
+        STATE_PAUSED, STATE_PAUSING, STATE_RESUME_GRANTED, exact_pause_marker, set_budget_pause,
     )
     from supervisor.events_budget import HOLD_RESTART_REVOCATION_UNWRITTEN, hold_budget_row
 
     task_id = str(task.get("id") or "")
     result_root = pathlib.Path(result_root)
-    retention = pause_retention(result_root, task_id, attempt, strict=strict)
+    retention, pause = observed or observe_pause_retention(result_root, task_id, attempt, strict=strict)
     if retention not in {RETAIN_SAVED, RETAIN_UNUSED_GRANT, RETAIN_SLEEP, RETAIN_OWNER_PAUSE}:
         return None
     try:
@@ -288,8 +299,6 @@ def park_saved_pause(task: Dict[str, Any], attempt: int, result_root: Any, *, pa
                                             direct=bool(task.get("_is_direct_chat")))
         elif retention == RETAIN_OWNER_PAUSE:
             pause = retain_owner_pause_park(result_root, task_id, attempt)
-        else:
-            pause = budget_pause_row(result_root, task_id)
     except Exception as exc:
         from ouroboros.store import StoreBusy
         if strict and isinstance(exc, StoreBusy):
@@ -370,6 +379,338 @@ def publish_pending_parks(q, reason, *, final=False):
     return persisted if final else True
 
 
+def settling_pause(task: Any) -> Dict[str, Any]:
+    """The record of a known attempt whose pause source is still being saved (``settling_row``), else ``{}``."""
+    marker = task.get("_budget_pause") if isinstance(task, dict) else None
+    record = marker.get("settling") if isinstance(marker, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def settling_row(task: Dict[str, Any], attempt: int, pause: Dict[str, Any], *, pause_source: str,
+                 observed_at: float, sleep_hold_reason: str = HOLD_SAVED_SLEEP_RECOVERY,
+                 external_runs: Any = None, acceptance_owner: Any = None, crash: Any = None) -> Dict[str, Any]:
+    """The same attempt as an ordinary PENDING row under its request-only pause while the archive holding its
+    working state cannot answer: never dispatched (any ``_budget_pause``), never granted (``pause_source_settling``),
+    never a terminal but its worker death's (``crash``). Its record keeps its own reason and the clock the death was
+    observed at; an older body reads the same row as a pause without its source and holds it
+    (``budget_pause_restore_refusal``). It also keeps what the death already decided, for the completion to reuse: the
+    stops issued under the pause's policy (``external_runs``, only re-read later), the acceptance fence's owner read
+    before the slot was released (``acceptance_owner``) and a worker death's exit code and execution clock closed at
+    it (``crash``), with which ``_end_lost_pause`` ends a working state proven lost as that death's reaper would."""
+    from ouroboros.budget_pause import exact_pause_marker
+    from ouroboros.model_detach import detached_fields
+    from ouroboros.work_stop import refuse_continuation, stop_record
+
+    row = dict(task)
+    row["_attempt"] = int(attempt)
+    row.pop("_budget_pause_resume", None)
+    row.pop("_owner_wait_resume", None)
+    record = stop_record(PAUSE_SOURCE_SETTLING, held_at=utc_now_iso(),
+                         detail="the work saved before this pause is still being read from its archive",
+                         binding={"pause_id": str(pause.get("pause_id") or ""), "task_attempt": int(attempt),
+                                  "pause_source": pause_source, "observed_at": float(observed_at),
+                                  "sleep_hold_reason": sleep_hold_reason,
+                                  **({"external_runs": external_runs} if external_runs else {}),
+                                  **({"acceptance_owner": acceptance_owner} if acceptance_owner else {}),
+                                  **({"crash": crash} if crash else {})})
+    marker = exact_pause_marker(pause, default_root=str(task.get("root_task_id") or task.get("id") or ""))
+    row["_budget_pause"] = {**marker, "settling": record}
+    refuse_continuation(row, record)
+    row.update(detached_fields(row, pause))
+    return row
+
+
+def resettle_pause(task: Dict[str, Any], result_root: Any, unread: str = "") -> str:
+    """At restore, the refusal of an exact-pause row whose source is missing (``pause_source_missing``) or whose record
+    cannot answer now (``unread``: that refusal; nothing is read). Over the same request-only ``pausing`` pause of the
+    same attempt with no Stop, ``""`` while it is still a settling pause: its own record returns (an older body's
+    restore refusal over it was only that missing source), and a row with no decision of the archive recovery duty (one
+    an older body produced) gets one under this boot's clock. A pause that duty proved lost (``settled``, this pause and
+    attempt) is never owed again: ``""`` while the row still carries its refusal, also when a read cannot answer now,
+    which proves nothing newer and leaves its owed result write owed; else that refusal again. Anything else, an
+    unreadable pause row included, keeps the refusal it came with (``pause_source_missing``)."""
+    from ouroboros.budget_pause import RESTORE_REFUSAL_SOURCE_MISSING, STATE_PAUSING, budget_pause_row
+    from ouroboros.work_stop import continuation_refusal, refuse_continuation
+    from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX
+
+    marker = task.get("_budget_pause") if isinstance(task.get("_budget_pause"), dict) else {}
+    checkpoint, settled = (marker.get(k) if isinstance(marker.get(k), dict) else {} for k in ("checkpoint", "settled"))
+    task_id, attempt = str(task.get("id") or ""), int(task.get("_attempt") or 0)
+    proven = str(settled.get("outcome") or RESTORE_REFUSAL_SOURCE_MISSING)
+    owned = (settled.get("pause_id"), settled.get("task_attempt")) == (checkpoint.get("pause_id"), attempt)
+    said = owned and continuation_refusal(task).get("reason") == HOLD_RESTORE_REFUSED_PREFIX + proven
+    try:
+        pause = {} if unread else budget_pause_row(pathlib.Path(result_root), task_id)
+    except Exception:
+        unread = RESTORE_REFUSAL_SOURCE_MISSING
+    if unread:  # its decided loss keeps its word and its owed write (which a stored Stop, answer or park outranks)
+        return "" if said and not _cancel_intent_active(result_root, task_id) else unread
+    if (checkpoint.get("source_ref") or pause.get("state") != STATE_PAUSING or pause.get("source_ref")
+            or not pause.get("pause_id") or pause.get("pause_id") != checkpoint.get("pause_id")
+            or int(pause.get("task_attempt") or 0) != attempt or _cancel_intent_active(result_root, task_id)):
+        return RESTORE_REFUSAL_SOURCE_MISSING
+    if owned:
+        return "" if said else proven
+    record = settling_pause(task)
+    if record.get("pause_id") != pause["pause_id"] or record.get("task_attempt") != attempt:
+        record = settling_pause(settling_row(task, attempt, pause, pause_source="restart_during_pausing",
+                                             observed_at=time.time()))
+    task["_budget_pause"] = {**marker, "settling": record}
+    refuse_continuation(task, record)
+    return ""
+
+
+def _bind_settled_park_locked(queue: Any, task: Dict[str, Any], record: Dict[str, Any], owner_park: bool,
+                              owner_fence: Optional[str], revoked: list) -> None:
+    """Q held: what a live park binds (``install_exact_budget_pause``), bound when the archive recovery duty parks a
+    settling row: an owner's park raises its tree's latch under the owner fence read before Q, and the acceptance
+    fence the death read keeps its continuation if that same fence still holds the same owner."""
+    from supervisor.events_budget import bind_paused_continuation, latch_root_park_locked
+
+    point = task["_budget_pause"]
+    if owner_park:
+        latch_root_park_locked(point, owner_fence, revoked=revoked)
+    owner = record.get("acceptance_owner")
+    fence = queue.ACCEPTANCE_FENCES.get(point["root_task_id"]) or {}
+    if isinstance(owner, dict) and fence.get("pooled_owner") == owner.get("pooled_owner"):
+        bind_paused_continuation(fence, str(task.get("id") or ""), owner, point["checkpoint"])
+
+
+def _archive_result_commit(root: Any, write: Any, *args: Any, wait: bool = False, **kwargs: Any) -> Any:
+    """Order just the result transaction with Stop, as the other conditional terminal writers do; never wait on Q."""
+    from ouroboros.cancel_intents import cancellation_projection_lock
+    from ouroboros.store import acquisition_budget
+
+    with cancellation_projection_lock(root, wait=False), acquisition_budget(0):
+        return write(*args, **kwargs)
+
+
+def _project_refusal(queue: Any, task: Dict[str, Any], attempt: Any, refusal: Dict[str, Any], root: Any) -> None:
+    """Outside Q: the point refusal an archive recovery pass left on this row, in its existing stored result
+    (``project_hold_result``), only while the same row still carries that same record for the same attempt and no
+    stronger stop; a terminal or Stop already stored outranks it. A result that cannot answer now keeps the row's
+    ``REFUSAL_UNSAID`` mark, set with the decision, for the duty to retry just this write; any answer ends it."""
+    from ouroboros.work_stop import continuation_refusal, hold_fact
+    from supervisor.events_budget import project_hold_result
+    from supervisor.queue_publication import mark_dirty_locked
+    from supervisor.schedule_occurrence import unanswered_read
+
+    task_id = str(task.get("id") or "")
+
+    def still(stored: Dict[str, Any]) -> bool:  # inside the result transaction; do not reopen the result or archive
+        prior = (task.get("_working_recovery") or {}).get("from_attempt") or attempt
+        return (bool(refusal) and continuation_refusal(task) == refusal and hold_fact(task) is None and task.get("_attempt") == attempt
+                and any(row is task for row in tuple(queue.PENDING)) and not _archive_owner(root, task_id, prior, stored))
+
+    if unanswered_read(project_hold_result(root, task_id, refusal, existing_result_only=True, still=still,
+                                           publication=partial(_archive_result_commit, root))):
+        return
+    owed = {"attempt": attempt, "refusal": refusal}
+    if task.get(REFUSAL_UNSAID) == owed:  # never clear a newer decision in the same attempt
+        with queue._queue_lock:
+            if task.get(REFUSAL_UNSAID) == owed:
+                task.pop(REFUSAL_UNSAID)
+                mark_dirty_locked("archive_recovery")
+
+
+def _unsettled(task: Dict[str, Any]) -> Dict[str, Any]:
+    """A copy of a settling row without its own record: the shape the ordinary park and restore refusal read."""
+    marker = {key: value for key, value in task["_budget_pause"].items() if key != "settling"}
+    if (marker.get("refusal") or {}).get("reason") == PAUSE_SOURCE_SETTLING:
+        marker.pop("refusal")
+    return {**task, "_budget_pause": marker}
+
+
+def _end_lost_pause(queue: Any, task: Dict[str, Any], record: Dict[str, Any], root: pathlib.Path,
+                    seed: Dict[str, Any], same: Any) -> str:
+    """A worker death's settling pause whose working state this pass read as absent or damaged ends as that death's
+    reaper ends it when the archive answers at once (``worker_health.crash_terminal``: the same reason, words and
+    fields, the clock its record closed at the observed death): ``"ended"``. A stronger owner the records already name
+    (``_archive_owner``: a terminal, a Stop, a registered answer, a saved park) keeps it, ``""``: the ordinary hold
+    follows. Records that cannot answer, or a row that moved before the write, leave it ``"owed"``. The write lands
+    only on the same row, record and pause (``seed``) with no settled status, Stop or registered answer, read inside
+    the result transaction under the cancel projection lock that orders it against a new Stop, never waiting and
+    without Q; Q only withdraws the row, and its ``task_done`` follows that withdrawal as the reaper's does."""
+    from ouroboros.budget_pause import saved_budget_pause
+    from ouroboros.store import acquisition_budget
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
+    from supervisor import workers
+    from supervisor.ended_work_helpers import restore_custody_owns
+    from supervisor.queue_publication import mark_dirty_locked
+    from supervisor.worker_health import crash_terminal
+
+    task_id, attempt, crash = str(task.get("id") or ""), int(record.get("task_attempt") or 0), record["crash"]
+    try:
+        with acquisition_budget(0):  # as the freeze duty reads it: a busy store leaves the row owed, never waited on
+            if _archive_owner(root, task_id, attempt):
+                return ""
+        cost = workers.reconstruct_task_cost(task_id, fields=True)
+    except Exception:
+        log.warning("The lost pause of %s cannot be decided now; it stays owed", task_id, exc_info=True)
+        return "owed"
+    identity, settled = ("pause_id", "task_attempt", "state", "source_ref", "pause_generation"), {
+        *_TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED}
+
+    def still(current: Dict[str, Any]) -> bool:  # inside the result transaction: never takes Q; lock-free reads
+        pause = saved_budget_pause(current)
+        wait = current.get("owner_wait")
+        saved_wait = (isinstance(wait, dict) and wait.get("state") == "waiting" and wait.get("source_ref")
+                      and int(wait.get("task_attempt") or 0) >= attempt)
+        return (same() and current.get("status") not in settled and not saved_wait
+                and all(pause.get(key) == seed.get(key) for key in identity)
+                and not restore_custody_owns(root, task_id) and not _answer_registered(root, task_id))
+
+    try:
+        reason = crash_terminal(root, task, task_id, attempt, budget_pausing=True, replay_unsafe=True,
+                                exitcode=crash.get("exitcode"), cost_fields=cost, closed=crash.get("closed") or {},
+                                still=still, commit=partial(_archive_result_commit, root))
+    except Exception:
+        log.warning("The lost pause of %s could not be ended now; it stays owed", task_id, exc_info=True)
+        reason = ""
+    if not reason:
+        return "owed"
+    with queue._queue_lock:
+        if owned := any(row is task for row in queue.PENDING):  # as the reaper's ``owned``: one withdrawal, one event
+            queue.PENDING[:] = [row for row in queue.PENDING if row is not task]
+            mark_dirty_locked("archive_recovery")
+    if owned:
+        workers._emit_task_done_terminal(task, task_id, "failed", reason_code=reason, cost_fields=cost)
+    queue.append_jsonl(queue.DRIVE_ROOT / "logs" / "supervisor.jsonl", {
+        "ts": utc_now_iso(), "type": "archive_recovery_pause_settled", "task_id": task_id,
+        "pause_id": record.get("pause_id"), "pause_source": record.get("pause_source"),
+        "observed_at": record.get("observed_at"), "outcome": reason})
+    return "ended"
+
+
+def settle_pause_sources(queue: Any, *, stop_requested: Any) -> None:
+    """The settling half of the archive recovery duty, off the loop. Each settling row's same attempt completes its
+    pause from its rolling working state under the observed clock and the stops its death already issued
+    (``complete_pause_from_working``), is parked as a boot parks it (``park_saved_pause``), binds what a live park
+    binds (``_bind_settled_park_locked``) and is confirmed by the publication (``publish_pending_parks``). A Stop
+    decides first and reads nothing: its custody settles the row. A read the archive or the store cannot answer now
+    waits for the next pass. A proven outcome without a source (damaged or absent working state, a pause that moved
+    on, an ended task) drops the debt: a worker death's working state proven lost ends that attempt as its reaper
+    would (``_end_lost_pause``); any other holds the row typed, as restore holds a pause without its source; the row
+    keeps that decision for its pause and attempt (``settled``), so no later boot owes it again (``resettle_pause``),
+    and its stored result says it outside Q (``_project_refusal``).
+    Each outcome lands under Q only on the same row and record; a row whose other fields changed during the read (a
+    Pause releasing its hold, any control) is parked from its fresh state by the next pass, which finds the source
+    saved and reads nothing again: the row read before is never copied over it. Nothing here dispatches."""
+    from ouroboros.budget_pause import (RESTORE_REFUSAL_RECORD_UNREADABLE, RESTORE_REFUSAL_SOURCE_MISSING,
+                                        RESTORE_REFUSAL_SOURCE_UNREADABLE, STATE_PAUSING, BudgetPauseSuperseded,
+                                        budget_pause_restore_refusal, budget_pause_row)
+    from ouroboros.store import StoreBusy
+    from ouroboros.task_custody import publication_fence
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, load_task_result
+    from ouroboros.work_stop import continuation_refusal, hold_fact, refuse_continuation
+    from ouroboros.working_checkpoint import InvalidWorkingCheckpoint, complete_pause_from_working
+    from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, _parking_lock, hold_budget_row
+    from supervisor.queue_publication import mark_dirty_locked
+
+    with queue._queue_lock:
+        owed = [(task, record) for task in queue.PENDING if (record := settling_pause(task))]
+    parks = 0
+    for task, record in owed:
+        if stop_requested():
+            break
+        task_id, attempt = str(task.get("id") or ""), int(record.get("task_attempt") or 0)
+        root = pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT)
+
+        def same(task=task, record=record) -> bool:  # also asked inside a store transaction: never takes Q
+            return (not stop_requested() and settling_pause(task) is record
+                    and task.get("_attempt") == record.get("task_attempt")
+                    and any(row is task for row in tuple(queue.PENDING)))
+
+        def current(root=root, task_id=task_id, same=same) -> Dict[str, Any]:
+            if not same() or _cancel_intent_active(root, task_id):
+                return {}
+            status = str((load_task_result(root, task_id, strict=True) or {}).get("status") or "")
+            if status in _TRULY_TERMINAL_STATUSES or status == STATUS_CANCEL_REQUESTED:
+                return {}
+            return budget_pause_row(root, task_id)
+
+        plain, parked, owner_park, owner_fence, lost = _unsettled(task), None, False, None, False
+        try:
+            if _cancel_intent_active(root, task_id):
+                continue
+            pause = budget_pause_row(root, task_id)
+            if (pause.get("state") == STATE_PAUSING and not pause.get("source_ref")
+                    and pause.get("pause_id") == record.get("pause_id") and int(pause.get("task_attempt") or 0) == attempt):
+                with publication_fence(lambda same=same: not same()):  # the stops its death issued are only re-read
+                    try:  # ``{}``: read, and this attempt has no working state; damaged raises: both prove it lost
+                        lost = complete_pause_from_working(root, task_id, pause, attempt, current=current,
+                                                           paused_at=record.get("observed_at"),
+                                                           stops={"external_runs": record.get("external_runs")}) == {}
+                    except InvalidWorkingCheckpoint:
+                        lost = True
+                        raise
+            if not same():
+                continue  # superseded, stopped or closed during the read: nothing more is read or written for it
+            parked = park_saved_pause(plain, attempt, root, pause_source=str(record.get("pause_source") or ""),
+                                      sleep_hold_reason=str(record.get("sleep_hold_reason") or HOLD_SAVED_SLEEP_RECOVERY),
+                                      strict=True)
+            refusal = "" if parked is not None else budget_pause_restore_refusal(root, plain)
+            point = parked["_budget_pause"] if parked is not None else {}
+            owner_park = point.get("scope") == "root" and point.get("reason") == "owner"
+            if owner_park:  # read before Q, as a live park reads it
+                from supervisor.events_budget import _owner_park_fence_id
+                owner_fence = _owner_park_fence_id(root, point["root_task_id"])
+        except (OSError, StoreBusy, BudgetPauseSuperseded):
+            continue  # unanswered now, or the pause moved during the read: the next pass decides afresh
+        except InvalidWorkingCheckpoint:
+            log.warning("The working state of %s is damaged; its pause keeps no source", task_id, exc_info=True)
+            refusal = RESTORE_REFUSAL_SOURCE_UNREADABLE
+        except Exception:
+            log.exception("Could not settle the pause of %s; it stays owed", task_id)
+            continue
+        if (lost and parked is None and isinstance(record.get("crash"), dict)
+                and refusal in (RESTORE_REFUSAL_SOURCE_MISSING, RESTORE_REFUSAL_SOURCE_UNREADABLE)
+                and _end_lost_pause(queue, task, record, root, pause, same)):
+            continue  # ended as its worker death, or owed to the next pass; a stronger owner leaves it to the hold
+        if parked is None and (not refusal or refusal == RESTORE_REFUSAL_RECORD_UNREADABLE
+                               or _cancel_intent_active(root, task_id)):
+            continue
+        projected: Dict[str, Any] = {}
+        with _parking_lock() as revoked:
+            if not same():
+                continue
+            marker = _unsettled(task)["_budget_pause"]  # a newer refusal over the row keeps its word
+            if parked is not None:
+                if any(task.get(key) != plain.get(key) for key in {*task, *plain} - {"_budget_pause"}):
+                    continue  # changed beside its pause during the read: the next pass parks the fresh row
+                if task["_budget_pause"].get("fence_id"):  # the latch raised for this row stays its own
+                    parked["_budget_pause"].setdefault("fence_id", task["_budget_pause"]["fence_id"])
+                if isinstance(marker.get("refusal"), dict):
+                    refuse_continuation(parked, marker["refusal"])
+                task.clear()
+                task.update(parked)
+                _bind_settled_park_locked(queue, task, record, owner_park, owner_fence, revoked)
+                parks += 1
+            else:  # its decision on this pause and attempt stays with the row through every later load
+                task["_budget_pause"] = {**marker, "settled": {
+                    "pause_id": str(record.get("pause_id") or ""), "task_attempt": attempt, "outcome": refusal}}
+                if not isinstance(marker.get("refusal"), dict):  # only its own decision reaches the result
+                    hold_budget_row(task, reason=HOLD_RESTORE_REFUSED_PREFIX + refusal,
+                                    detail="the pause could not be completed from the work saved before it",
+                                    extra={"pause_id": str(record.get("pause_id") or ""),
+                                           "root_task_id": str(task.get("root_task_id") or task_id)})
+                    if hold_fact(task) is None:
+                        projected = continuation_refusal(task)
+                        task[REFUSAL_UNSAID] = {"attempt": attempt, "refusal": dict(projected)}
+            mark_dirty_locked("archive_recovery")
+        if projected:
+            _project_refusal(queue, task, attempt, projected, root)
+        if owner_park:  # its tree's census looks again now that this member is saved
+            from supervisor.owner_pause_control import mark_tree_changed
+            mark_tree_changed(str(task.get("root_task_id") or task_id))
+        queue.append_jsonl(queue.DRIVE_ROOT / "logs" / "supervisor.jsonl", {
+            "ts": utc_now_iso(), "type": "archive_recovery_pause_settled", "task_id": task_id,
+            "pause_id": record.get("pause_id"), "pause_source": record.get("pause_source"),
+            "observed_at": record.get("observed_at"), "outcome": "parked" if parked is not None else refusal})
+    if parks:
+        publish_pending_parks(queue, "archive_recovery")
+
+
 def retain_sleep_checkpoint(root: pathlib.Path, task_id: str, attempt: int, *, direct: bool = False) -> Dict[str, Any]:
     """Move a validated warm sleep to the existing single-use exact pause owner.
 
@@ -412,42 +753,31 @@ def restart_held(task: Any) -> bool:
     return current_stop(task).get("door") == "owner_restart"
 
 
+_DISPATCH_CARRIERS = ("_owner_wait_resume", "_budget_pause_resume", "_terminalization_retry")
+
+
 def never_started(task: Any) -> bool:
     """A queued row that never dispatched: first attempt, no continuation carrier.
 
     Retry rows (a later attempt), owner-wait handoffs, exact pauses and grant
     carriers all describe work that already ran; they keep their own rules.
     """
-    if not isinstance(task, dict) or not str(task.get("id") or ""):
-        return False
-    return (task.get("admitted_dispatch") == "none"
-            and not task.get("_owner_wait_resume")
-            and not task.get("_budget_pause_resume")
-            and not task.get("_working_recovery")
-            and not task.get("_terminalization_retry"))
+    return bool(isinstance(task, dict) and str(task.get("id") or "") and task.get("admitted_dispatch") == "none"
+                and not task.get("_working_recovery") and not any(task.get(key) for key in _DISPATCH_CARRIERS))
 
 
-
-def hold_for_owner_restart(task: Dict[str, Any], drive_root: Any) -> Dict[str, Any]:
-    """Hold one never-started row for the owner's Restart (same id, no dispatch).
-
-    A row already under another typed hold keeps that hold: it is already
-    non-dispatchable and its own release rule stays the one that applies.
-    """
-    from supervisor.events_budget import HOLD_OWNER_RESTART
-
-    return hold_after_stop(task, drive_root, HOLD_OWNER_RESTART)
-
-
-def hold_after_stop(task: Dict[str, Any], drive_root: Any, reason: str) -> Dict[str, Any]:
-    """Hold recovered sleep or an owner's stop, preserving stronger prior holds."""
+def hold_after_stop(task: Dict[str, Any], drive_root: Any, reason: str, *,
+                    existing_result_only: bool = False) -> Dict[str, Any]:
+    """Hold recovered sleep or an owner's stop, preserving stronger prior holds. ``existing_result_only`` projects the
+    hold onto an existing card only: a row without one keeps its queue row as its only record."""
     from supervisor.events_budget import hold_budget_row
     from ouroboros.work_stop import door_can_replace
 
     if door_can_replace(task, reason):
         hold_budget_row(task, reason=reason, detail="saved work held until an explicit Resume",
                         extra={"root_task_id": str(task.get("root_task_id") or task.get("id") or "")},
-                        result_root=pathlib.Path(task.get("budget_drive_root") or drive_root))
+                        result_root=pathlib.Path(task.get("budget_drive_root") or drive_root),
+                        existing_result_only=existing_result_only)
     return task
 
 
@@ -539,12 +869,12 @@ def hold_never_started(task: Dict[str, Any], running_ids: Iterable[str], interru
     only positively never-started rows get the selectable Restart hold.
     """
     from supervisor import queue as q
-    from supervisor.events_budget import hold_budget_row
+    from supervisor.events_budget import HOLD_OWNER_RESTART, hold_budget_row
 
-    if any(task.get(key) for key in ("_owner_wait_resume", "_budget_pause_resume", "_terminalization_retry")):
+    if any(task.get(key) for key in _DISPATCH_CARRIERS):
         return False
-    if never_started(task):
-        hold_for_owner_restart(task, q.DRIVE_ROOT)
+    if never_started(task):  # same id, no dispatch; a row under another typed hold keeps it and its release rule
+        hold_after_stop(task, q.DRIVE_ROOT, HOLD_OWNER_RESTART)
     elif "admitted_dispatch" in task:
         return False  # recorded possible dispatch keeps the ordinary interruption path
     else:
@@ -570,19 +900,23 @@ def held_ids(pending: Iterable[Any]) -> List[str]:
 # explicit Resume, at any age. Neither lifts an earlier Pause, Stop, budget,
 # sleep or deadline hold; a row without saved work keeps its old path.
 
-def presence_turn(task: Any, root: Any = None) -> bool:
+def presence_turn(task: Any, root: Any = None, *, read=None) -> bool:
     """A correspondent's Presence turn (its conversation-lane row): its place's, never the owner's saved work.
     Nothing saves its stack and its re-entry refuses (``presence_attempt_outcome_unknown``), so a stop
     door neither returns, retains, holds nor fences it, as base, whose queue never held one, never did.
     A turn the owner moved to a Project as text (``presence_carrier.moved_text_turn``, its binding read
-    under ``root``) is that Project's work (#2566): its saved stack is returned and held like any."""
-    from ouroboros.presence_carrier import moved_text_turn
+    under ``root``) is that Project's work (#2566): its saved stack is returned and held like any.
+    The selected return's reader must distinguish absence from an unanswered binding read."""
+    from ouroboros.presence_carrier import moved_text_turn, moved_text_turn_binding
     from ouroboros.task_carrier import execution_kind
 
     if not (isinstance(task, dict) and execution_kind(task) == "presence"):
         return False
     root = root or task.get("drive_root") or task.get("budget_drive_root")
-    return not (root and moved_text_turn(root, str(task.get("id") or task.get("task_id") or ""), task.get("metadata")))
+    task_id = str(task.get("id") or task.get("task_id") or "")
+    metadata = task.get("metadata")
+    return not (root and (read(moved_text_turn_binding, root, task_id, metadata) if read else
+                          moved_text_turn(root, task_id, metadata)))
 
 
 def working_saved(root: Any, task_id: str, attempt: int, *, task: Optional[Dict[str, Any]] = None) -> bool:
@@ -618,7 +952,7 @@ def attach_preserved_successor_source(
     root = pathlib.Path(prior_task.get("budget_drive_root") or drive_root)
     saved = working_saved(root, task_id, attempt, task=prior_task)
     if not attach_recovery(root, successor, source_task_id=task_id, from_attempt=attempt,
-                           cause="restart", prior_task=prior_task) and saved:
+                           cause="restart", prior_task=prior_task, retain_unavailable=True) and saved:
         successor.setdefault("_working_recovery", {
             "source_task_id": task_id, "from_attempt": attempt, "cause": "restart"})
 
@@ -665,7 +999,7 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
     A failed snapshot keeps the gate closed and the same successors for retry.
     """
     global _update_returns
-    from supervisor import queue
+    from supervisor import queue, task_dispatch
     from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact, hold_budget_row
 
     batch = _update_returns
@@ -702,14 +1036,14 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
         if any(task.get("id") == task_id for task in pending):
             return False  # ambiguous custody must not replace either row
         selected[task_id] = meta
-    # Pause can land after the stop's first retention pass. Its exact authority
-    # wins over returning working state, using the same park seam as shutdown.
-    parked = park_saved_running_rows(selected, pending, (), drive_root)
-    for task_id in parked:
+    # A late exact Pause still wins, using the same park seam as shutdown.
+    first_returned = len(pending)
+    for task_id in park_saved_running_rows(selected, pending, (), drive_root):
         running.pop(task_id, None)
     door = "panic" if panic_recorded(drive_root) else "update_aborted"
-    returning = [] if door == "panic" else [task_id for task_id in selected
-        if batch["rows"][task_id]["returning"]]
+    from supervisor.update_quiz_turn import requires_quiz_reader
+    returning = [] if door == "panic" else [tid for tid, meta in selected.items()
+        if batch["rows"][tid]["returning"] or requires_quiz_reader(meta["task"])]
     recovered = {task["id"]: task for task in recover_saved_running(
         selected.values(), drive_root, transaction={"return_ids": returning}, cause="update_aborted", stop_door=door)}
     for task_id, meta in selected.items():
@@ -742,6 +1076,8 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
                                             task_attempt=batch["rows"][task_id]["attempt"],
                                             pid=getattr(batch["rows"][task_id]["proc"], "pid", None),
                                             paused_roots=queue.BUDGET_ROOT_FENCES)
+    task_dispatch.restore_progress_ancestors(pending[first_returned:], pending,
+        (row.get("task") for row in running.values() if isinstance(row, dict)))
     # None: the saved queue this process never took into custody stays on disk as it is (durable).
     if queue.publish_queue_snapshot(reason="update_abort_handoff") is False:
         return False
@@ -749,37 +1085,46 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
     return True
 
 
-def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive_root: Any) -> List[str]:
-    """``kill_workers`` at an application stop: RUNNING rows whose attempt saved work (or that the returning
-    door named before their first save, D5) and that no Stop claims stay RUNNING, marked ``RETAINED_FOR_BOOT``,
-    in the final snapshot; the next boot returns or holds them."""
+def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive_root: Any, *,
+                         pending=None, dead_workers=()) -> List[str]:
+    """Keep saved work in RUNNING; an incompatible D5 seed needs the older reader's pending lane instead."""
+    from supervisor.restart_returns import queued_stopped_seed, retain_selected_binding
     from supervisor.task_admission import SEED_RETURN, seed_returnable
-
-    kept, lineage, seeds, preserved = [], {}, {}, set(preserve or ())
-    named = set(_txn().active_restart_transaction(drive_root).get("return_ids") or [])  # the door's own returns
+    from supervisor.update_quiz_turn import QUIZ_READER, requires_quiz_reader
+    kept, lineage, seeds, queue_seeds, preserved = [], {}, {}, {}, set(preserve or ())
+    door = _txn().active_restart_transaction(drive_root)
+    named = set(door.get("return_ids") or [])  # D5: decide on the dead attempt now; a later missing file proves nothing.
     for task_id, meta in dict(running or {}).items():
         task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else {}
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         attempt = int(meta.get("attempt") or task.get("_attempt") or 1) if task else 0
-        if not task or task_id in preserved or presence_turn(task, drive_root) or _cancel_intent_active(root, task_id):
+        if (not task or task_id in preserved or presence_turn(
+                task, drive_root, read=retain_selected_binding if task_id in named else None)
+                or _cancel_intent_active(root, task_id)):
             continue
         if not working_saved(root, task_id, attempt, task=task):
-            # D5: decided now, the attempt dead, never later from a file's absence (a lost source is no seed).
-            if task_id not in named or not seed_returnable(root, task, attempt):
+            held_seed = (door.get(QUIZ_READER) is False and _txn()._preparing_here(door)
+                         and pending is not None and (meta.get("worker_id"), task_id) in dead_workers
+                         and requires_quiz_reader(task) and not any(row.get("id") == task_id for row in pending))
+            if not (task_id in named or held_seed) or not seed_returnable(root, task, attempt):
                 continue
             seeds[str(task_id)] = {"source_task_id": str(task_id), "from_attempt": attempt}
+            if held_seed:
+                queue_seeds[str(task_id)] = queued_stopped_seed(task, meta, seeds[str(task_id)])
         kept.append(str(task_id))
         lineage[str(task_id)] = {str(task.get("parent_task_id") or ""), str(task.get("root_task_id") or "")}
-    # Invariant 19: a saved child of a RUNNING parent that is not itself kept is
-    # interrupted with that parent (the ordinary path), never kept alone.
-    # A separately preserved question/review handoff survives this stop too;
-    # its saved children must not be classified as orphans before it is queued.
-    interrupted = {str(task_id) for task_id in dict(running or {})} - preserved
+    # Invariant 19: interrupt orphans, but keep children of a separately preserved question/review handoff.
+    interrupted = {str(task_id) for task_id in running} - preserved
     while True:
         orphaned = [task_id for task_id in kept
                     if (lineage[task_id] - {"", task_id}) & (interrupted - set(kept))]
         if not orphaned:
             for task_id in kept:
+                if task_id in queue_seeds:
+                    # This generation can dispatch on abort; a successor needs its own name or Resume.
+                    pending.append(queue_seeds[task_id])
+                    running.pop(task_id)
+                    continue
                 running[task_id][RETAINED_FOR_BOOT] = True
                 if task_id in seeds:
                     running[task_id]["task"][SEED_RETURN] = seeds[task_id]
@@ -787,12 +1132,14 @@ def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive
         kept = [task_id for task_id in kept if task_id not in orphaned]
 
 
-def saved_step_refusal(task: Dict[str, Any], drive_root: Any) -> str:
+def saved_step_refusal(task: Dict[str, Any], drive_root: Any, *, read=None) -> str:
     """Why a possible dispatch cannot return as the next attempt of this exact saved step."""
     from supervisor.task_admission import working_resume_refusal
 
     if not isinstance(task.get("_working_recovery"), dict):
         return "dispatch_unconfirmed"
+    if read is not None:  # an unreadable proof for a selected return does not become a manual hold
+        return _frozen_step_refusal(task, pathlib.Path(task.get("budget_drive_root") or drive_root), read=read)
     try:
         return working_resume_refusal(task, drive_root)
     except Exception:
@@ -806,123 +1153,134 @@ def continues_saved_step(task: Dict[str, Any], drive_root: Any) -> bool:
 
 def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: List[Dict[str, Any]], *,
                             transaction_id: str, direct: Iterable[Dict[str, Any]] = (),
-                            owner_wait_ids: Iterable[str] = ()) -> set:
-    """A returning door names what it returns: before it stops anything, and once its workers are down for what
-    arrived meanwhile (``name_late_returns``).
+                            owner_wait_ids: Iterable[str] = (), delegate_ids: Iterable[str] = (),
+                            extension_only: bool = False, quiz_reader: bool | None = None) -> set:
+    """Name eligible saved work, exact handoffs and runnable queue rows into this door's receipt.
 
-    Running rows (and direct turns) with a working checkpoint and no saved
-    pause, the owner-wait handoffs already prepared, and the formerly runnable
-    never-started queue, including unstarted successors with a validated saved
-    source and dispatch authority (``continues_saved_step``). Added to the door's restart transaction, never replacing
-    a name (planned handoffs and ``name_late_returns`` share it); the launcher's exit acknowledgement makes it fresh.
-    """
-    import os as _os
-
+    Both selections add names; only a proved exit lends them to boot. An unreadable receipt is never rewritten
+    as a new one (#5136). A deferred quiz opening needs the receiver's interval reader, even when already active."""
+    from ouroboros.delegate_recovery import planned_handoff_name
+    from ouroboros.delegate_restart_records import RestartLook, pending_name, receiver_revoked
+    from ouroboros.owner_wait import restore_owner_wait_allowed
+    from ouroboros.work_stop import archive_source_state
+    from ouroboros.working_checkpoint import live_park
     from supervisor.events_budget import budget_hold_fact
-    from supervisor.task_admission import seed_returnable
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD, seed_returnable
+    from supervisor.update_quiz_turn import QUIZ_READER, requires_quiz_reader
 
-    dr = _txn()
     returns, kept = set(), {RETAIN_SAVED, RETAIN_UNUSED_GRANT, RETAIN_SLEEP, RETAIN_OWNER_PAUSE}
+    revoked_at_selection = receiver_revoked()
     active = [(str(task_id), meta["task"], int(meta.get("attempt") or meta["task"].get("_attempt") or 1))
               for task_id, meta in dict(running or {}).items()
               if isinstance(meta, dict) and isinstance(meta.get("task"), dict) and meta["task"]]
     active += [(str(record.get("id") or ""), record, int(record.get("_attempt") or 1))
                for record in direct or () if isinstance(record, dict)]
-    for task_id, task, attempt in active:  # running rows and direct turns: one rule
+    look = RestartLook(drive_root)
+    reader = quiz_reader
+    try:
+        door = look.decision()
+    except (OSError, ValueError):
+        door, reader = {}, False  # no quiz compatibility from an unread receipt; the final writer rechecks
+    same = door.get("transaction_id") == transaction_id
+    if reader is None and same:
+        reader = door.get(QUIZ_READER)
+    quiz_ids = {tid for tid, task, _ in active if requires_quiz_reader(task)}
+    blocked = quiz_ids if reader is False else set()
+    owner_wait_ids = set(owner_wait_ids) - blocked
+    for task_id, task, attempt in active:
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
-        if (task_id and task_id not in set(owner_wait_ids) and not presence_turn(task, drive_root)
-                and (working_saved(root, task_id, attempt, task=task) or seed_returnable(root, task, attempt))
+        if not task_id or task_id in blocked or task_id in owner_wait_ids or presence_turn(task, drive_root):
+            continue
+        try:
+            # A native wait not prepared above stays held. An earlier checkpoint is not another way to name it.
+            if live_park(root, task_id, attempt) == "owner_wait":
+                continue
+        except (OSError, ValueError, TypeError, RuntimeError):
+            log.warning("Saved work of %s could not read its park for Restart", task_id, exc_info=True)
+            continue
+        if ((working_saved(root, task_id, attempt, task=task) or seed_returnable(root, task, attempt))
                 and pause_retention(root, task_id, attempt) not in kept):
             returns.add(task_id)
-    queue_ids = []
+    queue_ids, pending_handoffs = set(), set()
+    manual = same and door.get("door") == "owner_restart"
     for task in pending or ():
+        # A row still held for its receipt is not yet accepted: its presence names nothing, and unnamed it is held
+        # after the Restart like other undecided work; once its receipt lands the hold has ended.
         if (not isinstance(task, dict) or budget_hold_fact(task) is not None
-                or isinstance(task.get("_budget_pause"), dict) or task.get("_owner_hold")):
+                or isinstance(task.get("_budget_pause"), dict) or task.get("_owner_hold")
+                or task.get(ADMISSION_RECEIPT_HOLD)):
             continue
         task_id = str(task.get("id") or "")
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         if not task_id or _cancel_intent_active(root, task_id):
             continue
+        if requires_quiz_reader(task):
+            quiz_ids.add(task_id)
+            if reader is False:  # unnamed at the receiver; this body can still run it on abort
+                continue
         try:
-            if never_started(task) or returned_before_body(task) or continues_saved_step(task, root):
-                queue_ids.append(task_id)
+            if (isinstance(wait := task.get("_owner_wait_resume"), dict) and wait.get("restart_transaction_id")
+                    and not (manual and wait.get("reason") == "sleep")
+                    and restore_owner_wait_allowed(drive_root, task, naming=True, boot_look=look)):
+                pending_handoffs.add(pending_name(wait["restart_transaction_id"], task_id))
+                queue_ids.add(task_id)
+            if not manual and not never_started(task) and (named := planned_handoff_name(drive_root, task, pre_adopted=False, look=look)):
+                pending_handoffs.add(named)
+                queue_ids.add(task_id)
+            # A successor still owed its exact digest's read waits named, as it was: no archive read, no new right.
+            if (never_started(task) or returned_before_body(task) or archive_source_state(task) == "waiting"
+                    or continues_saved_step(task, root)):
+                queue_ids.add(task_id)
         except Exception:
             log.warning("Saved queued work of %s could not authorize a Restart return", task_id, exc_info=True)
-    row = dr._read_restart_transaction(drive_root, transaction_id) or {
-        "schema": 1, "transaction_id": transaction_id, "status": "prepared", "supervisor_pid": _os.getpid(),
-        "task_ids": [], "prepared_at": utc_now_iso(), "expected_exit_code": 42}
-    row.update(task_ids=sorted(set(row.get("task_ids") or []) | returns | set(owner_wait_ids)),
-               return_ids=sorted(set(row.get("return_ids") or []) | returns),
-               queue_ids=sorted(set(row.get("queue_ids") or []) | set(queue_ids)))
-    dr._write_restart_transaction(drive_root, row)
-    from ouroboros.utils import atomic_write_json
-
-    active = dr._active_restart_transaction_path(drive_root)
-    active.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(active, {"transaction_id": transaction_id, "supervisor_pid": row["supervisor_pid"],
-                               "prepared_at": row["prepared_at"]})
-    return returns
+    recorded = record_named_returns(drive_root, transaction_id, extension_only=extension_only, quiz_reader=quiz_reader,
+                                    revoked_at_selection=revoked_at_selection,
+                                    cut=pending, other_visible={task_id for task_id, *_ in active}, quiz_ids=quiz_ids,
+                                    task_ids=returns | owner_wait_ids | (set(delegate_ids) - blocked),
+                                    return_ids=returns, queue_ids=queue_ids,
+                                    **({"pending_handoffs": pending_handoffs} if pending_handoffs else {}))
+    return returns if recorded else set()
 
 
-def name_late_returns(drive_root: Any, transaction_id: str) -> set:
-    """Once a returning stop's workers are down, name into its own still active transaction, by the same rules, work
-    the door left undecided: what arrived meanwhile (a helper started, #3192) or saved since. The managed update and the
-    planned restart call it; the owner's Restart does not (running work it did not name is cancelled, queued work is
-    held for the owner). Never an id already decided. A failure can come after the transaction row was written: what
-    it holds then is what the next boot reads."""
+def name_late_returns(drive_root: Any, transaction_id: str, *, quiz_reader: bool | None = None) -> set:
+    """Extend the still-prepared receipt after workers are down, using the remainder of the door's one wait."""
+    from ouroboros.delegate_restart_records import receiver_revoked
     from supervisor import workers
+    from supervisor.queue import QueueReturnCut, close_durable_admissions, settle_durable_admissions
 
     try:
         tx = _txn().active_restart_transaction(drive_root)
         if (tx.get("transaction_id"), tx.get("status")) != (transaction_id, "prepared") or not transaction_id:
             return set()
+        # Publish reader proof BEFORE taking the cut. A durable receipt released after the cut can now extend it;
+        # one released before the proof was published is already visible to the cut. Neither path enqueues again.
+        if quiz_reader is not None and (receiver_revoked() or not record_named_returns(
+                drive_root, transaction_id, extension_only=True, revoked_at_selection=False, quiz_reader=quiz_reader)):
+            return set()
         decided = {str(tid) for key in ("task_ids", "return_ids", "queue_ids") for tid in tx.get(key) or []}
+        settle_durable_admissions(late=True)
         with workers._queue_lock:  # memory only: the rows as the stop left them
+            close_durable_admissions(update_return_id=transaction_id)
             late = {tid: meta for tid, meta in workers.RUNNING.items() if str(tid) not in decided}
-            queued = [task for task in workers.PENDING if str((task or {}).get("id") or "") not in decided]
-        return prepare_restart_returns(drive_root, late, queued, transaction_id=transaction_id)
+            queued = QueueReturnCut((task for task in workers.PENDING if str((task or {}).get("id") or "") not in decided),
+                                    visible=workers.PENDING)
+        return prepare_restart_returns(drive_root, late, queued, transaction_id=transaction_id, extension_only=True)
     except Exception:
         log.warning("Naming late work into restart %s did not finish; some names may be saved", transaction_id,
                     exc_info=True)
         return set()
 
 
-def fresh_return_transaction(drive_root: Any) -> Dict[str, Any]:
-    """The acknowledged, not yet restored restart transaction, else ``{}`` (a holding stop)."""
-    import json as _json
-
-    dr = _txn()
-    try:
-        dr._ack_direct_exec_successor(drive_root)
-        active = _json.loads(dr._active_restart_transaction_path(drive_root).read_text(encoding="utf-8"))
-        row = dr._read_restart_transaction(drive_root, str(active.get("transaction_id") or ""))
-        if row.get("ack_source") in {"direct_spawn_successor", dr.WINDOWS_PARENT_ACK} and (
-            not dr.spawned_successor_is_current(row)
-            or any(active.get(key) != row.get(key) for key in ("transaction_id", "supervisor_pid", "prepared_at"))
-        ):
-            return {}
-    except Exception:
-        return {}
-    return row if row.get("status") == "normal_exit_acknowledged" and not row.get("returns_restored_at") else {}
-
-
-def consume_return_transaction(drive_root: Any, row: Dict[str, Any]) -> None:
-    """One boot restores a transaction's returns; a later stop can never reuse it."""
-    if row:
-        try:
-            _txn()._write_restart_transaction(drive_root, {**row, "returns_restored_at": utc_now_iso()})
-        except Exception:
-            log.warning("Restart transaction %s not marked restored", row.get("transaction_id"), exc_info=True)
-
-
-def _recovery_source(root: pathlib.Path, task: Dict[str, Any], attempt: int, cause: str) -> bool:
+def _recovery_source(root: pathlib.Path, task: Dict[str, Any], attempt: int, cause: str, *, read=None) -> bool:
     """Attach the frozen working checkpoint, or a parked question/review wait's exact source."""
     from ouroboros.task_results import load_task_result
-    from ouroboros.working_checkpoint import SOURCE_OWNER_WAIT, attach_recovery, live_park
+    from ouroboros.working_checkpoint import SOURCE_OWNER_WAIT, _read_once, attach_recovery, recorded_park
 
     task_id = str(task.get("id") or "")
-    if live_park(root, task_id, attempt) == "owner_wait":
-        wait = (load_task_result(root, task_id, strict=True) or {}).get("owner_wait") or {}
+    read = read or _read_once
+    stored = read(load_task_result, root, task_id, strict=True) or {}
+    if recorded_park(stored, attempt) == "owner_wait":
+        wait = stored["owner_wait"]
         if wait.get("state") != "waiting" or wait.get("reason") not in {"owner", "review"} or \
                 int(wait.get("task_attempt") or 0) != int(attempt):
             return False
@@ -936,7 +1294,7 @@ def _recovery_source(root: pathlib.Path, task: Dict[str, Any], attempt: int, cau
                                      "budget_paused_sec": float(wait.get("budget_paused_sec") or 0)}
         return bool(task["_working_recovery"]["wait_id"])
     return attach_recovery(root, task, source_task_id=task_id, from_attempt=attempt, cause=cause,
-                           prior_task={**task, "_attempt": attempt})
+                           prior_task={**task, "_attempt": attempt}, retain_unavailable=True, read=read)
 
 
 def _record_refused_returns(drive_root: Any, refused: Dict[str, str], cause: str) -> None:
@@ -953,23 +1311,208 @@ def _record_refused_returns(drive_root: Any, refused: Dict[str, str], cause: str
         log.debug("restart_return_refused not recorded", exc_info=True)
 
 
+_SCHEDULE_CONTROLS = ("_owner_hold", "_consciousness_continuation")  # what restore_verdict reads onto its probe
+_STRONGER_CARRIERS = ("_budget_pause", "_budget_pause_resume", "_owner_wait_resume")  # a hold would drop these
+# A change of any of these on the row voids the read; ``_resume_selection`` is compared, never a carrier.
+_ARCHIVE_GUARDED = _SCHEDULE_CONTROLS + _STRONGER_CARRIERS + ("_budget_pause_hold", "_resume_selection")
+
+
+def _archive_owner(root: pathlib.Path, task_id: str, prior: int, stored: Optional[Dict[str, Any]] = None) -> str:
+    """The stronger owner the durable records already name for the dead attempt an owed rolling read continues:
+    ``task_terminal``, ``cancel_requested`` (an accepted Stop, read as restore reads it; a closure that owns only a
+    parked row is none), ``answer_registered``, ``saved_park`` or ``""``. Metadata only, never the archive; raises
+    when they cannot answer now (an unreadable delivery registry or Stop authority proves no owner)."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, load_task_result
+    from ouroboros.working_checkpoint import recorded_park
+    from supervisor.ended_work_helpers import restore_custody_owns
+
+    stored = stored if stored is not None else (load_task_result(root, task_id, strict=True) or {})
+    status = stored.get("status") if stored.get("task_id") == task_id else None
+    if status in _TRULY_TERMINAL_STATUSES:
+        return "task_terminal"
+    if status == STATUS_CANCEL_REQUESTED or restore_custody_owns(root, task_id):
+        return "cancel_requested"
+    if _answer_registered(root, task_id):
+        return "answer_registered"
+    return "saved_park" if recorded_park(stored, prior) else ""
+
+
+def _answer_registered(root: pathlib.Path, task_id: str) -> bool:
+    """Whether the delivery registry holds any answer of ``task_id`` (a receipt, a debt, an exhausted or unverified
+    id). A lock-free file read, also asked inside a result transaction; raises when the registry cannot answer."""
+    from ouroboros.working_checkpoint import final_answer_registered
+
+    return final_answer_registered(root, task_id, strict=True)
+
+
+def _frozen_step_refusal(task: Dict[str, Any], root: pathlib.Path, *, read=None) -> str:
+    """``saved_step_refusal`` over a source the archive duty froze: the same proofs, but only bytes read as missing,
+    corrupt or unverifiable answer ``saved_work_unverified``; any other failure raises and the duty asks again."""
+    from ouroboros.evidence_packs import SidecarCorrupt
+    from ouroboros.task_results import load_task_result
+    from ouroboros.working_checkpoint import _read_once, recovery_source_for_task
+    from supervisor.schedule_occurrence import unanswered_read
+    from supervisor.task_admission import _working_attempt_refusal
+
+    read = read or _read_once
+    try:
+        source = read(recovery_source_for_task, root, task)
+    except (FileNotFoundError, SidecarCorrupt, ValueError, TypeError, KeyError) as exc:
+        if unanswered_read(exc):  # e.g. a sidecar read that failed on a temporary OSError (its ``__cause__``)
+            raise
+        log.warning("Frozen source of %s cannot be verified", task.get("id"), exc_info=True)
+        return "saved_work_unverified"
+    if not source:
+        return "saved_work_unverified"
+    return _working_attempt_refusal(task, read(load_task_result, root, str(task.get("id") or ""), strict=True) or {}, source)
+
+
+def freeze_pending_checkpoints(queue: Any, *, stop_requested: Any = None) -> None:
+    """Resolve a boot-time rolling read the archive could not answer before it can authorize a launch: the queued
+    half of the archive recovery duty (``queue_snapshot.settle_archive_recovery``), off the loop, never an
+    assignment's. A stronger owner the records name (terminal, Stop, a registered answer, a saved park), read before
+    the archive and again after each of its reads, ends the duty and leaves no source to replay; a park or return
+    already chosen on the row keeps its own marker. Otherwise a successful freeze fixes the source on the row once; a
+    dispatch decision that is read (its refusal included) ends the duty, and anything else keeps the digest (no
+    launch), read again over that same source. A closed generation (``stop_requested``) reads and applies nothing.
+    The refusal this duty decides itself reaches the row's stored result outside Q (``_project_refusal``); an
+    owner the records name keeps its own writer."""
+    from copy import deepcopy
+
+    from ouroboros.store import acquisition_budget
+    from ouroboros.task_custody import publication_fence
+    from ouroboros.work_stop import continuation_refusal, hold_fact
+    from ouroboros.working_checkpoint import InvalidWorkingCheckpoint, prepare_recovery
+    from supervisor.events_budget import hold_budget_row
+    from supervisor.queue_publication import mark_dirty_locked
+    from supervisor.schedule_occurrence import restore_verdict, schedule_refusal_basis, unanswered_read
+
+    with queue._queue_lock:
+        held = [(task, source) for task in queue.PENDING
+                if isinstance(source := task.get("_working_recovery"), dict)
+                and source.get("pending_rolling_sha256") and not task.get("_terminalization_retry")]
+    for task, source in held:
+        if stop_requested is not None and stop_requested():
+            return
+        task_id, attempt = str(task.get("id") or ""), task.get("_attempt")
+        prior = source.get("from_attempt")
+        if (source.get("source_task_id") != task_id or type(prior) is not int or prior < 1
+                or type(attempt) is not int or prior + 1 != attempt):
+            continue  # a malformed marker cannot select bytes or launch
+        root = pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT)
+        metadata = deepcopy(task.get("metadata"))
+        guarded = {key: deepcopy(task.get(key)) for key in _ARCHIVE_GUARDED}
+        probe = {**task, "metadata": metadata}
+        refusal, decided, frozen, lost = "", False, {}, False
+
+        def obsolete():
+            return ((stop_requested is not None and stop_requested()) or task.get("_working_recovery") is not source
+                    or task.get("_attempt") != attempt or task.get("metadata") != metadata
+                    or any(task.get(key) != value for key, value in guarded.items())
+                    or task.get("_terminalization_retry") or not any(row is task for row in tuple(queue.PENDING)))
+
+        try:
+            with acquisition_budget(0):
+                owner = _archive_owner(root, task_id, prior)
+        except Exception:
+            log.debug("Owner of %s's saved work cannot be read now; the archive stays closed", task_id, exc_info=True)
+            continue
+        if not owner and not source.get("source_ref"):
+            try:
+                with acquisition_budget(0), publication_fence(obsolete):
+                    frozen = prepare_recovery(root, task_id, from_attempt=prior, cause=str(source.get("cause") or ""),
+                                              expected_sha256=source["pending_rolling_sha256"]) or {}
+            except InvalidWorkingCheckpoint:
+                log.warning("Held checkpoint of %s cannot be recovered", task_id, exc_info=True)
+                lost = True
+            except Exception as exc:  # a temporary failure writing the verified source included
+                (log.debug if unanswered_read(exc) else log.exception)(
+                    "Could not finish recovering %s; keeping its digest", task_id, exc_info=True)
+                continue
+            with queue._queue_lock:
+                if obsolete():
+                    continue  # a closed generation or a changed row reads nothing more
+            try:  # the rolling bytes were read: the canonical owner may have moved meanwhile
+                with acquisition_budget(0):
+                    owner = _archive_owner(root, task_id, prior)
+            except Exception:
+                owner = None  # the records stopped answering: a fixed ref waits beside its digest
+            if not owner and not frozen and (owner is None or not lost):
+                continue  # nothing fixed yet; an empty freeze's owner is read first on the next pass
+        elif not owner:
+            frozen = {"source_ref": source["source_ref"]}
+        if frozen and owner == "":
+            probe["_working_recovery"] = {**{key: value for key, value in source.items()
+                                             if key != "pending_rolling_sha256"}, "source_ref": frozen["source_ref"]}
+            try:
+                with acquisition_budget(0):
+                    verdict = restore_verdict(probe, waits_on=unanswered_read)
+                    if verdict != "busy":
+                        answer = (_frozen_step_refusal(probe, root) if verdict in {"replay", "possible"}
+                                  else schedule_refusal_basis(verdict))
+                        if not (owner := _archive_owner(root, task_id, prior)):  # an answer registered meanwhile owns it
+                            refusal, decided = answer, True
+            except Exception as exc:  # no answer read: the same ref waits, never taken for a decision
+                (log.debug if unanswered_read(exc) else log.exception)(
+                    "The dispatch decision of %s waits beside its frozen source", task_id, exc_info=True)
+        projected: Dict[str, Any] = {}
+        with queue._queue_lock:
+            if obsolete():
+                continue
+            kept = {key: value for key, value in source.items() if key not in {"pending_rolling_sha256", "source_ref"}}
+            if owner:
+                refusal = owner if owner in {"task_terminal", "cancel_requested"} else "saved_work_unverified"
+            elif frozen:
+                kept["source_ref"] = frozen["source_ref"]
+                if not decided:
+                    kept["pending_rolling_sha256"] = source["pending_rolling_sha256"]
+                    if kept == source:
+                        continue  # the same source, its decision still unanswered: nothing changes
+            else:
+                kept["unavailable_rolling_sha256"] = source["pending_rolling_sha256"]
+                refusal = "saved_work_unverified"
+                log.warning("Held checkpoint of %s is no longer available; a fresh dispatch is not authorized", task_id)
+            task["_working_recovery"] = kept  # before a hold: its refusal rides this locator
+            # A park or return already chosen on the row keeps its marker and grant (a hold would drop them).
+            held = refusal and not any(task.get(key) for key in _STRONGER_CARRIERS)
+            if held:
+                hold_budget_row(task, reason="dispatch_outcome_unknown", extra={"refusal_basis": refusal},
+                                detail=f"the interrupted attempt's work is already owned ({owner})" if owner else "")
+            if decided:
+                for key in _SCHEDULE_CONTROLS:
+                    if probe.get(key):
+                        task[key] = probe[key]
+            if held and not owner and hold_fact(task) is None:  # its own decision, the point refusal it left
+                projected = continuation_refusal(task)
+                task[REFUSAL_UNSAID] = {"attempt": attempt, "refusal": dict(projected)}
+            mark_dirty_locked("working_checkpoint_recovery")
+        if projected:
+            _project_refusal(queue, task, attempt, projected, root)
+
+
 def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
-                          transaction: Dict[str, Any], cause: str, stop_door: Optional[str] = None) -> List[Dict[str, Any]]:
+                          transaction: Dict[str, Any], cause: str, stop_door: Optional[str] = None,
+                          waiting=None) -> List[Dict[str, Any]]:
     """Interrupted RUNNING rows (and caught direct turns) whose work was saved.
 
     Each becomes its same-id successor carrying the frozen source: dispatchable
     when the fresh transaction returns it, otherwise held for an explicit Resume.
     A stop observed during recovery can set the door without changing the checkpoint's cause.
-    A Stop (active cancel intent), a terminal or unreadable result, a final the
-    host already owes, or no usable source keeps the ordinary interrupted path;
-    a returned owner turn cut before its first save starts again from its input (D5).
+    A Stop, terminal, final already owed, or absent source keeps the interrupted path; an owner turn cut before
+    its first save returns from input (D5). Retry only a selected boot return's unanswered reads off Q;
+    another failure keeps the queue and receipt. A live Update abort uses its own hold rather than waiting here.
     """
+    from ouroboros.budget_pause import budget_pause_row
+    from ouroboros.model_detach import detached_fields
+    from ouroboros.model_wait import fold_running_clock, stamp_execution_handoff
     from ouroboros.project_admission import returned_basis
-    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
-    from supervisor.events_budget import HOLD_SAVED_WORK, hold_budget_row
-    from supervisor.task_admission import SEED_RETURN, seed_returnable
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, load_task_result
     from ouroboros.work_stop import retain_consumed_selection
-    from ouroboros.working_checkpoint import registered_answer
+    from ouroboros.working_checkpoint import _read_once, registered_answer
+    from supervisor.ended_work_helpers import restore_custody_owns
+    from supervisor.events_budget import HOLD_SAVED_WORK, _apply_consumed_resume, hold_budget_row
+    from supervisor.restart_returns import return_read_gap, return_reader
+    from supervisor.task_admission import SEED_RETURN, seed_returnable
 
     returning = set((transaction or {}).get("return_ids") or [])
     rows = [row for row in rows or () if isinstance(row, dict)]
@@ -980,36 +1523,40 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
         task_id = str(task.get("id") or "")
         attempt = int(row.get("attempt") or task.get("_attempt") or 1)
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
+        auto = task_id in returning
+        selected = auto and cause != "update_aborted"
+        reader = return_reader(waiting, task_id) if selected else None
+        read = reader or _read_once
         try:
-            stored = load_task_result(root, task_id, strict=True) or {}
+            stored = read(load_task_result, root, task_id, strict=True) or {}
             refused[task_id] = ("no_result" if not task_id or not stored
                                 else "terminal" if stored.get("status") in _TRULY_TERMINAL_STATUSES
-                                else "presence_turn" if (presence_turn(task, drive_root)
-                                                         or presence_turn(stored, drive_root))
-                                else "stopped" if _cancel_intent_active(root, task_id) else "")
+                                else "presence_turn" if (presence_turn(task, drive_root, read=reader)
+                                                         or presence_turn(stored, drive_root, read=reader))
+                                else "stopped" if stored.get("status") == STATUS_CANCEL_REQUESTED or read(
+                                    restore_custody_owns if selected else _cancel_intent_active, root, task_id) else "")
             if refused[task_id]:
                 continue
             task.update(returned_basis(task, stored, attempt))  # #2725: a room basis its result holds, the row lacks
-            auto = task_id in returning
-            source_cause = "restart" if auto and cause != "update_aborted" else cause
+            source_cause = "restart" if selected else cause
             seed = task.pop(SEED_RETURN, None)  # the stop's own decision (``retain_saved_running``)
-            if not _recovery_source(root, task, attempt, source_cause):
+            if not _recovery_source(root, task, attempt, source_cause, **({"read": read} if selected else {})):
                 if not (auto and isinstance(seed, dict) and seed_returnable(root, task, attempt)):
                     basis = registered_answer(root, task_id).get("basis")  # the host holds its answer, or cannot tell
                     refused[task_id] = f"answer_{basis}" if basis else "no_usable_recovery_source"
                     continue
                 task[SEED_RETURN] = {**seed, "cause": source_cause}
-            from ouroboros.model_wait import fold_running_clock, stamp_execution_handoff
-            from supervisor.events_budget import fold_consumed_resume
-            fold_consumed_resume(row, root)  # a consumption whose notification died with the process
+            pause = read(budget_pause_row, root, task_id) or {}
+            if isinstance(task.get("_budget_pause_resume"), dict):
+                _apply_consumed_resume(row, pause)  # fold a lost consumption notification from the same observation
             fold_running_clock(task, row)  # confirmed waits newer than the saved source (#939)
             stamp_execution_handoff(task, row)
-            from ouroboros.budget_pause import budget_pause_row
-            from ouroboros.model_detach import detached_fields
-            task.update(detached_fields(task, budget_pause_row(root, task_id) or {}))  # the durable detach, if any
+            task.update(detached_fields(task, pause))  # the durable detach, if any
             if auto:
-                retain_consumed_selection(task, stored.get("budget_pause") or {})
-        except Exception:
+                retain_consumed_selection(task, pause if selected else stored.get("budget_pause") or {})
+        except Exception as exc:
+            if selected and return_read_gap(exc):
+                raise  # no ordinary running-row cancellation or receipt spend on an undecided return
             log.warning("Saved work of %s unreadable at restore; ordinary interrupted path", task_id, exc_info=True)
             refused[task_id] = "unreadable"
             continue
@@ -1031,43 +1578,23 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
                                          if why and tid in promised}, cause)
     recovered: List[Dict[str, Any]] = []
     for task, attempt, root, auto in candidates:
-        task_id = str(task["id"])
         task["_attempt"] = attempt + 1
         task.pop("_owner_wait_resume", None)
         task.pop("_budget_pause_resume", None)
         if not auto:
             hold_budget_row(task, reason=HOLD_SAVED_WORK, result_root=root,
                         detail=f"work saved before the application stopped ({cause}); continues after an explicit Resume",
-                        extra={"root_task_id": str(task.get("root_task_id") or task_id), "door": stop_door or cause})
+                        extra={"root_task_id": str(task.get("root_task_id") or task["id"]), "door": stop_door or cause})
         recovered.append(task)
     return recovered
 
 
-def returned_before_body(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def returned_before_body(task: Dict[str, Any], *, read=None) -> Optional[Dict[str, Any]]:
     """Pre-body proof, empty when unproven, None when unreadable: retain custody for recheck."""
     from supervisor.task_admission import prestart_returned_unsent
 
     try:
-        return prestart_returned_unsent(task)
+        return read(prestart_returned_unsent, task) if read else prestart_returned_unsent(task)
     except (OSError, ValueError, TypeError, RuntimeError):
         log.warning("Pre-body return of %s is unreadable; held", task.get("id"), exc_info=True)
         return None
-
-
-def hold_stopped_queue(task: Dict[str, Any], drive_root: Any, cause: str, *,
-                       proof: Optional[dict] = None, persist_result: bool = True) -> Dict[str, Any]:
-    """Boot after a holding stop: accepted, never-started work waits for Resume at any age.
-
-    ``proof``: a lane turn's pre-body return (``task_admission.prestart_returned_unsent``); this hold
-    replaces the result's record of it, so the hold carries it by value. An unreadable
-    proof keeps only the queue hold: its result must survive until recheck/Resume."""
-    from supervisor.events_budget import HOLD_SAVED_WORK, hold_budget_row
-    from supervisor.task_admission import PRESTART_PROOF
-
-    hold_budget_row(task, reason=HOLD_SAVED_WORK,
-                    result_root=pathlib.Path(task.get("budget_drive_root") or drive_root) if persist_result else None,
-                    existing_result_only=True,
-                    detail=f"accepted before the application stopped ({cause}); starts after an explicit Resume",
-                    extra={"root_task_id": str(task.get("root_task_id") or task.get("id") or ""), "door": cause,
-                           **({PRESTART_PROOF: dict(proof)} if proof else {})})
-    return task

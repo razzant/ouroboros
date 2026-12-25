@@ -7,7 +7,7 @@ the real conversion and Continue endpoints on an installed queue: a fresh
 Continue admits its new root into the room the binding names (claim, queue row,
 successor binding, live and late event addressing), keeping the predecessor's
 original folder, exact owner words and money group; a claim frozen before a
-later conversion keeps its destination; unreadable or closed room authority
+later conversion keeps its destination; unreadable or inactive room authority
 refuses instead of falling back to Main.
 """
 
@@ -27,6 +27,7 @@ from tests._budget_pause_exact_helpers import _install_queue
 
 NONCE = "press-0001-abcdef"
 TEXT = "Write the Friday report"
+CLOSED = {"at": "2026-10-01T10:00:00Z", "by": "owner", "note": "Finished for now"}
 BILLING = {"billing_group_id": "pred-1", "billing_group_limit_usd": 20.0,
            "billing_group_limit_source": "initial_task_admission", "billing_group_limit_revision": "admission-1"}
 
@@ -183,7 +184,9 @@ def test_continue_of_a_converted_task_admits_its_new_root_in_the_converted_room(
 
 @pytest.mark.parametrize("case", ["main", "native", "native-bound"])
 def test_main_and_native_project_continue_keep_their_own_room(host, case):
-    from ouroboros.projects_registry import bind_task_to_project, create_project, project_binding_for_task
+    from ouroboros.projects_registry import (
+        bind_task_to_project, create_project, get_project, project_binding_for_task, update_project,
+    )
 
     chat, pid = 1, ""
     if case != "main":
@@ -193,6 +196,8 @@ def test_main_and_native_project_continue_keep_their_own_room(host, case):
     if case == "native-bound":  # a room-born root is bound to its own room
         bind_task_to_project(host.root, "pred-1", pid, chat, origin={"ref": worker_task["origin_message_ref"]})
     _interrupt(host, worker_task)
+    if pid:
+        update_project(host.root, pid, closed=CLOSED)
 
     response = _continue(host)
 
@@ -213,6 +218,130 @@ def test_main_and_native_project_continue_keep_their_own_room(host, case):
         assert {key: rooms[key] for key in ("live", "late", "tree", "child")} == {"live": chat, "late": chat, "tree": chat, "child": None}
     else:
         assert rooms == {"live": chat, "late": chat, "child": chat, "tree": chat, "delivery": chat}
+    if pid:
+        reopened = get_project(host.root, pid, strict=True)
+        assert "closed" not in reopened and reopened["closures"] == 1
+        update_project(host.root, pid, closed=CLOSED)
+        again = _continue(host)
+        assert again.status_code == 200 and again.json()["replay"] is True
+        assert again.json()["successor_task_id"] == successor and host.workers.PENDING == [row]
+        closed = get_project(host.root, pid, strict=True)
+        assert closed["closed"] == CLOSED and closed["closures"] == 2
+        host.workers.PENDING.clear()
+        host.queue.init(host.root)
+        replay = _continue(host)  # the confirmed admission is historical even before queue restore
+        assert replay.status_code == 200 and replay.json()["replay"] is True
+        assert replay.json()["successor_task_id"] == successor and not host.workers.PENDING
+        assert get_project(host.root, pid, strict=True) == closed
+
+
+@pytest.mark.parametrize("bound", [False, True], ids=["unbound", "bound"])
+@pytest.mark.parametrize("case", ["first-snapshot-refused", "release-unconfirmed", "release-restored",
+                                  "release-restored-newer-close", "partial-restored", "partial-restored-newer-close",
+                                  "newer-close"])
+def test_native_continue_only_reopens_after_confirmed_publication(host, monkeypatch, bound, case):
+    from ouroboros import projects_registry as registry
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.task_results import load_task_result
+    from supervisor import continuation_admission, queue_publication, queue_snapshot
+
+    project = registry.create_project(host.root, "native", name="Native room", working_dir=str(host.folder))
+    pid, chat = project["id"], project["chat_id"]
+    task = _start(host, chat_id=chat, project_id=pid)
+    if bound:
+        registry.bind_task_to_project(host.root, "pred-1", pid, chat, origin={"ref": task["origin_message_ref"]})
+    _interrupt(host, task)
+    registry.update_project(host.root, pid, closed=CLOSED)
+    publish = host.queue.publish_queue_snapshot
+
+    def barrier(reason=""):
+        if reason == "owner_continue_admitted":
+            assert not host.queue._queue_lock._is_owned()
+            assert registry.get_project(host.root, pid, strict=True)["closed"] == CLOSED
+            if case == "first-snapshot-refused":
+                return False
+        if reason == "owner_continue_committed":
+            # The receipt is saved; dispatch release is not yet durably confirmed.
+            assert not host.queue._queue_lock._is_owned()
+            [row] = host.workers.PENDING
+            receipt = load_task_result(host.root, row["id"], strict=True)["continuation_admission"]
+            assert receipt["binding"]["action_nonce"] == NONCE
+            assert registry.get_project(host.root, pid, strict=True)["closed"] == CLOSED
+            if case.startswith("release-"):
+                return False
+            if case.startswith("partial-"):
+                with monkeypatch.context() as failed:
+                    failed.setattr(queue_publication, "_write_alive", lambda *_args: False)
+                    return publish(reason=reason)
+            registry.update_project(host.root, pid, closed=None)
+            registry.update_project(host.root, pid, closed=CLOSED)  # indistinguishable body, newer closure epoch
+        return publish(reason=reason)
+
+    monkeypatch.setattr(host.queue, "publish_queue_snapshot", barrier)
+    response = _continue(host)
+    latest = registry.get_project(host.root, pid, strict=True)
+    assert latest["closed"] == CLOSED
+    if case == "newer-close":
+        assert response.status_code == 200, response.text
+        assert latest["closures"] == 2
+    else:
+        assert response.status_code == 503 and response.json()["reason_code"] == "queue_snapshot_persist_failed"
+        assert latest["closures"] == 1
+        if case == "first-snapshot-refused":
+            assert not host.workers.PENDING
+            assert load_task_result(host.root, response.json()["successor_task_id"], strict=True) is None
+        else:
+            tid = response.json()["successor_task_id"]
+            if case.startswith("partial-"):
+                snapshot = load_queue_document(host.root)
+                [image] = snapshot["pending"]
+                assert image["task"]["id"] == tid and not image["task"].get("_continuation_prepared")
+                assert not snapshot["_queue_alive"]  # the snapshot landed but was never certified
+                with pytest.raises(continuation_admission.ContinueRefusal, match="continuation_pending"):
+                    continuation_admission.verified_work_episodes(host.root, tid)
+            if "restored" in case:
+                host.workers.PENDING.clear()
+                host.queue.init(host.root)  # new publication state; HTTP is already served
+                host.queue.init_queue_refs(host.workers.PENDING, host.workers.RUNNING, host.workers.QUEUE_SEQ_COUNTER_REF)
+                assert queue_snapshot.saved_queue_unowned(receipts=True)
+                saved = host.queue.QUEUE_SNAPSHOT_PATH.read_bytes()
+                claim = load_task_result(host.root, "pred-1", strict=True)["continued_by"]
+                receipt = load_task_result(host.root, tid, strict=True)
+                assert claim["state"] == "bound"
+                assert receipt["status"] == "scheduled" and receipt["continuation_admission"]["project_closure"][0] == pid
+
+                early = _continue(host)
+
+                assert early.status_code == 503, early.text
+                assert early.json()["reason_code"] == "continuation_unconfirmed"
+                assert early.json()["successor_task_id"] == tid and early.json()["unconfirmed"] is True
+                assert not host.workers.PENDING and host.queue.QUEUE_SNAPSHOT_PATH.read_bytes() == saved
+                assert load_task_result(host.root, "pred-1", strict=True)["continued_by"] == claim
+                assert load_task_result(host.root, tid, strict=True) == receipt
+                assert registry.get_project(host.root, pid, strict=True)["closed"] == CLOSED
+                assert host.queue.restore_pending_from_snapshot() == 1
+                assert bool(_row(host, tid).get("_continuation_prepared")) == case.startswith("release-")
+            if case.endswith("newer-close"):
+                registry.update_project(host.root, pid, closed=None)
+                registry.update_project(host.root, pid, closed=CLOSED)
+            replay = _continue(host)
+            assert replay.status_code == 200 and replay.json()["replay"] is True
+            assert replay.json()["successor_task_id"] == tid
+            if case.startswith("partial-"):
+                certified = load_queue_document(host.root)
+                assert certified["_queue_alive"]["generation"] == certified["generation"]
+                assert continuation_admission.verified_work_episodes(host.root, tid) == ("pred-1", tid)
+            assert [row["id"] for row in host.workers.PENDING] == [tid]
+            assert not _row(host, tid).get("_continuation_prepared")
+            latest = registry.get_project(host.root, pid, strict=True)
+            if case.endswith("newer-close"):
+                assert latest["closed"] == CLOSED and latest["closures"] == 2
+            else:
+                assert "closed" not in latest and latest["closures"] == 1
+                registry.update_project(host.root, pid, closed=CLOSED)
+            assert _continue(host).json()["replay"] is True
+            latest = registry.get_project(host.root, pid, strict=True)
+            assert latest["closed"] == CLOSED and latest["closures"] == 2
 
 
 def test_a_claim_frozen_before_a_later_conversion_keeps_its_destination(host, monkeypatch):

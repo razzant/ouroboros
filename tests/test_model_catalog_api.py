@@ -32,7 +32,7 @@ def test_model_catalog_tags_provider_values(monkeypatch):
         "DEEPSEEK_API_KEY": "deepseek-key",
     })
 
-    async def fake_openrouter(_client, _api_key, _base_url, _cache_ttl=""):
+    async def fake_openrouter(_client, _api_key, _base_url, _cache_ttl="", *, record_image_input=False):
         return [model_catalog_api._build_model_catalog_entry(
             "openrouter", "Anthropic", "anthropic/claude-sonnet-4-6", "Claude Sonnet 4.6",
             source="OpenRouter",
@@ -100,7 +100,7 @@ def test_model_catalog_returns_errors_nonfatally(monkeypatch):
         "OPENAI_COMPATIBLE_BASE_URL": "https://compat.example/v1",
     })
 
-    async def fake_openrouter(_client, _api_key, _base_url, _cache_ttl=""):
+    async def fake_openrouter(_client, _api_key, _base_url, _cache_ttl="", *, record_image_input=False):
         return [model_catalog_api._build_model_catalog_entry(
             "openrouter", "Anthropic", "anthropic/claude-opus", "Claude Opus", source="OpenRouter"
         )]
@@ -678,7 +678,7 @@ def _draft_catalog(monkeypatch, tmp_path, saved, draft, *, provider=None):
     monkeypatch.setattr(model_catalog_api, "_subscription_model_catalog", subscriptions)
     asked = []
 
-    async def openrouter(_client, api_key, _base_url, cache_ttl=""):
+    async def openrouter(_client, api_key, _base_url, cache_ttl="", *, record_image_input=False):
         asked.append(("openrouter", api_key))
         return [{**model_catalog_api._build_model_catalog_entry("openrouter", "Vendor", "vendor/model", "Model", source="OpenRouter"),
                  "price": {"input": 4.0, "output": 20.0}}]
@@ -699,7 +699,7 @@ def _draft_catalog(monkeypatch, tmp_path, saved, draft, *, provider=None):
 def test_exact_api_connection_preserves_its_price_and_leaves_other_sources_unread(monkeypatch):
     asked = []
 
-    async def catalog(_client, key, _base_url, _ttl):
+    async def catalog(_client, key, _base_url, _ttl, *, record_image_input=False):
         asked.append(key)
         return [{**model_catalog_api._build_model_catalog_entry("openrouter", "Vendor", "vendor/model", "Model"),
                  "price": {"input": 3}, "context_window": 200_000}]
@@ -1135,12 +1135,17 @@ def test_the_spend_gaps_follow_the_runtime_lane_of_each_role(monkeypatch):
         "openrouter", "anthropic", "ddgs"]
     assert known_spend_gaps(two_keys) == ["Web search"], "the first leg has a catalog price, the second none"
     assert known_spend_gaps({**two_keys, "OUROBOROS_WEBSEARCH_BACKEND": "openrouter"}) == []
-    rouble = {"OUROBOROS_RUB_USD_RATE": "0.012", "CLOUDRU_FOUNDATION_MODELS_API_KEY": "k", "OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}
-    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru::GigaChat-2-Max"}) == []
-    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru@work::GigaChat-2-Max"}) == [], "one catalog for every connection"
-    rouble.pop("CLOUDRU_FOUNDATION_MODELS_API_KEY")
-    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru@work::GigaChat-2-Max"}) == ["all model roles"], (
-        "the catalog is read with the built-in key")
+
+
+def test_cloudru_spend_coverage_uses_the_named_connections_own_key():
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    setup = {"OUROBOROS_RUB_USD_RATE": "0.012", "OUROBOROS_WEBSEARCH_BACKEND": "ddgs",
+             "OUROBOROS_MODEL": "cloudru@work::GigaChat-2-Max"}
+    assert known_spend_gaps({**setup, "CLOUDRU_FOUNDATION_MODELS_API_KEY": "other-key"}) == ["all model roles"]
+    row = {"kind": "cloudru", "name": "work", "api_key": "own-key"}
+    assert known_spend_gaps({**setup, CONNECTIONS_KEY: [row]}) == ["Vision"]
+    assert known_spend_gaps({**setup, CONNECTIONS_KEY: [{**row, "enabled": False}]}) == ["all model roles"]
 
 
 def test_a_catalog_kind_on_a_private_endpoint_is_named_as_not_counted():
@@ -1150,14 +1155,14 @@ def test_a_catalog_kind_on_a_private_endpoint_is_named_as_not_counted():
 
     rouble = {"OUROBOROS_RUB_USD_RATE": "0.012", "CLOUDRU_FOUNDATION_MODELS_API_KEY": "k", "OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}
     private = "https://private.invalid/v1"
-    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru::GigaChat-2-Max"}) == []
+    assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru::GigaChat-2-Max"}) == ["Vision"]
     assert known_spend_gaps({**rouble, "OUROBOROS_MODEL": "cloudru::GigaChat-2-Max",
                              "CLOUDRU_FOUNDATION_MODELS_BASE_URL": private}) == ["all model roles"]
     rows = [{"kind": "cloudru", "name": "work", "api_key": "row", "base_url": private},
             {"kind": "cloudru", "name": "public", "api_key": "row"}]
     assert known_spend_gaps({**rouble, CONNECTIONS_KEY: rows, "OUROBOROS_MODEL": "cloudru@work::GigaChat-2-Max"}) == [
         "all model roles"]
-    assert known_spend_gaps({**rouble, CONNECTIONS_KEY: rows, "OUROBOROS_MODEL": "cloudru@public::GigaChat-2-Max"}) == []
+    assert known_spend_gaps({**rouble, CONNECTIONS_KEY: rows, "OUROBOROS_MODEL": "cloudru@public::GigaChat-2-Max"}) == ["Vision"]
 
 
 # --- processing tiers: the transport each API row rides, the engine's own words, one route's endpoints ---------
@@ -1180,7 +1185,7 @@ def test_each_api_row_carries_its_own_connections_transport_tiers(monkeypatch):
         "OPENROUTER_API_KEY": "or-key", "ANTHROPIC_API_KEY": "an-key", "LOCAL_MODEL_SOURCE": "org/repo",
         CONNECTIONS_KEY: [{"kind": "openai", "name": "work", "api_key": "oa-key"}]})
 
-    async def fake_openrouter(_client, _api_key, _base_url, _cache_ttl=""):
+    async def fake_openrouter(_client, _api_key, _base_url, _cache_ttl="", *, record_image_input=False):
         return [model_catalog_api._build_model_catalog_entry("openrouter", "OpenAI", "openai/gpt-x", "GPT X",
                                                              source="OpenRouter")]
 

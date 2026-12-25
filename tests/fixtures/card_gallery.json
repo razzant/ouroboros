@@ -31,7 +31,6 @@
         "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS": "",
         "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": "",
         "OUROBOROS_MAX_SUBAGENT_DEPTH": 3,
-        "OUROBOROS_PROCESSING_PREFERENCE": "",
         "OUROBOROS_RUNTIME_MODE": "advanced",
         "OUROBOROS_SUBAGENTS": "{\"enabled\": true, \"items\": [{\"subagent_id\": \"gallery-critic\", \"recommended_use\": \"Compare the rendering of the project summary before and after moving its supporting material into the reader\", \"route\": {\"kind\": \"agent_session\", \"target_id\": \"codex=gpt-6.2-sol\"}, \"enabled\": false, \"review_eligible\": true}]}",
         "_meta": {
@@ -62,7 +61,6 @@
             "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS": "next_task",
             "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": "now",
             "OUROBOROS_MAX_SUBAGENT_DEPTH": "next_task",
-            "OUROBOROS_PROCESSING_PREFERENCE": "next_call",
             "OUROBOROS_RUNTIME_MODE": "restart",
             "OUROBOROS_SUBAGENTS": "next_task"
           },
@@ -73,7 +71,7 @@
                 "inputId": "total-budget",
                 "label": "Total Budget (USD)",
                 "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
                 "settingKey": "TOTAL_BUDGET",
                 "stateKey": "totalBudget",
                 "step": "any",
@@ -84,7 +82,7 @@
                 "inputId": "per-task-budget",
                 "label": "Per-task Cost Cap (USD)",
                 "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
                 "settingKey": "OUROBOROS_PER_TASK_COST_USD",
                 "stateKey": "perTaskCostUsd",
                 "step": "any",
@@ -165,7 +163,7 @@
                 "inputId": "vision-model",
                 "label": "Vision Model",
                 "managed": false,
-                "note": "Caption and VLM lane. Empty uses Main.",
+                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
                 "settingKey": "OUROBOROS_MODEL_VISION",
                 "settingsInputId": "s-model-vision",
                 "settingsToggleId": "",
@@ -195,6 +193,7 @@
                 "stateKey": "fallbackModel"
               }
             ],
+            "nativeSessionAccountScope": "owned",
             "providerFields": [
               {
                 "group": "primary",
@@ -308,6 +307,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -374,6 +384,11 @@
               }
             ],
             "providerProfiles": {
+              "aimlapi": {
+                "label": "AI/ML API",
+                "modelCopy": "AI/ML API-only setup detected. These defaults use anthropic/claude-sonnet-5.5 for main work and google/gemini-3.8-flash for the light lane.",
+                "providerCopy": "AI/ML API is present, so the next step prefills model ids from its catalog."
+              },
               "anthropic": {
                 "label": "Anthropic",
                 "modelCopy": "Anthropic-only setup detected. These defaults are explicit and official.",
@@ -503,7 +518,7 @@
                 "title": "Skills"
               },
               {
-                "copy": "Review subscription quotas and optional API spending limits.",
+                "copy": "Review subscription quotas and API spending limits.",
                 "footer": "",
                 "id": "budget",
                 "railCopy": "Quota + API budget",
@@ -539,7 +554,6 @@
             "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_MAX_SUBAGENT_DEPTH": "f50e91a9869ca40c5085b17e",
-            "OUROBOROS_PROCESSING_PREFERENCE": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_RUNTIME_MODE": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_SUBAGENTS": "d19549fbe00b450ad2376696"
           }
@@ -571,7 +585,6 @@
         "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS": "",
         "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": "",
         "OUROBOROS_MAX_SUBAGENT_DEPTH": 3,
-        "OUROBOROS_PROCESSING_PREFERENCE": "",
         "OUROBOROS_RUNTIME_MODE": "advanced",
         "OUROBOROS_SUBAGENTS": "{\"enabled\": true, \"items\": [{\"subagent_id\": \"gallery-critic\", \"recommended_use\": \"Compare the rendering of the project summary before and after moving its supporting material into the reader\", \"route\": {\"kind\": \"agent_session\", \"target_id\": \"codex=gpt-6.2-sol\"}}]}",
         "_meta": {
@@ -600,7 +613,6 @@
             "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS": "next_task",
             "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": "now",
             "OUROBOROS_MAX_SUBAGENT_DEPTH": "next_task",
-            "OUROBOROS_PROCESSING_PREFERENCE": "next_call",
             "OUROBOROS_RUNTIME_MODE": "restart",
             "OUROBOROS_SUBAGENTS": "next_task"
           },
@@ -611,7 +623,7 @@
                 "inputId": "total-budget",
                 "label": "Total Budget (USD)",
                 "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
                 "settingKey": "TOTAL_BUDGET",
                 "stateKey": "totalBudget",
                 "step": "any",
@@ -622,7 +634,7 @@
                 "inputId": "per-task-budget",
                 "label": "Per-task Cost Cap (USD)",
                 "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
                 "settingKey": "OUROBOROS_PER_TASK_COST_USD",
                 "stateKey": "perTaskCostUsd",
                 "step": "any",
@@ -703,7 +715,7 @@
                 "inputId": "vision-model",
                 "label": "Vision Model",
                 "managed": false,
-                "note": "Caption and VLM lane. Empty uses Main.",
+                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
                 "settingKey": "OUROBOROS_MODEL_VISION",
                 "settingsInputId": "s-model-vision",
                 "settingsToggleId": "",
@@ -733,6 +745,7 @@
                 "stateKey": "fallbackModel"
               }
             ],
+            "nativeSessionAccountScope": "owned",
             "providerFields": [
               {
                 "group": "primary",
@@ -846,6 +859,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -912,6 +936,11 @@
               }
             ],
             "providerProfiles": {
+              "aimlapi": {
+                "label": "AI/ML API",
+                "modelCopy": "AI/ML API-only setup detected. These defaults use anthropic/claude-sonnet-5.5 for main work and google/gemini-3.8-flash for the light lane.",
+                "providerCopy": "AI/ML API is present, so the next step prefills model ids from its catalog."
+              },
               "anthropic": {
                 "label": "Anthropic",
                 "modelCopy": "Anthropic-only setup detected. These defaults are explicit and official.",
@@ -1041,7 +1070,7 @@
                 "title": "Skills"
               },
               {
-                "copy": "Review subscription quotas and optional API spending limits.",
+                "copy": "Review subscription quotas and API spending limits.",
                 "footer": "",
                 "id": "budget",
                 "railCopy": "Quota + API budget",
@@ -1077,7 +1106,6 @@
             "OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_MAX_SUBAGENT_DEPTH": "f50e91a9869ca40c5085b17e",
-            "OUROBOROS_PROCESSING_PREFERENCE": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_RUNTIME_MODE": "f50e91a9869ca40c5085b17e",
             "OUROBOROS_SUBAGENTS": "5b44d37e6cd7bee7473d9c81"
           }
@@ -1148,6 +1176,7 @@
                   "official": false,
                   "pitch": "",
                   "recommended": false,
+                  "source_view": "builtin|",
                   "title": ""
                 },
                 {
@@ -1162,6 +1191,7 @@
                   "official": false,
                   "pitch": "",
                   "recommended": false,
+                  "source_view": "builtin|",
                   "title": ""
                 }
               ],
@@ -1244,6 +1274,7 @@
                   "official": false,
                   "pitch": "",
                   "recommended": false,
+                  "source_view": "builtin|",
                   "title": ""
                 },
                 {
@@ -1258,6 +1289,7 @@
                   "official": false,
                   "pitch": "",
                   "recommended": false,
+                  "source_view": "builtin|",
                   "title": ""
                 }
               ],
@@ -1291,6 +1323,7 @@
           },
           "chat_id": 1,
           "fallback_text": "Comparison of the two saved reports.",
+          "reply_author_default": true,
           "reply_author_label": "Ouroboros",
           "role": "assistant",
           "row_address": "row:1@2026-11-20T12:00:00Z#6ca6e05fbc11",
@@ -1333,6 +1366,7 @@
           },
           "chat_id": 1,
           "fallback_text": "Comparison of the two saved reports.",
+          "reply_author_default": true,
           "reply_author_label": "Ouroboros",
           "role": "assistant",
           "row_address": "row:1@2026-11-20T12:00:00Z#531bd55046ee",
@@ -1360,6 +1394,7 @@
           },
           "chat_id": 1,
           "fallback_text": "Comparison of the two saved reports.",
+          "reply_author_default": true,
           "reply_author_label": "Ouroboros",
           "role": "assistant",
           "row_address": "row:1@2026-11-20T12:00:00Z#81ad6785154c",
@@ -1470,7 +1505,7 @@
                 "inputId": "total-budget",
                 "label": "Total Budget (USD)",
                 "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
                 "settingKey": "TOTAL_BUDGET",
                 "stateKey": "totalBudget",
                 "step": "any",
@@ -1481,7 +1516,7 @@
                 "inputId": "per-task-budget",
                 "label": "Per-task Cost Cap (USD)",
                 "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
                 "settingKey": "OUROBOROS_PER_TASK_COST_USD",
                 "stateKey": "perTaskCostUsd",
                 "step": "any",
@@ -1526,7 +1561,7 @@
                 "inputId": "vision-model",
                 "label": "Vision Model",
                 "managed": false,
-                "note": "Caption and VLM lane. Empty uses Main.",
+                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
                 "settingKey": "OUROBOROS_MODEL_VISION",
                 "settingsInputId": "s-model-vision",
                 "settingsToggleId": "",
@@ -1669,6 +1704,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -1737,6 +1783,7 @@
           },
           "deployment": null,
           "initialState": {
+            "aimlapiKey": "",
             "anthropicKey": "",
             "automaticModels": [
               "mainModel",
@@ -1757,6 +1804,7 @@
             "gigachatCredentials": "",
             "gigachatPassword": "",
             "gigachatUser": "",
+            "launchBackedConnections": [],
             "legacyCompatibleBaseUrl": "",
             "lightModel": "openai/gpt-6-luna",
             "localChatFormat": "",
@@ -1778,8 +1826,8 @@
             "openaiKey": "",
             "openrouterKey": "",
             "perTaskCostUsd": 50.0,
-            "processingPreference": "",
             "providerProfile": "openrouter",
+            "role_tiers_if_unchanged": "7a8ffe3f52c4d642c6894f97",
             "runtimeMode": "advanced",
             "safetyModel": "",
             "skillsRepoPath": "",
@@ -1801,7 +1849,7 @@
                 "inputId": "total-budget",
                 "label": "Total Budget (USD)",
                 "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
                 "settingKey": "TOTAL_BUDGET",
                 "stateKey": "totalBudget",
                 "step": "any",
@@ -1812,7 +1860,7 @@
                 "inputId": "per-task-budget",
                 "label": "Per-task Cost Cap (USD)",
                 "min": "0.01",
-                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+                "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
                 "settingKey": "OUROBOROS_PER_TASK_COST_USD",
                 "stateKey": "perTaskCostUsd",
                 "step": "any",
@@ -1857,7 +1905,7 @@
                 "inputId": "vision-model",
                 "label": "Vision Model",
                 "managed": false,
-                "note": "Caption and VLM lane. Empty uses Main.",
+                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
                 "settingKey": "OUROBOROS_MODEL_VISION",
                 "settingsInputId": "s-model-vision",
                 "settingsToggleId": "",
@@ -2000,6 +2048,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -2068,6 +2127,7 @@
           },
           "deployment": null,
           "initialState": {
+            "aimlapiKey": "",
             "anthropicKey": "",
             "automaticModels": [
               "mainModel",
@@ -2088,6 +2148,7 @@
             "gigachatCredentials": "",
             "gigachatPassword": "",
             "gigachatUser": "",
+            "launchBackedConnections": [],
             "legacyCompatibleBaseUrl": "",
             "lightModel": "",
             "localChatFormat": "",
@@ -2109,8 +2170,8 @@
             "openaiKey": "",
             "openrouterKey": "",
             "perTaskCostUsd": 50.0,
-            "processingPreference": "",
             "providerProfile": "openai-compatible",
+            "role_tiers_if_unchanged": "7a8ffe3f52c4d642c6894f97",
             "runtimeMode": "advanced",
             "safetyModel": "",
             "skillsRepoPath": "",
@@ -2146,9 +2207,10 @@
             "state": "delivered"
           },
           "quiz_id": "gallery-quiz-answered",
+          "reply_author_default": true,
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#75d7d7e40a96",
+          "row_address": "row:1@2026-11-20T12:00:00Z#9f7d6def9df5",
           "row_client_message_id": "quiz_publication:gallery-question-answered:gallery-quiz-answered",
           "stake": "",
           "state": "open",
@@ -2195,9 +2257,10 @@
             "state": "delivered"
           },
           "quiz_id": "gallery-quiz-closed",
+          "reply_author_default": true,
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#30810b56cf6d",
+          "row_address": "row:1@2026-11-20T12:00:00Z#6ac1fce68e09",
           "row_client_message_id": "quiz_publication:gallery-question-closed:gallery-quiz-closed",
           "stake": "",
           "state": "open",
@@ -2247,9 +2310,10 @@
             "state": "delivered"
           },
           "quiz_id": "gallery-quiz-long",
+          "reply_author_default": true,
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#f8c138efa4cc",
+          "row_address": "row:1@2026-11-20T12:00:00Z#2a5021691162",
           "row_client_message_id": "quiz_publication:gallery-question-long:gallery-quiz-long",
           "stake": "",
           "state": "open",
@@ -2272,9 +2336,10 @@
             "state": "delivered"
           },
           "quiz_id": "gallery-quiz-open",
+          "reply_author_default": true,
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#a0147409bcf6",
+          "row_address": "row:1@2026-11-20T12:00:00Z#679a8c0f5996",
           "row_client_message_id": "quiz_publication:gallery-question-open:gallery-quiz-open",
           "stake": "",
           "state": "open",
@@ -2307,9 +2372,10 @@
             "state": "delivered"
           },
           "quiz_id": "gallery-quiz-waiting",
+          "reply_author_default": true,
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#4ce5cf8645a9",
+          "row_address": "row:1@2026-11-20T12:00:00Z#8ecccd923992",
           "row_client_message_id": "quiz_publication:gallery-question-waiting:gallery-quiz-waiting",
           "stake": "",
           "state": "open",
@@ -2500,6 +2566,7 @@
                   }
                 ],
                 "aggregate_signal": "FAIL",
+                "attribution_from_ledger": true,
                 "authority": "review_ledger",
                 "coverage": {
                   "change": "FAIL",
@@ -2738,6 +2805,7 @@
               }
             ],
             "aggregate_signal": "FAIL",
+            "attribution_from_ledger": true,
             "authority": "review_ledger",
             "coverage": {
               "change": "FAIL",
@@ -2966,6 +3034,7 @@
                   }
                 ],
                 "aggregate_signal": "NOT_PERFORMED",
+                "attribution_from_ledger": true,
                 "authority": "review_ledger",
                 "coverage": {
                   "change": "unanswered",
@@ -3162,6 +3231,7 @@
               }
             ],
             "aggregate_signal": "NOT_PERFORMED",
+            "attribution_from_ledger": true,
             "authority": "review_ledger",
             "coverage": {
               "change": "unanswered",
@@ -3274,8 +3344,8 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-share-card",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000e",
-            "written_at": "2026-11-20T12:00:29+00:00"
+            "token": "00000000000000000000000000000001",
+            "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -3287,7 +3357,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:14+00:00",
+            "observed_at": "2026-11-20T12:00:15+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -3436,7 +3506,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:18+00:00",
+            "captured_at": "2026-11-20T12:00:19+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -3543,7 +3613,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:19+00:00",
+                "end": "2026-11-20T12:00:20+00:00",
                 "id": "task:gallery-share-card",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -3588,7 +3658,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:20+00:00",
+            "published_at": "2026-11-20T12:00:21+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-share-card",
@@ -3652,7 +3722,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:19+00:00",
+            "occurred_at": "2026-11-20T12:00:20+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -3661,13 +3731,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:17+00:00",
+          "ts": "2026-11-20T12:00:18+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:33+00:00",
+          "updated_at": "2026-11-20T12:00:34+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:15+00:00",
+            "created_at": "2026-11-20T12:00:16+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -3769,14 +3839,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1NjgsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNTY4LCJwcm9ncmVzcyI6MTAwMn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWNhcmQiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NzIsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNjcyLCJwcm9ncmVzcyI6MTAwMn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWNhcmQiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2568
+                "to": 2672
               },
               "progress": {
                 "chain": "dialog",
@@ -3786,7 +3856,7 @@
               }
             },
             "upper": {
-              "chat": 2568,
+              "chat": 2672,
               "progress": 1002
             },
             "v": 1,
@@ -3804,6 +3874,7 @@
               "is_progress": true,
               "markdown": true,
               "narration": true,
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "role": "assistant",
               "root_task_id": "gallery-share-card",
@@ -3813,6 +3884,7 @@
               "task_id": "gallery-share-card",
               "task_terminal_status": "completed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -3825,6 +3897,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -3886,6 +3959,7 @@
               "outcome_final": true,
               "outcome_phase": "done",
               "reason_code": "final_message",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -3904,11 +3978,12 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -3947,6 +4022,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -4008,6 +4084,7 @@
               "outcome_final": true,
               "outcome_phase": "done",
               "reason_code": "final_message",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -4017,6 +4094,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-share-card",
               "task_terminal_status": "completed",
@@ -4028,17 +4106,20 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "Keep the summary first.\n\n## Why\n\n1. **The decision stays visible** at the working width.\n2. **The source opens** separately, whole.\n\nCheck it with `make check` before you send it.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -4052,11 +4133,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:19+00:00",
+                  "occurred_at": "2026-11-20T12:00:20+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
-                "ts": "2026-11-20T12:00:29+00:00",
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
+                "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:613",
@@ -4066,9 +4148,10 @@
               },
               "is_progress": false,
               "quiet_effective": false,
+              "reply_author_default": true,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:29+00:00#524cc7d05f69",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#1431825ad67c",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -4081,17 +4164,18 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
-              "ts": "2026-11-20T12:00:29+00:00",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
+              "ts": "2026-11-20T12:00:30+00:00",
               "wake_silent": false
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1NjgsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI1NjgsInByb2dyZXNzIjoxMDAyfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NzIsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI2NzIsInByb2dyZXNzIjoxMDAyfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {
@@ -4155,8 +4239,8 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-share-letter",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000e",
-            "written_at": "2026-11-20T12:00:29+00:00"
+            "token": "00000000000000000000000000000001",
+            "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -4168,7 +4252,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:14+00:00",
+            "observed_at": "2026-11-20T12:00:15+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -4317,7 +4401,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:18+00:00",
+            "captured_at": "2026-11-20T12:00:19+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -4424,7 +4508,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:19+00:00",
+                "end": "2026-11-20T12:00:20+00:00",
                 "id": "task:gallery-share-letter",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -4469,7 +4553,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:20+00:00",
+            "published_at": "2026-11-20T12:00:21+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-share-letter",
@@ -4533,7 +4617,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:19+00:00",
+            "occurred_at": "2026-11-20T12:00:20+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -4542,13 +4626,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:17+00:00",
+          "ts": "2026-11-20T12:00:18+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:33+00:00",
+          "updated_at": "2026-11-20T12:00:34+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:15+00:00",
+            "created_at": "2026-11-20T12:00:16+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -4650,14 +4734,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI0MDMsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNDAzLCJwcm9ncmVzcyI6MTAxMH0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWxldHRlciI6OH0sIm5ld2VzdCI6IjIwMjYtMTEtMjBUMTI6MDA6MDkrMDA6MDAiLCJsaWZlY3ljbGUiOmZhbHNlfQ",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1MDcsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNTA3LCJwcm9ncmVzcyI6MTAxMH0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWxldHRlciI6OH0sIm5ld2VzdCI6IjIwMjYtMTEtMjBUMTI6MDA6MDkrMDA6MDAiLCJsaWZlY3ljbGUiOmZhbHNlfQ",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2403
+                "to": 2507
               },
               "progress": {
                 "chain": "dialog",
@@ -4667,7 +4751,7 @@
               }
             },
             "upper": {
-              "chat": 2403,
+              "chat": 2507,
               "progress": 1010
             },
             "v": 1,
@@ -4685,6 +4769,7 @@
               "is_progress": true,
               "markdown": true,
               "narration": true,
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "role": "assistant",
               "root_task_id": "gallery-share-letter",
@@ -4694,6 +4779,7 @@
               "task_id": "gallery-share-letter",
               "task_terminal_status": "completed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -4706,6 +4792,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -4767,6 +4854,7 @@
               "outcome_final": true,
               "outcome_phase": "done",
               "reason_code": "final_message",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -4785,11 +4873,12 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -4828,6 +4917,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -4889,6 +4979,7 @@
               "outcome_final": true,
               "outcome_phase": "done",
               "reason_code": "final_message",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -4898,6 +4989,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-share-letter",
               "task_terminal_status": "completed",
@@ -4909,17 +5001,20 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "Done.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -4933,11 +5028,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:19+00:00",
+                  "occurred_at": "2026-11-20T12:00:20+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
-                "ts": "2026-11-20T12:00:29+00:00",
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
+                "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:438",
@@ -4947,9 +5043,10 @@
               },
               "is_progress": false,
               "quiet_effective": false,
+              "reply_author_default": true,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:29+00:00#8e12a3d0a176",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#2fda927dc31c",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -4962,12 +5059,13 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
-              "ts": "2026-11-20T12:00:29+00:00",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
+              "ts": "2026-11-20T12:00:30+00:00",
               "wake_silent": false
             },
             {
@@ -5146,7 +5244,7 @@
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI0MDMsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI0MDMsInByb2dyZXNzIjoxMDEwfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1MDcsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI1MDcsInByb2dyZXNzIjoxMDEwfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {
@@ -5213,8 +5311,8 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-share-table",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000e",
-            "written_at": "2026-11-20T12:00:29+00:00"
+            "token": "00000000000000000000000000000001",
+            "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -5226,7 +5324,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:14+00:00",
+            "observed_at": "2026-11-20T12:00:15+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -5375,7 +5473,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:18+00:00",
+            "captured_at": "2026-11-20T12:00:19+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -5482,7 +5580,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:19+00:00",
+                "end": "2026-11-20T12:00:20+00:00",
                 "id": "task:gallery-share-table",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -5527,7 +5625,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:20+00:00",
+            "published_at": "2026-11-20T12:00:21+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-share-table",
@@ -5591,7 +5689,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:19+00:00",
+            "occurred_at": "2026-11-20T12:00:20+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -5600,13 +5698,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:17+00:00",
+          "ts": "2026-11-20T12:00:18+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:33+00:00",
+          "updated_at": "2026-11-20T12:00:34+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:15+00:00",
+            "created_at": "2026-11-20T12:00:16+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -5708,14 +5806,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1NDEsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNTQxLCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLXRhYmxlIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NDUsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNjQ1LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLXRhYmxlIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2541
+                "to": 2645
               },
               "progress": {
                 "chain": "dialog",
@@ -5725,7 +5823,7 @@
               }
             },
             "upper": {
-              "chat": 2541,
+              "chat": 2645,
               "progress": 1006
             },
             "v": 1,
@@ -5743,6 +5841,7 @@
               "is_progress": true,
               "markdown": true,
               "narration": true,
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "role": "assistant",
               "root_task_id": "gallery-share-table",
@@ -5752,6 +5851,7 @@
               "task_id": "gallery-share-table",
               "task_terminal_status": "completed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -5764,6 +5864,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -5825,6 +5926,7 @@
               "outcome_final": true,
               "outcome_phase": "done",
               "reason_code": "final_message",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -5843,11 +5945,12 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -5886,6 +5989,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -5947,6 +6051,7 @@
               "outcome_final": true,
               "outcome_phase": "done",
               "reason_code": "final_message",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -5956,6 +6061,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-share-table",
               "task_terminal_status": "completed",
@@ -5967,17 +6073,20 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "Both reports, side by side:\n\n| Report | Pages | Opens with |\n| --- | ---: | --- |\n| Summary | 2 | the decision |\n| Full report | 14 | the source |",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -5991,11 +6100,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:19+00:00",
+                  "occurred_at": "2026-11-20T12:00:20+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
-                "ts": "2026-11-20T12:00:29+00:00",
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
+                "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:581",
@@ -6005,9 +6115,10 @@
               },
               "is_progress": false,
               "quiet_effective": false,
+              "reply_author_default": true,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:29+00:00#24c219a5ca73",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#4a242d337698",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -6020,17 +6131,18 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
-              "ts": "2026-11-20T12:00:29+00:00",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
+              "ts": "2026-11-20T12:00:30+00:00",
               "wake_silent": false
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1NDEsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI1NDEsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NDUsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI2NDUsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {
@@ -6334,7 +6446,7 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-task-done",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000e",
+            "token": "00000000000000000000000000000001",
             "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
@@ -6829,14 +6941,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMwNTYsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6ImFmdGVyIiwiYmVmb3JlIjp7ImNoYXQiOjMwNTYsInByb2dyZXNzIjo5OTh9LCJxdWlldCI6ZmFsc2UsIm5vdGVzIjoiIiwidGFza3MiOnsiZ2FsbGVyeS10YXNrLWRvbmUiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6ImFmdGVyIiwiYmVmb3JlIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJxdWlldCI6ZmFsc2UsIm5vdGVzIjoiIiwidGFza3MiOnsiZ2FsbGVyeS10YXNrLWRvbmUiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 3056
+                "to": 3160
               },
               "progress": {
                 "chain": "dialog",
@@ -6846,7 +6958,7 @@
               }
             },
             "upper": {
-              "chat": 3056,
+              "chat": 3160,
               "progress": 998
             },
             "v": 1,
@@ -6864,6 +6976,7 @@
               "is_progress": true,
               "markdown": true,
               "narration": true,
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "role": "assistant",
               "root_task_id": "gallery-task-done",
@@ -6873,6 +6986,7 @@
               "task_id": "gallery-task-done",
               "task_terminal_status": "completed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -6885,6 +6999,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -6946,6 +7061,7 @@
               "outcome_final": true,
               "outcome_phase": "done",
               "reason_code": "final_message",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -6969,6 +7085,7 @@
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -7007,6 +7124,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -7068,6 +7186,7 @@
               "outcome_final": true,
               "outcome_phase": "done",
               "reason_code": "final_message",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -7077,6 +7196,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-task-done",
               "task_terminal_status": "completed",
@@ -7093,12 +7213,15 @@
                 "v": 1
               },
               "text": "## What should stay visible?\n\nThe summary is meant to tell a returning reader what changed, what they need to do next, and which decisions remain open.\n\n## What moves into details?\n\nKeep the exact source, the entire response, and the observations that explain its limitations. The technical explanation can open separately without shortening the original.\n\n- Leave the decision visible at the working width.\n- Keep the original wording selectable.\n- Show the same explanation when this message is read again.\n\n## Next step\n\nBefore accepting the change, compare this result on a wide display and in a narrow room. Repeat with a reader who has not seen the earlier work.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -7116,6 +7239,7 @@
                   "source": "executor_terminal",
                   "v": 1
                 },
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
                 "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
@@ -7126,9 +7250,10 @@
               },
               "is_progress": false,
               "quiet_effective": false,
+              "reply_author_default": true,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#dea04555914c",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#8e3b104e8437",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -7146,12 +7271,13 @@
                 "v": 1
               },
               "text": "",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:30+00:00",
               "wake_silent": false
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMwNTYsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6InBhZ2UiLCJiZWZvcmUiOnsiY2hhdCI6MzA1NiwicHJvZ3Jlc3MiOjk5OH0sInF1aWV0IjpmYWxzZSwibG93ZXIiOnsiY2hhdCI6MCwicHJvZ3Jlc3MiOjB9LCJyZWNlbnQiOnRydWV9",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6InBhZ2UiLCJiZWZvcmUiOnsiY2hhdCI6MzE2MCwicHJvZ3Jlc3MiOjk5OH0sInF1aWV0IjpmYWxzZSwibG93ZXIiOnsiY2hhdCI6MCwicHJvZ3Jlc3MiOjB9LCJyZWNlbnQiOnRydWV9",
           "window": {
             "complete": true,
             "latest_message": {
@@ -7215,8 +7341,8 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-task-failed",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000e",
-            "written_at": "2026-11-20T12:00:29+00:00"
+            "token": "00000000000000000000000000000001",
+            "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -7228,7 +7354,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:14+00:00",
+            "observed_at": "2026-11-20T12:00:15+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -7388,7 +7514,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:18+00:00",
+            "captured_at": "2026-11-20T12:00:19+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -7496,7 +7622,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:19+00:00",
+                "end": "2026-11-20T12:00:20+00:00",
                 "id": "task:gallery-task-failed",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -7541,7 +7667,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:20+00:00",
+            "published_at": "2026-11-20T12:00:21+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-task-failed",
@@ -7605,7 +7731,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:19+00:00",
+            "occurred_at": "2026-11-20T12:00:20+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -7614,13 +7740,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:17+00:00",
+          "ts": "2026-11-20T12:00:18+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:33+00:00",
+          "updated_at": "2026-11-20T12:00:34+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:15+00:00",
+            "created_at": "2026-11-20T12:00:16+00:00",
             "entries": [
               {
                 "kind": "loop_outcome",
@@ -7731,14 +7857,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI3OTIsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNzkyLCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXRhc2stZmFpbGVkIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyODk2LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXRhc2stZmFpbGVkIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2792
+                "to": 2896
               },
               "progress": {
                 "chain": "dialog",
@@ -7748,7 +7874,7 @@
               }
             },
             "upper": {
-              "chat": 2792,
+              "chat": 2896,
               "progress": 1006
             },
             "v": 1,
@@ -7766,6 +7892,7 @@
               "is_progress": true,
               "markdown": true,
               "narration": true,
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "role": "assistant",
               "root_task_id": "gallery-task-failed",
@@ -7775,6 +7902,7 @@
               "task_id": "gallery-task-failed",
               "task_terminal_status": "failed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -7787,6 +7915,7 @@
                 "eligible": true,
                 "refusal": ""
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -7852,6 +7981,7 @@
               "outcome_final": true,
               "outcome_phase": "error",
               "reason_code": "provider_unavailable",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -7870,11 +8000,12 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -7913,6 +8044,7 @@
                 "eligible": true,
                 "refusal": ""
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -7978,6 +8110,7 @@
               "outcome_final": true,
               "outcome_phase": "error",
               "reason_code": "provider_unavailable",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "reserved_usd": 0.0,
               "role": "assistant",
@@ -7987,6 +8120,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-task-failed",
               "task_terminal_status": "failed",
@@ -7998,17 +8132,47 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "Kept the comparison made so far; the model provider did not answer.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "_is_direct_chat": false,
+              "_result_text_present": true,
+              "accounted_upper_bound_usd": 0.0,
+              "accounted_upper_bound_usd_with_children": 0.0,
+              "continuation_offer": {
+                "cause": "provider_unavailable",
+                "eligible": true,
+                "refusal": ""
+              },
+              "convertible_to_project": false,
+              "cost_accounting_status": "available",
+              "cost_custody": {
+                "closed_unrecorded_run_ids": [],
+                "open_run_ids": [],
+                "pending_invocation_ids": [],
+                "status": "available",
+                "unrecorded_run_ids": []
+              },
+              "cost_final": true,
+              "cost_presentation": {
+                "accounting_open": false,
+                "has_rows": false,
+                "has_unpriced": false,
+                "scope": "root_tree",
+                "tracked_amount": null,
+                "tracked_final": false
+              },
+              "cost_with_children_partial": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "error",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -8022,11 +8186,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:19+00:00",
+                  "occurred_at": "2026-11-20T12:00:20+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
-                "ts": "2026-11-20T12:00:29+00:00",
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
+                "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:494",
@@ -8035,14 +8200,57 @@
                 "source": "chat"
               },
               "is_progress": false,
+              "ledger_integrity_degraded": false,
+              "non_final_rows": 0,
+              "outcome_axes": {
+                "artifacts": {
+                  "status": "not_applicable"
+                },
+                "execution": {
+                  "cosmetic_tool_errors": [],
+                  "failure": {
+                    "kind": "provider",
+                    "reason_code": "provider_unavailable"
+                  },
+                  "ignored_tool_errors": [],
+                  "policy_denials": [],
+                  "reason_code": "provider_unavailable",
+                  "recoveries": [],
+                  "status": "infra_failed",
+                  "unresolved_tool_errors": []
+                },
+                "lifecycle": {
+                  "status": "failed"
+                },
+                "objective": {
+                  "review_status": "skipped",
+                  "source": "none",
+                  "status": "not_evaluated"
+                },
+                "review": {
+                  "eligibility": "not_eligible",
+                  "rail": "provider_unavailable",
+                  "run_count": 0,
+                  "status": "skipped",
+                  "trigger": "forced_rail"
+                },
+                "schema_version": 1
+              },
+              "outcome_final": true,
+              "outcome_phase": "error",
               "quiet_effective": false,
+              "reason_code": "provider_unavailable",
+              "reply_author_default": true,
               "reply_author_label": "System",
+              "reserved_usd": 0.0,
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:29+00:00#9a9313b21cdb",
+              "rounds": 2,
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#b82ba4a560c0",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
               "task_id": "gallery-task-failed",
+              "terminal_origin": "",
               "terminal_time": {
                 "attempt": {
                   "_attempt": null,
@@ -8051,17 +8259,20 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
-              "ts": "2026-11-20T12:00:29+00:00",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
+              "ts": "2026-11-20T12:00:30+00:00",
+              "unknown_unmetered": 0,
+              "unresolved_upper_bound_usd": 0.0,
               "wake_silent": false
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI3OTIsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI3OTIsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {
@@ -8196,6 +8407,7 @@
               "is_progress": true,
               "markdown": true,
               "narration": true,
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "role": "assistant",
               "root_task_id": "gallery-task-paused",
@@ -8211,6 +8423,7 @@
               "_is_direct_chat": false,
               "cancelable": true,
               "continuation_offer": null,
+              "convertible_to_project": false,
               "history_id": "progress:511",
               "history_position": {
                 "offset": 511,
@@ -8242,6 +8455,7 @@
               },
               "outcome_final": false,
               "outcome_phase": "working",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "role": "assistant",
               "root_task_id": "gallery-task-paused",
@@ -8398,6 +8612,7 @@
                   "target": "gallery-task-paused"
                 }
               ],
+              "convertible_to_project": false,
               "episode": {
                 "live": true,
                 "task_id": "gallery-task-paused"
@@ -8539,6 +8754,7 @@
           "is_progress": true,
           "markdown": true,
           "narration": true,
+          "reply_author_default": true,
           "reply_author_label": "Ouroboros",
           "role": "assistant",
           "root_task_id": "gallery-task-running",
@@ -8587,6 +8803,7 @@
               "is_progress": true,
               "markdown": true,
               "narration": true,
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "role": "assistant",
               "root_task_id": "gallery-task-running",
@@ -8602,6 +8819,7 @@
               "_is_direct_chat": false,
               "cancelable": true,
               "continuation_offer": null,
+              "convertible_to_project": false,
               "history_id": "progress:513",
               "history_position": {
                 "offset": 513,
@@ -8633,6 +8851,7 @@
               },
               "outcome_final": false,
               "outcome_phase": "working",
+              "reply_author_default": true,
               "reply_author_label": "Ouroboros",
               "role": "assistant",
               "root_task_id": "gallery-task-running",
@@ -8776,6 +8995,7 @@
                   "target": "gallery-task-running"
                 }
               ],
+              "convertible_to_project": false,
               "episode": {
                 "live": true,
                 "task_id": "gallery-task-running"
@@ -8798,6 +9018,7 @@
                     "queue_attempt": 1,
                     "release": "self",
                     "tails": [],
+                    "task_attempt": 1,
                     "transition": "none",
                     "turn": []
                   }

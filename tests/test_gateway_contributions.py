@@ -315,3 +315,41 @@ def test_live_instruction_provider_is_not_a_disabled_offer(tmp_path, monkeypatch
         payload = http.get("/api/ui/contributions").json()
         assert payload["contributions"] == []
         assert payload["offers"]["stt"][0]["skill"] == "demo"
+
+
+def test_settled_replacement_holds_superseded_extension_rows_back_before_pickup(tmp_path, monkeypatch):
+    """Extension -> instruction on one name: between the settled activation and the server queue's
+    pickup the live registry still holds the old bundle while discovery already serves the installed
+    draft, so the view must not present both publications of the name as if both were current."""
+    live = installed(tmp_path, entries=[STT])
+    assert extension_loader.load_extension(live, lambda: {}, drive_root=tmp_path) is None
+    # The reviewed replacement: the same contribution id on a different draft, now an instruction.
+    (live.skill_dir / "plugin.py").write_text("# a replacement draft without a runnable payload\n")
+    (live.skill_dir / "skill.json").write_text(json.dumps({"name": "Display demo", "type": "instruction",
+        "entry": "", "plugin_api": "2.0", "contributes": [STT]}))
+    draft = load_skill(live.skill_dir, tmp_path)
+    assert draft.manifest.is_instruction() and draft.content_hash != live.content_hash
+    save_review_state(tmp_path, "demo", SkillReviewState(status="clean", content_hash=draft.content_hash))
+    with client(tmp_path, monkeypatch) as http:
+        rows = http.get("/api/ui/contributions").json()["contributions"]
+        assert [row["key"] for row in rows] == ["demo:speech"], "one row for the id, not two publications"
+        assert rows[0]["revision"] == draft.content_hash
+        assert http.get("/api/extensions").json()["contributions"] == rows  # one catalog, both surfaces
+
+        # While the replacement is still unsettled the name presents nothing at all (journal gate).
+        journal = tmp_path / "state" / "skill_activations" / "demo.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_text('{"phase": "landing"}', encoding="utf-8")
+        assert http.get("/api/ui/contributions").json()["contributions"] == []
+
+        # Settled again: only the installed draft's row; the pickup then retires the old bundle.
+        journal.unlink()
+        rows = http.get("/api/ui/contributions").json()["contributions"]
+        assert [row["key"] for row in rows] == ["demo:speech"] and rows[0]["revision"] == draft.content_hash
+        extension_loader.unload_extension("demo")  # what the server queue pickup leaves in the registry
+        other = installed(tmp_path, "other", entries=[CHIP])
+        assert extension_loader.load_extension(other, lambda: {}, drive_root=tmp_path) is None
+        rows = {row["key"]: row for row in http.get("/api/ui/contributions").json()["contributions"]}
+        assert set(rows) == {"demo:speech", "other:quota"}, "a new extension after pickup shows beside the draft"
+        assert rows["other:quota"]["revision"] == other.content_hash
+        assert rows["demo:speech"]["revision"] == draft.content_hash

@@ -69,12 +69,52 @@ def test_actual_metrics_summary_and_history_keep_complete_tool_census(tmp_path, 
         assert row["completion_tool_calls"] == sum(call["completion_control"] and not call["is_error"] for call in calls)
         assert row["tool_call_counts"] == expected
         assert row["outcome_axes"]["execution"] == metric["outcome_axes"]["execution"]
+        if failed:
+            assert row["wait_ended_invocation_ids"] == []  # known non-wait errors, even on replay
     assert model_calls == [] and facts["text"] == ""
     stored_after = load_task_result(tmp_path, task["id"])
     assert stored_after["result"] == stored_before["result"] == "Done."
     for key in ("status", "outcome_axes", "accounted_upper_bound_usd", "cost_final"):
         assert stored_after[key] == stored_before[key]
     assert replay["text"] == facts["text"]
+
+
+def test_counted_waits_are_named_beside_the_error_count_on_every_carrier(tmp_path, monkeypatch):
+    """Of the counted errors, those whose outer wait ended carry their invocation (``late_watch``, a Resume's
+    restored trace included), so the card retires exactly such an error when that invocation settles: the live
+    metrics frame and the history row name them beside an unchanged ``tool_errors``. A watch on an entry that is no
+    counted error is never named, and a trace without a counted error adds no key."""
+    waited, inherited = "a" * 32, "b" * 32
+    watch = lambda invocation_id, attempt: {"task_id": "waits", "invocation_id": invocation_id, "task_attempt": attempt}
+    calls = [{"tool": "read_file", "tool_call_id": "c1", "args": {}, "result": "ok", "is_error": False, "status": "ok"},
+             {"tool": "journal_write", "tool_call_id": "c2", "args": {}, "result": "Tool wait ended", "is_error": True,
+              "status": "timeout", "late_watch": watch(inherited, 1)},
+             {"tool": "run_command", "tool_call_id": "c3", "args": {}, "result": "Paused", "is_error": True,
+              "status": "interrupted", "late_watch": watch("c" * 32, 2)},
+             {"tool": "journal_write", "tool_call_id": "c4", "args": {}, "result": "Tool wait ended", "is_error": True,
+              "status": "timeout", "late_watch": watch(waited, 2)}]
+    trace = {"tool_calls": calls, "reasoning_notes": []}
+    task = {"id": "waits", "chat_id": 1, "type": "task", "text": "Owner objective", "_attempt": 2,
+            "_is_direct_chat": True, "_skip_post_task_synthesis": True}
+    env = SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setattr("ouroboros.llm_observability.chat_observed",
+                        lambda *args, **kwargs: pytest.fail("the facts row buys no model call"))
+    pending = []
+    emit_task_results(env, None, None, pending, task, "Done.", {"rounds": 1}, trace, time.time(), logs)
+    metric = next(row for row in pending if row["type"] == "task_metrics")
+    forwarded = []
+    _handle_task_metrics(metric, SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, PENDING=[], append_jsonl=append_jsonl,
+                                                 bridge=SimpleNamespace(push_log=forwarded.append)))
+    _record_task_facts(env, task, {"rounds": 1, "outcome_axes": metric["outcome_axes"], "reason_code": metric["reason_code"]},
+                       trace, logs)
+    replay = next(row for row in _history(tmp_path) if row["system_type"] == "task_summary")
+    for row in (metric, forwarded[0], replay):
+        assert (row["tool_calls"], row["tool_errors"]) == (4, 2)
+        assert row["wait_ended_invocation_ids"] == [inherited, waited]
+    assert "wait_ended_invocation_ids" not in task_tool_metrics({"tool_calls": calls[:1]})
+    assert "wait_ended_invocation_ids" not in task_tool_metrics({"tool_calls": calls, "loop_evidence_unavailable": True})
 
 
 @pytest.mark.parametrize("trace, expected_total, expected_errors", [

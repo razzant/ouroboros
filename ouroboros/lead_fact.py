@@ -43,7 +43,10 @@ def primary_basis(ctx: Any) -> str:
     if source == "switch_model":
         return "mind"
     if source == "presence":
-        return "place"
+        # Non-Place Light Presence turns capture Light's model at start without live-following Light:
+        # keep a distinct non-follower basis so project_lead never synthesizes a pending Light switch
+        # and processing_fields stays aligned with the turn's actual model binding.
+        return "presence"
     return str((getattr(ctx, "primary_route", None) or {}).get("role") or "main")
 
 
@@ -131,20 +134,19 @@ def publish_lead(ctx: Any, **route: Any) -> None:
 _NO_HELD_OVERRIDE = object()
 
 
-def _wait_card_override_changed(waiter: Any, role: str, held: Any) -> bool:
+def wait_card_switched(waiter: Any, role: str, held: Any) -> bool:
     """True when ``waiter.overrides[role]`` is a fresh entry distinct from ``held`` (Switch, not Retry)."""
     overrides = getattr(waiter, "overrides", None)
     entry = overrides.get(role) if isinstance(overrides, Mapping) else None
     return bool(entry) and entry is not held
 
 
-def wait_card_switched(model_call: Any, role: str, waiter: Any) -> bool:
-    """Whether ``role`` received a Switch on a wait card: ordinary main calls keep prior behavior,
-    while provisional fallback trials require a newer override object than ``fallback_held_override``."""
-    if getattr(model_call, "fallback_is_primary", None) is None:
-        return _wait_card_override_changed(waiter, role, None)
-    held = getattr(model_call, "fallback_held_override", _NO_HELD_OVERRIDE)
-    return held is not _NO_HELD_OVERRIDE and _wait_card_override_changed(waiter, role, held)
+def apply_wait_card_switch(ctx: Any, role: str, waiter: Any, held: Any) -> None:
+    """Apply a new owner choice before preparing its send; Retry and credential wakes keep the hold."""
+    if wait_card_switched(waiter, role, held):
+        ctx.route_choice = route_choice.explicit("wait_card")
+        if route_choice.primary_wait_holds(ctx, role):
+            ctx.route_wait_on_primary = False
 
 
 def fallback_trial_choice(ctx: Any, model_call: Any, waiter: Any = None) -> dict:
@@ -160,17 +162,23 @@ def fallback_trial_choice(ctx: Any, model_call: Any, waiter: Any = None) -> dict
         waiter = current_model_wait() or getattr(ctx, "model_wait_context", None)
     role = str(getattr(model_call, "model_role", "") or "")
     held = getattr(model_call, "fallback_held_override", _NO_HELD_OVERRIDE)
-    if held is not _NO_HELD_OVERRIDE and _wait_card_override_changed(waiter, role, held):
+    if held is not _NO_HELD_OVERRIDE and wait_card_switched(waiter, role, held):
         return route_choice.explicit("wait_card")
     return route_choice.after_fallback(ctx, bool(getattr(model_call, "fallback_is_primary", False)))
 
 
 def fallback_cause(failure: Mapping) -> str:
     """Why a fallback took the work over: the failed call's class, or this computer's own refusal to send to a server
-    engine nobody confirmed here. That one's class says only that the route was unavailable, though nothing was sent."""
+    engine nobody confirmed here. That one's class says only that the route was unavailable, though nothing was sent.
+    An API key's own refusal, which that very attempt's answer proved (``model_wait_reason``), keeps the wait card's
+    code instead (``api_key_auth``, ``api_key_billing``); a sign-in or quota class without that proof stays the class."""
     from ouroboros.remote_recipients import SEND_REFUSAL
+    from ouroboros.route_health import API_KEY_WAIT_REASONS
 
-    return SEND_REFUSAL if failure.get("provider_code") == SEND_REFUSAL else str(failure.get("failure_code") or "configured fallback")
+    if failure.get("provider_code") == SEND_REFUSAL:
+        return SEND_REFUSAL
+    refusal = str(failure.get("resource_refusal") or "")
+    return refusal if refusal in API_KEY_WAIT_REASONS else str(failure.get("failure_code") or "configured fallback")
 
 
 def adopt_fallback(ctx: Any, is_primary: bool, failure: Mapping, role: str, choice: Mapping | None = None) -> None:
@@ -265,20 +273,60 @@ def processing_fact(metadata: Any, last: Any = None, route: Any = None) -> dict:
     ``route_choice.task_processing`` reads it), and the fact says so (``bound``): its helpers and its calls elsewhere
     take the default. While its calls go to another model or profile, or the confirmation a destination without a
     named profile needs no longer stands, the card says no choice and names the tier as ``withheld``, so its words
-    can say why those calls take the default."""
+    can say why those calls take the default. Its attempt and Standard retry are the census's, read from the work's
+    stored row (``gateway.state``)."""
     carrier = route_choice.processing_snapshot(metadata.get(route_choice.PROCESSING_KEY)) if isinstance(metadata, Mapping) else None
     fact: dict = {"choice": carrier["tier"], "source": carrier["source"]} if carrier and carrier.get("tier") else {"choice": ""}
     if carrier and "route" in carrier:
         fact = ({**fact, "bound": True} if route_choice.task_processing(metadata, route)
                 else {"choice": "", "withheld": carrier["tier"]})
-    if isinstance(last, Mapping) and last.get("observed"):
-        fact["last"] = {key: last.get(key) for key in RECEIPT_FIELDS if key in last}
+    if receipt := receipt_fact(last):
+        fact["last"] = receipt
     return fact
 
 
 # What a call's processing receipt keeps for the card: what was asked, sent and seen, natively too (an older Codex
 # may report a native mode the vocabulary folds into another one).
 RECEIPT_FIELDS = ("requested", "submitted", "submittedNative", "observed", "observedNative", "reason")
+# The work's own loop facts its ended card keeps (``task_finalization.model_execution_projection``), in its worker's
+# usage only: the attempt whose Standard retry its provider answered (``llm_observability.standard_retry_marker``, also
+# its once-only guard) and the newest receipt. The host's one fact is the stored row's
+# (``terminal_projection.STANDARD_RETRY_FIELD``); no queue row copies it.
+STANDARD_RETRY_KEY, PROCESSING_LAST_KEY = "_standard_retry_attempt", "_processing_last"
+
+
+def receipt_fact(last: Any) -> dict:
+    """A call's receipt as a card keeps it, once it observed a tier; else empty."""
+    return {key: last.get(key) for key in RECEIPT_FIELDS if key in last} if isinstance(last, Mapping) and last.get("observed") else {}
+
+
+def owner_only_execution(model_execution: Any) -> Any:
+    """``model_execution`` as it leaves the owner's own history (a connector's payload, a Place's row): without
+    ``standard_retry`` and ``processing``, every other key as it was."""
+    if not isinstance(model_execution, dict) or not {"standard_retry", "processing"} & model_execution.keys():
+        return model_execution
+    return {key: value for key, value in model_execution.items() if key not in ("standard_retry", "processing")}
+
+
+def _lead_primary_role(lead: Mapping | None, task: Mapping | None = None) -> str:
+    """The primary route's binding role read from a published lead fact, or '' when absent.
+
+    Avoids resolving a sparse conversation-lane seed (which omits ``model_role`` and ``lead``
+    for Place focus wakes) to Main when the worker already published its real basis.
+    """
+    if not isinstance(lead, Mapping):
+        return ""
+    primary = lead.get("primary") if isinstance(lead.get("primary"), Mapping) else lead
+    basis = str(primary.get("basis") or "").strip().lower()
+    if basis in MODEL_ROLE_SETTINGS and basis != "fallback":
+        return basis
+    if basis in route_choice.LEAD_SOURCES and basis != "mind":
+        # A wait-card Switch to the same route emits basis="owner" without an explicit work-owned lead;
+        # keep the task's actual binding role unless an explicit non-Main lead carrier exists.
+        if basis == "owner" and isinstance(task, Mapping) and not route_choice.task_lead(task.get("metadata")):
+            return ""
+        return route_choice.LEAD_ROLE
+    return ""
 
 
 def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict:
@@ -289,17 +337,26 @@ def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict
     task = dict(task)
     lead = lead or task.get("lead") or {}
     control = task.get("owner_model") or {}
-    changing = control.get("request_id") and control["request_id"] != task.get("_lead_request_id")
-    role = str(lead.get("role") or "") if lead.get("basis") == "fallback" and not changing else ""
+    changing = bool(control.get("request_id") and control["request_id"] != task.get("_lead_request_id"))
+    if changing and isinstance(lead, Mapping) and lead.get("model") and not isinstance(lead.get("pending"), Mapping):
+        lead = project_lead(dict(lead), task) or lead
     # The destination these calls are bound to, as their sends bind it: the acting route, or the primary an accepted
     # act hands over to at the next step. Read only for a tier confirmed for one destination.
     shown = lead.get("pending") if changing and isinstance(lead.get("pending"), Mapping) else lead
+    primary_role = _lead_primary_role(shown, task) if changing else _lead_primary_role(lead, task)
+    if changing and not primary_role:
+        # Return/Wait omit pending.basis; keep the known primary's role (or admitted metadata on early POST).
+        primary_role = _lead_primary_role(lead, task)
+    if lead.get("basis") == "fallback" and not changing:
+        role = str(lead.get("role") or "")
+    else:
+        role = primary_role
 
     def acting():
         return route_binding(str(shown.get("model") or ""), bool(shown.get("use_local")), role or task_model_binding(task)[0])
 
     fact = processing_fact(task.get("metadata"), task.get("processing_last"), acting)
-    fact["resolved"] = task_processing_preference(task, model_role=role, route=acting)
+    fact["resolved"] = task_processing_preference(task, model_role=role, route=acting, primary_role=primary_role)
     return {"processing": fact}
 
 
@@ -322,9 +379,18 @@ def chooser_words(basis: str, carrier: Any = None) -> str:
 
 
 def model_fact_words(ctx: Any, model: str) -> str:
+    from ouroboros.provider_models import parse_model_route
+    from ouroboros.route_health import connection_display_for_route
+
+    local = bool(getattr(ctx, "active_use_local", False)) if ctx is not None else False
+    conn_suffix = ""
+    if not local and parse_model_route(str(model or ""), use_local=False).connection:
+        conn_disp = connection_display_for_route(str(model or ""), use_local=False)
+        if conn_disp:
+            conn_suffix = f" ({conn_disp})"
     if ctx is None or not is_integrating_focus(ctx):
-        return f"model {model}"
+        return f"model {model}{conn_suffix}"
     source = (getattr(ctx, "route_choice", None) or {}).get("source")
     basis = {"switch_model": "mind", "fallback": "fallback"}.get(source, primary_basis(ctx))
     words = chooser_words(basis, (getattr(ctx, "task_metadata", None) or {}).get("lead"))
-    return f"model {model}" + (f" — {words}" if words else "")
+    return f"model {model}{conn_suffix}" + (f" — {words}" if words else "")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ouroboros"
-version = "7.13.3"
+version = "7.14.8"
 description = "Self-creating AI agent with constitution, background consciousness, and persistent identity"
 readme = "README.md"
 license = {text = "MIT"}
@@ -29,6 +29,7 @@ dependencies = [
     "openai>=1.66.0",
     "gigachat>=0.2.1,<0.3",
     "requests",
+    "urllib3>=2.8.1",
     # Runtime self-update and install paths execute ``sys.executable -m pip``.
     # uv-created source/tool environments do not seed pip unless it is declared.
     # Floor: pip's vendored CA bundle drops the distrusted emSign ECC Root CA - G3 from 26.2.2.
@@ -43,16 +44,22 @@ dependencies = [
     "huggingface_hub",
     # Set a floor for unlocked Hub installs; Python 3.10 cache guidance is in docs/DEPLOYMENT.md.
     "filelock>=4.3.3; python_version >= '3.11'",
-    "starlette",
+    # 1.11.1 fixes GHSA-g2cf-gvmv-xqv6 (multipart charset) and GHSA-r9ph-x68w-rx5r (route end) but
+    # needs Python 3.11+. Python 3.10 keeps exactly 1.6.0, which ouroboros/starlette_backport.py
+    # patches with both upstream fixes; the module and this branch retire together.
+    "starlette==1.6.0; python_version < '3.11'",
+    "starlette>=1.11.1; python_version >= '3.11'",
     "python-multipart",
     # Pillow 13 (decoder security fixes) has no Python 3.10 wheels. An installed app whose
     # bundled interpreter is still 3.10 keeps the last 12.x line so its in-app Update keeps
     # working; that branch stays vulnerable until the app is reinstalled (docs/DEPLOYMENT.md).
     "Pillow>=12.3.0,<13; python_version < '3.11'",
     "Pillow>=13.0.0; python_version >= '3.11'",
-    "pypdf>=7.0",
+    "pypdf>=7.4.2",
     "uvicorn[standard]",
-    "websockets",
+    "websockets>=15.0.1",  # The terminal's asyncio client explicitly disables proxies and redirects.
+    # The editable composer of ``ouroboros interactive``, imported only by that mode.
+    "prompt_toolkit>=3.0.50",
     "pytest>=7.0",
     # Runtime, not test-only: the hermetic commit gate's parallel pass hard-blocks
     # with PREFLIGHT_PLUGIN_MISSING rather than degrading to serial, so a wheel /
@@ -67,6 +74,9 @@ dependencies = [
     "PyYAML>=6.0",
     "croniter",
     "cryptography>=51.0.1",
+    # WebAuthn checks for approving a Windows hosting change with a passkey (win_hosting_passkeys). 2.3 is the
+    # first line that accepts cryptography 51; it needs Python 3.11+, and below that the feature says it is unavailable.
+    "fido2>=2.3,<3; python_version >= '3.11'",
     # Upper-bounded: tree-sitter 0.25.x + language-pack 1.x changed the grammar/
     # node-type behavior so the WS3 polyglot symbol extraction returned nothing
     # (green locally on 0.23.2/0.9.1, red in CI which pulled the latest). Pin to
@@ -91,7 +101,7 @@ Issues = "https://github.com/razzant/ouroboros/issues"
 [project.optional-dependencies]
 # Windows needs the driver fix; ordinary pip installs elsewhere may use newer SDKs.
 browser = [
-    "playwright>=1.65.3; sys_platform == 'win32'",
+    "playwright>=1.66.1; sys_platform == 'win32'",
     "playwright>=1.62.0; sys_platform != 'win32'",
     "playwright-stealth",
 ]
@@ -108,7 +118,7 @@ linux-desktop = [
 local-model = ["llama-cpp-python"]
 build = ["pyinstaller>=6.0"]
 all = [
-    "playwright>=1.65.3; sys_platform == 'win32'",
+    "playwright>=1.66.1; sys_platform == 'win32'",
     "playwright>=1.62.0; sys_platform != 'win32'",
     "playwright-stealth",
     "pywebview==5.4",
@@ -122,7 +132,7 @@ all = [
 dev = ["jinja2>=3.1", "ruff>=0.12", "sentry-sdk==2.71.0"]
 
 [tool.uv]
-required-version = "==0.12.1"
+required-version = "==0.13.13"
 # Keep the non-Windows lock aligned with Android and Docker without pinning pip extras.
 constraint-dependencies = ["playwright==1.62.0; sys_platform != 'win32'"]
 
@@ -153,7 +163,12 @@ include = ["ouroboros*", "supervisor*", "web*"]
 
 [tool.setuptools.package-data]
 ouroboros = [
+    "claudexor_runtime_pin.json",
     "domains.toml",
+    "mermaid_env/*.json",
+    "mermaid_env/*.mjs",
+    "mermaid_env/*.tar.gz",
+    "mermaid_env/*-LICENSE",
     "unpack_evidence.README.md",
 ]
 web = [

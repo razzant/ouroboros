@@ -6,11 +6,14 @@ import hashlib
 import logging
 import pathlib
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 # Standard library only: scripts/safe_test.py imports this chain without site-packages.
 from typing import Any, Dict, Literal, Optional, Tuple, TypedDict
 
 from ouroboros._usage_response import provider_cost_value
+from ouroboros.credit_admission_evidence import (
+    HOST_USAGE_FIELDS, OPERATION, captured_create_refusal, create_refusal_fields, failure_fields, host_refused_create, raw_fields,
+)
 
 log = logging.getLogger(__name__)
 
@@ -28,10 +31,12 @@ class CostCustody(_CostCustodyRequired, total=False):
     ``unrecorded_run_ids`` names every run without a matching receipt. Its subset
     ``closed_unrecorded_run_ids`` names those whose custody already closed (settled or
     closed absent): no collector writes for them, so their cost is unknown, not pending.
-    Records written before that field lack it; absence keeps their earlier reading.
+    ``closed_unpriced_invocation_ids`` names exact start closures with no run but
+    unknown diagnostic cost. Neither fact keeps accounting open.
     """
 
     closed_unrecorded_run_ids: list[str]
+    closed_unpriced_invocation_ids: list[str]
 
 
 def unavailable_cost_custody() -> CostCustody:
@@ -66,7 +71,7 @@ def _operation(frame) -> str:
     """The function that entered the lock, past ``contextlib``'s frames and the typed-entry helper
     (``delegate_workspace_hold.acquired``): the holder's name when none is given."""
     while frame is not None and (frame.f_code.co_filename.endswith("contextlib.py")
-                                 or frame.f_code.co_name == "acquired"):
+                                 or frame.f_code.co_name in ("acquired", "registration_lock_acquired")):
         frame = frame.f_back
     return frame.f_code.co_name if frame is not None else "unnamed"
 
@@ -114,6 +119,18 @@ def project_retirement_lock(drive_root: Any, project_id: str, *, engine=None, ti
         yield
     finally:
         release_exclusive_file_lock(lock_path, fd)
+
+
+@contextmanager
+def registration_lock_acquired(lock):
+    """False only for contention entering the lock; a timeout in the decision or send is not a no-send receipt."""
+    with ExitStack() as held:
+        try:
+            held.enter_context(lock)
+        except TimeoutError:
+            yield False
+        else:
+            yield True
 
 
 def _preparation_store(engine):
@@ -247,46 +264,121 @@ def model_identity_delta(requested: str, applied: str) -> Dict[str, Any]:
                     "not compared. A disclosure, not a failure."}
 
 
+# Each selector request's four records (``session_model_delta``): its reason code and note, by what the selector names.
+_SELECTOR_DELTAS = {
+    "family": {
+        "request_differs": ("family_request_differs", "The final attempt asked for another model, not this family; "
+                            "its model is not credited to the family. A disclosure, not a failure."),
+        "request_unknown": ("family_request_not_recorded", "The final attempt did not record what it asked for, so "
+                            "whether it ran this family was not checked. A disclosure, not a failure."),
+        "sent_unknown": ("family_member_not_recorded", "The engine did not record which listed member of the family "
+                         "it sent, so whether this model is one of them was not checked. A disclosure, not a failure."),
+        "sent_differs": ("family_member_differs", "The engine recorded sending this member of the family and the "
+                         "session named a different model; why (an alias, a substitution) was not established. "
+                         "A disclosure, not a failure."),
+    },
+    "context": {
+        "request_differs": ("context_request_differs", "The final attempt asked for another model, not this context "
+                            "window; its model is not credited to the window. A disclosure, not a failure."),
+        "request_unknown": ("context_request_not_recorded", "The final attempt did not record what it asked for, so "
+                            "whether it ran this context window was not checked. A disclosure, not a failure."),
+        "sent_unknown": ("context_native_not_recorded", "The engine did not record the model id it sent for this "
+                         "context window, so whether this model is that one was not checked. A disclosure, not a "
+                         "failure."),
+        "sent_differs": ("context_native_differs", "The session reported a different label from the model id sent. "
+                         "It may be a display name. The requested window could not be verified from the label alone."),
+    },
+}
+
+
+def session_model_delta(requested: str, attempt: Dict[str, Any] | None, *,
+                        exact: bool = False, harness: str = "") -> Dict[str, Any] | None:
+    """The one model identity record of a delegated session (a review seat's, a delegate run's): the request
+    against this run's final ``attempt`` (``final_attempt_facts``). A native request compares the observed model,
+    normalized unless ``exact`` (the delegate run's literal reading). A ``family/<key>`` selector is never compared
+    with an observation: the engine chose a member, so the member it recorded sending
+    (``claudexor_identity.submitted_model_argument``) is compared with the observed model or, where the engine
+    validated it for this attempt, that label's catalog id, and only for an attempt whose own ``requested_model`` is
+    the selector (a fallback names its own). A ``context/<window>/<model>`` offer on the requested ``harness``
+    (never a fallback's; elsewhere it is an ordinary id) is read the same way, the native
+    id the engine recorded sending standing for the member; no label is mapped to a window. The selector, what was
+    sent and the raw observed label stay three separate facts; an unrecorded one stays unknown, never assumed."""
+    from ouroboros.provider_models import normalize_model_identity
+    from ouroboros.route_spec import is_engine_model_selector, is_model_family_selector
+
+    attempt = attempt if isinstance(attempt, dict) else {}
+    applied = str(attempt.get("model") or "")
+    same = (lambda a, b: a == b) if exact else (lambda a, b: normalize_model_identity(a) == normalize_model_identity(b))
+    if not is_engine_model_selector(harness, requested):
+        return model_identity_delta(requested, applied) if requested and applied and not same(requested, applied) else None
+    if not applied:
+        return None
+    words = _SELECTOR_DELTAS["family" if is_model_family_selector(requested) else "context"]
+
+    def record(case: str, *, sent: str = "", asked: str = "") -> Dict[str, Any]:
+        return {"kind": "capability_delta", "requested": f"model {requested}",
+                **({"submitted": f"model {sent}"} if sent else {}), "effective": f"model {applied}",
+                **({"attempt_requested": f"model {asked}"} if asked else {}),
+                "reason": words[case][0], "note": words[case][1]}
+    asked = attempt.get("requested_model")
+    if asked != requested:  # a fallback asked for another model; its agreement proves nothing about the selector
+        return record("request_differs", asked=asked) if isinstance(asked, str) and asked else record("request_unknown")
+    member = str(attempt.get("submitted_model") or "")
+    if not member:
+        return record("sent_unknown")
+    match = attempt.get("observed_model_catalog_match")
+    observed = str(match.get("id") or "") if isinstance(match, dict) else ""
+    if same(member, observed or applied):
+        return None
+    return record("sent_differs", sent=member)
+
+
 def session_attempt_id(session_id: str) -> str:
     """The existing one-shot ledger identity, also used by coverage readers."""
     return "session-" + hashlib.sha256(str(session_id or "").strip().encode("utf-8")).hexdigest()[:24]
 
 
-def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow_stale=False):
+def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow_stale=False, review_wave_id="",
+                  store_failures=None):
     """Observe custody BEFORE money, over addressed indexes; never replay history.
 
     Canonical custody and an explicitly bound execution store may differ. A
     missing/unreadable side is a coverage gap, not an empty set. This is not an
-    atomic fence against a new invocation starting after this observation.
+    atomic fence against a new invocation starting after this observation. The
+    receipt sweep can collect typed current-store failures apart from coverage.
     """
     from ouroboros import store
     from ouroboros.delegate_custody_current import task_snapshot
     from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
 
-    snapshot = {"runs": {}, "pending": [], "status": "available"}
+    snapshot = {"runs": {}, "pending": [], "closed_unpriced": [], "status": "available"}
     if not (task_id or root_task_id):
         return snapshot
     roots = {pathlib.Path(root).resolve(), pathlib.Path(custody_root or root).resolve()}
     deadline = time.monotonic() + USAGE_DISPLAY_LOCK_TIMEOUT_SEC if allow_stale else None
     for address in sorted(roots):
         try:
-            view = task_snapshot(address, task_id, root_task_id=root_task_id,
+            view = task_snapshot(address, task_id, root_task_id=root_task_id, include_closed_cost=True,
+                                 **({"review_wave_id": review_wave_id} if review_wave_id else {}),
                                  wait_sec=max(0.0, deadline - time.monotonic()) if deadline is not None else store.STORE_WAIT_SEC)
             for rid, entry in view["runs"].items():
                 if rid in snapshot["runs"] and vars(entry) != vars(snapshot["runs"][rid]):
                     snapshot["status"] = "unavailable"  # conflicting custody cannot close money
                 snapshot["runs"][rid] = entry
             snapshot["pending"].extend(view["pending"])
-        except store.StoreBusy:
-            log.debug("Cost custody busy for %s/%s", root_task_id, task_id)
-            snapshot["status"] = "unavailable"
-        except Exception:
-            log.warning("Cost custody unavailable for %s/%s", root_task_id, task_id, exc_info=True)
+            snapshot["closed_unpriced"].extend(view.get("closed_unpriced", ()))
+        except Exception as exc:
+            if store_failures is not None and isinstance(exc, store.StoreError):
+                store_failures.append(exc)
+            if isinstance(exc, store.StoreBusy):
+                log.debug("Cost custody busy for %s/%s", root_task_id, task_id)
+            else:
+                log.warning("Cost custody unavailable for %s/%s", root_task_id, task_id, exc_info=True)
             snapshot["status"] = "unavailable"
     return snapshot
 
 
-def cost_coverage(snapshot, txn, root) -> dict:
+def cost_coverage(snapshot, txn, root, *, review_wave=None) -> dict:
     """Join fresh ledger receipts and amounts in the SAME ledger transaction.
 
     Counts/dollars stay ledger-owned. Even SETTLED/LEDGER_RECORDED is only a
@@ -313,7 +405,8 @@ def cost_coverage(snapshot, txn, root) -> dict:
         matching = (receipt is not None and receipt.get("kind") == "subscription_session" and receipt.get("state") == "settled"
                     and receipt.get("task_id") == entry.task_id
                     and receipt.get("root_task_id") == (entry.root_task_id or entry.task_id)
-                    and ledger_roots[address] == root)
+                    and ledger_roots[address] == root
+                    and (review_wave is None or (receipt.get("review_skill"), receipt.get("review_wave_id")) == review_wave))
         if not matching:
             missing.add(rid)
     return {**snapshot, "unrecorded": missing,
@@ -339,9 +432,26 @@ def with_cost_coverage(summary, joined, *, task_id="", root_task_id=""):
                                           if not is_peer_ref(p.get("engine_ref"))
                                           and selected(p.get("task_id"), p.get("root_task_id"))}),
     }
+    if closed := {iid for iid, task, tree in joined.get("closed_unpriced", ()) if selected(task, tree)}:
+        coverage["closed_unpriced_invocation_ids"] = sorted(closed)
     result = {**summary, "cost_custody": coverage}
     if cost_coverage_open(result):
         result["cost_final"] = False
+    return result
+
+
+def project_cost_breakdown(summary, joined):
+    """A closure without a ledger row still belongs to its task and tree cost views."""
+    from ouroboros._usage_rows import _breakdown_bucket, _with_integrity
+
+    result = with_cost_coverage(summary, joined)
+    gaps = joined.get("closed_unpriced", ())
+    for name, key, owners in (("by_task", "task_id", {task for _, task, _ in gaps}),
+                              ("by_root", "root_task_id", {tree or task for _, task, tree in gaps})):
+        buckets = result[name]
+        result[name] = {owner: with_cost_coverage(
+            buckets[owner] if owner in buckets else _with_integrity(_breakdown_bucket(()), bool(summary.get("integrity_degraded"))),
+            joined, **{key: owner}) for owner in dict.fromkeys((*buckets, *sorted(owners - {""})))}
     return result
 
 
@@ -350,7 +460,7 @@ def cost_coverage_open(summary) -> bool:
     coverage = summary.get("cost_custody") or {}
     return bool(coverage.get("status", "available") != "available"
                 or coverage.get("open_run_ids") or coverage.get("unrecorded_run_ids")
-                or coverage.get("pending_invocation_ids"))
+                or coverage.get("pending_invocation_ids") or coverage.get("closed_unpriced_invocation_ids"))
 
 
 def cost_coverage_pending(summary) -> bool:
@@ -374,6 +484,24 @@ def disclosed_tokens(raw: Any) -> Optional[int]:
         return max(0, int(raw))
     except (TypeError, ValueError):
         return None
+
+
+def disclosed_input_split(raw: Any) -> Optional[Dict[str, Any]]:
+    """A harness's normalized input split (total, cache read, cache write), complete or ``None``: each count a
+    nonnegative integer or null, never repaired from partial evidence."""
+    keys = ("total_tokens", "cache_read_tokens", "cache_write_tokens")
+    if not isinstance(raw, dict) or set(raw) != set(keys):
+        return None
+    normalized: Dict[str, Any] = {}
+    for key in keys:
+        value = raw[key]
+        if value is None:
+            normalized[key] = None
+        elif isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        else:
+            normalized[key] = value
+    return normalized
 
 
 def is_terminal(detail: Dict[str, Any], terminal_states: frozenset[str]) -> bool:
@@ -429,7 +557,7 @@ def observe_review_usage(
                 **_review_attempt_rows([key for key in earlier_ids if not recorded.get(key)])}
     for attempt_id in earlier_ids:
         receipt = receipts.get(attempt_id)
-        if receipt is not None and _proven_unsent(receipt):
+        if receipt is not None and _proven_unsent(receipt, attempt_id):
             continue
         observer({
             **_receipt_route(receipt), "ledger_attempt_ids": [attempt_id],
@@ -489,9 +617,9 @@ def _unsent_states() -> frozenset:
     return PHYSICAL_ATTEMPT_STATES - POSITIVE_PHYSICAL_ATTEMPT_STATES
 
 
-def _proven_unsent(receipt: Dict[str, Any]) -> bool:
-    """A read receipt in one of those states: its id stays in custody, no send is presented."""
-    return receipt.get("state") in _unsent_states()
+def _proven_unsent(receipt: Dict[str, Any], attempt_id: str) -> bool:
+    """An unsent hold or exact host veto is not a generation, even if the release is still owed."""
+    return receipt.get("state") in _unsent_states() or host_refused_create(receipt, attempt_id)
 
 
 def _settled_receipt_price(receipt: Dict[str, Any]) -> Dict[str, Any]:
@@ -529,17 +657,25 @@ def observe_failed_review_send(observer: Any, exc: BaseException) -> Dict[str, O
         attempt_ids[capture_id] = None
     rows = _review_attempt_rows(list(attempt_ids))
     capture_state = str(getattr(capture, "state", "") or "")
+    local_refusal = captured_create_refusal(exc)
     any_read = any(row is not None for row in rows.values())
     for attempt_id, receipt in rows.items():
         row = receipt or {}
         state = str(row.get("state") or (capture_state if attempt_id == capture_id else ""))
+        if attempt_id == capture_id and local_refusal and "physical_failure" not in row:
+            row = rows[attempt_id] = {"provider": "claudexor", **row, "state": state,
+                                    "physical_failure": {"stage": "raised_exception", **create_refusal_fields(exc, capture_id)}}
+        if _proven_unsent(row, attempt_id):
+            continue
         if state not in POSITIVE_PHYSICAL_ATTEMPT_STATES and not (
             not any_read and attempt_id != capture_id
         ):
             continue
         if attempt_id == capture_id:  # share this exact route with its event and seat, never with another id
-            row = rows[attempt_id] = {**row, "state": state, **{
+            row = rows[attempt_id] = {**failure_fields(exc, capture_id), **row, "state": state, **{
                 key: row.get(key) or getattr(capture, key, None) for key in ("model", "provider")}}
+            if receipt is None and not _retained_included_failure(exc, row):
+                row["cost_partial"] = True  # the capture alone does not report a bill or prove included use
         usage = {**_receipt_route(row), "ledger_attempt_ids": [attempt_id]}
         if receipt is not None:
             usage.update(_settled_receipt_price(receipt))
@@ -550,6 +686,18 @@ def observe_failed_review_send(observer: Any, exc: BaseException) -> Dict[str, O
     return rows
 
 
+def _retained_included_failure(error: BaseException, row: Dict[str, Any]) -> bool:
+    """An exact settled engine reply may survive on the exception even when the ledger read is busy."""
+    usage = getattr(error, "usage", None)
+    cx = usage.get("claudexor") if isinstance(usage, dict) else None
+    op = getattr(error, "operation_id", "")
+    return (row.get("state") == "settled" and row.get("provider") == "claudexor"
+            and bool(op) and isinstance(cx, dict) and cx.get("operation_id") == op
+            and "cost" in usage and usage["cost"] is None
+            and not any(usage.get(key) for key in ("cost_partial", "cost_invalid", "cost_estimated"))
+            and not raw_fields(row, op))
+
+
 class ReviewAttemptCosts:
     """Project an API review seat's settled spend once per physical id, not once per answer."""
 
@@ -557,10 +705,11 @@ class ReviewAttemptCosts:
         self._observed: Dict[str, Optional[Dict[str, Any]]] = {}
         self._unread: dict[str, None] = {}
         self._returned_reply = False
+        self._credit_selected = False
         self._last_failed_route: Optional[Dict[str, Any]] = None
 
     def observe(self, usage: Optional[Dict[str, Any]], observer: Any) -> None:
-        from ouroboros.usage_accounting import last_physical_attempt_capture
+        from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES, last_physical_attempt_capture
 
         self._returned_reply = True
         self._last_failed_route = None  # a subsequent returned reply supersedes an earlier transport failure
@@ -571,6 +720,9 @@ class ReviewAttemptCosts:
                 self._observed[attempt_id] = None
                 self._unread[attempt_id] = None
         capture = last_physical_attempt_capture()
+        if (ids and capture is not None and capture.attempt_id == ids[-1] and getattr(capture, "provider", None) == "claudexor"
+                and capture.state in POSITIVE_PHYSICAL_ATTEMPT_STATES):
+            self._credit_selected |= bool(raw_fields(reply, reply.get(OPERATION)))
         # Exact ordinary receipts already pass through settle_attempt. Read back only prices not
         # accounted for by that receipt (internal resends, nonfinal and unreadable settlement);
         # the accounted fact stays in this module's own row vocabulary, not the store's, and
@@ -593,9 +745,10 @@ class ReviewAttemptCosts:
 
         for attempt_id, row in (rows or {}).items():
             self._unread.pop(attempt_id, None)
-            if row is not None or not self._observed.get(attempt_id):
-                self._observed[attempt_id] = row
-            if row and row.get("state") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
+            previous = self._observed.get(attempt_id)
+            if not previous or (row is not None and not _settled_receipt_price(previous)["cost_final"]):
+                self._observed[attempt_id] = row  # a late failure/gap cannot erase this attempt's exact price
+            if row and row.get("state") in POSITIVE_PHYSICAL_ATTEMPT_STATES and not _proven_unsent(row, attempt_id):
                 self._last_failed_route = _receipt_route(row)
 
     def project(self, usage: Dict[str, Any], *, failed: bool = False) -> Dict[str, Any]:
@@ -608,26 +761,44 @@ class ReviewAttemptCosts:
         self._unread.clear()
         amounts = []
         states = set()
-        partial = estimated = False
-        for row in (receipt or {} for receipt in self._observed.values()):
+        partial = estimated = unsent = False
+        credit_selected = self._credit_selected
+        for attempt_id, receipt in self._observed.items():
+            row = receipt or {}
+            if _proven_unsent(row, attempt_id):
+                unsent = True
+                partial |= row.get("state") == "reserved"  # an ordinary open reservation still leaves a gap
+                continue
             state = row.get("state")
             states.add(state)
-            if state == "released":
-                continue
-            cash = amount(_receipt_cash(row)) if state == "settled" else None
-            partial |= cash is None or row.get("cost_partial") is True
+            credit = (state in POSITIVE_PHYSICAL_ATTEMPT_STATES and row.get("provider") == "claudexor"
+                      and bool(raw_fields(row, row.get(OPERATION))))
+            credit_selected |= credit
+            stated = _receipt_cash(row)
+            cash = amount(stated) if state == "settled" else None
+            incomplete = (row.get("settle_reason") == "abandoned" or row.get("cost_partial") is True
+                          or row.get("cost_invalid") is True)
+            # Keep the same non-cash case as UsageStore.review_seat_costs. A malformed stated amount,
+            # an unpaid bill and an ordinary settled subscription without cash are different facts.
+            included = (state == "settled" and stated is None and not credit
+                        and (row.get("provider") == "claudexor" or row.get("kind") == "subscription_session"))
+            partial |= incomplete or (cash is None and not included)
             if cash is not None:
                 amounts.append(cash)
                 estimated |= _review_receipt_estimated(row)
         with exact_money():
             subtotal = float(sum(amounts)) if amounts else None
         projected = dict(usage)
+        for key in HOST_USAGE_FIELDS:
+            projected.pop(key, None)  # only the addressed attempt fold may attest a physical selection
         projected.pop("cost_invalid", None)  # the ledger, not the last reply's price, is the projection's source
         projected.update(ledger_attempt_ids=list(self._observed), cost=subtotal, cost_partial=partial,
                          cost_estimated=estimated, cost_final=subtotal is not None and not (partial or estimated))
+        if credit_selected:
+            projected["credit_selection_observed"] = True
         # Billing IDs can include holds that never left the host. Disambiguate only
         # those receipts; an ordinary returned reply keeps its existing projection.
-        if states & _unsent_states():
+        if unsent:
             projected["physical_dispatch_observed"] = self._returned_reply or bool(states & POSITIVE_PHYSICAL_ATTEMPT_STATES)
         if failed and self._last_failed_route is not None:
             projected.update(self._last_failed_route, physical_dispatch_observed=True)

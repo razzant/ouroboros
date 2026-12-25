@@ -174,7 +174,7 @@ def test_an_unreadable_custody_read_is_said_with_its_reader_and_replays_nothing(
         raise OSError("custody store locked")
 
     replayed: list = []  # recorded, not raised: the blocks are fail-soft and would swallow an error
-    monkeypatch.setattr(current, "health_runs", unreadable)
+    monkeypatch.setattr(current, "_health_rows", unreadable)
     for name in ("replay", "settled_unread_outputs", "undisposed_patches"):
         monkeypatch.setattr(custody, name, lambda *a, _name=name, **k: replayed.append(_name) or [])
     monkeypatch.setattr(custody, "open_containment_faults",
@@ -189,16 +189,21 @@ def test_an_unreadable_custody_read_is_said_with_its_reader_and_replays_nothing(
 
 
 def test_a_readable_custody_read_still_names_the_obligations(tmp_path, monkeypatch):
-    import ouroboros.delegate_custody as custody
+    import ouroboros.delegate_custody_current as current
 
-    unread = RunCustody(run_id="run-u", task_id="reader")
-    unread.output_artifact = "delegated/run-u.out"
-    seen = []
-    monkeypatch.setattr(custody, "settled_unread_outputs", lambda root, state=None: seen.append(state) or [unread])
-    monkeypatch.setattr(custody, "undisposed_patches", lambda root, state=None: [])
+    unread = RunCustody(run_id="run-u", task_id="reader", settled=True,
+                        output_artifact="delegated/run-u.out", output_complete=True)
+    reads = []
+
+    def visit_runs(root, task_id, visit):
+        reads.append(task_id)
+        visit(unread.run_id, unread)
+        return 1
+
+    monkeypatch.setattr(current, "visit_health_runs", visit_runs)
     text = context_health.build_health_invariants(_make_health_env(tmp_path), task_id="reader")
     assert "CUSTODY UNAVAILABLE" not in text and "DELEGATED RESULT NEVER READ — run run-u" in text
-    assert seen and seen[0] is not None  # the one selected read reached the block
+    assert reads == ["reader"]
 
 
 @pytest.mark.parametrize("name", ["_memory_health_lines", "SCRATCHPAD_BLOAT_WARN_CHARS"])

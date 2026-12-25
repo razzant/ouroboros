@@ -47,11 +47,12 @@ import contextlib
 import functools
 import json
 import logging
+import math
 import pathlib
 import re
 import secrets
 import threading
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Optional, Sequence
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -60,11 +61,12 @@ from ouroboros.config import defaults_for_settings_document as _defaults_for_set
 from ouroboros.context_mode_compat import normalize_context_mode_compat
 from ouroboros.control_actor import PAUSE_AUTHORS
 from ouroboros.gateway._helpers import json_error, request_drive_root
-from ouroboros.gateway.owner_authorship import changed_keys, in_force, landed_document, saved_document
+from ouroboros.gateway.owner_authorship import changed_keys, in_force, landed_document, mark_scalar_inverses, saved_document
 from ouroboros.safety_config import SUPERVISOR_AXES
 from ouroboros.settings_integrity import (
     SettingsDocumentUnknown, SettingsIntegrityError, read_settings_json_strict, read_settings_json_verified,
 )
+from ouroboros.settings_setup_contract import BUDGET_SETTING_KEYS, parse_budget_setting
 from ouroboros.utils import append_jsonl, utc_now_iso, write_text_atomic
 
 log = logging.getLogger(__name__)
@@ -127,6 +129,10 @@ class BindingRefused(ValueError):
 
 class SettingsChangedElsewhere(SettingsPreconditionFailed):
     """A per-key condition no longer describes the stored value."""
+
+
+class SettingsUndoUnavailable(SettingsChangedElsewhere):
+    """The saved value may still match, but this process cannot prove its inverse."""
 
 
 class SettingsDocumentUnreadable(SettingsPreconditionFailed, SettingsDocumentUnknown):
@@ -218,6 +224,8 @@ def settings_write_refusal(exc: Exception) -> JSONResponse | None:
         return unsaved_error(str(exc), status, code="settings_publication_refused", reason_code=exc.cause)
     if isinstance(exc, (RecipientPreview, RecipientsUnconfirmed)):  # 409 with its preview (remote_recipients)
         return unsaved_error(str(exc), 409, code=exc.code, recipients=exc.view)
+    if isinstance(exc, SettingsUndoUnavailable):
+        return unsaved_error(str(exc), 409, code="settings_changed_elsewhere", reason_code="settings_undo_unavailable")
 
     for error, status, code in (
         (DeploymentPolicyRefusal, 403, MANAGED_BY_DEPLOYMENT),
@@ -369,15 +377,41 @@ def _said(key: str, change: Dict[str, Any], side: str) -> str:
     return value or _ROW_EMPTY[key]
 
 
+def settings_change_notice(changes: Dict[str, Dict[str, Any]], origin: Dict[str, str]) -> tuple[str, dict]:
+    """One row (and one attribution) per save. A withheld or multiline value leaves only its key."""
+    from ouroboros.host_notice import composed
+
+    parts = []
+    for key, change in changes.items():
+        template, values = "{setting} changed.", {"setting": key}
+        if "withheld" not in change and not any("\n" in str(value) for value in change.values()):
+            template = _ROW_PHRASES.get(key, "{setting}: {old} → {new}.")
+            values.update(old=_said(key, change, "old"), new=_said(key, change, "new"))
+            if key in _ROW_PHRASES:
+                del values["setting"]
+        terms = {}
+        for slot in ("old", "new"):
+            if slot not in values:
+                continue
+            if term := _setting_selector_term(key, change.get(slot, "")):
+                terms[slot] = term
+            elif _own_word(change, slot):
+                terms[slot] = {"text": values[slot]}
+        parts.append({"template": template, "values": values, "terms": terms})
+    actor = _ROW_ACTORS.get(origin.get("actor", ""), "outside the app")
+    parts.append({"template": f"Changed {actor}.", "values": {}})  # actor is from the fixed table, not request text
+    return composed("settings_changed", parts)
+
+
+def _own_word(change: Dict[str, Any], side: str) -> bool:
+    """Whether ``_shown`` says this side with the app's own word (``not set``, ``empty`` or the row's empty word)."""
+    value = change.get(side)
+    return side not in change or isinstance(value, str) and not value
+
+
 def settings_change_text(changes: Dict[str, Dict[str, Any]], origin: Dict[str, str]) -> str:
-    """The one System row of a change the app did not declare: what changed and who changed it, in one
-    line, so a withheld value or a text of several lines (the owner's rules) is said by its key alone. The
-    event keeps the text, the surface, the declared actor and its task."""
-    parts = [f"{key} changed." if "withheld" in change or any("\n" in str(value) for value in change.values())
-             else _ROW_PHRASES.get(key, key + ": {old} → {new}.").format(old=_said(key, change, "old"), new=_said(key, change, "new"))
-             for key, change in changes.items()]
-    actor = _ROW_ACTORS.get(str(origin.get("actor") or ""), "outside the app")
-    return " ".join([*parts, f"Changed {actor}."])
+    """English view of the settings receipt."""
+    return settings_change_notice(changes, origin)[0]
 
 
 def project_settings_changes(changes: dict, *, tokens: bool = False) -> dict:
@@ -387,7 +421,8 @@ def project_settings_changes(changes: dict, *, tokens: bool = False) -> dict:
         reason = _withheld(key, {side: change[side] for side in ("old", "new") if side in change})
         row = {"withheld": reason} if reason else {side: change[side] for side in ("old", "new") if side in change}
         if tokens and reason != "secret":
-            row.update({field: change[field] for field in (("token",) if reason else ("token", "old_absent")) if field in change})
+            row.update({field: change[field] for field in (("token",) if reason else ("token", "old_absent", "undo_unset", UNDO_FIELD))
+                        if field in change})
         projected[key] = row
     return projected
 
@@ -427,13 +462,54 @@ def record_settings_change(request: Request | None, changes: Optional[Dict[str, 
 
         known, owner_chat = control_value(load_state(), "owner_chat_id")
         if known and owner_chat:  # a display-only backup value never addresses Main
-            message_bus.send_with_budget(int(owner_chat), settings_change_text(projected, origin),
-                                         role="system", system_type="settings_changed")
+            text, said = settings_change_notice(projected, origin)
+            message_bus.send_with_budget(int(owner_chat), text, role="system", system_type="settings_changed",
+                                         progress_meta=said)
     except Exception:
         log.warning("Settings saved; their change record or Main row failed", exc_info=True)
 
 
-_CONTEXT_MODE_NAMES = {"max": "Max", "low": "Low", "nano": "Nano"}
+_CONTEXT_MODE_GENERIC = "New work in this room uses the updated context mode ({old} → {new})."
+_CONTEXT_MODE_BY_ACTOR = {
+    "owner": "New work in this room uses the updated context mode ({old} → {new}, changed by the owner).",
+    "ouroboros": "New work in this room uses the updated context mode ({old} → {new}, changed by Ouroboros).",
+}
+
+
+def _processing_terms() -> dict[str, dict]:
+    from ouroboros.owner_model import PROCESSING_WORDS
+
+    return {tier: {"text": ("Flex" if tier == "economy" else word), "code": f"processing.tier.{tier}"}
+            for tier, word in PROCESSING_WORDS.items() if tier} | {
+                "": {"text": _ROW_EMPTY["OUROBOROS_MAIN_CHAT_PROCESSING"], "code": "processing.default"},
+            }
+
+
+def _setting_selector_term(key: str, value: Any) -> dict | None:
+    """Closed control values only. The writer's original side (and its audit) is untouched."""
+    if not isinstance(value, str):
+        return None
+    if key == "OUROBOROS_CONTEXT_MODE":
+        from ouroboros.host_notice import context_mode_term
+
+        return context_mode_term(value)
+    if key == "OUROBOROS_MAIN_CHAT_PROCESSING":
+        return _processing_terms().get("ultrafast" if value.startswith("ultrafast@") else value)
+    return None
+
+
+def settings_notice_catalog() -> dict[str, tuple[str, str]]:
+    """Source keys a materialized settings row can use without another send."""
+    from ouroboros.host_notice import CONTEXT_MODE_NAMES
+
+    return {**{text: (text, "System receipt for the room's Context selector")
+               for text in (_CONTEXT_MODE_GENERIC, *_CONTEXT_MODE_BY_ACTOR.values())},
+            **{text: (text, "Context selector in Main and Projects") for text in CONTEXT_MODE_NAMES.values()},
+            **{f"code:{term['code']}": (term["text"], "Processing tier selector for new work")
+               for term in _processing_terms().values()},
+            **{text: (text, "Settings change receipt in Main") for text in (
+                *_ROW_PHRASES.values(), *_ROW_EMPTY.values(), "not set", "empty", "unknown", "{setting} changed.",
+                *(f"Changed {actor}." for actor in (*_ROW_ACTORS.values(), "outside the app")))}}
 
 
 def record_context_mode_change(request: Request, project_id: str, requested: str, old: str, new: str, *,
@@ -456,14 +532,15 @@ def record_context_mode_change(request: Request, project_id: str, requested: str
             chat = owner_chat_id(request_drive_root(request))
         if not chat:
             return
-        # The owner chose "changed by the owner" here (17.11): the room's readers (the mind, colleagues) are not
-        # all "you"; the settings rows keep their own bylines.
-        declared = declared_settings_origin(request)["actor"]
-        actor = "by the owner" if declared == "owner" else _ROW_ACTORS.get(declared)
-        attribution = f", changed {actor}" if actor else ""
-        transition = f"{_CONTEXT_MODE_NAMES.get(old, old)} → {_CONTEXT_MODE_NAMES.get(new, new)}"
-        text = f"New work in this room uses the updated context mode ({transition}{attribution})."
-        message_bus.send_with_budget(int(chat), text, ts=at, role="system", system_type="context_mode_changed")
+        from ouroboros.host_notice import CONTEXT_MODE_NAMES, context_mode_term, phrase
+
+        actor = declared_settings_origin(request)["actor"]
+        keys = {slot: term for slot, mode in (("old", old), ("new", new)) if (term := context_mode_term(mode))}
+        text, said = phrase("context_mode_changed", _CONTEXT_MODE_BY_ACTOR.get(actor, _CONTEXT_MODE_GENERIC),
+                            old=CONTEXT_MODE_NAMES.get(old, old), new=CONTEXT_MODE_NAMES.get(new, new),
+                            terms=keys)
+        message_bus.send_with_budget(int(chat), text, ts=at, role="system", system_type="context_mode_changed",
+                                     progress_meta=said)
     except Exception:
         log.warning("Context mode saved; its System row failed", exc_info=True)
 
@@ -475,46 +552,99 @@ OWNER_SETTING_WRITERS = {
     "OUROBOROS_SAFETY_MODE": "POST /api/owner/safety-mode",
     "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "POST /api/owner/safety-mode",
     "OUROBOROS_MODEL_SAFETY": "POST /api/owner/safety-model",
+    "OUROBOROS_MODEL_SAFETY_RECHECK": "POST /api/owner/safety-model",
+    "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT": "POST /api/owner/safety-model",
+    "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING": "POST /api/owner/safety-model",
     "OUROBOROS_SAFETY_OWNER_RULES": "POST /api/owner/safety-rules",
 }
 
 
-def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = None) -> dict[str, str]:
-    """Hash stored presence and value, before compatibility seeds for coverage. Never hash a scalar secret."""
+def _receipt_tier_entry(document: dict, effective: dict) -> None:
+    """For receipt comparisons only, treat a retained legacy tier as an authored source of the effective map."""
+    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY,
+                                       retained_processing_pair)
+
+    if legacy := retained_processing_pair(document):
+        document[tiers] = [PROCESSING_PREFERENCE_KEY, legacy, effective[tiers]]
+
+
+def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = None, effective: dict | None = None,
+                   retained: dict | None = None) -> dict[str, str]:
+    """Bind stored values, their choice markers and the effective facts a dependent edit stands on. Never hash a scalar secret."""
     from hashlib import sha256
-    from ouroboros.config import normalize_settings_raw
+    from hmac import digest
+    from ouroboros.config import normalize_settings_raw, retained_tier_fact, tier_edit_facts
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, MODEL_ROLE_OPTION_KEYS, _parse_model_list
+    from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults
+    from ouroboros.settings_defaults import explicit_blank_choices
+    from ouroboros.settings_launch_inputs import LAUNCH_LIST_KEYS, has_role_map_layer, list_layer_key
+    from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY as only
 
     canonical = normalize_settings_raw(document)
     source = document if raw is None else raw
+    if tiers in keys and (retained := retained_tier_fact(canonical) if retained is None else retained):
+        if effective is None:
+            effective = settings_in_place_of(source)
+        canonical[tiers] = tier_edit_facts(canonical, effective, retained=retained)
     for key in SUPERVISOR_AXES:
         canonical.pop(key, None)
         if key in source:
             canonical[key] = source[key]
-    return {key: sha256(json.dumps([key in canonical, canonical.get(key)], sort_keys=True,
-                                  ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
-            for key in keys if _withheld(key, {}) != "secret"}
+    blanks = explicit_blank_choices(canonical)
+    tokens, served = {}, None
+    for key in keys:
+        if _withheld(key, {}) == "secret":
+            continue
+        facts = [key in canonical, canonical.get(key)]
+        if key in LAUNCH_LIST_KEYS:
+            if effective is None:
+                effective = settings_in_place_of(document)
+            facts.extend((key, canonical.get(list_layer_key(key)), effective.get(key)))
+        elif key in MODEL_ROLE_OPTION_KEYS:
+            if effective is None:
+                effective = settings_in_place_of(source)
+            facts.extend((has_role_map_layer(canonical, key), effective.get(key)))
+        elif key.startswith("USE_LOCAL_") or key in (
+            *SAVED_MODEL_ROLE_KEYS, "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_WEBSEARCH_MODEL",
+        ):
+            # Conditional model edits bind the values shown in Settings, including inherited launch inputs.
+            if effective is None:
+                effective = settings_in_place_of(source)
+            if served is None:
+                served = apply_runtime_provider_defaults(effective)[0]
+            if key == "OUROBOROS_MODEL_FALLBACKS":
+                facts.extend((canonical.get(only), _parse_model_list(served.get(key))))
+            else:
+                facts.append(served.get(key))
+        if key in blanks:
+            facts.append(True)
+        data = json.dumps(facts, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        tokens[key] = (digest(_CONNECTION_SALT, data, "sha256") if key in LAUNCH_LIST_KEYS else sha256(data).digest()).hex()[:24]
+    return tokens
 
 
 CONNECTION_CONDITION = "connection"  # ``if_unchanged`` value: one ``_meta.connections[].revision``, its id included
+CONNECTION_EDIT_CONDITION = "connection_edit"  # the editor's raw/effective fields, including a connection that cannot send
 _CONNECTION_SALT = secrets.token_bytes(32)  # this process's only: a revision never outlives it, nor is it stored
 _REVISION_PROBE = "revision-probe"  # a model name of no connection's: only the connection's own facts differ
 
 
+def _connection_digest(connection: str, payload: list) -> str:
+    from hmac import digest
+
+    text = json.dumps(payload, sort_keys=True, default=str, ensure_ascii=False, separators=(",", ":"))
+    return f"{connection}#{digest(_CONNECTION_SALT, text.encode('utf-8'), 'sha256').hex()[:24]}"
+
+
 def connection_revision(document: dict, connection: str, *, effective: dict | None = None) -> str:
-    """``<id>#<24 hex>``: what one API connection (picker id ``kind`` or ``kind@name``) sends to now, as
-    ``llm_routing.resolve_target`` reads it from ``document``: its base, API surface, headers, routing and
-    credential, none of a model. An OpenRouter connection's also holds the routing a request applies, the global
-    ``OUROBOROS_OR_PROVIDER`` under its own override (``llm_routing._resolve_or_provider``), since that decides which
-    endpoint carries a tier. Keyed by a salt of this process, so it reveals no secret, an unrelated setting never
-    moves it, and a restart makes every earlier one stale. A connection that cannot send is the refusal's own kind.
+    """Opaque ``<id>#<24 hex>`` for one dispatch target, never a model. OpenRouter binds its applied routing.
+    The process salt reveals no value and Restart retires it.
     ``effective``: ``settings_in_place_of(document)`` when the caller already has it."""
-    import hmac
-    from hashlib import sha256
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.llm_routing import _or_provider_value, resolve_target
     from ouroboros.provider_models import PROVIDER_KINDS
 
-    kind, _, name = connection.partition("@")
+    kind = connection.partition("@")[0]
     if kind not in PROVIDER_KINDS:
         raise ValueError(f"'{connection}' names no API connection")
     settings = settings_in_place_of(document) if effective is None else effective
@@ -527,21 +657,41 @@ def connection_revision(document: dict, connection: str, *, effective: dict | No
                                         **_or_provider_value(target.get("provider_routing"))}
     except (ConnectionUnavailable, ValueError) as exc:
         facts = ["unavailable", type(exc).__name__, str(getattr(exc, "code", "") or "")]
-    text = json.dumps([connection, facts], sort_keys=True, default=str, ensure_ascii=False, separators=(",", ":"))
-    return f"{connection}#{hmac.new(_CONNECTION_SALT, text.encode('utf-8'), sha256).hexdigest()[:24]}"
+    return _connection_digest(connection, [connection, facts])
 
 
-def connection_revisions(rows: list, document: dict) -> list:
+def connection_edit_revision(document: dict, connection: str, *, effective: dict, dispatch: str = "") -> str:
+    """Bind the Settings row as edited, even when off or incomplete; both compatible pairs can be exposed by an edit.
+    A caller that already has the ordinary dispatch revision may supply it."""
+    from ouroboros.provider_connections import find_row, settings_view
+    from ouroboros.provider_models import BUILTIN_CONNECTION, COMPATIBLE_LEGACY_PAIR, PROVIDER_KINDS
+
+    kind, _, name = connection.partition("@")
+    read, rows = settings_view(effective)
+    row = find_row(rows, kind, name or BUILTIN_CONNECTION)
+    fields = [] if name else [flat for _field, flat, _secret in PROVIDER_KINDS[kind].fields if flat]
+    if kind == "openai-compatible" and not name:
+        fields.extend(COMPATIBLE_LEGACY_PAIR.values())
+    return _connection_digest(connection, [dispatch or connection_revision(document, connection, effective=effective),
+                                           row, {key: [read(key), document.get(key)] for key in fields}])
+
+
+def connection_revisions(rows: list, document: dict, *, shown: dict | None = None) -> list:
     """``GET /api/settings`` ``_meta.connections`` with each row's ``revision`` (``connection_revision``). A row whose
     revision cannot be taken goes without one: nothing can then be bound to it, never a stand-in that would match."""
     out = []
     effective = settings_in_place_of(document)  # once for the whole list
     for row in rows:
+        marked = dict(row)
         try:
-            out.append({**row, "revision": connection_revision(document, str(row.get("id") or ""), effective=effective)})
+            name = str(row.get("id") or "")
+            revision = connection_revision(document, name, effective=effective)
+            marked["revision"] = revision
+            marked["edit_revision"] = connection_edit_revision(document, name,
+                                                               effective=effective if shown is None else shown, dispatch=revision)
         except Exception:
-            log.warning("No revision for connection %r", row.get("id"), exc_info=True)
-            out.append(dict(row))
+            log.warning("Incomplete revision facts for connection %r", row.get("id"), exc_info=True)
+        out.append(marked)
     return out
 
 
@@ -554,25 +704,98 @@ def connection_condition_valid(value: str) -> bool:
                 and connection_id(route.kind, route.connection) == name)
 
 
-def check_setting_tokens(document: dict, condition: Any, *, raw: dict | None = None) -> None:
+def check_setting_tokens(document: dict, condition: Any, *, raw: dict | None = None,
+                         effective: dict | None = None) -> None:
     if condition is None:
         return
     if not isinstance(condition, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in condition.items()):
         raise BindingRefused("Reload Settings. Each if_unchanged condition needs a setting name and its read token.")
     from ouroboros.config import SETTINGS_DEFAULTS
 
-    keys = tuple(key for key in condition if key not in (CONNECTION_CONDITION, "ultrafast"))
+    connection_keys = (CONNECTION_CONDITION, CONNECTION_EDIT_CONDITION)
+    keys = tuple(key for key in condition if key not in (*connection_keys, "ultrafast"))
     if any(key not in SETTINGS_DEFAULTS and key not in document for key in keys):
         raise BindingRefused("Unknown settings condition. Reload Settings and choose again.")
-    if CONNECTION_CONDITION in condition and not connection_condition_valid(condition[CONNECTION_CONDITION]):
-        raise BindingRefused("Invalid connection revision. Reload Settings and choose the connection again.")
-    actual = setting_tokens(document, keys, raw=raw)
+    for key in connection_keys:
+        if key in condition and not connection_condition_valid(condition[key]):
+            raise BindingRefused("Invalid connection revision. Reload Settings and choose the connection again.")
+    actual = setting_tokens(document, keys, raw=raw, effective=effective)
     if set(keys) - set(actual):
         raise BindingRefused("Secret settings cannot have an 'if_unchanged' token")
-    if CONNECTION_CONDITION in condition:  # the connection the write's route was shown on, compared as it is now
-        actual[CONNECTION_CONDITION] = connection_revision(document, condition[CONNECTION_CONDITION].partition("#")[0])
+    for key in connection_keys:
+        if key in condition:
+            name = condition[key].partition("#")[0]
+            in_force = settings_in_place_of(document)
+            revision = connection_revision(document, name, effective=in_force)
+            actual[key] = (connection_edit_revision(document, name, effective=in_force if effective is None else effective, dispatch=revision)
+                           if key == CONNECTION_EDIT_CONDITION else revision)
     if any(condition[key] != token for key, token in actual.items()):
         raise SettingsChangedElsewhere("Changed on another device. Reload the current value before saving.")
+
+
+# Undo of a change from a stored value no new save may write (#5233): a finite budget at or below zero. A read token
+# names a value, never a transition, so only a successful change receipt hands out the proof of its inverse: one random
+# proof per key, held by this process alone (no history, no file, never a secret), presented by Undo beside the row's
+# token and the old value, checked under the settings lock. The next commit that moves the stored key, or a restart,
+# ends it; an unrelated edit, a read or a receipt that could not be taken does not.
+UNDO_FIELD = "undo"
+_UNDO_PROOF = re.compile(r"[0-9a-f]{32}")  # the one form a receipt hands out (``secrets.token_hex(16)``)
+_UNDO_REFUSAL = "This Undo is no longer available. Reload Settings to see the current value."
+_undo_proofs: dict[str, tuple[str, str, Any]] = {}  # key -> (proof, the change's token, the stored old value)
+
+
+def undo_restorable(value: Any) -> bool:
+    """A stored value only Undo writes again: a finite number at or below zero, never a flag."""
+    try:
+        return not isinstance(value, bool) and math.isfinite(number := float(value)) and number <= 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def undo_shape_error(undo: Any, body: dict) -> str:
+    """Why an ``undo`` field is malformed, else ``""``: each key it names is restored by the same body to a value only
+    Undo writes (``undo_restorable``), under the change's token, with a proof of the form a receipt returns."""
+    tokens = body.get("if_unchanged")
+    if isinstance(undo, dict) and undo and isinstance(tokens, dict) and all(
+            key in BUDGET_SETTING_KEYS and key in tokens and undo_restorable(body.get(key))
+            and isinstance(proof, str) and _UNDO_PROOF.fullmatch(proof) for key, proof in undo.items()):
+        return ""
+    return f"{UNDO_FIELD} needs the proof from the change receipt of each setting it restores."
+
+
+def normalize_budget_patch(body: dict, undo: Optional[dict]) -> str:
+    """Use the normal budget policy unless that's the exact key presenting a proof for the locked writer."""
+    for key in (key for key in BUDGET_SETTING_KEYS if key in body):
+        value, error = parse_budget_setting(key, body[key])
+        if error and key not in (undo or {}):
+            return error
+        if value is not None:
+            body[key] = value
+    return ""
+
+
+def _undo_restores(undo: Optional[dict], condition: Optional[dict]) -> dict:
+    """The stored values ``undo`` (as ``undo_shape_error`` admits it) proves it restores, after the token check."""
+    restores = {}
+    for key, proof in (undo or {}).items():
+        held = _undo_proofs.get(key)
+        if held is None or not secrets.compare_digest(proof, held[0]) or (condition or {}).get(key) != held[1]:
+            raise SettingsUndoUnavailable(_UNDO_REFUSAL)
+        restores[key] = held[2]
+    return restores
+
+
+def _settle_undo_proofs(before: dict, written: dict, changes: Optional[dict]) -> None:
+    """After a commit, under its lock: a key the commit moved loses its proof, and its receipt row (none where the
+    receipt could not be taken) gets a new one where the stored old value is one only Undo may write again."""
+    for key in BUDGET_SETTING_KEYS:
+        if before.get(key, _ABSENT) == written.get(key, _ABSENT):
+            continue
+        _undo_proofs.pop(key, None)
+        row = (changes or {}).get(key)
+        if row and row.get("token") and key in before and undo_restorable(before[key]):
+            _undo_proofs[key] = (proof := secrets.token_hex(16), row["token"], before[key])
+            row["undo"] = proof
 
 
 def settings_read_view(*, strict: bool = False, snapshot_out: Optional[dict] = None) -> tuple[dict, dict]:
@@ -601,21 +824,23 @@ def settings_in_place_of(document: dict) -> dict:
     return in_force(document)
 
 
-def persisted_settings(effective: dict, document: dict, body: dict, unset: Sequence[str], kept: Sequence[str]) -> dict:
-    """What a whole-document save writes of ``effective``, the settings it puts in force. Each ``kept`` key, one
-    the operator's environment can put in force without the document (the bind and its Network Password), keeps the
-    document's own value, or stays absent where the document has none, unless the form assigns it (a masked secret
-    echo assigns nothing) or unsets it: a value in force only from that environment is never written as the owner's
-    choice. ``document`` is the save's strict read: an absent document is new and holds nothing, and an unreadable
-    one has already refused the save (``SettingsDocumentUnreadable``) instead of passing for an empty one."""
-    from ouroboros.secret_masking import looks_masked_settings_secret
-    from ouroboros.settings_setup_contract import SECRET_SETTING_KEYS
+def read_retained_tiers(current: dict, document: dict, *, chosen: bool, unauthored=()) -> bool:
+    """A save that does not choose the role tier map (Settings names or unsets it; setup posts one other than it read)
+    keeps a document's old tier (``model_slots.retained_processing_pair``): ``current``, the settings it puts in force,
+    takes the map that saved document reads (the launch map, then that tier, on the routes the save puts in force)
+    for every judgement and projection after it, not the map the earlier routes read. True when it read one."""
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as TIERS, PROCESSING_PREFERENCE_KEY
+    from ouroboros.model_slots import retained_processing_pair
 
-    saved = {key: value for key, value in effective.items() if key not in kept}
-    saved.update((key, document[key]) for key in kept if key in document and key not in unset)
-    saved.update((key, effective[key]) for key in kept if key in body
-                 and not (key in SECRET_SETTING_KEYS and looks_masked_settings_secret(key, body[key])))
-    return saved
+    if (legacy := retained_processing_pair(document)) and not chosen:
+        from ouroboros.settings_launch_inputs import has_role_map_layer, role_map_layer_key
+
+        saved = {key: value for key, value in current.items() if key not in unauthored and key != TIERS}
+        if has_role_map_layer(document, TIERS):
+            saved.update({TIERS: document[TIERS], role_map_layer_key(TIERS): True})
+        current[TIERS] = settings_in_place_of({**saved, PROCESSING_PREFERENCE_KEY: legacy})[TIERS]
+        return True
+    return False
 
 
 def settings_roster_error(raw: Any, stored: dict, body: dict) -> str:
@@ -757,6 +982,14 @@ def _owner_settings_document(*, strict: bool = False) -> Dict[str, Any]:
     return document
 
 
+def check_explicit_settings_choices(changes: Dict[str, Any]) -> None:
+    """Judge the caller's explicit choices, not their disk-only representation."""
+    from ouroboros.deployment_policy import DeploymentPolicyRefusal, choice_refusal
+
+    if managed := next(filter(None, (choice_refusal(key, value) for key, value in changes.items())), ""):
+        raise DeploymentPolicyRefusal(managed)  # even a choice the document already holds
+
+
 class _SavedDocumentFields:
     """``fields_on_saved_document``'s transform. The writer hands it the authored document of its own
     single read under the lock, so the optional check and the merge judge exactly what is replaced."""
@@ -765,13 +998,10 @@ class _SavedDocumentFields:
         self.changes, self.check = changes, check
 
     def __call__(self, document: Dict[str, Any]) -> Dict[str, Any]:
-        from ouroboros.deployment_policy import DeploymentPolicyRefusal, choice_refusal
-
         refusal = str(self.check(document) or "") if self.check is not None else ""
         if refusal:
             raise SettingsPreconditionFailed(refusal)
-        if managed := next(filter(None, (choice_refusal(key, value) for key, value in self.changes.items())), ""):
-            raise DeploymentPolicyRefusal(managed)  # each field is an explicit choice, even one the document holds
+        check_explicit_settings_choices(self.changes)
         return {**document, **self.changes}
 
 
@@ -785,6 +1015,16 @@ def fields_on_saved_document(changes: Dict[str, Any],
     ``check`` (optional) judges that same document first; a non-empty reason refuses with
     ``SettingsPreconditionFailed`` and writes nothing."""
     return _SavedDocumentFields(changes, check)
+
+
+class DecidedSettings(dict):
+    """What one Settings save decided (owner, 13.12.2026, #5044): ``_owner_write_settings`` lands these keys as
+    explicit choices on the document as it is inside the lock, keeps every other saved value as saved
+    (``owner_authorship``) and removes each key of ``dropped``. A plain mapping is a whole document."""
+
+    def __init__(self, fields: Dict[str, Any], dropped: Iterable[str] = ()) -> None:
+        super().__init__(fields)
+        self.dropped = frozenset(dropped)
 
 
 def _owner_write_settings(
@@ -801,6 +1041,8 @@ def _owner_write_settings(
     receipt_choices: Sequence[str] = (),
     commit_if_current: Optional[Callable[[Callable[[], None]], bool]] = None,
     drive_root: Optional[pathlib.Path] = None,
+    undo: Optional[dict] = None,
+    role_options: str = "",
 ) -> Optional[Dict[str, Dict[str, Any]]]:
     """Write owner-controlled settings without applying the runtime-mode ratchet; returns the receipt.
 
@@ -818,16 +1060,18 @@ def _owner_write_settings(
     an install-time transaction proves its eligibility against the state it is about to overwrite;
     a non-empty return value aborts with ``SettingsPreconditionFailed``. ``boundary`` (optional) is
     marked committed the moment the bytes land, so the caller can tell a failed save from a failed
-    post-save step."""
+    post-save step. ``DecidedSettings`` lands only the keys a save decided; ``undo`` as ``_owner_update_settings``."""
+    decided = isinstance(settings, DecidedSettings)
     return _owner_update_settings(
         lambda _current: settings,
-        authored_keys=authored_keys,
+        authored_keys=(*authored_keys, *settings) if decided else authored_keys,
         allow_context_lowering=allow_context_lowering,
         allow_safety_lowering=allow_safety_lowering,
         precondition=precondition,
         boundary=boundary,
-        whole_document=True, expected_digest=expected_digest, if_unchanged=if_unchanged, unset=unset,
-        commit_if_current=commit_if_current, drive_root=drive_root, receipt_choices=receipt_choices,
+        whole_document=not decided, expected_digest=expected_digest, if_unchanged=if_unchanged, unset=unset,
+        commit_if_current=commit_if_current, drive_root=drive_root, receipt_choices=receipt_choices, undo=undo,
+        role_options=role_options,
     )
 
 
@@ -852,6 +1096,9 @@ def _owner_update_settings(
     receipt_choices: Sequence[str] = (),
     commit_if_current: Optional[Callable[[Callable[[], None]], bool]] = None,
     drive_root: Optional[pathlib.Path] = None,
+    undo: Optional[dict] = None,
+    project_retained_main_tier: bool = False,
+    role_options: str = "",
 ) -> Optional[Dict[str, Dict[str, Any]]]:
     """Read, change and persist ONE settings document inside ONE settings lock.
 
@@ -882,8 +1129,8 @@ def _owner_update_settings(
     settings in force (document, environment, default) and its result lands by ``owner_authorship``:
     what it changed and what ``authored_keys`` names as an explicit choice (a wait card's role, the
     context pair), the document's own keys as saved, and a carried key only where leaving it out
-    would move the value in force. So one decision moves no other value; a ``whole_document`` the
-    caller authored (Settings save, onboarding) lands as handed over.
+    would move the value in force. So one decision, or one Settings save (``DecidedSettings``), moves no other
+    value; an intentional ``whole_document`` (e.g. the Colab document) lands as handed over.
 
     The read is strict: only an absent document is new, and a present one that does not read as
     an object refuses every writer with ``SettingsDocumentUnreadable``, its bytes untouched. A
@@ -896,7 +1143,8 @@ def _owner_update_settings(
     land; empty when nothing was written or nothing changed. A prior compatible route the write would bring
     back into force is retired before the bytes land, or the write is refused (``_retire_revived_prior_routes``);
     once the lock is released, a commit retires those its connections no longer serve
-    (``_retire_unserved_prior_routes``)."""
+    (``_retire_unserved_prior_routes``). ``undo`` presents the proofs a budget's receipt returned: each
+    key it proves lands exactly as stored before that change, or the write is refused."""
     from ouroboros import config as _config
     from ouroboros.provider_connections import plan_connection_revisions, record_connection_revisions, settings_snapshot
 
@@ -922,49 +1170,87 @@ def _owner_update_settings(
             read_snapshot = None  # the read may straddle another write: no connection revision is carried from it
         if expected_digest and settings_document_digest() != expected_digest:
             raise SettingsPreconditionFailed(STALE_SETTINGS_READ_REFUSAL)
-        check_setting_tokens(document, if_unchanged, raw=raw)
         from ouroboros.settings_integrity import skill_environ
 
         present, environ = _settings_document_present(), skill_environ()  # ONE environment for every judgement below
         view = in_force(raw if present else None, present=present, environ=environ)  # what the owner sees in force
+        check_setting_tokens(document, if_unchanged, raw=raw, effective=view)
+        restores = _undo_restores(undo, if_unchanged)
         exact = isinstance(transform, _SavedDocumentFields)
         proposed = transform(dict(document) if exact else dict(view))
         if proposed is None:
             return {}
+        for key, old in restores.items():  # the inverse of the proven change, as stored
+            if not undo_restorable(proposed.get(key)) or float(proposed[key]) != float(old):
+                raise SettingsUndoUnavailable(_UNDO_REFUSAL)
+            proposed[key] = old
         saved = saved_document(raw, document)
         to_write = dict(proposed)
         decided = set(authored_keys)
+        from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as TIERS, MODEL_ROLE_OPTION_KEYS,
+                                           PROCESSING_PREFERENCE_KEY, retained_processing_pair)
+        from ouroboros.settings_launch_inputs import has_role_map_layer, persist_role_map_selection, role_map_layer_key
+
         if not whole_document:
-            decided.update(transform.changes if exact else changed_keys(proposed, view))
+            dropped = ()
+            if isinstance(proposed, DecidedSettings):
+                dropped = proposed.dropped
+                decided.update(proposed)
+                proposed = {**view, **saved, **proposed}
+            else:
+                decided.update(transform.changes if exact else changed_keys(proposed, view))
             if not present and not decided and not unset and commit_if_current is None:
                 return {}  # it changes nothing in force: no document is created for it
-            to_write = landed_document({**view, **proposed} if exact else proposed, view=view, saved=saved,
-                                       decided=decided, environ=environ)
-            authored_keys = tuple(to_write)  # the prologue keeps what the rule landed (a pinned default included)
+            # A transform cannot delete disk-only choices by omitting what it never saw. A key it did see and
+            # dropped stays dropped. The prologue still owns retirement of the old global tier.
+            kept = {key: value for key, value in saved.items()
+                    if key not in view and key not in decided and key != PROCESSING_PREFERENCE_KEY}
+            if not exact and retained_processing_pair(saved):
+                kept[PROCESSING_PREFERENCE_KEY] = saved[PROCESSING_PREFERENCE_KEY]
+            to_write = landed_document(
+                {key: value for key, value in {**kept, **(view if exact else {}), **proposed}.items() if key not in dropped},
+                view=view, saved=saved, decided=decided, environ=environ)
+            maps = decided.intersection(MODEL_ROLE_OPTION_KEYS)
+            for key in (*unset, *maps):
+                if key in MODEL_ROLE_OPTION_KEYS and (not role_options or key in unset):
+                    to_write.pop(role_map_layer_key(key), None)
+            if role_options and maps:
+                persist_role_map_selection(to_write, saved, maps, role_options)
+            if project_retained_main_tier:
+                if not retained_processing_pair(document) or has_role_map_layer(document, TIERS):
+                    raise SettingsChangedElsewhere("The old processing tier no longer applies. Reload Settings before saving.")
+                # Leave automatic slots unauthored: the loader proposes them for the new route, then fills the old tier.
+                main_choice = to_write.pop(TIERS)
+                projected = in_force(to_write, environ=environ)
+                to_write[TIERS] = _config.normalize_model_role_options(TIERS, projected[TIERS])[0] | main_choice
+            # The prologue keeps what the rule landed (a pinned default included); a tier (map or chat) only as decided.
+            authored_keys = tuple(key for key in to_write
+                                  if key not in (TIERS, "OUROBOROS_MAIN_CHAT_PROCESSING") or key in decided)
             allow_context_lowering = allow_context_lowering or not present
+        if TIERS not in decided and TIERS not in document:
+            to_write.pop(TIERS, None)  # an unchosen projection never authors the map; the prologue keeps a legacy source
         if "OUROBOROS_CONTEXT_MODE" in authored_keys and "OUROBOROS_CONTEXT_MODE" in to_write:
             to_write.setdefault("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "false")
             if "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in authored_keys:
                 authored_keys = (*authored_keys, "OUROBOROS_CONTEXT_MODE_AUTO_LOW")
         from ouroboros.gateway.owner_effort import check_main_ultrafast, keep_chat_ultrafast
 
-        # Main's Ultrafast binding judges the document as it would land (prepared, ``unset`` removed) before the
-        # prologue's own effects, so its refusal writes nothing (invariant 2).
+        # Main's Ultrafast binding judges the same document as deployment policy, before the prologue's effects.
         try:
             to_write = _config.prepare_settings_for_persist(
                 to_write, authored_keys=authored_keys, unset=unset,
                 allow_context_lowering=allow_context_lowering,
                 allow_safety_lowering=allow_safety_lowering,
-                judge=lambda prepared: check_main_ultrafast(
-                    document, {key: value for key, value in prepared.items() if key not in unset}, if_unchanged))
+                drive_root=drive_root, whole_document=whole_document,
+                judge=lambda prepared: check_main_ultrafast(document, prepared, if_unchanged))
         except SettingsDocumentUnknown as exc:
             raise SettingsDocumentUnreadable(UNREADABLE_SETTINGS_REFUSAL) from exc
-        for key in unset:
-            to_write.pop(key, None)
         # The Main chat's own Ultrafast: its confirmed write is judged here; any other write that moves it ends it.
         connection_plan = plan_connection_revisions(read_snapshot, document, to_write)
         keep_chat_ultrafast(document, to_write, connection_plan, getattr(transform, "chat_ultrafast", None))
         _retire_revived_prior_routes(document, to_write)
+        if present and not whole_document:  # each key keeps its place in the file, so a save that changes nothing
+            to_write = {key: to_write[key] for key in (*raw, *to_write) if key in to_write}  # writes the same bytes
 
         def commit():
             nonlocal committed
@@ -973,8 +1259,8 @@ def _owner_update_settings(
             ):
                 write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write))
                 committed = to_write
-            if boundary is not None:
-                boundary.commit()
+                if boundary is not None:
+                    boundary.commit()
 
         if commit_if_current is None:
             commit()
@@ -982,14 +1268,25 @@ def _owner_update_settings(
             return {}  # a replay found this decision already saved
         record_connection_revisions(to_write, connection_plan["after"])  # still under the lock; never raises
         try:
-            changes = _committed_changes(saved, to_write, view, in_force(to_write, environ=environ),
+            after = in_force(to_write, environ=environ)
+            changes = _committed_changes(saved, to_write, view, after,
                                          before_document=raw if present else None,
                                          decided=decided.union(receipt_choices))
+            mark_scalar_inverses(changes, saved, to_write, present=present, environ=environ)
+            _settle_undo_proofs(raw, to_write, changes)
             if boundary is not None:
                 boundary.receipt = settings_receipt(changes)
+                if revision := (if_unchanged or {}).get(CONNECTION_EDIT_CONDITION):
+                    # Bind to what this commit installed, never a separate read after the lock is released.
+                    try:
+                        boundary.receipt[CONNECTION_EDIT_CONDITION] = connection_edit_revision(
+                            _config.normalize_settings_raw(to_write), revision.partition("#")[0], effective=after)
+                    except Exception:
+                        log.warning("Settings saved; installed connection revision unavailable")
             return changes
         except Exception:  # the bytes are saved; a receipt that cannot be taken never unsaves them
             log.warning("Settings saved; their change receipt could not be taken", exc_info=True)
+            _settle_undo_proofs(raw, to_write, None)
             return None
     finally:
         _config._release_settings_lock(fd)
@@ -1044,8 +1341,13 @@ def _committed_changes(saved: dict, written: dict, before: dict, after: dict, *,
     from ouroboros import config
     from ouroboros.safety_config import supervisor_levels, supervisor_process_inputs
     from ouroboros.server_runtime import apply_runtime_provider_defaults
+    from ouroboros.settings_defaults import EXPLICIT_BLANKS_KEY, explicit_blank_choices
+    from ouroboros.model_slots import MODEL_ROLE_OPTION_KEYS
+    from ouroboros.settings_launch_inputs import LAUNCH_LIST_KEYS, has_role_map_layer, list_layer_key, role_map_layer_key
 
     held, put = config.coerce_settings_raw(dict(saved)), config.coerce_settings_raw(dict(written))
+    for entries, effective in ((held, before), (put, after)):
+        _receipt_tier_entry(entries, effective)
     old, new = (config.coerce_settings_raw(apply_runtime_provider_defaults(dict(view))[0]) for view in (before, after))
     prior = before_document or {}
     for key in SUPERVISOR_AXES:
@@ -1062,15 +1364,22 @@ def _committed_changes(saved: dict, written: dict, before: dict, after: dict, *,
                 else:
                     values.pop(key, None)
     changes = {}
-    for key in sorted(set(held) | set(put)):
-        if held.get(key, _ABSENT) == put.get(key, _ABSENT):
+    layers = {list_layer_key(key): key for key in LAUNCH_LIST_KEYS}
+    layers.update({role_map_layer_key(key): key for key in MODEL_ROLE_OPTION_KEYS})
+    moved = explicit_blank_choices(held) ^ explicit_blank_choices(put)
+    moved.update(key for marker, key in layers.items() if held.get(marker, _ABSENT) != put.get(marker, _ABSENT))
+    role_authored = {key for key in decided.intersection(MODEL_ROLE_OPTION_KEYS)
+                     if has_role_map_layer(written, key) and saved.get(key, _ABSENT) != written.get(key, _ABSENT)}
+    moved |= role_authored
+    for key in sorted((held.keys() | put.keys() | moved) - layers.keys() - {EXPLICIT_BLANKS_KEY}):
+        if key not in moved and held.get(key, _ABSENT) == put.get(key, _ABSENT):
             continue
         sides = {"old": old.get(key, _ABSENT), "new": new.get(key, _ABSENT)}
-        if sides["old"] != sides["new"]:
-            old_document = prior if key in SUPERVISOR_AXES else saved
+        if sides["old"] != sides["new"] or key in role_authored:
+            old_document = prior if key in SUPERVISOR_AXES else held
             changes[key] = {**{side: value for side, value in sides.items() if value is not _ABSENT},
                             **({"old_absent": True} if key not in old_document else {})}
-    for key, token in setting_tokens(written, tuple(changes)).items():
+    for key, token in setting_tokens(written, tuple(changes), effective=after).items():
         changes[key]["token"] = token
     return changes
 
@@ -1079,7 +1388,7 @@ _ABSENT = object()
 
 
 __all__ = [
-    "CommitBoundary",
+    "CommitBoundary", "DecidedSettings", "UNDO_FIELD", "undo_shape_error",
     "MANAGED_BY_DEPLOYMENT",
     "STALE_SETTINGS_READ_REFUSAL",
     "SettingsDocumentUnreadable",

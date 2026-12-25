@@ -112,6 +112,68 @@ def test_where_no_link_was_shown_the_first_private_writer_is_the_owner(tmp_path,
     assert not any("waits for its owner's link" in text for _chat, text in sent)
 
 
+def test_an_unverified_setup_record_binds_nobody_and_the_writer_hears_that_the_bot_waits(tmp_path, monkeypatch):
+    """A wizard record that exists but cannot be read names ``UNVERIFIED_LINK``: no writer becomes the owner on a guess,
+    not even one sending a code, and each hears that the bot waits."""
+    from ouroboros.onboarding_connections import UNVERIFIED_LINK
+
+    monkeypatch.setattr("ouroboros.onboarding_connections.awaited_code_digest",
+                        lambda drive_root, skill: UNVERIFIED_LINK if skill == "telegram" else None)
+    settings, injected, sent, texts = _run_poller(tmp_path, monkeypatch, {"TELEGRAM_COMMAND_MODE": "strict"}, [
+        _private(1, 99, "hello"),
+        _private(2, 42, f"/start {CODE}"),  # a code nobody can verify against the unread record
+    ])
+    assert "TELEGRAM_CHAT_ID" not in settings and injected == []
+    assert {(chat, texts.format("pairing_waits", chat_id=chat)) for chat in (99, 42)} <= set(sent)
+
+
+def test_an_unknown_link_holds_every_new_binding_and_is_never_spent(tmp_path):
+    """Pure decisions over synthetic settings: while either input is unknown (the wizard's record exists but cannot be
+    read, or a link field of the skill's settings is malformed) nothing binds, not even a posted code; genuine absence
+    keeps the first-writer rule, an owner already bound stays, and the owner's own Save never records the placeholder
+    as the spent link."""
+    from ouroboros.onboarding_connections import UNVERIFIED_LINK
+
+    pairing = _pairing_module()
+    posted = {"TELEGRAM_PAIRING_DIGEST": DIGEST}
+    assert pairing.binding_patch({}, "hello", UNVERIFIED_LINK, 99) is None
+    assert pairing.binding_patch(posted, f"/start {CODE}", UNVERIFIED_LINK, 42) is None
+    for unknown in ({"TELEGRAM_PAIRING_DIGEST": 0}, {"TELEGRAM_PAIRING_DIGEST": None},
+                    {"TELEGRAM_PAIRING_SPENT": False}, {"TELEGRAM_PAIRING_DIGEST": []}):
+        assert pairing.binding_patch(unknown, "hello", None, 99) is None, unknown
+    for key in (pairing.DIGEST_KEY, pairing.SPENT_KEY):
+        for value in (" ", "short", "A" * 64, "a" * 64 + "\n"):
+            assert pairing.link_unknown(None, {key: value}), (key, value)
+        for value in ("", "a" * 64):
+            assert not pairing.link_unknown(None, {key: value}), (key, value)
+    assert pairing.binding_patch({"TELEGRAM_CHAT_ID": "7"}, "hello", UNVERIFIED_LINK, 99) is None  # bound stays
+    # Genuine absence and a readable link keep their rules.
+    assert pairing.binding_patch({}, "hello", None, 99) == {"TELEGRAM_CHAT_ID": "99", "TELEGRAM_PAIRING_DIGEST": ""}
+    assert pairing.binding_patch({"TELEGRAM_PAIRING_DIGEST": ""}, "hello", None, 99)["TELEGRAM_CHAT_ID"] == "99"
+    assert pairing.binding_patch(posted, f"/start {CODE}", DIGEST, 42) == {
+        "TELEGRAM_CHAT_ID": "42", "TELEGRAM_PAIRING_DIGEST": "", "TELEGRAM_PAIRING_SPENT": DIGEST}
+    plugin = _load_plugin(tmp_path)
+    (tmp_path / "settings.json").write_text(json.dumps({}), encoding="utf-8")
+    route = plugin._make_settings_save(FakeApi(tmp_path), setup_link=lambda: UNVERIFIED_LINK)
+    assert json.loads(asyncio.run(route(_Request({"TELEGRAM_CHAT_ID": "42"}))).body)["ok"] is True
+    stored = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    assert stored["TELEGRAM_CHAT_ID"] == "42" and "TELEGRAM_PAIRING_SPENT" not in stored
+
+
+def test_unreadable_skill_settings_bind_nobody(tmp_path):
+    """The binding reads the skill's own settings strictly inside their lock: a present file that is not a JSON
+    object refuses the write, so no first writer is taken for the owner and the file stays as it was."""
+    from skills.telegram.scripts.telegram_settings import TelegramSettingsError, merge_settings_if
+
+    pairing = _pairing_module()
+    path = tmp_path / "settings.json"
+    for broken in ("{not json", "[]"):
+        path.write_text(broken, encoding="utf-8")
+        with pytest.raises(TelegramSettingsError):
+            merge_settings_if(tmp_path, lambda settings: pairing.binding_patch(settings, "hi", None, 7))
+        assert path.read_text(encoding="utf-8") == broken
+
+
 @pytest.mark.parametrize("mode", ["strict", "safe_commands", "full_access"])
 def test_start_from_the_bound_owner_is_answered_by_the_bridge_and_never_a_command(tmp_path, monkeypatch, mode):
     settings, injected, sent, texts = _run_poller(tmp_path, monkeypatch,
@@ -176,6 +238,13 @@ def test_a_binding_spends_the_setup_link_so_it_never_waits_again_beside_a_later_
     assert pairing.waiting_links(None, {**unbound_later, "TELEGRAM_PAIRING_DIGEST": DIGEST}) == set()
     assert pairing.waiting_links("f" * 64, unbound_later) == {"f" * 64}
     assert pairing.spent_by_binding(None) == {"TELEGRAM_PAIRING_DIGEST": ""}
+    # A posted link the settings hold is spent where the wizard's record confirms none; a sentinel is never a digest.
+    armed = {"TELEGRAM_PAIRING_DIGEST": DIGEST}
+    for setup in (None, "unverified"):
+        assert pairing.spent_by_binding(setup, armed) == spent
+        assert pairing.spent_by_binding(setup, {"TELEGRAM_PAIRING_DIGEST": "unverified"}) == {"TELEGRAM_PAIRING_DIGEST": ""}
+    assert pairing.spent_by_binding("f" * 64, armed)["TELEGRAM_PAIRING_SPENT"] == "f" * 64
+    assert pairing.binding_patch(armed, f"/start {CODE}", None, 42) == {"TELEGRAM_CHAT_ID": "42", **spent}
 
 
 def test_a_binding_is_decided_inside_the_settings_lock_and_never_replaces_a_bound_owner(tmp_path):
@@ -221,6 +290,45 @@ def test_the_owners_own_save_of_an_owner_chat_spends_the_waiting_link_and_its_la
     asyncio.run(route(_Request({"TELEGRAM_PAIRING_CODE": CODE})))  # that link's post lands late
     assert not stored()["TELEGRAM_CHAT_ID"] and not stored()["TELEGRAM_PAIRING_DIGEST"]
     assert _pairing_module().waiting_links(DIGEST, stored()) == set()
+
+
+@pytest.mark.parametrize("setup", [None, "unverified", "f" * 64, OSError("unreadable")],
+                         ids=["none", "unverified", "known", "raises"])
+def test_the_owners_save_spends_the_armed_link_as_it_stands_inside_the_settings_lock(tmp_path, setup):
+    """Synthetic settings in a temporary folder: the armed digest appears after the request was read and before the
+    lock (a post in between). The decision reads it there; the wizard's confirmed link goes first, a sentinel is never
+    stored, and a Save that names no owner chat, or comes from the Mini App, spends nothing."""
+    plugin = _load_plugin(tmp_path)
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"TELEGRAM_PAIRING_SPENT": "e" * 64}), encoding="utf-8")
+
+    def link():
+        path.write_text(json.dumps({"TELEGRAM_PAIRING_SPENT": "e" * 64, "TELEGRAM_PAIRING_DIGEST": DIGEST}), encoding="utf-8")
+        if isinstance(setup, Exception):
+            raise setup
+        return setup
+
+    def stored():
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    route = plugin._make_settings_save(FakeApi(tmp_path), setup_link=link)
+    asyncio.run(route(_Request({"TELEGRAM_NOTIFY_TASKS": "on"})))
+    asyncio.run(route(_Request({"TELEGRAM_CHAT_ID": "42"}, miniapp=True)))
+    assert stored()["TELEGRAM_PAIRING_SPENT"] == "e" * 64 and not stored().get("TELEGRAM_CHAT_ID")
+    asyncio.run(route(_Request({"TELEGRAM_CHAT_ID": "42"})))
+    assert stored()["TELEGRAM_CHAT_ID"] == "42" and stored()["TELEGRAM_PAIRING_DIGEST"] == ""
+    assert stored()["TELEGRAM_PAIRING_SPENT"] == (setup if setup == "f" * 64 else DIGEST)
+
+
+def test_the_owners_save_with_no_known_link_keeps_the_spent_mark_that_stands(tmp_path):
+    plugin = _load_plugin(tmp_path)
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"TELEGRAM_PAIRING_SPENT": "e" * 64, "TELEGRAM_PAIRING_DIGEST": "short"}), encoding="utf-8")
+    asyncio.run(plugin._make_settings_save(FakeApi(tmp_path), setup_link=lambda: "unverified")(
+        _Request({"TELEGRAM_CHAT_ID": "42"})))
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert (stored["TELEGRAM_CHAT_ID"], stored["TELEGRAM_PAIRING_DIGEST"], stored["TELEGRAM_PAIRING_SPENT"]) == (
+        "42", "", "e" * 64)
 
 
 class _Answer(io.BytesIO):

@@ -25,10 +25,12 @@ from supervisor.event_taxonomy import (
     EVENT_DISPOSITIONS,
     LANES,
     NESTED_LOG_EVENT,
+    PROGRESS_LANE,
     SERVER_INTERCEPT,
     TELEMETRY_LANE,
     TELEMETRY_ONLY,
     TIERS,
+    TREE_BARRIER,
     WORKER_HANDLER,
 )
 from supervisor.telemetry_events import TELEMETRY_EVENT_HANDLERS
@@ -59,14 +61,14 @@ def test_every_row_declares_a_lane_and_telemetry_is_exactly_the_three_streams():
     undeclared kind rides control."""
     from supervisor.event_observation import event_lane
 
-    assert set(LANES) == {CONTROL_LANE, TELEMETRY_LANE}
+    assert set(LANES) == {CONTROL_LANE, PROGRESS_LANE, TELEMETRY_LANE}
     for name, row in EVENT_DISPOSITIONS.items():
         assert row.lane in LANES, name
     telemetry = {name for name, row in EVENT_DISPOSITIONS.items() if row.lane == TELEMETRY_LANE}
     assert telemetry == {"task_heartbeat", "llm_usage", "log_event"} | _tier(NESTED_LOG_EVENT)
     for name in (
         "send_message", "send_photo", "send_document", "send_links", "send_quiz", "send_video",
-        "typing_start", "task_done", "task_metrics", "schedule_subagent", "cancel_task", "owner_wait",
+        "typing_start", "task_focus_updated", "task_done", "task_metrics", "schedule_subagent", "cancel_task", "owner_wait",
         "task_model_wait", "worker_quiescent", "restart_request", "cognitive_operation",
         "main_llm_call_state", "work_lead", "acceptance_fence", "budget_pause",
         "budget_root_fence", "task_dispatch_resolved", "promote_chat_to_task", "steer_task",
@@ -76,8 +78,21 @@ def test_every_row_declares_a_lane_and_telemetry_is_exactly_the_three_streams():
         assert event_lane({"type": name, "task_id": "t"}) == CONTROL_LANE, name
     for name in ("task_heartbeat", "llm_usage", "log_event"):
         assert event_lane({"type": name, "task_id": "t"}) == TELEMETRY_LANE
+        assert not EVENT_DISPOSITIONS[name].idle_input
+    assert event_lane({"type": "send_message", "is_progress": True}) == PROGRESS_LANE
     assert event_lane({"type": "no_such_kind"}) == CONTROL_LANE
     assert event_lane("not an event") == CONTROL_LANE
+
+
+def test_only_deliveries_placement_and_terminals_use_the_work_subtree_barrier():
+    expected = {
+        "send_message", "send_photo", "send_document", "send_links", "send_quiz", "send_quiz_state", "send_video",
+        "send_card", "task_done", "ensure_project_scope", "promote_chat_to_task",
+        "presence_turn_initial", "presence_turn_settled",
+    }
+    assert {name: row.progress_barrier for name, row in EVENT_DISPOSITIONS.items() if row.progress_barrier} == {
+        name: TREE_BARRIER for name in expected
+    }
 
 
 def test_the_dispatch_table_is_exactly_the_two_dispatched_tiers():
@@ -174,7 +189,7 @@ def test_a_telemetry_only_event_is_recorded_rather_than_dropped(subtests, tmp_pa
             written = []
             monkeypatch.setattr(
                 "supervisor.telemetry_events.append_jsonl",
-                lambda path, row: written.append((path, row)),
+                lambda path, row, **kw: written.append((path, row)) is None,
             )
             ctx = types.SimpleNamespace(
                 DRIVE_ROOT=tmp_path,
@@ -183,7 +198,8 @@ def test_a_telemetry_only_event_is_recorded_rather_than_dropped(subtests, tmp_pa
             events.dispatch_event({"type": event_type, "task_id": "t1"}, ctx)
             assert len(written) == 1
             path, row = written[0]
-            assert path == tmp_path / "logs" / "events.jsonl"
+            destination = "supervisor.jsonl" if event_type == "safety_audit_fallback" else "events.jsonl"
+            assert path == tmp_path / "logs" / destination
             assert row["type"] == event_type
             assert row["task_id"] == "t1"
 

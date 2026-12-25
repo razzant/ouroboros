@@ -149,26 +149,55 @@ def test_raising_send_keeps_cleanup_and_allows_a_later_retry(sent_and_ctx):
     assert "rootF" in events_mod._PROVIDER_DEATH_NOTIFIED
 
 
-def test_reaper_delivered_child_terminal_stamps_parent_activity(sent_and_ctx):
-    """The parent activity stamp must land even when ``task`` is {} (the
-    reaper-delivered popped-RUNNING shape): ``parent_task_id`` falls back to
-    the durable ``final_task_result``, same as the notification gate."""
+@pytest.mark.parametrize("known,published,previous,expected", [
+    (True, 1600, 1000, 1500), (True, 1600, 2000, 2000), (False, 1600, 1000, 1600), (False, None, 1000, 1000),
+])
+def test_reaper_delivered_child_terminal_stamps_parent_activity(sent_and_ctx, known, published, previous, expected):
+    """Track the child's result or its stamped publication; the handling clock never re-arms the parent."""
+    from ouroboros.terminal_time import task_attempt_witness
+
     _sent, make_ctx = sent_and_ctx
-    parent_meta = {"task": {"id": "rootG"}, "worker_id": 0}
+    parent_meta = {"task": {"id": "rootG"}, "worker_id": 0, "last_progress_at": previous}
     running = {"rootG": parent_meta}
+    result = {"task_id": "kidG", "parent_task_id": "rootG", "delegation_role": "subagent"}
+    if known:
+        result["terminal_time"] = {"v": 1, "source": "executor_terminal", "occurred_at": "1970-01-01T00:25:00Z",
+                                   "attempt": task_attempt_witness(result)}
 
     events_mod._finish_task_done_dispatch(
-        {}, make_ctx(running),
+        {"ts": published}, make_ctx(running),
         task_id="kidG", worker_id=1, task={},
-        final_task_result={"parent_task_id": "rootG", "delegation_role": "subagent"},
+        final_task_result=result,
         task_done_event=_provider_death_event("kidG"),
     )
 
-    assert "last_progress_at" in parent_meta, (
-        "a reaper-delivered child terminal must count as the parent's progress"
-    )
+    assert parent_meta["last_progress_at"] == expected
 
 
+@pytest.mark.parametrize("owner,terminal_kind", [("middle", "send_message"), ("root", "task_done")])
+def test_parent_delivery_waits_for_real_child_finalization_and_withdrawal_notices(
+    tmp_path, monkeypatch, owner, terminal_kind,
+):
+    from supervisor import task_reaper, workers
+    from supervisor.event_observation import ObservedEventQueue, event_lane
+    from supervisor.event_taxonomy import PROGRESS_LANE
+
+    bus = ObservedEventQueue()
+    monkeypatch.setattr(workers, "get_event_q", lambda: bus)
+    task = {"id": "child", "parent_task_id": "middle", "root_task_id": "root"}
+    bus.put({"type": "send_message", "is_progress": True, "task_id": "foreign", "chat_id": 7})
+    control = task_reaper.request_finalization_grace(tmp_path, "child", "deadline", chat_id=7, stamp=1, task=task)
+    assert control
+    meta = {"task": task, "finalization_requested_at": 1.0, "finalization_reason": "deadline",
+            "finalization_control_msg_id": control}
+    assert task_reaper.withdraw_finalization_grace(tmp_path, "child", meta, chat_id=7)
+    bus.put({"type": terminal_kind, "task_id": owner, "chat_id": 8})
+
+    [request, withdrawal, delivery, foreign] = [envelope[0] for envelope in bus.drain(4)]
+    assert request["progress_meta"]["notice"]["code"] == "finalization_grace"
+    assert withdrawal["progress_meta"]["notice"]["code"] == "finalization_withdrawn"
+    assert all(event_lane(row) == PROGRESS_LANE and row["host_narration"] for row in (request, withdrawal))
+    assert (delivery["type"], delivery["task_id"], foreign["task_id"]) == (terminal_kind, owner, "foreign")
 
 
 def test_subagent_provider_death_never_pings_the_owner(sent_and_ctx):

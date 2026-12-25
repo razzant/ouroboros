@@ -107,6 +107,7 @@ def test_a_dequeued_send_is_released_after_its_handler_returned_or_raised(monkey
     without the membership (a plain queue) is fail-soft, logged once per class."""
     import logging
 
+    from ouroboros import server_event_consumers
     from supervisor import events as events_mod
     from supervisor.event_observation import ObservedEventQueue
 
@@ -130,11 +131,11 @@ def test_a_dequeued_send_is_released_after_its_handler_returned_or_raised(monkey
     assert ctx.dispatched == [1, 2] and ctx.restarts == [3]
     assert bus.delivery_outstanding(did) is False
 
-    monkeypatch.setattr(sl, "_RELEASE_FAILURES_SEEN", set())
+    monkeypatch.setattr(server_event_consumers, "_RELEASE_FAILURES_SEEN", set())
     plain: "queue.Queue" = queue.Queue()
     for n in (4, 5):
         plain.put({"type": "send_message", "n": n, "task_id": "t", "delivery_id": did})
-    with caplog.at_level(logging.WARNING, logger=sl.log.name):
+    with caplog.at_level(logging.WARNING, logger=server_event_consumers.log.name):
         assert sl.drain_worker_events(plain, ctx, _liveness(), on_restart=lambda evt, c: None) is False
     assert ctx.dispatched == [1, 2, 4, 5]
     assert sum("Delivery membership release failed" in rec.message for rec in caplog.records) == 1
@@ -170,7 +171,7 @@ def _ticks(monkeypatch, tmp_path, backlogs, *, queued=(), real_sleep=False):
     from tests.test_server_shutdown import _run, _supervisor_harness
 
     intake = server._process_bridge_updates
-    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * (len(backlogs) - 1) + ["stop"])
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * len(backlogs) + ["stop"])
     bridge, verdicts, sleeps = _InboxBridge(queued), list(backlogs), []
     monkeypatch.setattr(bus_mod, "LocalChatBridge", lambda _settings: bridge)
     monkeypatch.setattr(server, "_dialogue_bridge", None)
@@ -201,3 +202,36 @@ def test_an_idle_loop_waits_on_its_inbox_without_spinning(monkeypatch, tmp_path)
     assert [call[0] for call in bridge.calls] == [1, 1] and sleeps == [0.5, 0.5]
     assert wall1 - wall0 >= 1.4, "the idle wait and the idle sleep both ran"
     assert cpu1 - cpu0 < 0.5, f"an idle tick burned {cpu1 - cpu0:.3f}s of CPU in {wall1 - wall0:.3f}s"
+
+
+@pytest.mark.parametrize("stop_at", ["before_take", "inside_take", "handler", "restart"])
+def test_stop_restores_an_unserved_tail_and_restart_finishes_only_its_taken_batch(monkeypatch, stop_at):
+    from supervisor import events
+    from supervisor.event_observation import ObservedEventQueue
+
+    bus, ctx, takes = ObservedEventQueue(), _ctx([]), []
+    latch = [stop_at == "before_take"]
+    for n in range(4):
+        bus.put({"type": "restart_request" if stop_at == "restart" and n == 0 else "control_probe", "n": n})
+    monkeypatch.setattr(sl, "SUPERVISOR_EVENT_TAKE_MAX_EVENTS", 2)
+    take = bus.drain_pass_batch
+
+    def take_batch(limit, remaining):
+        takes.append(limit)
+        if stop_at == "inside_take":
+            latch[0] = True
+        return take(limit, remaining)
+
+    def handler(event, ctx):
+        ctx.dispatched.append(event["n"])
+        if stop_at == "handler" or event["type"] == "restart_request":
+            latch[0] = True
+
+    monkeypatch.setattr(bus, "drain_pass_batch", take_batch)
+    monkeypatch.setitem(events.EVENT_HANDLERS, "control_probe", handler)
+    assert not sl.drain_worker_events(bus, ctx, _liveness(), on_restart=handler,
+                                      stopping=(lambda: latch[0]) if stop_at != "restart" else None,
+                                      restart_requested=(lambda: latch[0]) if stop_at == "restart" else None)
+    expected = {"before_take": [], "inside_take": [], "handler": [0], "restart": [0, 1]}[stop_at]
+    assert takes == ([] if stop_at == "before_take" else [2]) and ctx.dispatched == expected
+    assert [bus.get_nowait()["n"] for _ in range(bus.qsize())] == list(range(len(expected), 4))

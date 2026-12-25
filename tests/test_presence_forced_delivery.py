@@ -166,6 +166,58 @@ def test_ordinary_forced_final_is_unchanged(tmp_path, monkeypatch):
     assert "presence_declaration" not in (stored.get("metadata") or {})
 
 
+def test_acceptance_subject_refusal_keeps_the_literal_answer_and_declaration(tmp_path, monkeypatch):
+    """A refused acceptance subject degrades binding, not the selected literal answer."""
+    traces = []
+    forced = _forced("message", "I can help.",
+                     acceptance_subject={"owner_source_sha256": "0" * 64})
+    result, stored, _calls, text = _run(tmp_path, monkeypatch, forced, traces=traces)
+    trace, _events = traces[0]
+
+    assert trace["forced_acceptance_subject"]["applied"] is False
+    assert result["outcome"] == "message" and result["text"] == "I can help."
+    assert stored["metadata"]["presence_declaration"] == {"status": "declared"}
+    assert stored["metadata"]["presence_result_text"] == _cached_result(tmp_path, "presence-loop").text == "I can help."
+    assert text == RECORD and stored["result"].startswith(RECORD)
+
+
+def test_a_refused_offered_draft_is_not_sent_or_spoken(tmp_path, monkeypatch):
+    """An offered draft needs its fresh source acknowledgement before selection."""
+    from tests.test_delivery_forced_finalization import _arm_latch_with_candidate, _forced_test_context
+
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    forced_loop, registry, limit_ctx, trace = _forced_test_context(tmp_path)
+    ctx = registry._ctx
+    ctx.task_contract = {"capability_ceiling": presence_ceiling_payload(_admission().capability_ceiling)}
+    ctx.task_metadata = {**ctx.task_metadata, "presence": _presence()}
+    _arm_latch_with_candidate(forced_loop, registry, limit_ctx, trace, text=EARLIER)
+    draft = "A draft offered while the owner input was unread."
+    ctx._completion_offered = {"answer_sha256": hashlib.sha256(draft.encode()).hexdigest(),
+                               "answer": draft, "refusal": "owner_input_changed"}
+    reply = json.dumps({"action": "finish", "answer_sha256": ctx._completion_offered["answer_sha256"],
+                        "acceptance_subject": {"owner_source_sha256": "0" * 64},
+                        "presence_finish": {"outcome": "message", "message": "Fresh reply"}})
+    monkeypatch.setattr(forced_loop, "call_llm_with_retry",
+                        lambda *_a, **_k: ({"role": "assistant", "content": reply}, 0.0))
+
+    text, usage, trace = forced_loop._forced_final_answer(
+        limit_ctx, prompt="finalize", fallback_text="fallback", reason_code="round_limit")
+    task = {"id": "parent1", "type": "presence", "_presence_turn": True, "chat_id": 7, "text": "Please help",
+            "metadata": {"presence": _presence()}, "_skip_post_task_synthesis": True}
+    events = []
+    pipeline.emit_task_results(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path), None, None,
+                               events, task, text, usage, trace, 0.0, tmp_path / "logs", ctx=ctx)
+    result = next(row for row in events if row["type"] == "presence_result")
+    stored = load_task_result(tmp_path, "parent1")
+
+    assert trace["forced_acceptance_subject"]["applied"] is False
+    assert text.startswith(EARLIER) and stored["result"].startswith(EARLIER)  # the retained record
+    assert draft not in text
+    assert (result["outcome"], result["text"]) == ("silent", "")
+    assert stored["metadata"]["presence_declaration"] == {
+        "status": "invalid", "reason": "the delivery-control envelope was rejected"}
+
+
 def test_promoted_work_result_reaches_the_work_endpoint_as_declared(tmp_path, monkeypatch):
     _seed_token(tmp_path, skill="telegram-bot", token="presence-token",
                 permissions=["presence"], manifest_permissions=["presence"])

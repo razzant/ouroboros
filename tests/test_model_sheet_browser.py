@@ -54,11 +54,15 @@ MARK = "ROOM_WIRE_TIER"
 _SEG = '.ui-popup.model-sheet .model-tier-seg[data-tier="{}"]'
 _LEGACY_OFFERED = ["economy", "standard", "fast"]
 _PINNED = "() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-row[data-pinned=\"true\"]')].map((row) => row.dataset.row)"
-# The tier words after a work's model on its card: the words alone. The line's separator rides at their end, and after
-# the words of why or what comes next (`this room's initial model`) one leads them (card_model.js paintCardModel).
-_CARD_TIER = """(sel) => { const node = document.querySelector(sel + ' .card-model-tier');
-    return node && !node.hidden ? node.querySelector('.card-model-words').innerText.replace(/\\s+/g, ' ').trim()
-        .replace(/^· /, '') : ''; }"""
+# The tier words on a card's face: compact tier inside the pill (non-fallback) joined with what stands outside it (a
+# fallback's tier); the newest call's receipt is never on the face: it is the sheet's receipt line and Details'.
+_CARD_TIER = """(sel) => {
+    const pill = document.querySelector(sel + ' .card-model-pill-tier');
+    const out = document.querySelector(sel + ' .card-model-tier');
+    const pText = pill && !pill.hidden ? pill.innerText.replace(/\\s+/g, ' ').trim().replace(/^· /, '') : '';
+    const oText = out && !out.hidden ? out.querySelector('.card-model-words').innerText.replace(/\\s+/g, ' ').trim().replace(/^· /, '') : '';
+    return [pText, oText].filter(Boolean).join(' · ');
+}"""
 # The card's whole model line as it reads, kept when a check fails.
 _CARD_LINE = "(sel) => document.querySelector(sel + ' .card-model')?.innerText ?? null"
 _PINS = """() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-pin')].filter((pin) => pin.getClientRects().length)
@@ -168,8 +172,8 @@ def _wait_work(page, task: str, ready, what: str, timeout: float = 60) -> dict:
 
 
 def _usage(data_dir: pathlib.Path, task: str) -> list:
-    """The work's own model calls the supervisor recorded (``logs/events.jsonl`` ``llm_usage``), in their order. A
-    call's receipt becomes the work's ``processing.last`` in the same handler, before its row is written."""
+    """Recorded ``llm_usage`` rows for this work. The matching call's closing control frame publishes
+    ``processing.last`` independently, so the test waits for that fact on the card as well."""
     log = pathlib.Path(data_dir) / "logs" / "events.jsonl"
     rows = []
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []:
@@ -255,14 +259,16 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             recorded = len(_wait_usage(page, server["data_dir"], task, 1))
             in_flight = len(provider.models_of(MARK))
             assert in_flight == 2, ("one call answered, the next one in flight", provider.models_of(MARK))
-            # The card paints the receipt on the next state body it receives: wait for its words, never a fixed pause
-            # (an absent fact would also read as nothing).
-            page.wait_for_function(f"(sel) => ({_CARD_TIER})(sel) === 'Standard asked · sent with no tier'", arg=card, timeout=30_000)
-            seen["standard_words"] = page.evaluate(_CARD_TIER, card)
-
-            # Fast, pressed on the card while that call is in flight: one act, applied from the next call.
+            # The card paints the receipt on the next state body it receives: the sheet's held line is where its words
+            # arrive, never a fixed pause (an absent fact would also read as nothing). The face says none of it.
             page.click(f"{card} button.card-model-fact")
             page.wait_for_selector(".ui-popup.model-sheet .card-model-head", timeout=20_000)
+            page.wait_for_function("(words) => document.querySelector('.ui-popup.model-sheet .card-model-served')?.innerText === words",
+                                   arg="asked Standard · sent with no tier · served as not reported", timeout=30_000)
+            seen["standard_words"] = page.evaluate("() => document.querySelector('.ui-popup.model-sheet .card-model-served').innerText")
+            seen["standard_face"] = page.evaluate(_CARD_TIER, card)
+
+            # Fast, pressed on the card while that call is in flight: one act, applied from the next call.
             sheet = page.evaluate(_SHEET)
             seen["card_sheet"] = sheet
             assert sheet["offered"] == _LEGACY_OFFERED and sheet["chosen"] == "standard", sheet
@@ -301,22 +307,23 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             provider.advance(MARK)
             assert provider.held(MARK), "the work never reached the call after its first Fast one"
             _wait_usage(page, server["data_dir"], task, recorded + 2)
-            third = _work_of(_state(page), task)
+            third = _wait_work(page, task, lambda work: _receipt(work)[0] == "fast", "first Fast receipt")
             seen["third"] = third
             assert _receipt(third) == ("fast", None, "unknown", "processing_not_submitted"), ("the next call asked Fast", third)
             assert {key: third["processing"].get(key) for key in ("choice", "source")} == {"choice": "fast", "source": "owner"}, third
             assert not any("service_tier" in body or "speed" in body for body in provider.received), "the loopback transport is sent no tier"
-            page.wait_for_function(f"(sel) => ({_CARD_TIER})(sel) === 'Fast · Fast asked · sent with no tier'", arg=card, timeout=30_000)
             # The open sheet says it in its head, above the field: the strip at its foot keeps its words and place.
             page.wait_for_function("(words) => document.querySelector('.ui-popup.model-sheet .card-model-served')?.innerText === words",
-                                   arg="Fast asked · sent with no tier", timeout=30_000)
+                                   arg="asked Fast · sent with no tier · served as not reported", timeout=30_000)
+            # The face names the chosen tier and nothing of the call; the sheet's line says the whole receipt.
+            assert page.evaluate(_CARD_TIER, card) == "Fast", page.evaluate(_CARD_LINE, card)
             seen["strip_top_after_receipt"] = page.evaluate(strip_at)
             assert seen["strip_top_after_receipt"] == seen["strip_top_before_receipt"], \
                 ("the receipt filled its held line: the strip at the sheet's foot did not move", seen)
             seen["fast_sheet"] = page.evaluate(_SHEET)
             assert seen["fast_sheet"]["scope"] == f"Fast · {WORK_SCOPE_OWN}", seen["fast_sheet"]
             _shot(page, evidence, f"tier-card-fast-{engine}")
-            # The whole receipt (asked, sent, served) is the card's Details line, not its meta line's.
+            # The whole receipt (asked, sent, served) is also the card's Details line, never its meta line's.
             _close_sheet(page)
             page.click(f"{card} > [data-live-summary-button] [data-live-disclosure]")
             page.wait_for_function(f"(sel) => Boolean(({_PROCESSING})(sel))", arg=card, timeout=15_000)
@@ -341,10 +348,12 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')", timeout=10_000)
             _shot(page, evidence, f"tier-card-paused-{engine}")
             assert not _sent(writes, "owner/chat-model") and len(_sent(writes, f"tasks/{task}/model")) == 1, writes
-            # DESIGN "A work's model on its card": a tier other than Standard is named, and what the newest call was
-            # served as only when it was served otherwise. An omission leaves the explicit Standard request unsubmitted.
-            assert (seen["standard_words"], seen["standard_scope"]) == ("Standard asked · sent with no tier", f"Standard · {WORK_SCOPE_OWN}"), \
-                ("the unsent Standard request stays visible", seen["standard_words"], seen["standard_scope"])
+            # DESIGN "A work's model on its card": a tier other than Standard is named on the face; what the newest call
+            # was sent or served as is the sheet's line and Details', never the face's. An omission leaves the explicit
+            # Standard request unsubmitted, and both of those say so.
+            assert (seen["standard_words"], seen["standard_scope"], seen["standard_face"]) == (
+                "asked Standard · sent with no tier · served as not reported", f"Standard · {WORK_SCOPE_OWN}",
+                ""), ("the unsent Standard request stays visible in the sheet, not on the face", seen)
         except Exception as failure:
             # A failed check leaves its words, its line, the page and the card's line as they then read in this
             # case's evidence; the case keeps its own failure.
@@ -471,11 +480,12 @@ def test_the_main_chat_a_finger_and_the_keyboard(direct_server_with_data, monkey
             _legacy_catalog(page)
             _load(page, server["url"])
 
-            # --- (e) The Main chat: its sheet is a room's without Main's row (a pick is tests/test_new_work_browser.py's);
-            #         its tier is its own, posts at once with no dialog, and never writes Main the role's.
+            # --- (e) The Main chat: its sheet includes Main's follow row so a detached chat can return to Main in
+            #         one tap; its tier is its own, posts at once with no dialog, and never writes Main the role's.
             _open_sheet(page, MAIN_CAPSULE)
             sheet = page.evaluate(_SHEET)
-            assert not [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"], ("no row follows Main", sheet)
+            main_rows = [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"]
+            assert len(main_rows) == 1 and main_rows[0]["selected"] is True, ("Main row follows Settings > Models", sheet)
             _close_sheet(page)
             role_tier = _state(page)["processing_tiers"]["main"]
 
@@ -729,6 +739,9 @@ def test_default_fallback_tier_matches_the_real_call_and_explicit_standard(direc
             _legacy_catalog(page)
             _load(page, server['url'])
             room = _post(page, '/api/projects', {'name': 'Fixture · Fallback tier'})['project']
+            assert room.get('processing_choice') == 'fast' and room.get('processing_choice_copied') is True
+            # Clear the room's copied tier so work falls back to fallback:0's own Flex tier.
+            _post(page, '/api/owner/chat-processing', {'project_id': room['id'], 'processing': ''})
             prefix = _open_project(page, room)
             _send(page, prefix, marker)
             assert provider.held(marker)
@@ -1188,7 +1201,7 @@ def _save_light(server, page, model: str) -> None:
 
 def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direct_server_with_data):  # noqa: F811
     """Tab one types a new Main model with Main's tier shown as Default; tab two's real write sets Fast. Tab one's Save
-    says why it is not saved and writes nothing, instead of carrying Fast to the new model unasked. Typed again, its
+    sends one guarded request. The server refuses it without applying Fast to the new model. Typed again, its
     Save succeeds although tab two's unrelated write (Light) lands between tab one's read and its held POST."""
     from playwright.sync_api import expect, sync_playwright
     from tests.settings_browser_helpers import press_editor_save
@@ -1206,10 +1219,23 @@ def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direc
         _save_main_tier(server, other, "fast")
         assert json.loads(json.loads(path.read_text())[tier])["main"] == "fast"
         before = path.read_bytes()
-        line = press_editor_save(first)
+        with first.expect_response(checker) as refused:
+            line = press_editor_save(first)
+        assert refused.value.status == 409
+        reply = refused.value.json()
+        assert reply["code"] == "settings_changed_elsewhere" and reply["saved"] is False
         assert line.startswith("Not saved. Main's processing is Fast now, set on another device."), line
-        assert not writes and path.read_bytes() == before, "nothing of the refused save is sent or stored"
+        assert len(writes) == 1 and path.read_bytes() == before, "no retry on the new tier and no change on disk"
+        assert writes[0]["settings"] == {model: "claudexor::codex=gpt-next"}
+        assert set(writes[0]["if_unchanged"]) == MAIN_BINDING
 
+        # The refused draft and its old tier stay together until the owner discards it.
+        field = form.locator("[data-model-role-model]")
+        expect(field).to_have_value("gpt-next")
+        form.locator("[data-editor-discard]").click()
+        expect(field).to_have_value("gpt-test")
+        expect(form.locator("[data-model-role-processing]")).to_have_value("fast")
+        assert len(writes) == 1 and path.read_bytes() == before
         _type_model(form, "gpt-next")
         held = []
         first.route(checker, lambda route: held.append(route))
@@ -1225,7 +1251,7 @@ def test_settings_main_model_save_stands_on_the_tier_shown_across_two_tabs(direc
         assert stored[model] == "claudexor::codex=gpt-next" and json.loads(stored[tier])["main"] == "fast"
         # Light keeps its own source (this fixture seeds ``openai-compatible``): the other tab typed only its model.
         assert stored["OUROBOROS_MODEL_LIGHT"] == "openai-compatible::gpt-test", "the unrelated write stands too"
-        assert set(writes[-1]["if_unchanged"]) == MAIN_BINDING, writes[-1]
+        assert len(writes) == 2 and set(writes[-1]["if_unchanged"]) == MAIN_BINDING
 
 
 def test_settings_pinned_ultrafast_conflict_rereads_the_catalog_without_resubmitting(direct_server_with_data):  # noqa: F811
@@ -1276,13 +1302,19 @@ def test_settings_pinned_ultrafast_conflict_rereads_the_catalog_without_resubmit
         assert json.loads(writes[0]["if_unchanged"]["ultrafast"])[2:] == ["work", "initial-store", "work-old"]
         assert (True, "general") in reads
 
-        # Existing conflict recovery restores the saved form. Re-select the same pin: it no longer confirms Ultra.
-        form.locator("[data-model-role-account]").select_option("work")
-        form.locator("summary").click()
+        # The refused draft stays open, including the original pick. The refreshed catalog no longer confirms it.
+        expect(form.locator("[data-model-role-account]")).to_have_value("work")
+        expect(tier).to_be_visible()
+        expect(tier).to_have_value("ultrafast")
+        expect(form.locator("[data-editor-discard]")).to_be_visible()
         expect(tier.locator("option[value=fast]")).to_have_text("Fast")  # the new scope answered, not merely absent
         expect(tier.locator("option[value=ultrafast]")).to_have_text("Ultrafast · not confirmed")
         assert (True, "scoped") in reads
-        tier.select_option("ultrafast")
-        expect(dialog).to_contain_text("Not confirmed for gpt-test here")
-        dialog.get_by_role("button", name="Cancel").click()
-        assert len(writes) == 1, "only the refused save was sent"
+
+        def decline_new_terms(page):
+            expect(dialog).to_contain_text("Pinned account work")
+            expect(dialog).to_contain_text("Not confirmed for gpt-test here")
+            dialog.get_by_role("button", name="Cancel").click()
+
+        assert "not confirmed" in press_editor_save(page, answer=decline_new_terms).lower()
+        assert len(writes) == 1 and path.read_bytes() == before, "only the refused save was sent"

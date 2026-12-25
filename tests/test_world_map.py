@@ -112,6 +112,35 @@ def test_refresh_generates_a_missing_file_with_an_empty_map(tmp_path, monkeypatc
     assert text.startswith("# WORLD.md") and "## What lives here" in text and wprof.MEASURED_END in text
 
 
+def test_first_wrap_requires_journal_lock_and_separates_torn_history(tmp_path, monkeypatch):
+    from ouroboros import platform_layer, utils
+
+    _fake_measured(monkeypatch, "now")
+    path = tmp_path / "WORLD.md"
+    legacy = b"# Mine\n\n- my unfenced notes\n"
+    path.write_bytes(legacy)
+    journal = path.with_name("world_journal.jsonl")
+    torn = b'{"incomplete":'
+    journal.write_bytes(torn)
+    lock_path = utils.jsonl_append_lock_path(journal)
+    acquire = platform_layer.acquire_exclusive_file_lock
+
+    def refuse_history_lock(path, *a, **kw):
+        return None if path == lock_path else acquire(path, *a, **kw)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(platform_layer, "acquire_exclusive_file_lock", refuse_history_lock)
+        assert wprof.refresh_world_profile(str(path)) is False
+        assert path.read_bytes() == legacy and journal.read_bytes() == torn
+
+    assert wprof.refresh_world_profile(str(path)) is True
+    first, wrapped = journal.read_bytes().splitlines()
+    assert first == torn
+    saved = json.loads(wrapped)
+    assert saved["source_type"] == "legacy_wrap" and saved["old_content"].encode() == legacy
+    assert saved["new_content"].encode() == path.read_bytes()
+
+
 def test_generate_names_the_roots_and_calls_the_probe_a_probe(tmp_path, monkeypatch):
     monkeypatch.setattr(wprof, "_tools_found", lambda: ["git", "python3"])
     monkeypatch.setattr(wprof, "get_cpu_info", lambda: "test-cpu")
@@ -149,8 +178,7 @@ def test_delegate_start_discloses_that_a_run_sees_no_owner_sessions():
     from ouroboros.tools.delegate import get_tools
 
     schema = next(entry.schema for entry in get_tools() if entry.name == "delegate_start")
-    assert "In engine-scoped state" in schema["description"]
-    assert "may not see owner sessions and is no courier to them" in schema["description"]
+    assert "Engine-scoped runs may not see owner sessions or relay to them." in schema["description"]
 
 
 def test_write_tools_redirect_the_map_to_update_world():

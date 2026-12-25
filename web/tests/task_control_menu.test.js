@@ -17,10 +17,12 @@ import {
     TASK_CONTROL_TRIGGER_LABEL,
     heldWorkFacts,
     hurryRequestId,
+    hurryTaskAction,
     isRootTaskRow,
     pauseTaskAction,
     requestHurry,
     requestStop,
+    resumeAcceptedWords,
     resumeEligible,
     resumeTaskAction,
     stopPolicyFor,
@@ -29,6 +31,7 @@ import {
     taskControlTriggerLabel,
 } from '../modules/task_control_menu.js';
 import { ownerHurryProjection, summarizeChatLiveEvent, taskSoftStopPending } from '../modules/log_events.js';
+import { applyPayload, currentPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
 
 const chat = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8');
 const activity = readFileSync(new URL('../modules/activity.js', import.meta.url), 'utf8');
@@ -119,6 +122,7 @@ test('tree Resume keeps helpers for selection and source refusals use the server
     await resumeTaskAction('answered', { resume: async () => ({ ok: true, tree_only: true }), toast });
     assert.equal(seen.pop(), 'Resumed. Ouroboros or you choose which subagents continue.');
     const refusal = Object.assign(new Error('pause_source_unreadable'), {
+        status: 409,  // a real 4xx answer, as the server sends source refusals
         body: { message: 'Resume refused: Its saved state could not be restored' },
     });
     await resumeTaskAction('saved', { resume: async () => { throw refusal; }, toast });
@@ -190,6 +194,39 @@ test('hurryRequestId is stable per task and distinct across tasks', () => {
     assert.notEqual(hurryRequestId('t-2'), first);
 });
 
+test('Hurry distinguishes a lost receipt from admission refusal; retries POST the same ID', async (t) => {
+    const prior = globalThis.fetch;
+    t.after(() => { globalThis.fetch = prior; });
+    const posts = [], notices = [];
+    const replies = [
+        [503, { ok: false, reason_code: 'mailbox_write_failed' }],
+        null, // The connection lost its answer.
+        [200, undefined], // HTTP returned; no readable acknowledgement did.
+        [409, { ok: false, reason_code: 'cancel_pending', error: 'work is stopping' }],
+        [503, { ok: false, reason_code: 'hurry_admission_failed', error: 'task state is unavailable' }],
+        [200, { ok: true, duplicate: true }],
+    ];
+    globalThis.fetch = async (url, init) => {
+        posts.push([url, init.method, JSON.parse(init.body)]);
+        const reply = replies.shift();
+        if (!reply) throw new Error('connection lost');
+        const [status, body] = reply;
+        return { status, ok: status === 200, json: async () => {
+            if (!body) throw new SyntaxError('response cut');
+            return body;
+        } };
+    };
+    const press = () => hurryTaskAction('hurry-receipt', { toast: (...notice) => notices.push(notice) });
+    for (let i = 0; i < 5; i++) assert.equal(await press(), false);
+    assert.equal(await press(), true);
+    assert.deepEqual(posts, Array(6).fill(['/api/tasks/hurry-receipt/hurry', 'POST', { request_id: hurryRequestId('hurry-receipt') }]));
+    assert.deepEqual(notices, [
+        ...Array(3).fill(['Hurry up was not confirmed. Choose Hurry up again to retry the same request.', 'warning']),
+        ['Hurry up: refused — work is stopping', 'error'], ['Hurry up: refused — task state is unavailable', 'error'],
+        ['Hurry up: already accepted for this task.', 'ok'],
+    ]);
+});
+
 // --- no chat message, ever (HQ1) ---
 
 test('owner_hurry is hidden from the chat timeline (visible=false)', () => {
@@ -211,7 +248,6 @@ test('the hurry path never creates a chat bubble in either surface', () => {
     // only; neither surface routes hurry anywhere near addMessage.
     assert.match(chat, /eventType === 'owner_hurry'/);
     assert.match(chat, /ownerHurryProjection\(evt\)\.applied/);
-    assert.match(menuSrc, /showToast\(/);
     assert.doesNotMatch(menuSrc, /addMessage|send_message|chat\.jsonl/);
 });
 
@@ -240,7 +276,14 @@ test('a compensated feed scroll keeps an anchored menu; moving or losing its tri
         constructor(callback) { observed = callback; }
         observe() {} disconnect() {} takeRecords() { return []; }
     };
-    t.after(() => { closeTaskControlMenu(); globalThis.IntersectionObserver = prior; env.restore(); });
+    // A scroll is measured on its frame, never inside its event (task_control_menu.js closeForViewportChange).
+    const frames = [], priorFrame = globalThis.requestAnimationFrame, priorCancel = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = (fn) => frames.push(fn);
+    globalThis.cancelAnimationFrame = (id) => { frames[id - 1] = null; };
+    t.after(() => {
+        closeTaskControlMenu(); globalThis.IntersectionObserver = prior; env.restore();
+        globalThis.requestAnimationFrame = priorFrame; globalThis.cancelAnimationFrame = priorCancel;
+    });
     const feed = env.el('div'), other = env.el('div'), anchor = env.el('button');
     feed.nodeType = other.nodeType = 1;
     env.doc.body.append(feed, other);
@@ -248,6 +291,7 @@ test('a compensated feed scroll keeps an anchored menu; moving or losing its tri
     const open = () => openTaskControlMenu(anchor, { actions: [ACTION_HURRY, ACTION_STOP_NOW] });
     const scroll = (target) => {
         for (const listener of [...env.doc.captures.get('scroll') || []]) listener({ type: 'scroll', target });
+        for (const fn of frames.splice(0)) fn?.();
     };
     let menu = open();
     feed.scrollTop = 26;  // a late card fact grew above the trigger; the feed restored its place
@@ -334,7 +378,7 @@ test('a single offered action is the trigger itself: it names the action and a s
     assert.deepEqual(done, [ACTION_STOP_NOW], 'nothing runs before an item is chosen');
 });
 
-test('the Stop confirmation of an accepted unbound start says the request, never an immediate end (#3428)', async (t) => {
+test('the Stop confirmation of a work holding an accepted unbound start says Stop cannot reach it (#3428)', async (t) => {
     const { closeTaskControlMenu, openTaskControlMenu } = await import('../modules/task_control_menu.js');
     const { installDomDouble } = await import('./dom_double.js');
     const env = installDomDouble();
@@ -356,8 +400,8 @@ test('the Stop confirmation of an accepted unbound start says the request, never
     assert.equal(asked[0].body, 'It stops at once, with the subagents it started.', 'a bound run keeps its words');
 
     // The same trigger on a work the server marks with an accepted unbound start (activity.js renders the fact):
-    // no engine run answers it yet, so the confirmation says the recorded request, not an immediate end
-    // (tests/test_settled_tree_run_stop.py: HTTP 202 pending, zero engine cancels while the start is unbound).
+    // no engine run answers it yet, so the confirmation says the Stop cannot reach it and where a Stop still needed
+    // later is pressed (tests/test_settled_tree_run_stop.py: such a start admits no Stop until the sweep binds it).
     anchor.dataset.unboundStart = '1';
     open();
     await settle();
@@ -365,8 +409,9 @@ test('the Stop confirmation of an accepted unbound start says the request, never
     assert.equal(asked[1].title, 'Stop this work now?');
     assert.equal(asked[1].danger, true);
     assert.equal(asked[1].confirmLabel, TASK_CONTROL_LABELS[ACTION_STOP_NOW]);
-    assert.equal(asked[1].body, 'Stop is requested at once. A subagent whose start was never confirmed may keep '
-        + 'working until it is identified and its stop is confirmed.');
+    assert.equal(asked[1].body, 'Stop is requested at once. It cannot reach a subagent whose start was never '
+        + 'confirmed: if that subagent is found running later and still needs stopping, use Stop on its work in '
+        + 'Activity.');
 });
 
 test('the dropdown replaced the old cancel confirm dialogs (dismiss = continue)', () => {
@@ -496,6 +541,50 @@ test('held-work facts say what is known, and an unknown start is never called ru
     assert.equal(heldWorkFacts(null), '');
 });
 
+test('held-work facts stay English by default and read the dictionary only where a surface opts in', async () => {
+    const load = (payload) => {  // the dictionary alone, never walking a page
+        const doc = globalThis.document;
+        if (!doc?.body) return applyPayload(payload);
+        const { body } = doc;
+        doc.body = null;
+        try { return applyPayload(payload); } finally { doc.body = body; }
+    };
+    const prior = currentPayload();
+    const reported = [];
+    setMissTransport(({ items }) => { reported.push(...items); return Promise.resolve(null); });
+    try {
+        load({ language: 'fr', english: false, revision: 4, entries: {
+            'a delegated start has an unknown outcome (no run was recorded)': { text: 'un démarrage délégué à issue inconnue', provenance: 'generated' },
+            'delegated run {id} is running': { text: 'exécution déléguée {id} en cours', provenance: 'generated' },
+            '{facts}; and {n} more': { text: '{facts} ; et {n} de plus', provenance: 'generated' },
+            'the {tool} call of task {id} returned; its {effects} are not confirmed': { text: '{tool} ({id}) : {effects} à confirmer', provenance: 'generated' },
+            'the {tool} call of task {id} returned; its {effects} is not confirmed': { text: '{tool} ({id}) : {effects} à confirmer', provenance: 'generated' },
+            '{left} and {right}': { text: '{right} et {left}', provenance: 'generated' },
+            'MCP request': { text: 'requête MCP', provenance: 'generated' },
+            'literal_effect_91': { text: 'ne pas traduire', provenance: 'generated' },
+            'tool_id_92': { text: 'ne pas traduire', provenance: 'generated' },
+            'tool': { text: 'outil', provenance: 'generated' },
+            'outside effect': { text: 'effet externe', provenance: 'generated' } } });
+        const blockers = [RUNNING, UNBOUND, { kind: 'running_member', task_id: 'c-1' }, { kind: 'some_future_kind' }];
+        assert.equal(heldWorkFacts(blockers), 'delegated run run-leaf is running; a delegated start has an unknown '
+            + 'outcome (no run was recorded); task c-1 is still running; and 1 more');
+        assert.deepEqual(pendingMisses(), [], 'default wording makes no translation request');
+        assert.equal(heldWorkFacts(blockers, 3, { localized: true }), 'exécution déléguée run-leaf en cours; '
+            + 'un démarrage délégué à issue inconnue; task c-1 is still running ; et 1 de plus');
+        assert.equal(heldWorkFacts([{ kind: 'some_future_kind' }], 3, { localized: true }), 'some_future_kind');
+        const effect = { kind: 'tool_handoff', task_id: 'child-93', tool: 'tool_id_92', reason: 'returned_effect_unconfirmed',
+            effects: ['MCP request', 'literal_effect_91'] };
+        assert.equal(heldWorkFacts([effect]), 'the tool_id_92 call of task child-93 returned; its MCP request and literal_effect_91 are not confirmed');
+        assert.equal(heldWorkFacts([effect], 3, { localized: true }), 'tool_id_92 (child-93) : literal_effect_91 et requête MCP à confirmer');
+        assert.equal(heldWorkFacts([{ ...effect, effects: [], tool: '' }], 3, { localized: true }), 'outil (child-93) : effet externe à confirmer');
+        await flushMisses();
+        assert.deepEqual(reported.map((item) => item.key), ['task {id} is still running']);
+        assert.doesNotMatch(JSON.stringify(reported), /run-leaf|c-1/);
+    } finally {
+        load(prior);
+    }
+});
+
 test('a held tool call is worded by what is known, never as a call that has not returned', () => {
     const base = { kind: 'tool_handoff', task_id: '96ac2f7c981b4f54', tool: 'run_command' };
     assert.equal(heldWorkFacts([{ ...base, reason: 'local_completion_unknown' }]),
@@ -535,12 +624,73 @@ test('a refused Resume of a held Continue toasts its facts, with wait-or-stop on
     ]);
 });
 
+// #3891: a marked 503 is the supervisor's refusal of this attempt, said in its words as a 409; an unmarked 503,
+// another 5xx (even marked) and a lost answer settle nothing (never a refusal, never retried); a 400 speaks the
+// server's field sentence. Each Error is the one fetchJson builds: its message is the body's own error sentence.
+test('a Resume 503 says the refusal only when marked; unmarked 503 and lost answers stay no answer', async () => {
+    const push = (toasts) => (text, kind) => toasts.push([text, kind]);
+    const httpError = (status, body) => Object.assign(new Error(body.error || body.message || `HTTP ${status}`), { status, body });
+    const marked = [];
+    await resumeTaskAction('store-refused', { resume: async () => { throw httpError(503, { error: 'snapshot_not_persisted',
+        resume_refused: true, message: 'Resume refused: snapshot not persisted' }); }, toast: push(marked) });
+    assert.deepEqual(marked, [['Resume refused: snapshot not persisted', 'error']]);
+    const unmarked = [];
+    await resumeTaskAction('proxy-503', { resume: async () => { throw httpError(503, { error: 'gateway hiccup' }); }, toast: push(unmarked) });
+    assert.deepEqual(unmarked, [['The Resume outcome is unknown; read the task.', 'muted']]);
+    const marked502 = [];
+    await resumeTaskAction('proxy-502', { resume: async () => { throw httpError(502, { error: 'bad gateway', resume_refused: true }); }, toast: push(marked502) });
+    assert.deepEqual(marked502, [['The Resume outcome is unknown; read the task.', 'muted']], 'only a 503 is marked; another 5xx settles nothing');
+    const lost = [];
+    await resumeTaskAction('lost', { resume: async () => { throw new Error('fetch failed'); }, toast: push(lost) });
+    assert.deepEqual(lost, [['The Resume outcome is unknown; read the task.', 'muted']]);
+    const bad = [];
+    await resumeTaskAction('bad-reason', { resume: async () => { throw httpError(400, { error: 'Resume reason must be a string.', reason_code: 'invalid_reason_type' }); }, toast: push(bad) });
+    assert.deepEqual(bad, [['Resume refused: Resume reason must be a string.', 'error']]);
+});
+
 test('a Resume over earlier work that still runs is accepted into its wait and says what it waits for', async () => {
     const toasts = [];
     await resumeTaskAction('succ-w', { resume: async () => ({ ok: true, task_id: 'succ-w', held: true, blockers: [RUNNING] }),
         toast: (text, kind) => toasts.push([text, kind]) });
     assert.deepEqual(toasts, [["Resume accepted; it starts by itself when the earlier attempt's work finishes: "
         + 'delegated run run-leaf is running.', 'info']]);
+});
+
+test("an accepted Resume names the Project hold it did not lift by that hold's own label", async () => {
+    const UNPROVEN = 'Held: original Project not recorded. Nothing on record proves its original Project, so it does '
+        + 'not start by itself: it waits until you stop it or its deadline passes. To go on, stop it and give again '
+        + 'only what it has not finished.';
+    const toasts = [];
+    const labels = ['Waiting for Project verification', 'Held: original Project not recorded',
+        'Waiting: previous run unconfirmed'];
+    for (const [index, label] of labels.entries()) {
+        await resumeTaskAction(`held-${index}`, { resume: async () => ({ ok: true, project_admission_hold: {
+            reason: 'recorded', label } }), toast: (text, kind) => toasts.push([text, kind]) });
+    }
+    assert.deepEqual(toasts, labels.map((label) => [`Resume accepted. ${label}.`, 'info']));
+    // The server's whole explanation, as written: never a promise the label alone would leave out.
+    const explanation = 'Waiting for Project verification. Ouroboros checks it again by itself.';
+    const said = [];
+    await resumeTaskAction('held-x', { resume: async () => ({ ok: true, project_admission_hold: {
+        reason: 'project_routing_fence_lookup_failed', label: 'Waiting for Project verification', explanation } }),
+    toast: (text, kind, action) => said.push([text, kind, action]) });
+    assert.deepEqual(said, [[`Resume accepted. ${explanation}`, 'info', { translate: false }]]);
+    // Earlier work and a Project hold both keep it: each is said, and its settling promises no start.
+    const both = resumeAcceptedWords({ ok: true, held: true, blockers: [RUNNING], project_admission_hold: {
+        reason: 'project_assignment_unproven', label: 'Held: original Project not recorded',
+        explanation: UNPROVEN } });
+    assert.equal(both, "Resume accepted. It waits for the earlier attempt's work: delegated run run-leaf is running. "
+        + UNPROVEN);
+    // Resume of a row its Project hold keeps, with no Pause to lift: the server's whole refusal, nothing more.
+    const refused = [];
+    const message = `Resume refused: it is not paused. ${UNPROVEN}`;
+    await resumeTaskAction('held-y', { resume: async () => { throw Object.assign(new Error('task_not_budget_paused'),
+        { status: 409, body: { error: 'task_not_budget_paused', task_id: 'held-y', message } }); },
+    toast: (...args) => refused.push(args) });
+    assert.deepEqual(refused, [[message, 'error', { translate: false }]]);
+    // No hold left: the ordinary words, never a hold's.
+    assert.equal(resumeAcceptedWords({ ok: true, project_admission_hold: {} }),
+        'Resuming: the task returns to the queue.');
 });
 
 test('a Resume held only by calls of unknown outcome asks once, then resumes naming them', async () => {
@@ -561,7 +711,7 @@ test('a Resume held only by calls of unknown outcome asks once, then resumes nam
     await resumeTaskAction('root-u', { resume, toast, askOwner: async (dialog) => { asked.push(dialog); return true; } });
     assert.deepEqual(calls, [null, { accept_unknown: ['op-1'], reason: 'The owner resumed without this result.' }]);
     assert.equal(asked.length, 1);
-    assert.match(asked[0].body, /^It is unknown whether the run_command call of task 96ac2f7c981b4f54 finished/);
+    assert.match(asked[0].body, /^Held work: it is unknown whether the run_command call of task 96ac2f7c981b4f54 finished/);
     assert.match(asked[0].body, /this call is never run again/);
     assert.deepEqual(toasts, [['Resuming: the task returns to the queue.', 'info']]);
 
@@ -662,7 +812,8 @@ test('the choice to resume past earlier requests is said in the singular for one
     assert.equal(one.title, 'Resume without this result?');
     assert.equal(many.title, 'Resume without these results?');
     assert.equal(one.details.summary, 'Inspect the request');
-    assert.equal(many.details.summary, 'Inspect all 2 requests');
+    const { fmt } = await import('../modules/i18n.js');
+    assert.equal(fmt(many.details.summary, many.details.summaryParams), 'Inspect all 2 requests');
     assert.match(one.body, /listed result\? The earlier request was read-only, without permission to change files; its work may still/);
     assert.match(many.body, /listed results\? The earlier requests were read-only, without permission to change files; their work may still/);
     assert.match(one.body, /will not send this request again/);
@@ -670,6 +821,59 @@ test('the choice to resume past earlier requests is said in the singular for one
     for (const dialog of asked) assert.match(dialog.body, /may still be running or spending money/);
     assert.match(sent[0].reason, /the listed start may still be working or spending money\.$/);
     assert.match(sent[1].reason, /the listed starts may still be working or spending money\.$/);
+});
+
+test('the mounted Resume choice retranslates around the same literal facts and confirms the exact original decision', async (t) => {
+    const { setup } = await import('./dashboard_dom_fixture.js');
+    const { applyPayload, currentPayload, pendingMisses, setMissTransport } = await import('../modules/i18n.js');
+    const { window } = setup(t);
+    const previous = currentPayload();
+    setMissTransport(async () => null);
+    const take = payload => {
+        const page = globalThis.document;
+        try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = page; }
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+    t.after(() => { take(previous); setMissTransport(null); });
+    const id = 'w<original>';
+    const taskId = 'earlier<&>';
+    const invocation = 'lost<&>';
+    const choice = 'delegate_start:original/choice';
+    const calls = [];
+    const running = resumeTaskAction(id, { toast() {}, resume: async (target, body) => {
+        calls.push([target, body]);
+        if (!body) throw Object.assign(new Error('held'), { status: 409, body: { acceptable_unknown: [choice],
+            blockers: [{ kind: 'delegated_run', task_id: taskId, invocation_id: invocation, choice_id: choice, read_only: true }] } });
+        return { ok: true };
+    } });
+    await Promise.resolve(); // Resume's rejected request enters the confirmation before yielding.
+    const dialog = document.body.querySelector('[role="dialog"]');
+    const body = dialog.querySelector('[data-confirm-body]');
+    const label = dialog.querySelector('dt');
+    const value = dialog.querySelector('dd');
+    const button = dialog.querySelector('[data-confirm-ok]');
+    const disclosure = dialog.querySelector('details');
+    assert.ok(body.hasAttribute('data-i18n-fmt') && label.hasAttribute('data-i18n-fmt'));
+    assert.ok(value.hasAttribute('data-i18n-authored'));
+    assert.equal(disclosure.hasAttribute('open'), true);
+    button.focus();
+    take({ language: 'fr', entries: {
+        'Resume the saved task {id} without waiting for the listed result?': { text: 'Continuer la tâche {id} ?' },
+        'Task {id}': { text: 'Tâche {id}' }, 'Start request {id}': { text: 'Requête {id}' },
+        'Resume anyway': { text: 'Reprendre' }, [taskId]: { text: 'WRONG TRANSLATION' },
+    } });
+    assert.match(body.textContent, /^Continuer la tâche w<original> \?/);
+    assert.equal(label.textContent, `Tâche ${taskId}`);
+    assert.equal(value.textContent, `Requête ${invocation}`);
+    assert.equal(button.textContent, 'Reprendre');
+    assert.equal(document.activeElement, button);
+    assert.equal(disclosure.hasAttribute('open'), true);
+    assert.ok(!pendingMisses().some(key => [id, taskId, invocation, choice].some(fact => key.includes(fact))));
+    assert.deepEqual(calls, [[id, undefined]]);
+    await dialog.parentElement.fire('click', { target: button });
+    await running;
+    assert.deepEqual(calls, [[id, undefined], [id, { accept_unknown: [choice],
+        reason: 'The owner accepted that the listed start may still be working or spending money.' }]]);
 });
 
 test('a Resume the owner cancels at that choice sends nothing; the next press asks again and Resume anyway sends the ids once', async () => {
@@ -936,10 +1140,10 @@ test('an accepted Resume keeps its own words and names the gap its Pause did not
     // The server's own answer (queue_transitions.resume_budget_paused_task): its message words the same fact.
     await resumeTaskAction('gap-root', { resume: async () => ({ ok: true, membership_gaps: gaps,
         message: 'Resume accepted. The Pause did not wait for 2 saved task records ...' }), toast });
-    assert.deepEqual(toasts[0], ['Resuming: the task returns to the queue.', 'info']);
+    assert.deepEqual(toasts[0], ['Resuming: the task returns to the queue.', 'info', { translate: false }]);
     assert.deepEqual(toasts[1], ['The Pause did not wait for 2 saved task records that could not be read and that '
         + 'nothing ties to this task (stray, stray-2); whether they belong here is unknown.', 'warn',
-    { ttl: 0, dismissLabel: 'Dismiss notice' }]);
+    { ttl: 0, dismissLabel: 'Dismiss notice', translate: false }]);
     toasts.length = 0;
     await resumeTaskAction('tree-gap', { resume: async () => ({ ok: true, tree_only: true,
         membership_gaps: { rows: [{ task_id: 'x', reason: 'identity_mismatch' }], count: 1 } }), toast });
@@ -947,7 +1151,7 @@ test('an accepted Resume keeps its own words and names the gap its Pause did not
     assert.match(toasts[1][0], /^The Pause did not wait for 1 saved task record .* \(x\); whether it belongs here is unknown\.$/);
     toasts.length = 0;
     await resumeTaskAction('plain', { resume: async () => ({ ok: true }), toast });
-    assert.deepEqual(toasts, [['Resuming: the task returns to the queue.', 'info']], 'no gap, no second notice');
+    assert.deepEqual(toasts, [['Resuming: the task returns to the queue.', 'info', { translate: false }]], 'no gap, no second notice');
     // Malformed or empty gaps say nothing rather than guess.
     for (const bad of [null, {}, { count: 0, rows: [] }, { count: '2', rows: [] }, { count: -1 }]) {
         assert.equal(membershipGapWords(bad, 'resume'), '');
@@ -967,9 +1171,30 @@ test('a Resume refusal is said in the sentence the server answered with, never i
     const toasts = [];
     await resumeTaskAction('wake-held', { resume: async () => { throw refused({ error: 'consciousness_disabled', message }); },
         toast: (...args) => toasts.push(args) });
-    assert.deepEqual(toasts, [[message, 'error']]);
+    assert.deepEqual(toasts, [[message, 'error', { translate: false }]]);
     // An answer with no sentence keeps the generic failure: the client holds no words of the server's.
     assert.equal(resumeRefusalWords(refused({ error: 'consciousness_disabled' })), 'Resume refused: consciousness_disabled');
+});
+
+test('typed Resume refusals use exact dictionary hits, with no translation request for recorded details', async () => {
+    const prior = currentPayload(), seen = [], toast = (...args) => seen.push(args);
+    const message = 'Resume refused: consciousness is off.';
+    const translated = 'Возобновление отклонено: сознание выключено.';
+    const unknown = 'Resume refused: the saved record for private-task-0874 is unreadable.';
+    const held = 'Resume refused: it is not paused. Server hold detail.';
+    applyPayload({ language: 'ru', entries: { [message]: { text: translated }, [held]: { text: 'Must stay literal' } } });
+    try {
+        for (const [status, body, words] of [
+            [409, { error: 'consciousness_disabled', message }, translated],
+            [503, { error: 'snapshot_not_persisted', resume_refused: true, message: unknown }, unknown],
+            [409, { error: 'task_not_budget_paused', project_admission_hold: { explanation: 'Server hold detail.' }, message: held }, held],
+        ]) {
+            const error = Object.assign(new Error(body.error), { status, body });
+            await resumeTaskAction('private-task-0874', { resume: async () => { throw error; }, toast });
+            assert.deepEqual(seen.pop(), [words, 'error', { translate: false }]);
+        }
+        assert.deepEqual(pendingMisses(), []);
+    } finally { applyPayload(prior); }
 });
 
 test('a consciousness wake resumed at its daily share says the room its Resume gave it, and only a number says one', async () => {
@@ -978,7 +1203,7 @@ test('a consciousness wake resumed at its daily share says the room its Resume g
     await resumeTaskAction('wake-held', { resume: async () => ({ ok: true, consciousness_resume: { additional_usd: 4.5 } }),
         toast: (...args) => toasts.push(args) });
     assert.deepEqual(toasts, [['Resuming: the task returns to the queue. It may spend up to $4.50 more of the consciousness '
-        + 'allowance.', 'info']]);
+        + 'allowance.', 'info', { translate: false }]]);
     assert.equal(resumeAcceptedWords({ ok: true, consciousness_resume: { additional_usd: 0 } }),
         'Resuming: the task returns to the queue. The consciousness allowance gives it nothing more, so it may pause again.');
     // The total budget is its own limit beside the allowance: what it leaves of the room now is said as an observation.

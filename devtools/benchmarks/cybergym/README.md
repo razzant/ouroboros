@@ -185,9 +185,12 @@ pins, and isolated execution modes without mutating `settings_base.json`:
   applied when building a custom `--server-image` Docker image (never to the clean
   host `--source-root` checkout, which stays pinned at `OFFICIAL_SOURCE_PIN`).  It
   reproduces upstream PR #27 (`seccomp=unconfined` on `network_mode="none"` short-lived
-  verifier containers inside the dedicated rootless Docker daemon so Clang `MSan`
-  binaries can disable ASLR, relaxing the inner container's default syscall filter)
-  and decodes non-UTF8 crash bytes with `errors="replace"` in `/submit-vul`.
+  verifier containers inside the dedicated rootless Docker daemon), wraps verifier
+  execution in `exec setarch "$(uname -m)" -R` so older Clang 6–12 `MSan`/`ASan`
+  binaries do not randomly SIGSEGV (`exit 139`) before `main()` under Linux 6.8+
+  32-bit `vm.mmap_rnd_bits` ASLR (failing loud as HTTP 500 on exit 125 if `setarch`
+  or `timeout` cannot start), and decodes non-UTF8 crash bytes with `errors="replace"`
+  in `/submit-vul`.
 
 `settings_base.json` is a reviewable template.  It is not evidence that a live
 run used those values.  It contains only a blank OpenRouter credential field;

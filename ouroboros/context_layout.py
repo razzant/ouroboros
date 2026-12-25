@@ -105,11 +105,10 @@ def _nav_lines(entries: List[tuple[int, str, int, int]], *, compact: bool = Fals
     return [f"{'  ' * (level - 2)}- {title} — lines {first}-{last}" for level, title, first, last in entries]
 
 
-def _design_bible(text: str) -> Optional[tuple[str, int, int]]:
-    """DESIGN's ``## Design bible`` section verbatim with its 1-based inclusive lines, or ``None``: from the heading
-    titled exactly so (a subtitle only after ``: ``) to the next level-1 or level-2 heading outside a code fence
-    (fences read as ``generate_doc_nav_map`` reads them). Every reader sees its lines with ``\\n`` endings, however
-    the file was written; a digest still names the file's own bytes."""
+def design_section(text: str, title: str) -> Optional[tuple[str, int, int]]:
+    """A DESIGN section and its inclusive lines: from its level-2 title (optional ``: `` subtitle) to the
+    next level-1 or level-2 heading outside a fence. Subheadings stay whole. Readers see LF; a file digest
+    still names its original bytes."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
     first, in_fence = None, False
     for number, line in enumerate(lines, start=1):
@@ -117,7 +116,7 @@ def _design_bible(text: str) -> Optional[tuple[str, int, int]]:
             in_fence = not in_fence
         elif in_fence:
             continue
-        elif first is None and re.fullmatch(r"## Design bible(?:: .*)?", line.rstrip()):
+        elif first is None and re.fullmatch(rf"## {re.escape(title)}(?:: .*)?", line.rstrip()):
             first = number
         elif first is not None and line.startswith(("# ", "## ")):
             return "".join(lines[first - 1:number - 1]).strip(), first, number - 1
@@ -127,7 +126,7 @@ def _design_bible(text: str) -> Optional[tuple[str, int, int]]:
 def design_bible_section(text: str) -> Optional[str]:
     """The one DESIGN slice an author, a session and a reviewer of an interface change each carry whole: the
     design bible section, its principles, seed table and recipes; ``None`` when the book has none."""
-    found = _design_bible(text)
+    found = design_section(text, "Design bible")
     return found[0] if found else None
 
 
@@ -145,7 +144,7 @@ def design_bible_view(text: Optional[str], *, source: str, installed: bool = Fal
     not established as that body (``author_design_source``), and its first line says whose interface it governs
     (``INSTALLED_DESIGN``), in every form."""
     whose = [INSTALLED_DESIGN, ""] if installed else []
-    found = None if text is None else _design_bible(text)
+    found = None if text is None else design_section(text, "Design bible")
     if found is None:
         navigation = design_navigation(text, source=source)
         return "\n".join([*whose, navigation if text is None else navigation
@@ -279,7 +278,7 @@ def task_design_navigation(ctx: Any, task: Mapping[str, Any]) -> str:
     """Capture once before context fitting; the task-specific root stays out of A'.
 
     The author's view is a host section whose operative form is the book's navigation. Its whole excerpt stays
-    while the physical request can hold it beside my shortest tellings, in every mode."""
+    while the request can hold it beside my shortest tellings and, on an owned local Nano text start, its reserves."""
     root, installed = author_design_source(ctx, task)
     if root is None:
         return ""

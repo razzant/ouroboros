@@ -128,7 +128,8 @@ def test_s27_ordinary_main_and_project_mcp_with_concurrent_native_turn(e2e_clone
     gate = ModelGate(lambda body: bool(body.get("tools")) and "S27_HOLD" in body_text(body),
                      timeout=300)
     with _TurnScripts(scripts, gate=gate) as stub:
-        settings = keyless_settings(stub, MCP_ENABLED=True, MCP_SERVERS=[{
+        # The stub identifies as a local engine. Admit both owner calls so Project can answer while Main is held.
+        settings = keyless_settings(stub, OUROBOROS_MODEL_MAX_CONCURRENCY=2, MCP_ENABLED=True, MCP_SERVERS=[{
             "id": "fixture", "enabled": True, "transport": "stdio", "command": sys.executable,
             "args": [str(script)], "cwd": str(mcp_dir),
         }])

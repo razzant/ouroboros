@@ -19,6 +19,7 @@ import asyncio
 import pytest
 
 
+from tests._room_history_lifespan import own_room_history_generations
 from tests._shared import clean_extension_runtime_state
 
 
@@ -112,6 +113,42 @@ class _FakeUvicornServer:
         await asyncio.sleep(0)
 
 
+def test_room_history_lifespan_cleanup_keeps_other_generations_owned_after_an_error(monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros.gateway import history_reader
+
+    prior = history_reader.reader
+    first, second = history_reader.HistoryReader(), history_reader.HistoryReader()
+    readers, finalizers, order = iter((first, second)), [], []
+    owner = SimpleNamespace(node=object(), addfinalizer=finalizers.append)
+
+    def publish(_root):
+        history_reader.reader = next(readers)
+        return history_reader.reader
+
+    def failed_stop():
+        order.append("stop first")
+        raise OSError("synthetic stop failure")
+
+    monkeypatch.setattr(history_reader, "reader", prior)
+    monkeypatch.setattr(history_reader, "begin_generation", publish)
+    monkeypatch.setattr(first, "stop", failed_stop)
+    monkeypatch.setattr(first, "wait_stopped", lambda: order.append("wait first") or "synthetic unconfirmed wait")
+    monkeypatch.setattr(second, "stop", lambda: order.append("stop second"))
+    monkeypatch.setattr(second, "wait_stopped", lambda: order.append("wait second") or "")
+    own_room_history_generations(monkeypatch, owner)
+    own_room_history_generations(monkeypatch, owner)
+    assert history_reader.begin_generation(None) is first
+    assert history_reader.begin_generation(None) is second
+    [cleanup] = finalizers
+    with pytest.raises(pytest.fail.Exception) as failure:
+        cleanup()
+    assert "synthetic stop failure" in str(failure.value) and "synthetic unconfirmed wait" in str(failure.value)
+    assert order == ["stop first", "stop second", "wait first", "wait second"]
+    assert history_reader.reader is prior
+
+
 def _patch_lifespan_for_drive_root_test(monkeypatch, srv, settings: dict, request):
     # These two lifecycle tests own the import thread their TestClient starts.
     import threading
@@ -133,6 +170,7 @@ def _patch_lifespan_for_drive_root_test(monkeypatch, srv, settings: dict, reques
     monkeypatch.setattr(srv.store_switch, "_run", tracked_import)
     monkeypatch.setattr(srv.server_boot, "serve_host_service", no_host_listener)
     request.addfinalizer(join_imports)
+    own_room_history_generations(monkeypatch, request)
     monkeypatch.setattr(srv, "load_settings", lambda **_k: dict(settings))
     monkeypatch.setattr(srv, "save_settings", lambda *_a, **_k: None)
     monkeypatch.setattr(srv, "apply_runtime_provider_defaults", lambda s: (s, False, []))

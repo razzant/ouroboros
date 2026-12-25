@@ -544,14 +544,10 @@ def test_an_open_question_keeps_mains_amber_while_the_host_starts(subscription_u
 
 # --- one genuine consumer flow: the real server restarts under open pages ------------------------------------------
 
-_SLOW_START_SECONDS = 8  # how long the reviewed extension below holds the boot's `extensions` step
-
-
 def _install_slow_start_extension(data_dir):
-    """A reviewed extension whose registration takes `_SLOW_START_SECONDS`: a boot then stays at `extensions` (Chat
-    ready, the supervisor waiting for the subscribers) long enough for a page to see it and for a message to be sent."""
+    """Hold the new registration until both pages see startup, input is saved and the bus is ready."""
     import textwrap
-    from ouroboros.skill_loader import SkillReviewState, compute_content_hash, save_review_state
+    from ouroboros.skill_loader import SkillReviewState, compute_content_hash, save_review_state, skill_state_dir
 
     name = "m2_slow_start"
     skill = data_dir / "skills" / "external" / name
@@ -567,20 +563,31 @@ def _install_slow_start_extension(data_dir):
         ---
         # Slow start
         """), encoding="utf-8")
-    (skill / "plugin.py").write_text(textwrap.dedent(f"""\
+    (skill / "plugin.py").write_text(textwrap.dedent("""\
         import time
+        from pathlib import Path
 
 
         async def ping(_request):
-            return {{"ok": True}}
+            return {"ok": True}
 
 
         def register(api):
-            time.sleep({_SLOW_START_SECONDS})
+            hold = Path(api.get_state_dir()) / "hold-registration"
+            held = hold.exists()
+            if held:
+                hold.with_suffix(".entered").touch()
+            deadline = time.monotonic() + 45
+            while hold.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("test did not release extension registration")
+                time.sleep(0.05)
             api.register_route("ping", ping, methods=("GET",))
+            if held:
+                hold.with_suffix(".released").touch()
         """), encoding="utf-8")
     save_review_state(data_dir, name, SkillReviewState(status="pass", content_hash=compute_content_hash(skill, manifest_entry="plugin.py")))
-    return name
+    return name, skill_state_dir(data_dir, name) / "hold-registration"
 
 
 _RECORD_STATUS = """() => {
@@ -619,12 +626,13 @@ def test_a_real_restart_is_said_as_it_happens_and_a_message_is_accepted_before_r
     from datetime import datetime
 
     from playwright.sync_api import sync_playwright
+    from tests.separate_ui_support import wait_until
     from tests.settings_browser_helpers import open_settings
     from tests.ui_console_errors import PageErrors
 
     server, url, data_dir = direct_server_with_data, direct_server_with_data["url"], direct_server_with_data["data_dir"]
     settle_first_launch(server)  # an ordinary restart below, not the first one of a brand-new data folder
-    name = _install_slow_start_extension(data_dir)
+    name, hold = _install_slow_start_extension(data_dir)
     with sync_playwright() as playwright:
         browser = getattr(playwright, browser_name).launch(headless=True)
         try:
@@ -650,29 +658,45 @@ def test_a_real_restart_is_said_as_it_happens_and_a_message_is_accepted_before_r
 
             def restart():
                 try:
-                    server["restart_server"]()
+                    server["start_server"]()
                 except BaseException as exc:  # re-raised on this test's thread below
                     failure.append(exc)
 
             restarting = threading.Thread(target=restart, name="m2-restart", daemon=True)
+            # Arm between generations so neither the initial toggle nor a late old worker can acknowledge it.
+            server["stop_server"]()
+            hold.touch()
             restarting.start()
-            # While the extension holds its step: the chat accepts and the start is said with its step.
-            main.wait_for_function("() => document.querySelector('#chat-status')?.textContent === 'Chat ready'"
-                                   " && document.querySelector('#chat-status')?.dataset.step === 'loading extensions'",
-                                   timeout=90_000)
-            text = f"m2 genuine flow {browser_name}: are you there?"
-            main.fill("#chat-input", text)
-            main.click("#chat-send")
-            saved = main.locator(".chat-bubble.user", has_text=text).locator("[data-ingress-saved]")
-            saved.wait_for(timeout=30_000)
-            boot_at_acceptance = _health_boot(url)
-            assert saved.inner_text() == "Input saved"
-            assert boot_at_acceptance["tasks_ready"] is False, ("accepted only after readiness", boot_at_acceptance)
-            capture(main, f"m2-genuine-accepted-while-starting-{browser_name}")
-            restarting.join(180)
-            assert not restarting.is_alive(), "the restart did not reach readiness"
+            try:
+                main.wait_for_function("() => document.querySelector('#chat-status')?.textContent === 'Chat ready'"
+                                       " && document.querySelector('#chat-status')?.dataset.step === 'loading extensions'",
+                                       timeout=90_000)
+                text = f"m2 genuine flow {browser_name}: are you there?"
+                main.fill("#chat-input", text)
+                main.click("#chat-send")
+                saved = main.locator(".chat-bubble.user", has_text=text).locator("[data-ingress-saved]")
+                saved.wait_for(timeout=30_000)
+                boot_at_acceptance = _health_boot(url)
+                assert saved.inner_text() == "Input saved"
+                assert boot_at_acceptance["tasks_ready"] is False, ("accepted only after readiness", boot_at_acceptance)
+                capture(main, f"m2-genuine-accepted-while-starting-{browser_name}")
+                _card_says(settings, "Chat ready · loading extensions", timeout=30_000)
+                # Discovery can still be running when both pages say "loading extensions".
+                def registration_held_and_bus_ready():
+                    return hold.with_suffix(".entered").is_file() and any(
+                        step["name"] == "startup:event_queue" and step["state"] == "done"
+                        for step in _health_boot(url)["steps"])
+
+                wait_until(registration_held_and_bus_ready, 30, "the extension did not enter or the bus did not finish")
+            finally:
+                try:
+                    hold.unlink(missing_ok=True)
+                finally:
+                    restarting.join(180)
+                    assert not restarting.is_alive(), "the restart did not reach readiness"
             if failure:
                 raise failure[0]
+            assert hold.with_suffix(".released").is_file(), "the held extension did not finish registration"
             main.wait_for_function("() => document.querySelector('#chat-status')?.textContent === 'Online'", timeout=30_000)
             main.locator(".chat-bubble.assistant", has_text="OK").first.wait_for(timeout=90_000)
             settings.wait_for_function("() => document.querySelector('[data-being-state]')?.textContent === 'Online'",

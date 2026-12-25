@@ -28,6 +28,33 @@ C = 65_536
 INCIDENT_DENSITY = 0.835284798376117  # the fresh route witness of the Codex Cowork incident (scout S2)
 
 
+@pytest.mark.parametrize(("provider", "state", "prior", "sent"), [
+    pytest.param("openrouter", "unresolved", None, True, id="failed-api-send"),
+    pytest.param("claudexor", "settled", None, False, id="engine-fit-only"),
+    pytest.param("openrouter", "released", None, False, id="proved-unsent"),
+    pytest.param("openrouter", "unresolved", "this-attempt", False, id="preceding-attempt"),
+])
+def test_failed_attempt_facts_distinguish_wire_reply_from_fit(tmp_path, monkeypatch, provider, state, prior, sent):
+    from ouroboros import loop_llm_call
+    from ouroboros.primary_route_observation import failed_attempt_facts
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
+
+    model = "claudexor::codex=fixture" if provider == "claudexor" else "vendor/fixture-model"
+    error = RuntimeError("fixture failure")
+    error.physical_attempt_capture = PhysicalAttemptCapture("this-attempt", model, provider, state, "canonical_json_v1",
+                                                            max_completion_tokens=131_072)
+    usage = {"_context_prompt_estimate": 42, "_context_reply_allowance_tokens": 524_288}
+    monkeypatch.setattr(loop_llm_call, "canonical_owner_root", lambda root: root)
+    (tmp_path / "logs").mkdir()
+    loop_llm_call._record_llm_call_error(error, loop_llm_call._LlmErrorContext(
+        task_id="fixture", task_type="task", execution_id="run", round_id="run:round:1", llm_call_id="call", round_idx=1,
+        attempt=0, model=model, use_local=False, request_ref=None, drive_logs=tmp_path / "logs", event_queue=None,
+        accumulated_usage=usage, prior_attempt_id=prior))
+    facts = failed_attempt_facts(usage, model, False)
+    assert ("sent reply allowance 131,072" in facts) is sent
+    assert ("planned reply cap 524,288" in facts) is (not sent)
+
+
 def _nano(input_tokens, *, raw=None, window=None, owner=True, ceiling=C, exact=False):
     return reply_allowance_tokens(caller_max_tokens=ceiling, nano=True, owner_nano=owner, input_tokens=input_tokens,
                                   raw_input_tokens=raw, window_tokens=window, exact=exact)
@@ -121,16 +148,17 @@ def test_a_raised_low_max_ceiling_follows_the_known_window_and_never_takes_input
                                   window_tokens=window) == C
 
 
-@pytest.mark.parametrize(("reserve", "proof", "total", "expected"), [
-    (C, 0, True, C),  # no stated maximum (direct Anthropic, OpenAI, DeepSeek): what every route was sent
-    (C, 131_072, False, C),  # a stated maximum without a known total window
-    (C, 128_000, True, 128_000),  # an acknowledged 128,000 is asked whole
-    (C, 943_718, True, MAIN_REPLY_CEILING_TOKENS),  # never above the ceiling
-    (32_768, 32_768, True, 32_768),  # a route maximum below the reserve still lowers both
-    (4_096, 0, False, 4_096),  # a lower known limit (an owner's cap, a legacy ceiling) stays the reserve
+@pytest.mark.parametrize(("reserve", "proof", "total", "expected", "owned"), [
+    (C, 0, True, C, C),  # no stated maximum (direct Anthropic, OpenAI, DeepSeek): what every route was sent
+    (C, 131_072, False, C, C),  # a stated maximum without a known total window
+    (C, 128_000, True, 128_000, 128_000),  # an acknowledged 128,000 is asked whole
+    (C, 943_718, True, MAIN_REPLY_CEILING_TOKENS, 943_718),  # never above the ceiling unless the owner stated it
+    (32_768, 32_768, True, 32_768, 32_768),  # a route maximum below the reserve still lowers both
+    (4_096, 0, False, 4_096, 4_096),  # a lower known limit (an owner's cap, a legacy ceiling) stays the reserve
 ])
-def test_a_main_ceiling_rises_only_on_a_stated_maximum_inside_a_known_total(reserve, proof, total, expected):
+def test_a_main_ceiling_rises_only_on_a_stated_maximum_inside_a_known_total(reserve, proof, total, expected, owned):
     assert main_reply_ceiling(reserve, proof, total) == expected
+    assert main_reply_ceiling(reserve, proof, total, owner=True) == owned
 
 
 @pytest.mark.parametrize(("book", "hinted", "basis", "grows"), [

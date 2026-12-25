@@ -155,7 +155,7 @@ def test_local_readonly_subagent_initial_schemas_are_allowlisted(tmp_path):
     names = {s["function"]["name"] for s in initial_tool_schemas(registry)}
     # A granted compat alias (and the legacy MCP-only gateway) stay callable but are advertised only through canonical names.
     aliases = {name for name in LOCAL_READONLY_SUBAGENT_TOOL_NAMES if registry._entries[name].alias_for}
-    assert aliases == {"ocr_pdf"}
+    assert aliases == {"inspect_subagent", "ocr_pdf"}
     assert LOCAL_READONLY_SUBAGENT_TOOL_NAMES - aliases - {"call_mcp_tool"} <= all_names
     assert not aliases & all_names and {registry._entries[name].alias_for for name in aliases} <= all_names
     assert "enable_tools" in names and "call_tool" in names  # loads/shows permitted schemas only (#1860, #4736)

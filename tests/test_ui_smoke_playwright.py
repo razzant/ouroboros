@@ -19,9 +19,11 @@ from tests.candidate_checkout import (
     case_checkout, require_candidate_interpreter, verify_checkout,
 )
 from ouroboros.test_environment import isolated_environment, owned_process_temp
+from tests._shared import suite_python
 from ouroboros.test_evidence import diagnostic_directory, keep_startup_log
 from tests.settings_section_helpers import open_extensions
 from tests.fixtures_mock_llm import MockLLMServer
+from tests._task_map_shared import pick_on_map
 from tests.ui_chat_viewport_smoke import (
     _CAPTURE_TEST_SOCKET, _OBSERVE_STATE_READS, _emit_ws_frame, _wait_socket_open_quiescent,
 )
@@ -30,10 +32,12 @@ REPO_ROOT = os.path.dirname(os.path.dirname(__file__))
 
 
 def _fixture_interpreter() -> str:
-    """Use the real Windows interpreter, bypassing the venv PID redirector."""
+    """The server's Python, probed as launched. POSIX: ``suite_python()``, which keeps a gate's verified managed site
+    that ``isolated_environment`` drops (DEVELOPMENT 14). Windows: the real base interpreter, bypassing the venv PID
+    redirector, with this venv's site handed below."""
     if os.name == "nt":
         return str(getattr(sys, "_base_executable", sys.executable))
-    return sys.executable
+    return suite_python()
 
 
 def _fixture_python() -> str:
@@ -61,6 +65,8 @@ _ROW_SLOT = """(el) => { const r = el.getBoundingClientRect(), s = getComputedSt
 
 
 def _open_review_checkpoint(card, *, open_card=True):
+    if card.get_attribute("data-subagent") == "1":  # a helper is read on its root's subagent map
+        pick_on_map(card.page, card.get_attribute("data-task-id"))
     if open_card:
         card.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
     assert card.is_visible()
@@ -1092,8 +1098,7 @@ def test_ui_smoke_collapsed_activity_line_named_vs_unnamed(
                 assert "Doing things without a name" in unnamed.locator('[data-live-title]').text_content()
                 assert unnamed_activity.text_content().strip() == ""
                 assert not unnamed_activity.is_visible()
-                bands = page.evaluate(
-                    """() => Object.fromEntries(['named-act', 'unnamed-act', 'running-act'].map(id => {
+                measure_bands = """() => Object.fromEntries(['named-act', 'unnamed-act', 'running-act'].map(id => {
                         const card = document.querySelector(`.chat-live-card[data-task-id="${id}"]`);
                         const facts = selector => {
                             const node = card.querySelector(selector);
@@ -1112,7 +1117,7 @@ def test_ui_smoke_collapsed_activity_line_named_vs_unnamed(
                             reviews: card.querySelector('[data-live-review-summary]')?.textContent || '',
                         }];
                     }))"""
-                )
+                bands = page.evaluate(measure_bands)
                 assert bands["named-act"]["finished"] is True, bands
                 assert bands["unnamed-act"]["finished"] is False, bands
                 assert bands["running-act"]["finished"] is False, bands
@@ -1147,7 +1152,16 @@ def test_ui_smoke_collapsed_activity_line_named_vs_unnamed(
                 assert fold["display"] == "none", fold
                 running_height = running.evaluate("el => el.getBoundingClientRect().height")
                 assert fold["height"] <= running_height - 20, (fold, running_height)
-                assert all(bands[task_id]["meta"]["lines"] >= 0.9 for task_id in bands), bands
+                # An empty telemetry slot takes no space. Its first reported count must open a readable line.
+                assert bands["running-act"]["meta"]["display"] == "none", bands
+                assert bands["running-act"]["meta"]["height"] == 0, bands
+                _emit_ws_frame(page, {"type": "log", "chat_id": 1, "data": {
+                    "type": "task_metrics_event", "task_id": "running-act", "tool_calls": 2,
+                    "ts": "2026-07-29T10:00:03+00:00",
+                }})
+                running.locator("[data-live-meta]").get_by_text("2 tool calls", exact=True).wait_for(state="visible")
+                populated = page.evaluate(measure_bands)
+                assert all(card["meta"]["lines"] >= 0.9 for card in populated.values()), populated
                 button_height = "el => el.getBoundingClientRect().height"
                 before_reviews = running.locator(":scope > [data-live-summary-button]").evaluate(button_height)
                 # Acceptance arrives through task-detail logs.
@@ -1719,6 +1733,8 @@ def test_ui_smoke_direct_mode_nests_subagent_child_cards(direct_server_with_data
                 child_ts = int(child.get_attribute("data-ts"))
                 grandchild_ts = int(grandchild.get_attribute("data-ts"))
                 assert parent_ts < child_ts < grandchild_ts
+                # The helpers stand on the parent's subagent map; the child is read under it once picked there.
+                pick_on_map(page, "child1")
                 parent_count = parent.locator(':scope > [data-live-summary-button] [data-live-count]').first
                 child_count = child.locator(':scope > [data-live-summary-button] [data-live-count]').first
                 parent_text = parent.inner_text()
@@ -1809,6 +1825,7 @@ def test_ui_smoke_direct_mode_nests_subagent_child_cards(direct_server_with_data
                 replay_child = page.locator('.chat-live-card.subagent[data-task-id="child1"]')
                 replay_rejected = page.locator('.chat-live-card.subagent[data-task-id="rejected1"]')
                 replay_grandchild = page.locator('.chat-live-card.subagent[data-parent-task-id="child1"]').first
+                pick_on_map(page, "child1")
                 assert replay_parent.get_attribute("data-finished") == "0"
                 assert replay_rejected.get_attribute("data-finished") == "1"
                 assert replay_rejected.locator(
@@ -2404,6 +2421,13 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         "is_progress": True,
     }
     _store_rows(data_dir, "progress", rows)
+    # A helper is read one at a time under its root's map, so the tree no longer fills a wide feed by itself. The room
+    # holds what a room holds besides it, ordinary messages before the root, so the feed overflows at any width and the
+    # jump control's hover, focus, reduced-motion and attachment-preview checks below have a feed to leave.
+    _store_rows(data_dir, "chat", [{
+        "ts": f"2026-05-25T09:{minute:02d}:00+00:00", "chat_id": 1, "direction": "out", "format": "markdown",
+        "text": f"Earlier note {minute}: the layout check keeps a few ordinary messages ahead of the work.",
+    } for minute in range(30)])
 
     mobile_geometry = """() => {
         const slot = """ + _ROW_SLOT + """;
@@ -2472,19 +2496,18 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
         assert len(rendered_ids) == 11, rendered_ids
         facts = page.evaluate(mobile_geometry)
         compact = [facts["cardFacts"][0]]
-        # A finished helper belongs to its finished parent's Details (owner 09.11 A). Walk all ten depths,
-        # measuring each compact identity BEFORE opening its parent to reach the next; no hidden depth is omitted.
+        # A helper is read under its root's map (DESIGN §5 "The subagent map"). Walk all ten depths, picking each one
+        # there and measuring its compact identity BEFORE its own Details opens; no depth is omitted.
         for depth in range(1, 11):
-            pid = "layout-root" if depth == 1 else f"layout-child-{depth - 1:02}"
             cid = f"layout-child-{depth:02}"
             child = page.locator(f'.chat-live-card[data-task-id="{cid}"]')
-            if not child.is_visible():
-                page.locator(f'.chat-live-card[data-task-id="{pid}"] > [data-live-summary-button] [data-live-disclosure]').click()
+            pick_on_map(page, cid)
             child.wait_for(state="visible")
             page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
             if depth == 1:
-                # Measure its compact identity before Details also names the role among its facts.
-                assert page.get_by_text(long_role, exact=True).count() == 1
+                # Measure its compact identity before Details also names the role among its facts: its own card names
+                # the role once (the map's token names it too, outside the card).
+                assert child.get_by_text(long_role, exact=True).count() == 1
             current = page.evaluate(mobile_geometry)
             compact.append(next(card for card in current["cardFacts"] if card["id"] == cid))
         facts["cardFacts"] = compact
@@ -2650,8 +2673,8 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                 for cid, parent in [('layout-root', None), ('layout-child-01', 'layout-root'),
                                     ('layout-child-02', 'layout-child-01')]:
                     card = wide.locator(f'.chat-live-card[data-task-id="{cid}"]')
-                    if parent and not card.is_visible():
-                        wide.locator(f'.chat-live-card[data-task-id="{parent}"] > [data-live-summary-button] [data-live-disclosure]').click()
+                    if parent:  # a helper is read under its root's map once the reader picks it there
+                        pick_on_map(wide, cid)
                     card.wait_for(state="visible")
                     wide.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
                     wide_facts.extend(wide.evaluate(
@@ -2664,7 +2687,8 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                             const main = summary.querySelector('.chat-live-summary-main').getBoundingClientRect();
                             const side = slot(summary.querySelector('.chat-live-summary-side'));
                             const rect = card.getBoundingClientRect();
-                            const title = summary.querySelector('.chat-live-title').getBoundingClientRect();
+                            // A root's name stands on its own line under its status row, a child's in its identity row.
+                            const title = card.querySelector(':scope > .chat-live-summary-button [data-live-title]').getBoundingClientRect();
                             return {
                                 id,
                                 left: rect.left,
@@ -2681,8 +2705,12 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                         });
                     }""", cid
                     ))
-                assert wide_facts[1]["left"] - wide_facts[0]["left"] >= 30, wide_facts
-                assert wide_facts[2]["left"] - wide_facts[1]["left"] >= 30, wide_facts
+                # A helper stands inside its root, under the map, at one place whatever its depth: its ancestry is the
+                # map's trunk, no longer an indentation, so a deeper generation takes no step in and no width from it.
+                assert wide_facts[1]["left"] > wide_facts[0]["left"], wide_facts
+                assert wide_facts[1]["left"] + wide_facts[1]["width"] <= wide_facts[0]["left"] + wide_facts[0]["width"] + 1, wide_facts
+                assert abs(wide_facts[2]["left"] - wide_facts[1]["left"]) <= 1, wide_facts
+                assert abs(wide_facts[2]["width"] - wide_facts[1]["width"]) <= 1, wide_facts
                 assert all(card["scroll"] <= card["client"] + 1 for card in wide_facts), wide_facts
                 for card in wide_facts[:2]:
                     assert abs(card["mainTop"] - card["sideTop"]) <= 2, wide_facts
@@ -2792,7 +2820,7 @@ def test_ui_smoke_live_cards_keep_usable_geometry_at_depth_and_in_project_panel(
                         const summary = card.querySelector(':scope > .chat-live-summary-button .chat-live-summary');
                         const main = summary.querySelector('.chat-live-summary-main').getBoundingClientRect();
                         const side = slot(summary.querySelector('.chat-live-summary-side'));
-                        const title = summary.querySelector('[data-live-title]').getBoundingClientRect();
+                        const title = card.querySelector(':scope > .chat-live-summary-button [data-live-title]').getBoundingClientRect();
                         return {
                             panelWidth: panel.getBoundingClientRect().width,
                             columnWidth: feed.clientWidth - parseFloat(feedStyle.paddingInlineStart)

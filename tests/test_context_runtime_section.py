@@ -849,6 +849,10 @@ class TestVitalsFact:
              "phase": "started", "stood_sec": 15.0},
             {"ts": "2026-10-25T19:59:00+00:00", "type": "supervisor_load", "window_sec": 60.0, "max_event_lag_sec": 0.4,
              "handlers": {"llm_usage": {"count": 3, "total_sec": 0.1, "max_sec": 0.05}},
+             "telemetry_active": {"kind": "log_event", "elapsed_sec": 120.0, "unserved": 2},
+             "lanes": {"control": {"depth": 0, "oldest_age_sec": None, "max_lag_sec": 0.4},
+                       "progress": {"depth": 12, "oldest_age_sec": 32.5, "max_lag_sec": 1.2},
+                       "telemetry": {"depth": 1200, "oldest_age_sec": 4000.0, "max_lag_sec": None}},
              "store_locks": {"dialog": {"write": {"count": 12, "total_sec": 0.42, "max_sec": 0.2,
                                                    "max_site": "supervisor.message_bus:send:10"}}},
              "queue_lock": {"count": 5, "hold_total_sec": 0.3, "hold_max_sec": 0.2, "hold_max_site": "supervisor.queue:assign:10"}},
@@ -876,7 +880,13 @@ class TestVitalsFact:
         turn = vitals["owner_turns"][0]
         assert "observed_send" not in turn and "not written" not in turn  # a seen send is the default basis
         assert vitals["stalls, no end in window"] == ["duty custody since 19:30", "turn t9 started since 19:40"]
-        assert vitals["busy_minute"] == "19:59: lag ≤0.4 s; holds dialog w12/0.4 s (message_bus:send:10); queue 5/0.3 s"
+        assert vitals["busy_minute"] == (
+            "19:59 UTC: max observed queue waits (60.0 s window) and backlog at sample: control wait 0.4 s, queued 0; "
+            "progress wait 1.2 s, queued 12, oldest 32.5 s; "
+            "telemetry wait unknown, queued 1200, oldest 4000.0 s; "
+            "telemetry batch: log_event running for 120.0 s, 2 more taken and waiting; "
+            "holds dialog w12/0.4 s (message_bus:send:10); queue 5/0.3 s"
+        )
         assert vitals["runtime"].startswith("python ") and ", sqlite " in vitals["runtime"]
         assert vitals["boot"] == "18:00 ouroboros@abcdef123456"
         assert vitals["note"] == ("No verdict here, the weighing is mine; clocks UTC; "

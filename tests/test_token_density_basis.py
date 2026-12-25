@@ -14,7 +14,7 @@ decision 3=A).
 import base64
 
 import ouroboros.usage_accounting as usage_accounting
-from ouroboros.capability_evidence import MAIN_DENSITY_BASIS
+from ouroboros.capability_evidence import MAIN_DENSITY_BASIS, observe_token_density
 from ouroboros.context_budget import IMAGE_BLOCK_CHAR_EQUIVALENT
 from ouroboros.llm import _attempt_request
 from ouroboros.usage_accounting import AttemptRequest
@@ -77,7 +77,7 @@ def test_density_observer_uses_the_bounded_basis(monkeypatch):
         prompt_tokens_estimate=100_000,
         prompt_tokens_bounded_estimate=1_500,
     )
-    usage_accounting._observe_token_density(request, {"prompt_tokens": 1_450})
+    observe_token_density(request, {"prompt_tokens": 1_450}, drive_root_resolver=usage_accounting._drive_root)
     assert captured["prompt_chars"] == 1_500 * 4
     assert captured["basis"] == MAIN_DENSITY_BASIS
     # The witness now calibrates ~1.0 on the estimator's own basis instead of
@@ -98,7 +98,7 @@ def test_density_observer_falls_back_to_raw_for_legacy_producers(monkeypatch):
         model="openai/gpt-test", provider="openrouter",
         prompt_tokens_estimate=2_000,
     )
-    usage_accounting._observe_token_density(request, {"prompt_tokens": 1_900})
+    observe_token_density(request, {"prompt_tokens": 1_900}, drive_root_resolver=usage_accounting._drive_root)
     assert captured["prompt_chars"] == 2_000 * 4
     assert captured["basis"] == "raw"
 

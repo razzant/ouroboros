@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import pathlib
 import re
 import sys
 import time
-from typing import Any, Callable, Optional, Sequence  # noqa: F401
+from typing import Any, Callable, Mapping, Optional, Sequence  # noqa: F401
 
 from ouroboros.context_mode_compat import (
     VALID_CONTEXT_MODES, normalize_and_persist_context_mode_compat, normalize_context_mode, owner_declared_low,
@@ -21,6 +22,7 @@ from ouroboros.platform_layer import pid_lock_acquire as _compat_pid_lock_acquir
 from ouroboros.provider_models import compute_direct_review_models_fallback, fallback_candidate_targets, local_only_review_route_env, migrate_model_value, resolve_model_target, review_model_uses_local as review_model_uses_local  # noqa: F401
 from ouroboros.secret_masking import strip_masked_secrets
 from ouroboros.runtime_mode_policy import runtime_mode_at_least
+from ouroboros.settings_launch_inputs import LAUNCH_LIST_KEYS, layered_list, list_layer_key
 from ouroboros.settings_defaults import (
     CLAUDEXOR_STARTUP_WAIT_SEC, CLAUDEXOR_STARTUP_POLL_SEC,  # noqa: F401
     CLAUDEXOR_ADMISSION_WAIT_SEC, CLAUDEXOR_ADMISSION_POLL_SEC,  # noqa: F401
@@ -35,6 +37,7 @@ from ouroboros.settings_defaults import (
     retired_setting_keys_notice,  # noqa: F401
     SETTINGS_DEFAULTS,  # noqa: F401
     GITHUB_LOCAL_REVISION, legacy_github_blank,
+    EXPLICIT_BLANKS_KEY, EXPLICIT_BLANK_KEYS, explicit_blank_choices, store_explicit_blanks,
     SAVED_CHOICE_SETTINGS, SETTINGS_KEYS_NOT_EXPORTED_TO_ENV, unauthored_saved_choices,  # noqa: F401
     SUPERVISOR_LIVENESS_DEADLINE_DEFAULT_SEC,  # noqa: F401
     _DISK_AUTHORED_SETTINGS,  # noqa: F401
@@ -83,12 +86,15 @@ from ouroboros.review_model_routes import (
 from ouroboros.runtime_limits import (
     ARTIFACT_COMPRESSION_TIMEOUT_SEC, EXTERNAL_PLATFORM_UPDATE_TIMEOUT_SEC, WORKER_SPAWN_GRACE_SEC,  # noqa: F401
     GIT_READ_CAPTURE_TIMEOUT_SEC,  # noqa: F401
+    VERIFICATION_CMP_TIMEOUT_SEC,  # noqa: F401
     WORKER_READY_WINDOW_SEC,  # noqa: F401
     WORKER_READY_MAX_ATTEMPTS, WORKER_READY_CEILING_SEC,  # noqa: F401
+    CHILD_RESUME_CONFIRM_WAIT_SEC,  # noqa: F401
     SUPERVISOR_EVENT_BATCH_MAX_EVENTS, SUPERVISOR_EVENT_BATCH_MAX_SEC, BUDGET_PROJECTION_RETRY_SEC,  # noqa: F401
+    SUPERVISOR_EVENT_TAKE_MAX_EVENTS,  # noqa: F401
     EXTENSION_STREAM_CHUNK_BYTES,  # noqa: F401
     EXTENSION_CHILD_CLEANUP_GRACE_SEC, LAUNCHER_STOP_GRACE_SEC, SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC,  # noqa: F401
-    NESTED_SETTLEMENT_MARGIN_SEC, STOP_ADMISSION_DRAIN_SEC,  # noqa: F401
+    NESTED_SETTLEMENT_MARGIN_SEC, STOP_ADMISSION_DRAIN_SEC, REPO_WRITER_DRAIN_SEC,  # noqa: F401
     NETWORK_WAIT_NOTE_INTERVAL_SEC, NETWORK_WAIT_BACKOFF_START_SEC, NETWORK_WAIT_BACKOFF_MAX_SEC,  # noqa: F401
     TCP_KEEPALIVE_IDLE_SEC, TCP_KEEPALIVE_INTERVAL_SEC, TCP_KEEPALIVE_PROBE_COUNT,  # noqa: F401
     EXTENSION_STREAM_METADATA_BYTES,  # noqa: F401
@@ -226,6 +232,8 @@ CLAUDEXOR_MODEL_TURN_STATE_MIN_VERSION: str = "3.10.4"  # active-turn request fi
 CLAUDEXOR_EPHEMERAL_SCOPE_MIN_VERSION: str = "3.3.7"  # `scope.ephemeral` for host-minted roots (`delegate_registration_policy`)
 # The same on a sticky thread: its lane needs an engine that sweeps unregistered namespaces (Claudexor C6, 5.1.0).
 CLAUDEXOR_EPHEMERAL_THREAD_MIN_VERSION: str = "5.1.0"
+# A scoped trust answer whose ``source`` tells a missing record from a written one (``ensure_full_access``).
+CLAUDEXOR_TRUST_SOURCE_MIN_VERSION: str = "5.1.0"
 
 
 # Boot-time runtime-mode baseline. Pinning the owner-selected mode after settings load stops an
@@ -384,15 +392,15 @@ def _settings_flag_enabled(key: str) -> bool:
     applies without a restart, while env still seeds a key the file never mentions."""
     raw = None
     try:
-        disk = _settings_integrity.read_settings_json_verified(SETTINGS_PATH)
+        disk = _settings_integrity.read_settings_json_strict(SETTINGS_PATH)
         if isinstance(disk, dict) and key in disk:
             raw = disk.get(key)
     except SettingsIntegrityError:
         raise
-    except Exception:
-        raw = None
+    except _settings_integrity.SettingsDocumentUnknown:
+        raw = os.environ.get(key)  # no proven removal; keep the applied value
     if raw is None:
-        raw = os.environ.get(key, SETTINGS_DEFAULTS[key])
+        raw = _settings_integrity.process_launch_value(key, SETTINGS_DEFAULTS[key])
     return flag_value(raw)
 
 
@@ -428,8 +436,7 @@ def get_context_mode() -> str:
     snap = _settings_integrity._TASK_SETTINGS.get()
     if snap is not None and snap.settings.get("OUROBOROS_CONTEXT_MODE"):
         return normalize_context_mode(snap.settings["OUROBOROS_CONTEXT_MODE"])
-    default_val = str(defaults_for_settings_document(SETTINGS_PATH.exists())["OUROBOROS_CONTEXT_MODE"])
-    return normalize_context_mode(_settings_file_value("OUROBOROS_CONTEXT_MODE", default_val))
+    return normalize_context_mode(_saved_or_default("OUROBOROS_CONTEXT_MODE"))
 
 
 def get_owner_context_mode() -> str:
@@ -458,10 +465,16 @@ def _settings_file_value(key: str, default: str) -> str:
     there turns ``max -> low`` into ``low -> low`` and the gate opens. Absent/corrupt = the fail-closed default."""
     try:
         disk_settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # ValueError: bytes that are not UTF-8, text that is not JSON
         return default
     value = disk_settings.get(key, default) if isinstance(disk_settings, dict) else default
     return str(value if _disk_setting_present(value) else default)
+
+
+def _saved_or_default(key: str) -> str:
+    """A disk-authored setting as read outside a task: its saved value, else what an absent key reads with or without
+    a settings document (``defaults_for_settings_document``), an unreadable one included."""
+    return _settings_file_value(key, str(defaults_for_settings_document(SETTINGS_PATH.exists())[key]))
 
 
 def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool = False) -> None:
@@ -492,17 +505,54 @@ def _guard_context_mode_lowering(settings: dict, *, allow_context_lowering: bool
 
 def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str] = (),
         allow_context_lowering: bool = False, allow_safety_lowering: bool = False,
-        judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = ()) -> dict:
+        judge: Optional[Callable[[dict], None]] = None, unset: Sequence[str] = (),
+        drive_root: Any = None, whole_document: bool = False) -> dict:
     """Normalize settings writes under existing ratchets. Only the actual writer names authored_keys; a defaults
     merge preserves absent disk-owned intent, forwarded environment choices (an absent ``SAVED_CHOICE_SETTINGS``
     key stays absent) and install-time provenance. An unreadable pre-image refuses, as does deployment policy,
-    before any write or receipt. ``judge``, a writer's last precondition, refuses the prepared document before
-    the rooms' cognition is kept; ``unset``, the keys the writer removes afterwards, are absent where what a server
-    engine would receive is judged."""
+    before any write or receipt. Deployment policy and the writer's ``judge`` see the prepared document including
+    intentional ``unset`` removals, before saving migration receipts or keeping the rooms' cognition."""
     stored = _settings_integrity.read_settings_json_strict(SETTINGS_PATH)
-    settings = _deployment_policy.prepare_write(settings, lambda: normalize_settings_raw(stored) if stored is not None else {})
+    if whole_document and stored:
+        settings = dict(settings)
+        blanks = explicit_blank_choices(settings) | {key for key in explicit_blank_choices(stored)
+                                                     if settings.get(key) == "" and key not in unset}
+        store_explicit_blanks(settings, blanks)
+        # A materialized empty list that previously used a layer is deliberately empty.
+        # Keep just that fact, not the former row choices; otherwise [] exposes launch again.
+        for key in LAUNCH_LIST_KEYS:
+            marker = list_layer_key(key)
+            if marker in stored and marker not in settings and settings.get(key) == []:
+                settings[marker] = False
+
+    tier_chosen = False
+
+    def finalize(document):
+        nonlocal tier_chosen
+        prepared, tier_chosen = _prepare_settings_document(
+            document, stored, authored_keys=authored_keys, unset=unset,
+            allow_context_lowering=allow_context_lowering, allow_safety_lowering=allow_safety_lowering)
+        from ouroboros.settings_launch_inputs import without_unset
+
+        return without_unset(prepared, unset) if unset else prepared
+
+    prepared = _deployment_policy.prepare_write(
+        settings, lambda: normalize_settings_raw(stored) if stored is not None else {}, finalize=finalize)
+    if judge is not None:
+        judge(prepared)
     from ouroboros.review_pool_receipts import persist_write_receipts
-    persist_write_receipts(DATA_DIR, settings, SETTINGS_PATH)  # the review-pool receipts THIS write owes, before the pre-image goes
+    from ouroboros.composer_cognition import preserve_project_cognition
+
+    persist_write_receipts(DATA_DIR, prepared, SETTINGS_PATH)
+    preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {}, tier_chosen=tier_chosen,
+                               data_dir=drive_root if drive_root is not None else DATA_DIR)
+    return prepared
+
+
+def _prepare_settings_document(settings: dict, stored: dict | None, *, authored_keys: Sequence[str],
+                               unset: Sequence[str], allow_context_lowering: bool,
+                               allow_safety_lowering: bool) -> tuple[dict, bool]:
+    """Apply compatibility and the existing ratchets before the deciding read of the saved document."""
     authored = set(authored_keys or ())
     unauthored = unauthored_saved_choices(settings, stored, authored)
     doc_defaults = defaults_for_settings_document(True)
@@ -517,6 +567,13 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
             if "OUROBOROS_CONTEXT_MODE_AUTO_LOW" in stored and "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in settings:
                 carried["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = stored["OUROBOROS_CONTEXT_MODE_AUTO_LOW"]
             settings = {**carried, **settings}
+    if isinstance(stored, dict):  # a saved Safety level or dedicated Second check left out of a whole-doc write stays;
+        # only an explicit write or ``unset`` changes or removes it.
+        settings = {**{key: stored[key] for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE",
+                                                    "OUROBOROS_MODEL_SAFETY_RECHECK",
+                                                    "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT",
+                                                    "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING")
+                       if key in stored and key not in settings}, **settings}
     carry_fresh_low = (stored is None and not env_context
                        and settings.get("OUROBOROS_CONTEXT_MODE") == "low")
     prepared = {k: v for k, v in settings.items() if k not in unauthored and not (
@@ -528,32 +585,65 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
             and (carry_fresh_low or "OUROBOROS_CONTEXT_MODE" in authored or _settings_file_value("OUROBOROS_CONTEXT_MODE", ""))
         )
         and str(v) == str(doc_defaults.get(k, "")))}
+    if stored is None:  # this write creates the document: once it exists, an absent owner key reads the existing
+        # document's Full and an owner key alone seeds the own-life one, so a new install's two levels land with it.
+        # Only the owner's level may be left to the operator's variable or the deployment: the next locked read
+        # saves an own-life level whatever the environment says, and no level is ever copied from the environment.
+        for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"):
+            factory, named = str(SETTINGS_DEFAULTS[key]), settings.get(key)
+            if _disk_setting_present(named) and (key in authored or str(named).strip().lower() != factory):
+                prepared[key] = named  # this write's own choice: the ratchet below judges it
+            elif key == "OUROBOROS_SAFETY_MODE" and (
+                    key in authored or os.environ.get(key) or _deployment_policy.choice_refusal(key, factory)):
+                prepared.pop(key, None)  # the variable or the deployment decides, or took back the owner's named Full
+            else:
+                prepared[key] = factory
+        # Each level where this write's own view has it, so a later save that changes nothing writes the same bytes.
+        prepared = {key: prepared[key] for key in (*settings, *prepared) if key in prepared}
     if GITHUB_LOCAL_REVISION not in authored:
         prepared.pop(GITHUB_LOCAL_REVISION, None)
         if stored and GITHUB_LOCAL_REVISION in stored:
             prepared[GITHUB_LOCAL_REVISION] = stored[GITHUB_LOCAL_REVISION]
             if "GITHUB_REPO" not in authored and not stored.get("GITHUB_REPO"):
                 prepared["GITHUB_REPO"] = ""
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, retained_processing_pair
+    from ouroboros.settings_launch_inputs import has_role_map_layer
+    tiers, as_read = MODEL_PROCESSING_PREFERENCES_KEY, {}
+    map_chosen = tiers in authored or tiers in unset
+    chat_tier_chosen = "OUROBOROS_MAIN_CHAT_PROCESSING" in authored
+    if isinstance(stored, dict) and PROCESSING_PREFERENCE_KEY in stored:  # as its reader reads it, our mirrors aside
+        with _settings_integrity.settings_read_environ(_settings_integrity.skill_environ()):
+            as_read = settings_of_document(stored, present=True)
+        retained = retained_processing_pair(stored)
+        # A lower writer naming nothing can replace a retained source by changing the map from the read.
+        if not map_chosen and retained and not authored and tiers in prepared:
+            map_chosen = normalize_model_role_options(tiers, prepared[tiers])[1] != as_read[tiers]
+        if map_chosen and not has_role_map_layer(prepared, tiers):
+            prepared.pop(PROCESSING_PREFERENCE_KEY, None)
+        elif retained:
+            if not has_role_map_layer(prepared, tiers):
+                prepared.pop(tiers, None)  # do not materialize the old tier's fill
+            prepared[PROCESSING_PREFERENCE_KEY] = stored[PROCESSING_PREFERENCE_KEY]
     _guard_context_mode_lowering(prepared, allow_context_lowering=allow_context_lowering)
     _guard_safety_mode_lowering(prepared, allow_safety_lowering=allow_safety_lowering)
     from ouroboros import remote_recipients  # what goes to a server engine needs the owner's answer on this write
     remote_recipients.judge_settings_write(stored if isinstance(stored, dict) else None, prepared, unset=unset, authority=(
         allow_safety_lowering or runtime_mode_at_least(get_runtime_mode(), "cyber_pro")))  # the checker guard's own
-    _guard_safety_configuration(prepared, owner_write=allow_safety_lowering)
+    _guard_safety_configuration(prepared, stored=stored, owner_write=allow_safety_lowering, unset=unset)
     if runtime_mode_at_least(get_runtime_mode(), "cyber_pro") and prepared.get("OUROBOROS_CONTEXT_MODE") == "low":
         # Cyber may author Low. Keep that explicit choice distinct from retired auto-Low.
         prepared["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = "false"
     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         if key in prepared:
             prepared[key] = normalize_model_role_options(key, prepared[key])[1]
+    if as_read:
+        from ouroboros.model_slots import carry_env_slot_processing_migration
+        carry_env_slot_processing_migration(prepared, stored, as_read,
+                                           map_chosen=map_chosen, chat_tier_chosen=chat_tier_chosen)
     from ouroboros import remote_placement
     remote_placement.carry_legacy_computers(prepared, stored if isinstance(stored, dict) else None)  # beside the roster
     prepared = strip_masked_secrets(prepared, known_setting_keys=SETTINGS_DEFAULTS)
-    if judge is not None:  # it refuses before the effects below: rooms' cognition, the upgrades a locked read saves
-        judge(prepared)
-    from ouroboros.composer_cognition import preserve_project_cognition
-    preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {})
-    return prepared
+    return prepared, map_chosen or (chat_tier_chosen and not prepared.get("OUROBOROS_MAIN_CHAT_PROCESSING"))
 
 
 def _guard_safety_mode_lowering(settings: dict, *, allow_safety_lowering: bool = False) -> None:
@@ -564,9 +654,10 @@ def _guard_safety_mode_lowering(settings: dict, *, allow_safety_lowering: bool =
     if runtime_mode_at_least(get_runtime_mode(), "cyber_pro"):
         return
     raw = _settings_integrity.read_settings_json_verified(SETTINGS_PATH)
-    previous = normalize_consciousness_safety(raw if isinstance(raw, dict) else {})
+    previous = {**defaults_for_settings_document(SETTINGS_PATH.exists()),
+                **normalize_consciousness_safety(raw if isinstance(raw, dict) else {})}
     for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"):
-        previous_mode = normalize_safety_mode(previous.get(key, "full"))
+        previous_mode = normalize_safety_mode(previous[key])
         next_mode = normalize_safety_mode(settings.get(key, previous_mode))
         if _SAFETY_MODE_RANK[next_mode] < _SAFETY_MODE_RANK[previous_mode] and not allow_safety_lowering:
             raise PermissionError(
@@ -708,14 +799,14 @@ _CLOSED_CHOICES = {
 _NO_VALUE = object()  # the fallback ``settings_of_document`` passes to tell a text read as written from a typo
 
 
-def _coerce_setting_value(key: str, value, *, fallback: Any = None):
+def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_bounds: bool = True):
     """``value`` typed as ``key``'s default declares. A text that names no value of that type (a number, list or
     closed choice that does not parse; an effort tier its range does not know) reads the key's own fallback, or
     ``fallback`` when given. An optional bound or cap reads a typo as its finite value by design, never refused."""
     default = SETTINGS_DEFAULTS.get(key)
     if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         return normalize_model_role_options(key, value)[1]
-    if key == "OUROBOROS_SUBAGENT_COMPUTERS" and isinstance(value, dict):
+    if key in ("OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_MANUAL_PRICING") and isinstance(value, dict):
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if key in _CLOSED_CHOICES:
         choice = _CLOSED_CHOICES[key](value)
@@ -741,8 +832,11 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None):
     if isinstance(default, (int, float)):
         cast = int if isinstance(default, int) else float
         try:
-            return max(60, cast(value)) if key in {"OUROBOROS_BG_WAKEUP_MIN", "OUROBOROS_BG_WAKEUP_MAX"} else cast(value)
-        except (TypeError, ValueError):
+            parsed = cast(value)
+            if isinstance(parsed, float) and not math.isfinite(parsed):
+                return default if fallback is None else fallback
+            return max(60, parsed) if clamp_wake_bounds and key in {"OUROBOROS_BG_WAKEUP_MIN", "OUROBOROS_BG_WAKEUP_MAX"} else parsed
+        except (TypeError, ValueError, OverflowError):
             return default if fallback is None else fallback
     if fallback is not None and key in EFFORT_RANGE_KEYS and str(value or "").strip().lower() not in EFFORT_SCALE:
         return fallback  # its range reads an unknown tier as the default (``settings_scales.effort_range``)
@@ -751,9 +845,10 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None):
     return str(value or "")
 
 
-def coerce_settings_raw(raw: Any) -> dict:
-    """The read seam's first step: every known key typed as its default declares, unknown keys untouched."""
-    return {key: _coerce_setting_value(key, value) if key in SETTINGS_DEFAULTS else value for key, value in dict(raw or {}).items()}
+def coerce_settings_raw(raw: Any, *, clamp_wake_bounds: bool = True) -> dict:
+    """Type known keys, leaving unknown ones alone; saved-spelling comparison skips the legacy wake-bound migration."""
+    return {key: _coerce_setting_value(key, value, clamp_wake_bounds=clamp_wake_bounds)
+            if key in SETTINGS_DEFAULTS else value for key, value in dict(raw or {}).items()}
 
 
 def verify_settings_integrity() -> str | None:
@@ -817,6 +912,7 @@ def normalize_settings_raw(raw: dict) -> dict:
     from ouroboros.retention import LEGACY_RETENTION_KEYS, pick_legacy_retention_seed
 
     loaded = normalize_consciousness_safety(coerce_settings_raw(unchosen_saved_document(raw)))  # a saved shipped 10 or 3 reads blank
+    store_explicit_blanks(loaded, explicit_blank_choices(raw))
     if legacy_github_blank(loaded):
         loaded.pop("GITHUB_REPO")
     # Prefer a CUSTOMIZED legacy retention value so a rename never orphans it; an
@@ -839,8 +935,13 @@ def normalize_settings_raw(raw: dict) -> dict:
     if _passes != 1 and "OUROBOROS_REVIEW_MAX_CYCLES" not in loaded:
         loaded["OUROBOROS_REVIEW_MAX_CYCLES"] = str(max(0, _passes) + 1)
     loaded.pop("OUROBOROS_REVIEW_ENFORCEMENT", None)  # value-aware notice: upgrade_notices.review_enforcement_notice
+    from ouroboros.model_slots import (PROCESSING_PREFERENCE_KEY, migrate_retired_processing_preference,
+                                       retained_processing_pair)
     from ouroboros.review_pool_migration import apply_at_read_seam
     _retained = apply_at_read_seam(loaded)  # the lanes become reviewer rows BEFORE the purge
+    migrate_retired_processing_preference(loaded)  # valid legacy global tier migrates BEFORE the purge
+    if retained_processing_pair(loaded):  # no saved role map: its reader fills after the launch map
+        _retained = (*_retained, PROCESSING_PREFERENCE_KEY)
     dropped = tuple(key for key in RETIRED_SETTING_KEYS if key in loaded and key not in _retained)
     for _retired in dropped:
         loaded.pop(_retired, None)
@@ -875,6 +976,16 @@ def load_settings(*, migrate: bool = False, strict: bool = False) -> dict:
     ``strict``: a present document that is not one readable object is ``SettingsDocumentUnknown``, never defaults."""
     fd = _acquire_settings_lock() if migrate else None
     try:
+        if fd is not None and not _settings_integrity.expected_settings_sha256():
+            from ouroboros.settings_launch_inputs import BOUND_LAUNCH_LIST_KEYS, ensure_launch_binding_key
+
+            environ = _settings_integrity.read_environ()
+            if any(_coerce_setting_value(key, environ.get(key)) for key in BOUND_LAUNCH_LIST_KEYS):
+                try:
+                    _guard_live_settings_write()
+                    ensure_launch_binding_key(SETTINGS_PATH)
+                except OSError:
+                    log.warning("Launch connection bindings cannot be kept: their private comparison key could not be created")
         return load_settings_lock_held(_settings_lock_held=fd is not None, strict=strict)
     finally:
         _release_settings_lock(fd)
@@ -915,22 +1026,46 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     ``sources_out`` (given) receives each key the read took from that environment with a text naming a value of its
     type (no fallback stood in: ``_coerce_setting_value``), mapped to the value it read, normalized and before the
     deployment policy's overlay, which is a constraint on the operator's choice and never the choice itself."""
+    from ouroboros.model_slots import (MODEL_ROLE_OPTION_KEYS, PROCESSING_PREFERENCE_KEY, apply_retired_processing_for_env_slots,
+                                       fill_retained_processing, retained_processing_pair)
     from ouroboros.review_pool_migration import apply_at_read_seam, environment_overridable_keys
     from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, local_fallback_only, propose_unauthored_model_slots
+    from ouroboros.settings_launch_inputs import has_role_map_layer, merge_role_map, role_map_layer_key
     loaded = normalize_settings_raw(raw) if isinstance(raw, dict) else {}
     settings = defaults_for_settings_document(present)
     settings.update(loaded)
     settings.pop(GITHUB_LOCAL_REVISION, None)  # metadata of the saved choice, never a control or receipt row
+    blanks = settings.pop(EXPLICIT_BLANKS_KEY, ())
+    layers = {key for key in MODEL_ROLE_OPTION_KEYS if has_role_map_layer(loaded, key)}
+    for key in MODEL_ROLE_OPTION_KEYS:
+        settings.pop(role_map_layer_key(key), None)
+    legacy = retained_processing_pair(loaded)  # the document's to keep: no reader serves the retired key itself
+    settings.pop(PROCESSING_PREFERENCE_KEY, None)
     env_wins = environment_overridable_keys(raw)  # a seam default for an ABSENT key is not the owner's value
     env_authored, echo = set(), _settings_integrity.projected_proposals(environ := _settings_integrity.read_environ())
-    # Without a readable *existing* document, keep the caps in force in the environment, mirrors included.
-    # An absent or readable document can still expose independent launch inputs beneath those mirrors.
-    operator_caps = {} if present and not isinstance(raw, dict) else _settings_integrity.operator_cap_inputs(environ, raw=raw)
+    # An unreadable existing document proves no unset; keep the process values as before.
+    scalars = set() if present and not isinstance(raw, dict) else _settings_integrity.launch_keys()
+    operator = _settings_integrity.operator_inputs(environ, raw=raw, keys=scalars) if scalars else {}
     for key in SETTINGS_DEFAULTS:
-        raw_env = operator_caps.get(key, environ.get(key))
+        raw_env = operator.get(key) if key in scalars else environ.get(key)
+        if key in layers:
+            settings[key] = merge_role_map(key, raw_env, normalize_model_role_options(key, settings[key])[0])
+            continue
+        if key in LAUNCH_LIST_KEYS and (marker := list_layer_key(key)) in loaded:
+            settings[key] = layered_list(
+                key, settings[key], _coerce_setting_value(key, raw_env if raw_env != echo.get(key) else None), settings.pop(marker))
+            continue
+        if key in FLAG_SETTING_KEYS:  # same vocabulary and disk precedence as the live flags' getter
+            saved_flag = raw.get(key) if isinstance(raw, dict) else None
+            value = saved_flag if saved_flag is not None else raw_env
+            settings[key] = SETTINGS_DEFAULTS[key] if value is None else "true" if flag_value(value) else "false"
+            if sources_out is not None and saved_flag is None and raw_env is not None:
+                sources_out[key] = settings[key]
+            continue
         if raw_env is None or key in _DISK_AUTHORED_SETTINGS or key in ENDPOINT_AUTHORED_SETTINGS:  # DISK-authored
             continue
-        if raw_env == echo.get(key) or (key in loaded and (key in SAVED_MODEL_ROLE_KEYS or key in SAVED_CHOICE_SETTINGS)):
+        if key in blanks or (key not in scalars and raw_env == echo.get(key)) or (
+                key in loaded and (key in SAVED_MODEL_ROLE_KEYS or key in SAVED_CHOICE_SETTINGS)):
             continue  # this tree's own projection of a proposal is no choice; a saved slot or choice (blank too) is the owner's
         if key == "OUROBOROS_RETURN_REASONING" and raw_env == "":
             settings[key] = ""
@@ -950,42 +1085,68 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     # Unauthored slots and the never-configured catalog follow the configured access; a local-only Fallback names its lane.
     propose_unauthored_model_slots(settings, authored_model_slots(loaded) | env_authored)
     settings.update(local_fallback_only(loaded, settings))
+    if legacy:  # the old tier where the launch map sets none, on the routes as proposed
+        key = MODEL_PROCESSING_PREFERENCES_KEY
+        chosen = normalize_model_role_options(key, loaded[key])[0] if key in layers else ()
+        fill_retained_processing(settings, legacy, chosen=chosen)
+    else:
+        apply_retired_processing_for_env_slots(settings, raw, env_authored)
     apply_at_read_seam(settings, merged=True)
     if sources_out is not None:
         sources_out.update({key: settings.get(key) for key in sources_out})
     return _deployment_policy.effective_settings(settings)
 
 
+def retained_tier_fact(document: Any) -> dict:
+    """``{"tier", "launch"}``: the retired global tier a document keeps (``model_slots.retained_processing_pair``) and
+    the launch map its reader fills it after, so an editor shows the fill on routes it has not saved; {} without one.
+    Web search, a route no role editor changes, holds its fill in ``launch`` as its own: a tier chosen there keeps it."""
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, fill_retained_processing, retained_processing_pair
+    from ouroboros.settings_launch_inputs import has_role_map_layer
+
+    loaded = normalize_settings_raw(document) if isinstance(document, dict) else {}
+    if not (legacy := retained_processing_pair(loaded)):
+        return {}
+    with _settings_integrity.settings_read_environ(_settings_integrity.skill_environ()):
+        launch = settings_of_document({key: value for key, value in loaded.items() if key != PROCESSING_PREFERENCE_KEY})
+    key = MODEL_PROCESSING_PREFERENCES_KEY
+    chosen = sorted(normalize_model_role_options(key, loaded[key])[0]) if has_role_map_layer(loaded, key) else []
+    fill_retained_processing(filled := dict(launch), legacy, chosen=chosen)
+    tiers = normalize_model_role_options(key, launch.get(key))[0]
+    if search := normalize_model_role_options(key, filled.get(key))[0].get("websearch"):
+        tiers["websearch"] = search
+    return {"tier": legacy, "launch": tiers, **({"chosen": chosen} if chosen else {})}
+
+
+def tier_edit_facts(document: Mapping[str, Any], effective: Mapping[str, Any], *, retained: Optional[dict] = None) -> list:
+    """Settings and Start bind the normalized saved map, the retained tier's pre-fill inputs and the map in force.
+
+    With a saved map the old global key is migration input, not an editable source: a route moving its fill still
+    changes the effective map, but merely cleaning the retired key need not change any fact here.
+    """
+    key = MODEL_PROCESSING_PREFERENCES_KEY
+    return [document.get(key), retained_tier_fact(document) if retained is None else retained,
+            normalize_model_role_options(key, effective.get(key))[0]]
+
+
 def save_settings(
     settings: dict,
     *,
     allow_elevation: bool = False,
-    onboarding_safety_default: bool = False,
 ) -> None:
     """Persist a view; only an owner writer's authored_keys authors a first saved-choice key.
 
     Existing SAVED_CHOICE_SETTINGS survive; changed values alone are not authorship. Elevation
     after initialization is refused (``allow_elevation`` then inert); production calls
     ``initialize_runtime_mode_baseline`` before agent code. Outside Cyber Pro, context lowering
-    needs the owner path; the retired auto-Low flag stays false. ``onboarding_safety_default``
-    allows only a fresh install (no settings file) to choose ``OUROBOROS_SAFETY_MODE="light"``."""
+    needs the owner path; the retired auto-Low flag stays false."""
     _guard_live_settings_write()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     fd = _acquire_settings_lock()
     if fd is None:
         raise TimeoutError(f"Could not acquire settings lock {_settings_lock_path()} within 2 seconds")
     try:
-        authored_keys: tuple[str, ...] = ()
-        allow_safety_lowering = False
-        if onboarding_safety_default:
-            wants_light = str(settings.get("OUROBOROS_SAFETY_MODE", "") or "").strip().lower() == "light"
-            if wants_light and not SETTINGS_PATH.exists():
-                settings = {**settings, "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}
-                authored_keys = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
-                allow_safety_lowering = True
-        settings = prepare_settings_for_persist(
-            settings, authored_keys=authored_keys,
-            allow_safety_lowering=allow_safety_lowering)
+        settings = prepare_settings_for_persist(settings, whole_document=True)
         # Baseline: the in-process pin, else the STRICTEST of the inherited env pin and disk. The env pin
         # exists only so a subprocess inherits the parent's ratchet, so it may only TIGHTEN — letting it
         # RAISE the baseline would be the caller-controlled "previous value" hole of _settings_file_value
@@ -1035,25 +1196,16 @@ def get_mcp_servers() -> list:
 
 
 def get_mcp_tool_timeout_sec() -> int:
-    raw = os.environ.get("MCP_TOOL_TIMEOUT_SEC")
-    if raw:
-        try:
-            parsed = int(raw)
-            if parsed > 0:
-                return parsed
-        except (TypeError, ValueError):
-            pass
-    try:
-        parsed = int(load_settings().get("MCP_TOOL_TIMEOUT_SEC") or 0)
-    except (TypeError, ValueError):
-        parsed = 0
-    return parsed if parsed > 0 else int(SETTINGS_DEFAULTS["MCP_TOOL_TIMEOUT_SEC"])
+    # Like MCP discovery, read the current document with its launch fallback, not an idle worker's old mirror.
+    key = "MCP_TOOL_TIMEOUT_SEC"
+    value = _coerce_setting_value(key, load_settings().get(key))
+    return value if value > 0 else SETTINGS_DEFAULTS[key]
 
 
 def setting_env_text(key: str, value) -> Optional[str]:
     """How ``apply_settings_to_env`` writes one settings value into an environment; ``None`` removes the key."""
-    if value == "" and key in {"OUROBOROS_RETURN_REASONING", "OUROBOROS_MODEL_FALLBACKS"}:
-        return ""  # a blank that means something (no reasoning, no fallback chain) stays present
+    if value == "" and (key in EXPLICIT_BLANK_KEYS or key in {"OUROBOROS_RETURN_REASONING", "OUROBOROS_MODEL_FALLBACKS"}):
+        return ""  # an effective blank that means something stays present
     if value is None or value == "":
         return None
     if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
@@ -1061,11 +1213,11 @@ def setting_env_text(key: str, value) -> Optional[str]:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")) if isinstance(value, (dict, list)) else str(value)
 
 
-def apply_settings_to_env(settings: dict, *, environ=None) -> None:
-    """Push settings into environment variables for supervisor modules."""
+def apply_settings_to_env(settings: dict, *, environ=None, keys=None) -> None:
+    """Project the whole view, or only a committed endpoint's fields, with their input provenance."""
     with _settings_integrity.SETTINGS_ENV_LOCK:
         environ = os.environ if environ is None else environ
-        env_keys = settings_env_keys()
+        selected = None if keys is None else set(keys)
         # Disk-authored ratchets PROJECT ONLY WHAT THE FILE ACTUALLY SAYS: a default standing in for an absent
         # key is not an owner decision, so overwriting/popping the env entry would clobber a legitimately
         # forwarded value (harbor_installed_agent runs with NO settings.json; server_runner documents the same
@@ -1073,7 +1225,9 @@ def apply_settings_to_env(settings: dict, *, environ=None) -> None:
         # the explicit-false owner-Low provenance claim, which would switch the BIBLE P3 scope gate off.
         unauthored = {k for k in _DISK_AUTHORED_SETTINGS if not _settings_file_value(k, "")}
         before = dict(environ)
-        for k in env_keys:
+        for k in settings_env_keys():
+            if selected is not None and k not in selected:
+                continue
             if k in unauthored and not owner_declared_low(
                     environ.get(k) if k == "OUROBOROS_CONTEXT_MODE_AUTO_LOW" else ""):
                 continue
@@ -1082,11 +1236,11 @@ def apply_settings_to_env(settings: dict, *, environ=None) -> None:
                 environ.pop(k, None)
             else:
                 environ[k] = text
-        if not environ.get("OUROBOROS_TASK_REVIEW_MODE"):
+        if selected is None and not environ.get("OUROBOROS_TASK_REVIEW_MODE"):
             environ["OUROBOROS_TASK_REVIEW_MODE"] = str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
         # The note must see this tree's own injected default: labelled here, it drops with the mirror at a Reset;
         # unlabelled it would ride the drop as if the operator had supplied it.
-        _settings_integrity.note_proposal_projection(environ, before, settings)
+        _settings_integrity.note_proposal_projection(environ, before, settings, keys=selected)
 
 
 # PID lock: platform_layer uses OS-released locks on Unix and Windows.

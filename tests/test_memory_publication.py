@@ -3,6 +3,9 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from threading import Barrier
+
+import pytest
+
 from tests._memory_presence_seams import wake_cause_seam as wake_cause_seam
 
 from ouroboros.memory import Memory
@@ -119,7 +122,8 @@ def test_origin_stamp_preserves_hidden_room_zero(tmp_path):
     assert focus_signature(_ctx(tmp_path, room=1))["focus"]["room_id"] == "1"
 
 
-def test_a_publication_writes_its_history_row_first_and_nothing_without_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("landed", [False, True])
+def test_a_publication_writes_its_history_row_first_and_keeps_the_file_without_confirmation(tmp_path, monkeypatch, landed):
     from ouroboros import memory_publication as publication
 
     path, journal = tmp_path / "memory" / "plain.md", tmp_path / "memory" / "plain_journal.jsonl"
@@ -127,18 +131,29 @@ def test_a_publication_writes_its_history_row_first_and_nothing_without_it(tmp_p
     path.write_bytes(b"Old.\n")
     revision = _revision(path)
     author = {"task_id": "t", "focus": {"role": "main"}, "route": "unknown"}
-    monkeypatch.setattr(publication, "append_jsonl", lambda *args, **kwargs: False)
+    real_append = publication.append_jsonl
+    attempted = []
+
+    def lose_confirmation(path, row, **kwargs):
+        attempted.append(path)
+        if landed:
+            assert real_append(path, row, **kwargs)
+        return False
+
+    monkeypatch.setattr(publication, "append_jsonl", lose_confirmation)
     refused = publication.publish_memory_file(path, revision, lambda old: "New.\n", journal=journal, author=author,
                                               source_type="test")
     assert (refused.ok, refused.reason, refused.revision) == (False, "history_unavailable", revision)
-    assert path.read_bytes() == b"Old.\n" and not journal.exists()
-    assert "could not record this version" in publication.publication_refusal(refused, "memory/plain.md")
+    assert path.read_bytes() == b"Old.\n" and journal.exists() == landed
+    refusal = publication.publication_refusal(refused, "memory/plain.md")
+    assert "not confirmed" in refusal and "may add a duplicate entry" in refusal
     mem = Memory(tmp_path)
     mem.ensure_files()
     identity = mem.identity_path().read_bytes()
     reply = _update_identity(_ctx(tmp_path), "I keep one continuous memory across my rooms. " * 3,
                              _revision(mem.identity_path()))
-    assert "history_unavailable" in reply and "could not record this version" in reply
+    assert len(attempted) == 2 and bool(attempted[-1].read_text(encoding="utf-8")) == landed
+    assert "history_unavailable" in reply and "not confirmed" in reply and "may add a duplicate entry" in reply
     assert mem.identity_path().read_bytes() == identity
     monkeypatch.undo()
     order, real_append, real_write = [], publication.append_jsonl, publication.write_bytes_atomic

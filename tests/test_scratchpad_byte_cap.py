@@ -15,6 +15,7 @@ The owner chose blocks that stay until the integrating mind accepts a fold (29 O
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 import logging
 import re
@@ -212,7 +213,6 @@ def test_the_route_window_holds_the_whole_scratchpad_or_refuses_typed_never_cuts
     ``replaces``); this physical limit is the owner-accepted remainder, not a hidden cap."""
     from ouroboros import capability_evidence as ce
     from ouroboros import context_fit as cf
-    from ouroboros import memory_view as mv
     from tests import _memory_view_synthetic as syn
 
     mem = _mem(tmp_path)
@@ -221,7 +221,7 @@ def test_the_route_window_holds_the_whole_scratchpad_or_refuses_typed_never_cuts
     mem.mutate_scratchpad_blocks(lambda _rows: blocks)
     [section] = [sec for sec in build_memory_sections(mem, partition="volatile") if sec.startswith("## Scratchpad")]
     snapshot = syn.snapshot(role="consciousness", story=syn.pages(1, 100), room_facts=syn.room(lane2=3))
-    core = cf.ContextCore("Required core", "Constitution", "b" * 1_000, "", "Identity", section, '"Assignment"', memory_view_json=mv.snapshot_json(snapshot))
+    core = cf.ContextCore("Required core", "Constitution", "b" * 1_000, "", "Identity", section, '"Assignment"', memory_view=canonical_view(snapshot))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
 
     def start():

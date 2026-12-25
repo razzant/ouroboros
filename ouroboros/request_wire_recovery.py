@@ -65,6 +65,7 @@ from ouroboros.request_wire_receipts import (
     WireCandidateManifest,
     WireCandidateSpec,
     _drop_message_reasoning_content,
+    _reseal_same_route,
     bind_wire_candidate,
     bind_wire_compatibility_receipt,
     cache_hint_holders,
@@ -73,6 +74,7 @@ from ouroboros.request_wire_receipts import (
     rebind_clock_candidate,
 )
 from ouroboros.request_wire_resolution import resolve_wire_actions
+from ouroboros.request_wire_google import refused_tool_marker
 from ouroboros.request_wire_temperature import allowed_temperatures, structured_temperatures
 from ouroboros.usage_accounting import PhysicalAttemptCapture
 
@@ -113,6 +115,7 @@ _NON_REASONING_OPTIONAL_FIELDS = tuple(
 )
 _HINT_WITHDRAWAL = {"kind": "drop_field", "fields": ["temperature"], "reason_code": HINT_WITHDRAWAL_REASON}
 SchemaReader = Callable[[set[str]], Optional[set[str]]]
+_WireShape = Tuple[Dict[str, Any], Mapping[str, Any], Optional[WireCandidateManifest]]  # physical, source, receipt
 
 
 @dataclass(frozen=True)
@@ -188,17 +191,12 @@ def current_wire_schema_reader() -> Optional[SchemaReader]:
 
 
 def _safe_target(target: Mapping[str, Any]) -> Dict[str, Any]:
-    return {
-        key: copy.deepcopy(target.get(key))
-        for key in (
-            "provider", "resolved_model", "usage_model", "base_url", "contract_headers",
-            "processing_preference",
-            "processing_native_origin",
-            "requested_reasoning_effort",
-            "temperature_hint",
-        )
-        if target.get(key) is not None
-    }
+    keys = (
+        "provider", "resolved_model", "usage_model", "base_url", "contract_headers", "processing_preference",
+        "processing_native_origin", "requested_reasoning_effort", "temperature_hint", "openrouter_session_base",
+        "profile", "requires_reasoning_echo",
+    )
+    return {key: copy.deepcopy(target.get(key)) for key in keys if target.get(key) is not None}
 
 
 def resolve_temperature_hint(target: Dict[str, Any], temperature: Any, hint: Any) -> Any:
@@ -574,22 +572,24 @@ def _prepare_durable_candidate(
     )
 
 
-def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: bool = False) -> Dict[str, Any]:
+def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: Any = False,
+                       joined: bool = False) -> Dict[str, Any]:
     """Refresh a NEW physical candidate without losing its canonical recovery source.
 
     Recognition precedes stamping: a projected custom-tool payload is not the
     source from which its effort/dialect actions were derived. Stamp the bound
     physical body and source with the same line. Same invocation rejoins never
-    enter this preparation seam. ``alternating``: the line's place in the copy a
-    strict template accepts (``send_clock.stamp_clock_note``).
+    enter this preparation seam. ``alternating``, ``joined``: the line's place in the copy a
+    strict template accepts or at the end of a paged form's last message (``send_clock.stamp_clock_note``).
     """
     from ouroboros.send_clock import stamp_clock_note
 
     registered = _registered(physical_candidate_sha256(payload))
     if registered is None:
-        return stamp_clock_note(payload, blocks=api_surface == "messages", alternating=alternating)
+        return stamp_clock_note(payload, blocks=api_surface == "messages", alternating=alternating, joined=joined)
     refreshed, source = rebind_clock_candidate(registered.candidate, target=registered.target,
-                                               source_payload=registered.source_payload, alternating=alternating)
+                                               source_payload=registered.source_payload, alternating=alternating,
+                                               joined=joined)
     if refreshed is registered.candidate:
         return payload  # no Main policy, or the clock sample is byte-identical
     register_wire_candidate(refreshed, source_payload=source, target=registered.target)
@@ -612,15 +612,18 @@ def _rebind(registered: _RegisteredCandidate, source: Mapping[str, Any]) -> Wire
     )
 
 
-def rebind_registered_source(payload: Mapping[str, Any], transform: Any) -> Optional[Dict[str, Any]]:
+def rebind_registered_source(payload: Mapping[str, Any], transform: Any, *, keep_projection=False) -> Optional[Dict[str, Any]]:
     """The registered wire form of ``payload`` bound again from ``transform(its source)``, the repairs already applied
     to it kept (``applied_actions``: a learned one is learned again on success), registered; None for a payload no
-    registration holds (a carrierless send). A strict template's turn order (``local_role_order``) is repaired here."""
+    registration holds (a carrierless send). Turn-order repair reprojects; projection-independent edits (reply ceiling
+    or a rejected cache hint) reseal both twins without reading the tool catalogue again."""
     registered = _registered(physical_candidate_sha256(payload))
     if registered is None:
         return None
     source = transform(copy.deepcopy(dict(registered.source_payload)))
-    rebound = _rebind(registered, source)
+    rebound = (_reseal_same_route(registered.candidate, target=registered.target, previous_source=registered.source_payload,
+                                  source=source, physical=transform(copy.deepcopy(dict(payload))))
+               if keep_projection else _rebind(registered, source))
     register_wire_candidate(rebound, source_payload=source, target=registered.target)
     return rebound.physical_payload()
 
@@ -631,26 +634,48 @@ def prepare_wire_payload_for_send(
     *,
     api_surface: str,
     logical_payload: Optional[Mapping[str, Any]] = None,
+    reply_budget: Optional[Tuple[str, Callable[[_WireShape, Callable[[Dict[str, Any]], _WireShape]], _WireShape]]] = None,
 ) -> Dict[str, Any]:
-    """Apply frozen evidence and bind the exact payload immediately before send."""
+    """Project without registering; a raised Main send may size or choose a reprojected source before sealing."""
     detached = copy.deepcopy(dict(payload))
-    digest = physical_candidate_sha256(detached)
     state = _WIRE_CALL_STATE.get()
-    existing = next(
-        (item for item in reversed(state.registered)
-         if item.candidate.candidate_sha256 == digest),
-        None,
-    )
-    if existing is not None:
-        register_wire_candidate(existing.candidate, source_payload=existing.source_payload,
-                                target=existing.target, logical_payload=logical_payload)
-        return existing.candidate.physical_payload()
+
+    def project(source: Dict[str, Any]) -> _WireShape:
+        candidate = _project_send(target, source, api_surface)
+        if candidate is not None:
+            return candidate.physical_payload(), source, candidate
+        for key in state.metadata_drop_fields:
+            if key in _NON_REASONING_OPTIONAL_FIELDS:
+                source.pop(key, None)
+        return source, source, None
+
+    if existing := _registered(physical_candidate_sha256(detached)):
+        candidate, detached, target = existing.candidate, existing.source_payload, existing.target
+        prepared = candidate.physical_payload(), detached, candidate
+    else:
+        prepared = project(detached)
+    field, size = reply_budget or ("", None)
+    physical, detached, candidate = size(prepared, project) if size is not None else prepared
+    if field and physical[field] != detached[field]:
+        source = {**detached, field: physical[field]}
+        if candidate is not None:
+            candidate = _reseal_same_route(candidate, target=target, previous_source=detached,
+                                           source=source, physical=physical)
+        detached = source
+    if candidate is None:
+        # A carrierless send keeps exact physical/logical identity; optional field repairs teach nothing durable.
+        _WIRE_CALL_STATE.set(replace(state, current=None, settled=None, physical_payload=copy.deepcopy(physical),
+            logical_payload_sha256=physical_candidate_sha256(logical_payload if logical_payload is not None else payload)))
+    else:
+        register_wire_candidate(candidate, source_payload=detached, target=target, logical_payload=logical_payload)
+    return physical
+
+
+def _project_send(target, detached, api_surface):
     try:
-        candidate = (
-            _prepare_direct_openai_candidate(target, detached, api_surface)
-            if _direct_openai_tool_source(target, detached, api_surface)
-            else _prepare_durable_candidate(target, detached, api_surface)
-        )
+        return (_prepare_direct_openai_candidate(target, detached, api_surface)
+                if _direct_openai_tool_source(target, detached, api_surface)
+                else _prepare_durable_candidate(target, detached, api_surface))
     except CustomToolProjectionError:
         # An unrepresentable catalog is a representation failure of the CUSTOM
         # rung, not a malformed payload: fall to the function dialect (the
@@ -662,29 +687,12 @@ def prepare_wire_payload_for_send(
         # to the raw-send path below, not escape as a local ValueError that
         # kills the call before anything reaches the provider.
         try:
-            candidate = _prepare_direct_rung_candidate(
-                target, detached, api_surface,
-                dialect="function",
-                reason_code="requested_wire_form", ordinal=1,
-            )
+            return _prepare_direct_rung_candidate(target, detached, api_surface, dialect="function",
+                                                  reason_code="requested_wire_form", ordinal=1)
         except (TypeError, ValueError):
-            candidate = None
+            return None
     except (TypeError, ValueError):
-        candidate = None
-    if candidate is None:
-        for field in state.metadata_drop_fields:
-            if field in _NON_REASONING_OPTIONAL_FIELDS:
-                detached.pop(field, None)
-        # Carrierless sends still own exact physical/logical identity. They can
-        # repair optional fields without learning a durable wire contract.
-        _WIRE_CALL_STATE.set(replace(state, current=None, settled=None,
-            physical_payload=copy.deepcopy(detached),
-            logical_payload_sha256=physical_candidate_sha256(
-                logical_payload if logical_payload is not None else payload)))
-        return detached
-    register_wire_candidate(candidate, source_payload=detached, target=target,
-                            logical_payload=logical_payload)
-    return candidate.physical_payload()
+        return None
 
 
 def current_wire_candidate() -> Optional[WireCandidateManifest]:
@@ -715,18 +723,19 @@ def registered_source_payload(payload: Mapping[str, Any]) -> Optional[Mapping[st
     that source so the reply allowance stays a function of the source bytes and the
     unchanged form keeps its registration (a projected dialect carries extra bytes).
     """
-    digest = physical_candidate_sha256(payload)
-    return next((item.source_payload for item in reversed(_WIRE_CALL_STATE.get().registered)
-                 if item.candidate.candidate_sha256 == digest), None)
+    registered = _registered(physical_candidate_sha256(payload))
+    return registered.source_payload if registered is not None else None
 
 
-def note_wire_send_succeeded(capture: Any, target: Optional[Dict[str, Any]] = None, *, unpriced_add_on: bool = False) -> None:
+def note_wire_send_succeeded(capture: Any, target: Optional[Dict[str, Any]] = None, *,
+                             unpriced_add_on: bool = False, has_nontext_input: bool = False) -> None:
     state = _WIRE_CALL_STATE.get()
     if not isinstance(capture, PhysicalAttemptCapture):
         return
     if target is not None:
         target["received_attempt_id"] = capture.attempt_id
         target["received_unpriced_add_on"] = unpriced_add_on
+        target["received_has_nontext_input"] = bool(has_nontext_input)
     if state.current and capture.candidate_raw_sha256 == state.current.candidate.candidate_sha256:
         _WIRE_CALL_STATE.set(replace(state, settled=(state.current, capture)))
 
@@ -1341,7 +1350,8 @@ def plan_nonlearning_optional_retry(
             or any(token in evidence.code for token in _NON_COMPATIBILITY_CODE_TOKENS)):
         return None
     provider = str((target or {}).get("provider") or "").strip().lower()
-    if (_named_message_reasoning_content(payload, evidence, low, provider=provider)
+    if not (target or {}).get("requires_reasoning_echo") and (
+            _named_message_reasoning_content(payload, evidence, low, provider=provider)
             or (_field_less_hint_drop(payload, evidence, low, provider=provider) or {}).get("fields") == [MESSAGE_REASONING_CONTENT_FIELD]):
         repaired = copy.deepcopy(dict(payload))
         _drop_message_reasoning_content(repaired)
@@ -1412,6 +1422,9 @@ def _processing_retry(payload: Mapping[str, Any], error: Any,
         return None
     if registered is None:
         current[field] = standard
+        if provider == "openrouter" and field == "service_tier":
+            from ouroboros.openrouter_attribution import seal_openrouter_session_id
+            seal_openrouter_session_id(route, current)
         return current
     try:
         candidate, source, send_target = rebind_processing_candidate(
@@ -1452,6 +1465,14 @@ def plan_next_wire_retry(
     from ouroboros.transport_custody import is_processing_refusal
     if processing_only or is_processing_refusal(error):
         return _processing_retry(current, error, target)
+    if (not body_error and registered is not None and registered.target.get("provider") == "openai-compatible"
+            and registered.candidate.source_profile.api_surface == "chat.completions"
+            and refused_tool_marker(error, current)):
+        # Google's own refusal (#5269), direct or forwarded: the generic classifier does not read it.
+        google = _plan_retry(_wire_rejection(error), classify=lambda send, **_: PendingWireAction(
+            send.candidate.accepted_profile, _field_drop("tools.cache_control")))
+        if google is not None:
+            return google
     planned = (
         plan_wire_retry_from_body_error(error)
         if body_error else

@@ -119,8 +119,14 @@ def test_exact_fit_reaches_ordinary_round_dispatch(lane, monkeypatch):
     lane["count"] = lambda payload: 10_050
     reply = _Response(text="local")
     reply._payload["usage"]["prompt_tokens"] = 10_050  # the server reports the input it counted exactly
-    monkeypatch.setattr(lane["client"], "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
-        completions=SimpleNamespace(create=lambda **candidate: lane["sent"].append(deepcopy(candidate)) or reply))))
+    manager = local_model.get_manager()
+    evidence = manager.serving_context_evidence
+    binding = {"host": "127.0.0.1", "port": 1, "pid": lane["pid"], "fingerprint": {"start_time": "fixture"}}
+    manager.serving_context_evidence = lambda **kw: {**evidence(**kw), "density_binding": binding}
+    monkeypatch.setattr(local_model, "get_manager", lambda: manager)
+    monkeypatch.setattr(lane["client"], "_get_local_client", lambda: SimpleNamespace(
+        base_url="http://127.0.0.1:1/v1/", chat=SimpleNamespace(completions=SimpleNamespace(
+            create=lambda **candidate: lane["sent"].append(deepcopy(candidate)) or reply))))
     admitted, admission = [], llm_attempt.main_context_fit_refusal
     monkeypatch.setattr(llm_attempt, "main_context_fit_refusal",
                         lambda request: admitted.append(request.prompt_tokens_bounded_estimate) or admission(request))
@@ -145,7 +151,8 @@ def test_exact_fit_reaches_ordinary_round_dispatch(lane, monkeypatch):
     assert "text " * 10_000 in json.dumps(lane["sent"][0])
     # The exact count admitted it (its receipt keeps no estimator count); the anchor still learns on the
     # estimator count of the bytes it answered, so this route keeps its own calibration.
-    anchor, floor = main_input_anchor(ctx.accumulated_usage, plan)
+    assert ctx.context_fit_plan.density_scope == ua.last_physical_attempt_capture().density_scope != ""
+    anchor, floor = main_input_anchor(ctx.accumulated_usage, ctx.context_fit_plan)
     assert (anchor.input_tokens, anchor.estimate_tokens, floor) == (10_050, admitted[-1], 10_050)
 
 

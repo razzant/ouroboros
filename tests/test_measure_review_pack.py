@@ -39,6 +39,7 @@ def isolated_roots(tmp_path, monkeypatch):
 
     data = tmp_path / "data"
     data.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
     monkeypatch.setattr(cfg, "DATA_DIR", data)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", data / "settings.json")
     return data
@@ -71,21 +72,30 @@ def _no_bpe():
     raise mrp.TokenizerUnavailable("not cached (test)")
 
 
-def test_window_resolution_reads_the_evidence_cache_only(isolated_roots, monkeypatch):
+def test_window_resolution_reads_the_evidence_cache_only(isolated_roots, synthetic_repo, monkeypatch):
+    from functools import partial
+
     import ouroboros.capability_evidence as ce
     import ouroboros.reviewer_window as rw
-    from ouroboros.deadline_utils import utc_now
-    from ouroboros.reviewer_window import reviewer_route
+    from ouroboros import config
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.tools import review, review_admission
+
+    model = "openai/gpt-5.6-terra"
+    settings = {"OPENROUTER_API_KEY": "fixture-key"}
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_TOKENS", "65536")
+    plan = _plan([(model, "api_chat", "")])
+    monkeypatch.setattr("ouroboros.reviewer_slot_config.commit_triad_delivery", lambda: plan)
+    monkeypatch.setattr(mrp, "_o200k", _no_bpe)
 
     def boom(*_args, **_kwargs):
-        raise AssertionError("the measurer must never fetch provider metadata, probe, or persist evidence")
+        pytest.fail("the measurer must never fetch provider metadata or persist evidence")
 
-    # Every network seam under `probe`, the persisting writer, and the FETCHING
-    # resolver the runtime uses all raise: the measurer must not reach any of them.
     for seam in ("_provider_metadata_window", "_local_health_window", "_store_evidence"):
         monkeypatch.setattr(ce, seam, boom)
-    monkeypatch.setattr(rw, "resolve_reviewer_window", boom)
-    monkeypatch.setattr(rw, "reviewer_context_window", boom)
+    monkeypatch.setattr("socket.socket.connect", boom)
     calls = []
     real_probe = ce.probe
 
@@ -94,29 +104,42 @@ def test_window_resolution_reads_the_evidence_cache_only(isolated_roots, monkeyp
         return real_probe(*args, **kwargs)
 
     monkeypatch.setattr(ce, "probe", recording_probe)
-    model = "openai/gpt-5.6-terra"
-
     window, evidence = mrp._cached_window(model)
     assert window == rw.REVIEWER_FULL_WINDOW  # the ladder's own unknown-route default
     assert "window unknown (cache-only)" in evidence
     assert calls and all(call["allow_fetch"] is False for call in calls)
     assert not (isolated_roots / "state" / "capability_evidence.json").exists()
 
-    # A cached record is served as-is, still without any fetch.
-    provider, base_url = reviewer_route(model)
-    fp = ce.route_fingerprint(provider=provider, base_url=base_url, model=model)
+    target = resolve_target(model, settings)
+    fp = ce.route_fingerprint(**{key: target["capability_route"][key] for key in ("provider", "base_url", "model")})
     store = isolated_roots / "state" / "capability_evidence.json"
     store.parent.mkdir(parents=True)
     store.write_text(json.dumps({"probes": {fp: {
-        "window_tokens": 400_000, "status": "confirmed", "source": "provider_metadata",
-        "ts": utc_now().isoformat(),
+        "window_tokens": 128_000, "status": "confirmed", "source": "provider_metadata",
+        "ts": ce.utc_now_iso(),
     }}}), encoding="utf-8")
-    window, evidence = mrp._cached_window(model)
-    assert (window, evidence) == (400_000, "confirmed (cache-only)")
+    ce.record_token_density(isolated_roots, model, prompt_chars=420_000, prompt_tokens=96_000,
+                            tokenizer=target_scope(target))
+    ce.record_token_density(isolated_roots, model, prompt_chars=420_000, prompt_tokens=200_000,
+                            tokenizer="tokenizer-v1:owned:other-recipient")
+    before = store.read_bytes()
+    monkeypatch.setattr(ce, "_store_transaction", boom)
+    fit = mrp.measure(synthetic_repo)["fit"]
+    [seat] = fit["slots"].values()
+    assert (seat["window"], seat["evidence"]) == (128_000, "confirmed (cache-only)")
+    assert seat["density"] == pytest.approx(0.96) and seat["density_source"] == "measured"
+    assert fit["quorum_input_limit_chars_div_4"] == seat["input_limit_chars_div_4"] == 80_000
 
-    limit, slots = mrp._quorum_limit([model])
-    assert slots[model]["window"] == 400_000 and slots[model]["evidence"] == "confirmed (cache-only)"
-    assert 0 < limit == slots[model]["input_limit_chars_div_4"] < 400_000
+    # On the same cache, the gate accepts this bound but not an irreducible packet one token larger.
+    monkeypatch.setattr(review, "reviewer_context_window", partial(rw.reviewer_context_window, allow_fetch=False))
+    slots, votes = review_admission.packet_seats(plan, [0])
+    for size in (80_000, 80_001):
+        _, _, refused = review_admission.fit_triad_prompt(
+            [model], lambda *_args: ("x" * (size * 4), 1), "files", "diff", "app.py", synthetic_repo,
+            slots=slots, votes=votes, compact_diff=lambda: "")
+        assert bool(refused) == (size > 80_000)
+    assert all(call["allow_fetch"] is False for call in calls)
+    assert store.read_bytes() == before
 
 
 def test_o200k_is_never_downloaded(tmp_path, monkeypatch):
@@ -147,9 +170,7 @@ def test_headroom_is_derived_from_the_zero_diff_message(synthetic_repo, isolated
     from ouroboros.utils import estimate_tokens
 
     limit = 10_000
-    monkeypatch.setattr(mrp, "_quorum_limit", lambda models: (limit, {
-        m: {"window": 1_000_000, "evidence": "window unknown (cache-only)", "input_limit_chars_div_4": limit}
-        for m in models}))
+    monkeypatch.setattr(mrp, "_quorum_limit", lambda *_args: (limit, {}, limit))
     monkeypatch.setattr(mrp, "_o200k", _no_bpe)
 
     report = mrp.measure(synthetic_repo)
@@ -168,7 +189,7 @@ def test_headroom_is_derived_from_the_zero_diff_message(synthetic_repo, isolated
     # _assemble_prompt with an empty pack and diff), the fixed user turn.
     head = (mm._CONSTITUTIONAL_PREAMBLE + "### BIBLE.md (Full Text)\n\n" + SYNTHETIC_BIBLE
             + "\n\n---\n\n## REVIEW INSTRUCTIONS\n\n")
-    prefix = mrp._governance_prefix(synthetic_repo, ["app.py"], fit["api_pack_models"])
+    prefix = mrp._governance_prefix(synthetic_repo, ["app.py"], limit)
     stable, tail = prefix["stable_prefix"], prefix["governance_tail"]
     dynamic = (f"{tail}\n\n" if tail else "") + review._REVIEW_PROMPT_TEMPLATE_DYNAMIC.format(
         goal_section=build_goal_section("", "", ""), scope_section="", current_files_section="",
@@ -196,6 +217,8 @@ def _plan(rows):
     return {
         "models": [model for model, _route, _actor, _native in rows],
         "routes": [ReviewRouteKind(route) for _model, route, _actor, _native in rows],
+        "slot_ids": [f"slot_{index}" for index in range(1, len(rows) + 1)],
+        "session_profiles": [""] * len(rows), "use_local": [False] * len(rows),
         "subagent_ids": [actor for _model, _route, actor, _native in rows],
         "retrieves": [delivery_retrieves(ReviewRouteKind(route), native) for _model, route, _actor, native in rows],
     }
@@ -212,7 +235,7 @@ def test_saved_direct_native_panel_has_no_packet_headroom(synthetic_repo, isolat
     from tests.review_pool_rosters import pool_roster, pool_seat
 
     monkeypatch.setenv('OUROBOROS_SUBAGENTS', pool_roster(pool_seat('reader', 'openai/native', delivery='native')))
-    monkeypatch.setattr(mrp, '_quorum_limit', lambda _models: pytest.fail('native rows cannot constrain a packet'))
+    monkeypatch.setattr(mrp, '_quorum_limit', lambda *_args: pytest.fail('native rows cannot constrain a packet'))
     monkeypatch.setattr(mrp, '_o200k', _no_bpe)
     report = mrp.measure(synthetic_repo)
     assert report['fit']['no_api_pack'].startswith('no API pack is assembled')
@@ -235,18 +258,18 @@ def test_only_the_rows_that_receive_the_api_pack_bound_the_headroom(synthetic_re
     ]))
     sized = []
 
-    def _limit(models):
-        sized.append(list(models))
-        return 10_000, {m: {"window": 1_000_000, "evidence": "e", "input_limit_chars_div_4": 10_000} for m in models}
+    def _limit(seats, votes):
+        sized.append(([seat.model for seat in seats], votes))
+        return 10_000, {seat.slot_id: {"model": seat.model} for seat in seats}, 10_000
 
     monkeypatch.setattr(mrp, "_quorum_limit", _limit)
     monkeypatch.setattr(mrp, "_o200k", _no_bpe)
 
     fit = mrp.measure(synthetic_repo)["fit"]
 
-    assert sized == [["openai/packet"]]
+    assert sized == [(["openai/packet"], (["slot_1"], 0))]
     assert fit["panel_models"] == ["openai/packet", "claude=opus", "openai/native"]
-    assert fit["api_pack_models"] == ["openai/packet"] and list(fit["slots"]) == ["openai/packet"]
+    assert fit["api_pack_models"] == ["openai/packet"] and list(fit["slots"]) == ["slot_1"]
     assert [(r["route"], r["subagent_id"], r["receives_pack"]) for r in fit["panel_rows"]] == [
         ("api_chat", "", True), ("agent_session", "", False), ("api_chat", "reviewer-b", False)]
     assert fit["quorum_input_limit_chars_div_4"] == 10_000 and "no_api_pack" not in fit
@@ -262,8 +285,8 @@ def test_an_all_retrieving_panel_reports_no_api_pack_instead_of_a_number(
     monkeypatch.setattr(rsc, "commit_triad_delivery", lambda: _plan([
         ("claude=opus", "agent_session", ""), ("openai/native", "api_chat", "reviewer-b", True)]))
 
-    def _never(models):
-        raise AssertionError(f"no api row receives a pack, nothing to size: {models}")
+    def _never(*_args):
+        pytest.fail("no api row receives a pack, nothing to size")
 
     monkeypatch.setattr(mrp, "_quorum_limit", _never)
     monkeypatch.setattr(mrp, "_o200k", _no_bpe)
@@ -284,7 +307,7 @@ def test_a_checkout_whose_index_is_not_its_working_tree_is_refused(synthetic_rep
     """Every pack reads working-tree text, while the index arms take the staged
     list: one change only when the index IS the working tree, so an unstaged edit
     or an untracked file is a typed refusal and a clean checkout is measured."""
-    monkeypatch.setattr(mrp, "_quorum_limit", lambda models: (10_000, {}))
+    monkeypatch.setattr(mrp, "_quorum_limit", lambda *_args: (10_000, {}, 10_000))
     monkeypatch.setattr(mrp, "_o200k", _no_bpe)
 
     assert mrp.measure(synthetic_repo)["staged_paths"] == ["app.py"]
@@ -309,13 +332,13 @@ def test_repo_selects_every_governance_corpus(synthetic_repo, isolated_roots, mo
     TIERED `governance_context`, not from three composed books: the checklist
     section and the constitutional head are inlined, while DEVELOPMENT, DESIGN and
     ARCHITECTURE arrive as navigation whose disposition the manifest records."""
-    monkeypatch.setattr(mrp, "_quorum_limit", lambda models: (10_000, {}))
+    monkeypatch.setattr(mrp, "_quorum_limit", lambda *_args: (10_000, {}, 10_000))
     monkeypatch.setattr(mrp, "_o200k", _no_bpe)
 
     head = mrp._constitutional_head(synthetic_repo)
     assert SYNTHETIC_BIBLE in head
     assert (mrp.REPO_ROOT / "BIBLE.md").read_text(encoding="utf-8") not in head
-    prefix = mrp._governance_prefix(synthetic_repo, ["app.py"], ["openai/packet"])
+    prefix = mrp._governance_prefix(synthetic_repo, ["app.py"], 10_000)
     # Core section cut at the next "\n## " (its own trailing newline kept) + "\n"
     # + the body layer cut the same way + "\n\n" + the stripped archive — the
     # runtime's `_load_checklist_section` (body layer) join.
@@ -347,7 +370,7 @@ def test_repo_selects_every_governance_corpus(synthetic_repo, isolated_roots, mo
     assert parts["checklist_section_plus_archive"]["chars"] == len(prefix["checklist_section"])
     assert report["zero_diff_message"]["parts"]["constitutional_head_preamble_plus_BIBLE"]["chars"] == len(head)
     # A panel with no api row assembles no packet, so it asks for no governance.
-    empty = mrp._governance_prefix(synthetic_repo, ["app.py"], [])
+    empty = mrp._governance_prefix(synthetic_repo, ["app.py"], None)
     assert empty["governance_tail"] == "" and empty["manifest"] == []
 
 
@@ -356,7 +379,7 @@ def test_a_staged_deletion_is_parsed_like_the_host_parses_name_status(
     """``--name-only`` listed a deleted path as a CURRENT one, so an arm could pack
     a path that resolves to nothing. The entries come from the host's own
     ``parse_git_name_status`` instead, and a ``D`` entry stays a deletion."""
-    monkeypatch.setattr(mrp, "_quorum_limit", lambda models: (10_000, {}))
+    monkeypatch.setattr(mrp, "_quorum_limit", lambda *_args: (10_000, {}, 10_000))
     monkeypatch.setattr(mrp, "_o200k", _no_bpe)
     old = synthetic_repo / "old.py"
     old.write_text("LEGACY_PALETTE = ['red'] * 40  # deleted-file HEAD content 4b7d\n" * 20, encoding="utf-8")
@@ -369,8 +392,9 @@ def test_a_staged_deletion_is_parsed_like_the_host_parses_name_status(
     assert sorted(mrp._staged_entries(synthetic_repo)) == [("D", "old.py", "old.py"), ("M", "app.py", "app.py")]
     report = mrp.measure(synthetic_repo)
     assert sorted(report["staged_paths"]) == ["app.py", "old.py"]  # the triad's --name-only list, unchanged
-    # The deleted path has no body to pack — a zero-char pack fragment, not a missing row.
-    assert report["touched_pack"]["per_file"]["old.py"]["chars"] == 0
+    # The deleted path has no body to pack: its fragment is the line saying so, as a packet seat reads it.
+    assert report["touched_pack"]["per_file"]["old.py"]["chars"] == len(
+        "### old.py\n\n*(no file of this name after the change)*\n")
     assert report["touched_pack"]["per_file"]["app.py"]["chars"] > 0
 
 
@@ -378,7 +402,7 @@ def test_main_prints_the_triad_packet_parts(
         synthetic_repo, isolated_roots, monkeypatch, capsys):
     monkeypatch.setattr('ouroboros.reviewer_slot_config.commit_triad_delivery',
                         lambda: _plan([('openai/packet', 'api_chat', '')]))
-    monkeypatch.setattr(mrp, "_quorum_limit", lambda models: (10_000, {}))
+    monkeypatch.setattr(mrp, "_quorum_limit", lambda *_args: (10_000, {}, 10_000))
     monkeypatch.setattr(mrp, "_o200k", _no_bpe)
     assert mrp.main(["--repo", str(synthetic_repo)]) == 0
     out = capsys.readouterr().out

@@ -125,14 +125,24 @@ def said_once(label: str) -> str:
 
 
 def switch_state(root, *, require_stop_source: bool = False) -> str:
-    """The switch as a place's quiet line names it, from the reading intake folds (``presence_admission.switch_cause``:
-    ``on`` | ``off`` | ``panic`` | ``unknown``), so the words why a place is quiet follow its admission. A read that
-    fails is ``unknown``: no claim (intake stays closed on it, the view says nothing)."""
+    """The switch as a place's quiet line names it (``on`` | ``off`` | ``panic`` | ``unknown``): no claim about a
+    live clock this read cannot see. ``require_stop_source`` selects the separate SSH startup reading."""
     from ouroboros.presence_admission import switch_cause
     try:
         return switch_cause(root, require_stop_source=True) if require_stop_source else switch_cause(root)
     except Exception:
         log.warning("Consciousness switch unreadable for the place views", exc_info=True)
+        return "unknown"
+
+
+def linked_speech_switch_state(root) -> str:
+    """Control read for already-authorized linked speech, separate from the Places display."""
+    from ouroboros.presence_admission import linked_speech_switch_cause
+
+    try:
+        return linked_speech_switch_cause(root)
+    except Exception:
+        log.warning("Consciousness switch unreadable for linked speech", exc_info=True)
         return "unknown"
 
 
@@ -160,15 +170,16 @@ def queue_peer_channel_change(root, link_id: str) -> None:
         _PEER_CHANGES.add(key)
 
     def publish() -> None:
-        from ouroboros import peer_channel, peer_links
+        from ouroboros import peer_channel, peer_link_store
         from ouroboros.gateway.ws import broadcast_ws_sync
 
         with _PEER_CHANGE_LOCK:
             _PEER_CHANGES.discard(key)
-        if not peer_channel.door_status(root)["listening"]:
-            return  # the owning server has already released the door
+        door = peer_channel.door_status(root)
+        if not (door.get("listening") or (door.get("tls") or {}).get("listening")):
+            return  # the owning server has already released the doors
         try:
-            link = peer_links.read_registry(root)["links"].get(link_id)
+            link = peer_link_store.read_registry(root)["links"].get(link_id)
             if link and (place_id := link.get("place_id")):
                 broadcast_ws_sync({"type": "extension_lifecycle", "skill": "ouroboros", "action": "place_changed",
                                    "data": {"place_id": place_id}})
@@ -190,7 +201,7 @@ def peer_channel_view(
     owner_retry: Any = None, holder=None, pairing_expires_at: float = 0.0, last_check_detail: str = "",
 ) -> dict[str, Any] | None:
     """Project a place's channel status without constructing a holder or probing the network."""
-    from ouroboros import peer_channel, peer_links
+    from ouroboros import peer_channel, peer_channel_tls, peer_link_store
 
     def state(name: str, reason: str = "", *, since: str = "", detail: str = "") -> dict[str, Any]:
         return {"state": name, "since": since, "reason": reason, "subreason": "", "detail": detail,
@@ -198,8 +209,8 @@ def peer_channel_view(
 
     if row is None:
         try:
-            row = peer_links.read_registry(root)["links"].get(link_id)
-        except peer_links.PeerLinkError:
+            row = peer_link_store.read_registry(root)["links"].get(link_id)
+        except peer_link_store.PeerLinkError:
             return None
     if not isinstance(row, Mapping) or not peer_channel.is_channel_link(row):
         return None
@@ -207,9 +218,10 @@ def peer_channel_view(
     if role not in (peer_channel.ROLE_RECEIVER, peer_channel.ROLE_OPENER):
         return None
     door = peer_channel.door_status(root)
-    if not door["listening"]:
+    used = door["tls"] if peer_channel_tls.wants_tls(row) else door  # a v3 link's letters use the TLS door only
+    if not used["listening"]:
         if door.get("registered"):
-            return {**state("stopped", "door_not_running", detail=door["error"]), "error_code": door["error_code"]}
+            return {**state("stopped", "door_not_running", detail=used["error"]), "error_code": used["error_code"]}
         return state("unknown", "not_owner_process")
     if role == peer_channel.ROLE_RECEIVER:
         return state("listening")
@@ -253,15 +265,15 @@ def peer_channel_view(
 
 def place_view(root, place, *, declarations: list[dict] | None = None, allowance: dict | None = None,
                brief: bool = False, records=None, facts=None, switch: str | None = None,
-               channel_switch: str | None = None, peer_work: Any = _NO_WORK_READ,
+               channel_switch: str | None = None, work_hold: str | None = None, peer_work: Any = _NO_WORK_READ,
                peer_room: Any = _NO_WORK_READ) -> dict[str, Any]:
     """Stored facts for status/launch; the owner surface also resolves connector capabilities. ``records`` is one
     ``places.place_records`` read shared by a list; its circle and description facts join the place here, the
     circle's words only in a brief view (the list names them once, ``places_view``). ``switch`` is one
     plain switch read shared by a list (read here when absent); only the link's channel uses the strict reading.
     A full view says why the place is quiet now as ``quiet`` (``consciousness_view.place_quiet``: never stored). A linked Ouroboros's place
-    also carries ``peer_effective`` (``peer_links.effective_permissions``), likewise derived. ``facts`` is one
-    ``place_arrivals.place_facts`` read shared by a list (rooms only for a brief one; read here when absent)."""
+    also carries ``peer_effective`` (``peer_links.place_permissions``); ``work_hold`` can share its installation veto.
+    ``facts`` is one ``place_arrivals.place_facts`` read shared by a list (rooms only for a brief one; read here when absent)."""
     from ouroboros.consciousness_allowance import allowance_window
     from ouroboros.place_arrivals import place_facts
     from ouroboros.places import place_model_route
@@ -294,7 +306,7 @@ def place_view(root, place, *, declarations: list[dict] | None = None, allowance
             plain, strict = _switch_states_for_links(root)
             switch = plain if switch is None else switch
             channel_switch = strict if channel_switch is None else channel_switch
-        linked = place_permissions(root, place, peer, switch=switch)
+        linked = place_permissions(root, place, peer, work_hold=work_hold)
         result.update(peer=peer, peer_effective=linked, peer_facts=peer_facts_line(peer, linked),
                       link=link_card(root, place.place_id, records=records, switch=channel_switch))
     cause = "place:" + place.place_id
@@ -395,6 +407,8 @@ def places_view(root, *, owner_reading: bool = False) -> dict:
     allowance = allowance_window(root, allow_stale=True) or {}
     peers = [p for p in records.places.values() if p.connector == "ouroboros"]
     switch, channel_switch = _switch_states_for_links(root) if peers else (switch_state(root), None)
+    from ouroboros.presence_admission import assignment_hold
+    work_hold = assignment_hold(root) if peers else None
     facts = place_facts(root, records.places.values())
     linked = peers if owner_reading else []
     works = peer_works(root, [p.place_id for p in linked]) if linked else {}
@@ -402,7 +416,7 @@ def places_view(root, *, owner_reading: bool = False) -> dict:
     from ouroboros.consciousness_view import connect_note
     return {"migration_problems": migration_problems(root, records), "connect_note": connect_note(switch),
             "places": [place_view(root, p, declarations=declarations, allowance=allowance, records=records,
-                                  facts=facts, switch=switch, channel_switch=channel_switch,
+                                  facts=facts, switch=switch, channel_switch=channel_switch, work_hold=work_hold,
                                   **({"peer_work": works.get(p.place_id), "peer_room": talks.get(p.place_id)}
                                      if owner_reading and p.connector == "ouroboros" else {}))
                        for p in records.places.values()],
@@ -456,6 +470,7 @@ def any_assignment_permission(answers) -> bool | None:
 def letters_can_start_work(root: Any, *, records=None) -> bool | None:
     """The letter door's own reading for the switch turn and preview."""
     from ouroboros.peer_links import place_permissions
+    from ouroboros.presence_admission import assignment_hold
 
     try:
         if records is None:
@@ -463,8 +478,8 @@ def letters_can_start_work(root: Any, *, records=None) -> bool | None:
         places = [place for place in records.places.values() if place.connector == "ouroboros"]
         if not places:
             return False
-        switch = switch_state(root)
-        return any_assignment_permission(place_permissions(root, place, records.peer(place.place_id), switch=switch)
+        work_hold = assignment_hold(root)
+        return any_assignment_permission(place_permissions(root, place, records.peer(place.place_id), work_hold=work_hold)
                                          .get("assignments") for place in places)
     except Exception:  # noqa: BLE001 - unread is not a claim that letters do or do not start work
         log.debug("Linked places unreadable for the switch's words", exc_info=True)

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { accountCatalogRefreshKey } from '../modules/settings_catalog.js';
 
-function statusView({ profileId = 'work', verification = 'passed' } = {}) {
+function statusView({ profileId = 'work', verification = 'passed', verifiedAt = '' } = {}) {
     return {
         reads: { accounts: 'ok' },
         snapshot: {
@@ -10,7 +10,7 @@ function statusView({ profileId = 'work', verification = 'passed' } = {}) {
                 profiles: [{
                     profile: { harness_id: 'codex', profile_id: profileId, enabled: true },
                     identity: { email: `${profileId}@example.test` },
-                    status: { verification },
+                    status: { verification, last_verified_at: verifiedAt },
                 }],
                 harnessAccounts: [],
             },
@@ -31,6 +31,19 @@ test('account login/status changes produce a new catalog refresh key', () => {
         'a reconnect/status transition is observable');
     assert.notEqual(accountCatalogRefreshKey(statusView({ profileId: 'personal' })), settled,
         'a newly settled account is observable');
+    assert.notEqual(accountCatalogRefreshKey(statusView({ verifiedAt: '2026-12-01T10:00:00Z' })), settled,
+        'a new verification under the same name is observable');
+});
+
+test('a new pool recipient invalidates Auto independently of the same role pinned to one profile', () => {
+    const view = statusView();
+    const pool = { harness_id: 'codex', next_up: { kind: 'profile', profileId: 'work' } };
+    view.snapshot.profiles.accountPools = [pool];
+    const key = profile => accountCatalogRefreshKey(view, { harness: 'codex', profile });
+    const pinned = key('work'), auto = key('');
+    pool.next_up.profileId = 'another-profile';
+    assert.equal(key('work'), pinned);
+    assert.notEqual(key(''), auto);
 });
 
 test('an empty confirmed catalog still asks for an account on a clean install', async () => {

@@ -292,7 +292,7 @@ def test_a_send_on_the_model_a_room_started_with_is_never_told_as_its_owners_cho
     lead = {"source": "room", "model": MAIN, "use_local": False}
     for message_id, mark in (("msg-1", {"model_choice_copied": True}), ("msg-2", {})):
         bridge.ui_send("Compare the two drafts", client_message_id=message_id, task_metadata={"new_work_token": token}, **sent)
-        assigned = {"model_choice": started, "processing_choice": "", **mark}
+        assigned = {"model_choice": started, "processing_choice": "fast", **mark}
         assert message_ingress.accepted_chat_message(root, room["chat_id"], message_id)["new_work"] == assigned
         [update] = bridge.get_updates(0, timeout=0)
         assert update["message"]["task_metadata"]["new_work"] == assigned

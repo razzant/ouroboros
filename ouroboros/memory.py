@@ -5,12 +5,15 @@ import json
 import logging
 import os
 import pathlib
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
-from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, read_text, short, utc_now_iso, write_text
+from ouroboros.utils import (
+    append_jsonl, atomic_write_json, json_dumps_utf8, read_json_dict, read_text, short, utc_now_iso, write_text,
+)
 from ouroboros.platform_layer import (
     file_lock_exclusive as _lock_ex,
     file_lock_shared as _lock_sh,
@@ -136,44 +139,79 @@ def chat_history_period(filters: Mapping[str, str]) -> Optional[Callable[[Any], 
     return in_period
 
 
+def chat_history_read_error(exc: Exception) -> str:
+    """Publish a read failure of either history reader in the existing tool-result syntax."""
+    return f"⚠️ TOOL_ERROR (chat_history): {exc}"
+
+
+_HISTORY_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def chat_history_page_text(text: str) -> str:
+    """Quote only lines that cannot travel as UTF-8, after matching and snapshotting."""
+    if not _HISTORY_SURROGATE.search(text):
+        return text
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if _HISTORY_SURROGATE.search(line):
+            literal = json_dumps_utf8(line, ensure_ascii=False)
+            # After JSON has doubled literal backslashes, escape any remaining non-POSIX surrogates.
+            lines[index] = "[JSON literal] " + literal.encode("utf-8", "backslashreplace").decode("utf-8")
+    return "\n".join(lines)
+
+
+def _chat_history_renderer(root: pathlib.Path | None) -> Callable[[Mapping[str, Any]], str]:
+    """The row's text a search reads and a page shows (a signed Project notice behind its issuer and exact address),
+    its renderer resolved once for a whole read."""
+    from ouroboros.dialogue_provenance import dialogue_text, row_author
+    from ouroboros.host_notice import project_notice_skill
+
+    def render(entry: Mapping[str, Any]) -> str:
+        text = dialogue_text(entry) if root is None else dialogue_text(entry, root=root)
+        if not project_notice_skill(entry):
+            return text
+        from ouroboros.chat_chain import format_address, row_address
+
+        return f"[{row_author(entry)['label']}; {format_address(row_address(entry))}] {text}"
+
+    return render
+
+
 def chat_history_filter(
     filters: Mapping[str, str], search: str, *, root: pathlib.Path | None = None,
-    matched_card_text: dict[int, str] | None = None,
+    on_match: Callable[[Mapping[str, Any], str], None] | None = None,
 ):
-    exact_transport = {
-        key: str(filters.get(key) or "").strip()
-        for key in ("provider", "account_id", "conversation_id", "thread_id")
-    }
+    """A2A, then the exact transport and actor filters, the dates and the rendered row lower-cased; a check of each row
+    reads only the filters given. ``on_match`` receives each row the search keeps with the text it matched."""
+    exact = [(key, value) for key in ("provider", "account_id", "conversation_id", "thread_id")
+             if (value := str(filters.get(key) or "").strip())]
     actor_id = str(filters.get("actor_id") or "").strip()
     in_period = chat_history_period(filters)
     search_lower = str(search or "").lower()
+    render = _chat_history_renderer(root) if search_lower else None
 
     def text_matches(entry: Mapping[str, Any]) -> bool:
-        if not search_lower:
+        if render is None:
             return True
-        from ouroboros.dialogue_provenance import dialogue_text
-
-        text = dialogue_text(entry) if root is None else dialogue_text(entry, root=root)
+        text = render(entry)
         if search_lower not in text.lower():
             return False
-        if matched_card_text is not None and entry.get("card_press"):
-            matched_card_text[id(entry)] = text  # the matching row itself survives sorting and paging
+        if on_match is not None:
+            on_match(entry, text)
         return True
 
     def matches(entry: Mapping[str, Any]) -> bool:
         if is_a2a_chat_id(entry.get("chat_id")):
             return False
-        transport = entry.get("transport") if isinstance(entry.get("transport"), Mapping) else {}
-        if any(value and str(transport.get(key) or "") != value for key, value in exact_transport.items()):
-            return False
-        actor = transport.get("actor") if isinstance(transport.get("actor"), Mapping) else {}
-        actor_values = {
-            str(value) for value in (
-                actor.get("platform_actor_id"), actor.get("id"), entry.get("sender_session_id")
-            ) if value not in (None, "")
-        }
-        if actor_id and actor_id not in actor_values:
-            return False
+        if exact or actor_id:
+            transport = entry.get("transport") if isinstance(entry.get("transport"), Mapping) else {}
+            if any(str(transport.get(key) or "") != value for key, value in exact):
+                return False
+            if actor_id:
+                actor = transport.get("actor") if isinstance(transport.get("actor"), Mapping) else {}
+                values = (actor.get("platform_actor_id"), actor.get("id"), entry.get("sender_session_id"))
+                if actor_id not in {str(value) for value in values if value not in (None, "")}:
+                    return False
         try:
             if in_period is not None and not in_period(entry.get("ts")):
                 return False
@@ -202,9 +240,9 @@ def normalized_chat_history_query(filters: Mapping[str, str], search: str) -> Di
 
 
 def _chat_history_snapshot_id(
-    coverage: Mapping[str, Any], filters: Mapping[str, str], search: str, *, card_matches: tuple[str, ...] = (),
+    coverage: Mapping[str, Any], filters: Mapping[str, str], search: str, *, matches_sha256: str = "",
 ) -> str:
-    """Bind the query to its physical generations and any receipt-dependent substring matches."""
+    """Bind the query to its physical generations; a substring search, to its ordered matches and their text."""
 
     generations = []
     for row in coverage.get("generations") or []:
@@ -215,11 +253,14 @@ def _chat_history_snapshot_id(
             "first_line_sha256": str(row.get("first_line_sha256") or ""),
             "size": int(row.get("size") or 0),
         })
+    # A search binds what it matched: a card's answer or a context recorded later changes a row's text while every
+    # generation stays put. A query without one keeps its version-2 token byte for byte.
+    bound = ({"schema_version": 3, "matches_sha256": matches_sha256} if matches_sha256
+             else {"schema_version": 2, "card_matches": []})
     payload = {
-        "schema_version": 2,  # substring matching now reads the card's submitted-field projection
+        **bound,
         "query": normalized_chat_history_query(filters, search),
         "generations": generations,
-        "card_matches": card_matches,  # a receipt can leave its store while the chat generation stays put
         # Existing consolidator gap blocks are the durable truth that an older
         # span is unknowable after its cursor is rebased.  Their small stable IDs
         # participate in the stateless token; no block-content/full-file hashing
@@ -230,7 +271,7 @@ def _chat_history_snapshot_id(
     }
     encoded = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    ).encode("utf-8")
+    ).encode("utf-8", "surrogatepass")  # a search for a lone surrogate an old row holds
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -481,11 +522,14 @@ class Memory:
                     pass
 
     @staticmethod
-    def _read_scratchpad_blocks_unlocked(bp: pathlib.Path) -> List[Dict[str, Any]]:
-        if not bp.exists():
+    def _read_scratchpad_blocks_unlocked(bp: pathlib.Path, *, strict: bool = False) -> List[Dict[str, Any]]:
+        try:
+            data = bp.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return []
-        data = bp.read_text(encoding="utf-8")
         blocks = json.loads(data) if data.strip() else []
+        if strict and (not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks)):
+            raise ValueError("Scratchpad block source is not a list of blocks")
         return blocks if isinstance(blocks, list) else []
 
     def _write_scratchpad_markdown(self, blocks: List[Dict[str, Any]]) -> None:
@@ -512,9 +556,21 @@ class Memory:
             ),
         )
 
-    def load_dialogue_blocks(self) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _optional_legacy_bytes(path: pathlib.Path, default: bytes) -> bytes:
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return default
+
+    def load_dialogue_blocks(self, *, strict: bool = False) -> List[Dict[str, Any]]:
         path = self.drive_root / "memory" / "dialogue_blocks.json"
-        return self._load_json_blocks(path)
+        if not strict:
+            return self._load_json_blocks(path)
+        blocks = json.loads(self._optional_legacy_bytes(path, b"[]"))
+        if not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks):
+            raise ValueError("Legacy dialogue blocks must be a JSON array of objects")
+        return blocks
 
     def _durable_dialogue_gaps(
         self, blocks: Optional[List[Dict[str, Any]]] = None,
@@ -543,9 +599,13 @@ class Memory:
             })
         return gaps, identities
 
-    def load_dialogue_meta(self) -> Dict[str, Any]:
+    def load_dialogue_meta(self, *, strict: bool = False) -> Dict[str, Any]:
         path = self.drive_root / "memory" / "dialogue_meta.json"
-        return read_json_dict(path) or {}
+        if not strict:
+            return read_json_dict(path) or {}
+        from ouroboros.memory_nomination_receipts import parse_meta
+
+        return parse_meta(self._optional_legacy_bytes(path, b"{}"))
 
     def _load_json_blocks(self, path: pathlib.Path) -> List[Dict[str, Any]]:
         if not path.exists():
@@ -592,19 +652,26 @@ class Memory:
     ) -> str:
         from ouroboros import dialogue_store as ds
 
-        if ds.stream_end(self.drive_root, "chat") == 0 and ds.range_coverage(self.drive_root, "chat")["imported"]:
-            meta = self.load_dialogue_meta()
-            signature = meta.get("chat_log_signature") if isinstance(meta, dict) else {}
-            if not (isinstance(signature, dict) and signature.get("first_line_sha256")):
-                return "(chat history is empty)"
-
         try:
+            if ds.stream_end(self.drive_root, "chat") == 0 and ds.range_coverage(self.drive_root, "chat")["imported"]:
+                meta = self.load_dialogue_meta()
+                signature = meta.get("chat_log_signature") if isinstance(meta, dict) else {}
+                if not (isinstance(signature, dict) and signature.get("first_line_sha256")):
+                    return "(chat history is empty)"
             # Active recall (the ``chat_history`` tool) spans the one identity's whole conversation, Main and every Project
             # (v6.32.0, BIBLE P1), A2A aside; a room's focus is the passive context's alone (``memory_view.render_room``).
-            matched_card_text: dict[int, str] = {}
-            matches = chat_history_filter(
-                filters, search, root=self.drive_root, matched_card_text=matched_card_text,
-            )
+            # A search's token binds every match before the cut (``_chat_history_snapshot_id``): its rendered text in
+            # stored order, then its coordinate in reading order.
+            fingerprint, card_text, seqs = hashlib.sha256(), {}, {} if search else None
+
+            def on_match(entry: Mapping[str, Any], text: str) -> None:
+                data = text.encode("utf-8", "surrogatepass")
+                fingerprint.update(b"%d:" % len(data))
+                fingerprint.update(data)
+                if entry.get("card_press"):
+                    card_text[id(entry)] = text  # the matching row itself survives sorting and paging
+
+            matches = chat_history_filter(filters, search, root=self.drive_root, on_match=on_match)
             plain = not search and not any(filters.values()) and type(count) is int and type(offset) is int
             newest = count + max(0, offset) if plain and count > 0 else 0  # a count below one slices the whole list
             entries, coverage = self.read_chat_generations(
@@ -612,6 +679,7 @@ class Memory:
                 predicate=None if newest else matches,
                 newest=newest, skip=max(0, offset) if newest else 0,
                 stamp_matches=chat_history_period(filters),  # a date bound fetches only the bodies it can keep
+                coordinates=seqs,
             )
             # "From latest" is by time: an imported earlier message, stored after newer rows, pages at its send time,
             # and its room's live rows read as the room does whichever of them the filters kept.
@@ -621,17 +689,18 @@ class Memory:
                 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time
                 entries = in_reading_order(entries, rooms_read_by_time(self.drive_root, entries))
 
-            from ouroboros.chat_chain import source_row_id
-
-            card_matches = tuple(source_row_id(row) for row in entries if row.get("card_press")) if search else ()
-            current_snapshot = _chat_history_snapshot_id(coverage, filters, search, card_matches=card_matches)
+            if seqs is not None:
+                for row in entries:
+                    fingerprint.update(b"%d\n" % seqs[id(row)])
+            current_snapshot = _chat_history_snapshot_id(
+                coverage, filters, search, matches_sha256=fingerprint.hexdigest() if seqs is not None else "")
             requested_snapshot = str(snapshot or "").strip().lower()
             snapshot_stable = bool(coverage.get("snapshot_stable"))
             if requested_snapshot and (
                 not snapshot_stable or requested_snapshot != current_snapshot
             ):
                 return (
-                    "CHAT_HISTORY_SNAPSHOT_CHANGED: the query, archive/live generations or card matches "
+                    "CHAT_HISTORY_SNAPSHOT_CHANGED: the query, archive/live generations or the search's matches "
                     "changed; no mixed page was returned; restart with offset=0 and no snapshot."
                 )
 
@@ -673,7 +742,7 @@ class Memory:
                         + pagination_note + gap_note
                     )
                 return "(no messages matching query)." + pagination_note
-            lines = [self._format_chat_line(e, compact=False, root=self.drive_root, raw_text=matched_card_text.get(id(e)))
+            lines = [self._format_chat_line(e, compact=False, root=self.drive_root, raw_text=card_text.get(id(e)))
                      for e in entries]
             if gaps:
                 header = (
@@ -684,18 +753,16 @@ class Memory:
                 header = (
                     f"Showing {len(entries)} of {total} messages; {remaining} older remain."
                 )
-            return (
-                header + pagination_note + gap_note + "\n\n"
-                + "\n".join(lines)
-            )
-        except Exception as e:
-            return f"(error reading history: {e})"
+            return chat_history_page_text(header + pagination_note + gap_note + "\n\n" + "\n".join(lines))
+        except Exception as exc:
+            return chat_history_read_error(exc)
 
     def read_chat_generations(
         self, *, exclude_a2a: bool = False,
         predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
         room_id: Optional[int] = None, newest: int = 0, skip: int = 0,
-        stamp_matches: Optional[Callable[[str], bool]] = None,
+        stamp_matches: Optional[Callable[[str], bool]] = None, coordinates: Optional[Dict[int, int]] = None,
+        include_consolidation: bool = True, upper: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """A frozen SQL horizon with honest import/invalid-interval coverage.
 
@@ -707,10 +774,13 @@ class Memory:
         every row instead (and ``skip`` is the caller's to apply). ``stamp_matches``, ``predicate``'s own date check
         (``chat_history_period``), scans indexed stamps on a complete import (``chat_chain.dated_rows``).
         A pending import reads rows in coordinate order. The predicate decides each candidate in that order.
+        ``coordinates`` receives each kept row's stored coordinate by ``id`` of the returned row (not on ``newest``).
+        Question recovery supplies its own ``upper`` and proves consolidation coverage separately on a miss.
         """
         from ouroboros import chat_chain, dialogue_store as ds
 
-        upper = ds.stream_end(self.drive_root, "chat")
+        if upper is None:
+            upper = ds.stream_end(self.drive_root, "chat")
         imported = ds.range_coverage(self.drive_root, "chat", upper=upper)
         shown: set = set()  # what a Project read through the appearance index may lack (``room_appearances.read_gaps``)
         tail = (chat_chain.reading_tail(self.drive_root, upper=upper, want=newest, skip=skip)
@@ -721,15 +791,20 @@ class Memory:
             source = (chat_chain.dated_rows(self.drive_root, upper=upper, matches=stamp_matches) if dated else
                       ds.iter_rows(self.drive_root, "chat", upper=upper) if room_id is None else
                       chat_chain.room_rows(self.drive_root, room_id, upper=upper, gaps=shown))
-            entries = [entry.row for entry in source
-                       if not (exclude_a2a and is_a2a_chat_id(entry.row.get("chat_id")))
-                       and (predicate is None or predicate(entry.row))]
+            entries = []
+            for entry in source:
+                if (not (exclude_a2a and is_a2a_chat_id(entry.row.get("chat_id")))
+                        and (predicate is None or predicate(entry.row))):
+                    entries.append(entry.row)
+                    if coordinates is not None:
+                        coordinates[id(entry.row)] = entry.seq
         else:
             entries = tail[0]
         from ouroboros.dialogue_recall import capture_coverage  # the words reader's postings path shares it
 
         coverage = capture_coverage(self, upper=upper, imported=imported,
-                                    matched=len(entries) if tail is None else tail[1], shown=shown)
+                                    matched=len(entries) if tail is None else tail[1], shown=shown,
+                                    include_consolidation=include_consolidation)
         if tail is not None:
             coverage["reading_tail"] = {"total": tail[1]}
         return entries, coverage
@@ -853,9 +928,7 @@ class Memory:
         ts_full = str(e.get("ts", ""))
         ts = (ts_full[11:16] if len(ts_full) >= 16 else "") if compact else ts_full[:16]
         if raw_text is None:
-            from ouroboros.dialogue_provenance import dialogue_text
-
-            raw_text = dialogue_text(e, root=root)
+            raw_text = _chat_history_renderer(root)(e)
         if dir_raw in ("out", "outgoing"):
             from ouroboros.dialogue_provenance import dialogue_provenance
 

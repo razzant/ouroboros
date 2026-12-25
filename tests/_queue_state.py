@@ -27,7 +27,7 @@ def gateway(tmp_path, monkeypatch):
                            ("STATE_LAST_GOOD_PATH", "state/state.last_good.json"),
                            ("STATE_LOCK_PATH", "locks/state.lock")):
         monkeypatch.setattr(state, name, tmp_path / relative)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit: these readers are not about money
     state.save_state({"owner_id": 1, "current_branch": "fixture", "current_sha": "a" * 40,
                       "bg_consciousness_enabled": False, "evolution_mode_enabled": False})
     usage_store.migrate_from_journal(tmp_path)
@@ -78,7 +78,8 @@ def assignment_with_an_evolution_row(data_root, monkeypatch, *, settle_at):
     from tests._usage_store_testing import request
     from tests.worker_pool_support import affirm_ready
 
-    state.init(data_root, total_budget_limit=5.0)
+    state.init(data_root)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
     queue.init(data_root)
     for module in (workers, queue):
         monkeypatch.setattr(module, "DRIVE_ROOT", data_root)

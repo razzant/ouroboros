@@ -150,72 +150,104 @@ def observe(ctx: Any, task_ids: Any) -> Tuple[Dict[str, Dict[str, Any]], Dict[st
 
 
 def lane_rows(ctx: Any, task_ids: Any) -> Dict[str, Dict[str, Any]]:
-    """The facts a project lane check reads of each selected id's effective row. A queued retry's or a
-    queue-only child's Project and tree can live only on its physical queue row; a store or queue that
-    cannot say keeps the sleep from arming, never a permissive absence."""
+    """The facts a folder lane check reads of each selected id's effective row: its status, who answers and its
+    tree. A queued retry's or a queue-only child's tree can live only on its physical queue row; a store that
+    cannot say keeps the sleep from arming (its contention as itself, a row ``observe`` cannot prove as unknown),
+    and so does a queue (``tree_folder_waits``), never a permissive absence."""
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
     from ouroboros.tools.control_task_results import _status_root
 
-    rows, _unknown, contended = observe(ctx, task_ids)
+    rows, unknown, contended = observe(ctx, task_ids)
     if contended is not None:
         raise contended
+    if unknown:
+        task_id, why = next(iter(unknown.items()))
+        raise ValueError(f"whether selected task {task_id} waits for this tree's folder is unknown ({why}); wait in "
+                         "the slot or retry the sleep")
     facts: Dict[str, Dict[str, Any]] = {}
     for task_id, row in rows.items():
-        fact = {key: row.get(key) for key in ("status", "project_id", "root_task_id")}
+        fact = {key: row.get(key) for key in ("status", "root_task_id")}
         fact["task_id"] = str(row.get("task_id") or task_id)  # who answers: a retry successor for its original
-        if fact["status"] in {"requested", "scheduled"} and not (fact["project_id"] and fact["root_task_id"]):
-            status, queued = _queue_task_status(_load_queue_snapshot(_status_root(ctx)),
-                                                str(row.get("task_id") or task_id))
-            if status == "unknown" and not fact["project_id"]:
-                raise ValueError("the queue cannot be read to tell whether a selected task waits for this project "
-                                 "lane; wait in the slot or retry the sleep")
-            fact.update(project_id=fact["project_id"] or queued.get("project_id"),
-                        root_task_id=fact["root_task_id"] or queued.get("root_task_id"))
+        if fact["status"] in {"requested", "scheduled"} and not fact["root_task_id"]:  # unknown: its own tree
+            fact["root_task_id"] = _queue_task_status(_load_queue_snapshot(_status_root(ctx)), fact["task_id"])[1].get(
+                "root_task_id")
         facts[task_id] = fact
     return facts
 
 
-def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any) -> Tuple[str, Dict[str, str]]:
-    """``(folder, waits)``: the folder whose lane ``tree_id`` holds (``own``, a root's own recorded folder, as its
-    RUNNING row records it; for a helper or retry, its tree's current lane holder in the queue, ``project_lease``)
-    and, when it holds one, the folder each selected queued id will wait for at its own selection (a queued row's
-    pending move's, ``project_placement.queued_lane_folder``; a RUNNING one's recorded). A queue that cannot say,
-    or an id its record calls queued that the queue does not list yet, keeps the sleep from arming."""
-    from ouroboros.project_lease import lane_folder, lane_holders
-    from ouroboros.project_placement import queued_lane_folder
+def _published_held_folders(snapshot: dict, tree_id: str) -> list[str]:
+    """Find a live or retained lane by its recorded path; only queued reacquisition depends on other folders."""
+    from ouroboros.project_lease import (
+        folders_to_refresh, lane_holders, sleeping_folder, spell_folders, without_folder_observations,
+    )
+    from ouroboros.task_carrier import execution_owner
+
+    def paths(holders):
+        return [key[1] for key, trees in holders.items() if len(key) == 2 and key[0] == "folder" and tree_id in trees]
+
+    running = [{**row, "lane": row.get("lane") or execution_owner(row["task"]).get("lane"),
+                "task": without_folder_observations(row["task"])} for row in snapshot.get("running") or ()
+               if isinstance(row, dict) and isinstance(row.get("task"), dict)]
+    pending = [without_folder_observations(row["task"]) for row in snapshot.get("pending") or ()
+               if isinstance(row, dict) and isinstance(row.get("task"), dict)]
+    observed = paths(lane_holders(running, pending, reacquire=False))
+    if not any(str(row.get("root_task_id") or row.get("id") or "") == tree_id
+               and (folder := sleeping_folder(row)) and folder not in observed for row in pending):
+        return observed
+    # The publication can lag the helper's launch. Reproduce the chooser's queued-only policy with fresh reads.
+    spell_folders(row for row, _ in folders_to_refresh(running, pending))
+    return paths(lane_holders(running, pending))
+
+
+def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any) -> Tuple[str, Dict[str, tuple]]:
+    """One held folder relevant to this wait, and each target's folders (aliases named as the held path).
+
+    A root supplies its own folder; a helper reads the tree's lanes from the queue. After a move a helper may
+    see both the new root and an old writer: refuse only if a target needs one of their folders. A missing queue
+    or unlisted target leaves the sleep unarmed because the dependency is unknown."""
+    from ouroboros.project_lease import (
+        folder_file_ids, folder_spellings, keep_file_ids, keep_spellings,
+        note_serving_body, same_folder,
+    )
+    from ouroboros.project_placement import queued_lane_folders
     from ouroboros.store_bindings import projection
     from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
     from ouroboros.tools.control_task_results import _status_root
+    from supervisor.conversation_lane import resumes_on_lane
 
+    if own != "":  # the lanes below read whether this process's serving checkout is edited in place
+        note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
     root = _status_root(ctx)
     snapshot = {} if own == "" else _load_queue_snapshot(root)
     if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):
         raise ValueError("the queue cannot be read to tell whether a selected task waits for this tree's folder; "
                          "wait in the slot or retry the sleep")
-    held = own
-    if held is None:
-        # A restored root retry keeps its logical tree id, but the queue holds only its physical id.
-        # Read the chooser's current holders: helpers and conversation rows hold no lane of their own.
-        holders = lane_holders(snapshot.get("running") or (),
-                               [row["task"] for row in snapshot.get("pending") or ()
-                                if isinstance(row, dict) and isinstance(row.get("task"), dict)])
-        folders = [key[1] for key, trees in holders.items()
-                   if isinstance(key, tuple) and len(key) == 2 and key[0] == "folder" and tree_id in trees]
-        if len(folders) > 1:
-            raise ValueError("the queue names multiple held folders for this tree; wait in the slot or retry the sleep")
-        held = folders[0] if folders else ""
+    # A restored retry keeps its logical tree ID even when the queue has only the physical id.
+    held = _published_held_folders(snapshot, tree_id) if own is None else [own] if own else []
     if not held:
         return "", {}
-    bindings, waits = projection(root), {}
+    bindings, waits = None, {}
     for task_id in map(str, task_ids):
         status, task = _queue_task_status(snapshot, task_id)
         if status not in {STATUS_RUNNING, STATUS_SCHEDULED}:
             raise ValueError("a selected task is queued by its record but not yet listed by the queue, so whether it "
                              "waits for this tree's folder is unknown; wait in the slot or retry the sleep")
-        waits[task_id] = (queued_lane_folder(root, {**task, "id": task.get("id") or task_id}, bindings_snapshot=bindings)
-                          if status == STATUS_SCHEDULED else lane_folder(task))
-    return held, waits
+        row = {**task, "id": task.get("id") or task_id}
+        if status == STATUS_RUNNING or resumes_on_lane(row):
+            waits[task_id] = ()  # already started or returning outside the folder queue, even after a move
+        else:
+            bindings = projection(root) if bindings is None else bindings
+            waits[task_id] = queued_lane_folders(root, row, bindings_snapshot=bindings)
+    selected = tuple(dict.fromkeys(folder for folders in waits.values() for folder in folders))
+    spelled = folder_spellings(dict.fromkeys([*held, *selected]))
+    observed = {}
+    keep_spellings(observed, spelled)
+    keep_file_ids(observed, spelled, folder_file_ids(spelled))
+    relevant = next((folder for folder in held if any(same_folder(observed, name, folder) for name in selected)), held[0])
+    same = {folder for folder in selected if same_folder(observed, folder, relevant)}
+    return relevant, {task_id: tuple(dict.fromkeys(relevant if folder in same else folder for folder in folders))
+                  for task_id, folders in waits.items()}
 
 
 def cursors_json(store: Any) -> Dict[str, Dict[str, Any]]:
@@ -307,7 +339,7 @@ def request(ctx: Any, *, tool: str, task_ids: List[str], mode: str, sleep_mode: 
             {**outcome, "note": outcome["note"] + withdrawn}, ensure_ascii=False)))
     if outcome["reason"] == "ready":  # nothing parked: the wait's current result answers here
         lead = {"reason": "ready", "woke_by": outcome["woke_by"], "slept": False, "sleep_mode": sleep_mode,
-                **({"questions": outcome["questions"]} if outcome.get("questions") else {})}
+                **{key: outcome[key] for key in ("questions", "beacon_read_failed") if outcome.get(key)}}
         text, meta, _facts = envelope(ctx, descriptor, unfinished="returned before terminal", lead=lead, in_batch=True)
         return _publish_tool_result(ctx, ToolResult(status="ok", code="OK", text=text, meta={
             **meta, **({"sleep_question_notice": True} if lead.get("questions") else {})}))
@@ -317,7 +349,7 @@ def request(ctx: Any, *, tool: str, task_ids: List[str], mode: str, sleep_mode: 
     return json.dumps({
         "reason": "sleep_armed", "sleep_id": outcome["sleep_id"], "mode": outcome["mode"], "slept": False,
         "task_wait": {"tool": tool, "task_ids": list(task_ids), "mode": mode}, **({"wake_at": wake_time} if wake_time else {}),
-        **{key: outcome[key] for key in ("kept_process", "membership_gaps") if outcome.get(key)},
+        **{key: outcome[key] for key in model_sleep.ARMED_FACTS if outcome.get(key)},
         "note": ("The sleep begins after this tool batch completes. You wake when this wait is satisfied, a waited "
                  "child raises an attention beacon, addressed mail or owner input arrives, an executor of yours asks a "
                  "question" + (" or your inspection time comes" if wake_time else "") + "; the wait's current result "
@@ -332,7 +364,11 @@ def _absent_row(task_id: str, row: Mapping[str, Any], why: str) -> Dict[str, Any
         return {"task_id": task_id, "status": "unknown", "unknown_reason": why, "note": (
             "No readable record or queue row proves this selected task's state now. Its state is unknown, not "
             "success; inspect it with get_task_result or change the wait set.")}
+    from ouroboros.cost_projection import cost_projection
+
+    cost = cost_projection(None)  # the queue proves status, not a result or a priced attempt
     return {"task_id": task_id, "status": row.get("status"), "pre_first_result": True,
+            "accounted_upper_bound_usd": cost["accounted_upper_bound_usd"], "cost_final": cost["cost_final"],
             "note": "The queue holds this task; it has no result record yet."}
 
 
@@ -343,7 +379,7 @@ def envelope(ctx: Any, descriptor: Mapping[str, Any], *, unfinished: str, lead: 
     with no effective record is rendered from ``observe`` alone, so one lost source hides neither the
     others' results nor the wake. Returns the text, the hold meta its delivery records (inside a tool
     batch the hold also withdraws, as there) and each waited child's host facts."""
-    from ouroboros.model_sleep import HOLD_NOTICE
+    from ouroboros.model_sleep import HOLD_NOTICE, unshown_holds
     from ouroboros.task_status import wait_for_effective_tasks
     from ouroboros.tools import control_task_results as results
 
@@ -355,10 +391,16 @@ def envelope(ctx: Any, descriptor: Mapping[str, Any], *, unfinished: str, lead: 
     absent = {tid: _absent_row(tid, rows[tid], lost.get(tid, "")) for tid in ids
               if tid in lost or rows[tid].get("pre_first_result")}
     readable = [tid for tid in ids if tid not in absent]
+
+    def holds_only(polled, _terminal):
+        if held := unshown_holds(ctx, polled):
+            return {"reason": "dependency_held", "held": held}
+
+    # An immediate ready answer may follow a failed beacon read. Still report holds without rerunning that read.
+    hook = holds_only if (lead or {}).get("beacon_read_failed") else results._wait_attention_poll(ctx, "", ids, mailbox=False)
     waited = wait_for_effective_tasks(
         results._status_root(ctx), readable, timeout_sec=0, mode=str(descriptor.get("mode") or "all_terminal"),
-        terminal_probe=results._terminal_probe(ctx, readable),
-        on_poll=results._wait_attention_poll(ctx, "", ids, mailbox=False))
+        terminal_probe=results._terminal_probe(ctx, readable), on_poll=hook)
     waited["elapsed_sec"] = max(0.0, time.time() - float(descriptor.get("armed_epoch") or time.time()))
     if absent:
         waited["all_terminal"] = False

@@ -201,7 +201,7 @@ def test_reopened_roster_preview_projects_only_its_comparison_assignments(onboar
     assert response.status_code == 200, response.text
     preview = response.json()
     assert preview["computers"] == {"new_sessions": "test-box", "agents": {"home": "local"}}
-    assert preview["processing_preference"] == "fast"
+    assert preview["processing_preference"] == ""
     routes = {row["subagent_id"]: row["route"] for row in preview["available_subagents"]["items"]}
     assert "engine" not in routes["follows"] and "engine" not in routes["home"]
     assert (routes["old"]["engine"], routes["old"]["credential_profile_id"]) == ("test-box", "remote-a")
@@ -235,6 +235,14 @@ def _elsewhere(onboarding, **changes):
     path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **changes}), encoding="utf-8")
 
 
+def _choose_tiers_elsewhere(tiers):
+    """Another Settings window authors the tier map with the real writer, retiring the old global tier."""
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as key
+
+    _owner_update_settings(lambda live: {**live, key: json.dumps(tiers)}, authored_keys=(key,), allow_safety_lowering=True)
+
+
 def _preview(onboarding, roster=None, guard=None, **draft):
     body = {**_SETUP, **draft, **({SUBAGENTS_SETTING: roster} if roster else {}), **({_GUARD: guard} if guard else {})}
     return onboarding.client.post("/api/onboarding/subagents/preview", json=body)
@@ -255,6 +263,230 @@ def _saved_places(onboarding):
     return rows, json.loads(saved["OUROBOROS_SUBAGENT_COMPUTERS"])
 
 
+def _stub_setup_read(monkeypatch, settings):
+    """Isolate page tests that supply settings rather than exercise the settings reader."""
+    from ouroboros.gateway import onboarding
+
+    def read(*, strict=True):
+        return dict(settings), {}
+
+    monkeypatch.setattr(onboarding, "_setup_read", read)
+
+
+def _setup_state(onboarding) -> dict:
+    """The wizard's initial state as the real bootstrap serves it (``onboarding_host._live_setup``), its tier read
+    (``TIERS_READ_FIELD``) and any kept old tier (``retainedTier``) included."""
+    from ouroboros.gateway import onboarding_host
+
+    app = Starlette(routes=[Route("/api/onboarding/bootstrap", endpoint=onboarding_host.api_onboarding_bootstrap)])
+    app.state.drive_root = onboarding.settings_path.parent
+    with TestClient(app) as client:
+        return client.get("/api/onboarding/bootstrap").json()["bootstrap"]["initialState"]
+
+
+def _tier_read(onboarding) -> dict:
+    """The tier read the wizard sends beside every preview and Start of its draft."""
+    from ouroboros.settings_setup_contract import TIERS_READ_FIELD
+
+    return {TIERS_READ_FIELD: _setup_state(onboarding)[TIERS_READ_FIELD]}
+
+
+@pytest.mark.parametrize("light", ["", WIZARD_PAYLOAD["OUROBOROS_MODEL"]], ids=["follow", "independent"])
+def test_recovery_preview_and_start_keep_the_old_tier_on_the_light_route_they_show(onboarding, monkeypatch, light):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    monkeypatch.setenv(tiers, '{"main": "standard"}')
+    onboarding.settings_path.write_text(json.dumps({**WIZARD_PAYLOAD, legacy: "fast",
+        "OUROBOROS_MODEL_LIGHT": "" if light else WIZARD_PAYLOAD["OUROBOROS_MODEL"]}), encoding="utf-8")
+    state = _setup_state(onboarding)
+    # The wizard draws every role's tier from this read itself: the launch map, then the old tier on a role that
+    # serves itself. It sends no map it did not choose, only the read.
+    assert state["retainedTier"] == {"tier": "fast", "launch": {"main": "standard"}}
+    draft = {"OUROBOROS_MODEL_LIGHT": light, "propose_models": [], **_tier_read(onboarding)}
+    response = _preview(onboarding, **draft)
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    rows = {row["subagent_id"]: row for row in preview["available_subagents"]["items"]}
+    assert rows["primary-builder"]["processing_preference"] == "standard"
+    if light:  # Light set takes the old tier; cleared, it follows Main's
+        assert rows["fast-scout"]["processing_preference"] == "fast"
+    else:
+        assert "fast-scout" not in rows
+
+    response = _start(onboarding, preview, **draft)
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert saved[legacy] == "fast" and tiers not in saved and saved["OUROBOROS_MODEL_LIGHT"] == light
+    assert {row["subagent_id"]: row.get("processing_preference") for row in json.loads(saved[SUBAGENTS_SETTING])["items"]} == {
+        ident: row.get("processing_preference") for ident, row in rows.items()}
+
+
+@pytest.mark.parametrize("started_with_light", [False, True], ids=["choose-default", "choose-fast"])
+def test_recovery_explicit_tier_that_matches_bootstrap_is_a_choice(onboarding, monkeypatch, started_with_light):
+    from ouroboros.gateway.onboarding import _setup_read
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+    from ouroboros.settings_setup_contract import TIERS_READ_FIELD
+
+    monkeypatch.setenv(tiers, '{"main": "standard"}')
+    model = WIZARD_PAYLOAD["OUROBOROS_MODEL"]
+    # Own life's level already saved: completion's locked read would otherwise persist that upgrade before it reads the
+    # body, a save of coverage the byte check below is not about (a malformed read must save no tier).
+    onboarding.settings_path.write_text(json.dumps({**WIZARD_PAYLOAD, legacy: "fast",
+        "OUROBOROS_MODEL_LIGHT": model if started_with_light else "",
+        "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}), encoding="utf-8")
+    bootstrap_map = json.loads(_setup_read()[0][tiers])
+    draft = {"OUROBOROS_MODEL_LIGHT": "" if started_with_light else model, "propose_models": [], **_tier_read(onboarding)}
+    unchanged = _preview(onboarding, **draft)
+    assert unchanged.status_code == 200, unchanged.text
+    before = onboarding.settings_path.read_bytes()
+    for malformed in (None, 1, [draft[TIERS_READ_FIELD]]):  # a tier read is the bootstrap's text, as served
+        bad = {**draft, TIERS_READ_FIELD: malformed, tiers: bootstrap_map}
+        assert _preview(onboarding, **bad).status_code == 400
+        assert _start(onboarding, unchanged.json(), **bad).status_code == 400
+        assert onboarding.settings_path.read_bytes() == before
+    # Sent beside its read, the map is the owner's even where it equals that read: Light keeps the tier it showed,
+    # Default or Fast, and the old tier retires. A map is a JSON object or its text.
+    draft[tiers] = json.dumps(bootstrap_map) if started_with_light else bootstrap_map
+    chosen = _preview(onboarding, **draft)
+    assert chosen.status_code == 200, chosen.text
+    response = _start(onboarding, chosen.json(), **draft)
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert legacy not in saved and json.loads(saved[tiers]) == bootstrap_map
+    assert saved["OUROBOROS_MODEL_LIGHT"] == draft["OUROBOROS_MODEL_LIGHT"]
+
+
+def test_start_refuses_a_tier_read_another_save_moved_until_setup_reads_again(onboarding, monkeypatch):
+    """Setup draws the roles' tiers from its read. Once another window saves tiers, Start writes nothing (409), with a
+    map or without one; the read the page takes again starts."""
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+    from ouroboros.settings_setup_contract import TIERS_READ_FIELD
+
+    monkeypatch.delenv(tiers, raising=False)
+    onboarding.settings_path.write_text(json.dumps({**WIZARD_PAYLOAD, legacy: "fast",
+        "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}), encoding="utf-8")
+    draft = {"propose_models": [], **_tier_read(onboarding)}
+    preview = _preview(onboarding, **draft)
+    assert preview.status_code == 200, preview.text
+    _choose_tiers_elsewhere({"main": "economy"})
+    assert legacy not in onboarding.saved()
+    before = onboarding.settings_path.read_bytes()
+    for chosen in ({}, {tiers: {"main": "fast"}}):
+        refused = _start(onboarding, preview.json(), **draft, **chosen)
+        assert (refused.status_code, refused.json()["code"], refused.json()["saved"]) == (409, "tiers_changed_elsewhere", False)
+        assert "Reload this page" in refused.json()["error"]
+        assert onboarding.settings_path.read_bytes() == before
+    fresh = _tier_read(onboarding)  # the page loaded again
+    assert fresh[TIERS_READ_FIELD] != draft[TIERS_READ_FIELD]
+    draft.update(fresh)
+    again = _preview(onboarding, **draft)
+    assert again.status_code == 200, again.text
+    response = _start(onboarding, again.json(), **draft)
+    assert response.status_code == 200, response.text
+    assert json.loads(onboarding.saved()[tiers]) == {"main": "economy"}
+
+
+def test_start_refuses_when_an_identical_saved_map_loses_its_effective_vision_fill(onboarding, monkeypatch):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+    from ouroboros.settings_setup_contract import TIERS_READ_FIELD
+
+    vision = "OUROBOROS_MODEL_VISION"
+    monkeypatch.setenv(vision, "google/gemini-4-hydrogen")
+    monkeypatch.delenv(tiers, raising=False)
+    saved_map = {"main": "standard", "vision": ""}
+    onboarding.settings_path.write_text(json.dumps({**WIZARD_PAYLOAD, legacy: "fast", tiers: saved_map,
+        "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}), encoding="utf-8")
+    shown = _setup_state(onboarding)
+    assert shown["modelProcessingPreferences"] == {**saved_map, "vision": "fast"}
+    draft = {vision: shown["visionModel"], "OUROBOROS_MODEL_LIGHT": "", "propose_models": [],
+             TIERS_READ_FIELD: shown[TIERS_READ_FIELD]}
+    _elsewhere(onboarding, OUROBOROS_MAX_WORKERS=8)
+    assert _tier_read(onboarding) == {TIERS_READ_FIELD: shown[TIERS_READ_FIELD]}
+    preview = _preview(onboarding, **draft)
+    assert preview.status_code == 200, preview.text
+
+    _choose_tiers_elsewhere(saved_map)  # Settings retires the old key without changing the saved map itself
+    saved = onboarding.saved()
+    assert legacy not in saved and json.loads(saved[tiers]) == saved_map
+    assert not _setup_state(onboarding)["modelProcessingPreferences"].get("vision")
+    before = onboarding.settings_path.read_bytes()
+    refused = _start(onboarding, preview.json(), **draft)
+    assert (refused.status_code, refused.json()["code"], refused.json()["saved"]) == (409, "tiers_changed_elsewhere", False)
+    assert onboarding.settings_path.read_bytes() == before
+
+    draft.update(_tier_read(onboarding))
+    again = _preview(onboarding, **draft)
+    assert again.status_code == 200, again.text
+    response = _start(onboarding, again.json(), **draft)
+    assert response.status_code == 200, response.text
+
+
+def test_start_keeps_its_tier_read_when_an_unrelated_save_only_drops_redundant_legacy_tier(onboarding, monkeypatch):
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    monkeypatch.delenv(tiers, raising=False)
+    monkeypatch.delenv("OUROBOROS_MODEL_VISION", raising=False)
+    saved_map = {"main": "standard", "vision": ""}
+    onboarding.settings_path.write_text(json.dumps({**WIZARD_PAYLOAD, legacy: "fast", tiers: saved_map,
+        "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_MODEL_VISION": "", "OUROBOROS_MODEL_SAFETY": "",
+        "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}), encoding="utf-8")
+    token = _tier_read(onboarding)
+    draft = {"propose_models": [], **token}
+    shown = _setup_state(onboarding)["modelProcessingPreferences"]
+    preview = _preview(onboarding, **draft)
+    assert preview.status_code == 200, preview.text
+
+    _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 8})
+    saved = onboarding.saved()
+    assert legacy not in saved and json.loads(saved[tiers]) == saved_map
+    assert _setup_state(onboarding)["modelProcessingPreferences"] == shown
+    assert _tier_read(onboarding) == token
+    started = _start(onboarding, preview.json(), **draft)
+    assert started.status_code == 200, started.text
+
+
+def test_start_refuses_changed_launch_input_hidden_by_the_current_tier_fill(onboarding, monkeypatch):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    safety = "OUROBOROS_MODEL_SAFETY"
+    onboarding.settings_path.write_text(json.dumps({**WIZARD_PAYLOAD, legacy: "fast", safety: WIZARD_PAYLOAD["OUROBOROS_MODEL"],
+        "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"}), encoding="utf-8")
+    monkeypatch.setenv(tiers, '{"main":"standard"}')
+    token = _tier_read(onboarding)
+    draft = {safety: "", "propose_models": [], **token}
+    shown = _setup_state(onboarding)["modelProcessingPreferences"]
+    preview = _preview(onboarding, **draft)
+    assert preview.status_code == 200, preview.text
+
+    monkeypatch.setenv(tiers, '{"main":"standard","safety":"fast"}')
+    assert _setup_state(onboarding)["modelProcessingPreferences"] == shown
+    assert _tier_read(onboarding) != token
+    before = onboarding.settings_path.read_bytes()
+    refused = _start(onboarding, preview.json(), **draft)
+    assert (refused.status_code, refused.json()["code"], refused.json()["saved"]) == (409, "tiers_changed_elsewhere", False)
+    assert onboarding.settings_path.read_bytes() == before
+
+
+def test_onboarding_subscription_proposals_are_applied_before_projecting_the_retained_tier(onboarding, monkeypatch):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    monkeypatch.setenv(tiers, '{"main": "standard"}')
+    onboarding.settings_path.write_text(json.dumps({legacy: "fast"}), encoding="utf-8")
+    model = "claudexor::codex=gpt-5.6-sol"
+    onboarding.calls["snapshot_payload"] = {**LIVE_SNAPSHOT, "model_catalog": [
+        {"value": model, "id": "gpt-5.6-sol", "source_id": "codex", "is_default": True}]}
+    main, light = "OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT"
+    response = _preview(onboarding, subscriptionsConnected=True, propose_models=[main, light],
+                        **{main: "", light: "", "OPENROUTER_API_KEY": ""}, **_tier_read(onboarding))
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview["model_settings"] == {main: model, light: model}
+    # The proposed Light serves itself, so the old tier fills it as Start would read it.
+    scout = next(row for row in preview["available_subagents"]["items"] if row["subagent_id"] == "fast-scout")
+    assert scout["route"]["target_id"] == model and scout["processing_preference"] == "fast"
+
+
 def test_the_preview_places_every_old_row_by_what_is_saved_for_its_id(onboarding):
     rows = [*_old_rows(), _row("old", True, "remote-a", engine="lab")]
     _install(onboarding, rows, OUROBOROS_SUBAGENT_COMPUTERS=json.dumps({"home": "local", "leftover": "other-box"}),
@@ -264,7 +496,7 @@ def test_the_preview_places_every_old_row_by_what_is_saved_for_its_id(onboarding
 
     saved = _preview(onboarding).json()
     assert saved["computers"] == {"new_sessions": "test-box", "agents": places}
-    assert saved["processing_preference"] == "fast" and saved[_GUARD]
+    assert saved["processing_preference"] == "" and saved[_GUARD]
     routes = {row["subagent_id"]: row["route"] for row in saved["available_subagents"]["items"]}
     assert (routes["old"]["engine"], routes["old"]["credential_profile_id"]) == ("lab", "remote-a")
     assert "engine" not in routes["kept"] and "engine" not in routes["home"]
@@ -351,10 +583,9 @@ def test_an_old_row_edited_in_setup_is_still_saved_on_its_computer(onboarding):
     ({"OUROBOROS_SUBAGENT_COMPUTERS": json.dumps({"home": "lab"})},
      lambda saved, rows, computers: (computers["home"], computers["kept"], computers["twin"]) == ("lab", "test-box", "test-box")),
     ({"OUROBOROS_NEW_SESSIONS_COMPUTER": "lab"}, lambda saved, rows, computers: saved["OUROBOROS_NEW_SESSIONS_COMPUTER"] == "lab"),
-    ({"OUROBOROS_PROCESSING_PREFERENCE": "fast"}, lambda saved, rows, computers: saved["OUROBOROS_PROCESSING_PREFERENCE"] == "fast"),
     ({SUBAGENTS_SETTING: json.dumps({"enabled": True, "items": [*_old_rows()[:2], _row("home", False, "mac-b")]})},
      lambda saved, rows, computers: rows["home"]["route"]["credential_profile_id"] == "mac-b"),
-], ids=["agent-engine", "default-engine", "processing-tier", "account"])
+], ids=["agent-engine", "default-engine", "account"])
 def test_a_selection_whose_assignment_moved_before_start_is_refused_and_a_fresh_read_saves(onboarding, elsewhere, persisted):
     _install(onboarding, _old_rows())
     preview = _preview(onboarding).json()
@@ -397,11 +628,11 @@ def test_a_first_run_start_carrying_its_preview_read_saves(onboarding):
     assert onboarding.saved()[SUBAGENTS_SETTING]
 
 
-def test_the_guard_covers_the_processing_tier_only_where_the_save_does_not_write_it(onboarding):
+def test_the_guard_covers_only_the_active_assignment_keys(onboarding):
     without = _preview(onboarding).json()[_GUARD]
     with_tier = _preview(onboarding, OUROBOROS_PROCESSING_PREFERENCE="fast").json()[_GUARD]
 
-    assert set(without) - set(with_tier) == {"OUROBOROS_PROCESSING_PREFERENCE"} and len(with_tier) == 3
+    assert set(without) == set(with_tier) and "OUROBOROS_PROCESSING_PREFERENCE" not in without and len(with_tier) == 3
 
 
 @pytest.mark.parametrize("sent", [None, "stale", {}, {SUBAGENTS_SETTING: "x", "ultrafast": "[]"}])
@@ -480,8 +711,8 @@ def test_a_read_failing_after_the_guard_never_shows_the_saved_reviewers_as_defau
     _install_apart(onboarding)
     good, real_tokens = onboarding.settings_path.read_bytes(), owner_settings.setting_tokens
 
-    def tokens_then_unreadable(document, keys, *, raw=None):
-        answer = real_tokens(document, keys, raw=raw)
+    def tokens_then_unreadable(document, keys, *, raw=None, effective=None):
+        answer = real_tokens(document, keys, raw=raw, effective=effective)
         onboarding.settings_path.write_bytes(good[:-1])
         return answer
 
@@ -691,7 +922,24 @@ def test_an_assignment_rotated_after_the_early_check_is_refused_only_by_the_late
         assert [row["subagent_id"] for row in json.loads(saved[SUBAGENTS_SETTING])["items"]] == ["kept", "home"]
 
 
-def test_fresh_install_applies_the_preset_in_one_write(onboarding):
+@pytest.mark.parametrize("launch_only", [False, True])
+def test_fresh_install_applies_the_preset_in_one_write(onboarding, monkeypatch, launch_only):
+    from ouroboros import config
+    from ouroboros.gateway import owner_settings
+
+    launch_key = "OUROBOROS_MODEL_MAX_CONCURRENCY"
+    monkeypatch.delenv(launch_key, raising=False)
+    if launch_only:
+        monkeypatch.setenv(launch_key, "7")
+    documents = []
+    atomic_write = owner_settings.write_text_atomic
+
+    def observe_write(path, text):
+        atomic_write(path, text)
+        if Path(path) == onboarding.settings_path:
+            documents.append(json.loads(text))
+
+    monkeypatch.setattr(owner_settings, "write_text_atomic", observe_write)
     response = onboarding.client.post(
         "/api/onboarding/complete",
         json={**WIZARD_PAYLOAD, "subscriptionsConnected": True},
@@ -706,8 +954,14 @@ def test_fresh_install_applies_the_preset_in_one_write(onboarding):
     assert onboarding.calls["snapshot"] == 1  # exactly ONE daemon read
 
     saved = onboarding.saved()
+    assert documents == [saved]
     assert saved[PRESET_MARKER_KEY] == "4"
-    assert saved["OUROBOROS_SUBAGENT_HARNESS"] == ""
+    assert "OUROBOROS_SUBAGENT_HARNESS" not in saved
+    effective = config.load_settings()
+    assert effective["OUROBOROS_SUBAGENT_HARNESS"] == ""
+    assert launch_key not in saved
+    if launch_only:
+        assert str(effective[launch_key]) == "7"
     available = json.loads(saved[SUBAGENTS_SETTING])
     # One list: the actors are Auto rows (the owner's effort range decides), the connected
     # OpenRouter's helpers among them, so the review seats keep their pinned levels on minted
@@ -728,8 +982,9 @@ def test_fresh_install_applies_the_preset_in_one_write(onboarding):
     assert saved["OUROBOROS_RUNTIME_MODE"] == "advanced"
     assert saved["OPENROUTER_API_KEY"] == WIZARD_PAYLOAD["OPENROUTER_API_KEY"]
     assert saved["OUROBOROS_SAFETY_MODE"] == "light"  # fresh-install default
-    # D-2: the API model slots are untouched by the preset.
+    # D-2: the preset leaves the API Main and the wizard's blank Light alone.
     assert saved["OUROBOROS_MODEL"] == "openai/gpt-5.6-luna"
+    assert saved["OUROBOROS_MODEL_LIGHT"] == effective["OUROBOROS_MODEL_LIGHT"] == ""
     assert onboarding.calls["supervisor"] == 1
 
 
@@ -1453,18 +1708,30 @@ def test_the_preset_save_does_not_stall_on_its_own_lock(onboarding):
     assert elapsed < 1.0, f"the preset save waited {elapsed:.2f}s on a lock it held"
 
 
-def test_a_desktop_shaped_completion_still_authors_light_on_a_fresh_install(onboarding):
+@pytest.mark.parametrize("forwarded", [None, "full", "off"], ids=["plain", "forwarded-full", "forwarded-off"])
+def test_a_desktop_shaped_completion_still_authors_light_on_a_fresh_install(onboarding, monkeypatch, forwarded):
     """D-8 closure proof. The desktop `save_wizard` bridge existed for exactly
     ONE reason: a genuinely fresh install had to author the new-install `light`
     safety coverage, and neither the shared validator nor the generic settings
     endpoint may lower safety. Removing that bridge is only honest if the same
-    completion the desktop window now posts still lands `light`."""
+    completion the desktop window now posts still lands `light` beside own life
+    `full`, which its first write saves as any write that creates the file does.
+    The wizard authors no level: an operator's forwarded `OUROBOROS_SAFETY_MODE`
+    survives Finish in either direction, its key left out of the file."""
+    from ouroboros import config
+
     assert not onboarding.settings_path.exists()   # genuinely fresh
+    monkeypatch.delenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", raising=False)
+    if forwarded:
+        monkeypatch.setenv("OUROBOROS_SAFETY_MODE", forwarded)
 
     response = onboarding.client.post("/api/onboarding/complete", json=dict(WIZARD_PAYLOAD))
 
     assert response.status_code == 200, response.text
-    assert onboarding.saved()["OUROBOROS_SAFETY_MODE"] == "light"
+    saved = onboarding.saved()
+    assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
+        None if forwarded else "light", "full")
+    assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == (forwarded or "light", "full")
 
 
 def test_a_completion_over_an_existing_install_can_never_lower_safety(onboarding):
@@ -1482,6 +1749,35 @@ def test_a_completion_over_an_existing_install_can_never_lower_safety(onboarding
 
     assert response.status_code == 200, response.text
     assert onboarding.saved()["OUROBOROS_SAFETY_MODE"] == "full"
+
+
+def test_recovery_setup_keeps_an_old_tier_it_echoes_and_saves_a_role_map_it_chooses(onboarding, monkeypatch):
+    """The wizard posts back the role tier map it read. That echo keeps the old global tier of a document without a
+    role map, and the map put in force is the one the saved routes read; another map is the owner's choice."""
+    import ouroboros.config as config
+
+    roles, legacy = "OUROBOROS_MODEL_PROCESSING_PREFERENCES", "OUROBOROS_PROCESSING_PREFERENCE"
+    monkeypatch.setenv(roles, '{"main": "standard"}')  # the launch map comes first
+    monkeypatch.delenv(legacy, raising=False)
+    onboarding.settings_path.write_text(json.dumps({
+        **{key: WIZARD_PAYLOAD[key] for key in ("OPENROUTER_API_KEY", "OUROBOROS_MODEL")},
+        "OUROBOROS_MODEL_LIGHT": "", legacy: "fast"}), encoding="utf-8")
+    light = {"OUROBOROS_MODEL_LIGHT": "openai/gpt-5.6-sol"}  # Light on its own model now takes the old tier
+
+    def finish(tiers):
+        response = onboarding.client.post("/api/onboarding/complete", json={**_SETUP, **light, roles: tiers})
+        assert response.status_code == 200, response.text
+        return json.loads(onboarding.calls["env"][-1][roles])
+
+    projected = finish(json.loads(config.load_settings()[roles]))
+    saved = onboarding.saved()
+    assert saved[legacy] == "fast" and roles not in saved
+    assert (projected.get("main"), projected.get("light")) == ("standard", "fast")
+    assert projected == json.loads(config.load_settings()[roles])  # in force as the saved document reads
+    chosen = {**json.loads(config.load_settings()[roles]), "consciousness": "economy"}
+    assert finish(chosen) == chosen
+    saved = onboarding.saved()
+    assert legacy not in saved and json.loads(saved[roles]) == chosen
 
 
 def test_old_install_is_not_retro_presetted(onboarding):
@@ -2144,9 +2440,12 @@ def test_an_environment_only_key_previews_and_completes_as_the_runtime_reads_it(
     where the runtime does, so the reviewers the preview shows are the ones the install then runs."""
     import ouroboros.config as config
     from ouroboros.llm_routing import resolve_target
+    from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
 
     draft = _bootstrap_draft(onboarding, monkeypatch, **environ)
     assert draft["OUROBOROS_MODEL"].startswith(f"{key}::")
+    if key == "openai":
+        assert draft["OPENAI_API_KEY"] == CONFIGURED_SECRET_PLACEHOLDER
     preview = onboarding.client.post("/api/onboarding/subagents/preview", json=draft)
     assert preview.status_code == 200, preview.text
     reviewers = [row["route"]["target_id"] for row in preview.json()["available_subagents"]["items"]
@@ -2161,6 +2460,102 @@ def test_an_environment_only_key_previews_and_completes_as_the_runtime_reads_it(
     marked = [row["route"]["target_id"] for row in json.loads(loaded[SUBAGENTS_SETTING])["items"]
               if row.get("review_eligible")]
     assert marked == reviewers and all(resolve_target(target, loaded).get("api_key") for target in marked)
+    if key == "openai":
+        # Start saves the resolved flat credential, not its placeholder. A masked named launch row above does not pin its key.
+        assert onboarding.saved()["OPENAI_API_KEY"] == environ["OPENAI_API_KEY"]
+        monkeypatch.setenv("OPENAI_API_KEY", "env-built-in-key-0002")
+        assert config.load_settings()["OPENAI_API_KEY"] == environ["OPENAI_API_KEY"]
+    else:
+        assert not onboarding.saved().get("OUROBOROS_CONNECTIONS")
+        rotated = {**_WORK_ROW, "api_key": "row-work-key-0002"}
+        monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([rotated]))
+        assert config.load_settings()["OUROBOROS_CONNECTIONS"] == [rotated]
+
+
+@pytest.mark.parametrize("choice", ["omit", "echo", "add_and_label"])
+def test_start_stores_its_form_but_not_operator_rows_and_unshown_values(onboarding, monkeypatch, choice):
+    from ouroboros import config
+    from ouroboros.gateway.onboarding import _setup_read
+    from ouroboros.gateway.secret_rows import mask_connections
+    from ouroboros.settings_defaults import EXPLICIT_BLANKS_KEY
+    from ouroboros.settings_launch_inputs import list_layer_key
+
+    api, mcp = "OUROBOROS_CONNECTIONS", "MCP_SERVERS"
+    launch_api = {"kind": "openai-compatible", "name": "launch", "base_url": "https://launch.example.invalid/v1",
+                  "api_key": "fixture-launch-api-A"}
+    launch_mcp = {"id": "launch", "url": "https://launch.example.invalid/mcp", "auth_token": "fixture-launch-mcp-A"}
+    local_mcp = {"id": "local", "url": "https://local.example.invalid/mcp", "enabled": True}
+    local_api = {"kind": "openai-compatible", "name": "local", "base_url": "https://local.example.invalid/v1",
+                 "api_key": "fixture-local-api"}
+    layer = {"choices": {"removed": None}, "order": ["local", "launch"]}
+    objective, daily = "OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE", "OUROBOROS_CONSCIOUSNESS_DAILY_USD"
+    onboarding.settings_path.write_text(json.dumps({mcp: [local_mcp], list_layer_key(mcp): layer,
+                                                     objective: "", EXPLICIT_BLANKS_KEY: [objective]}), encoding="utf-8")
+    monkeypatch.setenv(api, json.dumps([launch_api]))
+    monkeypatch.setenv(mcp, json.dumps([launch_mcp]))
+    monkeypatch.setenv(daily, "19")
+    monkeypatch.setenv(objective, "fixture launch objective")
+    body = {**WIZARD_PAYLOAD, "skipSubscriptionPresets": True, "OUROBOROS_MODEL_LIGHT": ""}
+    if choice != "omit":
+        body[api] = mask_connections(_setup_read()[0][api])
+    if choice == "add_and_label":
+        body[api][0]["label"] = "Owner's label"
+        body[api].insert(0, local_api)  # preserve the chosen order as well as who owns each credential
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 200, response.text
+    saved = onboarding.saved()
+    assert saved["OPENROUTER_API_KEY"] == body["OPENROUTER_API_KEY"] and saved["TOTAL_BUDGET"] == body["TOTAL_BUDGET"]
+    assert saved["OUROBOROS_MODEL_LIGHT"] == "" and daily not in saved
+    assert saved[mcp] == [local_mcp] and saved[list_layer_key(mcp)] == layer
+    assert saved.get(api, []) == ([local_api] if choice == "add_and_label" else [])
+    # Start also writes its own empty local chat format and skills path. Keep the unrelated saved blank.
+    blanks = sorted([objective, "LOCAL_MODEL_CHAT_FORMAT", "OUROBOROS_SKILLS_REPO_PATH"])
+    assert saved[EXPLICIT_BLANKS_KEY] == blanks
+    assert all(saved[key] == "" for key in blanks) and config.load_settings()[objective] == ""
+    projected = onboarding.calls["env"][-1]
+    assert projected[api] == _setup_read()[0][api] and projected[mcp] == [local_mcp, launch_mcp]
+    monkeypatch.setenv(daily, "31")
+    rotated_api, rotated_mcp = ({**launch_api, "api_key": "fixture-launch-api-B"},
+                               {**launch_mcp, "auth_token": "fixture-launch-mcp-B"})
+    monkeypatch.setenv(api, json.dumps([rotated_api]))
+    monkeypatch.setenv(mcp, json.dumps([rotated_mcp, {**launch_mcp, "id": "removed"}]))
+    loaded = config.load_settings()
+    assert loaded[daily] == 31 and loaded[mcp] == [local_mcp, rotated_mcp]
+    assert loaded[api] == ([local_api, {**rotated_api, "label": "Owner's label"}]
+                           if choice == "add_and_label" else [rotated_api])
+
+
+@pytest.mark.parametrize("race", ["moved_endpoint", "changed_after_validation"])
+def test_start_refuses_a_stale_launch_row_and_runs_no_post_save_effects(onboarding, monkeypatch, race):
+    from ouroboros import config
+    from ouroboros.gateway import onboarding as gateway
+    from ouroboros.gateway.secret_rows import mask_connections
+
+    key = "OUROBOROS_CONNECTIONS"
+    row = {"kind": "openai-compatible", "name": "launch", "base_url": "https://first.example.invalid/v1",
+           "api_key": "fixture-first-credential"}
+    monkeypatch.setenv(key, json.dumps([row]))
+    onboarding.settings_path.write_text(json.dumps({"TOTAL_BUDGET": 30}), encoding="utf-8")
+    config.load_settings(migrate=True)
+    before = onboarding.settings_path.read_bytes()
+    body = {**WIZARD_PAYLOAD, key: mask_connections([row]), "skipSubscriptionPresets": True}
+    if race == "moved_endpoint":
+        monkeypatch.setenv(key, json.dumps([{**row, "base_url": "https://next.example.invalid/v1"}]))
+        expected = "launch_rows_changed"
+    else:
+        prepared = gateway._prepared_settings
+
+        def rotate_after_deciding(*args):
+            result = prepared(*args)
+            monkeypatch.setenv(key, json.dumps([{**row, "api_key": "fixture-next-credential"}]))
+            return result
+
+        monkeypatch.setattr(gateway, "_prepared_settings", rotate_after_deciding)
+        expected = "onboarding_state_changed"
+    response = onboarding.client.post("/api/onboarding/complete", json=body)
+    assert response.status_code == 409 and response.json()["code"] == expected and not response.json()["saved"]
+    assert onboarding.settings_path.read_bytes() == before
+    assert not onboarding.calls["env"] and not onboarding.calls["supervisor"] and not onboarding.calls["side_effects"]
 
 
 @pytest.mark.parametrize("case", ["disabled-row", "masked-row-of-another-key", "placeholder-without-a-key"])

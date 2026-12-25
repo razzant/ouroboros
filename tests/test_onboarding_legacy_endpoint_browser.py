@@ -267,14 +267,18 @@ def test_reopened_setup_reaches_and_keeps_a_legacy_compatible_pair(direct_server
         settings_page = open_settings(page, "accounts/key/openai-compatible")
         settings_row = settings_page.locator('[data-connection-row]')
         before = len(legacy_calls)
-        assert _test_row(page, settings_row, 'Works') == _legacy_test(legacy_url, kept)
+        tested = _test_row(page, settings_row, 'Works')
+        assert tested.pop("connection_edit").startswith("openai-compatible#")
+        assert tested == _legacy_test(legacy_url, kept)
         assert _sent(legacy_calls[before:]) == {f"Bearer {LEGACY_KEY}"}
         report["frames"]["settings-accounts"] = _frame(page, evidence, "settings-accounts", settings_row)
         official_page = open_settings(page, "accounts/key/openai")
         official = official_page.locator('[data-connection-row]')
         official_page.locator('#s-openai').fill(EDITED_KEY)
         page.route('**/api/providers/test', lambda route: route.fulfill(json={"ok": True}))
-        assert _test_row(page, official, 'Works') == {"provider_id": "openai", "overrides": {"OPENAI_API_KEY": EDITED_KEY}}
+        tested = _test_row(page, official, 'Works')
+        assert tested.pop("connection_edit").startswith("openai#")
+        assert tested == {"provider_id": "openai", "overrides": {"OPENAI_API_KEY": EDITED_KEY}}
         page.unroute('**/api/providers/test')
         open_settings(page, "models/role/main")
         settings_main = page.locator('[data-model-role="main"] [data-model-role-source]')
@@ -513,7 +517,9 @@ def test_settings_row_describes_the_pair_its_test_sends(direct_server_with_data,
             result = row.locator('[data-editor-result]')
             expect(base).to_have_value(dedicated_url if shape == "both-pairs" else "")
             expected = {"provider_id": "openai-compatible", "api_key_setting": "OPENAI_COMPATIBLE_API_KEY", "overrides": {}}
-            assert _test_row(page, row, "Works") == (expected if shape == "both-pairs" else _legacy_test(legacy_url, kept))
+            tested = _test_row(page, row, "Works")
+            assert tested.pop("connection_edit").startswith("openai-compatible#")
+            assert tested == (expected if shape == "both-pairs" else _legacy_test(legacy_url, kept))
             assert _sent(dedicated_calls if shape == "both-pairs" else legacy_calls) == {f"Bearer {DEDICATED_KEY if shape == 'both-pairs' else LEGACY_KEY}"}
             # A saved dedicated key cannot be sent to a newly typed destination without entering it again.
             base.fill(other_url)

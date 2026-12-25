@@ -21,11 +21,11 @@ from tests.test_review_operation_collection import forbid_effects  # noqa: F401
 
 @pytest.mark.parametrize("preference", ["standard", "fast", "economy"])
 def test_captured_processing_preference_uses_exact_route_capability(preference):
-    gateway = SimpleNamespace(agent_capabilities=lambda: {"harnesses": [
+    catalog = {"harnesses": [
         {"id": "other", "processingPreferences": []},
-        {"id": "chosen", "processingPreferences": ["standard", "fast", "economy"]}]})
+        {"id": "chosen", "processingPreferences": ["standard", "fast", "economy"]}]}
     body = {"instructions": "captured instructions", "model": "exact-model", "effort": "xhigh"}
-    result, facts = _processing_start_request(body, {"processing_preference": preference}, gateway,
+    result, facts = _processing_start_request(body, {"processing_preference": preference}, catalog,
                                        SimpleNamespace(route_id="chosen"))
     assert result == {"instructions": "captured instructions", "model": "exact-model", "effort": "xhigh",
                       "processingPreference": preference}
@@ -33,9 +33,9 @@ def test_captured_processing_preference_uses_exact_route_capability(preference):
 
 
 def test_old_engine_does_not_receive_unsupported_wire_field():
-    gateway = SimpleNamespace(agent_capabilities=lambda: {"harnesses": [{"id": "chosen"}]})
+    catalog = {"harnesses": [{"id": "chosen"}]}
     body = {"instructions": "captured", "model": "exact-model", "effort": "xhigh"}
-    result, facts = _processing_start_request(body, {"processing_preference": "economy"}, gateway,
+    result, facts = _processing_start_request(body, {"processing_preference": "economy"}, catalog,
                                        SimpleNamespace(route_id="chosen"))
     assert "processingPreference" not in result
     assert result["instructions"] == "captured"
@@ -631,3 +631,103 @@ def test_late_collected_reviewer_keeps_recorded_ttl_intent_without_new_reads(
             "observed": "unknown", "write_1h_tokens": None, "write_5m_tokens": None}
         assert effective["prompt_cache_ttl"] == {**observed, "requested": "1h", "submitted": None,
                                                  "reason": start_reason}
+
+
+def _identity_payload(monkeypatch, requested, attempt):
+    """``resolved_terminal_payload``'s own identity record over a crafted terminal: the request rides the custody
+    entry, the observation the final attempt (``final_attempt_facts``), nothing else is read."""
+    from ouroboros import delegate_output
+    from ouroboros.tools import delegate, delegate_terminal_evidence as terminal
+    from ouroboros.tools.delegate_terminal_evidence import resolved_terminal_payload
+
+    monkeypatch.setattr(terminal, "_terminal_payload", lambda *_a, **_k: {
+        "status": "terminal", "model": attempt.get("model", ""), "observed_attempt": dict(attempt)})
+    monkeypatch.setattr(delegate, "add_terminal_source_verification", lambda *_a: None)
+    monkeypatch.setattr(delegate_output, "resolve_terminal_primary", lambda *_a, **_k: ("", True, None))
+    entry = SimpleNamespace(model=requested, mode="ask", promotion=None, superseded_by=None)
+    full, _ok, _note = resolved_terminal_payload("run-x", {"summary": {}}, None, entry=entry)
+    return full
+
+
+@pytest.mark.parametrize("has_run_dir", [True, False], ids=["missing-file", "managed-no-run-dir"])
+def test_cursor_helper_terminal_keeps_the_window_requested_when_telemetry_is_missing(tmp_path, has_run_dir):
+    from ouroboros.delegate_custody import RunCustody
+    from ouroboros.subagents import DelegatedRunShape
+    from ouroboros.tools.delegate_terminal_evidence import resolved_terminal_payload
+    from tests._delegated_transport_shared import CURSOR_CONTEXT_SELECTOR
+
+    entry = RunCustody(run_id="run-cursor", task_id="cursor-window", route_id="cursor",
+                       model=CURSOR_CONTEXT_SELECTOR, mode="ask")
+    detail = _terminal_detail("done", model=CURSOR_CONTEXT_SELECTOR)
+    if has_run_dir:
+        detail["summary"]["runDir"] = str(tmp_path)
+
+    full, ok, _note = resolved_terminal_payload(
+        entry.run_id, detail, DelegatedRunShape("readonly", "ask", "envelope", False), entry=entry)
+
+    assert ok and full["primary_output"]["text"] == "done"
+    assert full["requested_model"] == CURSOR_CONTEXT_SELECTOR
+    assert full["model"] == "" and full["observed_attempt"] == {}
+    assert "capability_delta" not in full
+
+
+_NEON = {"harness_id": "agy", "requested_model": "family/gemini-4-neon"}
+
+
+@pytest.mark.parametrize("attempt,reason", [
+    ({**_NEON, "model": "gemini-4-neon-high", "submitted_model": "gemini-4-neon-high"}, None),
+    ({**_NEON, "model": "gemini-4-flash", "submitted_model": "gemini-4-neon-high"}, "family_member_differs"),
+    ({**_NEON, "model": "gemini-4-neon-high"}, "family_member_not_recorded"),
+    ({**_NEON, "model": ""}, None),
+    # The final attempt's own request is what the family credit binds to: a fallback that asked for another model
+    # (submitted and observed agreeing) or an attempt that recorded no request is never a family member.
+    ({**_NEON, "requested_model": "gemini-4-flash", "model": "gemini-4-flash", "submitted_model": "gemini-4-flash"},
+     "family_request_differs"),
+    ({"harness_id": "agy", "model": "gemini-4-neon-high", "submitted_model": "gemini-4-neon-high"},
+     "family_request_not_recorded"),
+])
+def test_a_family_terminal_keeps_its_selector_member_and_observation_apart(monkeypatch, attempt, reason):
+    full = _identity_payload(monkeypatch, "family/gemini-4-neon", attempt)
+    assert full["requested_model"] == "family/gemini-4-neon", "the request survives the no-delta path"
+    assert full["model"] == attempt["model"], "the observation is the raw attempt's"
+    deltas = full.get("capability_delta") or []
+    assert [delta["reason"] for delta in deltas] == ([reason] if reason else [])
+    if reason == "family_member_differs":
+        [delta] = deltas
+        assert (delta["requested"], delta["submitted"], delta["effective"]) == (
+            "model family/gemini-4-neon", "model gemini-4-neon-high", "model gemini-4-flash")
+        assert "alias" not in delta["reason"]
+
+
+def test_a_cursor_family_member_is_proved_by_its_validated_catalog_id(monkeypatch):
+    match = {"label": "Grok 4.7 Extra High", "id": "grok-4.7-xhigh", "source": "account_catalog", "profile_id": "p"}
+    attempt = {"harness_id": "cursor", "model": "Grok 4.7 Extra High", "profile_id": "p",
+               "requested_model": "family/grok-4.7",
+               "submitted_model": "grok-4.7-xhigh", "observed_model_catalog_match": match}
+    full = _identity_payload(monkeypatch, "family/grok-4.7", attempt)
+    assert "capability_delta" not in full
+    assert full["model"] == "Grok 4.7 Extra High", "the raw label stays the observation"
+
+
+def test_a_same_account_composer_fallback_is_not_credited_to_the_grok_family(monkeypatch):
+    """Cursor retried the same account on Composer: it submitted and observed one id, but its request was not the
+    family's. The delta keeps the selector, the attempt's own request and the observation apart."""
+    attempt = {"harness_id": "cursor", "model": "composer-2", "profile_id": "p", "requested_model": "composer-2",
+               "submitted_model": "composer-2"}
+    full = _identity_payload(monkeypatch, "family/grok-4.7", attempt)
+    [delta] = full["capability_delta"]
+    assert delta["reason"] == "family_request_differs"
+    assert (delta["requested"], delta["attempt_requested"], delta["effective"]) == (
+        "model family/grok-4.7", "model composer-2", "model composer-2")
+
+
+@pytest.mark.parametrize("requested,observed,reason", [
+    ("gemini-4-neon-high", "gemini-4-neon-high", None),
+    ("claude-opus-5-5", "claude-sonnet-5-5", "session_route_resolves_its_own_model"),
+    ("Claude-Opus-5-5", "claude-opus-5-5", "session_route_resolves_its_own_model"),  # the literal compare stays
+])
+def test_a_native_terminal_identity_is_unchanged(monkeypatch, requested, observed, reason):
+    full = _identity_payload(monkeypatch, requested, {"harness_id": "claude", "model": observed,
+                                                      "submitted_model": "fast"})
+    assert "requested_model" not in full
+    assert [delta["reason"] for delta in full.get("capability_delta") or []] == ([reason] if reason else [])

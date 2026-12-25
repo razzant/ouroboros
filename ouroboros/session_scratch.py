@@ -23,6 +23,7 @@ import os
 import pathlib
 import re
 import stat
+import sys
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -52,9 +53,9 @@ HOLDERS = ("task", "seat", "trash", "staging")
 def scratch_parents() -> Tuple[pathlib.Path, ...]:
     """The parents a recorded scratch may sit under: the session parent and the host's default
     temp parent that records made before ``session_scratch_parent`` existed still name."""
-    from ouroboros.test_environment import default_temp_parent, session_scratch_parent
+    from ouroboros.test_environment import temp_parents
 
-    parents = [parent.resolve() for parent in (session_scratch_parent(), default_temp_parent())]
+    parents = list(temp_parents())
     try:  # a managed session's scratch is the work domain's, under its staging root (``workspace_preflight``)
         parents.append(pathlib.Path(work_domain.staging_path("scratch")))
     except work_domain.WorkDomainRefused:
@@ -223,17 +224,27 @@ def _recorded_scratch(record: pathlib.Path, row: Dict[str, Any]) -> pathlib.Path
         problem = _marker_matches(path, recorded)
         if problem:
             raise ScratchIdentityMismatch(record, path, recorded, problem, basis="marker")
-    elif not _legacy_identity_matches(seen, recorded):
+    elif not _legacy_identity_matches(seen, recorded, parent_dev=work_domain.lstat(path.parent).st_dev):
         raise ScratchIdentityMismatch(record, path, recorded, [seen.st_dev, seen.st_ino])
     return path
 
 
-def _legacy_identity_matches(seen: Any, recorded: List[int], *, windows: bool = os.name == "nt") -> bool:
-    """A schema-1 ``[st_dev, st_ino]``. On Windows CPython 3.12+ reports the volume's 64-bit serial and 3.10 its
-    low 32 bits, and a record may come from either side of the move: there the low halves are compared."""
+def _legacy_identity_matches(
+    seen: Any, recorded: List[int], *,
+    windows: bool = os.name == "nt", darwin: bool = sys.platform == "darwin",
+    parent_dev: Optional[int] = None,
+) -> bool:
+    """A schema-1 ``[st_dev, st_ino]``. Accepts Windows 32-bit serial widening and macOS APFS
+    reboot minor-device shifts when ``st_ino``, ``parent.st_dev`` and major device match."""
     if [seen.st_dev, seen.st_ino] == recorded:
         return True
-    return windows and [seen.st_dev & 0xFFFFFFFF, seen.st_ino] == [recorded[0] & 0xFFFFFFFF, recorded[1]]
+    if windows and [seen.st_dev & 0xFFFFFFFF, seen.st_ino] == [recorded[0] & 0xFFFFFFFF, recorded[1]]:
+        return True
+    major = getattr(os, "major", lambda dev: (dev >> 24) & 0xFF)
+    return bool(
+        darwin and parent_dev is not None and seen.st_ino == recorded[1]
+        and seen.st_dev == parent_dev and major(seen.st_dev) == major(recorded[0])
+    )
 
 
 def recorded_scratch(record: pathlib.Path) -> pathlib.Path:
@@ -358,7 +369,7 @@ def _capture_owed_hold(record: pathlib.Path, path: pathlib.Path, owed: Any) -> O
     since = None
     with contextlib.suppress(OSError):
         since = record.lstat().st_mtime
-    return {"class": why, "example": f"{path}: a kept service's declared outputs are not captured yet", "since": since}
+    return {"class": why, "example": f"{path}: a kept service's output capture or its receipt is pending", "since": since}
 
 
 def scratch_capture_owed(owner: pathlib.Path, owed: Any) -> str:
@@ -378,20 +389,17 @@ def scratch_capture_owed(owner: pathlib.Path, owed: Any) -> str:
 
 def release_session_scratch(drive: pathlib.Path, *, owed: Any = (), task_id: str = "",
                             accept: Optional[Callable[[str, pathlib.Path], str]] = None) -> List[Dict[str, Any]]:
-    """Delete the scratch every ownership record under DRIVE (and its nested child layouts) names:
-    the drive's custody retired (``task_custody.remove_custody_trash`` calls this on each trash entry,
-    the handoff entries of single records included, always with its pass's ``owed`` selection).
-
-    Returns the records whose scratch stays in place, each with ``owner`` (the record's folder) and
-    ``path``: a kept service's outputs still owed a capture (``_capture_owed_hold``), a producer retention
-    marker's (``retention_hold``, #2708), a task-keyed record whose holder's task (TASK_ID for DRIVE, each
-    nested layout's own) still holds (``accept(task, record)`` at the effect) and a real container whose record cannot confirm identity
-    (``identity_hold``; neither it nor its markers are touched). Every task-keyed row names that holder's
-    ``task_id``, whatever holds it, so its handoff entry carries its own task (a seat-keyed one's does
-    not). The caller keeps each as a visible hold, never deleting its record with the entry; the other records are still
-    released. An unreadable or malformed record, a foreign, linked or non-directory path, or an
-    incomplete removal is ``OSError``: the entry and its pointer wait for the next pass; no temp-root scan, link following or independent sweeper."""
+    """Release recorded scratch under retired DRIVE custody, including nested child layouts.
+    ``task_custody.remove_custody_trash`` passes its ``owed`` selection to every trash entry, even single-record handoffs.
+    Return visible holds with ``owner`` (record folder) and ``path``: kept outputs awaiting capture (``_capture_owed_hold``),
+    producer markers (``retention_hold``, #2708), a task still held by ``accept(task, record)`` at release, or an
+    unconfirmed container identity (``identity_hold`` keeps both the container and its markers untouched).
+    Each held task-keyed row carries its holder's ``task_id`` (TASK_ID for DRIVE, the nested layout's own otherwise);
+    seat-keyed rows omit it. The caller keeps held records while the others are released. Unreadable or malformed
+    records, foreign, linked or non-directory paths and incomplete removal raise ``OSError``: the entry and pointer
+    wait for the next pass. No temp-root scan, link following or independent sweeper."""
     from ouroboros.force_remove import force_rmtree
+    from ouroboros.session_scratch_removal import remove_nonce_container
     from ouroboros.workspace_preflight import SEAT_SCRATCH_KEY_PREFIX
 
     retained: List[Dict[str, Any]] = []
@@ -400,7 +408,8 @@ def release_session_scratch(drive: pathlib.Path, *, owed: Any = (), task_id: str
         record = owner / "scratch.json"
         keyed = {"task_id": task_id} if task_id and not owner.name.startswith(SEAT_SCRATCH_KEY_PREFIX) else {}
         try:
-            path = recorded_scratch(record)
+            row = _scratch_record(record)
+            path = _recorded_scratch(record, row)
         except FileNotFoundError:  # a prior pass, or a person, already removed this scratch (never the record)
             continue
         except ScratchIdentityMismatch as exc:  # ownership unproven: kept, and so is its record, never deleted
@@ -419,13 +428,13 @@ def release_session_scratch(drive: pathlib.Path, *, owed: Any = (), task_id: str
         if hold is not None:
             retained.append({**hold, **keyed, "owner": owner, "path": str(path)})  # another's to keep: never deleted here
             continue
-        if work_domain.is_work(path):  # a work scratch is removed by the work domain, its identity checked above
+        if row.get("schema_version") == 2:
+            remove_nonce_container(path, SCRATCH_MARKER, verify=lambda: _recorded_scratch(record, row))
+        elif work_domain.is_work(path):
             work_domain.remove_tree(path)
-            if work_domain.exists(path):
-                raise OSError(f"session scratch removal incomplete: {path}")
-            continue
-        force_rmtree(path)
-        if os.path.lexists(path):
+        else:
+            force_rmtree(path)
+        if work_domain.lexists(path):
             raise OSError(f"session scratch removal incomplete: {path}")
     for nested in _nested_drives(drive):
         retained += release_session_scratch(nested, owed=owed, task_id=_layout_task(drive, nested), accept=accept)
@@ -631,13 +640,9 @@ def _line_member_open(root: pathlib.Path, member: str, live: Any, *, reads: Any 
 
 def parent_hold(data_root: Any, task_id: str, live: Any, *, reads: Any = None,
                 members: Any = None, basis: Optional[List[str]] = None, _check_processes: bool = True) -> str:
-    """An exact disposition releases a child's scratch. Otherwise its parent and every Continue
-    successor must be proven over, including delegated runs and pending starts. Unreadable holds.
-    BASIS receives the authority for release: the physical deciding result, or the closed chain.
-    Acceptance compares the same basis under the child's and the deciding result or tail's locks.
-    Only preliminary process proofs can be reused there. The probe under custody must not take Q.
-    """
-    from ouroboros.review_thread_retention import _continued_roots
+    """The full physical result supplies BASIS: its release decision or the closed parent line.
+    If the decision is unreadable, the child's cancellation cannot substitute for it. Acceptance
+    rechecks the same basis under custody locks, reusing process proofs without taking Q."""
     from ouroboros.task_results import load_task_result, validate_task_id
     from ouroboros.task_status import effective_task_result
     from ouroboros.tools.join_ledger import (
@@ -654,19 +659,30 @@ def parent_hold(data_root: Any, task_id: str, live: Any, *, reads: Any = None,
         parent = _child_disposition_lineage(record)[1] if record else ""
         if not parent or parent == task_id:
             return ""
-        # The full result includes the physical retry/replica bytes the deciding writer hashed.
         result = effective_task_result(root, record)
         exact = _current_child_result_disposition(result)
-        if (exact or _child_disposition_state(result)) in ("integrated", "irrelevant", "cancelled"):
+        if (exact or (not result.get("child_result_disposition_read_status")
+                      and _child_disposition_state(result))) in ("integrated", "irrelevant", "cancelled"):
             physical = str(result.get("task_id") or result.get("id") or "")
             if not physical:
                 return PARENT_UNREADABLE
             if basis is not None:
                 basis.extend(("disposition", physical))
             return ""
-        successors = _continued_roots(root, parent)
     except Exception:
         return PARENT_UNREADABLE
+    return line_hold(root, parent, live, reads=reads, members=members, basis=basis, check_processes=_check_processes)
+
+
+def line_hold(data_root: Any, parent: str, live: Any, *, reads: Any = None, members: Any = None,
+              basis: Optional[List[str]] = None, check_processes: bool = True) -> str:
+    """Why PARENT's line is not over: the parent and every Continue successor must be proven over, delegated runs and
+    pending starts included; unreadable holds. BASIS receives ``("line", *chain)``; MEMBERS keeps each member's answer
+    for one pass. ``check_processes`` false: the recheck under custody, reusing the earlier process proofs."""
+    from ouroboros.review_thread_retention import _continued_roots
+
+    root = pathlib.Path(data_root)
+    successors = _continued_roots(root, parent)
     if successors is None:
         return PARENT_UNREADABLE
     chain = [parent, *(name for name, _document in successors)]
@@ -676,7 +692,7 @@ def parent_hold(data_root: Any, task_id: str, live: Any, *, reads: Any = None,
         if members is not None and member in members:
             why = members[member]
         else:
-            why = _line_member_open(root, member, live, reads=reads, check_processes=_check_processes)
+            why = _line_member_open(root, member, live, reads=reads, check_processes=check_processes)
             if members is not None:
                 members[member] = why
         if why:

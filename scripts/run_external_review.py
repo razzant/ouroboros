@@ -3,9 +3,9 @@
 ``review_change`` operation (``ouroboros.tools.review_change``).
 
 The operator lane reviews this checkout's staged index. The ``--contributor``
-lane reviews a committed base..head proposal with the configured review pool,
-verdict semantics (only a PASS passes), and a redacted shareable packet bound to base/head/tree/diff.
-Both lanes classify by the review record's verdict (``_record_outcome``).
+lane reviews a committed base..head proposal with the configured pool and emits a
+redacted packet bound to base/head/tree/diff. ``outcome.json`` records the
+reviewers' ``review_verdict`` separately from the readiness ``result``.
 The runtime freezes the subject and reads it; the review flow and rules that run
 are the installed body's — the checkout this wrapper runs from — never the
 proposal's own copy (D31), so a checkout that already contains the proposal is
@@ -16,13 +16,11 @@ authority: maintainers land it version-neutral and run the production gate on
 the exact landing tree.
 
 Exit codes:
-    0  review passed
-    1  genuine review block (critical findings)
+    0  ready (contributor) or review passed (operator)
+    1  blocked by critical findings
     2  staged diff is empty
-    3  not a reviewer verdict (oversize diff policy, transport/key trouble,
-       quorum loss, an unreadable or mismatched review record, preflight) —
-       diagnose the named cause; rerunning without fixing it reproduces the
-       same block
+    3  incomplete evidence or infrastructure refusal; see the named cause.
+       A completed reviewer judgment can still be present.
 
 Usage (from repo/):
     python scripts/run_external_review.py ["commit message"] [--output DIR]
@@ -61,11 +59,23 @@ from ouroboros.openrouter_attribution import (  # noqa: E402
 # Stdlib-only leaves: nothing may import ``ouroboros.config`` before isolation.
 from ouroboros.review_run_isolation import (  # noqa: E402
     PINNED_PANEL_KEYS, isolate_review_data, parse_run_cap, retire_comma_lists, run_cap_from_env)
-from ouroboros.settings_integrity import SETTINGS_INTEGRITY_ENV  # noqa: E402
+from ouroboros.settings_integrity import (  # noqa: E402
+    SETTINGS_INTEGRITY_ENV, SettingsDocumentUnknown, SettingsIntegrityError, drop_projection,
+    read_settings_json_strict, settings_read_environ, skill_environ, task_settings_scope, task_settings_snapshot)
 from scripts.contributor_review_evidence import (  # noqa: E402, F401 -- the packet leaf; the wrapper's names stay
     CONTRIBUTOR_PROFILE as _CONTRIBUTOR_PROFILE,
     EXIT_CLASS as _EXIT_CLASS,
+    _json_text,
+    _record_actors,
+    _review_evidence_and_cost,
+    _seat_records,
+    _write_json,
+    bind_execution_receipts,
     contributor_result as _contributor_result,
+    emit_contributor_packet,
+    read_review_record as _review_record,
+    record_link as _record_link,
+    returned_judgment,
     write_contributor_packet as _write_contributor_packet,
 )
 
@@ -92,7 +102,8 @@ _CONTRIBUTOR_LANDING_OBLIGATION_ITEMS = frozenset({"version_bump"})
 _REVIEW_SUBSTRATE_PATHS = frozenset({
     "BIBLE.md", "docs/ARCHITECTURE.md", "docs/CHECKLISTS.md",
     "docs/DESIGN.md", "docs/DEVELOPMENT.md", "scripts/run_external_review.py",
-    "scripts/contributor_review_evidence.py", "ouroboros/config.py", "ouroboros/capability_evidence.py",
+    "scripts/contributor_review_evidence.py", "scripts/contributor_session_evidence.py",
+    "ouroboros/config.py", "ouroboros/capability_evidence.py",
     "ouroboros/code_intelligence.py", "ouroboros/context_budget.py", "ouroboros/deadline_utils.py",
     "ouroboros/llm.py", "ouroboros/openrouter_attribution.py", "ouroboros/outcomes.py",
     "ouroboros/platform_layer.py", "ouroboros/pricing.py", "ouroboros/provider_models.py",
@@ -118,7 +129,7 @@ _REVIEW_SUBSTRATE_PATHS = frozenset({
     "ouroboros/tools/scope_window.py", "ouroboros/claudexor_daemon.py", "ouroboros/delegate_custody.py",
     "ouroboros/delegate_custody_usage.py", "ouroboros/delegate_output.py", "ouroboros/gateways/claudexor.py",
     "ouroboros/gateways/claudexor_identity.py",
-    "ouroboros/review_evidence.py", "ouroboros/review_evidence_sections.py", "ouroboros/subagents.py",
+    "ouroboros/review_evidence.py", "ouroboros/review_evidence_sections.py", "ouroboros/review_frames.py", "ouroboros/subagents.py",
     "ouroboros/review_model_routes.py", "ouroboros/review_run_isolation.py", "ouroboros/settings_integrity.py",
     "ouroboros/settings_setup_contract.py", "ouroboros/usage_admission.py",
 })
@@ -136,6 +147,7 @@ _RELEASE_MACHINERY_PATHS = frozenset({
     # labelling — pinned by tests/test_git_ops_owner_facades.py).
     "supervisor/git_ops_remotes.py",
     "supervisor/git_ops_rescue.py",
+    "supervisor/git_ignore_transition.py",
     "supervisor/git_ops_reset.py",
     "supervisor/git_ops_updates.py",
 })
@@ -174,8 +186,6 @@ def _keys_file() -> pathlib.Path | None:
 
 def _settings_document(*, warn: bool = True) -> tuple[dict | None, str]:
     """``(document, pin)``: data/settings.json as this run reads it (``None`` when absent) and its integrity pin."""
-    from ouroboros.settings_integrity import read_settings_json_strict
-
     settings_path = pathlib.Path(
         os.environ.get("OUROBOROS_SETTINGS_PATH", "") or (DATA / "settings.json")
     ).expanduser().resolve(strict=False)
@@ -186,10 +196,8 @@ def _settings_document(*, warn: bool = True) -> tuple[dict | None, str]:
     return (retire_comma_lists(data) if pin else data), pin
 
 
-def _load_settings_into_env() -> None:
-    """Load scalars without logging secrets; ``_review_view`` carries the catalog."""
-    from ouroboros.settings_integrity import SettingsDocumentUnknown
-
+def _load_settings_into_env(credential_env: dict | None = None) -> None:
+    """Load scalars; a pinned contributor gets key-file fallbacks in its own operator environment."""
     try:
         named, pin = _settings_document()
     except SettingsDocumentUnknown:
@@ -210,22 +218,21 @@ def _load_settings_into_env() -> None:
         for key in PINNED_PANEL_KEYS:
             if key == _CATALOG or named.get(key) in (None, "", {}, []):
                 os.environ.pop(key, None)
+    _load_key_fallbacks(os.environ if credential_env is None else credential_env)
 
-    def _fallback(env_name: str, prefix: str) -> None:
-        if os.environ.get(env_name, "").strip() or (
-                prefix == "openrouter" and not is_public_openrouter_api(openrouter_base_url())):
-            return
-        f1 = _keys_file()
-        if f1 is None:
-            return
-        for line in f1.read_text(encoding="utf-8").splitlines():
-            if line.strip().lower().startswith(prefix + ":"):
-                os.environ[env_name] = line.split(":", 1)[1].strip()
-                break
 
-    _fallback("OPENAI_API_KEY", "openai")
-    _fallback("ANTHROPIC_API_KEY", "anthropic")
-    _fallback("OPENROUTER_API_KEY", "openrouter")
+def _load_key_fallbacks(keys) -> None:
+    pending = {}
+    for prefix in ("openai", "anthropic", "openrouter"):
+        key = prefix.upper() + "_API_KEY"
+        if not keys.get(key, "").strip() and (
+                prefix != "openrouter" or is_public_openrouter_api(openrouter_base_url())):
+            pending[prefix] = key
+    if pending and (path := _keys_file()) is not None:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            name, sep, value = line.strip().partition(":")
+            if sep and (key := pending.pop(name.lower(), None)):
+                keys[key] = value.strip()
 
 
 def _git_text(args: list[str], *, cwd: pathlib.Path | None = None) -> str:
@@ -268,14 +275,6 @@ def _apply_contributor_review_env() -> None:
 
 def _hash_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
-
-
-def _json_text(value) -> str:
-    return json.dumps(value, indent=2, ensure_ascii=False, default=str)
-
-
-def _write_json(path: pathlib.Path, value) -> None:
-    path.write_text(_json_text(value) + "\n", encoding="utf-8")
 
 
 def _require_clean_worktree() -> None:
@@ -372,10 +371,10 @@ def _contributor_proposal(base_ref: str, head_ref: str) -> dict:
     }
 
 
-def _openrouter_pool() -> list[tuple[str, str]]:
-    """Named OpenRouter candidates: env/settings first, pool order, hope* last."""
+def _openrouter_pool(environ: dict | None = None) -> list[tuple[str, str]]:
+    """Named OpenRouter candidates: environment first, pool order, hope* last."""
     pool: list[tuple[str, str]] = []
-    env_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    env_key = (os.environ if environ is None else environ).get("OPENROUTER_API_KEY", "").strip()
     if env_key:
         pool.append(("<env/settings>", env_key))
     f1 = _keys_file()
@@ -474,10 +473,15 @@ def _select_healthy_openrouter_key(
     required: bool = False,
     probe_all_models: bool = False,
     probe_models: list[str],
+    environ: dict | None = None,
+    fixed_key: str = "",
 ) -> bool:
-    """Pick the first healthy key from the allowed pool (values never printed)."""
+    """Probe the fixed key or select one in the supplied environment; never print its value."""
     public = is_public_openrouter_api(openrouter_base_url())
-    pool = _openrouter_pool() if public else []  # a gateway never enumerates the public pool
+    pool = []  # a gateway never enumerates the public pool
+    if public:
+        pool = [("<settings>", fixed_key)] if fixed_key else (
+            _openrouter_pool() if environ is None else _openrouter_pool(environ))
     for name, token in pool:
         healthy, detail = _openrouter_key_health(
             token,
@@ -486,9 +490,11 @@ def _select_healthy_openrouter_key(
         )
         print(f"OpenRouter key {name!r}: {detail}", file=sys.stderr)
         if healthy:
-            os.environ["OPENROUTER_API_KEY"] = token
+            if not fixed_key:
+                (os.environ if environ is None else environ)["OPENROUTER_API_KEY"] = token
             return True
-    message = ("no healthy OpenRouter key in the allowed pool; fix keys and rerun (exit 3 class)" if pool
+    message = ("the configured OpenRouter key did not pass preflight; fix it in Settings and rerun" if fixed_key and public
+               else "no healthy OpenRouter key in the allowed pool; fix keys and rerun (exit 3 class)" if pool
                else "no OpenRouter key candidates found" if public
                else "public OpenRouter key probes are unavailable: the built-in endpoint is not public /api/v1")
     if required:
@@ -538,6 +544,14 @@ def run_review_change(ctx, **arguments) -> dict:
     return review_change.run_review_change(ctx, **arguments)
 
 
+class _ContributorKeyProbeFailure(RuntimeError):
+    """A fresh wave was refused before any reviewer operation was reserved."""
+
+    def __init__(self, message: str, reason: str = "review_key_preflight_failed"):
+        super().__init__(message)
+        self.reason = reason
+
+
 def _call_review_change(ctx, **arguments) -> tuple[dict, dict]:
     """``(result, refusal)``: a deterministic argument refusal of the operation
     (``ReviewChangeArgumentError``, nothing dispatched, $0) is a typed outcome of its
@@ -548,26 +562,15 @@ def _call_review_change(ctx, **arguments) -> tuple[dict, dict]:
         result = run_review_change(ctx, **arguments)
     except ReviewChangeArgumentError as exc:
         return {}, {"status": "blocked", "block_reason": "review_change_argument_error", "message": str(exc)}
+    except SettingsIntegrityError as exc:
+        return {}, {"status": "blocked", "block_reason": "review_settings_unverified", "message": str(exc)}
+    except _ContributorKeyProbeFailure as exc:
+        return {}, {"status": "blocked", "block_reason": exc.reason, "message": str(exc)}
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}, {}
     if not isinstance(result, dict):
         return {"error": f"the review operation returned {type(result).__name__}, not a record"}, {}
     return result, {}
-
-
-def _review_record(ctx, result: dict) -> tuple[dict | None, str]:
-    """The ledger record the operation wrote, or ``(None, why it is unavailable)``."""
-    from ouroboros.review_ledger import ledger_root, load_record
-
-    record_id = str(result.get("record_id") or "")
-    if not record_id:
-        detail = f" ({result['error']})" if result.get("error") else ""
-        return None, f"the review operation returned no record_id{detail}"
-    try:
-        record = load_record(ledger_root(ctx), record_id)
-    except ValueError as exc:
-        return None, str(exc)
-    return (record, "") if record else (None, f"review ledger record {record_id} is absent")
 
 
 def _actor_records_with_surface(ctx: object) -> list[tuple[str, dict]]:
@@ -638,20 +641,22 @@ def _contributor_tests_preflight(host_ctx, proposal: dict, *, review_drive_root:
             return {}, {"status": "blocked", "block_reason": "tests_preflight_blocked",
                         "message": f"Hermetic test preflight failed on the proposal tree {frozen.tree_sha}; "
                                    f"no reviewer was dispatched.\n{test_err}", "tested_tree_sha": frozen.tree_sha}
-        tests = _review_tests_facts(test_ctx, bool(getattr(test_ctx, "_preflight_tests_passed", False)))
-        return {"tests": tests, "tree_sha": frozen.tree_sha, "preflight_execution": execution_exhibit(test_ctx)}, {}
+        subject = (frozen.parent_sha, frozen.tree_sha)
+        tests = _review_tests_facts(test_ctx, bool(getattr(test_ctx, "_preflight_tests_passed", False)), subject=subject)
+        return {"tests": tests, "tree_sha": frozen.tree_sha,
+                "preflight_execution": execution_exhibit(test_ctx, subject=subject)}, {}
 
 
-def _attach_tests_evidence(ctx, record: dict | None, evidence: dict) -> dict | None:
-    """The tests fact lands on the review record of the SAME tree (``review_ledger``
-    refuses any other); the record read back carries it, or stays as written."""
-    if record is None or not evidence:
-        return record
+def _attach_tests_evidence(ctx, record: dict, evidence: dict) -> tuple[dict, str]:
+    """Try to attach this run's tests without losing the judgment already read."""
     from ouroboros.review_ledger import attach_tests_evidence, ledger_root
 
-    revised = attach_tests_evidence(ledger_root(ctx), str(record.get("record_id") or ""),
-                                    tests=evidence["tests"], tree_sha=evidence["tree_sha"])
-    return revised or record
+    try:
+        revised = attach_tests_evidence(ledger_root(ctx), record["record_id"],
+                                        tests=evidence["tests"], tree_sha=evidence["tree_sha"])
+    except (OSError, ValueError) as exc:
+        return record, f"tests_attachment_failed:{type(exc).__name__}"
+    return (revised, "") if revised is not None else (record, "tests_attachment_unverified")
 
 
 def _record_outcome(record: dict | None, problem: str, *, subject: dict | None = None) -> dict:
@@ -675,132 +680,32 @@ def _record_outcome(record: dict | None, problem: str, *, subject: dict | None =
         outcome.update(block_reason="critical_findings", message="Reviewers returned critical findings.",
                        combined_findings=list(verdict.get("critical_findings") or []))
     elif record.get("state") == "pending":
-        outcome.update(block_reason="review_custody_unresolved", message=(
+        outcome.update(status="blocked", block_reason="review_custody_unresolved", message=(
             "A reviewer seat is still open; rerun the same command with the same --drive-root "
             "to rejoin it instead of paying for another."))
     elif aggregate != "PASS":
-        outcome.update(block_reason=f"review_{aggregate.lower() or 'unknown'}",
-                       message=f"The review reached no verdict ({aggregate or 'unknown'}).",
+        failure = next((row for row in reversed(verdict.get("wave_failures") or [])
+                        if isinstance(row, dict) and row.get("block_reason")), {})
+        outcome.update(block_reason=failure.get("block_reason") or f"review_{aggregate.lower() or 'unknown'}",
+                       message=failure.get("reported_cause") or f"The review reached no verdict ({aggregate or 'unknown'}).",
                        degraded_reasons=list(verdict.get("degraded_reasons") or []))
     return outcome
 
 
-def _record_actors(record: dict | None) -> list[tuple[str, dict]]:
-    """``(surface, actor)`` per dispatched seat, in the shape receipt binding reads."""
-    actors = []
-    for row in (record or {}).get("rows") or []:
-        if not isinstance(row, dict) or row.get("status") == "not_dispatched":
-            continue
-        refs = {ref.get("role"): ref.get("ref") for ref in row.get("source_refs") or []
-                if isinstance(ref, dict)}
-        # One wave, one pool: every seat is a pool seat whatever parts it was asked.
-        actors.append(("pool", {
-            "slot_id": str(row.get("seat_id") or ""), "status": str(row.get("status") or ""),
-            "model_id": str((row.get("requested") or {}).get("model") or ""), "usd": row.get("usd"),
-            "prompt_ref": refs.get("observability_prompt") or {},
-            "response_ref": refs.get("observability_response") or {},
-        }))
-    return actors
+def _slot_plan_reread(resolved_config: dict, *, operator_env: dict | None = None) -> tuple[str, str]:
+    """``(live plan sha, why it could not be read)`` after the verdict. The integrity pin refuses a settings file
+    edited since launch, so a failed reread is a gap of this secondary check, never evidence of drift: the
+    per-seat receipts prove what ran."""
+    if not str(resolved_config.get("slot_plan_sha256") or ""):
+        return "", ""
+    try:
+        config = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, operator_env=operator_env)
+        return _slot_plan_sha256(config), ""
+    except Exception as exc:
+        return "", type(exc).__name__
 
 
-def _contributor_execution_receipts(
-    actors: list[tuple[str, dict]], resolved_config: dict, review_drive_root: pathlib.Path, task_id: str = "",
-) -> tuple[list[dict], list[str], list[dict]]:
-    """Bind configured slots to the dispatched and observed execution receipts."""
-    from scripts.contributor_review_evidence import bind_execution_receipts
-
-    live_plan_sha = ""
-    expected_plan_sha = str(resolved_config.get("slot_plan_sha256") or "")
-    if expected_plan_sha:
-        try:
-            live_plan_sha = _slot_plan_sha256(
-                _resolved_review_config(profile=_CONTRIBUTOR_PROFILE)
-            )
-        except Exception as exc:
-            live_plan_sha = f"unreadable:{type(exc).__name__}"
-    return bind_execution_receipts(
-        actors=actors, resolved_config=resolved_config,
-        drive_root=review_drive_root, live_plan_sha256=live_plan_sha, task_id=task_id,
-    )
-
-
-def _review_evidence_and_cost(actors: list[tuple[str, dict]]) -> tuple[list[dict], dict]:
-    """A neutral seat-level evidence/cost report.
-
-    Reported zero and positive amounts stay known independently of lifecycle;
-    missing amounts stay unknown. The report does not establish billing finality.
-    """
-    evidence: list[dict] = []
-    reported_cost = 0.0
-    reported_slots: list[str] = []
-    unreported_slots: list[str] = []
-    for idx, (_surface, actor) in enumerate(actors, start=1):
-        slot = actor["slot_id"] or f"actor_{idx}"
-        evidence.append({
-            "slot": slot,
-            "model_id": actor["model_id"],
-            "status": actor["status"],
-            "prompt_ref": actor["prompt_ref"],
-            "response_ref": actor["response_ref"],
-        })
-        cost = actor.get("usd")
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
-            reported_cost += float(cost)
-            reported_slots.append(slot)
-        else:
-            unreported_slots.append(slot)
-    return evidence, {
-        "reported_actor_cost_usd": round(reported_cost, 8),
-        "reported_cost_slots": reported_slots,
-        "unreported_or_unknown_cost_slots": unreported_slots,
-        "note": (
-            "Actor-reported cost only; unreported/unknown slots are not treated as $0. "
-            "The core usage ledger remains the monetary authority."
-        ),
-    }
-
-
-def _seat_records(record: dict | None, drive_root: pathlib.Path) -> list[dict]:
-    """Every seat row of the record with its retained answer (else failure or pending note), in full."""
-    from ouroboros.review_ledger import read_source, seat_text_source
-
-    seats = []
-    for row in (record or {}).get("rows") or []:
-        answer, ref = "", seat_text_source(row)
-        if ref is not None and ref.get("status") == "retained":
-            try:
-                answer = read_source(drive_root, str(record.get("task_id") or ""), ref).decode(
-                    "utf-8", errors="replace")
-            except Exception as exc:
-                answer = f"<retained answer unreadable: {type(exc).__name__}: {exc}>"
-        seats.append({**row, "answer": answer})
-    return seats
-
-
-def _record_link(record: dict | None, result: dict, drive_root: pathlib.Path) -> dict:
-    """What the evidence names of the ledger record that holds the review."""
-    if record is None:
-        return {"record_id": str(result.get("record_id") or "") or None, "available": False}
-    from ouroboros.review_ledger import record_path
-
-    verdict = record.get("verdict") or {}
-    return {
-        "record_id": record.get("record_id"),
-        "available": True,
-        "reused": bool(result.get("reused")),
-        "surface": record.get("surface"),
-        "state": record.get("state"),
-        "aggregate": verdict.get("aggregate"),
-        "per_question": verdict.get("per_question"),
-        "subject": record.get("subject"),
-        "checklist": (record.get("brief") or {}).get("checklist") or result.get("checklist") or {},
-        "tests": record.get("tests"),
-        "cost": record.get("cost"),
-        "path": str(record_path(drive_root, str(record.get("record_id")))),
-    }
-
-
-def _pinned_default_panel_view(profile: str):
+def _pinned_default_panel_view(profile: str, operator_env: dict | None = None):
     """The pinned document's task view for the contributor lane's pool, else ``None``.
 
     The pool is the document's catalog; each row's lane (local or remote) is the
@@ -813,16 +718,21 @@ def _pinned_default_panel_view(profile: str):
     from ouroboros import config
     from ouroboros.provider_models import ALL_PROVIDER_CREDENTIAL_KEYS
     from ouroboros.server_runtime import apply_runtime_provider_defaults
-    from ouroboros.settings_integrity import read_settings_json_verified, task_settings_snapshot
 
     if profile != _CONTRIBUTOR_PROFILE or not os.environ.get(SETTINGS_INTEGRITY_ENV):
         return None  # the process environment, as before
-    settings, document = config.defaults_for_settings_document(True), config.normalize_settings_raw(
-        read_settings_json_verified(config.SETTINGS_PATH))
-    settings.update(document, **{key: os.environ[key] for key in ALL_PROVIDER_CREDENTIAL_KEYS
-                                 if document.get(key) in (None, "") and os.environ.get(key, "").strip()})
-    settings, projected = apply_runtime_provider_defaults(settings)[0], {}
-    config.apply_settings_to_env(settings, environ=projected)
+    raw = read_settings_json_strict(config.SETTINGS_PATH)
+    if operator_env is None:
+        operator_env = dict(os.environ)
+        drop_projection(operator_env)
+    projected = {key: operator_env[key] for key in ALL_PROVIDER_CREDENTIAL_KEYS if operator_env.get(key, "").strip()}
+    with settings_read_environ(projected):
+        settings = config.settings_of_document(raw)
+    settings = apply_runtime_provider_defaults(settings)[0]
+    # These are wrapper-selected runtime values, not the invoking shell's reviewer choices.
+    for key in ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_OBSERVABILITY_KEEP_RAW", "OUROBOROS_RUNTIME_MODE"):
+        settings[key] = os.environ.get(key, settings.get(key, ""))
+    config.apply_settings_to_env(settings, environ=projected)  # preserve the provenance of unchanged operator keys
     return task_settings_snapshot(settings, projected)
 
 
@@ -840,48 +750,91 @@ def _panel_catalog() -> str | dict | None:
     return None if value is None or (isinstance(value, str) and not value.strip()) else value
 
 
-def _review_view(pinned=None, catalog: str | None = None):
-    """The task view the panel is read under in preparation and execution alike (the catalog rides no
-    environment): ``pinned`` (``_pinned_default_panel_view``), else this process's own settings and
-    environment, so every other key keeps the authority ``_load_settings_into_env`` gave it; its catalog
-    is the frozen ``catalog``, else the wrapper's choice (``_panel_catalog``), else the settings read's own."""
+def _review_view(pinned=None, catalog: str | None = None, *, contributor: bool = False):
+    """Bind the admitted catalog and the settings view it will execute under."""
     from ouroboros import config
-    from ouroboros.settings_integrity import task_settings_snapshot
 
-    settings = dict(pinned.settings) if pinned is not None else config.load_settings()
+    environ = dict(pinned.environ if pinned is not None else os.environ)
+    if contributor and pinned is None:
+        from ouroboros.provider_models import ROUTE_CREDENTIAL_SETTING_KEYS
+
+        # Without a saved document the environment decides locality. Ignore its old credential
+        # mirrors before reading literal keys, both at launch and when checking the live plan.
+        operator = dict(environ)
+        drop_projection(operator)
+        for key in ROUTE_CREDENTIAL_SETTING_KEYS - operator.keys():
+            environ.pop(key, None)
+        _load_key_fallbacks(environ)
+    with settings_read_environ(environ):
+        settings = dict(pinned.settings) if pinned is not None else config.load_settings()
     if catalog is not None:
         settings[_CATALOG] = catalog
     elif pinned is None and (chosen := _panel_catalog()) is not None:
         settings[_CATALOG] = chosen
-    return task_settings_snapshot(settings, dict(pinned.environ) if pinned is not None else dict(os.environ))
+    return task_settings_snapshot(settings, environ)
 
 
-def _resolved_review_config(*, profile: str = "production_commit_gate", catalog: str | None = None, view=None) -> dict:
+def _contributor_openrouter_slots(rows, environ) -> set[str]:
+    """A local-only view can use the wrapper's pool only for explicitly routed public built-in seats."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.provider_models import local_only_review_route_env, parse_model_route
+
+    if not is_public_openrouter_api(openrouter_base_url()) or not local_only_review_route_env():
+        return set()
+    declared = {row.slot_id: row.target_id for row in rows if not row.is_session and row.use_local is not True
+                and row.target_id.startswith(("openrouter::", "openrouter@default::"))
+                and parse_model_route(row.target_id).kind == "openrouter"}
+    if declared:
+        try:
+            resolve_target(next(iter(declared.values())))  # only the connection decision, no key probe
+        except ConnectionUnavailable:
+            return set(declared)  # report the explicit refusal on fresh admission, not local success
+        if _openrouter_pool(environ):
+            return set(declared)
+    return set()
+
+
+def _resolved_review_config(*, profile: str = "production_commit_gate", catalog: str | None = None,
+                            view=None, operator_env: dict | None = None) -> dict:
     """Return the resolved review pool (catalog rows marked review-eligible) and
     efforts after settings/env loading; a frozen ``catalog`` reads as execution reads it."""
     from ouroboros.config import get_context_mode, resolved_review_model_target
-    from ouroboros.model_slots import local_lane_label
+    from ouroboros.model_slots import PROCESSING_PREFERENCES, local_lane_label
     from ouroboros.reviewer_slot_config import review_pool_rows, row_effort
-    from ouroboros.settings_integrity import task_settings_scope
+    from ouroboros.route_choice import live_route_scope
 
-    pinned = catalog is None and profile == _CONTRIBUTOR_PROFILE and bool(os.environ.get(SETTINGS_INTEGRITY_ENV))
+    contributor = profile == _CONTRIBUTOR_PROFILE
+    pinned = contributor and bool(os.environ.get(SETTINGS_INTEGRITY_ENV))
     if view is None:
-        view = _review_view(_pinned_default_panel_view(profile) if pinned else None, catalog)
-    with task_settings_scope(view):
-        rows = review_pool_rows()
-        # The view chose each row's lane; its frozen row says so, so probing and dispatch keep it.
-        local = {row.target_id for row in rows
-                 if pinned and resolved_review_model_target(row.target_id).provider_route == "local"}
+        source = _pinned_default_panel_view(profile, operator_env) if pinned else None
+        view = _review_view(source, catalog, contributor=contributor)
 
     def _project(row) -> dict:
-        route = {"kind": row.kind, "target_id": local_lane_label(row.target_id, row.target_id in local),
-                 **({"profile_id": row.profile_id} if row.profile_id else {})}
+        local = not row.is_session and (row.use_local if row.use_local is not None else
+                                       contributor and row.slot_id not in external
+                                       and resolved_review_model_target(row.target_id).provider_route == "local")
+        route = {"kind": row.kind, "target_id": local_lane_label(row.target_id, local),
+                 **({"profile_id": row.profile_id} if row.profile_id else {}),
+                 **({"engine": row.engine} if row.is_session and row.engine else {})}
         # An api row states its delivery explicitly (F8: the fact, never the actor id).
         delivery = row.delivery or ("native" if row.native_retrieval else "")
+        # The catalog id, a session's rights and the effective processing are the configured seat too (#5131).
         return {"slot_id": row.slot_id, "route": route, "effort": row_effort(row),
-                **({"delivery": delivery} if delivery else {})}
+                **({"delivery": delivery} if delivery else {}),
+                **({"subagent_id": row.subagent_id} if row.subagent_id else {}),
+                **({"access": row.access} if row.is_session and row.access else {}),
+                **({"processing_preference": row.processing_preference}
+                   if row.processing_preference in PROCESSING_PREFERENCES else {})}
 
-    pool_slots = [_project(row) for row in rows]
+    # Use the verified document (including its own local-lane choice) for all plan projections.
+    pure = live_route_scope(read_only_settings=view.settings) if pinned else contextlib.nullcontext()
+    with task_settings_scope(view), settings_read_environ(view.environ), pure:
+        rows = review_pool_rows(view.settings if pinned else None)
+        external = (_contributor_openrouter_slots(rows, view.environ if operator_env is None else operator_env)
+                    if contributor else set())
+        pool_slots = [_project(row) for row in rows]
+        context_mode = get_context_mode()
     return {
         "profile": profile,
         "provider": "configured_per_slot",
@@ -889,24 +842,21 @@ def _resolved_review_config(*, profile: str = "production_commit_gate", catalog:
         "pool_slots": pool_slots,
         "pool_models": [row["route"]["target_id"] for row in pool_slots],
         "pool_efforts": [row["effort"] for row in pool_slots],
-        "context_mode": get_context_mode(),
+        "context_mode": context_mode,
         "runtime_mode": os.environ.get("OUROBOROS_RUNTIME_MODE", ""),
     }
 
 
-def _slot_plan_payload(resolved_config: dict) -> dict:
-    """The pool plan the wrapper pins: one row per pool seat (the wire form)."""
-    return {"pool": [dict(row) for row in resolved_config.get("pool_slots") or []]}
-
-
 def _slot_plan_sha256(resolved_config: dict) -> str:
-    raw = json.dumps(_slot_plan_payload(resolved_config), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload = {"pool": resolved_config.get("pool_slots") or []}
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
 def _frozen_pool_catalog(resolved_config: dict) -> str:
     """The resolved pool as an ``OUROBOROS_SUBAGENTS`` catalog: every seat an enabled,
-    review-eligible row under its own id with its route, effort and delivery."""
+    review-eligible row under its own id with its route (a session's engine included), effort,
+    delivery, a session's access and its processing, so the seat runs as it was configured."""
     items = []
     for row in resolved_config.get("pool_slots") or []:
         route = dict(row.get("route") or {})
@@ -914,21 +864,29 @@ def _frozen_pool_catalog(resolved_config: dict) -> str:
         catalog_route = {"kind": kind, "target_id": str(route.get("target_id") or "")}
         if route.get("profile_id"):
             catalog_route["credential_profile_id"] = str(route["profile_id"])
-        item = {"subagent_id": str(row.get("slot_id") or ""), "name": str(row.get("slot_id") or ""),
+        if kind == "agent_session" and route.get("engine"):
+            catalog_route["engine"] = str(route["engine"])
+        item = {"subagent_id": str(row.get("subagent_id") or row.get("slot_id") or ""), "name": str(row.get("slot_id") or ""),
                 "recommended_use": "Pinned review pool seat (contributor review wrapper).",
                 "route": catalog_route, "effort": str(row.get("effort") or ""), "review_eligible": True,
                 "enabled": True}
         if kind == "api_model" and row.get("delivery"):
             item["delivery"] = str(row["delivery"])
+        if kind == "agent_session" and row.get("access"):
+            item["access"] = str(row["access"])  # absent, a catalog session row would run with full access
+        if row.get("processing_preference"):
+            item["processing_preference"] = str(row["processing_preference"])
         items.append(item)
     return json.dumps({"enabled": True, "items": items}, sort_keys=True, separators=(",", ":"))
 
 
-def _freeze_contributor_slots(resolved_config: dict) -> dict:
+def _freeze_contributor_slots(resolved_config: dict, *, view=None, operator_env=None) -> dict:
     """Pin the resolved pool so hot settings cannot change the executing panel: the review runs under the
     view of the frozen catalog (``_contributor_lane``), read here as it runs."""
     source = str(resolved_config.get("slot_config_source") or "")
-    frozen = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, catalog=_frozen_pool_catalog(resolved_config))
+    catalog = _frozen_pool_catalog(resolved_config)
+    frozen = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, catalog=catalog, operator_env=operator_env,
+                                     view=_review_view(view, catalog) if view is not None else None)
     if frozen.get("pool_slots") != resolved_config.get("pool_slots"):
         raise RuntimeError("contributor review pool freeze changed the resolved plan")
     frozen["slot_config_source"] = source
@@ -977,6 +935,8 @@ def _apply_contributor_landing_obligations(
     if not item_ids or not item_ids.issubset(_CONTRIBUTOR_LANDING_OBLIGATION_ITEMS):
         return outcome
     return {
+        # The record's own verdict stays beside the readiness it no longer blocks.
+        **{key: outcome[key] for key in ("record_id", "aggregate", "per_question") if key in outcome},
         "status": "passed",
         "message": (
             "Contributor readiness passed; release metadata stays with the maintainers' "
@@ -1058,8 +1018,8 @@ def _parse_args():
         action="store_true",
         help=(
             "Review the committed base-ref..head-ref proposal with the configured "
-            "triad/scope slots, verdict semantics (only a PASS passes), no Claude advisory, "
-            "and a shareable route-aware evidence packet. Run it from a clean "
+            "pool and write a shareable packet. Read review_verdict for the judgment and "
+            "result/exit_code for readiness. Run it from a clean "
             "checkout of the installed body (for a contributor, the target base)."
         ),
     )
@@ -1083,8 +1043,8 @@ def _parse_args():
         "Required with --contributor: the USD ceiling of this review's isolated "
         "ledger (kept by a continuation on the same --drive-root); never TOTAL_BUDGET."))
     parser.add_argument("--attach-host-engine", action="store_true", help=(
-        "With --contributor: use the host's running Claudexor engine attach-only; "
-        "never start, prepare, rotate, claim or stop one."))
+        "With --contributor: allow the running owned Claudexor engine or a seat's trusted configured engine; "
+        "never start or stop an engine. Writable sessions work in private checking copies."))
     parser.add_argument("--preflight-reviewer", default="", help=(
         "Operator lane only: one enabled catalog row (id or handle) that reads the staged change "
         "first, as commit_reviewed(preflight_reviewer=...) does; its surface=preflight record and "
@@ -1092,7 +1052,12 @@ def _parse_args():
     parser.add_argument("--no-isolated-checkout", action="store_true", help=(
         "Operator lane only: run the gate cycle in this worktree instead of a frozen "
         "isolated checkout of the staged patch (edits during the run then reach the reviewers)."))
+    parser.add_argument("--frames-manifest", default="", help=(
+        "Both lanes: a JSON manifest of frames you rendered of this change (ouroboros/review_frames.py); "
+        "its images are frozen at the start and reach every reviewer by its own road. Nothing is rendered."))
     args = parser.parse_args()
+    # Resolved here, against the caller's folder, before any temporary checkout or drive is entered.
+    args.frames_manifest = str(pathlib.Path(args.frames_manifest).expanduser().resolve()) if args.frames_manifest else ""
 
     if not args.contributor and (args.base_ref or args.head_ref):
         parser.error("--base-ref/--head-ref require --contributor")
@@ -1170,7 +1135,11 @@ def _prepare_review_configuration(args) -> tuple:
         attach_host_engine=args.attach_host_engine) if args.contributor else None
     if isolation:
         args.drive_root = isolation["review_data_root"]
-    _load_settings_into_env()
+    operator_env = skill_environ() if args.contributor and os.environ.get(SETTINGS_INTEGRITY_ENV) else None
+    if not args.contributor:
+        _load_settings_into_env()
+    elif operator_env is not None:
+        _load_settings_into_env(operator_env)
     proposal: dict | None = None
     if args.contributor:
         proposal = _contributor_proposal(
@@ -1181,11 +1150,11 @@ def _prepare_review_configuration(args) -> tuple:
 
     profile = _CONTRIBUTOR_PROFILE if args.contributor else "production_commit_gate"
     # Freeze every row before probing: unticked advisers and admission must see the same catalog as execution.
-    view = _review_view(_pinned_default_panel_view(profile))
-    resolved_config = _resolved_review_config(profile=profile, view=view)
+    source = _pinned_default_panel_view(profile, operator_env) if operator_env is not None else None
+    view = _review_view(source, contributor=args.contributor)
+    resolved_config = _resolved_review_config(profile=profile, view=view, operator_env=operator_env)
     if args.contributor:
-        _assert_contributor_review_config(resolved_config)
-        resolved_config = _freeze_contributor_slots(resolved_config)
+        resolved_config = _freeze_contributor_slots(resolved_config, view=view, operator_env=operator_env)
         _assert_contributor_review_config(resolved_config)
         from ouroboros.provider_models import provider_for_model
 
@@ -1196,20 +1165,53 @@ def _prepare_review_configuration(args) -> tuple:
             raise RuntimeError(f"reviewer slots {engine_rows} run on Claudexor, and an isolated review never "
                                "starts one; pass --attach-host-engine to use the host's running engine")
         resolved_config["data_isolation"] = isolation
-        openrouter_models = _configured_openrouter_models(resolved_config)
-        if openrouter_models:
-            _select_healthy_openrouter_key(
-                required=True,
-                probe_all_models=True,
-                probe_models=openrouter_models,
-            )
     else:
         _select_healthy_openrouter_key(probe_models=_configured_openrouter_models(resolved_config))
-        from ouroboros.settings_integrity import task_settings_snapshot
-
         # Keep the admitted catalog, but carry the credential the health probe just selected.
         view = task_settings_snapshot(dict(view.settings), dict(os.environ))
-    return proposal, resolved_config, view
+    return proposal, resolved_config, view, operator_env
+
+
+@contextlib.contextmanager
+def _contributor_fresh_wave(view, operator_env, models):
+    """Check only fresh dispatch; exact reuse and rejoin never enter this scope."""
+    from ouroboros.config import verify_settings_integrity
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.usage_accounting import BudgetExceeded, DispatchFenced, UsageAccountingError
+
+    if models:
+        key = "OPENROUTER_API_KEY"
+        pool = dict(view.environ if operator_env is None else operator_env)
+        read_env = dict(view.environ)
+        if operator_env is not None:
+            read_env.pop(key, None)  # a saved key, if present, is not replaceable by the pool
+        try:
+            with task_settings_scope(task_settings_snapshot(dict(view.settings), read_env)), settings_read_environ(read_env):
+                target = resolve_target(f"openrouter::{models[0]}")
+        except ConnectionUnavailable as exc:
+            raise _ContributorKeyProbeFailure(str(exc), exc.code) from exc
+        finally:
+            if operator_env is not None:
+                verify_settings_integrity()  # do not replace a pin refusal with another diagnosis
+        fixed = target["api_key"] if operator_env is not None else ""
+        try:
+            _select_healthy_openrouter_key(required=True, probe_all_models=True, probe_models=models,
+                                           environ=pool, fixed_key=fixed)
+        except SettingsIntegrityError:
+            raise
+        except UsageAccountingError as exc:
+            reason = ("review_probe_budget_exhausted" if isinstance(exc, BudgetExceeded)
+                      and not isinstance(exc, DispatchFenced) else "review_probe_accounting_failed")
+            raise _ContributorKeyProbeFailure(f"{type(exc).__name__}: {exc}", reason) from exc
+        except Exception as exc:
+            raise _ContributorKeyProbeFailure(str(exc)) from exc
+        if not fixed and (selected := pool.get(key)):
+            view = task_settings_snapshot(dict(view.settings), {**view.environ, key: selected})
+    if operator_env is not None:
+        verify_settings_integrity()
+    with task_settings_scope(view), settings_read_environ(view.environ):
+        yield
 
 
 def _operator_reviewable_diff_chars(fallback_chars: int) -> int:
@@ -1243,7 +1245,7 @@ def main() -> int:
     args = _parse_args()
 
     try:
-        proposal, resolved_config, view = _prepare_review_configuration(args)
+        proposal, resolved_config, view, operator_env = _prepare_review_configuration(args)
     except Exception as exc:
         print(f"ERROR: review configuration preflight failed: {exc}", file=sys.stderr)
         return 3
@@ -1281,7 +1283,7 @@ def main() -> int:
     ).expanduser().resolve(strict=False)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    from ouroboros.settings_integrity import task_settings_scope
+    from ouroboros import config
     from ouroboros.tools.registry import ToolContext
 
     review_drive_root = (
@@ -1292,21 +1294,53 @@ def main() -> int:
     (review_drive_root / "logs").mkdir(parents=True, exist_ok=True)
 
     host_ctx = ToolContext(repo_dir=REPO, drive_root=review_drive_root)
+    from ouroboros.review_frames import freeze_frames_manifest
+    from ouroboros.tools.review_multi_model import review_request_task_id
+
+    try:  # the operator's own files, frozen once into this review's drive before either lane starts
+        args.frames = freeze_frames_manifest(getattr(args, "frames_manifest", ""), data_root=review_drive_root,
+                                             task_id=review_request_task_id(host_ctx))
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     commit_message, goal, scope = _build_review_request(args=args, version=version, contributor_snapshot=proposal)
     if proposal is not None:  # the review runs the panel it froze (``_freeze_contributor_slots``)
-        with task_settings_scope(_review_view(catalog=_frozen_pool_catalog(resolved_config))):
+        try:
+            config.verify_settings_integrity()  # reject an intervening edit, without rebuilding the admitted view
+        except SettingsIntegrityError as exc:
+            print(f"ERROR: the pinned settings changed or became unreadable before the review launched ({exc}); "
+                  "no reviewer was dispatched by this call. The same --drive-root keeps earlier review history.",
+                  file=sys.stderr)
+            return 3
+        launch = _review_view(view, catalog=_frozen_pool_catalog(resolved_config))
+        with task_settings_scope(launch), settings_read_environ(launch.environ):
             return _contributor_lane(args, host_ctx, proposal, resolved_config=resolved_config, goal=goal,
-                                     scope=scope, output_dir=output_dir, review_drive_root=review_drive_root)
+                                     scope=scope, output_dir=output_dir, review_drive_root=review_drive_root,
+                                     launch=launch, operator_env=operator_env)
     with task_settings_scope(view):
         return _operator_lane(args, host_ctx, commit_message, goal=goal, scope=scope, staged=staged,
                               resolved_config=resolved_config, output_dir=output_dir,
                               review_drive_root=review_drive_root)
 
 
+def _contributor_panel():
+    """Seat the frozen catalog on its admitted lanes, not the live Main's lane."""
+    from dataclasses import replace
+
+    from ouroboros.provider_models import parse_model_route
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.reviewer_slot_config import compose_review_panel, review_pool_slots
+
+    pool = [replace(slot, use_local=parse_model_route(slot.model).local)
+            if slot.route == ReviewRouteKind.API_CHAT else slot for slot in review_pool_slots()]
+    return compose_review_panel(surface="own_body", pool=pool)
+
+
 def _contributor_lane(args, host_ctx, proposal: dict, *, resolved_config: dict, goal: str, scope: str,
-                      output_dir: pathlib.Path, review_drive_root: pathlib.Path) -> int:
+                      output_dir: pathlib.Path, review_drive_root: pathlib.Path, launch, operator_env) -> int:
     """The runtime review operation over the frozen ``base..head`` proposal, after the
     proposal's own hermetic tests passed in an isolated checkout of the same subject."""
+    from ouroboros.config import verify_settings_integrity
     from scripts.contributor_review_evidence import finalize_contributor_outcome
 
     print(
@@ -1316,31 +1350,63 @@ def _contributor_lane(args, host_ctx, proposal: dict, *, resolved_config: dict, 
         file=sys.stderr,
     )
     t0 = time.time()
-    tests_evidence, refusal = _contributor_tests_preflight(host_ctx, proposal, review_drive_root=review_drive_root)
+    try:
+        tests_evidence, refusal = _contributor_tests_preflight(host_ctx, proposal, review_drive_root=review_drive_root)
+        if not refusal and os.environ.get(SETTINGS_INTEGRITY_ENV):
+            verify_settings_integrity()
+    except SettingsIntegrityError as exc:
+        tests_evidence, refusal = {}, {
+            "status": "blocked", "block_reason": "review_settings_unverified", "message": str(exc),
+        }
     result: dict = {}
     if not refusal:
         result, refusal = _call_review_change(
             host_ctx, root="system_repo", surface="change", goal=goal, scope=scope,
             subject="base..head", base=proposal["base_sha"], head=proposal["head_sha"],
-            _preflight_execution=tests_evidence.get("preflight_execution"))
+            _preflight_execution=tests_evidence.get("preflight_execution"), _panel=_contributor_panel(),
+            _new_wave_scope=lambda: _contributor_fresh_wave(launch, operator_env, _configured_openrouter_models(resolved_config)),
+            **({"_frames": args.frames} if getattr(args, "frames", None) else {}))
     record, problem = _review_record(host_ctx, result) if not refusal else (None, refusal["message"])
-    expected_subject = {"base": proposal["base_sha"], "head": proposal["head_sha"],
-                        "tree_sha": proposal["head_tree_sha"]}
+    expected_subject = {"base": proposal["base_sha"], "head": proposal["head_sha"], "tree_sha": proposal["head_tree_sha"],
+                        "kind": "base..head", "root": str(REPO)}
     outcome = refusal or _record_outcome(record, problem, subject=expected_subject)
-    if not refusal and "subject_mismatches" not in outcome:
-        record = _attach_tests_evidence(host_ctx, record, tests_evidence)
-    if record is not None and "subject_mismatches" not in outcome:
-        proposal["reviewed_tree_sha"] = str((record.get("subject") or {}).get("tree_sha") or "")
+    returned_only = False
+    foreign_subject = "subject_mismatches" in outcome
+    if foreign_subject:
+        record, result = None, {}  # neither source contributes evidence for a foreign subject
+    elif record is None or result.get("durable") is False:
+        if returned := returned_judgment(result, expected_subject, task_id=str(host_ctx.task_id or "")):
+            judgment = _record_outcome(returned, "", subject=expected_subject)
+            outcome = {**judgment, **outcome} if record is None else judgment
+            record, returned_only = returned, True
+    evidence_gap = ""
+    if result.get("durable") is False:
+        outcome.update(status="blocked", block_reason="review_settlement_unwritten",
+                       message="The review operation could not confirm its final settlement. See the judgment separately.")
+    elif record is not None and not returned_only and tests_evidence:
+        record, evidence_gap = _attach_tests_evidence(host_ctx, record, tests_evidence)
+    if record is not None:
+        proposal["reviewed_tree_sha"] = expected_subject["tree_sha"]
     actors = _record_actors(record)
     evidence_refs, cost_report = _review_evidence_and_cost(actors)
     outcome = _apply_contributor_landing_obligations(
         outcome, release_sensitive=bool(proposal.get("release_metadata_or_machinery_changed", False)))
+    if evidence_gap:
+        outcome["tests_evidence_gap"] = evidence_gap
+        if outcome.get("status") == "passed":
+            outcome.update(status="blocked", block_reason="tests_evidence_unavailable",
+                           message="The test evidence could not be attached to this review record.")
     exit_code = _classify_exit(outcome)
-    # A typed refusal before the operation dispatched anything has no receipts
-    # to bind; the refusal itself is the outcome, not a receipt mismatch.
-    execution_receipts, execution_mismatches, session_transcripts = ([], [], []) if refusal else (
-        _contributor_execution_receipts(actors, resolved_config, review_drive_root,
-                                        str((record or {}).get("task_id") or "")))
+    # A refusal proving no dispatch and a foreign subject supply no receipts to bind.
+    # A missing record after the call leaves the configured seats unverified.
+    no_receipts_expected = refusal or foreign_subject or (
+        not actors and outcome.get("aggregate") == "NOT_DISPATCHED")
+    plan_reread = ("", "") if no_receipts_expected else _slot_plan_reread(resolved_config, operator_env=operator_env)
+    execution_receipts, execution_mismatches, session_transcripts = ([], [], []) if no_receipts_expected else (
+        bind_execution_receipts(actors=actors, resolved_config=resolved_config, drive_root=review_drive_root,
+                                live_plan_sha256=plan_reread[0], plan_reread_gap=plan_reread[1],
+                                task_id=str((record or {}).get("task_id") or ""), subject=(record or {}).get("subject"),
+                                root_task_id=str((record or {}).get("root_task_id") or "")))
     exit_code, outcome = finalize_contributor_outcome(
         outcome=outcome, exit_code=exit_code, mismatches=execution_mismatches,
     )
@@ -1355,7 +1421,8 @@ def _contributor_lane(args, host_ctx, proposal: dict, *, resolved_config: dict, 
         key=lambda item: len(item[0]),
         reverse=True,
     )
-    packet_path = _write_contributor_packet(
+    review_record = _record_link(record, result, review_drive_root, returned_only=returned_only)
+    return emit_contributor_packet(
         output_dir=output_dir,
         snapshot=proposal,
         resolved_config=resolved_config,
@@ -1365,17 +1432,14 @@ def _contributor_lane(args, host_ctx, proposal: dict, *, resolved_config: dict, 
         cost_report=cost_report,
         elapsed_sec=time.time() - t0,
         seats=_seat_records(record, review_drive_root),
-        review_record=_record_link(record, result, review_drive_root),
+        review_record=review_record,
         execution_receipts=execution_receipts,
         execution_mismatches=execution_mismatches,
         session_transcripts=session_transcripts,
         degraded_reasons=list(((record or {}).get("verdict") or {}).get("degraded_reasons") or []),
         replacements=replacements,
+        plan_reread_gap=plan_reread[1],
     )
-    print((output_dir / "full-output.txt").read_text(encoding="utf-8"))
-    print(f"Artifacts: {output_dir}", file=sys.stderr)
-    print(f"Shareable packet: {packet_path}", file=sys.stderr)
-    return exit_code
 
 
 def _write_preflight_record(output_dir: pathlib.Path, ctx, review_drive_root: pathlib.Path) -> str:
@@ -1454,11 +1518,14 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
                 return 3
             checkout = pathlib.Path(frozen.checkout)
             ctx = _review_checkout_ctx(checkout, review_drive_root)
+            # Rebinding the subject must not also change the rules that judge it.
+            ctx.serving_repo_dir = pathlib.Path(frozen.spec.governance_root)
             print(f"Isolated review checkout: {checkout}", file=sys.stderr)
         # The shared cycle owns preparation, admission and the named preflight.
         try:
             outcome = _run_non_committing_review_cycle(
-                ctx, commit_message, goal=goal, scope=scope, preflight_reviewer=args.preflight_reviewer)
+                ctx, commit_message, goal=goal, scope=scope, preflight_reviewer=args.preflight_reviewer,
+                **({"frames": args.frames} if getattr(args, "frames", None) else {}))
             preflight_shown = _write_preflight_record(output_dir, ctx, review_drive_root)
             if checkout is not None and not _pending_checkout_custody(ctx):
                 _reviewed_tree_drift(checkout, staged, output_dir)

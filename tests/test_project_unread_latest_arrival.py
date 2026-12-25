@@ -49,7 +49,7 @@ def room(tmp_path, monkeypatch):
             monkeypatch.setattr(module, name, getattr(module, name))
     state.init(tmp_path)
     queue.init(tmp_path)
-    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter: None)
+    monkeypatch.setattr(history, "_active_lifecycle_row", lambda _filter, _data_dir: None)
     project = create_project(tmp_path, "racer")
     chat_id = int(project["chat_id"])
     bridge = message_bus.LocalChatBridge({})
@@ -417,6 +417,14 @@ def test_a_message_before_a_recent_quota_of_card_rows_is_named_from_one_bounded_
         "named, and read only on screen: this read cannot place it relative to the bottom"
 
 
+def test_latest_arrival_search_ignores_the_older_byte_cap(room, narrow_recent, monkeypatch):
+    room.deliver("root answer", 5)
+    child_words(room, 3)
+    monkeypatch.setattr(history_paging, "_PAGE_BYTES", 1)
+    recent = room.read(n_human="1")
+    assert recent["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": True}
+
+
 def test_a_room_whose_chat_holds_no_standalone_message_names_nothing(room, narrow_recent):
     child_words(room, 6)
     message_bus.log_chat("in", room.chat_id, 7, "owner asks", ts=ts(40))
@@ -497,6 +505,49 @@ def test_a_legacy_child_final_uses_the_progress_lineage_the_client_reads(room, o
     assert room.host.bridge.send_photo(room.chat_id, b"\x89PNG\r\n\x1a\n", caption="child photo", task_id="kid-old")[0]
     recent = room.read()
     photo = next(row for row in recent["messages"] if row.get("system_type") == "photo")
+    assert recent["window"]["latest_message"] == {"history_id": photo["history_id"], "out_of_order": False}
+
+
+def test_a_quiet_older_read_does_not_name_a_legacy_child_final_split_from_its_scheduling_evidence(
+        room, narrow_recent, monkeypatch):
+    """The cut between two older reads can separate a legacy child's final (no lineage on its row, no task
+    result) from the progress row that names the child. One batch delivered whole showed the schedule
+    beside the final and the final was never named; the read that holds the final without that evidence
+    must not name it either: it names nothing and keeps the search open for the pages below."""
+    room.deliver("root answer", 5)
+    ds.append(room.root, "chat", {"ts": ts(6), "direction": "out", "chat_id": room.chat_id,
+                                  "text": "legacy child final", "task_id": "kid-old"})
+    for index in range(4):
+        message_bus.log_chat("in", room.chat_id, 7, f"owner asks {index}", ts=ts(20 + index))
+    ds.append(room.root, "progress", {
+        "ts": ts(3), "chat_id": room.chat_id, "task_id": "root-1", "content": "Child scheduled",
+        "subagent_event": "scheduled", "delegation_role": "subagent", "parent_task_id": "root-1",
+        "root_task_id": "root-1", "subagent_task_id": "kid-old"})
+    for index in range(2):
+        ds.append(room.root, "progress", {"ts": ts(30 + index), "chat_id": room.chat_id, "task_id": "kid-9",
+                                         "content": f"other child step {index}", "type": "review_reference"})
+    for index in range(2):
+        ds.append(room.root, "progress", {"ts": ts(40 + index), "chat_id": room.chat_id, "task_id": "root-1",
+                                         "content": f"ordinary step {index}"})
+    monkeypatch.setattr(history_paging, "_ARRIVAL_SEARCH_ROWS", 1)
+    whole = follow(room, room.read(n_human="2", n_progress="1")["next_cursor"])
+    together = next(page for page in whole if "legacy child final" in texts(page))
+    assert any(row.get("subagent_task_id") == "kid-old" for row in together["messages"])
+    answer = {"history_id": room.row_id("root answer"), "out_of_order": True}
+    assert together["window"]["latest_message"] == answer
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 2)
+    recent = room.read(n_human="2", n_progress="1")
+    assert recent["window"]["latest_message"] is None and recent["window"]["latest_before"] > 0
+    pages = follow(room, recent["next_cursor"])
+    split = next(page for page in pages if "legacy child final" in texts(page))
+    assert not any(row.get("subagent_task_id") == "kid-old" for row in split["messages"])
+    assert any(row.get("subagent_task_id") == "kid-old" for page in pages[pages.index(split) + 1:]
+               for row in page["messages"])
+    assert [page["window"]["latest_message"] for page in pages if page["window"].get("latest_message")] == [answer]
+    # What the child delivers is its own bubble and stays eligible, as on a page that knows the child.
+    assert room.host.bridge.send_photo(room.chat_id, b"\x89PNG\r\n\x1a\n", caption="child photo", task_id="kid-old")[0]
+    recent = room.read(n_human="2", n_progress="1")
+    (photo,) = [row for row in recent["messages"] if row.get("system_type") == "photo"]
     assert recent["window"]["latest_message"] == {"history_id": photo["history_id"], "out_of_order": False}
 
 
@@ -628,7 +679,7 @@ def test_a_search_that_found_the_newest_message_is_not_continued(room, narrow_re
     recent = room.read(n_human="2")
     assert recent["window"]["latest_message"] == {"history_id": room.row_id("root answer"), "out_of_order": True}
     assert "latest_before" not in recent["window"]
-    monkeypatch.setattr(history_paging, "_READ_CEILING_ROWS", 1)
+    monkeypatch.setattr(history_paging, "_PAGE_ROWS", 1)  # shrink the page, not the frozen batch's allowance
     assert not any("latest_message" in page["window"] for page in follow(room, recent["next_cursor"]))
 
 

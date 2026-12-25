@@ -14,7 +14,7 @@ owned descendant's drive, selected through the caller's lineage), ``canonical``
 resolves to live data; ``plane=canonical`` selects the installation's own logs (a
 fork's drive keeps its own). The owner's default queue files, its money ledger, those
 logs and the owner fallback of a blob read need the same actor's existing resource
-read admission of each exact file opened (loose, pack or log segment); tool
+read admission of each exact file opened (loose, call container, pack or log segment); tool
 availability is separate. Refusal grants nothing. Task documents, review
 records, skill state and retained runs are read from the owner's state without
 that check.
@@ -27,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 
 from ouroboros import query_data_sql as sql, store
 from ouroboros.knowledge_versions import is_claim_commit
@@ -211,7 +212,7 @@ def _read_refusal(ctx, target):
 
     try:
         root = _root_containing_absolute_path(ctx, "read_file", str(target)) or "user_files"
-        binding = build_resolved_resource_binding(ctx, root=root, operation="read", path=str(target))
+        binding = build_resolved_resource_binding(ctx, root=root, operation="read", path=str(target), allow_virtual=False)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return str(exc) or type(exc).__name__
     ceiling = presence_ceiling_from_context(ctx)
@@ -229,6 +230,48 @@ def _plane_path(ctx, plane, root, relative, local):
     if root != local and (refusal := _read_refusal(ctx, path)):
         raise PermissionError(f"the {plane} plane is not readable by this actor ({refusal}); no grant is inferred")
     return path
+
+
+def _call_container_blob(plane_root, ref, admit):
+    """The bytes of a digest-only ``ref`` from the first of this plane's private call containers that holds them;
+    ``None`` when none does. A digest names no task, so each task's container is asked in turn, each through
+    ``admit`` (its refusal propagates); a view whose skeleton lies loose in this plane is spliced with the parts that
+    task's container holds. One that cannot answer is passed over; when no other answers, its error is
+    raised as ``EvidenceUnavailable`` (``busy`` or ``damaged``), so a container that could not be read is never
+    taken for a proven absence. The request's own byte limit is raised as it is, as for a loose body."""
+    from ouroboros.evidence_packs import EvidenceUnavailable, _shared_whole
+    from ouroboros.observability import container_blob_bytes
+
+    try:
+        with os.scandir(Path(plane_root) / "observability" / "call_containers") as entries:
+            names = sorted(entry.name[:-len(".sqlite")] for entry in entries if entry.name.endswith(".sqlite"))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    error = limit = None
+    for task_id in names:
+        try:
+            raw = container_blob_bytes(plane_root, ref, expected_kind=ref["kind"], max_bytes=sql.MAX_BYTES,
+                                       admit=admit, task_id=task_id)
+            if raw is None and ref["kind"] == "json":
+                raw = _shared_whole(Path(plane_root), ref["sha256"], -1, sql.MAX_BYTES, admit, task_id)
+        except PermissionError:
+            raise
+        except FileNotFoundError:  # a part of its skeleton that nothing holds: this container does not answer
+            continue
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if type(exc) is ValueError:  # the reader's plain refusal of the request (its byte limit), not a
+                limit = limit or exc  # container's state: a foreign file or a corrupt row raises a subclass
+            else:
+                error = error or exc
+            continue
+        if raw is not None:
+            return raw
+    if limit is not None:
+        raise limit
+    if error is not None:
+        raise EvidenceUnavailable(f"evidence_unavailable: a call container cannot answer now ({type(error).__name__})",
+                                  reason="busy" if store.busy(error) else "damaged") from error
+    return None
 
 
 def _holds_a_sidecar(directory):
@@ -510,10 +553,14 @@ def _record(ctx, root, kind, identity, child, state_file, op, where, tail, cap, 
     if kind == "storage":  # the saved counts beside each place's removers, the Free receipt and the disk, read now
         from ouroboros import maintenance_jobs
         from ouroboros.context_runtime_facts import disk_view
+        from ouroboros.storage_free_receipts import REQUEST_JOB
         from ouroboros.storage_removers import place_removers
+        from ouroboros.tool_access_roots import scoped_read_actor
 
-        value = {**json.loads(raw), "removers": place_removers(root),
-                 "storage_free": maintenance_jobs.job(root, "storage_free") or {}, "disk": disk_view(root)}
+        value = {**json.loads(raw), "removers": place_removers(root), "disk": disk_view(root)}
+        # A named, installation-wide Free receipt is not a disk count. Keep the existing count/read policy.
+        value["storage_free"] = (maintenance_jobs.job(root, REQUEST_JOB) or {}) if scoped_read_actor(ctx) == "root" else {
+            "status": "access_blocked"}
         raw = _canonical(value)
         return raw, value, True, False, len(raw), False
     value = json.loads(raw)
@@ -651,23 +698,39 @@ def _query_data(ctx: ToolContext, *, op: str, db="current", query="", kind="", i
             if not re.fullmatch(r"[0-9a-f]{64}", sha256) or blob_kind not in {"json", "txt", "bin"}:
                 raise ValueError("blob requires a lowercase sha256 and blob_kind=json|txt|bin")
             # Local (caller or selected child) bytes first; the owner plane only when they are proven
-            # absent there, never after a denied, corrupt or not-yet-locatable read. Each loose or pack file
-            # opened stays in its plane; an owner-plane file is itself admitted, not the digest's logical name.
+            # absent there, never after a denied, corrupt or not-yet-locatable read. Each loose, call container
+            # or pack file opened stays in its plane; an owner-plane file is itself admitted, not the digest's
+            # logical name. A digest names no task: after the plane's loose and packed copies miss or cannot be
+            # located now, that plane's call containers are asked (``_call_container_blob``).
             missed = []
             for plane, plane_root in [(plane, root), *([(owner, canonical)] if canonical != root else [])]:
+                ref, unavailable = dict(sha256=sha256, kind=blob_kind, encoding="gzip"), None
                 try:
-                    raw = read_blob_ref(plane_root, dict(sha256=sha256, kind=blob_kind, encoding="gzip"),
-                                        expected_kind=blob_kind, max_bytes=sql.MAX_BYTES, raw_bytes=True,
+                    raw = read_blob_ref(plane_root, ref, expected_kind=blob_kind, max_bytes=sql.MAX_BYTES,
+                                        raw_bytes=True,
                                         admit=lambda physical: _plane_path(ctx, plane, plane_root, physical, root))
                     break
                 except FileNotFoundError:
-                    missed.append(plane)
+                    pass
                 except PermissionError as exc:
                     raise PermissionError("".join(f"blob not found in the {p} plane; " for p in missed) + str(exc)) from None
                 except EvidenceUnavailable as exc:  # where the bytes lie is unknown now; the address stays good
-                    result = {"status": "unavailable", "code": "evidence_unavailable", "reason": exc.reason,
-                              "message": f"{exc}; the same call may be asked again", "source": source}
+                    unavailable = exc
+                try:
+                    raw = _call_container_blob(plane_root, ref, lambda physical: _plane_path(ctx, plane, plane_root,
+                                                                                              physical, root))
+                except PermissionError as exc:
+                    raise PermissionError("".join(f"blob not found in the {p} plane; " for p in missed)
+                                          + str(exc)) from None
+                except EvidenceUnavailable as exc:  # a container of this plane cannot answer now
+                    unavailable, raw = unavailable or exc, None
+                if raw is not None:
                     break
+                if unavailable is not None:  # never another plane after an unknown local answer
+                    result = {"status": "unavailable", "code": "evidence_unavailable", "reason": unavailable.reason,
+                              "message": f"{unavailable}; the same call may be asked again", "source": source}
+                    break
+                missed.append(plane)
             else:
                 raise FileNotFoundError("blob not found in the " + " or ".join(missed) + " plane" + _BLOB_KIND_HINT)
             source.update(sha256=sha256, blob_kind=blob_kind)
@@ -780,12 +843,12 @@ def get_tools():
         "Read runtime facts, money, pack indexes, typed JSON/JSONL and verified blobs. No paths accepted. "
         "db, query, max_rows, snapshot and timeout_sec are op=sql only: omit them otherwise (another op refuses "
         "any snapshot and other non-default values); op=jsonl bounds rows with tail. "
-        "Current SQL exposes tasks facts; use json/task_result for bodies. SQL defaults to guarded direct reads. "
-        "Money SQL: read known spend from summaries (scope='global', key='') and inspect unknown_unmetered "
-        "separately; summing the attempts amount column can miss imported string amounts in extra. "
-        f"Current-store reads hold the lock task writes wait on: at most {sql.CURRENT_HOLD_SEC:g} s; longer: snapshot=true. "
-        "One SQL operation budget spans acquisition, optional snapshot copy/check and query; deadlines name the phase. "
-        "The supervised child bounds functions that outlast interrupt, with separate startup/cleanup allowance. "
+        "Current SQL exposes task facts; use json/task_result for bodies. SQL defaults to guarded direct reads "
+        f"(holding the write lock at most {sql.CURRENT_HOLD_SEC:g} s; longer: snapshot=true). "
+        "Money SQL: read known spend from summaries (scope='global', key='') and check unknown_unmetered "
+        "separately (summing attempts.amount can miss imported string amounts in extra). "
+        "One SQL budget spans lock, optional snapshot and query; deadlines name the phase. "
+        "Supervised children bound functions outlasting interrupt, with separate startup/cleanup allowance. "
         "save_as retains exact whole-record bytes in the calling task's artifact_store with path/sha256/size/source. "
         "Projections use sorted UTF-8 JSON; store documents and multi-ID bundles are flagged reconstructed. "
         "format=text saves one selected string exactly. Complete tool output is retained before any delivery cut. "

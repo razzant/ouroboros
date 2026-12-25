@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createChatCards, createFrameBudget, readCardBody } from '../modules/chat_cards.js';
+import { applyPayload, currentPayload, pendingMisses } from '../modules/i18n.js';
 import { createHolds, HELD_LINES, HOLDS_KEY } from '../modules/holds.js';
 import { createChatMedia } from '../modules/chat_media.js';
 import { messageRow } from '../modules/message_actions.js';
@@ -163,6 +164,51 @@ test('a card that cannot be read keeps its words: Retry after a failure, a plain
         server.restore();
         dom.restore();
     }
+});
+
+test('living-card repaint keeps Retry, Undo, a pinned error, and focused controls', async () => {
+    const dom = installCardDom(), prior = currentPayload();
+    const template = 'The card could not be loaded. {error}';
+    const server = serve({
+        'GET /api/cards/locale-broken': json(503, { error: 'store warming' }),
+        'GET /api/cards/locale-keep': json(200, componentsBody('locale-keep')),
+        'POST /api/cards/locale-keep/pin': json(200, { pinned: true }),
+        'DELETE /api/cards/locale-keep/pin': json(503, { error: 'raw <reason>' }),
+    });
+    const cards = feed();
+    try {
+        applyPayload({ language: 'de', entries: {} });
+        const broken = cards.buildCard(identity('locale-broken', 'components'));
+        const kept = cards.buildCard(identity('locale-keep', 'components'));
+        await flush();
+        assert.ok(pendingMisses().includes(template), 'the live failure offered its clean template');
+        assert.ok(!pendingMisses().some(key => key.includes('warming')));
+        kept.querySelector('[data-card-pin]').click(); await flush();
+        const undo = kept.querySelector('[data-card-unpin]'), retry = broken.querySelector('[data-card-retry]');
+        assert.ok(undo && retry);
+        retry.focus();
+        const calls = server.calls.length;
+        applyPayload({ language: 'ru', entries: { [template]: { text: 'Карточка недоступна. {error}' },
+            Retry: { text: 'Повторить' }, Undo: { text: 'Отменить' }, 'Not removed: {error}': { text: 'Не снято: {error}' },
+            'Basic 9 · Pro 19': { text: 'DO NOT TRANSLATE' } } });
+        window.emit('ouro:language-changed');
+        assert.equal(broken.querySelector('[data-card-retry]'), retry);
+        assert.equal(retry.textContent, 'Повторить');
+        assert.equal(document.activeElement, retry);
+        assert.match(broken.querySelector('[data-card-status-words]').textContent, /Карточка недоступна\. Store warming\./);
+        assert.equal(broken.querySelector('.chat-card-fallback').textContent, 'Basic 9 · Pro 19');
+        assert.equal(kept.querySelector('[data-card-unpin]'), undo);
+        assert.equal(undo.textContent, 'Отменить');
+        assert.equal(server.calls.length, calls);
+        assert.deepEqual(pendingMisses(), []);
+        undo.click(); await flush();
+        const error = kept.querySelector('[data-card-pin-error]');
+        assert.equal(error.textContent, 'Не снято: raw <reason>');
+        applyPayload({ language: 'de', entries: {} });
+        window.emit('ouro:language-changed');
+        assert.equal(kept.querySelector('[data-card-pin-error]'), error);
+        assert.equal(error.textContent, 'Not removed: raw <reason>');
+    } finally { cards.destroy(); server.restore(); dom.restore(); applyPayload(prior); }
 });
 
 test('an app shows its face with Open; open, its submit and Make it a skill fill the draft on their own line', async () => {

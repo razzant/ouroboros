@@ -1,6 +1,7 @@
 /** Historical rows enrich the existing timeline without acquiring live authority. */
 import { foldWaitRow } from './task_checkpoints.js';
-import { childLineCause } from './log_events.js';
+import { tx } from './i18n.js';
+import { childLineCause, noticeCardWords } from './log_events.js';
 import { compareHistoryPosition } from './chat_timeline_order.js';
 export { compareHistoryPosition } from './chat_timeline_order.js';
 
@@ -54,6 +55,20 @@ export function statesNoRow(frame) {
     return frame?.source_row_address === '';
 }
 
+export const isRoutingAck = frame => frame?.annotation_type === 'routing_ack' && Boolean(frame.client_message_id)
+    && !statesNoRow(frame) && (frame.action !== 'steer_task' || frame.status !== 'read' || Boolean(frame.source_row_address));
+
+/* The accepted owner rows in this hold that have not been painted yet. */
+export function heldOwnerReceipt(seen, row, chatId, keep = false) {
+    const id = row.client_message_id;
+    if (!id) return false;
+    const keys = seen.ownerReceipts ||= new Set();
+    const room = ownerRowRoom(row, chatId);
+    const key = address => JSON.stringify([id, room, address || '']);
+    if (keep) { for (const address of [row.row_address, '']) keys.add(key(address)); return true; }
+    return keys.has(key(row.source_row_address));
+}
+
 /**
  * In a Project, the one mounted owner bubble another room's routing receipt paints: the bubble the host showed as
  * exactly that message, by the physical address the host stated (the row's own, or its retained copy's) and its stated
@@ -83,6 +98,10 @@ export function receiptBubble(feed, frame, chatId) {
         return !data.originProjected && (statedOwnerRoom(node) ?? Number(data.ownerChatId ?? chatId)) === room;
     });
     return matches.length === 1 ? matches[0] : null;
+}
+
+export function routingAckBubble(feed, frame, chatId, own) {
+    return own ? receiptBubble(feed, frame, chatId) : chatId === 1 ? null : foreignReceiptBubble(feed, frame, chatId);
 }
 
 /** Whether a canonical history row adopts this mounted bubble as its own: the bubble is still a retained copy
@@ -183,13 +202,71 @@ export function captionRevisionKey(row, role = row?.role, opts = {}) {
     return '';
 }
 
+/** A call row that is a later version of another's words (`version_of`: the first row's address and this version's
+ * number, `ConversationHost.caption`): its bubble keeps both, so the first row and each version find that one bubble
+ * and its number never falls; a version's history row is read where that bubble is (`holdsHistory`). */
+export function stampVersion(node, row, historyId = '') {
+    if (!row?.version_of?.address) return;
+    node.dataset.versionOf = row.version_of.address;
+    node.dataset.captionVersion = String(Math.max(Number(row.version_of.version) || 1, Number(node.dataset.captionVersion) || 1));
+    if (historyId) node.dataset.versionHistory = [...new Set([...versionHistory(node), historyId])].join(' ');
+}
+
+const versionHistory = (node) => (node.dataset.versionHistory || '').split(' ').filter(Boolean);
+
+/** Whether `node` shows history row `id`: its own row, or a later version its words took. */
+export const holdsHistory = (node, id) => node.dataset.historyId === id || versionHistory(node).includes(id);
+
+/** One operation's lookup of mounted history rows, in DOM order, including caption versions and duplicate copies. */
+export function indexHistoryNodes(feed, ids) {
+    const nodes = new Map();
+    for (const node of feed.querySelectorAll('[data-history-id]')) {
+        for (const id of [node.dataset.historyId, ...versionHistory(node)]) {
+            if (!ids.has(id)) continue;
+            if (!nodes.has(id)) nodes.set(id, []);
+            const matches = nodes.get(id);
+            if (matches.at(-1) !== node) matches.push(node);
+        }
+    }
+    return nodes;
+}
+
+/** The mounted bubble that shows another version of `row`'s words: its first row's, or one a version already took. */
+export function versionBubble(bubbles, row, keys) {
+    const first = row?.version_of?.address || row?.row_address || '';
+    if (!first || (keys && !keys.address.has(first))) return null;
+    return bubbles().find(({ dataset }) => !dataset.originProjected
+        && (dataset.versionOf === first || (Boolean(row.version_of) && dataset.rowAddress === first))) || null;
+}
+
+const storedAt = (nodes, stored, stem) => stored && stem && nodes().find(({ dataset }) =>
+    (dataset.storedHistoryId || dataset.historyId) === stored && rowAddressStem(dataset.rowAddress) === stem);
+
+/** Physical evidence only: legacy text equality can reuse a node but cannot settle a send. */
+export function addressedBubble(bubbles, row, keys) {
+    const version = versionBubble(bubbles, row, keys);
+    if (version) return version;
+    const address = row?.row_address;
+    const stored = row?.stored_history_id;
+    return ((!keys || keys.stored.has(stored)) && storedAt(bubbles, stored, rowAddressStem(address)))
+        || (address && (!keys || keys.address.has(address)) && bubbles().find(({ dataset }) => dataset.rowAddress === address));
+}
+
 export function priorHistoryBubble(bubbles, opts, keys, legacyKey, chatId) {
+    const stored = opts.historyId, stem = rowAddressStem(opts.reply?.row_address);
+    if (stored && stem && !opts.originProjected && (!keys || keys.stored.has(stored))) {
+        const exact = storedAt(bubbles, stored, stem);
+        if (exact) return exact;
+    }
     const caption = captionRevisionKey(opts.reply, opts.reply?.role, opts);
     if (caption && (!keys || keys.caption.has(caption))) {
         const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.captionKey === caption);
         if (exact) return exact;
     }
-    const address = opts.reply?.role === 'assistant' && !opts.originProjected && opts.reply.row_address;
+    const version = versionBubble(bubbles, opts.reply, keys);
+    if (version) return version;
+    // A row's address is its identity whatever its words: a host notice corrected before its first read keeps one node.
+    const address = ['assistant', 'system'].includes(opts.reply?.role) && !opts.originProjected && opts.reply.row_address;
     if (address && (!keys || keys.address.has(address))) {
         const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.rowAddress === address);
         if (exact) return exact;
@@ -211,9 +288,9 @@ export function livePriorBubble(bubbles, opts, keys, legacyKey, chatId) {
     const row = opts.reply;
     const address = ['user', 'assistant'].includes(row?.role) ? row.row_address : '';
     const room = ownerRowRoom(row, chatId);
-    if (keys && !address && !keys.legacy.has(legacyKey)) return null;
-    const nodes = bubbles();
-    return (address && nodes.find(({ dataset }) => dataset.rowAddress === address)) || nodes.find(({ dataset: data }) => {
+    const physical = addressedBubble(bubbles, row, keys);
+    if (physical || (keys && !address && !keys.legacy.has(legacyKey))) return physical || null;
+    return bubbles().find(({ dataset: data }) => {
         if (address && data.rowAddress) return false;
         if (data.messageKey !== legacyKey) return false;
         if (row?.role !== 'user') return !data.originProjected;
@@ -233,17 +310,19 @@ export function findPriorBubble(bubbles, historyNodes, opts, keys, legacyKey, ch
 /** During a page replay, every identity key a mounted bubble carries (a superset: keys are only added, `note`): a row
  * looks for its prior bubble only when one could be mounted, not by scanning the feed per row (O(rows²) a page). */
 export function createReplayKeys() {
-    const keys = { history: new Set(), client: new Set(), origin: new Set(), legacy: new Set(), address: new Set(), caption: new Set() };
+    const keys = { history: new Set(), stored: new Set(), client: new Set(), origin: new Set(), legacy: new Set(), address: new Set(), caption: new Set() };
     keys.note = (node) => {
         if (!node) return;
         const nodes = node.classList?.contains('chat-bubble') ? [node] : [];
         for (const bubble of [...nodes, ...(node.querySelectorAll?.('.chat-bubble') || [])]) {
-            const { historyId, clientMessageId, originId, messageKey, rowAddress, captionKey } = bubble.dataset || {};
+            const { historyId, clientMessageId, originId, messageKey, rowAddress, captionKey, versionOf } = bubble.dataset || {};
             if (historyId) keys.history.add(historyId);
+            if (bubble.dataset.storedHistoryId) keys.stored.add(bubble.dataset.storedHistoryId);
             if (clientMessageId) keys.client.add(clientMessageId);
             if (originId) keys.origin.add(originId);
             if (messageKey) keys.legacy.add(messageKey);
             if (rowAddress) keys.address.add(rowAddress);
+            if (versionOf) keys.address.add(versionOf);
             if (captionKey) keys.caption.add(captionKey);
         }
     };
@@ -291,9 +370,16 @@ export function timelineReadFields(summary, previous = {}) {
         fullRef: summary.fullRef || previous.fullRef || '',
         fullField: summary.fullField || previous.fullField,
         truncated: summary.truncated || previous.truncated || false,
+        ...(summary.toolCall?.fact === 'wait_ended' || previous.provisionalToolWait
+            ? { provisionalToolWait: summary.toolCall?.fact === 'wait_ended' } : {}),
         ...(summary.serviceStop ? { serviceStop: summary.serviceStop } : {}),
         childCause: cause && before && JSON.stringify(cause) === JSON.stringify(before) ? before : cause,
     };
+    if (summary.hostProjection || previous.hostProjection) {
+        const incoming = summary.hostProjection, kept = previous.hostProjection;
+        read.hostProjection = incoming && kept && sameHostProjection(incoming, kept) ? kept : incoming;
+    }
+    if (summary.bodyFormat || previous.bodyFormat) read.bodyFormat = summary.bodyFormat;
     if (!stated) return previous.fullOutput ? { ...read, fullOutput: '', outputPreview: '' } : read;
     if (summary.fullOutput) return { ...read, fullOutput: summary.fullOutput, outputPreview: summary.outputPreview || '' };
     const fullOutput = previous.fullOutput || '', outputPreview = previous.outputPreview || '';
@@ -302,6 +388,43 @@ export function timelineReadFields(summary, previous = {}) {
     const detail = childLineCause(cause).detail;
     return { ...read, fullOutput, outputPreview, body: summary.body || outputPreview,
         fullBody: [fullOutput, detail].filter(Boolean).join('\n\n') };
+}
+
+// Localized server projections can vary between transports for one occurrence. The current shape can be said again
+// without them; legacy rows that need their opaque server line keep it as part of their projection.
+function sameHostProjection(a, b) {
+    const stored = ({ row, ...rest }) => !row ? rest : ({ ...rest, row: { ...row, notice: row.notice.phrase != null
+        && (!row.notice.step || row.notice.step_text) ? { ...row.notice, line: undefined, phrase: undefined } : row.notice } });
+    return JSON.stringify(stored(a)) === JSON.stringify(stored(b));
+}
+
+// The first same-time history stamp may enrich a live frame. Only the newest accepted source can supply a title.
+export function reconcileAuthoredHeadline(record, summary, rawTs, position, line) {
+    if (!summary.human || !summary.headline) return false;
+    const previous = record.lastHumanHeadlineSource, shown = previous?.preview || '';
+    const time = Date.parse(rawTs);
+    if (Number.isFinite(previous?.time) && (!Number.isFinite(time) || time < previous.time)) return false;
+    if (time === previous?.time && (compareHistoryPosition(position, previous.position) < 0
+            || previous.position && !position)) return false;
+    const preview = line(record, summary) || shown;
+    if (!record.isSubagent && !record.causeHeld && record.collapsedActivity === shown) record.collapsedActivity = preview;
+    record.lastHumanHeadline = summary.headline;
+    const host = summary.hostProjection?.slot === 'lifecycle' ? summary.hostProjection : undefined;
+    record.lastHumanHeadlineSource = { time, position, preview, host };
+    return true;
+}
+
+export function resayAuthoredHeadline(record, line) {
+    const source = record.lastHumanHeadlineSource;
+    if (!source?.host) return false;
+    const words = noticeCardWords(source.host);
+    if (!words.headline) return false;
+    const preview = line(record, words);
+    if (!record.isSubagent && !record.causeHeld && record.collapsedActivity === source.preview) record.collapsedActivity = preview;
+    const changed = source.preview !== preview || record.lastHumanHeadline !== words.headline;
+    source.preview = preview;
+    record.lastHumanHeadline = words.headline;
+    return changed;
 }
 
 const HOST_ROW_ADDRESS_RE = /^row:-?\d+@[^#\s]*#\S+$/;
@@ -406,7 +529,8 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
     if (!identity) return false;
     if (summary.waitEpisode) {  // the same one row per wait kind as live
         const { changed, index, moved } = foldWaitRow(record, summary, { ts, sourceTs: row.ts || '', earliest: true });
-        if (index === -1 || moved) sortBySource(record);
+        if (index === -1) placeLastBySource(record);
+        else if (moved) sortBySource(record);
         return changed;
     }
     // A child's lifecycle is one evolving status, just as it is live. Its
@@ -520,11 +644,13 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
         item.dedupeKey = key;
         Object.assign(item, occurrence);
         item.count = 1;
+        if (summary.hostProjection && !item.hostProjection) Object.assign(item, timelineReadFields(summary, item));
         if (summary.evidenceRef && !item.evidenceRef) item.evidenceRef = summary.evidenceRef;
         if (summary.replyAddress) {
             item.replyAddress = summary.replyAddress;
             item.replyRole = summary.replyRole;
         }
+        sortBySource(record);
     } else {
         if (anchoredCardRow) anchoredRecords?.add(record);
         record.items.push({
@@ -532,8 +658,8 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
             replyAddress: summary.replyAddress,
             replyRole: summary.replyRole,
             cardReview: summary.cardReview || null,
-            phase: summary.phase || 'working', headline: summary.headline || 'Update',
-            fullHeadline: summary.fullHeadline || summary.headline || 'Update',
+            phase: summary.phase || 'working', headline: summary.headline || tx('Update', '', { passive: true }),
+            fullHeadline: summary.fullHeadline || summary.headline || tx('Update', '', { passive: true }),
             body: summary.body || '', fullBody: summary.fullBody || summary.body || '',
             ...timelineReadFields(summary),
             evidenceRef: summary.evidenceRef || null,
@@ -545,14 +671,45 @@ export function mergeHistoricalTimelineItem(record, summary, row, ts, { anchor =
                 : evolving && !isCardRow ? `terminal-${String(key).replace(/[^A-Za-z0-9_-]/g, '-')}`
                 : `history-${identity.replace(/[^A-Za-z0-9_-]/g, '-')}`,
         });
+        placeLastBySource(record);
     }
-    sortBySource(record);
     return true;
+}
+
+const sourceTimes = new WeakMap();
+function sourceTime(item) {
+    const raw = item.sourceTs || '', cached = sourceTimes.get(item);
+    if (cached?.raw === raw) return cached.time;
+    const time = Date.parse(raw);
+    if (typeof raw === 'string' && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) sourceTimes.set(item, { raw, time });
+    return time;
+}
+
+// On millisecond ties, an absent position compares equal even when two other positions differ. That legacy order is
+// not transitive. Only insert into a demonstrably ordered prefix with comparable ties; mixed or corrected lines keep
+// the old stable sort, immediately, since replay also reads the order while adopting child answers.
+function placeLastBySource(record) {
+    const { items } = record, end = items.length - 1;
+    const last = items[end], time = sourceTime(last);
+    const compareTie = (a, b) => Number.isSafeInteger(a.historyPosition?.offset)
+        && Number.isSafeInteger(b.historyPosition?.offset) ? compareHistoryPosition(a.historyPosition, b.historyPosition) : NaN;
+    if (!Number.isFinite(time)) return sortBySource(record);
+    let before = end, priorTime = -Infinity;
+    for (let i = 0; i < end; i += 1) {
+        const at = sourceTime(items[i]);
+        if (!Number.isFinite(at) || at < priorTime || (at === priorTime && !(compareTie(items[i - 1], items[i]) <= 0)))
+            return sortBySource(record);
+        const order = at - time || compareTie(items[i], last);
+        if (Number.isNaN(order)) return sortBySource(record);
+        if (order > 0 && before === end) before = i;
+        priorTime = at;
+    }
+    if (before < end) items.splice(before, 0, items.pop());
 }
 
 export function sortBySource(record) {
     record.items.sort((a, b) => {
-        const first = Date.parse(a.sourceTs || ''), second = Date.parse(b.sourceTs || '');
+        const first = sourceTime(a), second = sourceTime(b);
         return (Number.isFinite(first) && Number.isFinite(second) ? first - second : 0)
             || compareHistoryPosition(a.historyPosition, b.historyPosition);
     });
@@ -562,6 +719,57 @@ export function sortBySource(record) {
  * and the evolving lines that only locate their page by it (never a row stamp). */
 export const historyStamps = root => [['[data-history-id]', 'historyId'], ['[data-source-history-id]', 'sourceHistoryId']]
     .flatMap(([selector, key]) => Array.from(root.querySelectorAll(selector), node => [node.dataset[key], node]));
+
+/** The mounted history stamps of `feed` by id, and which of the `due` ids (those not retained) hold a node that is
+ * protected: read before any row leaves, all in one layout. */
+export function classifyHistoryStamps(feed, ids, retained, protect) {
+    const byId = new Map();
+    const stamps = historyStamps(feed);
+    for (const [key, node] of stamps) {
+        if (!byId.has(key)) byId.set(key, []);
+        byId.get(key).push(node);
+    }
+    const due = new Set([...ids].filter(id => !retained.has(id)));
+    return { byId, due, held: protect(stamps) };
+}
+
+/** Release ordinary rows in place; evicted Notes share one detached resource scope. No retained line is moved. */
+export function retireHistoryNodes(ids, { byId, due, held }, pending, seen, { release, dispose, disposeLine }) {
+    const released = new Set(), timelines = new Map();
+    for (const id of ids) {
+        if (due.has(id) && held.has(id)) { pending.add(id); continue; }
+        pending.delete(id);
+        if (!due.has(id)) continue;
+        for (const node of byId.get(id) || []) {
+            const wrapper = node.closest('.chat-bubble'), timeline = node.parentElement;
+            if (!wrapper && timeline?.dataset.liveTimeline !== undefined && node.classList.contains('chat-live-line')) {
+                if (!timelines.has(timeline)) timelines.set(timeline, new Set());
+                timelines.get(timeline).add(node);
+                continue;
+            }
+            if (node.dataset.letterPart) seen.delete(node.dataset.messageKey);
+            release(node);
+            if (wrapper && wrapper !== node && !wrapper.querySelector('.chat-gallery-item, .chat-file-item, .chat-quiz-card')) {
+                release(wrapper);
+            }
+        }
+        seen.delete(`history:${id}`);
+        released.add(id);
+    }
+    const detached = timelines.keys().next().value?.ownerDocument.createDocumentFragment();
+    for (const [timeline, lines] of timelines) {
+        for (const line of lines) disposeLine(line);
+        if (lines.size === timeline.childNodes.length) timeline.replaceChildren();
+        for (const line of lines) detached.appendChild(line);
+    }
+    if (detached) {
+        dispose(detached);
+        // The shared disposal is done: drop the lines out of the detached fragment, so a line something
+        // still retains (its fade, its evidence) keeps itself, never the whole retired batch with it.
+        detached.replaceChildren();
+    }
+    return released;
+}
 
 /** A page can leave the rendered window only outside reading, focus and selection. */
 export function historyNodeIsProtected(node, viewport, selection = globalThis.getSelection?.()) {
@@ -580,9 +788,9 @@ export function historyNodeIsProtected(node, viewport, selection = globalThis.ge
  * (chat_row_sleep.js) shows nothing outside its own box, which stays laid out while what it holds is not: off the
  * screen, it answers for everything in it without laying that out. */
 export function historyNodeOnScreen(node, viewport, bounds = viewport.getBoundingClientRect()) {
-    if (!node?.isConnected) return false;
+    if (!node?.isConnected || bounds.top >= bounds.bottom) return false;
     const row = node.closest?.('[data-laid]');
     if (row && row !== node && !historyNodeOnScreen(row, viewport, bounds)) return false;
     const rect = node.getBoundingClientRect();
-    return Boolean(node.getClientRects().length && rect.bottom > bounds.top && rect.top < bounds.bottom);
+    return rect.bottom > bounds.top && rect.top < bounds.bottom && Boolean(node.getClientRects().length);
 }

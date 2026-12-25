@@ -12,6 +12,8 @@ attempt keeps its own transition time (``ts``) for good: nothing folds.
 from __future__ import annotations
 
 import datetime as _dt
+import sqlite3
+from contextlib import contextmanager, nullcontext
 
 import pytest
 
@@ -19,7 +21,7 @@ from ouroboros import consciousness_allowance as allowance
 from ouroboros import usage_accounting as ua
 from ouroboros import usage_store
 from tests import fixtures_usage_store as _fixtures
-from tests._usage_store_testing import write_compacted_journal
+from tests._usage_store_testing import write_compacted_journal, write_journal
 from tests.fixtures_usage_store import _ledger_rows, _request, _settle
 
 data_root = _fixtures.data_root
@@ -47,6 +49,16 @@ def _started(root, monkeypatch, ts, cost, task_id="c-root", category="consciousn
     _at(monkeypatch, ts)
     return _settle(root, cost=cost, cost_final=True, task_id=task_id, root_task_id="c-root",
                    category=category)
+
+
+def _imported_attempt(root_id, name, ts, *, task_id=None, category="review", state="settled", **fields):
+    """A legal historical chain, including older attempts with no explicit kind."""
+    base = {"attempt_id": f"{root_id}:{name}", "root_task_id": root_id, "task_id": task_id or root_id,
+            "category": category, "ts": _iso(ts).replace("+00:00", "Z"), "model": "m", "provider": "p"}
+    chain = [{**base, "state": "reserved"}] if state != "reserved" else []
+    if state in {"settled", "unresolved"}:
+        chain.append({**base, "state": "dispatched"})
+    return [*chain, {**base, "state": state, **fields}]
 
 
 # --- the window ----------------------------------------------------------------
@@ -121,6 +133,191 @@ def test_a_root_whose_consciousness_rows_aged_past_the_horizon_drops_out(data_ro
     # Two hours earlier the tree was still inside the horizon and its consolidation counted.
     inside = allowance.allowance_window(data_root, now=T0 - 2 * HOUR)
     assert inside["roots"] == ["c-root"] and inside["accounted_usd"] == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize("old_index", [False, True], ids=["indexed", "older-store"])
+def test_mixed_import_keeps_allowance_and_attribution_at_both_window_edges(data_root, monkeypatch, old_index):
+    """Golden answers from the per-root contract, including causes discovered through other rows."""
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "2.000001")
+    edge, horizon = T0 - 24 * HOUR, T0 - 48 * HOUR
+    legacy, bound = "legacy\0root", "bound\0root"
+    # An unstamped root's own row determines the cause even outside discovery; a stored binding
+    # overrides even the root's own earlier unstamped row. An unbound child-only tree (no row of
+    # the root task itself) takes its cause from its first historical row, not discovery's default.
+    rows = [
+        *_imported_attempt(legacy, "discover", horizon, task_id="legacy-helper", category="consciousness_task"),
+        *_imported_attempt(legacy, "own", horizon - HOUR, category="consciousness", cost_usd="88"),
+        *_imported_attempt(legacy, "price", edge, kind="", task_id="legacy-helper",
+                           cost_usd="1.0000005000000000001", cost_final=True),
+        {"attempt_id": "partial", "kind": "subscription_session", "root_task_id": legacy,
+         "task_id": "legacy-helper", "category": "subagent", "ts": _iso(T0 - HOUR), "state": "settled",
+         "cost_usd": "0.25", "cost_final": False, "cost_partial": True, "cost_estimated": False},
+        *_imported_attempt(bound, "own", edge - HOUR, category="consciousness", cost_usd="81"),
+        *_imported_attempt(bound, "price", edge, task_id="bound-helper", consciousness_cause="place:mail",
+                           cost_usd="0.75", cost_final=True),
+        *_imported_attempt(bound, "aged", edge - 0.001, cost_usd="60", cost_final=True),
+        *_imported_attempt(bound, "hold", T0 - HOUR, state="reserved", reservation_upper_bound_usd="0.25"),
+        *_imported_attempt(bound, "unresolved", T0 - HOUR, state="unresolved", pricing_known=False,
+                           reservation_upper_bound_usd="0.5"),
+        # Child-only and unstamped: the earlier ``consciousness`` row, outside the discovery
+        # horizon, fixes the cause as "own" — a different answer than the recent
+        # ``consciousness_task`` discovery row's "started" default would give.
+        *_imported_attempt("orphan", "first", horizon - HOUR, task_id="orphan-helper", category="consciousness"),
+        {"attempt_id": "unmetered", "kind": "external_unmetered", "root_task_id": "orphan",
+         "task_id": "orphan-helper", "category": "consciousness_task", "ts": _iso(T0 - HOUR), "state": "settled"},
+        *_imported_attempt("legacy", "price", T0 - HOUR, category="task", cost_usd="99"),  # prefix is a different root
+    ]
+    write_compacted_journal(data_root, [{
+        "attempt_id": "folded", "root_task_id": "legacy", "task_id": "legacy",
+        "category": "consciousness", "ts": _iso(T0 - HOUR), "cost_usd": "99", "folded_attempt_count": 2,
+    }], rows)
+    if old_index:
+        with usage_store.hold(data_root, write=True) as txn:
+            txn.conn.execute("DROP INDEX attempts_root_time")
+
+    window = allowance.allowance_window(data_root, now=T0, forecast=True)
+    # Losing the imported literal to REAL would round $2.0000005 down and admit a start.
+    assert window == {
+        "status": "exhausted", "limit_usd": 2.000001, "settled_usd": 2.000001, "remaining_usd": 0.0,
+        "accounted_usd": 2.750001, "reserved_usd": 0.25, "unresolved_upper_bound_usd": 0.5,
+        "unknown_unmetered": 3, "non_final_rows": 4, "accounting_open_rows": 3,
+        "roots": [bound, legacy, "orphan"], "window_rows": 6, "integrity_degraded": False,
+        "resets_at": _iso(T0), "room_after": _iso(T0), "window_changes_at": T0,
+        "spend_by_cause": [
+            {"cause": "own", "label": "own thoughts", "usd": 1.250001, "accounted_usd": 1.250001,
+             "unmetered_calls": 2, "non_final_rows": 2},
+            {"cause": "place:mail", "label": "mail", "usd": 0.75, "accounted_usd": 1.5,
+             "unmetered_calls": 1, "non_final_rows": 2},
+        ],
+    }
+    after = allowance.allowance_window(data_root, now=T0 + 0.001, forecast=True)
+    assert (after["status"], after["settled_usd"], after["accounted_usd"], after["window_rows"]) == (
+        "available", 0.0, 0.75, 3)
+    assert after["roots"] == [bound, "orphan"] and after["unknown_unmetered"] == 2
+    assert after["room_after"] is None and after["window_changes_at"] == T0 + 23 * HOUR
+
+
+def test_allowance_read_batches_many_roots_and_uses_addressed_ranges(data_root, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "20")
+    rows = []
+    roots = [f"wake-{i:02d}" for i in range(66)]
+    for i, root_id in enumerate(roots):
+        rows += _imported_attempt(root_id, "old", T0 - 60 * HOUR, category="consciousness", cost_usd="99")
+        cause = {"consciousness_cause": "place:mail"} if i % 2 == 0 else {}
+        rows += _imported_attempt(root_id, "anchor", T0 - (1 if i < 3 else 47) * HOUR,
+                                  category="consciousness", cost_usd="0", cost_final=True, **cause)
+        rows += _imported_attempt(root_id, "helper", T0 - HOUR, task_id=f"{root_id}-helper", cost_usd="0.125")
+    write_journal(data_root, rows)
+    usage_store.migrate_from_journal(data_root)
+    read = usage_store.read
+    statements, plan = [], []
+
+    @contextmanager
+    def traced_read(root, **kwargs):
+        with read(root, **kwargs) as txn:
+            def record(sql):
+                if sql.lstrip().upper().startswith(("SELECT", "WITH")):
+                    statements.append(sql)
+
+            txn.conn.set_trace_callback(record)
+            var_limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER if hasattr(txn.conn, "setlimit") else None
+            if var_limit is not None:
+                old = txn.conn.setlimit(var_limit, 65)  # one page plus the scope or time predicate
+            try:
+                yield txn
+            finally:
+                txn.conn.set_trace_callback(None)
+                if var_limit is not None:
+                    txn.conn.setlimit(var_limit, old)
+            for sql in statements:
+                plan.extend(row[-1] for row in txn.conn.execute(f"EXPLAIN QUERY PLAN {sql}"))
+
+    monkeypatch.setattr(usage_store, "read", traced_read)
+    few = allowance.allowance_window(data_root, now=T0 + 2 * HOUR, forecast=True)
+    few_reads = len(statements)
+    assert few["roots"] == roots[:3] and few["settled_usd"] == 0.375
+    statements.clear()
+    plan.clear()
+    many = allowance.allowance_window(data_root, now=T0, forecast=True)
+    assert many["roots"] == roots and many["settled_usd"] == 8.25
+    assert {part["cause"]: part["usd"] for part in many["spend_by_cause"]} == {"own": 4.125, "place:mail": 4.125}
+    # One additional page of traced statements, including its legacy lookup and index check — the
+    # trace counts statements, not SQLite crossings, and that is all this bound claims.
+    assert 0 < few_reads and len(statements) <= few_reads + 4, statements
+    for index in ("attempts_category_time", "attempts_root_time"):
+        assert any(step.startswith("SEARCH ") and index in step and "ts_last_epoch" in step for step in plan), plan
+    # Exclude scans of attempts, including its join alias in _JOIN_UNSTAMPED_CAUSES.
+    assert not [step for step in plan if step.split()[:2] in (["SCAN", "a"], ["SCAN", "attempts"])], plan
+
+
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setlimit"), reason="Connection.setlimit needs Python 3.11+")
+@pytest.mark.parametrize("one_root", [False, True], ids=["splittable", "irreducible"])
+def test_allowance_splits_only_if_all_money_rows_can_still_be_read(data_root, monkeypatch, one_root):
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "10")
+    roots = ["wake-0"] if one_root else [f"wake-{i}" for i in range(6)]
+    write_journal(data_root, [row for i in range(6) for row in _imported_attempt(
+        roots[0] if one_root else roots[i], f"price-{i}", T0 - HOUR, category="consciousness",
+        cost_usd="0" * 768 + "1.25", cost_final=True)])
+    before = allowance.allowance_window(data_root, now=T0, forecast=True)
+    assert before["roots"] == roots and before["settled_usd"] == 7.5
+    read = usage_store.read
+
+    @contextmanager
+    def limited_read(root, **kwargs):
+        with read(root, **kwargs) as txn:
+            limit = sqlite3.SQLITE_LIMIT_LENGTH
+            old = txn.conn.setlimit(limit, 3000)
+            try:
+                yield txn
+            finally:
+                txn.conn.setlimit(limit, old)
+
+    with limited_read(data_root) as txn:
+        if not one_root:
+            for root_id in roots:
+                (row,) = usage_store.decode_attempts(txn.attempt_rows("root_task_id = ?", (root_id,)))
+                assert row["cost_usd"] == "0" * 768 + "1.25"
+        with pytest.raises(sqlite3.DataError, match="too big"):
+            txn.attempt_rows()
+    monkeypatch.setattr(usage_store, "read", limited_read)
+    after = allowance.allowance_window(data_root, now=T0, forecast=True)
+    if one_root:
+        assert after["status"] == allowance.STATUS_UNKNOWN
+        assert after["settled_usd"] is None and after["spend_by_cause"] is None
+    else:
+        assert after == before
+
+
+@pytest.mark.parametrize("one_root", [False, True], ids=["splittable", "irreducible"])
+def test_a_message_only_length_error_still_splits_the_read(data_root, monkeypatch, one_root):
+    """Python 3.10 names SQLite's string limit only in the ``DataError`` message, with no
+    ``sqlite_errorcode``: a monkeypatched stand-in for that limit on the real ``Txn.attempt_rows``
+    proves the same read halves its root page and retries, and a single root past the limit
+    still raises (``_root_batches``; ``store_capture``'s one-string answer) — on any Python."""
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "10")
+    roots = ["wake-0"] if one_root else [f"wake-{i}" for i in range(6)]
+    write_journal(data_root, [row for i in range(6) for row in _imported_attempt(
+        roots[0] if one_root else roots[i], f"price-{i}", T0 - HOUR, category="consciousness",
+        cost_usd="1.25", cost_final=True)])
+    before = allowance.allowance_window(data_root, now=T0, forecast=True)
+    assert before["roots"] == roots and before["settled_usd"] == 7.5
+    real_attempt_rows, calls = usage_store.Txn.attempt_rows, []
+
+    def message_only_limit(self, where="1", params=(), *, index=""):
+        page = len(params) - 1  # the selection's roots; the last parameter is the window edge
+        calls.append(page)
+        if page >= (1 if one_root else 2):  # the page's one captured string would pass SQLite's limit
+            raise sqlite3.DataError("string or blob too big")  # message only, no error code
+        return real_attempt_rows(self, where, params, index=index)
+
+    monkeypatch.setattr(usage_store.Txn, "attempt_rows", message_only_limit)
+    after = allowance.allowance_window(data_root, now=T0, forecast=True)
+    if one_root:
+        assert after["status"] == allowance.STATUS_UNKNOWN
+        assert after["settled_usd"] is None and after["spend_by_cause"] is None
+    else:
+        assert calls == [6, 3, 1, 1, 1, 1, 1, 1]  # the too-big page halves until one root fits
+        assert after == before
 
 
 def test_zero_allowance_means_consciousness_may_not_spend(data_root, monkeypatch):
@@ -620,35 +817,46 @@ def test_resume_decision_reads_one_coherent_snapshot_and_separates_live_wallet(d
     }
 
 
-def test_resume_decision_counts_explicit_root_once_even_past_discovery_horizon(data_root, monkeypatch):
+@pytest.mark.parametrize("capped", [False, True], ids=["no-live-cap", "raised-cap-with-wallet"])
+def test_resume_decision_counts_explicit_root_once_even_past_discovery_horizon(data_root, monkeypatch, capped):
     """Through ``allowance_resume_decision``, a long wake past 48 h still counts its fresh 24 h helper
     spend once, and a fresh wake already within 48 h is never double-counted."""
     from ouroboros.consciousness_wake import wake_task_metadata
     from ouroboros.task_results import write_task_result
+    from ouroboros.usage_admission import set_work_cap
 
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "15")
     monkeypatch.setenv("TOTAL_BUDGET", "100")
     meta_long = wake_task_metadata("act", "test", root_cost_ceiling_usd=7.0, root_cost_ceiling_source="allowance")
     meta_fresh = wake_task_metadata("act", "test", root_cost_ceiling_usd=5.0, root_cost_ceiling_source="allowance")
-    write_task_result(data_root, "wake-long", "running", root_task_id="wake-long", metadata=meta_long)
+    group = {"billing_group_id": "wake-long", "billing_group_limit_usd": 8.0,
+             "billing_group_limit_source": "initial_task_admission", "billing_group_limit_revision": "2026-01-01"}
+    billing = {"billing_group": group} if capped else {}
+    write_task_result(data_root, "wake-long", "running", root_task_id="wake-long", metadata=meta_long, **billing)
     write_task_result(data_root, "wake-fresh", "running", root_task_id="wake-fresh", metadata=meta_fresh)
 
-    # Own consciousness row aged past ROOT_HORIZON_SEC (48 h) and WINDOW_SEC (24 h).
-    _wake(data_root, monkeypatch, T0 - 60 * HOUR, 1.0, task_id="wake-long")
-    # Fresh helper row within 24 h under non-consciousness category.
-    _at(monkeypatch, T0 - 2 * HOUR)
-    _settle(data_root, cost=6.0, cost_final=True, task_id="wake-long-helper", root_task_id="wake-long",
-            category="subagent")
+    scope = ua.UsageScope(drive_root=data_root, task_id="wake-long", root_task_id="wake-long", **group)
+    with ua.usage_scope(scope) if capped else nullcontext():
+        # Only the helper is in the window; neither row can discover the aged root.
+        _wake(data_root, monkeypatch, T0 - 60 * HOUR, 1.0, task_id="wake-long")
+        _at(monkeypatch, T0 - 2 * HOUR)
+        _settle(data_root, cost=6.0, cost_final=True, task_id="wake-long-helper", root_task_id="wake-long",
+                category="subagent")
     # Another wake within 48 h (discovered normally).
     _wake(data_root, monkeypatch, T0 - 1 * HOUR, 5.0, task_id="wake-fresh")
 
-    # Resume for the aged wake: tree spent = $7 ($1 old + $6 helper), 24 h window = $11 -> room = $4.
-    pause_long = {"cost_ceiling": {"state": "active", "ceiling_usd": 7.0, "root_cap_usd": 30.0,
+    task_long = {"id": "wake-long", "root_task_id": "wake-long", "metadata": meta_long}
+    pause_long = {"cost_ceiling": {"state": "active", "ceiling_usd": 7.0, "root_cap_usd": 8.0 if capped else 30.0,
                                    "basis": "producer_allowance"}}
-    dec_long = allowance.allowance_resume_decision(
-        data_root, {"id": "wake-long", "root_task_id": "wake-long", "metadata": meta_long}, pause_long, now=T0)
-    assert dec_long == {"additional_usd": pytest.approx(4.0), "ceiling_usd": pytest.approx(11.0),
-                        "available_now_usd": pytest.approx(4.0), "source": "allowance", "window_limit_usd": 15.0}
+    dec_long = allowance.allowance_resume_decision(data_root, task_long, pause_long, now=T0)
+    if capped:
+        # The $8 live cap binds before a raise even though the $11 window leaves $4.
+        assert dec_long == {"additional_usd": 1.0, "ceiling_usd": 8.0, "available_now_usd": 1.0,
+                            "source": "per_task_cap", "window_limit_usd": 15.0}
+    else:
+        # No live cap: $7 lifetime spend, $11 in the window, so $4 of allowance binds.
+        assert dec_long == {"additional_usd": pytest.approx(4.0), "ceiling_usd": pytest.approx(11.0),
+                            "available_now_usd": pytest.approx(4.0), "source": "allowance", "window_limit_usd": 15.0}
 
     # Resume for the fresh wake: already discovered within 48 h, counted once (window = $5, room = $10).
     pause_fresh = {"cost_ceiling": {"state": "active", "ceiling_usd": 5.0, "root_cap_usd": 30.0,
@@ -657,6 +865,19 @@ def test_resume_decision_counts_explicit_root_once_even_past_discovery_horizon(d
         data_root, {"id": "wake-fresh", "root_task_id": "wake-fresh", "metadata": meta_fresh}, pause_fresh, now=T0)
     assert dec_fresh == {"additional_usd": pytest.approx(10.0), "ceiling_usd": pytest.approx(15.0),
                          "available_now_usd": pytest.approx(10.0), "source": "allowance", "window_limit_usd": 15.0}
+
+    if not capped:
+        return
+    raised = set_work_cap(data_root, task_long, "wake-long", limit_usd=11.0,
+                          by={"actor": "ouroboros", "task_id": "main-a", "text": "let it finish"},
+                          basis={"kind": "owner_words", "source": {"ts": "2026-01-01T00:00:00Z"}})
+    assert raised["ok"], raised
+    monkeypatch.setenv("TOTAL_BUDGET", "13")
+    # The fresh $6 under the aged root is what makes both limits tie. The wallet only narrows today's grant.
+    assert allowance.allowance_resume_decision(data_root, task_long, pause_long, now=T0) == {
+        "additional_usd": 4.0, "ceiling_usd": 11.0, "available_now_usd": 1.0,
+        "source": "both", "window_limit_usd": 15.0,
+    }
 
 
 def test_resume_decision_honors_a_lawful_cap_raise(data_root, monkeypatch):

@@ -10,7 +10,7 @@ from ouroboros.contracts.realtime import RealtimeSetupError
 from ouroboros import call_protocol as cp
 from skills.live_conversation.driver import _Call
 from tests._live_world import host_world as host_world  # noqa: F401
-from tests.test_live_conversation_driver import Batch, Host, Hub, install_tools, started, until
+from tests.test_live_conversation_driver import Batch, Host, install_tools, started, until
 from tests.test_live_usage import token_usage
 
 
@@ -21,14 +21,13 @@ def test_tool_result_cannot_overflow_native_held_context(host_world, held):
     host.model = replace(host.model, facts=replace(host.model.facts,
         conversation_window_tokens=50000, working_reserve_tokens=10000))
     source = host.ctx.repo_dir / 'review-facts.txt'
-    source.write_text('A retained source fact for this call.\n' * 800)
+    source.write_text('A retained source fact for this call.\n' * 800, encoding='utf-8')
 
     async def consume(session):
         text = host._selected_raw_estimate
         host.response_done('previous', usage=token_usage(text_input_tokens=text,
             audio_input_tokens=held - text), raw_usage={}, status='completed')
         assert not host.renewal_due()
-        host.hub = Hub()
         call = _Call(host)
         call.session = session
         call.connected.set()
@@ -51,6 +50,12 @@ def test_tool_result_cannot_overflow_native_held_context(host_world, held):
             len(result['content']), host._held_input, host._history_estimate() - host._history_at_receipt,
             host.model.facts.conversation_window_tokens)
         assert host.executed['read-large'][1] == [result], 'the execution receipt survives withheld delivery'
+        if held == 39000:
+            lease = await asyncio.wait_for(call.preparing, 15)
+            assert lease is not None
+            await lease.close()
+        else:
+            assert call.preparing is None
     asyncio.run(host.session(consume, LiveOptions()))
 
 

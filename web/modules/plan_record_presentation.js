@@ -105,7 +105,7 @@ const REASON_WORDS = [
     ['unsupported_locator', 'not a locator plan_task reads'], ['read_target_differs', 'that address reads another file'],
     ['too_large:', 'too large to attach'], ['read_blocked:', 'refused by the read rules'],
     ['task_unreadable:', 'could not be read'], ['chat_unreadable:', 'could not be read'],
-    ['chat_history_gap:', 'the conversation history has a gap'], ['source_unretained:', 'its whole source was not kept'],
+    ['chat_history_gap:', 'the conversation history has a gap'], ['source_unretained:', 'its retained copy was not kept'],
     ['invalid_selector', 'the selection is not valid'], ['selector_out_of_range', 'the selection is outside the source'],
     ['symbol_', 'the symbol could not be selected'],
 ];
@@ -248,6 +248,7 @@ export function planRecordGroup(owner, record, detail) {
             tone: running ? 'working' : (raised.length ? 'warn' : 'done'),
             verdict: raised.length ? `${raised.length} objection${raised.length === 1 ? '' : 's'}` : (pending.length ? 'awaiting' : 'no objection'),
             timestamp: text(ask.ts), ordinal: index + 1, label: `ask ${text(ask.ask_id)} · ${askSubject(ask.revision)}`,
+            planAsk: { id: text(ask.ask_id), revision: ask.revision },
             summary: text(ask.message), superseded: false, compact: false, replayed: false, revised: false,
             // The host's fold for this ask (which objections stand), or null when the detail did not project it.
             initiatorTaskId: '', executions: [], execution: null, detailRef: null, participants, objections: known ? raised : null,
@@ -262,6 +263,7 @@ export function planRecordGroup(owner, record, detail) {
                 : awaiting ? 'awaiting answers' : (asks.length ? 'no open objection' : 'not asked yet');
     return {
         id: `plan:${owner}`, surface: 'plan', label: 'Plan', subject: latest ? `revision ${latest.n}` : '',
+        planRevision: latest?.n, holdingObjections: holding.length, openObjections: objections.length,
         presentationOwnerTaskId: owner, subjectTaskId: owner, initiatorTaskId: owner,
         state, progress: '', tone: !known ? 'neutral' : holding.length ? 'warn' : (objections.length ? 'warn' : (state === 'running' ? 'working' : 'done')),
         verdict, summary: text(latest?.goal), authorDecisionText: '',

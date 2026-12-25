@@ -178,11 +178,13 @@ def test_reconcile_marker_waits_for_call_then_retries(publication, monkeypatch, 
 
 
 def test_source_unload_and_settlement_refuse_only_live_calls(publication, monkeypatch, tmp_path):
+    from ouroboros import skill_install_record
     from ouroboros import skill_source_install as installer
 
     name, bundle, spec = publication
     settled = []
-    monkeypatch.setattr(installer, "settle_pending_update", lambda *a, **kw: settled.append(name) or {"status": "none"})
+    monkeypatch.setattr(skill_install_record, "settle_pending_update",
+                        lambda *a, **kw: settled.append(name) or {"status": "none"})
     work = Work()
     with registry.extension_work_scope(spec, work):
         for operation in (lambda: installer._unload(tmp_path, name), lambda: installer.settle_before_replacement(tmp_path, name)):

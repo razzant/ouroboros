@@ -18,6 +18,7 @@ from ouroboros import memory_inventory as mi
 from ouroboros.chronicle_store import ChronicleStore
 from tests import _memory_inventory_shared as shared
 from tests._store_shared import seed_result
+from tests._chronicle_pages import read_everything
 
 NOW = 1_900_000_000.0  # well after the fixture's rows
 NOTHING_NEW = "\n- wake cause: the scheduled wake time; events never move it, they are listed as observed"
@@ -197,8 +198,9 @@ def test_observe_seals_a_page_and_still_cannot_start_work(tmp_path, monkeypatch)
         "initiator": "consciousness", "usage_category": "consciousness", "consciousness_autonomy": "observe",
         "model_role": "consciousness"}})
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    registry.set_context(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="wake-1", is_direct_chat=True,
-                                     current_chat_id=1, task_metadata=task["metadata"]))
+    registry.set_context(read_everything(ToolContext(  # the wake read the stretch it seals: the floor is tested elsewhere
+        repo_dir=tmp_path, drive_root=tmp_path, task_id="wake-1", is_direct_chat=True, current_chat_id=1,
+        task_metadata=task["metadata"])))
     addresses = {pos: chat_chain.format_address(address) for address, _row, pos in chat_chain.iter_rows(tmp_path)}
     written = json.loads(registry.execute("chronicle_write", {
         "kind": "page", "room_id": "1", "text": "The wake sealed this stretch",

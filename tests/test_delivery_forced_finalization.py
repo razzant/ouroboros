@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import queue
@@ -998,6 +999,61 @@ def test_forced_model_call_rebinds_latest_child_result_and_suffix(tmp_path, monk
     assert returned_trace["delivery_candidate"]["content_sha256"] == candidate.content_sha256
 
 
+@pytest.mark.parametrize("arm", ["wrap-up", "admitted wrap-up", "owed resume send"])
+def test_a_resumed_works_note_reaches_its_forced_final_as_input(tmp_path, monkeypatch, arm):
+    """ARCHITECTURE §10 invariant 33 on the forced rail: a work saved while notes returned as turns of mine resumes,
+    and its first send is a forced final (the owner's wrap-up, a deadline inside the finalization reserve, a budget
+    soft-land), which never passes a round's head (``context_renewal.notes_as_input`` there:
+    ``tests/test_main_authored_context.py``). The note goes to that send as the host's input, role alone changed; an
+    admitted wrap-up priced on the view that still held it as my turn is built anew from the view it sends
+    (``task_pacing.prepared_wrapup_candidate``, as a soft landing builds it). The row and the checkpoint the work saved
+    stay as saved, and a rail that sends nothing (a Resume's owed send: no recap) leaves its view as it found it."""
+    from ouroboros import task_pacing
+    from ouroboros.transport_custody import LEGACY_RESUME_SEND_KEY
+    from tests._working_notes import _note, _undated
+
+    loop, registry, ctx, _trace = _forced_test_context(tmp_path)
+    saved = tmp_path / "saved"
+    legacy = _undated(_note(saved, "The sample holds; nothing else is open."))
+    as_saved, stored = copy.deepcopy(legacy), {path: path.read_bytes() for path in saved.rglob("*") if path.is_file()}
+    ctx.messages.append(legacy)
+    registry._ctx.messages = ctx.messages
+    sent, built = [], []
+
+    def forced_model(_llm, messages, *_args, initial_messages=None, **_kwargs):
+        sent.append(copy.deepcopy(messages if initial_messages is None else initial_messages))
+        return {"role": "assistant", "content": "The sample holds."}, 0.0
+
+    def prepared(_ctx, messages, **_kwargs):  # the admitted copy is the view it is built from
+        built.append(copy.deepcopy(messages))
+        return SimpleNamespace(model=ctx.active_model, provider="fixture"), copy.deepcopy(messages)
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", forced_model)
+    monkeypatch.setattr(task_pacing, "prepared_wrapup_candidate", prepared)
+    options = dict(prompt="[OWNER_STOP] Summarize and stop now.", fallback_text="fallback",
+                   reason_code="owner_requested_finalization", single_semantic_turn=True)
+    if arm == "admitted wrap-up":
+        prospective = [dict(row) for row in ctx.messages]
+        loop._append_or_merge_user_message(prospective, "[BUDGET LIMIT] Budget exhausted.")
+        request, priced = task_pacing.prepared_wrapup_candidate(ctx, prospective, allow_server_web_search=False)
+        options = dict(prompt="[BUDGET LIMIT] Budget exhausted.", fallback_text="fallback", reason_code="budget_exhausted",
+                       _prompt_prepared=True, _initial_messages=priced, _admitted_request=request)
+    elif arm == "owed resume send":
+        ctx.accumulated_usage[LEGACY_RESUME_SEND_KEY] = {"round_idx": ctx.round_idx}
+    loop._forced_final_answer(ctx, **options)
+
+    assert legacy == as_saved and stored == {path: path.read_bytes() for path in saved.rglob("*") if path.is_file()}
+    if arm == "owed resume send":
+        assert not sent and legacy in ctx.messages
+        return
+    [request] = sent
+    [note] = [row for row in request if isinstance(row.get("content"), list) and row["content"]
+              and isinstance(row["content"][0], dict) and "_context_capsule" in row["content"][0]]
+    assert note["role"] == "user" and note["content"] == as_saved["content"]  # the same block, byte for byte
+    # priced first on the view that held the note as my turn, then built anew from the view that sends it
+    assert [note in rows for rows in built] == ([False, True] if arm == "admitted wrap-up" else [])
+
+
 def test_production_budget_wrapup_routes_through_delivery_candidate(tmp_path, monkeypatch):
     import hashlib
 
@@ -1382,6 +1438,119 @@ def test_forced_round_limit_resolves_explicit_answer_request(tmp_path, monkeypat
     assert registry._ctx._delivery_control_required is False
     assert registry._ctx._delivery_candidate.full_text == text
     assert usage["reason_code"] == "round_limit"
+
+
+@pytest.mark.parametrize("choice", ["hash_recovered", "hash_recovered_ack", "hash_recovered_same_nomination",
+                                   "hash_complete_ack", "hash_unchanged", "literal", "author_stop", "owner_stop"])
+def test_forced_door_compares_a_retained_selector_against_the_final_child_sample(tmp_path, monkeypatch, choice):
+    from ouroboros import task_tree_ledger
+    from ouroboros.finalization_timing import finalization_pass_active
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
+
+    loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=queue.Queue())
+    repeat_nomination = choice == "hash_recovered_same_nomination"
+    if repeat_nomination:
+        trace["tool_calls"] = [{"tool": "read_file", "status": "ok", "result": text} for text in ("First", "Second")]
+        registry._ctx._delivery_material_tool_indices = (0, 1)
+        registry._ctx._delivery_effective_criteria = "Include both observations."
+    _write_child(tmp_path)
+    _write_confirmed_disposition(tmp_path, disposition="integrated", rationale="Read it.")
+    read, real_current = task_tree_ledger.child_result_disposition_row, loop._current_delivery_candidate
+    replied, recovered = False, choice == "hash_complete_ack"
+    early, final_reads = [], []
+
+    def ledger(*args, **kwargs):
+        if args[2] == "child1":
+            if replied and finalization_pass_active():
+                final_reads.append(recovered)
+            if not recovered:
+                raise OSError("temporary decision gap")
+        return read(*args, **kwargs)
+
+    def current(*args, **kwargs):
+        nonlocal recovered
+        scoped = finalization_pass_active()
+        if replied and early and scoped and choice != "hash_unchanged":
+            recovered = True  # after parsing the selection, before the actual publication pass samples children
+        candidate = real_current(*args, **kwargs)
+        if replied and not scoped and not early:
+            early.append(candidate)
+        return candidate
+
+    monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", ledger)
+    monkeypatch.setattr(loop, "_current_delivery_candidate", current)
+    monkeypatch.setattr("ouroboros.tools.control_runtime._confirmed_handoff", lambda _ctx, work: work == "linked-work")
+    dispatched = []
+    monkeypatch.setattr("ouroboros.tools.control_runtime.commit_forced_work_replies",
+                        lambda *_args: dispatched.append(True))
+    old = loop._replace_delivery_candidate(registry, ctx, trace, "Retained body.", control="candidate")
+    original = old.revision, old.evidence_revision, old.evidence_fingerprint, dict(old.acceptance_binding)
+    recovered = False  # acknowledgement cases prepare the final prompt during a gap
+    args = {"action": "finish", "summary": "The forced author chose this.", "fold_read": True,
+            "relay_replies": {"test-relay": "A synthetic reply."}}
+    if choice == "literal":
+        args["answer"] = old.full_text  # same words, newly authored, different semantics from selecting a hash
+    else:
+        args["answer_sha256"] = old.content_sha256
+    if choice == "author_stop":
+        args.update(action="stop", rationale="More is owed.")
+    else:
+        args["about_work"] = "linked-work"
+
+    def forced_model(_llm, messages, *_args, **_kwargs):
+        nonlocal replied, recovered
+        assert not replied, "no repeat or repair request"
+        replied = True
+        if repeat_nomination or choice in {"hash_recovered_ack", "hash_complete_ack"}:
+            source = registry._ctx._acceptance_observation["owner_source_sha256"]
+            assert source in str(messages) and "children_disposition_unavailable=1" in str(messages)
+            subject = args["acceptance_subject"] = {"owner_source_sha256": source}
+            if repeat_nomination:
+                assert old.evidence_fingerprint.startswith("partial:")
+                subject.update(effective_criteria=old.effective_criteria, material_tool_indices=[1, 0, 1])
+            recovered = True  # before even the source acknowledgement can take its sample
+        if choice == "owner_stop":
+            write_owner_message(tmp_path, REASON_OWNER_STOPPED_DIRECT_TURN, ctx.task_id, kind=KIND_FINALIZE_NOW)
+        return {"role": "assistant", "content": json.dumps(args)}, 0.0
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", forced_model)
+    text, usage, returned = loop._forced_final_answer(ctx, prompt="finalize", fallback_text="Fallback.",
+                                                     reason_code="round_limit")
+    # A literal has its own dispatch. A hash needs complete matching material for its keyed reply.
+    assert dispatched == ([True] if choice in {"hash_complete_ack", "literal"} else [])
+    assert early == ([None] if repeat_nomination or choice == "hash_recovered_ack" else [old])
+    if "acceptance_subject" in args:
+        assert returned["forced_acceptance_subject"] == {"applied": True, "reason": ""}
+        assert registry._ctx._acceptance_ack_source_sha256 == args["acceptance_subject"]["owner_source_sha256"]
+    if choice == "owner_stop":
+        assert usage["reason_code"] == "owner_requested_finalization" and registry._ctx._skip_post_task_synthesis
+    else:
+        assert text == old.full_text and final_reads == [choice != "hash_unchanged"]
+    if choice in {"hash_complete_ack", "hash_unchanged", "literal"}:
+        assert returned["forced_completion_request"]["status"] == "selected"
+        assert usage["wake_summary"] == args["summary"] and usage["fold_read"] is True
+        assert usage["about_work_task_id"] == "linked-work"
+        if choice == "hash_complete_ack":
+            assert returned["delivery_candidate"]["evidence_current"] is True
+            assert old.evidence_revision == original[1]
+        elif choice == "literal":
+            assert returned["delivery_candidate"]["evidence_current"] is True
+            assert registry._ctx._delivery_candidate.evidence_revision > old.evidence_revision
+        else:
+            assert not returned["delivery_candidate"]["subject_sha256"]
+            assert "could not verify child result decisions" in usage["terminal_host_notice"]
+    else:
+        assert (old.revision, old.evidence_revision, old.evidence_fingerprint, old.acceptance_binding) == original
+        assert returned["forced_completion_request"]["reason"] == "stale_evidence"
+        assert "task_completion" not in returned
+        assert not {"wake_summary", "fold_read", "about_work_task_id", "wake_silent"} & usage.keys()
+        if choice != "owner_stop":
+            assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+            assert "could not verify child result decisions" not in usage["terminal_host_notice"]
+            assert returned["delivery_candidate"]["evidence_fingerprint"] == old.evidence_fingerprint
+            assert returned["delivery_candidate"]["acceptance_binding"]["stale_evidence"] is True
+            assert not returned["forced_finalization"]["evidence_current"]
 
 
 def test_forced_finalization_resolves_explicit_retained_selector(tmp_path, monkeypatch):
@@ -2224,7 +2393,7 @@ def test_a_forced_answer_shows_the_answer_one_shot_facts_returned_before_replaci
 
 @pytest.mark.parametrize("denied", [True, False], ids=["denial", "ordinary"])
 def test_a_received_codex_denial_buys_the_two_attempt_forced_rail_no_second_send(tmp_path, monkeypatch, denied):
-    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED
+    from ouroboros.llm_claudexor import CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_DISPLAY
 
     loop, _registry, ctx, _frame = _forced_test_context(tmp_path)
     calls = 0
@@ -2242,7 +2411,7 @@ def test_a_received_codex_denial_buys_the_two_attempt_forced_rail_no_second_send
         ctx, prompt="finalize", fallback_text="fallback", reason_code="round_limit")
     assert calls == (1 if denied else 2)  # the ordinary kind keeps today's refresh
     assert text == "fallback"
-    assert ("Codex content-policy denial" in usage.get("terminal_host_notice", "")) is denied
+    assert (CODEX_CONTENT_POLICY_DISPLAY in usage.get("terminal_host_notice", "")) is denied
 
 
 def _seed_work_reply_rows(root, *texts, start=0):
@@ -2510,3 +2679,46 @@ def test_forced_refused_or_stopped_completion_never_dispatches_work_reply(tmp_pa
         assert next_out_trace["forced_finalization"]["source"] == "model"
         assert [row["status"] for row in next_out_trace["forced_work_replies"]] == ["ok"]
         assert not registry._ctx._open_relays
+
+
+@pytest.mark.parametrize('source', ['fresh', 'old', 'missing'])
+@pytest.mark.parametrize('collision', [False, True])
+def test_forced_finish_can_choose_a_held_literal_only_with_the_fresh_source(tmp_path, monkeypatch, source, collision):
+    from ouroboros.loop_delivery import consume_completion_request
+    from tests.test_completion_selection import _new_input, _read_new_input, _stage
+
+    loop, registry, ctx, trace = _forced_test_context(tmp_path)
+    draft = 'Предложенный текст.\nExact spacing  \nEnd.'
+    if collision:
+        loop._replace_delivery_candidate(registry, ctx, trace, draft, control='candidate')
+    assert 'completion_requested' in _stage(registry, trace, answer=draft)
+    old = registry._ctx._acceptance_observation['owner_source_sha256']
+    words = _new_input(registry, tmp_path, 'owner')
+    _read_new_input(registry, ctx)
+    assert consume_completion_request(registry, ctx, trace) is False
+    retained = getattr(registry._ctx, '_delivery_candidate', None)
+    assert (retained is not None) == collision
+    sha = registry._ctx._completion_offered['answer_sha256']
+    if collision:
+        assert retained.content_sha256 == sha
+    sends = []
+
+    def decide(_llm, messages, *_a, **_kw):
+        sends.append(json.dumps(messages, ensure_ascii=False))
+        fresh = registry._ctx._acceptance_observation['owner_source_sha256']
+        assert fresh != old and all(x in sends[-1] for x in (words, fresh, sha))
+        request = {'action': 'finish', 'answer_sha256': sha}
+        if source != 'missing':
+            request['acceptance_subject'] = {'owner_source_sha256': fresh if source == 'fresh' else old}
+        return {'role': 'assistant', 'content': json.dumps(request)}, 0.0
+
+    monkeypatch.setattr(loop, 'call_llm_with_retry', decide)
+    text, _usage, returned = loop._forced_final_answer(
+        ctx, prompt='[ROUND_LIMIT]', fallback_text='Host fallback.', reason_code='round_limit')
+    assert len(sends) == 1
+    if not collision or source == 'fresh':
+        assert text == (draft if source == 'fresh' else 'Host fallback.')
+    evidence = returned['forced_completion_request']
+    assert evidence['status'] == ('selected' if source == 'fresh' else 'refused')
+    if source == 'old':
+        assert returned['forced_acceptance_subject']['applied'] is False

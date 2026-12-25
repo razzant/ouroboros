@@ -44,7 +44,12 @@ export function cancelCauseClauses(origin, record = {}) {
     const self = String(record.task_id || record.id || record.subagent_task_id || '');
     const parent = String(record.parent_task_id || '');
     const root = String(record.root_task_id || '');
-    const actor = origin.request_origin?.kind === 'agent_task' ? String(origin.request_origin.task_id || '') : '';
+    const isAgent = origin.request_origin?.kind === 'agent_task';
+    const actor = isAgent ? String(origin.request_origin.task_id || '') : '';
+    const rawLabel = isAgent ? plainCauseText(origin.request_origin.label || '', 0) : '';
+    const labelPoints = [...rawLabel];
+    const actorLabel = labelPoints.length > 180 ? `${labelPoints.slice(0, 179).join('').trimEnd()}\u2026` : rawLabel;
+    const reasonOmitted = isAgent && Boolean(origin.request_origin.reason_omitted);
     // Ouroboros's own cancel_task stamps the run that asked, not a swept root, so there the relation is
     // the asker's. A deadline Close is never "with" its parent or ancestor: only its typed actor — the
     // record's own direct parent — proves "Requested by its parent task"; otherwise it states no
@@ -66,14 +71,18 @@ export function cancelCauseClauses(origin, record = {}) {
     // them by code (web/modules/i18n.js). The five task-control words stay English by decision:
     // a phrase that names one carries it as an operand the translation cannot touch. A source
     // with no phrase stays raw in every language.
+    const shownReason = stated.split(/\s+/).filter(Boolean).join(' ') === label ? '' : reasonPreview(stated);
+    const requester = actorLabel
+        ? fmt('Requested by {label}', { label: actorLabel })
+        : tr('cancel.relation.requested_by_task', 'Requested by a task');
     return [
         Object.hasOwn(CANCEL_CONTROL_WORDS, source)
             ? fmt('Stopped from the app ({control})', { control })
             : Object.hasOwn(CANCEL_SOURCE_PHRASES, source) ? tr(`cancel.source.${source}`, CANCEL_SOURCE_PHRASES[source]) : source,
-        stated.split(/\s+/).filter(Boolean).join(' ') === label ? '' : reasonPreview(stated),
+        shownReason || (source === 'agent_tool' && reasonOmitted ? tr('cancel.reason_omitted', 'no reason supplied') : ''),
         origin.scope === 'cascade' ? tr('cancel.scope_cascade', 'this task and its sub-tasks') : '',
         relation,
-        actor && !(asker && relation && actor === asked) ? tr('cancel.relation.requested_by_task', 'Requested by a task') : '',
+        actor && !(asker && relation && actor === asked) ? requester : '',
     ];
 }
 
@@ -121,6 +130,25 @@ const SETTLED_OUTCOMES = {
 const STOP_RECORD_READS = new Set(['active_intents', 'active_intents_row']);
 const UNREAD_STOP_RECORDS = ['warn', 'The stop records could not be read', true];
 const own = (table, key) => (Object.hasOwn(table, key) ? table[key] : null);
+// What a pending stop still waits for: the first live part of its tree its cascade read (cancel_intents.py
+// record_cascade_wait, its `waiting_for`); a part this client does not know is said by its name.
+const STOP_WAITS = {
+    delegated_run: 'Stop pending: a delegated run it covers has not stopped yet',  // older rows did not prove an ACK
+    delegated_engine_unavailable: 'Stop pending: could not reach an engine to check its delegated runs',
+    delegated_run_unreadable: 'Stop pending: could not verify a delegated run’s state',
+    delegated_stop_unconfirmed: 'Stop pending: stopping a delegated run is unconfirmed',
+    delegated_cancel_refused: 'Stop pending: an engine refused to stop a delegated run',
+    review_operation: 'Stop pending: a review it covers has not stopped yet',
+    review_controller_unverified: 'Stop pending: could not confirm whether a review has stopped',
+    post_task_synthesis: 'Stop pending: the task is still finalizing',
+    inline_presence: 'Stop pending: the conversation has not reached its next stop check',
+    inline_executor: 'Stop pending: the conversation is still running on the server',
+};
+const waitWords = (part) => (own(STOP_WAITS, part) ? tr(`logs.stop.waiting_${part}`, STOP_WAITS[part])
+    : part ? fmt('Stop pending: waiting for {part}', { part: part.replace(/_+/g, ' ') }) : tr('logs.stop.waiting', 'Stop pending'));
+
+const COOPERATIVE_RELEASES = new Set(['direct_turn', 'inline_presence', 'inline_executor', 'post_task_synthesis', 'review_operation', 'review_controller_unverified']);
+const cooperativeRelease = (evt) => evt.event === 'claim_released' && COOPERATIVE_RELEASES.has(evt.waiting_for);
 
 /** A stop record's row in Logs, `{ phase, headline, meta, subject, diagnosed }`: `subject` is the task it is about (a
  *  subtree snapshot's is its root, `root_task_id`, read for this row alone); `diagnosed`, whether its `error` is the
@@ -135,15 +163,33 @@ export function stopRecordView(evt = {}) {
                     : fmt('Stop recorded for a task and its {count} subagents', { count: n, n }),
             meta: [evt.resweep ? tr('logs.stop.snapshot_again', 'some were already stopping') : ''] };
     }
-    const event = String(evt.event || ''), outcome = String(evt.outcome || '');
+    const event = String(evt.event || ''), outcome = String(evt.outcome || ''), waiting = String(evt.waiting_for || '');
     const read = event === 'projection_corrupt_refused' && STOP_RECORD_READS.has(String(evt.op || ''));
+    const cooperative = cooperativeRelease(evt);
     const known = event === 'settled' ? own(SETTLED_OUTCOMES, outcome) : read ? UNREAD_STOP_RECORDS : own(STOP_RECORDS, event);
     const code = event === 'settled' ? `settled_${outcome}` : read ? 'records_unread' : event;
     const headline = event === 'stop_policy_hardened' ? fmt('{wrap} turned into {stop}', { wrap: 'Wrap up', stop: 'Stop now' })
+        : event === 'cascade_waiting' ? waitWords(waiting)
         : event === 'scope_recorded' ? (evt.scope === 'cascade' ? tr('logs.stop.scope_cascade', 'Stop covers its subagents too')
             : tr('logs.stop.scope_single', 'Stop covers this task alone'))
             : known ? tr(`logs.stop.${code}`, known[1])
                 : event === 'settled' ? fmt('Stop closed: {outcome}', { outcome: machineWords(outcome || 'unknown') })
                     : fmt('Stop record: {event}', { event: machineWords(event || 'unknown') });
-    return { phase: known?.[0] || 'info', subject: String(evt.task_id || ''), headline, meta: [], diagnosed: Boolean(known?.[2]) };
+    const phase = event === 'cascade_waiting' && waiting === 'delegated_cancel_refused' ? 'error'
+        : event === 'cascade_waiting' && waiting === 'review_controller_unverified' ? 'warn'
+            : cooperative ? 'info' : known?.[0] || 'info';
+    return { phase, subject: String(evt.task_id || ''), headline,
+        pending: cooperative ? waitWords(waiting === 'direct_turn' ? 'inline_presence' : waiting) : '',
+        meta: event === 'cascade_waiting' && evt.reason ? [String(evt.reason)] : [], diagnosed: cooperative || Boolean(known?.[2]) };
+}
+
+/** A proved request, or null for an older row without that binding. Priority: phase change, typed hand-back,
+ *  then ordinary claim progress. A surviving hand-back can explain a wait whose first record left the tail. */
+export function stopEpisode(evt = {}) {
+    const snapshot = evt.type === 'task_cancel_subtree_snapshot';
+    const subject = String((snapshot ? evt.root_task_id : evt.task_id) || ''), request = String(evt.request_id || '');
+    if (!subject || !request || (!snapshot && (evt.type !== 'cancel_intent' || !(evt.control_id || evt.cancel_record_id)))) return null;
+    const priority = snapshot ? -1 : cooperativeRelease(evt) ? 1
+        : ['requested', 'claimed', 'cascade_settle_deferred', 'scope_recorded'].includes(evt.event) ? 0 : 2;
+    return { key: `stop|${subject}|${request}`, subject, request, ends: evt.event === 'settled', priority };
 }

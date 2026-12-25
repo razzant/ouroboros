@@ -292,6 +292,492 @@ def test_a_closed_generation_stops_the_sweep_before_its_next_mutation(quiet_tick
     assert not sm._CUSTODY_SWEEP_LOCK.locked()
 
 
+def test_a_raising_reap_still_reaches_the_delegated_reconcile_and_a_clean_pass_runs_it_once(quiet_tick, monkeypatch):
+    """A boot runs no delegated reconcile, so the periodic pass's is its generation's only one: each step of the
+    pass has its own guard, and a reap that keeps raising is named in its own row without skipping the reconcile
+    or the cursor refresh after it. A clean pass runs the reconcile once and clears the reap's streak."""
+    from ouroboros import process_custody as pc
+
+    sm = quiet_tick
+    done: list = []
+
+    def failing_reap(root, **kw):
+        done.append("reap")
+        raise RuntimeError("fixture: the reaper cannot read its ledger")
+
+    monkeypatch.setattr(sm, "_STEP_FAILURES", {})
+    monkeypatch.setattr(pc, "reap_orphaned_processes", failing_reap)
+    monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda live, **kw: done.append("reconcile"))
+    monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda live=None: done.append("cursor"))
+    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes"):
+        monkeypatch.setattr(sm, name, lambda: None)
+    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
+
+    for streak in (1, 2):
+        done.clear()
+        assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
+        sm._run_periodic_custody_sweep(threading.Event())
+        assert done == ["reap", "reconcile", "cursor"], "the failing step skips none of the others"
+        assert sm._STEP_FAILURES.get("reap_orphaned_processes") == streak, "the row names the step that died"
+        assert not {"reconcile_delegated_runs", "cursor_refresh_settled_terminals"} & set(sm._STEP_FAILURES)
+        assert not sm._CUSTODY_SWEEP_LOCK.locked()
+
+    done.clear()
+    monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: done.append("reap") or [])
+    assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
+    sm._run_periodic_custody_sweep(threading.Event())
+    assert done == ["reap", "reconcile", "cursor"] and "reap_orphaned_processes" not in sm._STEP_FAILURES
+
+
+def test_a_failing_read_below_the_real_reconcile_and_cursor_steps_is_named_failed_then_recovered(
+        quiet_tick, monkeypatch, caplog):
+    """The real reconcile and cursor helpers let a failed pass reach the step guard: a custody read that raises
+    below either is named failed in its own row, and the next pass whose read answers names it recovered."""
+    import logging
+
+    from ouroboros import delegate_custody, delegate_recovery, delegate_terminal, process_custody as pc
+
+    sm = quiet_tick
+    answers = {"reconcile": [OSError("fixture: the custody store cannot be read"), []],
+               "cursor": [OSError("fixture: the settled rows cannot be read"), 0]}
+
+    def lower_read(name):
+        def read(*args, **kwargs):
+            answer = answers[name].pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return read
+
+    monkeypatch.setattr(sm, "_STEP_FAILURES", {})
+    monkeypatch.setattr(pc, "reap_orphaned_processes", lambda root, **kw: [])
+    monkeypatch.setattr(delegate_custody, "reconcile_orphaned_runs", lower_read("reconcile"))
+    monkeypatch.setattr(delegate_terminal, "refresh_recently_settled_terminals", lower_read("cursor"))
+    for name in ("recoverable_handles", "continuation_handles"):
+        monkeypatch.setattr(delegate_recovery, name, lambda *a: set())
+    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes"):
+        monkeypatch.setattr(sm, name, lambda: None)
+    monkeypatch.setattr(sm, "_prune_review_checkouts", lambda stop_event=None: None)
+    steps = ("reconcile_delegated_runs", "cursor_refresh_settled_terminals")
+
+    with caplog.at_level(logging.INFO, logger=sm.log.name):
+        assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
+        sm._run_periodic_custody_sweep(threading.Event())
+        assert {step: sm._STEP_FAILURES.get(step) for step in steps} == dict.fromkeys(steps, 1)
+        for step in steps:
+            assert any(f"Periodic custody step {step} failed (failure 1 in a row)" in record.getMessage()
+                       for record in caplog.records if record.levelno == logging.WARNING), step
+        assert sm._CUSTODY_SWEEP_LOCK.acquire(blocking=False)
+        sm._run_periodic_custody_sweep(threading.Event())
+    assert not set(steps) & set(sm._STEP_FAILURES) and answers == {"reconcile": [], "cursor": []}
+    for step in steps:
+        assert any(f"{step} recovered after 1 failure(s)" in record.getMessage() for record in caplog.records), step
+
+
+_RECEIPT_STEP = "cursor_refresh_settled_terminals"
+
+
+@pytest.fixture
+def receipt_sweep(quiet_tick, monkeypatch):
+    """The real periodic cursor's guard and one later step, with unrelated duties doubled."""
+    from ouroboros import claudexor_exit_facts, process_custody, process_scope, terminal_projection
+
+    sm = quiet_tick
+    later_steps = []
+    monkeypatch.setattr(sm, "_STEP_FAILURES", {})
+    monkeypatch.setattr(terminal_projection, "reconcile_terminal_projections", lambda root: None)
+    monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **kw: [])
+    monkeypatch.setattr(process_scope, "settle_task_scopes", lambda *a: None)
+    monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda *a, **kw: None)
+    monkeypatch.setattr(claudexor_exit_facts, "refresh_route_health", lambda: later_steps.append("route_health"))
+    for name in ("_prune_worktrees", "_prune_delegated_snapshots", "_prune_engine_runtimes",
+                 "_release_finished_scratch", "_prune_review_checkouts", "_record_engine_pass"):
+        monkeypatch.setattr(sm, name, lambda *a, **kw: None)
+
+    def run_pass():
+        latch = sm._CUSTODY_SWEEP_LOCK
+        assert latch.acquire(blocking=False)
+        sm._run_periodic_custody_sweep(threading.Event())
+        assert not latch.locked()
+
+    return sm, run_pass, later_steps
+
+
+@pytest.mark.parametrize("fault", ["unreadable", "uninspectable"])
+def test_settled_receipt_store_failure_streak_survives_handoff(receipt_sweep, tmp_path, monkeypatch, caplog, fault):
+    """Only a successful storage read, even an empty one, recovers the periodic step."""
+    import errno
+    import logging
+    from contextlib import nullcontext
+
+    from ouroboros import delegate_terminal, store
+
+    sm, run_pass, later_steps = receipt_sweep
+    step = _RECEIPT_STEP
+    path = store.store_path(tmp_path)
+    path.parent.mkdir(exist_ok=True)
+    bad_bytes = b"not a database at all, but someone's bytes" * 4
+    path.write_bytes(bad_bytes)
+
+    def step_logs():
+        return [record for record in caplog.records if step in record.getMessage()]
+
+    def unavailable(*args):
+        raise OSError(errno.EMFILE, "fixture: can't inspect the database header")
+
+    with caplog.at_level(logging.INFO, logger=sm.log.name):
+        with monkeypatch.context() as patch:
+            error = store.StoreLost
+            if fault == "uninspectable":
+                patch.setattr(store, "header_tier", unavailable)
+                error = store.StoreBusy
+            for streak in (1, 2):
+                run_pass()
+                assert sm._STEP_FAILURES == {step: streak}
+            assert [record.exc_info[0] for record in step_logs()] == [error, error]
+            assert all(record.levelno == logging.WARNING for record in step_logs())
+
+        # Use each real planned state at the same address, without changing the streak.
+        damaged = tmp_path / "damaged.sqlite"
+        path.rename(damaged)
+        with store.importing(tmp_path):
+            assert delegate_terminal.refresh_recently_settled_terminals(tmp_path) == 0
+            run_pass()
+            assert sm._STEP_FAILURES == {step: 2}
+        retired = path.with_name(path.name + ".exported-20261213T000000Z")
+        retired.touch()
+        assert delegate_terminal.refresh_recently_settled_terminals(tmp_path) == 0
+        run_pass()
+        assert sm._STEP_FAILURES == {step: 2} and len(step_logs()) == 2
+        retired.rename(tmp_path / "retired.sqlite")
+
+        try:
+            with store.open_store(tmp_path, write=True):
+                pass  # publish a real, empty database
+            # Ordinary readers can use this same database throughout each transition.
+            for phase in (store.PUBLISHED, store.EXPORTING, store.RETIRED):
+                with store.open_store(tmp_path, write=True, service=True) as txn:
+                    txn.set_meta("phase", phase)
+                with store.importing(tmp_path) if phase == store.PUBLISHED else nullcontext():
+                    with store.open_store(tmp_path, write=False) as txn:
+                        assert txn.phase() == phase
+                    assert path.is_file() and delegate_terminal.refresh_recently_settled_terminals(tmp_path) == 0
+                    run_pass()
+                    assert sm._STEP_FAILURES == {step: 2} and len(step_logs()) == 2
+            with store.open_store(tmp_path, write=True, service=True) as txn:
+                txn.set_meta("phase", store.PUBLISHED)
+            assert path.is_file() and delegate_terminal.refresh_recently_settled_terminals(tmp_path) == 0
+            run_pass()
+            assert not sm._STEP_FAILURES
+        finally:
+            store.close_connections(path)
+
+    assert later_steps == ["route_health"] * 8
+    assert len(step_logs()) == 3 and "recovered after 2 failure(s)" in step_logs()[-1].getMessage()
+    assert damaged.read_bytes() == bad_bytes
+
+
+def test_published_only_observes_import_before_probing_even_without_a_root(tmp_path, monkeypatch):
+    from ouroboros import store
+
+    root = tmp_path / "not-yet-created"
+    with store.open_store(root, write=False, published_only=True) as txn:
+        assert txn.task_ids() == [] and not root.exists()
+    monkeypatch.setattr(store, "probe", lambda _root: pytest.fail("known import must not probe the store"))
+    with store.importing(root), pytest.raises(store.StoreMigrating):
+        with store.open_store(root, write=False, published_only=True):
+            pytest.fail("an importing store cannot answer empty")
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("phase", ["exporting", "retired"])
+def test_receipt_sweep_does_not_prepare_a_handoff_with_or_without_readers(receipt_sweep, tmp_path, monkeypatch, phase):
+    import json
+
+    from ouroboros import store
+    from tests.test_store import publish
+
+    sm, run_pass, _ = receipt_sweep
+    # Keep the database in WAL, modeling the interval after the phase commits and before its owner closes it.
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "WAL")
+    path = publish(tmp_path)
+    try:
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.conn.execute("UPDATE meta SET value=? WHERE key='phase'", (json.dumps(phase),))
+        assert store.wal_file(path)
+        sm._STEP_FAILURES[_RECEIPT_STEP] = 2
+        with store.connection(path, store.TIER_ENFORCED) as conn, store.transaction(conn, write=False):
+            assert store.Txn(conn).phase() == phase
+            run_pass()
+            assert sm._STEP_FAILURES == {_RECEIPT_STEP: 2}
+            assert conn.in_transaction and store.Txn(conn).phase() == phase
+        run_pass()  # The result stays neutral, but the observer must not convert the now-quiescent WAL either.
+        assert sm._STEP_FAILURES == {_RECEIPT_STEP: 2} and store.wal_file(path)
+        # The actual handoff owner can still close the observer's cached handles and leave a standalone file.
+        store.prepare_handoff(path, store.TIER_ENFORCED)
+        assert not store.wal_file(path)
+        with pytest.raises(store.StoreRetired), store.open_store(tmp_path, write=True):
+            pytest.fail("an ordinary writer cannot cross the export phase")
+    finally:
+        store.close_connections(path)
+
+
+@pytest.mark.parametrize("stage", ["snapshot", "result"])
+def test_receipt_sweep_yields_if_handoff_starts_after_the_due_read(
+        receipt_sweep, tmp_path, monkeypatch, caplog, stage):
+    import json
+    import logging
+
+    from ouroboros import delegate_terminal, store, task_results
+    from tests.test_delegate_sweep_refresh import _emit_settled, _emit_started, _receipts, _stale_terminal_result
+
+    sm, run_pass, later = receipt_sweep
+    _emit_started(tmp_path, "run-1", "owner")
+    _stale_terminal_result(tmp_path, "owner", delegated_runs_unreconciled=["run-1"])
+    _emit_settled(tmp_path, "run-1", "owner")
+    assert _receipts(tmp_path) == ["owner"]
+    snapshot, read = delegate_terminal.custody_audit_snapshot, task_results.read_document
+    step = _RECEIPT_STEP
+    sm._STEP_FAILURES[step] = 2
+    reached = []
+
+    def export_before_snapshot(root):
+        reached.append("snapshot")  # the due query already returned a real eligible row
+        with store.open_store(root, write=True) as txn:
+            # Model the seam between publication of EXPORTING and its owner's physical handoff.
+            txn.conn.execute("UPDATE meta SET value=? WHERE key='phase'", (json.dumps(store.EXPORTING),))
+        return snapshot(root)
+
+    def import_before_result(root, tid, **kwargs):
+        reached.append("result")
+        with store.importing(root):
+            return read(root, tid, **kwargs)
+
+    with caplog.at_level(logging.INFO, logger=sm.log.name):
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "prepare_handoff", lambda *a, **kw: pytest.fail("the observer joined handoff"))
+            if stage == "snapshot":
+                patch.setattr(delegate_terminal, "custody_audit_snapshot", export_before_snapshot)
+            else:
+                patch.setattr(task_results, "read_document", import_before_result)
+            run_pass()
+        assert reached == [stage] and sm._STEP_FAILURES == {step: 2}
+        assert not [record for record in caplog.records if step in record.getMessage()]
+        if stage == "snapshot":
+            with store.open_store(tmp_path, write=True, service=True) as txn:
+                txn.set_meta("phase", store.PUBLISHED)
+        assert _receipts(tmp_path) == ["owner"]
+        assert task_results.load_task_result(tmp_path, "owner")["delegated_runs_unreconciled"] == ["run-1"]
+        run_pass()
+
+    assert not sm._STEP_FAILURES and _receipts(tmp_path) == []
+    assert later == ["route_health"] * 2
+
+
+@pytest.mark.parametrize("boundary", ["signed-result", "locked-signature"])
+def test_receipt_sweep_reports_exact_ownership_store_failure(receipt_sweep, tmp_path, monkeypatch, caplog, boundary):
+    from ouroboros import store, task_results, task_store
+    from supervisor import queue
+    from tests.test_delegate_sweep_refresh import _emit_settled, _emit_started, _receipts, _stale_terminal_result
+
+    sm, run_pass, later = receipt_sweep
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
+    broken, healthy = "t-broken", "t-healthy"
+    for tid in (broken, healthy):
+        run_id = f"run-{tid}"
+        _emit_started(tmp_path, run_id, tid)
+        _stale_terminal_result(tmp_path, tid, delegated_runs_unreconciled=[run_id])
+        _emit_settled(tmp_path, run_id, tid)
+    with store.open_store(tmp_path, write=False) as txn:
+        revision = txn.get_row("delegated_runs", broken)["cost_revision"]
+    assert revision > 0
+    read, signature = task_results.read_document, task_store.signature
+    fault = (store.StoreLost("fixture: signed owner result is unreadable") if boundary == "signed-result"
+             else store.StoreBusy("fixture: signature read under Q refused", reason="contention"))
+
+    def fail_signed_read(root, tid, **kwargs):
+        if tid == broken and kwargs.get("signed"):
+            assert not queue._queue_lock._is_owned()
+            raise fault
+        return read(root, tid, **kwargs)
+
+    def fail_locked_signature(root, tid, *, txn=None):
+        if tid == broken and queue._queue_lock._is_owned():
+            assert store._WAIT_BUDGET.get() == 0
+            raise fault
+        return signature(root, tid, txn=txn)
+
+    step = _RECEIPT_STEP
+    sm._STEP_FAILURES[step] = 1
+    with monkeypatch.context() as patch:
+        if boundary == "signed-result":
+            patch.setattr(task_results, "read_document", fail_signed_read)
+        else:
+            patch.setattr(task_store, "signature", fail_locked_signature)
+        # Existing consumers still receive the conservative answer; the cursor diagnoses the exact error.
+        assert queue.task_has_live_ownership(broken) is True
+        run_pass()
+        assert sm._STEP_FAILURES == {step: 2}
+        assert any(record.exc_info and record.exc_info[1] is fault and step in record.getMessage()
+                   for record in caplog.records)
+        assert task_results.load_task_result(tmp_path, healthy)["delegated_runs_unreconciled"] == []
+        assert _receipts(tmp_path) == [broken]
+        with store.open_store(tmp_path, write=False) as txn:
+            assert txn.get_row("delegated_runs", broken)["cost_revision"] == revision
+    assert queue.task_has_live_ownership(broken) is False
+    run_pass()
+    assert not sm._STEP_FAILURES and _receipts(tmp_path) == []
+    assert later == ["route_health"] * 2
+
+
+@pytest.mark.parametrize("stage", ["invocation", "obligations", "cost-store", "cost-other"])
+def test_secondary_receipt_reads_do_not_turn_current_store_failures_into_recovery(
+        receipt_sweep, tmp_path, monkeypatch, caplog, stage):
+    from ouroboros import delegate_bootstrap_identity, delegate_custody as dc, delegate_custody_current as current
+    from ouroboros import delegate_invocation, store, task_results
+    from supervisor import queue
+    from tests.test_delegate_sweep_refresh import _emit_settled, _emit_started, _receipts, _stale_terminal_result
+
+    sm, run_pass, later = receipt_sweep
+    monkeypatch.setattr(queue, "task_has_live_ownership", lambda *a, **kw: False)
+    tid, iid = "t-broken", "initial-broken"
+    assert not delegate_bootstrap_identity.claim_initial_invocation(tmp_path, tid, {"invocation_id": iid})
+    dc.record_start_requested(tmp_path, invocation_id=iid, task_id=tid, root_task_id=tid,
+                              request={"prompt": "fixture"}, route="claude")
+    for name in (tid, "t-healthy"):
+        run_id = f"run-{name}"
+        _emit_started(tmp_path, run_id, name, **({"invocation_id": iid} if name == tid else {}))
+        _stale_terminal_result(tmp_path, name, delegated_runs_unreconciled=[run_id])
+        _emit_settled(tmp_path, run_id, name)
+    with store.open_store(tmp_path, write=False) as txn:
+        revision = txn.get_row("delegated_runs", tid)["cost_revision"]
+    assert revision > 0  # SETTLED owes monetary projection work as well as the closing-run ACK.
+    failure = (ValueError("fixture: not a current-store read failure") if stage == "cost-other"
+               else store.StoreBusy("fixture: the due row's secondary current-store read failed", reason="contention"))
+    row_read, snapshot = store.Txn.get_row, current.task_snapshot
+
+    def read_invocation(txn, table, key):
+        if table == delegate_invocation.INVOCATIONS and key == iid:
+            raise failure
+        return row_read(txn, table, key)
+
+    def read_snapshot(root, task_id="", *, root_task_id="", **kwargs):
+        if (stage == "obligations" and task_id == tid) or (stage.startswith("cost-") and root_task_id == tid):
+            raise failure
+        return snapshot(root, task_id, root_task_id=root_task_id, **kwargs)
+
+    sm._STEP_FAILURES[_RECEIPT_STEP] = 1
+    with monkeypatch.context() as patch:
+        if stage == "invocation":
+            patch.setattr(store.Txn, "get_row", read_invocation)
+        else:
+            patch.setattr(current, "task_snapshot", read_snapshot)
+        if not stage.startswith("cost-"):
+            assert dc.task_execution_evidence(tmp_path, tid)["evidence_read_failed"]
+        run_pass()
+        assert task_results.load_task_result(tmp_path, "t-healthy")["delegated_runs_unreconciled"] == []
+        if stage == "cost-other":
+            assert not sm._STEP_FAILURES, "unavailable cost coverage alone is not a diagnostic store failure"
+        else:
+            assert sm._STEP_FAILURES == {_RECEIPT_STEP: 2}
+            assert _receipts(tmp_path) == [tid]
+            assert any(record.exc_info and record.exc_info[1] is failure
+                       and _RECEIPT_STEP in record.getMessage() for record in caplog.records)
+        if stage.startswith("cost-"):
+            with store.open_store(tmp_path, write=False) as txn:
+                assert txn.get_row("delegated_runs", tid)["cost_revision"] == revision
+    run_pass()
+    assert _receipts(tmp_path) == [] and not sm._STEP_FAILURES
+    assert later == ["route_health"] * 2
+
+
+@pytest.mark.parametrize("handoff_type", ["StoreMigrating", "StoreRetired"])
+@pytest.mark.parametrize("first", ["handoff", "failure"])
+def test_initial_due_row_reads_report_real_failure_over_handoff(receipt_sweep, tmp_path, monkeypatch, caplog,
+                                                               handoff_type, first):
+    import logging
+
+    from ouroboros import delegate_terminal, store, task_results
+    from tests.test_delegate_sweep_refresh import _emit_settled, _emit_started, _receipts, _stale_terminal_result
+
+    sm, run_pass, later_steps = receipt_sweep
+    broken, handing_off, healthy = ("t-1-failure", "t-2-handoff", "t-3-healthy") if first == "failure" else (
+        "t-2-failure", "t-1-handoff", "t-3-healthy")
+    for tid in (broken, handing_off, healthy):
+        run_id = f"run-{tid}"
+        _emit_started(tmp_path, run_id, tid)
+        _stale_terminal_result(tmp_path, tid, delegated_runs_unreconciled=[run_id])
+        _emit_settled(tmp_path, run_id, tid)
+    assert _receipts(tmp_path) == sorted((broken, handing_off, healthy))
+
+    real_read = task_results.read_document
+    handoff = getattr(store, handoff_type)("fixture: planned handoff during the row read")
+    failure = store.StoreBusy("fixture: due result body cannot be read", reason="contention")
+    faults = {broken: failure, handing_off: handoff}
+
+    def read(root, tid, **kwargs):
+        if tid in faults:
+            raise faults[tid]
+        return real_read(root, tid, **kwargs)
+
+    step = _RECEIPT_STEP
+    with caplog.at_level(logging.INFO, logger=sm.log.name):
+        with monkeypatch.context() as patch:
+            patch.setattr(task_results, "read_document", read)
+            assert delegate_terminal.refresh_terminal_reconciliation(tmp_path, broken) is False
+            run_pass()
+            assert sm._STEP_FAILURES == {step: 1}
+            assert task_results.load_task_result(tmp_path, healthy)["delegated_runs_unreconciled"] == []
+            assert _receipts(tmp_path) == sorted((broken, handing_off))
+            faults[broken] = handoff
+            run_pass()  # neither a failure nor a successful pass while only planned handoffs remain
+            assert sm._STEP_FAILURES == {step: 1}
+            assert _receipts(tmp_path) == sorted((broken, handing_off))
+        run_pass()  # the actual row reads work again; their receipts are now acknowledged
+
+    assert not sm._STEP_FAILURES and _receipts(tmp_path) == []
+    assert all(task_results.load_task_result(tmp_path, tid)["delegated_runs_unreconciled"] == []
+               for tid in (broken, handing_off))
+    assert later_steps == ["route_health"] * 3
+    failed, recovered = [record for record in caplog.records if step in record.getMessage()]
+    assert failed.levelno == logging.WARNING and failed.exc_info[1] is failure
+    assert "recovered after 1 failure(s)" in recovered.getMessage()
+
+
+@pytest.mark.parametrize("field", ["delegate_terminal_reconciliation", "subagent_envelope"],
+                         ids=["disclosure-write", "execution-mirror-write"])
+def test_due_receipt_write_failure_reaches_periodic_guard_and_keeps_ack_owed(receipt_sweep, tmp_path, monkeypatch, field):
+    from ouroboros import delegate_terminal, store, task_results
+    from tests.test_delegate_sweep_refresh import _emit_settled, _emit_started, _receipts, _stale_terminal_result
+
+    sm, run_pass, later_steps = receipt_sweep
+    for tid in ("t-broken", "t-healthy"):
+        run_id = f"run-{tid}"
+        _emit_started(tmp_path, run_id, tid)
+        _stale_terminal_result(tmp_path, tid, delegated_runs_unreconciled=[run_id],
+                               subagent_envelope={"execution_evidence": {"delegated_runs_settled": 0}})
+        _emit_settled(tmp_path, run_id, tid)
+    real_write = task_results.write_task_result
+
+    def write(drive, tid, status, **kwargs):
+        if tid == "t-broken" and field in kwargs:
+            raise store.StoreBusy("fixture: receipt write refused", reason="contention")
+        return real_write(drive, tid, status, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_results, "write_task_result", write)
+        delegate_terminal.refresh_terminal_reconciliation(tmp_path, "t-broken")  # the direct caller is fail-soft
+        run_pass()
+        assert sm._STEP_FAILURES == {_RECEIPT_STEP: 1}
+        assert _receipts(tmp_path) == ["t-broken"]
+        assert task_results.load_task_result(tmp_path, "t-healthy")["delegated_runs_unreconciled"] == []
+    run_pass()
+    repaired = task_results.load_task_result(tmp_path, "t-broken")
+    assert repaired["delegated_runs_unreconciled"] == [] and _receipts(tmp_path) == []
+    assert repaired["subagent_envelope"]["execution_evidence"]["delegated_runs_settled"] == 1
+    assert not sm._STEP_FAILURES and later_steps == ["route_health"] * 2
+
+
 def test_a_stop_in_flight_makes_the_sweep_gateway_attach_only(tmp_path, monkeypatch):
     """ARCHITECTURE §9 / Process Custody Rule: an `ensure` between a stop request
     and the daemon stop starts the engine the teardown is about to end. A healthy
@@ -560,8 +1046,8 @@ def test_a_reconcile_thread_that_cannot_start_releases_its_latch_and_waits_a_cad
 
 
 def test_startup_custody_still_runs_inline_and_starts_no_maintenance_thread(tmp_path, monkeypatch):
-    """Startup reconciles addressed custody inline; historical refresh and bulk
-    state housekeeping belong to the later maintenance pass."""
+    """Startup reaps, backfills and replays inline and never waits on an engine: the delegated
+    reconcile, historical refresh and bulk state housekeeping belong to the later maintenance pass."""
     from ouroboros import process_custody as pc
     from ouroboros import server_maintenance as sm
 
@@ -582,8 +1068,8 @@ def test_startup_custody_still_runs_inline_and_starts_no_maintenance_thread(tmp_
     threads = _track_threads(monkeypatch)
 
     sm._startup_custody_sweep()
-    assert [name for name, _ in order] == ["reap", "reconcile", "backfill", "replay"]
-    assert {thread for _, thread in order[:2]} == {threading.current_thread().name}
+    assert [name for name, _ in order] == ["reap", "backfill", "replay"], "no delegated reconcile on the boot thread"
+    assert order[0][1] == threading.current_thread().name
     assert threads == [], "startup custody never hands its work to a maintenance thread"
 
 
@@ -657,9 +1143,9 @@ def test_startup_sweeps_only_the_script_fallback_and_the_temp_walk_is_the_childs
     monkeypatch.setattr(sm, "_run_drive_custody_pass", lambda stop_event=None: None)
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
     aged = time.time() - 7200
-    script = tmp_path / "tmp_scripts" / "script_dead.py"
-    orphan = tmp_path / "state" / "deep" / ".state.json.tmp.1.2.abc"
-    evidence = tmp_path / "observability" / "blobs" / ".blob.json.gz.tmp.abc"  # never walked
+    script = tmp_path / "tmp_scripts" / f"script_{'e' * 32}.py"
+    orphan = tmp_path / "state" / "deep" / ".state.json.tmp.1.2.abcdef12"
+    evidence = tmp_path / "observability" / "blobs" / ".blob.json.gz.tmp.1.abcdef12"  # never walked
     for path in (script, orphan, evidence):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("x", encoding="utf-8")

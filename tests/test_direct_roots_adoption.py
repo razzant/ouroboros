@@ -50,7 +50,7 @@ def _crashed_turn(drive, *, owner=None, answer="none", task_id=TID):
     write_task_result(drive, task_id, STATUS_RUNNING, chat_id=1, task_attempt=0, ts=OLD_TS, started_at=OLD_TS,
                       execution_owner=stamp, _is_direct_chat=True)
     if answer != "none":
-        _register(drive, task_id, answer)
+        _register(drive, task_id, answer, attempt=0)
         registry = drive / "state" / "terminal_deliveries.json"
         if answer == "owed":  # registered before the machine died, not a moment before this boot
             document = json.loads(registry.read_text(encoding="utf-8"))
@@ -93,13 +93,15 @@ def _snapshot(qenv, monkeypatch, shape):
 
 def _boot(qenv, bus=None):
     """server.py's order: queue init, snapshot restore, startup publication, the startup custody
-    sweep's outbox replay, then the watchdog's cancel sweep a minute later."""
+    sweep's outbox replay, then the watchdog's cancel sweep a minute later. The restore has the boot's
+    wait: a damaged file is replaced only once its warning is in Main (#5136)."""
     from supervisor import queue_snapshot
 
     qenv.q.init(qenv.drive)
     handed = list(qenv.q.PRIOR_DIRECT_ROOTS.get("task_ids") or [])
     fenced: list = []
-    qenv.q.restore_pending_from_snapshot(terminalized=fenced)
+    qenv.q.restore_pending_from_snapshot(terminalized=fenced,
+                                         waiting=lambda code, _detail: code in {"read", "set_aside"})
     queue_snapshot.persist_queue_snapshot(reason="startup")
     if bus is not None:
         td.replay_pending_deliveries(qenv.drive, event_queue=bus)
@@ -188,6 +190,7 @@ def test_a_registered_answer_survives_the_crash_without_a_contradicting_notice(q
     assert seen.effective["status"] == STATUS_FAILED and seen.public["status"] == STATUS_FAILED
     assert seen.effective["reason_code"] == REASON_FINALIZATION_INCOMPLETE
     assert seen.effective["result"] == ANSWER, "the answer the host holds stays the result"
+    assert seen.effective["finalization_recovery"]["attempt"] == 0
     assert "the application stopped" in seen.effective["terminal_host_notice"]
     assert "cancel_origin" not in seen.effective
     progress = seen.history[0]
@@ -261,8 +264,155 @@ def test_a_saved_owner_pause_waits_for_resume_without_roster_or_snapshot(tmp_pat
     from ouroboros.artifacts import read_actor_source_bytes
 
     assert json.loads(read_actor_source_bytes(tmp_path, "saved-warm", pause["source_ref"]))["messages"] == limit.messages
+    # Its absent snapshot was decided: a supervisor revival in this process owes no second restore of it (#5136).
+    assert queue.persist_queue_snapshot(reason="before_revival") is True
+    queue.init(tmp_path, restore_owed=True)
+    assert queue.restore_pending_from_snapshot(terminalized=[]) == 0
+    assert [row["id"] for row in workers.PENDING].count("saved-warm") == 1
     outcome = queue.resume_budget_paused_task("saved-warm")
     assert outcome["ok"], outcome
+
+
+@pytest.mark.parametrize(("reason", "roster"), [("owner_pause", True), ("owner_pause", False),
+                                              ("sleep", True), ("sleep", False)])
+@pytest.mark.parametrize("fault", ["write_fails", "result_unread"])
+def test_a_caught_direct_turn_keeps_its_handover_until_its_restore_is_on_disk(tmp_path, monkeypatch, fault, reason, roster):
+    """A boot whose restore cannot publish the queue or cannot read the caught turn keeps its handover for another
+    boot: the original roster or the dead direct process's own result. Resume gets the same id, attempt and state."""
+    from ouroboros import task_results
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.task_status import execution_owner_record
+    from ouroboros.utils import utc_now_iso
+    from supervisor import queue_snapshot
+    from supervisor.events_budget import budget_hold_fact
+    from tests.test_warm_restart_retention import _park
+
+    for name, fresh in (("_RESTORED", set()), ("_RESTORING", {}), ("_RESTORE_FAILED", {})):
+        monkeypatch.setattr(queue_snapshot, name, fresh)
+    queue, workers = _install(tmp_path, monkeypatch)
+    _ctx, limit, _wait, _task = _park(tmp_path, workers, reason, direct=True, attempt=2)
+    workers.RUNNING.clear()  # a direct turn is never a RUNNING row
+    queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps({"_schema_version": 1, "work_stop_format": 1,
+        "ts": utc_now_iso(), "pending": [], "running": []}), encoding="utf-8")
+    original_snapshot = queue.QUEUE_SNAPSHOT_PATH.read_bytes()
+    if roster:
+        _direct_roots_fragment(tmp_path, [{"task_id": "saved-warm", "chat_id": 0}])
+    else:
+        from ouroboros.task_store import patch_document
+
+        write_task_result(tmp_path, "saved-warm", STATUS_RUNNING, execution_owner=execution_owner_record(
+            tmp_path, {"id": "saved-warm", "_attempt": 2}, "direct"))
+        if reason == "owner_pause":
+            # The direct warm wait and typed execution owner survive even when no outer origin flag was written.
+            patch_document(tmp_path, "saved-warm", lambda row: {
+                **{key: value for key, value in row.items() if key != "_is_direct_chat"},
+                "owner_wait": {**row["owner_wait"], "is_direct_chat": True}})
+        _next_generation(monkeypatch, tmp_path)
+    fragment, read = tmp_path / "state" / "direct_roots.json", task_results.load_task_result
+    original_fragment = fragment.read_bytes() if roster else None
+
+    def unread(root, task_id, **kwargs):
+        if task_id == "saved-warm" and kwargs.get("strict"):
+            raise OSError("controlled unreadable result")
+        return read(root, task_id, **kwargs)
+
+    refused, atomic_write = [], queue.atomic_write_text
+
+    def refuse_snapshot(path, content, **kwargs):
+        if path == queue.QUEUE_SNAPSHOT_PATH:
+            refused.append(path)
+            return False
+        return atomic_write(path, content, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if fault == "write_fails":
+            patch.setattr(queue, "atomic_write_text", refuse_snapshot)
+        else:
+            patch.setattr(task_results, "load_task_result", unread)
+        queue.init(tmp_path)
+        assert queue.PRIOR_DIRECT_ROOTS["task_ids"] == ["saved-warm"]
+        queue.restore_pending_from_snapshot()
+    assert not queue_snapshot._RESTORE_FAILED, "the restore decided the saved queue"
+    assert (fragment.read_bytes() if fragment.exists() else None) == original_fragment
+    assert not ci.has_active_intent(tmp_path, "saved-warm", strict=True)
+    if fault == "write_fails":
+        assert refused and queue.QUEUE_SNAPSHOT_PATH.read_bytes() == original_snapshot
+        current = load_task_result(tmp_path, "saved-warm")
+        assert current["budget_pause"]["state"] == "paused"
+        if reason == "owner_pause" and not roster:
+            assert current["budget_pause"]["is_direct_chat"] is True and "_is_direct_chat" not in current
+            assert current["owner_wait"]["state"] == "retained"
+        if reason == "sleep":
+            assert current["status"] == task_results.STATUS_SCHEDULED and current["owner_wait"]["state"] == "retained"
+
+    queue.PENDING.clear()  # the next process
+    for custody in (queue_snapshot._RESTORED, queue_snapshot._RESTORING, queue_snapshot._RESTORE_FAILED):
+        custody.clear()
+    monkeypatch.setattr(process_custody, "_SESSION_ID", "second-recovery-generation")
+    queue.init(tmp_path)
+    queue.restore_pending_from_snapshot()
+    task = next(row for row in workers.PENDING if row["id"] == "saved-warm")
+    pause = load_task_result(tmp_path, "saved-warm")["budget_pause"]
+    assert task["_attempt"] == pause["task_attempt"] == 2 and not fragment.exists()
+    if reason == "sleep":
+        assert budget_hold_fact(task)["reason"] == "saved_sleep_recovery"
+    assert json.loads(read_actor_source_bytes(tmp_path, "saved-warm", pause["source_ref"]))["messages"] == limit.messages
+    assert queue.resume_budget_paused_task("saved-warm")["ok"]
+
+
+def test_a_read_failure_after_finding_a_warm_sleep_never_cancels_it(tmp_path, monkeypatch):
+    """The warm checkpoint can be opened once, then goes offline until after the handover."""
+    from ouroboros import owner_wait
+    from ouroboros.artifacts import read_actor_source_bytes
+    from supervisor import queue_snapshot
+    from supervisor.events_budget import budget_hold_fact
+    from tests.test_warm_restart_retention import _park
+
+    for name, fresh in (("_RESTORED", set()), ("_RESTORING", {}), ("_RESTORE_FAILED", {})):
+        monkeypatch.setattr(queue_snapshot, name, fresh)
+    queue, workers = _install(tmp_path, monkeypatch)
+    _ctx, limit, wait, _task = _park(tmp_path, workers, "sleep", direct=True, attempt=2)
+    workers.RUNNING.clear()
+    _crashed_turn(tmp_path)
+    _direct_roots_fragment(tmp_path, [{"task_id": tid} for tid in ("saved-warm", TID)])
+    queue.init(tmp_path, restore_owed=True)
+
+    original = read_actor_source_bytes(tmp_path, "saved-warm", wait["source_ref"])
+    found = False
+
+    def intermittent_read(root, tid, source):
+        nonlocal found
+        if tid == "saved-warm" and source == wait["source_ref"]:
+            if found:
+                raise OSError("the warm sleep checkpoint became unreadable")
+            data = read_actor_source_bytes(root, tid, source)
+            found = True
+            return data
+        return read_actor_source_bytes(root, tid, source)
+
+    fenced = []
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_wait, "read_actor_source_bytes", intermittent_read)
+        assert queue.restore_pending_from_snapshot(terminalized=fenced) == 1
+    assert found
+    assert fenced == [TID] and ci.has_active_intent(tmp_path, TID, strict=True)
+    assert not ci.has_active_intent(tmp_path, "saved-warm", strict=True)
+    [stored] = json.loads(queue.QUEUE_SNAPSHOT_PATH.read_bytes())["pending"]
+    assert (stored["id"], stored["attempt"]) == ("saved-warm", 2)
+    assert budget_hold_fact(stored["task"])["reason"] == "saved_sleep_recovery"
+    assert not stored["task"].get("_budget_pause_resume")
+    assert read_actor_source_bytes(tmp_path, "saved-warm", wait["source_ref"]) == original
+
+    queue.PENDING.clear()
+    queue_snapshot._RESTORED.clear()
+    queue.init(tmp_path, restore_owed=True)
+    assert queue.restore_pending_from_snapshot() == 1
+    [paused] = workers.PENDING
+    assert (paused["id"], paused["_attempt"]) == ("saved-warm", 2)
+    assert queue.resume_budget_paused_task("saved-warm")["ok"]
+    pause = load_task_result(tmp_path, "saved-warm")["budget_pause"]
+    assert pause["task_attempt"] == 2 and pause["grant"]["grant_id"]
+    assert json.loads(read_actor_source_bytes(tmp_path, "saved-warm", pause["source_ref"]))["messages"] == limit.messages
 
 
 @pytest.mark.parametrize("attempt", [0, 1])
@@ -379,7 +529,7 @@ def test_no_positive_end_of_its_process_leaves_the_turn_alone(qenv, monkeypatch,
 def test_a_revival_whose_roster_names_only_live_turns_restores_nothing_without_a_snapshot(qenv, monkeypatch):
     """No caught root, no restore: an unrelated acknowledged Restart transaction is not consumed."""
     from ouroboros import delegate_recovery as dr
-    from supervisor.restart_retention import fresh_return_transaction, prepare_restart_returns
+    from supervisor.restart_retention import prepare_restart_returns
 
     _bus(qenv, monkeypatch)
     _crashed_turn(qenv.drive)
@@ -388,7 +538,7 @@ def test_a_revival_whose_roster_names_only_live_turns_restores_nothing_without_a
     prepare_restart_returns(qenv.drive, {}, [], transaction_id="tx-unrelated")
     row = dr._read_restart_transaction(qenv.drive, "tx-unrelated")
     dr._write_restart_transaction(qenv.drive, {**row, "status": "normal_exit_acknowledged", "exit_code": 42})
-    assert fresh_return_transaction(qenv.drive)
+    assert dr.restart_queue_source(qenv.drive)
     registry = _live_actor(qenv.drive)
     try:
         handed, fenced, _swept = _boot(qenv)
@@ -396,7 +546,7 @@ def test_a_revival_whose_roster_names_only_live_turns_restores_nothing_without_a
         registry.unregister(TID)
 
     assert handed == [TID] and fenced == []
-    assert fresh_return_transaction(qenv.drive), "a boot that caught nothing decided no returns"
+    assert dr.restart_queue_source(qenv.drive), "a boot that caught nothing decided no returns"
     assert load_task_result(qenv.drive, TID)["status"] == STATUS_RUNNING
 
 

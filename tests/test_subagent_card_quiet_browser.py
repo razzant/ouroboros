@@ -25,6 +25,11 @@ HISTORY_WORDS = ("Last review", "Last task run", "record rev_", "Earlier setting
 VIEWPORTS = {"laptop": (1095, 858), "phone": (390, 844), "wide": (1600, 1000)}
 
 
+# Cursor's context field wraps the label and a separate retry button. Only Settings offers this field.
+ROUTE_CAPTIONS = (".available-subagent-route > .available-subagent-field:not([data-subagent-context-facet]):visible, "
+                  ".available-subagent-route > [data-subagent-context-facet] > label:visible")
+
+
 def _roster(ui):
     roles.configure_mixed(ui)
     roles.api_lane(ui, "openai")
@@ -180,9 +185,9 @@ def test_current_exceptions_stay_visible_and_history_waits_in_details(role_ui):
         assert status.get_attribute("title") is None and status.inner_text().strip()
         if agent == "grok":
             assert status.inner_text() == "cursor · currently unavailable"
-            labels = forms[agent].locator(".available-subagent-route > .available-subagent-field").evaluate_all(
+            labels = forms[agent].locator(ROUTE_CAPTIONS).evaluate_all(
                 "els => els.map(e => e.firstChild.textContent.trim())")
-            assert labels == ["Source", "Model", "Account", "Reasoning effort", "Access"]
+            assert labels == ["Source", "Model", "Account", "Context", "Reasoning effort", "Access"]
             roles.capture(page, "quiet-exceptions-closed")
             # Details: the two histories are different events, each named.
             forms[agent].locator("[data-subagent-details] > summary").click()
@@ -290,10 +295,15 @@ def test_narrow_consumers_lay_the_form_out_by_their_own_width(role_ui, long_labe
         }""")
         card = page.locator("[data-subagent-row]").first
     if long_labels:
-        card.locator(".available-subagent-route > .available-subagent-field").evaluate_all("""labels => {
-            const words = ['Modellquelle auswählen', 'Sprachmodell und Kontextfenster',
-                'Verbindung und Benutzerkonto', 'Intensität der Schlussfolgerung', 'Zugriffsberechtigungen'];
-            labels.forEach((label, i) => { label.firstChild.textContent = words[i] + ' '; });
+        card.locator(ROUTE_CAPTIONS).evaluate_all("""labels => {
+            const words = {Source: 'Modellquelle auswählen', Model: 'Sprachmodell und Kontextfenster',
+                Account: 'Verbindung und Benutzerkonto', Context: 'Größe des Kontextfensters',
+                'Reasoning effort': 'Intensität der Schlussfolgerung', Access: 'Zugriffsberechtigungen'};
+            for (const label of labels) {
+                const text = label.firstChild, word = words[text.textContent.trim()];
+                if (!word) throw new Error('Unexpected caption: ' + text.textContent);
+                text.textContent = word + ' ';
+            }
         }""")
         if consumer == "wizard":
             card.locator(".available-subagent-reviewer").evaluate("""label => {

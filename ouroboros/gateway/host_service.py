@@ -15,7 +15,7 @@ import pathlib
 import threading
 import time
 from collections import defaultdict, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from typing import Any, Callable, Deque, Dict, Optional
 
 from starlette.applications import Starlette
@@ -29,8 +29,8 @@ from ouroboros.deployment_extensions import admission_refusal
 from ouroboros.event_bus import get_global_event_bus
 from ouroboros.config import WS_RELAY_BURST, WS_RELAY_REFILL_PER_SEC
 from ouroboros.gateway._helpers import run_sync_to_completion
-from ouroboros.server_control import dispatch_accepted_restart
-from ouroboros import chat_uploads
+from ouroboros.server_control import dispatch_accepted_restart, pin_panic_root
+from ouroboros import chat_uploads, starlette_backport
 from ouroboros.chat_uploads import store_upload
 from ouroboros.presence_delivery import (
     DELIVERY_VERSION, PresenceDeliveryRecorder,
@@ -47,8 +47,9 @@ _json_error = lambda message, status=500: JSONResponse({"ok": False, "error": me
 DEFAULT_HOST_SERVICE_HOST = "127.0.0.1"
 DEFAULT_HOST_SERVICE_PORT = 8767
 AUTH_TOKEN_FILENAME = "auth_token.json"
-# /identity advertises POST /notify for side-effect-free compatibility checks.
+# /identity advertises POST /notify and POST /project-notice for side-effect-free compatibility checks.
 NOTIFY_VERSION = 1
+PROJECT_NOTICE_VERSION = 2  # 2: an explicit `project_id: null` names this installation's Main
 
 # Owner decision 2026-09-06: a burst must not silence a widget. WS relay alone
 # uses a 60-message token bucket refilling at 1/s; other lanes keep sliding windows.
@@ -206,8 +207,12 @@ class HostServiceContext:
         tool_schemas_getter: Optional[Callable[[], list[dict[str, Any]]]] = None,
         ws_broadcaster_getter: Optional[Callable[[], Callable[[dict], None]]] = None,
         presence_runner: Optional[Callable[..., Any]] = None,
+        managed_queue: bool = False,
     ):
         self.data_dir = pathlib.Path(data_dir)
+        with suppress(Exception):  # Panic's data folder, pinned before this door serves (#5015)
+            pin_panic_root(self.data_dir)
+        self.managed_queue = managed_queue
         self.bridge_getter = bridge_getter or self._default_bridge
         self.tool_schemas_getter = tool_schemas_getter or self._default_tool_schemas
         self.ws_broadcaster_getter = ws_broadcaster_getter or self._default_ws_broadcaster
@@ -311,16 +316,20 @@ class HostServiceContext:
                 return skill_dir.name, payload
         raise HostServiceAuthError("invalid skill token")
 
-    def _assert_active_token(self, skill_name: str, token_payload: Dict[str, Any]) -> None:
+    def _assert_active_token(self, skill_name: str, token_payload: Dict[str, Any]) -> Any:
         loaded = find_skill(self.data_dir, skill_name)
         refusal = admission_refusal(loaded)  # one answer with a service sign-in's start and return
         if refusal:
             raise HostServiceAuthError(_ADMISSION_WORDS[refusal].format(name=skill_name))
         if str(token_payload.get("content_hash") or "") != str(loaded.content_hash or ""):
             raise HostServiceAuthError(f"skill {skill_name!r} token is stale")
+        return loaded
 
-    def require_permission(self, skill_name: str, token_payload: Dict[str, Any], permission: str) -> None:
-        loaded = find_skill(self.data_dir, skill_name)
+    def require_permission(
+        self, skill_name: str, token_payload: Dict[str, Any], permission: str, loaded: Any = None,
+    ) -> None:
+        """``loaded``: the skill an admission check just read, so both answer for one content hash."""
+        loaded = loaded if loaded is not None else find_skill(self.data_dir, skill_name)
         if loaded is not None:
             status = grant_status_for_skill(self.data_dir, loaded)
             granted = set(status.get("granted_permissions") or [])
@@ -384,7 +393,7 @@ async def _bounded_host_read(ctx: HostServiceContext, operation: Callable[[], An
 
 
 async def _authenticated(
-    ctx: HostServiceContext, raw_token: str, permission: str = "",
+    ctx: HostServiceContext, raw_token: str, permission: str = "", *, allow_watch_sign_in: bool = False,
 ) -> tuple[str, Dict[str, Any]]:
     """Resolve the request's skill (and one grant) off the event loop.
 
@@ -395,6 +404,15 @@ async def _authenticated(
     """
 
     def resolve() -> tuple[str, Dict[str, Any]]:
+        from ouroboros.skill_token import is_watch_token, watch_sign_in_scope
+
+        if is_watch_token(token := str(raw_token or "").strip()):
+            scope = watch_sign_in_scope(token) if allow_watch_sign_in and not permission else None
+            if scope is None or scope.root != ctx.data_dir.resolve():
+                raise HostServiceAuthError("invalid watch sign-in token for this endpoint")
+            ctx._assert_active_token(scope.skill, {"content_hash": scope.content_hash})
+            scope.require_current()
+            return scope.skill, {"watch_sign_in": scope}
         skill_name, token_payload = ctx.authenticate_token_payload(raw_token)
         if permission:
             ctx.require_permission(skill_name, token_payload, permission)
@@ -435,9 +453,13 @@ def _identity_facts(ctx: HostServiceContext) -> tuple[str, str]:
 
 
 async def _api_identity(request: Request) -> JSONResponse:
+    from ouroboros.skill_token import WatchDispatchRefused
+
     ctx: HostServiceContext = request.app.state.host_service_context
     try:
-        await _authenticated(ctx, request.headers.get("x-skill-token", ""))
+        await _authenticated(ctx, request.headers.get("x-skill-token", ""), allow_watch_sign_in=True)
+    except WatchDispatchRefused:
+        return _json_error("watch sign-in is no longer authorized", 403)
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     name, description = await asyncio.to_thread(_identity_facts, ctx)
@@ -469,7 +491,8 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_attention_version": ATTENTION_VERSION,
                          "late_result_version": LATE_RESULT_VERSION,
                          "presence_place_binding_version": PLACE_BINDING_VERSION,
-                         "notify_version": NOTIFY_VERSION, "sign_in_version": SIGN_IN_VERSION,
+                         "notify_version": NOTIFY_VERSION, "project_notice_version": PROJECT_NOTICE_VERSION,
+                         "sign_in_version": SIGN_IN_VERSION,
                          "sign_in_handover_version": SIGN_IN_HANDOVER_VERSION,
                          "telegram_group_feed": TELEGRAM_GROUP_FEED_VERSION,
                          "telegram_group_poll_claim": TELEGRAM_GROUP_POLL_CLAIM_VERSION})
@@ -524,13 +547,16 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
         panic_text = str(payload.get("text") or payload.get("image_caption") or "")
         is_panic = panic_text.strip().lower().startswith("/panic")
         from ouroboros.panic_source import source_evidence
-        from ouroboros.server_control import request_panic
+        from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
         if is_panic and request_panic(
-            ctx.bridge_getter(), panic_text, source=f"skill:{skill_name}",
+            ctx.bridge_getter(), panic_text, source=f"skill:{skill_name}", data_dir=ctx.data_dir,
             user_id=int(payload.get("user_id") or 0), chat_id=int(payload.get("chat_id") or 0),
             evidence=source_evidence(request, "telegram" if skill_name == "telegram" else "host_service", skill_name=skill_name),
         ):
-            return JSONResponse({"ok": True, "status": "accepted"}, status_code=202)
+            if await panic_input_confirmed(data_dir=ctx.data_dir):  # 202 only once its stop is saved (#5015)
+                return JSONResponse({"ok": True, "status": "accepted"}, status_code=202)
+            # Its stop runs. Never code not_accepted: a skill resends only an attempt the host did not record.
+            return JSONResponse({"ok": False, "error": PANIC_UNCONFIRMED, "code": "panic_unconfirmed"}, status_code=503)
         if is_panic:
             return _json_error("Panic emergency owner unavailable or sender not authorized.", 503)
     except json.JSONDecodeError:
@@ -694,7 +720,7 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
                 if "reply_reference" in metadata:
                     message["accepted_reply"] = metadata["reply_reference"]
                 pending_uploads.pop_all()
-                dispatch_accepted_restart(bridge, text, **message)
+                dispatch_accepted_restart(bridge, text, **message, _authenticated_inject=True)
         if not wait_for_response:
             if rejoined:
                 return JSONResponse({"ok": True, "status": "accepted", "rejoined": True, **correlated}, status_code=202)
@@ -1492,9 +1518,12 @@ def create_host_service_app(
     tool_schemas_getter: Optional[Callable[[], list[dict[str, Any]]]] = None,
     ws_broadcaster_getter: Optional[Callable[[], Callable[[dict], None]]] = None,
     presence_runner: Optional[Callable[..., Any]] = None,
+    managed_queue: bool = False,
 ) -> Starlette:
+    starlette_backport.enable()  # before its routes compile (Python 3.10's Starlette 1.6.0)
     # host_notify imports this module's helpers; mounted here, imported lazily.
     from ouroboros.gateway.host_notify import _api_notify
+    from ouroboros.gateway.host_project_notice import api_project_notice
     from ouroboros.gateway.host_call import host_call_routes
     from ouroboros.gateway.host_sign_in import host_sign_in_routes
     from ouroboros.gateway.host_late_result import api_late_result
@@ -1521,13 +1550,15 @@ def create_host_service_app(
             Route("/late_result", api_late_result, methods=["POST"]),
             Route("/ui/ws-message", _api_ws_message, methods=["POST"]),
             Route("/notify", _api_notify, methods=["POST"]),
+            Route("/project-notice", api_project_notice, methods=["POST"]),
             WebSocketRoute("/events", _ws_events),
         ]
     )
     # The data root's one context: a linked Ouroboros's messages share it, also one that came before this service.
     app.state.host_service_context = host_service_context(
         data_dir, bridge_getter=bridge_getter, tool_schemas_getter=tool_schemas_getter,
-        ws_broadcaster_getter=ws_broadcaster_getter, presence_runner=presence_runner)
+        ws_broadcaster_getter=ws_broadcaster_getter, presence_runner=presence_runner, managed_queue=managed_queue)
+    app.state.project_notice_writer = asyncio.Lock()  # per serving loop, separate from authentication capacity
     return app
 
 

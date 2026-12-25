@@ -420,6 +420,21 @@ test('remote pins come from that engine\'s roster, with disabled, unverified and
     assert.ok(routeSupportsAccount({ kind: 'api_model', target_id: 'claudexor@vps::codex=m' }));
 });
 
+test('an account Google refuses where that engine runs is named so in its listing and as a pin, never "login not verified" (#793)', async () => {
+    const { remoteProfileOptions } = await import('../modules/route_editor_primitives.js');
+    // Claudexor #793, synthetic: the catalog carries only the narrow typed fact, never Google's words or a detail.
+    const accounts = [{ harness_id: 'agy', profile_id: 'abroad', label: 'Abroad', enabled: true, verification: 'failed', location_refused: true },
+        { harness_id: 'agy', profile_id: 'expired', label: 'expired', enabled: true, verification: 'failed' },
+        { harness_id: 'agy', profile_id: 'spare', label: 'spare', enabled: false, verification: 'failed', location_refused: true }];
+    const listed = accountsThere({ name: 'vps', state: 'connected', sources: [], harnesses: ['agy'], accounts_state: 'ok', accounts });
+    assert.deepEqual(listed.rows.find((row) => row.harness === 'agy').accounts,
+        ['Abroad, unavailable in that location', 'expired, login not verified', 'spare, disabled, unavailable in that location']);
+    const pins = remoteProfileOptions([{ ...REMOTE[0], accounts_state: 'ok', accounts }], 'vps', 'agy', '');
+    assert.deepEqual(pins.slice(1).map((option) => [option.value, option.label, Boolean(option.disabled)]), [
+        ['abroad', 'Abroad · abroad (unavailable in that location)', false], ['expired', 'expired (not verified)', false],
+        ['spare', 'spare (disabled, unavailable in that location)', false]], 'the pin stays the owner\'s choice');
+});
+
 /* ---- Settings › Claudexor engines, mounted as the shell mounts it ------------------------------------- */
 
 // A field's value starts as its `value` attribute, as a browser's does.

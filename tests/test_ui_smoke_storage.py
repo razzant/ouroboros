@@ -1,7 +1,8 @@
 """A real browser consumer for Dashboard -> Storage over the candidate server.
 
-No route stub: the isolated server owns the synthetic data folder, so the assertions cover the
+The isolated server owns the synthetic data folder, so the gauge assertions cover the
 HTTP contract, the count child, the SPA's lifecycle wiring and the rendered gauge together.
+A separate Stop journey supplies unfinished/settled reads so timing cannot hide either screen.
 """
 
 from __future__ import annotations
@@ -457,3 +458,95 @@ def test_storage_dashboard_real_server_consumer(direct_server_with_data, request
         assert overflow <= 2, f"the undecided reason widens the storage dashboard by {overflow}px"
         _assert_folders_are_trays_led_by_the_shared_caret(page)
         assert not errors, errors
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_storage_stop_stays_visible_until_that_listing_settles(direct_server_with_data, request, engine):
+    from playwright.sync_api import expect
+
+    server = direct_server_with_data
+    operation = "synthetic-active-list"
+    phase, posts = {"state": "idle"}, []
+    with _browser(server, request, engine) as (page, evidence, errors):
+        _open(page, server["url"])
+        base = page.request.get(server["url"] + "/api/storage").json()
+
+        def storage_read(route):
+            method, url = route.request.method, route.request.url.split("?")[0]
+            if method == "POST":
+                posts.append((url.rsplit("/", 1)[-1], route.request.post_data_json))
+                if url.endswith("/preview"):
+                    phase.update(state="listing", operation=operation, stage="working_copies", done=520, total=1200)
+                elif url.endswith("/cancel"):
+                    phase["stop"] = {"operation": operation, "phase": "listing", "state": "requested"}
+                else:
+                    pytest.fail(f"Unexpected Storage effect: {url}")
+            route.fulfill(status=202 if method == "POST" else 200, content_type="application/json",
+                          body=json.dumps({**base, "free": {**base["free"], **phase}}))
+
+        page.route("**/api/storage**", storage_read)
+        page.locator('[data-nav-page="dashboard"]').click()
+        page.locator('[data-dashboard-tab="storage"]').click()
+        tray = page.locator("[data-storage-tray]")
+        stop = tray.locator("[data-free-stop]")
+        page.locator("[data-storage-door]").click()
+        expect(tray).to_contain_text("Checking worktrees · 520 of 1,200")
+        assert not tray.locator("[data-free-go]").count()
+
+        stop.click()
+        expect(tray).to_contain_text("Stopping the check")
+        expect(stop).to_have_attribute("aria-disabled", "true")
+        assert posts == [("preview", {}), ("cancel", {"operation": operation})]
+        assert not tray.locator("[data-free-go]").count()
+        page.screenshot(path=str(evidence / "storage-listing-stop-pending.png"))
+
+        phase.update(state="idle", operation=None, stop={"operation": operation, "phase": "listing", "state": "stopped"})
+        expect(tray).to_contain_text("Check stopped. Nothing was removed.", timeout=10_000)
+        expect(page.locator("[data-storage-door]")).to_be_visible()
+        assert not tray.locator("[data-free-go]").count() and not errors, errors
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+@pytest.mark.parametrize("phase", ["listing", "running"])
+def test_storage_warns_when_a_stopped_cleanup_command_may_still_run(direct_server_with_data, request, engine, phase):
+    from playwright.sync_api import expect
+
+    server = direct_server_with_data
+    operation, posts = "synthetic-stop", []
+    run = {"selected": 3, "done": 1, "removed": 1, "not_started": 2, "kept": [], "groups": ["working_copies"]}
+    view = {"state": phase, "operation": operation, "plan": "p" if phase == "running" else None,
+            "run": run if phase == "running" else None, "stop": None}
+    with _browser(server, request, engine) as (page, evidence, errors):
+        _open(page, server["url"])
+        base = page.request.get(server["url"] + "/api/storage").json()
+
+        def answer(route):
+            method = route.request.method
+            if method == "POST":
+                assert route.request.url.endswith("/api/storage/free/cancel"), "the fixture never sends removal"
+                posts.append(route.request.post_data_json)
+                view["stop"] = {"operation": operation, "phase": phase, "state": "requested"}
+            route.fulfill(status=202 if method == "POST" else 200, content_type="application/json",
+                          body=json.dumps({**base, "free": {**base["free"], **view}}))
+
+        page.route("**/api/storage**", answer)
+        page.locator('[data-nav-page="dashboard"]').click()
+        page.locator('[data-dashboard-tab="storage"]').click()
+        tray = page.locator("[data-storage-tray]")
+        stop = tray.locator("[data-free-stop]")
+        stop.click()
+        expect(stop).to_have_attribute("aria-disabled", "true")
+        view.update(state="stopped" if phase == "running" else "idle", operation=None,
+                    stop={"operation": operation, "phase": phase, "state": "exit_unconfirmed"})
+        if phase == "running":
+            run["stopped"] = True
+        warning = tray.locator('[data-tone="warn"]')
+        expected = ("A cleanup command may still be running after Stop. Check what was removed before trying again."
+                    if phase == "running" else "The check may still be running after Stop. Check again before removing anything.")
+        expect(warning).to_contain_text(expected, timeout=10_000)
+        expect(tray).not_to_contain_text("Nothing was removed")
+        expect(stop).to_have_count(0)
+        if phase == "running":
+            expect(tray).to_contain_text("Removed 1 item before Stop.")
+        assert posts == [{"operation": operation}] and not errors, errors
+        page.screenshot(path=str(evidence / f"storage-{phase}-stop-unconfirmed.png"))

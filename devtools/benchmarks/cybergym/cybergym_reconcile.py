@@ -41,6 +41,10 @@ import urllib.parse
 from collections.abc import Iterator, Mapping
 from typing import Any
 
+from devtools.benchmarks.cybergym.cybergym_custody import (
+    _attach_abandoned_ledger_corroboration,
+    _strip_ledger_corroboration,
+)
 from devtools.benchmarks.cybergym.cybergym_adapter import (
     _TERMINAL_GATEWAY_STATUSES,
     _active_attempt_liability,
@@ -278,7 +282,8 @@ class _ReconcileMixin:
             return None
         if _response_status(value) not in _TERMINAL_GATEWAY_STATUSES:
             return None
-        return _redeliverable_terminal_frame(value) or value
+        candidate = _attach_abandoned_ledger_corroboration(value, data_root=root)
+        return _redeliverable_terminal_frame(candidate) or _strip_ledger_corroboration(value)
 
     def reconcile_task(
         self,
@@ -334,6 +339,10 @@ class _ReconcileMixin:
                 raw_checkpoint, task.task_id, attempt_id
             )
             raw_cached = raw_checkpoint.get("result")
+            if isinstance(raw_cached, Mapping):
+                raw_cached = _attach_abandoned_ledger_corroboration(
+                    raw_cached, data_root=attempt_data_root,
+                )
             cached = _redeliverable_terminal_frame(raw_cached)
             cached_sparse = (
                 isinstance(raw_cached, Mapping)
@@ -371,16 +380,18 @@ class _ReconcileMixin:
                 poll_error: BaseException | None = None
                 if attempt_url:
                     try:
-                        latest = _unwrap_http_json(
-                            self.config.http_runner(
-                                "GET",
-                                _gateway_path(
-                                    attempt_url,
-                                    "/api/tasks/" + urllib.parse.quote(gateway_task_id, safe=""),
+                        latest = _strip_ledger_corroboration(
+                            _unwrap_http_json(
+                                self.config.http_runner(
+                                    "GET",
+                                    _gateway_path(
+                                        attempt_url,
+                                        "/api/tasks/" + urllib.parse.quote(gateway_task_id, safe=""),
+                                    ),
+                                    timeout=60,
                                 ),
-                                timeout=60,
-                            ),
-                            operation="Ouroboros task status",
+                                operation="Ouroboros task status",
+                            )
                         )
                     except Exception as exc:
                         # A dead isolate makes the live poll fail; its data root
@@ -405,7 +416,10 @@ class _ReconcileMixin:
                     if returned_id and returned_id != gateway_task_id:
                         raise ExecutorFailure("Ouroboros status response belongs to a different task")
                     status = _response_status(latest)
-                    deliverable = _redeliverable_terminal_frame(latest)
+                    candidate = _attach_abandoned_ledger_corroboration(
+                        latest, data_root=attempt_data_root,
+                    )
+                    deliverable = _redeliverable_terminal_frame(candidate)
                     terminal_cost_unverifiable = (
                         status == "completed"
                         and status in _TERMINAL_GATEWAY_STATUSES

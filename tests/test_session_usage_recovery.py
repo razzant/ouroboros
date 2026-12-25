@@ -81,16 +81,24 @@ def test_lost_continuation_keeps_read_facts_and_same_executor_observes_successor
             return answer
         monkeypatch.setattr(FakeGateway, "lookup_run", lost_lookup)
         executor.usage_observer = observed.append
-        with pytest.raises(OSError, match="response lost") as failure:
+        with pytest.raises(OSError, match="^Continuation lookup response lost$") as failure:
             executor.execute()  # the accepted successor's noncreating lookup reply is lost too
         failed_usage = failure.value.delegated_usage
         assert failed_usage["input_token_usage"] == SPLIT
         assert failed_usage["observed_attempt"]["model"] == "fake-small"
         assert failed_usage["delegated_run_id"] == "run-1"
-        assert len(observed) == 1 and observed[0]["cost"] is None
+        assert (failed_usage["cost"], failed_usage["cost_final"]) == (1.0, True)
+        assert [(row["delegated_run_id"], row["cost"], row["cost_final"]) for row in observed] == [
+            ("run-1", 1.0, True)]
+        assert custody.invocation_record(tmp_path, token)["state"] == "pending"
+        assert [(row["run_id"], row["cost_usd"], row["cost_final"]) for row in ledger_rows(tmp_path)
+                if row["kind"] == "subscription_session"] == [("run-1", 1.0, True)]
         # Re-read the original pending token, then collect the already accepted successor.
-        assert executor.execute().raw_text == "[]"
-    assert [row["claudexor"]["run_id"] for row in observed] == ["run-1", "run-2"]
+        result = executor.execute()
+        assert result.raw_text == "[]"
+        assert (result.usage["cost"], result.usage["cost_final"]) == (3.0, True)
+    assert [(row["claudexor"]["run_id"], row["cost"], row["cost_final"]) for row in observed] == [
+        ("run-1", 1.0, True), ("run-2", 2.0, True)]
     assert all(row["input_token_usage"] == SPLIT for row in observed)
     continued = [(request, key) for request, key in posts if "continueFrom" in request]
     assert len(posts) == 2 and continued == [({"continueFrom": "run-1"}, token)]  # only the older host's POST
@@ -98,7 +106,8 @@ def test_lost_continuation_keeps_read_facts_and_same_executor_observes_successor
     for row in observed:
         persist_review(tmp_path, row)
     assert [row["input_token_usage"] for row in events(tmp_path) if row["type"] == "llm_usage"] == [SPLIT, SPLIT]
-    assert len([row for row in ledger_rows(tmp_path) if row["kind"] == "subscription_session"]) == 2
+    assert [(row["run_id"], row["cost_usd"], row["cost_final"]) for row in ledger_rows(tmp_path)
+            if row["kind"] == "subscription_session"] == [("run-1", 1.0, True), ("run-2", 2.0, True)]
 
 
 @pytest.mark.parametrize("waiting", [False, True])

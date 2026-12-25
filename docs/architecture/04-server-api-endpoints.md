@@ -2,9 +2,9 @@
 
 I collect browser/CLI routes in `gateway/router.py`; `server.py` adds `/` and static mounts. Host Service: §12. Update this two-way tested table with routes; review unchanged paths too. Shapes: `GET /api/contract`.
 
-`NetworkAuthGate` applies `browser_boundary.py` first (foreign/opaque: 403, WS 4403; passive files pass). `OUROBOROS_NETWORK_PASSWORD` gates non-loopback by HMAC cookie (WS 4401); unset is open. `X-Ouroboros-Link` reaches only letters (§12). POSIX peer-only `door.sock`: `/api/letters*` (channel announce resumes delivery; check only reads) and `POST /api/peer-links/introduce`. Widget leases cover their reads (CLIENT_CONTRACT §3).
+`NetworkAuthGate` applies `browser_boundary.py` first (foreign/opaque: 403, WS 4403; passive files pass). `OUROBOROS_NETWORK_PASSWORD` gates non-loopback by HMAC cookie (WS 4401); unset is open. `X-Ouroboros-Link` reaches only letters. Peer-only door: `/api/letters*`, `POST /api/peer-links/introduce` (§12). Widget leases cover their reads (CLIENT_CONTRACT §3).
 
-`server_web.ServedUI` (`server_web.py`) applies `OUROBOROS_UI_DIR` (§7) per generation to `/`, `/static/*`, `onboarding.html` and `auth/index.html`; one record feeds the auth gate, builtin index's response-only owner marker and `StateResponse.served_ui` (source and builtin commit, not digest). Builtin `/onboarding/static/*` and the author kit stay independent; builtin files revalidate `private` (ETag); Telegram phones keep only `GET /static/*`. `GzipText` gzips GET 200 text from 1 KiB (checked against declared `Content-Length`, else the first body chunk, so a stream without `Content-Length` whose first chunk is short passes uncompressed; weak ETag), excluding event streams, downloads and outside stored files (selection, `?builtin=1`, `/auth/*`, fallback: CLIENT_CONTRACT §2–4).
+`server_web.ServedUI` (`server_web.py`) applies `OUROBOROS_UI_DIR` (§7) per generation to `/`, `/static/*`, `onboarding.html` and `auth/index.html`; one record feeds the auth gate, builtin index's response-only owner marker and `StateResponse.served_ui` (source and builtin commit, not digest). Builtin `/onboarding/static/*` and the author kit stay independent; builtin files revalidate `private` (ETag); Telegram phones keep only `GET /static/*`. Each mount serves a requested `.js`/`.mjs` as `text/javascript` whatever the host maps; its version and ETag fold that type in, so only the current tag earns a 304, never a date. The builtin index names each program file by content version (`ProgramVersions`: 12 hex of SHA-256; an import map with the exact address of every `.js`, `?v=` on its own tags), so a `/static` GET whose `v` names the bytes it carries (read once and checked: a write mid-request is never kept) may be kept without asking again (`private, max-age=31536000, immutable`), any other revalidated; the Telegram bridge says it keeps that value (`X-Ouroboros-Telegram-Static-Versions`), and without it a Mini App index carries no versions (still compressed: every bridge relays bodies raw). Bytes kept past a session are the builtin program only: the index and every API call still need the session. `GzipText` gzips GET 200 text from 1 KiB (by declared length, else the first chunk; weak ETag) and the builtin index, the one HTML page that opts in (`gzip_page`; the sign-in page reflects `next`), excluding event streams, downloads and outside stored files (selection, `?builtin=1`, `/auth/*`, fallback: CLIENT_CONTRACT §2–4).
 
 Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity: §11) resolve inside the configured root: in-root symlinks work, while outside links may list (`is_symlink: true`) but are never read, written, downloaded, deleted or traversed. Chat downloads (`?upload=<id>`) use `chat_uploads.open_upload` in `data/uploads`, independent of the Files root.
 
@@ -14,7 +14,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/health` | 200 during boot; `boot` doc: §2 |
 | GET | `/api/contract` | |
 | GET | `/api/state` | |
-| GET | `/api/consciousness` | read-only: status, spend by cause, places, recent wakes |
+| GET | `/api/consciousness` | read-only: status, spend by cause, places, recent wakes; `switch` previews a turn (`localized=1`: install language) |
 | GET | `/api/extensions` | installed-skill projection; no fetch |
 | POST | `/api/skills/{skill}/publish-preflight` | |
 | GET | `/api/extensions/{skill}/manifest` | |
@@ -78,15 +78,17 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects, tokens (§7) |
-| POST | `/api/settings` | origin, conditions, receipt (§7) |
+| GET | `/api/settings` | effects and tokens (§7); clean key editors follow accepted reads; GET and previews (CLIENT_CONTRACT §9) run off-loop |
+| POST | `/api/settings` | origin, conditions and receipt, including the installed revision for conditional key edits (§7) |
 | POST | `/api/settings/secret` | |
-| GET | `/api/settings/github-origin` | Current local code copy and saved choice; HEAD gives the same status without a body. No GitHub request. |
-| POST | `/api/settings/github-origin` | Preview a destination, confirm it or keep code local. A timed-out write has unknown outcome (§7). |
+| GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |
+| POST | `/api/settings/github-origin` | Preview, confirm destination or keep local. Write timeout: outcome unknown (§7). |
 | GET | `/api/review-pool` | |
 | GET | `/api/claudexor/status` | `last_exit`/`memory` (§9), catalog evidence (§3); never wakes |
 | POST | `/api/claudexor/quota/refresh` | full/exact; joins an identical attempt in flight (§3) |
 | POST | `/api/claudexor/account-resets` | exact request (§3) |
+| GET | `/api/owner/claudexor/account-credits` | attach-only consent (CLIENT_CONTRACT §13) |
+| PATCH | `/api/owner/claudexor/account-credits` | owner, revision-bound; read back on loss |
 | GET | `/api/claudexor/account-resets/{operation_id}` | receipt read (§3) |
 | POST | `/api/claudexor/wake` | |
 | GET | `/api/claudexor/restart` | passive preview of what ends (§3) |
@@ -107,7 +109,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/engine-connections/{name}/check` | |
 | POST | `/api/engine-connections/{name}/disconnect` | |
 | GET | `/api/engine-connections/{name}/catalog` | |
-| POST | `/api/engine-connections/{name}/test-session` | |
+| POST | `/api/engine-connections/{name}/test-session` | One explicit subscription probe with the ordinary start-claim guard on compatible engines (§6.3) |
 | POST | `/api/engine-connections/{name}/preflight` | Reads destination, user, signed build; no install |
 | POST | `/api/engine-connections/{name}/install` | Owner presses for shown digest; Claudexor installs without sudo or start |
 | POST | `/api/remote-sessions/{invocation}/permission` | |
@@ -137,6 +139,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/peer-links/accept` | |
 | POST | `/api/peer-links/connect-ssh` | |
 | POST | `/api/peer-links/introduce` | invite token |
+| GET | `/api/peer-links/door` | owner |
 | GET | `/api/peer-links/{link_id}` | pairing read |
 | POST | `/api/peer-links/{link_id}/remote-code` | owner |
 | POST | `/api/peer-links/{link_id}/confirm` | |
@@ -147,7 +150,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | DELETE | `/api/circles/{circle_id}` | |
 | POST | `/api/owner/capability-ack` | |
 | GET | `/api/ui/contributions` | live controls, speech providers, offers |
-| GET | `/api/ui/preferences` | |
+| GET | `/api/ui/preferences` | conditional 304; matching saved bytes skip parsing (CLIENT_CONTRACT §9); one warning traceback per unreadable episode, every GET still reads |
 | POST | `/api/ui/preferences` | |
 | POST | `/api/ui/holds` | |
 | GET | `/api/ui/i18n` | language, translation memory; never generates |
@@ -160,27 +163,43 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/desktop/autostart` | host-OS state, `owner_audit`, no settings mirror |
 | GET | `/api/desktop/background` | |
 | POST | `/api/desktop/background` | persists `OUROBOROS_DESKTOP_KEEP_RUNNING`; `owner_audit` |
+| GET | `/api/windows-hosting/status` | Windows hosting (§12; CLIENT_CONTRACT §11) |
+| POST | `/api/windows-hosting/enable` | `owner_audit`; approved preview |
+| POST | `/api/windows-hosting/setup` | 202; approved preview |
+| POST | `/api/windows-hosting/undo` | 202; approved preview |
+| POST | `/api/windows-hosting/authorize-key` | 200/202; approved preview |
+| POST | `/api/windows-hosting/commands` | |
+| POST | `/api/windows-hosting/revoke-key` | one managed key; approved preview |
+| POST | `/api/windows-hosting/preview` | passive; approved by the desktop app's private channel or, when `remote`, a passkey |
+| GET | `/api/windows-hosting/preview/{preview_id}` | |
+| GET | `/api/windows-hosting/passkeys` | passkeys that approve own-key and passkey changes (python-fido2) |
+| POST | `/api/windows-hosting/passkeys/register/begin` | https origin |
+| POST | `/api/windows-hosting/passkeys/register/finish` | pending until added |
+| POST | `/api/windows-hosting/passkeys/add` | approved preview (desktop app first) |
+| POST | `/api/windows-hosting/passkeys/remove` | approved preview; withdraws unused approvals |
+| POST | `/api/windows-hosting/passkeys/approve/begin` | `remote` preview only |
+| POST | `/api/windows-hosting/passkeys/approve/finish` | user verification, counter |
 | GET | `/api/model-catalog` | scopes/batch: CLIENT_CONTRACT §14 |
 | POST | `/api/openai-compatible/models` | |
-| POST | `/api/providers/test` | |
+| POST | `/api/providers/test` | `connection_edit` binds a saved key; `draft_only` refuses an occupied name (CLIENT_CONTRACT §4). |
 | POST | `/api/tasks` | |
 | GET | `/api/tasks` | |
-| GET | `/api/tasks/{task_id}` | |
+| GET | `/api/tasks/{task_id}` | `review_wait=<id>`: addressed live review wait without loading ordinary detail (CLIENT_CONTRACT §7) |
 | GET | `/api/tasks/{task_id}/reviews` | paged; gaps |
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | saved detail |
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | saved source; no paths |
 | GET | `/api/tasks/{task_id}/events` | integer rank |
 | POST | `/api/tasks/{task_id}/events` | read-only v2 cursor (§3) |
-| GET | `/api/tasks/{task_id}/artifacts/{name}` | own stores: POSIX no-follow/Windows NT relative handles; admission before child-store metadata; SVG `sandbox` CSP + `nosniff` (`gateway/task_archive.py`) |
+| GET | `/api/tasks/{task_id}/artifacts/{name}` | own stores: POSIX no-follow/Windows NT relative handles; admission before child-store metadata; SVG `sandbox` CSP + `nosniff`, an HTML/XML page also a download (`gateway/task_archive.py`) |
 | POST | `/api/tasks/{task_id}/cancel` | (§5) |
 | POST | `/api/tasks/{task_id}/hurry` | (§5) |
 | POST | `/api/tasks/{task_id}/model` | `ouroboros/gateway/task_model.py`: durable root primary; set/follow/return/wait/keep |
 | POST | `/api/tasks/{task_id}/pause` | (§6) |
 | POST | `/api/tasks/{task_id}/owner-keep` | `OwnerKeepRequest`; keep/release materials |
 | POST | `/api/tasks/{task_id}/continue` | (§6) |
-| POST | `/api/tasks/{task_id}/resume` | |
+| POST | `/api/tasks/{task_id}/resume` | (CLIENT_CONTRACT §8) |
 | POST | `/api/call/open` | live call as room turn when Calls (beta) is on (§13) |
-| POST | `/api/decisions` | Card presses distinguish choice, values and independently entered text; receipt recovery never records a new press ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
+| POST | `/api/decisions` | Decisions retain their input separately from execution (§5); card presses distinguish choices, values and newly entered text ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
 | POST | `/api/decisions/secret` | |
 | GET | `/api/cards/{card_id}` | living card body/presses |
 | GET | `/api/cards/{card_id}/app` | app HTML as `text/plain`, `nosniff`, `no-store` |
@@ -188,39 +207,42 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | DELETE | `/api/cards/{card_id}/pin` | |
 | GET | `/api/schedules` | |
 | POST | `/api/schedules` | |
-| POST | `/api/schedules/{schedule_id}/action` | explicit action/reason (§5) |
+| POST | `/api/schedules/{schedule_id}/action` | explicit action/reason; `make_owner` only at this owner door (§5) |
 | DELETE | `/api/schedules/{schedule_id}` | |
 | POST | `/api/command` | |
 | GET | `/api/reset` | status (CLIENT_CONTRACT §15) |
 | POST | `/api/reset` | legacy; refuses |
 | POST | `/api/reset/v1` | confirmed intent (CLIENT_CONTRACT §15) |
-| GET | `/api/git/log` | |
-| POST | `/api/git/rollback` | |
-| POST | `/api/git/promote` | |
-| GET | `/api/update/status` | passive, no network/prose |
-| POST | `/api/update/check` | |
+| GET | `/api/git/log` | off-loop Recovery history of the verified checkout (§8) |
+| POST | `/api/git/rollback` | local Restore; index lock then checkout proof before stopping work (§8) |
+| POST | `/api/git/promote` | off-loop promotion of the verified checkout under the update lock (§8) |
+| GET | `/api/update/status` | passive, no network/prose; checkout refusal does not read a feed (§8) |
+| POST | `/api/update/check` | fetching check, unchanged by the 6 h background probe (`03`, `05`) |
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |
 | POST | `/api/update/apply` | |
-| GET | `/api/cost-breakdown` | |
+| GET | `/api/cost-breakdown` | spend, `route_preferences` (also zero-spend/503), period (CLIENT_CONTRACT §15) |
+| GET | `/api/route-observation` | bounded cross-lane route awareness snapshot (same backend as `inspect_route`) |
+| DELETE | `/api/route-preferences` | clears saved standing OpenRouter route preference(s) without altering Settings |
 | GET | `/api/storage` | passive; `?count=` omits held count |
-| POST | `/api/storage/measure` | start/join child count |
-| POST | `/api/storage/measure/cancel` | stop child; saved count stays |
-| POST | `/api/storage/free/preview` | pure preview; 202 start/join |
-| POST | `/api/storage/free` | `StorageFreeRequest`: pool `items`/`groups` or `manual` ids of `view=manual` (`accept_loss: true`); 202 `started`/`reason` |
-| GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: `pool`/`excluded`/`manual`/`outcomes` page |
+| POST | `/api/storage/measure` | start/join child |
+| POST | `/api/storage/measure/cancel` | stop; keep saved count |
+| POST | `/api/storage/free/preview` | 202 start/join; list only |
+| POST | `/api/storage/free/measure` | `StorageFreeMeasureRequest`: size this plan |
+| POST | `/api/storage/free` | `StorageFreeRequest`: pool `items`, `groups` or `manual` ids (`accept_loss: true`, `version`); 202 `started`/`reason` |
+| GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: pool/excluded/manual/outcomes page |
 | GET | `/api/services/kept` | `KeptServicesResponse` (§9) |
 | POST | `/api/services/kept/{launch_id}/stop` | `reason`; one launch, fresh outcome |
-| POST | `/api/storage/free/cancel` | stop preview/run; freed stays freed |
+| POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: request Stop; `free.stop` follows its outcome; no undo |
 | GET | `/api/evolution-data` | |
 | GET | `/api/projects` | list/lookup; unavailable ≠ empty (CLIENT_CONTRACT §6) |
 | POST | `/api/projects` | |
 | POST | `/api/projects/from-task` | |
 | POST | `/api/projects/{project_id}/update` | |
 | POST | `/api/projects/{project_id}/delete` | |
-| GET | `/api/projects/{project_id}/folder` | |
+| GET | `/api/projects/{project_id}/folder` | Explicit inspection of one folder, including Git under executor custody if mapped. Never poll for display (DEPLOYMENT “Execution domain”). |
 | POST | `/api/projects/{project_id}/folder` | |
-| GET | `/api/fs/dirs` | |
+| GET | `/api/fs/dirs` | Server directories and Git markers for Projects clients, including over the network (CLIENT_CONTRACT §6). |
 | GET | `/api/chat/history` | |
 | GET | `/api/chat/archive` | |
 | GET | `/api/chat/search` | |
@@ -233,10 +255,11 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/local-model/stop` | |
 | GET | `/api/local-model/status` | |
 | POST | `/api/local-model/test` | |
-| POST | `/api/local-model/install-runtime` | |
+| POST | `/api/local-model/install-runtime` | installs llama-cpp-python `VERIFIED_RUNTIME_VERSION` (`local_model_launch`, the release Ouroboros's checks run against) where none is installed; where one is, upgrades to the newest, which Settings confirms first |
 | GET | `/api/mcp/status` | read-only listing |
 | POST | `/api/mcp/refresh` | list and publish |
 | POST | `/api/mcp/sign-in` | sign-in steps |
+| GET | `/auth/mcp-client.json` | public MCP client document at `OUROBOROS_MCP_PUBLIC_BASE` (§7), else 404 |
 | POST | `/api/sign-in` | skill sign-in steps (§13) |
 | GET | `/api/sign-in/status` | read-only status (§13) |
 | POST | `/api/mcp/test` | draft probe, unpublished |
@@ -263,16 +286,17 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/history` | |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/work/{work_ref}` | |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/work/{work_ref}` | retains transport queue observations |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/late_result` | return through an admitted call reference (§12) |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/late_result` | `presence` grant, or an unmodified Place-less built-in: return through an admitted call reference (§12) |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/ui/ws-message` | |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/accounts` | caller's declared-service accounts (§13) |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/token` | caller's own access token (§13) |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/handover` | take over caller's earlier sign-ins (§13) |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/notify` | `notify_owner` grant: one signed `skill_notice` System row, no model turn |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/project-notice` | `project_notice` grant: one signed System row in the Project named (`null`: Main, `notify_owner`), key replays |
 | ANY | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/telegram/feed/{operation}` | `host_telegram_feed.py`, `telegram_owner_bot.py` |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/events` | |
 
-Update-status, log-tail and schedule-list reads run off-loop. `/api/state` adds `current_questions`/`main_attention` and work projections (`works`, `rooms`) with completeness and typed gaps (§3); `active_chat_activities` stays root-only. GET neither scans chat nor writes: requests share one `gateway/state_publication.py` display publication rebuilt only on revision change (never authority), and actions reuse `/api/decisions` and task endpoints.
+Update-status, log-tail and schedule-list run off-loop. `/api/state` reports `current_questions`, `main_attention`, `works`, `rooms`, completeness and typed gaps (§3); `active_chat_activities` lists roots. GET neither scans chat nor mutates work. `state_publication` shares folder waits across probe and body, reusing verified reads by revision and park clock. Actions: `/api/decisions` and task endpoints.
 
 ### WebSocket protocol
 
@@ -292,7 +316,7 @@ Offline frames queue in memory (`ws.js`; overflow drops the oldest, reload clear
 
 Outbound types follow `gateway.contracts.WS_MESSAGE_TYPES` minus `command`. `update_progress_changed` invalidates update observations without proving boot completion; progress carries additive `ChatOutbound` (`GET /api/contract`) where absent optional fields never mean no receipt, cost or result.
 
-Project panels take chat, typing, media and log frames by `chat_id` or `also_rooms` (Main: §3; `projects_changed` extends known ids pre-fetch). The bus stamps `project_thread` by registry membership, not ID range (Telegram unstamped); `chat_activity.mainThreadAccepts` honors web `room_echo` as display-only. `supervisor/log_addressing.py::address_task_event` stamps task log audiences at ingress (`0` is `HIDDEN_CHAT_ID`, not missing); conversation turns carry addresses by value since queued events can outlive a turn row. `message_annotation` updates one canonical owner row; `task_named` updates existing cards only.
+Project panels take chat, typing, media and log frames by `chat_id` or `also_rooms` (Main: §3; `projects_changed` extends known ids pre-fetch). The bus stamps `project_thread` by registry membership, not ID range (Telegram unstamped); `chat_activity.mainThreadAccepts` honors web `room_echo` as display-only. `supervisor/log_addressing.py::address_task_event` stamps task log audiences at ingress (`0` is `HIDDEN_CHAT_ID`, not missing); turns carry addresses by value since queued events can outlive a turn row. `message_annotation` updates one canonical owner row; `task_named` names but never mounts a card (wire meanings: CLIENT_CONTRACT §5).
 
 Extension WS traffic namespaces via `extension_loader.extension_surface_name()` so extensions cannot shadow built-ins. Each inbound frame resolves its skill and rechecks desired/reviewed/granted/enabled/live state; out-of-process handlers run in their extension child off the event loop, in-process synchronous ones off the ASGI loop, trusted in-process async ones on it; handler failure never ends the socket loop.
 

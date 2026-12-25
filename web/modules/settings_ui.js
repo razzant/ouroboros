@@ -12,14 +12,15 @@ import { mountDesktopShell } from './desktop_shell.js';
 import { mountInterfaceSize } from './interface_size.js';
 import { getNotifier } from './notifications.js';
 import { bindAutostartControl } from './settings_autostart.js';
-import { CODECS, HIDDEN_WHEN, bindSettingRows, settingsRow, settingsSnapshot } from './settings_controls.js';
+import { CODECS, HIDDEN_WHEN, bindSettingRows, paintWithRow, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { readSkills, skillFormTitle, skillForms } from './settings_extension_forms.js';
 import { bindLanguageSettings, languageBlockHtml } from './settings_language.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { applyPolicyToRows } from './settings_policy.js';
 import { rowById, rowsOf } from './settings_rows.js';
-import { mountRulesPage, refreshSafetySkipCounter, safetyFacts } from './settings_safety.js';
+import { mountRulesPage, mountSecondCheckPage, refreshSafetySkipCounter, safetyFacts } from './settings_safety.js';
 import { bindSecretRows, secretRowHtml } from './settings_secrets.js';
+import { bindWindowsHosting, windowsHostingCardHtml } from './settings_win_hosting.js';
 import { getSpeech } from './speech_providers.js';
 import { showToast } from './toast.js';
 import { copyTextWithToast } from './ui_helpers.js';
@@ -65,7 +66,8 @@ const shapeOf = (rows) => JSON.stringify(rows.map((row) => [row.id, row.control.
  * of a descriptor, changed in place by `tune(rows, settings, row)` for what a read shows); `bind(container, ctx)` wires
  * what is not a row and answers its disposer; `paint(container, settings)` writes the facts beside the rows;
  * `shown(container, again)` runs whenever the page is shown (`again()` paints once more, for a fact it read itself).
- * Starts from the last read of the settings, so a page opened after one is drawn right before its own read answers.
+ * Starts from the last read of the settings, so a page opened after one is drawn right before its own read answers;
+ * opened before any, it follows every read until one lands, whoever made it.
  */
 function rowsPage(path, { ids, draw, tune = null, bind = null, paint = null, shown = null }) {
     return (container, { ctx }) => {
@@ -92,10 +94,10 @@ function rowsPage(path, { ids, draw, tune = null, bind = null, paint = null, sho
             paint?.(container, settings, row);
         };
         const read = async () => {
-            let settings;
-            try { settings = await ctx.readSettings(); } catch { return; }  // the rows keep what they show
-            if (!gone) apply(settings);
+            await ctx.readSettings().catch(() => null);  // none read yet: the rows keep what they show
+            if (!gone && settingsSnapshot()) apply(settingsSnapshot());  // the accepted document, never an overtaken return
         };
+        const follow = () => { if (!known && settingsSnapshot()) apply(settingsSnapshot()); };
         const onShown = (event) => {
             if (event.detail?.path !== path) return;
             shown?.(container, () => { if (known && !gone) apply(known); });
@@ -109,11 +111,13 @@ function rowsPage(path, { ids, draw, tune = null, bind = null, paint = null, sho
         tune?.(rows, known, row);
         render();
         if (known) paint?.(container, known, row);
+        const offRead = paintWithRow(path, follow);
         win?.addEventListener?.('ouro:settings-page-shown', onShown);
         win?.addEventListener?.('ouro:settings-updated', onSaved);
         win?.addEventListener?.('ouro:page-shown', onPage);
         return { unmount() {
             gone = true;
+            offRead();
             handle?.dispose();
             unbind?.();
             win?.removeEventListener?.('ouro:settings-page-shown', onShown);
@@ -133,8 +137,7 @@ export function tunePermissionRows(rows, settings, row = (id) => rows.find((each
     const supervisor = row('permissions:supervisor');
     const second = row('permissions:second-check');
     supervisor.meta = settings ? facts.supervisor : '';
-    // The state in one phrase; what makes an agent ready and what no replay measured wait behind its More, drawn
-    // wherever the second check can run and shown with each read's words in place (paintSecondCheckMore).
+    // The state in one phrase; the blind second-check explanation waits behind its More (paintSecondCheckMore).
     second.meta = settings ? facts.secondCheck : '';
     second.more = facts.secondCheckMore;
     // An organization's Supervisor is said, never offered for change: its two rows lead nowhere.
@@ -382,10 +385,15 @@ export function bindNetworkHintCopy(host, { copy = copyTextWithToast } = {}) {
     return () => host?.removeEventListener('click', onClick);
 }
 
-/** Paint the address row's control from a read's `_meta`: the address as a link, and Copy link carrying that address. */
+const paintedHints = new WeakMap();  // a host -> the address it shows and whether it can be copied
+/** Paint the address row's control from a read's `_meta`: the address as a link, and Copy link carrying that address.
+ *  What the host already shows is left alone, so a reread that changes nothing keeps the focus on the link or the button. */
 export function paintNetworkHint(host, meta) {
     const address = lanAddress(meta);
-    if (!host || !address) { if (host) host.innerHTML = ''; return; }
+    if (!host || !address) { if (host) { host.innerHTML = ''; paintedHints.delete(host); } return; }
+    const shown = paintedHints.get(host);
+    if (shown?.url === address.url && shown.copy === address.copy) return;
+    paintedHints.set(host, { url: address.url, copy: address.copy });
     const url = escapeHtml(address.url);
     host.innerHTML = (address.copy ? `<a class="settings-row-value settings-row-link" href="${url}" target="_blank" rel="noopener">${url}</a>`
         + `<button type="button" class="btn btn-default btn-sm ui-hit-area" data-copy-lan-url="${url}">Copy link</button>`
@@ -403,6 +411,7 @@ const mountComputer = rowsPage('computer', {
         const rows = (...ids) => ids.map((id) => (id === PASSWORD_KEY ? secretRowHtml(row(id)) : settingsRow(row(id), { custom }))).join('');
         return card({ title: 'Start and background', attrs: 'data-autostart-settings hidden', rows: rows('computer:autostart', 'OUROBOROS_DESKTOP_KEEP_RUNNING'),
                 after: note('id="settings-autostart-note" data-autostart-shared-note role="status" aria-live="polite" hidden') })
+            + windowsHostingCardHtml()  // Windows only: settings_win_hosting.js shows it when the host can accept connections
             + card({ title: 'Who can reach it', rows: rows(HOST_KEY, PASSWORD_KEY, 'computer:address') })
             + card({ rows: rows('computer:advanced', 'computer:about') });
     },
@@ -421,7 +430,8 @@ const mountComputer = rowsPage('computer', {
         passwordRows.set(container, password);
         const onSaved = (event) => { if (event.detail?.row === PASSWORD_KEY) password.close(PASSWORD_KEY); };
         globalThis.window?.addEventListener?.('ouro:settings-updated', onSaved);
-        const disposers = [bindAutostartControl(container), bindNetworkHintCopy(container)];
+        const disposers = [bindAutostartControl(container), bindNetworkHintCopy(container),
+            bindWindowsHosting(container, { ask: ctx.ask || openConfirmDialog, copy: copyTextWithToast })];
         return () => {
             typedPassword = '';
             container.removeEventListener('change', onTyped, true);
@@ -591,6 +601,7 @@ function mountAbout(container) {
 }
 
 registerSettingsPage('permissions', { title: 'Permissions and checks', mount: mountPermissions });
+registerSettingsPage('permissions/second-check', { title: 'Second check', mount: mountSecondCheckPage });
 registerSettingsPage('rules', { title: 'Your rules', mount: mountRulesPage });
 registerSettingsPage('appearance', { title: 'Appearance', mount: mountAppearance });
 registerSettingsPage('notifications', { title: 'Notifications', mount: mountNotifications });

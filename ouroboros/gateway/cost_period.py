@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 import pathlib
 import time
 from collections import defaultdict
@@ -51,11 +52,14 @@ def _epoch(stamp: Any) -> Optional[float]:
 def _shares(row: Dict[str, Any], tariff: Optional[tuple]) -> Optional[Dict[str, float]]:
     """Each class's share of one call's recorded cost; None when the tariff or the call's counts cannot say, as
     when the row retains usage outside its text counts (``retained_usage``): the bill is not theirs alone."""
+    from ouroboros.manual_pricing import ManualTariff
     from ouroboros.pricing import cost_class_weights
 
+    if isinstance(tariff, ManualTariff):  # one flat write rate: no stated lifetime ('', 'default') changes it
+        row = {**row, "prompt_cache_ttl": "5m"}
     weights = None if row.get("retained_usage") else cost_class_weights(tariff, row)
     total = sum(weights.values()) if weights else 0.0
-    return {name: weight / total for name, weight in weights.items()} if total > 0 else None
+    return {name: weight / total for name, weight in weights.items()} if 0 < total < math.inf else None
 
 
 def _write_price_in_reads(tariff: Optional[tuple], ttl: str) -> Optional[float]:
@@ -67,6 +71,8 @@ def _write_price_in_reads(tariff: Optional[tuple], ttl: str) -> Optional[float]:
     if write is None:
         return None
     ratio = float(write) / float(tariff[1])
+    if not math.isfinite(ratio):
+        return None  # two valid rates too far apart to state as one number
     return ratio if ratio < 0.1 else round(ratio, 1)  # keep a small positive write price distinct from zero
 
 
@@ -86,8 +92,10 @@ def _read(data_dir: pathlib.Path, take: Any) -> Any:
 
 def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = None) -> Dict[str, Any]:
     """The period's models (cost, calls, tokens and money by class) and its cache writes by what they followed."""
-    from ouroboros.pricing import display_tariffs, write_lifetimes
-    from ouroboros.provider_models import normalize_model_identity, provider_for_model
+    from ouroboros.manual_pricing import pinned
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+    from ouroboros.pricing import CATALOG_PROVIDERS, display_tariffs, write_lifetimes
+    from ouroboros.provider_models import normalize_model_identity
     from ouroboros.transcript_prefix import prefix_class
 
     until = time.time() if now is None else float(now)
@@ -97,13 +105,30 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
     catalogs: Dict[str, Tuple[Dict[str, tuple], str]] = {}
     models: Dict[str, Dict[str, Any]] = {}
     causes: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    uncached_causes: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    credit_counts: Dict[Tuple[str, str, str], int] = defaultdict(int)
 
     def tariff(row: Dict[str, Any]) -> Optional[tuple]:
+        if row["manual_tariff"] is not None:
+            # The tariff this very call pinned, never today's table, unless its settlement's verdict found that the
+            # call's text counts cannot carry its bill (``_usage_settlement._manual_price``).
+            return None if row["tariff_unpriced"] else pinned(row["manual_tariff"])
         if row["provider_reported_cost_only"]:
             return None  # the recorded total is real; public ratios cannot divide it
         model = row["model"]
-        route = str(row["provider"] or provider_for_model(model) or "openrouter").strip().lower()
+        route = str(row["provider"] or "").strip().lower()
+        if route not in CATALOG_PROVIDERS:
+            return None  # no recorded catalog provider; a model spelling cannot divide its recorded total
+        if route == "cloudru":
+            try:
+                rates = json.loads(row["cloudru_tariff"]) if not row["tariff_unpriced"] else None
+            except (TypeError, ValueError):
+                return None
+            return tuple(rates) if isinstance(rates, list) and len(rates) == 4 and all(
+                rate is None or type(rate) in (int, float) and 0 <= rate < math.inf for rate in rates) else None
         if route == "openrouter":
+            if row["receipt_endpoint"] and not is_public_openrouter_api(row["receipt_endpoint"]):
+                return None  # an older relocated send has no reported-only flag, only the endpoint it went to
             # The no-fetch model catalogue has base ratios only. A processing receipt can also stand alone.
             if row["service_tier"] not in (None, "", "default", "standard") or not row["base_router_processing"]:
                 return None
@@ -116,13 +141,13 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
             "calls": 0, "cost": 0.0, "priced_rows": 0, "open_rows": 0, "unpriced_rows": 0, "unshared_cost": 0.0,
             "uncounted_calls": 0, "uncounted_input_tokens": 0, "unshared_calls": 0,
             "tokens": dict.fromkeys(_CLASSES, 0), "tokens_shared": dict.fromkeys(_CLASSES, 0),
-            "by_class": dict.fromkeys(_CLASSES, 0.0), "_written": {}})
+            "by_class": dict.fromkeys(_CLASSES, 0.0), "_written": {}, "_upstreams": {}})
 
     for start in range(first, end, _CHUNK_ROWS):
         stop = min(end, start + _CHUNK_ROWS)
         # One short read of the chunk (its models and its calls agree); the tariffs are read after it, outside it.
         groups, calls = _read(data_dir, lambda txn: (txn.period_models(start, stop, since_iso),
-                                                     txn.period_settled_calls(start, stop, since_iso)))
+                                                   txn.period_settled_calls(start, stop, since_iso, credit_since=since)))
         for row in groups:
             model = entry(row["model"])
             model["calls"] += int(row["calls"] or 0)
@@ -135,6 +160,11 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
             for name, count in _tokens_by_class(row).items():
                 model["tokens"][name] += count
         for row in calls:
+            if row["credit_evidence"] and (stamp := _epoch(row["credit_stamp"])) is not None and since <= stamp < until:
+                for item in _credit_admissions(row):
+                    credit_counts[item["harnessId"], item["profileId"], item["payerId"]] += 1
+            if not row["cost_call"]:
+                continue
             if row["write_split"] is not None:
                 try:
                     split = json.loads(row["write_split"])
@@ -152,6 +182,57 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
             elif row.get("usd") is not None:
                 model["unshared_calls"] += 1
                 model["unshared_cost"] += float(row["usd"])
+
+            # Per-upstream aggregation (recorded response_provider: exact settled cost & tokens, never fake ratios).
+            upstream = str(row.get("response_provider") or "").strip()
+            if upstream:
+                up = model["_upstreams"].setdefault(upstream, {
+                    "provider": upstream, "calls": 0, "priced_calls": 0, "cost": 0.0,
+                    "prompt_tokens": 0, "priced_prompt_tokens": 0, "cached_tokens": 0,
+                    "completion_tokens": 0, "cache_counted_prompt": 0,
+                })
+                up["calls"] += 1
+                p_tok = max(0, int(row.get("prompt_tokens") or 0))
+                if row.get("usd") is not None:
+                    up["priced_calls"] += 1
+                    up["cost"] += float(row["usd"])
+                    up["priced_prompt_tokens"] += p_tok
+                up["prompt_tokens"] += p_tok
+                up["completion_tokens"] += max(0, int(row.get("completion_tokens") or 0))
+                if row.get("cached_tokens") is not None:
+                    up["cached_tokens"] += max(0, int(row["cached_tokens"]))
+                    up["cache_counted_prompt"] += p_tok
+
+            try:
+                fact = json.loads(row["prefix"]) if row.get("prefix") else None
+            except (TypeError, ValueError):
+                fact = None
+            cause_name, cause_detail = prefix_class(
+                fact, row["prompt_cache_ttl"], _epoch(row.get("ts_dispatched")), served_by=upstream or None,
+            )
+
+            # Uncached input by what preceded it, on remote routes (Fork 5A): the same disjoint split as the
+            # model's own ``uncached_input`` (``usage_store.period_models``), so only a call that reported both
+            # its cache reads and its cache writes is counted. An absent write count is unknown, never zero.
+            if (str(row.get("provider") or "").strip().lower() != "local"
+                    and row.get("cached_tokens") is not None and row.get("cache_write_tokens") is not None
+                    and not row.get("cache_write_tokens_invalid")):
+                prompt_n = max(0, int(row.get("prompt_tokens") or 0))
+                cached_n = max(0, int(row["cached_tokens"]))
+                written_n = max(0, int(row["cache_write_tokens"]))
+                uncached_n = max(0, prompt_n - cached_n - written_n)
+                if uncached_n > 0:
+                    uc = uncached_causes.setdefault((cause_name, cause_detail), {
+                        "class": cause_name, "detail": cause_detail, "calls": 0,
+                        "uncached_tokens": 0, "prompt_tokens": 0, "cost": 0.0, "priced_calls": 0,
+                    })
+                    uc["calls"] += 1
+                    uc["uncached_tokens"] += uncached_n
+                    uc["prompt_tokens"] += prompt_n
+                    if row.get("usd") is not None:
+                        uc["priced_calls"] += 1
+                        uc["cost"] += float(row["usd"])
+
             written = int(row.get("cache_write_tokens") or 0)
             if written <= 0 or row.get("cache_write_tokens_invalid"):
                 continue
@@ -163,13 +244,8 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
                     observed[0] += count
                     if observed[1] != ratio:  # one model name can have writes on differently priced routes
                         observed[1] = None
-            try:
-                fact = json.loads(row["prefix"]) if row.get("prefix") else None
-            except (TypeError, ValueError):
-                fact = None
-            name, detail = prefix_class(fact, row["prompt_cache_ttl"], _epoch(row.get("ts_dispatched")))
-            cause = causes.setdefault((name, detail), {"class": name, "detail": detail, "calls": 0, "write_tokens": 0,
-                                                       "write_cost": 0.0, "unshared_calls": 0, "shared_write_tokens": 0})
+            cause = causes.setdefault((cause_name, cause_detail), {"class": cause_name, "detail": cause_detail, "calls": 0, "write_tokens": 0,
+                                                                   "write_cost": 0.0, "unshared_calls": 0, "shared_write_tokens": 0})
             cause["calls"] += 1
             cause["write_tokens"] += written
             if shares is None:
@@ -182,6 +258,7 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
         if not (model["calls"] or model["open_rows"]):
             continue  # every reservation of the model was released before it was sent: no call started
         written = model.pop("_written")
+        raw_upstreams = model.pop("_upstreams")
         lifetime = min(written, key=lambda ttl: (-written[ttl][0], ttl), default="")
         ratio = written[lifetime][1] if lifetime else None
         model.update(write_price_in_reads=ratio, write_price_lifetime=lifetime)
@@ -189,14 +266,51 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
             model["cost"] = None  # no call of the model has a recorded price: unknown, never $0
         if not any(model["by_class"].values()):
             model["by_class"] = None
+        # Emit by_upstream only when a model has multiple distinct upstream providers (zero clutter on single-endpoint routes).
+        if len(raw_upstreams) > 1:
+            up_rows = []
+            for up in raw_upstreams.values():
+                up_cost = round(up["cost"], 6) if up["priced_calls"] else None
+                eff_per_m = (round(up["cost"] / up["priced_prompt_tokens"] * 1_000_000, 4)
+                             if up["priced_calls"] and up["priced_prompt_tokens"] > 0 else None)
+                hit_rate = (round(up["cached_tokens"] / up["cache_counted_prompt"], 4)
+                            if up["cache_counted_prompt"] > 0 else None)
+                up_rows.append({
+                    "provider": up["provider"], "calls": up["calls"], "cost": up_cost,
+                    "prompt_tokens": up["prompt_tokens"], "cached_tokens": up["cached_tokens"],
+                    "completion_tokens": up["completion_tokens"], "effective_usd_per_m": eff_per_m,
+                    "cache_hit_rate": hit_rate,
+                })
+            up_rows.sort(key=lambda u: (-(u["cost"] or 0.0), -u["calls"], u["provider"]))
+            model["by_upstream"] = up_rows
         rows.append({"model": name, **model})
     rows.sort(key=lambda row: (-(row["cost"] or 0.0), -sum(row["tokens"].values()), row["model"]))  # unpriced by their tokens
     writes = sorted(causes.values(), key=lambda cause: (-cause["write_cost"], -cause["write_tokens"], cause["class"], cause["detail"]))
+    uncached = sorted(
+        ({**u, "cost": round(u["cost"], 6) if u["priced_calls"] else None} for u in uncached_causes.values()),
+        key=lambda u: (-u["uncached_tokens"], -(u["cost"] or 0.0), u["class"], u["detail"]),
+    )
     return {"available": True, "period": period, "since": since_iso,
             "until": _dt.datetime.fromtimestamp(until, _dt.timezone.utc).isoformat(),
+            "account_credits": [{"harness": h, "profile": p, "payer": payer, "admissions": count}
+                                for (h, p, payer), count in sorted(credit_counts.items(), key=lambda item: (-item[1], item[0]))],
             # The date of the recorded catalogue when it, not this process's own tariffs, priced the shares.
             "tariff_observed_at": min((seen for _rows, seen in catalogs.values() if seen), default=""),
-            "models": rows, "cache_writes": writes}
+            "models": rows, "cache_writes": writes, "uncached_input": uncached}
+
+
+def _credit_admissions(row: dict) -> Iterator[dict]:
+    """No monetary columns qualify an admission or identify the account that was charged."""
+    from ouroboros.credit_admission_evidence import FIELD, OPERATION, of_attempt_execution, raw_fields
+
+    try:
+        kept = json.loads(row["credit_evidence"])
+    except (ValueError, TypeError):
+        return  # A malformed optional fact must not take Costs down.
+    if row["kind"] == "subscription_session":
+        yield from of_attempt_execution(kept)
+    elif isinstance(op := row["credit_operation_id"], str):
+        yield from raw_fields({FIELD: kept, OPERATION: op}, op).get(FIELD, ())
 
 
 def _dated_cost_pages(data_dir: pathlib.Path, since: float, until: float,

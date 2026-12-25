@@ -15,7 +15,9 @@ PAYLOADS = {
     "ui_design": ("SKILL.md", "references/craft.md", "references/browser.md", "references/measure.js",
                   "references/freeze.js", "references/brief.md", "references/live_stand.py",
                   "references/place_plan.py", "assets/compare.html"),
+    "consilium": ("SKILL.md",),
 }
+CATEGORY = {"ui_design": ["design"], "consilium": ["planning"]}
 
 @pytest.mark.parametrize("name", PAYLOADS)
 def test_design_manifest_and_visible_metadata(tmp_path, monkeypatch, name):
@@ -68,8 +70,8 @@ def test_design_catalogue_rows_are_recommended_default_on_and_categorised(tmp_pa
     catalog = {row["name"]: row for row in builtin_snapshot(tmp_path)["entries"]}
     marks = ("name", "category", "recommended", "default_on")
     for name in PAYLOADS:
-        assert {key: rows[name].get(key) for key in marks} == {"name": name, "category": ["design"], "recommended": True,
+        assert {key: rows[name].get(key) for key in marks} == {"name": name, "category": CATEGORY[name], "recommended": True,
                                                               "default_on": True}
         assert set(rows[name]) - set(marks) <= {"title", "pitch", "needs", "mark"}, "only the catalog's words for people beside"
-        assert catalog[name]["category"] == ["design"] and catalog[name]["recommended"] is True
+        assert catalog[name]["category"] == CATEGORY[name] and catalog[name]["recommended"] is True
     assert set(default_on_names(seeds)) == set(PAYLOADS)

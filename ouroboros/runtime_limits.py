@@ -1,14 +1,16 @@
-"""Ouroboros — the numeric runtime knobs and their clamps.
+"""Ouroboros — numeric runtime settings and bounds.
 
 Worker count, task liveness windows, reviewer budgets,
 subagent caps and delegation windows, plus fixed process and transport
-bounds. Environment-or-default getters clamp into documented bands, so a typo
-falls back to the shipped value instead of disabling a rail.
+bounds. Clamped settings use shipped values for malformed input. The optional
+host-environment helper input reserve instead refuses copying on malformed input;
+only an unset value or zero disables the reserve.
 """
 
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 from ouroboros.settings_defaults import (
@@ -33,6 +35,8 @@ ARTIFACT_COMPRESSION_TIMEOUT_SEC = 120.0
 # Kill-and-reap bound for one captured local Git read (vcs_read history/identity); it sits
 # inside the default ToolEntry envelope so the reader reports and reaps before the loop abandons.
 GIT_READ_CAPTURE_TIMEOUT_SEC = 300.0
+# The executor's byte comparison has its own wait, separate from the verification command.
+VERIFICATION_CMP_TIMEOUT_SEC = 60
 # Read bound for one Claudexor answer the engine gives only after re-hashing every byte it names (a thread export
 # item, a thread retirement or its abandon); expiry leaves the outcome unknown, never refused.
 CLAUDEXOR_WHOLE_BYTES_READ_SEC = 900.0
@@ -59,7 +63,14 @@ SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC = 3.0
 # A process-ending stop waits at most this long for launches and Resumes already writing their marks to hand
 # over to the still-running pool before it names returns and retires the pool (``pause_admission``). On Quit
 # it follows the supervisor join and precedes the custody write: at most this much more of the launcher wait above.
+# A returning stop then waits at most this long again, within a grace it began, for the durable host admissions
+# already writing before it takes its list (``queue.settle_durable_admissions``; its later list, the remainder).
 STOP_ADMISSION_DRAIN_SEC = 2.0
+# One window of an update, Replace or Restore door, spent at most twice before any author is interrupted: on
+# the direct turns already running (``workers.drain_repo_writers``), then on the server's own maintenance
+# children it asked to end (``maintenance.child.settle``). Neither wait decides anything by itself: what is
+# still unsettled at its end declines the request with the pool untouched.
+REPO_WRITER_DRAIN_SEC = 30.0
 # A direct Restart's spawned successor (Windows, POSIX exec fallback) starts while its parent still
 # holds the data root: admission waits the same handoff the old port gets (find_free_port), no longer.
 SERVER_ADMISSION_WAIT_SEC = 10.0
@@ -127,12 +138,10 @@ WORKER_READY_MAX_ATTEMPTS = 3
 # One extension for a child that wrote its own entry progress, measured from birth, never from the last poll.
 WORKER_READY_CEILING_SEC = 300.0
 
-# Supervisor loop events phase (structural constants, not env knobs). One pass drains at most
-# this many worker events, and stops once this many seconds have passed (checked between
-# handlers, so a running handler can overrun it), before bridge intake runs, so a producer that
-# keeps the queue non-empty can never hide an owner message; the remainder waits for the next
-# turn and a turn that hit its bound skips the idle sleep, so a backlog still drains at full speed.
-SUPERVISOR_EVENT_BATCH_MAX_EVENTS = 100
+# Bound the manager transfer separately from the supervisor pass. A fast backlog can use
+# several transfers before bridge intake; the time check is between handlers, not preemption.
+SUPERVISOR_EVENT_TAKE_MAX_EVENTS = 100
+SUPERVISOR_EVENT_BATCH_MAX_EVENTS = 500
 SUPERVISOR_EVENT_BATCH_MAX_SEC = 2.0
 # Existing body bookkeeping cadence; unchanged technical debt waits for the next
 # pass while current observation and explicit requests remain independent.
@@ -321,6 +330,10 @@ def get_acceptance_fence_ack_wait_sec() -> float:
     return ACCEPTANCE_FENCE_ACK_WAIT_SEC
 
 
+# Bound the one choice-receipt wait at a voluntary cold sleep, never a retry window.
+CHILD_RESUME_CONFIRM_WAIT_SEC = 10.0
+
+
 # How long a routing verb waits for the supervisor's DURABLE admission receipt before it
 # reports an unconfirmed promote/route. Short by design: the cure for a busy supervisor is
 # the reconciliation read of the emitted admission, never a longer wait. Structural, not a
@@ -452,6 +465,26 @@ def get_bg_wakeup_max_sec() -> int:
     collapses to a fixed interval instead of an empty range."""
     return _clamped_number_setting(
         "OUROBOROS_BG_WAKEUP_MAX", low=get_bg_wakeup_min_sec(), cast=int)
+
+
+HELPER_INPUT_RESERVE_KEY = "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"
+
+
+def helper_input_reserve_bytes() -> int:
+    """The free-space floor, in bytes, that every local copy of a helper's read-only inputs keeps on its volume
+    (``delegate_readonly_inputs``); unset or 0 keeps none and measures nothing; a blank or non-number is malformed.
+    Host-only: the installation's environment, never a setting. Only a start that copies reads it, so a malformed
+    value refuses that start by name, never by its own text, instead of copying without the floor its operator chose."""
+    raw = os.environ.get(HELPER_INPUT_RESERVE_KEY)
+    if raw is None:
+        return 0
+    try:
+        floor = int(raw.strip())
+    except ValueError:
+        floor = -1
+    if floor < 0:
+        raise ValueError(f"{HELPER_INPUT_RESERVE_KEY} must be a whole number of bytes, 0 or more")
+    return floor
 
 
 def get_search_code_wall_sec() -> float:

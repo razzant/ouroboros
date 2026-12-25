@@ -57,6 +57,11 @@ _OWN_PARAMS = frozenset({"response_type", "client_id", "redirect_uri", "state", 
 NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout)
 
 
+def sole_eligible_account(keys: list[str]) -> str:
+    """Implicit sign-in is available only when exactly one account is eligible."""
+    return keys[0] if len(keys) == 1 else ""
+
+
 def certificate_refused(exc: BaseException):
     """The ``ssl.SSLCertVerificationError`` of a connection that failed verifying the server's certificate, else None:
     found in an ``httpx.ConnectError``'s chain (each link's cause, else the exception it was raised while handling:
@@ -74,9 +79,11 @@ def certificate_refused(exc: BaseException):
 
 
 class SignInRequired(RuntimeError):
-    """The local sign-in step cannot continue; the provider may already have processed a request."""
+    """The local sign-in step cannot continue; the provider may already have processed a request. ``gated``: a
+    registration endpoint answered HTTP 401 or 403 (``register_client``)."""
 
     code = "SIGN_IN_REQUIRED"
+    gated = False
 
     def __init__(self, reason: str, detail: str = "", *, message: str = "") -> None:
         self.reason, self.detail = reason, detail
@@ -408,9 +415,12 @@ def _refresh_failure(grant: Grant, doc: Dict[str, Any], response: httpx.Response
 async def current_grant(grant: Grant, rejected: Optional[str] = None, *, min_valid: float = 0,
                         required_scope: Optional[str] = None,
                         qualify: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
-                        on_refresh: Optional[Callable[[Dict[str, Any], str], bool]] = None) -> Dict[str, Any]:
+                        on_refresh: Optional[Callable[[Dict[str, Any], str], bool]] = None,
+                        consent: Optional[str] = None) -> Dict[str, Any]:
     """Read, qualify and optionally refresh once under the account lock. A consent-bound consumer
     supplies its grant check and minimum scopes; its refresh asks only for the already granted scope.
+    ``consent`` (a ``consent_ref``) names the consent a rejected request used: a grant of another consent filed
+    since is refused as ``sign_in_superseded`` before anything is refreshed or written.
     ``on_refresh(doc, step)`` lets a consumer mark the document before a refresh leaves (``sent``: True saves it
     first; raising refuses that refresh), lift that mark when the request never left (``unsent``: a ``NOT_SENT``
     failure only) and record the provider's answer with tokens (``renewed``)."""
@@ -426,6 +436,8 @@ async def current_grant(grant: Grant, rejected: Optional[str] = None, *, min_val
         tokens = doc.get("tokens") or {}
         if not tokens.get("access_token"):
             raise grant.refusal((doc.get("sign_in") or {}).get("reason") or "not_signed_in")
+        if consent is not None and consent_ref(doc) != consent:
+            raise grant.refusal("sign_in_superseded")
         wanted = union(minimum, required_scope)
         missing = _note_scope_request(doc, wanted)
         if missing:
@@ -537,12 +549,26 @@ def _note_scope_request(doc: Dict[str, Any], requested: Optional[str]) -> str:
     return missing
 
 
+def resource_scope_requirement(doc: Dict[str, Any]) -> Optional[str]:
+    """Explicit demand of a protected resource, from its saved field or an older Bearer challenge."""
+    challenge = doc.get("challenge") or {}
+    return doc.get("resource_required_scope") or (
+        challenge.get("scope") if doc.get("required_scope") and challenge.get("error") == "insufficient_scope" else None)
+
+
+def clear_scope_requirement(doc: Dict[str, Any]) -> None:
+    """Retire the demand, keeping only the resource's discovery address for the next sign-in."""
+    for key in ("required_scope", "required_scope_since", "resource_required_scope"):
+        doc.pop(key, None)
+    if address := (doc.pop("challenge", None) or {}).get("resource_metadata"):
+        doc["challenge"] = {"resource_metadata": address}
+
+
 def _settle_scope_requirement(doc: Dict[str, Any], tokens: Dict[str, Any], *,
                               snapshot: Optional[Mapping[str, Any]] = None) -> None:
     """One newly issued token must satisfy the whole open request, not successive subsets."""
     if fresh(tokens, None) and not _missing_scope(doc.get("required_scope"), tokens, snapshot or doc):
-        for key in ("required_scope", "required_scope_since", "challenge"):
-            doc.pop(key, None)
+        clear_scope_requirement(doc)
 
 
 # -- the two sign-in steps ----------------------------------------------------------------------
@@ -668,6 +694,9 @@ async def discover_issuer(named_issuer: Optional[str], fallback_url: str, expect
     if "S256" not in (metadata.code_challenge_methods_supported or []):
         raise refusal("no_pkce", "the authorization server does not offer PKCE S256")
     issuer = raw.get("issuer") if isinstance(raw.get("issuer"), str) and raw.get("issuer") else str(metadata.issuer)
+    # Client ID metadata documents are accepted only for the JSON value true (the SDK's model also reads "true", 1).
+    metadata = metadata.model_copy(update={
+        "client_id_metadata_document_supported": raw.get("client_id_metadata_document_supported") is True})
     facts = metadata.model_dump(mode="json", exclude_none=True)
     endpoints = {key: facts[key] for key in ("authorization_endpoint", "token_endpoint", "registration_endpoint",
                                              "revocation_endpoint") if key in facts}
@@ -681,7 +710,8 @@ async def discover_issuer(named_issuer: Optional[str], fallback_url: str, expect
 async def register_client(metadata: Any, redirect: str, http: httpx.AsyncClient, *, issuer: str,
                           refusal: Callable[..., SignInRequired] = SignInRequired) -> Dict[str, Any]:
     """RFC 7591 registration of a public client returning to ``redirect`` at the registration endpoint the
-    issuer's metadata names (the caller has checked that it names one); returns the client record."""
+    issuer's metadata names (the caller has checked that it names one); returns the client record. A refusal is
+    ``registration_rejected``, marked ``gated`` for HTTP 401 or 403 (the status alone, never the body's words)."""
     from mcp.client.auth.utils import handle_registration_response
     from mcp.shared.auth import OAuthClientMetadata
 
@@ -692,7 +722,9 @@ async def register_client(metadata: Any, redirect: str, http: httpx.AsyncClient,
     body["application_type"] = "native" if urllib.parse.urlparse(redirect).hostname in _LOOPBACK else "web"
     response = await http.post(endpoint, json=body)
     if response.status_code not in (200, 201):
-        raise refusal("registration_rejected", f"{oauth_error(response)} from {endpoint}")
+        refused = refusal("registration_rejected", f"{oauth_error(response)} from {endpoint}")
+        refused.gated = response.status_code in (401, 403)
+        raise refused
     info = await handle_registration_response(response)
     return {"client_id": info.client_id, "client_secret": info.client_secret,
             "token_endpoint_auth_method": info.token_endpoint_auth_method or "none", "redirect_uri": redirect,
@@ -836,6 +868,13 @@ async def _lift_dispatch(grant: Grant, nonce: str, digest: str) -> bool:
 
 
 def _file_consent(target: Grant, doc: Dict[str, Any], signed: Dict[str, Any], nonce: str) -> Dict[str, Any]:
+    if doc.get("issuer") not in (None, signed.get("issuer")):
+        # Keep a resource's explicit demand from the latest record under the filing lock, not the old grant's scope.
+        if demand := resource_scope_requirement(doc):
+            doc["required_scope"] = demand
+        else:
+            for key in ("required_scope", "required_scope_since"):
+                doc.pop(key, None)
     _settle_scope_requirement(doc, signed["tokens"], snapshot=signed)
     doc.update(signed, consent_nonce=nonce, sign_in={"state": SIGNED_IN, "since": utc_now_iso()})
     _save_sign_in(target, doc)

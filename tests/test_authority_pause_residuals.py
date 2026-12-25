@@ -95,6 +95,10 @@ def test_existing_terminal_callers_keep_their_fact_when_wrapup_authority_fails(t
 
     monkeypatch.setattr(loop, "_call_forced_model_once", refused)
     if rail == "budget":
+        from tests._usage_store_testing import fresh_tariff_reads
+
+        fresh_tariff_reads(monkeypatch)  # no catalog prices the round's route: unknown, so it pays
+        monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # live: spent
         ctx.accumulated_usage["rounds"] = 1  # real work already happened; global remainder really is zero
         text, usage, _trace = loop._check_budget_limits(ctx, 0.0)
         assert usage["reason_code"] == "budget_exhausted" and "total budget is spent" in text

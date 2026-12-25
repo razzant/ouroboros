@@ -8,7 +8,7 @@ import test from 'node:test';
 
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
 import { getNotifier } from '../modules/notifications.js';
-import { forgetSettingRows, readSettings, settingsRow } from '../modules/settings_controls.js';
+import { forgetSettingRows, outcomeLine, readSettings, settingsRow } from '../modules/settings_controls.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { policyValueLabel } from '../modules/settings_policy.js';
 import { HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
@@ -16,14 +16,14 @@ import { forgetUnsavedRules, rulesSaveWords, spareWords } from '../modules/setti
 import { tunePermissionRows, voiceFacts } from '../modules/settings_ui.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
-const MY_PAGES = ['permissions', 'rules', 'appearance', 'notifications', 'voice', 'computer', 'computer/advanced', 'computer/about'];
+const MY_PAGES = ['permissions', 'permissions/second-check', 'rules', 'appearance', 'notifications', 'voice', 'computer', 'computer/advanced', 'computer/about'];
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const settle = async (rounds = 10) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const EFFECTS = { OUROBOROS_RUNTIME_MODE: 'restart', OUROBOROS_SERVER_HOST: 'restart', OUROBOROS_SAFETY_MODE: 'next_task',
     OUROBOROS_CONSCIOUSNESS_SAFETY_MODE: 'next_task', OUROBOROS_TASK_REVIEW_MODE: 'next_task', OUROBOROS_NETWORK_PASSWORD: 'now',
     OUROBOROS_SAFETY_OWNER_RULES: 'next_task', OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS: 'now', OUROBOROS_UI_DIR: 'restart',
-    OUROBOROS_MAX_WORKERS: 'now', OUROBOROS_EXTRA_CA_BUNDLE: 'next_task' };
+    OUROBOROS_MAX_WORKERS: 'now', OUROBOROS_EXTRA_CA_BUNDLE: 'next_task_engine' };
 
 /** A settings server: the document (the password masked, as the server masks it), the owner endpoints with their
  *  receipts (a secret's withheld), what a read derives from them, and Show's read of the stored password. */
@@ -60,6 +60,7 @@ function fakeServer(routes, values = {}) {
     route('/api/owner/safety-mode', ({ mode, kind }) => ({ ok: true, safety_mode: mode,
         changes: write({ [kind === 'consciousness' ? 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE' : 'OUROBOROS_SAFETY_MODE']: mode }) }));
     route('/api/owner/safety-rules', ({ rules }) => ({ ok: true, rules, changes: write({ OUROBOROS_SAFETY_OWNER_RULES: rules }) }));
+    route('/api/owner/safety-model', ({ settings }) => ({ ok: true, changes: write(settings || {}) }));
     route('/api/owner/auto-grant', ({ enabled }) => ({ ok: true, enabled, changes: write({ OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS: String(enabled) }) }));
     server.revealed = [];
     routes.set('/api/settings/secret', async (_url, init) => {
@@ -140,7 +141,7 @@ test('the Safety scale reads Off, Outgoing, + Commands wherever it is drawn, and
     for (const id of ['OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE']) {
         assert.deepEqual(page.row(id).querySelectorAll('[data-setting-value]').map((button) => button.textContent), ['Off', 'Outgoing', '+ Commands']);
     }
-    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.');
+    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.');
     assert.equal(page.meta('OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'), 'Messages, posts, skills, connectors and starting work are read first.');
     // No module of the client spells the old labels of this scale beside its stored values.
     for (const name of fs.readdirSync(new URL('../modules/', import.meta.url)).filter((file) => file.endsWith('.js'))) {
@@ -172,7 +173,7 @@ test('Permissions paints both Safety sources, drops the old source on press, and
             routes.set(route, async (...args) => { await write.promise; return send(...args); });
         } });
     assert.match(page.meta(owner), /read first\. From the launch environment\.$/);
-    assert.match(page.meta(own), /ordinary file edits\. Saved in Settings\.$/);
+    assert.match(page.meta(own), /or restrict program access\. Saved in Settings\.$/);
     known = false;
     await page.shown();
     assert.equal(page.meta(own), 'Could not read the Safety level. Reopen Settings to try again.');
@@ -185,7 +186,7 @@ test('Permissions paints both Safety sources, drops the old source on press, and
     const press = page.press(page.option(owner, 'full'));
     await settle();
     try {
-        assert.match(page.meta(owner), /^Also checks selected commands and inline scripts\./);
+        assert.match(page.meta(owner), /^Also checks selected commands and edits,/);
         assert.doesNotMatch(page.meta(owner), /From the launch environment/);
     } finally {
         write.resolve();
@@ -360,7 +361,7 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     assert.equal(page.container.querySelector('[data-safety-spares]').textContent,
         'No safety check went to a spare model in the last 24 h. 0 checks with a recorded verdict in the same span.',
         'the spare-model line is read from the same tail');
-    for (const [id, to] of [['permissions:rules', 'rules'], ['permissions:supervisor', 'models/role/safety'], ['permissions:second-check', 'agents'],
+    for (const [id, to] of [['permissions:rules', 'rules'], ['permissions:supervisor', 'models/role/safety'], ['permissions:second-check', 'permissions/second-check'],
         ['permissions:reviewers', 'agents']]) {
         await page.press(page.row(id));
         assert.equal(page.opened.at(-1), to, id);
@@ -396,21 +397,167 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     assert.deepEqual(kept.server.writes('/api/settings'), [{ [CAP]: '5' }, { [CAP]: '4' }]);
 });
 
-test('Second check says its state in one phrase; what makes an agent ready and what no replay measured wait in the More under its door', async (t) => {
+test('Second check says its state in one phrase and opens the dedicated permissions/second-check page', async (t) => {
     const page = await open(t, 'permissions', { values: { OUROBOROS_SUBAGENTS: { enabled: true, items: [] } } });
     const door = page.row('permissions:second-check');
-    assert.equal(page.meta('permissions:second-check'), 'Off. No agent is ready to re-check flagged actions.');
+    assert.equal(page.meta('permissions:second-check'), 'Off');
     // A door row is one press, so its More is the element right after it, never inside the button.
     const more = door.nextElementSibling;
     assert.deepEqual([more?.tagName?.toLowerCase(), more?.classList?.contains('settings-row-more'), door.querySelector('details')],
         ['details', true, null]);
     assert.equal(more.querySelector('summary').textContent, 'More');
-    assert.equal(more.querySelector('.settings-row-copy').textContent, 'An agent is ready to re-check when it is enabled and runs '
-        + 'an API model with Packet delivery. Not measured yet: no replay of real checks exists.');
+    assert.equal(more.querySelector('.settings-row-copy').textContent,
+        'Runs blind on the same masked call only when the Safety Supervisor flags an action (zero cost on SAFE calls), and replaces the first verdict.');
     await page.press(door);
-    assert.equal(page.opened.at(-1), 'agents', 'the row still opens Agents, where an agent is made ready and marked');
+    assert.equal(page.opened.at(-1), 'permissions/second-check');
     // A door without a More draws none after it.
     assert.equal(page.row('permissions:supervisor').nextElementSibling, door);
+
+    // Mount the dedicated Second check page: Source picker composes provider routes, no Ultrafast option,
+    // sends app origin + if_unchanged tokens, distinguishes dormant legacy marks, and Turn off clears it.
+    const recheckPage = await open(t, 'permissions/second-check', { values: { OUROBOROS_MODEL_SAFETY_RECHECK: '' } });
+    const sourceSelect = recheckPage.container.querySelector('[data-recheck-source]');
+    const modelInput = recheckPage.container.querySelector('[data-recheck-model]');
+    const procSelect = recheckPage.container.querySelector('[data-recheck-processing]');
+    assert.doesNotMatch(procSelect.innerHTML, /ultrafast/, 'Processing never offers Main-only Ultrafast');
+    sourceSelect.value = 'anthropic';
+    await sourceSelect.fire('change', { target: sourceSelect });
+    modelInput.value = 'claude-opus-5.5';
+    await modelInput.fire('input', { target: modelInput });
+    procSelect.value = 'standard';
+    await procSelect.fire('change', { target: procSelect });
+    const saveBtn = recheckPage.container.querySelector('[data-editor-save]');
+    const offBtn = recheckPage.container.querySelector('[data-recheck-off]');
+    await saveBtn.fire('click');
+    await settle();
+    const firstWrite = recheckPage.server.writes('/api/owner/safety-model').at(-1);
+    assert.deepEqual(firstWrite.settings, {
+        OUROBOROS_MODEL_SAFETY_RECHECK: 'anthropic::claude-opus-5.5',
+        OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
+        OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: 'standard',
+    });
+    await offBtn.fire('click');
+    await settle();
+    const secondWrite = recheckPage.server.writes('/api/owner/safety-model').at(-1);
+    assert.deepEqual(secondWrite.settings, {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
+        OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '',
+    });
+
+    // A dormant legacy mark (disabled row) is NOT pre-filled as active or called "Currently using".
+    const dormant = await open(t, 'permissions/second-check', { values: {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'old', enabled: false, rechecks_flags: true, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' },
+        }] }),
+    } });
+    assert.equal(dormant.container.querySelector('[data-recheck-model]').value, '');
+    assert.match(dormant.container.querySelector('[data-recheck-legacy]').textContent, /currently off/i);
+    assert.doesNotMatch(dormant.container.querySelector('[data-recheck-legacy]').textContent, /Currently using/);
+
+    // Flat OUROBOROS_SUBAGENT_COMPUTERS remote placement marks legacy subscription row off (never pre-filled).
+    const remoteLegacy = await open(t, 'permissions/second-check', { values: {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_SUBAGENT_COMPUTERS: JSON.stringify({ second: 'vps' }),
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'second', enabled: true, rechecks_flags: true, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'claudexor::codex=gpt-6.3-astra' },
+        }] }),
+    } });
+    assert.equal(remoteLegacy.container.querySelector('[data-recheck-model]').value, '');
+    assert.match(remoteLegacy.container.querySelector('[data-recheck-legacy]').textContent, /remote engine/i);
+
+    // Subscription harness picker composes claudexor::<harness>=<model>, and xhigh legacy effort is disclosed.
+    const xhighLegacy = await open(t, 'permissions/second-check', { values: {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'deep', enabled: true, rechecks_flags: true, delivery: 'packet', effort: 'xhigh',
+            route: { kind: 'api_model', target_id: 'claudexor::codex=gpt-6.3-astra' },
+        }] }),
+    } });
+    assert.match(xhighLegacy.container.querySelector('[data-recheck-legacy]').textContent, /xhigh effort.*High effort/);
+    assert.equal(xhighLegacy.container.querySelector('[data-recheck-source]').value, 'subscription:codex');
+    assert.equal(xhighLegacy.container.querySelector('[data-recheck-model]').value, 'gpt-6.3-astra');
+    await xhighLegacy.container.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.equal(xhighLegacy.server.writes('/api/owner/safety-model').at(-1).settings.OUROBOROS_MODEL_SAFETY_RECHECK,
+        'claudexor::codex=gpt-6.3-astra');
+
+    // Error envelope handling: 500 with body.saved=true never claims "Not saved.", 409 reloads, unknown stays unknown,
+    // and a background read arriving while dirty does NOT overwrite draftBaseline tokens.
+    const sentOpts = [];
+    let readIdx = 0;
+    const reads = [
+        { OUROBOROS_MODEL_SAFETY_RECHECK: 'openai/a', _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-A' } } },
+        { OUROBOROS_MODEL_SAFETY_RECHECK: 'openai/b', _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-B' } } },
+    ];
+    let saveBehavior = () => Promise.resolve({ ok: true });
+    const customBox = new NodeStub();
+    const customHandle = settingsPageFor('permissions/second-check').mount(customBox, {
+        path: 'permissions/second-check', row: '',
+        ctx: { readSettings: async () => reads[Math.min(readIdx++, reads.length - 1)] },
+        save: (payload, opts) => { sentOpts.push({ payload, opts }); return saveBehavior(payload, opts); },
+    });
+    t.after(() => customHandle.unmount());
+    await settle();
+    const cModel = customBox.querySelector('[data-recheck-model]');
+    cModel.value = 'openai/draft';
+    await cModel.fire('input', { target: cModel });
+    // Trigger background page-shown read returning tok-B while dirty -> Save must still send tok-A!
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    const err500 = Object.assign(new Error('HTTP 500'), { status: 500, body: { saved: true, error: 'projection failed' } });
+    saveBehavior = () => Promise.reject(err500);
+    await customBox.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.equal(sentOpts.at(-1).opts.ifUnchanged.OUROBOROS_MODEL_SAFETY_RECHECK, 'tok-A');
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Saved, with a follow-up error/);
+    const err409 = Object.assign(new Error('HTTP 409'), { status: 409, body: { code: 'settings_changed_elsewhere', error: 'changed' } });
+    saveBehavior = () => Promise.reject(err409);
+    await customBox.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Changed elsewhere/);
+    // Lost response reconciles against the re-read: when the saved read matches the submitted payload, settles Saved.
+    reads.push({ OUROBOROS_MODEL_SAFETY_RECHECK: 'openai/lost-ok', OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '',
+        OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '', _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-C' } } });
+    readIdx = reads.length - 1;
+    cModel.value = 'openai/lost-ok';
+    await cModel.fire('input', { target: cModel });
+    saveBehavior = () => Promise.reject(new TypeError('network dropped'));
+    await customBox.querySelector('[data-editor-save]').fire('click');
+    await settle();
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Saved · applies from the next task/);
+    // Lost Turn off must NOT claim Saved when a legacy rechecks_flags row still survives on disk.
+    const survivingLegacy = {
+        OUROBOROS_MODEL_SAFETY_RECHECK: '', OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '', OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'leg', enabled: true, rechecks_flags: true, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' },
+        }] }),
+        _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-L', OUROBOROS_SUBAGENTS: 'tok-S' } },
+    };
+    reads.push(survivingLegacy);
+    readIdx = reads.length - 1;
+    globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+    await settle();
+    await customBox.querySelector('[data-recheck-off]').fire('click');
+    await settle();
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Outcome unknown/);
+    // Once the legacy mark is actually cleared on disk, a lost Turn off reconciles as Saved.
+    reads.push({
+        OUROBOROS_MODEL_SAFETY_RECHECK: '', OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: '', OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: '',
+        OUROBOROS_SUBAGENTS: JSON.stringify({ enabled: true, items: [{
+            subagent_id: 'leg', enabled: true, rechecks_flags: false, delivery: 'packet',
+            route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' },
+        }] }),
+        _meta: { tokens: { OUROBOROS_MODEL_SAFETY_RECHECK: 'tok-L2', OUROBOROS_SUBAGENTS: 'tok-S2' } },
+    });
+    readIdx = reads.length - 1;
+    await customBox.querySelector('[data-recheck-off]').fire('click');
+    await settle();
+    assert.match(customBox.querySelector('[data-editor-result]').textContent, /Saved · Second check is off from the next task/);
 });
 
 test('Second check\'s More waits for a read: none after a failed one, shown in place by a later one, none under an organization\'s Supervisor', async (t) => {
@@ -439,13 +586,13 @@ test('Second check\'s More waits for a read: none after a failed one, shown in p
     const drawn = door();
     assert.equal(skips.textContent, 'No safety checks let through in the last 24 h.');
     // A later read finds an ordinary install: the More is shown on the drawn page, which keeps its door and counters.
-    const words = 'An agent is ready to re-check when it is enabled and runs an API model with Packet delivery. '
-        + 'Not measured yet: no replay of real checks exists.';
+    const words = 'Runs blind on the same masked call only when the Safety Supervisor flags an action '
+        + '(zero cost on SAFE calls), and replaces the first verdict.';
     await read(200);
     assert.deepEqual([door() === drawn, container.querySelector('[data-safety-skips]') === skips, skips.textContent],
         [true, true, 'No safety checks let through in the last 24 h.']);
     assert.deepEqual([door().querySelector('[data-setting-meta]').textContent, more().hidden, more().querySelector('.settings-row-copy').textContent],
-        ['Off. No agent is ready to re-check flagged actions.', false, words]);
+        ['Off', false, words]);
     // Each read says its own words there: a paragraph drawn from an earlier read is replaced in place.
     more().querySelector('.settings-row-copy').textContent = 'From an earlier read.';
     await read(200);
@@ -818,8 +965,18 @@ test('Advanced holds what an installation rarely changes, and About the reset in
         await advanced.container.fire('change', { target: field });
         await settle();
     };
-    await type('OUROBOROS_EXTRA_CA_BUNDLE', '/etc/ssl/extra.pem');
-    assert.equal(advanced.line('OUROBOROS_EXTRA_CA_BUNDLE'), 'Saved · applies to new tasks · was none');
+    const bundle = 'OUROBOROS_EXTRA_CA_BUNDLE';
+    const path = '/etc/ssl/extra.pem';
+    const caMore = advanced.row(bundle).querySelector('.settings-row-more');
+    assert.equal(caMore?.tagName, 'details');
+    assert.ok(caMore.querySelector('.settings-row-copy')?.textContent.trim(), 'More contains the CA help');
+    await type(bundle, path);
+    assert.deepEqual(advanced.server.writes('/api/settings').at(-1), { [bundle]: path });
+    // The real row must forward the server effect through the save path, not fall back to the older next_task default.
+    const saveLine = (effect) => outcomeLine(rowById(bundle), { state: 'saved', old: '', effect }).text;
+    const caLine = advanced.line(bundle);
+    assert.equal(caLine, saveLine('next_task_engine'));
+    assert.notEqual(caLine, saveLine('next_task'), 'the engine start effect must remain visible');
     await type('OUROBOROS_UI_DIR', '/srv/ui');
     assert.equal(advanced.line('OUROBOROS_UI_DIR'), 'Saved · applies after restart');
     assert.equal(advanced.meta('OUROBOROS_UI_DIR'), 'Running: the built-in interface · after restart: /srv/ui');
@@ -1018,6 +1175,97 @@ test('a page opened after a read paints its own facts and tunes its choices from
     await settle();
     assert.deepEqual(access(), before);
 });
+
+for (const path of ['computer', 'permissions']) {
+    test(`${path}: a page of rows opened cold applies the first read that lands, whoever made it: its own failed, a neighbour's answered`, async (t) => {
+        forgetSettingRows();
+        const env = setup(t);
+        const server = fakeServer(env.routes);
+        const document = server.document;
+        server.document = () => {
+            const read = document();
+            Object.assign(read._meta, { reachability: 'lan_reachable', recommended_url: 'http://192.0.2.1:8000' });
+            read._meta.policy_state.deployment = { access_max: 'pro', min_coverage: 'full', checker: { model: 'anthropic@safety::checker' } };
+            return read;
+        };
+        const answer = env.routes.get('/api/settings');
+        const gates = [];
+        env.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST') return answer(url, init);
+            const gate = deferred();
+            gates.push(gate);
+            return (await gate.promise) ? answer(url, init) : response({ error: 'offline' }, 500);
+        });
+        const neighbour = readSettings().catch(() => null);  // another page's read, made first and still out
+        const container = new NodeStub();
+        const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings } });
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
+        await settle();
+        gates.slice(1).forEach((gate) => gate.resolve(false));  // the page's own read fails
+        await settle();
+        gates[0].resolve(true);
+        await neighbour;
+        await settle();
+        const row = (id) => container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+        if (path === 'computer') {
+            assert.match(container.querySelector('[data-lan-address]').textContent, /^http:\/\/192\.0\.2\.1:8000/, 'This computer says the address for other devices');
+        } else {
+            const offered = row('OUROBOROS_RUNTIME_MODE').querySelectorAll('[data-setting-value]').map((button) => button.dataset.settingValue);
+            assert.equal(offered.includes('cyber_pro'), false, 'Permissions offers nothing the organization closes');
+        }
+        handle.unmount();
+    });
+}
+
+for (const path of ['computer', 'permissions']) {
+    test(`${path}: a page of rows ends on the document the reader accepted when its own read answers late with an older one`, async (t) => {
+        forgetSettingRows();
+        const env = setup(t);
+        const server = fakeServer(env.routes);
+        const document = server.document;
+        let newer = false;  // the newer document: reached on the network, an organization holding Access at Pro
+        server.document = () => {
+            const read = document();
+            if (!newer) return read;
+            Object.assign(read._meta, { reachability: 'lan_reachable', recommended_url: 'http://192.0.2.1:8000' });
+            read._meta.policy_state.deployment = { access_max: 'pro', min_coverage: 'full', checker: { model: 'anthropic@safety::checker' } };
+            return read;
+        };
+        const answer = env.routes.get('/api/settings');
+        const gates = [];
+        env.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST') return answer(url, init);
+            const gate = deferred();
+            gates.push(gate);
+            await gate.promise;
+            return answer(url, init);
+        });
+        const container = new NodeStub();
+        const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings } });
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
+        await settle();
+        const own = gates.slice();
+        assert.ok(own.length > 0, 'the page made its own read');
+        newer = true;
+        const neighbour = readSettings();  // made elsewhere after the page's own, and answered first
+        await settle();
+        gates.at(-1).resolve();
+        await neighbour;
+        await settle();
+        const row = (id) => container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+        const facts = () => (path === 'computer' ? container.querySelector('[data-lan-address]').textContent
+            : row('OUROBOROS_RUNTIME_MODE').querySelectorAll('[data-setting-value]').map((button) => button.dataset.settingValue).includes('cyber_pro'));
+        const landed = facts();
+        if (path === 'computer') assert.match(landed, /^http:\/\/192\.0\.2\.1:8000/, 'This computer says the address the newer read gives');
+        else assert.equal(landed, false, 'Permissions offers nothing the organization closes');
+        // The page's own read answers last with what the server held before: the page keeps the newer document.
+        newer = false;
+        own.forEach((gate) => gate.resolve());
+        await settle();
+        assert.deepEqual(facts(), landed, 'an overtaken answer puts no older document on the page');
+        handle.unmount();
+    });
+}
 
 test('Your rules follows the reads made anywhere: its own fails while a newer one runs, then says what that one and the next find', async (t) => {
     forgetSettingRows();

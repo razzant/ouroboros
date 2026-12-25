@@ -131,23 +131,26 @@ def test_owned_job_waits_off_q_then_uses_its_one_copy(env, monkeypatch, seam):
 
 @pytest.mark.parametrize("reason", ["contention", "uninspectable"])
 def test_nested_queue_refusal_retries_only_positive_contention(env, monkeypatch, reason):
-    from ouroboros import projects_registry
+    """The final put of a prepared child reads the task bindings before Q (``bindings_before_q(fresh=True)``),
+    and the queue raises that read's failure under Q as its own typed refusal. Contention puts the same token
+    again; another busy reason refuses the child, which is never admitted. Either way its copy is made once."""
+    from ouroboros import store_bindings
 
     event = env.request("inner-busy")
     copies, reads, tokens = spy_provisions(monkeypatch), [], []
-    original = projects_registry.task_project_membership
+    original = store_bindings._current
 
-    def membership(root, task, *, bindings_snapshot=None):
-        if task.get("id") == "inner-busy":
-            reads.append(task["id"])
-            tokens.append(queue.ADMISSION_RESERVATIONS.get("inner-busy"))
+    def current(root, key):  # every store read of the bindings; the put's own is in a before-Q scope after the copy
+        if copies and None in (store_bindings._ONE_READ.get() or {}) and queue.ADMISSION_RESERVATIONS.get("inner-busy"):
+            reads.append(queue._queue_lock._is_owned())
+            tokens.append(queue.ADMISSION_RESERVATIONS["inner-busy"])
             if len(reads) == 1:
-                raise store.StoreBusy("held Project read", reason=reason)
-        return original(root, task, bindings_snapshot=bindings_snapshot)
+                raise store.StoreBusy("held bindings read", reason=reason)
+        return original(root, key)
 
-    monkeypatch.setattr(projects_registry, "task_project_membership", membership)
+    monkeypatch.setattr(store_bindings, "_current", current)
     assert env.dispatch_returns(event) and env.gen.wait_idle(_WAIT_SEC)
-    assert copies == ["inner-busy"]
+    assert copies == ["inner-busy"] and reads and not any(reads), "the put reads its bindings before Q, never under it"
     if reason == "contention":
         assert len(reads) == 2 and tokens[0] == tokens[1] and tokens[0]
         assert env.pending_ids() == ["inner-busy"] and env.row("inner-busy")["status"] == STATUS_SCHEDULED
@@ -215,30 +218,31 @@ def test_possible_enqueue_is_not_retried_on_typed_contention(env, monkeypatch):
 
 
 def test_queue_refusal_flag_after_actual_append_never_authorizes_retry(env, monkeypatch):
+    """A custody sentinel, not a claim that the real guard fails there: the real guard admits the child of a
+    registered room, then a contended failure is raised at its exit, after the append. The refusal flag this
+    leaves is never read as an unsent put: the row keeps queue custody, uncertain, and its copy is not made again."""
     from ouroboros import projects_registry
+    from ouroboros.startup_migrations import prepare_startup_state
 
+    prepare_startup_state(env.data)
+    projects_registry.create_project(env.data, "bound", name="Bound")
     event = env.request("post-append")
-    real_membership = projects_registry.task_project_membership
-    real_view = projects_registry.project_admission_view
-    calls = []
-    # Use the real queue's guarded append but inject its failing context exit.
-    monkeypatch.setattr(projects_registry, "task_project_membership", lambda root, task, *, bindings_snapshot=None: (
-        ("bound", False) if task.get("id") == "post-append"
-        else real_membership(root, task, bindings_snapshot=bindings_snapshot)))
-    monkeypatch.setattr(projects_registry, "project_admission_view", lambda root, project, **kw: (
-        {"project_id": "bound", "project": {"id": "bound"}} if project == "bound"
-        else real_view(root, project, **kw)))
+    event["project_id"] = "bound"  # the parent's Project, frozen when the request is read
+    copies, calls = spy_provisions(monkeypatch), []
+    real_guard = projects_registry.project_admission_guard
 
     @contextlib.contextmanager
     def guard(*args, **kwargs):
-        calls.append("enter")
-        yield
+        calls.append(queue._queue_lock._is_owned())
+        with real_guard(*args, **kwargs) as project:
+            yield project
         assert env.pending_ids() == ["post-append"]
         raise store.StoreBusy("commit window after append", reason="contention")
 
     monkeypatch.setattr(projects_registry, "project_admission_guard", guard)
     assert env.dispatch_returns(event) and env.gen.wait_idle(_WAIT_SEC)
-    assert calls == ["enter"] and env.pending_ids() == ["post-append"]
+    assert copies == ["post-append"] and calls == [True], "one copy, one guarded append under Q"
+    assert env.pending_ids() == ["post-append"]
     admitted = queue.PENDING[0]
     assert admitted.get("_admission_uncertain") and not admitted.get("_admission_never_admitted")
     # The receipt preceded the put and the put happened: the claim is closed, never refused or retried.

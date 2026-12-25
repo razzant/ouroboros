@@ -69,6 +69,7 @@ class ChatHistoryQuiz(TypedDict, total=False):
     stake: str
     assumption: str
     state: str
+    state_verified: bool  # true only when this read found this state in the task's current quiz block
     wait_for_answer: bool
     wait_ended_at: str
     presence_contact: PresenceContact
@@ -133,8 +134,33 @@ class PlaceHistoryFacts(TypedDict, total=False):
     non_text: List[Dict[str, str]]  # the connector's {kind, description} beside the words (kind state_change: a change), never speech
 
 
+class WorkTitleField(TypedDict, total=False):
+    """A work's authored name where one titled it: its record's ``title`` (an admission's, or a Continue's adoption),
+    never a stand-in for its closing sentence, whatever its words (``task_episodes.js``)."""
+
+    title: str
+
+
+class ActivityRunTitle(TypedDict):
+    text: str
+    task_attempt: int  # the outward census/queue attempt, not an inferred result attempt
+    own_time_title: NotRequired[Literal[True]]  # only this exact text is the host title
+
+
+class CompletionLineFields(TypedDict, total=False):
+    """A finished work's closing sentence, live, in history and frozen (``completion_gist``): ``wake_summary`` is its
+    first sentence, the words a name is compared with (a Project root's, for its Main portal too); ``wake_line``,
+    only where longer, the line shown for it."""
+
+    wake_summary: str
+    wake_line: str
+    # Whether the name beside it stands in for that sentence (``project_naming.summary_stands_as_name``): on the work's
+    # own carriers, read from its whole record; on a Main mirror, frozen at publication for its task_name, true or absent.
+    named_by_summary: bool
+
+
 # `ts` is the publication time.
-class HistoricalTerminal(TypedDict, total=False):
+class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     """Facts frozen on one published ending. Its publication time and observed end time are separate."""
 
     status: Required[str]
@@ -145,13 +171,17 @@ class HistoricalTerminal(TypedDict, total=False):
     task_attempt: int
     terminal_time: Dict[str, Any]
     terminal_delivery: Dict[str, Any]
-    wake_summary: str
     suggested_name: str
+    own_time_title: bool
     schedule_name: str
+    initiator: str
+    continue_requester: str
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
     schedule_report_only: bool
+    convertible_to_project: bool
+    main_message_sent: bool
 
 
 class DeclaredAuthor(TypedDict, total=False):
@@ -167,8 +197,10 @@ class DeclaredAuthor(TypedDict, total=False):
 class AgentNoteFields(TypedDict, total=False):
     """The program's author and optional letter id, on both the live echo and its history row."""
 
-    declared_author: DeclaredAuthor  # an agent's note in Main: never the owner's words
+    declared_author: DeclaredAuthor  # an agent's note in Main or a Project room: never the owner's words
     late_report_id: str  # the letter's display id, not the host return reference
+    agent_note_origin: Dict[str, str]  # history row only: the return address the note declared, data, never authority
+    agent_note_routing: Dict[str, Any]  # history row only: why it landed in Main (``main_ambiguous`` and its candidates)
 
 
 class PeerLetterPart(TypedDict, total=False):
@@ -218,7 +250,7 @@ class PeerLetterCardFact(TypedDict, total=False):
     answer_chars: int
 
 
-class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
+class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, total=False):
     """One ``GET /api/chat/history`` row. Every row has the six required keys; a stored row also
     has ``history_id`` and ``history_position``. Live frames call ``text`` ``content``.
 
@@ -232,6 +264,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     text: Required[str]
     role: Required[Literal["user", "assistant", "system"]]
     ts: Required[str]  # the stored row's time, the same string its live frame carried
+    reading_at: str  # overrides ts for merging chronological portions, never for display
     is_progress: Required[bool]
     system_type: Required[str]  # the row's kind; "" for an ordinary message
     task_id: Required[str]
@@ -242,6 +275,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     row_address: str
     reply_excerpt_disabled: bool
     reply_author_label: str  # whom a Reply to this row names: You, Ouroboros, System or the recorded speaker
+    reply_author_default: Literal[True]  # host-derived role label; an equal supplied name is literal
     row_client_message_id: str  # a row's own saved name (outgoing rows; host-fact ingress such as a call's opening); on an outgoing row, the same as its client_message_id
     reply_to: ChatReplyReference
     relay: Dict[str, Any]
@@ -265,6 +299,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     chat_annotation: Dict[str, Any]  # the routing outcome shown on an owner message
     origin_id: str
     source_row_address: str  # the physical original of a retained copy, even outside this store
+    project_row_address: str  # a Main completion copy's answer row in its Project, as live (an older copy's, derived on read)
     origin_projected: bool  # a Project's start message rebuilt from its binding's own copy
     # retained card input, not bubble text.
     opening_input_kind: Literal["owner_press", "owner_card_input", "owner_quiz_answer", "owner_mailbox"]
@@ -277,7 +312,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     caption: str
     size_bytes: int
     actions: List[Dict[str, str]]  # LinkAction rows: {label, url} or {label, place}
-    title: str
+    title: str  # a links row's heading; on a task's row, its work's authored name (WorkTitleField)
     quiz: ChatHistoryQuiz
     card: ChatHistoryCard
     summary_kind: str
@@ -287,6 +322,9 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     task_phase: str
     task_attempt: int
     task_outcome: Union[str, Dict[str, Any]]  # a legacy status or the recorded ending
+    # The model its reply came from, as its ending recorded it; ``standard_retry`` (strict true): that attempt's
+    # provider answered the host's Standard resend. The owner's own history only (``lead_fact.owner_only_execution``).
+    model_execution: Dict[str, Any]
     historical_terminal: HistoricalTerminal
     current_outcome: Dict[str, Any]  # separately scoped by its own task_attempt and terminal_time when known
     terminal_time: Dict[str, Any]
@@ -297,12 +335,18 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     delegated_runs_unreconciled: List[str]
     peer_letter_card: PeerLetterCardFact  # a letter's card, a progress row of its own (never the task's carrier)
     review_projection: Dict[str, Any]
-    wake_summary: str
+    review_overrides: Dict[str, Any]
+    completion_notice: Dict[str, Any]
     suggested_name: str
+    own_time_title: bool
     schedule_name: str
+    initiator: str
+    continue_requester: str
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
+    convertible_to_project: bool
+    main_message_sent: bool
     model_waits: Dict[str, Any]  # system_type task_model_wait: wait_id -> the wait's latest revision
     lifecycle_virtual: bool  # the running skill operation, rebuilt on every read, never stored
     review_group: Dict[str, Any]  # folded skill review attempts of one task-bound group
@@ -328,6 +372,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     routing_tool_calls: Optional[int]
     completion_tool_calls: Optional[int]
     tool_call_counts: Optional[Dict[str, Any]]
+    wait_ended_invocation_ids: List[str]  # the counted tool_errors whose wait ended, by invocation (task_tool_metrics)
     addressing_only: str
     outcome_phase: str
     outcome_final: bool
@@ -347,12 +392,15 @@ class ChatHistoryCoverage(TypedDict):
     """``coverage`` v1: which coordinates this response delivered, per stream. A span is
     ``{from, to, chain, gaps}``: the coordinate range ``[from, to)`` of the stream, the chain
     witness and the gaps inside it (a line the import could not store, a segment it could not
-    import); null when the stream was not read. Stored order counts bytes under the one chain
+    import); null when the stream was not read. A stream read and holding no row keeps an
+    empty span ``[from, from)``: the progress-only continuation of a batch whose conversation
+    reached its beginning parks chat this way. Stored order counts bytes under the one chain
     ``dialog``. A room with imported history counts its chat rows in time order under
-    ``dialog-chrono-<end>`` (``-at-<position>`` around a row), and its span adds ``keys``
+    ``dialog-chrono-<end>`` (``-at-<position>`` around a row), and the span of a chat that
+    delivered rows adds ``keys``
     ``{from, to, frozen}``: the reading key ``[time, order, position]`` of the first frozen row above
-    each cut (null: the beginning or the present) and the frozen end (CLIENT_CONTRACT §5). Coverage
-    never proves the conversation's start."""
+    each cut (null: the beginning or the present) and the frozen end; an empty span carries
+    none, claiming no key coverage (CLIENT_CONTRACT §5). Coverage never proves the conversation's start."""
 
     v: int
     view: str
@@ -410,6 +458,7 @@ class ChatHistoryResponse(TypedDict, total=False):
     has_more: Required[bool]
     next_before_ts: str  # legacy, no longer sent
     next_cursor: Required[Optional[str]]  # pass back as ?cursor= for the next older page
+    continues_page: bool  # present only as true when next_cursor continues this bounded older batch
     page_cursor: Optional[str]  # re-reads this same page
     after_cursor: str  # the newest page and every ``after`` read: pass back as ?cursor= for what arrived since
     repairs: List[ChatHistoryMessage]  # an ``after`` read asked ``repair=settled``: the rows the window holds of a task

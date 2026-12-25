@@ -10,6 +10,7 @@ import logging
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
+from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, carried_activity, progress_ancestors, retained_activity_put
 
 log = logging.getLogger(__name__)
 
@@ -177,9 +178,19 @@ def address_task_event(running: Any, drive_root: Any, payload: Dict[str, Any]) -
     for key in ("parent_task_id", "root_task_id"):
         if not payload.get(key) and task_row.get(key):
             payload[key] = str(task_row[key])
-    if task_row.get("_execution_owner"):
-        payload.setdefault("execution_owner", dict(task_row["_execution_owner"]))
-    if task_row.get("_is_direct_chat"):
+    owner = task_row.get("_execution_owner")
+    same_carrier = True
+    if payload.get("type") == "llm_usage" and task_row:
+        from ouroboros.terminal_time import captured_task_attempt, execution_owner_attempt
+
+        # Telemetry is independent of lifecycle delivery. Its task id can now name a different attempt.
+        attempt = payload.get("task_attempt")
+        same_carrier = type(attempt) is int and attempt == captured_task_attempt(task_row, meta.get("attempt"))
+        if not same_carrier or execution_owner_attempt(task_id, owner) != attempt:
+            owner = None
+    if owner:
+        payload.setdefault("execution_owner", dict(owner))
+    if same_carrier and task_row.get("_is_direct_chat"):
         # A direct turn resumed from its exact budget pause runs on a pooled
         # worker (#1196): its frames keep the lane fact the direct lane would
         # have stamped, so the chat chrome reads the same host truth.
@@ -225,9 +236,10 @@ TASK_LINEAGE_FIELDS: Tuple[str, ...] = (
     "root_task_id", "parent_task_id", "delegation_role",
     "task_group_id", "requested_model_lane", "effective_model_lane",
 )
-# The kinds a pooled task's endpoint stamps: the telemetry lane, whose handlers
-# may run after the task left RUNNING. Control events keep their producer shape.
+# These can be addressed after the task left RUNNING, so bind chat and lineage at put.
 _TELEMETRY_KINDS = frozenset({"llm_usage", "log_event"})
+# Activity frames carry their source time and physical attempt even on the pooled endpoint.
+_DATED_KINDS = frozenset({"llm_usage", "task_heartbeat", "cognitive_operation", "main_llm_call_state"})
 
 
 def task_lineage(task: Any) -> Dict[str, str]:
@@ -242,9 +254,8 @@ class TurnEventQueue:
 
     A direct/ephemeral turn's DirectActivityRegistry entry (its only chat
     authority) dies with the turn, and a pooled task's RUNNING row is popped by
-    its ``task_done``, while the supervisor drains their queued telemetry LATER
-    (the telemetry lane is served after control, never before it), so the
-    address and the lineage must ride the event itself. Wraps the real queue and
+    its ``task_done``. Telemetry runs independently and may arrive after either,
+    so the address and lineage ride the event itself. Wraps the real queue and
     stamps the chat, the ``_is_direct_chat`` lane fact and the task's lineage
     onto its own still-unaddressed task-scoped payloads; explicit producer values
     always win. One endpoint per task, created at task start and handed down:
@@ -253,10 +264,9 @@ class TurnEventQueue:
     through untouched. The ``task_dispatch_resolved`` seam the worker already
     reports refreshes the resolved lane facts by value.
 
-    ``telemetry_only`` (the pooled factory ``task_event_queue``) limits the stamp
-    to the telemetry lane — ``llm_usage`` and ``log_event`` payloads — because a
-    pooled task's control events are handled while its RUNNING row exists and
-    keep their producer shape. The direct lane stamps every task-scoped event,
+    ``telemetry_only`` limits the pooled endpoint's chat and lineage stamp to
+    ``llm_usage`` and ``log_event``. Both endpoints stamp the time and attempt of
+    their own activity frames at put. The direct lane addresses every task-scoped event,
     plus its turn-only extras: the origin label and the Stop marker on work frames.
     ``on_frame(kind, data)`` sees each of the task's own frames as it passes, in either
     lane (its start phases are read there: ``worker_chat_lane.TurnPhaseFrames``).
@@ -280,6 +290,8 @@ class TurnEventQueue:
         self._chat_id = None if chat_id is None else int(chat_id)
         self._initiator = str(initiator or "")
         self._lineage = task_lineage(lineage)
+        self._progress_ancestors = progress_ancestors(lineage)
+        self._program_turn = bool((lineage or {}).get("admission_author"))
         self._direct_chat = bool(direct_chat)
         self._telemetry_only = bool(telemetry_only)
         # Fired once, on the first frame this proxy stamps as WORK (below):
@@ -291,6 +303,10 @@ class TurnEventQueue:
     @property
     def task_id(self) -> str:
         return self._task_id
+
+    @property
+    def bus_available(self) -> bool:
+        return getattr(self._inner, "bus_available", True)
 
     def end_turn(self) -> None:
         """The task's body ended in this process: drop its hooks (the namer's closure holds the whole task,
@@ -322,6 +338,17 @@ class TurnEventQueue:
         data = item.get("data") if kind == "log_event" else item
         if not isinstance(data, dict) or str(data.get("task_id") or "") != self._task_id:
             return item
+        progress = kind == "send_message" and data.get("is_progress") is True
+        if progress and self._progress_ancestors:
+            data[PROGRESS_ANCESTORS_FIELD] = self._progress_ancestors
+        if (progress or kind in _DATED_KINDS) and data.get("ts") in (None, ""):
+            from ouroboros.utils import utc_now_iso
+
+            data["ts"] = utc_now_iso()
+        if ((progress or kind in ("task_heartbeat", "llm_usage", "log_event"))
+                and self._attempt is not None and data.get("task_attempt") is None):
+            # The attempt follows the task id in the same payload (nested data for log_event).
+            data["task_attempt"] = self._attempt
         if kind == "task_heartbeat":  # this worker's own size rides every task's beat, both lanes (memory admission)
             from supervisor.conversation_lane import beat_rss
 
@@ -331,6 +358,8 @@ class TurnEventQueue:
                 self._on_frame(kind, data)
             except Exception:
                 log.debug("frame observer failed for %s", self._task_id, exc_info=True)
+        if kind == "main_llm_call_state" and self._phase_generation and isinstance(data.get("direct_turn"), dict):
+            data["direct_turn"]["phase_generation"] = self._phase_generation
         if kind == "task_dispatch_resolved":
             # The worker's own dispatch resolution (XG-2R.1) is the one place the
             # effective lane becomes known inside the task: refresh by value.
@@ -338,11 +367,11 @@ class TurnEventQueue:
             if isinstance(resolution, dict):
                 self._lineage.update(task_lineage(resolution))
             return item
+        if self._program_turn and kind == "send_message" and data.get("is_progress") is True:
+            data["local_only"] = True  # immutable host admission; the turn may end before this row is served
         if self._telemetry_only and kind not in _TELEMETRY_KINDS:
             return item
         self.stamp_payload(data)
-        if kind == "log_event" and self._attempt is not None and data.get("task_attempt") is None:
-            data["task_attempt"] = self._attempt
         if self._telemetry_only:
             return item
         # The turn's origin label (a consciousness wake-up) rides the
@@ -371,7 +400,15 @@ class TurnEventQueue:
         return item
 
     def put(self, item: Any, *args: Any, **kwargs: Any) -> Any:
-        return self._inner.put(self.stamp(item), *args, **kwargs)
+        item = self.stamp(item)
+        offer = retained_activity_put.get()
+        if offer is not None and (claim := carried_activity(item)) and claim[0] == offer.run:
+            put_retained = getattr(self._inner, "put_retained_activity", None)
+            if callable(put_retained):
+                offer.result = False  # an uncertain manager reply is not an acceptance receipt
+                offer.result = put_retained(item)
+                return None
+        return self._inner.put(item, *args, **kwargs)
 
     def put_nowait(self, item: Any) -> Any:
         return self._inner.put_nowait(self.stamp(item))
@@ -382,6 +419,10 @@ class TurnEventQueue:
 
     def put_unless_outstanding(self, item: Any) -> bool:
         return self._inner.put_unless_outstanding(self.stamp(item))
+
+    def delivered_activity(self, task_id: str, run_id: str) -> Optional[list]:
+        from supervisor.event_observation import delivered_activity
+        return delivered_activity(self._inner, task_id, run_id)
 
 
 # This process's task endpoints by task id, for the rows the worker's log sink
@@ -400,8 +441,8 @@ def task_event_queue(inner: Any, task: Dict[str, Any], *, initiator: Any = "",
     Captures the task's chat (``None`` when it carries none; 0 is the hidden
     partition and is kept), its lineage and its physical attempt (``task_started``'s,
     ``terminal_time.source_task_attempt``) by value, and registers itself for the
-    process's log sink. A pooled task stamps only the telemetry lane; a conversation
-    turn the lane carries (``execution_owner.lane == "conversation"``) stamps every
+    process's log sink. A pooled task addresses only usage and log frames; a conversation
+    turn the lane carries (``execution_owner.lane == "conversation"``) addresses every
     task-scoped event plus the turn-only extras — its origin label, the Stop marker
     on work frames — with the carrier's hooks (the namer on first work), as the
     in-process lane once did. Either lane's frame observer (``on_frame``) feeds its

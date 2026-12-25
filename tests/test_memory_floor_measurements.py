@@ -1,7 +1,11 @@
 """Count complete measurements, not just the rendered size of a small fixture."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 import random
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +16,25 @@ from ouroboros.section_floor import HostSection
 from ouroboros.context_timing import measured_sections, section_spans
 from ouroboros.context_view_facts import memory_facts
 from tests import _memory_scale_fixture as scale, _memory_view_synthetic as syn
+
+
+def test_cold_reply_protection_does_not_load_the_context_floor(tmp_path):
+    """Capture can protect replies in a fresh worker without loading section pricing or the reference books."""
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from ouroboros.memory_forms import mark_reply_protection
+
+rows = [{"kind": "ouroboros", "pos": 1, "address": "row:reply"}]
+mark_reply_protection(rows, {})
+assert rows[0]["protected_reply"]
+loaded = {"ouroboros.section_floor", "ouroboros.context_layout", "ouroboros.reference_books"} & sys.modules.keys()
+assert not loaded, sorted(loaded)
+"""
+    checkout = Path(__file__).resolve().parents[1]
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(checkout)], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("groups", [100, 1000])
@@ -204,11 +227,12 @@ def test_one_start_lists_a_snapshot_s_floor_elements_once(tmp_path, monkeypatch)
     assert probes[0] == 'walk' and probes.count('walk') == 1, probes  # one Max frame, one walk
     assert probes.count('re-price') <= len(facts['host_sections_addressed']) + 1 and len(renders) == 1
     fewer = dataclasses.replace(snap, conversations=snap.conversations[:1])
-    assert len(mf.floor_elements(fewer)) < len(mf.floor_elements(listed[0])) and len(listed) == 2
+    assert len(mf.degradable_elements(fewer)) < len(mf.degradable_elements(listed[0])) and len(listed) == 2
+    assert mf.floor_elements(listed[0]) and len(listed) == 3  # the table keeps no texts: a reader of them draws again
 
 
 def test_a_snapshot_s_element_table_is_never_read_under_a_different_ladder(monkeypatch):
-    """The table lives on the snapshot object, which the parse memo shares between starts: one listed under a narrowed
+    """The table lives on the snapshot object, which every reader of a plan shares: one listed under a narrowed
     ``LADDER`` (a measurement's monkeypatch) is not read once the ladder differs; the next reader lists anew."""
     forms = {'F7a', 'F5a', 'F8', 'F8a'}
     snap = syn.live_scale()
@@ -236,7 +260,7 @@ def _near_even_plan(root, monkeypatch, window, tail=61, owner=5199, pad=2, shift
         semi_stable_text='IDENTITY' + 'i' * identity, dynamic_text='\n\n'.join((runtime, skills)),
         dynamic_head_text=index, dynamic_sections=(runtime, skills), dynamic_head_sections=(index,),
         user_content_json=json.dumps('Continue.'), section_root=str(root), section_task_id='task-1',
-        memory_view_json=mv.snapshot_json(snap))
+        memory_view=canonical_view(snap))
     monkeypatch.setattr(cf, '_route_calibration_ratio', lambda *a, **kw: 1.0)
     monkeypatch.setattr(cf, 'main_output_reserve_tokens', lambda **kw: 2000)
     evidence = SimpleNamespace(route_fp='synthetic-route', status='confirmed', stale=False, window_tokens=window, source='synthetic')
@@ -383,88 +407,6 @@ def test_the_slack_alone_never_outlines_the_knowledge_index(tmp_path, monkeypatc
     assert [row["section_id"] for row in hosts] == outlined
 
 
-def _files(root):
-    return sorted((str(path.relative_to(root)), path.stat().st_size) for path in root.rglob('*') if path.is_file())
-
-
-def test_a_pairwise_start_fit_is_the_production_start_fit_and_writes_nothing(tmp_path, monkeypatch):
-    """``memory_floor.counterfactual_starts`` refits a memory in this plan's one captured frame by the start's own
-    fitter: fed the very view this task captured, it chooses the start's mode, Max room and host steps; each host
-    step is priced at the digest address its capture would publish, and nothing reaches the artifact store."""
-    from ouroboros import artifacts
-    from ouroboros.context_fit import _governance_blocks
-    from ouroboros.section_floor import predicted_section, retain_section
-
-    for window in (92000, 84000, 76000, 68000):  # a frame tight enough that the start addresses a host section
-        plan = scale.build(tmp_path, monkeypatch, window=window)
-        shown = plan.projection(plan.initial_mode).memory_facts
-        if shown.get('host_sections_addressed'):
-            break
-    assert shown.get('host_sections_addressed'), 'no fixture window made the start address a host section'
-    captured = mv.snapshot_from_json(plan.core.memory_view_json)
-    files = _files(tmp_path)
-    monkeypatch.setattr(artifacts, 'store_actor_source_bytes', lambda *a, **kw: pytest.fail('a pairwise fit wrote'))
-    fit = mf.counterfactual_starts(plan, {'as captured': captured})
-    assert _files(tmp_path) == files
-    arm = fit['arms']['as captured']
-    assert fit['measured'] and arm['mode'] == plan.initial_mode and arm['max_room'] == shown['max_room']
-    assert arm['host'] == [(row['section_id'], row['tokens_saved']) for row in shown['host_sections_addressed']]
-    sections = {part.section_id: part for part in (*plan.core.semi_stable_sections, *plan.core.dynamic_head_sections,
-                                                    *plan.core.dynamic_sections,
-                                                    *_governance_blocks(None, plan.core, mode='low')[0])}
-    assert 'body_map' in {row['section_id'] for row in shown['host_sections_addressed']}  # the Map at its parts too
-    for row in shown['host_sections_addressed']:  # the same address, hence the same pointer cost
-        assert predicted_section(sections[row['section_id']])['reader'] == row['reader']
-    # Both arms: one captured frame, only the memory view differs; nothing is fetched or captured again.
-    from ouroboros import context as context_module, tool_policy
-
-    calls, fit_projections = [], cf._view_projections
-    monkeypatch.setattr(tool_policy, 'initial_tool_schemas', lambda *a, **kw: pytest.fail('schemas refetched'))
-    monkeypatch.setattr(context_module, '_capture_context_core', lambda *a, **kw: pytest.fail('core recaptured'))
-    monkeypatch.setattr(cf, '_view_projections', lambda *a, **kw: (calls.append((a, kw)), fit_projections(*a, **kw))[1])
-    other = dataclasses.replace(captured, story=captured.story[:-1])  # a different story, the same everything else
-    mf.counterfactual_starts(plan, {'now': captured, 'proposed': other})
-    (core_a, governance_a, user_a), kw_a = calls[0][0], calls[0][1]
-    (core_b, governance_b, user_b), kw_b = calls[1][0], calls[1][1]
-    assert core_a.memory_view_json != core_b.memory_view_json and governance_a is governance_b and user_a == user_b
-    assert dataclasses.replace(core_a, memory_view_json='') == dataclasses.replace(core_b, memory_view_json='') == (
-        dataclasses.replace(plan.core, memory_view_json=''))  # runtime, knowledge, marks text, assignment, books
-    assert kw_a == kw_b and kw_a['tool_schemas'] == json.loads(plan.start_tool_schemas_json) == scale.tools()
-    assert (kw_a['provider'], kw_a['reasoning_effort']) == (plan.provider, plan.start_reasoning_effort)  # its shape
-    assert mv.snapshot_from_json(core_b.memory_view_json).marks == captured.marks
-    monkeypatch.undo()
-    retained = retain_section(sections[shown['host_sections_addressed'][0]['section_id']], root=str(tmp_path),
-                              task_id='scale-fit')
-    assert {**retained, 'predicted': True} == predicted_section(sections[retained['section_id']])
-    text = '\n'.join(mf.counterfactual_lines(fit))
-    # Review round 1 (Astra 11): a lost room names its cause by its own numbers, and the arm keeps the tool schemas and
-    # the need without them beside the need with no memory.
-    room = shown['max_room']
-    said = 'held' if room['cause'] == 'held' else f"lost, cause {mf.lowered_cause(room)}"
-    assert f"- as captured: starts {plan.initial_mode.capitalize()}; Max room {said}: window " in text and 'crowded' not in text
-    assert (f"; with no memory {room['zero_need']:,}; tool schemas {room['schemas']:,}; without them "
-            f"{room['floor_need']:,}; my story ") in text
-    assert f"This task started in {plan.initial_mode} (its start projection, a separate fact" in text
-    # The start is named by its own cause, never by the mode chosen now: a Low start resumed under the owner's Max stays
-    # Low; a Max start the window took to Low (a cause recorded) is Low, temporarily, for the window (21.11); a Max start
-    # whose route named no window says so, a held one does not (Astra 6).
-    for start, said in ((('low', ''), 'low'), (('low', 'memory'), 'Low, temporarily, for the window'),
-                        (('max', 'unmeasured'), 'Max, window not measured at the start'), (('max', ''), 'max')):
-        frame = mf.counterfactual_starts(dataclasses.replace(plan, start=start, preferred_mode='max'), {'as captured': captured})
-        assert f"This task started in {said} (its start projection" in '\n'.join(mf.counterfactual_lines(frame))
-    # Without the inputs the frame needs, the fit is named as not measured, never guessed.
-    for missing, bare in (('the tool schemas its start priced', dataclasses.replace(plan, start_tool_schemas_json=None)),
-                          ('its window record', dataclasses.replace(plan, window_record=None)),
-                          ('the captured context core and memory view', dataclasses.replace(plan, core=None))):
-        assert mf.counterfactual_starts(bare, {'as captured': captured}) == {'measured': False, 'missing': [missing]}
-    monkeypatch.setattr(cf, '_view_projections', lambda *a, **kw: {}['broken'])
-    unknown = mf.counterfactual_starts(plan, {'as captured': captured})
-    assert unknown['arms'] == {'as captured': {'unmeasured': 'KeyError'}}
-    assert mf.counterfactual_lines(unknown)[-1] == '- as captured: not measured (KeyError); its mode is unknown'
-    assert mf.counterfactual_lines({'measured': False, 'missing': ['x']})[-1] == (
-        'not measured: this task\'s plan does not hold x.')
-
-
 def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, monkeypatch):
     """``context_measurement.mode_cause`` reads why a candidate renders below the owner's mode from the plan alone:
     a start the window lowered because memory crowded its Max room is ``memory``; a Max start renders no cause; a
@@ -494,8 +436,8 @@ def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, m
     physical = cf._physical_context_for_fit(disposition)
     assert (physical.preferred_mode, physical.rendered_mode, physical.mode_cause) == ('max', 'low', 'memory')
     # The start is its own fact (``ContextFitPlan.start``): a route rebind that lowers a Max start for a smaller
-    # window (``initial_mode`` follows that selection) is a lower mode taken after the start, and the next-start
-    # read says the task started in Max; a Low start narrowed again keeps its start's cause.
+    # window (``initial_mode`` follows that selection) is a lower mode taken after the start; a Low start narrowed
+    # again keeps its start's cause.
     assert held.start == ('max', '') and crowded.start == ('low', 'memory')
     # Owner shape: the rebind keeps Max down to about 141K and Low holds only a few thousand tokens below it, now that
     # the Map's parts save little (whole books beside chapter maps once gave Low a wide band); walk down to it.
@@ -509,65 +451,92 @@ def test_a_lower_mode_names_its_cause_from_the_plans_own_start_facts(tmp_path, m
     assert rebound.initial_mode == 'low' and rebound.start == held.start
     assert (rebound.projection('low').memory_facts.get('floor') or {}).get('mode_switch')  # the rebind's own switch
     assert mode_cause(rebound, 'low') == 'after_start'
-    fit = mf.counterfactual_starts(rebound, {'as captured': mv.snapshot_from_json(rebound.core.memory_view_json)})
-    assert fit['frame']['started'] == 'max'
     narrowed = crowded.reproject_for_route(
         window_tokens=crowded.window_tokens, known_window=True, ratio=1.0, output_reserve=crowded.output_reserve_tokens,
         tool_schemas=scale.tools(), start_mode='low', refused_tokens=2_000, current_messages=crowded.messages_for('low'))
     assert narrowed.initial_mode == 'low' and mode_cause(narrowed, 'low') == 'memory'
 
 
-@pytest.mark.parametrize("old_effort,new_effort", [("high", "none"), ("none", "high")])
-def test_counterfactual_start_uses_the_rebound_provider_and_effort_together(tmp_path, monkeypatch,
-                                                                        old_effort, new_effort):
-    from ouroboros import capability_evidence as ce, context, loop, memory_view as mv
-    from ouroboros.tools.registry import ToolRegistry
-
-    plan = dataclasses.replace(scale.build(tmp_path, monkeypatch, window=1_000_000),
-                               provider="openrouter", start_reasoning_effort=old_effort)
-    tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    tools._ctx.task_id, tools._ctx.active_effort = "pair", old_effort
-    monkeypatch.setattr(context, "_context_fit_route", lambda *_a, **_kw: (
-        {"model": "openai::gpt-6-sol", "provider": "openai"},
-        ce.CapabilityEvidence(1_000_000, "confirmed", "metadata", "new-route")))
-    rebound, _ = loop._rebind_context_fit_plan(plan, tools, plan.messages_for("max"),
-        model="openai::gpt-6-sol", use_local=False, tool_schemas=scale.tools(), reasoning_effort=new_effort)
-    captured = mv.snapshot_from_json(rebound.core.memory_view_json)
-    actual = mf.counterfactual_starts(rebound, {"same memory": captured})
-    expected = mf.counterfactual_starts(dataclasses.replace(rebound, start_reasoning_effort=new_effort),
-                                       {"same memory": captured})
-    print("COUNTERFACTUAL_PAIR", old_effort, new_effort, rebound.provider, rebound.start_reasoning_effort,
-          actual["arms"]["same memory"]["max_room"], expected["arms"]["same memory"]["max_room"])
-    assert (rebound.provider, rebound.start_reasoning_effort) == ("openai", new_effort)
-    assert actual == expected
-    assert rebound.start == plan.start
+def _a_childs_views(sent=3):
+    """A parent's view of twelve placed pages whose first ``sent`` it shows by pointer, and the default child it
+    schedules, holding that level of my story (``story_floor_of``); the pages carry no lead rule, so a cut of the
+    child's own walk is an opening, an emergency. The last record is an account of the first page: the child's view
+    is also given as a selection's capture tells that page by the account."""
+    story = syn.placed_pages(12, 3_000)
+    for page in story:
+        page.pop('lead_rule')
+    story[-1].update(kind='account', selection='selection-001', signer='root', written='2026-09-01',
+                     sources=[{'id': story[0]['id'], 'revision': story[0]['id'], 'revision_known': True}])
+    parent = syn.snapshot(story=story)
+    level = mf._elements(parent).level({('F5', page['id']) for page in story[:sent]})
+    child = dataclasses.replace(syn.snapshot(role='child', story=story),
+                                story_floor=mf.carried_story_floor(mf.story_floor_of(syn.held_plan(parent, level), 'max')))
+    told = dataclasses.replace(child, story=[{**entry, 'told_by': story[-1]['id']} if entry['id'] == story[0]['id']
+                                             else entry for entry in child.story])
+    return parent, child, told
 
 
-def test_a_pairwise_start_fit_reaches_the_starts_own_rescued_input(tmp_path, monkeypatch):
-    """A large owner-Nano assignment no view of the window holds whole starts on its retained exact input pointer
-    (``context_input_selection.rescued_start``): fed the very view it captured, the pairwise next-start fit applies
-    that captured rescue as production does and chooses the same start; it neither reads nor writes for it. Without a
-    captured rescue the next start's input is unknown: not measured, never a refusal."""
-    from ouroboros import artifacts
+def _reduced_forms(plan):
+    """The reduced forms its floor note names, as a plan's start sends them."""
+    text = '\n\n'.join(block['text'] for block in plan.messages_for(plan.initial_mode)[0]['content'])
+    return next(line for line in text.splitlines() if 'Reduced forms — ' in line)
 
-    big = dataclasses.replace(scale.core(tmp_path), user_content_json=json.dumps("Large assignment line. " * 90_000))
-    plan = scale.build(tmp_path, monkeypatch, window=140_000, mode='nano', captured=big)
-    shown = plan.projection('nano')
-    assert plan.initial_mode == 'nano' and shown.user_content_json and plan.projection('max').user_content_json is None
-    captured = mv.snapshot_from_json(plan.core.memory_view_json)
-    files = _files(tmp_path)
-    monkeypatch.setattr(artifacts, 'store_actor_source_bytes', lambda *a, **kw: pytest.fail('a pairwise fit wrote'))
-    arm = mf.counterfactual_starts(plan, {'as captured': captured})['arms']['as captured']
-    assert _files(tmp_path) == files
-    assert (arm['mode'], arm['input']) == ('nano', 'rescued')
-    assert arm['steps'] == shown.memory_facts['floor']['steps']
-    assert arm['host'] == [(row['section_id'], row['tokens_saved'])
-                           for row in shown.memory_facts.get('host_sections_addressed', ())]
-    assert '- as captured: starts Nano on the input this start rescued' in '\n'.join(
-        mf.counterfactual_lines(mf.counterfactual_starts(plan, {'as captured': captured})))
-    bare = dataclasses.replace(plan, nano_projection=dataclasses.replace(shown, user_content_json=None))
-    assert mf.counterfactual_starts(bare, {'as captured': captured})['arms']['as captured'] == {
-        'unmeasured': 'the whole input does not fit and this start captured no rescue of it'}
+
+def test_a_childs_floor_note_names_its_parents_forms_apart_and_its_floor_fact_keeps_that_count(tmp_path, monkeypatch):
+    """Astra W3-A1: a default child's floor note names the forms its parent sent apart and files none of them as an
+    emergency of its own. Its floor fact counts the lines its view shows (``forms``, by kind as for every view) and
+    keeps the note's own count beside them (``note_forms``): the parent's forms in a bin of their own and, for a child
+    with no cut of its own, no emergency."""
+    _parent, child, _told = _a_childs_views()
+    roomy = scale.build(tmp_path, monkeypatch, window=1_000_000, snap=child)
+    assert ('Reduced forms — sent by my parent: story pointers: 3 lines/3 sources; my telling: none; host facts: none; '
+            'emergency without my telling: none.') in _reduced_forms(roomy)
+    floor = roomy.projection(roomy.initial_mode).memory_facts['floor']  # the fact counts the lines the view shows
+    assert floor['forms']['emergency'] == {'story pointers': {'lines': 3, 'sources': 3}} and 'sent' not in floor['forms']
+    assert floor['note_forms']['sent'] == floor['forms']['emergency'] and floor['note_forms']['emergency'] == {}
+
+
+def test_a_childs_own_cut_reads_the_same_in_its_floor_note_and_its_floor_fact(tmp_path, monkeypatch):
+    """Beside the forms its parent sent, a cut the child's own walk takes (the window's opening of a page here) is an
+    emergency of its own: the floor note of each start, the child's and the one a selection telling a page its parent
+    sent gives, files exactly it under "emergency without my telling", with the same numbers as that start's floor
+    fact keeps beside its visible count (``note_forms``), and the parent's pointers apart."""
+    from ouroboros.memory_form_facts import forms_text
+
+    _parent, child, told = _a_childs_views()
+    starts = {name: scale.build(tmp_path, monkeypatch, window=100_000, snap=view)
+              for name, view in (('now', child), ('with this selection', told))}
+    for name, start in starts.items():
+        floor = start.projection(start.initial_mode).memory_facts['floor']
+        note, own = _reduced_forms(start), forms_text(floor['note_forms'], ('emergency',))
+        assert 'story openings' in own and 'story pointers' not in own, (name, own)
+        assert f'{own}. Read sources' in note and 'sent by my parent: story pointers: ' in note, (name, own, note)
+
+
+def test_an_integrating_views_floor_fact_counts_the_level_its_start_holds_as_before(tmp_path, monkeypatch):
+    """A view no parent's level started (here the integrating parent of the same story, under the same window) keeps
+    its floor fact on the level its start holds, counted whole (``form_counts``) as before, with no ``note_forms``."""
+    parent, _child, _told = _a_childs_views()
+    plain = scale.build(tmp_path, monkeypatch, window=100_000, snap=parent)
+    shown = plain.projection(plain.initial_mode).memory_facts
+    forms = shown['floor']['forms']
+    assert forms['emergency'] and forms == mf.form_counts(parent, mf.kept_level(parent, shown))
+    assert 'note_forms' not in shown['floor']
+
+
+def test_a_childs_floor_fact_counts_the_lines_its_view_shows_beside_its_floor_notes_count(tmp_path, monkeypatch):
+    """Astra W4-A1: where the child's own walk lists pages its parent sent by pointer, its view shows one list holding
+    all of them and no pointer line. The floor fact's ``forms`` counts those visible lines and sources, as for every
+    view (``form_counts`` of the level its start holds); the floor note's count, its parent's forms apart, stands
+    beside it as ``note_forms`` (``floor_forms``, the count the note prints)."""
+    _parent, child, _told = _a_childs_views()
+    start = scale.build(tmp_path, monkeypatch, window=90_000, snap=child)
+    shown = start.projection(start.initial_mode).memory_facts
+    floor, level = shown['floor'], mf.kept_level(child, shown)
+    assert floor['forms'] == mf.form_counts(child, level) and floor['note_forms'] == mf.floor_forms(child, level)[1]
+    assert floor['forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 11}}, floor['forms']
+    assert floor['note_forms']['sent'] == {'story pointers': {'lines': 3, 'sources': 3}}, floor['note_forms']
+    assert floor['note_forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 8}}, floor['note_forms']
 
 
 # ---- pieces of the view: each local form priced once, only the price stays, and a level costs what its text costs ------
@@ -689,6 +658,339 @@ def test_a_level_is_priced_by_its_pieces_exactly_as_its_drawn_text(note):
         assert mv.room_chars(snapshot, level, floor_note=note) == mv.json_chars(mv.render_room(fresh, level, floor_note=note))
 
 
+def _story_level(**steps) -> mv.FloorLevel:
+    return mv.FloorLevel(tuple((step, tuple(ids)) for step, ids in steps.items() if ids))
+
+
+def _quoted_pages():
+    pages = syn.placed_pages(6, 1200)
+    pages[1].pop("lead_rule")
+    for i, page in enumerate(pages):
+        page["quotes"] = [
+            {"speaker": speaker, "address": syn.spoken(i * 3 + n, speaker, 50)["address"],
+             "text": f'Quote {i}/{n}: "Keep this"\n\tКириллица 😀\\path' + "!" * (i + n)}
+            for n, speaker in enumerate(("human", "ouroboros", "human"))
+        ]
+    return pages
+
+
+def test_partial_story_fit_does_not_rebuild_unchanged_records(monkeypatch):
+    """A real fit keeps some pages whole. Pricing its successive levels must not draw those pages again."""
+    from collections import Counter
+
+    pages = _quoted_pages()
+    snapshot = syn.snapshot(story=pages)
+    control = dataclasses.replace(snapshot)
+    leads = _story_level(F5l=[page["id"] for page in pages if "lead_rule" in page])
+
+    def drawing_price(level):
+        return mf.view_tokens(mv.render_story(control, level)) + mf.view_tokens(mv.render_room(control, level))
+
+    bound = (drawing_price(mv.FULL_VIEW) + drawing_price(leads)) // 2
+    allowances = {"physical": bound}
+    expected = mf.fit_memory_view(control, allowances, measure=drawing_price)
+    assert 0 < len(dict(expected.addressed)["F5l"]) < len(dict(leads.addressed)["F5l"])
+    assert drawing_price(expected) <= bound < drawing_price(mv.FULL_VIEW)
+
+    # Listing prices the alternative forms once. Count only the work the walk adds to that listing.
+    mf.degradable_elements(snapshot)
+    pages_drawn, levels_drawn = Counter(), []
+    record, story = mv._page_lines, mv._story_text
+
+    def counted_record(entry, *args, **kwargs):
+        pages_drawn[entry["id"]] += 1
+        return record(entry, *args, **kwargs)
+
+    def counted_story(*args, **kwargs):
+        levels_drawn.append(args[1])
+        return story(*args, **kwargs)
+
+    monkeypatch.setattr(mv, "_page_lines", counted_record)
+    monkeypatch.setattr(mv, "_story_text", counted_story)
+    assert mf.fit_memory_view(snapshot, allowances) == expected
+    assert pages_drawn == Counter(page["id"] for page in pages), pages_drawn
+    assert not levels_drawn, "pricing drew an entire story level"
+    assert mv.render_story(snapshot, expected) == mv.render_story(control, expected)
+    assert len(levels_drawn) == 2  # the spy also sees real delivery, on both snapshots
+
+
+def _quoted_levels(pages):
+    whole, opening, lead, addressed, listed, _ = [p["id"] for p in pages]
+    return (mv.FULL_VIEW,
+            _story_level(F7=(f"quote:{whole}:0",)),
+            _story_level(F5l=(opening, lead), F5=(addressed,)),
+            _story_level(F5l=(opening, lead), F5=(addressed, listed), F5a=("story",),
+                         F7=(f"quote:{whole}:2", f"quote:{listed}:0")),
+            _story_level(F5=(listed,), F5a=("story",), F7=(f"quote:{listed}:2",)),
+            mv.FULL_VIEW)
+
+
+def test_story_holding_prices_the_rendered_records_and_list_without_headings():
+    from ouroboros.memory_form_facts import holding_room
+
+    pages = _quoted_pages()
+    snapshot = syn.snapshot(story=pages)
+    for level in _quoted_levels(pages):
+        per_page, listed = [], []
+
+        def part(lines, kind="framing", sources=(), form="whole", room_id=None):
+            if kind == "story_record":
+                per_page.append(lines if form == "whole" else lines[1:])
+            elif kind == "story_records":
+                listed.extend(lines[2:])  # the count line, not the heading that introduces it
+            elif kind == "story_quotes":
+                listed.extend(lines)
+            return lines
+
+        rendered = mv.render_story(dataclasses.replace(snapshot), level, part=part)
+        assert mv.story_chars(snapshot, level) == mv.json_chars(rendered)
+        # A holding receipt rounds each ungrouped record and the entire list independently of the block.
+        expected = [sum((mv.json_chars("\n".join(lines)) + 5) // 4 for lines in units)
+                    for units in (per_page, [listed] if listed else [])]
+        totals = holding_room(snapshot, level)["tokens"]
+        assert [totals.get(kind, 0) for kind in ("pages without part", "story lists")] == expected, level
+
+
+@pytest.mark.parametrize("holding_first", [False, True], ids=["story", "holding"])
+def test_cold_whole_story_formats_and_escapes_each_selected_quote_once(monkeypatch, holding_first):
+    from collections import Counter
+
+    from ouroboros import memory_view_account, memory_view_parts
+    from ouroboros.memory_form_facts import holding_room
+
+    page = _quoted_pages()[0]
+    snapshot = syn.snapshot(story=[page])
+    omit = f"quote:{page['id']}:0"
+    cases = [(_story_level(F7=(omit,)), {omit}, page["quotes"][1:]), (mv.FULL_VIEW, set(), page["quotes"])]
+    quote_line, escape = mv.quote_line, mv.json_chars
+    quote_lines = {quote_line(quote) for quote in page["quotes"]}
+    oracles = [(level, escape(mv.render_story(snapshot, level)), mf.view_tokens("\n".join(mv._page_lines(page, gone))),
+                Counter(map(quote_line, selected))) for level, gone, selected in cases]
+    formatted, escaped = Counter(), Counter()
+
+    def format_quote(quote):
+        line = quote_line(quote)
+        formatted[line] += 1
+        return line
+
+    def escape_text(text):
+        if text in quote_lines:
+            escaped[text] += 1
+        return escape(text)
+
+    monkeypatch.setattr(memory_view_account, "quote_line", format_quote)
+    monkeypatch.setattr(memory_view_parts, "quote_line", format_quote)
+    monkeypatch.setattr(mv, "json_chars", escape_text)
+    for level, chars, held, expected in oracles:
+        checks = ((lambda: mv.story_chars(snapshot, level), chars),
+                  (lambda: holding_room(snapshot, level)["tokens"]["pages without part"], held))
+        for price, value in reversed(checks) if holding_first else checks:
+            assert price() == value
+            assert formatted == escaped == expected
+
+
+def test_story_runs_price_draws_with_accounts_tellings_and_retold_rooms():
+    """Simultaneous changes in grouped records and quotes leave the other runs' prices exact."""
+    snapshot = _composition_snapshot()
+    quoted = _quoted_pages()
+    pages = {entry["id"]: entry for entry in snapshot.story}
+    for page in quoted:
+        pages[page["id"]]["quotes"] = page["quotes"]
+    pages["page-004"].update(kind="part")
+    pages["page-005"].update(kind="telling", scope="conversation")
+    fresh = dataclasses.replace(snapshot)
+    old_room = next(entry["room_id"] for entry in snapshot.story if entry["kind"] == "legacy")
+    for level in _quoted_levels(quoted):
+        for variant in (level, mv.FloorLevel((("F3", (old_room,)), *level.addressed))):
+            assert mv.story_chars(snapshot, variant) == mv.json_chars(mv.render_story(fresh, variant)), variant
+    inactive = dataclasses.replace(snapshot, store_status={"state": "importing", "reason": 'Waiting for "archive".\n'})
+    assert mv.story_chars(inactive) == mv.json_chars(mv.render_story(inactive))
+
+
+def test_holding_receipt_prices_partial_unread_conversation_as_drawn(monkeypatch):
+    """An F6w cut replaces only its unread words. Round the remaining whole rows as one joined unit."""
+    from collections import Counter
+
+    from ouroboros.memory_form_facts import holding_room
+
+    group = syn.conversation(1, words=3)
+    remote = group["rooms"][0]
+    words = remote["words"]
+    for n, (word, size) in enumerate(zip(words, (400, 104, 104))):
+        prefix = f'{word["head"]} "{n}" \\path '
+        line = prefix + "x" * (size - mv.json_chars(prefix))
+        word.update(line=line, text=line.removeprefix(word["head"] + " "), author="Sasha")
+        word["chars"] = len(word["text"])
+        assert mv.json_chars(line) == size
+    remote["facts"].update(mine=0, task_facts=0, chars=sum(word["chars"] for word in words))
+    snapshot = syn.snapshot(conversations=[group])
+    before = mv.snapshot_json(snapshot)
+    oracle = {}
+    whole_kind, folded_kind = "unread words in other conversations", "unread host facts"
+
+    # The first folded row also introduces a shared reader in the room header. Price legal views, not the fit walk.
+    for cut, whole_tokens in ((0, 154), (1, 53), (3, 0)):
+        folded, whole = words[:cut], words[cut:]
+        level = mv.FloorLevel((("F6w", tuple(word["id"] for word in folded)),)) if folded else mv.FULL_VIEW
+        emitted = {"conversation_row": [], "conversation_unread": []}
+        addresses = {kind: [] for kind in emitted}
+
+        def part(lines, kind="framing", sources=(), form="whole", room_id=None):
+            if kind in emitted:
+                assert room_id == remote["room_id"]
+                assert form == ("whole" if kind == "conversation_row" else "host_fact")
+                emitted[kind].extend(lines)
+                addresses[kind].extend(word["address"] for word in sources)
+            return lines
+
+        room = mv.render_room(snapshot, level, part=part)
+        assert emitted["conversation_row"] == [word["line"] for word in whole]
+        # Two 104-character escaped lines cost 53 together; rounding separately or appending LF costs 54.
+        assert mf.view_tokens("\n".join(emitted["conversation_row"])) == whole_tokens
+        assert len(emitted["conversation_unread"]) == bool(folded)
+        totals, readers = {}, {}
+        for kind, members, drawn in ((whole_kind, whole, "conversation_row"),
+                                     (folded_kind, folded, "conversation_unread")):
+            assert addresses[drawn] == [word["address"] for word in members]
+            if members:
+                reader = (f"memory_read(room_id='{remote['room_id']}', rows=true, "
+                          f"from='{members[0]['address']}', to='{members[-1]['address']}')")
+                text = "\n".join(emitted[drawn])
+                assert text in room
+                totals[kind] = mf.view_tokens(text)
+                readers[f"{kind}, {group['label']}: {reader}"] = totals[kind]
+        oracle[cut] = level, totals, readers
+
+    escaped, json_chars = Counter(), mv.json_chars
+    row_lines = [word["line"] for word in words]
+
+    def counted(text):
+        if text in row_lines:
+            escaped[text] += 1
+        return json_chars(text)
+
+    monkeypatch.setattr(mv, "json_chars", counted)
+    # Price only the two survivors first; the all-folded view adds no raw scans, and the full view adds one.
+    for step, cut in enumerate((1, 3, 0, 1)):
+        level, totals, readers = oracle[cut]
+        held = holding_room(snapshot, level)
+        assert held["tokens"] == totals
+        assert len(held["largest"]) == len(readers)
+        assert {reader: tokens for tokens, reader in held["largest"]} == readers
+        assert escaped == Counter(row_lines[1:] if step < 2 else row_lines)
+    assert mv.snapshot_json(snapshot) == before
+
+
+@pytest.mark.parametrize("first", [0, 1, 2], ids=["full-first", "F6g-first", "F6a-first"])
+def test_holding_receipt_reuses_whole_untold_lengths_across_conversation_forms(monkeypatch, first):
+    from ouroboros.memory_form_facts import holding_room
+
+    group = syn.place(1, [("human", "Sasha", "", 1)] * 2)
+    primary = group["rooms"][0]
+    blank, secondary, other_blank, newline_only = [syn.conversation(i, words=n)["rooms"][0]
+                                                  for i, n in ((2, 1), (3, 1), (4, 1), (5, 2))]
+    group["rooms"] = [primary, blank, secondary, other_blank, newline_only]
+    for room, sizes in ((primary, (113, 116)), (secondary, (115,)), (blank, (0,)),
+                        (other_blank, (0,)), (newline_only, (0, 0))):
+        for word, size in zip(room["words"], sizes):
+            prefix = f'{word["head"]} "цитата" \\path\n\0'
+            line = prefix + "x" * (size - mv.json_chars(prefix)) if size else ""
+            text = line.removeprefix(word["head"] + " ")
+            word.update(rank=1, line=line, text=text, chars=len(text))
+            assert mv.json_chars(line) == size
+    # A receipt's bounds are by captured position even when presentation order differs.
+    primary["words"].reverse()
+    snapshot = syn.snapshot(conversations=[group])
+    before = mv.snapshot_json(snapshot)
+    priced_rooms = (primary, secondary, newline_only)
+    joined = ["\n".join(word["line"] for word in room["words"]) for room in priced_rooms]
+    prefixes = [mf.view_tokens("\n".join(joined[:n])) for n in (1, 2, 3)]
+    # 231, 348, 352 escaped chars: dropping LFs or rounding each room alone gives different prices.
+    assert prefixes == [59, 88, 89]
+    kind = "untold in other conversations"
+    largest = []
+    for room, price, previous in zip(priced_rooms, prefixes, (0, *prefixes[:-1])):
+        ordered = sorted(room["words"], key=lambda w: w["pos"])
+        largest.append([price - previous, f"{kind}, {group['label']}: memory_read(room_id='{room['room_id']}', "
+                        f"rows=true, from='{ordered[0]['address']}', to='{ordered[-1]['address']}')"])
+
+    json_chars, scans = mv.json_chars, []
+
+    def counted(text):
+        if text in joined:
+            scans.append(text)
+        return json_chars(text)
+
+    monkeypatch.setattr(mv, "json_chars", counted)
+    levels = [mv.FULL_VIEW, mv.FloorLevel((("F6g", ("all:" + group["key"],)),)),
+              mv.FloorLevel((("F6a", (group["key"],)),))]
+    for current in (first, (first + 1) % 3, (first + 2) % 3, first):
+        held = holding_room(snapshot, levels[current])
+        assert held == {"tokens": {kind: prefixes[-1]}, "without_lead": {}, "largest": largest,
+                        "counts": {kind: {"conversations": 1, "counted_rows": 7 if current else 0}}}
+        assert scans == joined  # The former path re-escapes all three pieces on the next form.
+    assert mv.snapshot_json(snapshot) == before
+    assert holding_room(dataclasses.replace(snapshot), levels[first]) == holding_room(snapshot, levels[first])
+    assert scans == joined * 2
+
+
+def test_holding_receipt_reuses_whole_host_and_owner_lengths_but_prices_f7_pointer(monkeypatch):
+    from ouroboros.memory_form_facts import holding_room
+
+    group = syn.place(1, [("host", "System", "", 1)] * 2 + [("human", "Owner", "", 1)] * 2)
+    room = group["rooms"][0]
+    words = room["words"]
+    for i, word in enumerate(words):
+        text = f'Keep "example {i}" \\path\nnext line.'
+        word.update(owner_side=i >= 2, line=f'{word["head"]} {text}', chars=len(text))
+    snapshot = syn.snapshot(conversations=[group])
+    shortened = ("F6g", (group["key"],))
+    levels = (mv.FULL_VIEW, mv.FloorLevel((shortened,)),
+              mv.FloorLevel((shortened, ("F7", (words[2]["id"],)))))
+    before = mv.snapshot_json(snapshot)
+    full = [word["line"] for word in words]
+    pointer = f'{words[2]["head"]} (words, {words[2]["chars"]} chars)'
+    host_kind, owner_kind = "host notices in other conversations", "owner words in other rooms"
+    oracle = []
+    for level, lines in zip(levels, (full, full, [*full[:2], pointer, full[3]])):
+        shown = []
+
+        def part(text, kind="framing", sources=(), form="whole", room_id=None):
+            if kind == "conversation_row":
+                assert room_id == room["room_id"]
+                shown.extend(zip(text, (word["address"] for word in sources), [form] * len(text)))
+            return text
+
+        mv.render_room(snapshot, level, part=part)
+        assert shown == [(line, word["address"], "address" if line == pointer else "whole")
+                         for line, word in zip(lines, words)]
+        totals, readers = {}, {}
+        for kind, left in ((host_kind, 0), (owner_kind, 2)):
+            totals[kind] = mf.view_tokens("\n".join(lines[left:left + 2]))
+            reader = (f"memory_read(room_id='{room['room_id']}', rows=true, "
+                      f"from='{words[left]['address']}', to='{words[left + 1]['address']}')")
+            readers[f"{kind}, {group['label']}: {reader}"] = totals[kind]
+        oracle.append((totals, readers))
+
+    joined = ["\n".join(full[:2]), "\n".join(full[2:]), "\n".join((pointer, full[3]))]
+    json_chars, scans = mv.json_chars, []
+
+    def counted(text):
+        if text in joined:
+            scans.append(text)
+        return json_chars(text)
+
+    monkeypatch.setattr(mv, "json_chars", counted)
+    for i, (level, (totals, readers)) in enumerate(zip(levels, oracle)):
+        held = holding_room(snapshot, level)
+        assert held["tokens"] == totals
+        assert held["counts"] == {owner_kind: {"conversations": 1}}
+        assert len(held["largest"]) == len(readers)
+        assert {reader: tokens for tokens, reader in held["largest"]} == readers
+        assert scans == (joined[:2] if i < 2 else joined)
+    assert mv.snapshot_json(snapshot) == before
+
+
 def test_a_level_names_a_whole_story_exactly_when_it_names_no_story_step():
     """``story_is_whole`` reads the level alone, as ``render_story`` does: of F7 its story quotes count, a room row's
     address and a note's do not. A level it calls whole draws the whole story's text; no text is drawn to learn it."""
@@ -731,29 +1033,31 @@ def _fact_of(plan):
 
 
 def test_a_start_builds_a_story_or_room_text_only_as_a_counted_piece_or_render(tmp_path, monkeypatch):
-    """Counted at the builders themselves: a start builds a story or room text once per piece key to price it, keeping
-    its length (``view_pieces``), and whole for what it delivers (``view_renders``), never elsewhere. One text built
-    outside those two paths breaks the equality."""
-    from ouroboros import context_timing
+    """Price both blocks from runs; draw each once for delivery and once for the cached facts composition."""
+    from collections import Counter
 
-    built = []
-    for name in ("_story_text", "_room_text"):
-        def building(*args, _build=getattr(mv, name), **kwargs):
-            built.append(name)
-            return _build(*args, **kwargs)
+    built, rendered = Counter(), Counter()
 
-        monkeypatch.setattr(mv, name, building)
+    def spy(name, counts, block):
+        draw = getattr(mv, name)
 
-    def counted():  # the story and room pieces the window counted, its whole renders, and each composition's two
-        work, seen = context_timing._WORK.get()
-        return (sum(verb == "view_pieces" and key[1][0] in ("story", "room") for verb, key in seen) + work["view_renders"]
-                + 2 * work.get("view_compositions", 0))
+        def record(*args, **kwargs):
+            counts[block] += 1
+            return draw(*args, **kwargs)
 
-    snapshot = scale.snapshot()
-    mv._parsed_view.cache_clear()  # a fresh process's parse: no piece priced by an earlier test of this worker
+        monkeypatch.setattr(mv, name, record)
+
+    for block in ("story", "room"):
+        spy(f"_{block}_text", built, block)
+        spy(f"render_{block}", rendered, block)
+
+    snapshot = scale.snapshot()  # each build holds a fresh instance of it: no piece priced by an earlier test
     with measured_sections():
         plan = scale.build(tmp_path, monkeypatch, snap=snapshot)
-        assert section_spans()["work"]["view_renders"] == 2 and len(built) == counted() > 2
+        work = section_spans()["work"]
+        assert work["view_renders"] == rendered.total() == 2
+        assert not work.get("view_pieces_again")
+        assert built == rendered == {"story": 1, "room": 1}, built
         # The first facts row draws the gate's telling once as a counted composition; a real rebind over the same
         # captured core and a second row draw nothing again.
         assert _fact_of(plan).get("telling") and memory_facts(plan, plan.initial_mode)
@@ -761,9 +1065,12 @@ def test_a_start_builds_a_story_or_room_text_only_as_a_counted_piece_or_render(t
                                            output_reserve=plan.output_reserve_tokens, tool_schemas=None)
         assert memory_facts(rebound, rebound.initial_mode) and memory_facts(plan, plan.initial_mode)
         work = section_spans()["work"]
-        assert work["view_compositions"] == 1 and not work.get("view_compositions_again") and len(built) == counted()
-        mv._story_text(snapshot, {})  # a text built outside a piece and a render
-        assert len(built) == counted() + 1
+        assert work["view_compositions"] == 1 and not work.get("view_compositions_again")
+        assert work["view_renders"] == rendered.total()
+        assert built == rendered + Counter(story=1, room=1), (built, rendered)
+        before = work["view_renders"] + 2 * work["view_compositions"]
+        mv._story_text(snapshot, {})  # a draw that no delivery or composition requested
+        assert built.total() == before + 1 and section_spans()["work"] == work
 
 
 def test_a_walk_measures_each_level_once_but_a_new_frame_prices_it_again():

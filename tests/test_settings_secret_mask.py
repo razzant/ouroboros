@@ -50,6 +50,10 @@ def settings_client(tmp_path, monkeypatch):
     def fake_load_settings():
         return copy.deepcopy(on_disk)
 
+    def fake_read_view(**_):
+        # The effective list is empty before the first import. The saved document stays sparse.
+        return {"MCP_SERVERS": [], **fake_load_settings()}, fake_load_settings()
+
     def fake_save_settings(settings, *_a, **_k):
         saved.clear()
         saved.update(settings)
@@ -66,7 +70,7 @@ def settings_client(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway, "_apply_settings_to_env", lambda *a, **k: None)
     monkeypatch.setattr(gateway, "apply_runtime_provider_defaults", provider_defaults)
     monkeypatch.setattr(gateway, "_owner_read_settings_raw", fake_load_settings)
-    monkeypatch.setattr(gateway, "settings_read_view", lambda **_: (fake_load_settings(), fake_load_settings()))
+    monkeypatch.setattr(gateway, "settings_read_view", fake_read_view)
     monkeypatch.setattr(gateway, "_owner_write_settings", fake_save_settings)
 
     # server's compatibility wrapper copies these four globals into the gateway
@@ -105,7 +109,7 @@ def test_reposting_the_served_mask_keeps_the_real_key(settings_client):
     resp = client.post("/api/settings", json={"OPENAI_COMPATIBLE_API_KEY": mask})
 
     assert resp.status_code == 200, resp.text
-    assert saved["OPENAI_COMPATIBLE_API_KEY"] == REAL_KEY
+    assert "OPENAI_COMPATIBLE_API_KEY" not in saved  # an untouched field is no choice of this save (#5044)
     assert on_disk["OPENAI_COMPATIBLE_API_KEY"] == REAL_KEY
 
 
@@ -118,7 +122,7 @@ def test_a_mask_is_never_persisted_even_with_nothing_stored(settings_client, mas
     resp = client.post("/api/settings", json={"OPENAI_COMPATIBLE_API_KEY": mask})
 
     assert resp.status_code == 200, resp.text
-    assert saved["OPENAI_COMPATIBLE_API_KEY"] == ""
+    assert "OPENAI_COMPATIBLE_API_KEY" not in saved and on_disk["OPENAI_COMPATIBLE_API_KEY"] == ""
 
 
 @pytest.mark.parametrize("mask", TOKEN_MASKS)
@@ -139,7 +143,7 @@ def test_password_mask_is_never_persisted_with_nothing_stored(settings_client):
     resp = client.post("/api/settings", json={"OUROBOROS_NETWORK_PASSWORD": "***set***"})
 
     assert resp.status_code == 200, resp.text
-    assert saved["OUROBOROS_NETWORK_PASSWORD"] == ""
+    assert "OUROBOROS_NETWORK_PASSWORD" not in saved and on_disk["OUROBOROS_NETWORK_PASSWORD"] == ""
 
 
 @pytest.mark.parametrize("saved_password,echo_mask", [(None, False), (None, True), ("", True)])
@@ -163,8 +167,8 @@ def test_unrelated_save_keeps_a_launch_password_effective_only(settings_client, 
 
     assert response.status_code == 200, response.text
     assert saved["EXAMPLE_API_KEY"] == payload["EXAMPLE_API_KEY"]
-    assert host_key not in saved and (password_key in saved) == (saved_password is not None)
-    assert saved.get(password_key) == saved_password
+    assert host_key not in saved and password_key not in saved  # only the save's choice is written (#5044)
+    assert host_key not in document and document.get(password_key) == saved_password
     assert projected[password_key] == launch[password_key] and projected[host_key] == launch[host_key]
 
 
@@ -207,12 +211,12 @@ def test_explicit_clear_removes_the_key(settings_client):
 
 
 def test_absent_key_keeps_the_stored_secret(settings_client):
-    client, _on_disk, saved = settings_client
+    client, on_disk, saved = settings_client
 
     resp = client.post("/api/settings", json={"OUROBOROS_MODEL": "openai-compatible::local-reason"})
 
     assert resp.status_code == 200, resp.text
-    assert saved["OPENAI_COMPATIBLE_API_KEY"] == REAL_KEY
+    assert "OPENAI_COMPATIBLE_API_KEY" not in saved and on_disk["OPENAI_COMPATIBLE_API_KEY"] == REAL_KEY
 
 
 @pytest.mark.parametrize(
@@ -231,7 +235,7 @@ def test_every_provider_secret_round_trips(settings_client, key):
     assert looks_masked_settings_secret(key, mask)
 
     assert client.post("/api/settings", json={key: mask}).status_code == 200
-    assert saved[key] == original
+    assert key not in saved and on_disk[key] == original
 
     assert client.post("/api/settings", json={key: "brand-new-value-123"}).status_code == 200
     assert saved[key] == "brand-new-value-123"

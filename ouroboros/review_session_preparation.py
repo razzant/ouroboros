@@ -1,13 +1,17 @@
 """Session task/request preparation shared by first-send sizing and dispatch.
 
-Route capabilities are negotiated by the caller. Oversized text can be stored
-as exact sources; this module never starts, waits or collects an operation.
+This module checks send admission after dispatch's lookup. Oversized text can
+be stored as exact sources; this module never starts, waits or collects a run.
 """
 from __future__ import annotations
 
+import copy
 import json
 import hashlib
+import logging
 import math
+import subprocess
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from fractions import Fraction
@@ -16,6 +20,7 @@ from typing import Any, Callable, Dict, Optional
 
 from ouroboros.deadline_utils import bounded_seconds
 from ouroboros.delegate_start_instructions import HOST_FACTS_INSTRUCTION, SHARED_ENVIRONMENT_INSTRUCTION
+from ouroboros.route_spec import is_model_context_selector
 from ouroboros.triad_review import default_output_contract, request_output_shape
 
 
@@ -40,6 +45,44 @@ def render_review_session_prompt(request: Any, slot: Any, task: str) -> str:
         contract + "\nThis contract governs the unwrapped substantive deliverable; emit any host-required transport metadata outside it exactly as separately instructed.",
         f"Slot: {slot.slot_id}",
     ))
+
+
+# Claudexor 6.7.0's HTTP body reader defaults to 10 MiB for runs and thread turns. Its catalog only
+# declares some harnesses' text limits. Recheck at an engine pin: too high brings back HTTP 413 for
+# busy rooms; too low sends more of the discussion by file.
+ENGINE_POST_BODY_BYTES = 10 * 1024 * 1024
+# What a turn's body carries beside its prompt and instructions: options, paths, the execution grant, a schema.
+_POST_OPTIONS_BYTES = 64 * 1024
+# A writable seat's instructions are written at dispatch from its own copy (``review_checking.session_checking``), so
+# a layout made earlier keeps room for them: about 6,000 characters on a frozen tree of this repository
+# (2026-12-17), and some 200 more for each attached exhibit.
+_WRITABLE_INSTRUCTION_CHARS = 16_000
+
+
+def session_instruction_chars(slot: Any) -> int:
+    """The share of a session seat's turn text its instructions take, known before dispatch: the read-only text's
+    own length, or the room kept for a writable seat's."""
+    from ouroboros.review_checking import writable_seat
+
+    return _kept_instruction_chars(writable_seat(slot))
+
+
+def _kept_instruction_chars(writable: bool) -> int:
+    from ouroboros.review_execution import _REVIEW_SESSION_INSTRUCTIONS
+
+    return _WRITABLE_INSTRUCTION_CHARS if writable else len(_REVIEW_SESSION_INSTRUCTIONS)
+
+
+def _post_body(body: Dict[str, Any]) -> bytes:
+    """The JSON body exactly as the gateway's client encodes it; encoded only, never sent."""
+    import httpx
+
+    return httpx.Request("POST", "http://localhost/", json=body).content
+
+
+def session_post_bytes(prompt: str, instruction_chars: int) -> int:
+    """Layout estimate only. Dispatch measures the final body, including the actual instructions and options."""
+    return len(_post_body({"prompt": prompt})) + instruction_chars + _POST_OPTIONS_BYTES
 
 
 def session_material(surface: str, contract: str, schema: Any, accesses: Any) -> list:
@@ -88,18 +131,34 @@ def seat_service_directories(gateway: Any, route_id: str, shape: Any, data_root:
         task_id=task_id, key=f"{SEAT_SCRATCH_KEY_PREFIX}{home.name}", execution_root=area, holder=home)
 
 
+def seat_usable_service(service: Any, gateway: Any) -> Any:
+    """What the seat's words and its ``service_gap`` may name of ``service``. A remote engine's staged start maps only
+    the granted roots (``remote_workspace.staged_request``: ``auxiliaryWritableRoots``, scratch first); a full seat's
+    scratch is a folder of THIS computer with no mapping there, so the seat owns none and chooses its own
+    (``UNOWNED_SCRATCH``), and that scratch's failed allocation (``scratch_unavailable``) costs it nothing. Nothing is
+    made, sent or released differently; any other typed ``limitation``, a failed grant's included, stays."""
+    from ouroboros.workspace_preflight import SCRATCH_UNAVAILABLE, preparation_failure
+
+    if getattr(gateway, "stages_workspace", False) and not service.roots:
+        unusable = preparation_failure(service.limitation) == SCRATCH_UNAVAILABLE
+        return service._replace(scratch="", limitation="" if unusable else service.limitation)
+    return service
+
+
 # A writable seat's own note inside the environment facts every delegated run is given.
 _ENVIRONMENT_NOTE = {"scratch": "in {scratch}, this run's disposable scratch, never inside this copy",
                      "outside": "outside this copy", "note": "{where}, since its changes are retained as evidence"}
 
 
-def seat_environment_facts(area: str, source: Any, data_root: Any, service: Any = None) -> str:
+def seat_environment_facts(area: str, source: Any, data_root: Any, service: Any = None, *,
+                           remote: bool = False) -> str:
     """A writable seat's PROJECT ENVIRONMENT facts from its own frozen copy (#1775).
 
     Its copy's changes are retained as evidence (``review_checking``), so the facts say
     where an environment may live; a folder read in place has no copy to build in, so
     its seat hears only ``service``: the scratch the host made for it outside its folder. The
-    body's documented recipe is named only for a frozen tree of the body."""
+    body's documented recipe is named only for a frozen tree of the body. ``remote``: the seat
+    runs on a remote engine's host; with no scratch, no local path of this computer is its fallback."""
     from ouroboros.workspace_preflight import (
         ENVIRONMENT_FACTS_HEADING,
         ServiceDirectories,
@@ -109,7 +168,7 @@ def seat_environment_facts(area: str, source: Any, data_root: Any, service: Any 
 
     kind, body, service = str(source.get("kind") or ""), False, service or ServiceDirectories()
     if kind not in ("git_tree", "directory"):  # a folder read in place: only what the seat may write outside
-        return (ENVIRONMENT_FACTS_HEADING + session_service_facts(service, data_root).rstrip("\n")
+        return (ENVIRONMENT_FACTS_HEADING + session_service_facts(service, data_root, remote=remote).rstrip("\n")
                 if service.scratch or service.limitation else "")
     if kind == "git_tree":
         try:
@@ -121,7 +180,7 @@ def seat_environment_facts(area: str, source: Any, data_root: Any, service: Any 
             body = False
     where = (_ENVIRONMENT_NOTE["scratch"].format(scratch=service.scratch) if service.scratch
              else _ENVIRONMENT_NOTE["outside"])
-    return session_environment_facts(area, data_root=data_root, body=body, service=service,
+    return session_environment_facts(area, data_root=data_root, body=body, service=service, remote=remote,
                                      environment_note=_ENVIRONMENT_NOTE["note"].format(where=where))
 
 
@@ -131,6 +190,25 @@ def sent_review_output_schema(wire_request: Any) -> Optional[dict]:
         return None
     schema = wire_request.get("outputSchema", {})
     return schema if isinstance(schema, dict) else None
+
+
+def effective_route_carries_schema(gateway: Any, route_id: str) -> bool:
+    """Ask for ``outputSchema`` only on a route that declares it and does not arm an interaction channel.
+
+    The pinned route's live manifest (``GET /v2/harnesses``), not the agent-capability catalog, owns both facts.
+    The engine rejects schemas on interactive routes (DT2.1-16). This is send preparation; only the run's
+    ``outputConformance == "passed"`` establishes structured conformance afterwards.
+    """
+    try:
+        for row in gateway.harnesses():
+            if not isinstance(row, dict) or str(row.get("id") or "") != str(route_id):
+                continue
+            manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
+            caps = manifest.get("capabilities") if isinstance(manifest.get("capabilities"), dict) else {}
+            return bool(caps.get("json_schema_output")) and not bool(caps.get("interactive"))
+    except Exception:
+        logging.getLogger("review_execution").debug("harness manifest read failed", exc_info=True)
+    return False
 
 
 # The fresh session's wire window, opened on the same clock that selected it.
@@ -151,14 +229,100 @@ def review_first_start_window(window: Optional[float], opened_at: float, now: Ca
         _FIRST_START_WINDOW.reset(token)
 
 
-def first_start_seconds() -> Optional[int]:
+def first_start_remaining() -> Optional[Fraction]:
     reading = _FIRST_START_WINDOW.get()
     if reading is None:
         return None
     window, opened_at, now = reading
-    # Transform directly into whole seconds: the absolute deadline can round
-    # across a second boundary, and even a relative remainder may round to it.
-    return math.ceil(Fraction(window) - (Fraction(now()) - Fraction(opened_at)))
+    # Preserve exact boundary arithmetic until converting to whole wire seconds.
+    return Fraction(window) - (Fraction(now()) - Fraction(opened_at))
+
+
+def strict_model_candidate(route: Any) -> bool:
+    """Whether this route names a concrete model the engine could be asked to keep (#784).
+
+    An empty bracket and ``auto`` are the engine's own default routing, not a pin:
+    the G12 wire contract rejects both for ``strictModel``, and so does this gate.
+    """
+    model = str(getattr(route, "model", "") or "").strip()
+    return bool(model) and model.lower() != "auto"
+
+
+def session_strict_model_request(request: Dict[str, Any], *, route: Any,
+                                 capabilities: Any = None,
+                                 capabilities_failed: bool = False) -> Dict[str, Any]:
+    """Named-panel strictness (#784): keep the named reviewer's exact model.
+
+    The request already pins ``harnesses: [H]`` and ``primaryHarness: H``; a route that
+    also names a concrete model adds the G12 wire contract's top-level ``strictModel:
+    true``, which forbids the engine's harness switch and local fallback model on that
+    task route. The field rides only declared support — ``strictModel`` in the
+    agent-capabilities ``runControlKeys`` — so an engine that does not declare it
+    (6.6.0 and older) keeps ordinary routing: the omission is recorded
+    (``engine_capability_missing``), never claimed as a guarantee. Recovery replays the
+    stored request bytes (``review_execution`` reads ``record["request"]``), so a
+    refused strict start replays strict; this fact is disclosure, not a retry gate.
+    """
+    if not strict_model_candidate(route):
+        return {"requested": False, "submitted": None, "reason": "route_model_unpinned"}
+    if capabilities_failed:
+        reason = "capabilities_read_failed"
+    elif not isinstance(capabilities, dict):
+        reason = "capabilities_unavailable"
+    elif (not isinstance(capabilities.get("runControlKeys"), list)
+          or "strictModel" not in capabilities["runControlKeys"]):
+        reason = "engine_capability_missing"
+    else:
+        request["strictModel"] = True
+        reason = None
+    return {"requested": True, "submitted": request.get("strictModel"), "reason": reason}
+
+
+def _require_review_selector(gateway: Any, route: Any, request: Any = None, *, capabilities: Any = None) -> None:
+    """The ordinary selector admission, with a review seat's typed refusal."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.subagents import family_admission, family_refusal_detail
+
+    if code := family_admission(gateway, route.model, request, harness=route.route_id, capabilities=capabilities):
+        raise ReviewRouteUnavailable(f"delegated review route unavailable: {code}. {family_refusal_detail(code)}",
+                                     code=code)
+
+
+def review_route_capabilities(gateway: Any, route: Any, shape: Any, request: Any, *, check_headroom: bool) -> Optional[dict]:
+    """Admit one new send or replay, after lookup. Reuse a new window's admission facts to prepare its body."""
+    from ouroboros.subagent_route_health import context_run_capabilities
+
+    catalog = (context_run_capabilities(gateway)
+               if request is None and is_model_context_selector(route.route_id, route.model) else None)
+    if check_headroom:
+        _require_route_headroom(gateway, route, shape, capabilities=catalog)
+    else:
+        _require_review_selector(gateway, route, request, capabilities=catalog)
+    return catalog
+
+
+def _require_route_headroom(gateway: Any, route: Any, shape: Any, *, capabilities: Any = None) -> None:
+    """A fresh seat starts only on a route with headroom: a spent subscription window fails the slot
+    typed, never a silent fallback onto metered API spend."""
+    from ouroboros.gateways.claudexor import WINDOW_EXHAUSTED_CODES, ClaudexorSubscriptionWindowExhausted
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.subagents import family_refusal_detail, route_health
+
+    unavailable, reset_at = route_health(gateway, route.route_id, shape, route_model=route.model,
+                                         pinned_profile=str(getattr(route, "profile_id", "") or ""),
+                                         capabilities=capabilities, for_dispatch=True)
+    if unavailable in WINDOW_EXHAUSTED_CODES or reset_at:
+        from ouroboros.subscription_census import note_limit_failure
+        note_limit_failure(unavailable or "subscription_window_exhausted")  # a seat refused on a spent window: read again
+        raise ClaudexorSubscriptionWindowExhausted(
+            "delegated review route subscription window is exhausted"
+            + (f" (resets {reset_at})" if reset_at else "")
+            + "; this slot fails typed — never a silent fallback onto metered API spend",
+            reset_at=reset_at, code=(unavailable or "subscription_window_exhausted"))
+    if unavailable:
+        detail = family_refusal_detail(unavailable)
+        raise ReviewRouteUnavailable(f"delegated review route unavailable: {unavailable}"
+                                     + (f". {detail}" if detail else ""), code=unavailable)
 
 
 def prepare_review_session_request(invocation: Any, route: Any, *,
@@ -167,12 +331,15 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
                                    execution: Optional[Dict[str, Any]] = None,
                                    instructions: str = "", input_limit: Optional[dict] = None,
                                    source_root: Any = None, delivery_facts: Optional[dict] = None,
-                                   gateway: Any = None, capabilities: Optional[dict] = None) -> Dict[str, Any]:
-    """Prepare and measure the exact wire request; no start, wait or recovery effects.
+                                   gateway: Any = None, capabilities: Optional[dict] = None,
+                                   admitted_context: Optional[dict] = None) -> Dict[str, Any]:
+    """Prepare the request; a remote result seat fits text with its final map before the paid boundary.
 
     ``shape`` is the seat's run shape (read-only unless its configured access is
     writable); a writable seat names its private checking copy in ``execution``
-    and its own ``instructions``."""
+    and its own ``instructions``. ``admitted_context`` is the catalog that just
+    admitted this exact window on this gateway (``review_route_capabilities``).
+    With only raw capabilities, preparation also checks the model declaration."""
     from ouroboros.effort_evidence import session_prompt_cache_ttl_request
     from ouroboros.review_execution import ReviewRouteUnavailable, _CLAUDEXOR_MAX_SECONDS
     from ouroboros.subagents import delegated_run_shape
@@ -205,43 +372,336 @@ def prepare_review_session_request(invocation: Any, route: Any, *,
         run_request["outputSchema"] = output_schema
     facts = delivery_facts if delivery_facts is not None else invocation.source_delivery
     facts = facts if facts is not None else {}
+    # Reuse the same run-control facts for strictness and TTL.
+    catalog, capabilities_failed = admitted_context if admitted_context is not None else capabilities, False
+    if strict_model_candidate(route) and catalog is None and gateway is not None:
+        try:
+            catalog = gateway.agent_capabilities()
+        except Exception:
+            catalog, capabilities_failed = {}, True
+    if is_model_context_selector(route.route_id, route.model):
+        if admitted_context is None:
+            _require_review_selector(gateway, route, capabilities=catalog if isinstance(catalog, dict) else {})
+        run_request["strictModel"] = True  # mandatory on an admitted context offer, not optional native strictness
+        facts["strict_model"] = {"requested": True, "submitted": True, "reason": None}
+    else:
+        facts["strict_model"] = session_strict_model_request(
+            run_request, route=route, capabilities=catalog, capabilities_failed=capabilities_failed)
     facts["prompt_cache_ttl"] = session_prompt_cache_ttl_request(
-        run_request, route_id=route.route_id, gateway=gateway, capabilities=capabilities)
+        run_request, route_id=route.route_id, gateway=gateway, capabilities=catalog)
+    remote = getattr(gateway, "stages_workspace", False) and getattr(invocation, "host_sources", None)
+    if remote:
+        run_request["_host_inputs"] = copy.deepcopy(remote["_host_inputs"])
+        run_request["_result_source"] = dict(remote["_result_source"])
+        facts["first_send_basis"] = "remote_body_unobserved"
     limit = input_limit or facts.get("input_limit") or {}
     budget = limit.get("prompt_budget")
-    if type(budget) is int and budget >= 0:
+    bounded = type(budget) is int and budget >= 0
+    if bounded:
         facts["input_limit"] = dict(limit)
-        # This is the engine's declared text budget, not JSON bytes or a model
-        # context estimate. Count both caller-controlled text fields.
-        text_size = lambda: len(run_request["prompt"]) + len(run_request["instructions"])
-        if text_size() > budget:
-            from ouroboros.tools.review_brief_coupling import BriefInputs, _store_review_source, paged_review_text
+        if remote:
+            run_request["_ordinary_ask_input"] = {"budget": budget, "review_result": True}
+            for key in ("prompt_chars", "fits"):
+                facts["input_limit"].pop(key, None)
 
-            brief = BriefInputs(delegated=True, task_id=invocation.task_id or "review",
-                                source_root=str(source_root or facts.get("data_root") or ""))
-            reading_root = Path((execution or {}).get("workspaceRoot") or root)
-            facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-            for key in sorted(("prompt", "instructions"), key=lambda k: len(run_request[k]), reverse=True):
-                original = run_request[key]
-                source = _store_review_source(reading_root, brief, original.encode("utf-8"), f"review-turn-{key}")
-                if not source.get("path"):
-                    raise ReviewRouteUnavailable(
-                        f"Oversized review {key} could not be delivered as a file: {source.get('error') or 'no source root'}",
-                        code="degraded_source_unreachable")
-                run_request[key] = paged_review_text(original, source, label=f"review {key}", delegated=True)
+    if gateway is not None:
+        from ouroboros.claudexor_credit_dispatch import add_session_approval
+
+        add_session_approval(gateway, run_request)  # freeze optional funding before clock and wire-body sizing
+
+    def set_clock():
+        # Charge preparation, including grant reads and paging, before measuring the final body.
+        seconds = fresh_review_seconds()
+        if seconds is None:
+            seconds = invocation.timeout_sec
+        elif "creditApproval" in run_request:
+            # Leave a whole-second bucket for the post-freeze work; the final gate rereads the live clock.
+            seconds = max(1, seconds - 1)
+        if seconds is not None:  # no logical window: the engine's run clock stays off
+            run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
+
+    if remote:
+        set_clock()
+    else:
+        # A plan seat's room layout (``plan_dialogue.dialogue_slot_inputs``) inlined only the newest rows its turn held
+        # beside the room kept for the instructions, read from the engine this seat runs on, so under that bound and
+        # option margin the prompt overflows here only with no row inline. A prompt within that layout keeps its rows:
+        # the instructions page first, and the prompt only when they cannot make room. A plan page stays in the task's
+        # store at an absolute path, read there or, managed, from its copy (``plan_work_copy``): nothing is written
+        # into the project or the seat's copy.
+        plan = getattr(invocation, "surface", None) == "plan_review"
+
+        def fits():
+            if bounded and _turn_chars(run_request) > budget:
+                return False
+            set_clock()
+            if plan:
+                from ouroboros.review_thread_continuity import thread_turn_request
+                body = _post_body(thread_turn_request(run_request) if use_thread else run_request)
+                facts.update(first_send_chars=len(body.decode("utf-8")), first_send_bytes=len(body))
+                return len(body) <= ENGINE_POST_BODY_BYTES
+            return True
+
+        if not fits():
+            task, drive = invocation.task_id or "review", str(source_root or facts.get("data_root") or "")
+            kept = _kept_instruction_chars(shape.access != "readonly")
+            laid_out = ((not bounded or len(prompt) + kept <= budget)
+                        and session_post_bytes(prompt, kept) <= ENGINE_POST_BODY_BYTES)
+            first = plan and (len(run_request["instructions"]) > kept or laid_out)
+            for key in ("instructions", "prompt") if first else _page_order(run_request):
+                run_request[key], source, _ = _page_turn_part(run_request, key, task, drive, local=plan)
                 facts.setdefault("turn_sources", {})[key] = source
-                if text_size() <= budget:
+                if fits():
                     break
-            if text_size() > budget:
-                raise ReviewRouteUnavailable("Review source pointers exceed the declared transport text limit",
-                                             code="input_too_large")
-        facts["input_limit"].update(prompt_chars=text_size(), fits=text_size() <= budget)
-    # Charge preparation on the slot's clock before sizing and recording this fresh body.
-    seconds = first_start_seconds()
-    if seconds is None:
-        seconds = invocation.timeout_sec
-    if seconds is not None:  # no logical window: the engine's run clock stays off
-        run_request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
-    serialized = json.dumps(run_request, ensure_ascii=False)
-    facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
+            else:
+                raise ReviewRouteUnavailable("Review source pointers exceed the transport limit", code="input_too_large")
+            facts["original_prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        if bounded:
+            facts["input_limit"].update(prompt_chars=_turn_chars(run_request), fits=True)
+        if not plan:
+            serialized = json.dumps(run_request, ensure_ascii=False)
+            facts.update(first_send_chars=len(serialized), first_send_bytes=len(serialized.encode("utf-8")))
     return run_request
+
+
+def _review_author_stop(source, *, replay=False, propagate_busy=False):
+    """Live intent (including retry aliases) and terminal cancellation on the actual sender's task."""
+    from ouroboros.review_custody import review_stop_cause
+    from ouroboros.review_operation import current_review_operation, operation_stop_state
+    from ouroboros.tool_access_paths import canonical_data_root
+
+    if not getattr(source, "task_id", ""):
+        return ""
+    from ouroboros.owner_pause import _member_coordinates
+
+    _, tree, task = _member_coordinates(source)
+    probe = {"propagate_busy": True} if propagate_busy else {}
+    if cause := review_stop_cause(source, tree_root_id=tree if tree != task else "", **probe):
+        return cause
+    # A replay can share a wave with another task's decision. Never borrow that operation's cached Stop.
+    operation = None if replay else current_review_operation()
+    stopped = (operation.control(strict_current=True, **probe) if operation is not None
+               else operation_stop_state(canonical_data_root(source), source.task_id, **probe))
+    return {"cancelled": "stopped", "unknown": "stop_unreadable"}.get(stopped, stopped)
+
+
+def require_replay_author(source, *, interrupted=False, propagate_busy=False):
+    """Only this original author's confirmed Stop can explain a cancelled launch wait."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    cause = _review_author_stop(source, replay=True, propagate_busy=propagate_busy)
+    if cause and (not interrupted or cause == "stopped"):
+        raise ReviewRouteUnavailable("The owning task no longer admits this review start's replay.",
+                                     code="review_replay_author_fenced")
+
+
+def require_review_start_current(launch_source, *, continuing=False, replay_source=None, propagate_busy=False, interrupted=False):
+    """At handoff or egress a selected successor uses its deciding task, a replay its original task."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+
+    if replay_source is not None:
+        return require_replay_author(replay_source, interrupted=interrupted, propagate_busy=propagate_busy)
+    cause = _review_author_stop(launch_source, replay=interrupted, propagate_busy=propagate_busy)
+    if interrupted and cause != "stopped":
+        return
+    if cause and continuing:
+        raise ReviewRouteUnavailable("The deciding task no longer admits this continuation's send.",
+                                     code="review_continuation_author_fenced")
+    if cause:
+        raise ReviewRouteUnavailable(f"The owning task does not admit this review start ({cause}).", code=cause)
+
+
+def fresh_review_seconds(*, frozen: Optional[int] = None) -> Optional[int]:
+    """Check the fresh slot's live window without rewriting a frozen request."""
+    from ouroboros.review_execution import _deadline_exhausted_error
+
+    remaining = first_start_remaining()
+    if remaining is None:
+        return None
+    if remaining <= 0:
+        raise _deadline_exhausted_error("review window ended before the start")
+    seconds = math.ceil(remaining)
+    if frozen is not None and frozen > seconds:
+        raise _deadline_exhausted_error("the recorded review start no longer fits the remaining window")
+    return seconds
+
+
+def review_poll_window(timeout_sec: Optional[float], generation_end: Optional[float], *, fresh_credit: bool) -> float:
+    """Keep the first paid launch's slot clock through polling, and rejoin on its own existing clock."""
+    import time
+
+    fresh_left = first_start_remaining() if fresh_credit else None
+    return min(math.inf if timeout_sec is None else float(timeout_sec),  # no window: observe until terminal
+               math.inf if fresh_left is None else max(0.0, float(fresh_left)),
+               math.inf if generation_end is None else max(0.0, generation_end - time.monotonic()))
+
+
+def _turn_chars(body: Dict[str, Any]) -> int:
+    """The engine's declared turn-text geometry, in Unicode scalars, not JSON bytes."""
+    return len(str(body.get("prompt") or "")) + len(str(body.get("instructions") or ""))
+
+
+def _page_order(request: Dict[str, Any]) -> list[str]:
+    return sorted(("prompt", "instructions"), key=lambda key: len(request[key]), reverse=True)
+
+
+def _page_turn_part(request, key, task_id, drive, *, store=None, local=False):
+    """Page one turn part into exact task custody: a project view, else a loose task file read at the remote ``store``'s
+    mapped path or, ``local``, at its absolute path on this computer, as sessions read the room snapshot (managed: at
+    its copy where the work engine reads, ``plan_work_copy``, refused before any send when it cannot be placed)."""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.tools.review_brief_coupling import BriefInputs, _store_review_source, paged_review_text
+
+    workspace = (request.get("execution") or {}).get("workspaceRoot")
+    original, delegated = request[key], store is None and not local
+    raw = original.encode("utf-8")
+    source = _store_review_source(Path(workspace or request["scope"]["root"]),
+        BriefInputs(delegated=delegated, task_id=task_id, source_root=drive), raw,
+        f"review-turn-{key}", private=bool(workspace), loose=not delegated)
+    if not source.get("path"):
+        raise ReviewRouteUnavailable(
+            f"Oversized review {key} could not be delivered as a file: {source.get('error') or 'no source root'}",
+            code="degraded_source_unreachable")
+    if delegated:
+        return paged_review_text(original, source, label=f"review {key}", delegated=True), source, ""
+    path = str((Path(store) if store else task_artifact_dir_path(source["data_root"], task_id)) / source["path"])
+    if local:
+        name = Path(path).name
+        try:
+            placed = plan_work_copy(source["data_root"], task_id, workspace or request["scope"]["root"],
+                                    {name: raw}).get(name)
+        except PLAN_WORK_COPY_ERRORS as exc:
+            raise ReviewRouteUnavailable(f"Oversized review {key} could not be placed where the work engine reads it: "
+                                         f"{type(exc).__name__}: {exc}", code="degraded_source_unreachable") from exc
+        if placed:
+            path, source = placed, {**source, "work_copy": placed}
+    reader = {"mapped_path": path} if store else {"file_path": path}
+    return paged_review_text(original, source, label=f"review {key}", delegated=False, **reader), source, path
+
+
+# The task-held session scratch (``session_scratch_owners/plan-sources``) that carries a Plan's sources into a managed
+# deployment's work domain, beside a delegate's ``inputs-<invocation>`` (``delegate_readonly_inputs._work_delivery``).
+PLAN_SOURCES_KEY = "plan-sources"
+# What ``plan_work_copy`` raises when its bytes cannot be placed (``work_domain`` refusals, the executor's own refused
+# start among them, unsettled or timed-out placements, a task id no drive holds); a Stop is not one of them.
+PLAN_WORK_COPY_ERRORS = (OSError, ValueError, subprocess.TimeoutExpired)
+
+
+def plan_work_copy(data_root: Any, task_id: str, execution: Any, members: Dict[str, bytes]) -> Dict[str, str]:
+    """Under a managed deployment (``work_domain``), where a Plan session seat runs on the work engine and never
+    reaches this computer's task store: each of ``members`` (file name to bytes) in one new folder inside the task's
+    ``plan-sources`` session scratch under ``staging_root``, sent in one import, and each name's path there. ``{}``
+    unmanaged: the session reads the task's own file. The scratch is the one a delegate's managed inputs use: made
+    apart from ``execution`` (the seat's scope), held by the task's drive, retired with the task by the custody pass.
+    A copy is never rewritten under a reader, and nothing goes into a project or a seat's copy. A start the executor
+    refused before it ran (an unproven ``network: none`` among them) is ``WorkDomainRefused``; a Stop
+    (``CommandAdmissionClosed``) and any other error pass as they are."""
+    from ouroboros import work_domain
+
+    if not members or not work_domain.managed():
+        return {}
+    from ouroboros.task_results import validate_task_id
+    from ouroboros.tools.shell_process import CommandAdmissionClosed
+    from ouroboros.workspace_preflight import (
+        SESSION_SCRATCH_DIRNAME,
+        _note_open_scratch,
+        _owned_directory,
+        _session_scratch,
+    )
+
+    task_id = validate_task_id(task_id)  # before any folder or note names it
+    try:
+        execution = work_domain.settle(execution)
+        owner = _owned_directory(data_root, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, PLAN_SOURCES_KEY), execution)
+        folder = _session_scratch(owner, execution)
+        _note_open_scratch(data_root, task_id, PLAN_SOURCES_KEY, owner)
+        stem = uuid.uuid4().hex[:16]
+        work_domain.import_tree(folder, [(f"{stem}/{name}", data, 0o644) for name, data in members.items()])
+    except RuntimeError as exc:
+        if isinstance(exc, CommandAdmissionClosed) or getattr(exc, "process_not_started", None) is not True:
+            raise
+        raise work_domain.WorkDomainRefused(f"the work engine refused the copy before starting it: {exc}") from exc
+    return {name: str(folder / stem / name) for name in members}
+
+
+def _fit_remote_result_turn(request, original, render, facts):
+    """Fit the staged turn including its actual host map, also for pages added to that map."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    result = original["_result_source"]
+    pages = {}
+    first, second = _page_order(request)
+    trials = ((), (first,), (second,), (first, second)) if "_ordinary_ask_input" in request else ((),)
+    for fields in trials:
+        candidate = {**request, "_host_inputs": list(request["_host_inputs"])}
+        for key in fields:
+            if key not in pages:
+                pages[key] = _page_turn_part(request, key, result["task_id"], result["drive"], store=result["store"])
+            candidate[key], source, path = pages[key]
+            candidate["_host_inputs"].append({"path": path, "root": result["store"], "kind": "input", "type": "file",
+                                              "sha256": source["sha256"], "size": source["size"]})
+        try:
+            mapped, entries = render(candidate)
+        except ClaudexorUnavailable as exc:
+            if exc.code != "input_too_large" or fields == trials[-1]:
+                raise
+            continue
+        if fields:
+            facts["original_prompt_sha256"] = hashlib.sha256(original["prompt"].encode("utf-8")).hexdigest()
+            facts["turn_sources"] = {key: pages[key][1] for key in fields}
+            original.update({key: candidate[key] for key in (*fields, "_host_inputs")})
+        if "_ordinary_ask_input" in request:
+            facts["input_limit"].update(prompt_chars=_turn_chars(mapped), fits=True)
+        return mapped, entries
+
+
+@contextmanager
+def prepare_review_transfer(gateway, request, invocation_id, facts):
+    """Hold a fresh remote result's staged transfer through launch; a replay uses its saved request."""
+    if not request.get("_result_source"):
+        yield None
+        return
+    workspace, evidence_copy = gateway.check_start_workspace(request)
+    if workspace or evidence_copy:  # These use the gateway's other transfer paths.
+        yield None
+        return
+    from ouroboros.remote_workspace import prepare_staged_copy
+    from ouroboros.review_execution import _CLAUDEXOR_MAX_SECONDS
+
+    with prepare_staged_copy(gateway, request, invocation_id,
+                             fit=lambda candidate, render: _fit_remote_result_turn(candidate, request, render, facts)) as transfer:
+        if (seconds := fresh_review_seconds()) is None:
+            yield transfer
+        else:  # Charge pre-staging work to the initial window, without changing a replay's saved cap.
+            request["maxSeconds"] = bounded_seconds(seconds, default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
+            yield lambda: {**transfer(), "maxSeconds": request["maxSeconds"]}
+
+
+def measure_first_send(facts: Dict[str, Any], body: Dict[str, Any]) -> None:
+    """Measure the mapped JSON body by the same encoder as the gateway, not a claimed provider limit."""
+    wire = _post_body(body)
+    facts.update(first_send_chars=len(wire.decode("utf-8")), first_send_bytes=len(wire), first_send_basis="remote_http_body")
+    limit = facts.get("input_limit")
+    if isinstance(limit, dict) and type(limit.get("prompt_budget")) is int:
+        size = _turn_chars(body)
+        limit.update(prompt_chars=size, fits=size <= limit["prompt_budget"])
+
+
+def review_rejoin_prompt(prompt: str, request: Any, facts: Dict[str, Any]) -> str:
+    """Recognize the stored landing of a paged prompt only from the exact first input."""
+    if facts.get("original_prompt_sha256") == hashlib.sha256(prompt.encode("utf-8")).hexdigest():
+        return str((request or {}).get("prompt") or "")
+    return prompt
+
+
+def staged_start_options(gateway: Any, facts: Dict[str, Any], *, recovering: bool, prepared_transfer=None) -> Dict[str, Any]:
+    """Keep remote retry semantics; only a result seat with unobserved size requests wire measurement."""
+    if not getattr(gateway, "stages_workspace", False):
+        return {}
+    options = {"recovering": True} if recovering else {}
+    if facts.get("first_send_basis") == "remote_body_unobserved":
+        options["posting"] = lambda body: measure_first_send(facts, body)
+    if prepared_transfer is not None:
+        options["prepared_transfer"] = prepared_transfer
+    return options

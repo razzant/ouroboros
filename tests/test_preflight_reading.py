@@ -283,6 +283,8 @@ def test_gate_return_persists_the_same_block_without_retry(tmp_path, monkeypatch
     monkeypatch.setattr(gate, "_capture_source_index_tree", lambda *a: (None, None))
     monkeypatch.setattr(gate, "_assemble_live_source", lambda *a: None)
     monkeypatch.setattr(gate, "_run_git", lambda *a, **k: SimpleNamespace(returncode=0))
+    # The worktree add has its own owner: an added tree whose add was measured gone.
+    monkeypatch.setattr(gate, "_add_hermetic_worktree", lambda *a, **k: (0, "", ""))
     monkeypatch.setattr(gate, "_release_hermetic_tree", lambda *a: None)
     monkeypatch.setattr(gate, "run_node_tests", lambda *a: None)
     monkeypatch.setattr(gate, "_warm_bytecode", lambda *a: "")

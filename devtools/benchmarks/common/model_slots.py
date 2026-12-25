@@ -49,7 +49,9 @@ from ouroboros.route_spec import (
     route_spec_dict,
 )
 
-from devtools.benchmarks.common.manifests import ACTIVE_MODEL_SLOT_KEYS, MODEL_ROUTE_OPTION_KEYS, MODEL_SLOT_KEYS
+from devtools.benchmarks.common.manifests import (
+    ACTIVE_MODEL_SLOT_KEYS, MODEL_ROUTE_OPTION_KEYS, MODEL_SLOT_KEYS, SAFETY_RECHECK_KEYS, SAFETY_RECHECK_MODEL,
+)
 
 # Every model slot a single-model run pins. Superset that is correct for both the
 # settings.json-profile path (SWE-bench Pro) and the forwarded-env path
@@ -70,9 +72,9 @@ BENCHMARK_REVIEW_RECOMMENDATION = (
     "Fixed-model benchmark reviewer: packet delivery on the measured model"
 )
 # Preserve the active manifest ordering, but compare only actual model-ID slots.
-# Role account/window maps and effort metadata never enter model-list parsing.
+# Compare a configured Second check without enabling it in pin_single_model.
 _ACTIVE_FIXED_MODEL_KEYS = tuple(
-    key for key in ACTIVE_MODEL_SLOT_KEYS if key in SINGLE_MODEL_SLOT_KEYS
+    key for key in ACTIVE_MODEL_SLOT_KEYS if key in SINGLE_MODEL_SLOT_KEYS or key == SAFETY_RECHECK_MODEL
 )
 _ACTIVE_LOCAL_ROUTE_KEYS = (
     "USE_LOCAL_MAIN",
@@ -451,6 +453,7 @@ def fixed_model_actor_snapshot(
     review_slots: int = 1,
     review_effort: str = "",
     target: Optional[MutableMapping[str, str]] = None,
+    target_is_env: bool = False,
 ) -> dict[str, Any]:
     """Compile one execution mapping and return its complete manifest-safe actor.
 
@@ -467,8 +470,9 @@ def fixed_model_actor_snapshot(
         target=sink,
         light_model=light_model,
     )
+    # An environment-only launch cannot supply the owner's disk-authored Second check.
     snapshot = runtime_actor_snapshot(
-        sink,
+        {k: v for k, v in sink.items() if k not in SAFETY_RECHECK_KEYS} if target_is_env else sink,
         expected_model=model,
         expected_light_model=light_model,
     )

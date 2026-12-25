@@ -13,11 +13,14 @@ example of several lines that wrapped past its field's rows drew one down its si
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import open_settings, settings_page, top_path
 from tests.test_design_system_gate_browser import open_nav, rest, seed_page, settle
+from tests.test_segmented_layout_browser import _PLACE as PLACE_SHEET
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -590,3 +593,124 @@ def test_a_field_of_one_value_per_line_keeps_its_example_inside_its_rows(size_ui
         assert long['sidewaysScroll'] and long['wider'] > 100 and long['taller'] <= 1, (size_ui['engine'], long)
     finally:
         page.close()
+
+
+# The two fields whose guidance runs to several lines, as the product draws them (#4381): a place's New note on the real
+# place sheet (two rows beside notes, six without) and setup's agent Description on the real card of a new row. The
+# guidance is the field's description, under it, while the field itself holds no example: empty, it draws no bar and has
+# nothing to scroll at any width, Interface size, translation or direction; with words it grows and scrolls as before.
+GUIDED = """(field) => {
+    const style = getComputedStyle(field), px = (value) => parseFloat(value) || 0;
+    const help = document.getElementById((field.getAttribute('aria-describedby') || '').split(' ').at(-1));
+    const shown = help?.getBoundingClientRect();
+    // What a person reads of the guidance: every line of its text inside its own box (nothing cut or run past it, in
+    // either axis) and the box under the field.
+    const lines = help ? (() => { const range = document.createRange(); range.selectNodeContents(help); return [...range.getClientRects()]; })() : [];
+    const inside = (r) => r.left >= shown.left - 1 && r.right <= shown.right + 1 && r.top >= shown.top - 1 && r.bottom <= shown.bottom + 1;
+    return {sideways: Math.round(field.offsetHeight - field.clientHeight - px(style.borderTopWidth) - px(style.borderBottomWidth)),
+        down: Math.round(field.offsetWidth - field.clientWidth - px(style.borderLeftWidth) - px(style.borderRightWidth)),
+        taller: field.scrollHeight - field.clientHeight, height: field.clientHeight,
+        wider: ['auto', 'scroll'].includes(style.overflowX) ? field.scrollWidth - field.clientWidth : 0,
+        scrolls: ['auto', 'scroll'].includes(style.overflowY), example: field.placeholder,
+        help: help?.classList.contains('ui-field-help') && shown.width > 0 && shown.height > 0 ? help.textContent : '',
+        readable: Boolean(lines.length) && lines.every(inside) && help.scrollWidth <= help.clientWidth + 1
+            && help.scrollHeight <= help.clientHeight + 1 && shown.top >= field.getBoundingClientRect().bottom - 1,
+        reach: px(style.minHeight) - px(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min'))};
+}"""
+QUESTIONS = 'Who am I here? What may I do? What calls me at once? What matters here? What must I never do? What do you want to see afterwards?'
+LONG = 'Кто я здесь и от чьего имени я говорю? Что мне можно делать без спроса? Что зовёт меня немедленно? Что здесь важно?'
+ASK = 'When should Ouroboros choose this subagent?'
+LONG_ASK = 'В каких обстоятельствах Уроборосу следует выбрать именно этого вспомогательного агента для выполнения задачи?'
+
+
+def _quiet(state, where):
+    assert state['sideways'] < 3 and state['down'] < 3, (where, state)  # no bar drawn (a pixel either way is rounding)
+    assert state['taller'] <= 1 and state['wider'] <= 1, (where, state)  # and nothing to scroll
+    assert state['readable'], (where, state)  # and the guidance whole under it
+
+
+def _at(page, width, zoom):
+    page.set_viewport_size({'width': width, 'height': 844})
+    page.evaluate("(zoom) => { document.documentElement.style.zoom = zoom; }", zoom)
+    settle(page)
+
+
+def _sweep(page, field, where, sizes):
+    for width, zoom in sizes:
+        _at(page, width, zoom)
+        _quiet(field.evaluate(GUIDED), (*where, width, zoom))
+    page.evaluate("() => { document.documentElement.style.zoom = ''; }")
+
+
+def _translated(page, field, where, words):
+    """A long translation, right to left, at the largest size on the narrowest screen: the field as quiet and its
+    guidance whole under it, empty and with one character typed; then the field as before (ltr, 100 %)."""
+    help_id = field.get_attribute('aria-describedby').split(' ')[-1]
+    page.evaluate("([id, words]) => { document.documentElement.dir = 'rtl'; document.getElementById(id).textContent = words; }",
+                  [help_id, words])
+    _at(page, 320, '1.75')
+    _quiet(field.evaluate(GUIDED), (*where, 'rtl-empty'))
+    field.fill('x')  # one character: the field as before, its guidance still readable beside the words
+    typed = field.evaluate(GUIDED)
+    _quiet(typed, (*where, 'rtl-typed'))
+    assert typed['help'] == words, typed
+    page.evaluate("() => { document.documentElement.dir = 'ltr'; document.documentElement.style.zoom = ''; }")
+    return typed
+
+
+SIZES = [(width, zoom) for width in (320, 390, 520, 1280) for zoom in ('1', '1.25', '1.75')]
+
+
+def test_guidance_of_several_lines_stands_under_its_empty_field(size_ui):
+    places = json.loads((setup_browser.WEB / 'tests/fixtures/consciousness_contract.json').read_text(encoding='utf-8'))['places']
+    page = seed_page(size_ui, 390, 844)
+    try:
+        page.goto(size_ui['url'])
+        settle(page)
+        for notes in (places['places'][0]['notes'], []):
+            raw = {**places, 'places': [{**places['places'][0], 'notes': notes}]}
+            page.evaluate(PLACE_SHEET, raw)
+            field = page.locator('dialog[open] [data-place-draft="note"]')
+            field.wait_for(state='visible')
+            assert field.get_attribute('rows') == ('2' if notes else '6')
+            _sweep(page, field, (size_ui['engine'], 'note', len(notes)), SIZES)
+            empty = field.evaluate(GUIDED)
+            assert empty['example'] == '' and empty['help'] == QUESTIONS, empty
+            _translated(page, field, (size_ui['engine'], 'note', len(notes)), LONG)
+            field.fill('\n'.join(['a line of the note'] * 30))
+            assert field.evaluate(GUIDED)['taller'] > 100 and field.evaluate(GUIDED)['scrolls']
+            page.click('dialog[open] [data-place-close]')
+            page.wait_for_function("() => !document.querySelector('dialog[open]')")
+    finally:
+        page.close()
+    # Setup's card on phones (a finger's page: the field is never under the control's reach) and on a desk, swept as the
+    # note is; the narrow phone also with a long translation right to left.
+    for width, touch in ((320, True), (390, True), (1280, False)):
+        page = size_ui['new_page'](viewport={'width': width, 'height': 844}, has_touch=touch)
+        try:
+            page.goto(size_ui['url'] + '/onboarding')
+            page.wait_for_selector('#quick-start-btn:not([hidden])')
+            page.click('#next-btn')
+            page.locator('details:has(#onboarding-available-subagents) > summary').click()
+            page.locator('#onboarding-available-subagents [data-subagent-add]').click()
+            field = page.locator('#onboarding-available-subagents [data-subagent-row]').last.locator('[data-subagent-field="recommended_use"]')
+            field.wait_for(state='visible')
+            assert field.evaluate(GUIDED)['reach'] >= 0, field.evaluate(GUIDED)
+            _sweep(page, field, (size_ui['engine'], 'description', width), [(width, zoom) for zoom in ('1', '1.25', '1.75')])
+            _at(page, width, '1')
+            empty = field.evaluate(GUIDED)
+            assert empty['example'] == '' and empty['help'] == ASK, empty
+            if width == 320:
+                typed = _translated(page, field, (size_ui['engine'], 'description'), LONG_ASK)
+            else:
+                field.fill('x')
+                typed = field.evaluate(GUIDED)
+                _quiet(typed, (size_ui['engine'], 'description-typed', width))
+            _at(page, width, '1')
+            typed = field.evaluate(GUIDED)
+            field.fill('\n'.join(['a use of this agent'] * 12))  # grows to its cap of four lines, then scrolls
+            filled = field.evaluate(GUIDED)
+            assert filled['height'] > typed['height'] * 2 and filled['taller'] > 0 and filled['scrolls'], (typed, filled)
+            assert filled['help'], filled
+        finally:
+            page.close()

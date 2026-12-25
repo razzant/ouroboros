@@ -248,10 +248,17 @@ def _protected_content_reason(ctx, binding: ResolvedResourceBinding, path: str, 
     return ""
 
 
-def _identity(repo: pathlib.Path) -> str:
+def _read_worktree_root(repo: pathlib.Path) -> str:
+    from ouroboros.workspace_admission import matches_git_root
+
     toplevel = _run_read_git(repo, ["rev-parse", "--show-toplevel"])
-    if pathlib.Path(toplevel).resolve(strict=False) != repo.resolve(strict=False):
+    if not matches_git_root(repo.resolve(strict=False), pathlib.Path(toplevel).resolve(strict=False)):
         raise ValueError("repository must name the Git worktree root")
+    return toplevel
+
+
+def _identity(repo: pathlib.Path) -> str:
+    toplevel = _read_worktree_root(repo)
     git_dir = _run_read_git(repo, ["rev-parse", "--absolute-git-dir"])
     common_dir = _run_read_git(repo, ["rev-parse", "--git-common-dir"])
     common_path = pathlib.Path(common_dir)
@@ -395,9 +402,7 @@ def _vcs_read(
         if action == "identity":
             output = _identity(repo)
         else:
-            # Verify the selected worktree once before any history command.
-            if pathlib.Path(_run_read_git(repo, ["rev-parse", "--show-toplevel"])).resolve(strict=False) != repo.resolve(strict=False):
-                raise ValueError("repository must name the Git worktree root")
+            _read_worktree_root(repo)
             if action == "log":
                 cmd = ["log", "--no-color", f"--max-count={max_count}", "--format=fuller"]
                 if ref:

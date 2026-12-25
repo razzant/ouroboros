@@ -14,9 +14,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindChatSearchKeys, createChatSearch } from '../modules/chat_search.js';
-import { candidateBox, findIn, foldText, searchKey, snippetOf, wordStream } from '../modules/chat_search_words.js';
+import { candidateBox, findIn, foldText, searchKey, snippetOf, wordPieces, wordStream } from '../modules/chat_search_words.js';
 import { CASE_FOLDING, CASE_FOLDING_ENTRIES, UNICODE_VERSION } from '../modules/unicode_case_folding.js';
 import { installDomDouble } from './dom_double.js';
+import { applyPayload, currentPayload, tr, withPassiveLookups } from '../modules/i18n.js';
 
 // A saved message whose words hold the query (`match`) or do not (`other`), as the host answers its candidates.
 const candidate = (n, text) => ({ history_id: `chat:${n}`, row_address: `row:1@t${n}#0000000000${String(n).padStart(2, '0')}`,
@@ -57,9 +58,9 @@ function fixture(t, { pages = [], present = () => true, answer = () => ({ state:
         if (typeof next === 'function') return next(params);
         return next instanceof Error ? Promise.reject(next) : Promise.resolve(next || page([]));
     } };
-    const reveal = async (address, isCurrent) => {
+    const reveal = async (address, isCurrent, locate) => {
         landings.push({ address, current: isCurrent() });
-        return answer(address);
+        return answer(address, isCurrent, locate);
     };
     const search = createChatSearch({ chatId: 1, feed, reveal, present, api, words, pause });
     t.after(() => { search.destroy(); env.restore(); });
@@ -471,6 +472,89 @@ const located = (pieces, query) => {
     });
 };
 
+function useDictionary(t, f) {
+    const before = currentPayload();
+    f.doc.documentElement = f.el('html');
+    f.doc.createTreeWalker = () => ({ nextNode: () => null });
+    t.after(() => applyPayload(before));
+    return (payload) => {
+        applyPayload(payload);
+        withPassiveLookups(f.search.retranslate);
+    };
+}
+
+test('changed translations retire an exact zero and retry the same literal query only on request', async (t) => {
+    const system = { ...candidate(2, ''), role: 'system' };
+    const f = fixture(t, { pages: [page([system]), page([system])],
+        words: () => wordStream([[{}, tr('test.system', 'Old wording')]]) });
+    const change = useDictionary(t, f);
+    change({ language: 'ru', revision: 1, entries: { 'code:test.system': { text: 'Другая фраза' } } });
+    f.search.open();
+    await f.type('  игла  ');
+    const { input, count, note } = f.parts();
+    assert.equal(count.textContent, '0 found');
+    assert.match(note.textContent, /No saved message/);
+    input.selectionStart = 3;
+    change({ language: 'ru', revision: 2, entries: {
+        'code:test.system': { text: 'Показалась игла' },
+        'code:chat.find.translations_changed': { text: 'Переводы изменились.' },
+    } });
+    assert.equal(count.textContent, '');
+    assert.equal(note.textContent, 'Переводы изменились.Try again');
+    assert.equal(input.value, '  игла  ');
+    assert.equal(input.selectionStart, 3);
+    assert.equal(f.doc.activeElement, input);
+    assert.equal(f.draft.value, 'my unsent draft');
+    t.mock.timers.tick(220);
+    await f.settle();
+    assert.equal(f.reads.length, 1);
+    note.querySelector('[data-find-more]').click();
+    await f.settle();
+    assert.deepEqual(f.reads.map(({ q, cursor }) => [q, cursor]), [['игла', null], ['игла', null]]);
+    assert.equal(count.textContent, '1 found');
+    assert.equal(f.parts().results[0].querySelector('mark').textContent, 'игла');
+});
+
+test('locale change clears old snippets and ranges, aborts a continuation and ignores even its late fulfillment', async (t) => {
+    let finish;
+    const heldPage = new Promise(resolve => { finish = resolve; });
+    const f = fixture(t, { waitIdle: false, pages: [page([match(3)], { cursor: 'older' }), () => heldPage, page([match(1)])],
+        answer: (_address, _current, locate) => { locate(target); return { state: 'found', target }; } });
+    const change = useDictionary(t, f);
+    change({ language: 'en', revision: 0 });
+    const text = Object.assign(f.doc.createTextNode('a needle'), { nodeType: 3, data: 'a needle' });
+    const target = f.el('div', { className: 'chat-bubble assistant' }, f.el('div', { className: 'message' }, text));
+    f.doc.createRange = () => ({ setStart() {}, setEnd() {} });
+    const highlights = new Map();
+    const css = Object.getOwnPropertyDescriptor(globalThis, 'CSS'), highlight = Object.getOwnPropertyDescriptor(globalThis, 'Highlight');
+    Object.defineProperty(globalThis, 'CSS', { configurable: true, value: { highlights } });
+    Object.defineProperty(globalThis, 'Highlight', { configurable: true, value: Set });
+    t.after(() => {
+        if (css) Object.defineProperty(globalThis, 'CSS', css); else delete globalThis.CSS;
+        if (highlight) Object.defineProperty(globalThis, 'Highlight', highlight); else delete globalThis.Highlight;
+    });
+    f.search.open();
+    await f.type('needle');
+    await f.key('Enter');
+    assert.equal(f.parts().results.length, 1);
+    assert.equal(highlights.get('ouro-chat-find').size, 1);
+    assert.equal(f.reads.length, 2);
+    change({ language: 'ru', revision: 0 });  // the tag alone changed
+    assert.equal(f.reads[1].signal.aborted, true);
+    assert.equal(f.parts().results.length, 0);
+    assert.equal(f.parts().count.textContent, '');
+    assert.equal(f.parts().input.getAttribute('aria-activedescendant'), null);
+    assert.equal(highlights.has('ouro-chat-find'), false);
+    finish(page([match(9)]));
+    await flush();
+    assert.equal(f.parts().results.length, 0);
+    assert.equal(f.reads.length, 2);
+    await f.key('Enter');  // explicit retry from the field
+    assert.deepEqual(f.reads.map(({ cursor }) => cursor), [null, 'older', null]);
+    assert.deepEqual(f.landed(), [match(3).row_address, match(1).row_address]);
+    assert.equal(f.parts().count.textContent, '1 of 1');
+});
+
 test('words are found across inline nodes, line breaks and white space; never across what the row does not show', () => {
     const [a, b] = [{ n: 'a' }, { n: 'b' }];
     assert.deepEqual(located([[a, 'We saw the King'], [b, 'fisher  flash']], 'kingfisher FLASH'), [['a', 11, 'b', 13]],
@@ -483,6 +567,34 @@ test('words are found across inline nodes, line breaks and white space; never ac
         'every occurrence, in order and without overlaps');
     assert.deepEqual(located([[a, 'pattern a.b*c, never aXbbc']], 'A.B*C'), [['a', 8, 'a', 13]], 'literal, never a pattern');
     assert.deepEqual(located([[a, 'a*b*c']], 'abc'), [], 'literal code keeps its marks');
+});
+
+// A landed row reads a diagram as one separator however the page shows it: drawn, still holding its source, or, when it
+// could not be drawn, as its code under a note (chat_markdown.js `degradeMermaid`). Its candidate's inert box never draws
+// one, so a match placed in the candidate's words lands on the same words in the row (#4927).
+test('a diagram shown as its code because it could not be drawn is one separator, as a drawn one is', (t) => {
+    const env = installDomDouble();
+    t.after(() => env.restore());
+    const { el, doc } = env;
+    const text = (value) => Object.assign(doc.createTextNode(value), { nodeType: 3, data: value });
+    const source = 'flowchart LR\n  plan --> ship';
+    const row = (diagram) => el('div', { className: 'chat-bubble assistant' }, el('div', { className: 'message' },
+        el('p', {}, text('Before the plan.')), diagram, el('p', {}, text('After it.'))));
+    const shown = {
+        drawn: el('div', { className: 'md-mermaid is-rendered' }, el('svg', {}, text('plan ship'))),
+        waiting: el('div', { className: 'md-mermaid' }, text(source)),
+        failed: el('div', { className: 'md-code-block md-mermaid-error' },
+            el('div', { className: 'md-diagram-error-note' }, text('Diagram could not be rendered.')),
+            el('span', { className: 'md-code-language' }, text('mermaid')),
+            el('button', { className: 'btn btn-ghost btn-sm md-code-copy' }, text('Copy')),
+            el('pre', { className: 'scroll-fade-x' }, el('code', { className: 'language-mermaid' }, text(source)))),
+    };
+    for (const [how, diagram] of Object.entries(shown)) {
+        const pieces = wordPieces(row(diagram));
+        assert.equal(wordStream(pieces).text, 'Before the plan. After it.', how);
+        assert.equal(pieces.filter(([node]) => node && diagram.contains(node)).length, 0, `${how}: none of its words`);
+        assert.equal(findIn(wordStream(pieces), searchKey('plan --> ship')).length, 0, how);
+    }
 });
 
 test('Unicode 17 full case folding: Straße holds STRASSE, sigmas, ligatures and supplementary letters; é is never e', () => {

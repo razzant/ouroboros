@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
+import re
 import tempfile
+import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from ouroboros.confined_files import confined_directory, lexical_relative, physical_path, root_spellings
-from ouroboros.headless_status import ARTIFACT_READY_STATUSES
+from ouroboros.confined_files import confined_directory, lexical_relative, physical_path, relative_parts, root_spellings
+from ouroboros.headless_status import ARTIFACT_READY_STATUSES, ARTIFACT_STATUS_FAILED, _FINAL_STATUSES
+from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, unapplied_file_artifacts
 
 
 def _address(row):
@@ -19,7 +22,158 @@ def _address(row):
 
 
 _CAPTURE_FILES = {"workspace_patch_manifest", "workspace_patch", "workspace_file_outputs_manifest",
-                  "workspace_file_outputs", "workspace_registered_output"}
+                  "workspace_file_outputs", "workspace_registered_output", UNAPPLIED_FILE_ARTIFACT}
+
+
+def restored_store_spellings(root):
+    """Boot/retirement may already have resolved the installation's configured directory."""
+    from ouroboros.config import resolve_data_dir
+    from ouroboros.launch_roots import same_location
+
+    spellings = root_spellings(root)
+    configured = resolve_data_dir().absolute()
+    return (*spellings, configured) if configured not in spellings and same_location(spellings[0], configured) else spellings
+
+
+def same_capture_workspace(expected, recorded):
+    """Compare workspace identity only; the manifest's spelling never supplies an I/O root."""
+    from ouroboros.workspace_copies import same_directory
+
+    return bool(expected and Path(str(recorded or "")).is_absolute() and same_directory(expected, recorded))
+
+
+def historical_capture_rows(store, rows, spellings=()):
+    """Canonical history owns its recorded addresses, even for unmeasured or missing members."""
+    return {rel: row for row in rows if isinstance(row, dict) and row.get("kind") == "workspace_capture_history"
+            and (rel := lexical_relative(store, row.get("path"), spellings))}
+
+
+def history_matches_bytes(row, observed):
+    """Compare a reserved row with byte evidence, never repair or upgrade its identity by association."""
+    return row.get("status") in (None, "ready") and all(row.get(key) == observed.get(key) for key in ("sha256", "size"))
+
+
+def current_capture_rows(result):
+    """Only the canonical row's exact ready publication can keep a capture kind through relocation."""
+    if (result.get("artifact_status") in ARTIFACT_READY_STATUSES and not result.get("artifact_error")
+            and not result.get("native_capture_pending") and _has_manifest(result.get("artifacts"))):
+        return [row for row in result.get("artifacts", []) if isinstance(row, dict) and row.get("kind") in _CAPTURE_FILES]
+    return []
+
+
+def capture_reservations(store, result, spellings):
+    """Index current and historical reservations once; alternate spellings need native evidence.
+
+    When both spellings are absent and their directory's lookup is unknown, place beside the
+    reservation. An observed independent spelling on a sensitive volume does not collide.
+    """
+    exact = historical_capture_rows(store, result.get("artifacts") or (), spellings)
+    for row in current_capture_rows(result):
+        if row.get("sha256") and (rel := lexical_relative(store, row.get("path"), spellings)):
+            exact.setdefault(rel, row)
+    if not exact:
+        return lambda _rel: ("", None)
+    folded = defaultdict(list)
+
+    def key(path):
+        return unicodedata.normalize("NFD", path).casefold()
+
+    for address in exact:
+        folded[key(address)].append(address)
+    scope = store.relative_to(spellings[0]).parts
+    def locate(relative):
+        if relative in exact:
+            return relative, exact[relative]
+        for reserved in folded.get(key(relative), ()):
+            if _possible_alias(spellings[0], scope, reserved.split("/"), relative.split("/")):
+                return reserved, exact[reserved]
+        return "", None
+    return locate
+
+
+def current_capture_matches(row, observed):
+    return bool(row and row["kind"] != "workspace_capture_history" and observed.get("sha256")
+                and history_matches_bytes(row, observed))
+
+
+def relocated_capture_rows(result, source, rows, spellings):
+    """Rebase child artifacts without selecting a capture. Placement may change, not capture identity or relpath."""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.headless import _capture_history
+
+    target = task_artifact_dir_path(spellings[0], source.name) if spellings else None
+    kept = [({**row, "path": str(target / rel)} if target is not None and row.get("kind") == "workspace_capture_history"
+             and (rel := lexical_relative(target, row.get("path"), spellings)) else row)
+            for row in result.get("artifacts") or () if isinstance(row, dict)
+            and not lexical_relative(source, row.get("path"), spellings)]
+    current = current_capture_rows(result)
+    if not current:
+        return kept, _capture_history(rows) if any(row.get("kind") == "workspace_capture_history" for row in kept) else rows
+    if target is None:
+        raise ValueError("retirement of a current capture needs its canonical store address")
+    copied = {lexical_relative(target, row.get("path"), spellings): row for row in rows}
+    selected = set()
+    for row in current:
+        old = lexical_relative(source, row.get("path"), spellings)
+        rel = old or lexical_relative(target, row.get("path"), spellings)
+        copy = copied.get(rel) or {}
+        kind = copy.get("kind")
+        # A legacy output can still have its original registration kind in the child store.
+        # Only the already-published address and exact measured bytes let it keep its capture role.
+        registered = (row["kind"] == "workspace_registered_output" and row.get("sha256")
+                      and kind and kind not in _CAPTURE_FILES | {"workspace_capture_history"})
+        if ((kind == row["kind"] or registered)
+                and copy.get("size") == row.get("size") and row.get("sha256") in (None, "", copy.get("sha256"))):
+            copied[rel] = {**copy, "kind": row["kind"]}
+            selected.add(rel)
+        elif old:
+            raise ValueError("retirement would lose a published capture address or its bytes")
+    fresh = [row if rel in selected else _capture_history([row])[0] for rel, row in copied.items()]
+    return kept, fresh
+
+
+def keep_current_capture_on_repeat(root, current, incoming):
+    """A late/repeated transfer adds history; a copy of the canonical publication keeps its role."""
+    from ouroboros.headless import _capture_history
+
+    spellings = restored_store_spellings(root)
+    held = {physical_path(spellings, row.get("path")): row for row in current_capture_rows(current)}
+    # A failure to copy onto a reserved name leaves the reference owed; it cannot re-label that name.
+    return [held.get(physical_path(spellings, row.get("path"))) or _capture_history([row])[0] for row in incoming]
+
+
+def _possible_alias(root, scope, old, new):
+    """Only compare the two confined names, never scan the store for case or Unicode aliases."""
+    def identity(held, name, directory):
+        try:
+            if directory:
+                with held.child(name) as child:
+                    return child.revision()[:2]
+            return held.identity(name)
+        except FileNotFoundError:
+            return None
+
+    prefix = scope
+    for idx, (a, b) in enumerate(zip(old, new)):
+        if a != b:
+            try:
+                with confined_directory(root, prefix) as held:
+                    directory = idx < len(old) - 1
+                    aa, bb = identity(held, a, directory), identity(held, b, directory)
+                    if aa is not None or bb is not None:
+                        if aa != bb:
+                            return False
+                    elif a.isascii() and b.isascii():
+                        # The actual manifest's case variants can distinguish the two directories' lookup rules
+                        # even when the patch bytes are gone. No probe file and no cross-directory inference.
+                        witness = identity(held, "workspace_patch.json", False)
+                        if witness and identity(held, "WORKSPACE_PATCH.JSON", False) != witness:
+                            return False
+            except FileNotFoundError:
+                return True  # no historical directory to prove the alternative independent
+        prefix = (*prefix, a)
+    return True
+
 
 # The fixed Git writer predating ready_{with,no}_changes always published both
 # files, including SHA-256(empty). Copy-back can subsequently measure its manifest.
@@ -30,47 +184,422 @@ _FIXED_GIT_MANIFEST = {
 }
 
 
-def _has_manifest(result):
-    return any(isinstance(row, dict) and row.get("kind") == "workspace_patch_manifest"
-               for row in result.get("artifacts") or [])
+def legacy_workspace_materials(root, base, workspace, result=None):
+    """Address independently usable earlier generations; an empty/export-only or unfinished version proves no ownership."""
+    spellings = restored_store_spellings(root)
+    root, base = spellings[0], physical_path(spellings, base)
+    parts = base.relative_to(root).parts
+    copied = _copied_capture_store(base, result, spellings, require_copyback=True) if result else None
+    if copied is not None:
+        copied = physical_path(spellings, copied)
+    with ExitStack() as held:
+        try:
+            store = held.enter_context(confined_directory(root, parts))
+        except FileNotFoundError:
+            return []
+        rows = _historical_generation(store, base, (), workspace, spellings, copied)
+        try:
+            versions = held.enter_context(store.child("captures"))
+        except FileNotFoundError:
+            return rows
+        for version, _ in sorted(versions.entries(include_links=True)):
+            if re.fullmatch(r"[a-f0-9]{32}", version):
+                with versions.child(version) as generation:
+                    rows.extend(_historical_generation(generation, base, ("captures", version), workspace, spellings, copied))
+    return rows
 
 
-def read_replica(root, task_id, canonical, candidate, load):
-    """Read the selected result once. Only a host-admitted store can supply its first current capture, and only
-    a replica of the canonical row's own attempt (``replica_attempt_matches``, where attempt 0 is never 1) may
-    become current; another attempt's replica is read for history, never as the row's current capture."""
-    from ouroboros.headless import task_requires_workspace_capture
+def _manifest_only_file_changes(manifest):
+    """A Git writer needs no ZIP for a removal or a symlink; validate those recorded facts without opening paths."""
+    from ouroboros.workspace_file_outputs import _validate_side
+
+    changes = manifest.get("file_output_changes")
+    if manifest.get("file_outputs") != [] or not isinstance(changes, list) or not changes:
+        return False
+    seen = set()
+    try:
+        for row in changes:
+            path, before, after = row["path"], row["before"], row["after"]
+            if not isinstance(path, str) or not relative_parts(path) or path in seen:
+                return False
+            _validate_side(before)
+            _validate_side(after)
+            if after is not None and after["kind"] != "symlink":
+                return False
+            seen.add(path)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _historical_generation(store, base, prefix, workspace, spellings, copied):
+    try:
+        handle, info = store.open_for_read("workspace_patch.json")
+    except FileNotFoundError:
+        return []
+    with handle:
+        manifest = json.load(handle)
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        raise ValueError("legacy workspace capture could not be inspected")
+    capture_status = manifest.get("status")
+    failed = capture_status == ARTIFACT_STATUS_FAILED and bool(manifest.get("errors"))
+    if (not (failed or capture_status in ARTIFACT_READY_STATUSES and not manifest.get("errors"))
+            or not same_capture_workspace(workspace, manifest.get("workspace_root"))):
+        return []
+
+    def history(kind, relative, size, digest="", status="ready"):
+        relative = (*prefix, *relative)
+        return {"kind": "workspace_capture_history", "capture_kind": kind, "name": relative[-1],
+                "path": str(base.joinpath(*relative)), "size": size, "sha256": digest,
+                "measured": bool(digest), "immutable": bool(digest), "status": status,
+                **({"relpath": "/".join(relative)} if len(relative) != 1 else {})}
+
+    rows = [history("workspace_patch_manifest", ("workspace_patch.json",), info.st_size)]
+    directory = manifest.get("capture_kind") == "directory_direct"
+    if directory and (not (failed or capture_status == "ready") or manifest.get("apply_state") != "already_applied"):
+        return []
+    patch_size, digest = manifest.get("patch_size"), manifest.get("sha256")
+    products = {}
+    if not failed and not directory and manifest.get("patch_name", "workspace.patch") == "workspace.patch" and digest:
+        products[("workspace.patch",)] = ("workspace_patch", patch_size, digest)
+    parents = [place.joinpath(*prefix) for place in (base, copied) if place is not None]
+    file_rows = manifest.get("registered_outputs" if directory else "file_outputs") or ()
+    declared = set()
+    for item in file_rows:
+        if (not isinstance(item, dict) or item.get("status") not in (None, "ready")
+                or len(names := relative_parts(item.get("name"))) != 1):
+            continue
+        name = names[0]
+        if directory:
+            kind, allowed = "workspace_registered_output", {name, f"registered_outputs/{name}"}
+        else:
+            kind = item.get("kind")
+            if not name.endswith({"workspace_file_outputs": ".zip",
+                                  "workspace_file_outputs_manifest": ".manifest.json"}.get(kind, "/")):
+                continue
+            allowed = {name}
+        size, sha = item.get("size"), item.get("sha256")
+        if type(size) is not int or size < 0 or not re.fullmatch(r"[a-f0-9]{64}", str(sha or "")):
+            continue
+        declared.add(kind)
+        address = _store_address(parents, item.get("path"), spellings)
+        if address in allowed and address != "workspace_patch.json":
+            products[tuple(address.split("/"))] = (kind, size, sha)
+
+    if not directory:
+        # Read the recovery member beside this manifest, never its original path in the workspace.
+        for item in unapplied_file_artifacts(manifest):
+            relative = (item["name"],)
+            if relative in products:
+                raise ValueError(f"duplicate historical recovery member {item['name']!r}")
+            products[relative] = (item["kind"], item["size"], item["sha256"])
+
+    for relative, (kind, size, digest) in products.items():
+        if type(size) is not int or size < 0 or not re.fullmatch(r"[a-f0-9]{64}", str(digest or "")):
+            continue
+        try:
+            with (store.child(relative[0]) if len(relative) == 2 else nullcontext(store)) as folder:
+                member, observed = folder.open_for_read(relative[-1])
+                member.close()
+        except FileNotFoundError:
+            status = "missing"
+        except OSError:
+            status = "unavailable"  # an unreadable member does not hide the other older files
+        else:
+            status = "ready" if observed.st_size == size else "failed"
+        rows.append(history(kind, relative, size, digest, status))
+    # An own, complete manifest can prove a historical save even when its address spellings
+    # no longer bind. In that case only the manifest itself is published as history, not its links.
+    if directory:
+        file_only = (bool(declared) and manifest.get("evidence_extent") == "registered_outputs_only"
+                     and manifest.get("complete") is False and manifest.get("before") in ("unknown", "absent"))
+    else:
+        file_only = capture_status == "ready_with_changes" and patch_size == 0 and not digest and (
+            declared == {"workspace_file_outputs", "workspace_file_outputs_manifest"} and bool(manifest.get("file_output_changes"))
+            or type(patch_size) is int and _manifest_only_file_changes(manifest))
+    return rows if (failed or len(rows) > 1 or file_only or not file_rows and (
+        directory or capture_status == "ready_no_changes" and patch_size == 0)) else []
+
+
+def rebuild_artifact_bundle(result):
+    """Recompute from current artifact rows, including an independently failed memory export."""
+    from ouroboros.outcomes import artifact_bundle_from_result
+
+    return artifact_bundle_from_result({**result, "artifact_bundle": None})
+
+
+def _has_manifest(rows):
+    return any(isinstance(row, dict) and row.get("kind") == "workspace_patch_manifest" for row in rows or ())
+
+
+def _replica_prefix(sha256):
+    return f"captures/replica-{sha256}/" if re.fullmatch(r"[a-f0-9]{64}", str(sha256 or "")) else ""
+
+
+def _replica_collides(destination, child, previous, rows, spellings, *, kinds=_CAPTURE_FILES):
+    reserved = capture_reservations(destination, previous, spellings)
+    try:
+        return any(reserved(rel)[1] for row in rows if isinstance(row, dict)
+                   and row.get("kind") in kinds and (rel := lexical_relative(child, row.get("path"), spellings)))
+    except OSError:
+        return True  # the passive reader cannot prove an independent address
+
+
+def replica_manifest_retired(root, task_id, canonical, producer, replica, *, rows=None):
+    """An ended replica whose manifest address the canonical row keeps as history is withdrawn, whatever that row holds now."""
+    from ouroboros.artifacts import task_artifact_dir_path
+
+    held = rows(canonical, root) if rows else canonical.get("artifacts") or ()
+    if held is not None and not any(isinstance(row, dict) and row.get("kind") == "workspace_capture_history" for row in held):
+        return False  # nothing kept as history; ``None`` (a view's rows ``TaskReads`` cannot read) proves nothing new
+    spellings = restored_store_spellings(root)
+    child = task_artifact_dir_path(physical_path(spellings, producer), task_id)
+    current = None if held is None else rows(replica, producer) if rows else replica.get("artifacts") or ()
+    return child.is_relative_to(spellings[0]) and (current is None or _replica_collides(
+        child, child, {"artifacts": held}, current, spellings, kinds={"workspace_patch_manifest"}))
+
+
+def read_replica(root, task_id, canonical, candidate, load, *, startup=False, rows=None):
+    """Read the selected result once. Only a host-admitted store can supply its first current capture, and only a
+    replica of the canonical row's own attempt (``replica_attempt_matches``, attempt 0 is never 1) may become current;
+    other locations serve their historical status, a withdrawn ending (``replica_manifest_retired``) nothing."""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.headless import _workspace_root_from_task, task_requires_workspace_capture
+    from ouroboros.post_task_checkpoint import canonical_keeps_replica_ending, replica_attempt_matches
+    from ouroboros.task_custody import copied_child_drive, own_child_drives
+
+    admitted, status = None, canonical.get("artifact_status")
+    initial = status in (None, "", "pending") and not canonical.get("artifact_finalized_at")
+    adopted = (startup and status in {"pending", "finalizing"}
+               and "result" in canonical and canonical.get("child_status") == canonical.get("status")
+               and copied_child_drive(canonical))
+    if (initial or adopted) and not (canonical.get("native_capture_pending") or canonical.get("artifact_error")):
+        spellings = restored_store_spellings(root)
+        selected = physical_path(spellings, candidate)
+        if (initial or physical_path(spellings, adopted) == selected) and selected in own_child_drives(
+                root, task_id, store_row=canonical, spellings=spellings):
+            admitted = selected
+    source = admitted or candidate
+    replica = load(source, task_id) or {}
+    if (isinstance(ending := replica.get("status"), str) and ending in _FINAL_STATUSES
+            and replica_manifest_retired(root, task_id, canonical, source, replica, rows=rows)):
+        return {}, None
+    if (admitted is None or replica.get("task_id") != task_id or ending not in ("completed", "failed")
+            or replica.get("artifact_status") not in ARTIFACT_READY_STATUSES or replica.get("native_capture_pending")
+            or replica.get("artifact_error") or not replica_attempt_matches(canonical, replica)
+            or canonical_keeps_replica_ending(canonical, replica) or not task_requires_workspace_capture({**replica, **canonical})):
+        return replica, None
+    if (expected := _workspace_root_from_task(canonical)) is not None and not same_capture_workspace(
+            expected, _workspace_root_from_task(replica)):
+        return replica, None
+    held = rows(canonical, root) if rows else canonical.get("artifacts") or ()
+    if held is None or ((not adopted or physical_path(spellings, adopted) != source)
+                        and any(row.get("kind") in _CAPTURE_FILES for row in held if isinstance(row, dict))):
+        return replica, None
+    seen = rows(replica, source) if rows else replica.get("artifacts") or ()
+    if not _has_manifest(seen) or (not startup and _replica_collides(
+            task_artifact_dir_path(spellings[0], task_id), task_artifact_dir_path(source, task_id),
+            {**canonical, "artifacts": held}, seen, spellings)):
+        return replica, None  # boot can verify and copy a publication beside an occupied address
+    return replica, admitted
+
+
+def replica_files_for_copyback(root, task_id, replica, producer, previous):
+    """Prepare precisely one producer's verified manifest, with members to be hash-checked by copyback.
+
+    A partial copyback may have left a member at the exact canonical address. Keep its original
+    identity either way: the copier's measured records, not a second ZIP scan, prove the transfer.
+    """
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.headless import _workspace_root_from_task
+
+    spellings = restored_store_spellings(root)
+    canonical, child = (task_artifact_dir_path(drive, task_id) for drive in (spellings[0], producer))
+    publication = capture_publication(root, task_id, replica, producer_drive=producer)
+
+    def address(row):
+        return lexical_relative(child, row.get("path"), spellings)
+
+    # A historical direct writer used the actual registration, not a list of artifact kinds.
+    # Offer those addresses as candidates: only dependencies of the verified manifest are read/staged.
+    rows = [row for row in replica.get("artifacts") or [] if isinstance(row, dict)
+            and row.get("kind") != "workspace_capture_history" and address(row)]
+    staged = {}
+
+    def read(row, *, manifest=False):
+        relative = address(row)
+        if (not relative or not row.get("sha256") or row.get("released") or row.get("release_pending")
+                or row.get("release_unavailable") or row.get("copy_status") == "failed"):
+            raise ValueError("workspace capture member has no exact producer identity")
+        for base in (child, canonical):
+            path = base / relative
+            try:
+                with confined_directory(spellings[0], path.parent.relative_to(spellings[0]).parts) as folder:
+                    handle, info = folder.open_for_read(path.name)
+                    with handle:
+                        if info.st_size != row["size"]:
+                            raise ValueError("workspace capture member size changed")
+                        staged[relative] = {**row, "path": str(path), "immutable": True}
+                        return handle.read() if manifest else None
+            except FileNotFoundError:
+                continue
+        raise FileNotFoundError(f"published workspace capture member {relative!r} is absent")
+
+    view, registered = {}, {}
+    # This transaction is adopting one producer, not browsing the result's other stores.
+    publication["stores"] = _store_spellings([child], spellings)
+    checked_capture({**replica, "workspace_capture": publication, "artifact_bundle": {
+        "status": replica["artifact_status"], "artifacts": [
+            {**row, "status": "ready" if row.get("status") is None else row["status"]} for row in rows]}},
+        lambda row: read(row, manifest=True), lambda row, _is_patch: read(row), view, registered_addresses=registered)
+    if not same_capture_workspace(_workspace_root_from_task(replica), view.get("workspace_root")):
+        raise ValueError("published workspace manifest names another workspace")
+    members = set(registered.values())
+    held = []
+    for row in previous.get("artifacts") or ():
+        kind = row.get("kind")
+        relative = _store_address((canonical, child), row.get("path"), spellings)
+        member = staged.get(relative) or {}
+        if kind not in _CAPTURE_FILES:
+            if (kind == "workspace_capture_history" or relative not in members or member.get("kind") != kind
+                    or not history_matches_bytes(row, member)
+                    or any(row.get(key) for key in ("released", "release_pending", "release_unavailable", "copy_status"))):
+                held.append(row)
+            continue
+        verified_kind = "workspace_registered_output" if relative in members else member.get("kind")
+        if verified_kind != kind or not history_matches_bytes(member, row):
+            raise ValueError("previous copyback claims a different capture")
+    for relative in members:
+        staged[relative]["kind"] = "workspace_registered_output"
+    rows = [staged.get(address(row), row) if row.get("kind") != "workspace_capture_history" else row
+            for row in replica["artifacts"]]
+    targets = {}
+    reserved = capture_reservations(canonical, previous, spellings)
+    if any(reserved(rel)[1] for rel in staged):
+        if publication.get("fixed_git_workspace"):
+            raise ValueError("the replica uses a legacy fixed-address Git capture; prior files remain available")
+        prefix = _replica_prefix(staged[publication["manifest"]]["sha256"])
+        staged = {prefix + relative: row for relative, row in staged.items()}
+        targets = {row["path"]: relative for relative, row in staged.items()}
+    return staged, rows, held, targets
+
+
+def copy_replica_member(source, destination, row, reservation, releases):
+    """A verified set has exactly one destination layout; no per-file renaming or replacement."""
+    from ouroboros.artifacts import copy_artifact_file
+    from ouroboros.payload_release_state import released_publication_row
+
+    if (source.resolve(strict=False) != source or destination.resolve(strict=False) != destination
+            or reservation and not current_capture_matches(reservation, row)):
+        raise OSError("workspace replica destination is not available at its selected address")
+    address = releases.address(destination.relative_to(releases.store).as_posix())
+    if address in releases.released and (released := released_publication_row(releases, source, destination, row, exact=True)):
+        return {**released, "released": True}  # a repeat keeps the receipt; this cannot verify a new capture
+    releases.require_available(address)
+    kept = destination if destination.exists() else source
+    return copy_artifact_file(kept, destination, expected=row, exclusive=True)
+
+
+def verify_replica_copyback(root, task_id, staged, copied):
+    """The canonical destination must now hold every member at its selected address and identity."""
+    from ouroboros.artifacts import task_artifact_dir_path
+
+    spellings = restored_store_spellings(root)
+    base = task_artifact_dir_path(spellings[0], task_id)
+    def identity(row):
+        return row.get("kind"), row.get("size"), row.get("sha256")
+
+    current = {lexical_relative(base, row.get("path"), spellings): identity(row)
+               for row in copied.get("artifacts") or [] if row.get("kind") in _CAPTURE_FILES
+               and row.get("copy_status") != "failed" and not row.get("released")}
+    if current != {address: identity(row) for address, row in staged.items()}:
+        raise ValueError("workspace capture copyback is incomplete or changed a selected address")
+
+
+def copied_replica_addresses(source, target, current, replica, spellings):
+    """Map the adopted producer's capture members, whether or not their addresses moved."""
     from ouroboros.post_task_checkpoint import replica_attempt_matches
-    from ouroboros.task_custody import own_child_drives
 
-    admitted = None
-    if (candidate != root and canonical.get("artifact_status") in (None, "", "pending")
-            and not any(canonical.get(key) for key in ("native_capture_pending", "artifact_error", "artifact_finalized_at"))
-            and not any(row.get("kind") in _CAPTURE_FILES or row.get("kind") == "workspace_capture_history"
-                        for row in canonical.get("artifacts") or [] if isinstance(row, dict))):
-        selected = physical_path(root_spellings(root), candidate)
-        admitted = next((drive for drive in own_child_drives(root, task_id, store_row=canonical) if drive == selected), None)
-    # Other recorded locations still serve their historical status projection.
-    replica = load(admitted or candidate, task_id) or {}
-    if (admitted is not None and replica.get("task_id") == task_id and replica.get("status") in {"completed", "failed"}
-            and replica.get("artifact_status") in ARTIFACT_READY_STATUSES and not replica.get("native_capture_pending")
-            and not replica.get("artifact_error") and _has_manifest(replica)
-            and task_requires_workspace_capture({**replica, **canonical})):
-        if replica_attempt_matches(canonical, replica):  # an unreadable or foreign attempt confirms nothing
-            return replica, admitted
-    return replica, None
+    stored = current_capture_rows(current)
+    manifest = next((row for row in stored if row["kind"] == "workspace_patch_manifest"), {})
+    prefix = _replica_prefix(manifest.get("sha256"))
+    pointer = lexical_relative(target, manifest.get("path"), spellings)
+    if (not prefix or not pointer or not replica_attempt_matches(current, replica)
+            or physical_path(spellings, _copied_capture_store(target, current, spellings, require_copyback=True)) != source):
+        return {}
+    prefix = prefix if pointer.startswith(prefix) else ""
+    original = {rel: row for row in replica.get("artifacts") or () if isinstance(row, dict)
+                and row.get("kind") != "workspace_capture_history"
+                and (rel := lexical_relative(source, row.get("path"), spellings))}
+    witness = original.get(pointer.removeprefix(prefix), {})
+    if witness.get("kind") != "workspace_patch_manifest" or not history_matches_bytes(manifest, witness):
+        return {}
+    aliases = {}
+    for row in stored:
+        address = lexical_relative(target, row.get("path"), spellings)
+        member = address.removeprefix(prefix)
+        producer = original.get(member, {})
+        kind = producer.get("kind")
+        # A legacy direct capture may have named the ordinary registration itself.
+        if (address and address.startswith(prefix) and row.get("sha256") and kind
+                and (row["kind"] == kind or row["kind"] == "workspace_registered_output" and kind not in _CAPTURE_FILES)
+                and history_matches_bytes(row, producer)):
+            aliases[member] = address
+    return aliases
+
+
+def copied_replica_targets(root, task_id, drive, current, replica):
+    from ouroboros.artifacts import task_artifact_dir_path
+
+    if not current_capture_rows(current):
+        return {}
+    spellings = restored_store_spellings(root)
+    source, target = (task_artifact_dir_path(path, task_id) for path in (physical_path(spellings, drive), spellings[0]))
+    addresses = copied_replica_addresses(source, target, current, replica, spellings)
+    return {row["path"]: addresses[relative] for row in replica.get("artifacts") or () if isinstance(row, dict)
+            and row.get("kind") != "workspace_capture_history"
+            and (relative := lexical_relative(source, row.get("path"), spellings)) in addresses}
 
 
 def _capture_stores(root, task_id, canonical, spellings):
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.task_custody import own_child_drives
 
-    drives = [spellings[0], *own_child_drives(root, task_id, store_row=canonical)]
+    drives = [spellings[0], *own_child_drives(root, task_id, store_row=canonical, spellings=spellings)]
     return [task_artifact_dir_path(drive, task_id) for drive in drives]
 
 
 def _store_address(stores, path, spellings):
     return next((rel for store in stores if (rel := lexical_relative(store, path, spellings))), "")
+
+
+def _store_spellings(stores, spellings):
+    return [str(spelling / store.relative_to(spellings[0])) for store in stores for spelling in spellings]
+
+
+def _copied_capture_store(base, result, spellings, *, canonical_header=True, require_copyback=False):
+    """A copied manifest retains its producer's spelling; this store is a comparison, never a reader."""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.task_custody import child_layout_owner, copied_child_drive
+
+    raw = result.get("headless_child_drive_root")
+    child = physical_path(spellings, raw)
+    if not child.is_relative_to(spellings[0]) or ".." in child.parts:
+        return None
+    owner = child_layout_owner(child.relative_to(spellings[0]).parts)
+    if not owner or require_copyback and copied_child_drive(result) is None:
+        return None
+    if owner != base.name:
+        metadata = result.get("metadata")
+        keys = ("child_drive_root", "drive_root")
+        placement = [result[key] for key in keys if result.get(key)]
+        if not placement and isinstance(metadata, dict):
+            placement = [metadata[key] for key in keys if metadata.get(key)]
+        # A retry can publish files from another directory only when admission and copyback agree.
+        if not (canonical_header and copied_child_drive(result) is not None
+                and {physical_path(spellings, path) for path in placement} == {child}):
+            return None
+    return task_artifact_dir_path(Path(raw), base.name)
 
 
 def capture_publication(root, task_id, result, *, producer_drive=None, replica=None):
@@ -84,12 +613,12 @@ def capture_publication(root, task_id, result, *, producer_drive=None, replica=N
     status = result.get("artifact_status")
     if (not current and not has_publication and not result.get("artifact_error")
             and (status in ARTIFACT_READY_STATUSES or not workspace and status in (None, "", "not_applicable"))):
-        if replica and _has_manifest(replica):
+        if replica and _has_manifest(replica.get("artifacts")):
             return {"status": status, "manifest": "", "files": {}, "read_error": "no current capture from an admitted producer"}
         return None  # a pre-publication result may have only the old fixed-name patch
     from ouroboros.artifacts import task_artifact_dir_path
 
-    spellings = root_spellings(root)
+    spellings = restored_store_spellings(root)
     base = task_artifact_dir_path(spellings[0], task_id)
     if producer_drive is None:
         stores = _capture_stores(root, task_id, result, spellings)
@@ -103,31 +632,22 @@ def capture_publication(root, task_id, result, *, producer_drive=None, replica=N
     # conflicting identities when it checks the affected manifest or dependency.
     claims = Counter(address for address, _ in addressed)
     publication = {"status": status, "manifest": next(iter(manifests)) if len(manifests) == 1 else "",
-                   "stores": [str(spelling / store.relative_to(spellings[0])) for store in stores for spelling in spellings],
+                   "stores": _store_spellings(stores, spellings),
                    "files": {address: row.get("sha256") if claims[address] == 1 else None
                              for address, row in addressed}}
+    if history and not current and replica and _has_manifest(replica.get("artifacts")):
+        publication["read_error"] = "The current capture has not been published; earlier files remain separately available."
     if status == "ready" and (pointer := publication["manifest"]):
-        from ouroboros.task_custody import child_layout_owner, copied_child_drive
-
         header = manifests[pointer]
-        held = any(row["kind"] == "workspace_registered_output" for row in current)
+        held = any(row["kind"] == "workspace_registered_output" and PurePosixPath(address).parent.name == "registered_outputs"
+                   for address, row in addressed)
         publication["held_manifest" if held else "source_manifest"] = str(header["path"])
-        # A copied manifest retains the producer's spelling in its JSON. This
-        # alias is for lexical comparison only, never for opening a retired store.
-        child = physical_path(spellings, result.get("headless_child_drive_root"))
-        owner = child_layout_owner(child.relative_to(spellings[0]).parts) if child.is_relative_to(spellings[0]) else ""
-        # A retry's admission and the host's copy-back must name the same
-        # drive. Its directory owner can differ from the task owning the files.
-        placement_keys = ("child_drive_root", "drive_root")
-        placement = [result[key] for key in placement_keys if result.get(key)]
-        if not placement and isinstance(metadata, dict):
-            placement = [metadata[key] for key in placement_keys if metadata.get(key)]
-        copied_here = (producer_drive is None and {physical_path(spellings, path) for path in placement} == {child}
-                       and copied_child_drive(result) is not None
-                       and lexical_relative(base, header["path"], spellings) == pointer)
-        if owner and (owner == task_id or copied_here):
-            publication["copyback_manifest"] = str(task_artifact_dir_path(
-                Path(result["headless_child_drive_root"]), task_id) / pointer)
+        canonical_header = producer_drive is None and lexical_relative(base, header["path"], spellings) == pointer
+        if producer_drive is None and (copied := _copied_capture_store(base, result, spellings, canonical_header=canonical_header)):
+            publication["copyback_manifest"] = str(copied / pointer.removeprefix(_replica_prefix(header.get("sha256"))))
+            # Historical producer spellings are for manifest comparison, not a file read.
+            publication["stores"] = list(dict.fromkeys((*publication["stores"],
+                *_store_spellings([physical_path(spellings, copied)], spellings))))
         if (not history and result.get("artifact_finalized_at") and pointer == "workspace_patch.json"
                 and claims == {"workspace_patch.json": 1, "workspace.patch": 1}
                 and header.get("workspace_root") and all(
@@ -239,17 +759,14 @@ def _registered_address(item, folder, publication, manifest_row, files):
         raise ValueError("registered output has no published capture address")
     # Old servers did not project the source manifest for held members. Their
     # explicit dedicated row still binds the name and identity without a local path.
+    address = held if dedicated else folder / name
     if not dedicated or publication.get("held_manifest"):
-        for source in (publication.get("source_manifest"), publication.get("held_manifest"),
-                       publication.get("copyback_manifest"), manifest_row["path"]):
-            if source:
-                parent = _reported_path(source).parent
-                expected = parent / "registered_outputs" / name if dedicated else parent / name
-                if _reported_path(item["path"]) == expected:
-                    break
-        else:
+        parents = {_reported_path(source).parent for source in (publication.get("source_manifest"),
+                   publication.get("held_manifest"), publication.get("copyback_manifest"), manifest_row["path"]) if source}
+        parents.update(_reported_path(store) / str(folder) for store in publication.get("stores", ()))
+        if _reported_path(item["path"]) not in {parent.joinpath(*address.relative_to(folder).parts) for parent in parents}:
             raise ValueError("registered output is outside its recorded capture")
-    return str(held if dedicated else folder / name)
+    return str(address)
 
 
 def checked_capture(result, read_manifest, verify_file, view, *, registered_addresses=None):
@@ -355,6 +872,12 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
             if address == pointer or address in dependencies:
                 raise ValueError(f"duplicate capture dependency {address!r}")
             dependencies[address] = (item["sha256"], item["size"])
+    applicable = bool(dependencies or manifest.get("file_output_changes"))
+    for item in unapplied_file_artifacts(manifest):
+        address = str(folder / item["name"])
+        if address in dependencies:
+            raise ValueError(f"duplicate capture dependency {address!r}")
+        dependencies[address] = (item["sha256"], item["size"])
     if files.keys() != {pointer, *dependencies}:
         raise ValueError("current capture files disagree with the manifest: " +
                          ", ".join(sorted(files.keys() ^ {pointer, *dependencies})))
@@ -362,7 +885,7 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
 
     if status == "ready" and patch and not old_ready:
         raise ValueError("capture reports no text changes but declares a patch")
-    if status == "ready_no_changes" and (dependencies or manifest.get("file_output_changes")):
+    if status == "ready_no_changes" and applicable:
         raise ValueError("capture reports no changes but declares changed files")
     if status == "ready_with_changes" and not (patch or manifest.get("file_output_changes")):
         raise ValueError("capture with changes contains neither a patch nor file changes")
@@ -380,7 +903,7 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
 def local_capture(root, task_id, result, manifest_path, *, store_row):
     """Read the published generation, or the fixed-name manifest of a legacy unversioned result."""
     from ouroboros.artifacts import stream_artifact_file
-    from ouroboros.workspace_file_outputs import file_output_changes
+    from ouroboros.workspace_file_outputs import file_output_changes, verify_unapplied_file_artifacts
 
     view = {}
     file_locations = None
@@ -389,7 +912,7 @@ def local_capture(root, task_id, result, manifest_path, *, store_row):
     patch = folder / "workspace.patch"
     try:
         if "workspace_capture" in result:
-            spellings = root_spellings(root)
+            spellings = restored_store_spellings(root)
             stores = _capture_stores(root, task_id, store_row, spellings)
             paths = {}
 
@@ -445,6 +968,7 @@ def local_capture(root, task_id, result, manifest_path, *, store_row):
                     raise
             elif view.get("patch_size") or view.get("status") == "ready_with_changes" and not view.get("file_output_changes"):
                 raise ValueError("workspace patch is missing")
+            verify_unapplied_file_artifacts(view, folder)
         try:
             file_rows = file_output_changes(view, folder, locations=file_locations)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
@@ -463,11 +987,11 @@ def local_capture(root, task_id, result, manifest_path, *, store_row):
 @contextmanager
 def patch_for_decision(source, manifest):
     """Give Git the same private bytes for its path check, apply and rollback, even if a publication changes."""
-    from ouroboros.artifacts import stream_artifact_file
+    from ouroboros.artifact_storage import sparse_file_sink, stream_artifact_file
 
     with tempfile.TemporaryDirectory(prefix="ouro-workspace-patch-") as temporary:
         patch = Path(temporary) / "workspace.patch"
         if digest := manifest.get("sha256"):
-            with patch.open("xb") as sink:
-                stream_artifact_file(source, sink, expected={"sha256": digest, "size": manifest.get("patch_size")})
+            with patch.open("xb") as sink, sparse_file_sink(sink) as output:
+                stream_artifact_file(source, output, expected={"sha256": digest, "size": manifest.get("patch_size")})
         yield patch

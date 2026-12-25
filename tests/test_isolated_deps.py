@@ -302,6 +302,75 @@ def test_run_discards_unbounded_installer_output(monkeypatch, tmp_path):
     assert "stderr_tail" not in result
 
 
+@pytest.mark.parametrize("exits", [True, False], ids=["late-root-exits", "deadline-expires"])
+def test_interrupted_installer_shares_one_deadline_with_real_retirement(monkeypatch, tmp_path, exits):
+    from types import SimpleNamespace
+
+    from ouroboros import execution_domain, process_containment
+    from ouroboros.marketplace import isolated_deps
+    from ouroboros.tools import shell, shell_process
+
+    now, events = [10.0], []
+    original = subprocess.TimeoutExpired(["fixture"], 7)
+
+    class Child:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, *, timeout):
+            events.append(("wait", timeout))
+            if len(events) == 1:
+                raise original
+            if not exits:
+                now[0] += timeout
+                raise subprocess.TimeoutExpired(["fixture"], timeout)
+            now[0] += 0.25
+            self.returncode = -9
+            return self.returncode
+
+    child, active = Child(), set()
+    retire_tracked = shell_process.retire_tracked
+
+    def kill(proc, *, deadline):
+        assert proc is child and proc.poll() is None and child in active
+        events.append(("kill", deadline))
+        now[0] += 0.25
+
+    def retire(proc, *, deadline):
+        events.append(("retire", deadline))
+        return retire_tracked(proc, deadline=deadline)
+
+    def empty(proc, **_options):
+        assert proc is child and proc.poll() == -9
+        events.append(("empty tree", now[0]))
+        return False
+
+    monkeypatch.setattr(execution_domain, "attached_launch", lambda *_: None)
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: child)
+    monkeypatch.setattr(shell_process, "_active_subprocesses", active)
+    monkeypatch.setattr(shell_process, "_panic_requested", False)
+    monkeypatch.setattr(shell_process, "_spawning_subprocesses", 0)
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: False)
+    monkeypatch.setattr(shell_process, "stop_deadline", lambda: None)
+    monkeypatch.setattr(shell_process, "maintain_tracked_children", lambda: None)
+    monkeypatch.setattr(shell_process, "retire_tracked", retire)
+    monkeypatch.setattr(shell_process, "_tree_remains", empty)
+    monkeypatch.setattr(shell_process, "retained_child_group", lambda proc, **_kw: proc is child)
+    monkeypatch.setattr(shell, "_kill_process_group", kill)
+    # Replace the modules' clock bindings, not the shared time module.
+    for module in (isolated_deps, process_containment):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    with pytest.raises(subprocess.TimeoutExpired) as failed:
+        _run(["fixture"], cwd=tmp_path, env={}, timeout_sec=7)
+    assert failed.value is original
+    assert events[:4] == [("wait", 7), ("kill", 11.0), ("wait", 0.75), ("retire", 11.0)]
+    assert events[4:] == ([("empty tree", 10.5)] if exits else [])
+    assert active == (set() if exits else {child})
+
+
 def test_failed_python_install_persists_stderr_tail(monkeypatch, tmp_path):
     from ouroboros.marketplace import isolated_deps
 

@@ -22,6 +22,7 @@ from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR
 from ouroboros.test_evidence import TEST_DURATIONS_ENV as OWNERS_TABLE_KEY
 from ouroboros.test_parallelism import NESTED_WORKERS_ENV
 from tests import browser_lane, default_lane
+from tests._shared import suite_python
 from tests.ci_evidence import file_shards, node_shards, reconcile_shards
 from tests.ci_verdicts import (
     DURATIONS_ENV, TEST_DURATIONS_ENV, collect_durations, durations_table, platform_name, record_session_durations,
@@ -332,7 +333,7 @@ def _session(tmp_path, suite, entry, lane, public, *options, env=None, paths=("t
             "-m", EXPRESSIONS[lane], "-q", "--ci-evidence-dir", str(public), *options]
     result = subprocess.run(
         [sys.executable, "-I", "-S", str(REPO / "scripts/safe_test.py"), "--temp-parent", str(tmp_path), "--",
-         sys.executable, str(entry), *args],
+         suite_python(), str(entry), *args],
         env={**{key: value for key, value in os.environ.items() if key != DURATIONS_ENV},
              NESTED_WORKERS_ENV: "2", **(env or {})},
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
@@ -913,17 +914,25 @@ def test_the_manifest_and_every_shard_packs_by_the_one_frozen_table(tmp_path, mo
     assert f"shard 3/{UI_SHARDS}: node weights differ from the manifest" in gaps, gaps
 
 
-def _gh_shim(tmp_path, answers):
+def _gh_shim(tmp_path, answers, *, fail_once=()):
     """`gh` and `python3` for a workflow step: `gh api PATH [...]` prints the saved answer of PATH or fails."""
     bin_dir, saved = tmp_path / "bin", tmp_path / "gh-answers"
     bin_dir.mkdir(exist_ok=True)
     saved.mkdir(exist_ok=True)
+
+    def name(path):
+        return "".join(character if character.isalnum() else "_" for character in path)
+
     for path, body in answers.items():
-        name = "".join(character if character.isalnum() else "_" for character in path)
-        (saved / name).write_bytes(body)
+        (saved / name(path)).write_bytes(body)
+    for path in fail_once:
+        (saved / (name(path) + ".fail-once")).touch()
     shim = bin_dir / "gh"
-    shim.write_text('#!/usr/bin/env bash\nname="$(printf %s "$2" | tr -c "[:alnum:]" _)"\n'
-                    'test "$1" = api && test -f "$GH_ANSWERS/$name" && cat "$GH_ANSWERS/$name"\n', encoding="utf-8")
+    shim.write_text('#!/usr/bin/env bash\nfile="$GH_ANSWERS/$(printf %s "$2" | tr -c "[:alnum:]" _)"\n'
+                    'test "$1" = api || exit 2\nprintf "%s\\n" "$2" >> "$GH_ANSWERS/calls"\n'
+                    'if [[ -f "$file.fail-once" || ! -f "$file" ]]; then\n'
+                    '  if [[ -f "$file.fail-once" ]]; then rm "$file.fail-once"; fi\n'
+                    '  echo "gh: HTTP 503" >&2\n  exit 1\nfi\ncat "$file"\n', encoding="utf-8")
     interpreter = bin_dir / "python3"
     interpreter.write_text(f'#!/usr/bin/env bash\nexec {sys.executable!r} "$@"\n', encoding="utf-8")
     for tool in (shim, interpreter):
@@ -941,7 +950,8 @@ def _step(step, tmp_path, tools):
         for expression, rendered in render.items():
             value = value.replace(expression, rendered)
         env[key] = value
-    env.update(tools, RUNNER_TEMP=str(tmp_path), GITHUB_ENV=str(values), GITHUB_STEP_SUMMARY=str(summary))
+    env.update(tools, RUNNER_TEMP=str(tmp_path), GITHUB_ENV=str(values), GITHUB_STEP_SUMMARY=str(summary),
+               GITHUB_REPOSITORY="o/r", GITHUB_RUN_ID=PLANNED, GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=SHA)
     completed = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], cwd=REPO, env=env,
                                capture_output=True, text=True, encoding="utf-8", timeout=60)
     return completed, *(path.read_text(encoding="utf-8") if path.exists() else "" for path in (values, summary))
@@ -983,15 +993,32 @@ def test_the_actions_step_freezes_an_explicit_fallback_when_gh_fails(tmp_path):
                        "shards keep their positions and node counts.\n")
 
 
-def _lane_answers(*, table=True):
-    """This run's plan as the lane's fetch step reads it: the artifact id its --jq leaves, then the real zip."""
+_PLAN_ARTIFACT = f"shard-plan-{PLANNED}"
+_PLAN_LISTING = f"repos/o/r/actions/runs/{PLANNED}/artifacts?name={_PLAN_ARTIFACT}"
+_PLAN_ZIP = "repos/o/r/actions/artifacts/77/zip"
+
+
+def _lane_archive(plan, table):
     body = io.BytesIO()
     with zipfile.ZipFile(body, "w") as archive:
-        archive.writestr("plan.json", json.dumps({"format": 1, "durations": "ci-durations.json" if table else None}))
-        if table:
-            archive.writestr("ci-durations.json", json.dumps({"frozen": True}))
-    return {f"repos/o/r/actions/runs/{PLANNED}/artifacts?name=shard-plan-{PLANNED}": b"77\n",
-            "repos/o/r/actions/artifacts/77/zip": body.getvalue()}
+        if plan is not None:
+            archive.writestr("plan.json", json.dumps(plan))
+        if table is not None:
+            archive.writestr("ci-durations.json", json.dumps(table))
+    return body.getvalue()
+
+
+def _lane_inputs():
+    # The runner is on attempt 2; the plan remains the one published in attempt 1.
+    plan = {"format": 1, "durations": "ci-durations.json", "target": {"run_id": PLANNED, "run_attempt": "1", "sha": SHA}}
+    table = {"format": 1, "platforms": {SYSTEM: {"tests/x.py": 80}},
+             "source": {"run_id": _PLAN_ARTIFACT, "sha": SHA}, "ui_nodes": {UI_SHARDED[0]: 150}}
+    return plan, table
+
+
+def _lane_answers(plan, table):
+    listing = {"artifacts": [{"id": 77, "name": _PLAN_ARTIFACT, "expired": False}]}
+    return {_PLAN_LISTING: json.dumps(listing).encode(), _PLAN_ZIP: _lane_archive(plan, table)}
 
 
 def _lane_step(job):
@@ -1001,26 +1028,102 @@ def _lane_step(job):
 
 @_POSIX_STEP
 @pytest.mark.parametrize("job", ["ui-shard", "ui-manifest"])
-def test_every_lane_job_reads_the_frozen_plan_and_cannot_choose_its_own_weights(tmp_path, job):
-    step = _lane_step(job)
-    tools = _gh_shim(tmp_path, _lane_answers())
-    completed, values, _ = _step(step, tmp_path, tools)
-    table = tmp_path / "shard-plan" / "ci-durations.json"
-    assert completed.returncode == 0 and values == f"OUROBOROS_CI_DURATIONS={table}\n", completed.stdout + completed.stderr
-    assert _json(table) == {"frozen": True}
+@pytest.mark.parametrize("mode", ["weighted", "positional", "file-only"])
+def test_every_lane_job_reads_the_frozen_plan_and_cannot_choose_its_own_weights(tmp_path, monkeypatch, job, mode):
+    plan, table = _lane_inputs()
+    if mode == "positional":
+        plan["durations"], table = None, None
+    elif mode == "file-only":
+        table.pop("ui_nodes")
+    retried = mode == "weighted"
+    tools = _gh_shim(tmp_path, _lane_answers(plan, table), fail_once=(_PLAN_LISTING, _PLAN_ZIP) if retried else ())
+    # A positional plan explicitly clears the table input rather than leaving an ambient value in charge.
+    monkeypatch.setenv(DURATIONS_ENV, str(_table(tmp_path, ui_nodes={UI_SHARDED[0]: 100})))
+    completed, values, _ = _step(_lane_step(job), tmp_path, tools)
+    out = tmp_path / "shard-plan"
+    table_path = out / "ci-durations.json"
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "artifact 77" in completed.stdout and (out / "plan.json").read_bytes() == json.dumps(plan).encode()
+    calls = (Path(tools["GH_ANSWERS"]) / "calls").read_text(encoding="utf-8").splitlines()
+    assert calls == [_PLAN_LISTING] * (2 if retried else 1) + [_PLAN_ZIP] * (2 if retried else 1)
+    assert completed.stderr.count("HTTP 503") == (2 if retried else 0)
+    assert values == f"{DURATIONS_ENV}={table_path.resolve() if table is not None else ''}\n"
+    monkeypatch.setenv(DURATIONS_ENV, values.strip().partition("=")[2])
+    weights, source = browser_lane.node_weights(UI_SHARDED[:1])
+    if table is None:
+        assert not table_path.exists() and "keeps the positional split" in completed.stdout
+        assert (weights, source) == (None, "")
+    else:
+        assert table_path.read_bytes() == json.dumps(table).encode()
+        expected = ([[UI_SHARDED[0], 150]], f"durations:{_PLAN_ARTIFACT}") if retried else (
+            None, f"positions: the durations of run {_PLAN_ARTIFACT} record no UI node")
+        assert (weights, source) == expected
 
-    # The plan's own positional fallback: the same for every leg, and said so.
-    (tmp_path / "second").mkdir()
-    completed, values, _ = _step(step, tmp_path / "second", _gh_shim(tmp_path / "second", _lane_answers(table=False)))
-    assert completed.returncode == 0 and values == "" and "keeps the positional split" in completed.stdout
 
-    # No plan published, or an unreadable API, stops the leg: neither is a positional split of its own.
-    for name, answers, said in (
-            ("third", {f"repos/o/r/actions/runs/{PLANNED}/artifacts?name=shard-plan-{PLANNED}": b"\n"},
-             "published no shard plan"), ("fourth", {}, "")):
-        (tmp_path / name).mkdir()
-        completed, values, _ = _step(step, tmp_path / name, _gh_shim(tmp_path / name, answers))
-        assert completed.returncode != 0 and values == "" and said in completed.stdout, completed.stdout + completed.stderr
+@_POSIX_STEP
+@pytest.mark.parametrize("job, path, calls", [
+    ("ui-manifest", _PLAN_LISTING, [_PLAN_LISTING] * 3),
+    ("ui-shard", _PLAN_ZIP, [_PLAN_LISTING] + [_PLAN_ZIP] * 3),
+])
+def test_lane_plan_persistent_fetch_failure_never_sets_a_default(tmp_path, job, path, calls):
+    answers = _lane_answers(*_lane_inputs())
+    del answers[path]
+    tools = _gh_shim(tmp_path, answers)
+    completed, values, _ = _step(_lane_step(job), tmp_path, tools)
+    assert completed.returncode == 1 and values == "" and not (tmp_path / "shard-plan").exists()
+    assert f"Cannot read this run's frozen plan: {path}: gh: HTTP 503" in completed.stdout
+    assert (Path(tools["GH_ANSWERS"]) / "calls").read_text(encoding="utf-8").splitlines() == calls
+
+
+@_POSIX_STEP
+def test_lane_plan_absence_fails_the_step_without_publishing_a_default(tmp_path):
+    tools = _gh_shim(tmp_path, {_PLAN_LISTING: b'{"artifacts":[]}'})
+    completed, values, _ = _step(_lane_step("ui-shard"), tmp_path, tools)
+    assert completed.returncode == 1 and values == "" and not (tmp_path / "shard-plan").exists()
+    assert ("Cannot read this run's frozen plan: this run published no shard plan; its legs cannot agree on one packing"
+            in completed.stdout)
+    assert (Path(tools["GH_ANSWERS"]) / "calls").read_text(encoding="utf-8").splitlines() == [_PLAN_LISTING]
+
+
+@pytest.mark.parametrize("damage, reason", [
+    ("zip", "File is not a zip file"), ("no-plan", "the shard plan artifact must contain exactly one plan.json"),
+    ("format", "invalid shard plan format"), ("run_id", "the shard plan names another run or commit"),
+    ("sha", "the shard plan names another run or commit"),
+    ("run_attempt", "the shard plan does not name a current or earlier attempt of this run"),
+    ("undeclared-table", "the shard plan's durations declaration does not match the archive"),
+    ("missing-table", "the shard plan's durations declaration does not match the archive"),
+    ("bad-table", "invalid durations table shape"),
+    ("foreign-table", "the durations table does not belong to this run's frozen plan"),
+])
+def test_lane_plan_invalid_bytes_are_not_a_positional_plan(shard_plan, damage, reason):
+    plan, table = _lane_inputs()
+    if damage == "no-plan":
+        plan = None
+    elif damage == "format":
+        plan["format"] = True
+    elif damage in {"run_id", "sha", "run_attempt"}:
+        plan["target"][damage] = "3"
+    elif damage == "undeclared-table":
+        del plan["durations"]
+    elif damage == "missing-table":
+        table = None
+    elif damage == "bad-table":
+        table["ui_nodes"][UI_SHARDED[0]] = -1
+    elif damage == "foreign-table":
+        table["source"]["sha"] = "a" * 40
+    answers = _lane_answers(plan, table)
+    if damage == "zip":
+        answers[_PLAN_ZIP] = b"a truncated archive"
+    calls = []
+
+    def read(path):
+        calls.append(path)
+        return answers[path]
+
+    with pytest.raises(zipfile.BadZipFile if damage == "zip" else ValueError) as refused:
+        shard_plan.fetch_published("o/r", PLANNED, SHA, attempt="2", read=read)
+    assert str(refused.value) == reason
+    assert calls == [_PLAN_LISTING, _PLAN_ZIP]
 
 
 def test_one_action_freezes_the_plan_for_ci_and_the_manual_full_lane_and_the_lane_only_reads_it():
@@ -1035,6 +1138,7 @@ def test_one_action_freezes_the_plan_for_ci_and_the_manual_full_lane_and_the_lan
         assert caller["jobs"]["ui-smoke"]["needs"] == "shard-plan"
     assert manual["jobs"]["shard-plan"]["if"] == manual["jobs"]["ui-smoke"]["if"]
     assert "needs" not in manual["jobs"]["ui-diagnostic"]  # A partial scenario packs nothing.
+    assert _lane_step("ui-shard")["run"] == _lane_step("ui-manifest")["run"]
     # The lane is no second producer: no step of it calls the plan action or uploads a plan.
     assert not [step for job in lane["jobs"].values() for step in job.get("steps", [])
                 if "actions/shard-plan" in str(step.get("uses"))

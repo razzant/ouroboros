@@ -32,15 +32,16 @@ import pathlib
 import sqlite3
 import time
 import uuid
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from ouroboros import _usage_open_sets as _open_sets
 from ouroboros._usage_money import (
     LiteralFloat, billing_group_key, decimal_of, durable_literals, exact_money, exceeds_limit, monetary_scope_key,
     render_cash, rounded_cash,
 )
 from ouroboros._usage_rows import (
     REVIEW_ATTRIBUTION_KEYS, ROOT_CAP_SCOPE, WORK_CAP_SCOPE, BindingIndex, Bucket, row_ts_epoch, summary_delta,
-    valid_work_cap,
+    one_shot_identity, valid_work_cap,
 )
 from ouroboros.usage_origin import backfill_root_caps, bind_root_attribution, root_caps_backfill_pending
 from ouroboros import store as _core, store_timing
@@ -49,11 +50,14 @@ from ouroboros.store import (
     process_lock as _process_lock,
 )
 from ouroboros.store_capture import Captured, capture
+from ouroboros.store_connections import remaining_wait
+from ouroboros.store_access import published_usage_reads
 from ouroboros.usage_ledger import (
-    LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
+    HTTP_REFUSED, LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
     UsageLedgerCorrupt, UsageLockUnavailable,
     _named_lock, _number, is_one_shot_kind, late_receipt_eligible, validate_row_fields, validate_transition,
 )
+from ouroboros.usage_period_reads import ATTEMPT_ROW as ATTEMPT_ROW, PeriodReads
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -64,21 +68,17 @@ SCHEMA_VERSION = 1
 # The header selects the lock protocol BEFORE opening (also recorded in meta.lock_tier).
 # Connection, tier and transaction core are shared with the current store (ouroboros.store).
 _APPLICATION_ID = {TIER_ENFORCED: 0x4F555345, TIER_NAME: 0x4F55534E}
-_OPEN_PREDICATE = ("(state IN ('reserved','dispatched','unresolved') "
-                   "OR (state='settled' AND settle_reason='abandoned'))")
+_OPEN_PREDICATE = _open_sets.OPEN
 # ``Txn.task_attempt_page``: newest first by the immutable, unique ``seq_first`` (``seq`` moves on every write).
 TASK_PAGE_COLUMNS = "attempt_id, state, settle_reason, model, provider, ts_reserved, ts_dispatched, ts_final, ts_last"
 _TASK_PAGE_SQL = (f"SELECT {TASK_PAGE_COLUMNS} FROM attempts INDEXED BY attempts_task "
                   "WHERE task_id=? AND category=? AND seq_first<? ORDER BY seq_first DESC LIMIT ?")
 _TASK_CURSOR_SQL = "SELECT seq_first FROM attempts WHERE attempt_id=? AND task_id=? AND category=?"
-# One physical attempt (``ATTEMPT_ROW``), an older row without a kind included; never a session, unmetered dispatch or folded
-# history. A period's model calls (``Txn.period_bounds``): such rows by position and reservation time, which imports lack.
-ATTEMPT_ROW = "COALESCE(kind, 'attempt')='attempt'"
-_PERIOD_WHERE = f"rowid>=? AND rowid<? AND {ATTEMPT_ROW} AND julianday(ts_reserved)>=julianday(?)"
 
 # One root's money rows of a recent window by range, never the root's whole life (the consciousness
 # allowance, ``consciousness_allowance``); a store an older body created gains it at the lifespan boot.
 ROOT_TIME_INDEX = "CREATE INDEX IF NOT EXISTS attempts_root_time ON attempts(root_task_id, ts_last_epoch)"
+ROUTE_TIME_INDEX = "CREATE INDEX IF NOT EXISTS attempts_provider_model_time ON attempts(provider, model, julianday(ts_reserved), attempt_id)"
 DIRTY_REVISION_INDEX = "CREATE INDEX IF NOT EXISTS dirty_owners_revision ON dirty_owners(revision)"
 
 _SCHEMA = f"""
@@ -97,7 +97,7 @@ CREATE TABLE attempts (
   review_skill TEXT, review_wave_id TEXT, review_slot_id TEXT,
   subscription_route TEXT, subscription_reset_at TEXT,
   local_answer_owner_pid INTEGER, local_answer_consumer_id TEXT, owner_birth TEXT, task_attempt INTEGER,
-  prompt_cache_ttl TEXT, extra TEXT NOT NULL DEFAULT '{{}}'
+  prompt_cache_ttl TEXT, extra TEXT NOT NULL DEFAULT '{{}}', {_open_sets.CLOSED_REVISION} INTEGER
 );
 CREATE INDEX attempts_root ON attempts(root_task_id);
 CREATE INDEX attempts_group ON attempts(billing_group_id);
@@ -105,6 +105,7 @@ CREATE INDEX attempts_task ON attempts(task_id);
 CREATE INDEX attempts_open ON attempts(state) WHERE {_OPEN_PREDICATE};
 CREATE INDEX attempts_category_time ON attempts(category, ts_last_epoch);
 {ROOT_TIME_INDEX};
+{ROUTE_TIME_INDEX};
 CREATE INDEX attempts_review ON attempts(review_skill, review_wave_id);
 CREATE INDEX attempts_route ON attempts(subscription_route);
 CREATE TABLE summaries (
@@ -145,9 +146,6 @@ _BOOL = {"cost_final": "cost_final", "pricing_known": "pricing_known"}
 _MONEY = {key: key for key in ("cost_usd", "reservation_upper_bound_usd", "root_limit_usd", "billing_group_limit_usd")}
 _FIELDS = {**_TEXT, **_INT, **_BOOL, **_MONEY}
 _NONE_KEY = "__none__"  # column-mapped keys present with an explicit None
-_DERIVED = ("revision", "seq_first", "ts_reserved", "ts_dispatched", "ts_final", "ts_last_epoch", "late_receipt",
-            "weight", "has_root_limit", "has_group_limit", "extra")
-_COLUMNS = tuple(dict.fromkeys((*_FIELDS.values(), *_DERIVED)))
 _ATTEMPT_CAPTURE = ("extra", "revision", *dict.fromkeys(_FIELDS.values()))  # what ``_decode`` reads: no REAL column
 _DAY_COST_MAPPED = ("cost_usd", "reservation_upper_bound_usd", "cost_final", "pricing_known")
 _DAY_COST_EXTRA = (*_DAY_COST_MAPPED, "cost_partial", "cost_estimated", _NONE_KEY)
@@ -342,27 +340,6 @@ def _bucket_of(record: Any) -> Bucket:
         caps=json.loads(record["caps"]))
 
 
-# One-shot identity: the fields a replay must repeat (today's rule): a
-# subscription session's observed model and token counts are not identity.
-ONE_SHOT_IDENTITY = {
-    "external_unmetered": ("kind", "model", "provider", "task_id", "root_task_id", "parent_task_id",
-                           "category", "source", "prompt_tokens", "completion_tokens",
-                           "external_dispatch_id_sha256"),
-    "subscription_session": ("kind", "provider", "task_id", "root_task_id", "parent_task_id", "category",
-                             "source", *REVIEW_ATTRIBUTION_KEYS, "subscription_route", "session_id_sha256"),
-}
-_LEGACY_IDENTITY = ("kind", "provider", "task_id", "root_task_id", "category", "source")
-
-
-def one_shot_identity(row: Dict[str, Any]) -> str:
-    kind = str(row.get("kind") or "")
-    keys = ONE_SHOT_IDENTITY.get(kind, _LEGACY_IDENTITY)
-    # Rows written before physical_attempt_v1 omitted the review keys: missing
-    # == explicit empty; a non-empty wave/slot conflicts with either.
-    return _json({key: str(row.get(key) or "") if key in REVIEW_ATTRIBUTION_KEYS else
-                  durable_literals(row.get(key), key) for key in keys})
-
-
 def _derived(row: Dict[str, Any], previous: Optional[Dict[str, Any]], revision: int,
              seq_first: int) -> Dict[str, Any]:
     state, ts = str(row.get("state") or ""), str(row.get("ts") or "")
@@ -378,7 +355,7 @@ def _derived(row: Dict[str, Any], previous: Optional[Dict[str, Any]], revision: 
     }
 
 
-class Txn:
+class Txn(PeriodReads):
     """One store transaction: reads, the cash view the admission rules use
     (``summary``/``exceeds_limit``, the historical writer-view API) and writes.
     Summary buckets read or written here are cached for the transaction."""
@@ -400,10 +377,11 @@ class Txn:
         return [_decode(record) for record in self.conn.execute(
             f"SELECT * FROM attempts WHERE {where} ORDER BY seq", tuple(params))]
 
-    def attempt_rows(self, where: str = "1", params: Sequence[Any] = ()) -> Captured:
+    def attempt_rows(self, where: str = "1", params: Sequence[Any] = (), *, index: str = "") -> Captured:
         """``attempts``' rows in ONE step (``store_capture``), for ``decode_attempts`` after the read closed: an
         addressed selection (a root, a task, the open set); ``attempts()`` of every row steps row by row."""
-        return capture(self.conn, f"SELECT {', '.join(_ATTEMPT_CAPTURE)} FROM attempts WHERE {where}", params,
+        hint = _open_sets.index_clause(self.conn, index) if index else ""
+        return capture(self.conn, f"SELECT {', '.join(_ATTEMPT_CAPTURE)} FROM attempts{hint} WHERE {where}", params,
                        _ATTEMPT_CAPTURE)
 
     def open_attempts(self, *, root_task_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -417,14 +395,12 @@ class Txn:
             return self.attempt_rows(_OPEN_PREDICATE)
         return self.attempt_rows(f"{_OPEN_PREDICATE} AND root_task_id=?", (str(root_task_id),))
 
+    def recoverable_attempt_rows(self) -> Captured:
+        sql = _open_sets.working_select(self.conn, ", ".join(_ATTEMPT_CAPTURE))
+        return capture(self.conn, sql, columns=_ATTEMPT_CAPTURE)
+
     def handoff_attempt_rows(self, root_task_ids: Iterable[str]) -> Captured:
-        """The open set's sent, unanswered rows (dispatched, unresolved) of several roots in ONE step, for
-        ``decode_attempts`` after the read closed: the model handoffs a display names. The open-set index
-        addresses them, its predicate repeated verbatim (``INDEXED BY`` refuses a plan that walks the roots'
-        history); reserved rows and abandoned settlements stay with ``open_attempt_rows``."""
-        return capture(self.conn, f"SELECT {', '.join(_ATTEMPT_CAPTURE)} FROM attempts INDEXED BY attempts_open "
-                       f"WHERE {_OPEN_PREDICATE} AND state IN ('dispatched','unresolved') "
-                       "AND root_task_id IN (SELECT value FROM json_each(?))",
+        return capture(self.conn, _open_sets.handoff_select(self.conn, ", ".join(_ATTEMPT_CAPTURE)),
                        (_json(sorted(map(str, root_task_ids))),), _ATTEMPT_CAPTURE)
 
     def summary_rows(self, reads: Sequence[Tuple[str, str, str]]) -> Captured:
@@ -465,101 +441,37 @@ class Txn:
         return [dict(record) for record in self.conn.execute(_TASK_PAGE_SQL.replace("category=?", rule), (
             *scope, before, int(limit)))]
 
-    def review_seat_costs(self, category: str, *, limit: int) -> List[Dict[str, Any]]:
+    def review_seat_costs(self, predicate: str, args: tuple, *, limit: int) -> List[Dict[str, Any]]:
         """What one reviewer seat cost in one wave: per (wave, row), the summed cost of every
         physical attempt — its turns and its verdict-extraction calls, whatever model served each —
         with the distinct models seen (``models``, comma-joined), newest wave first, at most ``limit``.
 
         ``priced`` asks every attempt of the seat for what its bill says: released unsent; settled with a
         final, non-partial sum (accounting can also book estimates, but these are not measurements);
-        or a subscription call settled without a sum (a delegated session, or a
-        model call through the subscription engine), which spends a seat and time and no API money (owner,
-        2026-11-15). An attempt still open (an abandoned settlement is one, ``_OPEN_PREDICATE``), or a paid one
-        settled without a sum, leaves the seat unmeasured; what the catalog knew before the send
-        (``pricing_known``) is the reservation's fact, not the bill's. ``usd`` is the recorded sums; a seat whose
-        settled calls all closed without one cost no API money (0), and a seat that sent nothing has none (NULL).
-        The category/time index addresses only this category. No payload fields: the partial mark is read by a
-        sub-select per row, since naming ``extra`` in the grouped statement carries every row's whole ``extra``
-        through its sorter (an order of magnitude slower on a ledger of months, inside the store's read hold)."""
+        or a subscription call settled without a sum, credit selection or explicit paid service basis.
+        Open attempts, abandoned settlements and missing required bills leave the seat unmeasured.
+        Each attempt must yield 0 or 1: MIN would skip a NULL from a legacy row with no kind.
+        ``usd`` is the known subtotal (zero for a non-abandoned settlement without a sum), not a
+        measured price unless ``priced`` is true. ``pricing_known`` describes reservation, not the bill.
+        The category/time index bounds the category. Addressed sub-selects read coverage evidence:
+        grouping whole ``extra`` through the sorter was an order of magnitude slower inside the read hold."""
         return [dict(record) for record in self.conn.execute(
             "SELECT review_wave_id AS wave_id, review_slot_id AS row_id, GROUP_CONCAT(DISTINCT CASE WHEN state IN ('dispatched', 'settled', 'unresolved') THEN model END) AS models, "
             "COALESCE(SUM(CAST(cost_usd AS REAL)), MAX(CASE WHEN state='settled' "
-            "AND COALESCE(settle_reason, '')!='abandoned' THEN 0.0 END)) AS usd, "
-            "MIN(CASE WHEN state='released' THEN 1 WHEN state!='settled' OR settle_reason='abandoned' THEN 0 "
-            "WHEN cost_usd IS NULL THEN (COALESCE(kind, 'attempt')='subscription_session' OR COALESCE(provider, '')='claudexor') "
+            "AND settle_reason IS NOT 'abandoned' THEN 0.0 END)) AS usd, "
+            "MIN(CASE WHEN state='released' THEN 1 WHEN state IS NOT 'settled' OR settle_reason IS 'abandoned' THEN 0 "
+            "WHEN cost_usd IS NULL THEN (kind IS 'subscription_session' OR provider IS 'claudexor') AND NOT EXISTS ("
+            "SELECT 1 FROM attempts own WHERE own.attempt_id=attempts.attempt_id AND ("
+            "json_array_length(own.extra, '$.credit_admissions')>0 OR EXISTS ("
+            "SELECT 1 FROM json_each(own.extra, '$.attempt_execution') e "
+            "WHERE CASE WHEN e.type='object' THEN json_array_length(e.value, '$.creditAdmissions')>0 OR "
+            "json_extract(e.value, '$.processingCostBasis.kind') IN ('cash', 'paid_credits') ELSE 0 END))) "
             "ELSE COALESCE(cost_final, 0)=1 AND COALESCE((SELECT json_extract(own.extra, '$.cost_partial') FROM attempts own "
             "WHERE own.attempt_id=attempts.attempt_id), 0)=0 END) AS priced, "
             "MAX(ts_last_epoch) AS last_epoch FROM attempts INDEXED BY attempts_category_time "
-            "WHERE category=? AND COALESCE(review_wave_id, '') != '' AND COALESCE(review_slot_id, '') != '' "
+            f"WHERE {predicate} AND COALESCE(review_wave_id, '') != '' AND COALESCE(review_slot_id, '') != '' "
             "GROUP BY review_wave_id, review_slot_id ORDER BY last_epoch DESC LIMIT ?",
-            (str(category), int(limit)))]
-
-    def period_bounds(self, since_epoch: float) -> Tuple[int, int]:
-        """``(first, end)`` rowids: every model call reserved at or after ``since_epoch`` stands in ``[first, end)``.
-
-        A row keeps its place and its last record's time only grows: rows are appended (a live call at its
-        reservation, an imported one in the order of its last record), so every row from the period's first call
-        on was last written inside the period, give or take the wait of a writer that stamped before it took
-        the store's lock. A bisection of point reads on that time therefore never lands past the first call; a
-        row revised long after its own time, or one without a parseable time, can only draw it earlier. Membership
-        is the caller's filter on the reservation instant, so position decides the cost of a read and never what it
-        counts. The ledger's rows are kilobytes each: a period is read from here on, never by walking the ledger."""
-        end = int(self.conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM attempts").fetchone()[0]) + 1
-        floor, low, high = float(since_epoch) - USAGE_LOCK_TIMEOUT_SEC, 1, end
-        while low < high:
-            middle = (low + high) // 2
-            probe = self.conn.execute("SELECT rowid, ts_last_epoch FROM attempts WHERE rowid>=? ORDER BY rowid LIMIT 1",
-                                      (middle,)).fetchone()
-            if probe is None or probe["ts_last_epoch"] is None or float(probe["ts_last_epoch"]) >= floor:
-                high = middle
-            else:
-                low = int(probe["rowid"]) + 1
-        return low, end
-
-    def period_models(self, first: int, end: int, since_iso: str) -> List[Dict[str, Any]]:
-        """Per model and route: the model calls of rowids ``[first, end)`` reserved since ``since_iso``: how many
-        were sent, are still open, settled with or without a price, their settled cost and reported tokens. Input is
-        classed only from reported cache counts. Project the legacy write-validity flag before grouping:
-        LIMIT -1 keeps SQLite from flattening the subquery and carrying the whole extra through the sorter."""
-        return [dict(record) for record in self.conn.execute(
-            "SELECT COALESCE(model, '') AS model, COALESCE(provider, '') AS provider, "
-            "SUM(state IN ('dispatched','settled','unresolved')) AS calls, "
-            "SUM(CASE WHEN state='settled' AND cost_usd IS NOT NULL THEN CAST(cost_usd AS REAL) ELSE 0 END) AS usd, "
-            "SUM(state='settled' AND cost_usd IS NULL) AS unpriced_rows, SUM(state='settled' AND cost_usd IS NOT NULL) AS priced_rows, "
-            "SUM(state IN ('reserved','dispatched','unresolved')) AS open_rows, SUM(COALESCE(completion_tokens, 0)) AS completion_tokens, "
-            "SUM(COALESCE(cached_tokens, 0)) AS cached_tokens, SUM(COALESCE(cache_write_tokens, 0)) AS cache_write_tokens, "
-            "SUM(CASE WHEN cached_tokens IS NOT NULL AND cache_write_tokens IS NOT NULL "
-            "THEN MAX(0, COALESCE(prompt_tokens, 0) - cached_tokens - cache_write_tokens) ELSE 0 END) AS uncached_tokens, "
-            "SUM(prompt_tokens IS NOT NULL AND (cached_tokens IS NULL OR cache_write_tokens IS NULL)) AS uncounted_calls, "
-            "SUM(CASE WHEN cached_tokens IS NULL OR cache_write_tokens IS NULL THEN MAX(0, COALESCE(prompt_tokens, 0) "
-            "- COALESCE(cached_tokens, 0) - COALESCE(cache_write_tokens, 0)) ELSE 0 END) AS uncounted_input_tokens "
-            "FROM (SELECT model, provider, state, cost_usd, prompt_tokens, completion_tokens, cached_tokens, "
-            "CASE WHEN cache_write_tokens IS NULL THEN NULL WHEN json_extract(extra, '$.cache_write_tokens_invalid') "
-            "THEN NULL ELSE cache_write_tokens END AS cache_write_tokens "
-            f"FROM attempts WHERE {_PERIOD_WHERE} LIMIT -1) GROUP BY 1, 2", (int(first), int(end), str(since_iso)))]
-
-    def period_settled_calls(self, first: int, end: int, since_iso: str) -> List[Dict[str, Any]]:
-        """The same range's settled calls one by one, for sharing each call's cost out by its own tokens: every
-        call with a recorded cost or a cache write, its dispatch time, and for a write what it did to its route's
-        cached start (``physical_context.prefix``, absent on rows written before that record) and the provider's
-        split of its writes by lifetime, the pricing policy and processing mode that qualify the display tariff, and whether the
-        row retains usage its four text counts cannot carry (``retained_usage``: settlement's ``cost_evidence.usage``)."""
-        return [dict(record) for record in self.conn.execute(
-            "SELECT COALESCE(model, '') AS model, COALESCE(provider, '') AS provider, "
-            "COALESCE(prompt_cache_ttl, '') AS prompt_cache_ttl, prompt_tokens, completion_tokens, cached_tokens, "
-            "cache_write_tokens, CAST(cost_usd AS REAL) AS usd, ts_dispatched, "
-            "json_type(extra, '$.cost_evidence.usage') IS NOT NULL AS retained_usage, "
-            "json_extract(extra, '$.cache_write_tokens_invalid') AS cache_write_tokens_invalid, "
-            "json_extract(extra, '$.service_tier') AS service_tier, "
-            "json_type(extra, '$.provider_reported_cost_only')='true' AS provider_reported_cost_only, "
-            "CASE WHEN COALESCE(json_type(extra, '$.processing'), 'null')='null' THEN 1 ELSE "
-            "json_extract(extra, '$.processing.observed')='standard' AND json_array_length(extra, '$.processing.observedNative')=1 "
-            "AND json_extract(extra, '$.processing.observedNative[0]')='default' END AS base_router_processing, "
-            "CASE WHEN cache_write_tokens>0 THEN json_extract(extra, '$.physical_context.prefix') END AS prefix, "
-            "CASE WHEN cache_write_tokens IS NOT NULL THEN "
-            "NULLIF(json_quote(json_extract(extra, '$.cache_write_tokens_by_ttl')), 'null') END AS write_split "
-            f"FROM attempts WHERE {_PERIOD_WHERE} AND state='settled' AND (cache_write_tokens>0 OR cost_usd IS NOT NULL)",
-            (int(first), int(end), str(since_iso)))]
+            (*args, int(limit)))]
 
     def daily_cost_bounds(self) -> Tuple[int, List[Optional[str]]]:
         """Return a high-water rowid and the category/time index's prefixes by seeks, not a DISTINCT scan."""
@@ -697,19 +609,27 @@ class Txn:
         """CAS physical evidence only; money, state and projection debt stay unchanged."""
         if not self.writable or self.committed:
             raise UsageAccountingError("usage store transaction is not writable")
-        if not fields or set(fields) - {"physical_failure", "provider_receipt_binding"}:
+        credit_pair = {"credit_admissions", "credit_operation_id"}
+        if not fields or set(fields) - ({"physical_failure", "provider_receipt_binding", "transport_outcome"} | credit_pair):
             raise ValueError("unsupported physical evidence fields")
+        if "transport_outcome" in fields and (fields["transport_outcome"] != HTTP_REFUSED or "physical_failure" not in fields):
+            raise ValueError("transport refusal requires its physical failure evidence")
         record = self.conn.execute("SELECT extra, revision FROM attempts WHERE attempt_id=?",
                                    (str(attempt_id),)).fetchone()
         if record is None or record["revision"] != expected_revision:
             return False
         extra = json.loads(record["extra"])
+        immutable = set()
         if "physical_failure" in extra:
-            fields = {key: value for key, value in fields.items() if key != "physical_failure"}
+            immutable.update(("physical_failure", "transport_outcome"))
+        if credit_pair & extra.keys():
+            immutable.update(credit_pair)
+        fields = {key: value for key, value in fields.items() if key not in immutable}
         if not fields or all(extra.get(key) == value for key, value in fields.items()):
             return True
         extra.update(fields)
-        return self.conn.execute("UPDATE attempts SET extra=?, revision=revision+1 WHERE attempt_id=? AND revision=?",
+        stamp = _open_sets.closed_assignment(self.conn, extra.get("recovery"))
+        return self.conn.execute(f"UPDATE attempts SET extra=?, revision=revision+1{stamp} WHERE attempt_id=? AND revision=?",
                                  (_json(extra), str(attempt_id), expected_revision)).rowcount == 1
 
     def set_work_cap(self, group_id: str, record: Dict[str, Any]) -> None:
@@ -739,8 +659,9 @@ class Txn:
         """
         if not self.writable or self.committed:
             raise UsageAccountingError("usage store transaction is not writable")
+        stamp = _open_sets.closed_assignment(self.conn, recovery)
         return self.conn.execute(
-            "UPDATE attempts SET extra=json_set(extra, '$.recovery', json(?)), revision=revision+1 "
+            f"UPDATE attempts SET extra=json_set(extra, '$.recovery', json(?)), revision=revision+1{stamp} "
             f"WHERE attempt_id=? AND revision=? AND {_OPEN_PREDICATE}",
             (_json(recovery), str(attempt_id), expected_revision)).rowcount == 1
 
@@ -766,15 +687,16 @@ class Txn:
             "WHERE attempt_id=?", (str(previous["attempt_id"]),)).fetchone()
         columns.update(_derived(materialized, dict(stamps) if stamps else None, revision,
                                 stamps["seq_first"] if stamps else seq))
+        if _open_sets.closed_assignment(self.conn, materialized.get("recovery")):
+            columns[_open_sets.CLOSED_REVISION] = revision
         attempt_id = str(materialized["attempt_id"])
         if previous is None:
             try:
-                self.conn.execute(f"INSERT INTO attempts ({','.join(_COLUMNS)}) VALUES ({','.join('?' * len(_COLUMNS))})",
-                                  tuple(columns[name] for name in _COLUMNS))
+                _insert_attempt(self.conn, columns)
             except sqlite3.IntegrityError as exc:
                 raise UsageAccountingError(f"usage attempt already recorded: {attempt_id}") from exc
         else:
-            names = [name for name in _COLUMNS if name != "attempt_id"]
+            names = [name for name in columns if name != "attempt_id"]
             updated = self.conn.execute(
                 f"UPDATE attempts SET {','.join(f'{name}=?' for name in names)} WHERE attempt_id=? AND revision=?",
                 (*(columns[name] for name in names), attempt_id, int(previous["revision"]))).rowcount
@@ -845,6 +767,18 @@ def _header_tier(path: pathlib.Path) -> Optional[str]:
     return _core.header_tier(path, _APPLICATION_ID)
 
 
+def _store_io(action, *args, before_transaction=False, **kwargs):
+    try:
+        return action(*args, **kwargs)
+    except _core.StoreBusy as exc:
+        error = UsageLockUnavailable(str(exc), reason=exc.reason)
+        if before_transaction:
+            error.rollback_confirmed = True
+        raise error from exc
+    except sqlite3.Error as exc:
+        raise _typed(exc) from exc
+
+
 def hand_off(root: pathlib.Path | str) -> bool:
     """``store.hand_off`` for the money store: a WAL file is checkpointed into DELETE mode."""
     path = pathlib.Path(root) / STORE_REL
@@ -853,18 +787,15 @@ def hand_off(root: pathlib.Path | str) -> bool:
     tier = _header_tier(path)
     if tier is None:
         raise UsageLedgerCorrupt(f"usage store unreadable at handoff: {path}")
-    try:
-        _core.prepare_handoff(path, tier, wait_sec=USAGE_LOCK_TIMEOUT_SEC)
-    except _core.StoreBusy as exc:
-        raise UsageLockUnavailable(str(exc), reason=exc.reason) from exc
+    _store_io(_core.prepare_handoff, path, tier, wait_sec=USAGE_LOCK_TIMEOUT_SEC)
     return True
 
 
 def _connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: float = 0.0,
-             shared: bool = False) -> sqlite3.Connection:
+             shared: bool = False, _deadline: Optional[float] = None) -> sqlite3.Connection:
     """The shared connection with the money error vocabulary (``ouroboros.store.connect``)."""
     try:
-        return _core.connect(path, tier, create=create, wait_sec=wait_sec, shared=shared)
+        return _core.connect(path, tier, create=create, wait_sec=wait_sec, shared=shared, _deadline=_deadline)
     except sqlite3.Error as exc:
         raise _typed(exc) from exc
 
@@ -878,27 +809,47 @@ def _commit(conn: sqlite3.Connection) -> None:
         raise UsageAccountingError(f"usage store commit failed: {exc}") from exc
 
 
-def _remaining_wait(seconds, remaining_sec):
-    """A caller-owned deadline narrows admission; ordinary waits keep their contract."""
-    return min(seconds, remaining_sec()) if remaining_sec is not None else seconds
+def _acquisition_deadline(seconds, remaining_sec, deadline=None):
+    """Sample the caller's remaining time without refilling an existing deadline."""
+    local = _core.acquisition_deadline(min(seconds, remaining_sec()) if remaining_sec is not None else seconds)
+    return local if deadline is None else min(local, deadline)
+
+
+def _lease(stack, path, tier, seconds, remaining_sec, deadline=None):
+    if deadline is not None or tier == TIER_NAME or remaining_sec is not None:
+        deadline = _acquisition_deadline(seconds, remaining_sec, deadline)
+    if tier == TIER_NAME:
+        stack.enter_context(_named_lock(path.parent.parent, LOCK_REL.name, timeout_sec=remaining_wait(deadline), stale_sec=90.0))
+        deadline = _acquisition_deadline(seconds, remaining_sec, deadline)
+    wait = seconds if deadline is None else remaining_wait(deadline)
+    if path.name == STORE_REL.name:
+        lease = _core.connection(path, tier, opener=_connect, _deadline=deadline, wait_sec=wait)
+        conn = _store_io(stack.enter_context, lease, before_transaction=True)
+    else:  # retired copies must be closed before abandonment can rename them back
+        conn = stack.enter_context(contextlib.closing(_connect(path, tier, _deadline=deadline, wait_sec=wait)))
+    if tier == TIER_ENFORCED and deadline is not None:
+        _core.narrow_busy_timeout(conn, remaining_wait(_acquisition_deadline(seconds, remaining_sec, deadline)))
+    return conn
 
 
 def store_tier(root: pathlib.Path, *, wait_sec: float, migrate: bool = True, remaining_sec=None) -> str:
-    """The lock tier of the ready store. A missing store is migrated first
-    (``migrate_from_journal``; ``migrate=False`` reports it unavailable
-    instead). A caller that finds the import already running waits only its own
-    budget. A store file that exists is always a completed import (imports are
-    published by rename), so one that cannot be read is corruption, refused for
-    every caller and never replaced."""
+    """Resolve a ready tier; a missing store migrates unless ``migrate=False``.
+    A caller joining an import waits only its own acquisition allowance. Existing files
+    are published by rename; unreadable ones are refused as corrupt, never replaced."""
+    return _tier_for_hold(root, wait_sec, migrate, remaining_sec)[0]
+
+
+def _tier_for_hold(root, wait_sec, migrate, remaining_sec):
     path = pathlib.Path(root) / STORE_REL
     identity = _identity(path)
     cached = _READY.get(str(path))
     if cached is not None and identity is not None and cached[0] == identity:
-        return cached[1]
+        return cached[1], None  # a warm lease gets its ordinary per-use allowance
+    deadline = _acquisition_deadline(wait_sec, remaining_sec)
     if cached is not None:
-        forget(root)
+        forget(root, before_transaction=True)
     lock = _process_lock(path)
-    if not lock.acquire(timeout=max(0.0, _remaining_wait(wait_sec, remaining_sec))):
+    if not lock.acquire(timeout=remaining_wait(deadline)):
         error = UsageLockUnavailable("usage store migration in progress", reason="contention")
         error.rollback_confirmed = True  # this caller acquired neither lock nor transaction
         raise error
@@ -908,38 +859,29 @@ def store_tier(root: pathlib.Path, *, wait_sec: float, migrate: bool = True, rem
                 raise UsageLockUnavailable("usage store not migrated yet", reason="contention")
             migrate_from_journal(root)
         identity, tier = _identity(path), _header_tier(path)
-        if identity is None or tier is None or (_stored_meta(path, tier, wait_sec, remaining_sec=remaining_sec).get("import") or {}).get("status") != "completed":
+        if identity is None or tier is None or (_stored_meta(path, tier, wait_sec, remaining_sec=remaining_sec,
+                                                             deadline=deadline).get("import") or {}).get("status") != "completed":
             raise UsageLedgerCorrupt(f"usage store unreadable or without a completed import: {path}")
         _READY[str(path)] = (identity, tier)
-        return tier
+        return tier, deadline
     finally:
         lock.release()
 
 
-def _stored_meta(path: pathlib.Path, tier: str, wait_sec: float, *, remaining_sec=None,
+def _stored_meta(path: pathlib.Path, tier: str, wait_sec: float, *, remaining_sec=None, deadline=None,
                  include_work_caps: bool = False) -> Dict[str, Any]:
     """``meta.import`` and ``meta.export`` of a store file (``{}`` for one that cannot be read)."""
     with contextlib.ExitStack() as stack:
-        if tier == TIER_NAME:
-            stack.enter_context(_named_lock(path.parent.parent, LOCK_REL.name,
-                                            timeout_sec=_remaining_wait(wait_sec, remaining_sec), stale_sec=90.0))
-        if path.name == STORE_REL.name:
-            conn = stack.enter_context(_core.connection(path, tier, wait_sec=_remaining_wait(wait_sec, remaining_sec), opener=_connect))
-        else:  # retired copies must be closed before abandonment can rename them back
-            conn = stack.enter_context(contextlib.closing(_connect(path, tier, wait_sec=_remaining_wait(wait_sec, remaining_sec))))
-        if remaining_sec is not None:
-            conn.execute(f"PRAGMA busy_timeout = {int(_remaining_wait(wait_sec, remaining_sec) * 1000)}")
+        conn = _lease(stack, path, tier, wait_sec, remaining_sec, deadline)
         try:
             records = conn.execute("SELECT key, value FROM meta WHERE key IN ('import', 'export')").fetchall()
             caps = (conn.execute("SELECT key, binding FROM bindings WHERE scope=?", (WORK_CAP_SCOPE,)).fetchall()
                     if include_work_caps else ())
-        except sqlite3.OperationalError as exc:
-            if _busy(exc):
+        except sqlite3.DatabaseError as exc:
+            if isinstance(exc, sqlite3.OperationalError) and _busy(exc):
                 error = UsageLockUnavailable(f"usage store busy: {exc}", reason="contention")
                 error.rollback_confirmed = not conn.in_transaction
                 raise error from exc
-            return {}
-        except sqlite3.DatabaseError:
             return {}
         out = {record["key"]: json.loads(record["value"]) for record in records}
         if include_work_caps:
@@ -958,25 +900,19 @@ def _sha256_file(path: pathlib.Path) -> Optional[str]:
 def hold(root: pathlib.Path | str, *, timeout_sec: float = USAGE_LOCK_TIMEOUT_SEC,
          write: bool = True, migrate: bool = True, exporting: bool = False, remaining_sec=None,
          inspect_only: bool = False) -> Iterator[Txn]:
-    """Bounded money acquisition (``_usage_wait``); timeout raises UsageLockUnavailable. Writes use BEGIN IMMEDIATE and
-    wait for readers at COMMIT. An export mark refuses writes with UsageExportInProgress; only export/abandonment use
-    exporting=True. Receipt callbacks run after the transaction and name lock have closed. ``remaining_sec`` optionally
-    narrows each acquisition to a caller's one deadline (query_data SQL); it never enlarges a wait or changes other
-    callers' defaults. ``inspect_only`` (an offline read) is refused while exporting, never in its handoff."""
+    """BEGIN IMMEDIATE for writes, separate reader drain at COMMIT; receipts follow transaction and lock release.
+    Contention is UsageLockUnavailable; ``remaining_sec`` narrows acquisition to the caller's deadline.
+    An export mark refuses writes and offline inspections; only export/abandonment pass ``exporting=True``."""
+    if not write and published_usage_reads():
+        migrate, inspect_only = False, True
     if inspect_only and (write or migrate or exporting):
         raise ValueError("usage inspection cannot write, migrate or export")
     root = pathlib.Path(root)
-    tier = store_tier(root, wait_sec=timeout_sec, migrate=migrate, remaining_sec=remaining_sec)
+    tier, deadline = _tier_for_hold(root, timeout_sec, migrate, remaining_sec)
     with contextlib.ExitStack() as stack:
-        if tier == TIER_NAME:
-            stack.enter_context(_named_lock(root, LOCK_REL.name,
-                                            timeout_sec=_remaining_wait(timeout_sec, remaining_sec), stale_sec=90.0))
-        conn = stack.enter_context(_core.connection(root / STORE_REL, tier,
-                                                    wait_sec=_remaining_wait(timeout_sec, remaining_sec), opener=_connect))
-        if remaining_sec is not None:
-            conn.execute(f"PRAGMA busy_timeout = {int(_remaining_wait(timeout_sec, remaining_sec) * 1000)}")
+        conn = _lease(stack, root / STORE_REL, tier, timeout_sec, remaining_sec, deadline)
         txn = Txn(conn, root, write=write)
-        handoff = False
+        handoff = completed = False
         try:  # the enforced tier's COMMIT waits for readers to drain
             with _core.transaction(conn, write=write, finish=txn.commit,
                                    commit_wait_sec=USAGE_LOCK_TIMEOUT_SEC if tier == TIER_ENFORCED else None):
@@ -985,21 +921,16 @@ def hold(root: pathlib.Path | str, *, timeout_sec: float = USAGE_LOCK_TIMEOUT_SE
                     raise UsageExportInProgress(f"usage store is being exported for a switch; writes and inspections "
                                                 f"are refused until it completes or is abandoned: {root / STORE_REL}")
                 yield txn
-            handoff = handoff or txn._handoff
+            handoff, completed = handoff or txn._handoff, True
         except sqlite3.Error as exc:
             raise _typed(exc) from exc
         finally:
             if handoff:
-                stack.close()
-                with _named_lock(root, LOCK_REL.name, timeout_sec=timeout_sec, stale_sec=90.0) \
-                        if tier == TIER_NAME else contextlib.nullcontext():
-                    try:
-                        _core.prepare_handoff(root / STORE_REL, tier, wait_sec=timeout_sec)
-                    except _core.StoreBusy as exc:
-                        raise UsageLockUnavailable(str(exc), reason=exc.reason) from exc
-                    except sqlite3.Error as exc:
-                        raise _typed(exc) from exc
-
+                with _core.handoff_outcome(completed=completed, write=write), contextlib.ExitStack() as locks:
+                    stack.close()
+                    if tier == TIER_NAME:
+                        locks.enter_context(_named_lock(root, LOCK_REL.name, timeout_sec=timeout_sec, stale_sec=90.0))
+                    _store_io(_core.prepare_handoff, root / STORE_REL, tier, wait_sec=timeout_sec)
 
     if txn._receipt_tasks:
         from ouroboros.swarm_receipt import usage_changed
@@ -1022,22 +953,20 @@ def _typed(exc: sqlite3.Error) -> UsageAccountingError:
 
 
 def read(root: pathlib.Path | str, *, allow_stale: bool = False):
-    """A read transaction: ``allow_stale`` is a display read (the short display wait, then
-    the fact is reported unavailable). The server imports at lifespan start, on every door,
-    before any request or worker. A display never imports: while a journal or a never-imported
-    pre-ledger event chain waits for that job it reports the store unavailable (never zero);
-    with neither it creates the empty store. A non-display reader that finds no store (a tool
-    or a test without a server) runs the one import itself; a reader arriving while it runs
-    waits only its own budget, then reports the store unavailable."""
+    """Display reads share a short acquisition deadline, then answer unavailable, never zero.
+    Lifespan imports before any request or worker. A display may create an empty store but never imports
+    pending history; an ordinary reader finding no store runs the one import itself (USAGE_STORE §6)."""
     from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
     from ouroboros.usage_journal import completed_legacy_watermark
 
     if allow_stale:
+        deadline = _core.acquisition_deadline(USAGE_DISPLAY_LOCK_TIMEOUT_SEC)
         root, events = pathlib.Path(root), pathlib.Path(root) / "logs" / "events.jsonl"
         waiting = _identity(root / STORE_REL) is None and ((root / LEDGER_REL).is_file() or (
             (_had_usage_export(root) or (events.is_file() and events.stat().st_size > 0))
             and completed_legacy_watermark(root) is None))
-        return hold(root, timeout_sec=USAGE_DISPLAY_LOCK_TIMEOUT_SEC, write=False, migrate=not waiting)
+        return hold(root, timeout_sec=USAGE_DISPLAY_LOCK_TIMEOUT_SEC, write=False, migrate=not waiting,
+                    remaining_sec=lambda: remaining_wait(deadline))
     return hold(root, timeout_sec=USAGE_LOCK_TIMEOUT_SEC, write=False)
 
 
@@ -1103,7 +1032,12 @@ def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool =
                     if initialize_journal:
                         report["journal_selected"] = _select_journal(root, path, tier)
                         report["window_index"] = _ensure_read_index(root, path, tier, "attempts_root_time", ROOT_TIME_INDEX)
+                        report["route_index"] = _ensure_read_index(root, path, tier, "attempts_provider_model_time", ROUTE_TIME_INDEX)
                         report["dirty_owner_index"] = _ensure_read_index(root, path, tier, "dirty_owners_revision", DIRTY_REVISION_INDEX)
+                        report["open_set_indexes"] = {name: _ensure_read_index(root, path, tier, name, ddl)
+                                                      for name, ddl in (*_open_sets.INDEXES.items(),
+                                                                        (_open_sets.WORKING_INDEX,
+                                                                         _open_sets.upgrade_working_index))}
                     report.update(_reconcile_exported_work_caps(root, status))
                     report.update(_backfill_root_caps(root, status))
             else:
@@ -1119,18 +1053,24 @@ def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool =
     return report
 
 
-def _ensure_read_index(root: pathlib.Path, path: pathlib.Path, tier: str, name: str, ddl: str) -> str:
-    """A read index on a store an older body created: built once at the lifespan boot while
-    writers are quiescent, never by a reader; ``present`` costs one schema lookup. A failed build
-    leaves readers on existing indexes (same answer, broader scan) until the next boot."""
+def _ensure_read_index(root: pathlib.Path, path: pathlib.Path, tier: str, name: str,
+                       ddl: str | Callable[[sqlite3.Connection], str]) -> str:
+    """Prepare an optional read index at lifespan boot, never on an ordinary read.
+
+    Skip existing plain DDL after a schema lookup. A preparer runs in a write transaction
+    even when its index exists, may refresh stale hints and returns ``created`` or ``present``.
+    On failure report deferral; readers retain the same selection with the available indexes.
+    """
     try:
         with contextlib.ExitStack() as stack:
             if tier == TIER_NAME:
                 stack.enter_context(_named_lock(root, LOCK_REL.name, timeout_sec=USAGE_LOCK_TIMEOUT_SEC, stale_sec=90.0))
             conn = stack.enter_context(_core.connection(path, tier, wait_sec=USAGE_LOCK_TIMEOUT_SEC, opener=_connect))
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone():
+            if not callable(ddl) and _open_sets.index_clause(conn, name):
                 return "present"
             with _core.transaction(conn, write=True, commit_wait_sec=USAGE_LOCK_TIMEOUT_SEC):
+                if callable(ddl):
+                    return ddl(conn)
                 conn.execute(ddl)
         return "created"
     except (sqlite3.Error, _core.StoreError, UsageAccountingError) as exc:
@@ -1255,6 +1195,11 @@ def _import(root: pathlib.Path, path: pathlib.Path, tier: str) -> Dict[str, Any]
             **({"unverified_work_caps": unverified} if unverified else {})}
 
 
+def _insert_attempt(conn: sqlite3.Connection, columns: Dict[str, Any]) -> None:
+    conn.execute(f"INSERT INTO attempts ({','.join(columns)}) VALUES ({','.join('?' * len(columns))})",
+                 tuple(columns.values()))
+
+
 def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], provenance: Dict[str, Any], *,
            work_caps: Optional[dict] = None) -> Dict[str, int]:
     last: Dict[str, Dict[str, Any]] = {}
@@ -1282,15 +1227,17 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
     conn = _connect(tmp, tier, create=True)
     try:
         # BEGIN belongs inside executescript, which first commits any pending transaction.
-        conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+        conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + ";\n".join(
+            (*_open_sets.INDEXES.values(), _open_sets.WORKING_DDL)) + ";")
         conn.execute(f"PRAGMA application_id = {_APPLICATION_ID[tier]}")
         buckets: Dict[Tuple[str, str], Bucket] = {}
         for attempt_id, row in sorted(last.items(), key=lambda item: int(item[1]["seq"])):
             materialized = durable_literals(row)
             columns = _encode(materialized)
             columns.update(_derived(materialized, stamps.get(attempt_id), revisions[attempt_id], first[attempt_id]))
-            conn.execute(f"INSERT INTO attempts ({','.join(_COLUMNS)}) VALUES ({','.join('?' * len(_COLUMNS))})",
-                         tuple(columns[name] for name in _COLUMNS))
+            if _open_sets.has_closed_fact(materialized.get("recovery")):
+                columns[_open_sets.CLOSED_REVISION] = columns["revision"]
+            _insert_attempt(conn, columns)
             stored = _decode(conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone())
             delta = summary_delta(stored)
             for scope, key, cap in summary_keys(stored):
@@ -1581,7 +1528,7 @@ def abandon_export(root: pathlib.Path | str, *, retired_as: Optional[str] = None
     return moved
 
 
-def forget(root: pathlib.Path | str) -> None:
+def forget(root: pathlib.Path | str, *, before_transaction: bool = False) -> None:
     """Close this process's cached connections and readiness memo (tests, export)."""
-    _core.close_connections(pathlib.Path(root) / STORE_REL)
+    _store_io(_core.close_connections, pathlib.Path(root) / STORE_REL, before_transaction=before_transaction)
     _READY.pop(str(pathlib.Path(root) / STORE_REL), None)

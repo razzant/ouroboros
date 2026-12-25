@@ -569,12 +569,12 @@ def test_reconciliation_recovers_a_pending_invocation_whose_worker_died(tmp_path
     before record_started — only the START_REQUESTED row remains. The run-keyed sweep
     could not see it: a live mutating run stayed uncollected FOREVER, and the retry
     token never reached any model. The durable sweep now recovers pending invocations
-    on the SAME owner-is-gone predicate: the stored canonical body is re-POSTed under
-    the invocation's own wire key (the engine replay returns the ORIGINAL handle), the
+    on the SAME owner-is-gone predicate: the engine looks up the ORIGINAL handle by
+    the stored canonical body and the invocation's own wire key without another POST. The
     recovered run gets its custody row from the stored invocation facts, and the
     ordinary settle-or-cancel path collects it. Negative shapes: a live owner's pending
-    invocation is untouched; a definite refusal retires the invocation AND the
-    registration the original attempt owned; an unreachable daemon leaves it pending."""
+    invocation is untouched; a refusal on recovery and an unreachable daemon both leave
+    the invocation and its registration pending."""
     import httpx
 
     import ouroboros.delegate_custody as dc
@@ -648,6 +648,7 @@ def test_reconciliation_recovers_a_pending_invocation_whose_worker_died(tmp_path
     # 2. The owner is GONE: a positive noncreating read returns the run this exact start already
     #    holds. Its admitting store was unknown, so the automatic sweep must not re-POST it.
     class _TerminalRecovery:
+        store_identity = "fixture-store"
         removed: list = []
         reads: list = []
 
@@ -655,7 +656,7 @@ def test_reconciliation_recovers_a_pending_invocation_whose_worker_died(tmp_path
         def operations(self): return [{"method": "POST", "path": "/v2/runs/lookup"}]
         def lookup_run(self, request, *, idempotency_key=""):
             self.reads.append((idempotency_key, dict(request)))
-            return {"status": "found", "storeId": "fixture-store", "handle": {
+            return {"status": "found", "storeId": self.store_identity, "handle": {
                 "jobId": "accepted-job", "runId": "run-recovered", "state": "succeeded"}}
         def start_run(self, *_a, **_kw):
             pytest.fail("an unknown start must be read without a creating POST")

@@ -11,6 +11,8 @@ from pathlib import Path
 import subprocess
 from typing import Any
 
+from ouroboros.platform_layer import IS_WINDOWS
+
 
 def copy_binding(value: Any) -> dict:
     """Read the host's existing task metadata carrier, preserving legacy absence."""
@@ -33,10 +35,10 @@ def same_directory(left: Any, right: Any) -> bool:
         return False
 
 
-def source_is_system_repo(source: Any, system_repo: Any) -> bool:
+def source_is_system_repo(source: Any, system_repo: Any, *, require_known: bool = False) -> bool:
     """Admission-time Git identity, including nested/linked copies of the body. A work-domain folder never is:
     the mappings may not reach the checkout, and a Git directory its repository names is the work's spelling,
-    never one the service may resolve into its own."""
+    never one the service may resolve into its own. Destructive callers can require a measured answer."""
     from ouroboros import work_domain
 
     if work_domain.is_work(source):
@@ -44,20 +46,35 @@ def source_is_system_repo(source: Any, system_repo: Any) -> bool:
     source, system = Path(source).resolve(), Path(system_repo).resolve()
     if same_directory(source, system):
         return True
-    def common(root):
-        try:
-            from ouroboros import work_domain  # a work repository's Git runs as the work domain
 
+    def common(root, *, plain_install_ok=False):
+        try:
             proc = work_domain.run(["git", "rev-parse", "--git-common-dir"], cwd=str(root),
-                                   capture_output=True, text=True, encoding="utf-8", timeout=5)
+                                   capture_output=True, timeout=5)
+            raw = proc.stdout
+            ending = b"\r\n" if IS_WINDOWS and raw.endswith(b"\r\n") else b"\n"
+            name = raw.removesuffix(ending)
+            if proc.returncode or not name:
+                if proc.returncode == 128 and plain_install_ok:
+                    from ouroboros.body_candidate import _serving_worktree
+
+                    if not _serving_worktree(root):
+                        return None  # a proven Git-less install has no linked checkout
+                raise OSError("Git could not identify the common directory.")
+            path = Path(name.decode("utf-8", "surrogateescape"))
+            return (path if path.is_absolute() else root / path).resolve()
         except (OSError, subprocess.SubprocessError):
+            if require_known:
+                raise
             return None
-        if proc.returncode:
-            return None
-        path = Path(proc.stdout.strip())
-        return (path if path.is_absolute() else root / path).resolve()
+
     source_common = common(source)
-    return source_common is not None and same_directory(source_common, common(system))
+    if source_common is None:
+        return False
+    system_common = common(system, plain_install_ok=require_known)
+    if system_common is None:
+        return False
+    return source_common.samefile(system_common) if require_known else same_directory(source_common, system_common)
 
 
 def workspace_copy_source_is_system(ctx: Any, selected_root: str = "") -> bool:
@@ -102,6 +119,7 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
             "source_is_system_repo": row.get("source_is_system_repo", True),
             "baseline_sha": row["base_sha"], "target_head": row.get("target_head", ""),
             "source_index_clean": row.get("source_index_clean", False),
+            **{key: row[key] for key in ("clean_dispatch", "received_git_preimages", "git_file_preimages") if key in row},
             "file_baseline": row.get("file_baseline", {}),
         }
     raise ValueError("provisioned isolated child has no task-owned registry binding")
@@ -210,6 +228,14 @@ def copy_source_hold(data_dir: Any, drive: Any, *, fresh: bool = True) -> str:
     return "copy_source_in_use" if key and key in layouts else ""
 
 
+def removal_began(copy: Any, data_dir: Any = None) -> str:
+    """Why a copy is no longer whole, or "": its record carries the mark a removal writes before its first unlink, under
+    the task custody a late writer holds as well."""
+    from ouroboros.private_copy_read import record_at
+
+    return "the removal of this copy has begun" if (record_at(copy, data_dir) or {}).get("retiring") else ""
+
+
 def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     """Recheck the parent's existing write rights; selecting a copy grants none.
 
@@ -217,6 +243,7 @@ def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     without rebinding the task's workspace. Presence remains an intersection.
     """
     from ouroboros.tool_access import build_resolved_resource_binding
+    from ouroboros.tool_access_paths import optional_canonical_data_root
     from ouroboros.presence_authority import presence_ceiling_from_context, presence_ceiling_allows_binding
     from ouroboros.tools.tool_resolution import system_repo_dir_for
     from ouroboros.tools.subagent_integration import _integration_runtime_mode, _capped_self_repo_refusal
@@ -224,6 +251,8 @@ def copy_apply_refusal(ctx: Any, target: Path, touched: list[str]) -> str:
     from ouroboros.contracts.task_constraint import normalize_task_constraint
 
     try:
+        if why := removal_began(target, optional_canonical_data_root(ctx)):
+            return f"COPY_RETIRING: {why}, so nothing can be applied to it."
         selected = build_resolved_resource_binding(ctx, operation="write", process_cwd=str(target))
         ceiling = presence_ceiling_from_context(ctx)
         for relative in touched:

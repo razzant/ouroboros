@@ -130,6 +130,25 @@ def test_prepared_body_navigation_reaches_compiled_and_direct_requests(tmp_path,
     assert ("HOST TASK CONTRACT AUTHORITY" in instructions) is not compiled
 
 
+def test_unavailable_room_does_not_supply_body_identity_to_independent_session(tmp_path):
+    from ouroboros.subagent_work_order import session_constitution_pointer
+    from ouroboros.tools.registry import ToolContext
+
+    system, other, prepared = (tmp_path / name for name in ("system", "other", "prepared"))
+    _doc(system, "Installed heading")
+    _doc(other, "Foreign heading")
+    _doc(prepared, "Prepared heading")
+    ctx = ToolContext(repo_dir=system, system_repo_dir=system, drive_root=tmp_path / "data", is_direct_chat=True,
+                      task_metadata={"_project_room_note": "Selected project folder is unavailable"},
+                      task_contract={"context_requires_self_body_docs": True})
+    foreign = {"target_root": str(other), "source_root": str(prepared)}
+    assert session_design_navigation(ctx, **foreign) == ""
+    assert session_constitution_pointer(ctx, **foreign) == ""
+    own_body = {**foreign, "target_root": str(system)}
+    assert "Prepared heading" in session_design_navigation(ctx, **own_body)
+    assert str(prepared.resolve() / "BIBLE.md") in session_constitution_pointer(ctx, **own_body)
+
+
 BIBLE = ('## Design bible: "Airy dopamine"\n\n1. **The room is plain.** PRINCIPLE_DELIVERED\n\n**Seed**\n\n'
          "| Role | Light |\n| --- | --- |\n| Room | SEED_DELIVERED |\n")
 

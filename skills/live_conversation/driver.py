@@ -21,7 +21,7 @@ from .call_setup import (NEXT_CONNECTION, RECONNECTING, hold_instead, languages_
                          session_options)
 from .input_source import InputSources
 from ouroboros.contracts.realtime import RealtimeSetupError
-from ouroboros.realtime_session import joined
+from ouroboros.realtime_session import joined, transport_loss
 
 
 # A transport bound, not a judgment: a session that keeps dropping before an answer completes or is interrupted is
@@ -41,13 +41,10 @@ CANDIDATE_CODES = ('prepared_stale', 'provider_closed', 'provider_error', 'rate_
                    'item_order', 'setup_mutated', 'setup_response', 'wire', 'tool_identity', 'audio_format')
 TOLD_REFUSALS = {'authentication': 'its engine refused the key for another connection',
                  'rate_limit': 'its engine limited opening another connection',
-                 'engine_unavailable': 'its engine was unavailable'}
+                 'engine_unavailable': 'its engine was unavailable',
+                 'accounting_wait_expired': 'its host could not check spending in time'}
 
 
-def candidate_failed(exc):
-    if isinstance(exc, RealtimeSetupError):
-        return exc.code in CANDIDATE_CODES
-    return isinstance(exc, (OSError, ConnectionClosed, asyncio.TimeoutError))
 # How long a recognition-language change waits for its engine's acknowledgement before the list goes the renewal way
 # (a transport bound on one echo, not a judgment).
 LANGUAGE_ECHO_S = 10
@@ -69,6 +66,12 @@ ROOM_POINTER = ("[Host fact; not owner words] New room context is in the fitted 
                 "You may answer, act or stay silent.")
 TOOL_POINTER = ("[Host fact; not owner words] The requested tool batch returned; its results are in the fitted "
                 "history. You may continue from them, act or stay silent; completed effects stay done.")
+# A native resume after a write whose fate is unknown claims nothing about what this conversation holds (reask_lost).
+RESUMED_POINTER = ("[Host fact; not owner words] A write asking for your answer may not have reached this conversation "
+                   "before it resumed, so you may not hold what it asked. You may answer, act or stay silent; completed "
+                   "effects stay done.")
+# A page floors its rendered ms (9,800 ms whole read 9,799 after 24 -> 48 kHz, 27.10): heard allows it, proof never.
+PAGE_ROUNDING_MS = 20
 
 
 class _Owed:
@@ -81,8 +84,8 @@ class _Owed:
         self.at, self.delivered, self.answering = None, False, set()
 
     def asks(self, row):
-        if self.room:  # its own words, or the pointer to them in a fit
-            return row.get('content') == ROOM_POINTER or any(row == ask for ask in self.rows)
+        if self.room:  # its own words, or the pointer to them in a fit or after a resume
+            return row.get('content') in (ROOM_POINTER, RESUMED_POINTER) or any(row == ask for ask in self.rows)
         return row.get('tool_call_id') in self.ids or not set(self.ids).isdisjoint(row.get('_tool_answer') or ())
 
 
@@ -100,10 +103,12 @@ class _Call:
         host.state["take_languages"] = self.take_languages
         self.inputs = InputSources(host.hub)  # each recording's media evidence until its final caption takes it
         self.session = self.last_session = None
-        self.played, self.audio_ms, self.pending_spoken = {}, {}, {}
-        self.interrupted, self.started_responses, self.active_responses = set(), set(), set()
-        self.receipts = {}
-        self.tool_responses = set()
+        # played: per item, the most any eligible peer reported played (scheduling: heard, quiet); played_by (ms) and
+        # played_samples: per item, the most of its audio each peer ((role, opaque id)) itself reported, never joined
+        self.played, self.played_by, self.played_samples, self.audio_ms, self.pending_spoken = {}, {}, {}, {}, {}
+        self.latest_spoken = {}  # each item's latest caption row: a stronger proof after it follows once (raises)
+        self.interrupted, self.active_responses, self.tool_responses = set(), set(), set()
+        self.receipts, self.ended_answers = {}, {}  # ended: a response's terminal receipt (no continues) -> its status
         self.response_open = self.tools_running = self.input_open = False
         self.playing_item = ""
         self.empty_since = time.monotonic()
@@ -118,7 +123,7 @@ class _Call:
         self.unproven_resumes = 0  # provider drops since the last completed/interrupted answer
         self.offer_wait_event = None
         self.session_ended = asyncio.Event()  # set when the current connection is gone
-        self.preparing = None
+        self.preparing = self.open_attempt = None
         self.preparing_options = None
         self.language_policy = None
         self.failed_preparation_revision = None
@@ -159,9 +164,7 @@ class _Call:
         # request that crossed new speech stay owed, and a transcript landing after the answer finds nothing to owe.
         # A fresh fit holds recognised words, so a fresh switch owes them as room words; other words stay the gap fact's.
         self.spoken_answers, self.spoken_known = None, False
-        # An answer waits in spoken_rows for the words begun before its response (answer_words). Owner rows never wait.
-        # A final closes its named item or the oldest unnamed words. A batch with no pending speech closes them all.
-        # These counters order append-only history. InputSources keeps a recording until its own caption arrives.
+        # Input ordinals order the append-only captions and bound the current Safety exchange independently of playback.
         self.words_begun = self.words_closed = 0
         self.word_items, self.words_shut = {}, set()  # item -> its utterance; utterances closed ahead of an older one
         self.answer_words, self.item_answer, self.spoken_rows, self.answering = {}, {}, [], ""
@@ -176,13 +179,12 @@ class _Call:
         finally:
             self.attention.revisit_at = None
             self.pending_offers[:] = [row for row in self.pending_offers if not row.get("_requested_look")]
-            await self.close_preparation()
             self.timing("offer_idle")  # teardown is no longer waiting for a turn
             # A resume never cancels tools. Actual call teardown owns and joins
             # them; the host also joins any already-dispatched side effects.
             for task in workers:
                 task.cancel()
-            await joined(asyncio.gather(*workers, return_exceptions=True))
+            await joined(asyncio.gather(*workers, self.close_preparation(), return_exceptions=True))
             try:
                 await joined(self.finalize())
             finally:
@@ -192,12 +194,17 @@ class _Call:
         if self.hub.ended_by_ouroboros and not self.hub.ended_by_owner and not self.hub.closed:
             self.hub.send_state(cp.STATE_CLOSED, "ouroboros_bye")
 
+    def ending(self):
+        return self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros
+
+    async def open_candidate(self, open_, *args):
+        if self.open_attempt is None and (begin := getattr(self.host, 'opening_attempt', None)) is not None:
+            self.open_attempt = begin()
+        return await (self.open_attempt(open_, *args) if self.open_attempt is not None else open_(*args))
+
     async def connections(self):
         handle = ""
-        while True:
-            await self.host.check()
-            if self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros:
-                return
+        while not self.ending():  # each host lease checks its opening; an already-open lease checks adoption
             if self.tool_refit.is_set():
                 if not self.resume: handle = ""
                 self.tool_refit.clear()
@@ -223,21 +230,18 @@ class _Call:
                     # The serving one is gone: a lost route, a stale or a late capacity refusal leaves one sequential
                     # fit with current values; the engine's typed refusal of this open ends the call, buying no attempt.
                     # An End accepted meanwhile is the call's ending, whatever the candidate met.
-                    from ouroboros.realtime_session import transport_loss
-                    if self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros:
+                    if self.ending():
                         return
                     if isinstance(exc, ConnectionClosed) and not transport_loss(exc):
                         raise RealtimeSetupError('provider_closed', 'provider refused the prepared connection') from exc
                     if not (isinstance(exc, (OSError, ConnectionClosed, asyncio.TimeoutError))
                             or getattr(exc, 'code', None) in ('prepared_stale', 'context_capacity')):
                         raise
-            if self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros:
-                if lease is not None:
-                    await lease.close()
-                return  # an End accepted while the candidate finished opening: nothing new opens
-            if lease is not None and self.preparing_options != session_options(self.host, handle):
-                await lease.close()
-                lease = None  # promised options changed: one sequential fit with current values
+            if lease is not None and (self.ending() or self.preparing_options != session_options(self.host, handle)):
+                await getattr(lease, 'retire', lease.close)()
+                lease = None  # no stale adoption; unless End took it, refit with the current options
+            if self.ending():
+                return  # End also owns a withdrawal during retire
             opening = self.session_ended
             try:
                 if lease is not None:
@@ -250,11 +254,12 @@ class _Call:
                         await lease.close()
                         if exc.code != 'prepared_stale':
                             raise
-                        lease = None
+                        lease = None  # this transport had already opened
                 if lease is None:
+                    if self.ending(): return
                     if not handle:  # a fresh session's recognition holds the recorded list it opens with
                         self.host.state["recognition"] = tuple(self.host.state.get("languages", ()))
-                    result = await self.host.session(self.consume, session_options(self.host, handle))
+                    result = await self.open_candidate(self.host.session, self.consume, session_options(self.host, handle))
             except RealtimeSetupError as exc:
                 if exc.code != 'prepared_stale' or not handle:
                     raise
@@ -270,6 +275,7 @@ class _Call:
             handle = result
 
     async def consume(self, session):
+        self.open_attempt = self.renewal_deadline = None  # adoption ends the previous opening and its quiet hint
         previous = self.last_session
         if self.resume:
             self.inputs.retire(resumed=True)  # the new clock starts only once the resume succeeds
@@ -307,6 +313,8 @@ class _Call:
             if self.host.model.vision:
                 self.attention.refit(getattr(self.host, "fitted_frame_rows", lambda: ())())
             self.refit_offers()
+        else:
+            self.reask_lost(previous)
         # Words drained around a cancelled worker, owed like any request. A fresh fit holds them. A native resume continues
         # a conversation that never saw them, so they take the worker's lane, ahead of their pointer.
         cancelled_mail = getattr(self.host, 'take_mail_rows', list)()
@@ -316,7 +324,6 @@ class _Call:
             else:
                 self.owe_room_answer()
         self.renewing = self.resume = self.provider_closed = False
-        self.renewal_deadline = None
         self.input_rate = self.output_rate = 0
         self.timed_audio = False
         resumed = replacing = False
@@ -342,8 +349,7 @@ class _Call:
                 # have started since the peer loop observed its boundary; retain
                 # its reader and receipt instead of cancelling a newly busy turn.
                 quiet = self.refit_ready() if self.tool_refit.is_set() else self.quiet()
-                if (self.renewing and not self.provider_closed and not (quiet and self.handoff_proven())
-                        and not (self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros)):
+                if self.renewing and not self.provider_closed and not (quiet and self.handoff_proven()) and not self.ending():
                     if peers in done:
                         children.remove(peers)
                         peers = asyncio.create_task(self.peers())
@@ -351,11 +357,10 @@ class _Call:
                     continue
                 break
             # Queued and running calls need no wait: their requests are host facts in the fit.
-            if self.tool_refit.is_set() and self.hub.ended_by_ouroboros:
-                await peers  # a queued end_call still owns goodbye playback
+            if self.ending():
+                if self.tool_refit.is_set() and self.hub.ended_by_ouroboros: await peers  # goodbye playback
                 self.renewing = False
-            elif (self.tool_refit.is_set() and not self.resume) or (self.renewing and self.resume and not (
-                    self.hub.closed or self.hub.ended_by_owner or self.hub.ended_by_ouroboros) and not self.resume_allowed()):
+            elif self.tool_refit.is_set() and not self.resume or self.renewing and self.resume and not self.resume_allowed():
                 # A capacity/catalog obligation needs a fresh fit; so does a handle the reader withdrew during the join.
                 self.resume = False
                 self.request_renewal()
@@ -448,6 +453,7 @@ class _Call:
             record(phase)
 
     def request_renewal(self, *, resuming=False, within=None):
+        if self.ending(): return False
         if not resuming and not self.cannot_serve() and self.failed_preparation_revision is not None and (
                 self.failed_preparation_snapshot is None and self.failed_preparation_revision == getattr(
                     self.host, '_history_version', 0) or self.release_first
@@ -478,11 +484,11 @@ class _Call:
     async def prepare_after_answer(self, prepare):
         """Gemini cannot take a late answer as its own words (E3): a candidate seals once the answer in flight is a row,
         read as refit_ready reads it (a response only awaiting a withheld result, or left IN_PROGRESS, is none)."""
-        while not getattr(self.session, 'context_updates_carry_model_role', True) and (
+        while not self.ending() and not getattr(self.session, 'context_updates_carry_model_role', True) and (
                 self.rows.qsize() or self.pending_spoken or self.spoken_rows or self.unheard()
                 or self.active_responses - self.tool_responses):
             await asyncio.sleep(.01)  # the staleness check (one refit per renewal) stays the net after the seal
-        return await prepare(self.preparing_options)
+        return None if self.ending() else await self.open_candidate(prepare, self.preparing_options)
 
     async def take_languages(self, languages):
         """The serving connection takes recorded languages in place when its adapter offers ``update_languages``;
@@ -538,7 +544,7 @@ class _Call:
         self.failed_preparation_snapshot = measured if measured is not None else self.preparing_snapshot
         if not self.cannot_serve():  # a loss, or a wedged writer, keeps its compulsory switch
             self.renewing = self.resume = False
-            self.renewal_deadline = None
+            self.open_attempt = self.renewal_deadline = None
         note, restore = None, getattr(self.host, 'restore_serving_catalog', None)
         try:
             if restore is not None and rejected is not None:
@@ -627,6 +633,7 @@ class _Call:
             return True
         if self.request_renewal() is False:  # the replacement stays this renewal; none may be asked: it ends here
             self.renewing = False
+            self.open_attempt = None
             self.host.state.pop('refit', None)
             self.tool_refit.clear()
         self.delivery_due.set()  # until the next candidate is ready the incumbent serves what is owed (typed words)
@@ -645,8 +652,10 @@ class _Call:
     def settles(self, exc):
         """A candidate's own failure is settled; with no incumbent able to serve, the engine's typed refusal ends the call
         (the compulsory open would meet it again), and only a lost route or a stale lease leaves a sequential fit."""
-        return candidate_failed(exc) and not (self.cannot_serve() and isinstance(exc, RealtimeSetupError)
-                                              and exc.code != 'prepared_stale')
+        if isinstance(exc, RealtimeSetupError):
+            return exc.code == 'prepared_stale' or not self.cannot_serve() and (exc.code in CANDIDATE_CODES or (
+                exc.code == 'accounting_wait_expired' and getattr(exc, 'incumbent_checked', False)))
+        return isinstance(exc, (OSError, ConnectionClosed, asyncio.TimeoutError))
 
     def cannot_serve(self):
         """Only a switch helps an incumbent that is lost, or whose language update outlived its wait unanswered."""
@@ -661,7 +670,7 @@ class _Call:
             return
         self.latch()  # held while its facts are recorded; stamped again once they are
         self.renewing = self.resume = False
-        self.renewal_deadline = None
+        self.open_attempt = self.renewal_deadline = None  # recording can yield to a new renewal
         self.host.state.pop('refit', None)
         self.tool_refit.clear()
         if code in TOLD_REFUSALS and (self.conversation, code) not in self.told_refusals:
@@ -772,8 +781,14 @@ class _Call:
             if not await self.serving_fits(rows) and self.fit_on_its_way():
                 return
             await self.connected.wait()
-            await self.custody_write(self.session.send(ContextUpdate(rows, respond=False)))
-            self.sent_unrecorded(self.session, rows)
+            # The last wait before the write: my held notes' rows no connection took stand only under links heard now.
+            standing = getattr(self.host, 'standing_context_rows', None)
+            sent = tuple(await standing(rows)) if standing is not None else rows
+            if self.tool_refit.is_set() or not self.connected.is_set():
+                return
+            if sent:
+                await self.custody_write(self.session.send(ContextUpdate(sent, respond=False)))
+                self.sent_unrecorded(self.session, sent)
             self.pending_context_rows[:] = [row for row in self.pending_context_rows if all(row is not old for old in rows)]
 
     async def write_earlier_batch(self, batch, offers):
@@ -814,9 +829,9 @@ class _Call:
             return
         if not task.done():
             task.cancel()
-        result = await joined(asyncio.gather(task, return_exceptions=True))
-        if not isinstance(result[0], BaseException) and result[0] is not None:
-            await result[0].close()
+        [lease] = await joined(asyncio.gather(task, return_exceptions=True))
+        if lease is not None and not isinstance(lease, BaseException):
+            await getattr(lease, 'retire', lease.close)()
 
     def refit_ready(self):
         return (self.preparation_ready() and not self.input_unsettled()
@@ -829,12 +844,50 @@ class _Call:
         return self.input_open or bool(getattr(self.session, 'input_pending', False))
 
     def audio_duration(self, item):
-        return int(self.audio_ms.get(item, 0))
+        return round(self.audio_ms.get(item, 0), 6)  # its PCM's exact length: a float sum's error stays below 1 ns
+
+    def confirmed_by(self, item):
+        """The peer ``(role, opaque id)`` whose own reports alone covered all of this item's audio, a meeting peer before
+        the owner, once its answer's terminal receipt says it completed whole (not continued, cut short or interrupted):
+        its rendered samples equal all the hub sent it (``offered_samples``), else its ms reach the exact PCM length.
+        ``heard`` (any peer's, less ``PAGE_ROUNDING_MS``) only schedules. Captions or partial audio confirm nothing."""
+        if item in self.interrupted or self.ended_answers.get(self.item_answer.get(item)) != "completed":
+            return None
+        reports, whole, samples = self.played_by.get(item, {}), self.audio_duration(item), self.played_samples.get(item, {})
+        fed = round(whole * self.output_rate / 1000)  # where a peer counted samples, they alone decide
+        return next((peer for peer in sorted(reports, key=lambda peer: peer[0] != cp.PEER_MEETING) if (0 < samples[peer]
+                     == self.hub.offered_samples(peer[1], item, fed) if peer in samples else 0 < reports[peer] >= whole)), None)
+
+    def awaits_receipt(self, item):
+        """A call a skill opened finishes a played answer's caption at that answer's terminal receipt, the earliest a
+        meeting peer's playback can confirm it (``confirmed_by``), in whatever order caption, reports and receipt came."""
+        answer = self.item_answer.get(item)
+        return (self.hub.spec.opened_by == cp.OPENED_BY_SKILL and item not in self.interrupted and bool(answer)
+                and answer not in self.ended_answers)
+
+    async def spoken_played(self, item):
+        if item in self.pending_spoken:  # heard closes its caption; only confirmed_by proves it (finish_spoken)
+            if (self.heard(item) or self.confirmed_by(item)) and not self.awaits_receipt(item):
+                await self.finish_spoken(item, completed=True)
+        elif (row := self.latest_spoken.get(item)) and self.raises(row, peer := self.confirmed_by(item)):
+            # A proof after its row (a reconnect's finalize, heard short of whole, the page before the meeting) follows
+            # once: the same words beside them, or on that row while it still waits for words to close.
+            if row.get("replace") or not any(row is waiting for _, waiting in self.spoken_rows):
+                row = {key: value for key, value in row.items() if key != "replace"}  # a proof never replaces words
+                self.spoken_rows.append((self.answer_words.get(self.item_answer.get(item), 0), row))
+            self.latest_spoken[item] = row
+            row.update(completed=True, played_ms=self.played_by[item][peer], played_by=peer[0], played_peer=peer[1])
+            await self.write_spoken(self.words_closed)
+
+    @staticmethod
+    def raises(row, peer):
+        """Whether ``peer``'s playback proves more than ``row`` carries: any proof of words not yet played whole, a
+        meeting peer's where none or only the owner's page proved them. Interrupted words prove nothing more."""
+        return peer is not None and not row["interrupted"] and (
+            not row["completed"] or peer[0] == cp.PEER_MEETING != row.get("played_by"))
 
     def heard(self, item):
-        # Playback reports floor at the device rate: a fully played 9,800 ms item reads 9,799 after the
-        # 24 -> 48 kHz resample (27.10), so the caption rule's 20 ms tolerance decides here as well.
-        return self.played.get(item, 0) > 0 and self.played[item] >= self.audio_duration(item) - 20
+        return self.played.get(item, 0) > 0 and self.played[item] >= int(self.audio_duration(item)) - PAGE_ROUNDING_MS
 
     def unheard(self):
         return any(item not in self.interrupted and not self.heard(item) for item in self.audio_ms)
@@ -862,15 +915,21 @@ class _Call:
     async def finish_spoken(self, item, *, interrupted=False, completed=False):
         caption = self.pending_spoken.pop(item, None)
         if caption is not None:
-            self.spoken_rows.append((self.answer_words.get(self.item_answer.get(item), 0), dict(
-                speaker="ouroboros", item_id=item, heard=False, played_ms=self.played.get(item, 0),
-                interrupted=interrupted, completed=completed, **caption)))
+            completed = (peer := self.confirmed_by(item) if completed else None) is not None  # never heard alone
+            row = dict(speaker="ouroboros", item_id=item, heard=False, interrupted=interrupted, completed=completed,
+                       played_ms=self.played_by[item][peer] if peer else self.played.get(item, 0), **caption,
+                       **(dict(played_by=peer[0], played_peer=peer[1]) if peer else {}))
+            self.spoken_rows.append((self.answer_words.get(self.item_answer.get(item), 0), row))
+            if (held := self.latest_spoken.get(item)) is None:
+                self.latest_spoken[item] = row  # its first row carries its own proof
+            else:  # a later final keeps the proof already written; a replacement brings only its words
+                self.latest_spoken[item] = dict(held, text=row["text"], replace=True) if caption.get("replace") else held
+                await self.spoken_played(item)  # a proof already due follows it
             await self.write_spoken(self.words_closed)
 
     async def write_spoken(self, closed):
-        """Queue every held answer whose words have closed, in the order they finished, once the first ``closed``
-        utterances have closed; one still waiting holds back no other. Only an owner caption, the end of a converted
-        batch and the connection's end close words; a played receipt never decides it."""
+        """Queue ready captions in finish order, without waiting on other replies. Input captions, converted batches
+        and connection endings settle their input positions; playback never closes input words."""
         self.words_closed = max(self.words_closed, closed)
         while self.words_closed + 1 in self.words_shut:
             self.words_closed += 1
@@ -878,7 +937,7 @@ class _Call:
         ready = [row for need, row in self.spoken_rows if need <= self.words_closed]
         self.spoken_rows = [(need, row) for need, row in self.spoken_rows if need > self.words_closed]
         for row in ready:
-            await self.rows.put(row)
+            await self.rows.put(dict(row))  # freeze this proof before any later playback report
 
     async def caption(self, data):
         speaker, item = data["speaker"], data["item_id"]
@@ -893,12 +952,13 @@ class _Call:
         if data["final"]:
             if speaker == "ouroboros":
                 self.pending_spoken[item] = dict(text=text, **({"replace": True} if data.get("replace") else {}))
-                if item in self.interrupted or self.heard(item):
-                    await self.finish_spoken(item, interrupted=item in self.interrupted, completed=item not in self.interrupted)
+                if item in self.interrupted:
+                    await self.finish_spoken(item, interrupted=True)
+                else:
+                    await self.spoken_played(item)
             else:
-                untracked = item not in self.word_items
                 words = self.word_items.get(item)
-                if words is None:  # an item never named: the oldest words still open that no item names, if any
+                if (untracked := words is None):  # an item never named: the oldest still open that no item names, if any
                     named = set(self.word_items.values())
                     words = next((number for number in range(self.words_closed + 1, self.words_begun + 1)
                                   if number not in self.words_shut and number not in named), 0)
@@ -908,8 +968,9 @@ class _Call:
                     item, untracked=untracked, begun=self.words_begun, complete=not data.get("incomplete"),
                     audio_ms=data.get("audio_ms"))
                 if data["text"]:  # an empty final is a recognition that failed: it closes its words and says none
-                    await self.rows.put(dict(speaker=speaker, text=text, item_id=item, heard=heard,
-                        **({"speaker_label": label} if label else {})))
+                    await self.rows.put(dict(speaker=speaker, text=text, item_id=item, heard=heard, _speech_index=words,
+                        **({"speaker_label": label} if label else {}),
+                        **({"replace": True} if data.get("replace") else {})))  # a later recognition of these words
                 if words > self.words_closed:
                     self.words_shut.add(words)
                 await self.write_spoken(self.words_closed)
@@ -918,12 +979,15 @@ class _Call:
         while True:
             row = await self.rows.get()
             try:
-                if "tool_request" in row:  # ordered with the captions that led to it
+                if through := row.get("call_input_through"):
+                    self.host.advance_call_observations(through=through)
+                elif "tool_request" in row:  # ordered with the captions that led to it
                     requested = getattr(self.host, "tool_requested", None)
                     if requested is not None:
                         await requested(row["tool_request"])
                 else:
-                    await self.host.caption(**row)
+                    index, positioned = row.pop("_speech_index", 0), getattr(self.host, "positioned_caption", None)
+                    await (positioned(index, **row) if positioned is not None else self.host.caption(**row))
             finally:
                 self.rows.task_done()
 
@@ -1081,17 +1145,16 @@ class _Call:
             await self.finish_spoken(item, interrupted=True)
 
     async def input_frames(self):
-        frames = await self.attention.deliver(self.session)
-        if frames:
+        if frames := await self.attention.deliver(self.session):
             await self.context_update(frames)
 
     async def provider(self):
-        while True:
+        late_boundary = 0  # prior exchange's input frontier, never advanced by continuations or tool results
+        while not (self.hub.closed or self.hub.ended_by_owner):
             refusal = None
             try:
                 events = await self.session.receive()
             except (OSError, ConnectionClosed) as exc:
-                from ouroboros.realtime_session import transport_loss
                 if not transport_loss(exc):
                     received = getattr(exc, 'rcvd', None)
                     detail = f'{received.code} {received.reason}'.strip() if received else 'provider ended the live connection'
@@ -1131,10 +1194,8 @@ class _Call:
                     if data["rate"] != self.output_rate:
                         raise RealtimeSetupError("audio_rate", "provider changed its output rate")
                     item = data["item_id"]
-                    # Some engines cannot make a function result silent. The
-                    # goodbye already queued is the last playback of this call.
                     if item in self.interrupted or self.hub.ended_by_ouroboros:
-                        continue
+                        continue  # even an unsilenceable tool result must not play after our queued goodbye
                     if self.playing_item != item:
                         self.hub.send_caption("ouroboros", "", False, item)
                         self.playing_item = item
@@ -1154,24 +1215,31 @@ class _Call:
                     self.inputs.start(data.get("item_id"), data.get("audio_ms"))
                     if data.get("item_id"):  # the item its transcript will name
                         self.word_items[data["item_id"]] = self.words_begun
-                    if data.get("response_id"):  # begun already for these words: its spoken rows follow them
-                        self.answer_words[data["response_id"]] = self.words_begun
+                    if (response := data.get("response_id")) in self.answer_words:  # bind only a response already begun
+                        self.answer_words[response] = self.words_begun
+                        if late_boundary and self.active_responses == {response}:
+                            await self.rows.put({"call_input_through": late_boundary})
+                    late_boundary = 0 if response or self.active_responses else late_boundary
                     await self.reader_wrote(self.input_frames())
                 elif event.kind == "input_done":
                     self.input_open = False
                     self.inputs.end(data.get("audio_ms"))
                 elif event.kind == "response_started":
                     response = data["response_id"]
-                    if response not in self.started_responses:
+                    if response not in self.answer_words:
                         try:
                             self.host.response_started(response)
                         except RealtimeSetupError as exc:
-                            # This received batch may already contain the bill
-                            # and final transcript. Keep those receipts while
-                            # admitting no more playback or tool work.
+                            # Take any usage and final transcript in this batch, but no new playback or tool work.
                             refusal = exc
                             continue
-                        self.started_responses.add(response)
+                        if self.active_responses:
+                            late_boundary = 0  # overlapping answers cannot establish whose input this is
+                        elif self.answering in self.ended_answers and not (self.issued or self.answer_due or self.tools_running):
+                            late_boundary = self.answer_words.get(self.answering, 0) if hasattr(self.host, "advance_call_observations") else 0
+                        if 0 < late_boundary < self.words_begun:
+                            await self.rows.put({"call_input_through": late_boundary})
+                            late_boundary = 0
                         self.answer_words[response] = self.words_begun
                         for due in settles:
                             if due is self.answer_due or due is self.room_due:
@@ -1185,21 +1253,25 @@ class _Call:
                     self.hub.send_turn(cp.TURN_ANSWERING)
                 elif event.kind == "response_done":
                     response = data["response_id"]
+                    if not (continues := data.get('continues')):
+                        self.ended_answers[response] = data['status']
                     if data['status'] in {'completed', 'interrupted'}:
                         self.unproven_resumes = 0
-                        if not data.get('continues'):
+                        if not continues:
                             self.answered(response)
                             if data['status'] == 'completed' and response in (self.spoken_answers or ()):
                                 self.spoken_answers, self.spoken_known = None, False
-                    receipt = {key: data[key] for key in ("usage", "raw_usage", "status")}
-                    if self.receipts.get(response) != receipt:
+                    if self.receipts.get(response) != (receipt := {k: data[k] for k in ("usage", "raw_usage", "status")}):
                         self.host.response_done(response, **receipt)
                         self.receipts[response] = receipt
                         await self.record_beyond()  # before a close in this batch can end the connection
                     self.active_responses.discard(response)
-                    self.response_open = bool(self.active_responses) or bool(data.get("continues"))
+                    self.response_open = bool(self.active_responses or continues)
                     self.hub.send_turn(cp.TURN_AWAITING if self.response_open or self.tools_running else cp.TURN_IDLE)
+                    for item in [item for item, answer in self.item_answer.items() if answer == response]:
+                        await self.spoken_played(item)  # played before its receipt, captioned or written
                 elif event.kind == "tool_call":
+                    # An adapter may close the tool turn before the transcript or before delivering this call.
                     self.tool_responses.update(self.active_responses)
                     call = {"id": data["call_id"], "type": "function", "function": {
                         "name": data["name"], "arguments": data["arguments"]}}
@@ -1218,8 +1290,7 @@ class _Call:
                         raise RealtimeSetupError("provider_closed", data.get("detail") or "provider ended the live connection")
                     self.lost_connection(resuming=resumable and self.resume_allowed())
                     return
-            # Every input fact this batch moved is applied: words no longer said or awaited have closed, including a
-            # failed recognition that its adapter reports with no caption.
+            # Close settled input positions after the whole batch, including failed recognitions without a caption.
             await self.write_spoken(self.words_closed if self.input_unsettled() else self.words_begun)
             if refusal is not None:
                 raise refusal
@@ -1247,11 +1318,11 @@ class _Call:
             self.response_open = False
         self.hub.send_state(cp.STATE_RECONNECTING, 'provider_renewal')
 
-    def delivered(self, due):
-        """What asks for this answer reached the provider: its adapter holds those rows, or the pointer asking for their
-        answer, only after a successful native write."""
+    def delivered(self, due, session=None):
+        """What asks for this answer reached the provider: its adapter (``session``, else the serving one) holds those
+        rows, or the pointer asking for their answer, only after a successful native write."""
         if due is not None and not due.delivered:
-            held = getattr(self.session, 'held_context_rows', None) or ()
+            held = getattr(session if session is not None else self.session, 'held_context_rows', None) or ()
             due.at = next((index for index in range(due.mark, len(held)) if due.asks(held[index])), None)
             due.delivered = due.at is not None
         return due is not None and due.delivered
@@ -1319,21 +1390,35 @@ class _Call:
         pointers = [*pending, *([pointer] if pointer is not None else [])]
         self.room_due = _Owed(self.session or self.last_session, rows=rows, pointers=pointers, room=True)
 
+    def reask_lost(self, previous):
+        """A native resume continues a conversation that a failed write (``offer_pending``) may or may not have reached;
+        that write is never repeated. An answer still owed whose ask the ``previous`` connection never held and that no
+        waiting row or output carries gets one ``RESUMED_POINTER`` on this one, claiming nothing about what it holds."""
+        waiting = [*self.pending_offers, *self.pending_context_rows, *(
+            row for output, _ in self.deferred_tool_outputs if output is not None for row in output.messages)]
+        lost = [due for due in (self.answer_due, self.room_due) if due is not None
+                and not self.delivered(due, previous) and not any(due.asks(row) for row in waiting)]
+        if not lost:
+            return
+        pointer = {"role": "user", "content": RESUMED_POINTER}
+        self.pending_offers.append(pointer)
+        if self.answer_due in lost:
+            pointer["_tool_answer"] = list(self.answer_due.ids)
+            self.arm_answer(self.answer_due.ids, self.session)
+        if self.room_due in lost:
+            self.owe_room_answer(pointer=pointer)
+
     async def peers(self):
         # The host's independent control watcher owns Stop/Panic/budget reads.
         # Awaiting those store reads here makes owner audio queue and overflow.
         while True:
             self.track_offer_wait()
-            if self.hub.closed or self.hub.ended_by_owner:
-                return  # read before a failed candidate can speak for the call, write a fact or ask another open
+            if self.hub.closed or self.hub.ended_by_owner or self.provider_closed:
+                return  # End owns the call; a lost incumbent leaves its pending successor to connections()
             await self.check_preparation()
-            if self.hub.closed or self.hub.ended_by_owner:
+            if self.hub.closed or self.hub.ended_by_owner or self.provider_closed:
                 return
             self.tell_beyond_window()  # an obligation that cleared here (a retired call, a silent look) lets it go
-            if self.provider_closed:
-                # The ended transport owns this resume transition. Keep any
-                # pending refit for the resumed response's quiet boundary.
-                return
             if self.hub.peers():
                 self.ever_attached = True
                 self.empty_since = time.monotonic()
@@ -1411,9 +1496,13 @@ class _Call:
                         item = message["item_id"]
                         if (event.role == cp.PEER_OWNER or
                                 (self.hub.spec.opened_by == cp.OPENED_BY_SKILL and event.role == cp.PEER_MEETING)):
-                            self.played[item] = min(message["played_ms"], self.audio_duration(item))
-                            if self.heard(item):
-                                await self.finish_spoken(item, completed=True)
+                            played = min(message["played_ms"], -int(-self.audio_duration(item) // 1))  # rounded up
+                            reports, peer = self.played_by.setdefault(item, {}), (event.role, event.peer_id)
+                            reports[peer] = max(reports.get(peer, 0), played)
+                            if type(count := message.get("played_samples")) is int:  # its page's exact count
+                                self.played_samples.setdefault(item, {})[peer] = max(self.played_samples.get(item, {}).get(peer, 0), count)
+                            self.played[item] = max(self.played.get(item, 0), played)  # one peer's less never undoes it
+                            await self.spoken_played(item)
                     elif message["type"] == "participant" and event.role == cp.PEER_MEETING:
                         self.inputs.report(event.peer_id, message)
                     elif message["type"] == "share":
@@ -1477,18 +1566,29 @@ class _Call:
         self.pending_offers = [*frames, *self.pending_offers]
         if self.host.renewal_due() and self.request_renewal() is not False:
             return
-        # Persistence or image ACKs may yield to new speech. Keep the facts until
-        # quiet is observed again; the frame is already accounted for exactly once.
-        if not self.quiet():
+        # Image ACKs and the held-note read can yield to speech or other pending deliveries.
+        if not self.quiet() or self.deferred_tool_outputs or self.pending_context_rows:
             return
-        rows, self.pending_offers = self.pending_offers, []
-        try:
-            await self.session.send(ContextUpdate(tuple(rows)))
-        except BaseException:
-            self.pending_offers = [*rows, *self.pending_offers]
-            raise
-        self.sent_unrecorded(self.session, rows)
+        session, rows = self.session, tuple(self.pending_offers)
+        before = getattr(self.host, 'offer_context_rows', None)
+        held = await before(session, rows, lambda: self.session is session and self.quiet() and not (
+            self.deferred_tool_outputs or self.pending_context_rows) and tuple(self.pending_offers[:len(rows)]) == rows) if before else ()
+        if held is None:
+            return
+        del self.pending_offers[:len(rows)]
         self.response_open = True
+        try:
+            await session.send(ContextUpdate((*held, *rows)))
+        except BaseException:
+            # Raised or cancelled, this write may have reached the engine and asked its answer: it is neither offered
+            # again nor credited. The facts it carried are in the call's history for the next fitted opening; an
+            # answer the call owes keeps its own rule (``answer_due``, ``room_due``).
+            self.response_open = bool(self.active_responses)
+            unsent = getattr(self.host, 'unsent_context_rows', None)
+            if held and unsent is not None:
+                unsent(held)  # not proved delivered: owed again under the link that stands then, never this write
+            raise
+        self.sent_unrecorded(session, rows)
 
     async def mailbox(self):
         while True:

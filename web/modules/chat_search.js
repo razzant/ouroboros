@@ -12,7 +12,7 @@
 import { apiClient, isStoreMigrating } from './api_client.js';
 import { authorOf } from './chat_reply_quote.js';
 import { foldHides } from './project_answer.js';
-import { fmt, tr } from './i18n.js';
+import { currentLanguage, dictionaryRevision, fmt, tr } from './i18n.js';
 import { SHELL_ICONS, fluentIcon } from './page_icons.js';
 import { formatMsgTime } from './utils.js';
 import { candidateBox, findIn, queryWords, rangesIn, searchKey, shownRow, snippetOf, wordPieces, wordStream } from './chat_search_words.js';
@@ -72,6 +72,7 @@ const shownWords = (candidate, inert) => wordStream(wordPieces(candidateBox(cand
 const inertDocument = () => document.implementation.createHTMLDocument('');
 const pauseTask = () => new Promise((done) => { setTimeout(done, 0); });
 const clock = () => globalThis.performance?.now?.() ?? Date.now();
+const translationVersion = () => `${currentLanguage()}:${dictionaryRevision()}`;
 
 /**
  * `feed` is the room's transcript (the surface goes right before it, inside the room's page), `reveal(address,
@@ -89,7 +90,7 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
     let words = '', key = '', matches = [], active = -1, cursor = null, more = false, reached = '', reading = false;
     // `begun`: a page of this search was read, so a read with no cursor would be its newest page again.
     let beginning = false, importing = false, gaps = new Set(), failure = null, steps = 0, reads = 0, unread = 0;
-    let begun = false;
+    let begun = false, needsRetry = false, dictionary = translationVersion();
     let generation = 0, controller = null, timer = 0, landing = 0, folded = false, unshown = false, owned = [];
     // The list draws each match once while a search reads (a page can hold thousands): `listed` is the matches it
     // draws, a new search's starting a new list, and `chosen` the one option marked selected.
@@ -184,13 +185,14 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
         stop();
         landing += 1;  // a landing still on its way for the old words lands nowhere
         matches = []; active = -1; cursor = null; more = false; reached = ''; beginning = false; importing = false;
-        begun = false;
+        begun = false; needsRetry = false;
         gaps = new Set(); failure = null; steps = 0; reads = 0; unread = 0; folded = false; unshown = false;
         clearHighlight();
     }
 
     function schedule() {
         reset();
+        dictionary = translationVersion();
         words = queryWords(input.value);
         key = searchKey(words);
         render();
@@ -199,11 +201,27 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
         timer = setTimeout(() => { timer = 0; if (mine === generation) void read(mine); }, DEBOUNCE_MS);
     }
 
+    // The same query can match different rows under new displayed words. Drop the old proof (including an exact
+    // zero) and cancel its reads and landings; the field and its caret stay put until the reader asks again.
+    function retranslate() {
+        const version = translationVersion();
+        if (!open || version === dictionary) return;
+        dictionary = version;
+        if (!words) return;
+        const focusedStep = document.activeElement === older || document.activeElement === newer;
+        reset();
+        needsRetry = true;
+        root.removeAttribute('data-folded');
+        render();
+        if (focusedStep) input.focus({ preventScroll: true });
+    }
+
     async function read(mine) {
         if (!open || destroyed || !present()) { if (open && !present()) closeSearch(); return; }
         // A read continues from `cursor`, which a failed read left where it failed; once the room's beginning was
         // reached there is nothing older, and no read starts again from the newest page.
         if (begun && !cursor) { steps = 0; render(); return; }
+        needsRetry = false;
         failure = null;  // a new read speaks for itself, never the last landing's or the last failed read's reason
         reading = true;
         controller = new AbortController();
@@ -228,7 +246,7 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
         }
         if (mine !== generation) return;
         controller = null;
-        if (!await scan(Array.isArray(page?.candidates) ? page.candidates : [], mine)) return;
+        if (!await scan(Array.isArray(page?.candidates) ? page.candidates : [], mine) || mine !== generation) return;
         reading = false;
         reads += 1;
         begun = true;
@@ -281,9 +299,9 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
         return true;
     }
 
-    /** Whether the last read failed and can be tried again (words too long to search never can). */
+    /** A new dictionary, or a failed read that can be tried again (words too long to search never can). */
     function retryable() {
-        return Boolean(failure && !failure.landing && failure.body?.reason_code !== 'search_query_invalid');
+        return needsRetry || Boolean(failure && !failure.landing && failure.body?.reason_code !== 'search_query_invalid');
     }
 
     function readMore() {
@@ -318,10 +336,12 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
         if (document.documentElement?.dataset?.layout === 'stack') root.setAttribute('data-folded', '');
         render();
         const mine = ++landing;
+        const current = () => open && mine === landing && present();
         // Where the words stand in the landed row, read as its candidate was, marked and handed to the reveal, which
         // places the first of them in view within its own claim (chat_reply.js).
         let located = false;
         const locate = (target) => {
+            if (!current()) return null;
             located = true;
             const ranges = rangesIn(itemOf(target, matches[index].history_id), key);
             mark(ranges);
@@ -331,8 +351,8 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
             render();  // said before the row is placed below the sheet
             return folded ? null : ranges[0] || null;
         };
-        const result = await reveal(matches[index].row_address, () => open && mine === landing && present(), locate);
-        if (mine !== landing || !open) return;
+        const result = await reveal(matches[index].row_address, current, locate);
+        if (!current()) return;
         if (result?.state === 'found') {
             if (!located) locate(result.target);
             failure = null;
@@ -357,7 +377,8 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
         if (event.isComposing) return;
         if (event.key === 'Enter' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
-            if (timer) {  // the words just typed are read first; the press lands on their first match
+            if (timer || (needsRetry && event.key === 'Enter' && !event.shiftKey)) {
+                // A pending query or an explicit retry reads before landing on its first match.
                 clearTimeout(timer);
                 timer = 0;
                 steps = 1;
@@ -393,6 +414,7 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
     }
 
     function noteText() {
+        if (needsRetry) return tr('chat.find.translations_changed', 'Translations changed. Search again for current results.');
         if (failure?.landing) {
             const { state, error } = failure.landing;
             return state === 'absent' ? tr('chat.find.landing_absent', 'This message is no longer in saved history.')
@@ -466,14 +488,18 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
         } else input.removeAttribute('aria-activedescendant');
         root.toggleAttribute('data-searching', reading);
         const text = noteText();
-        note.replaceChildren();
-        if (text) note.append(Object.assign(element('span', 'chat-find-note-text'), { textContent: text }));
+        const line = note.querySelector('.chat-find-note-text');
+        if (!text) line?.remove();
+        else if (!line) note.prepend(Object.assign(element('span', 'chat-find-note-text'), { textContent: text }));
+        else if (line.textContent !== text) line.textContent = text;
         const retry = retryable();
+        const existing = note.querySelector('[data-find-more]');
         if ((more && !reading && words) || retry) {
-            const press = element('button', 'chat-find-more', { type: 'button', 'data-find-more': '' });
-            press.textContent = retry ? tr('chat.find.retry', 'Try again') : tr('chat.find.more', 'Search older messages');
-            note.append(press);
-        }
+            const press = existing || element('button', 'chat-find-more', { type: 'button', 'data-find-more': '' });
+            const label = retry ? tr('chat.find.retry', 'Try again') : tr('chat.find.more', 'Search older messages');
+            if (press.textContent !== label) press.textContent = label;
+            if (!existing) note.append(press);
+        } else existing?.remove();
         note.hidden = !note.children.length;
     }
 
@@ -515,6 +541,7 @@ export function createChatSearch({ chatId, feed, reveal, present = () => true, a
     return {
         open: openSearch,
         close: closeSearch,
+        retranslate,
         get isOpen() { return open; },
         /** What the surface covers of the feed's top while it is open: a landing places its row below it. */
         cover: () => (open && root && !root.hidden ? root : null),

@@ -9,6 +9,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import { createChatInstance } from '../modules/chat.js';
+import { bubbleWords } from '../modules/chat_text_bubble.js';
 import { fluentIcon } from '../modules/page_icons.js';
 import { applyPayload, flushMisses, setMissTransport } from '../modules/i18n.js';
 import { PREVIEW_SCOPE, TextStub, installDom as installHistoryDom } from './chat_dom_fixture.js';
@@ -100,6 +101,11 @@ class ElementStub {
     getAttribute(name) { return this.attributes.get(name) || ''; }
     removeAttribute(name) { this.attributes.delete(name); }
     hasAttribute(name) { return this.attributes.has(name); }
+    toggleAttribute(name, force = !this.hasAttribute(name)) {
+        if (!force) this.removeAttribute(name);
+        else if (!this.hasAttribute(name)) this.setAttribute(name, '');
+        return Boolean(force);
+    }
     appendChild(node) { return this.insertBefore(node, null); }
     append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
     prepend(...nodes) { const before = this.children[0] || null; nodes.forEach((node) => this.insertBefore(node, before)); }
@@ -742,19 +748,26 @@ test('render arm order and enhancement guard are pinned in source', () => {
     );
     assert.match(ternary, /renderSkillReviewDisclosure\(text, review \|\| null\)/);
     assert.match(ternary, /role === 'system' && markdown !== true\n\s+\? escapeHtml\(painted\)/);
-    assert.match(bubbleSource, /: renderChatMarkdown\(painted, \{ onPlain: \(\) => \{ unparsed = true; \} \}\);/);
+    assert.match(bubbleSource, /: renderChatMarkdown\(painted, \{ rowLinks: true, onPlain: \(\) => \{ unparsed = true; \} \}\);/);
     // `painted` is render-only (host_notice_text.js); Copy keeps the pre-cleanup `shown`. The words are `bubbleWords`'s,
     // which the bubble and the room's search (chat_search_words.js) share.
-    assert.match(bubbleSource, /const painted = hostRowDisplayText\(\{ text: stored, role, system_type: systemType, narration, notice \}, text\);/);
-    assert.match(bubbleSource, /= bubbleWords\(text, role, \{ markdown, systemType, source,\n\s+attachments, narration: opts\.narration, textPlaceholder: opts\.textPlaceholder, skillReview: opts\.skillReview, notice \}\);/);
-    assert.match(bubbleSource, /chatMedia\.attachCopyControl\(bubble, String\(shown\)\)/);
+    const { prior } = installDom();
+    try {
+        const original = '⚠️ Command ignored: <test>';
+        const legacy = bubbleWords(original, 'system', { systemType: 'command_reply' });
+        assert.equal(legacy.rendered, 'Command ignored: &lt;test&gt;');
+        assert.equal(legacy.shown, original);
+    } finally {
+        restoreDom(prior);
+    }
+    // Copy after a language change is exercised at the actual button in test_context_notice_localization_browser.
     // The enhancement pass skips exactly the plain-system case: the bubble says whether its words are rich, and
     // the room enhances only those once mounted.
     assert.match(
         bubbleSource,
         /const rich = role !== 'user' && !skillReview && \(role !== 'system' \|\| markdown === true\);/,
     );
-    assert.match(bubbleSource, /const \{ rendered, rich: richMarkdown, shown, skillReview, unparsed \} = bubbleWords\(/);
+    assert.match(bubbleSource, /const \{ rendered, rich: richMarkdown, shown, skillReview, unparsed, hostRow, noticePhrase \} = bubbleWords\(/);
     assert.match(bubbleSource, /return \{ bubble, rich: richMarkdown \};/);
     const chatSource = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
     assert.match(chatSource, /const \{ bubble, rich \} = drawTextBubble\(/);
@@ -813,8 +826,8 @@ for (const unfinished of [false, true]) test(`untyped System replay keeps markdo
 
 // The one-time legacy-memory notice is a host sentence relayed as written (owner answer 2=A:
 // "route it through localization"): a non-English install shows it through the translation
-// memory by its exact text (`tx`, docs/DESIGN.md "Language"), a sentence the memory lacks stays
-// English and is reported for the generator, and every other plain System row keeps its text.
+// memory by its exact text. Missing translations fall back to English; only the sender offers new
+// templates. Opening a room never offers the dates or counts from old records to the generator.
 const LEGACY_NOTICE = '🧠 Memory: what Ouroboros remembered before this update is kept in its previous format — '
     + '3 pieces over 2 periods (2026-08-01 to 2026-09-05). It works as it is and is folded into the new format '
     + 'gradually, part by part. You can ask Ouroboros to keep folding it; it will tell you how much is left.';
@@ -881,11 +894,10 @@ test('the legacy-memory notice reads in the install language; other plain system
         sent.length = 0;
         assert.match(render(notice), /Memory: what Ouroboros remembered before this update/);
         await flushMisses();
-        // The bubble's own chrome (time, copy) reports its codes too; the notice is one text key, as host text.
+        // The bubble's own chrome (time, copy) reports its codes too; the old sentence is read-only.
         const reported = sent.flatMap((payload) => payload.items)
             .filter((item) => !room.has(item.key) && !item.key.startsWith('code:') && !/\{\w+\}/.test(item.key));
-        assert.deepEqual(reported.map((item) => item.key), [LEGACY_NOTICE]);
-        assert.equal(reported[0].context.role, 'host-text');
+        assert.deepEqual(reported, []);
     } finally {
         applyPayload({ language: '', english: true, entries: {} });
         setMissTransport(() => null);
@@ -903,6 +915,8 @@ const ENDING_ROW = { ...PLAIN_ROW, task_id: 'ended-root', delivery_id: 'project-
     status: 'failed', completion_reason: 'example_new_reason.', completion_notice: ENDING_NOTICE,
     content: `Launch › Ship release · Failed\nexample_new_reason. ${ENDING_NOTICE.salvage}` };
 const elements = (node) => node.children.filter((child) => child.nodeType !== 3);
+// Its one reference opens the work it ended there (DESIGN "Project completion mirror"; app.js `landOnAnswer`).
+const LAUNCH_WORK = { ...LAUNCH_REFERENCE, spoken: 'Open this work in Launch' };
 
 function renderEnding(row, role = 'system') {
     const { prior, mount } = installDom();
@@ -930,7 +944,7 @@ test('a no-answer ending reads as its work, true outcome and cause; the Project 
         assert.doesNotMatch(cause.textContent, /example_new_reason/, 'the line never shows the raw code');
         const actions = bubble.children.find((node) => node.classList.contains('system-message-actions'));
         assert.equal(bubble.children.indexOf(actions), bubble.children.indexOf(message) + 1);
-        assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_REFERENCE);
+        assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_WORK);
         // Display only: the bubble was built from the canonical text, which Copy keeps.
         assert.match(bubble.innerHTML, /Launch › Ship release · Failed\nexample_new_reason\./);
         assert.ok(bubble.querySelector('.chat-message-copy'));
@@ -949,7 +963,7 @@ test('an ending without the typed view keeps its retained text, never re-read in
             assert.match(bubble.innerHTML, /Launch › Ship release · Failed\nexample_new_reason\./);
             assert.equal(bubble.querySelector('.project-ending-details'), null);
             const actions = bubble.children.find((node) => node.classList.contains('system-message-actions'));
-            assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_REFERENCE);
+            assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_WORK);
         } finally { instance.destroy(); restoreDom(prior); }
     }
 });

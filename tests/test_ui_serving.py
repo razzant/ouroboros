@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import pathlib
 import re
 from types import SimpleNamespace
@@ -28,6 +29,25 @@ from ouroboros.server_web import UI_OWNER_MARKER, ServedUI, select_ui
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 WEB = REPO / "web"
+KEPT = "private, max-age=31536000, immutable"
+REVALIDATED = "private, no-cache, must-revalidate"
+IMPORT_MAP = re.compile(r'<script type="importmap">(.*?)</script>', re.S)
+
+
+def _script_version(data: bytes) -> str:
+    """A script's version: SHA-256 over its type, then its bytes."""
+    return hashlib.sha256(b"text/javascript\0" + data).hexdigest()[:12]
+
+
+def _version(path: pathlib.Path) -> str:
+    if path.suffix.lower() in (".js", ".mjs"):
+        return _script_version(path.read_bytes())
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
+def _imports(page: str) -> dict:
+    (mapping,) = IMPORT_MAP.findall(page)
+    return json.loads(mapping)["imports"]
 
 
 @pytest.fixture
@@ -210,7 +230,8 @@ def test_a_new_generation_replaces_the_whole_selection(custom_ui, tmp_path, appl
 
 
 def test_only_builtin_static_files_carry_the_private_revalidation_mark(custom_ui, tmp_path, applied_settings):
-    """The Telegram proxy keeps exactly this mark and stores nothing else; both trees still revalidate."""
+    """The Telegram proxy keeps exactly this mark and stores nothing else; both trees still revalidate. A
+    version names builtin /static files only: a selected directory and /onboarding/static ignore it."""
     served = ServedUI(REPO)
     app = _app(served, tmp_path)
     with TestClient(app) as client:
@@ -221,10 +242,255 @@ def test_only_builtin_static_files_carry_the_private_revalidation_mark(custom_ui
     served.apply(app, {"OUROBOROS_UI_DIR": str(custom_ui)})
     with TestClient(app) as client:
         directory = client.get("/static/modules/app.js")
+        named = client.get(f"/static/modules/app.js?v={_version(custom_ui / 'modules' / 'app.js')}")
         onboarding = client.get("/onboarding/static/ui.css")
+        versioned = client.get(f"/onboarding/static/ui.css?v={_version(WEB / 'ui.css')}")
+        page = client.get("/")
     assert directory.status_code == 200 and directory.headers["cache-control"] == "no-cache, must-revalidate"
-    assert onboarding.headers["cache-control"] == "private, no-cache, must-revalidate"
+    assert named.status_code == 200 and named.headers["cache-control"] == "no-cache, must-revalidate"
+    assert onboarding.headers["cache-control"] == versioned.headers["cache-control"] == REVALIDATED
+    assert page.content == (custom_ui / "index.html").read_bytes()
 
+
+def test_ui_modules_ignore_host_mime_associations(tmp_path, monkeypatch):
+    """A Windows .js association of text/plain makes the browser reject the entire module graph."""
+    import mimetypes
+
+    mimetypes.guess_type("app.js")  # initialize the host mappings before patching them
+    for suffix in (".js", ".mjs", ".txt"):
+        monkeypatch.setitem(mimetypes.types_map, suffix, "text/plain")
+    web = tmp_path / "web"
+    web.mkdir()
+    script = web / "app.js"
+    script.write_bytes(b"import './leaf.mjs';")
+    (web / "leaf.mjs").write_bytes(b"export default 1;")
+    (web / "other.MJS").write_bytes(b"export default 2;")
+    (web / "notes.txt").write_bytes(b"plain")
+    with TestClient(_app(ServedUI(tmp_path), tmp_path / "data")) as client:
+        kept = client.get(f"/static/app.js?v={_version(script)}")
+        assert kept.headers["cache-control"] == KEPT
+        for response in (kept, client.get("/static/app.js"), client.get("/static/app.js/"),
+                         client.head("/onboarding/static/leaf.mjs"), client.get("/static/other.MJS/")):
+            assert response.status_code == 200
+            assert response.headers["content-type"].split(";")[0] == "text/javascript"
+        part = client.get("/static/app.js", headers={"Range": "bytes=0-1"})
+        assert part.status_code == 206 and part.headers["content-type"].startswith("text/javascript")
+        multi = client.get("/static/app.js", headers={"Range": "bytes=0-1,5-6"})
+        assert multi.status_code == 206 and multi.headers["content-type"].startswith("multipart/byteranges")
+        assert multi.content.count(b"Content-Type: text/javascript") == 2 and b"text/plain" not in multi.content
+        assert client.get("/static/notes.txt").headers["content-type"].startswith("text/plain")
+        assert client.get("/static/missing.js").status_code == 404
+    assert mimetypes.guess_type("app.js")[0] == "text/plain"
+
+
+def test_a_script_kept_under_another_type_is_answered_again(custom_ui, applied_settings):
+    """A browser that kept a script under the host's type (Windows may say text/plain) asks with the tag and date
+    that answer carried: a file the update left alone keeps both, so a 304 would keep the refused copy for good, and
+    an address versioned by the bytes alone is never asked again. A script's version and tag fold in its type, and
+    only that tag earns a 304 on every mount. If-Range still accepts a matching date as well as a strong tag."""
+    from starlette.responses import FileResponse
+
+    plain, gz = {"Accept-Encoding": "identity"}, {"Accept-Encoding": "gzip"}
+    served = ServedUI(REPO)
+    app = Starlette(routes=[Route("/", served.index_page), *served.mounts()], middleware=server_web.TEXT_COMPRESSION)
+    program = (WEB / "app.js").read_bytes()
+    with TestClient(app) as client:
+        named = client.get(f"/static/app.js?v={hashlib.sha256(program).hexdigest()[:12]}", headers=plain)
+        kept = client.get(f"/static/app.js?v={_script_version(program)}", headers=plain)
+    assert named.headers["cache-control"] == REVALIDATED and kept.headers["cache-control"] == KEPT
+    assert named.content == kept.content == program and named.headers["content-type"].startswith("text/javascript")
+    (custom_ui / "auth").mkdir()
+    (custom_ui / "auth" / "login.mjs").write_bytes(b"export default 1;\n")
+    served.apply(app, {"OUROBOROS_UI_DIR": str(custom_ui)})
+    files = {"/onboarding/static/app.js": WEB / "app.js", "/static/modules/app.js": custom_ui / "modules" / "app.js",
+             "/auth/login.mjs": custom_ui / "auth" / "login.mjs", "/onboarding/static/ui.css": WEB / "ui.css"}
+    with TestClient(app) as client:
+        for address, path in files.items():
+            old = FileResponse(path, stat_result=path.stat()).headers  # what every earlier answer was validated by
+            dated = {**plain, "If-Modified-Since": old["last-modified"]}
+            again = client.get(address, headers={**dated, "If-None-Match": old["etag"]})
+            alone = client.get(address, headers=dated)
+            if path.suffix == ".css":  # not a script: its validators are as they were
+                assert again.status_code == alone.status_code == 304 and again.headers["etag"] == old["etag"]
+                continue
+            tag = again.headers["etag"]
+            for answer in (again, alone):
+                assert answer.status_code == 200 and answer.content == path.read_bytes(), address
+                assert answer.headers["content-type"].startswith("text/javascript"), address
+            held = client.get(address, headers={**dated, "If-None-Match": tag})
+            lines = client.get(address, headers=[*dated.items(), ("If-None-Match", old["etag"]),
+                                                 ("If-None-Match", tag)])
+            weak = client.get(address, headers={**gz, "If-None-Match": "W/" + tag})
+            resumed = client.get(address, headers={**plain, "Range": "bytes=0-5", "If-Range": tag})
+            restarted = client.get(address, headers={**plain, "Range": "bytes=0-5", "If-Range": old["etag"]})
+            assert tag != old["etag"] and held.status_code == weak.status_code == lines.status_code == 304, address
+            assert held.headers["etag"] == lines.headers["etag"] == tag, address
+            assert weak.headers["etag"] == "W/" + tag, address
+            assert resumed.status_code == 206 and resumed.content == path.read_bytes()[:6], address
+            assert resumed.headers["content-type"].startswith("text/javascript"), address
+            assert restarted.status_code == 200 and restarted.content == path.read_bytes(), address
+
+
+def test_the_builtin_index_names_every_program_file_by_its_content(tmp_path):
+    """One import map with the exact address of every program .js (a prefix key would map an already mapped
+    address again and run that module twice) and ``?v=`` on the index's own tags; web/index.html stays as it is."""
+    with TestClient(_app(ServedUI(REPO), tmp_path)) as client:
+        page = client.get("/").text
+    source = (WEB / "index.html").read_text(encoding="utf-8")
+    programs = {path.relative_to(WEB).as_posix() for path in WEB.rglob("*.js")
+                if path.relative_to(WEB).parts[0] != "tests" and "node_modules" not in path.parts}
+    imports = _imports(page)
+    assert set(imports) == {f"/static/{rel}" for rel in programs} and len(programs) > 100
+    assert all(value == f"{key}?v={_version(WEB / key.removeprefix('/static/'))}" for key, value in imports.items())
+    assert page.index('<script type="importmap">') < page.index("</head>") < page.index('<script type="module"')
+    named = re.findall(r'\b(?:src|href)="/static/([^"]+)"', source)
+    assert {"theme.js", "ui.css", "app.js"} <= set(named)
+    for rel in named:
+        assert f'"/static/{rel}?v={_version(WEB / rel)}"' in page, rel
+    assert "importmap" not in source and "?v=" not in source
+
+
+@pytest.mark.parametrize("rewrite", ["replaced", pytest.param("in place", marks=pytest.mark.skipif(
+    os.name == "nt", reason="Windows reports the creation time as st_ctime: an in-place write that restores the "
+                            "modification time keeps the old version until the server restarts"))])
+def test_a_matching_version_is_kept_any_other_revalidates_and_the_version_is_the_content(tmp_path, rewrite):
+    """A same-size write that restores the modification time still gets a new version: the address names the
+    bytes, and a kept answer cannot be taken back. ETag, 304 and gzip are as for any builtin file."""
+    web = tmp_path / "repo" / "web"
+    (web / "modules").mkdir(parents=True)
+    (web / "index.html").write_text('<!DOCTYPE html><html><head><title>t</title></head><body><script type="module" '
+                                    'src="/static/app.js"></script></body></html>', encoding="utf-8")
+    (web / "app.js").write_bytes(b"import './modules/leaf.js';\n")
+    leaf = web / "modules" / "leaf.js"
+    padding = b"/* over a kibibyte, so gzip applies */\n" * 40
+    old, new = b"export const word = 'old';\n" + padding, b"export const word = 'new';\n" + padding  # the same size
+    leaf.write_bytes(old)
+    served = ServedUI(tmp_path / "repo")
+    app = Starlette(routes=[Route("/", served.index_page), *served.mounts()], middleware=server_web.TEXT_COMPRESSION)
+    with TestClient(app) as client:
+        before = _imports(client.get("/").text)["/static/modules/leaf.js"].partition("?v=")[2]
+        kept = client.get(f"/static/modules/leaf.js?v={before}", headers={"Accept-Encoding": "gzip"})
+        again = client.get(f"/static/modules/leaf.js?v={before}",
+                           headers={"Accept-Encoding": "gzip", "If-None-Match": kept.headers["etag"]})
+        times = leaf.stat()
+        if rewrite == "in place":
+            leaf.write_bytes(new)
+        else:
+            (web / "modules" / "leaf.tmp").write_bytes(new)
+            os.replace(web / "modules" / "leaf.tmp", leaf)
+        os.utime(leaf, ns=(times.st_atime_ns, times.st_mtime_ns))
+        assert (leaf.stat().st_mtime_ns, leaf.stat().st_size) == (times.st_mtime_ns, times.st_size)
+        after = _imports(client.get("/").text)["/static/modules/leaf.js"].partition("?v=")[2]
+        stale = client.get(f"/static/modules/leaf.js?v={before}")
+        fresh = client.get(f"/static/modules/leaf.js?v={after}")
+        plain = client.get("/static/modules/leaf.js")
+        head = client.head(f"/static/modules/leaf.js?v={after}")
+    assert before == _script_version(old) and after == _script_version(new)
+    assert kept.headers["cache-control"] == again.headers["cache-control"] == KEPT and again.status_code == 304
+    assert kept.headers["content-encoding"] == "gzip" and kept.headers["etag"].startswith('W/"') and kept.content == old
+    assert fresh.headers["cache-control"] == KEPT and fresh.content == new
+    for response in (stale, plain, head):
+        assert response.status_code == 200 and response.headers["cache-control"] == REVALIDATED
+    assert stale.content == new
+
+
+def test_a_kept_answer_carries_exactly_the_bytes_its_version_names(tmp_path, monkeypatch):
+    """Keeping is decided on the bytes sent, never on a remembered fact: a file written while it is asked for
+    (here a memory that still names its old bytes, as such a race leaves it) is never kept under the version it
+    no longer has, and the address naming its new bytes still is."""
+    web = tmp_path / "repo" / "web"
+    web.mkdir(parents=True)
+    (web / "index.html").write_text('<!DOCTYPE html><html><head></head><body><script type="module" '
+                                    'src="/static/app.js"></script></body></html>', encoding="utf-8")
+    old, new = b"export const word = 'old';\n", b"export const word = 'new';\n"
+    before, after = _script_version(old), _script_version(new)
+    (web / "app.js").write_bytes(new)
+    monkeypatch.setattr(server_web.ProgramVersions, "version", lambda self, rel, root: before)
+    served = ServedUI(tmp_path / "repo")
+    with TestClient(Starlette(routes=[Route("/", served.index_page), *served.mounts()])) as client:
+        named = client.get("/").text
+        stale = client.get(f"/static/app.js?v={before}")
+        fresh = client.get(f"/static/app.js?v={after}")
+        held = client.get(f"/static/app.js?v={after}", headers={"If-None-Match": f'W/"{after}"'})
+        plain = client.get("/static/app.js")
+    assert f'src="/static/app.js?v={before}"' in named  # the memory still names the old bytes
+    assert stale.status_code == 200 and stale.content == new and stale.headers["cache-control"] == REVALIDATED
+    assert fresh.status_code == 200 and fresh.content == new and fresh.headers["cache-control"] == KEPT
+    assert fresh.headers["etag"] == f'"{after}"' and fresh.headers["content-type"] == plain.headers["content-type"]
+    assert held.status_code == 304 and held.headers["cache-control"] == KEPT and not held.content
+
+
+def test_only_the_builtin_index_is_compressed_html(tmp_path, monkeypatch):
+    """The index grows by its map, so it is gzipped; HTML is otherwise never compressed for its type: the
+    sign-in page reflects ``next``."""
+    from starlette.responses import HTMLResponse
+
+    from ouroboros import server_auth
+
+    monkeypatch.setattr(server_auth, "get_configured_network_password", lambda: "secret")
+    monkeypatch.setattr(server_auth, "_auth_secret_cache", b"\x01" * 32)
+    served = ServedUI(REPO)
+    other = "<!doctype html><html><head></head><body>" + "other page " * 400 + "</body></html>"
+    app = Starlette(routes=[Route("/", served.index_page), Route("/other", lambda _request: HTMLResponse(other)),
+                            *served.mounts()], middleware=server_web.TEXT_COMPRESSION)
+    app.state.drive_root = tmp_path
+    owner, gz = {"X-Ouroboros-Password": "secret"}, {"Accept-Encoding": "gzip"}
+    with TestClient(server_auth.NetworkAuthGate(app, served_ui=served)) as client:
+        index = client.get("/", headers={**owner, **gz})
+        plain = client.get("/", headers={**owner, "Accept-Encoding": "identity"})
+        page = client.get("/other", headers={**owner, **gz})
+        sign_in = client.get("/auth/login?next=/somewhere", headers=gz)
+    assert index.headers["content-encoding"] == "gzip" and index.headers["vary"] == "Accept-Encoding"
+    assert index.text == plain.text and "importmap" in plain.text and "content-encoding" not in plain.headers
+    assert int(index.headers["content-length"]) < len(plain.content) // 3
+    assert page.status_code == 200 and page.text == other and "content-encoding" not in page.headers
+    assert sign_in.status_code == 200 and "/somewhere" in sign_in.text and "content-encoding" not in sign_in.headers
+
+
+def test_a_mini_app_index_carries_versions_only_when_its_bridge_says_it_keeps_them():
+    """A bridge that does not say so (an older or locally edited copy is kept on update) would turn every kept
+    answer into no-store, so its Mini App gets the index an unversioned core serves; compressed, which every bridge
+    relays raw."""
+    miniapp = {"X-Ouroboros-Telegram-MiniApp": "1", "Accept-Encoding": "gzip"}
+    served = ServedUI(REPO)
+    app = Starlette(routes=[Route("/", served.index_page)], middleware=server_web.TEXT_COMPRESSION)
+    unversioned_core = Starlette(routes=[Route("/", server_web.make_index_page(WEB))])
+    with TestClient(app) as client, TestClient(unversioned_core) as unversioned:
+        older = client.get("/", headers=miniapp)
+        bridged = client.get("/", headers={**miniapp, "X-Ouroboros-Telegram-Static-Versions": "1"})
+        expected = unversioned.get("/", headers=miniapp)
+    assert older.text == expected.text and older.headers["content-encoding"] == "gzip"
+    assert 'data-ouroboros-host="telegram"' in older.text and "importmap" not in older.text and "?v=" not in older.text
+    assert 'data-ouroboros-host="telegram"' in bridged.text and bridged.headers["content-encoding"] == "gzip"
+    assert _imports(bridged.text) and f'src="/static/app.js?v={_version(WEB / "app.js")}"' in bridged.text
+
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a directory link needs a privilege on Windows")
+def test_a_tree_reached_through_a_link_that_moves_is_versioned_where_it_now_points(tmp_path):
+    """A release layout serves the builtin tree through a link it moves to the next release while the server runs: the
+    index's versions and the kept bytes follow the link, as the index itself and an ordinary /static GET do."""
+    words = {"a": b"export const word = 'old';\n", "b": b"export const word = 'new';\n"}
+    for name, body in words.items():
+        web = tmp_path / "releases" / name / "web"
+        web.mkdir(parents=True)
+        (web / "index.html").write_text('<!DOCTYPE html><html><head></head><body><script type="module" '
+                                        'src="/static/app.js"></script></body></html>', encoding="utf-8")
+        (web / "app.js").write_bytes(body)
+    repo = tmp_path / "repo"
+    repo.symlink_to(tmp_path / "releases" / "a", target_is_directory=True)
+    served = ServedUI(repo)
+    old, new = (_script_version(words[name]) for name in "ab")
+    with TestClient(Starlette(routes=[Route("/", served.index_page), *served.mounts()])) as client:
+        before = client.get("/").text
+        repo.unlink()
+        repo.symlink_to(tmp_path / "releases" / "b", target_is_directory=True)
+        after = client.get("/").text
+        kept = client.get(f"/static/app.js?v={new}")
+        stale = client.get(f"/static/app.js?v={old}")
+    assert f'src="/static/app.js?v={old}"' in before and f'src="/static/app.js?v={new}"' in after
+    assert kept.headers["cache-control"] == KEPT and kept.content == words["b"]
+    assert stale.headers["cache-control"] == REVALIDATED and stale.content == words["b"]
 
 _NOISE = b"".join(hashlib.sha256(bytes([n])).hexdigest().encode() for n in range(200))  # gzips to over 1 KiB
 

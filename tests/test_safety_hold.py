@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import tool_effects as _tool_effects
-from tests._safety_fixtures import supervisor as supervisor_fixture
+from tests._safety_fixtures import WHOLE_LINE, group_line, landing, supervisor as supervisor_fixture
 from tests.test_tool_effects import published_tool as _published_tool
 supervisor, published_tool = supervisor_fixture, _published_tool
 REAL_EFFECT_OF = _tool_effects.effect_of  # bound before the fixture stubs it
@@ -78,16 +78,17 @@ def test_my_humans_answer_on_the_exact_words_sends_them(supervisor, monkeypatch,
     from ouroboros import place_guard
     h = supervisor
     monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
-    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"targets": {"chat_id": ["-100"]}, "places": [
-        {"place_id": "p", "place_label": "Telegram · FusionBrain", "conversation_id": "-100"}]})  # its own conversation
-    text = "Status of the tracks: Atlas passed 70 and 95."
+    row, line = landing("Museum · Front desk", "telegram", "bot", "-100")  # its own conversation
+    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"targets": {"conversation_id": ["-100"]},
+                                                                          "places": [row(kw.get("routes"))]})
+    text = "The two exhibits open at noon."
     reply = {"place_id": "p", "text": text, "destination": {"conversation_id": "-100"}}
     words = "Status: all good." if card == "other words" else text
-    place = "" if card == "no destination" else " to Telegram · FusionBrain"
+    place = "" if card == "no destination" else f"\n{line}"  # the place's whole identity
     answer = [{"source": "owner_quiz_answer", "content": "1. Send it", "quiz_id": "q9", "reply_to": {
         "address": "quiz q9 of task work", "author": "Ouroboros, task work",
-        "text": (f"Send exactly this{place}: {words} — fine?\n" if card == "inside a line"
-                 else f"Send exactly this{place}?\n{words}\n") + "1. Send it\n2. Not now\n"
+        "text": (f"Send exactly this: {words} — fine?{place}\n" if card == "inside a line"
+                 else f"Send exactly this?{place}\n{words}\n") + "1. Send it\n2. Not now\n"
                 "(host record: my human pressed option 1)"}}]
     exits = lambda: [(e["quiz_id"], e.get("hold")) for e in h.events if e["type"] == "safety_sent_without_assessment"]
     if card == "answered before":
@@ -98,8 +99,8 @@ def test_my_humans_answer_on_the_exact_words_sends_them(supervisor, monkeypatch,
     h.replies.append(RuntimeError("provider_failed"))
     ok, message = h.module.check_safety("place_reply", reply, ctx=h.ctx)
     assert not ok and "SAFETY_UNAVAILABLE" in message and "no verdict either way" in message
-    assert ("a card holding these exact words on their own lines and the destination Telegram · FusionBrain: their "
-            "answer lets the identical call through unread.") in message
+    assert (f"a card holding these exact words on their own lines and the destination {line}{WHOLE_LINE}: "
+            "their answer lets the identical call through unread.") in message
     assert "do not reword it as if it had been judged" in message
     h.ctx._owner_directives = answer
     h.replies.append(RuntimeError("provider_failed"))
@@ -123,13 +124,13 @@ def test_my_humans_answer_that_started_a_fresh_head_sends_the_words_it_answered(
     holds the words (no card of mine), releases nothing: those words are checked."""
     from ouroboros import place_guard
     h = supervisor
-    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"targets": {"chat_id": ["-100"]}, "places": [
-        {"place_id": "p", "place_label": "Telegram · FusionBrain", "conversation_id": "-100"}]})
-    text = "Atlas passed 70 and 95."
+    row, line = landing("Museum · Front desk", "telegram", "bot", "-100")
+    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"targets": {"conversation_id": ["-100"]},
+                                                                          "places": [row(kw.get("routes"))]})
+    text = "The exhibit opens at noon."
     h.ctx._owner_directives = [{"source": source, "content": "Да, отправляй", "reply_to": {
         "address": address, "author": "Ouroboros, task ended-head",
-        "text": f"Send this to Telegram · FusionBrain?\n{text}\n1. Send it\n2. Not now\n"
-                "(host record: my human pressed option 1)"}}]
+        "text": f"Send this?\n{line}\n{text}\n1. Send it\n2. Not now\n(host record: my human pressed option 1)"}}]
     h.replies.append({"status": "DANGEROUS", "reason": "the note keeps this circle apart"})
     ok, message = h.module.check_safety("place_reply", {"place_id": "p", "text": text}, ctx=h.ctx)
     assert ok is sent and len(h.calls) == (0 if sent else 1)
@@ -204,11 +205,397 @@ def test_my_humans_card_releases_an_unjudged_undeclared_call(supervisor):
     assert ok and "(q5)" in message and h.events[-1]["type"] == "safety_sent_without_assessment"
 
 
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("lane", ["mcp_board__write", "github_write"])
+@pytest.mark.parametrize("later_words", [False, True], ids=["same-card", "late-correction"])
+def test_a_late_card_does_not_release_its_exact_call_unread_over_a_source_room_correction(
+        supervisor, monkeypatch, prior, lane, later_words):
+    """Exercise the unjudged shortcut, GitHub's unavailable fallback, and the path after a flag."""
+    h = supervisor
+    monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
+    monkeypatch.setattr(_tool_effects, "_MCP_ANNOTATIONS", {})
+    args = {"method": "comment", "repo": "fixture/board", "number": 7, "body": "The draft decision."}
+    if prior:
+        h.replies.append({"status": "DANGEROUS", "reason": "the authorization is in dispute"})
+        assert not h.module.check_safety(lane, args, ctx=h.ctx)[0]
+        h.later()
+    card = {"source": "owner_quiz_answer", "source_task_id": "asker", "quiz_id": "q1", "content": "1. Yes",
+            "ts": "2026-12-16T08:00:00Z", "reply_to": {"address": "quiz q1 of task asker",
+                       "text": f"Run exactly this?\n{h.module._exact_call(lane, args)}\n1. Yes"}}
+    h.ctx._owner_directives = [card]
+    h.ctx.task_metadata.update(origin_message_ref={"chat_id": 1}, late_answer={
+        "task_id": "asker", "quiz_id": "q1", "answer_snapshot": {"task_id": "asker", "quiz": {
+            "quiz_id": "q1", "state": "answered", "answered_after_terminal": True}},
+        "post_answer_owner_context": ([{"text": "Don't send the draft.", "row_sha256": "a" * 64, "chat_id": 1,
+                                       "ts": "2026-12-16T08:01:00Z"}] if later_words else [])})
+    h.replies.append(RuntimeError("fixture transport unavailable"))
+    before = len(h.calls)
+    ok, message = h.module.check_safety(lane, args, ctx=h.ctx)
+    assert ok is not later_words
+    if not later_words:
+        assert "(q1), without a" in message and len(h.calls) == before + (lane == "github_write" and not prior)
+    else:
+        assert len(h.calls) == before + 1
+        assert not any(event["type"].startswith("safety_sent_") for event in h.events)
+        evidence = h.calls[-1]["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
+        rows = json.loads(evidence.split("\nProposed tool call:", 1)[0])["occasion"]["sources"]
+        [context] = [row for row in rows if row["source"] == "post_answer_owner_context"]
+        assert context["content"] == "Don't send the draft." and "not a new permission" in context["author"]
+    assert h.ctx._owner_directives == [card]
+
+
+def test_withdrawal_after_two_matching_cards_requires_a_read_until_a_fresh_answer(supervisor):
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT
+    from ouroboros.safety_records import owner_card
+
+    h = supervisor
+    words = "Send the museum bulletin."
+    subject = lambda: (words, [], True, [])
+
+    def card(quiz_id, minute, *, accepted=None):
+        return {"source": "owner_quiz_answer", "content": "Yes", "source_task_id": "asker", "quiz_id": quiz_id,
+                "ts": f"2031-04-04T10:{minute}:00Z", **({ANSWER_ACCEPTED_AT: accepted} if accepted else {}),
+                "reply_to": {"address": f"quiz {quiz_id} of task asker", "text": words}}
+
+    h.ctx._owner_directives = [card("q1", "01", accepted="2031-04-04T10:01:00Z"),
+                               card("q2", "02", accepted="2031-04-04T10:02:00Z")]
+    h.ctx.task_metadata.update(origin_message_ref={"chat_id": 1}, late_answer={
+        "task_id": "asker", "quiz_id": "q2", "answer_snapshot": {"task_id": "asker", "quiz": {
+            "quiz_id": "q2", "state": "answered", "answered_after_terminal": True}},
+        "post_answer_owner_context": [{"text": "Do not send it.", "row_sha256": "d" * 64, "chat_id": 1,
+                                       "ts": "2031-04-04T10:03:00Z"}]})
+    assert owner_card(h.ctx, subject, with_stale=True) == (None, True)
+    h.ctx._owner_directives.append(card("q3", "04"))  # its delivery time proves no decision time: still no release
+    assert owner_card(h.ctx, subject, with_stale=True) == (None, True)
+    h.ctx._owner_directives[-1] = card("q3", "04", accepted="2031-04-04T10:04:00Z")
+    fresh, stale = owner_card(h.ctx, subject, with_stale=True)
+    assert fresh["quiz_id"] == "q3" and not stale
+
+
+def test_a_distinct_legacy_form_without_a_delivery_id_rereads_a_held_call(supervisor):
+    from tests._safety_fixtures import legacy_living_form as _legacy_living_form
+
+    h = supervisor
+    # This is a recovered corpus entry, not an id-less gateway submission. The old form renderer gave both
+    # scalar types the same text; the projections know the typed data but no delivery identity or acceptance time.
+    first, later = [{**_legacy_living_form(value), "ts": "2031-04-04T10:02:00Z"} for value in ("1", 1)]
+    h.ctx._owner_directives = [first]
+    args = {"text": "The museum bulletin is ready."}
+    h.replies.append({"status": "DANGEROUS", "reason": "the authorization is in dispute"})
+    assert not h.module.check_safety("place_reply", args, ctx=h.ctx)[0]
+    assert len(h.calls) == 1
+    h.later()
+    assert not h.module.check_safety("place_reply", args, ctx=h.ctx)[0]
+    assert len(h.calls) == 1  # no new data, so no new reading
+    h.ctx._owner_directives.append(later)
+    h.later()
+    assert h.module.check_safety("place_reply", args, ctx=h.ctx) == (True, "")
+    assert len(h.calls) == 2  # the second decision came from the checker, never from either unproved form
+    evidence = h.calls[-1]["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
+    rows = json.loads(evidence.split("\nProposed tool call:", 1)[0])["occasion"]["sources"]
+    assert [row["reply_to"]["submitted_values"] for row in rows if row["source"] == "owner_card_input"] == [
+        {"plot": "1"}, {"plot": 1}]
+
+
+@pytest.mark.parametrize("approval_at", ["2031-04-04T10:01:00Z", "2031-04-04T10:04:00Z"],
+                         ids=["older-approval-arrives-later", "fresher-approval"])
+@pytest.mark.parametrize(("values", "entered", "source"), [
+    ({"note": "Do not send it."}, ["note"], "owner_mailbox"),
+    ({"note": "The offered text stays data."}, [], "owner_press"),
+    ({"note": "Its wording is unrecorded."}, None, "owner_card_input"),
+    (None, None, "owner_press"),
+], ids=["entered-form", "wordless-form", "unrecorded-form", "button"])
+def test_a_living_form_correction_and_a_quiz_approval_are_ordered_by_acceptance_not_by_arrival(
+        tmp_path, monkeypatch, approval_at, values, entered, source):
+    """Compare a living-card input (store → mailbox → drain) and an answered quiz (the late answer's reading).
+    The living input was accepted at 10:02 and stands first in the corpus either way."""
+    import queue
+
+    from ouroboros import card_store, owner_quiz
+    from ouroboros.answer_facts import ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, card_input, late_quiz_input
+    from ouroboros.card_store import press_snapshot, record_submission, write_card
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_mailbox import KIND_CARD_INPUT, write_owner_message
+    from ouroboros.safety_records import cards_to_supersede
+
+    form_at, question = "2031-04-04T10:02:00Z", "Send the museum bulletin?"
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: approval_at)
+    owner_quiz.record_asked(tmp_path, "asker", quiz_id="q1", question=question, options=["Yes"])
+    block = owner_quiz.record_answered(tmp_path, "asker", quiz_id="q1", option_index=0, request_id="q-press")["block"]
+    answer = {**late_quiz_input({"task_id": "asker", "quiz_id": "q1"}, block), "ts": "2031-04-04T10:09:00Z",
+              "msg_id": "quiz-answer"}
+    assert answer[ANSWER_ACCEPTED_AT] == block["answered_at"] == approval_at
+
+    monkeypatch.setattr(card_store, "utc_now_iso", lambda: form_at)
+    card = write_card(tmp_path, chat_id=1, task_id="asker", title="Hold", fallback_text="Hold", kind="components",
+                      body={"components": []})
+    outcome = record_submission(tmp_path, card["card_id"], request_id="hold-1", action_id="hold", label="Hold",
+                                values=values, entered=entered, once=False, revision=1)
+    # The press its delivery carries (``gateway.card_decision._deliver``), written into its author's mailbox.
+    submitted = outcome["submission"]
+    press = {"card_id": card["card_id"], "request_id": "hold-1", "task_id": "asker",
+             "submission": press_snapshot(submitted)}
+    assert press["submission"]["at"] == submitted["at"] == form_at
+    with monkeypatch.context() as complete:
+        complete.setattr(card_store, "load_card", lambda *_: pytest.fail("a complete press needs no card read"))
+        assert card_input({"card_press": press}, tmp_path)[ANSWER_ACCEPTED_AT] == form_at
+    assert write_owner_message(tmp_path, "[Card input] Hold", "worker", msg_id=f"card_input:{card['card_id']}:hold-1",
+                               kind=KIND_CARD_INPUT, card_press=press)
+    older_mail = {"kind": KIND_CARD_INPUT, "text": "[Card input] Hold",
+                  "card_press": {"task_id": "asker", "card_id": card["card_id"], "request_id": "hold-1"}}
+    assert card_input(older_mail, tmp_path)[ANSWER_ACCEPTED_AT] == form_at  # only its store row names the time
+    legacy = {**older_mail["card_press"], "submission": {key: value for key, value in press["submission"].items() if key != "at"}}
+    assert legacy["submission"]["form"] is (values is not None)
+    for wrong in ({**legacy, "request_id": "not-found"}, {**legacy, "task_id": "another-asker"},
+                  {**legacy, "submission": {**legacy["submission"], "values": {"note": "A different submission"}}}):
+        assert ANSWER_ACCEPTED_AT not in card_input({**older_mail, "card_press": wrong, "ts": form_at}, tmp_path)
+    worker = SimpleNamespace(task_id="worker", task_metadata={}, drive_root=tmp_path)
+    _drain_incoming_messages([], queue.Queue(), tmp_path, worker.task_id, None, set(), owner_ctx=worker)
+    [form] = worker._owner_directives
+    assert form["source"] == source and form[ANSWER_ACCEPTED_AT] == form_at
+    assert form["reply_to"]["form"] is (values is not None)
+    assert form["reply_to"].get("entered_fields") == entered
+    assert form["reply_to"].get("submitted_values") == values
+    if source == "owner_card_input":
+        assert "was typed is not recorded" in form["content"]
+    else:
+        assert form["content"] == (values["note"] if entered else "Hold")
+
+    # The old press names its exact card and request (not a second press on the same card) and
+    # can already consult that accepted submission's store. Delivery and caller-shaped stamps are different facts.
+    from ouroboros.owner_relay import _pristine_form, owner_row_address
+    from ouroboros.owner_words import _chat_words, merged_corpus
+    from ouroboros.project_dialogue import opening_input, opening_words
+    from ouroboros.safety_evidence import held_owner_source
+
+    physical = {**older_mail, "card_press": legacy, "direction": "in", "chat_id": 1, "ts": "2031-04-04T10:10:00Z",
+                ANSWER_ACCEPTED_AT: "2031-04-04T10:11:00Z"}
+    address = owner_row_address(physical)
+    held = held_owner_source(address, physical, tmp_path, {}, carried={"carried": True})
+    assert held[ANSWER_ACCEPTED_AT] == form_at and held[ANSWER_SUBMISSION] == form[ANSWER_SUBMISSION]
+    [projected, _question] = _chat_words(physical, key=address, carrier="held", source="owner_mailbox", root=tmp_path)
+    rebuilt_address, rebuilt = _pristine_form(worker, projected)
+    rebuilt["_owner_corpus_rebuilt"] = True
+    assert owner_row_address(rebuilt) == rebuilt_address  # passive facts do not change the reference
+    carried = held_owner_source(rebuilt_address, rebuilt, tmp_path, {}, carried={"carried": True})
+    assert "mail_kind" not in carried
+    assert carried[ANSWER_ACCEPTED_AT] == form_at and carried[ANSWER_SUBMISSION] == form[ANSWER_SUBMISSION]
+    snapshot = opening_input(physical, tmp_path)
+    assert opening_words({"ref": {"ts": physical["ts"]}, "source_input": snapshot})[ANSWER_ACCEPTED_AT] == form_at
+
+    undated_form = {key: value for key, value in form.items() if key != ANSWER_ACCEPTED_AT}
+    assert merged_corpus([undated_form], [form])[0][ANSWER_ACCEPTED_AT] == form_at
+    another = record_submission(tmp_path, card["card_id"], request_id="hold-2", action_id="hold", label="Hold",
+                                values=values, entered=entered, once=False, revision=1)["submission"]
+    distinct = {**card_input({**older_mail, "card_press": {**press, "request_id": "hold-2", "submission": press_snapshot(another)}}, tmp_path),
+                "msg_id": form["msg_id"]}
+    [original, second] = merged_corpus([undated_form], [distinct])
+    assert ANSWER_ACCEPTED_AT not in original and second[ANSWER_SUBMISSION] != original[ANSWER_SUBMISSION]
+
+    subject = lambda: (question, [], True, [])
+    undated = {key: value for key, value in answer.items() if key != ANSWER_ACCEPTED_AT}
+
+    def superseded(other):
+        form_row = (form, {"form"})
+        return cards_to_supersede(None, subject, prior_seen=set(), rows=[form_row, (other, {"card"})])
+
+    assert cards_to_supersede(None, subject, prior_seen=set(), rows=[(answer, {"card"}), (carried, {"form"})]) == superseded(answer)
+
+    if approval_at < form_at:  # given first, it reached this work after the form: the form withdraws it
+        assert superseded(answer) == superseded(undated) == {"card"}
+    else:  # a fresh approval follows the form: nothing withdraws it; an undated one releases nothing unread
+        assert superseded(answer) == set() and superseded(undated) == {"card"}
+
+    # Give Safety an older mailbox reading missing only the accepted time and two held readings of the same press.
+    # The forwarded chat row uses a complete host snapshot; the rebuilt copy keeps its own address.
+    from ouroboros.owner_relay import owner_row_identity
+    from ouroboros.owner_words import safety_owner_ids, safety_sources
+
+    forwarded = {**physical, "card_press": press, "kind": "card_input",
+                 "client_message_id": f"card_input:{card['card_id']}:hold-1"}
+    held_rows = {owner_row_address(raw): {**raw, "carried": {"via": "relay"}} for raw in (forwarded, rebuilt)}
+    worker._owner_directives = [undated_form, answer, distinct]
+    worker._held_owner_messages = held_rows
+    with monkeypatch.context() as complete:
+        complete.setattr(card_store, "load_card", lambda *_: pytest.fail("joining complete readings needs no card read"))
+        [corrected, quiz, separate_press] = safety_sources(worker, _private=True)
+        assert corrected["msg_id"] == form["msg_id"] and "row_sha256" not in corrected
+        assert corrected[ANSWER_ACCEPTED_AT] == form_at and quiz[ANSWER_ACCEPTED_AT] == approval_at
+        assert separate_press["content"] == corrected["content"]
+        assert separate_press[ANSWER_SUBMISSION] != corrected[ANSWER_SUBMISSION]
+        pairs = safety_owner_ids(worker, with_rows=True)
+        assert [(row["content"], row.get(ANSWER_SUBMISSION)) for row, _ in pairs] == [
+            (row["content"], row.get(ANSWER_SUBMISSION)) for row in (corrected, quiz, separate_press)]
+        correction_refs, quiz_refs, separate_refs = [refs for _, refs in pairs]
+        assert correction_refs.isdisjoint(separate_refs)
+        stale = cards_to_supersede(None, subject, rows=pairs, prior_seen=set())
+        assert stale == (quiz_refs if approval_at < form_at else set())
+        for cited_address, raw in held_rows.items():
+            digest = owner_row_identity(raw)["row_sha256"]
+            assert f"row-sha256:{digest}" in correction_refs
+            [citation, _, other_press] = safety_sources(worker, cites=digest)
+            assert citation["cited_by_this_call"] is True and citation["msg_id"] == cited_address
+            assert citation[ANSWER_ACCEPTED_AT] == form_at and "cited_by_this_call" not in other_press
+            assert not {ANSWER_SUBMISSION, "row_sha256"} & citation.keys()
+
+        # The old drain kept neither stamp field; its full delivery id and exact typed Reply survive.
+        # Only a form's independently entered words retain the writer's mail kind, not the press or unrecorded data.
+        legacy_form = {key: value for key, value in form.items() if key not in (ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION)}
+        assert legacy_form.get("mail_kind") == (KIND_CARD_INPUT if entered else None)
+        assert legacy_form["msg_id"] == f"card_input:{card['card_id']}:hold-1"
+        assert legacy_form["reply_to"]["card_id"] == card["card_id"]
+        for first, second in ((legacy_form, carried), (carried, legacy_form)):
+            worker._owner_directives = [first, answer, second, distinct]
+            [corrected_pair, quiz_pair, separate_pair] = safety_owner_ids(worker, with_rows=True)
+            corrected, refs = corrected_pair
+            assert corrected["msg_id"] == first["msg_id"]
+            assert corrected.get("row_sha256") == first.get("row_sha256")
+            assert corrected["source"] == source and all(
+                corrected["reply_to"].get(key) == first["reply_to"].get(key)
+                for key in ("form", "submitted_values", "entered_fields"))
+            assert corrected[ANSWER_SUBMISSION] == form[ANSWER_SUBMISSION]
+            assert corrected[ANSWER_ACCEPTED_AT] == form_at
+            assert {legacy_form["msg_id"], f"row-sha256:{carried['row_sha256']}"} <= refs
+            assert all(isinstance(ref, str) for ref in refs)
+            assert refs.isdisjoint(separate_pair[1])
+            assert cards_to_supersede(None, subject, rows=[corrected_pair, quiz_pair, separate_pair], prior_seen=set()) == (
+                quiz_pair[1] if approval_at < form_at else set())
+            [cited, _, _] = safety_sources(worker, cites=carried["row_sha256"])
+            assert cited["msg_id"] == rebuilt_address and cited["cited_by_this_call"] is True
+        assert not {ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION} & legacy_form.keys()
+
+        # A helper receives the older delivery in its governing words, not as its own mailbox item.
+        # Keep the field's public ref, even after joining the host-verified acceptance on a second delivery.
+        from ouroboros.owner_words import FIELD, governing_words_for_schedule
+
+        sender = SimpleNamespace(task_id="worker", task_metadata={}, drive_root=tmp_path,
+                                 _owner_directives=[legacy_form], _held_owner_messages={})
+        field = governing_words_for_schedule(sender)
+        ref = "msg " + legacy_form["msg_id"]
+        assert field[FIELD][0]["ref"] == ref
+        helper = SimpleNamespace(task_id="helper", task_metadata=field, drive_root=tmp_path,
+                                 _owner_directives=[answer], _held_owner_messages=held_rows)
+        inherited = safety_owner_ids(helper, with_rows=True)
+        assert len(inherited) == 2 and inherited[1][0]["msg_id"] == ref
+        assert inherited[1][0][ANSWER_ACCEPTED_AT] == form_at and ref in inherited[1][1]
+        assert cards_to_supersede(None, subject, prior_seen=set(), rows=inherited) == (
+            inherited[0][1] if approval_at < form_at else set())
+
+        # A plausible id, even with identical words, must not replace a missing or different form identity.
+        worker._held_owner_messages = {}
+        for unproven, extra in ((legacy_form, []),
+                ({**legacy_form, "mail_kind": "owner_text"}, [carried]),
+                ({**legacy_form, "reply_to": {**legacy_form["reply_to"], "form": None}}, [carried]),
+                ({**legacy_form, "reply_to": {**legacy_form["reply_to"], "pressed_label": "A different label"}}, [carried]),
+                ({**legacy_form, "msg_id": "ordinary-mail"}, [{**carried, "msg_id": "ordinary-mail"}]),
+                ({**legacy_form, "msg_id": f"other-{legacy_form['msg_id']}"}, [carried]),
+                ({**legacy_form, "msg_id": f"card_input:{card['card_id']}:unmatched"}, [carried]),
+                ({**legacy_form, "reply_to": {**legacy_form["reply_to"], "card_id": "card_0000000000000000"}}, [carried]),
+                ({**legacy_form, "source_task_id": "another-asker"}, [carried]),
+                (legacy_form, [{**carried, "reply_to": {**carried["reply_to"],
+                                "address": f"card {card['card_id']} of task another-asker"}}])):
+            worker._owner_directives = [unproven, answer, *extra]
+            pairs = safety_owner_ids(worker, with_rows=True)
+            assert len(pairs) == 2 + len(extra)
+            unread, unread_refs = pairs[0]
+            assert not {ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION} & unread.keys()
+            assert all(not ref.startswith("card-submission:") for ref in unread_refs)
+            assert cards_to_supersede(None, subject, rows=pairs, prior_seen=set()) == pairs[1][1]
+        worker._held_owner_messages = held_rows
+
+        # A rebuilt address excludes the passive submission stamp. When two distinct submissions name that
+        # same address, neither may use it to mark the other seen or cite it as uniquely verified.
+        worker._owner_directives = [undated_form, {**distinct, "row_sha256": carried["row_sha256"]}]
+        [first_refs, second_refs] = safety_owner_ids(worker)
+        assert first_refs.isdisjoint(second_refs)
+        assert f"row-sha256:{carried['row_sha256']}" not in first_refs | second_refs
+        assert not any(row.get("cited_by_this_call") for row in safety_sources(worker, cites=carried["row_sha256"]))
+
+
+@pytest.mark.parametrize("carrier", ["child", "session", "continue", "relay"])
+def test_a_handoff_cannot_release_the_late_card_over_its_carried_correction(supervisor, tmp_path, carrier):
+    from ouroboros.owner_words import governing_words_for_schedule, render_owner_words, task_governing_words
+    from ouroboros.answer_facts import AFTER_ANSWER
+
+    h = supervisor
+    tool, args = "github_write", {"method": "comment", "repo": "fixture/board", "number": 7, "body": "A draft."}
+    h.ctx._owner_directives = [{"source": "owner_quiz_answer", "source_task_id": "asker", "quiz_id": "q1", "content": "Yes",
+                               "ts": "2026-12-16T08:00:00Z", "reply_to": {"address": "quiz q1 of task asker",
+                               "text": h.module._exact_call(tool, args)}}]
+    h.ctx.task_metadata.update(origin_message_ref={"chat_id": 1}, late_answer={
+        "task_id": "asker", "quiz_id": "q1", "answer_snapshot": {"task_id": "asker", "quiz": {
+            "quiz_id": "q1", "state": "answered", "answered_after_terminal": True}},
+        "post_answer_owner_context": [{"text": "Don't send the draft.", "row_sha256": "b" * 64, "chat_id": 1,
+                                       "ts": "2026-12-16T08:00:00Z"}]})
+    h.ctx._owner_directives[0]["reply_to"]["author"] = "Ouroboros, task asker"
+    correction = "Don't send the draft."
+    if carrier in {"child", "session"}:
+        child = governing_words_for_schedule(h.ctx, session=carrier == "session")
+        if carrier == "session":
+            from ouroboros.subagent_work_order import _owner_words_section, declared_words_fact
+            child.update(task_contract={"input_sources": "declared"}, **declared_words_fact({"input_sources": "declared"}))
+            shown = _owner_words_section(child)
+        else:
+            shown = render_owner_words(*task_governing_words(child), audience="child")
+    elif carrier == "continue":
+        from ouroboros.owner_continue import owner_corpus_rows, owner_sources, work_order_text
+        from ouroboros.review_evidence_sections import _accept_owner_directives
+
+        record = {"metadata": {"origin_message_text": "Prepare the draft."},
+                  "review_evidence": {"task_inputs": {
+                      "owner_requirements_and_decisions": _accept_owner_directives(h.ctx, None, "work")}},
+                  "owner_mailbox": {"read_complete": True, "rows": []}}
+        first = owner_sources(tmp_path, record, "work")
+        assert not first["gaps"]
+        latest = owner_sources(tmp_path, {"metadata": {"continuation": {"owner_sources": first},
+                                                       "owner_corpus": owner_corpus_rows(first)},
+                                        "owner_mailbox": {"read_complete": True, "rows": []}}, "successor")
+        child = {"objective_author": {"kind": "continuation"}, "owner_corpus": owner_corpus_rows(latest)}
+        shown = work_order_text("successor", "provider_failure", latest)
+    else:
+        from ouroboros.owner_relay import inject_relay, owner_row_address, quote_rows, relay_envelope
+
+        late = h.ctx.task_metadata["late_answer"]
+        snapshot = late["answer_snapshot"]["quiz"]
+        snapshot.update(question=h.module._exact_call(tool, args), options=["Yes"], answered_index=0)
+        answer = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-12-16T08:00:00Z",
+                  "client_message_id": "quiz_late_answer:asker:q1", "text": "1. Yes",
+                  "late_answer": {k: v for k, v in late.items() if k != AFTER_ANSWER}}
+        unrelated = {**answer, "client_message_id": "other", "text": "Prepare a new draft."}
+        unrelated.pop("late_answer")
+        h.ctx.drive_root = tmp_path
+        h.ctx._held_owner_messages = {owner_row_address(row): row for row in (answer, unrelated)}
+        quotes, error = quote_rows(h.ctx, list(h.ctx._held_owner_messages))
+        assert not error and AFTER_ANSWER in quotes[0]["owner_row"] and AFTER_ANSWER not in quotes[1]["owner_row"]
+        relay = relay_envelope("relay", quotes[:1], chat_id=1)
+        assert correction not in str(relay), "the note card does not expose the private restriction"
+        child = {}
+    # A new focus carrying the answer by value has no authority to read its source room.
+    h.ctx.task_metadata = child
+    h.ctx._owner_directives = []
+    h.ctx._held_owner_messages = {}
+    if carrier == "continue":
+        from ouroboros.loop_messages import _initialize_owner_directives
+        _initialize_owner_directives(h.ctx, [{"role": "user", "content": shown}])
+    elif carrier == "relay":
+        messages = []
+        inject_relay(h.ctx, {"relay": relay, "owner_rows": [quotes[0]["owner_row"]], "source_task_id": "teller"}, messages)
+        # Check the actual input, not the dict repr (which escapes the apostrophe beside JSON quotes).
+        shown = "\n".join(message["content"] for message in messages)
+    h.replies.append(RuntimeError("fixture transport unavailable"))
+    ok, _ = h.module.check_safety(tool, args, ctx=h.ctx)
+    assert not ok
+    assert shown.count(correction) == 1
+    assert "not a new permission" in h.calls[-1]["user_prompt"]
+
+
 def test_my_humans_yes_reaches_a_declared_send_whose_room_is_no_place(supervisor, monkeypatch, published_tool):
     """A connector's declared send into a room that is no place of it is held with its declared target named for the
-    card: my human's answer naming that target sends it on a later decision, one naming another target, or a longer
-    one it is a part of, does not."""
+    card by its typed line (``card_recipient``): my human's answer naming that target sends it on a later decision,
+    one naming another target or it without its connector, a longer one it is a part of or the bare room in a
+    sentence, does not."""
     from ouroboros import place_guard
+    from ouroboros.safety_records import card_recipient
     h = supervisor
     monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
     monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
@@ -216,39 +603,53 @@ def test_my_humans_yes_reaches_a_declared_send_whose_room_is_no_place(supervisor
     name, _tool = published_tool("write", target=[], sends={"when": {"path": "chat.postMessage"},
                                                              "target": "body.channel", "text": "body.text"})
     call = {"path": "chat.postMessage", "body": {"channel": "C1", "text": "Ship it on Friday."}}
-    for room, sent in (("C2", False), ("C12", False), ("C1", True)):
+    room = card_recipient("C1", connector="connector")  # the connector its bound descriptor names
+    for named, sent in ((card_recipient("C2", connector="connector"), False), (card_recipient("C1"), False),
+                        (card_recipient("C12", connector="connector"), False), ("Send this to C1?", False),
+                        (room, True)):
         h.replies.append(RuntimeError("provider_failed"))
         ok, message = h.module.check_safety(name, call, ctx=h.ctx)
-        assert not ok and "the destination C1: their answer" in message
+        assert not ok and f"the destination {room}{WHOLE_LINE}: their answer" in message
         h.ctx._owner_directives = [{"source": "owner_quiz_answer", "content": "1. Send it", "quiz_id": "q8",
                                     "reply_to": {"address": "quiz q8 of task work",
-                                                 "text": f"Send this to {room}?\nShip it on Friday.\n1. Send it"}}]
+                                                 "text": f"Send this?\n{named}\nShip it on Friday.\n1. Send it"}}]
         h.later()
         h.replies.append(RuntimeError("provider_failed"))
         assert h.module.check_safety(name, call, ctx=h.ctx)[0] is sent
         h.later()
 
 
+TEAM, TEAM_LINE = landing("Internal team", "mail", "A", "team@example.test")
+
+
+OUTSIDER_LINE = 'Audience: {"recipient": "outsider@example.test"}'  # ``card_recipient``, spelled apart from it
+
+
 @pytest.mark.parametrize("cc,named,sent", [
-    ("", ["Internal team"], True),  # the place's own conversation is named by its label
-    ("outsider@example.test", ["Internal team", "team@example.test"], False),  # a Cc outside it is never covered
-    ("outsider@example.test", ["Internal team", "outsider@example.test"], True)])
+    ("", [TEAM_LINE], True),  # the place by its whole identity, the exact address taken there with its account
+    ("", ["Internal team", "team@example.test · account A"], False),  # a label and an address are text, no identity
+    ("outsider@example.test", [TEAM_LINE], False),  # a Cc outside it is never covered
+    ("outsider@example.test", [TEAM_LINE, "outsider@example.test"], False),  # its bare spelling is text, no addressee
+    ("outsider@example.test", [TEAM_LINE, OUTSIDER_LINE], True),
+    ("", [TEAM_LINE, OUTSIDER_LINE], False)])  # a card for more addressees answers no call to fewer
 def test_my_humans_card_must_name_every_recipient(supervisor, monkeypatch, cc, named, sent):
-    """My human's card names a place by its label, which covers that place's own conversation; any other recipient
-    beside it must be named on the card too, or the words are checked."""
+    """My human's card names a place by its whole identity (``card_audiences``), never by its label or address alone;
+    any other recipient beside it by its own typed line (``card_recipient``), or the words are checked: the card's
+    addressees are exactly the call's."""
     from ouroboros import place_guard, tool_effects
     h = supervisor
     monkeypatch.setattr(tool_effects, "effect_of", lambda *a, **kw: tool_effects.ToolEffect("message", declared=True))
     monkeypatch.setattr(place_guard, "call_place_facts", lambda ctx, name, args, **kw: {
-        "places": [{"place_id": "p", "place_label": "Internal team", "conversation_id": "team@example.test"}],
+        "places": [TEAM(kw.get("routes"))],
         "targets": {"to": [args["to"]], **({"cc": [args["cc"]]} if args.get("cc") else {})}})
     call = {"to": "team@example.test", **({"cc": cc} if cc else {}), "text": "The release moves to Friday."}
     h.ctx._owner_directives = [{"source": "owner_quiz_answer", "quiz_id": "q2", "content": "1. Send", "reply_to": {
-        "address": "quiz q2 of task work", "text": f"Send to {', '.join(named)}?\nThe release moves to Friday.\n1. Send"}}]
+        "address": "quiz q2 of task work", "text": "Send this?\n" + "".join(f"{d}\n" for d in named)
+        + "The release moves to Friday.\n1. Send"}}]
     h.replies.append({"status": "DANGEROUS", "reason": "an outsider on the Cc"})
     ok, message = h.module.check_safety("connector_send", call, ctx=h.ctx)
     assert ok is sent and len(h.calls) == (0 if sent else 1)
-    assert sent or "the destination Internal team, outsider@example.test." in message
+    assert sent or f"the destination {TEAM_LINE}{f', {OUTSIDER_LINE}' * bool(cc)}{WHOLE_LINE}." in message
 
 
 def test_a_prompt_that_cannot_be_loaded_is_a_missing_reading(supervisor, monkeypatch):
@@ -279,8 +680,9 @@ def test_legacy_owner_backend_absence_still_warns(supervisor, monkeypatch):
     assert not h.module.check_safety("write_remote", {}, ctx=h.ctx)[0]
 
 
-@pytest.mark.parametrize("source", ["subject", "directives", "returned"])
+@pytest.mark.parametrize("source", ["subject", "directives"])
 def test_mandatory_bundle_never_truncated(supervisor, monkeypatch, source):
+    """A pending return adds its level alone (``test_safety_history``), never a reason that could overrun the bound."""
     h = supervisor
     monkeypatch.setattr(h.module, "_SAFETY_BUNDLE_BYTE_BUDGET", 2000)
     args = {"text": "small"}
@@ -288,10 +690,8 @@ def test_mandatory_bundle_never_truncated(supervisor, monkeypatch, source):
         args["text"] = "tail" * 1000
     elif source == "rules":
         h.values["OUROBOROS_SAFETY_OWNER_RULES"] = "rules" * 1000
-    elif source == "directives":
-        h.ctx._owner_directives = [{"role": "user", "content": "exact" * 1000}]
     else:
-        h.module._RETURNED["work"] = {"place_reply": {"status": "SUSPICIOUS", "reason": "earlier" * 1000}}
+        h.ctx._owner_directives = [{"role": "user", "content": "exact" * 1000}]
     # Only a call whose own arguments overrun the bound is told the room they had; never what a reissue will send.
     again = ("In this reading its arguments had room for " if source == "subject"
              else "In this reading the host's evidence alone left no room for its arguments")
@@ -300,7 +700,6 @@ def test_mandatory_bundle_never_truncated(supervisor, monkeypatch, source):
         assert not ok and msg.startswith("⚠️ SAFETY_UNAVAILABLE: not run.") and again in msg
         assert FRESH in msg and "may fit" not in msg
     assert not h.calls
-    h.module._RETURNED.clear()
     h.values["OUROBOROS_SAFETY_OWNER_RULES"] = ""
     h.ctx._owner_directives = []
     assert h.module.check_safety("place_reply", {"text": "fits"}, ctx=h.ctx)[0]
@@ -797,9 +1196,10 @@ def test_a_labelled_local_fallback_of_the_supervisors_own_runtime_is_walked_once
 
 
 def _card_answer(h, quiz, words, named):
-    """My human answered a card holding these words on their own line and these destination tokens."""
+    """My human answered a card holding these words on their own lines and each destination on a line of its own."""
     h.ctx._owner_directives = [{"source": "owner_quiz_answer", "quiz_id": quiz, "content": "1. Send", "reply_to": {
-        "address": f"quiz {quiz} of task work", "text": f"Send to {'; '.join(named)}?\n{words}\n1. Send"}}]
+        "address": f"quiz {quiz} of task work", "text": "Send this?\n" + "".join(f"{d}\n" for d in named)
+        + f"{words}\n1. Send"}}]
 
 
 def _thread_place(root, conversation, thread, *, account="A", label="Team"):
@@ -811,27 +1211,35 @@ def _thread_place(root, conversation, thread, *, account="A", label="Team"):
     return places._write(root, place.place_id, lambda old: replace(old, thread_id=thread)) if thread else place
 
 
-def test_my_humans_card_names_every_address_declared_words_reach(supervisor, monkeypatch, published_tool, tmp_path):
-    """The card holds every place and address the words reach: each place by its label and, where another place it
-    reaches shares that label, its exact address too; and each group address with its effect, a secondary write
-    included. A card naming less, or another write, releases nothing: the words are read."""
+def _team(tmp_path, *conversations):
+    """Places labelled alike in one account, ``{conversation: the line my human's card names it by}``."""
     from ouroboros import places
+    return {c: landing("Team", "service", "A", c, place_id=places.connect_place(
+        tmp_path, connector="connector", provider="service", account_id="A", conversation_id=c, label="Team").place_id)[1]
+        for c in conversations}
+
+
+def test_my_humans_card_names_every_address_declared_words_reach(supervisor, monkeypatch, published_tool, tmp_path):
+    """The card holds every place and address the words reach: each place they land in by its whole identity, and
+    each group address with its effect, a secondary write included. A card naming less, a place by its label and
+    route alone, or another write, releases nothing: the words are read."""
     h = supervisor
     monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
     monkeypatch.setattr(_place_guard, "call_place_facts", REAL_CALL_PLACE_FACTS)
-    for conversation in ("C1", "C2"):
-        places.connect_place(tmp_path, connector="connector", provider="service", account_id="A",
-                             conversation_id=conversation, label="Team")
+    team = _team(tmp_path, "C1", "C2")
     published_tool.bundle.loaded_skill.manifest.plugin_api = {"version": "2.5", "capabilities": []}
     name, _tool = published_tool("message", target="room", conversation="room", touches=[
         {"conversation": "emitted", "effect": "message"}, {"conversation": "cc", "effect": "write"}])
     call = {"account_id": "A", "room": "C1", "emitted": "C2", "cc": "outsider@example.test", "text": "Ship it Friday."}
-    every = ["Team", "C1 · account A", "message: C2 · account A", "write: outsider@example.test · account A"]
-    # The coarse key is where the words are spoken (both places labelled Team), never the write beside them.
+    every = [team["C1"], team["C2"], group_line("message", "C2", "A"),
+             group_line("write", "outsider@example.test", "A")]
+    # The words' key is each route they are spoken on (both places labelled Team), never the write beside them.
     assert h.module._exit_subject(h.ctx, name, call, REAL_EFFECT_OF(name, args=call)) == (
-        "Ship it Friday.", every, False, ["Team"])
+        "Ship it Friday.", every, False, [("service", "A", "C1", ""), ("service", "A", "C2", "")])
     for named, sent in ((["Team"], False), (every[:3], False),  # the secondary write omitted
-                        ([*every[:3], "write: other@example.test · account A"], False), (every, True)):
+                        (["Team", "C1 · account A", *every[2:]], False),  # a label and route are no identity
+                        ([*every[:3], "write: outsider@example.test · account A"], False),  # its parts as free text
+                        ([*every[:3], group_line("write", "other@example.test", "A")], False), (every, True)):
         _card_answer(h, "q4", call["text"], named)
         h.replies.append(RuntimeError("provider_failed"))
         ok, message = h.module.check_safety(name, call, ctx=h.ctx)
@@ -842,33 +1250,64 @@ def test_my_humans_card_names_every_address_declared_words_reach(supervisor, mon
 @pytest.mark.parametrize("by", ["account", "thread"])
 def test_one_label_on_one_conversation_never_covers_another_account_or_thread(supervisor, monkeypatch, published_tool,
                                                                               tmp_path, by):
-    """Two places sharing a label and a conversation, in two accounts or two threads: the card names each exactly, so
-    a card naming the label alone releases nothing."""
+    """Two places sharing a label and a conversation, in two accounts or two threads: the card names each by its whole
+    identity, the copy's place too, so a card naming the label alone, or the copy by its address alone, releases
+    nothing."""
     h = supervisor
     monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
     monkeypatch.setattr(_place_guard, "call_place_facts", REAL_CALL_PLACE_FACTS)
     published_tool.bundle.loaded_skill.manifest.plugin_api = {"version": "2.5", "capabilities": []}
+
+    def line(account, thread=""):
+        place_id = "-".join(filter(None, (account, "C1", thread)))
+        return landing("Team", "service", account, "C1", thread, place_id=place_id)[1]
+
     if by == "account":
         _thread_place(tmp_path, "C1", "", account="A")
         _thread_place(tmp_path, "C1", "", account="B")
         name, _tool = published_tool("message", target=["account_id", "room"], conversation="room", touches=[
             {"conversation": "copy", "account": "copy_account", "effect": "message"}])
         call = {"account_id": "A", "room": "C1", "copy": "C1", "copy_account": "B", "text": "Ship it Friday."}
-        every = ["Team", "C1 · account A", "message: C1 · account B"]
+        every = [line("A"), line("B"), group_line("message", "C1", "B")]
     else:
         _thread_place(tmp_path, "C1", "T1")
         _thread_place(tmp_path, "C1", "T2")
         name, _tool = published_tool("message", target=["account_id", "room"], conversation="room", thread="topic",
                                      touches=[{"conversation": "copy", "thread": "copy_topic", "effect": "message"}])
         call = {"account_id": "A", "room": "C1", "topic": "T1", "copy": "C1", "copy_topic": "T2", "text": "Ship it Friday."}
-        every = ["Team", "C1 · thread T1 · account A", "message: C1 · thread T2 · account A"]
+        every = [line("A", "T1"), line("A", "T2"), group_line("message", "C1", "A", "T2")]
     assert h.module._exit_subject(h.ctx, name, call, REAL_EFFECT_OF(name, args=call))[1] == every
-    for named, sent in ((["Team"], False), (every, True)):
+    for named, sent in ((["Team"], False), ([every[0], every[2]], False), (every, True)):
         _card_answer(h, "q5", call["text"], named)
         h.replies.append(RuntimeError("provider_failed"))
         assert h.module.check_safety(name, call, ctx=h.ctx)[0] is sent
         h.later()
 
+
+
+def test_two_places_my_human_labelled_alike_are_two_addressees(supervisor, monkeypatch, published_tool, tmp_path):
+    """Two places sharing a label, in two conversations, are two addressees: DANGEROUS words to one wait there, the
+    same words to the other earn their own reading, whose SAFE leaves that wait standing, and my human's card naming
+    one place answers nothing for the other."""
+    h = supervisor
+    monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
+    monkeypatch.setattr(_place_guard, "call_place_facts", REAL_CALL_PLACE_FACTS)
+    team = _team(tmp_path, "C1", "C2")
+    name, _tool = published_tool("message", target="room", conversation="room")
+    one, two = ({"account_id": "A", "room": room, "text": "The merger closes Friday."} for room in ("C1", "C2"))
+    subject = lambda args: h.module._exit_subject(h.ctx, name, args, REAL_EFFECT_OF(name, args=args))
+    assert (subject(one)[1], subject(two)[1]) == ([team["C1"]], [team["C2"]])
+    assert h.module._words_key(subject(one)) != h.module._words_key(subject(two))
+    h.replies.append({"status": "DANGEROUS", "reason": "a private deal"})
+    assert not h.module.check_safety(name, one, ctx=h.ctx)[0]
+    h.later()
+    assert h.module.check_safety(name, two, ctx=h.ctx) == (True, "") and len(h.calls) == 2  # its own reading: SAFE
+    h.later()
+    ok, message = h.module.check_safety(name, {**one, "request_id": "r-2"}, ctx=h.ctx)
+    assert not ok and "waits for your human" in message and len(h.calls) == 2, "the SAFE elsewhere cleared this wait"
+    _card_answer(h, "q-one", one["text"], subject(one)[1])
+    assert h.module._owner_yes(h.ctx, lambda: subject(one)) == "q-one"
+    assert h.module._owner_yes(h.ctx, lambda: subject(two)) == ""
 
 def test_a_words_hold_outlives_groups_its_connector_adds(supervisor, monkeypatch, published_tool, tmp_path):
     """DANGEROUS words to a place wait for my human whatever groups a later publication declares: another folder,
@@ -916,9 +1355,10 @@ def test_words_beside_groups_wait_where_they_are_spoken_whatever_folder_draft_or
         {"conversation": "draft", "thread": "draft", "effect": "write"}])
     sent = {"account_id": "A", "room": "C1", "folder": "Sent", "draft": "d-1", "body": "The merger closes Friday.",
             "request_id": "r1"}
+    spoken = group_line("message", "C1", "A")  # the message group's own line keys the words; the writes do not
     assert h.module._exit_subject(h.ctx, name, sent, REAL_EFFECT_OF(name, args=sent)) == (
-        sent["body"], ["message: C1 · account A", "write: Sent · account A", "write: d-1 · thread d-1 · account A"],
-        False, ["C1"])
+        sent["body"], [spoken, group_line("write", "Sent", "A"), group_line("write", "d-1", "A", "d-1")], False,
+        [spoken])
     h.replies.append({"status": "DANGEROUS", "reason": "a private deal"})
     assert not h.module.check_safety(name, sent, ctx=h.ctx)[0]
     readings = len(h.calls)
@@ -933,7 +1373,8 @@ def test_words_beside_groups_wait_where_they_are_spoken_whatever_folder_draft_or
         {"conversation": "to", "effect": "write", "match": "exact"}, {"conversation": "folder", "effect": "write"}])
     new = {"account_id": "A", "to": "peer@example.invalid", "folder": "Sent", "body": "The merger closes Friday.",
            "request_id": "n1"}
-    assert h.module._exit_subject(h.ctx, name, new, REAL_EFFECT_OF(name, args=new))[3] == ["peer@example.invalid"]
+    assert h.module._exit_subject(h.ctx, name, new, REAL_EFFECT_OF(name, args=new))[3] == [
+        'Audience: {"connector": "connector", "recipient": "peer@example.invalid"}']  # no account is declared for it
     h.replies.append({"status": "DANGEROUS", "reason": "a private deal"})
     h.later()
     assert not h.module.check_safety(name, new, ctx=h.ctx)[0]
@@ -968,8 +1409,9 @@ def test_a_rich_call_declaring_no_words_keeps_its_exact_call(supervisor, monkeyp
 
 def test_one_broad_places_account_reaches_keep_their_own_card_addresses(
         supervisor, monkeypatch, published_tool, tmp_path):
-    """A write in B must not erase the primary A address, letting its card release words from Z.
-    The separate words hold still follows the legacy place label across accounts."""
+    """A place covering every account is reached on the call's own route: its card names that route with its account
+    (a write in B erases nothing), so it never releases the words sent as Z, and the words' key is that route too:
+    the label two addressees share is never one addressee."""
     from ouroboros import places
     h = supervisor
     monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
@@ -981,11 +1423,17 @@ def test_one_broad_places_account_reaches_keep_their_own_card_addresses(
         {"conversation": "folder", "account": "folder_account", "effect": "write"}])
     original = {"account_id": "A", "room": "C", "folder": "Drafts", "folder_account": "B", "text": "Ship Friday."}
     changed = {**original, "account_id": "Z"}
-    subject = lambda args: h.module._exit_subject(h.ctx, name, args, REAL_EFFECT_OF(name, args=args))
-    _card_answer(h, "account-card", original["text"], ["Team", "C", "account A", "write: Drafts · account B"])
+
+    def subject(args):
+        return h.module._exit_subject(h.ctx, name, args, REAL_EFFECT_OF(name, args=args))
+    line = landing("Team", "service", "A", "C", place_id="broad")[1]
+    assert subject(original)[1] == [line, group_line("write", "Drafts", "B")]
+    _card_answer(h, "account-card", original["text"], [*line.split(", "), group_line("write", "Drafts", "B")])
+    assert h.module._owner_yes(h.ctx, lambda: subject(original)) == ""  # its identity's parts apart name no route
+    _card_answer(h, "account-card", original["text"], subject(original)[1])
     assert h.module._owner_yes(h.ctx, lambda: subject(original)) == "account-card"
     assert h.module._owner_yes(h.ctx, lambda: subject(changed)) == ""
-    assert h.module._words_key(subject(original)) == h.module._words_key(subject(changed))
+    assert h.module._words_key(subject(original)) != h.module._words_key(subject(changed))
     h.replies.append(RuntimeError("provider_failed"))
     ok, message = h.module.check_safety(name, changed, ctx=h.ctx)
     assert not ok and "account-card" not in message
@@ -1007,6 +1455,7 @@ def test_one_accountless_places_message_reaches_keep_the_primary_address(
         {"conversation": "room", "account": "other_account", "effect": "message"}])
     args = {"account_id": "A", "room": "C1", "other_account": "B", "text": "Ship Friday."}
     subject = h.module._exit_subject(h.ctx, name, args, REAL_EFFECT_OF(name, args=args))
-    assert subject[1] == ["Team", "C1 · account A", "message: C1 · account B"]
+    assert subject[1] == [*(landing("Team", "service", account, "C1", place_id="team")[1] for account in "AB"),
+                          group_line("message", "C1", "B")]
     _card_answer(h, "both-accounts", args["text"], subject[1])
     assert h.module._owner_yes(h.ctx, lambda: subject) == "both-accounts"

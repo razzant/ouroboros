@@ -1,4 +1,5 @@
 """Mind-selected memory forms share the authored boundary and preserve concurrent arrivals."""
+from ouroboros.memory_view_job import canonical_view
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ def plan():
     words[2]["immune"] = True
     snap = snapshot(room_facts=room(lane1=words), story=pages(2, 8000))
     core = ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"',
-                       memory_view_json=mv.snapshot_json(snap))
+                       memory_view=canonical_view(snap))
     facts = floor.view_facts(snap, mv.FULL_VIEW, window_tokens=200000, mode="max", allowances={})
     content = _system_blocks(core, _governance_blocks(None, core, mode="max"), mv.render_story(snap), mv.render_room(snap),
                              mode="max")
@@ -30,7 +31,7 @@ def note_plan():
     from tests.test_memory_view_floor import note_snapshot
     p, snap = plan()
     snap = replace(snap, room={**snap.room, 'notes': note_snapshot().room['notes']})
-    p = replace(p, core=replace(p.core, memory_view_json=mv.snapshot_json(snap)))
+    p = replace(p, core=replace(p.core, memory_view=canonical_view(snap)))
     return floor.select_view(p, 'max', []), snap
 
 
@@ -162,7 +163,7 @@ def _host_section_fixture(tmp_path, monkeypatch):
                    semi_stable_text='\n\n'.join(stable), semi_stable_sections=capture_sections(stable, prefix='stable'),
                    dynamic_head_text='\n\n'.join(heads), dynamic_head_sections=capture_sections(heads, prefix='head'),
                    dynamic_text='\n\n'.join(dynamic), dynamic_sections=capture_sections(dynamic, prefix='dynamic'),
-                   memory_view_json=mv.snapshot_json(snap),
+                   memory_view=canonical_view(snap),
                    connections=('## Connections\n\nFull fixture index.', '## Connections\n\nFixture outline.'))
 
 
@@ -217,6 +218,9 @@ def test_compact_context_inspect_keeps_base_governance_addresses(mode, folded, t
     protected = {'identity', 'scratchpad', 'shared_understanding'}
     assert [(row['view_address'], row['section_id'], row['protected']) for row in host] == [
         ('host:' + key, key, key in protected) for key in expected_ids]
+    # Counting this authored page toward Nano's reserve must not rename its inspect address or split its text.
+    workpad = next(part for part in core.dynamic_head_sections if part.section_id == 'head_4')
+    assert section_floor.reserve_memory_section(workpad) and wire.count(b'Working notes') == 1
 
     local_families = {group['family'] for row in p.projection(mode).assembly_witnesses for group in row['groups']}
     assert {'system', 'bible', 'body_map', 'development', 'project_journal', 'project_workpad', 'connections',
@@ -333,8 +337,104 @@ def test_compact_range_form_keeps_an_authored_capsule_for_uncovered_owner_words(
         assert stamps and all(abs(datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(
             stamp)) < datetime.timedelta(minutes=5) for stamp in stamps)
     assert dict(floor.kept_level(snap, ctx.context_fit_plan.max_projection.memory_facts).addressed)['F7a'] == ('1',)
-    sources = list(tmp_path.rglob('*.json'))
-    assert any(snap.room['lane1'][0]['line'] in path.read_text() for path in sources)
+    from tests._source_store_helpers import list_retained_sources, read_retained_source_bytes
+
+    texts = [p.read_text() for p in tmp_path.rglob('*.json')]
+    artifacts_dir = tmp_path / 'task_results' / 'artifacts'
+    if artifacts_dir.is_dir():
+        for task_dir in artifacts_dir.iterdir():
+            if task_dir.is_dir():
+                for name in list_retained_sources(tmp_path, task_dir.name):
+                    texts.append(read_retained_source_bytes(tmp_path, task_dir.name, f'source_handles/context_checkpoints/{name}').decode('utf-8', 'replace'))
+    assert any(snap.room['lane1'][0]['line'] in text for text in texts)
+
+
+@pytest.mark.parametrize('failure', ['busy', 'validation', 'hard'])
+def test_owner_capsule_checkpoint_refusal_keeps_combined_view(tmp_path, monkeypatch, failure):
+    from copy import deepcopy
+
+    from ouroboros import store, task_source_store as tss
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.context import _task_authority_projection
+    from ouroboros.review_history_view import SELECTED_VIEW_FIELD, capture_review_history_messages
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools.compact_context import RECEIPT_ROW_PREFIX
+    from ouroboros.tools.registry import ToolContext
+    from tests import _legacy_plan_shared as legacy
+    from tests._context_view_fold import _turn
+
+    p, snap = plan()
+    owner = snap.room['lane1'][0]
+    p = floor.select_view(p, 'max', ['F7:' + owner['address']], owner_note=True)
+    task = 'view-task'
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=task, active_context_mode='max')
+    ctx.context_fit_plan = p
+    wave = legacy.with_artifact(tmp_path, task, legacy.wave(
+        aggregate='GREEN', closed=True, paid=False, reviewer_outputs=[{'slot_id': 's1', 'text': 'Synthetic review body.'}]))
+    legacy.seed_plan_review_state(tmp_path, task, legacy.v2_state(wave))
+    _, tail = capture_review_history_messages(_task_authority_projection(ctx, {'id': task}),
+                                               task_id=task, drive_root=tmp_path)
+    schemas = [{'type': 'function', 'function': {'name': 'read_file'}}]
+
+    def selected():
+        return load_task_result(tmp_path, task, strict=True)[SELECTED_VIEW_FIELD]
+
+    def queue_fold(messages, note, address):
+        record_context_view(ctx, messages, schemas)
+        assert 'requested' in _compact_context(ctx, view_address=[address], working_note=note, keep_unit_ids=[])
+
+    messages = [*p.messages_for('max'), *tail]
+    queue_fold(messages, 'Earlier review and memory fold.', 'F5:page-000')
+    frame = _context(tmp_path, ctx, schemas, monkeypatch)
+    earlier = _run_round_compaction(messages, frame)
+    assert ctx._context_view_receipt['status'] == 'applied'
+    old_view, old_pointer, old_tools = ctx.context_fit_plan, selected(), deepcopy(schemas)
+    messages = [*earlier, *_turn('tides', 'read_file')]
+    queue_fold(messages, 'Refused commitment note.', 'F7a:1')
+    messages.append({'role': 'user', 'content': 'A new arrival while the fold was queued.'})
+    before = deepcopy(messages)
+
+    put = tss.put_source
+    hard = store.StoreBusy('synthetic unknown store refusal', reason='unknown')
+    errors = {'busy': tss.ContainerLockBusy('owner checkpoint lock held'),
+              'validation': ValueError('ordinary source validation failure'), 'hard': hard}
+
+    def refuse_owner(root, task_id, path, data, **kwargs):
+        if json.loads(data).get('messages') == [{'role': 'user', 'content': owner['line']}]:
+            raise errors[failure]
+        return put(root, task_id, path, data, **kwargs)
+
+    with monkeypatch.context() as held:
+        held.setattr(tss, 'put_source', refuse_owner)
+        if failure == 'hard':
+            with pytest.raises(store.StoreBusy) as caught:
+                _run_round_compaction(messages, frame)
+            assert caught.value is hard and selected() == old_pointer
+            return
+        refused = _run_round_compaction(messages, frame)
+    receipt = ctx._context_view_receipt
+    # Roster and mark updates may follow the new receipt at the round boundary.
+    assert refused[:len(before)] == before == messages
+    header, _, payload = refused[len(before)]['content'].partition('\n')
+    assert header == RECEIPT_ROW_PREFIX
+    notice = json.loads(payload)
+    assert receipt['status'] == notice['status'] == 'selection_failed'
+    assert ctx.context_fit_plan is ctx._authored_memory_plan is old_view
+    assert selected() == old_pointer and schemas == old_tools and ctx._pending_compaction is None
+    if failure == 'validation':
+        assert notice['reason'] == receipt['reason'] == 'The exact owner-word source could not be retained'
+        assert 'retry_later' not in receipt
+        return
+    assert receipt['retry_later'] and 'Inspect the current view' in notice['reason'] and 'no new review' in notice['reason']
+    assert receipt['checkpoint_ref'] in receipt['source_refs']
+    checkpoint = json.loads(read_actor_source_bytes(tmp_path, task, receipt['checkpoint_ref']))
+    assert 'result of tides-0' in json.dumps(checkpoint['messages'])
+
+    queue_fold(refused, 'Fresh commitment fold.', 'F7a:1')
+    after = _run_round_compaction(refused, frame)
+    assert ctx._context_view_receipt['status'] == 'applied' and selected() != old_pointer
+    assert dict(floor.kept_level(snap, ctx.context_fit_plan.max_projection.memory_facts).addressed)['F7a'] == ('1',)
+    assert 'Fresh commitment fold.' in json.dumps(after) and 'Refused commitment note.' not in json.dumps(after)
 
 
 def test_a_view_selection_keeps_its_mode_s_connections_form():
@@ -356,7 +456,7 @@ def test_addresses_refuse_core_and_governing_words_and_keep_prior_choices():
     for address in ("core:BIBLE", "F7:" + snap.room["lane1"][-1]["address"]):
         with pytest.raises(ValueError, match="protected"):
             floor.select_view(p, "max", [address])
-    assert p.core.memory_view_json == second.core.memory_view_json
+    assert p.core.memory_view is second.core.memory_view
 
 
 def test_a_selection_over_a_fact_of_other_forms_starts_from_the_whole_view_never_from_its_runs_or_counts():
@@ -562,13 +662,14 @@ def test_unreadable_retained_metadata_is_not_silently_regenerated(tmp_path, monk
     from ouroboros import artifacts, memory_form_facts
 
     ctx, _messages, _snapshot = _ordinary_context(tmp_path)
+    from tests._source_store_helpers import corrupt_retained_source, delete_retained_source
+
     first = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
     ref = first["source"]
-    path = artifacts.task_artifact_dir_path(tmp_path, ctx.task_id) / ref["path"]
     if damage == "absent":
-        path.unlink()
+        delete_retained_source(tmp_path, ctx.task_id, ref)
     else:
-        path.write_bytes(b"!" * ref["size"])  # Same size can still fail the digest.
+        corrupt_retained_source(tmp_path, ctx.task_id, ref, b"!" * ref["size"])  # Same size can still fail the digest.
     monkeypatch.setattr(memory_form_facts, "ordinary_composition", lambda *_: pytest.fail("missing map regenerated"))
     shown = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
     assert shown["status"] == "unavailable" and shown["reason"] == "retained_metadata_source_unreadable"
@@ -589,7 +690,7 @@ def test_a_newly_observed_snapshot_is_disclosed_and_keeps_the_old_reader(tmp_pat
     issuer = ctx._last_context_observation
     snap = replace(snap, owner_words="New governing words.")
     ctx.context_fit_plan = replace(ctx.context_fit_plan, core_sha256="new-core",
-        core=replace(ctx.context_fit_plan.core, memory_view_json=mv.snapshot_json(snap)))
+        core=replace(ctx.context_fit_plan.core, memory_view=canonical_view(snap)))
     record_context_view(ctx, messages + [{"role": "user", "content": "Another observation"}], [], fit_measurement={})
     second = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
     assert second["status"] == "different_source" and second["previous_source_sha256"] == first["source"]["sha256"]
@@ -641,7 +742,7 @@ def test_queued_b_with_only_a_map_cannot_report_it_as_bs_source_after_c(tmp_path
     a = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
     for name in ("B", "C"):
         ctx.context_fit_plan = replace(ctx.context_fit_plan, core_sha256=name,
-            core=replace(ctx.context_fit_plan.core, memory_view_json=mv.snapshot_json(replace(snap, owner_words=name))))
+            core=replace(ctx.context_fit_plan.core, memory_view=canonical_view(replace(snap, owner_words=name))))
         record_context_view(ctx, messages, [], fit_measurement={})
         if name == "B":
             issuer = ctx._last_context_observation
@@ -684,7 +785,7 @@ def test_live_exposures_merge_inspects_that_finish_after_the_worker_calculates(t
         await asyncio.wait_for(finished.get(), 5)
         a = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
         ctx.context_fit_plan = replace(ctx.context_fit_plan, core_sha256="C",
-            core=replace(ctx.context_fit_plan.core, memory_view_json=mv.snapshot_json(replace(snap, owner_words="C"))))
+            core=replace(ctx.context_fit_plan.core, memory_view=canonical_view(replace(snap, owner_words="C"))))
         host.messages.append({"role": "user", "content": "C"})
         record_live_exposure(view, "C")  # queued before B publishes
         await release.put(True)
@@ -719,7 +820,7 @@ def test_ordinary_source_survives_cold_continuation_after_uninspected_round(tmp_
     restore_continuation_state(SimpleNamespace(_ctx=resumed), state, [], {}, {}, set())
     if changed:
         resumed.context_fit_plan = replace(resumed.context_fit_plan, core_sha256="new-capture",
-            core=replace(resumed.context_fit_plan.core, memory_view_json=mv.snapshot_json(replace(snap, owner_words="New words"))))
+            core=replace(resumed.context_fit_plan.core, memory_view=canonical_view(replace(snap, owner_words="New words"))))
     else:
         monkeypatch.setattr(memory_form_facts, "ordinary_composition", lambda *_: pytest.fail("same source regenerated"))
     record_context_view(resumed, messages, [], fit_measurement={})
@@ -738,11 +839,9 @@ def test_ordinary_rounds_never_encode_snapshot_and_repeated_inspect_reuses_its_d
 
     ctx, messages, _snap = _ordinary_context(tmp_path)
     first = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
-    class Captured(str):
-        def encode(self, *_args, **_kwargs):
-            pytest.fail("unchanged snapshot encoded again")
-    ctx.context_fit_plan = replace(ctx.context_fit_plan, core=replace(ctx.context_fit_plan.core,
-        memory_view_json=Captured(ctx.context_fit_plan.core.memory_view_json)))
+    from ouroboros import memory_view_job
+
+    monkeypatch.setattr(memory_view_job, "frames", lambda *_: pytest.fail("unchanged snapshot serialized again"))
     monkeypatch.setattr(memory_form_facts, "ordinary_composition", lambda *_: pytest.fail("ordinary composition rerun"))
     uninspected = SimpleNamespace(context_fit_plan=ctx.context_fit_plan, active_context_mode="max")
     for n in range(3):
@@ -787,7 +886,7 @@ def test_detached_live_issuer_publishes_reader_to_saved_observation_without_rebi
     assert shown["view_revision"] == issuer["revision"] != current["revision"]
     assert ctx._last_context_observation is current and current["ordinary_memory"]["source"] == first["source"]
     if changed:
-        core = replace(ctx.context_fit_plan.core, memory_view_json=mv.snapshot_json(replace(snap, owner_words="New frame")))
+        core = replace(ctx.context_fit_plan.core, memory_view=canonical_view(replace(snap, owner_words="New frame")))
         ctx.context_fit_plan = rebuild(core)
         assert ctx.context_fit_plan.core_sha256 != issuer["memory_core_sha256"]
     record_context_view(ctx, messages + [{"role": "user", "content": "No inspect in C"}], [], fit_measurement={})

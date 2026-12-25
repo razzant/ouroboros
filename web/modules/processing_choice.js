@@ -16,7 +16,7 @@
  */
 import { openConfirmDialog } from './confirm_dialog.js';
 import { fmt, tr, translateString } from './i18n.js';
-import { PRICE_UNKNOWN, priceWords } from './route_editor_primitives.js';
+import { hasMediaConditionalCharge, PRICE_UNKNOWN, priceWords } from './route_editor_primitives.js';
 import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { routeSource, shortName } from './chat_model_routes.js';
 
@@ -159,9 +159,9 @@ export function tierExplanation(tier, { support = 'unknown', route = null, sourc
  * what the catalog lists, said so; never the model's Standard price, one endpoint's among several, a multiple of
  * anything, or what a call will be charged.
  */
-export function tierPriceWords(detail, tier) {
+export function tierPriceWords(detail, tier, { media = false } = {}) {
     const serving = tier && detail?.state === 'ok' && detail.complete ? detail.endpoints.filter((endpoint) => endpoint.mode === tier) : [];
-    if (!serving.length || serving.some((endpoint) => !priceWords(endpoint.price))) return '';
+    if (!serving.length || serving.some((endpoint) => !priceWords(endpoint.price) || (media && hasMediaConditionalCharge(endpoint)))) return '';
     const stated = new Set(serving.map((endpoint) => priceWords(endpoint.price, { unit: true })));
     if (stated.size === 1) return fmt('Listed at {price}.', { price: [...stated][0] });
     const figures = serving.flatMap((endpoint) => [endpoint.price, ...(Array.isArray(endpoint.price.tiers) ? endpoint.price.tiers : [])]);
@@ -176,11 +176,11 @@ export function tierPriceWords(detail, tier) {
  * transport is known to carry it), `priceOf(tier)` (a key's tier says what its endpoints list or
  * that its price is unknown; a subscription names none) and `explain(tier)`. `account`: '' Auto, null not known.
  */
-export function routeTiers({ index = null, route = null, account = '', detail = null, sourceLabel = '' } = {}) {
+export function routeTiers({ index = null, route = null, account = '', detail = null, sourceLabel = '', media = false } = {}) {
     const { lane, ceiling } = index?.tiers?.(route) || {};
     const supportOf = (tier) => tierSupport(index, route, tier, { account, detail });
     const priceOf = (tier) => (lane === 'api'
-        ? tierPriceWords(detail, tier) || `${translateString(PRICE_UNKNOWN)}.` : '');
+        ? tierPriceWords(detail, tier, { media }) || `${translateString(PRICE_UNKNOWN)}.` : '');
     const subscription = pinDecides(index, route);
     const accountLabel = !subscription ? '' : account == null ? tr('processing.account.unknown', 'Account not known')
         : account ? fmt('Pinned account {account}', { account }) : tr('processing.account.auto', 'Account: Auto');
@@ -291,37 +291,9 @@ export async function confirmChatUltrafast({ model = '', source = '', explain = 
     }));
 }
 
-/**
- * What the newest call came to, beside what was chosen (the card's fact and its sheet); '' when nothing says, or when
- * it was sent and served as asked. `last` is the work's `processing.last` receipt (`_usage_response.processing_receipt`).
- * Three things read apart: a tier sent as another one (a native setting of the route, or the host's Standard
- * continuation: `sent as Standard`) or not sent at all (`sent with no tier`, never called Standard); a tier the
- * provider served otherwise (`served Fast`); and a named tier nothing echoed (`not confirmed`).
- */
-export function servedWords(last) {
-    if (!last || typeof last !== 'object' || !last.requested) return '';
-    const asked = last.requested;
-    const sent = last.submitted || '';
-    const served = TIERS.includes(last.observed) ? last.observed : '';
-    const how = sent && sent !== asked ? fmt('sent as {submitted}', { submitted: tierWord(sent) })
-        : !sent && TIERS.includes(asked) ? tr('processing.sent.none', 'sent with no tier') : '';
-    // Echoes of several tiers are mixed, a provider word no tier folds into is said as it came: neither is a tier.
-    const came = last.observed === 'mixed' ? tr('processing.served.mixed', 'served mixed tiers')
-        : served && served !== (sent || asked) ? fmt('served {tier}', { tier: tierWord(served) })
-            : !served && nativeWords(last).length ? fmt('provider said {words}', { words: nativeWords(last).join(', ') })
-                : !served && !how && tierNamed(asked) ? tr('processing.not_confirmed', 'not confirmed') : '';
-    return how || came ? [fmt('{tier} asked', { tier: tierWord(asked) }), how, came].filter(Boolean).join(' · ') : '';
-}
-
 // The providers' own words that fold into each tier (_usage_response.processing_receipt); any other is said as it is.
 const NATIVE_FOLD = Object.freeze({ default: 'standard', standard: 'standard', priority: 'fast', fast: 'fast',
     flex: 'economy', economy: 'economy', ultrafast: 'ultrafast' });
-/** The provider's own words of a call that fold into no tier (an opaque `auto` among them), as they came. */
-function nativeWords(last) {
-    const native = Array.isArray(last?.observedNative) ? last.observedNative.filter((word) => typeof word === 'string') : [];
-    return TIERS.includes(last?.observed) || last?.observed === 'mixed' ? [] : native.filter((word) => !NATIVE_FOLD[word]);
-}
-
 /** The receipt in full, for the sheet's state line: what was asked, sent and seen. A call nothing reported a tier
  *  for is said so, whether the provider answered without one or with none at all: neither is Standard. */
 export function receiptWords(last) {
@@ -425,7 +397,8 @@ export function createTierStrip({ doc = globalThis.document, id = 'tier', onChoo
         const made = event.target?.closest?.('[data-tier]');
         if (!made || made.hidden || made.getAttribute('aria-disabled') === 'true' || view.busy) return;
         const tier = made.dataset.tier;
-        if (tier === view.choice) return;
+        // A copied room tier can be pressed again to claim it as the room's own choice (clears processing_choice_copied).
+        if (tier === view.choice && !view.copied) return;
         onChoose(tier);
     };
     const onKey = (event) => {

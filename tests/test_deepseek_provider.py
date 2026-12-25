@@ -535,13 +535,13 @@ class TestReviewWaveHardening:
         # excluding it from the cache-inclusive set starved the route of
         # witnesses after the first cold call (probed: prompt_tokens = hit + miss).
         from ouroboros import usage_accounting as ua
-        from ouroboros.capability_evidence import _DENSITY_MEMO, get_token_density
+        from ouroboros.capability_evidence import _DENSITY_MEMO, get_token_density, observe_token_density
         from ouroboros.provider_models import normalize_model_identity
 
         _DENSITY_MEMO.clear()
         try:
             root = tmp_path / "deepseek"
-            ua._observe_token_density(
+            observe_token_density(
                 ua.AttemptRequest(
                     model="deepseek/deepseek-v4-pro",
                     provider="deepseek",
@@ -549,6 +549,7 @@ class TestReviewWaveHardening:
                     drive_root=root,
                 ),
                 {"prompt_tokens": 1_500_000, "cached_tokens": 900_000},
+                drive_root_resolver=ua._drive_root,
             )
             measured = get_token_density(root, normalize_model_identity("deepseek/deepseek-v4-pro"))
             assert abs(measured - 1.5) < 1e-6

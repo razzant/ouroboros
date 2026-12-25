@@ -73,10 +73,16 @@ def _tier(value: Any) -> str:
 def normalize_legacy_effort_settings(settings: Mapping[str, Any], *, legacy_order: bool = False) -> dict[str, Any]:
     """Materialize the old effective bounds BEFORE defaults erase their absence.
 
-    Partial choices widened their bounds around Main. Canonical complete triples
-    are independent; the document reader alone opts into the old ordering.
+    Legacy partial choices widened their bounds around Main. A marked document
+    keeps independent bounds even when a partial save leaves one inherited.
     """
     result = dict(settings)
+    if settings.get(EFFORT_FORMAT_KEY) == 1:
+        # The room projection carries the values without the disk marker.
+        for key in EFFORT_RANGE_KEYS:
+            if key in result:
+                result[key] = _tier(result[key]) or SETTINGS_DEFAULTS[key]
+        return result
     if legacy_order or (any(key in settings for key in EFFORT_RANGE_KEYS) and not all(
             _tier(settings.get(key)) for key in (EFFORT_RANGE_KEYS[0], EFFORT_RANGE_KEYS[2]))):
         low, primary, high = (_tier(settings.get(key)) or str(SETTINGS_DEFAULTS[key]) for key in EFFORT_RANGE_KEYS)
@@ -123,16 +129,19 @@ def clamp_effort_into(value: str, rng: Mapping[str, str]) -> str:
 def choose_effort(
     requested: Any = "", *, pin: Any = "", model_named: Any = "",
     default_top: bool = False, binds: Optional[bool] = None,
-    rng: Optional[Mapping[str, str]] = None,
+    rng: Optional[Mapping[str, str]] = None, primary: Any = "",
 ) -> tuple[str, str]:
-    """THE effort decision for any actor: ``(level, source)``, ``source`` in EFFORT_SOURCES.
+    """Ranked effort decision: ``(level, source)``, ``source`` in EFFORT_SOURCES.
+
+    Persistent session reasoning has no rank; its dispatch decision belongs to ``persistent_reasoning``.
 
     A level encoded in the model name wins in every mode. An owner pin — a row's ``effort``,
     an explicit root effort — wins over ``requested`` while the range binds; in Cyber Pro an
     explicit request beats the pin and silence still sits on it. Otherwise the request is
     clamped into the range while it binds (``auto``) and applied as asked in Cyber Pro
-    (``cyber``); with no request the helper starts nearest the primary within its bounds,
-    or at ``max`` for ``default_top`` roles (reviewers, evolution, consciousness). Blank or
+    (``cyber``); with no request the helper starts nearest the primary within its bounds —
+    ``primary``, the level its delegating work runs at, when that is a known tier, else the
+    range's — or at ``max`` for ``default_top`` roles (reviewers, evolution, consciousness). Blank or
     unknown tiers read as absent; callers refuse an unknown request on their own surface.
     ``binds`` defaults to the runtime mode (``runtime_mode_policy.effort_range_binds``);
     ``rng`` to the task's snapshot read.
@@ -150,7 +159,7 @@ def choose_effort(
     rng = dict(rng) if rng is not None else effort_range()
     if requested:
         return (clamp_effort_into(requested, rng), "auto") if binding else (requested, "cyber")
-    return (rng["max"] if default_top else clamp_effort_into(rng["recommended"], rng)), "auto"
+    return (rng["max"] if default_top else clamp_effort_into(_tier(primary) or rng["recommended"], rng)), "auto"
 
 
 def effort_fact(requested: Any, level: str, source: str) -> dict[str, str]:
@@ -180,11 +189,11 @@ def effort_fact_phrase(fact: Mapping[str, Any], rng: Optional[Mapping[str, str]]
     return f"effort {applied}: your request {requested} moved into my human's range {bounds['min']}..{bounds['max']}"
 
 
-def resolve_effort(task_type: str) -> str:
+def resolve_effort(task_type: str, *, settings: Optional[Mapping[str, Any]] = None) -> str:
     """The effort a role starts on with no pin, request or model-named level: the range's
     recommended level for ordinary work (a chat turn, a root task, a Light synthesis), its
     top for an evolution task and a consciousness wake (``effort_range``)."""
-    rng = effort_range()
+    rng = effort_range(settings)
     return rng["max"] if (task_type or "").strip().lower() in ("evolution", "consciousness") else rng["recommended"]
 
 
@@ -236,10 +245,10 @@ VALID_SAFETY_MODES = ("full", "light", "off")
 
 
 def normalize_safety_mode(value: Any) -> str:
-    """Clamp caller-supplied safety mode to the closed enum (full / light / off)."""
-    default_val = str(SETTINGS_DEFAULTS["OUROBOROS_SAFETY_MODE"])
+    """A coverage level as written (full / light / off); any other text, blank included, reads ``full``: a typo
+    never lowers coverage. The value of an ABSENT key is the reader's to supply (``defaults_for_settings_document``)."""
     text = str(value or "").strip().lower()
-    return text if text in VALID_SAFETY_MODES else default_val
+    return text if text in VALID_SAFETY_MODES else "full"
 
 
 _SAFETY_MODE_RANK = {"full": 2, "light": 1, "off": 0}
@@ -324,6 +333,8 @@ def setting_effect(key: str) -> str:
         return "now"
     if (key in ROUTE_SETTING_KEYS and key != MODEL_CONTEXT_WINDOWS_KEY) or key == LOCAL_FALLBACK_ONLY_KEY:  # it moves the chain
         return "next_call"
+    if key == "OUROBOROS_EXTRA_CA_BUNDLE":  # also a Claudexor's next own start (claudexor_ca), never a restart of ours
+        return "next_task_engine"
     return "next_task"
 
 
@@ -392,10 +403,12 @@ def optional_bound_value(key: str, raw: Any) -> Optional[int]:
 
 # Defaults that an existing settings document keeps when it omits the key: optional numeric bounds stay on their
 # finite legacy values, and existing installs without an explicit context-mode choice stay on Max (while brand-new
-# installs without settings.json start on Low, owner 30.11.2026 2B + 1A).
+# installs without settings.json start on Low, owner 30.11.2026 2B + 1A), and without a saved coverage of the
+# owner's work stay on Full (a brand-new install starts on Light, owner 07.12.2026).
 EXISTING_DOCUMENT_DEFAULTS: dict[str, Any] = {
     **OPTIONAL_BOUND_LEGACY,
     "OUROBOROS_CONTEXT_MODE": "max",
+    "OUROBOROS_SAFETY_MODE": "full",
 }
 
 

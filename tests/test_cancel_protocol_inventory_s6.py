@@ -77,6 +77,10 @@ TERMINAL_WRITERS = {
     # worker's exception boundary and the conversation lane's) is that task's typed failed terminal, nothing spent;
     # its projector never replaces a row that is already truly terminal.
     ('ouroboros/deployment_extensions.py::record_held_task', 'STATUS_FAILED'): 'terminal',
+    # A call that failed before its voice started keeps that one attempt's typed failed
+    # terminal, written under the same intent -> result order as Stop: a Stop that won
+    # stays cancelled, and a row already truly terminal is never replaced.
+    ('ouroboros/presence_recovery.py::record_call_start_failure', 'STATUS_FAILED'): 'terminal',
     ('ouroboros/agent_task_pipeline.py::_store_task_result', 'status'): 'dynamic',
     ('ouroboros/delegate_terminal.py::record_terminal_reconciliation', 'str(existing.get("status") or STATUS_RUNNING)'): 'dynamic',
     # Foreign-root disclosure preserves CURRENT status and pointers under the
@@ -116,6 +120,9 @@ TERMINAL_WRITERS = {
     # Settlement's raw-QA carry arms only missing-evidence facts on the same
     # attempt; its locked projector returns the row's own status unchanged.
     ('ouroboros/history_retention.py::raw_evidence_custodied', 'current["status"]'): 'dynamic',
+    # Custody retries the failed memory export only. The locked projector
+    # requires the same CURRENT row and updates artifacts, not lifecycle.
+    ('ouroboros/history_retention.py::retry_recovery_memory_export', 'current["status"]'): 'dynamic',
     # #3048: a late PASS of an author's pending finish rewrites only the ended task's review and objective axes;
     # its locked projector returns the CURRENT truly terminal status unchanged and writes nothing on any other row.
     ('ouroboros/late_review_marks.py::resolve_pending_result_review', 'str(row["status"])'): 'dynamic',
@@ -144,12 +151,17 @@ TERMINAL_WRITERS = {
     ('ouroboros/promotion_intent.py::prepare_promotion_intent', '"requested"'): 'dynamic',
     ('ouroboros/promotion_intent.py::claim_promotion_intent', '"requested"'): 'dynamic',
     ('ouroboros/promotion_intent.py::reconcile_promotion_intents', '"requested"'): 'dynamic',
+    # #5691: a re-pick names its own claim in the still-prepared intent before that claim reaches the journal
+    # (routing_decision._owe_claim): "requested" stays "requested", only promotion_admission.claim_id changes.
+    ('ouroboros/gateway/routing_decision.py::_owe_claim', '"requested"'): 'dynamic',
     # #1154: the compare-and-clear of a settled terminal-projection obligation.
     # It preserves the record's CURRENT status inside the projector and publishes
     # no lifecycle transition of its own; the status argument is only the
     # primitive's required placeholder.
     ('ouroboros/terminal_projection.py::_prepare', 'stored["status"]'): 'dynamic',
     ('ouroboros/terminal_projection.py::_append_project', 'stored["status"]'): 'dynamic',
+    # A late ordinary ACK joins the current card's marker (#3418): a CAS rewrite that keeps the stored status.
+    ('ouroboros/terminal_projection.py::_confirm_published', 'row["status"]'): 'dynamic',
     # Main publication retention, retry claims and durable-chat acknowledgement
     # update readiness/receipt fields under the result lock. Each projector
     # returns CURRENT status unchanged; none originates a lifecycle transition.
@@ -194,12 +206,17 @@ TERMINAL_WRITERS = {
     ('supervisor/task_lifecycle.py::_finish_captured_running', 'STATUS_CANCELLED'): 'terminal',
     ('supervisor/task_reaper.py::reap_timed_out_task', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_assignment.py::_cancel_unauthorized_evolution', 'STATUS_CANCELLED'): 'terminal',
-    ('supervisor/worker_assignment.py::assign_tasks', 'STATUS_CANCELLED'): 'terminal',
-    ('supervisor/worker_assignment.py::assign_tasks', 'STATUS_FAILED'): 'terminal',
+    ('supervisor/worker_assignment.py::_assign_before_capacity', 'STATUS_CANCELLED'): 'terminal',
+    ('supervisor/worker_assignment.py::_assign_before_capacity', 'STATUS_FAILED'): 'terminal',
     # Runtime707: identical terminal writers now run on the existing reaper,
     # after source/CURRENT readiness checks; detection no longer writes results.
     ('supervisor/worker_health.py::_recover_crashed_task_without_terminal', 'STATUS_CANCELLED'): 'terminal',
     ('supervisor/worker_health.py::_recover_crashed_task_without_terminal', 'STATUS_FAILED'): 'terminal',
+    # #4975: the crash policy's terminal of an attempt nothing may retry is one shared writer. The reaper above calls it
+    # at the death; the archive recovery pass calls it later for the pause such a death left settling, once that working
+    # state is proven lost (restart_retention._end_lost_pause, which writes no result of its own). Its ``still`` check
+    # runs inside the result transaction, so the later caller yields to a terminal, a Stop, a saved wait or an answer.
+    ('supervisor/worker_health.py::crash_terminal', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_pool_lifecycle.py::_write_failure_result', 'final_status'): 'dynamic',
     ('supervisor/workers.py::_settle_cancelled_pending_row', 'status_cancelled'): 'dynamic',
     ('supervisor/workers.py::_terminalize_invalid_pending_depth', 'STATUS_FAILED'): 'terminal',

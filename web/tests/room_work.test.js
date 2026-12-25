@@ -1,17 +1,30 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { cardRowView, createRoomWork, hangUnderCapsules, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
+import { cardRowView, createRoomWork as mountRoomWork, hangUnderCapsules, latestRepresentedRoot, rowDetailLines, workCard } from '../modules/room_work.js';
 import { createTimelineAnchors } from '../modules/chat_render_batch.js';
+import { createHistoryReveal, protectedHistoryRows } from '../modules/chat_history_reveal.js';
+import { createChatHistoryPager } from '../modules/chat_history.js';
+import { createReviewHydrator, createReviewPresentationController, planReviewGroupFromTaskDetail, reviewGroupFromHistoryRow } from '../modules/review_presentation.js';
+import { reconcileDelegatedItems } from '../modules/delegated_activity.js';
+import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { markView } from '../modules/status_mark.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/work_status.js';
-import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { installDom, modelChromeOverlay, nextFrame, restoreDom } from './chat_dom_fixture.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
-import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, currentPayload, setMissTransport, SCOPE_SEPARATOR } from '../modules/i18n.js';
+import { createTaskEpisodes, namedFacts } from '../modules/task_episodes.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
+
+function createRoomWork({ historyPager, surfaceRow, ...props }) {
+    return mountRoomWork({ ...props, historyReveal: props.historyReveal || (historyPager && createHistoryReveal({
+        pager: historyPager, feed: props.messagesDiv, reading: props.reading, records: props.liveCardRecords || new Map(),
+        present: () => props.page.isConnected && !props.page.hidden, surface: surfaceRow,
+    })) });
+}
 
 // The instance's work state for one room, from the works a test states (the server's shapes).
 // The current complete, supervisor-ready read over an open socket: the only one that proves a room has no work.
@@ -34,17 +47,20 @@ test('a Project keeps its latest represented root: an unfinished one first, neve
     const active = { root: { isConnected: true }, finished: false };
     const child = { root: { isConnected: true }, isSubagent: true };
     const removed = { root: { isConnected: false } };
-    assert.equal(latestRepresentedRoot([done, active, child, removed]), active);
+    const folded = { root: { isConnected: true, hidden: true, dataset: { ts: '2000', episodeOf: 'active' } } };
+    assert.equal(latestRepresentedRoot([done, active, child, removed, folded]), active);
     active.finished = true;
     assert.equal(latestRepresentedRoot([done, active, child]), active);
     assert.equal(latestRepresentedRoot([child, removed]), null);
 });
 
-test('an older prepended card at the same timestamp does not become the latest root', () => {
-    const card = (offset) => ({ root: { isConnected: true, dataset: { ts: '1000' } },
-        historyPosition: { source: 'progress', offset }, finished: true });
+test('the latest root follows the feed order within the same millisecond', () => {
+    const card = (offset, tsTail = '') => ({ root: { isConnected: true,
+        dataset: { ts: '1000', tsTail, historySource: 'progress', historyOffset: String(offset) } }, finished: true });
     const newer = card(500), older = card(100);
     assert.equal(latestRepresentedRoot([newer, older]), newer);
+    const laterTail = card(20, '7'), earlierTail = card(900, '4');
+    assert.equal(latestRepresentedRoot([laterTail, earlierTail]), laterTail, 'decimal time precedes append order');
 });
 
 test('a card\'s own words as a row keep the outcome\'s tone and dot; an unfinished card that leads nowhere is a ring', () => {
@@ -74,6 +90,14 @@ test('a work\'s row goes to its current episode\'s card, else another shown epis
     assert.equal(workCard(held, new Map([['h0', helper]])), null, 'a helper card is never the work\'s place');
     assert.equal(workCard(held, new Map([['c', card({ root: { isConnected: true, hidden: true } })]])), null,
         'an earlier episode hidden under the chain\'s card is not shown');
+    // A folded earlier episode keeps a hidden shell naming the card shown in its place: that card is the work\'s.
+    const shell = card({ root: { isConnected: true, hidden: true, dataset: { episodeOf: 'mid' } } }), shown = card();
+    assert.equal(workCard({ work_id: 'first' }, new Map([['first', shell], ['mid', shown]])), shown);
+    const folded = card({ root: { isConnected: true, hidden: true, dataset: { episodeOf: 'later' } } });
+    assert.equal(workCard({ work_id: 'first' }, new Map([['first', shell], ['mid', folded]])), null,
+        'a shell folded under another shell lands nowhere');
+    assert.equal(workCard({ work_id: 'first' }, new Map([['first', shell], ['mid', card({ isSubagent: true })]])), null,
+        'a helper is never the place, folded or not');
 });
 
 // Both sheets under a bar (the work list, the consciousness chip's Shade) hang from one measure (DESIGN "Room work
@@ -156,13 +180,13 @@ test('the mounted list holds its order while open, settles ended work and only n
         assert.deepEqual(ids(), ['t-run']);
         // A question arriving while open joins at the end: order holds under the reader.
         works = [running('t-run'), asking('t-ask', 'q-ask')];
-        shade.update();
+        shade.update(); nextFrame();
         assert.deepEqual(ids(), ['t-run', 't-ask']);
         // Each row's one mark: moving work in its word's ink, the owner's amber dot where the question waits.
         assert.deepEqual([markOf(list.children[0]), markOf(list.children[1])], [['moving', 'ink'], ['dot', 'owner']]);
         // Work that ends while open keeps its row, says so, and offers nothing.
         works = [asking('t-ask', 'q-ask')];
-        shade.update();
+        shade.update(); nextFrame();
         const ended = list.children[0];
         assert.equal(ended.dataset.settled, '1');
         assert.equal(ended.dataset.tone, 'ended');
@@ -183,7 +207,7 @@ test('the mounted list holds its order while open, settles ended work and only n
         // Reconcile ended-only Main membership before returning focus: a now-disabled
         // status trigger cannot be the keyboard owner's next place.
         works = [];
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(shade.isOpen(), true);
         trigger.click();
         assert.equal(shade.isOpen(), false);
@@ -365,6 +389,185 @@ test('a question row\'s name leads to its question, never to a history read; a w
     } finally { shade?.destroy(); restoreDom(prior); }
 });
 
+// DESIGN "Room work status": after Continue a Project's one card stands at the current episode, Main's portal at the
+// original request. A row goes to where its card stands, and a hidden earlier shell never takes the keyboard.
+test('a continued work\'s row reads its current episode in a Project and its own id in Main; the shown card\'s Details take focus', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const shades = [];
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const run = async (asPanel, loaded, portal = false) => {
+            let page, badge, messages;
+            const holder = node('div', 'holder', mount);
+            if (asPanel) ({ page, badge, messages } = projectRoom(holder));
+            else {
+                page = node('div', 'page', holder);
+                const header = node('div', 'chat-page-header', page);
+                node('div', 'app-page-title-row', node('div', 'app-page-title-block', header));
+                badge = node('span', 'status-badge thinking', node('div', 'app-page-actions ui-chrome-group', header));
+                messages = node('div', 'chat-messages', page);
+            }
+            const asked = [], focused = [];
+            const card = (id, shown) => {
+                const root = node('div', 'chat-live-card', messages), disclosure = node('button', 'details', root);
+                root.dataset.taskId = id;
+                if (portal) root.dataset.portal = '1';
+                root.hidden = !shown;
+                disclosure.getClientRects = () => (shown && !portal ? [{}] : []);
+                disclosure.focus = () => focused.push(`${id}:details`);
+                root.focus = () => focused.push(`${id}:card`);
+                return { root, disclosureEl: disclosure };
+            };
+            const records = new Map();
+            if (loaded) { records.set('t-first', card('t-first', false)); records.set('t-cur', card('t-cur', true)); }
+            const historyPager = { pageOf: () => 'replay:recent', revisit: async () => ({ status: 'applied' }),
+                around: async (address) => { asked.push(address); return { status: 'anchor', anchor: { state: 'absent' } }; } };
+            const shade = createRoomWork({ page, asPanel, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true },
+                reading: { stick: false, cancel() {}, scroll() {}, claim: () => () => true }, historyPager,
+                captureVisibleTimelineAnchor: () => null,
+                works: () => workState([running('t-first', { episode: { task_id: 't-cur', live: true } })], room('working')),
+                liveCardRecords: records, pendingSubmissions: new Map() });
+            shades.push(shade);
+            holder.querySelector('.rw-trigger').click();
+            const list = holder.querySelector('.rw-list');
+            list.children.find((el) => el.dataset.id === 't-first').querySelector('.rw-main').click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            return { asked, focused };
+        };
+        // A Project reads the page of the card it shows; a confirmed absent of a live episode falls back to the work's
+        // own message (here absent too: the row then says none of it is saved in this chat).
+        assert.deepEqual((await run(true, false)).asked, ['task:t-cur', 'task:t-first'],
+            'a Project reads the card it shows, then the work\'s own message when none of the episode is saved');
+        assert.deepEqual((await run(false, false)).asked, ['task:t-first'], 'Main keeps its portal\'s place: the work\'s own id');
+        assert.deepEqual((await run(true, true)).focused, ['t-cur:details'], 'the shown card\'s Details, never the hidden shell\'s');
+        assert.deepEqual((await run(false, true)).focused, ['t-cur:details'], 'a native Main card has its own keyboard Details');
+        assert.deepEqual((await run(false, true, true)).focused, ['t-cur:card'], 'a Main portal has no keyboard Details');
+    } finally { shades.forEach((shade) => shade.destroy()); restoreDom(prior); }
+});
+
+// DESIGN "Room work status": the current episode\'s card may be let go with its page while an earlier episode\'s shell,
+// folded under a shown successor, stays. The row then leads to that successor without reading history and takes the
+// keyboard to its own Details; no row lands on a hidden shell, the Project\'s latest one included.
+test('a work whose current card left the page goes to the card its folded earlier episode stands under, without a read', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: false, json: async () => ({}) }));
+    const shades = [];
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const holder = node('div', 'holder', mount);
+        const { page, badge, messages } = projectRoom(holder);
+        const focused = [], asked = [];
+        const card = (id, shown) => {
+            const root = node('div', 'chat-live-card', messages), disclosure = node('button', 'details', root);
+            root.dataset.taskId = id;
+            root.hidden = !shown;
+            disclosure.getClientRects = () => (shown ? [{}] : []);
+            disclosure.focus = () => focused.push(`${id}:details`);
+            root.focus = () => focused.push(`${id}:card`);
+            return { root, disclosureEl: disclosure };
+        };
+        const first = card('t-first', false), mid = card('t-mid', true);
+        first.root.dataset.episodeOf = 't-mid';
+        const shade = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages,
+            ws: { isConnected: () => false },  // offline: no read could answer
+            reading: { stick: false, cancel() {}, scroll() {}, claim: () => () => true },
+            historyPager: { pageOf: () => null, revisit: async () => ({}),
+                around: async (address) => { asked.push(address); return { status: 'error' }; } },
+            captureVisibleTimelineAnchor: () => null,
+            works: () => workState([running('t-first', { episode: { task_id: 't-cur', live: true } })], room('working')),
+            liveCardRecords: new Map([['t-first', first], ['t-mid', mid]]), pendingSubmissions: new Map() });
+        shades.push(shade);
+        holder.querySelector('.rw-trigger').click();
+        const row = holder.querySelector('.rw-list').children.find((el) => el.dataset.id === 't-first');
+        assert.equal(row.querySelector('.rw-main').dataset.target, 'card', 'the row names a card on screen, not a history lookup');
+        row.querySelector('.rw-main').click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.deepEqual([asked, focused], [[], ['t-mid:details']], 'no read; the shown successor\'s Details take the keyboard');
+        assert.deepEqual(focused.filter((at) => at !== 't-mid:details'), [], 'neither hidden shell is ever a landing');
+    } finally { shades.forEach((shade) => shade.destroy()); restoreDom(prior); }
+});
+
+// DESIGN "Room work status": the room reads history around the work's first message. A Project's live episode can
+// stand before any of its rows are saved: the row's read that confirmed none of it here falls back to the work's own
+// first message under the same gesture — never a read that could not tell, and never over a navigation that came between.
+test('a live episode with no saved row yet falls back to the work\'s own message; an unknown read is not re-asked and a superseded gesture keeps its own landing', async () => {
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const shades = [];
+    try {
+        const node = (tag, cls, parent) => {
+            const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+        };
+        const settle = async () => { for (let i = 0; i < 4; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+        const run = async (answer, superseded = false) => {
+            let page, badge, messages;
+            const holder = node('div', 'holder', mount);
+            ({ page, badge, messages } = projectRoom(holder));
+            const asked = [], focused = [];
+            // The work's card is drawn nowhere: its current episode's root was let go with the page that held it.
+            const goneRoot = node('div', 'chat-live-card', node('div', 'away', holder));
+            goneRoot.remove();
+            // Another work with its card drawn: its row navigates at once, and a press on it between the two reads
+            // is the gesture this lookup must not take over.
+            const otherRoot = node('div', 'chat-live-card', messages);
+            otherRoot.dataset.taskId = 't-other';
+            const otherDisclosure = node('button', 'details', otherRoot);
+            otherDisclosure.getClientRects = () => [{}];
+            otherDisclosure.focus = () => focused.push('t-other:details');
+            // The page the fallback read draws: the work's own first message, in this room once that read drew it.
+            const firstRow = node('div', 'chat-bubble user', holder);
+            firstRow.dataset.taskId = 't-first';
+            firstRow.focus = () => focused.push('work:first-message');
+            let supersedeNow = null;
+            const historyPager = { pageOf: () => 'replay:recent', revisit: async () => ({ status: 'applied' }),
+                around: async (address) => {
+                    asked.push(address);
+                    if (address === 'task:t-first' && supersedeNow) supersedeNow();
+                    const drawn = answer(address);
+                    if (address === 'task:t-first' && drawn?.status === 'applied') messages.appendChild(firstRow);
+                    return drawn;
+                } };
+            const shade = createRoomWork({ page, asPanel: true, statusBadge: badge, messagesDiv: messages,
+                ws: { isConnected: () => true },
+                reading: { stick: false, cancel() {}, scroll() {}, claim: () => () => true }, historyPager,
+                captureVisibleTimelineAnchor: () => null,
+                works: () => workState([running('t-first', { episode: { task_id: 't-cur', live: true } }),
+                    running('t-other')], room('working')),
+                liveCardRecords: new Map([['t-cur', { root: goneRoot }], ['t-other', { root: otherRoot, disclosureEl: otherDisclosure }]]),
+                pendingSubmissions: new Map() });
+            shades.push(shade);
+            holder.querySelector('.rw-trigger').click();
+            const list = holder.querySelector('.rw-list');
+            const rowOf = (id) => list.children.find((el) => el.dataset.id === id);
+            if (superseded) supersedeNow = () => rowOf('t-other').querySelector('.rw-main').click();
+            rowOf('t-first').querySelector('.rw-main').click();
+            await settle();
+            return { asked, focused, rowOf };
+        };
+        const absent = { status: 'anchor', anchor: { state: 'absent' } };
+        const drawn = { status: 'applied', anchor: { state: 'found', history_id: 'r-first' } };
+        // The episode's read confirmed none of it here: the same gesture reads the work's own first message and lands there.
+        assert.deepEqual((await run((address) => (address === 'task:t-cur' ? absent : drawn))).asked,
+            ['task:t-cur', 'task:t-first'], 'a confirmed absent falls back to the work\'s own message');
+        assert.deepEqual((await run((address) => (address === 'task:t-cur' ? absent : drawn))).focused,
+            ['work:first-message'], 'the fallback lands on the work\'s message, not on a told-absent row');
+        // A read that could not tell is not retried under the same press.
+        assert.deepEqual((await run(() => ({ status: 'error', error: new Error('the read could not tell') }))).asked,
+            ['task:t-cur'], 'an unknown read answers once; the fallback is only for a confirmed absent');
+        // A navigation that came between the two reads keeps its own landing; the dropped lookup takes over nothing.
+        const between = await run((address) => (address === 'task:t-cur' ? absent : drawn), true);
+        assert.deepEqual(between.asked, ['task:t-cur', 'task:t-first']);
+        assert.deepEqual(between.focused, ['t-other:details'], 'the superseding gesture\'s landing stands');
+        // Both reads confirmed none: the answer holds, and a press opens the row's details instead of asking again.
+        const neither = await run(() => absent);
+        neither.rowOf('t-first').querySelector('.rw-main').click();
+        await settle();
+        assert.deepEqual(neither.asked, ['task:t-cur', 'task:t-first'], 'a confirmed answer holds while the work\'s facts stay');
+    } finally { shades.forEach((shade) => shade.destroy()); restoreDom(prior); }
+});
+
 test('a question row says its own words as long as its turn item makes the row, read or no read', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let shade = null;
@@ -393,7 +596,7 @@ test('a question row says its own words as long as its turn item makes the row, 
         assert.deepEqual(names(), ['Which output format?']);
         // A body that still lists the item but did not carry its row keeps the row the item came with.
         state = reconcileWorkState(state, read([item], []), 1);
-        shade.update();
+        shade.update(); nextFrame();
         assert.deepEqual(names(), ['Which output format?']);
         // The item gone, its words go with it: nothing holds a row for a question the turn no longer lists.
         state = reconcileWorkState(state, read([], []), 1);
@@ -401,7 +604,7 @@ test('a question row says its own words as long as its turn item makes the row, 
         // An item that never had its row says what the item itself says: an answer whose delivery is unknown is
         // not an unanswered question (a carried item across a read with a gap).
         state = reconcileWorkState(emptyWorkState(), read([{ ...item, quiz_id: 'sent', code: 'delivery_unknown' }, item], []), 1);
-        shade.update();
+        shade.update(); nextFrame();
         const words = Object.fromEntries(list.children.filter((el) => el.dataset.id?.startsWith('question:'))
             .map((el) => [el.dataset.id, el.querySelector('.rw-word').textContent]));
         assert.deepEqual(words, { 'question:t-ended:sent': 'Answer recorded · delivery unknown',
@@ -436,12 +639,12 @@ test('a pending send keeps its slot until its work is listed; the work takes the
         const card = node('div', 'chat-live-block', messages);
         records.set('turn-1', { root: card, groupId: 'turn-1', phase: 'working' });
         // The send's own row takes the slot until the work that answers it is listed.
-        work.update();
+        work.update(); nextFrame();
         const sendRow = list.children.find(el => el.dataset.id === 'pending:send-1');
         assert.ok(sendRow, 'the owner\'s own unconfirmed send has its row');
         works = [work_({ activity_id: 'turn-1', kind: 'direct_chat', chat_id: 1, client_message_id: 'send-1' })];
         pending.clear();
-        work.update();
+        work.update(); nextFrame();
         const existing = turns()[0];
         assert.equal(turns().length, 1, 'the send and its work converge to one tracked view');
         assert.equal(existing, sendRow, 'the work takes the send\'s own node and slot');
@@ -479,7 +682,7 @@ test('a work the server lists but cannot confirm keeps its Stop; a work kept fro
         assert.equal(more(), 1, 'the server offers Stop for work it lists, confirmed or not');
         // The next body is incomplete and omits it: the row stays unconfirmed, with nothing to press.
         state = reconcileWorkState(state, { supervisor_ready: true, ...projection(1, [], null, false) }, 1);
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(row().dataset.tone, 'unknown');
         assert.equal(more(), 0, 'a work no current body lists has no controls');
     } finally { shade?.destroy(); restoreDom(prior); }
@@ -499,11 +702,15 @@ test('a row names its card\'s coined name first, then its work\'s own name; a ho
         const messages = node('div', 'chat-messages', page);
         const card = node('div', 'chat-live-block', messages);
         const record = { root: card, groupId: 't-run', suggestedName: 'Compare the cited pages' };
-        let ready = true;
+        let ready = true, workName = 'Source comparison';
+        const pendingSuggestedNames = new Map();
+        let runTitle, workAttempt = 1;
         shade = createRoomWork({ page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true },
-            reading: { cancel() {}, scroll() {} }, works: () => workState([running('t-run', { name: 'Source comparison' })],
-                room('working')), liveCardRecords: new Map([['t-run', record]]), pendingSubmissions: new Map(),
-            hostReady: () => ready });
+            reading: { cancel() {}, scroll() {} }, works: () => reconcileWorkState(emptyWorkState(), {
+                ...projection(1, [running('t-run', { name: workName })], room('working')), supervisor_ready: true,
+                active_chat_activities: [{ activity_id: 't-run', task_attempt: workAttempt, run_title: runTitle }],
+            }, 1), liveCardRecords: new Map([['t-run', record]]), pendingSubmissions: new Map(),
+            hostReady: () => ready, pendingSuggestedNames });
         titleRow.children.find((el) => el.classList.contains('rw-trigger')).click();
         const list = header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
         const row = () => list.children.find((el) => el.dataset.id === 't-run');
@@ -512,17 +719,45 @@ test('a row names its card\'s coined name first, then its work\'s own name; a ho
         // The card's coined name is the newest: the server's work name may still lag behind it.
         assert.equal(name(), 'Compare the cited pages');
         record.suggestedName = '';
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(name(), 'Source comparison', 'without a coined name, the work\'s own name');
         assert.deepEqual([row().dataset.tone, more()], ['live', 1]);
         // A host that is not ready proves nothing current: the row stays, unknown and with nothing to press.
         ready = false;
-        shade.update();
+        shade.update(); nextFrame();
         assert.deepEqual([row().dataset.tone, more()], ['unknown', 0]);
         ready = true;
-        shade.update();
+        shade.update(); nextFrame();
         assert.deepEqual([row().dataset.tone, more()], ['live', 1]);
-    } finally { shade?.destroy(); restoreDom(prior); }
+        // A task_named may arrive while the room still has neither a card name nor a named census row.
+        setMissTransport(() => Promise.resolve(null));
+        applyPayload({ language: 'ru', english: false, entries: { 'code:task.title.own_time': { text: 'Своё время' } } });
+        workName = '';
+        // Before the first census name, the notification's own stamped words are still usable.
+        pendingSuggestedNames.set('t-run', namedFacts(undefined, 'Own time', undefined, false, { own_time_title: true }));
+        shade.update(); nextFrame();
+        assert.equal(name(), 'Своё время');
+        workName = 'Own time';
+        // Now the unnumbered notification cannot vouch for the origin of census work.name.
+        shade.update(); nextFrame();
+        assert.equal(name(), 'Own time');
+        runTitle = { text: 'Own time', task_attempt: 1, own_time_title: true };
+        shade.update(); nextFrame();
+        assert.equal(name(), 'Своё время');
+        workAttempt = 2;
+        shade.update(); nextFrame();
+        assert.equal(name(), 'Own time', 'another attempt cannot lend its host provenance');
+        runTitle = { text: 'Own time', task_attempt: 2 };  // identical, but authored
+        shade.update(); nextFrame();
+        assert.equal(name(), 'Own time');
+        workName = '';
+        runTitle = undefined;
+        shade.update(); nextFrame();
+        assert.equal(name(), 'Own time', 'an old early stamp cannot name a resumed attempt as a host title');
+        pendingSuggestedNames.set('t-run', namedFacts(pendingSuggestedNames.get('t-run'), 'Own time'));
+        shade.update(); nextFrame();
+        assert.equal(name(), 'Own time');
+    } finally { applyPayload({ language: '', english: true, entries: {} }); shade?.destroy(); restoreDom(prior); }
 });
 
 test('the one mark after the word is the room\'s shape, in the owner\'s hue while the owner\'s move stands, Online\'s own dot at rest', () => {
@@ -557,7 +792,7 @@ test('the one mark after the word is the room\'s shape, in the owner\'s hue whil
             badge.title = view.title || '';  // a failed start's cause (chat.js setStatus), the list's Details
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber,
                 step: view.step || '' });
-            work.update();
+            work.update(); nextFrame();
             return [trigger.dataset.tone, mark.hidden ? 'hidden' : mark.dataset.shape, mark.dataset.hue,
                 waitNote.hidden ? '' : waitNote.textContent];
         };
@@ -565,7 +800,7 @@ test('the one mark after the word is the room\'s shape, in the owner\'s hue whil
         const question = { turn: [{ kind: 'question', task_id: 't-ask', quiz_id: 'q-1' }] };
         const action = { turn: [{ kind: 'action', task_id: 't-q' }] };
         // Before the producer's first answer (no tone on the badge) the control never claims Online.
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([trigger.dataset.tone, mark.hidden], ['offline', true]);
         // The work's shape in the word's ink: it moves, holds still, stands paused, is unconfirmed.
         assert.deepEqual(paint(roomStatusView(inRoom('working'))), ['live', 'moving', 'ink', '']);
@@ -618,7 +853,7 @@ test('on a phone-width bar a preparing room drops its start step before its word
     for (const rule of ['.status-badge[data-step]:not([data-step=""])::after { content: " · " attr(data-step); }',
         '.rw-trigger[data-step="off"] .status-badge::after { content: none; }',
         '.rw-trigger[data-word="off"] .status-badge { display: none; }']) assert.ok(css.includes(rule), rule);
-    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+    const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }), { windowEvents: true });
     let work, resized = null;
     try {
         globalThis.ResizeObserver = class { constructor(fn) { resized = fn; } observe() {} disconnect() {} };
@@ -631,28 +866,29 @@ test('on a phone-width bar a preparing room drops its start step before its word
         const badge = node('span', 'status-badge thinking', node('div', 'app-page-actions ui-chrome-group', header));
         // Those rules at 7 px a character: the step shows unless the control drops it, the word unless the control
         // drops it whole, and the badge clips at the width the bar leaves it.
-        let space = 600;
+        let space = 600, measured = 0;
         const shown = () => {
             const off = badge.parentNode.dataset;
             if (off.word === 'off') return '';
             return badge.textContent + (badge.dataset.step && off.step !== 'off' ? ` · ${badge.dataset.step}` : '');
         };
-        Object.defineProperty(badge, 'scrollWidth', { get: () => 7 * shown().length });
+        Object.defineProperty(badge, 'scrollWidth', { get: () => { measured += 1; return 7 * shown().length; } });
         Object.defineProperty(badge, 'clientWidth', { get: () => Math.min(7 * shown().length, space) });
         Object.defineProperty(titleRow, 'clientWidth', { get: () => space });
-        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page),
+        work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
             ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
             works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
         const trigger = titleRow.children.find(el => el.classList.contains('rw-trigger'));
-        const paint = (state) => {
-            const view = roomStatusView(state);
+        const paint = (state, options) => {
+            const view = roomStatusView(state, options);
             badge.textContent = view.text;
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber,
                 step: view.step || '' });
-            work.update();
+            badge.statusTitle = view.stepSource ? { source: `${view.wordSource} · ${view.stepSource}` } : null;
+            work.update(); nextFrame();
             return [shown(), trigger.title];
         };
-        const resize = (width) => { space = width; resized([{ target: header }]); return [shown(), trigger.title]; };
+        const resize = (width) => { space = width; resized([{ target: header }]); nextFrame(); return [shown(), trigger.title]; };
         const whole = 'Preparing · Building context';
         const preparing = reconcileWorkState(emptyWorkState(),
             { supervisor_ready: true, ...structuredClone(SERVER_CASES.direct_preparing) }, 1);
@@ -664,7 +900,101 @@ test('on a phone-width bar a preparing room drops its start step before its word
         // A room without a step is fitted by its word alone.
         assert.deepEqual(paint(workState([], room('working'))), ['Working', 'Working']);
         assert.deepEqual(resize(40), ['', 'Working']);
-    } finally { work?.destroy(); restoreDom(prior); }
+        resize(600);
+        paint(preparing);
+        modelChromeOverlay(document, [trigger, badge], [badge]);
+        const badgeTitle = 'Preparation details';
+        badge.title = badgeTitle;
+        const wordScope = '.rw-trigger[data-word="off"]', stepScope = '.rw-trigger[data-step="off"]';
+        const closest = trigger.closest.bind(trigger);
+        trigger.closest = selector => ((selector === wordScope && trigger.dataset.word === 'off')
+            || (selector === stepScope && trigger.dataset.step === 'off')) ? trigger : closest(selector);
+        const badgeScope = `${stepScope} .status-badge`, hiddenBadgeScope = `${wordScope} .status-badge`;
+        const openBadgeScope = `.rw-trigger[data-open="1"]:not([data-step="off"]) .status-badge`;
+        const badgeClosest = badge.closest.bind(badge);
+        badge.closest = selector => ((selector === badgeScope && trigger.dataset.step === 'off')
+            || (selector === hiddenBadgeScope && trigger.dataset.word === 'off')
+            || (selector === openBadgeScope && trigger.dataset.open === '1' && trigger.dataset.step !== 'off'))
+            ? badge : badgeClosest(selector);
+        const entries = {
+            [`${whole}${SCOPE_SEPARATOR}${wordScope}`]: { text: 'Aucun mot affiché', provenance: 'imported' },
+            [`${whole}${SCOPE_SEPARATOR}${stepScope}`]: { text: 'Étape masquée', provenance: 'imported' },
+            [whole]: { text: 'Préparation complète' },
+            [`Preparing${SCOPE_SEPARATOR}${badgeScope}`]: { text: 'En cours' },
+            [`${badgeTitle}${SCOPE_SEPARATOR}${badgeScope}`]: { text: 'Détails de l’étape masquée' },
+        };
+        applyPayload({ language: 'fr', revision: 1, entries });
+        const writes = [];
+        const set = trigger.setAttribute.bind(trigger);
+        trigger.setAttribute = (attr, value) => { if (attr === 'title') writes.push(value); set(attr, value); };
+        assert.deepEqual(resize(60), ['En cours', 'Étape masquée'], 'the 56 px scoped word fits; the 63 px wide word does not');
+        assert.equal(badge.title, 'Détails de l’étape masquée');
+        const fittedLabel = badge.firstChild;
+        work.update(); nextFrame();
+        assert.equal(badge.firstChild, fittedLabel, 'an equal paint preserves the fitted translation');
+        assert.deepEqual(resize(190), ['En cours', 'Étape masquée'], 'the full phrase is 196 px, not 189 px');
+        assert.deepEqual(resize(40), ['', 'Aucun mot affiché']);
+        assert.deepEqual(resize(60), ['En cours', 'Étape masquée']);
+        assert.deepEqual(resize(600), [whole, 'Préparation complète']);
+        assert.equal(badge.title, badgeTitle);
+        assert.deepEqual(writes, ['Étape masquée', 'Aucun mot affiché', 'Étape masquée', 'Préparation complète']);
+
+        assert.deepEqual(resize(190), ['En cours', 'Étape masquée']);
+        const beforeRevision = measured;
+        applyPayload({ language: 'fr', revision: 2, entries: { ...entries, Preparing: { text: 'Prêt' },
+            [`Preparing${SCOPE_SEPARATOR}${openBadgeScope}`]: { text: 'Préparation' } } });
+        assert.equal(badge.textContent, 'En cours', 'the dictionary still says the same thing in the folded scope');
+        assert.equal(measured, beforeRevision, 'the language event only schedules the fit');
+        nextFrame();  // No resize and no status update: take the language event alone.
+        assert.deepEqual([shown(), trigger.title, badge.title], ['Prêt · Building context', 'Préparation complète', badgeTitle]);
+        assert.equal(measured, beforeRevision + 1, 'the 161 px whole label fits on the first measure');
+        resized([{ target: titleRow }]); // The content-sized capsule can report its own fitted width.
+        work.update(); nextFrame();
+        assert.equal(measured, beforeRevision + 1, 'a matching resize delivery and equal poll do not refit');
+        trigger.click();
+        assert.equal(shown(), 'En cours', 'the open scope makes the full label too wide again');
+        work.close();
+        assert.equal(shown(), 'Prêt · Building context', 'closing the list retries fit even with the same folded word');
+
+        applyPayload({ language: 'fr', entries: {
+            Preparing: { text: 'En route' },
+            [`Preparing${SCOPE_SEPARATOR}${badgeScope}`]: { text: 'Préparation en cours' },
+        } });
+        assert.equal(resize(600)[0], 'En route · Building context');
+        assert.equal(resize(90)[0], '', 'the longer scoped word does not fit even though the ordinary word does');
+        assert.equal(resize(150)[0], 'Préparation en cours');
+        assert.equal(resize(600)[0], 'En route · Building context');
+
+        applyPayload({ language: 'fr', entries: {
+            [`Working${SCOPE_SEPARATOR}${hiddenBadgeScope}`]: { text: 'Actif' },
+            [`Sending${SCOPE_SEPARATOR}${hiddenBadgeScope}`]: { text: 'Actif' },
+            Sending: { text: 'Envoi' },
+        } });
+        const working = workState([], room('working'));
+        paint(working);
+        assert.equal(resize(40)[0], '', 'Working is wider than the bar');
+        assert.equal(badge.textContent, 'Actif');
+        const beforeSend = measured;
+        assert.equal(paint(workState(), { sending: true })[0], 'Envoi', 'the same hidden translation cannot mask a new source');
+        assert.equal(measured, beforeSend + 1, 'the shorter ordinary translation fits, with the same live dots');
+
+        applyPayload({ language: 'fr', entries: {
+            [`Working${SCOPE_SEPARATOR}${hiddenBadgeScope}`]: { text: 'Actif' },
+            Sending: { text: 'Envoi' },
+        } });
+        paint(working);
+        assert.equal(shown(), '', 'Working still clips with its original hidden scope');
+        assert.equal(badge.textContent, 'Actif');
+        const beforeLiteral = measured;
+        assert.equal(paint(workState(), { sending: true })[0], 'Envoi', '35 px fits on the first paint without a scoped Sending entry');
+        assert.equal(measured, beforeLiteral + 1);
+        assert.equal(trigger.dataset.word, undefined);
+        const fittedNode = badge.firstChild, titlesAfterFit = writes.length;
+        work.update(); nextFrame();
+        assert.equal(measured, beforeLiteral + 1, 'an equal poll does not measure again');
+        assert.equal(badge.firstChild, fittedNode, 'an equal poll keeps the translated word in its node');
+        assert.equal(writes.length, titlesAfterFit, 'an equal poll does not rewrite the title');
+    } finally { applyPayload({ language: 'en' }); work?.destroy(); restoreDom(prior); }
 });
 
 // A Project's bar and its room, as app.js and chat.js mount them: the name in the title row, the consciousness chip,
@@ -686,7 +1016,8 @@ function projectRoom(mount) {
 
 // DESIGN "Shell": a Project's name keeps one line and wins its bar. Where the room covers Main (a phone, a finger's docked
 // column) a name that line still cuts makes the consciousness chip show its brain alone (the chip's name keeps the whole
-// state); a desk keeps the chip's word and the name ends in an ellipsis; a name that fits leaves the chip whole.
+// state); a desk keeps the chip's word while the cut name still shows its start (here unmeasured, so shown; the browser
+// measures the start, tests/test_room_work_browser.py); a name that fits leaves the chip whole.
 test('a Project bar gives its one-line name the chip\'s word where the room covers Main, only while the name is cut', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work, resized = null, relayout = null;
@@ -708,24 +1039,25 @@ test('a Project bar gives its one-line name the chip\'s word where the room cove
             ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
             works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
         const fit = () => chip.dataset.fit || 'whole';
-        const named = (chars) => { length = chars; width += 1; resized([{ target: bar }]); return fit(); };
+        const named = (chars) => { length = chars; width += 1; resized([{ target: bar }]); nextFrame(); return fit(); };
         assert.equal(named(20), 'whole', 'a name that fits leaves the chip whole');
         assert.equal(named(36), 'mark', 'a name its one line would cut: the chip shows its brain alone');
         assert.equal(named(60), 'mark', 'still cut beside the brain: the name ends in an ellipsis, the chip stays small');
         assert.equal(named(12), 'whole', 'a short name gives the chip its word back');
-        // A desk keeps the chip's word and lets the name end in an ellipsis; a layout switch fits again.
+        // A desk keeps the chip's word while the name, ending in an ellipsis, still shows its start; a layout switch
+        // fits again.
         length = 60;
         root.dataset.layout = 'docked';
-        relayout();
+        relayout(); nextFrame();
         assert.equal(fit(), 'whole', 'a desk keeps the chip\'s word beside a cut name');
         root.dataset.pointer = 'coarse';
-        relayout();
+        relayout(); nextFrame();
         assert.equal(fit(), 'mark', 'a finger\'s docked Project covers Main: the cut name takes the word');
         root.dataset.pointer = 'fine';
-        relayout();
+        relayout(); nextFrame();
         assert.equal(fit(), 'whole', 'a mouse again: the panel beside Main keeps the chip\'s word');
         root.dataset.layout = 'stack';
-        relayout();
+        relayout(); nextFrame();
         assert.equal(fit(), 'mark', 'back on a phone the cut name takes the word again');
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -759,7 +1091,7 @@ test('a Project\'s list opens on its whole name, also with no work, and says whe
         assert.deepEqual([note.textContent, note.hidden], ['Nothing running or queued.', false]);
         // With work listed the name still leads and the empty sentence goes.
         works = [running('t-run')];
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual(list.children.map((row) => row.dataset.id), ['t-run']);
         assert.equal(surface.querySelector('.rw-shade-body').children[0], head);
         assert.equal(note.hidden, true, 'nothing to say while work is listed');
@@ -767,7 +1099,7 @@ test('a Project\'s list opens on its whole name, also with no work, and says whe
         assert.equal(work.isOpen(), false);
         assert.equal(trigger.disabled, false, 'the title stays a door once the work ends');
         works = [];
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, false);
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -789,10 +1121,10 @@ test('an open list says the socket is down, and that the server answers once the
         titleRow.click();
         assert.deepEqual([note.textContent, note.hidden], ['Reconnecting — showing the last known state.', false]);
         answers = true;
-        work.update();
+        work.update(); nextFrame();
         assert.equal(note.textContent, 'The server answers, but live updates cannot connect. Retrying automatically. If you use a proxy, check WebSocket forwarding and the server log.');
         connected = true;
-        work.update();
+        work.update(); nextFrame();
         assert.equal(note.textContent, 'Nothing running or queued.', 'an open socket ends it, whatever was observed');
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -816,7 +1148,7 @@ test('a room says Nothing running or queued only on a complete current read; oth
             Object.assign(badge.dataset, { tone: 'online', mark: 'none', owner: '', amber: '' });
             const host = createHostStart();
             let state = emptyWorkState(), work = null;
-            const apply = (data, time) => { state = reconcileWorkState(state, data, 1, true, time); host.read(data); work?.update(); };
+            const apply = (data, time) => { state = reconcileWorkState(state, data, 1, true, time); host.read(data); work?.update(); nextFrame(); };
             const source = createStateSnapshotSequencer(apply, () => Date.now(), (time) => apply(null, time));
             work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
                 ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, works: () => state,
@@ -886,10 +1218,10 @@ test('Main with no work opens its list for that sentence, and closes it when the
             reading: { cancel() {}, scroll() {} }, works: () => workState(), liveCardRecords: new Map(),
             pendingSubmissions: new Map() });
         const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, true, 'a plain reconnect in an empty Main has nothing to list');
         answers = true;
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, false);
         trigger.click();
         assert.equal(work.isOpen(), true);
@@ -897,7 +1229,7 @@ test('Main with no work opens its list for that sentence, and closes it when the
         assert.deepEqual([note.textContent, note.hidden],
             ['The server answers, but live updates cannot connect. Retrying automatically. If you use a proxy, check WebSocket forwarding and the server log.', false]);
         connected = true;
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'the open socket ends the sentence and its list');
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -921,7 +1253,7 @@ test('a starting host opens even an empty Main\'s list, which says in words what
             reading: { cancel() {}, scroll() {} }, works: () => workState(), liveCardRecords: new Map(),
             pendingSubmissions: new Map() });
         const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, false, 'the start is something to say, without a pointer over the title');
         trigger.click();
         assert.equal(work.isOpen(), true);
@@ -929,18 +1261,18 @@ test('a starting host opens even an empty Main\'s list, which says in words what
         assert.deepEqual([note.textContent, note.hidden], ['Messages are saved and answered once the start finishes. '
             + 'Now: loading extensions, preparing task transport.', false]);
         latest = { ...latest, boot: { ...latest.boot, steps: [{ name: 'startup:worker_spawn', state: 'running' }] } };
-        work.update();
+        work.update(); nextFrame();
         assert.equal(note.textContent, 'Messages are saved and answered once the start finishes. Now: starting executors.',
             'the open list follows the start');
         connected = false;
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'a plain reconnect in an empty Main lists nothing, as before');
         connected = true;
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, false, 'the socket back, the start is said again');
         ready = true;
         latest = { supervisor_ready: true };
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'readiness ends the sentence and its list');
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -1046,7 +1378,7 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
         const paint = (view) => {
             badge.textContent = view.text;
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber });
-            work.update();
+            work.update(); nextFrame();
             return [mark.hidden ? '' : `${mark.dataset.shape} ${mark.dataset.hue}`, question.hidden ? '' : 'question'];
         };
         const inRoom = (activity, turn = []) => roomStatusView({ ...emptyWorkState(), room: room(activity, { turn }) });
@@ -1071,7 +1403,7 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
         const restart = document.createElement('button');
         restart.dataset.chatCommand = 'restart';
         header.querySelector('.rw-extras').appendChild(restart);
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([caret.hidden, caret.dataset.more], [false, '1']);
         assert.ok(caret.innerHTML.includes('data-glyph="fluent"'), 'the shell\'s one ⋯ (page_icons.js SHELL_ICONS.more)');
         assert.deepEqual(cases(), [['', 'question'], ['', 'question'], ['', 'question'], ['moving owner', ''],
@@ -1121,7 +1453,7 @@ test('the ⋯ takes its caret\'s slot: switching to it and back, like a paint th
             const view = roomStatusView(state);
             badge.textContent = view.text;
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber });
-            work.update();
+            work.update(); nextFrame();
             return measured;
         };
         const working = workState([], room('working'));
@@ -1132,12 +1464,12 @@ test('the ⋯ takes its caret\'s slot: switching to it and back, like a paint th
         const restart = document.createElement('button');
         restart.dataset.chatCommand = 'restart';
         header.querySelector('.rw-extras').appendChild(restart);
-        work.update();
+        work.update(); nextFrame();
         assert.equal(caret.dataset.more, '1');
         assert.equal(measured, fitted, 'the switch to ⋯ measures nothing');
         assert.equal(paint(working), fitted, 'nor does an unchanged paint after it');
         restart.remove();
-        work.update();
+        work.update(); nextFrame();
         assert.equal(Object.hasOwn(caret.dataset, 'more'), false);
         assert.equal(measured, fitted, 'nor the switch back to the caret');
         assert.ok(paint(workState([], room('idle'))) > fitted, 'a new word is measured again');
@@ -1468,6 +1800,412 @@ test('Back reads the page it left again, stays after a failed read and takes a f
     } finally { work?.destroy(); restoreDom(prior); }
 });
 
+for (const source of ['offline bubble', 'predecessor speech', 'changed predecessor speech', 'standalone helper speech', 'predecessor full output',
+    'split Skill review', 'partly evicted Skill review', 'retired Skill attempt', 'pending Plan details',
+    'superseded Plan details']) test(`Back restores ${source} after history replaces its chain`, async () => {
+    const { prior, mount } = installDom();
+    const make = (cls, parent, tag = 'div') => {
+        const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+    };
+    const page = make('page', mount), header = make('chat-page-header', page);
+    const title = make('app-page-title-row', make('app-page-title-block', header));
+    const badge = make('status-badge thinking', make('app-page-actions ui-chrome-group', header));
+    const feed = make('chat-messages', page), records = new Map(), reads = [];
+    feed.clientHeight = feed.offsetHeight = 300; feed.scrollTop = 200;
+    Object.defineProperty(feed, 'scrollHeight', { get: () => 5000, set: () => {} });
+    feed.getBoundingClientRect = () => ({ top: 0, bottom: 300, width: 600, height: 300 });
+    const drawn = el => !el || el === feed || (!el.hidden && (el.parentElement?.tagName !== 'DETAILS' || el.parentElement.open)
+        && !(el.dataset.liveTimeline !== undefined && el.parentElement.dataset.expanded === '0')
+        && drawn(el.parentElement));
+    const matches = (el, selector) => selector.split(',').map(s => s.trim()).some(s => {
+        const key = /^\[data-([a-z-]+)\]$/.exec(s)?.[1]?.replace(/-([a-z])/g, (_, x) => x.toUpperCase());
+        return s === '[hidden]' ? el.hidden : key ? Object.hasOwn(el.dataset, key) : el.matches(s);
+    });
+    const box = (el, at, size, scrollParent) => {
+        el.closest = selector => { for (let p = el; p && p !== feed; p = p.parentElement) if (matches(p, selector)) return p; return null; };
+        const query = el.querySelectorAll.bind(el);
+        el.querySelectorAll = selector => selector.includes(',') ? query('*').filter(node => matches(node, selector)) : query(selector);
+        el.getBoundingClientRect = () => {
+            const top = at - feed.scrollTop - (scrollParent?.scrollTop || 0), height = drawn(el) ? size : 0;
+            return { top, bottom: top + height, width: 600, height };
+        };
+        return el;
+    };
+    const first = { history_id: 'chat:5' }, earlier = { history_id: 'chat:1' }, middle = { history_id: 'chat:3' };
+    const retired = source === 'retired Skill attempt', split = retired || source === 'partly evicted Skill review';
+    const plan = source.endsWith('Plan details'), cancelled = source === 'superseded Plan details';
+    const batch = (rows, cursor, next = null) => ({ messages: rows, page_cursor: cursor,
+        has_more: Boolean(next), next_cursor: next });
+    const seed = batch([{ history_id: 'chat:7' }], 'recent-separate', 'before-newest');
+    const p0 = batch([first], 'newest', 'before'), p1 = batch([split ? middle : earlier], 'older', split ? 'before-again' : null);
+    const p2 = batch([earlier], 'oldest');
+    const groupId = plan ? 'plan:visual' : 'task:visual:alpha', offline = source === 'offline bubble', speech = source.includes('speech');
+    const full = source === 'predecessor full output', notes = speech || full;
+    const changed = source === 'changed predecessor speech';
+    const standalone = source === 'standalone helper speech';
+    let shownFromMap = 0, openedDirectly = 0;
+    let passage, mounted, firstPaint = true, hydrates = 0, byPage = [], current = true, resolveDetail;
+    const revision = 'a'.repeat(64), fingerprint = 'b'.repeat(64);
+    const fullWords = 'Exact fetched output beyond the preview';
+    const detail = { task_id: 'visual', plan_review_state: { current_attempt: { fingerprint, status: 'closed' },
+        waves: [{ request_fingerprint: fingerprint, cycle_index: 1, aggregate: 'GREEN', closed: true }] } };
+    const hydrator = createReviewHydrator({
+        fetchDetail() {
+            hydrates += 1;
+            return firstPaint ? detail : new Promise(resolve => { resolveDetail = resolve; });
+        },
+        applyDetail(_id, result) { return Boolean(mounted?.reviewController.update(planReviewGroupFromTaskDetail(result))); },
+    });
+    function drawNotes(record) {
+        // Mount the relevant descendants from the real Notes formatter. The DOM double cannot parse nested HTML.
+        const item = record.items[0];
+        if (!item) return;
+        const markup = buildTimelineItemHtml(item, record);
+        passage.dataset.expanded = /data-expanded="1"/.test(markup) ? '1' : '0';
+        passage.replaceChildren();
+        if (full) {
+            if (markup.includes('chat-live-line-body-full')) {
+                const output = box(make('chat-live-line-body-full', passage), 230, 70);
+                output.textContent = markup.includes(fullWords) ? fullWords : 'different output';
+            }
+            return;
+        }
+        const body = make('chat-delegated-activity', passage);
+        if (markup.includes('chat-delegated-events')) make('chat-delegated-events', body).textContent = 'Observed tool event';
+        if (markup.includes('chat-delegated-source')) make('chat-delegated-source', body, 'a');
+        if (markup.includes('chat-delegated-thinking')) make('chat-delegated-thinking', body, 'details').open = false;
+    }
+    function paint(rows, pageCursor) {
+        if (retired && pageCursor === seed.page_cursor) return;
+        byPage.push(...rows);
+        if (offline) { passage = box(make('chat-bubble', feed), 223, 30); passage.dataset.historyId = first.history_id; return; }
+        if (!mounted) {
+            const root = box(make('chat-live-card', feed), 150, 160); root.dataset.taskId = 'visual';
+            root.dataset.expanded = firstPaint ? '1' : '0';
+            if (split || plan) Object.assign(root.dataset, { historySource: 'chat', historyOffset: plan ? '5' : '1' });
+            mounted = { root, groupId: 'visual', items: [] }; records.set('visual', mounted);
+            if (notes) {
+                // The cold page may bring the helper's rows but none of its parent's (A5).
+                const foundParent = !standalone || firstPaint;
+                let home = feed;
+                if (foundParent) {
+                    const shell = box(make('chat-live-card', feed), 0, 0);
+                    shell.dataset.taskId = 'physical'; shell.dataset.episodeOf = 'visual'; shell.hidden = true;
+                    const episode = box(make('chat-episode-history', root, 'details'), 182, 112);
+                    episode.dataset.episodeTask = 'physical'; episode.open = firstPaint;
+                    home = box(make('chat-subagents', episode), 182, 112);
+                    home.dataset.map = ''; home.dataset.subagentsFor = 'physical';
+                    records.set('physical', { root: shell, groupId: 'physical', episodeDisclosure: episode, items: [] });
+                }
+                const child = box(make('chat-live-card subagent', home), 185, 140);
+                child.dataset.taskId = 'helper'; child.dataset.expanded = firstPaint ? '1' : '0';
+                const timeline = box(make('chat-live-timeline', child), 185, 140); timeline.dataset.liveTimeline = '';
+                passage = box(make('chat-live-line', timeline), 223, 30, timeline);
+                passage.dataset.liveLineKey = firstPaint ? 'initial-key' : 'rebuilt-key'; passage.dataset.historyId = earlier.history_id;
+                const find = passage.querySelector.bind(passage);
+                passage.querySelector = selector => find(selector.replace(':scope > ', ''));
+                if (!foundParent) passage.remove(); // a collapsed helper's timeline paint is deferred
+                records.set('helper', { root: child, groupId: 'helper', parentGroupId: 'physical', isSubagent: true,
+                    timelineEl: timeline, items: [], expandedLineKeys: new Set(firstPaint ? [passage.dataset.liveLineKey] : []),
+                    _timelineDirty: !firstPaint });
+            } else {
+                const host = box(make('review-host', root), 185, 140), door = make('review-door', root, 'button');
+                mounted.reviewsHostEl = host;
+                mounted.reviewController = createReviewPresentationController({ host, summary: door,
+                    disclosure: { sectionExpanded: firstPaint, expandedGroups: new Set(firstPaint ? [groupId] : []) },
+                    onHydrate: () => { hydrates += 1; }, onDomWrite: mutate => {
+                        mutate(); // The DOM double cannot parse this nesting; project the actual renderer's keys and disclosure.
+                        const markup = host.innerHTML; host.replaceChildren();
+                        const group = box(make('review-group', host), 185, 140);
+                        group.dataset.reviewGroup = groupId;
+                        group.dataset.open = /data-review-group="[^"]+" data-open="1"/.test(markup) ? '1' : '0';
+                        group.hidden = group.dataset.open === '0' || /data-expanded="0"/.test(markup);
+                        const keys = [...markup.matchAll(/data-review-attempt="([^"]+)"/g)];
+                        keys.forEach(([, key], i) => {
+                            const at = retired ? ({ 'chat:1': 185, 'chat:3': 263, 'chat:5': 223 })[key.split(':').slice(-2).join(':')]
+                                : split ? ({ 'chat:1': 185, 'chat:3': 223, 'chat:5': 263 })[key.split(':').slice(-2).join(':')]
+                                : keys.length === 2 && i === 0 ? 185 : 223;
+                            const attempt = box(make('review-attempt', group), at, 30);
+                            attempt.dataset.reviewAttempt = key;
+                            if (at === 223) passage = attempt;
+                        });
+                    },
+                });
+            }
+        }
+        if (full) {
+            const helper = records.get('helper');
+            helper.items = byPage.includes(earlier) ? [{ historyId: earlier.history_id, lineKey: passage.dataset.liveLineKey,
+                body: 'Preview', truncated: true, fullRef: 'child-result', fetchedFull: firstPaint ? fullWords : '' }] : [];
+            drawNotes(helper);
+        } else if (speech) {
+            const helper = records.get('helper');
+            helper.items = [...byPage].reverse().map(row => {
+                const seq = row === earlier ? 1 : 4;
+                const technical = seq === 1 && { count: 1, seqs: [[3, 3]], recent: [{ seq: 3, label: 'Observed tool event' }] };
+                return { historyId: row.history_id, lineKey: seq === 1 ? passage.dataset.liveLineKey : 'continuation',
+                    activity: { task_id: 'helper', run_id: 'run', after_seq: seq - 1, through_seq: technical ? 3 : seq,
+                        technical, source: { kind: 'run_events', read_through: technical ? 3 : seq, events: technical ? 3 : 1,
+                            ref: { root: 'artifact_store', kind: 'task_source', sha256: revision, size: 18,
+                                path: `source_handles/delegated_activity/slice-${seq}.json` } },
+                        parts: [{ kind: 'message', actor: 'claude/a01', seq, last_seq: seq, delta: true, fragments: 1,
+                            text: seq === 1 ? 'First' : changed && !firstPaint ? ' and changed' : ' and last', speech: { key: 'utterance', op: 'fragment' } },
+                        ...(technical ? [{ kind: 'thinking', actor: 'claude/a01', seq: 2, last_seq: 2, text: 'Recorded thought' }] : [])] } };
+            });
+            if (!helper._timelineDirty) { reconcileDelegatedItems(helper); drawNotes(helper); }
+        } else if (plan) {
+            if (rows.includes(first)) void hydrator.hydrate('visual', revision);
+        } else for (const row of rows) mounted.reviewController.update(reviewGroupFromHistoryRow({
+            system_type: 'skill_review', review_group: { id: groupId, surface: 'skill', skill: 'alpha',
+                presentation_owner_task_id: 'visual', attempts: [{ ...row, id: row.history_id, status: 'clean', ts: '2026-12-15T10:00:00Z',
+                    history_position: { source: 'chat', offset: Number(row.history_id.at(-1)) }, text: `Legacy text from ${row.history_id}` }] },
+        }, pageCursor));
+    }
+    const pager = createChatHistoryPager({
+        fetchPage(cursor, { around }) {
+            reads.push(around || cursor);
+            if (around) return { ...batch([], 'far'), anchor: { state: 'found', task_id: 'far' } };
+            if (offline && cursor === 'newest') throw new Error('offline');
+            return ['newest', 'before-newest'].includes(cursor) ? p0 : ['oldest', 'before-again'].includes(cursor) ? p2 : p1;
+        },
+        applyPage(rows, descriptor) {
+            if (descriptor.direction !== 'around') paint(rows, descriptor.requestCursor);
+            else records.set('far', { groupId: 'far', root: box(make('chat-live-card', feed), 3000, 100) });
+        },
+        releasePages(pages) {
+            if (offline || (split ? [first, middle, earlier].some(row => pager.pageOf(row.history_id))
+                : !pages.some(p => p.requestCursor === 'newest'))) return;
+            mounted.root.remove(); mounted.reviewController?.destroy(); records.delete('visual');
+            if (plan) hydrator.invalidateApplied('visual'); // the card owner's per-task disposal seam
+            records.get('physical')?.root.remove(); records.delete('physical');
+            if (standalone) records.get('helper')?.root.remove();
+            records.delete('helper');
+            firstPaint = false; mounted = null; byPage = [];
+        },
+        maxPages: split ? 2 : 3,
+        yieldBetweenPages: async () => {},
+    });
+    const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => current };
+    const historyReveal = createHistoryReveal({ pager, reading, feed, records, present: () => true,
+        expand(record) {
+            record.root.dataset.expanded = '1';
+            if (record.groupId === 'helper') {
+                openedDirectly++;
+                if (!record.timelineEl.contains(passage)) record.timelineEl.append(passage);
+                record._timelineDirty = false;
+                drawNotes(record);
+            }
+        },
+        expandLine(record, key) {
+            record.expandedLineKeys.add(key); drawNotes(record);
+            if (full && !record.items[0].fetchedFull) return new Promise(resolve => {
+                resolveDetail = () => { record.items[0].fetchedFull = fullWords; drawNotes(record); resolve(); };
+            });
+        },
+        readReview: (id, missing) => (hydrator.pending?.(id) || (missing ? hydrator.hydrate(id) : null)),
+        reviewReady: hydrator.ready,
+        surface(node) {
+            if (node?.dataset.liveTimeline !== undefined && notes) {
+                const helper = records.get('helper');
+                const parent = records.get('physical');
+                if (!parent) return node; // task map has no instance for an unparented helper
+                shownFromMap++;
+                parent.episodeDisclosure.open = true;
+                helper.root.dataset.expanded = '1';
+                reconcileDelegatedItems(helper);
+                helper._timelineDirty = false;
+                drawNotes(helper);
+            }
+            return node;
+        } });
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records });
+    let shade;
+    try {
+        pager.acceptRecent(retired ? seed : p0);
+        if (retired) await pager.older();
+        if (!offline) await pager.older();
+        if (split) {
+            await pager.older();
+            assert.equal(pager.pageOf(first.history_id), null);
+            assert.ok(mounted.reviewController.groups.get(groupId).attempts.some(a => a.historyId === first.history_id));
+        }
+        if (full) passage.querySelector('.chat-live-line-body-full').scrollTop = 27;
+        const left = anchors.captureVisibleTimelineAnchor(null, { inPlace: false });
+        assert.strictEqual(left.node, passage);
+        if (speech) {
+            assert.equal(left.cardChain[0].taskId, 'helper');
+            assert.equal(left.cardChain.at(-1).taskId, 'visual');
+            assert.deepEqual(records.get('helper').items[0].delegatedView.parts.map(part => part.text), ['First and last', 'Recorded thought']);
+            assert.ok(protectedHistoryRows(feed, records).has(first.history_id), 'visible speech protects the joined source');
+            assert.ok(passage.querySelector('.chat-delegated-events'));
+            passage.querySelector('.chat-delegated-thinking').open = true;
+        }
+        shade = mountRoomWork({ page, statusBadge: badge, messagesDiv: feed, reading, historyReveal,
+            liveCardRecords: records, works: () => workState([running('far')], room('working')),
+            captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor,
+            restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor });
+        title.querySelector('.rw-trigger').click();
+        header.querySelector('.rw-main').click();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(pager.pageOf(first.history_id), null, 'the old page is not in the new chain');
+        assert.equal(feed.contains(left.node), offline, 'orphaned bubble versus actual card retirement');
+        page.querySelector('.rw-back').click();
+        await pager.whenIdle();
+        await new Promise(resolve => setImmediate(resolve));
+        if (full) {
+            assert.equal(page.querySelector('.rw-back').hidden, false, 'the original full output is not mounted yet');
+            assert.equal(passage.querySelector('.chat-live-line-body-full'), null);
+            assert.equal(typeof resolveDetail, 'function', 'Back starts the necessary full-output read');
+            resolveDetail(); resolveDetail = null;
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        if (plan) {
+            assert.equal(hydrates, 2, 'one original and one cold review detail read');
+            assert.equal(page.querySelector('.rw-back').hidden, false, 'the detail has not reached the mounted Review yet');
+            assert.notEqual(page.children.find(el => el.getAttribute('role') === 'status').textContent, 'Returned to where you were reading.');
+            if (cancelled) current = false;
+            resolveDetail(detail);
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(hydrates, 2, 'Back joined the replayed revision rather than starting a second read');
+            if (cancelled) {
+                assert.equal(passage.closest('[data-review-group]').dataset.open, '0', 'a superseded Back does not open the newly hydrated Review');
+                assert.notEqual(page.children.find(el => el.getAttribute('role') === 'status').textContent, 'Returned to where you were reading.');
+                return;
+            }
+        }
+        assert.deepEqual(reads, offline ? ['task:far'] : plan || full ? ['before', 'task:far', plan ? 'newest' : 'older']
+            : retired ? ['before-newest', 'before', 'before-again', 'task:far', 'newest']
+            : split ? ['before', 'before-again', 'task:far', 'older', 'oldest']
+            : ['before', 'task:far', 'newest', 'older']);
+        assert.equal(page.children.find(el => el.getAttribute('role') === 'status').textContent,
+            changed ? 'Returned to the nearest loaded place.' : 'Returned to where you were reading.');
+        if (changed) {
+            assert.equal(records.get('physical').episodeDisclosure.open, false, 'a changed line does not open the off-target disclosure');
+            return;
+        }
+        assert.equal(passage.getBoundingClientRect().top, 23);
+        if (speech) {
+            if (standalone) {
+                assert.equal(records.has('physical'), false, 'does not mint the missing parent');
+                assert.equal(records.get('helper').root.parentElement, feed, 'the recovered helper stands on its own');
+                assert.equal(records.get('visual').root.dataset.expanded, '0', 'leaves the unrelated card closed');
+            } else assert.ok(records.get('physical').episodeDisclosure.open, 'reopens the physical episode');
+            assert.deepEqual([shownFromMap, openedDirectly], standalone ? [0, 1] : [1, 0], 'one owner opens the card');
+            assert.equal(passage.dataset.expanded, '1', 'the rebuilt Notes line itself is expanded');
+            assert.ok(passage.querySelector('.chat-delegated-events'), 'the expanded technical event is mounted');
+            assert.ok(passage.querySelector('.chat-delegated-source'), 'the expanded source link is mounted');
+            assert.equal(passage.querySelector('.chat-delegated-thinking').open, true, 'the originally opened native details are restored');
+        }
+        if (full) {
+            const output = passage.querySelector('.chat-live-line-body-full');
+            assert.equal(output.textContent, fullWords);
+            assert.equal(output.scrollTop, 27, 'Back settled the original scroll offset inside the full output');
+        }
+        if (!offline && !notes) {
+            assert.equal(passage.dataset.reviewAttempt, left.reviewValue);
+            if (retired) assert.deepEqual(mounted.reviewController.groups.get(groupId).attempts.map(a => a.historyId), ['chat:5']);
+            else if (!plan) assert.deepEqual(mounted.reviewController.groups.get(groupId).attempts.map(a => a.summary),
+                ['Legacy text from chat:1', `Legacy text from ${split ? 'chat:3' : 'chat:5'}`]);
+            assert.equal(passage.closest('[data-review-group]').dataset.open, '1');
+            if (!plan) assert.equal(hydrates, 0, 'the saved attempts were not substituted by a detail read');
+        }
+    } finally { resolveDetail?.(null); shade?.destroy(); mounted?.reviewController?.destroy(); hydrator.clear(); restoreDom(prior); }
+});
+
+test('Back reopens a nested helper at the page that still held its collapsed heading', async () => {
+    const { prior, mount } = installDom();
+    const make = (cls, parent, tag = 'div') => {
+        const el = document.createElement(tag); el.className = cls; parent.appendChild(el); return el;
+    };
+    const page = make('page', mount), header = make('chat-page-header', page);
+    const title = make('app-page-title-row', make('app-page-title-block', header));
+    const badge = make('status-badge thinking', make('app-page-actions ui-chrome-group', header));
+    const feed = make('chat-messages', page), records = new Map(), reads = [];
+    feed.clientHeight = feed.offsetHeight = 300; feed.scrollHeight = 5000;
+    feed.getBoundingClientRect = () => ({ top: 0, bottom: 300, height: 300, width: 600 });
+    const size = { parent: [970, 150], helper: [1023, 55], sibling: [1700, 50], far: [3000, 100] };
+    const box = (el, at, height) => {
+        el.getBoundingClientRect = () => ({ top: at - feed.scrollTop, bottom: at - feed.scrollTop + height, height, width: 600 });
+        const query = el.querySelectorAll.bind(el), matches = el.matches.bind(el);
+        el.matches = selector => selector === '[data-live-summary-button]' ? 'liveSummaryButton' in el.dataset : matches(selector);
+        el.querySelectorAll = selector => selector.includes(',') ? query('*').filter(child =>
+            selector.split(',').some(part => child.matches(part))) : query(selector);
+        el.closest = selector => { for (let p = el; p && p !== feed; p = p.parentElement) if (p.matches(selector)) return p; return null; };
+        return el;
+    };
+    const row = (task_id, history_id) => ({ task_id, history_id });
+    const batch = (page_cursor, messages, next_cursor = null) => ({ page_cursor, messages, next_cursor, has_more: Boolean(next_cursor) });
+    const newest = row('helper', 'progress:120'), surviving = row('helper', 'progress:110');
+    const p0 = batch('newest', [newest], 'before-helper');
+    const p1 = batch('older-helper', [row('parent', 'chat:11'), surviving], 'before-sibling');
+    const p2 = batch('older-sibling', [row('sibling', 'chat:7')]);
+    const far = { ...batch('far', [row('far', 'chat:520')]), anchor: { state: 'found', task_id: 'far' } };
+    const savedPages = Object.fromEntries([p0, p1, p2, far].map(data => [data.page_cursor, data.messages]));
+    const pager = createChatHistoryPager({
+        maxPages: 2,
+        fetchPage(cursor, { around }) {
+            reads.push(around || cursor);
+            return around ? far : ['before-helper', 'older-helper'].includes(cursor) ? p1 : p2;
+        },
+        applyPage(rows) {
+            for (const { history_id: id, task_id: taskId } of rows) {
+                let record = records.get(taskId);
+                const isSubagent = taskId === 'helper', parent = isSubagent && records.get('parent')?.root;
+                if (!record) {
+                    const root = box(make(isSubagent ? 'chat-live-card subagent' : 'chat-live-card', parent || feed), ...size[taskId]);
+                    const [historySource, historyOffset] = id.split(':');
+                    Object.assign(root.dataset, { taskId, expanded: '0', historySource, historyOffset });
+                    record = { root, groupId: taskId, isSubagent, historyIds: new Set(), items: [] };
+                    if (isSubagent) {
+                        record.summaryButtonEl = box(make('helper-heading', root, 'button'), size.helper[0], 27);
+                        record.summaryButtonEl.dataset.liveSummaryButton = '';
+                    }
+                    records.set(taskId, record);
+                } else if (parent && record.root.parentElement !== parent) parent.appendChild(record.root);
+                record.historyIds.add(id);
+            }
+        },
+        isPageProtected: (_page, ids, sample) => [...(sample.ids ??= protectedHistoryRows(feed, records))].some(id => ids.has(id)),
+        releasePages(pages) {
+            for (const { requestCursor } of pages) for (const { task_id, history_id } of savedPages[requestCursor]) {
+                const record = records.get(task_id);
+                if (record?.historyIds.delete(history_id) && !record.historyIds.size) { record.root.remove(); records.delete(task_id); }
+            }
+        },
+    });
+    const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+    const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records });
+    let shade;
+    try {
+        pager.acceptRecent(p0);
+        const child = records.get('helper');
+        await pager.older(); await pager.older();
+        assert.strictEqual(child.root.parentElement, records.get('parent').root, 'the standalone helper was nested');
+        assert.equal(child.root.dataset.historyOffset, '120', 'nesting left its original placement stamp');
+        assert.equal(pager.pageOf(newest.history_id), null);
+        assert.deepEqual([...child.historyIds], [surviving.history_id]);
+        feed.scrollTop = 1000;
+        const left = anchors.captureVisibleTimelineAnchor(null, { inPlace: false });
+        assert.strictEqual(left.node, child.summaryButtonEl);
+        assert.ok(protectedHistoryRows(feed, records).has(surviving.history_id));
+        shade = createRoomWork({ page, statusBadge: badge, messagesDiv: feed, reading, historyPager: pager,
+            liveCardRecords: records, works: () => workState([running('far')], room('working')), ...anchors });
+        title.querySelector('.rw-trigger').click();
+        header.querySelector('.rw-main').click();
+        await new Promise(resolve => setImmediate(resolve));
+        pager.trim(); // the reader reached the far work and no longer protects the old heading
+        assert.equal(child.root.isConnected, false, 'the old helper has actually been let go');
+        page.querySelector('.rw-back').click();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(reads, ['before-helper', 'before-sibling', 'task:far', 'older-helper']);
+        assert.equal(page.children.find(el => el.getAttribute('role') === 'status').textContent, 'Returned to where you were reading.');
+        const restored = records.get('helper');
+        assert.notEqual(restored, child);
+        assert.equal(restored.root.dataset.expanded, '0');
+        assert.equal(restored.summaryButtonEl.getBoundingClientRect().top, left.offset);
+    } finally { shade?.destroy(); pager.destroy(); restoreDom(prior); }
+});
+
 for (const asPanel of [false, true]) for (const [words, expected] of [
     [{ wakeSummary: 'Export fixed.' }, 'Export fixed.'],
     [{ wakeSummary: 'Export fixed.', suggestedName: 'Export fixed.' }, ''],
@@ -1495,11 +2233,45 @@ for (const asPanel of [false, true]) for (const [words, expected] of [
         assert.equal(list.children[0].querySelector('.rw-focus').textContent, 'Testing the export.');
         Object.assign(record, { finished: true, phase: words.causeHeld ? 'error' : 'done' });
         works = [];
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(list.children[0].dataset.settled, '1');
         assert.equal(list.children[0].querySelector('.rw-focus').textContent, expected);
         assert.equal(list.children[0].querySelector('.rw-focus').hidden, !expected);
     } finally { shade?.destroy(); restoreDom(prior); }
+});
+
+test('a settled row of a work named by its closing sentence says the longer line once, as its name; another name keeps its line', () => {
+    const line = 'Проверил оба формата, в т. ч. таблицы.';
+    const cut = 'Проверил оба формата, в т.';
+    for (const [name, shown, focus] of [[cut, line, ''], ['Проверил оба формата', 'Проверил оба формата', line]]) {
+        const { prior, mount } = installDom();
+        let shade;
+        try {
+            const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+            const page = node('page', mount), header = node('chat-page-header', page);
+            const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+            const badge = node('status-badge', node('app-page-actions', header));
+            const messages = node('chat-messages', page);
+            const record = { root: node('chat-live-card', messages), groupId: 't-run', phase: 'working', isSubagent: false,
+                suggestedName: '', titleEl: { textContent: '' } };
+            const records = new Map([['t-run', record]]);
+            const episodes = createTaskEpisodes({ records, reanchor: () => false, activity: () => null });
+            let works = [running('t-run')];
+            shade = createRoomWork({ page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true },
+                reading: { cancel() {}, scroll() {} }, works: () => workState(works), liveCardRecords: records,
+                pendingSubmissions: new Map() });
+            titleRow.children.find(el => el.classList.contains('rw-trigger')).click();
+            const list = header.children.find(el => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
+            // The ending lands as chat.js lands it: the name, then its closing sentence and episode facts.
+            episodes.rename(record, name);
+            Object.assign(record, { finished: true, phase: 'done', wakeSummary: cut, wakeLine: line });
+            episodes.note(record, { suggested_name: name, wake_summary: cut, wake_line: line });
+            works = [];
+            shade.update(); nextFrame();
+            assert.equal(list.children[0].querySelector('.rw-name').textContent, shown);
+            assert.equal(list.children[0].querySelector('.rw-focus').textContent, focus);
+        } finally { shade?.destroy(); restoreDom(prior); }
+    }
 });
 
 test('Back to reading and bookmark serialization keep a straddling top card when a temporary neighbour below it disappears', async () => {
@@ -1580,6 +2352,93 @@ test('Back to reading and bookmark serialization keep a straddling top card when
         assert.equal(live.textContent, 'Returned to where you were reading.');
         assert.equal(scrollTop, 2000);
     } finally { shade?.destroy(); restoreDom(prior); }
+});
+
+test('Back to a let-go card lands on its moved work\'s portal when the work facts tie them, else reads its page before a neighbour', async () => {
+    // The reader read a card (`saved`) and went to another work; that card's page was let go, a neighbouring message
+    // stays. The work went on in an attempt now in a Project (`r-last`), its portal shown here. Back lands on the portal,
+    // reading nothing, when the work facts tie it to the saved card (the census's work id, its first root: listed now, or
+    // kept by the portal once listed, as after that attempt ended), directly or through the Continue links this chat saw
+    // either way. Otherwise it reads the page left again first: drawn (200), the card itself; refused (409, the room's
+    // view changed), the neighbour.
+    const after = (id) => ({ 'r-next': 'r-last' })[id], before = (id) => ({ 'r-next': 'r-root' })[id];
+    // [saved, the census's work id of r-last (none: it ended, no snapshot lists it), the work id its portal kept, links, read, lands]
+    for (const [saved, workId, kept, episodes, read, lands, pageHeld] of [
+        ['r-root', 'r-root', '', undefined, 409, 'portal'], ['r-root', 'r-last', '', undefined, 409, 'neighbour'],
+        ['r-root', 'r-root', '', undefined, 409, 'portal', true],
+        ['r-next', 'r-root', '', { predecessorOf: before }, 409, 'portal'], ['r-next', 'r-root', '', { successorOf: after }, 409, 'portal'],
+        ['r-next', 'r-root', '', undefined, 409, 'neighbour'], ['r-root', '', 'r-root', undefined, 409, 'portal'],
+        ['r-next', '', 'r-root', { predecessorOf: before }, 409, 'portal'], ['r-next', '', '', { successorOf: after }, 409, 'portal'],
+        ['r-next', '', 'r-root', undefined, 409, 'neighbour'], ['r-root', '', 'r-last', undefined, 409, 'neighbour'],
+        ['r-root', 'r-last', '', undefined, 200, 'card']]) {
+        const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+        let shade;
+        try {
+            const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+            const page = node('page', mount);
+            const header = node('chat-page-header', page);
+            const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+            const badge = node('status-badge thinking', node('app-page-actions ui-chrome-group', header));
+            const messages = node('chat-messages', page);
+            messages.offsetHeight = 750;
+            messages.clientHeight = 750;
+            let scrollTop = 2000;
+            Object.defineProperty(messages, 'scrollTop', { get: () => scrollTop, set: (value) => { scrollTop = Math.max(0, Math.min(5250, value)); } });
+            messages.getBoundingClientRect = () => ({ top: 0, bottom: 750, left: 0, right: 600, width: 600, height: 750 });
+            messages.scrollHeight = 6000;
+            const placeRow = (el, y, height) => {
+                el.getBoundingClientRect = () => ({ top: y - scrollTop, bottom: y - scrollTop + height, left: 0, right: 600, width: 600, height });
+                el.getClientRects = () => [el.getBoundingClientRect()];
+                el.closest = (selector) => ((selector === '[data-history-id]' && el.dataset.historyId)
+                    || (selector === '.chat-live-card' && el.classList.contains('chat-live-card')) ? el : null);
+                return el;
+            };
+            const card = (id, y, height) => { const el = placeRow(node('chat-live-card', messages), y, height); el.dataset.taskId = id; return el; };
+            const savedCard = card(saved, 1700, 900);
+            const neighbour = placeRow(node('chat-bubble', messages), 2600, 80);
+            neighbour.dataset.historyId = 'chat:after';
+            const portal = card('r-last', 4300, 120);
+            portal.dataset.portal = '1';
+            const records = new Map([[saved, savedCard], ['r-far', card('r-far', 3800, 200)], ['r-last', portal]]
+                .map(([id, root]) => [id, { root, groupId: id }]));
+            const ownSource = `progress:${saved === 'r-root' ? 12 : 34}`;
+            const savedRecord = records.get(saved);
+            savedRecord.historyIds = new Set([ownSource]);
+            if (kept) records.get('r-last').portalWork = kept;
+            const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
+            const revisits = [];
+            let letGo = false;
+            const revisit = async (cursor) => {
+                revisits.push(cursor);
+                if (read !== 200) return { status: 'error', error: { status: read } };
+                messages.insertBefore(savedCard, neighbour);  // the page read again draws the card left
+                records.set(saved, savedRecord);
+                letGo = false;
+                return { status: 'applied' };
+            };
+            const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+            const listed = workId ? [work_({ activity_id: 'r-last', chat_id: 7, kind: 'managed_task', project_id: 'alpha' }, { work_id: workId })] : [];
+            shade = createRoomWork({
+                page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading, episodes,
+                historyPager: { pageOf: (id) => id === ownSource && (!letGo || pageHeld) ? 'replay:left'
+                    : id === neighbour.dataset.historyId ? 'replay:neighbour' : null, revisit },
+                captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
+                works: () => workState([running('r-far'), ...listed], room('working')),
+                liveCardRecords: records, pendingSubmissions: new Map(),
+            });
+            titleRow.children.find((el) => el.classList.contains('rw-trigger')).click();
+            header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list').children[0]
+                .querySelector('.rw-main').click();
+            savedCard.remove();  // its page let go
+            records.delete(saved);
+            letGo = true;
+            page.children.find((el) => el.classList.contains('rw-back')).click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.deepEqual([page.children.find((el) => el.getAttribute('role') === 'status').textContent, scrollTop, revisits],
+                [lands === 'card' ? 'Returned to where you were reading.' : 'Returned to the nearest loaded place.',
+                    lands === 'portal' ? 4300 : 2000, lands === 'portal' ? [] : ['replay:left']], `${saved} ${workId} ${kept} ${read} ${lands}`);
+        } finally { shade?.destroy(); restoreDom(prior); }
+    }
 });
 
 test('Back to reading restores the +74 px neighbour message when a straddling temporary card above it disappears', async () => {
@@ -1814,11 +2673,11 @@ test('an open room menu withdraws actions whose target changed under the same la
         // Repaint with unchanged targets keeps the open portal mounted; repaint after Pause target changes under
         // the same labels withdraws it immediately, and flapping back cannot revive the withdrawn menu.
         portal = await openMenu();
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(menu(), portal, 'repaint with unchanged targets keeps the open menu mounted');
         assert.equal(more().getAttribute('aria-expanded'), 'true');
         works = [answeredWork('p-2', ['p-1', 'p-2'])];
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(menu(), null, 'repaint after Pause target change withdraws the stale portal');
         assert.equal(more().getAttribute('aria-expanded'), 'false');
         works = [answeredWork('p-1', ['p-1', 'p-2'])];
@@ -1828,7 +2687,7 @@ test('an open room menu withdraws actions whose target changed under the same la
 
         // Reopening after withdrawal binds the current target (p-2), and with unchanged state Pause acts on p-2.
         works = [answeredWork('p-2', ['p-1', 'p-2'])];
-        shade.update();
+        shade.update(); nextFrame();
         portal = await openMenu();
         press(portal.querySelector('[data-task-control="pause"]'));
         await settle();

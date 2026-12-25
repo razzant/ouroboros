@@ -31,6 +31,7 @@ import logging
 import os
 import pathlib
 import sys
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
@@ -159,6 +160,49 @@ def _skill_env(drive_root: pathlib.Path, skill: Any, *, start: bool) -> Tuple[Di
     return (augment_env_for_skill_deps(env, pathlib.Path(skill.skill_dir)) if start else env), secrets, digest
 
 
+def _installation(drive_root: pathlib.Path, skill: Any) -> str:
+    from ouroboros.skill_grant_follow import installation_token
+
+    if token := installation_token(drive_root, skill.name, skill.skill_dir):
+        return token
+    # Checkout skills and legacy bundled copies can run without a grant-form installation record.
+    path = pathlib.Path(skill.skill_dir).resolve(strict=True)
+    info = path.stat()
+    if not info.st_ino:
+        raise OSError("the skill folder has no observable identity")
+    return f"folder:{path}:{info.st_dev}:{info.st_ino}"
+
+
+def _activation_blocker(root: pathlib.Path, skill: str) -> str:
+    from ouroboros.skill_install_record import ACTIVATION_UNSETTLED, activation_blocks_setup
+
+    return f"activation_unsettled: {ACTIVATION_UNSETTLED}" if activation_blocks_setup(root, skill) else ""
+
+
+def _start_refusal(cfg: Any, reason: str) -> RuntimeError:
+    from ouroboros.work_domain import WorkDomainRefused
+
+    exc = WorkDomainRefused(f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} of skill {cfg.skill!r} cannot start "
+                            f"({reason}); nothing was started, here or in the work domain")
+    exc.mcp_unsent_joined = True
+    return exc
+
+
+@asynccontextmanager
+async def leased_stdio(cfg: Any, transport):
+    """Own the payload from admission through the transport's joined exit (including managed cleanup)."""
+    from ouroboros import config
+    from ouroboros.extension_registry_state import skill_use_lease
+
+    with skill_use_lease(config.DATA_DIR, cfg.skill) as refusal:
+        if refusal:
+            detail = ("its replacement is in progress" if refusal == "skill_replacement_in_progress"
+                      else "could not coordinate access to its payload")
+            raise _start_refusal(cfg, f"{refusal}: {detail}")
+        async with transport() as streams:
+            yield streams
+
+
 def work_start(cfg: Any, env: Dict[str, str]) -> Tuple[List[str], Optional[str], Dict[str, str]]:
     """``(argv, cwd, env)`` that one real stdio start of ``cfg`` hands ``execution_domain.attached_launch`` (listing,
     Test, calls and task sessions all start in ``mcp_client._transport_factory``). An unbound server starts as
@@ -167,21 +211,34 @@ def work_start(cfg: Any, env: Dict[str, str]) -> Tuple[List[str], Optional[str],
     folder kept; under a managed execution domain, Node uses the verified work copy of its reviewed payload with
     the container's runtime and the copy's dependencies (``work_skill_payloads.launch``, as ``skill_exec`` does),
     while agent_python refuses before launch. The
-    copy is made or checked only here, never by a passive read; changed payload or granted settings, missing
-    grants, or an unavailable domain refuse before launch. Changed settings need a fresh binding and catalog."""
+    copy is made or checked only here, never by a passive read. Starts from a bound row hold ``leased_stdio``;
+    changed installation, payload or granted settings, missing grants, or an unavailable domain refuse."""
     from ouroboros import work_domain
 
     argv, cwd = [cfg.command, *cfg.args], cfg.cwd or None
     if not getattr(cfg, "skill", ""):
         return argv, cwd, env
     from ouroboros import config
+    from ouroboros.skill_install_record import SkillActivationObservationError, read_skill_activation_projection
     from ouroboros.workspace_executor import overlay_env
 
     root = pathlib.Path(config.DATA_DIR)
-    skill = _find(root, cfg.skill)
-    decl = next((item for item in skill.manifest.mcp_servers if item["id"] == cfg.id), None) if skill else None
-    why = ("its skill changed since it was bound" if decl is None or skill.content_hash != cfg.skill_revision
-           else "; ".join(_not_ready(root, skill)))  # what the binding checked, read again right before the start
+    if cfg.skill_error:
+        raise _start_refusal(cfg, "refresh the unavailable skill binding before starting it")
+
+    def capture(_revision):
+        if blocker := _activation_blocker(root, cfg.skill):
+            return None, None, blocker
+        skill = _find(root, cfg.skill)
+        decl = next((item for item in skill.manifest.mcp_servers if item["id"] == cfg.id), None) if skill else None
+        changed = (decl is None or skill.content_hash != cfg.skill_revision
+                   or _installation(root, skill) != cfg.skill_installation)
+        return skill, decl, "its skill changed since it was bound" if changed else "; ".join(_not_ready(root, skill))
+
+    try:
+        skill, decl, why = read_skill_activation_projection(root, capture)
+    except SkillActivationObservationError as exc:
+        raise _start_refusal(cfg, str(exc)) from exc
     if not why and work_domain.managed() and decl["runtime"] == "agent_python":
         why = "agent_python MCP servers cannot start in this deployment's work container"
     try:
@@ -194,8 +251,7 @@ def work_start(cfg: Any, env: Dict[str, str]) -> Tuple[List[str], Optional[str],
     except ValueError as refused:
         why = str(refused)
     if why:
-        raise work_domain.WorkDomainRefused(f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} of skill {cfg.skill!r} cannot "
-                                            f"start ({why}); nothing was started, here or in the work domain")
+        raise _start_refusal(cfg, why)
     env = {**overlay_env(own, env), **{key: own[key] for key in ("OUROBOROS_SKILL_NAME", "OUROBOROS_SKILL_STATE_DIR")}}
     if not work_domain.managed():
         return argv, cwd, env
@@ -228,41 +284,58 @@ def _find(drive_root: pathlib.Path, name: str) -> Any:
     return find_skill(drive_root, name, repo_path=get_skills_repo_path())
 
 
-def bind_config(cfg: Any, drive_root: Optional[pathlib.Path] = None) -> Any:
+def bind_config(cfg: Any, drive_root: Optional[pathlib.Path] = None, *, previous: Any = None) -> Any:
     """The launchable form of one parsed MCP config; an unbound config is returned unchanged.
 
-    A ready binding gets the derived ``command``/``args``/``cwd`` and ``skill_revision``; any
-    other state gets them empty and ``skill_error`` saying why, so it can never launch."""
+    Capture the launch, installed identity and grants within one passive activation observation.
+    A non-ready binding carries the refusal, never a launch. An incoherent read keeps the last
+    observed identity for catalog and already-admitted sessions only; retry on the next observation."""
     if not getattr(cfg, "skill", ""):
         return cfg
     from ouroboros import config
+    from ouroboros.skill_install_record import SkillActivationObservationError, read_skill_activation_projection
 
-    skill = None
+    root = pathlib.Path(drive_root or config.DATA_DIR)
     try:
-        root = pathlib.Path(drive_root or config.DATA_DIR)
-        skill = _find(root, cfg.skill)
-        decl = next((item for item in skill.manifest.mcp_servers if item["id"] == cfg.id), None) if skill else None
-        blockers = (["it is not installed"] if skill is None else
-                    [f"it no longer declares server {cfg.id!r}"] if decl is None else _not_ready(root, skill))
-        launch, why = _derive_launch(skill, decl) if not blockers else (None, "")
-        # Every text from or about the server is masked with the granted secrets its start receives (``_skill_env``),
-        # and a change of the settings it receives is a new identity (its task sessions start anew).
-        _env, granted, digest = _skill_env(root, skill, start=False) if launch else ({}, (), "")
+        return read_skill_activation_projection(root, lambda _revision: _bind(root, cfg))
+    except SkillActivationObservationError as exc:
+        prior = previous if previous is not None and previous.skill == cfg.skill else cfg
+        return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision=prior.skill_revision,
+                                   skill_settings=prior.skill_settings, skill_installation=prior.skill_installation,
+                                   task_session=prior.task_session, browser_policy=prior.browser_policy,
+                                   skill_error=f"MCP_SKILL_UNAVAILABLE: {exc}. No new work was sent to server "
+                                               f"{cfg.id!r}. Retry once skill replacement settles.")
     except Exception as exc:  # noqa: BLE001 - an unreadable skill is an unavailable server, never a crash
-        launch, blockers, why = None, [f"{type(exc).__name__}: {exc}"], ""
+        return _unavailable(cfg, f"{type(exc).__name__}: {exc}")
+
+
+def _unavailable(cfg: Any, reason: str, *, domain_refused: bool = False) -> Any:
+    until = ("this deployment decides where it runs." if domain_refused
+             else "it works again once the skill is ready on its Skills card.")
+    return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision="", skill_settings="",
+                               skill_installation="", skill_error=(
+        f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} runs from skill {cfg.skill!r}, which cannot run it now "
+        f"({reason}). Nothing was started. Its Settings row is kept; {until}"))
+
+
+def _bind(root: pathlib.Path, cfg: Any) -> Any:
+    if blocker := _activation_blocker(root, cfg.skill):
+        return _unavailable(cfg, blocker)
+    skill = _find(root, cfg.skill)
+    decl = next((item for item in skill.manifest.mcp_servers if item["id"] == cfg.id), None) if skill else None
+    blockers = (["it is not installed"] if skill is None else
+                [f"it no longer declares server {cfg.id!r}"] if decl is None else _not_ready(root, skill))
+    launch, why = _derive_launch(skill, decl) if not blockers else (None, "")
     if launch is None:
-        reason = "; ".join(blockers) or why
-        until = ("this deployment decides where it runs." if skill is not None and _work_copy(skill)[1]
-                 else "it works again once the skill is ready on its Skills card.")
-        return dataclasses.replace(cfg, command="", args=[], cwd="", skill_revision="", skill_settings="", skill_error=(
-            f"MCP_SKILL_UNAVAILABLE: server {cfg.id!r} runs from skill {cfg.skill!r}, which cannot run it now "
-            f"({reason}). Nothing was started. Its Settings row is kept; {until}"))
+        return _unavailable(cfg, "; ".join(blockers) or why, domain_refused=bool(skill and _work_copy(skill)[1]))
+    # Redaction and the settings identity follow the values this start will actually receive.
+    _env, granted, digest = _skill_env(root, skill, start=False)
     # The accepted declaration, not the saved row, decides the call lifetime: an update that adds browser_policy
     # is never launched unguarded from an older row.
     secrets = tuple(dict.fromkeys((*cfg.secret_values, *granted)))
     return dataclasses.replace(cfg, **launch, task_session=decl["task_session"], browser_policy=decl["browser_policy"],
                                skill_revision=skill.content_hash, skill_settings=digest, skill_error="",
-                               secret_values=secrets)
+                               skill_installation=_installation(root, skill), secret_values=secrets)
 
 
 def _row(skill_name: str, decl: Dict[str, Any]) -> Dict[str, Any]:
@@ -271,7 +344,7 @@ def _row(skill_name: str, decl: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def plan_connect(skill: Any, document: Dict[str, Any]) -> Dict[str, Any]:
-    """What Connect would write over the authored settings ``document`` (a pure function of both)."""
+    """What Connect would change in the effective MCP configuration (a pure function of both)."""
     from ouroboros.mcp_client import raw_server_id
 
     current = document.get("MCP_SERVERS") if isinstance(document.get("MCP_SERVERS"), list) else []
@@ -296,8 +369,9 @@ def plan_connect(skill: Any, document: Dict[str, Any]) -> Dict[str, Any]:
             change = ("unchanged" if row == was else
                       "enable" if not _on(was.get("enabled")) and {**row, "enabled": was.get("enabled")} == was else "repair")
             rows[claimants[0]] = row
+        effective = wanted if change == "add" else rows[claimants[0]] if change != "conflict" else None
         servers.append({"id": decl["id"], "title": decl["title"], "change": change, "conflict": conflict,
-                        "row": wanted if change == "add" else rows[claimants[0]] if change != "conflict" else None,
+                        "row": {key: effective[key] for key in wanted if key in effective} if effective is not None else None,
                         "task_session": decl["task_session"], "browser_policy": decl["browser_policy"]})
     mcp_on = _on(document.get("MCP_ENABLED"))
     others = [] if mcp_on else [
@@ -324,18 +398,42 @@ def _selected(drive_root: pathlib.Path, skill_name: str, expected_content_hash: 
     return skill, {}
 
 
+def _connect_digest(digest: str, document: dict, effective: dict, revision: str = "", *, snapshot: tuple | None = None) -> str:
+    from ouroboros.config import _coerce_setting_value
+    from ouroboros.gateway.secret_rows import LaunchRowsChanged
+    from ouroboros.settings_launch_inputs import launch_binding_key, launch_binding_tag
+
+    facts = [revision, _on(effective.get("MCP_ENABLED"))]
+    rows = effective.get("MCP_SERVERS", [])
+    if rows == _coerce_setting_value("MCP_SERVERS", document.get("MCP_SERVERS")):
+        # No launch rows: a saved file's revision identifies the preview, without hashing its
+        # secrets into a client-visible token. The writer still compares exact bytes under lock.
+        return hashlib.sha256(json.dumps([*facts, snapshot]).encode()).hexdigest()
+    if not (witness := launch_binding_key()):
+        raise LaunchRowsChanged("Restart Ouroboros to verify the launch servers before connecting this skill. Nothing was saved.")
+    return launch_binding_tag(witness, "mcp-connect", [*facts, digest, rows])
+
+
 def preview_connect(drive_root: pathlib.Path, skill_name: str) -> Dict[str, Any]:
     """Passive preview: the exact rows, what will run, which other servers start; writes nothing."""
     from ouroboros.gateway import owner_settings as owner
+    from ouroboros.gateway.secret_rows import LaunchRowsChanged
+    from ouroboros.provider_connections import settings_snapshot
 
     skill, refusal = _selected(drive_root, skill_name)
     if refusal:
         return refusal
-    digest = owner.settings_document_digest()  # before the read: a later change makes the confirm refuse
+    snapshot, digest = settings_snapshot(), owner.settings_document_digest()
     try:
-        plan = plan_connect(skill, owner._owner_settings_document(strict=True))
+        effective, document = owner.settings_read_view(strict=True)
+        if snapshot != settings_snapshot() or digest != owner.settings_document_digest():
+            return _refusal("settings_precondition_failed", _STALE_DOCUMENT)
+        plan = plan_connect(skill, effective)
+        confirmation = _connect_digest(digest, document, effective, skill.content_hash, snapshot=snapshot)
     except owner.SettingsPreconditionFailed as exc:  # a present settings file that does not read as a document
         return _refusal("settings_unreadable", str(exc))
+    except LaunchRowsChanged as exc:
+        return _refusal("settings_precondition_failed", str(exc))
     blockers = _not_ready(drive_root, skill)
     home, domain_refusal = _work_copy(skill)
     for item, decl in zip(plan["servers"], skill.manifest.mcp_servers):
@@ -354,7 +452,7 @@ def preview_connect(drive_root: pathlib.Path, skill_name: str) -> Dict[str, Any]
     note = (f"Saved in Settings, not supplied by this skill: {', '.join(pending)}. "
             "The server’s own settings can supply these values separately.") if pending else ""
     return {"ok": True, "skill": skill.name, "content_hash": skill.content_hash, "ready": not blockers,
-            "blockers": blockers, "settings_digest": digest, **({"grant_note": note} if note else {}),
+            "blockers": blockers, "settings_digest": confirmation, **({"grant_note": note} if note else {}),
             "next_action": "" if not blockers or domain_refusal else "Finish this skill's setup on its Skills "
                            "card (review, turn on, access, packages) before connecting its tools.", **plan}
 
@@ -364,6 +462,8 @@ def connect(drive_root: pathlib.Path, skill_name: str, *, expected_content_hash:
     """Apply the previewed Connect: one owner settings write of ``CONNECT_KEYS``, or a typed refusal."""
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
     from ouroboros.gateway import owner_settings as owner
+    from ouroboros.gateway.secret_rows import LaunchRowsChanged, authored_list, require_effective_mcp_enables
+    from ouroboros.provider_connections import settings_snapshot
 
     if not settings_digest:
         return _refusal("settings_digest_required", "Confirm with the settings_digest of the Connect tools preview.", 400)
@@ -376,7 +476,11 @@ def connect(drive_root: pathlib.Path, skill_name: str, *, expected_content_hash:
         return _refusal("skill_not_ready", "This skill can't run its tools yet: " + "; ".join(blockers) + ".")
     try:
         with owner.settings_document_mutation():
-            plan = plan_connect(skill, owner._owner_settings_document(strict=True))
+            snapshot, digest = settings_snapshot(), owner.settings_document_digest()
+            effective, document = owner.settings_read_view(strict=True)
+            if _connect_digest(digest, document, effective, skill.content_hash, snapshot=snapshot) != settings_digest:
+                return _refusal("settings_precondition_failed", _STALE_DOCUMENT)
+            plan = plan_connect(skill, effective)
             facts = {key: plan[key] for key in ("servers", "other_servers")}
             if plan["conflict"]:
                 return _refusal("mcp_server_conflict", next(s["conflict"] for s in plan["servers"] if s["conflict"])
@@ -386,13 +490,24 @@ def connect(drive_root: pathlib.Path, skill_name: str, *, expected_content_hash:
                                 "on; confirm that too.", **facts)
             if not plan["changed"]:
                 return {"ok": True, "saved": False, "changed": False, "skill": skill.name, "mcp_enabled": True, **facts}
-            changes = {"MCP_SERVERS": plan["_rows"], "MCP_ENABLED": True}
+            choices = authored_list("MCP_SERVERS", document, effective["MCP_SERVERS"], plan["_rows"])
+            # Do not author or drop a disk-inheritance marker outside the list operation.
+            written = owner.DecidedSettings({"MCP_ENABLED": True, **{key: value for key, value in choices.items() if value is not None}},
+                                            {key for key, value in choices.items() if value is None})
 
-            def still_planned(document: Dict[str, Any]) -> str:
-                return "" if plan_connect(skill, document)["_rows"] == plan["_rows"] else _STALE_DOCUMENT
+            def still_planned() -> str:
+                under_lock = owner.settings_in_place_of(document)
+                if _connect_digest(digest, document, under_lock, skill.content_hash, snapshot=settings_snapshot()) != settings_digest:
+                    return _STALE_DOCUMENT
+                owner.check_explicit_settings_choices({"MCP_ENABLED": True, "MCP_SERVERS": plan["_rows"]})
+                landed = {key: value for key, value in {**document, **written}.items() if key not in written.dropped}
+                require_effective_mcp_enables(plan["_rows"], owner.settings_in_place_of(landed)["MCP_SERVERS"])
+                return ""
 
-            receipt = owner._owner_update_settings(owner.fields_on_saved_document(changes, still_planned),
-                                                   settings_digest, authored_keys=CONNECT_KEYS)
+            # Both the file and the projected launch state must still agree under the settings lock.
+            receipt = owner._owner_write_settings(written, expected_digest=digest, precondition=still_planned)
+    except LaunchRowsChanged as exc:
+        return _refusal("launch_rows_changed", str(exc))
     except DeploymentPolicyRefusal as exc:  # the writer's typed refusal of a managed choice: nothing was written
         return _refusal(owner.MANAGED_BY_DEPLOYMENT, str(exc), 403)
     except owner.SettingsPreconditionFailed as exc:
@@ -473,5 +588,5 @@ def lifecycle_settled(skill_name: str = "", *, event_queue: Any = None, reason: 
         log.warning("MCP reconfiguration after a change of skill %r failed", skill_name, exc_info=True)
 
 
-__all__ = ["CONNECT_KEYS", "bind_config", "card_facts", "connect", "entry_problem", "lifecycle_settled",
+__all__ = ["CONNECT_KEYS", "bind_config", "card_facts", "connect", "entry_problem", "leased_stdio", "lifecycle_settled",
            "plan_connect", "preview_connect", "work_start"]

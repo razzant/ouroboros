@@ -18,15 +18,20 @@ import {
     taskTerminalSummary,
 } from '../modules/log_events.js';
 import {
+    afterHold,
     captureLiveCardPhaseState,
     desiredLiveCardPhase,
+    holdPress,
+    markCancelPending,
     replayTerminalPhase,
+    resayLiveCardPhase,
     restoreLiveCardPhaseState,
     setInertCardPresentation,
     setLiveCardPhase,
     syncParkedPhase,
     taskActivityPresentation,
 } from '../modules/task_phase_chip.js';
+import { applyPayload, currentPayload, withPassiveLookups } from '../modules/i18n.js';
 import { ElementStub, PREVIEW_SCOPE, TextStub, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 // A chip as the page has it: the shared status mark first, its words one text node beside it.
@@ -202,6 +207,8 @@ test('failed child remains a compact local fact without owner-alarm semantics', 
         parent_task_id: 'root-working', subagent_task_id: 'child-failed',
         subagent_role: 'researcher', subagent_event: 'failed', status: 'failed',
         error: 'daemon unreachable', reason_code: 'delegated_custody_unreconciled',
+        // Like the parity fixture above: the custody cause is named only while its debt is owed (#1583).
+        delegated_runs_unreconciled: ['run-a1'],
     });
     assert.equal(child.phase, 'error');
     assert.equal(child.terminal, true);
@@ -209,6 +216,16 @@ test('failed child remains a compact local fact without owner-alarm semantics', 
     assert.equal(child.headline, 'researcher');
     assert.doesNotMatch(child.body, /delegated_custody_unreconciled/);
     assert.match(child.fullBody, /Some delegated work was never reconciled\./);
+    // Without the owed debt the cause is not invented; the recorded error still stands in Details.
+    const settled = summarizeChatLiveEvent({
+        type: 'send_message', is_progress: true, delegation_role: 'subagent',
+        parent_task_id: 'root-working', subagent_task_id: 'child-failed',
+        subagent_role: 'researcher', subagent_event: 'failed', status: 'failed',
+        error: 'daemon unreachable', reason_code: 'delegated_custody_unreconciled',
+    });
+    assert.equal(settled.phase, 'error');
+    assert.doesNotMatch(settled.fullBody, /never reconciled/);
+    assert.match(settled.fullBody, /daemon unreachable/);
     assert.doesNotMatch(child.fullBody, /Reason: /, 'no machine label in front of the owner sentence');
     assert.equal('ownerAlarm' in child, false);
     assert.equal('notification' in child, false);
@@ -382,6 +399,71 @@ test('failed optimistic stop restores the finalizing fact, not only its DOM text
     });
 });
 
+test('an owner Stop awaiting its settling paints its words at once and outranks the finalizing hold', () => {
+    const pending = (soft, hold = true) => {
+        const record = { finished: false, finalizingHold: hold, isSubagent: false, phaseEl: chipElement(),
+            phaseSecondaryEl: { textContent: '', hidden: true, isConnected: true } };
+        return [record, markCancelPending(record, soft)];
+    };
+    const [soft, softChanged] = pending(true);
+    assert.deepEqual([softChanged, soft.cancelPendingPolicy, soft.finalizingHold, soft.phaseEl.textContent, soft.phaseEl.className],
+        [true, 'finalize', false, 'Finalizing…', 'chat-live-phase working cancelling']);
+    const [hard, hardChanged] = pending(false);
+    assert.deepEqual([hardChanged, hard.cancelPendingPolicy, hard.finalizingHold, hard.phaseEl.textContent],
+        [true, 'immediate', false, 'Cancelling…']);
+    // A card that is settled, or has no chip to say it on, takes no intent.
+    const settled = { finished: true, finalizingHold: true, phaseEl: chipElement() };
+    assert.equal(markCancelPending(settled, false), false);
+    assert.deepEqual([settled.cancelPendingPolicy, settled.finalizingHold], [undefined, true]);
+    assert.equal(markCancelPending({ finished: false }, false), false);
+    assert.equal(markCancelPending(undefined, false), false);
+    // Said twice it changes nothing, and what the stop-time words say is what the chip's own view says.
+    assert.equal(markCancelPending(hard, false), false);
+    assert.equal(desiredLiveCardPhase(hard).text, hard.phaseEl.textContent);
+    assert.equal(desiredLiveCardPhase(soft).text, soft.phaseEl.textContent);
+});
+
+test('a late dictionary repaints the held Stop and settled chip without replacing nodes or authority', (t) => {
+    const prior = currentPayload();
+    t.after(() => applyPayload(prior));
+    const repaint = record => withPassiveLookups(() => resayLiveCardPhase(record));
+    for (const [soft, english, translated] of [[true, 'Finalizing…', 'Завершаем…'], [false, 'Cancelling…', 'Останавливаем…']]) {
+        applyPayload({ language: 'en' });
+        const record = { root: { dataset: { expanded: '1' }, isConnected: true }, phaseEl: chipElement(),
+            countEl: chipElement(), items: [{}, {}] };
+        markCancelPending(record, soft);
+        const { lastChild: label, firstElementChild: mark } = record.phaseEl;
+        const authority = captureLiveCardPhaseState(record);
+        holdPress(record.root, true);
+        applyPayload({ language: 'ru', entries: {
+            'code:task.chip.finalizing': { text: 'Завершаем…' }, 'code:task.chip.cancelling': { text: 'Останавливаем…' },
+            'code:task.headline.done': { text: 'Готово' }, 'Task status: {status}': { text: 'Статус: {status}' },
+            '{n} notes': { text: 'Записей: {n}' },
+        } });
+        repaint(record);
+        assert.equal(label.data, english, 'a held card waits for release');
+        holdPress(record.root, false);
+        afterHold();
+        assert.equal(record.phaseEl.lastChild, label);
+        assert.equal(record.phaseEl.firstElementChild, mark);
+        assert.equal(label.data, translated);
+        assert.equal(record.phaseEl.getAttribute('aria-label'), `Статус: ${translated}`);
+        assert.equal(record.countEl.textContent, 'Записей: 2');
+        assert.equal(record.root.dataset.expanded, '1');
+        assert.deepEqual(captureLiveCardPhaseState(record), authority);
+        assert.equal(record.cancelPendingPolicy, soft ? 'finalize' : 'immediate');
+        record.finished = true;
+        setLiveCardPhase(record, 'done');
+        repaint(record);
+        assert.equal(label.data, 'Готово');
+        assert.equal(record.phaseEl.dataset.phase, 'done');
+        applyPayload({ language: 'en' });
+        repaint(record);
+        assert.equal(label.data, 'Done');
+        assert.equal(record.phaseEl.getAttribute('aria-label'), 'Task status: Done');
+    }
+});
+
 test('task-detail healing keeps the terminal predicate and missing-task summary projection', () => {
     const cancelHeal = chatSource.slice(
         chatSource.indexOf('function reconcileCancelCardFromDetail'),
@@ -499,7 +581,8 @@ test('phase chips are contextual polite status regions without repeat announceme
     assert.equal(phaseEl.className, 'chat-live-phase working cancelling');
     assert.equal(textWrites, stickyTextWrites);
     assert.equal(attrWrites.get('aria-label'), stickyLabelWrites);
-    assert.match(chatSource, /aria-label="\$\{options\.isSubagent \? 'Subagent' : 'Task'\} status: Working"/);
+    // The initial chip goes through the same localized writer exercised above.
+    assert.match(chatSource, /<span class="chat-live-phase working" data-live-phase><\/span>[\s\S]+?setLiveCardPhase\(record, 'working'\);/);
     assert.doesNotMatch(chatSource, /record\.phaseEl\.(?:dataset\.phase|textContent|className)\s*=/);
 });
 

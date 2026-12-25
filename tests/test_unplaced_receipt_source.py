@@ -206,10 +206,12 @@ def test_an_unplaced_refusal_selects_the_system_row_only_where_its_path_writes_o
     assert "reply_to" not in frame
 
 
-def test_an_answered_quiz_refusal_is_one_visible_row_from_the_existing_host_path(tmp_path, monkeypatch):
-    """An owner steer with words, refused while its work is cancelling, on an answered quiz's own row (the system row
-    ``quiz_answer`` the host logs): the ACK names the System row as carrier and the existing writer publishes exactly
-    that row, once. The answer row is shown on its question card, never as a bubble an ACK could wear."""
+@pytest.mark.parametrize("lost_confirmation", [False, True], ids=["refused", "unconfirmed"])
+def test_an_answered_quiz_refusal_is_one_visible_row_from_the_existing_host_path(tmp_path, monkeypatch, lost_confirmation):
+    """A refusal or lost write confirmation on a hidden ``quiz_answer`` is one System notice.
+
+    The answer sits on the question card, not in a bubble an ACK could wear. The ACK names the separate System row.
+    """
     from ouroboros.owner_quiz import quiz_answer_frame, record_answered, record_asked
     from ouroboros.owner_relay import owner_row_address, owner_row_source
     from supervisor import message_bus
@@ -225,9 +227,19 @@ def test_an_answered_quiz_refusal_is_one_visible_row_from_the_existing_host_path
     ref, _ = owner_row_source(answer)
     bridge, frames = _bridge(tmp_path, monkeypatch)
     notices = []
-    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, bridge=bridge, PENDING=[], RUNNING={},
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, bridge=bridge, PENDING=[],
+                          RUNNING={"gardener": {"task": {"id": "gardener", "chat_id": 1}}} if lost_confirmation else {},
                           send_with_budget=lambda chat, text, **kw: notices.append((chat, text, kw)))
-    monkeypatch.setattr("ouroboros.cancel_intents.cancel_pending", lambda *_: True)
+    monkeypatch.setattr("ouroboros.cancel_intents.cancel_pending", lambda *_: not lost_confirmation)
+    if lost_confirmation:
+        from ouroboros.owner_relay import RelayWriteUnconfirmed
+        from supervisor import queue
+
+        def unconfirmed(*_args, **_kwargs):
+            raise RelayWriteUnconfirmed("synthetic lost confirmation")
+
+        monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
+        monkeypatch.setattr("ouroboros.owner_relay.write_relay", unconfirmed)
     _handle_steer_task({"chat_id": 1, "client_message_id": message, "target_task_id": "gardener",
                         "message": "Also order the blue linen", "routing_token": "act-1", "source_ref": ref}, ctx)
     [frame] = _frames(frames)
@@ -235,6 +247,9 @@ def test_an_answered_quiz_refusal_is_one_visible_row_from_the_existing_host_path
     [(chat, text, notice)] = notices
     assert chat == 1 and frame["cause"] in text and notice["system_type"] == "steer_not_delivered"
     assert notice["progress_meta"]["routing_notice_carrier"] == "system"
+    if lost_confirmation:
+        assert frame["status"] == "unconfirmed" and "Not confirmed: the message may not have reached the task" in text
+        assert "Not delivered" not in text
 
 
 def test_an_unplaced_attachment_only_notice_of_a_started_act_keeps_its_ack_as_carrier(tmp_path, monkeypatch):

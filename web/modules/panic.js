@@ -17,12 +17,17 @@ export async function panicWithoutSocket(surface, socket = null, onAccepted) {
         ? 'Panic was not confirmed. Use Panic in the tray or menu bar.'
         : 'Panic was not confirmed. Check Ouroboros on the host computer.', 'error', { ttl: 0 });
     if (typeof bridge === 'function') {
-        let resolved = false, accepted = false;
-        try { accepted = (await bridge())?.status === 'stopping'; resolved = true; } catch { /* Try the captured live socket once. */ }
-        if (resolved) {
-            if (accepted) onAccepted?.(); else failed();
-            return;
-        }
+        // Accepted only once the launcher saved the stop for the next start (``persisted``, #5015). Any other
+        // answer, an older launcher's bare ``stopping`` included, is final: the launcher has it, nothing resends.
+        // A call that threw is final too: the launcher may have taken Panic before the answer was lost, and a
+        // socket attempt would be a second request. The socket serves only a page without the bridge.
+        let accepted = false;
+        try {
+            const reply = await bridge();
+            accepted = reply?.status === 'stopping' && reply?.persisted === true;
+        } catch { /* No answer: unconfirmed, never resent. */ }
+        if (accepted) onAccepted?.(); else failed();
+        return;
     }
     // A WebSocket belongs to one server connection. HTTP can reconnect to a
     // successor; this door must not. No client/server clock comparison is needed.
@@ -42,7 +47,11 @@ export async function panicWithoutSocket(surface, socket = null, onAccepted) {
     const received = event => {
         let message;
         try { message = JSON.parse(event.data); } catch { return; }
-        if (message?.type === 'panic_accepted') { dispose(); onAccepted?.(); }
+        if (message?.type !== 'panic_accepted') return;
+        // Saved for the next start only with ``persisted`` (#5015): a core before it sent this frame before
+        // saving. A bare frame is that core's final answer, unconfirmed like the bridge's bare ``stopping``.
+        dispose();
+        if (message.persisted === true) onAccepted?.(); else failed();
     };
     socket.addEventListener('message', received);
     socket.addEventListener('close', closed);

@@ -73,7 +73,7 @@ WRITERS = {
     "task_error": ("ouroboros/agent.py",),
     "task_metrics_event": ("supervisor/events_worker_reports.py",),
     "task_cost_finalized": ("supervisor/events_task_done.py", "ouroboros/post_task_checkpoint.py"),
-    "llm_round": ("ouroboros/loop_llm_call.py",),
+    "llm_round": ("ouroboros/llm_observability.py",),
     "llm_usage": ("supervisor/events_budget.py", "ouroboros/delegate_collection.py"),
     "llm_api_error": ("ouroboros/loop_llm_call.py",),
     "worker_crash": ("supervisor/worker_process.py",),
@@ -112,9 +112,9 @@ _VERSION_2_GUARANTEED = {
 _TOOL_ROWS = {"tool_call_started", "tool_call", "tool_call_timeout"}
 
 
-def _literal_keys(source: str, type_value: str) -> list[set[str]]:
+def _literal_keys(source: str, type_value: str, **arguments: ast.Dict) -> list[set[str]]:
     """Constant keys of every dict literal whose ``"type"`` is ``type_value``; a ``**name``
-    spread resolves to a dict literal assigned to ``name`` in the same function."""
+    spread resolves to a local dict literal or a literal supplied by the caller."""
     tree = ast.parse(source)
 
     def keys_of(node: ast.AST, assigns: dict) -> set[str]:
@@ -131,10 +131,16 @@ def _literal_keys(source: str, type_value: str) -> list[set[str]]:
             if key is None:
                 if isinstance(value, ast.Name) and value.id in assigns:
                     keys |= keys_of(assigns[value.id], assigns)
-                elif isinstance(value, ast.Dict):
+                elif isinstance(value, ast.Name) and value.id in arguments:
+                    keys |= keys_of(arguments[value.id], {})
+                elif isinstance(value, (ast.Dict, ast.Call)):
                     keys |= keys_of(value, assigns)
-                elif isinstance(value, ast.Call):
-                    keys |= keys_of(value, assigns)
+                elif isinstance(value, ast.DictComp) and len(value.generators) == 1:
+                    # Only an unconditional projection over a fixed tuple promises every key.
+                    gen = value.generators[0]
+                    if (not gen.ifs and isinstance(gen.iter, ast.Tuple) and isinstance(gen.target, ast.Name)
+                            and isinstance(value.key, ast.Name) and value.key.id == gen.target.id):
+                        keys.update(k.value for k in gen.iter.elts if isinstance(k, ast.Constant) and isinstance(k.value, str))
             elif isinstance(key, ast.Constant) and isinstance(key.value, str):
                 keys.add(key.value)
         return keys
@@ -188,11 +194,22 @@ def test_v2_declares_each_token_counter_nullable_and_legacy_zeros_ambiguous():
     assert "lower bound" in rc.LEGACY_RULE
 
 
+def _writer_keys(writer: str, kind: str):
+    source = (REPO / writer).read_text(encoding="utf-8")
+    if kind != "llm_round":
+        return _literal_keys(source, kind)
+    # The loop passes provider and duration in the third argument of each round writer call.
+    loop = ast.parse((REPO / "ouroboros/loop_llm_call.py").read_text(encoding="utf-8"))
+    calls = [node for node in ast.walk(loop) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "emit_main_round_finished"]
+    assert calls and all(isinstance(call.args[2], ast.Dict) for call in calls)
+    return [keys for call in calls for keys in _literal_keys(source, kind, facts=call.args[2])]
+
+
 def test_every_writer_literal_carries_the_guaranteed_fields(subtests):
     for row in [row for row in rc.ANCHOR_ROWS if row.type not in _TOOL_ROWS]:
         with subtests.test(row=row):
-            literals = [keys for writer in WRITERS[row.type]
-                        for keys in _literal_keys((REPO / writer).read_text(encoding="utf-8"), row.type)]
+            literals = [keys for writer in WRITERS[row.type] for keys in _writer_keys(writer, row.type)]
             assert literals, f"no {row.type!r} row literal in {WRITERS[row.type]}: renamed or moved writer"
             for keys in literals:
                 assert row.guaranteed <= keys, f"{row.type}: writer lacks {sorted(row.guaranteed - keys)}"
@@ -208,6 +225,12 @@ def test_the_literal_check_sees_a_missing_field_and_a_resolved_spread():
     complete, partial = _literal_keys(source, "task_error")
     row = rc.ANCHOR_BY_TYPE["task_error"]
     assert row.guaranteed <= complete and row.guaranteed - partial == {"error"}
+
+    facts = ast.parse("{'ts': 1}", mode="eval").body
+    spread = "{'type': 'task_error', **facts, **{k: row[k] for k in ('task_id', 'error')}}"
+    assert _literal_keys(spread, "task_error", facts=facts) == [set(row.guaranteed)]
+    filtered = "{'type': 'task_error', **facts, **{k: row[k] for k in ('task_id', 'error') if k in row}}"
+    assert _literal_keys(filtered, "task_error", facts=facts) == [{"type", "ts"}]
 
 
 def _assert_row(row: dict) -> None:

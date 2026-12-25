@@ -15,14 +15,12 @@ import pathlib
 import re
 import shlex
 import time
-from typing import Any
+from typing import Any, Iterator
 
 INPUT_EVENTS_JS = pathlib.Path(__file__).with_name("input_events.js")
 EVENT_TAG = 0x4F55524F  # "OURO" in kCGEventSourceUserData of every posted event (the same constant as the program's)
-# Receipt methods of programs that refuse BEFORE posting anything (a missing grant, a key no layout gives): such a
-# refusal is a known "not sent". The paste chord is not one of them: its clipboard write ran first.
-REFUSES_BEFORE_POSTING = frozenset({"command_chord", "cg_events", "unicode_events"})
-_POSTING_METHODS = REFUSES_BEFORE_POSTING | {"paste"}
+# A helper's layout or grant refusal precedes its first event, independently of any earlier clipboard write.
+POSTING_METHODS = frozenset({"command_chord", "cg_events", "unicode_events", "paste"})
 MODIFIERS = frozenset({"cmd", "ctrl", "alt", "shift", "fn"})
 BUTTONS = ("left", "right", "middle")
 _FKEYS = (122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106)
@@ -60,14 +58,14 @@ TYPE_MS_PER_CHAR = 40
 # of it are kept for the child's start before the handler and for the receipt after the program.
 TYPE_HOST_SEC = 180
 TYPE_RECEIPT_SEC = 10
+TYPE_WINDOW_SEC = TYPE_HOST_SEC - TYPE_RECEIPT_SEC
 _clock = time.monotonic  # the host's deadline counts on this clock too (a test double replaces this name only)
 
 
-def type_seconds(text: str, interval_ms: int = 0) -> int:
-    """The helper timeout for typing ``text``: a fixed part for starting the program and reading the layout, plus the
-    per-character budget and the asked interval; the program's own deadline is 2 s below it."""
-    need = 10 + len(text) * (max(0, int(interval_ms or 0)) + TYPE_MS_PER_CHAR) // 1000
-    return min(TYPE_HOST_SEC - TYPE_RECEIPT_SEC, need)
+def type_seconds(text: str, interval_ms: int = 0, *, transport_sec: int = 0) -> int:
+    """Budget for helper startup/layout, transport (if any), and the measured per-character allowance."""
+    need = 10 + transport_sec + len(text) * (max(0, int(interval_ms or 0)) + TYPE_MS_PER_CHAR) // 1000
+    return min(TYPE_WINDOW_SEC, need)
 
 
 # An SSH input call whose ssh exited 0 while the remote sh printed none of the wrapper's lines: it ran no script.
@@ -77,49 +75,95 @@ SCRIPT_NOT_RUN = {"dispatched": False, "reason": "remote_script_not_run",
                            "host (a StdinNull yes in the ssh configuration stops it)"}
 
 
-def typing_until(ops: list[dict[str, Any]], seconds: float) -> float | None:
-    """The deadline of an SSH Mac's program: typed text alone counts from the call's start (its counts must come
-    back before the host's deadline); every other operation keeps its own fixed timeout."""
-    return deadline_in(seconds) if any(op.get("op") == "type" for op in ops) else None
+def input_started_at() -> float:
+    return _clock()
 
 
-def deadline_in(seconds: float) -> float:
-    """The monotonic moment ``seconds`` from now, read when the call begins: the helper must be done by then, so the
-    time its target switch takes comes out of the program's budget (``fit``), never out of the host's deadline."""
-    return round(_clock() + float(seconds), 3)
+def time_left(until: float | None, cap: float) -> float:
+    return cap if until is None else max(0, min(cap, until - _clock()))
 
 
-def left_of(began: float, seconds: int) -> int:
-    """What is left of ``seconds`` that began at ``began`` (a ``deadline_in(0)`` stamp), in whole seconds, at least 1:
-    the time a call spent before building its program (an SSH Mac's inventory and switch) is not given again."""
-    return max(1, int(began + seconds - _clock()))
-
-
-def fit(cmd: list[str], timeout: int, *, margin_ms: int = 2000) -> tuple[list[str], int]:
-    """``cmd`` and its helper timeout cut to what is left before the spec's ``until`` (``deadline_in``), just before it
-    runs: the program's own deadline falls ``margin_ms`` before the helper's, which falls at ``until``, so a text the
-    switch delayed stops with its counts (chars_sent) instead of being killed by the host without them. Any other
-    argv, or one without ``until``, is returned as it is."""
+def fit(cmd: list[str], timeout: int, *, margin_ms: int = 2000) -> tuple[list[str], float, float | None]:
+    """Spend only what is left of typing's original deadline. Zero wait means do not start the helper.
+    Other operations have no ``until`` and keep their own fixed timeout."""
     if ops_of(cmd) is None:
-        return cmd, timeout
+        return cmd, timeout, None
     spec = json.loads(cmd[-1])
     end = spec.pop("until", None)
     if not isinstance(end, (int, float)):
-        return cmd, timeout
-    left_ms = int((end - _clock()) * 1000)
-    spec["budget_ms"] = max(500, min(int(spec.get("budget_ms") or 8000), left_ms - margin_ms))
-    wait = max(min(int(timeout), -(-left_ms // 1000)), -(-(spec["budget_ms"] + margin_ms) // 1000))
-    return [*cmd[:-1], json.dumps(spec, ensure_ascii=True, separators=(",", ":"))], wait
+        return cmd, timeout, None
+    left_ms = int(time_left(end, timeout) * 1000)
+    if left_ms <= margin_ms:
+        return cmd, 0, end
+    spec["budget_ms"] = min(int(spec["budget_ms"]), left_ms - margin_ms)
+    return [*cmd[:-1], json.dumps(spec, ensure_ascii=True, separators=(",", ":"))], left_ms / 1000, end
 
 
-def fit_shell(command: str, timeout: int) -> tuple[str, int]:
-    """``fit`` for the shell-quoted program an SSH Mac runs (3 s of margin for the round trip)."""
+def fit_shell(command: str, timeout: int, *, margin_ms: int) -> tuple[str, float]:
+    """``fit`` for the shell-quoted program an SSH Mac runs."""
     try:
         words = shlex.split(command)
     except ValueError:
         return command, timeout
-    fitted, wait = fit(words, timeout, margin_ms=3000)
-    return (shlex.join(fitted), wait) if fitted is not words else (command, timeout)
+    fitted, wait, _until = fit(words, timeout, margin_ms=margin_ms)
+    return (shlex.join(fitted) if fitted is not words else command), wait
+
+
+def typing_expired(target: dict[str, Any] | None) -> dict[str, Any]:
+    """A switch may have completed even though there is no time left to start typing."""
+    return {"ok": False, "reason": "typing_budget_exhausted", "dispatched": False, "method": "unicode_events",
+            "error": "the typing budget ran out before the input helper could start",
+            **({"activation_done": True, "observed_effect": True} if (target or {}).get("activated") else {})}
+
+
+def ssh_paste_refusal(text: str) -> dict[str, Any] | None:
+    """The SSH shell loses NUL; unpaired surrogates cannot reach it as UTF-8. No input stage has run."""
+    if "\0" in text:
+        reason, detail = "clipboard_nul", "NUL bytes"
+    elif re.search(r"[\ud800-\udfff]", text):
+        reason, detail = "clipboard_invalid_utf8", "unpaired Unicode surrogates"
+    else:
+        return None
+    return {"ok": False, "backend": "ssh_macos", "reason": reason, "dispatched": False,
+            "method": "paste", "error": f"SSH Mac paste cannot carry {detail}; nothing was sent"}
+
+
+def complete_lines(part: bytes | str | None) -> str:
+    """A lost stream can end in the middle of a marker or an application's name. Keep only newline-terminated lines."""
+    text = part.decode("utf-8", "replace") if isinstance(part, bytes) else str(part or "")
+    return text[:text.rfind("\n") + 1].replace("\r\n", "\n")
+
+
+def ssh_transport_lost(rc: int | None) -> bool:
+    return rc is None or rc < 0 or rc == 255  # no exit, a local signal, or an SSH failure
+
+
+def ssh_input_receipt(rc: int | None, stdout: str, stderr: str, *, started: bool, completed: bool,
+                      method: str, diagnostic: str) -> dict[str, Any]:
+    """Wrapper completion, the helper's reports, and the clipboard stage are independent facts."""
+    payload: dict[str, Any] = {"ok": rc == 0 and completed, "dispatched": True if completed else None}
+    if rc is not None:
+        payload["returncode"] = rc
+    controls = stdout + stderr  # both streams end at a line boundary
+    counted = answer_fields(stdout, stderr, ssh=True) if method in ("cg_events", "unicode_events") else {}
+    clipboard = set(controls.split("\n")) & {"__CLIPBOARD_WRITTEN__", "__CLIPBOARD_FAILED__"} if method == "paste" else set()
+    if rc == 0 and not (started or completed or counted or clipboard or posting_seen({"method": method}, controls)):
+        return {**payload, **SCRIPT_NOT_RUN}
+    problem = (diagnostic or f"exit {rc}")[:300]
+    if not completed:
+        detail = "the input wrapper started" if started else "the wrapper did not report its start"
+        payload.update(transport_failed=True, reason="ssh_failed",
+                       error=f"ssh did not confirm completion ({problem}); {detail} before the reply was cut short")
+    elif rc != 0:
+        payload["error"] = problem
+    elif counted and _stopped_answer(diagnostic_lines(controls)) is not None:
+        payload.update(ok=False, error="the input helper reported stopping before normal completion")
+    if "__CLIPBOARD_WRITTEN__" in clipboard:
+        payload["clipboard_replaced"] = True
+    elif "__CLIPBOARD_FAILED__" in clipboard and not posting_seen({"method": method}, controls):
+        payload.update(ok=False, clipboard_replaced=False, dispatched=False, reason="clipboard_failed",
+                       error=f"the clipboard write failed on the remote Mac ({problem}); nothing was pasted")
+    return {**payload, **counted}
 
 
 def permission_refusal(grant: str) -> dict[str, Any]:
@@ -147,9 +191,11 @@ def with_refusal(payload: dict[str, Any]) -> dict[str, Any]:
 
 def argv(ops: list[dict[str, Any]], *, remote: bool = False, budget_ms: int = 8000, until: float | None = None) -> list[str]:
     """The program's argv: the file locally, its source over SSH (shell-quoted word by word by the caller), and the
-    spec as the one word after it (ASCII JSON, so no locale on either end can change it). ``until`` (``deadline_in``)
+    spec as the one word after it (ASCII JSON, so no locale on either end can change it). ``until``
     is for ``fit`` alone, which takes it out before the program runs."""
     body: dict[str, Any] = {"ops": ops, "budget_ms": int(budget_ms), **({"until": until} if until is not None else {})}
+    if remote and ops and ops[0].get("op") != "position":
+        body["ssh_receipt"] = True  # the command banner is not the helper's JSON
     spec = json.dumps(body, ensure_ascii=True, separators=(",", ":"))
     program = ["-e", INPUT_EVENTS_JS.read_text(encoding="utf-8")] if remote else [str(INPUT_EVENTS_JS)]
     return ["osascript", "-l", "JavaScript", *program, spec]
@@ -183,17 +229,39 @@ def shown(cmd: list[str]) -> list[str]:
     return [*cmd[:3], cmd[3] if cmd[3] != "-e" else "-e input_events.js", json.dumps(spec, ensure_ascii=False)]
 
 
-def answer_fields(stdout: str, stderr: str = "") -> dict[str, Any]:
-    """What the program reports it posted: ``posted`` events and, for text, ``chars_sent``, ``chars_total`` and
-    ``override_only``; its answer on success (stdout), its ``__POSTED__`` line when it stopped on an error (stderr)."""
-    lines = [line.partition("__POSTED__ ")[2] for line in str(stderr or "").splitlines() if line.startswith("__POSTED__ ")]
-    for line in [*lines, *reversed(str(stdout or "").strip().splitlines())]:
+_JXA_LOG_PREFIX = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)? osascript\[\d+:[\da-fA-F]+\] ")
+SSH_RESULT = "__INPUT_RESULT__ "
+
+
+def diagnostic_lines(text: str) -> list[str]:
+    return [_JXA_LOG_PREFIX.sub("", line.removesuffix("\r")) for line in text.split("\n")]
+
+
+def _answers(lines: list[str]) -> Iterator[dict[str, Any]]:
+    for line in lines:
         try:
             answer = json.loads(line)
         except ValueError:
             continue
         if isinstance(answer, dict):
-            return {k: answer[k] for k in ("posted", "chars_sent", "chars_total", "override_only") if isinstance(answer.get(k), int)}
+            yield answer
+
+
+def _stopped_answer(lines: list[str]) -> dict[str, Any] | None:
+    reports = [line.removeprefix("__POSTED__ ") for line in lines if line.startswith("__POSTED__ ")]
+    return next((answer for answer in _answers(reports) if type(answer.get("posted")) is int and answer["posted"] >= 0), None)
+
+
+def answer_fields(stdout: str, stderr: str = "", *, ssh: bool = False) -> dict[str, Any]:
+    """Read only the helper's own report. SSH tags its result so a JSON banner is not mistaken for it."""
+    lines = diagnostic_lines(f"{stdout}\n{stderr}" if ssh else stderr)
+    stopped = _stopped_answer(lines)
+    reports = ([line.removeprefix(SSH_RESULT) for line in lines if line.startswith(SSH_RESULT)] if ssh
+               else list(reversed(stdout.splitlines())))
+    for answer in ((stopped,) if stopped is not None else _answers(reports)):
+        if type(answer.get("posted")) is int and answer["posted"] >= 0:
+            return {k: answer[k] for k in ("posted", "chars_sent", "chars_total", "override_only")
+                    if type(answer.get(k)) is int and answer[k] >= 0}
     return {}
 
 
@@ -224,29 +292,35 @@ def position_of(output: Any) -> dict[str, Any]:
     return {"x": at["x"], "y": at["y"], "coordinate_space": "input (macOS logical points)"}
 
 
-def resolve_refusal(rc: int, stdout: str, stderr: str) -> dict[str, Any] | None:
+def resolve_refusal(rc: int | None, stdout: str, stderr: str, *, ssh: bool = False,
+                    transport_error: str = "") -> dict[str, Any] | None:
     """The ``resolve`` answer (read on the target after any switch) as a refusal of the whole key sequence: no right
     to post first, then a character no key gives; an answer that cannot be read refuses too, since then nothing is
     known about the layout the steps would land in. None only when every character has its key."""
-    try:
-        answer = json.loads(stdout.strip().splitlines()[-1]) if rc == 0 else None
-    except (ValueError, IndexError):
-        answer = None
-    if isinstance(answer, dict) and answer.get("post_events") is False:  # the grant answers before any layout fact
+    cut = bool(transport_error) or (ssh_transport_lost(rc) if ssh else rc is None or rc < 0)
+    if cut:
+        stdout, stderr = complete_lines(stdout), complete_lines(stderr)
+    lines = diagnostic_lines(stdout + "\n" + stderr) if ssh else stdout.strip().splitlines()[-1:]
+    if ssh:
+        lines = [line.removeprefix(SSH_RESULT) for line in lines if line.startswith(SSH_RESULT)]
+    answer = next(_answers(lines), {})
+    failure = {"transport_failed": True} if cut else {}
+    if answer.get("post_events") is False:  # a complete negative still speaks when the transport did not finish
         return {"ok": False, "reason": "permission_denied", **permission_refusal("post_events"), "dispatched": False,
-                "note": "the input was not sent",
+                **failure, "note": "the input was not sent",
                 "error": "this process may not post input events (the Accessibility grant), so no step was sent"}
-    if not isinstance(answer, dict) or answer.get("layout_unread") or not isinstance(answer.get("missing"), list):
-        why = "the layout has no key data" if isinstance(answer, dict) and answer.get("layout_unread") else (
-            (stderr or stdout or f"exit {rc}").strip()[:300])
-        return {"ok": False, "reason": "layout_unread", "dispatched": False, "note": "the input was not sent",
+    missing, command = answer.get("missing"), answer.get("missing_command", [])
+    if (answer.get("layout_unread") is True or not isinstance(missing, list) or not isinstance(command, list)
+            or not all(isinstance(ch, str) for ch in missing + command) or ((cut or rc != 0) and not (missing or command))):
+        why = ("the layout has no key data" if answer.get("layout_unread") is True else
+               (transport_error or stderr or stdout or f"exit {rc}").strip()[:300])
+        return {"ok": False, "reason": "layout_unread", "dispatched": False, **failure, "note": "the input was not sent",
                 "error": f"the characters of the key sequence could not be looked up in the active keyboard layout ({why}), "
                          "so no step was sent"}
-    if not (answer.get("missing") or answer.get("missing_command")):
+    if not (missing or command):
         return None
-    missing, command = list(answer.get("missing") or []), list(answer.get("missing_command") or [])
     layout = answer.get("layout") or "the active keyboard layout"
-    return {"ok": False, "reason": "untypable_characters", "untyped": (missing + command)[:20], "dispatched": False,
+    return {"ok": False, "reason": "untypable_characters", "untyped": (missing + command)[:20], "dispatched": False, **failure,
             "note": "the input was not sent",
             "error": (f"no key of {layout} gives {', '.join(missing + command)}"
                       + (" (alone or with Shift or Option)" if missing else "") + (" under Command" if command else "")
@@ -254,13 +328,16 @@ def resolve_refusal(rc: int, stdout: str, stderr: str) -> dict[str, Any] | None:
                         "under Command, type the text with type_text, or use the app's own commands")}
 
 
-def posting_seen(payload: dict[str, Any], posted: Any) -> bool:
+def posting_seen(payload: dict[str, Any], diagnostics: str) -> bool:
     """Evidence that events went out: the input program's own count above zero, or the paste chord's line naming the
     key it pressed (a paste or a Command shortcut). An exit 0 with no answer (a cut reply, a program that printed
     nothing) proves no grant."""
-    if isinstance(posted, int):
+    posted = payload.get("posted")
+    if type(posted) is int:
         return posted > 0
-    return payload.get("method") in ("paste", "command_chord") and bool(re.search(r"\+ key code \d+ \(", str(payload.get("helper_stderr") or "")))
+    label = {"paste": r"paste chord: (Command)", "command_chord": r"Command chord: (Command(?:\+Shift)?)"}.get(payload.get("method"))
+    return bool(label and any(re.fullmatch(label + r" \+ key code \d+ \(\S+ under \1 in .*\)", line)
+                              for line in diagnostic_lines(diagnostics)))
 
 
 def with_grants(payload: dict[str, Any], results: list[dict[str, Any]]) -> dict[str, Any]:
@@ -271,14 +348,16 @@ def with_grants(payload: dict[str, Any], results: list[dict[str, Any]]) -> dict[
     return payload
 
 
-def posted_effect(payload: dict[str, Any]) -> dict[str, Any]:
+def posted_effect(payload: dict[str, Any], diagnostics: str) -> dict[str, Any]:
     """What the input program said it posted decides the input's mark: an answer that posted nothing (an empty text)
     carries no input mark, and one that stopped after posting some keeps the mark and says how much went out. An
-    answer that never came back (a lost SSH reply) has no count and is left as it is: unknown, never "not sent"."""
+    cut local or SSH reply can still carry a complete event report, without proving the outcome of the call."""
     posted = payload.get("posted")
     if payload.get("ok") is not True:
         payload.pop("permissions_available", None)  # a receipt demoted after the first look proves nothing
-    elif payload.get("method") in _POSTING_METHODS and posting_seen(payload, posted):
+        if posted is None and payload.get("dispatched") is not False and posting_seen(payload, diagnostics):
+            payload.update(observed_effect=True, note=payload["note"] + "; the helper did report posting the chord")
+    elif payload.get("method") in POSTING_METHODS and posting_seen(payload, diagnostics):
         proved(payload, "post_events")  # events went out: the right to post them is a fact, not a preflight
     if not isinstance(posted, int):
         return payload
@@ -288,7 +367,11 @@ def posted_effect(payload: dict[str, Any]) -> dict[str, Any]:
     elif not payload.get("ok") and posted > 0:
         payload["observed_effect"] = True
         typed = f" ({payload['chars_sent']} of {payload.get('chars_total')} characters)" if "chars_sent" in payload else ""
-        payload["note"] = f"the input program posted {posted} event(s){typed} before it stopped (see error); the rest was not sent"
+        cut = payload.get("transport_failed") or payload.get("reason") == "input_helper_timeout"
+        stopped = not cut and _stopped_answer(diagnostic_lines(diagnostics)) is not None
+        tail = ("the rest was not sent" if stopped else "completion is unknown; do not repeat the input blindly")
+        report = f"the input program reported posting {posted} event(s){typed}; {tail}"
+        payload["note"] = f"{payload['note']}; {report}" if payload.get("note") else report
     else:
         return payload
     if (payload.get("target") or {}).get("activated"):

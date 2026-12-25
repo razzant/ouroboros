@@ -118,6 +118,7 @@ def _census(page, facts, label):
 def _manual_card(page, oracle, facts, task_id):
     waiting = facts["initial_wait"] = _wait(oracle, task_id)
     assert waiting["reason"] == "auth" and waiting["requires_owner_action"] is True
+    assert waiting["refusal_code"] == "api_key_auth"
     assert waiting["auto_continue"] is False and waiting["availability_observation"] == "unavailable"
     state = _census(page, facts, "manual_census")
     projected = next(row for row in state["main_attention"] if row["task_id"] == task_id)
@@ -157,8 +158,14 @@ def test_main_change_model_applies_wait_role_and_reads_resumed_result(wait_clone
             expect(model).to_be_visible()
             model.fill("replacement-model")
             model.press("Tab")
+            # Main presents this Project's wait. The new room started on a copy of Main's model.
+            assert waiting["role"] == "lead" and facts["project"]["model_choice_copied"] is True
+            expect(control.locator("[data-wait-role]")).to_have_text("This work's model")
+            expect(control.locator("[data-wait-persist-offer]")).to_be_hidden()
+            expect(control.locator("[data-wait-persist]")).to_be_disabled()
             expect(control.locator("[data-wait-persist]")).not_to_be_checked()
-            expect(control.locator("[data-wait-scope]")).to_have_text("This role changes until the task ends.")
+            expect(control.locator("[data-wait-scope]")).to_have_text(
+                "This changes this work's model only; a room's own model is set in its composer.")
             _controls_capture(page, evidence, "model-choice-before-apply")
             facts["reached"].append("replacement selected")
             stub.allow_retry.set()
@@ -176,7 +183,7 @@ def test_main_change_model_applies_wait_role_and_reads_resumed_result(wait_clone
                 "action": "switch", "model": "openai-compatible::replacement-model",
                 "credential_profile_id": "", "use_local": False, "persist_role": False}
             assert confirmation["wait"]["task_attempt"] == waiting["task_attempt"]
-            assert waiting["role"] == "main"
+            assert confirmation["wait"]["role"] == waiting["role"] and confirmation["saved"] is False
             facts["reached"].append("revision-bound switch accepted")
             final = facts["final"] = wait_durable_result(oracle, task_id, timeout=90)
             resolved = final["model_waits"][waiting["wait_id"]]
@@ -204,6 +211,8 @@ def test_main_change_model_applies_wait_role_and_reads_resumed_result(wait_clone
             _controls_capture(page, evidence, "main-resumed-result")
             facts["reached"].append("Main result read")
             state = _census(page, facts, "resolved_census")
+            project = next(row for row in state["projects"] if row["id"] == facts["project"]["id"])
+            assert project["model_choice"] == facts["project"]["model_choice"]
             assert not any(row["task_id"] == task_id for row in state["main_attention"])
             expect(_controls_owner_action(page, task_id)).to_have_count(0)
             facts["reached"].append("cold census retired wait")
@@ -239,10 +248,12 @@ def test_webkit_main_material_reader_then_model_wait_settings_entry(wait_clone, 
             expect(dialog).to_have_count(0)
             facts["reached"].append("Markdown reader read")
             expect(control.get_by_role("button", name="Sign in again", exact=True)).to_be_hidden()
-            control.get_by_role("button", name="Settings", exact=True).click()
+            control.get_by_role("button", name="Accounts", exact=True).click()
             expect(page.locator("#page-settings.active")).to_be_visible()
-            expect(settings_page(page, "accounts")).to_be_visible()
-            assert top_path(page) == "accounts"
+            assert waiting["connection"] == "openai-compatible"
+            path = "accounts/key/openai-compatible"
+            expect(settings_page(page, path).locator('[data-connection-row][data-kind="openai-compatible"]')).to_be_visible()
+            assert top_path(page) == path
             _controls_project_closed(page)
             _controls_capture(page, evidence, "webkit-settings-accounts")
             facts["reached"].append("Settings Accounts reached")

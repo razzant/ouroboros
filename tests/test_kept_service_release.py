@@ -50,6 +50,147 @@ REPORT = b"report written after its task ended\n"
 READY = {"log_contains": "READY", "timeout_sec": 20}
 
 
+@pytest.mark.parametrize("action", ["archive", "capture", "retire"])
+def test_service_receipt_failure_keeps_source_and_next_receipt_is_readable(tmp_path, monkeypatch, action):
+    from ouroboros import body_candidate, utils
+
+    drive = tmp_path / "data"
+    events = drive / "logs" / "events.jsonl"
+    monkeypatch.setattr(body_candidate, "live_lineage_processes", lambda *_a, **_k: [])
+    write = utils._write_fd_fully
+    torn = b'{"ts'
+
+    def write_then_fail(fd, data, path):
+        if path == events:
+            utils.os.write(fd, torn)
+            raise OSError("partial receipt")
+        return write(fd, data, path)
+
+    def act(task_id):
+        launch_id = "launch-" + "f" * 32
+        path = (drive / "services" / task_id / "demo.log" if action == "archive"
+                else declaration_path(drive, task_id, launch_id, owed=False))
+        path.parent.mkdir(parents=True)
+        row = {"launch_id": launch_id, "task_id": task_id, "name": "demo", "outputs": []}
+        original = b"service log\n" if action == "archive" else json.dumps(row).encode()
+        path.write_bytes(original)
+        report = dict(archived_files=0, deleted_files=0, retained_files=0, errors=[])
+        if action == "archive":
+            services._archive_stale_service_log(drive, path, services._log_stamp(path), report)
+        elif action == "capture":
+            captured = capture_kept_service_outputs(drive, task_id, launch_id, actor="owner:test", reason="test")
+            assert captured["state"] == "none_declared"
+            assert captured["receipt"] == ("unconfirmed" if task_id == "first" else "recorded")
+            assert "Save outputs" not in captured["detail"]
+        else:
+            kept.retire_kept_declaration(drive, task_id, path, path.stat().st_mtime + 1, report)
+        return path, original, report
+
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "_write_fd_fully", write_then_fail)
+        first, original, first_report = act("first")
+    assert first.read_bytes() == original and events.read_bytes() == torn
+    if action == "retire":
+        # An unconfirmed retirement row keeps the unique declaration AND says so: a pass that counted nothing
+        # here would report a clean sweep while the file stayed behind.
+        assert first_report["retained_files"] == 1 and first_report["deleted_files"] == 0
+        assert len(first_report["errors"]) == 1 and str(first) in first_report["errors"][0]
+
+    second, _, second_report = act("second")
+    if action == "retire":
+        assert second_report["deleted_files"] == 1 and not second_report["errors"]
+    assert not second.exists() and first.read_bytes() == original
+    prefix, line = events.read_bytes().splitlines()
+    assert prefix == torn
+    event = json.loads(line)
+    assert event["task_id"] == "second"
+    assert event["type"] == {"archive": "service_log_pruned", "capture": "kept_service_outputs",
+                             "retire": "kept_service_declaration_retired"}[action]
+
+
+@pytest.mark.parametrize("failure", ["absent", "landed", "torn", "contended", "setup"])
+def test_kept_output_capture_and_unconfirmed_receipt_are_separate(tmp_path, monkeypatch, failure):
+    from ouroboros import utils
+    from ouroboros.artifacts import collect_task_artifact_records
+    from ouroboros.gateway.schema import json_schema_for
+    from ouroboros.launch_custody import KeptServiceStopResponse
+
+    ctx, workspace = _executor_ctx(tmp_path, task_id="producer")
+    ctx.repo_dir.mkdir(exist_ok=True)
+    drive = ctx.drive_root
+    launch = "launch-" + "a" * 32
+    report = workspace / "report.txt"
+    path = _declare_in_outstanding(drive, "producer", launch, {
+        "launch_id": launch, "task_id": "producer", "name": "demo", "cwd": str(workspace),
+        "cwd_root": "active_workspace", "cwd_base": str(workspace), "outputs": [report.name],
+        "before_outputs": {str(report.resolve()): [False, -1, ""]},
+        "context": {"drive_root": str(drive), "budget_drive_root": str(drive), "repo_dir": str(ctx.repo_dir),
+                    "workspace_root": str(workspace), "workspace_mode": "external"},
+    })
+    report.write_bytes(REPORT)
+    declaration = path.read_bytes()
+    journal = drive / "logs" / "events.jsonl"
+    lock = utils.jsonl_append_lock_path(journal)
+    real_append, real_write = kept.append_jsonl, utils._write_fd_fully
+    real_acquire = platform_layer.acquire_exclusive_file_lock
+    torn = b'{"ts'
+    receipt_attempted = False
+
+    def lose_confirmation(target, row, **kwargs):
+        nonlocal receipt_attempted
+        receipt_attempted = True
+        if failure == "setup":
+            raise OSError("cannot prepare the producer's log directory")
+        if failure in ("landed", "torn"):
+            assert real_append(target, row, **kwargs) is (failure == "landed")
+        return False
+
+    def tear_capture(fd, data, target):
+        if target == journal and b'"kept_service_outputs"' in data:
+            utils.os.write(fd, torn)
+            raise OSError("partial output capture receipt")
+        return real_write(fd, data, target)
+
+    def refuse_stop_lock(target, **kwargs):
+        if target == lock and receipt_attempted:
+            return None
+        return real_acquire(target, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(kept, "append_jsonl", lose_confirmation)
+        if failure == "torn":
+            fault.setattr(utils, "_write_fd_fully", tear_capture)
+        if failure == "contended":
+            fault.setattr(platform_layer, "acquire_exclusive_file_lock", refuse_stop_lock)
+        first = stop_kept_service(drive, launch, reason="save the ended service's report", actor="owner:test")
+    assert first["outcome"] == "not_found" and first["ok"] is False, first
+    outputs = first["outputs"]
+    assert outputs["state"] == "captured" and outputs["registered"] is True and outputs["receipt"] == "unconfirmed"
+    assert "Save outputs" in outputs["detail"] and path.read_bytes() == declaration
+    assert owed_output_hold(drive, workspace) == "kept_service_capture_owed"
+    hold = session_scratch._capture_owed_hold(path, workspace, owed_declarations(drive))
+    assert hold["class"] == "kept_service_capture_owed" and "capture or its receipt is pending" in hold["example"]
+    assert [(row["launch_id"], row["state"]) for row in _kept_view(drive)["services"]] == [(launch, "capture_owed")]
+    saved = registered_task_artifact(drive, "producer", report.name)
+    assert Path(saved["path"]).read_bytes() == REPORT
+
+    again = stop_kept_service(drive, launch, reason="confirm capture", actor="owner:test")
+    assert again["ok"] is True and again["outputs"]["receipt"] == "recorded", again
+    assert not path.exists() and owed_output_hold(drive, workspace) == ""
+    assert _kept_view(drive)["services"] == []
+    [record] = collect_task_artifact_records(drive, "producer", require_registered=True)
+    assert record["name"] == report.name and record["sha256"] == saved["sha256"]
+    lines = journal.read_bytes().splitlines()
+    assert lines.count(torn) == (1 if failure == "torn" else 0), "the torn prefix must remain a separate line"
+    events = [json.loads(line) for line in lines if line != torn]
+    assert sum(row.get("type") == "kept_service_outputs" for row in events) == 1 + (failure == "landed")
+    stop_rows = [row for row in events if row.get("type") == "kept_service_stop"]
+    assert [row["outputs"]["receipt"] for row in stop_rows] == (
+        ["recorded"] if failure == "contended" else ["unconfirmed", "recorded"])
+    fields = json_schema_for(KeptServiceStopResponse)["properties"]["outputs"]["properties"]
+    assert set(fields["receipt"]["enum"]) == {"recorded", "unconfirmed"}
+
+
 def test_capture_completion_releases_the_retirement_walks_cached_hold(tmp_path, monkeypatch):
     registry = _registry(tmp_path, monkeypatch, task_id="producer")
     _started, task_drive, (pid, birth) = _start_late_writer(registry, write_scripts(tmp_path), tmp_path)
@@ -138,6 +279,49 @@ def test_a_repeated_start_of_a_running_kept_service_keeps_its_declaration_and_it
         assert receipt["outputs"]["state"] == "captured" and receipt["outputs"]["registered"] is True, receipt
         assert Path(registered_task_artifact(drive, "producer", "report.txt")["path"]).read_bytes() == REPORT
         assert not declaration.exists(), "a complete capture consumes it"
+    finally:
+        services._stop_service(ctx, name="reporter")
+
+
+def test_ended_kept_service_can_still_save_an_aged_call_wire_output(tmp_path, monkeypatch):
+    from ouroboros import maintenance_retirement as retirement, subagent_worktrees, task_status
+    from tests.test_server_maintenance_housekeeping import _call_result, _wire
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    ctx, workspace = _executor_ctx(tmp_path, task_id="producer")
+    (tmp_path / "system").mkdir(exist_ok=True)
+    drive, go = tmp_path / "data", tmp_path / "go"
+    target = _wire(drive, 'producer')
+    original = target.read_bytes()
+    cmd = [sys.executable, str(_writer(tmp_path)), str(go)]
+    started = json.loads(services._start_service(ctx, name="reporter", cmd=cmd, cwd=str(workspace),
+                                                 outputs=[str(target)], keep_alive=True, readiness=READY))
+    try:
+        assert started["executor"]["type"] == "local" and "kept_declaration_problem" not in started, started
+        record = workspace_executor._SERVICES["producer:reporter"]
+        local_proc = record.local_proc
+        assert local_proc is not None and local_proc.pid == int(started['backend_pid'])
+        (service,) = _kept_view(drive)["services"]
+        launch_id = service["launch_id"]
+        assert [item["lifecycle"] for item in stop_task_services(ctx)] == ["kept"]
+        _call_result(drive, 'producer')
+        go.write_text("go", encoding="utf-8")
+        _wait_report(workspace, REPORT)
+        assert local_proc.wait(timeout=_PATIENCE) == 0  # reap this child before proving its PID is gone
+        _wait_ended(drive, launch_id)
+        _queue_view(drive)
+        assert subagent_worktrees._task_proven_over(
+            'producer', drive, lambda task: task_status.task_has_live_queue_ownership(drive, task))
+        assert registered_task_artifact(drive, 'producer', target.name) is None
+        assert maintenance.run_job(drive, retirement.JOB)['state'] == 'done'
+        assert maintenance_jobs.job(drive, retirement.JOB)['call_wire_waiting'] == ['producer']
+        assert target.read_bytes() == original
+        receipt = stop_kept_service(drive, launch_id, reason="save call wire output", actor="owner:test")
+        assert receipt['outcome'] == 'not_found' and receipt['outputs']['state'] == 'captured', receipt
+        assert not declaration_path(drive, 'producer', launch_id).exists()
+        assert Path(registered_task_artifact(drive, 'producer', target.name)['path']).read_bytes() == original
+        assert maintenance.run_job(drive, retirement.JOB)['state'] == 'done' and target.read_bytes() == original
+        assert 'call_wire_waiting' not in maintenance_jobs.job(drive, retirement.JOB)
     finally:
         services._stop_service(ctx, name="reporter")
 
@@ -585,3 +769,46 @@ def test_anything_malformed_in_the_outstanding_directory_stops_the_retirement_an
     assert release_finished_scratch(data, OVER)["released"] == [str(_record(data).parent)]
     task_custody.remove_custody_trash(data)
     assert not scratch.exists()
+
+
+def test_the_service_deletion_gates_ask_the_appender_for_row_integrity(tmp_path, monkeypatch):
+    """Every gate that deletes a unique file on its journal receipt must refuse a receipt an unlocked writer
+    could have split: all three ask ``append_jsonl`` to confirm the row's growth on the real append descriptor."""
+    from ouroboros import body_candidate
+
+    drive = tmp_path / "data"
+    journal = drive / "logs" / "events.jsonl"
+    seen = []
+
+    def spy(target, row, **kwargs):
+        seen.append((target, kwargs))
+        return True
+
+    def report():
+        return dict(archived_files=0, deleted_files=0, retained_files=0, errors=[])
+
+    monkeypatch.setattr(body_candidate, "live_lineage_processes", lambda *_a, **_k: [])
+    log = drive / "services" / "producer" / "demo.log"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"service log\n")
+    captures, retires = "launch-" + "a" * 32, "launch-" + "b" * 32
+    places = {}
+    for launch in (captures, retires):
+        place = declaration_path(drive, "producer", launch, owed=False)
+        place.parent.mkdir(parents=True, exist_ok=True)
+        place.write_text(json.dumps({"launch_id": launch, "task_id": "producer", "name": "demo",
+                                     "outputs": []}), encoding="utf-8")
+        places[launch] = place
+
+    with monkeypatch.context() as patch:
+        patch.setattr(services, "append_jsonl", spy)
+        patch.setattr(kept, "append_jsonl", spy)
+        services._archive_stale_service_log(drive, log, services._log_stamp(log), report())
+        capture_kept_service_outputs(drive, "producer", captures, actor="owner:test", reason="test")
+        kept.retire_kept_declaration(drive, "producer", places[retires],
+                                    places[retires].stat().st_mtime + 1, report())
+
+    assert len(seen) == 3, "one receipt per gate: the log source, the capture, the retirement"
+    for target, kwargs in seen:
+        assert target == journal
+        assert kwargs == {"ensure_record_boundary": True, "require_lock": True, "record_integrity": True}

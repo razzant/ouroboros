@@ -25,11 +25,14 @@ import json
 import os
 import pathlib
 import stat
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 
 from ouroboros.tool_access import active_tool_profile, canonical_data_root
 from ouroboros.tools.registry import ToolContext
 from ouroboros.utils import append_jsonl, utc_now_iso
+
+if TYPE_CHECKING:
+    from ouroboros.launch_custody import KeptServiceOutputs
 
 
 KEPT_DECLARATION = ".kept.json"
@@ -135,17 +138,81 @@ def _held_places(path: pathlib.Path, declaration: Any) -> list:
     return places
 
 
-def owed_output_hold(root: Any, location: Any, *, owed: Any = None) -> str:
+def owed_output_hold(root: Any, location: Any, *, owed: Any = None, file: bool = False) -> str:
     """Why ``location`` (a drive, copy or session scratch a retirer would delete) must stay:
     ``"kept_service_capture_owed"`` when an owed declaration's working directory, declared output or capture drive lies
     inside it, else ``""``. ``owed``: the selection this operation already read (``owed_declarations``), so its
     candidates share one read; an effect-time recheck passes none and reads its own (raising, like the operation's first
-    read, when the debts cannot be known). Specific by construction: no other drive or copy is held."""
+    read, when the debts cannot be known). ``file`` asks whether capture needs this exact file or includes it in
+    a declared directory, rather than whether deleting a tree would remove the producer's places."""
     target = pathlib.Path(location).resolve(strict=False)
-    for path, declaration in owed_declarations(root) if owed is None else owed:
-        if any(_inside(pathlib.Path(place).resolve(strict=False), target) for place in _held_places(path, declaration)):
-            return "kept_service_capture_owed"
-    return ""
+    selected = owed_declarations(root) if owed is None else owed
+    holds = (_file_output_held(target, selected) if file else any(
+        _inside(place.resolve(strict=False), target)
+        for path, declaration in selected for place in _held_places(path, declaration)))
+    return "kept_service_capture_owed" if holds else ""
+
+
+def _file_output_held(target: pathlib.Path, owed: list) -> bool:
+    from ouroboros.tools.shell_outputs import _backend_cwd, _declared_output_paths
+    from ouroboros.workspace_executor_paths import docker_output_request, normalize_executor_ref
+
+    if not owed:
+        return False
+    # Compare identities, not folded strings: case-sensitive siblings can coexist even on Windows.
+    places = [(place, place.stat()) for place in (target, *target.parents)]
+
+    def includes(source):
+        try:
+            info = source.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return any(os.path.samestat(info, known) if info.st_ino and known.st_ino else source == place
+                   for place, known in places)
+
+    for _, declaration in owed:
+        context = declaration.get("context") or {}
+        executor = normalize_executor_ref(context.get("executor_ref") or {})
+        cwd = pathlib.Path(declaration["cwd"])
+        if not cwd.is_absolute():
+            raise KeptDeclarationUnreadable("kept service working directory is not absolute")
+        docker = executor is not None and executor.kind == "docker_exec"
+        backend_cwd = _backend_cwd(executor, cwd) if docker else ""
+        for raw in declaration["outputs"]:
+            output = raw.strip()
+            if backend_cwd and docker_output_request(executor, backend_cwd, output) is not None:
+                continue  # only the backend resolves its paths; the mapping hold below covers them
+            _, source = _declared_output_paths(output, cwd, executor)
+            if includes(source):
+                return True
+        if docker:
+            # Capture resolves backend aliases and nested mounts in Docker. Cleanup cannot run a backend
+            # probe; hold possible members inside those mappings, never unrelated host locations.
+            if any(includes(mapping.host_path) for mapping in executor.mappings):
+                return True
+    return False
+
+
+def owed_file_probe(root: Any):
+    """Share only holds. A negative is fresh for a candidate already proven over, since later candidates may
+    have declared their output and finished meanwhile. Read before registration so an in-place capture cannot
+    slip between those two checks. An unreadable inventory holds the rest of this pass for retry."""
+    owed = []
+    unreadable = False
+
+    def held(path):
+        nonlocal owed, unreadable
+        if unreadable:
+            return True
+        try:
+            if owed and owed_output_hold(root, path, owed=owed, file=True):
+                return True
+            owed = owed_declarations(root)
+            return bool(owed_output_hold(root, path, owed=owed, file=True))
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+            unreadable = True
+            return True
+    return held
 
 
 def executor_launch(executor_key: str) -> tuple:
@@ -245,14 +312,16 @@ def _producer_context(declaration: Dict[str, Any]) -> ToolContext:
 
 
 def capture_kept_service_outputs(drive_root: Any, task_id: str, launch_id: str, *, actor: str,
-                                 reason: str) -> Dict[str, Any]:
+                                 reason: str) -> KeptServiceOutputs:
     """After a CONFIRMED stop of a kept launch by the owner or another task: its declared outputs, captured as the
     task that started it would have (``_register_process_outputs`` in ITS context, into ITS artifact store), never
     as the stopper's. One ``kept_service_outputs`` row on that drive names the launch, who stopped it and why, and
     then holds the declaration's facts. ``state``: ``captured``, ``incomplete`` (its notes name what was not; the
     declaration stays, so a later stop of this launch id captures again: an unchanged capture is not duplicated),
     ``none_declared``, or ``unavailable``: no declaration was recorded (a start before kept services recorded one,
-    or a failed write), so nothing is captured and its working directory and log stay as they are."""
+    or a failed write), so nothing is captured and its working directory and log stay as they are. ``receipt`` names
+    the journal result independently. Until that write is confirmed, the declaration stays; for a declaration naming
+    outputs, Activity's Save outputs retries the capture without duplicating unchanged files."""
     from ouroboros.tools.services import _baseline_gap_note, _service_output_binding, _working_tree_changes
     from ouroboros.tools.shell import _register_process_outputs
     from ouroboros.tools.shell_outputs import _prepare_declared_output_context
@@ -297,20 +366,30 @@ def capture_kept_service_outputs(drive_root: Any, task_id: str, launch_id: str, 
            "name": declaration.get("name"), "actor": actor, "reason": reason, "state": state,
            "notes": notes.strip(), "declaration": declaration}
     facts = declaration.get("context") if isinstance(declaration.get("context"), dict) else {}
-    recorded = append_jsonl(pathlib.Path(str(facts.get("drive_root") or drive_root)) / "logs" / "events.jsonl", row)
+    try:
+        recorded = append_jsonl(pathlib.Path(str(facts.get("drive_root") or drive_root)) / "logs" / "events.jsonl", row,
+                                ensure_record_boundary=True, require_lock=True, record_integrity=True)
+    except OSError as exc:  # Preparing the journal can fail before append_jsonl takes its lock.
+        recorded = False
+        notes += f"\nCould not prepare the capture journal ({type(exc).__name__})."
     if recorded and state in ("captured", "none_declared"):
         _consume(path)  # consumed: its facts now live in that row
-    elif state == "incomplete":
-        notes = (f"{notes.strip()}\nIts output declaration and the files it names are kept: once the cause is fixed, "
-                 f"stop_service(service_id={launch_id}, reason=...) captures them again.")
-    return {"task_id": task_id, "state": state, "registered": bool(registered), "detail": notes.strip()}
+    if not recorded:
+        notes += "\nThe output capture receipt could not be confirmed. Its declaration stays."
+    if outputs and (not recorded or state == "incomplete"):
+        notes += (f"\nUse Save outputs in Activity or stop_service(service_id={launch_id}, reason=...) to retry; "
+                  "unchanged outputs are not duplicated.")
+    return {"task_id": task_id, "state": state, "registered": bool(registered), "detail": notes.strip(),
+            "receipt": "recorded" if recorded else "unconfirmed"}
 
 
 def retire_kept_declaration(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, cutoff: float,
                              report: Dict[str, Any]) -> None:
     """Retention of a kept launch's declaration: an OWED one (``_owes``) is never retired here; it stays, counted in
     ``report["capture_owed"]``, until a complete capture consumes it. One that names no outputs, past retention and
-    once nothing of its task may still run, moves into one ``kept_service_declaration_retired`` row and the file goes."""
+    once nothing of its task may still run, moves into one ``kept_service_declaration_retired`` row and the file goes.
+    An unconfirmed row keeps the declaration on disk, counted in ``report["retained_files"]`` with an error naming it:
+    the same bytes may already be in the journal, so the row is not retried here and the file is not deleted."""
     from ouroboros import body_candidate
 
     try:
@@ -329,9 +408,13 @@ def retire_kept_declaration(drive_root: pathlib.Path, task_id: str, path: pathli
             return
         if append_jsonl(drive_root / "logs" / "events.jsonl", {
                 "ts": utc_now_iso(), "type": "kept_service_declaration_retired", "task_id": task_id,
-                "launch_id": declaration.get("launch_id"), "name": declaration.get("name"), "declaration": declaration}):
+                "launch_id": declaration.get("launch_id"), "name": declaration.get("name"), "declaration": declaration},
+                ensure_record_boundary=True, require_lock=True, record_integrity=True):
             _consume(path)
             report["deleted_files"] += 1
+            return
+        report["retained_files"] += 1
+        report["errors"].append(f"{path}: unconfirmed retirement receipt; the declaration stays")
     except FileNotFoundError:
         return
     except Exception as exc:  # noqa: BLE001 — kept for a reader

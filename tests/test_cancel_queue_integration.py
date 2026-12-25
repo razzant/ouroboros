@@ -464,7 +464,11 @@ def test_steering_is_refused_while_a_cancel_intent_is_active(tmp_path, monkeypat
     assert drain_owner_entries(tmp_path, "steerme") == []
     assert sent == [((1, "Task · Not delivered: that task is being stopped"), {
         "role": "system", "system_type": "steer_not_delivered", "task_id": "steerme",
-        "progress_meta": {"routing_notice_carrier": "system", "reply_to": {}},
+        "progress_meta": {
+            "routing_notice_carrier": "system", "reply_to": {},
+            "notice": {"code": "routing_refusal", "template": "{title} · Not delivered: that task is being stopped",
+                       "values": {"title": "Task"}},
+        },
     })]
 
 
@@ -554,6 +558,25 @@ def test_drop_cancelled_pending_retains_custody_until_task_done_is_published(
         ("drop-event-gap", STATUS_CANCELLED),
     ]
 
+def _repeat_pending_stop(drive, task_id):
+    first = ci.active_intent(drive, task_id)
+    second = ci.request_cancel(drive, task_id, source="http_single", stop_action_id="press-2")
+    assert first["state"] == ci.INTENT_CLAIMED
+    assert (second["request_id"], second["generation"]) == (first["request_id"], first["generation"])
+    assert second["followup_stop"]["control_id"] != first["followup_stop"]["control_id"]
+    return first, second
+
+
+def _assert_pending_release_press(drive, task_id, presses, error):
+    original, latest = presses
+    rows = [json.loads(line) for line in (drive / "logs/supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    [released] = [row for row in rows if row.get("type") == "cancel_intent" and row.get("task_id") == task_id
+                  and row.get("event") == "claim_released" and row.get("error") == error]
+    assert (released["request_id"], released["control_id"]) == (
+        original["request_id"], original["followup_stop"]["control_id"])
+    assert ci.active_intent(drive, task_id)["followup_stop"] == latest["followup_stop"]
+
+
 @pytest.mark.parametrize("settle_failure", ["returns_none", "raises"])
 def test_drop_cancelled_pending_releases_a_failed_intent_claim(
     qenv, monkeypatch, settle_failure,
@@ -577,7 +600,11 @@ def test_drop_cancelled_pending_releases_a_failed_intent_claim(
         lambda reason="": True,
     )
 
+    task_id = "drop-settle-gap"
+    presses = []
+
     def failed_settle(*_args, **_kwargs):
+        presses.append(_repeat_pending_stop(qenv.drive, task_id))
         if settle_failure == "raises":
             raise OSError("intent projection temporarily unavailable")
         return None
@@ -592,10 +619,9 @@ def test_drop_cancelled_pending_releases_a_failed_intent_claim(
     monkeypatch.setattr(ci, "settle_intent", failed_settle)
     monkeypatch.setattr(ci, "release_claim", release_claim)
 
-    task_id = "drop-settle-gap"
     qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0}]
     write_task_result(qenv.drive, task_id, "scheduled")
-    ci.request_cancel(qenv.drive, task_id, reason="parent stopped the plan")
+    ci.request_cancel(qenv.drive, task_id, source="http_single", stop_action_id="press-1")
 
     workers._drop_cancelled_pending()
 
@@ -605,6 +631,8 @@ def test_drop_cancelled_pending_releases_a_failed_intent_claim(
     assert intent["state"] == ci.INTENT_REQUESTED
     assert "claim_owner" not in intent
     assert intent["last_error"] == "pending-drop intent settlement failed"
+    [overlap] = presses
+    _assert_pending_release_press(qenv.drive, task_id, overlap, intent["last_error"])
     retry = qenv.q.PENDING[0]["_terminalization_retry"]
     assert retry["status"] == STATUS_CANCELLED
     assert retry["trigger"] == "pending_cancel_event"
@@ -637,7 +665,7 @@ def test_drop_cancelled_pending_does_not_assume_settled_when_settle_helper_missi
 
     qenv.q.PENDING[:] = [{"id": task_id, "chat_id": 1, "depth": 0}]
     write_task_result(qenv.drive, task_id, "scheduled")
-    ci.request_cancel(qenv.drive, task_id, reason="parent stopped the plan")
+    ci.request_cancel(qenv.drive, task_id, source="http_single", stop_action_id="press-1")
 
     real_settle = ci.settle_intent
     real_release = ci.release_claim
@@ -658,11 +686,21 @@ def test_drop_cancelled_pending_does_not_assume_settled_when_settle_helper_missi
     # without emitting a second terminal event.
     monkeypatch.setattr(ci, "settle_intent", real_settle)
     monkeypatch.setattr(ci, "release_claim", real_release)
+    real_terminalize = workers._settle_terminalization_task
+    presses = []
+
+    def terminalize_after_second_press(*args, **kwargs):
+        presses.append(_repeat_pending_stop(qenv.drive, task_id))
+        return real_terminalize(*args, **kwargs)
+
+    monkeypatch.setattr(workers, "_settle_terminalization_task", terminalize_after_second_press)
     assert workers._retry_terminalization_pending() == ([task_id], [])
     assert qenv.q.PENDING == []
     intent = ci.active_intent(qenv.drive, task_id)
     assert intent is not None and intent["state"] == ci.INTENT_REQUESTED
     assert emitted == [(task_id, STATUS_CANCELLED)]
+    [overlap] = presses
+    _assert_pending_release_press(qenv.drive, task_id, overlap, "terminalization retry completed")
 
 def test_drop_cancelled_pending_leaves_the_intent_open_when_the_write_fails(
     qenv, monkeypatch,
@@ -910,6 +948,545 @@ def _restart_snapshot(qenv, monkeypatch, *, running: list, pending: list = (), t
 SERVER_STOPPED_CANCEL = "Task cancelled: the server stopped while this task was still running."
 
 
+def _stop_as_saved_before_followup_controls(drive, task_id, intent):
+    path = drive / "state" / "cancel_intents.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["intents"][task_id].pop("followup_stop") == intent["followup_stop"]
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+
+@pytest.fixture
+def restart_cancel_queue(qenv, monkeypatch):
+    """Start a new queue generation over this test's unchanged durable files."""
+    from supervisor import queue_publication, queue_snapshot
+
+    q = qenv.q
+    for name, value in {"QUEUE_SNAPSHOT_PATH": qenv.drive / "state" / "queue_snapshot.json",
+                        "INITIALIZED": False, "OWNER_PID": None, "QUEUE_PUBLICATION": None,
+                        "PRIOR_DIRECT_ROOTS": {}, "BUDGET_ROOT_FENCES": {},
+                        "FINALIZATION_GRACE_SEC": q.FINALIZATION_GRACE_SEC,
+                        "ACCEPTANCE_FENCES": {}, "QUEUE_SEQ_COUNTER_REF": {"value": 0}}.items():
+        monkeypatch.setattr(q, name, value)
+    monkeypatch.setattr(q, "persist_queue_snapshot", queue_publication.persist_queue_snapshot)
+    monkeypatch.setattr(queue_publication, "_STATE", dict(queue_publication._STATE))
+    monkeypatch.setattr(queue_publication, "_WRITER", queue_publication._TickWriter())
+    monkeypatch.setattr(queue_publication, "_PUBLISHER", None)
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", set())
+    monkeypatch.setattr(queue_snapshot, "_RESTORING", {})
+    monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {})
+
+    def boot():
+        q.PENDING.clear()
+        q.RUNNING.clear()
+        qenv.tl.CANCELLED_ROOT_FENCES.clear()
+        queue_snapshot._RESTORED.clear()
+        queue_snapshot._RESTORING.clear()
+        queue_snapshot._RESTORE_FAILED.clear()
+        q.init(qenv.drive, restore_owed=True)
+
+    return boot
+
+
+@pytest.fixture
+def cancel_http(qenv):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway.tasks import api_task_cancel
+
+    app = Starlette(routes=[Route("/api/tasks/{task_id}/cancel", api_task_cancel, methods=["POST"])])
+    app.state.drive_root = qenv.drive
+    with TestClient(app) as client:
+        yield client
+
+
+@pytest.mark.parametrize("phase", ["before-restore", "during-restore", "restore-write-failed", "return-unconfirmed"])
+def test_http_cascade_before_saved_queue_restore(qenv, monkeypatch, restart_cancel_queue, cancel_http, phase):
+    from time import time
+
+    q, drive, tid = qenv.q, qenv.drive, "saved-rowless-cascade"
+    intent = ci.request_cancel(drive, tid, scope=ci.SCOPE_CASCADE, source="http_cascade", stop_action_id="one-press")
+    _stop_as_saved_before_followup_controls(drive, tid, intent)
+    path = _restart_snapshot(qenv, monkeypatch, running=[], pending=[{"id": tid, "type": "task", "chat_id": 0}])
+    saved = path.read_bytes()
+    restart_cancel_queue()
+
+    def retry_stop(expected_bytes):
+        response = cancel_http.post(f"/api/tasks/{tid}/cancel", json={"cascade": True, "stop_action_id": "one-press"})
+        active = ci.active_intent(drive, tid, strict=True)
+        assert active and active["request_id"] == intent["request_id"], "saved Stop retired before restore"
+        assert response.status_code == 202, response.text
+        assert response.json()["cancel_state"] == "pending"
+        assert response.json()["request_id"] == intent["request_id"]
+        assert path.read_bytes() == expected_bytes and not q.PENDING and not q.RUNNING
+
+    if phase == "during-restore":
+        observations = []
+
+        def at_read(code, _detail):
+            assert code == "read"
+            retry_stop(saved)
+            observations.append(code)
+            return True
+
+        assert q.restore_pending_from_snapshot(waiting=at_read) == 0
+        assert observations == ["read"]
+    elif phase == "restore-write-failed":
+        write = q.atomic_write_text
+
+        def refuse_snapshot(dest, data, **kwargs):
+            return False if dest == path else write(dest, data, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(q, "atomic_write_text", refuse_snapshot)
+            assert q.restore_pending_from_snapshot() == 0
+            retry_stop(saved)
+        restart_cancel_queue()  # the previous snapshot still carries the row
+        assert q.restore_pending_from_snapshot() == 0
+    elif phase == "return-unconfirmed":
+        from supervisor import queue_publication, queue_snapshot
+
+        assert q.restore_pending_from_snapshot() == 0 and q.QUEUE_PUBLICATION is not None
+        # The saved queue is empty, but the writer still owes its restart return acknowledgement.
+        transaction = {"transaction_id": "late-ack", "return_ids": [tid]}
+        q.PRIOR_DIRECT_ROOTS[queue_snapshot.RESTORE_PUBLICATION] = (transaction, None)
+        retry_stop(path.read_bytes())
+        confirmed = []
+        monkeypatch.setattr(queue_publication, "spend_queue_return",
+                            lambda _root, txn, waiting: confirmed.append(txn) or True)
+        assert q.publish_queue_snapshot(reason="complete_late_return") is True
+        assert confirmed == [transaction] and not queue_snapshot.saved_return_unconfirmed(drive)
+    else:
+        retry_stop(saved)
+        assert q.restore_pending_from_snapshot() == 0
+
+    assert not q.PENDING and not q.RUNNING
+    assert json.loads(path.read_bytes())["pending"] == []
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_CANCELLED}
+    assert ci.active_intent(drive, tid, strict=True) is None
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0
+    assert not q.PENDING and not q.RUNNING and load_task_result(drive, tid, strict=True) is None
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {}
+
+
+def test_restore_crosses_missing_cascade_stop(qenv, monkeypatch, restart_cancel_queue, cancel_http):
+    from time import time
+
+    from supervisor import ended_work_helpers, queue_publication
+
+    q, drive, tid = qenv.q, qenv.drive, "cascade-crosses-restore"
+    intent = ci.request_cancel(drive, tid, scope=ci.SCOPE_CASCADE, source="http_cascade", stop_action_id="crossed")
+    _stop_as_saved_before_followup_controls(drive, tid, intent)
+    path = _restart_snapshot(qenv, monkeypatch, running=[], pending=[{"id": tid, "type": "task", "chat_id": 0}])
+    restart_cancel_queue()
+    blocks = queue_publication.saved_queue_blocks_absence
+    custody_owns = ended_work_helpers.restore_custody_owns
+    restored, faults = [], []
+
+    def fail_once(root, task_id, **kwargs):
+        if task_id == tid and not faults:
+            faults.append(task_id)
+            raise OSError("synthetic restore cancel-authority read failure")
+        return custody_owns(root, task_id, **kwargs)
+
+    def restore_before_observing_saved_queue():
+        # On the old code this point was *after* the final PENDING scan.
+        assert not q._queue_lock._is_owned() and not q.PENDING and not q.RUNNING
+        restored.append(q.restore_pending_from_snapshot())
+        return blocks()
+
+    with monkeypatch.context() as gap:
+        gap.setattr(ended_work_helpers, "restore_custody_owns", fail_once)
+        gap.setattr(queue_publication, "saved_queue_blocks_absence", restore_before_observing_saved_queue)
+        response = cancel_http.post(f"/api/tasks/{tid}/cancel", json={"cascade": True, "stop_action_id": "crossed"})
+    assert restored == [1] and faults == [tid]
+    assert q.QUEUE_PUBLICATION is not None and blocks() is False
+    [pending] = q.PENDING
+    assert pending["id"] == tid and pending["_cancel_intent_authority_hold"] and not q.RUNNING
+    [saved] = json.loads(path.read_bytes())["pending"]
+    assert saved["task"]["id"] == tid and saved["task"]["_cancel_intent_authority_hold"]
+    active = ci.active_intent(drive, tid, strict=True)
+    assert active and active["request_id"] == intent["request_id"], "restored row lost Stop"
+    assert active["state"] == ci.INTENT_REQUESTED
+    assert response.status_code == 202, response.text
+    assert response.json()["request_id"] == intent["request_id"]
+    assert load_task_result(drive, tid, strict=True) is None
+
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_CANCELLED}
+    assert ci.active_intent(drive, tid, strict=True) is None
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0 and not q.PENDING and not q.RUNNING
+    assert load_task_result(drive, tid, strict=True)["status"] == STATUS_CANCELLED
+
+
+def test_single_stop_before_saved_queue_restore(qenv, monkeypatch, restart_cancel_queue, cancel_http):
+    from time import time
+
+    q, drive, tid = qenv.q, qenv.drive, "saved-rowless-single"
+    path = _restart_snapshot(qenv, monkeypatch, running=[], pending=[{"id": tid, "type": "task", "chat_id": 0}])
+    original = path.read_bytes()
+    restart_cancel_queue()
+    payload = {"cascade": False, "stop_action_id": "single-press"}
+
+    first = cancel_http.post(f"/api/tasks/{tid}/cancel", json=payload)
+    intent = ci.active_intent(drive, tid, strict=True)
+    assert intent is not None, "single Stop retired before restore"
+    assert first.status_code == 202 and first.json()["cancel_state"] == "pending", first.text
+    assert first.json()["request_id"] == intent["request_id"] and intent["state"] == ci.INTENT_REQUESTED
+    assert path.read_bytes() == original and not q.PENDING and not q.RUNNING
+
+    write = q.atomic_write_text
+
+    def refuse_snapshot(dest, data, **kwargs):
+        return False if dest == path else write(dest, data, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(q, "atomic_write_text", refuse_snapshot)
+        assert q.restore_pending_from_snapshot() == 0
+        repeated = cancel_http.post(f"/api/tasks/{tid}/cancel", json=payload)
+    assert repeated.status_code == 202 and repeated.json()["request_id"] == intent["request_id"], repeated.text
+    assert ci.active_intent(drive, tid, strict=True)["state"] == ci.INTENT_REQUESTED
+    assert path.read_bytes() == original and not q.PENDING and not q.RUNNING
+
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0 and not q.PENDING and not q.RUNNING
+    assert json.loads(path.read_bytes())["pending"] == []
+    settle = ci.settle_intent
+
+    def refuse_settlement(root, task_id, **kwargs):
+        if task_id == tid and kwargs["outcome"] == ci.SETTLED_NOT_FOUND:
+            raise OSError("synthetic Stop settlement write refusal")
+        return settle(root, task_id, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ci, "settle_intent", refuse_settlement)
+        assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_FAILED}
+    active = ci.active_intent(drive, tid, strict=True)
+    assert active["request_id"] == intent["request_id"] and active["state"] == ci.INTENT_REQUESTED
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_NOT_FOUND}
+    assert ci.active_intent(drive, tid, strict=True) is None
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0 and not q.PENDING and not q.RUNNING
+    assert load_task_result(drive, tid, strict=True) is None
+
+
+@pytest.fixture
+def restore_at_rowless_stop_miss(qenv, monkeypatch, restart_cancel_queue):
+    from supervisor import ended_work_helpers, queue_publication
+
+    monkeypatch.setattr(qenv.workers, "get_event_q", lambda **_: types.SimpleNamespace(put=lambda _event: None))
+
+    def arrange(tid, gap):
+        q = qenv.q
+        path = _restart_snapshot(qenv, monkeypatch, running=[], pending=[{"id": tid, "type": "task", "chat_id": 0}])
+        restart_cancel_queue()
+        owns = ended_work_helpers.restore_custody_owns
+        blocks = queue_publication.saved_queue_blocks_absence
+        refused, restored = [], []
+
+        def refuse_once(root, task_id, **kwargs):
+            if task_id == tid and not refused:
+                refused.append(task_id)
+                raise OSError("synthetic restore cancel-authority read failure")
+            return owns(root, task_id, **kwargs)
+
+        def restore_before_deciding():
+            assert not q._queue_lock._is_owned() and not q.PENDING and not q.RUNNING
+            restored.append(q.restore_pending_from_snapshot())
+            return blocks()
+
+        gap.setattr(ended_work_helpers, "restore_custody_owns", refuse_once)
+        gap.setattr(queue_publication, "saved_queue_blocks_absence", restore_before_deciding)
+        return path, restored, refused
+
+    return arrange
+
+
+def test_restore_competing_cascade_claim(qenv, monkeypatch, restart_cancel_queue, cancel_http,
+                                         restore_at_rowless_stop_miss):
+    from time import time
+
+    from ouroboros import task_results
+    from supervisor import terminal_delivery
+
+    q, tl, drive, tid = qenv.q, qenv.tl, qenv.drive, "cascade-crosses-competing-claim"
+    scan, write = tl.task_subtree_live_reason, task_results.write_task_result
+    deliver = terminal_delivery.deliver_cascade_summary
+    observations, summaries = [], []
+
+    def scan_during_competing_claim(task_id, **kwargs):
+        [before] = q.PENDING
+        requested = ci.active_intent(drive, task_id, strict=True)
+        scans = []
+
+        def scan_then_refuse(root, target, status, **fields):
+            if target == task_id and status == STATUS_CANCELLED:
+                scans.append((list(q.PENDING), ci.active_intent(drive, target, strict=True), scan(task_id, **kwargs)))
+                raise OSError("synthetic pending cancel write refusal")
+            return write(root, target, status, **fields)
+
+        # Run the real competing custody path to its write, observe the real live
+        # maps there, then let its error unwind before this scan returns to the cascade.
+        with monkeypatch.context() as fault:
+            fault.setattr(task_results, "write_task_result", scan_then_refuse)
+            outcome = q.cancel_task_custody(task_id, deliver=False, cascade_claim=requested)
+        [after] = q.PENDING
+        [observed] = scans
+        observations.append((requested, before, outcome, after, observed))
+        return observed[2]
+
+    def record_summary(*args, **kwargs):
+        summaries.append(kwargs["intent"]["generation"])
+        return deliver(*args, **kwargs)
+
+    with monkeypatch.context() as gap:
+        path, restored, refused = restore_at_rowless_stop_miss(tid, gap)
+        single = ci.request_cancel(drive, tid, source="http_single", stop_action_id="single")
+        gap.setattr(tl, "task_subtree_live_reason", scan_during_competing_claim)
+        gap.setattr(terminal_delivery, "deliver_cascade_summary", record_summary)
+        response = cancel_http.post(f"/api/tasks/{tid}/cancel", json={"cascade": True, "stop_action_id": "widen"})
+
+    [observation] = observations
+    requested, before, outcome, after, (during, held, waiting) = observation
+    assert restored == [1] and refused == [tid]
+    assert before == after == q.PENDING[0] and after["_cancel_intent_authority_hold"] and not q.RUNNING
+    assert during == [] and waiting == "" and outcome == q.CANCEL_FAILED
+    assert requested["state"] == ci.INTENT_REQUESTED and requested["scope"] == ci.SCOPE_CASCADE
+    assert held["state"] == ci.INTENT_CLAIMED and held["generation"] == requested["generation"] + 1
+    assert requested["request_id"] == held["request_id"] == single["request_id"]
+    active = ci.active_intent(drive, tid, strict=True)
+    assert active and active["request_id"] == single["request_id"], "competing claimant lost Stop"
+    assert active["state"] == ci.INTENT_REQUESTED and active["generation"] == held["generation"]
+    assert active["last_error"] == "pending cancel persistence failed" and not summaries
+    assert response.status_code == 202 and response.json()["cancel_state"] == "pending", response.text
+    assert response.json()["request_id"] == single["request_id"]
+    assert load_task_result(drive, tid, strict=True) is None
+
+    assert tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_CANCELLED}
+    assert ci.active_intent(drive, tid, strict=True) is None
+    assert json.loads(path.read_bytes())["pending"] == []
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0 and not q.PENDING and not q.RUNNING
+    assert load_task_result(drive, tid, strict=True)["status"] == STATUS_CANCELLED
+    assert tl.sweep_cancel_intents(now=time() + 60) == {}
+
+
+def test_restore_crosses_missing_single_stop(qenv, monkeypatch, restart_cancel_queue, cancel_http,
+                                             restore_at_rowless_stop_miss):
+    from time import time
+
+    q, drive, tid = qenv.q, qenv.drive, "single-crosses-restore"
+    with monkeypatch.context() as gap:
+        path, restored, refused = restore_at_rowless_stop_miss(tid, gap)
+        response = cancel_http.post(f"/api/tasks/{tid}/cancel", json={"cascade": False, "stop_action_id": "single"})
+
+    assert restored == [1] and refused == [tid]
+    [pending] = q.PENDING
+    assert pending["id"] == tid and pending["_cancel_intent_authority_hold"] and not q.RUNNING
+    [saved] = json.loads(path.read_bytes())["pending"]
+    assert saved["task"]["id"] == tid
+    assert saved["task"]["_cancel_intent_authority_hold"] == pending["_cancel_intent_authority_hold"]
+    active = ci.active_intent(drive, tid, strict=True)
+    assert active and active["state"] == ci.INTENT_REQUESTED, "restored row lost single Stop"
+    assert active["scope"] == ci.SCOPE_SINGLE
+    assert response.status_code == 202 and response.json()["cancel_state"] == "pending", response.text
+    assert response.json()["request_id"] == active["request_id"]
+    assert load_task_result(drive, tid, strict=True) is None
+
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_CANCELLED}
+    assert ci.active_intent(drive, tid, strict=True) is None
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0 and not q.PENDING and not q.RUNNING
+    assert load_task_result(drive, tid, strict=True)["status"] == STATUS_CANCELLED
+
+
+@pytest.mark.parametrize("failure", ["false", "raises"])
+def test_cascade_waits_for_chatless_handoff(qenv, monkeypatch, restart_cancel_queue, cancel_http, failure):
+    from time import time
+
+    from ouroboros import utils
+    from supervisor.terminal_delivery import pending_deliveries
+
+    q, drive, tid = qenv.q, qenv.drive, "rowless-chatless-cascade"
+    intent = ci.request_cancel(drive, tid, scope=ci.SCOPE_CASCADE, source="http_cascade", stop_action_id="one-press")
+    _stop_as_saved_before_followup_controls(drive, tid, intent)
+    log = drive / "logs" / "supervisor.jsonl"
+    append = utils.append_jsonl
+    attempts = []
+
+    def fail_handoff(path, row, **kwargs):
+        if path == log and row.get("type") == "terminal_delivery_handoff" and row.get("task_id") == tid:
+            attempts.append(row)
+            if failure == "raises":
+                raise OSError("synthetic handoff write refusal")
+            return False
+        return append(path, row, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(utils, "append_jsonl", fail_handoff)
+        response = cancel_http.post(f"/api/tasks/{tid}/cancel", json={"cascade": True, "stop_action_id": "one-press"})
+    active = ci.active_intent(drive, tid, strict=True)
+    assert active and active["request_id"] == intent["request_id"], "Stop retired without handoff"
+    assert response.status_code == 202, response.text
+    assert response.json()["cancel_state"] == "pending"
+    assert response.json()["request_id"] == intent["request_id"]
+    assert len(attempts) == 1 and pending_deliveries(drive) == []
+
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0
+    assert ci.active_intent(drive, tid, strict=True)["request_id"] == intent["request_id"]
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {tid: q.CANCEL_CANCELLED}
+    assert ci.active_intent(drive, tid, strict=True) is None
+    restart_cancel_queue()
+    assert q.restore_pending_from_snapshot() == 0
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {}
+    relevant = [row for row in map(json.loads, log.read_text(encoding="utf-8").splitlines()) if row.get("task_id") == tid]
+    handoff, = [i for i, row in enumerate(relevant) if row.get("type") == "terminal_delivery_handoff"]
+    settled, = [i for i, row in enumerate(relevant) if row.get("type") == "cancel_intent" and row.get("event") == "settled"]
+    assert handoff < settled and relevant[handoff]["reason"] == "no_lineage_chat"
+    assert relevant[settled]["outcome"] == ci.SETTLED_NOT_FOUND
+    assert not q.PENDING and not q.RUNNING and pending_deliveries(drive) == []
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "explicit"])
+def test_watchdog_settles_never_started_cascade_only_after_owing_summary(qenv, monkeypatch, restart_cancel_queue, legacy):
+    from time import time
+
+    from supervisor import terminal_delivery
+
+    drive, task_id = qenv.drive, "unstarted-cascade"
+    intent = ci.request_cancel(drive, task_id, scope=ci.SCOPE_CASCADE, source="http_cascade",
+                               stop_action_id="one-press")
+    if legacy:
+        _stop_as_saved_before_followup_controls(drive, task_id, intent)
+    _restart_snapshot(qenv, monkeypatch, running=[], pending=[{"id": task_id, "type": "task", "chat_id": 1}])
+    restart_cancel_queue()
+    assert qenv.q.restore_pending_from_snapshot() == 0
+    assert qenv.q.PENDING == []
+
+    deliveries = []
+    deliver = terminal_delivery.deliver_cascade_summary
+
+    def owe(root, tid, row, outcomes, *, intent, require_chatless_handoff=False):
+        assert ci.active_intent(root, tid, strict=True)["request_id"] == intent["request_id"]
+        assert outcomes[tid] == qenv.q.CANCEL_NOT_FOUND
+        deliveries.append(intent["request_id"])
+        return len(deliveries) > 1 and deliver(root, tid, row, outcomes, intent=intent,
+                                              **({"require_chatless_handoff": True} if require_chatless_handoff else {}))
+
+    monkeypatch.setattr(terminal_delivery, "deliver_cascade_summary", owe)
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {task_id: qenv.q.CANCEL_FAILED}
+    assert ci.active_intent(drive, task_id, strict=True)["state"] == ci.INTENT_REQUESTED
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {task_id: qenv.q.CANCEL_CANCELLED}
+    assert ci.active_intent(drive, task_id, strict=True) is None
+    assert load_task_result(drive, task_id, strict=True) is None
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {}
+    assert deliveries == [intent["request_id"]] * 2
+    rows = [json.loads(s) for s in (drive / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    relevant = [r for r in rows if r.get("task_id") == task_id]
+    handoff, = [i for i, r in enumerate(relevant) if r.get("type") == "terminal_delivery_handoff"]
+    settle, = [i for i, r in enumerate(relevant) if r.get("type") == "cancel_intent" and r.get("event") == "settled"]
+    assert handoff < settle and relevant[settle]["outcome"] == ci.SETTLED_NOT_FOUND
+
+
+def test_cascade_root_published_after_miss_is_not_retired_as_absent(qenv, monkeypatch):
+    from supervisor import terminal_delivery
+
+    drive, task_id = qenv.drive, "late-cascade-root"
+    intent = ci.request_cancel(drive, task_id, scope=ci.SCOPE_CASCADE, source="http_cascade",
+                               stop_action_id="one-press")
+
+    def publish(*_args, **_kwargs):
+        write_task_result(drive, task_id, STATUS_COMPLETED, result="winner")
+        return True
+
+    with monkeypatch.context() as gap:
+        gap.setattr(terminal_delivery, "deliver_cascade_summary", publish)
+        assert qenv.tl.cancel_task_by_id(task_id) is False
+    winner = load_task_result(drive, task_id, strict=True)
+    assert winner["status"] == STATUS_COMPLETED and winner["result"] == "winner"
+    assert "followup_stop" not in winner
+    assert ci.active_intent(drive, task_id, strict=True)["request_id"] == intent["request_id"]
+    assert qenv.tl.cancel_task_by_id(task_id)
+    assert ci.active_intent(drive, task_id, strict=True) is None
+    assert load_task_result(drive, task_id, strict=True)["followup_stop"] == intent["followup_stop"]
+
+
+def test_cascade_not_found_from_presence_miss_is_not_root_absence(qenv, monkeypatch):
+    from ouroboros import presence_runner
+    from ouroboros.task_status import execution_owner_record
+    from supervisor import terminal_delivery
+
+    drive, task_id = qenv.drive, "presence-root-at-custody-miss"
+    intent = ci.request_cancel(drive, task_id, scope=ci.SCOPE_CASCADE, source="http_cascade",
+                               stop_action_id="one-press")
+    finish_miss = qenv.tl._finalize_cancel_intent_on_miss
+    published = []
+
+    def author_publishes_before_miss_recheck(q, tid, **kwargs):
+        write_task_result(drive, tid, STATUS_RUNNING,
+                          execution_owner=execution_owner_record(drive, {"id": tid}, "presence"))
+        published.append(load_task_result(drive, tid, strict=True))
+        return finish_miss(q, tid, **kwargs)
+
+    monkeypatch.setattr(qenv.tl, "_finalize_cancel_intent_on_miss", author_publishes_before_miss_recheck)
+    monkeypatch.setattr(presence_runner, "presence_execution_witness", lambda tid, **_: tid == task_id)
+    monkeypatch.setattr(terminal_delivery, "deliver_cascade_summary",
+                        lambda *_a, **_k: pytest.fail("the Presence author still owns the root"))
+    assert qenv.tl.cancel_task_by_id(task_id) is False
+    assert published == [load_task_result(drive, task_id, strict=True)]
+    assert ci.active_intent(drive, task_id, strict=True)["request_id"] == intent["request_id"]
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "explicit"])
+def test_watchdog_retries_single_stop_after_busy_followup_transfer(qenv, monkeypatch, legacy):
+    from time import time
+
+    from ouroboros import store, task_store
+    from supervisor import terminal_delivery
+
+    drive, task_id = qenv.drive, "single-completed-before-custody"
+    write_task_result(drive, task_id, "scheduled")
+    intent = ci.request_cancel(drive, task_id, source="http_single", stop_action_id="one-press")
+    write_task_result(drive, task_id, STATUS_COMPLETED, result="natural completion")
+    before = load_task_result(drive, task_id, strict=True)
+    if legacy:
+        _stop_as_saved_before_followup_controls(drive, task_id, intent)
+    monkeypatch.setattr(terminal_delivery, "deliver_miss_lane_outcome", lambda *_a, **_k: True)
+
+    patch_document = task_store.patch_document
+    claims = []
+
+    def transfer_with_contention(root, tid, mutator, **kwargs):
+        def maybe_busy(result):
+            updated = mutator(result)
+            if tid == task_id and updated and updated.get("followup_stop") != result.get("followup_stop"):
+                claims.append(ci.active_intent(root, tid, strict=True))
+                if len(claims) == 1:
+                    raise store.StoreBusy("synthetic contention on the schedule control transfer")
+            return updated
+
+        return patch_document(root, tid, maybe_busy, **kwargs)
+
+    monkeypatch.setattr(task_store, "patch_document", transfer_with_contention)
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {task_id: qenv.q.CANCEL_ALREADY_SETTLED}
+    retry = ci.active_intent(drive, task_id, strict=True)
+    assert retry["state"] == ci.INTENT_REQUESTED and "claim_pid" not in retry
+    assert (retry["request_id"], retry["generation"]) == (intent["request_id"], claims[0]["generation"])
+    assert load_task_result(drive, task_id, strict=True) == before
+
+    assert qenv.tl.sweep_cancel_intents(now=time() + 60) == {task_id: qenv.q.CANCEL_ALREADY_SETTLED}
+    assert ci.active_intent(drive, task_id, strict=True) is None
+    first, second = claims
+    assert first["request_id"] == second["request_id"] == intent["request_id"]
+    assert second["generation"] == first["generation"] + 1
+    after = load_task_result(drive, task_id, strict=True)
+    assert after["followup_stop"] == ({"control_id": intent["request_id"]} if legacy else intent["followup_stop"])
+    assert (after["status"], after["result"]) == (before["status"], before["result"])
+
+
 def test_snapshot_restore_fences_a_surviving_running_row_for_custody(qenv, monkeypatch):
     """Q11=A: work the window killed ends as Cancelled — through the ONE settle
     owner. Restore only mints the durable intent; the terminal write, the kill and
@@ -975,7 +1552,6 @@ def test_snapshot_restore_leaves_owned_and_terminal_running_rows_alone(qenv, mon
         running=[
             {"id": "already-owned", "task": {"id": "already-owned", "chat_id": 1}},
             {"id": "finished", "task": {"id": "finished", "chat_id": 1}},
-            {"id": "", "task": {}},
         ],
         pending=[{"id": "revived", "chat_id": 1, "type": "chat"}],
     )

@@ -25,9 +25,8 @@ from ouroboros.platform_layer import subprocess_new_group_kwargs
 from ouroboros.tools import shell_process, skill_exec, skill_preflight
 from supervisor import git_ops, git_ops_reset, update_merge
 from tests._shared import calls_function, wait_test_child_stop
-from tests.test_store_switch import git
-from tests.test_store_switch import switch_root as _switch_root
-from tests.test_store_switch import target_repo as _switch_target_repo
+from tests._store_switch_fixtures import git, switch_root as _switch_root, target_repo as _switch_target_repo
+from tests._tracked_process_fixtures import fake_tree_read
 
 switch_root, target_repo = _switch_root, _switch_target_repo  # real store roots; ``old`` lacks the stores
 
@@ -141,6 +140,98 @@ def test_the_stop_waits_for_a_start_in_flight_and_its_starter_ends_the_late_chil
     assert _stopped(child), "published into a begun stop: its own starter ended it"
     assert outcome["state"] == "completed" and outcome["memory_unconfirmed"] == {}
     assert child not in shell_process._active_subprocesses and shell_process._spawning_subprocesses == 0
+
+
+@pytest.mark.parametrize("case", ["measured_stop", "unconfirmed_job", "fallback_root_only", "fallback_measured_job",
+                                  "git_refusal", "panic_request"])
+def test_late_git_job_publication_preserves_the_ordinary_stop_exit(monkeypatch, tmp_path, case):
+    """Real publication and Git classification, with only a stand-in Job and no process or signal."""
+    from ouroboros import platform_layer
+    from ouroboros.tools.review_checkout import _OWNED_STOP_EXIT
+
+    job, handle, tracked, requests = object(), object(), set(), []
+    fallback = case.startswith("fallback_")
+    unconfirmed = case in {"unconfirmed_job", "fallback_root_only"}
+
+    class Git:
+        pid, _handle = 2**31 - 2, handle
+        returncode = stdin = stdout = stderr = None
+
+        def __init__(self):
+            self._ouroboros_job = job  # contained_popen publishes the witness on the instance
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, **_kwargs):
+            # A normal Git refusal looks like the old late publication's default exit code.
+            if self.returncode is None:
+                self.returncode = 1
+            return b"", b"fixture"
+
+    proc, door = Git(), {"stopping": False}
+
+    def spawn(*_args, **_kwargs):
+        assert shell_process._spawning_subprocesses == 1 and not tracked
+        if case == "panic_request":
+            shell_process._panic_requested = True
+        else:
+            door["stopping"] = case != "git_refusal"
+        return proc
+
+    def terminate(handle, code=1):
+        assert handle is job and proc in tracked and shell_process._spawning_subprocesses == 1
+        requests.append(("job", code))
+        if fallback:
+            return "fixture Job termination refused"
+        proc.returncode = code
+        return ""
+
+    def terminate_root(target, code):
+        assert fallback and target is handle and proc in tracked
+        requests.append(("handle", code))
+        proc.returncode = code
+
+    def measure(target):
+        assert target is job
+        return None if unconfirmed else proc.returncode is None
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("the Job double must not reach a process spawn, walk, or POSIX signal")
+
+    for module in (shell_process, platform_layer):
+        monkeypatch.setattr(module, "IS_WINDOWS", True)
+        monkeypatch.setattr(module, "retained_child_group", unexpected)
+        monkeypatch.setattr(module, "kill_process_tree", unexpected)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", unexpected)
+    monkeypatch.setattr(platform_layer, "terminate_job", terminate)
+    monkeypatch.setitem(sys.modules, "_winapi", SimpleNamespace(TerminateProcess=terminate_root))
+    monkeypatch.setattr(git_ops, "subprocess", SimpleNamespace(
+        Popen=unexpected, PIPE=subprocess.PIPE, TimeoutExpired=subprocess.TimeoutExpired,
+        SubprocessError=subprocess.SubprocessError))
+    monkeypatch.setattr(shell_process, "_panic_requested", False)
+    monkeypatch.setattr(shell_process, "_spawning_subprocesses", 0)
+    monkeypatch.setattr(shell_process, "_active_subprocesses", tracked)
+    monkeypatch.setattr(shell_process, "stop_begun", lambda: door["stopping"])
+    monkeypatch.setattr(shell_process, "maintain_tracked_children", lambda: None)
+    monkeypatch.setattr(shell_process, "contained_popen", spawn)
+    monkeypatch.setattr(shell_process, "job_has_running_member", measure)
+
+    def run():
+        return git_ops._run_git_process_bounded(
+            ["fixture-git", "worktree", "add"], cwd=tmp_path, timeout=1, text=False,
+            require_settled=True, stop_code=_OWNED_STOP_EXIT)
+
+    if case not in {"git_refusal", "panic_request"}:
+        with pytest.raises(subprocess.SubprocessError, match=f"rc {_OWNED_STOP_EXIT}") as outcome:
+            run()
+        assert outcome.value.tree_ended is not unconfirmed
+        assert requests == [("job", _OWNED_STOP_EXIT)] + ([("handle", _OWNED_STOP_EXIT)] if fallback else [])
+    else:
+        assert run() == (1, b"", b"fixture")
+        assert requests == ([("job", 1)] if case == "panic_request" else [])
+    assert tracked == ({proc} if unconfirmed else set())
+    assert shell_process._spawning_subprocesses == 0
 
 
 def test_a_start_still_inside_popen_at_the_deadline_keeps_the_outcome_unconfirmed(registry, monkeypatch):
@@ -317,13 +408,179 @@ def test_the_remaining_producers_publish_only_through_the_shared_start():
     producers = (shell_process._tracked_subprocess_run, skill_exec._run_skill_subprocess,
                  extension_process_runner._child_process.__wrapped__, skill_preflight._run_check, isolated_deps._run,
                  update_merge._run_update_smoke,
-                 git_ops._run_git_process_bounded, git_ops_reset.sync_runtime_dependencies)
+                 git_ops._run_git_process_bounded, git_ops._attach_detached_head_locked, git_ops_reset.sync_runtime_dependencies)
     for function in producers:
         source = textwrap.dedent(inspect.getsource(function))
         for seam in ("tracked_start", "contained_popen", "retire_tracked"):
             assert calls_function(ast.parse(source), seam), (function.__qualname__, seam)
         assert "_active_subprocesses.discard(" not in source
         assert "_active_subprocesses.add(" not in source, function.__qualname__
+
+
+@pytest.mark.parametrize("owner", ["bounded_git", "prepared_git", "prepare_reader", "update_smoke", "dependency_sync"])
+@pytest.mark.parametrize("witness", ["acquired", "expired", "lost", "panic", "only_requested"])
+def test_supervisor_timeout_retries_only_a_busy_witness_in_the_existing_drain_window(
+    registry, monkeypatch, tmp_path, caplog, owner, witness,
+):
+    """The real owners and shared kill/retire logic over a clock, process and witness double. No OS process."""
+    from io import BytesIO
+    from ouroboros import platform_layer, process_containment, process_logging, startup_migrations, update_channels
+
+    module = {"bounded_git": git_ops, "prepared_git": git_ops, "prepare_reader": git_ops,
+              "update_smoke": update_merge, "dependency_sync": git_ops_reset}[owner]
+    clock = SimpleNamespace(now=100.0)
+    clock.monotonic = lambda: clock.now
+    naps = []
+
+    def settle_wait(delay):
+        assert witness == "only_requested" and clock.now + delay <= 110.0
+        naps.append(delay)
+        clock.now += delay
+
+    clock.sleep = settle_wait
+    for timed in (module, shell_process, process_containment):
+        monkeypatch.setattr(timed, "time", clock)
+    monkeypatch.setattr(shell_process, "maintain_tracked_children", lambda: None)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("must use the retained witness, not any real process or signal")
+
+    for layer in (shell_process, platform_layer):
+        monkeypatch.setattr(layer, "kill_process_tree", unexpected)
+        monkeypatch.setattr(layer, "request_process_tree_kill", unexpected)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", unexpected)
+    attempts, joins, operations, rows = [], [], [], []
+    run_bound = 120 if owner == "dependency_sync" else 45
+    kill_requested = witness in {"acquired", "only_requested"}
+
+    class Child:
+        def __init__(self):
+            self._ouroboros_group_held = True
+            self.returncode = None
+            self.stdin = BytesIO()
+            self.stdout = BytesIO(b"start: ok\nprepare: ok\n")
+            self.stderr = BytesIO()
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, *, timeout):
+            assert self in shell_process._active_subprocesses
+            operations.append(("wait", timeout))
+            if timeout == run_bound and witness == "panic":
+                monkeypatch.setattr(shell_process, "_panic_requested", True)
+            if timeout == run_bound or not kill_requested:
+                raise subprocess.TimeoutExpired(["fixture"], timeout)
+            self.returncode = -9
+            return self.returncode
+
+        def communicate(self, *, input=None, timeout):
+            operations.append((input, timeout))
+            self.wait(timeout=timeout)
+            return b"", b""
+
+    child = Child()
+    fake_tree_read(monkeypatch, child, remains=witness != "acquired")
+
+    def retained(proc, *, kill=False, wait=0.0, busy=None, kill_before=None, release=False, measured=False):
+        assert proc is child
+        if release:
+            assert measured and witness == "acquired"
+            proc._ouroboros_group_held = None
+            return True
+        assert kill
+        attempts.append((wait, kill_before))
+        if wait == 0:
+            if witness != "lost":
+                busy.append(True)
+            return False
+        clock.now += wait if witness == "expired" else 4
+        return kill_requested
+
+    monkeypatch.setattr(shell_process, "retained_child_group", retained)
+    monkeypatch.setattr(module, "subprocess", SimpleNamespace(
+        Popen=lambda *_a, **_kw: child, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT,
+        TimeoutExpired=subprocess.TimeoutExpired, CalledProcessError=subprocess.CalledProcessError,
+        SubprocessError=subprocess.SubprocessError))
+    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", registry.data)
+
+    if owner in {"prepared_git", "prepare_reader"}:
+        import queue
+
+        busy_reader = owner == "prepare_reader"
+
+        class Replies:
+            def get(self, timeout):
+                assert timeout == run_bound
+                if witness == "panic":
+                    monkeypatch.setattr(shell_process, "_panic_requested", True)
+                raise queue.Empty
+
+        class Reader:
+            def __init__(self, *, target, daemon):
+                self.target, self.alive = target, busy_reader
+
+            def start(self):
+                if not self.alive:
+                    self.target()
+
+            def join(self, timeout=None):
+                if timeout is not None:
+                    joins.append(timeout)
+                    clock.now += min(1, timeout)
+                    self.alive = timeout < 1
+
+            def is_alive(self):
+                return self.alive
+
+        monkeypatch.setattr(git_ops, "selected_git", lambda: "git")
+        monkeypatch.setattr(git_ops, "_detached_repair_blocked", lambda: False)
+        monkeypatch.setattr(git_ops, "rescue_git_capture", lambda cmd: (int("symbolic-ref" in cmd), "", ""))
+        monkeypatch.setattr(update_channels, "get_rescue_git_timeout_sec", lambda: run_bound)
+        with monkeypatch.context() as local:
+            local.setattr(threading, "Thread", Reader)
+            if busy_reader:
+                local.setattr(queue, "Queue", Replies)
+            ok, detail = git_ops._attach_detached_head_locked("fixture", "a" * 40)
+        assert not ok and ("Empty" if busy_reader else "TimeoutExpired") in detail
+        expected = ([] if witness == "expired" else [None]) if busy_reader else [b"commit\n", None]
+        assert [data for data, _ in operations if data != "wait"] == expected, \
+            "do not retry the transaction or wait anew for abort"
+    elif owner == "bounded_git":
+        with pytest.raises(subprocess.SubprocessError) as failed:
+            git_ops._run_git_process_bounded(["fixture"], timeout=run_bound, cwd=tmp_path, require_settled=True)
+        assert failed.value.tree_ended is (witness == "acquired")
+    elif owner == "update_smoke":
+        result = update_merge._run_update_smoke(["fixture"], timeout_sec=run_bound)
+        assert (result["returncode"], result["ok"]) == (124, False)
+        assert result["stderr"].endswith("exit confirmed" if witness == "acquired" else "exit unconfirmed")
+    else:
+        monkeypatch.setattr(git_ops_reset, "_installs_nothing", lambda: "")
+        monkeypatch.setattr(git_ops_reset, "_foreign", lambda _: "")
+        monkeypatch.setattr(git_ops_reset, "_dependency_install_plan", lambda _: (["fixture"], "lock", tmp_path / "lock"))
+        monkeypatch.setattr(git_ops_reset, "_dependency_fingerprint", lambda *_: "fingerprint")
+        monkeypatch.setattr(startup_migrations, "watermarks", lambda _: {})
+        monkeypatch.setattr(startup_migrations, "stamp", lambda *_a, **_kw: pytest.fail("a timed-out pip never stamps"))
+        monkeypatch.setattr(process_logging, "relayed_child_output", contextlib.nullcontext)
+        monkeypatch.setattr(git_ops, "append_jsonl", lambda _, row: rows.append(row))
+        ok, detail = git_ops_reset.sync_runtime_dependencies("test")
+        assert not ok and str(run_bound) in detail, "keep the original timeout, not the cleanup wait"
+        assert ("exit unconfirmed" in detail) is (witness != "acquired")
+        assert [(row["type"], row["error"]) for row in rows] == [("deps_sync_error", detail)]
+
+    assert attempts == [(0.0, None)] + ([(10.0, 110.0)] if witness not in {"lost", "panic"} else [])
+    remaining = 0 if witness == "expired" else 6 if kill_requested else 10
+    if owner == "prepare_reader":
+        assert joins == [remaining]
+        expected_waits = [remaining - 1] if remaining else []
+    else:
+        assert joins == [], "an already finished reader spends none of the cleanup budget"
+        expected_waits = [run_bound, remaining]
+    assert [delay for step, delay in operations if step == "wait"] == expected_waits
+    assert getattr(child, "_ouroboros_kill_requested", False) is kill_requested
+    assert (child in shell_process._active_subprocesses) is (witness != "acquired")
+    assert bool(naps) is (witness == "only_requested")
 
 
 @pytest.mark.parametrize("remains", [False, True, None], ids=["empty", "live", "unknown"])
@@ -357,7 +614,7 @@ def test_every_producer_retires_only_an_empty_tree(registry, monkeypatch, tmp_pa
     # Patch the birth seam only. No global Popen replacement can intercept a census or unrelated subprocess.
     for module in (shell_process, skill_exec, skill_preflight, extension_process_runner):
         monkeypatch.setattr(module, "contained_popen", lambda *a, **kw: child)
-    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda p: None)
+    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda p, **_kw: None)
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", registry.data)
     try:
@@ -403,6 +660,96 @@ def test_every_producer_retires_only_an_empty_tree(registry, monkeypatch, tmp_pa
     finally:
         state["remains"] = False
         assert shell_process.retire_tracked(child)
+
+
+@pytest.mark.parametrize("path, remains", [
+    ("normal", False), ("normal", True), ("timeout", None), ("cleanup_failure", True), ("spawn_failure", None),
+    ("go", True),
+])
+def test_script_payload_lease_follows_tracked_tree(registry, monkeypatch, tmp_path, path, remains):
+    """Keep replacement excluded after the real skill handler returns, until measured tree retirement."""
+    import io
+    from ouroboros.extension_registry_state import live_skill_replacement_guard
+    from tests.test_skill_exec import _build_skill, _make_ctx, _mark_reviewed_and_enabled, _valid_script_manifest
+
+    ctx = _make_ctx(tmp_path)
+    skills = tmp_path / "skills"
+    name = "lease-fixture"
+    skill_dir = _build_skill(skills, name, manifest=_valid_script_manifest(name, runtime="go" if path == "go" else "python"))
+    _mark_reviewed_and_enabled(ctx.drive_root, skill_dir, name)
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(skills))
+    monkeypatch.setattr(skill_exec, "_resolve_runtime_binary", lambda _: (sys.executable, ""))
+    monkeypatch.setattr(skill_exec, "_bound_timeout", lambda _seconds: 5 if path == "go" else 0)
+
+    class Child:
+        pid = 765432
+        returncode = 0 if path in {"normal", "go"} else None
+
+        def __init__(self):
+            self.stdout, self.stderr = io.BytesIO(b"fixture output"), io.BytesIO()
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if path == "cleanup_failure":
+                raise subprocess.TimeoutExpired("fixture", timeout)
+            self.returncode = 0
+            return self.returncode
+
+    children, kills, pending = [], [], {}
+
+    def writer_status(skill=name):
+        with live_skill_replacement_guard(ctx.drive_root, skill) as refusal:
+            return refusal
+
+    def spawn(_popen, _argv, **kwargs):
+        assert pathlib.Path(kwargs["cwd"]) == skill_dir
+        assert writer_status() == "skill_in_use"
+        if path == "spawn_failure":
+            raise FileNotFoundError("fixture runtime")
+        child = Child()
+        children.append(child)
+        pending[child] = remains
+        return child
+
+    def request(proc, **_kwargs):
+        assert proc in children and writer_status() == "skill_in_use"
+        kills.append(proc)
+        return True
+
+    monkeypatch.setattr(skill_exec, "contained_popen", spawn)
+    monkeypatch.setattr(skill_exec, "_kill_process_group", request)
+    monkeypatch.setattr(shell_process, "_tree_remains", lambda proc, **_: pending[proc])
+    try:
+        result = skill_exec._handle_skill_exec(ctx, skill=name, script="hello.py")
+        assert {"normal": "fixture output", "go": "fixture output", "timeout": "SKILL_EXEC_TIMEOUT",
+                "cleanup_failure": "SKILL_EXEC_TIMEOUT", "spawn_failure": "SKILL_EXEC_ERROR"}[path] in result
+        assert len(kills) == int(path in {"timeout", "cleanup_failure"})
+        assert len(children) == {"spawn_failure": 0, "go": 2}.get(path, 1)
+        kept = path != "spawn_failure" and remains is not False
+        assert shell_process._active_subprocesses == (set(children) if kept else set())
+        assert writer_status("unrelated") == ""
+        if kept:
+            assert writer_status() == "skill_in_use", "handler return must not release a retained tree's lease"
+            child = children[0]
+            assert not shell_process.retire_tracked(child)
+            assert writer_status() == "skill_in_use"
+            with monkeypatch.context() as panic:
+                panic.setattr(shell_process, "_panic_requested", False)
+                panic.setattr(shell_process, "request_process_tree_kill", lambda proc: proc)
+                assert set(shell_process.kill_all_tracked_subprocesses(request_only=True)) == set(children)
+                assert writer_status() == "skill_in_use"
+            if path == "go":
+                pending[child] = False
+                assert shell_process.retire_tracked(child) and shell_process.retire_tracked(child)
+                assert writer_status() == "skill_in_use", "both Go phases own the lease separately"
+    finally:
+        for child in children:
+            child.returncode = 0
+            pending[child] = False
+        assert shell_process.unsettled_tracked_children() is None
+    assert writer_status() == ""
 
 
 def _bound(data, name, target):
@@ -552,12 +899,12 @@ def test_a_real_producer_published_into_the_stop_is_ended_by_its_starter(registr
             hold.set()
         return wait(timeout)
 
-    def observe_starter(proc):
+    def observe_starter(proc, **how):
         if not from_starter(proc) or "starter" in phases:
-            return kill(proc)
+            return kill(proc, **how)
         phases["starter"] = (proc in shell_process._active_subprocesses,
                              shell_process._spawning_subprocesses, proc.poll())
-        kill(proc)
+        kill(proc, **how)
         # tracked_start has not released its publication count. A later sweep or the
         # producer's retirement cannot be the proof of this first request.
         phases["starter_exit"] = (
@@ -667,8 +1014,9 @@ class _Witness:
     ``step_in_after`` puts the stand-in inside right after that many reads by others (0: from the start; None:
     never). Its own real calls pass (it is inside already), so its whole real retirement can be one stay in the lock."""
 
-    def __init__(self, monkeypatch, child, step_in_after=0):
+    def __init__(self, monkeypatch, child, step_in_after=0, expire=None):
         self.child, self.lock, self.starter, self.on = child, child._ouroboros_group_lock, None, True
+        self.expire = expire
         self.waits, self.waited, self.reads, self.retired = [], threading.Event(), [], []
         child._ouroboros_group_lock = self
         read = shell_process._tree_remains
@@ -693,6 +1041,8 @@ class _Witness:
             self.waits.append(timeout if blocking else 0.0)
             if blocking:
                 self.waited.set()
+                if self.expire is not None:
+                    return self.expire(timeout)
         return self.lock.acquire(blocking, timeout)
 
     def release(self):
@@ -898,7 +1248,7 @@ def test_a_release_refused_inside_a_free_lock_is_not_asked_again(registry, monke
         witness.leave()
 
 
-_NEVER_LEAVES = {"inside before the stop reads": (0, [None]), "steps in once the stop confirmed": (1, [False, None]),
+_NEVER_LEAVES = {"inside before the stop reads": (0, []), "steps in once the stop confirmed": (1, [False, None]),
                  "steps in at the stop's release": (2, [False, False])}  # no sample is taken once the deadline came
 
 
@@ -913,21 +1263,28 @@ def test_an_owner_that_never_leaves_the_lock_keeps_the_child_unconfirmed_at_the_
     settle pass) and Panic's request are refused at once, and the first two name the child."""
     child = _ended_child(registry)
     step_in_after, reads = _NEVER_LEAVES[owner]
-    witness = _Witness(monkeypatch, child, step_in_after=step_in_after)
+    from ouroboros import platform_process_target, process_containment
+
+    clock = SimpleNamespace(now=100.0, monotonic=lambda: clock.now)
+    for module in (shell_process, process_containment):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(platform_process_target, "monotonic", clock.monotonic)
+
+    def expire(wait):
+        clock.now += wait + 0.001  # the scheduler gave control back just after the deadline
+        return False
+
+    witness = _Witness(monkeypatch, child, step_in_after=step_in_after, expire=expire)
     budget = 0.5
     try:
-        deadline = time.monotonic() + budget
+        deadline = clock.monotonic() + budget
         report = shell_process.kill_all_tracked_subprocesses(deadline=deadline)
-        returned = time.monotonic()
         assert report == {"state": "unconfirmed", "pids": [child.pid], "unpublished": 0}
         assert child in shell_process._active_subprocesses and child._ouroboros_group_held is True
         assert not vars(child).get("_ouroboros_tree_settled")
         assert witness.reads == reads, "an unknown is not asked again"
-        # 50 ms of grace: a lock's timeout can run on another clock than the deadline (the wall clock on macOS)
-        assert returned >= deadline - 0.05, "it waited for the lock until its own deadline, not less"
-        waited = [wait for wait in witness.waits if wait]  # none, should this thread be held up past the deadline
-        assert len(waited) <= 1 and all(0 < wait <= budget for wait in waited), "one wait, never more than was left"
-        assert returned - deadline < 30, "watchdog: nothing kept it past the deadline"
+        assert clock.monotonic() == pytest.approx(deadline + 0.001)
+        assert [wait for wait in witness.waits if wait] == [budget], "one wait, exactly the remaining budget"
         asks = len(witness.waits)
         assert shell_process.unsettled_tracked_children() == report, "the late probe names it"
         assert shell_process.kill_all_tracked_subprocesses() == report, "so does a stop that has no deadline"
@@ -1001,9 +1358,8 @@ def test_a_witness_that_cannot_vouch_is_unknown_at_once(registry, monkeypatch, u
 
 def test_the_stops_read_spends_only_what_its_deadline_still_allows(monkeypatch):
     """``awaited_remains``, the stop's read, under a controlled clock. Each read is handed what the deadline still
-    allows (the time it may spend on a handle's witness lock). A tree that says live is read again every 50 ms; the
-    last sleep is cut at the deadline, and the read made there has nothing left to wait. An unknown is one read and
-    no sleep, and so is any answer without a deadline (Panic's settle pass)."""
+    allows on a handle's witness lock. A live tree gets the 50 ms cadence, a late poll with time to retire,
+    and a zero-wait read at the exact boundary. Unknown and no deadline need only one read, without sleeping."""
     from ouroboros import process_containment
 
     clock, reads = SimpleNamespace(now=0.0, sleeps=[]), []
@@ -1023,7 +1379,8 @@ def test_the_stops_read_spends_only_what_its_deadline_still_allows(monkeypatch):
 
     monkeypatch.setattr(process_containment, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
     assert process_containment.awaited_remains(answering(True), 0.125) is True
-    assert reads == [(0.0, 0.125), (0.05, 0.075), (0.1, 0.025), (0.125, 0.0)] and clock.sleeps == [0.05, 0.05, 0.025]
+    assert reads == [(0., .125), (.05, .075), (.1, .025), (.12, .005), (.125, 0.)]
+    assert clock.sleeps == [.05, .05, .02, .005]
     del reads[:], clock.sleeps[:]
     assert process_containment.awaited_remains(answering(None), 1.0) is None, "an unknown is never asked again"
     assert process_containment.awaited_remains(answering(True), None) is True, "no deadline, no wait"

@@ -15,13 +15,13 @@ from supervisor import state, state_initialization
 def boot(tmp_path, monkeypatch):
     import server
 
-    prior_root, prior_budget = state.DRIVE_ROOT, state.TOTAL_BUDGET_LIMIT
+    prior_root = state.DRIVE_ROOT
     monkeypatch.setattr(server, "DATA_DIR", tmp_path)
     monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda: None)
     monkeypatch.setattr(state, "_openrouter_ledger_settled", lambda: 0.0)
     monkeypatch.setattr(state, "_openrouter_key_fingerprint", lambda: "")
-    yield lambda: server._initialize_runtime_state({"TOTAL_BUDGET": 1})
-    state.init(prior_root, prior_budget)
+    yield lambda: server._initialize_runtime_state()
+    state.init(prior_root)
 
 
 @pytest.mark.parametrize("evolution", [False, True])

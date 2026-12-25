@@ -21,21 +21,15 @@ from ouroboros.llm_stream import (
 )
 from ouroboros.loop_llm_call import classify_llm_exception
 from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
-from tests._usage_store_testing import ledger_rows
+from tests._openrouter_wire import (
+    MESSAGES, Rejected, WireResponse, chunk, completion, payload, rows, run_driver, sse, target,
+)
 
 WIRE_CORPUS = pathlib.Path(__file__).parent / "fixtures" / "llm_wire"
 
-
-MESSAGES = [{"role": "user", "content": "preserve the complete answer"}]
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {
     "type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"],
     "additionalProperties": False}}}]
-
-
-def target(provider="openrouter"):
-    return {"provider": provider, "resolved_model": "vendor/test-stream", "usage_model": "vendor/test-stream",
-            "base_url": "https://provider.invalid/v1", "supports_openrouter_extensions": provider == "openrouter",
-            "supports_generation_cost": False, "api_key": "fixture"}
 
 
 def public_openrouter_target():
@@ -43,74 +37,6 @@ def public_openrouter_target():
     from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
 
     return {**target(), "base_url": OPENROUTER_BASE_URL}
-
-
-def payload(**extra):
-    return {"model": "vendor/test-stream", "messages": copy.deepcopy(MESSAGES), "max_tokens": 1024,
-            "reasoning_effort": "high", **extra}
-
-
-def completion(**extra):
-    return {"id": "gen-test", "object": "chat.completion", "model": "vendor/test-stream",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.25}, **extra}
-
-
-def chunk(delta=None, finish=None, *, index=0, **extra):
-    return {"id": "gen-test", "object": "chat.completion.chunk", "model": "vendor/test-stream",
-            "choices": [{"index": index, "delta": delta or {}, "finish_reason": finish}], **extra}
-
-
-def sse(*events, done=True):
-    wire = b""
-    for event in events:
-        if isinstance(event, tuple):
-            kind, body = event
-            wire += f"event: {kind}\r\n".encode()
-        else:
-            body = event
-        wire += ("data: " + json.dumps(body, ensure_ascii=False) + "\r\n\r\n").encode()
-    return wire + (b"data: [DONE]\r\n\r\n" if done else b"")
-
-
-class WireResponse:
-    status_code = 200
-    reason = "OK"
-    url = "https://provider.invalid/v1/messages"
-
-    def __init__(self, wire, *, failure=None, step=None, chunk_size=13):
-        self.wire, self.failure, self.step, self.chunk_size = wire, failure, step, chunk_size
-        self.headers = {"x-generation-id": "header-generation"}
-        self.closed = False
-
-    def iter_bytes(self):
-        # Fragment through UTF-8, CRLF and JSON boundaries (13 bytes by default).
-        for offset in range(0, len(self.wire), self.chunk_size):
-            if self.step:
-                self.step()
-            yield self.wire[offset:offset + self.chunk_size]
-        if self.failure:
-            raise self.failure
-
-    def iter_content(self, **kwargs):
-        return self.iter_bytes()
-
-    async def aiter_bytes(self):
-        for item in self.iter_bytes():
-            yield item
-
-    def close(self):
-        self.closed = True
-
-    async def aclose(self):
-        self.close()
-
-
-class Rejected(RuntimeError):
-    def __init__(self, message, status=400):
-        super().__init__(message)
-        self.status_code = status
-        self.body = {"error": {"type": "invalid_request_error", "message": message}}
 
 
 @pytest.fixture
@@ -125,19 +51,6 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("TOTAL_BUDGET", "100")
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="stream-task", root_task_id="stream-task")):
         yield tmp_path
-
-
-def rows(root):
-    return ledger_rows(root)
-
-
-def run_driver(create, kwargs, route, *, asynchronous=False):
-    client = LLMClient()
-    if asynchronous:
-        async def send(**values):
-            return create(**values)
-        return asyncio.run(client._create_chat_completion_with_retries_async(send, kwargs, route))
-    return client._create_chat_completion_with_retries(create, kwargs, route)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -1181,7 +1094,7 @@ def test_default_timeout_and_no_proxy_phases(isolated, monkeypatch, asynchronous
     assert seen[-1]["timeout"].as_dict() == {"connect": 5, "read": 5, "write": 5, "pool": 5}
 
 
-def native_events():
+def native_events(tool_fragments=('{"q":', '"yes"}')):
     blocks = [{"type": "thinking", "thinking": "reasoning", "signature": "private-signature"},
               {"type": "redacted_thinking", "data": "private-redacted"},
               {"type": "text", "text": "read this", "citations": [{"type": "char_location", "cited_text": "source"}]},
@@ -1198,7 +1111,7 @@ def native_events():
                       {"type": "signature_delta", "signature": "private-"}, {"type": "signature_delta", "signature": "signature"}]
         elif block["type"] == "tool_use":
             start["input"] = {}
-            deltas = [{"type": "input_json_delta", "partial_json": '{"q":'}, {"type": "input_json_delta", "partial_json": '"yes"}'}]
+            deltas = [{"type": "input_json_delta", "partial_json": part} for part in tool_fragments]
         elif block["type"] == "text":
             start.update(text="", citations=[])
             deltas = [{"type": "text_delta", "text": "read "}, {"type": "text_delta", "text": "this"},
@@ -1240,6 +1153,48 @@ def test_native_sse_private_receipt_and_json_parity(isolated, monkeypatch, no_pr
     assert "private-signature" not in json.dumps(public_custody_projection(msg))
     assert sent[0]["stream"] is True and sent[0]["json"]["stream"] is True
     assert response.closed and rows(isolated)[-1]["cost_usd"] == 0.4
+
+
+@pytest.mark.parametrize(("fragments", "expected_args"), [
+    pytest.param(('{"arguments":{"items":["first"]},', '"arguments":{}}'), None, id="duplicate"),
+    pytest.param(('{"q":{"tags":[{"tag":1,', r'"\u0074ag":2}]}}'), None, id="nested-duplicate"),
+    pytest.param(("{",), None, id="malformed-control"),
+    pytest.param(("[]",), None, id="non-object-control"),
+    pytest.param((), {}, id="empty-start"),
+    pytest.param(("{", "}"), {}, id="empty-fragments"),
+    pytest.param(('{"q":{"left":{"tag":1},', '"right":{"tag":2}}}'),
+                 {"q": {"left": {"tag": 1}, "right": {"tag": 2}}}, id="distinct-objects"),
+])
+def test_native_stream_tool_input_keeps_billing_on_terminal_verdict(isolated, monkeypatch, fragments, expected_args):
+    import requests
+
+    events, _ = native_events(fragments)
+    response = WireResponse(sse(*events, done=False))
+    sent = []
+
+    def post(*a, **kw):
+        sent.append(kw)
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    client = LLMClient()
+    args = (target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto")
+    if expected_args is None:
+        with pytest.raises(RejectedProviderStream) as caught:
+            client._chat_anthropic(*args, stream=True)
+        assert caught.value.stream_receipt["complete"] is True
+        assert caught.value.stream_usage["output_tokens"] == 12
+        verdict = classify_llm_exception(caught.value)
+        assert (verdict.kind, verdict.retry_same_request) == ("provider_error", False)
+    else:
+        message, usage = client._chat_anthropic(*args, stream=True)
+        [call] = message["tool_calls"]
+        assert call["id"] == "native-tool"
+        assert json.loads(call["function"]["arguments"]) == expected_args
+        assert usage["stream_receipt"]["complete"] is True
+
+    assert len(sent) == 1 and response.closed
+    assert [(row["state"], row["cost_usd"]) for row in rows(isolated)] == [("settled", 0.4)]
 
 
 @pytest.mark.parametrize("omit", ["message_stop", "content_block_stop"])

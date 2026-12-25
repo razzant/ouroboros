@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.utils import (
+    path_for_prose,
     write_text_atomic,
     truncate_review_artifact as _truncate_review_artifact,
     truncate_review_artifact as _truncate_review_reason,
@@ -84,9 +85,12 @@ def _commit_attempt_from_dict(d: Dict[str, Any]) -> CommitAttemptRecord:
                             if isinstance(d.get("author_disposition"), dict) else {}),
         review_input=dict(d.get("review_input") or {}),
         adviser_selectors=[str(x) for x in (d.get("adviser_selectors") or [])],
+        review_selection=dict(selection) if isinstance(selection := d.get("review_selection"), dict) else {},
         paid=bool(d.get("paid", False)),
+        staging_handback_consumed=bool(d.get("staging_handback_consumed", False)),
         review_owner_pid=_coerce_int(d.get("review_owner_pid", 0)),
         raw_stripped=bool(d.get("raw_stripped", False)),
+        compacted_non_send_sha256=proof if isinstance(proof := d.get("compacted_non_send_sha256"), str) else "",
     )
 
 
@@ -96,7 +100,7 @@ _ATTEMPT_AUTHORITY_STRING_FIELDS = frozenset({
     "review_contract_fingerprint", "block_reason", "review_owner_session_id",
 })
 _ATTEMPT_AUTHORITY_BOOL_FIELDS = frozenset({
-    "blocked", "paid", "late_result_pending", "raw_stripped",
+    "blocked", "paid", "late_result_pending", "raw_stripped", "staging_handback_consumed",
 })
 
 
@@ -226,45 +230,31 @@ def load_state(drive_root: pathlib.Path) -> AdvisoryReviewState:
         return AdvisoryReviewState()
 
 
-_EVIDENCE_REF_KEYS = frozenset({"retained_in", "sha256", "bytes", "file_count"})
-
-
-def _project_named_evidence(row: Any) -> Any:
-    """Copy a roster row, keeping its inventory only as a ref to the producer payload."""
-    ref = row.get("response_ref") if isinstance(row, dict) else None
-    usage = row.get("usage") if ref and not (isinstance(ref, str) and not ref.strip()) else None
-    evidence = usage.get("checking_evidence") if isinstance(usage, dict) else None
-    named = evidence.get("named_evidence") if isinstance(evidence, dict) else None
-    already = (isinstance(named, dict) and set(named) == _EVIDENCE_REF_KEYS
-               and isinstance(named.get("sha256"), str) and len(named["sha256"]) == 64
-               and type(named.get("bytes")) is int and type(named.get("file_count")) is int)
-    if not named or already:
-        return row
-    canonical = json.dumps(named, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    projected = {"retained_in": ref, "sha256": hashlib.sha256(canonical).hexdigest(),
-                 "bytes": len(canonical), "file_count": len(named) if isinstance(named, list) else 0}
-    return {**row, "usage": {**usage, "checking_evidence": {**evidence, "named_evidence": projected}}}
-
-
 def _project_roster(rows: Any) -> Any:
+    from ouroboros.review_records import project_named_evidence
+
     if not isinstance(rows, list):
         return rows
-    projected = [_project_named_evidence(row) for row in rows]
+    projected = [project_named_evidence(row) for row in rows]
     return rows if all(new is old for new, old in zip(projected, rows)) else projected
 
 
 def _project_scope(scope: Any) -> Any:
+    from ouroboros.review_records import project_named_evidence
+
     raw = scope.get("raw_results") if isinstance(scope, dict) else None
     if isinstance(raw, list):
         projected = _project_roster(raw)
         return scope if projected is raw else {**scope, "raw_results": projected}
-    return _project_named_evidence(scope) if isinstance(scope, dict) and scope and "raw_results" not in scope else scope
+    return project_named_evidence(scope) if isinstance(scope, dict) and scope and "raw_results" not in scope else scope
 
 
 def _project_saved_evidence(attempts: Any) -> None:
     for attempt in attempts if isinstance(attempts, list) else ():
         if not isinstance(attempt, dict):
             continue
+        if attempt.get("compacted_non_send_sha256") == "":
+            attempt.pop("compacted_non_send_sha256")
         for key, project in (("triad_raw_results", _project_roster), ("scope_raw_result", _project_scope)):
             projected = project(attempt.get(key))
             if projected is not attempt.get(key):
@@ -549,36 +539,61 @@ def look_marker(state: AdvisoryReviewState, repo_key: str, look: Dict[str, Any])
 
 
 def review_participation(record: Dict[str, Any]) -> str:
-    """Strongest evidence that any seat received the input, also readable from a portable merge receipt. The verdict
-    reduces the counted seats alone (``reduce_verdict``), so a counted seat refused before launch leaves it
-    NOT_DISPATCHED beside an adviser that answered: seats and answer counts speak first, a refusal only where none
-    shows a send, and a receipt's saved word (written by the rule of its day) never outranks an answer count."""
+    """Strongest evidence that any seat received the input, over the whole wave, also readable from a portable merge
+    receipt. The verdict reduces the counted seats alone (``reduce_verdict``), so a counted seat refused before launch
+    leaves it NOT_DISPATCHED beside an adviser that answered: seats and answer counts speak first. ``answered``: a current
+    seat, counted or adviser, holds a readable answer. ``sent``: an operation, current or one a Continue superseded
+    (``prior_operations``), proves its send (an observed dispatch, a malformed reply) without one. ``refused``, ``paused``
+    and ``prepared`` prove that no operation of any seat was sent (``refused``: the wave's own refusal, or a NOT_DISPATCHED
+    aggregate over operations each terminal unsent); an operation whose send is unresolved, like a seat or operation that
+    is no readable entry, leaves ``unknown``. Money and totals are no evidence of a send, and a receipt's saved word
+    (written by the rule of its day) never outranks an answer count."""
     from ouroboros.review_execution_projection import ledger_seat_for_read
-    from ouroboros.review_ledger import ANSWERED_STATUSES, VERDICT_NOT_DISPATCHED, row_verdict
+    from ouroboros.review_ledger import ANSWERED_STATUSES, VERDICT_NOT_DISPATCHED
+
+    def unsent_operation(operation: Dict[str, Any]) -> bool:
+        return operation.get("status") == "skipped" or "not_dispatched" in (
+            str(operation.get("status") or ""), str(operation.get("operation_state") or ""))
 
     aggregate = (record.get("verdict") or {}).get("aggregate") or record.get("aggregate")
-    refused = bool(record.get("dispatch_refusal")) or aggregate == VERDICT_NOT_DISPATCHED
+    refusal = bool(record.get("dispatch_refusal"))
+    refused = refusal or aggregate == VERDICT_NOT_DISPATCHED
     rows = record.get("rows") or []
+    rows = rows if isinstance(rows, (list, tuple)) else [None]
     unsent = 0
-    sent = paused = False
+    sent = paused = unresolved = False
     for row in rows:
         if not isinstance(row, dict):
+            unresolved = True
             continue
+        priors = row.get("prior_operations") or ()
+        for prior in priors if isinstance(priors, (list, tuple)) else (None,):  # never an answer of this wave, still its send
+            if not isinstance(prior, dict):
+                unresolved = True
+            elif not unsent_operation(prior):
+                if prior.get("physical_dispatch_observed") is True or prior.get("status") in {*ANSWERED_STATUSES, "parse_failure"}:
+                    sent = True
+                else:
+                    unresolved = True
         op, status = row.get("operation_state"), row.get("status")
         if op == "pending_dispatch" and row.get("owner_pause_preparing"):
             paused = True
             unsent += 1
-        elif status == "skipped" or row_verdict(row) == VERDICT_NOT_DISPATCHED:
+        elif unsent_operation(row):
             unsent += 1
         elif op == "pending_dispatch":
-            continue
+            unresolved = unresolved or not refusal  # never launched: proven unsent under the wave's own refusal only
         elif status in ANSWERED_STATUSES:
             return "answered"
         elif ledger_seat_for_read(row).get("physical_dispatch_observed") is True or status == "parse_failure":
             sent = True
+        else:
+            unresolved = True
     if rows:
         if sent:
             return "sent"
+        if unresolved:
+            return "unknown"
         if refused:
             return "refused"
         if unsent == len(rows):
@@ -887,8 +902,8 @@ def _build_invalidation_reason(
     elif len(repo_keys) > 1:
         repo_hint = " repo=multiple"
     path_hint = ""
-    if changed_paths:
-        preview = ", ".join(changed_paths[:3])
+    if changed_paths:  # a POSIX byte name reads as its exact JSON literal: the strict UTF-8 save keeps the marker
+        preview = ", ".join(map(path_for_prose, changed_paths[:3]))
         if len(changed_paths) > 3:
             preview += f", +{len(changed_paths) - 3} more"
         path_hint = f" paths={preview}"

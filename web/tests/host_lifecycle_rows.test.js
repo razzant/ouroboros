@@ -10,6 +10,7 @@ import { foldWaitRow, waitEpisode } from '../modules/task_checkpoints.js';
 import { buildTimelineItemHtml } from '../modules/chat_activity.js';
 import { projectResultArtifacts } from '../modules/result_files.js';
 import { causeOf, contextShown, lowMissedOf, observeContext } from '../modules/context_observation.js';
+import { applyPayload, SCOPE_SEPARATOR, translateString } from '../modules/i18n.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
 
 import {
@@ -121,11 +122,37 @@ test('a lowered start names its recorded reason in the Context capsule\'s own wo
     assert.equal(taskCheckpointLabel(row({ cause: '' })), 'Context starts in a smaller mode', 'an unknown start');
 });
 
+test('physical lowering names the same modes as the selector, ahead of unrelated global pins', () => {
+    const scope = '.chat-context-strip';
+    const selected = (mode) => `[data-mode="${mode}"]`;
+    const speak = (word) => translateString(word, { closest: (candidate) => candidate === scope
+        || candidate === selected(word.toLowerCase()) });
+    const lower = (effective_mode, preferred_mode) => taskCheckpointLabel({ checkpoint_kind: 'context_fit_physical_mode',
+        cause: 'memory', books: 'body_map', preferred_mode, effective_mode });
+    try {
+        applyPayload({ language: 'ru', english: false, revision: 1, entries: {
+            Low: { text: 'Общее Low', provenance: 'owner' },
+            Nano: { text: 'Общее Nano', provenance: 'owner' },
+            [`Low${SCOPE_SEPARATOR}${scope}`]: { text: 'Low в полосе', provenance: 'owner' },
+            [`Low${SCOPE_SEPARATOR}${selected('low')}`]: { text: 'Компактный', provenance: 'owner' },
+            [`Nano${SCOPE_SEPARATOR}${scope}`]: { text: 'Малый', provenance: 'owner' },
+        } });
+        assert.equal(speak('Low'), 'Компактный');
+        assert.equal(speak('Nano'), 'Малый');
+        assert.match(lower('low', 'max'), /Компактный for now, not Max:/);
+        assert.match(lower('nano', 'low'), /Малый for now, not Компактный:/);
+        assert.equal(translateString('Low'), 'Общее Low');
+    } finally { applyPayload({ language: '', english: true, entries: {} }); }
+});
+
 test('where Low is chosen, a room whose last owner-Low start missed the target says what the rest took', () => {
     // Owner 15.11.2026, 3A: the screen says the target cannot be met; memory keeps its shortest tellings.
-    const fact = { applied: 'low', profile: 'owner_low', target_missed: true, no_memory_tokens: 532_173 };
-    assert.equal(lowMissedOf(fact), 'Low’s 250K target was not met at the last start here: without memory it '
+    const fact = { applied: 'low', profile: 'owner_low', target_missed: true, no_memory_tokens: 532_173, target_input_tokens: 250_000 };
+    assert.equal(lowMissedOf(fact), 'Low’s 250K input target was not met at the last start here: without memory it '
         + 'already needed about 532K; memory keeps its shortest tellings.');
+    assert.equal(lowMissedOf({ ...fact, target_input_tokens: null }), 'Low’s 250K target was not met at the last start here: '
+        + 'without memory it already needed about 532K; memory keeps its shortest tellings.',
+        'historical total-budget rows keep their original label');
     assert.equal(lowMissedOf({ ...fact, target_missed: false }), '', 'a met target keeps the mode\'s own meaning');
     assert.equal(lowMissedOf({ ...fact, no_memory_tokens: null }), '', 'an older row names no number');
     assert.equal(lowMissedOf({ ...fact, profile: 'task_local_low' }), '', 'only the owner\'s Low has this target');

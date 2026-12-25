@@ -30,6 +30,7 @@ def fresh_ring(monkeypatch):
 
     monkeypatch.setattr(active_activity, "_DIRECT_TURNS", deque(maxlen=active_activity.DIRECT_TURNS_KEPT))
     monkeypatch.setattr(facts, "_direct", None)
+    monkeypatch.setattr(facts, "_pending", False)
 
 
 def _iso(epoch: float) -> str:
@@ -58,9 +59,11 @@ def test_the_receipt_rides_the_first_dispatch_frame_and_the_consumer_records_it_
     turn.put(_frame("started"))
     assert "direct_turn" not in frames.get_nowait()  # a call's start is no dispatch
     turn.put(_frame("observed", model_activity={"phase": "dispatching"}))
+    assert "direct_turn" not in frames.get_nowait()  # engine still preparing the request
+    turn.put(_frame("observed", model_activity={"phase": "awaiting_response"}, dispatch_evidence="started"))
     sent = frames.get_nowait()
     receipt = sent["direct_turn"]
-    assert receipt["type"] == "direct_turn" and receipt["dispatch"] == "observed_send"
+    assert receipt["type"] == "direct_turn" and receipt["dispatch"] == "engine_dispatch_observed"
     assert list(receipt["phases"]) == ["accepted", "admitted", "started", "context_building", "context_built", "requested"]
     assert receipt["slowest_phase"] in receipt["phases"] and receipt["slowest_phase_sec"] == max(receipt["phases"].values())
     assert receipt["accepted_at"] == execution.accepted_at and 1.9 <= receipt["wait_before_entry_sec"] <= 2.5
@@ -78,10 +81,15 @@ def test_the_receipt_rides_the_first_dispatch_frame_and_the_consumer_records_it_
     assert len(rows) == 1 and rows[0]["execution_id"] == execution.execution_id and rows[0]["ts"]
     assert rows[0]["census"] == {"direct_turns_at_entry": 1, "running_when_handled": 1, "pending_when_handled": 2}
     kept = direct_turns()
-    assert len(kept) == 1 and kept[0]["journal"] == "written" and kept[0]["dispatch"] == "observed_send"
+    assert len(kept) == 1 and kept[0]["journal"] == "written" and kept[0]["dispatch"] == "engine_dispatch_observed"
+    from ouroboros import update_generation_facts as facts
+
+    assert facts._direct == {"task_id": "owner", "attempt_id": execution.execution_id, "dispatch": "engine_dispatch_observed",
+                             "dispatched_at": receipt["dispatched_at"], "seconds": receipt["handler_wait_sec"],
+                             "owner_wait_sec": receipt["owner_wait_sec"]}  # memory only: the duty publishes it
     # The frame handled again, a repeated send and a later round record nothing more.
     events._handle_main_llm_call_state(sent, ctx)
-    turn.put(_frame("observed", model_activity={"phase": "awaiting_response"}))
+    turn.put(_frame("observed", model_activity={"phase": "awaiting_response"}, dispatch_evidence="started"))
     later = frames.get_nowait()
     assert "direct_turn" not in later
     events._handle_main_llm_call_state(later, ctx)
@@ -109,7 +117,7 @@ def test_a_wake_leaves_no_receipt_on_its_frame():
     turn = TurnEventQueue(frames, "wake", 1, on_frame=execution.observe)
     turn.put(_frame("started", task_id="wake"))
     frames.get_nowait()
-    turn.put(_frame("observed", task_id="wake", model_activity={"phase": "dispatching"}))
+    turn.put(_frame("observed", task_id="wake", model_activity={"phase": "awaiting_response"}, dispatch_evidence="started"))
     assert execution.phase == "dispatched" and "direct_turn" not in frames.get_nowait()
 
 
@@ -163,6 +171,27 @@ def test_a_journal_that_cannot_be_written_leaves_the_ring_row_with_its_gap(monke
     assert record_direct_turn({"type": "direct_turn", "execution_id": "e-2"}) is None  # the same execution, once
 
 
+def test_an_unconfirmed_direct_turn_journal_row_can_be_read(tmp_path, monkeypatch):
+    from ouroboros.context_runtime_facts import _owner_turn
+    from supervisor import state
+
+    append = state.append_jsonl
+
+    def lose_receipt(path, row, **kw):
+        assert kw["lock_timeout_sec"] == 0
+        assert append(path, row, **kw)
+        return False
+
+    monkeypatch.setattr(state, "append_jsonl", lose_receipt)
+    row = {"type": "direct_turn", "execution_id": "e-3", "dispatch": "observed_send"}
+    kept = record_direct_turn(row, drive_root=tmp_path)
+    assert kept["journal"] == "unconfirmed" and direct_turns() == [kept]
+    assert "; journal write unconfirmed" in _owner_turn(kept, {}, None)
+    assert record_direct_turn(row, drive_root=tmp_path) is None
+    [line] = (tmp_path / "logs/supervisor.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(line)["execution_id"] == "e-3"
+
+
 def test_the_ring_keeps_the_newest_hundred_by_value(monkeypatch):
     monkeypatch.setattr("supervisor.state.append_jsonl", lambda path, row, *a, **k: True)
     for index in range(active_activity.DIRECT_TURNS_KEPT + 1):
@@ -199,7 +228,7 @@ def test_two_concurrent_owner_turns_keep_their_own_meters(monkeypatch, tmp_path)
                         "round_id": "round-1", "call_attempt": 1}
             actor._event_queue.put({"type": "main_llm_call_state", "task_id": task["id"], "phase": "started", **identity})
             actor._event_queue.put({"type": "main_llm_call_state", "task_id": task["id"], "phase": "observed",
-                                    "model_activity": {"phase": "dispatching"}, **identity})
+                                    "model_activity": {"phase": "awaiting_response"}, "dispatch_evidence": "started", **identity})
             return [{"type": "send_message", "chat_id": task["chat_id"], "text": "the answer", "task_id": task["id"]}]
         return behave
 
@@ -227,7 +256,7 @@ def test_two_concurrent_owner_turns_keep_their_own_meters(monkeypatch, tmp_path)
     # The carrier's first step reads the same for both; the bodies differ by three reads.
     first_step = receipts[1]["meter"]["current.read"] - 1
     assert first_step >= 0 and receipts[2]["meter"]["current.read"] == first_step + 4
-    assert all(receipt["accepted_at"] == stamp and receipt["dispatch"] == "observed_send" for receipt in receipts.values())
+    assert all(receipt["accepted_at"] == stamp and receipt["dispatch"] == "engine_dispatch_observed" for receipt in receipts.values())
     ctx = SimpleNamespace(RUNNING={}, PENDING=[], DRIVE_ROOT=tmp_path)
     for frame in frames:
         if frame.get("type") == "main_llm_call_state":

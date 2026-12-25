@@ -17,9 +17,10 @@ column types, row counts) and one line per row of its user tables and virtual ta
 virtual table's shadow pages. Every string it carries (names of tables, columns and types, the schema SQL, TEXT values)
 is redacted before JSON encoding, whose ``\\uXXXX`` escapes would hide a non-ASCII secret from every byte scan after
 it, and a BLOB on its raw bytes before base64 would do the same. Outside that guarantee: a value kept compressed or
-otherwise encoded in any column (the writers of these three stores in this tree declare TEXT/INTEGER/REAL columns and
-encode nothing; a later writer may), and a secret already stored JSON-escaped (one with a quote, a backslash or a
-control character inside JSON text), which the byte redaction of the copied journals misses alike. An export is all or
+otherwise encoded in any column (no writer of these three stores in this tree encodes one; a dialogue store whose
+version says it may, ``dialogue_store.PACKED_VERSION``, or that keeps a dialogue body as bytes under any version is
+withheld as ``packed_dialogue``), and a secret already stored JSON-escaped (one with a quote, a backslash or a control
+character inside JSON text), which the byte redaction of the copied journals misses alike. An export is all or
 nothing: a store that fails its check, its read or the residue scan of the finished export is withheld with a named
 entry in ``gaps`` (reason and exported/total counts) and the rest of the bundle stays. Each export is consistent for
 its own store only, not across stores or journals, and is no runnable backup.
@@ -39,6 +40,7 @@ import math
 import pathlib
 import shutil
 import sqlite3
+import stat
 import tempfile
 from typing import Any
 
@@ -166,12 +168,12 @@ def _logical_exports(data_root: pathlib.Path, scratch: pathlib.Path, replacement
     for root in (data_root, *sorted(data_root.glob(FORK_ROOTS))):
         for relative in SQLITE_STORES:
             source = root / relative
-            if not source.is_file() or source.is_symlink():
-                continue
             rel = source.relative_to(data_root).as_posix()
-            work = pathlib.Path(tempfile.mkdtemp(dir=scratch))
             counts = {"tables_total": 0, "tables_exported": 0, "rows_total": 0, "rows_exported": 0}
             try:
+                if _stamp(source) is None:
+                    continue
+                work = pathlib.Path(tempfile.mkdtemp(dir=scratch))
                 exports.append(_export_store(source, rel, work, replacements, needles, counts))
             except _ExportGap as exc:
                 gaps.append({"path": rel, "reason": exc.reason, **counts, **_gap_error(exc, replacements)})
@@ -187,10 +189,12 @@ def _gap_error(exc: Exception, replacements: list) -> dict:
 
 def _stamp(path: pathlib.Path) -> tuple | None:
     try:
-        stat = path.stat()
+        info = path.lstat()
     except FileNotFoundError:
         return None
-    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError(f"not a regular file: {path.name}")
+    return info.st_ino, info.st_size, info.st_mtime_ns
 
 
 def _private_copy(source: pathlib.Path, work: pathlib.Path) -> pathlib.Path:
@@ -198,9 +202,9 @@ def _private_copy(source: pathlib.Path, work: pathlib.Path) -> pathlib.Path:
     paths = [source, *(source.with_name(source.name + suffix) for suffix in ("-wal", "-journal"))]
     for _attempt in range(3):
         before = [_stamp(path) for path in paths]
-        for path in paths:
+        for path, stamp in zip(paths, before):
             (work / path.name).unlink(missing_ok=True)
-            if path.exists():
+            if stamp is not None:
                 shutil.copyfile(path, work / path.name)
         if before == [_stamp(path) for path in paths]:
             return work / source.name
@@ -244,12 +248,18 @@ def _export_store(source: pathlib.Path, rel: str, work: pathlib.Path, replacemen
         hits += found
         return data
 
-    conn = sqlite3.connect(private)   # recovery runs on this copy
+    conn = sqlite3.connect(private.absolute().as_uri() + "?mode=rw", uri=True)   # recovery runs on this copy
     try:
         conn.text_factory = lambda raw: raw.decode("utf-8", "surrogateescape")   # damaged text is data, not a crash
         checked = conn.execute("PRAGMA quick_check").fetchall()
         if checked != [("ok",)]:
             raise _ExportGap("quick_check_failed", text("; ".join(str(row[0]) for row in checked[:3])))
+        if source.name == "dialog.sqlite":   # a packed progress row is compressed text no redaction reads
+            from ouroboros.dialogue_store import PACKED_VERSION
+
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= PACKED_VERSION:
+                raise _ExportGap("packed_dialogue",
+                                 "unpack a stopped copy: python -m ouroboros.dialogue_unpack --data-root <copy>")
         schema = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table'").fetchall())
         tables = []
         for name, kind in _user_tables(conn):   # names are data too: redacted before ``ensure_ascii`` could escape them
@@ -270,7 +280,12 @@ def _export_store(source: pathlib.Path, rel: str, work: pathlib.Path, replacemen
                 exported = 0
                 cursor = conn.execute(f"SELECT * FROM {table['quoted']}")
                 columns = [column[0] for column in cursor.description]
+                # under any header a dialogue body kept as bytes is opaque to every redaction; other BLOBs are raw data
+                opaque = (columns.index("body") if source.name == "dialog.sqlite" and table["quoted"] == '"dialogue"'
+                          and "body" in columns else None)
                 for values in cursor:
+                    if opaque is not None and isinstance(values[opaque], bytes):
+                        raise _ExportGap("packed_dialogue", "a dialogue body that is not text: no redaction reads it")
                     sink.write(line({"table": table["name"], "row": {text(c): logical(v) for c, v in zip(columns, values)}}))
                     exported += 1
                     counts["rows_exported"] += 1

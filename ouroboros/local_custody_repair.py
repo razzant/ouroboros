@@ -210,7 +210,7 @@ def retire_process_custody(root: Any, *, pid: int, process_birth: str, kernel_bi
     """
     from ouroboros.model_wait import retire_model_consumers
     from ouroboros.tool_custody import retire_process_invocations, written_by_this_image
-    from ouroboros import usage_store
+    from ouroboros import _usage_open_sets, usage_store
 
     from ouroboros.store import StoreBusy
 
@@ -222,10 +222,13 @@ def retire_process_custody(root: Any, *, pid: int, process_birth: str, kernel_bi
     except Exception as exc:  # the receivers below still retire; the fact stays owed for the refusing row
         claims, refused = [], exc
     with usage_store.read(pathlib.Path(root)) as txn:  # captured in one step, decoded after the read closed
-        captured = txn.open_attempt_rows()
-    rows = [row for row in usage_store.decode_attempts(captured) if row.get("local_answer_owner_pid") == pid]
+        captured = txn.attempt_rows(f"{_usage_open_sets.RECEIVERS} AND {_usage_open_sets.BOUND_RECEIVER} "
+                                    f"AND {_usage_open_sets.RECEIVER_PID_KEY} IN (?,0)",
+                                    (pid,), index=_usage_open_sets.RECEIVER_PID_INDEX)
     by_task: Dict[str, Dict[str, int]] = {}
-    for row in rows:
+    for row in usage_store.decode_attempts(captured):
+        if row.get("local_answer_owner_pid") != pid:  # NULL column can carry a legacy literal; never coerce it.
+            continue
         proof = row.get("local_answer_owner_proof") if isinstance(row.get("local_answer_owner_proof"), dict) else {}
         same = (proof.get("kernel_birth") == kernel_birth if kernel_birth and proof.get("kernel_birth")
                 else bool(process_birth) and row.get("local_answer_owner_birth") == process_birth)
@@ -524,8 +527,8 @@ def accept_unknown_custody(root: Any, members: Iterable[str], ids: Iterable[str]
                 refused.extend({"id": receipt_id, "task_id": holder, "reason": "unwritten"}
                                for receipt_id in sorted(receipts))
     try:
-        attempts = [row for row in tree_model_requests(pathlib.Path(root), root_task_id)  # the census's own read
-                    if str(row.get("task_id") or "") in members and str(row.get("attempt_id") or "") in wanted]
+        attempts = [row for row in tree_model_requests(pathlib.Path(root), root_task_id, attempt_ids=wanted)
+                    if str(row.get("task_id") or "") in members]
     except Exception:  # what already landed is still reported; the receivers stay held
         log.warning("Open model requests of %s unreadable; named receivers stay held", root_task_id, exc_info=True)
         attempts = []
@@ -558,11 +561,13 @@ def _repair_absent_receivers(root: Any, members: Optional[set], root_task_id: Op
     from ouroboros.model_wait import retire_model_consumers
     from ouroboros.task_store import put_handoffs
     from ouroboros.utils import utc_now_iso
-    from ouroboros import usage_store
+    from ouroboros import _usage_open_sets, usage_store
 
-    try:  # the tree's own open rows (root index), or the open set at startup; never history
+    try:  # the tree's possible receivers, or all such receivers at startup
         with usage_store.read(pathlib.Path(root)) as txn:
-            captured = txn.open_attempt_rows(root_task_id=root_task_id)
+            where, params = (("", ()) if root_task_id is None else (" AND root_task_id=?", (root_task_id,)))
+            captured = txn.attempt_rows(_usage_open_sets.RECEIVERS + where, params,
+                                        index=_usage_open_sets.RECEIVER_ROOT_INDEX)
         rows = [row for row in usage_store.decode_attempts(captured)
                 if members is None or str(row.get("task_id") or "") in members]
     except Exception:

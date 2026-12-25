@@ -10,7 +10,8 @@ the production modules: the Activity tab (``initActivity``) and the whole SPA's 
 
 Activity says the confirmed work's truth, never the census row's parked guess, and a work that lists no control
 offers none, never the generic Stop. The room reads the same work. The settled Pause and the review it lets finish
-are positive baselines, and so is the run still seen running, whose Pause is still settling.
+are positive baselines, and so is the run still seen running, whose Pause is still settling. An ended tree whose
+only remainder is an accepted start no run answers draws no row and offers no Stop.
 """
 from __future__ import annotations
 
@@ -42,7 +43,6 @@ ACTIVITY = {
     "failed_owner": (_UNKNOWN, ("Paused", "Pausing"), ["stop_now"]),
     "gateway_unknown": (_UNKNOWN, ("Paused", "Pausing"), ["stop_now"]),
     "unbound": (_UNKNOWN, ("Paused", "Pausing"), None),
-    "accepted_lookup_only": (("Done", _UNKNOWN[0], _UNKNOWN[2]), ("Paused", "Pausing", "still working"), ["stop_now"]),
     "known_live": (("Pausing…", "You paused it", "1 external run still working"), ("Paused",), ["pause", "stop_now"]),
     # An answered root whose post-task synthesis completed names its late work: its state comes from the work too.
     "failed_owner_late": (("Remaining work status unknown", *_UNKNOWN[1:]), ("work paused", "Paused"), ["stop_now"]),
@@ -102,7 +102,7 @@ def _world(tmp_path, monkeypatch, case):
 
         queue, _, _ = _tail_tree(tmp_path, monkeypatch, root_status="completed", tail=accepted, chat_id=1)
         write_task_result(tmp_path, "root-1", "completed", title="Delivered report")
-        assert queue.persist_queue_snapshot(reason="Activity work with an accepted unbound start")
+        assert queue.persist_queue_snapshot(reason="an ended tree whose only remainder is an accepted start")
         return
 
     ended = case not in {"settled_pause", "review_finishing"}
@@ -165,7 +165,9 @@ def test_activity_says_the_works_truth_and_offers_only_its_controls(tmp_path, mo
     evidence = _evidence("activity", engine)
     state = _state(tmp_path)
     if case == "accepted_lookup_only":
-        assert not state["active_chat_activities"] and state["works"][0]["episode"]["live"] is False
+        # An ended tree whose only remainder is an accepted start is not listed: the empty read is a complete one.
+        assert (state["active_chat_activities"], state["works"], state["rooms"], state["works_gaps"]) == ([], [], {}, [])
+        assert state["works_complete"] is True and state["work_summary"]["confirmed"] is True, state["work_summary"]
     (evidence / f"{case}-state.json").write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
     posts, errors = [], []
 
@@ -236,10 +238,10 @@ def test_activity_says_the_works_truth_and_offers_only_its_controls(tmp_path, mo
         server.server_close()
 
     assert errors == [] and posts == [], (errors, posts)
-    [row] = shown["rows"]  # one activity at the root, even when only an unresolved delegated start remains
     if case == "accepted_lookup_only":
-        assert row["name"] == "Delivered report" and 'data-tail-work="root-1"' in row["html"]
-        assert row["trigger"]["id"] == "root-1" and not row["trigger"]["resume"]
+        assert shown["rows"] == [] and menu is None, shown  # no row for the ended tree, so no Stop trigger to press
+        return
+    [row] = shown["rows"]  # one activity at the root, even when only an unresolved delegated start remains
     says, never, controls = ACTIVITY[case]
     assert _says(" · ".join([row["chip"], row["sub"]]), says, never) == ([], []), row
     assert (row["trigger"] is not None) == (controls is not None), row

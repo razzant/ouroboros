@@ -78,6 +78,7 @@ MAX_LEXICON_CHARS = 60_000
 PLURAL_SELECT_RANGE = 101  # select(n) for n in 0..100 as the browser writes it
 CODE_PREFIX = "code:"
 SCOPE_SEPARATOR = "\x1f"
+HOST_TEMPLATE_CONTEXT = "host-notice-template"
 _FORBIDDEN_KEYS = frozenset({"__proto__", "constructor", "prototype"})
 # `{name}` and `{name:spec}` (the spec is part of the token: a changed spec is a changed
 # placeholder), plus numbered inline slots `<1>`…`</1>`.
@@ -269,9 +270,9 @@ def validate_candidate(key: str, value: Dict[str, Any], *, source: Optional[str]
     (so an answer the model gave is refused per key, never as a whole batch at write time).
     Raises ``MemoryFormatError``."""
     candidate = {**value, "provenance": "generated"}
-    if is_code_key(key) and isinstance(source, str):
+    if isinstance(source, str):
         candidate["source"] = source[:MAX_KEY_CHARS]
-    return _validate_entry(key, candidate)
+    return _validate_entry(key, candidate, new_wording=True)
 
 
 def markup_tokens(text: object) -> set:
@@ -317,7 +318,7 @@ def _validate_text(key: str, value: Any, allowed: Optional[set], source: Optiona
     return value
 
 
-def _validate_entry(key: Any, raw: Any) -> Dict[str, Any]:
+def _validate_entry(key: Any, raw: Any, *, new_wording: bool = False) -> Dict[str, Any]:
     if not isinstance(key, str) or not key or len(key) > MAX_KEY_CHARS:
         raise MemoryFormatError("entry keys are nonempty strings")
     if key in _FORBIDDEN_KEYS or split_scope(key)[0] in _FORBIDDEN_KEYS:
@@ -328,6 +329,15 @@ def _validate_entry(key: Any, raw: Any) -> Dict[str, Any]:
     if provenance not in PROVENANCES:
         raise MemoryFormatError(f"entry {key!r} has unknown provenance {provenance!r}")
     entry = _validate_value(key, raw)
+    if new_wording:  # Keep old dictionaries readable; notice renderers validate their selected wording.
+        from ouroboros.host_notice import interpolation_compatible
+        english = None if is_code_key(key) else split_scope(key)[0]
+        if english is None or provenance == "generated":
+            english = raw.get("source", english)
+        texts = [entry["text"]] if "text" in entry else entry["forms"].values()
+        if isinstance(english, str) and any(not interpolation_compatible(
+                english, text, host_template=raw.get("context") == HOST_TEMPLATE_CONTEXT) for text in texts):
+            raise MemoryFormatError(f"entry {key!r} must preserve the source's interpolation slots")
     entry["provenance"] = provenance
     for field in ("source_hash", "model", "at", "attempt_id", "pack", "pack_version", "context"):
         value = raw.get(field)
@@ -399,7 +409,7 @@ def load_memory(drive_root: pathlib.Path, tag: str) -> Optional[Dict[str, Any]]:
     return validate_memory(raw)
 
 
-def _memory_lock(path: pathlib.Path):
+def _memory_lock(path: pathlib.Path, *, timeout_sec: float = _MEMORY_LOCK_TIMEOUT_SEC):
     from contextlib import contextmanager
 
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
@@ -408,7 +418,7 @@ def _memory_lock(path: pathlib.Path):
     def _held():
         lock_path = path.with_name(path.name + ".lock")
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = acquire_exclusive_file_lock(lock_path, timeout_sec=_MEMORY_LOCK_TIMEOUT_SEC)
+        fd = acquire_exclusive_file_lock(lock_path, timeout_sec=timeout_sec)
         if fd is None:
             raise TimeoutError(f"could not lock the translation memory: {lock_path}")
         try:
@@ -508,7 +518,7 @@ def apply_generated(doc: Dict[str, Any], items: Dict[str, Dict[str, Any]], *, mo
         candidate = {**value, "provenance": "generated"}
         if sources and isinstance(sources.get(key), str):
             candidate["source"] = sources[key][:MAX_KEY_CHARS]  # validated against the English it translates
-        entry = _validate_entry(key, candidate)
+        entry = _validate_entry(key, candidate, new_wording=True)
         entry["model"] = str(model or "")[:400]
         entry["at"] = stamp
         if attempt_id:
@@ -574,7 +584,7 @@ def apply_import(doc: Dict[str, Any], imported: Dict[str, Any]) -> Dict[str, int
     pack_version = str(imported.get("pack_version") or "") if isinstance(imported, dict) else ""
     incoming: Dict[str, Dict[str, Any]] = {}
     for key, raw in incoming_raw.items():
-        entry = _validate_entry(key, {**raw, "provenance": "imported"} if isinstance(raw, dict) else raw)
+        entry = _validate_entry(key, {**raw, "provenance": "imported"} if isinstance(raw, dict) else raw, new_wording=True)
         if pack:
             entry["pack"] = pack[:400]
         if pack_version:
@@ -607,10 +617,10 @@ def apply_import(doc: Dict[str, Any], imported: Dict[str, Any]) -> Dict[str, int
 
 def set_owner_entry(doc: Dict[str, Any], key: str, value: Dict[str, Any]) -> None:
     """An owner's wording for one key; a replaced import moves to ``shadow``."""
+    entry = _validate_entry(key, {**value, "provenance": "owner"}, new_wording=True)
     current = doc["entries"].get(key)
     if current and current.get("provenance") == "imported":
         doc["shadow"][key] = current
-    entry = _validate_entry(key, {**value, "provenance": "owner"})
     entry["at"] = utc_now_iso()
     doc["entries"][key] = entry
 
@@ -628,10 +638,17 @@ def remove_owner_entry(doc: Dict[str, Any], key: str) -> bool:
     return True
 
 
-def regenerate_reset(doc: Dict[str, Any]) -> int:
-    """Drop generated entries and forget refused keys; owner and imported entries stay."""
-    removed = [key for key, entry in doc["entries"].items() if entry.get("provenance") == "generated"]
-    for key in removed:
+def regenerate_reset(doc: Dict[str, Any], *, host_templates: Optional[list[dict]] = None) -> int:
+    """Drop generated entries and forget refused keys; optionally keep trusted host template keys to requeue."""
+    from ouroboros.host_notice import legacy_fixed_sources
+
+    fixed = legacy_fixed_sources() if host_templates is not None else ()
+    removed = [(key, entry) for key, entry in doc["entries"].items() if entry.get("provenance") == "generated"]
+    for key, entry in removed:
+        trusted = entry.get("context") == HOST_TEMPLATE_CONTEXT or (key in fixed and translates(entry, key))
+        if host_templates is not None and trusted and not is_code_key(key):
+            host_templates.append({"key": key, "context": {"source": entry.get("source") or split_scope(key)[0],
+                                                           "role": "host-text"}})
         del doc["entries"][key]
     doc["refused"] = {}
     return len(removed)
@@ -818,14 +835,19 @@ def ordinary_row(key: str, row: Any) -> bool:
 
 
 def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str, Any]], *,
-                   panel: bool = False) -> Dict[str, int]:
+                   panel: bool = False, once: bool = False, host_template: bool = False,
+                   host_template_keys: frozenset[str] = frozenset(),
+                   wait_for_lock: bool = False) -> Dict[str, int]:
     """Queue keys the renderer could not translate. Bounded; duplicates count up and keep the first context. A row only
     a Telegram ``panel`` asked for says so: ordinary batches leave it, until anyone else asks for it too. A panel never
-    touches someone else's request for other English under the same key; a later press asks while its words lack."""
+    touches someone else's request for other English under the same key; a later press asks while its words lack.
+    ``once`` is the host's repeat offer: a matching ordinary request already queued needs no new write or wake.
+    Only trusted server callers set ``host_template`` or nominate stamped keys in a mixed batch via
+    ``host_template_keys``. Off-loop Regenerate may wait for the lock; a send's offer never waits."""
     path = pending_path(drive_root, tag)
     accepted = dropped = 0
     refused = (cached_memory(drive_root, tag) or {}).get("refused") or {}
-    with _memory_lock(path):
+    with _memory_lock(path, timeout_sec=0 if once and not wait_for_lock else _MEMORY_LOCK_TIMEOUT_SEC):
         queue = read_json_dict(path) or {}
         entries = queue.get("items") if isinstance(queue.get("items"), dict) else {}
         for item in items:
@@ -842,14 +864,24 @@ def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str,
             existing = entries.get(key)
             context = item.get("context") if isinstance(item, dict) else None
             context = context if isinstance(context, dict) else {}
+            trusted = host_template or key in host_template_keys
             if existing is None:
                 if len(entries) >= MAX_PENDING:
                     dropped += 1
                     continue
                 entries[key] = {"context": context, "first_seen": utc_now_iso(), "count": 1,
-                                **({"panel": True} if panel else {})}
+                                **({"panel": True} if panel else {}),
+                                **({"host_template": True} if trusted else {})}
             else:
                 other = _subject(key, existing) != _subject(key, {"context": context})
+                if trusted and not other and not existing.get("host_template"):
+                    existing["host_template"] = True
+                    existing["context"] = context  # the proven producer supplies the context as well as the source
+                    if ordinary_row(key, existing):
+                        accepted += 1  # lift the existing identical queue entry; this is still one request
+                        continue
+                if once and not other and ordinary_row(key, existing):
+                    continue
                 if panel and other and ordinary_row(key, existing):
                     dropped += 1  # a window's request for its own English stays as it is, attempts and all
                     continue
@@ -858,9 +890,12 @@ def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str,
                     # Nobody else waits for this row: it is the asker's, and other English starts with no attempts.
                     if other:
                         existing.pop("attempts", None)
+                        existing.pop("host_template", None)
                     existing.update(context=context, panel=panel)
+                    if trusted:
+                        existing["host_template"] = True
             accepted += 1
-        if accepted or not panel:  # a panel names a refused word on every drawing: nothing taken, nothing written
+        if accepted or not (panel or once):
             atomic_write_json(path, {"schema": SCHEMA, "language": normalize_language_tag(tag),
                                      "items": entries, "updated_at": utc_now_iso()}, trailing_newline=True)
     return {"accepted": accepted, "dropped": dropped, "pending": len(entries)}
@@ -915,8 +950,12 @@ def requeue_pending(drive_root: pathlib.Path, tag: str, items: Iterable[Tuple[st
                 continue
             if again is None or again.get("panel") and not facts.get("panel"):
                 entries[key] = facts
-            elif facts.get("attempts") and _subject(key, again) == _subject(key, facts):
-                again["attempts"] = max(int(again.get("attempts") or 0), int(facts["attempts"]))
+            elif _subject(key, again) == _subject(key, facts):
+                if facts.get("attempts"):
+                    again["attempts"] = max(int(again.get("attempts") or 0), int(facts["attempts"]))
+                if facts.get("host_template"):
+                    again["host_template"] = True
+                    again["context"] = facts["context"]
         atomic_write_json(path, {"schema": SCHEMA, "language": normalize_language_tag(tag),
                                  "items": entries, "updated_at": utc_now_iso()}, trailing_newline=True)
 

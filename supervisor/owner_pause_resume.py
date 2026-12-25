@@ -10,6 +10,63 @@ from ouroboros.utils import utc_now_iso
 from ouroboros.work_stop import release_refusal
 
 
+def settle_resume_claims(root, tree, fence):
+    """Off Q, an addressed owner Resume may settle returned claims of its own closed Pause.
+
+    This is never a create, daemon launch, accepted-risk choice or change of fence. Recheck via
+    custody and then let the existing Resume census and grant read the result themselves.
+    """
+    from contextlib import suppress
+
+    from ouroboros.claudexor_daemon import read_owned_gateway
+    from ouroboros.control_actor import owner_door_bound
+    from ouroboros.delegate_custody import invocation_record
+    from ouroboros.delegate_custody_current import tree_unbound_starts
+    from ouroboros.delegate_engine_claims import opted_in, settle_saved
+    from ouroboros.cancel_intents import cancel_pending
+    from ouroboros.execution_domain import run_gateway
+    from ouroboros.installation_stop import installation_panic
+    from ouroboros.owner_pause import fence_closed, read_fence
+
+    if not fence_closed(fence) or owner_door_bound().get("door") != "api_task_resume":
+        return
+    try:
+        if installation_panic(root) or cancel_pending(root, tree, strict=True) or read_fence(root, tree) != fence:
+            return
+        keys = tree_unbound_starts(root, tree)
+    except Exception:
+        return  # The ordinary grant still performs its own typed custody read.
+    for key in keys:
+        with suppress(Exception):
+            if installation_panic(root) or read_fence(root, tree) != fence:
+                break
+            row = invocation_record(root, key) or {}
+            if ((row.get("root_task_id") or row.get("task_id")) != tree or not opted_in(row)
+                    or row.get("state") != "pending" or cancel_pending(root, row["task_id"], strict=True)):
+                continue
+            with run_gateway(row, read_owned_gateway, attach=False) as gateway:
+                gateway.handshake()
+                settle_saved(root, gateway, {**row, "invocation_id": key}, resume_fence=fence)
+
+
+def observe_resume_task_runs(root, task_id, *, tree, fence, **kwargs):
+    from ouroboros.budget_pause import observe_task_runs
+
+    if task_id == tree:  # a child door is not a grant over its siblings
+        settle_resume_claims(root, tree, fence)
+    return observe_task_runs(root, task_id, **kwargs)
+
+
+def resume_writers(q, tree, *, drive_root, owner_pause_fence_id, gaps, selected=None):
+    from ouroboros.owner_pause import read_fence
+    from supervisor.continuation_admission import action_writers
+
+    fence = read_fence(drive_root, tree)
+    if selected in (None, tree) and fence.get("fence_id") == owner_pause_fence_id:
+        settle_resume_claims(drive_root, tree, fence)
+    return action_writers(q, tree, drive_root=drive_root, owner_pause_fence_id=owner_pause_fence_id, gaps=gaps)
+
+
 def resume_terminal_tree(task_id: str, *, gaps: list | None = None) -> dict | None:
     """``gaps`` receives the damaged rows this Resume's tree census ties to no tree."""
     from ouroboros.delegate_resume import decisions_in_use, names_start

@@ -292,25 +292,28 @@ def test_project_membership_refresh_keeps_reading_anchor_and_replaces_cursor(
             _screenshot(page, tmp_path, f"project-before-membership-change-{browser_engine}")
 
             bind_task_to_project(root, "newly-bound-old-task", project["id"], origin={"absent": "system"})
+            before = len(_reads(page, project["chat_id"]))
             _step(page, feed)
-            changed = _reads(page, project["chat_id"])[-1]
-            assert changed["status"] == 409
+            # Load more goes on in the changed view where the reader is (DESIGN "History edges"): its cursor's 409,
+            # then, in the same gesture, the page around the oldest message shown, a new chain, in place.
+            gesture = _reads(page, project["chat_id"])[before:]
+            changed = next(read for read in gesture if read["cursor"])
+            refreshed = next(read for read in gesture if "anchor" in (read.get("body") or {}))
+            assert changed["status"] == 409 and gesture.index(changed) < gesture.index(refreshed)
             assert changed["body"]["reason_code"] == "history_view_changed"
-            assert page.locator(f"{feed} .chat-load-older button").inner_text() == "Refresh history"
-            _assert_reading_preserved(page, feed)
-
-            _step(page, feed)
-            refreshed = _reads(page, project["chat_id"])[-1]
             assert refreshed["status"] == 200 and refreshed["cursor"] is None
+            assert refreshed["body"]["anchor"]["state"] == "found"
             assert refreshed["body"]["page_cursor"] != old_page
+            assert page.locator(f"{feed} .chat-load-older button").inner_text() == "Load more history"
             _assert_reading_preserved(page, feed)
             _screenshot(page, tmp_path, f"project-after-membership-refresh-{browser_engine}")
-            # Follow the new handle through the same visible control. A renamed
-            # button alone must not leave the reader retrying an invalid cursor.
+            # Follow the new handle through the same visible control: the refused cursor is never read again.
+            before = len(_reads(page, project["chat_id"]))
             _step(page, feed)
-            advanced = _reads(page, project["chat_id"])[-1]
+            advanced = next(read for read in _reads(page, project["chat_id"])[before:] if read["cursor"])
             assert advanced["status"] == 200
             assert advanced["cursor"] == refreshed["body"]["next_cursor"]
+            assert [read["cursor"] for read in _reads(page, project["chat_id"])].count(changed["cursor"]) == 1
             _assert_reading_preserved(page, feed)
             _assert_unique_rows(page, feed)
             page.evaluate("() => getSelection().removeAllRanges()")

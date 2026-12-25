@@ -14,6 +14,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from ouroboros.process_containment import ProcessContainer
 from ouroboros.test_environment import isolated_environment, retain_tree
+from tests._shared import suite_python
 from tests.test_server_capture_exit import prepare_capture, wait_for
 
 
@@ -55,7 +56,7 @@ def test_signal_during_restart_join_preserves_cleanup(tmp_path, entrypoint, ingr
     try:
         with (gates / "console.log").open("wb") as log:
             proc = container.spawn([
-                sys.executable, "-u", str(Path(__file__).with_name("_server_restart_signal.py")),
+                suite_python(), "-u", str(Path(__file__).with_name("_server_restart_signal.py")),
                 str(tmp_path), "held", entrypoint,
             ], cwd=REPO, env=env, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=subprocess.STDOUT)

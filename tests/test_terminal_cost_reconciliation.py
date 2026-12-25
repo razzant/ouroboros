@@ -334,3 +334,52 @@ def test_a_wave_alone_keeps_the_owner_in_the_cost_refresh(env, attribution, cand
     with usage.usage_scope(usage.UsageScope(drive_root=env.root, task_id="t", root_task_id="t", **attribution)):
         attempt(env, "t")
     assert ("t" in dirty(env)) is candidate
+
+
+def test_ownership_changed_mid_pass_retries_without_fault_or_dirty_ack(env, monkeypatch, caplog):
+    """A mid-pass task-result change raises typed OwnershipChanged(ValueError); _refresh_costs
+    treats it as contention (keeps dirty revision unacknowledged, logs no fault) and projects cleanly next pass."""
+    from ouroboros import terminal_cost_reconciliation as duty
+    from supervisor.task_ownership import OwnershipChanged, TaskOwnershipRead
+
+    monkeypatch.setattr(duty, "_LAST_UNRESOLVED", {})
+    task(env)
+    attempt(env)
+    before = dirty(env)
+
+    # 1. TaskOwnershipRead.load raises typed OwnershipChanged (subclass of ValueError) when row changed mid-pass
+    reads = TaskOwnershipRead(env.root)
+    reads.load("root")
+    task_results.write_task_result(env.root, "root", "cancelled", result="concurrent write changed row")
+    with pytest.raises(OwnershipChanged) as exc_info:
+        reads.load("root")
+    assert isinstance(exc_info.value, ValueError)
+    assert duty._contended(exc_info.value) is True
+    assert duty._contended(ValueError("ordinary value error")) is False
+
+    # 2. _refresh_costs treats OwnershipChanged as contention: no warning, no duty_unresolved row, dirty kept
+    original_load = TaskOwnershipRead.load
+    fired = []
+
+    def racing_load(self, tid):
+        if tid == "root" and not fired:
+            fired.append(True)
+            raise OwnershipChanged("ownership result changed during this pass", task_id=tid)
+        return original_load(self, tid)
+
+    monkeypatch.setattr(TaskOwnershipRead, "load", racing_load)
+    with caplog.at_level(logging.WARNING, logger=duty.__name__):
+        maintenance._reconcile_abandoned_usage(env.root)
+    assert dirty(env) == before
+    warnings = [r for r in caplog.records if r.name == duty.__name__ and r.levelno >= logging.WARNING]
+    assert warnings == []
+    log_path = env.root / "logs" / "supervisor.jsonl"
+    if log_path.exists():
+        rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert not any(r.get("subject") == duty.COST_PROJECTIONS and r.get("count", 0) > 0 for r in rows)
+
+    # 3. Very next pass with fresh read succeeds and sets cost_final=True
+    monkeypatch.setattr(TaskOwnershipRead, "load", original_load)
+    warm(env)
+    stored = task_results.load_task_result(env.root, "root")
+    assert stored["cost_final"] is True and stored["accounted_upper_bound_usd"] == 0.4

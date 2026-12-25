@@ -109,6 +109,30 @@ def _active_direct_roots(ctx: Any) -> list:
     return roots
 
 
+def admitted_project_roots(ctx: Any, project_ids: set[str]) -> list:
+    """Candidates with an admitted Project when the common root snapshot is unreadable.
+
+    Neither a room number nor an unavailable binding admits a work. The door still decides
+    which candidates read and rechecks the facts it needs before delivery.
+    """
+    from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.workers import direct_chat_turn
+
+    rows = [{**task, "task_id": tid, "status": status} for tid, task, status in [
+        *((str(tid), entry.get("task") if isinstance(entry.get("task"), dict) else entry, "running")
+          for tid, entry in list((getattr(ctx, "RUNNING", None) or {}).items()) if isinstance(entry, dict)),
+        *((str(task.get("id") or ""), task, "pending")
+          for task in list(getattr(ctx, "PENDING", None) or ()) if isinstance(task, dict))]
+        if tid and task.get("delegation_role") != "subagent" and str(task.get("project_id") or "") in project_ids]
+    for entry in get_direct_activity_registry().actors():
+        if (lock := getattr(entry.actor, "_owner_message_admission_lock", None)) is not None:
+            with lock:
+                turn = direct_chat_turn(entry.activity_id)
+            if turn and str(turn.get("project_id") or "") in project_ids:
+                rows.append({**turn, "task_id": turn["id"], "status": "running", "direct_chat": True})
+    return rows
+
+
 def _moved_presence_readers(ctx: Any) -> list:
     """Live inline Presence authors a move bound to a Project, while their loop takes mail: addressable there like a
     direct turn. One in this process answers under its admission lock (``author_intake_open``); one its conversation
@@ -697,18 +721,13 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
         md["client_message_id"] = client_message_id
     from ouroboros.chat_annotations import receipt_source_room, routing_source_address
     from ouroboros.chat_references import TURN_ADDRESS
+    from ouroboros.routing_wait import message_routing_acts, routing_contract_for_turn
+
     ref = md.get("origin_message_ref")
     source_room = receipt_source_room(ref, client_message_id, chat_id)
-    routing_contract = {
-        "llm_first": True,
-        "source_lane": "main" if is_main_lane else "project",
-        **({"source_chat_id": source_room} if client_message_id else {}),
-        "valid_actions": [
-            "answer_inline", "tell_task", "start_task", "move_to_project", "continue_task",
-        ],
-        # Unknown, never none: the roots of this chat and of Main could not be read now.
-        **({"live_roots_unavailable": roots.gap} if roots.gap else {}),
-    }
+    routing_contract = routing_contract_for_turn(
+        source_lane="main" if is_main_lane else "project",
+        source_chat_id=source_room if client_message_id else None, live_roots_gap=roots.gap)
     if fallback := md.pop("work_reply_fallback", None):
         from ouroboros.work_reply import FALLBACK_RULE
 
@@ -717,7 +736,6 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
 
     if new_work_carriers(md.get("new_work")):  # its acceptance's answer; the seed turns it into the turn's carriers
         routing_contract["new_work"] = {"rule": NEW_WORK_RULE}
-    from ouroboros.routing_wait import message_routing_acts
     try:
         address = routing_source_address(ref, source_room, client_message_id)
         acts = ([] if md.get("origin_suppressed") or (not address and md.get(TURN_ADDRESS)) else

@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import copy
+import json
 import threading
 from types import SimpleNamespace
 
@@ -36,6 +37,48 @@ def test_exposure_hashing_is_off_loop_and_snapshot_owned(host_world, monkeypatch
         assert host.ctx._last_context_observation['messages'] == host.messages[:-1]
         assert host.ctx._last_context_observation['exposed_units']
     asyncio.run(run())
+
+
+def test_restored_live_delivery_keeps_the_rows_exposed_after_connection_open(host_world):
+    from ouroboros.context_compaction import context_units, unit_kind
+    from ouroboros.live_context_view import drain_exposure, record_live_exposure
+    from ouroboros.model_send_seal import persist_physical_candidate
+    from ouroboros.owner_wait import continuation_state, restore_continuation_state
+    from ouroboros.tools.compact_context import record_context_view
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._context_source_fixtures import _tool
+
+    host = host_world.host
+    root, task_id = host.ctx.drive_root, host.ctx.task_id
+    opened = persist_physical_candidate(root, task_id=task_id, attempt_id="opened-setup",
+        candidate={"messages": host.messages}, candidate_facts={})
+    # Setup records the inspected view and can carry physical custody, but the
+    # ordinary response producer is what will prove a tool result delivered later.
+    record_context_view(host.ctx, host.messages, host.schemas)
+    host.ctx._last_context_observation["physical_source_ref"] = opened["manifest_ref"]
+    view = copy.copy(host)
+    view._connection_owner = host
+    host._connection_view = view
+    host.messages.extend(_tool("held", invocation="later-live-result"))
+    view._context_session = SimpleNamespace(response_context_rows={"later": copy.deepcopy(host.messages)})
+
+    async def delivered():
+        record_live_exposure(view, "later")
+        await drain_exposure(host)
+    asyncio.run(delivered())
+
+    observed = host.ctx._last_context_observation
+    assert observed["exposure_basis"] == "live_delivered_rows"
+    later = next(unit for unit in reversed(context_units(host.messages)) if unit_kind(host.messages, unit) == "tool")
+    assert {"unit_id": later.unit_id, "raw_sha256": later.raw_sha256} in observed["exposed_units"]
+    state = json.loads(json.dumps(continuation_state(host.ctx, host.messages, {}, {}, 3, host.schemas, set())))
+    restored = ToolContext(repo_dir=host.ctx.repo_dir, drive_root=root, task_id=task_id,
+                           current_chat_id=host.ctx.current_chat_id)
+    restore_continuation_state(SimpleNamespace(_ctx=restored), state, [], {}, {}, set())
+    restored_view = restored._last_context_observation
+    assert restored_view["exposure_basis"] == "live_delivered_rows"
+    assert restored_view["exposed_units"] == observed["exposed_units"]
+    assert restored_view["physical_source_ref"] == opened["manifest_ref"]
 
 
 @pytest.mark.parametrize('carried', [True, False])
@@ -144,4 +187,122 @@ def test_tool_boundary_joins_exposure_without_blocking_the_media_loop(host_world
             gate.set()
             assert await tool == []
             await host._exposure_job
+    asyncio.run(run())
+
+
+# --- what a call may take when it closes its own conversation ----------------------------------------------------
+
+def _call(ident, name, **arguments):
+    return {'id': ident, 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(arguments)}}
+
+
+def _result(host, ident):
+    [row] = [row for row in host.messages if row.get('role') == 'tool' and row.get('tool_call_id') == ident]
+    return str(row['content'])
+
+
+def test_a_call_closes_its_own_conversation_over_what_its_adopted_connection_was_delivered_whole(host_world):
+    """What a live call may take when it writes a telling or a page over its own conversation.
+
+    With nothing read it takes its own spoken reply and leaves the human's words, those spoken in this call
+    included (a person's words are never a work's own output), named with their reader. That reader is
+    ``memory_read``: its result is staged, and the call's reading record credits it when a usable answer of the
+    ADOPTED connection carried the result whole (``live_context_view.record_live_exposure``, the call's one proof of
+    delivery, as an accepted request is the text loop's). A result still queued, one cut short, and one a superseded
+    connection delivered earn nothing."""
+    import queue
+
+    from ouroboros import chat_chain, memory_reading
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.live_context_view import drain_exposure, record_live_exposure
+    from ouroboros.realtime_setup import rows_for_engine
+    from tests._memory_inventory_shared import MIND
+
+    host = host_world.host
+    host.incoming = queue.Queue()
+    root, room = host.ctx.drive_root, str(host.turn.spec.chat_id)
+    store = ChronicleStore(root)
+
+    def open_rows():
+        sealed = store.sealed_row_refs(room)
+        return [(chat_chain.format_address(address), address["row_sha256"], row, pos)
+                for address, row, pos in chat_chain.iter_room_rows(root, room) if address["row_sha256"] not in sealed]
+
+    def record():
+        return memory_reading.record_of(host.ctx)
+
+    async def write(ident, **arguments):
+        await host.tool_batch([_call(ident, 'chronicle_write', **arguments)])
+        return json.loads(_result(host, ident))
+
+    async def answered(view, key, rows):
+        """A usable answer ``key`` of ``view``'s connection, which held ``rows`` when it ended."""
+        view._context_session = SimpleNamespace(response_context_rows={key: rows})
+        record_live_exposure(view, key)
+        await drain_exposure(host)
+
+    def delivered(change=lambda row: row):
+        rows = rows_for_engine(copy.deepcopy(host.messages), vision=host.model.vision, schemas=host.schemas)
+        return [kept for row in rows if (kept := change(row)) is not None]
+
+    def withdrawn(written):
+        assert store.decide(written["node_id"], False, MIND, "to try the next delivery").ok
+
+    async def run():
+        await host.caption('owner', 'The crates count is twelve, please write that down.', 'item-1')
+        await host.caption('ouroboros', 'Noted: twelve crates.', 'item-2', completed=True, played_ms=900)
+        before, said, mine = open_rows()[-3:]
+        assert (before[2]["direction"], said[2]["direction"], said[2]["task_id"], mine[2]["task_id"]) == (
+            "in", "in", host.ctx.task_id, host.ctx.task_id)  # an earlier human row; my human in this call; my reply
+        over = [{'to': mine[0]}]
+
+        def left(written):
+            return [(item["count"], item["from"], item["to"]) for item in (written.get("left") or {}).get("unread", ())]
+
+        def only_its_own_reply(written):
+            assert written["ok"] and written["rows"] == 1, written
+            assert store.get(written["node_id"])["over"]["rooms"] == {room: [mine[1]]}
+            assert left(written) == [(2, before[0], said[0])]
+            assert f"memory_read(room_id='{room}', rows=true, from='{before[0]}', to='{said[0]}')" in written["effect"]
+            withdrawn(written)
+
+        # Nothing read: its own reply is its own; the human's words stay open and named, this call's among them.
+        only_its_own_reply(await write('tell-0', kind='telling', text='The call, before any read.', over=over))
+        refused = await write('page-0', kind='page', text='The call, as a page.', covers={'from': before[0], 'to': said[0]})
+        assert (refused["ok"], refused["reason"]) == (False, "not_read") and refused["left_open"]
+        # The reader the receipt named. Its result is staged, and earns nothing until an answer carries it.
+        await host.tool_batch([_call('read-1', 'memory_read', room_id=room, rows=True, **{'from': before[0], 'to': mine[0]})])
+        assert said[2]["text"] in _result(host, 'read-1') and len(record()["pending"]) == 1
+        view, other = copy.copy(host), copy.copy(host)
+        view._connection_owner = other._connection_owner = host
+        host._connection_view = view
+        def cut(row):
+            """The read's result up to the middle of its first row: no row of it whole."""
+            if row.get('tool_call_id') != 'read-1':
+                return row
+            head, first = row['content'].split('\n')[:2], row['content'].split('\n')[2]
+            return {**row, 'content': '\n'.join([*head, first[:len(first) // 2]])}
+
+        # Queued: the adopted connection's answer ended before the result was written to it.
+        await answered(view, 'queued', delivered(lambda row: None if row.get('tool_call_id') == 'read-1' else row))
+        # Superseded: a connection that is no longer the call's adopted one held it whole.
+        host._connection_view = other
+        await answered(view, 'superseded', delivered())
+        host._connection_view = view
+        assert len(record()["pending"]) == 1 and not record()["rooms"].get(room, {}).get("read")
+        # Cut short: the adopted connection took a part of the result that holds no row whole.
+        await answered(view, 'cut', delivered(cut))
+        assert not record()["rooms"].get(room, {}).get("read")
+        only_its_own_reply(await write('tell-1', kind='telling', text='The call, read but not delivered.', over=over))
+        await host.tool_batch([_call('read-2', 'memory_read', room_id=room, rows=True, **{'from': before[0], 'to': mine[0]})])
+        # Delivered whole by the adopted connection: read, and the call closes its conversation over all of it.
+        await answered(view, 'whole', delivered())
+        assert not record()["pending"]
+        assert all(memory_reading.inside(record()["rooms"][room]["read"], row[3]) for row in (before, said, mine))
+        told = await write('tell-2', kind='telling', text='The call: my human counted twelve crates.', over=over)
+        assert told["ok"] and told["rows"] == 3 and "left" not in told, told
+        assert store.get(told["node_id"])["over"]["rooms"] == {room: [before[1], said[1], mine[1]]}
+        withdrawn(told)
+        page = await write('page-1', kind='page', text='The call: my human counted twelve crates.', covers={'to': mine[0]})
+        assert page["ok"] and store.get(page["node_id"])["covers"]["rows"] == [before[1], said[1], mine[1]], page
     asyncio.run(run())

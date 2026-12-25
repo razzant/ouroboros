@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { installDom, layOut, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { applyPayload, setMissTransport } from '../modules/i18n.js';
 
 // The stub's querySelector reads direct children only; the conversion button
 // lives inside the card's actions row, so find it by walking the subtree.
@@ -337,6 +338,7 @@ test('first task-bound review hydrates a progress-created owner once and reconci
             },
         });
         assert.equal(typeof resolveNoopDetail, 'function');
+        layOut(messages);  // the reader's scroll moves the rows it scrolls
         messages.scrollTop = 560; messages.listeners.get('scroll')[0]();
         resolveNoopDetail(); await new Promise((resolve) => setTimeout(resolve, 0));
         assert.equal(messages.scrollTop, 560, 'a late task-detail no-op cannot follow a reader from the 40px zone');
@@ -793,13 +795,19 @@ test('a duplicate review pointer with its notice is a System row: its line, the 
         });
         await new Promise((resolve) => setTimeout(resolve, 0));
         const messages = globalThis.document.byId.get('chat-messages');
+        // The window says the notice itself, in its language, from what the row stores (the server's line is Telegram's and Copy's
+        // own reading of the same fields): a Russian memory says it in Russian.
+        const { applyPayload, currentPayload } = await import('../modules/i18n.js');
+        const prior = currentPayload();
+        const english = 'Skill review: `{name}` — already running; progress reports in its original chat.';
         const line = 'Обзор навыка `alpha` уже идёт; ход его видно в исходном чате.';
+        applyPayload({ language: 'ru', english: false, entries: { [english]: { text: 'Обзор навыка `{name}` уже идёт; ход его видно в исходном чате.' } } });
         handlers.get('chat')({
             chat_id: 2, role: 'system', is_progress: true, task_id: '', system_type: 'skill_lifecycle_pointer',
-            content: 'Skill review: `alpha` — already running; progress reports in its original chat.',
+            content: english.replace('{name}', 'alpha'),
             progress_meta: { lifecycle_pointer: { kind: 'review', job_id: 'job-original', status: 'running', target: 'alpha',
                 group_id: 'task:root-pointer:alpha', presentation_owner_task_id: 'root-pointer' } },
-            notice: { code: 'skill_review_duplicate', details: 'job job-original', line },
+            notice: { code: 'skill_review_duplicate', details: 'job job-original', template: english, values: { name: 'alpha' }, line },
         });
         const [row] = messages.children.filter((node) => node.classList.contains('chat-bubble'));
         assert.ok(row.classList.contains('system') && !row.classList.contains('progress'), 'a System row, never a Thought');
@@ -807,6 +815,7 @@ test('a duplicate review pointer with its notice is a System row: its line, the 
         assert.doesNotMatch(row.innerHTML, /already running/);
         const details = row.children.find((child) => child.tagName === 'DETAILS');
         assert.equal(details?.children[1].textContent, 'job job-original', 'the original job opens from Details');
+        applyPayload(prior);
     } finally {
         instance?.destroy();
         restoreDom(prior);
@@ -1398,6 +1407,41 @@ test('a terminal root settles its still-open child card from the child result (#
         instance?.destroy();
         restoreDom(prior);
     }
+});
+
+test('an early task_named keeps its clock provenance through card creation and language change', () => {
+    const { prior, mount } = installDom();
+    const handlers = new Map(), windowListeners = new Map();
+    const ws = { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
+        isConnected: () => true, send() {} };
+    let instance;
+    try {
+        window.addEventListener = (type, fn) => windowListeners.set(type, [...(windowListeners.get(type) || []), fn]);
+        setMissTransport(() => Promise.resolve(null));
+        const dictionary = (text) => applyPayload({ language: 'ru', english: false,
+            entries: { 'code:task.title.own_time': { text } } });
+        dictionary('Своё время');
+        instance = createChatInstance({ ws, state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
+            updateUnreadBadge() {}, stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }),
+                gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {} },
+            chatId: 1, idPrefix: 'chat', mountEl: mount });
+        const named = (id, own) => handlers.get('task_named')({ task_id: id, suggested_name: 'Own time',
+            ...(own ? { own_time_title: true } : {}) });
+        for (const [id, own] of [['named-clock', true], ['named-by-author', false]]) {
+            named(id, own);
+            handlers.get('log')({ chat_id: 1, data: { type: 'tool_call_started', task_id: id,
+                tool: 'read_file', ts: '2026-11-29T12:00:00Z' } });
+        }
+        const title = (id) => walkCard(document.byId.get('chat-messages'), id).querySelector('[data-live-title]').textContent;
+        assert.equal(title('named-clock'), 'Своё время');
+        assert.equal(title('named-by-author'), 'Own time');
+        dictionary('Личное время');
+        for (const listener of windowListeners.get('ouro:language-changed') || []) listener();
+        assert.equal(title('named-clock'), 'Личное время');
+        assert.equal(title('named-by-author'), 'Own time');
+        named('named-clock', false);
+        assert.equal(title('named-clock'), 'Own time', 'a same-text author write retires provenance');
+    } finally { instance?.destroy(); applyPayload({ language: '', english: true, entries: {} }); restoreDom(prior); }
 });
 
 // Routing activity has one completion note regardless of delivery order.

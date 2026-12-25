@@ -27,9 +27,9 @@ def accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(ce, "resolve_review_token_density", lambda *_a, **_kw: (1.0, "measured"))
     current = {"auto": "account-a", "calls": [], "windows": {"account-a": 200_000, "account-b": 800_000}}
 
-    def catalog(source, credential_profile_id=None, *, requested_model=None):
+    def catalog(source, credential_profile_id=None, *, requested_model=None, for_dispatch=False):
         account = credential_profile_id or current["auto"]
-        current["calls"].append((source, credential_profile_id))
+        current["calls"].append((source, credential_profile_id, requested_model, for_dispatch))
         return {"source": source, "credentialProfileId": account, "accountFingerprint": f"identity-{account}",
                 "observedAt": ce.utc_now_iso(), "provenance": "owned exact transport metadata",
                 "models": [{"id": "exact-model", "contextWindow": current["windows"][account]}]}
@@ -51,7 +51,7 @@ def test_same_model_slots_keep_their_actual_distinct_capacity(accounts):
     slots = _slots()
     caps = per_slot_input_token_limits([MODEL, MODEL], slots=slots, output_reserve=16_000, tokenizer_margin=50_000)
     assert caps == {"review-a": 159_000, "review-b": 734_000}
-    assert {account for _source, account in accounts["calls"]} == {"account-a", "account-b"}
+    assert set(accounts["calls"]) == {("test-source", account, "exact-model", True) for account in ("account-a", "account-b")}
 
 
 def test_plan_fit_excludes_only_the_small_account_of_same_model(accounts):
@@ -61,6 +61,7 @@ def test_plan_fit_excludes_only_the_small_account_of_same_model(accounts):
     accepted, rejected = plan_slot_fit(slots, prompt_chars=1_200_000)
     assert [slot.slot_id for slot in accepted] == ["review-b"]
     assert [row["slot_id"] for row in rejected] == ["review-a"]
+    assert set(accounts["calls"]) == {("test-source", account, "exact-model", True) for account in ("account-a", "account-b")}
 
 
 def test_retrieving_seat_sizing_uses_frozen_role_pin_and_not_main(accounts):
@@ -73,6 +74,9 @@ def test_retrieving_seat_sizing_uses_frozen_role_pin_and_not_main(accounts):
     first = scope_window(MODEL, model_role="reviewer:scope-a", credential_profile_id="account-a")
     second = scope_window(MODEL, model_role="reviewer:scope-b", credential_profile_id="account-b")
     assert (first.window_tokens, second.window_tokens) == (200_000, 800_000)
+    assert accounts["calls"] == [
+        ("test-source", account, "exact-model", True) for account in ("account-a", "account-b")
+    ]
     # The brief's first-send bound scales the one review output budget by the
     # seat's own window (review_brief_coupling.first_send_bound): a quarter of
     # the small window, the full budget where the window has room for it.
@@ -93,7 +97,7 @@ def test_triad_fit_uses_the_already_frozen_rows(tmp_path, accounts, monkeypatch)
                                                "files", "diff", "file.py", tmp_path, slots=slots)
     assert prompt == "tiny prompt" and not refused
     assert captured[0]["review-a"] < captured[0]["review-b"]
-    assert {account for _source, account in accounts["calls"]} == {"account-a", "account-b"}
+    assert set(accounts["calls"]) == {("test-source", account, "exact-model", True) for account in ("account-a", "account-b")}
 
 
 @pytest.mark.parametrize("mode", ["pin", "auto"])
@@ -110,6 +114,10 @@ def test_ack_is_reachable_after_fresh_binding_without_an_extra_fetch_and_stays_o
     assert b.source == "provider_metadata" and b.window_tokens == 800_000
     assert b.route_fp != a.route_fp
     assert len(accounts["calls"]) == calls + 2
+    assert accounts["calls"][calls:] == [
+        ("test-source", account if mode == "pin" else None, "exact-model", False)
+        for account in ("account-a", "account-b")
+    ]
 
 
 def test_explicit_capability_ack_passes_exact_options_through_existing_gateway(tmp_path, accounts, monkeypatch):
@@ -175,7 +183,7 @@ def test_existing_density_rung_keeps_frozen_binding_and_does_not_swallow_typed_e
     monkeypatch.setattr(llm_observability, "chat_observed", refuse)
     with pytest.raises(ClaudexorModelError) as raised:
         ce.cold_start_density_probe(tmp_path, object(), lambda _text: None, MODEL, "sample",
-                                   task_id="test", call_type="test", source="test",
+                                   task_id="test", call_type="test", tokenizer="tokenizer-v1:claudexor:fixture",
                                    model_role="reviewer:frozen", model_account_override="account-b")
     assert raised.value is error and len(seen) == 1
     assert seen[0]["model_role"] == "reviewer:frozen" and seen[0]["model_account_override"] == "account-b"
@@ -183,13 +191,19 @@ def test_existing_density_rung_keeps_frozen_binding_and_does_not_swallow_typed_e
 
 def test_density_after_owner_model_switch_is_never_written_under_the_old_model(tmp_path, monkeypatch):
     from ouroboros import llm_observability
+    from ouroboros.density_identity import target_scope
+    from tests.test_review_density_probe_gate import _CountingTransport, _scope
 
-    monkeypatch.setattr(ce, "resolve_review_token_density", lambda *_a, **_kw: (1.65, "cold"))
-    writes = []
-    monkeypatch.setattr(ce, "record_token_density", lambda _root, model, **kwargs: writes.append((model, kwargs)))
-    monkeypatch.setattr(llm_observability, "chat_observed", lambda *_a, **_kw: ({"content": "OK"}, {
-        "prompt_tokens": 42, "resolved_model": "stale-display", "model_role_route": {"model": "openai::different"}}))
-    outcome = ce.cold_start_density_probe(tmp_path, object(), lambda _text: None, MODEL, "sample",
-                                          task_id="test", call_type="test", source="test")
-    assert outcome == "unrecorded" and len(writes) == 1
-    assert writes[0][0] == ce._normalized_density_model("openai::different")
+    scoped = target_scope({"provider": "claudexor", "source": "test-source", "resolved_model": MODEL.split("=")[1]})
+    switched = _CountingTransport(tmp_path, transient_first=False)
+
+    def chat(_client, **kwargs):
+        msg, usage = switched.chat(**{**kwargs, "model": "openai/different"})
+        return msg, {**usage, "resolved_model": "stale-display", "model_role_route": {"model": "openai::different"}}
+
+    monkeypatch.setattr(llm_observability, "chat_observed", chat)
+    outcome = ce.cold_start_density_probe(tmp_path, object(), lambda _text: None, MODEL, "z" * 80_000,
+                                          task_id="test", call_type="test", tokenizer=scoped)
+    assert outcome == "unrecorded" and switched.sends == ["openai/different"]
+    assert ce.resolve_review_token_density(tmp_path, MODEL, tokenizer=scoped)[1] == "cold_conservative"
+    assert ce.resolve_review_token_density(tmp_path, "openai/different", tokenizer=_scope("openai/different"))[1] == "measured"

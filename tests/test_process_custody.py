@@ -53,6 +53,9 @@ _SPAWN_ALLOWLIST = {
     "ouroboros/workspace_patch_capture.py",  # waited synchronous child
     # One review delta's blob reader: waited in the call, killed at the same 600 s bound as review Git reads.
     "ouroboros/delegate_named_evidence.py",
+    # A capture's first-clone helper (Linux FICLONE): one stdlib-only child per capture, killed at its answer bound,
+    # on a failure or at the capture's end, and reaped before the capture removes anything it may write into.
+    "ouroboros/artifact_storage.py",
     # One raw-blob fast-import per staging call: reaped before the call returns,
     # killed on any early exit (stage_raw_payload_inventory).
     "ouroboros/subagent_worktrees.py",
@@ -68,6 +71,9 @@ _SPAWN_ALLOWLIST = {
     "ouroboros/tools/github.py",
     # Bounded Git read: waits, kills/reaps on timeout, then joins both pipe readers.
     "ouroboros/tools/vcs_read.py",
+    # Listing's one Git at a time: Free holds the bounded Popen before waiting; its cancel and shutdown own it.
+    # Keep an unconfirmed exit in Free's census, without writing a durable child row for every passive read.
+    "ouroboros/storage_free.py",
     "ouroboros/tools/skill_exec.py",      # bounded skill run (waited + tracked)
     "ouroboros/tools/skill_preflight.py", # waited preflight child
     "ouroboros/marketplace/isolated_deps.py",  # waited installer child
@@ -76,6 +82,9 @@ _SPAWN_ALLOWLIST = {
     # One work-domain effect's docker CLI: published through shell_process.tracked_start, its container group
     # under the executor's foreground record (execution_domain.attached_launch), waited and settled before return.
     "ouroboros/work_domain.py",
+    # One Mermaid check of a text a task sends: ONE waited Node child published through shell_process.tracked_start
+    # (the generation's stop and Panic reach it), killed at its deadline, retire_tracked before its folder goes.
+    "ouroboros/mermaid_check.py",
     "ouroboros/local_model.py",           # custody record added at spawn
     # ControlMaster uses spawn_supervised; short-lived mux/oneshot ssh helpers use new process group + _ACTIVE_SUBPROCS panic/stop sweep.
     "ouroboros/peer_ssh.py",
@@ -181,16 +190,16 @@ _LAUNCH_FUNCTIONS = {"ouroboros/process_custody.py::spawn_supervised",  # the sh
                      "ouroboros/startup_historical_audit.py::spawn_maintenance_job"}
 _PROCESS_KINDS = {
     "ouroboros/claudexor_daemon.py::OwnedClaudexorDaemon._spawn": "engine",
-    "ouroboros/extension_companion.py::CompanionSupervisor.start": "companion",
+    "ouroboros/extension_companion.py::CompanionSupervisor._start": "companion",
     "ouroboros/gateway/history_reader.py::HistoryReader._run": "room history reader",
     "ouroboros/local_model.py::LocalModelManager._spawn": "local model",  # a start and its one processor start
     "ouroboros/local_model.py::LocalModelManager._run_install": "local model",  # no ledger row: no next-start reap
-    "ouroboros/maintenance.py::MaintenanceChild._recover_dialogue": "maintenance child",
-    "ouroboros/maintenance.py::MaintenanceChild._run": "maintenance child",
+    "ouroboros/maintenance.py::MaintenanceChild._spawn": "maintenance child",  # the one start of both lane passes
     "ouroboros/peer_ssh.py::PeerSshHolder._spawn_master": "peer ssh",
     "ouroboros/peer_ssh_exec.py::_run_ssh_subproc": "peer ssh",
     "ouroboros/storage.py::StorageCounter._run": "storage count",
-    "ouroboros/storage_free.py::FreeSpace._size": "free space sizing",
+    "ouroboros/storage_free.py::FreeSpace._sizes": "free space",
+    "ouroboros/storage_free.py::FreeSpace._read_git.local": "free space",  # bounded listing reads and supervised pin counts
     "ouroboros/startup_historical_audit.py::HistoricalAudit._run": "historical audit",
     "ouroboros/server_control.py::restart_current_process": "restart successor",
     "supervisor/worker_process.py::spawn_worker_process": "pool worker",
@@ -201,10 +210,14 @@ _PROCESS_KINDS = {
     "ouroboros/workspace_executor.py::_handed_off_popen": "executor process",
     "ouroboros/tools/shell_process.py::execute_local_gated.spawn": "executor process",  # the memory-gated start
     "ouroboros/query_data_sql.py::run_sql": "data query",
+    "ouroboros/memory_view_job.py::_from_job": "view job",
     "ouroboros/skill_publish_scanner.py::_run_capture": "publish scanner",
     "ouroboros/skill_publish_scanner.py::_run_detect": "publish scanner",
     "ouroboros/extension_process_runner.py::_child_process": "tracked command",
     "ouroboros/marketplace/isolated_deps.py::_run": "tracked command",
+    "ouroboros/mermaid_check.py::run": "tracked command",  # one waited Node check, in the turn that sends the text
+    # The gate's one `git worktree add`: published through tracked_start, killed at its bound, retire_tracked measures it.
+    "ouroboros/preflight_runner.py::_add_hermetic_worktree": "tracked command",
     "ouroboros/remote_engines.py::run_tracked": "tracked command",  # one waited SSH step on the tunnel's session
     "ouroboros/remote_engines.py::_open_tunnel": "remote SSH master",
     "ouroboros/tools/shell_process.py::_tracked_subprocess_run": "tracked command",
@@ -216,7 +229,7 @@ _PROCESS_KINDS = {
     "supervisor/git_ops.py::_run_git_process_bounded": "tracked command",
     "supervisor/git_ops_reset.py::sync_runtime_dependencies": "tracked command",
     "supervisor/update_merge.py::_run_update_smoke": "tracked command",
-    "ouroboros/delegate_named_evidence.py::private_review_paths": "waited helper",
+    "ouroboros/delegate_named_evidence.py::scan_git_objects_batch": "waited helper",
     "ouroboros/tools/github.py::_capture_stdout": "waited helper",
     "ouroboros/tools/vcs_read.py::_capture_read_git": "waited helper",
     "ouroboros/workspace_patch_capture.py::_append_git_output": "waited helper",
@@ -281,9 +294,10 @@ _STOPPERS = {
         "panic": ("panic: storage_count.stop",),
         "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),
     },
-    "free space sizing": {
+    "free space": {
         "quit": ("lifeline: not asked; on POSIX its parent lifeline, under a Windows launcher the launcher's Job",
-                 "next start: a direct Windows server leaves it to finish; the next start reaps its session row"),
+                 "next start: a direct Windows server leaves a supervised child to finish; boot reaps its session row",
+                 "exits: bounded listing and pin Git reads normally end by themselves; listing reads publish to Free, not the ledger"),
         "restart": ("cleanup: stop_background_children",),
         "panic": ("panic: storage_free.stop",),
         "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),
@@ -336,6 +350,16 @@ _STOPPERS = {
                   "or naturally",
                   "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
                   "next start: a query still running is a task row the next start reaps"),
+        "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
+    },
+    "view job": {  # a worker's capture of one memory view, in its own group; it lives for that one read
+        "quit": ("teardown: stop_owned_work", "teardown: kill_workers"),
+        "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work", "cleanup: kill_workers"),
+        "panic": ("panic: kill_worker_tree", "worker exit: ouroboros.memory_view_job.stop_jobs",
+                  "lifeline: on POSIX its parent lifeline ends it once the worker is gone",
+                  "exits: a direct Windows server gives it no lifeline; it ends with its one read, its pipe closed",
+                  "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
+                  "next start: a job still running is a task row the next start reaps"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
     "publish scanner": {  # a task scan in its own session (POSIX) or group, or the owner's preflight on a server thread
@@ -876,38 +900,108 @@ def test_task_scope_reaped_when_owner_task_gone(tmp_path):
             proc.wait(timeout=5)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="lifeline is POSIX-only")
-def test_lifeline_kills_child_when_parent_dies(tmp_path):
-    # Parent spawns a child that starts the lifeline, then the parent exits.
-    child_src = (
-        "import sys; sys.path.insert(0, %r);"
-        "from ouroboros.process_custody import start_parent_lifeline;"
-        "start_parent_lifeline(poll_sec=0.2, label='test');"
-        "import time; time.sleep(60)"
-    ) % str(REPO_ROOT)
-    parent_src = (
-        "import subprocess, sys, pathlib;"
-        f"child = subprocess.Popen([sys.executable, '-c', {child_src!r}]);"
-        "pathlib.Path(sys.argv[1]).write_text(str(child.pid));"
-    )
-    pid_file = tmp_path / "child_pid"
-    subprocess.run(
-        [sys.executable, "-c", parent_src, str(pid_file)],
-        check=True, timeout=15,
-    )
-    child_pid = int(pid_file.read_text())
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
-            return  # lifeline fired
-        time.sleep(0.2)
+# The process chain of the test below, outer -> spawner -> child: one script, its role the first argument.
+_LIFELINE_CHAIN = """\
+import ctypes, json, os, pathlib, subprocess, sys, time
+
+role, order, adopter, repo = sys.argv[1:]
+here = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, repo)
+
+def mark(name, value=True):  # a reader finds a marker whole or not at all
+    draft = here / (name + ".draft")
+    draft.write_text(json.dumps(value), encoding="utf-8")
+    os.replace(draft, here / name)
+
+def until(reached, seconds=60):
+    deadline = time.monotonic() + seconds
+    while not reached() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return reached()
+
+def start(role, **options):
+    return subprocess.Popen([sys.executable, __file__, role, *sys.argv[2:]], **options)
+
+if role == "outer":
+    if adopter == "subreaper":  # prctl 36 is PR_SET_CHILD_SUBREAPER, 37 reads it back
+        libc, held = ctypes.CDLL(None, use_errno=True), ctypes.c_int()
+        if libc.prctl(36, 1, 0, 0, 0) or libc.prctl(37, ctypes.byref(held), 0, 0, 0) or not held.value:
+            sys.exit("outer did not become a subreaper: " + os.strerror(ctypes.get_errno()))
+    mark("spawner_exit", start("spawner").wait())
+    sys.stdin.read()  # outer lives, and never reaps the child, until the test closes this pipe
+elif role == "spawner":
+    from ouroboros.process_custody import lifeline_parent_env
+    with open(here / "child_stderr", "wb") as errors:
+        child = start("child", env={**os.environ, **lifeline_parent_env()}, stderr=errors)
+    mark("child_pid", child.pid)
+    if order == "B" and not until((here / "armed").exists):
+        sys.exit("the child never armed its lifeline")
+else:
+    from ouroboros.process_custody import PARENT_PID_ENV, start_parent_lifeline
+    spawner = int(os.environ[PARENT_PID_ENV])
+    if order == "A":
+        until(lambda: os.getppid() != spawner)
+    mark("starting", {"pid": os.getpid(), "ppid": os.getppid()})
     try:
-        os.kill(child_pid, 9)
-    except ProcessLookupError:
-        return
-    raise AssertionError("child outlived dead parent despite lifeline")
+        start_parent_lifeline(poll_sec=0.2, label="test")
+    except BaseException as error:
+        mark("lifeline_error", repr(error))
+        raise
+    mark("armed")
+    time.sleep(60)
+    mark("outlived")
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="lifeline is POSIX-only")
+@pytest.mark.parametrize("adopter", ["host", pytest.param("subreaper", marks=pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="PR_SET_CHILD_SUBREAPER is Linux-only"))])
+@pytest.mark.parametrize("order", ["A", "B"])
+def test_lifeline_kills_child_when_parent_dies(tmp_path, order, adopter):
+    """A plain child ends itself once its spawner is gone, whoever adopts it (#5573).
+
+    Order A: the spawner exits before the child starts its lifeline. Order B: after the child armed it.
+    A/host: the startup check, with whatever adopts orphans on this host.
+    A/subreaper: the reported case end to end. The adopter is a subreaper above PID 1, as systemd --user
+    is, and the startup check sees that it is not the parent the spawner named.
+    B/host: the watch notices that the parent changed.
+    B/subreaper: the watch notices an adopter above PID 1 too, so it does not just wait for PID 1.
+    """
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from tests._shared import reap_test_process_group, wait_test_child_stop
+
+    script = tmp_path / "chain.py"
+    script.write_text(_LIFELINE_CHAIN, encoding="utf-8")
+    with open(tmp_path / "outer_log", "wb") as log:
+        outer = subprocess.Popen([sys.executable, str(script), "outer", order, adopter, str(REPO_ROOT)],
+                                 stdin=subprocess.PIPE, stdout=log, stderr=log, **subprocess_new_group_kwargs())
+
+    def appeared(marker, seconds):
+        deadline = time.monotonic() + seconds
+        while not (tmp_path / marker).exists() and outer.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return (tmp_path / marker).exists()
+
+    def evidence():  # every marker and log, by name; the script and unfinished drafts have a suffix
+        return {path.name: path.read_text(encoding="utf-8", errors="replace")
+                for path in sorted(tmp_path.iterdir()) if not path.suffix}
+
+    try:
+        assert appeared("starting", 60), f"no child came to start its lifeline: {evidence()}"
+        child = json.loads((tmp_path / "starting").read_text(encoding="utf-8"))
+        stopped = wait_test_child_stop(child["pid"], timeout_sec=15)["child_stopped"]
+        appeared("spawner_exit", 15)  # outer may still be writing it
+        seen = evidence()
+        print(f"{order}/{adopter}: outer {outer.pid}, {seen}")  # a green run names the adopter only here
+        assert stopped and "outlived" not in seen, f"child outlived dead parent despite lifeline: {seen}"
+        assert "lifeline_error" not in seen, seen
+        assert seen.get("spawner_exit") == "0", seen
+        assert ("armed" in seen) is (order == "B"), seen
+        if (order, adopter) == ("A", "subreaper"):
+            assert child["ppid"] == outer.pid, seen
+    finally:
+        outer.stdin.close()
+        reap_test_process_group(outer)
 
 
 def _process_gone(pid: int) -> bool:

@@ -13,6 +13,7 @@ from pathlib import Path
 from ouroboros import observability, usage_store
 from ouroboros.evidence_packs import EvidenceUnavailable
 from ouroboros.model_send_seal import SEAL_VERSION
+from ouroboros.usage_ledger import HTTP_REFUSED
 
 _PAGE_SIZE = 40
 _BODY_LIMIT = 16 * 1024 * 1024  # the request's default bound; --max-bytes only raises it
@@ -32,7 +33,7 @@ _FACT_CHARS = 200  # a failure's fact is a type or code: a longer one is free te
 _CMD_PLAIN = re.compile(r"[A-Za-z0-9_.:\\/+-]+")  # what cmd.exe and the Windows argument parser pass on unquoted
 _FILE_WORD = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")  # what may name the reader's sample file (the page's `word`)
 _FIT_WORDS = ("preferred_mode", "rendered_mode", "mode_cause", "measurement_basis")
-_FIT_COUNTS = ("target_total_tokens", "capacity_total_tokens", "response_reserve_tokens", "no_memory_tokens")
+_FIT_COUNTS = ("target_total_tokens", "target_input_tokens", "capacity_total_tokens", "response_reserve_tokens", "no_memory_tokens")
 _FIT_FLAGS = ("context_target_miss", "automatic_pass_used", "window_witness_bound")
 _USAGE_COUNTS = ("prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens")
 
@@ -72,7 +73,8 @@ def _transport_observation(row: dict) -> str:
     if state == "released":
         return "ledger_released"
     failure = row.get("physical_failure")
-    if isinstance(failure, dict) and failure.get("stage") == "response_body_error":
+    if row.get("transport_outcome") == HTTP_REFUSED or (
+            isinstance(failure, dict) and failure.get("stage") == "response_body_error"):
         return "error_reply_recorded"
     if state == "dispatched":
         return "ledger_dispatch_mark"
@@ -210,7 +212,8 @@ def read_attempt(root: Path, task_id: str, attempt_id: str, *, max_bytes: int | 
                     "retry_max_bytes": _allowance(recorded_size, len(record)),
                     "redacted_ref": _portable(projection, root)}, None
         # The immutable ref binds the reconstructed size (a shared skeleton may be larger than the request it holds);
-        # the task's own pack answers first, and the shared index is only read, never rebuilt (its packing pass does).
+        # the task's own call container and pack answer first, and the shared index is only read, never rebuilt (the
+        # ``evidence_index`` maintenance job does).
         raw = observability.read_blob_ref(root, projection, max_bytes=body_limit, raw_bytes=True, task_id=task_id)
     except _RecordTooLarge as exc:
         return {**facts, "body": "manifest_over_limit", "recorded_bytes": exc.size, "max_bytes": record_limit,

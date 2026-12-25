@@ -159,7 +159,11 @@ test('recording face, Stop, words at the saved caret or an Insert/Copy offer; no
         const offer = r.wrap.querySelector('.voice-offer');
         assert.ok(offer, 'the offer waits above the composer');
         assert.equal(r.input.value, 'Buy milk and eggs', 'the draft is not touched by an offer');
-        assert.equal(offer.querySelector('.voice-offer-text').textContent, 'call mum');
+        assert.equal(offer.querySelector('.voice-offer-words').textContent, 'call mum');
+        assert.deepEqual(offer.querySelector('.voice-offer-text').children.map((node) => node.className),
+            ['voice-offer-note', 'voice-offer-words'], 'the note and the words scroll as one body (#4683)');
+        assert.deepEqual(offer.querySelector('.voice-offer-text').children.map((node) => node.hasAttribute('data-i18n-authored')),
+            [false, true], 'the page\'s translation passes the dictated words by, never the note');
         assert.deepEqual(offer.querySelector('.voice-offer-actions').children.map((node) => node.getAttribute('aria-label')),
             ['Insert', 'Copy', 'Discard dictated text']);
         r.input.setSelectionRange(0, 0);

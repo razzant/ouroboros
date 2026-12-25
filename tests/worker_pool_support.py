@@ -1,5 +1,7 @@
-"""Explicit fake process readiness for assignment consumers (no product fallbacks)."""
+"""Explicit fake process readiness for assignment consumers and a parked fake worker's command reader
+(no product fallbacks)."""
 
+import queue
 from types import SimpleNamespace
 
 
@@ -26,3 +28,30 @@ def fixed_pool(monkeypatch):
 
     monkeypatch.setenv("OUROBOROS_MAX_WORKERS", "")
     monkeypatch.setattr(worker_pool_lifecycle, "admissible_starts", lambda reading=None: 0)
+
+
+class ParkedWorkerInbox:
+    """What the real ``owner_wait.worker_owner_wait`` reads as its process's command queue: the slot's ``commands``
+    (its ``in_q``) first. At the first empty poll ``arrive`` delivers what should wake the parked worker; at the next
+    the worker must have asked to wake, and the pool's real grant is issued (``granted`` runs before it is read)."""
+
+    def __init__(self, commands, task_id, meta, worker, *, arrive, granted=None, phases=None):
+        self.commands, self.task_id, self.meta, self.worker = commands, task_id, meta, worker
+        self.arrive, self.granted, self.arrived = arrive, granted, False
+        self.phases = [] if phases is None else phases
+
+    def get(self, timeout=None):
+        from supervisor import worker_owner_wait
+
+        if self.commands.empty():
+            if not self.arrived:
+                self.arrived = True
+                self.arrive()
+                raise queue.Empty
+            assert self.meta.get("owner_wait_resume_requested"), "the arrival did not make the parked worker ask to wake"
+            assert worker_owner_wait._grant_resume(self.task_id, self.meta, self.worker)
+            if self.granted is not None:
+                self.granted()
+        command = self.commands.get_nowait()
+        self.phases.append(command["phase"])
+        return command

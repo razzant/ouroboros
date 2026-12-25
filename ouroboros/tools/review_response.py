@@ -5,29 +5,37 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ouroboros.helper_receipt import service_gap_fact
 from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, reported_review_cost
 from ouroboros.utils import truncate_review_artifact
 
 
 def review_operation_fields(actor: dict) -> dict:
     usage = actor.get("usage") if isinstance(actor.get("usage"), dict) else {}
+    state = actor.get("operation_state") or "settled"
     return {
         "outcome": dict(actor.get("outcome") or {}),
         "operation_id": actor.get("operation_id") or "",
-        "operation_state": actor.get("operation_state") or "settled",
+        "operation_state": state,
         "late_result_pending": bool(actor.get("late_result_pending")),
         "recovery_binding": dict(actor.get("recovery_binding") or {}),
         "error_event_logged": actor.get("error_event_logged") is True,  # #1578 append receipt
+        **({"error_event_unconfirmed": True} if actor.get("error_event_unconfirmed") is True else {}),
         "review_wave_id": str(actor.get("review_wave_id") or ""),
         "pending_invocation_id": str(usage.get("pending_invocation_id") or ""),
         "delegated_run_id": str(usage.get("delegated_run_id") or ""),
+        # Beside that identity, the bare code of the seat's failed host preparation, so a seat still open without an
+        # outcome says it wherever its ledger row is written; never the detail or the usage it rode in. A seat nothing
+        # was sent for says none: a start the daemon refused leaves no gap of its own.
+        **({} if state == "not_dispatched" else
+           service_gap_fact(actor) or service_gap_fact(usage.get("review_source_delivery"))),
     }
 
 
 def parse_model_response(model: str, result: Any, headers_dict: Any) -> dict:
     usage = result.get("usage", {}) if isinstance(result, dict) else {}
     resolved_model = str(usage.get("resolved_model") or model)
-    provider = str(usage.get("provider") or "openrouter")
+    provider = str(usage.get("provider") or "").strip() or "unknown"
     slot_id = str(result.get("slot_id") or "") if isinstance(result, dict) else ""
     operation_fields = review_operation_fields(result if isinstance(result, dict) else {})
     cost = reported_review_cost(usage, headers_dict)
@@ -35,7 +43,7 @@ def parse_model_response(model: str, result: Any, headers_dict: Any) -> dict:
         return {
             "model": "" if operation_fields["operation_state"] == "not_dispatched" else str(usage.get("resolved_model", model) or ""),
             "request_model": model,
-            "provider": str(usage.get("provider") or "unknown"), "verdict": "PENDING" if operation_fields["late_result_pending"]
+            "provider": provider, "verdict": "PENDING" if operation_fields["late_result_pending"]
             and operation_fields["operation_state"] != "custody_lost" else "ERROR",
             "text": result if isinstance(result, str) else str(result.get("error") or ""),
             "tokens_in": 0, "tokens_out": 0, "cost_estimate": cost,

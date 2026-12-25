@@ -137,7 +137,8 @@ def test_a_session_started_in_a_folder_reads_the_root_but_keeps_its_environment_
     folder.mkdir(parents=True)
     facts = session_environment_facts(copy, data_root=tmp_path / "data", write_root=folder)
     assert f"Dependency files in {copy} (sha256): pyproject.toml {_digest(copy / 'pyproject.toml')}" in facts
-    assert (f"outside every Git working tree, as disposable process state ({scratch_fact()}), since this "
+    assert ("outside every Git working tree, as disposable process state "
+            "(follow this run's execution binding for temporary files), since this "
             f"session writes only in {folder}, a folder of the copy") in facts
     assert SNAPSHOT_ENVIRONMENT_NOTE not in facts
     body = session_environment_facts(copy, data_root=tmp_path / "data", body=True, write_root=folder)

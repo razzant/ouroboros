@@ -1,0 +1,215 @@
+{
+  "claudexorVersion": "6.7.0",
+  "generatedBy": [
+    "providerProblem",
+    "readResponsesStream",
+    "contentRefusalProblem",
+    "codexCapabilityRefusal"
+  ],
+  "fixedClock": "2026-12-10T18:00:00.000Z",
+  "cases": {
+    "sse_error_server_is_overloaded": {
+      "dispatchState": "response_received",
+      "problem": {
+        "code": "provider_failed",
+        "message": "Codex reported a failed response.",
+        "context": {
+          "vendorCode": "server_is_overloaded",
+          "requestId": "req_00000000000000000000000000000001",
+          "retryAfterMs": 364000,
+          "failure": {
+            "cause": "overload",
+            "scope": "unknown",
+            "generation": "unknown",
+            "retryAfterMs": 364000
+          },
+          "stage": "event",
+          "receivedBytes": 277,
+          "eventCount": 1,
+          "lastEventType": "error",
+          "terminalStatus": "failed"
+        },
+        "retryable": false,
+        "fieldErrors": {},
+        "requiredActions": [],
+        "evidenceRefs": []
+      }
+    },
+    "sse_response_failed_server_error": {
+      "dispatchState": "response_received",
+      "problem": {
+        "code": "provider_failed",
+        "message": "Codex reported a failed response.",
+        "context": {
+          "vendorCode": "server_error",
+          "requestId": "req_00000000000000000000000000000001",
+          "failure": { "cause": "server_error", "scope": "unknown", "generation": "unknown" },
+          "stage": "terminal",
+          "receivedBytes": 196,
+          "eventCount": 1,
+          "lastEventType": "response.failed",
+          "terminalStatus": "failed"
+        },
+        "retryable": false,
+        "fieldErrors": {},
+        "requiredActions": [],
+        "evidenceRefs": []
+      }
+    },
+    "sse_response_failed_server_error_started": {
+      "dispatchState": "response_received",
+      "problem": {
+        "code": "provider_failed",
+        "message": "Codex reported a failed response.",
+        "context": {
+          "vendorCode": "server_error",
+          "requestId": "req_00000000000000000000000000000001",
+          "failure": { "cause": "server_error", "scope": "unknown", "generation": "started" },
+          "stage": "terminal",
+          "receivedBytes": 212,
+          "eventCount": 1,
+          "lastEventType": "response.failed",
+          "terminalStatus": "failed"
+        },
+        "retryable": false,
+        "fieldErrors": {},
+        "requiredActions": [],
+        "evidenceRefs": []
+      }
+    },
+    "http_503_overload_retry_after": {
+      "dispatchState": "response_received",
+      "problem": {
+        "code": "provider_failed",
+        "message": "Codex model request was refused (HTTP 503).",
+        "context": {
+          "httpStatus": 503,
+          "vendorCode": "server_is_overloaded",
+          "requestId": "req_00000000000000000000000000000002",
+          "retryAfterMs": 45000,
+          "failure": {
+            "cause": "overload",
+            "scope": "unknown",
+            "generation": "unknown",
+            "retryAfterMs": 45000
+          }
+        },
+        "retryable": true,
+        "fieldErrors": {},
+        "requiredActions": [],
+        "evidenceRefs": []
+      }
+    },
+    "http_429_rate_limit": {
+      "dispatchState": "response_received",
+      "problem": {
+        "code": "rate_limited",
+        "message": "Codex model request was refused (HTTP 429).",
+        "context": {
+          "httpStatus": 429,
+          "vendorCode": "rate_limit_exceeded",
+          "requestId": "req_00000000000000000000000000000003",
+          "retryAfterMs": 12000,
+          "failure": {
+            "cause": "rate_limit",
+            "scope": "account",
+            "generation": "not_started",
+            "retryAfterMs": 12000
+          }
+        },
+        "retryable": true,
+        "fieldErrors": {},
+        "requiredActions": [],
+        "evidenceRefs": []
+      }
+    },
+    "http_429_quota_exhausted": {
+      "dispatchState": "response_received",
+      "problem": {
+        "code": "subscription_window_exhausted",
+        "message": "Codex model request was refused (HTTP 429).",
+        "context": {
+          "httpStatus": 429,
+          "vendorCode": "usage_limit_reached",
+          "requestId": "req_00000000000000000000000000000004",
+          "retryAfterMs": 60000,
+          "resetsAt": "2030-03-17T17:46:40.000Z",
+          "failure": {
+            "cause": "quota",
+            "scope": "account",
+            "generation": "not_started",
+            "retryAfterMs": 60000
+          }
+        },
+        "retryable": true,
+        "fieldErrors": {},
+        "requiredActions": [],
+        "evidenceRefs": []
+      }
+    },
+    "sse_content_refusal_cyber_policy": {
+      "dispatchState": "response_received",
+      "problem": {
+        "code": "provider_content_refused",
+        "message": "Codex declined the content of this request.",
+        "context": {
+          "vendorCode": "cyber_policy",
+          "requestId": "req_00000000000000000000000000000001",
+          "failure": { "cause": "content_refusal", "scope": "request", "generation": "unknown" },
+          "stage": "terminal",
+          "receivedBytes": 142,
+          "eventCount": 1,
+          "lastEventType": "response.failed",
+          "terminalStatus": "failed"
+        },
+        "retryable": false,
+        "fieldErrors": {},
+        "requiredActions": [],
+        "evidenceRefs": []
+      }
+    },
+    "http_400_context_length_exceeded": {
+      "dispatchState": "response_received",
+      "problem": {
+        "code": "invalid_request",
+        "message": "Codex model request was refused (HTTP 400).",
+        "context": {
+          "httpStatus": 400,
+          "vendorCode": "context_length_exceeded",
+          "parameter": "input",
+          "failure": {
+            "cause": "context_overflow",
+            "scope": "request",
+            "generation": "not_started"
+          }
+        },
+        "retryable": false,
+        "fieldErrors": {},
+        "requiredActions": [],
+        "evidenceRefs": []
+      }
+    },
+    "http_400_capability_refusal": {
+      "dispatchState": "response_received",
+      "problem": {
+        "code": "model_capability_refused",
+        "message": "The selected Codex account refused the requested model before generation.",
+        "context": {
+          "httpStatus": 400,
+          "vendorCode": "model_not_supported",
+          "failure": { "cause": "capability", "scope": "model", "generation": "not_started" },
+          "requestedModel": "gpt-6.2-sol",
+          "generationStarted": false,
+          "retryOnOtherAccount": false,
+          "capabilityKind": "model_not_supported",
+          "capabilityEvidence": "provider_code",
+          "providerReason": "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account."
+        },
+        "retryable": false,
+        "fieldErrors": {},
+        "requiredActions": [],
+        "evidenceRefs": []
+      }
+    }
+  }
+}

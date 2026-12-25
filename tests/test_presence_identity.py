@@ -20,7 +20,7 @@ IDENTITY = {"sends_as": {"id": "human@example.test", "label": "Human mailbox", "
 @pytest.fixture
 def ingress(focus, monkeypatch, lone_host_world):  # its Host serves alone over the focus root
     root, _, _, event = focus
-    async def authenticated(*_args):
+    async def authenticated(*_args, allow_watch_sign_in=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     calls = []

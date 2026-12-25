@@ -132,16 +132,22 @@ def test_reviews_that_run_their_executor_directly_name_their_round(tmp_path, mon
     assert not seen["scope"]["cache_wave"]  # the prompt-cache split stays per task (owner choice A)
 
 
-@pytest.mark.parametrize("attribution, retry_key, cache_wave", [
-    ({}, "commit:cycle-1", ""),                                    # a derived round: split per task
-    ({"review_wave_id": "plan:fingerprint:2"}, "plan:fingerprint:2", "plan:fingerprint:2"),  # caller-named
+@pytest.mark.parametrize("attribution, retry_key, inherited, billed, cache_wave", [
+    ({}, "commit:cycle-1", "", "commit:cycle-1", ""),              # a derived round: split per task
+    ({"review_wave_id": "plan:fingerprint:2"}, "plan:fingerprint:2", "", "plan:fingerprint:2",
+     "plan:fingerprint:2"),                                         # caller-named
+    ({}, "review:repo:change:abc:index", "rl-purchase", "rl-purchase", ""),  # a review_change purchase's scope
 ])
-def test_only_a_caller_named_wave_splits_the_prompt_cache_estimate(tmp_path, attribution, retry_key, cache_wave):
+def test_only_a_caller_named_wave_splits_the_prompt_cache_estimate(tmp_path, attribution, retry_key, inherited, billed,
+                                                                   cache_wave):
     """The owner chose to record every round without changing the cache estimate behind
     reservations and commit-gate admission: a derived round leaves the split per task, a wave
-    the caller names (plan and skill review) splits it, as before (#1544)."""
+    the caller names (plan and skill review) splits it, as before (#1544). A wave sent inside
+    its purchase's scope bills that purchase and still leaves the split per task."""
+    import contextlib
+
     from ouroboros._usage_cache_splits import _surface
-    from ouroboros.usage_accounting import current_usage_scope
+    from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
     observed = []
 
@@ -152,10 +158,11 @@ def test_only_a_caller_named_wave_splits_the_prompt_cache_estimate(tmp_path, att
             return super().chat(*args, **kwargs)
 
     ctx = SimpleNamespace(task_id="t-cache", event_queue=None, pending_events=[])
-    run_review_request(
-        ReviewRequest(surface="task_acceptance", goal="review", task_id="t-cache", retry_key=retry_key,
-                      usage_attribution=dict(attribution)),
-        slots=[ReviewSlot(slot_id="slot_a", model="same/model")], drive_root=tmp_path, llm=_Watching(), usage_ctx=ctx)
+    with usage_scope(UsageScope(review_wave_id=inherited)) if inherited else contextlib.nullcontext():
+        run_review_request(
+            ReviewRequest(surface="task_acceptance", goal="review", task_id="t-cache", retry_key=retry_key,
+                          usage_attribution=dict(attribution)),
+            slots=[ReviewSlot(slot_id="slot_a", model="same/model")], drive_root=tmp_path, llm=_Watching(), usage_ctx=ctx)
     [(wave, cache, surface)] = observed
-    assert wave == retry_key and cache == cache_wave
+    assert wave == billed and cache == cache_wave
     assert surface == "|".join(part for part in ("task_acceptance_review", cache_wave, "slot_a") if part)

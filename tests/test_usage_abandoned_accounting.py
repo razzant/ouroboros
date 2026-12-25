@@ -7,6 +7,7 @@ import pytest
 
 from ouroboros import usage_accounting as ua
 from ouroboros import usage_store
+from ouroboros._usage_open_sets import CLOSED_REVISION
 from ouroboros.transport_custody import ProviderNotDispatched, release_pre_dispatch_attempt
 from tests._usage_store_testing import ledger_rows
 
@@ -20,9 +21,9 @@ def root(tmp_path, monkeypatch):
     return root
 
 
-def reserve(root):
+def reserve(root, *, provider="openai"):
     value = ua.reserve_attempt(ua.AttemptRequest(
-        model="fixture", provider="openai", reservation_usd=1.25,
+        model="fixture", provider=provider, reservation_usd=1.25,
         drive_root=root, task_id="child", root_task_id="parent"))
     ua.mark_dispatched(value)
     return value
@@ -101,15 +102,27 @@ def test_late_never_started_proof_releases_without_a_physical_call(root):
     assert projection["cost_final"] is True
 
 
-def test_late_receipt_remains_writable_after_export_and_reimport(root):
+@pytest.mark.parametrize("provider", ["openai", "claudexor"])
+def test_late_receipt_remains_writable_after_export_and_reimport(root, provider):
     for _ in range(20):
         ua.settle_attempt(reserve(root), cost_usd=.01, cost_final=True)
-    attempt = reserve(root)
+    attempt = reserve(root, provider=provider)
     ua.terminalize_abandoned_attempt(attempt, reason="owner ended")
+    if provider == "claudexor":
+        with usage_store.hold(root) as txn:
+            row = txn.attempt(attempt.attempt_id)
+            assert txn.record_recovery(attempt.attempt_id, {"outcome": "operation_gone"}, expected_revision=row["revision"])
     # Downgrade export, then the next upgrade's import: the abandoned
     # settlement keeps its one late-receipt right across both.
     assert usage_store.export_journal(root)["attempts"] == 21
+    assert CLOSED_REVISION not in (root / usage_store.LEDGER_REL).read_text(encoding="utf-8")
     assert rows(root)[-1]["settle_reason"] == "abandoned"
+    if provider == "claudexor":
+        with usage_store.read(root) as txn:
+            restored = txn.attempt(attempt.attempt_id)
+            stamp = txn.conn.execute(f"SELECT {CLOSED_REVISION} FROM attempts WHERE attempt_id=?",
+                                     (attempt.attempt_id,)).fetchone()[0]
+        assert restored["recovery"] == {"outcome": "operation_gone"} and stamp == restored["revision"]
     ua.settle_attempt(attempt, {"prompt_tokens": 4}, cost_usd=.1, cost_final=True)
     final = ua.usage_breakdown(root)
     assert final["confirmed_usd"] == .3 and final["physical_calls"] == 21

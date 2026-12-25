@@ -454,6 +454,50 @@ def test_a_stand_in_use_makes_nobody_wait_and_a_killed_build_publishes_nothing(t
         assert (whole / "data" / "logs.jsonl").is_file() and built[-1] == (2, "")
 
 
+def test_a_stand_keeps_its_junction_a_junction_whose_target_no_copy_enters(tmp_path, monkeypatch):
+    """A delegated checkout's linked evidence entry is a junction on Windows (tests/_scale_root.py ``checkout``),
+    which a copy and ``os.walk`` enter: neither kept copy nor a restore lists its target, a consumer's release of it
+    comes back as the same junction, still an evidence gap, and the files beside it keep their inodes and times."""
+    from ouroboros import delegate_named_evidence as named
+    from tests import _stand_cache as cache
+    from tests.test_delegated_verification_scratch import _Junctions, _listed, _through
+
+    junctions, built = _Junctions(monkeypatch), []
+    if os.name != "nt":  # the stand makes a real one on Windows
+        monkeypatch.setattr(cache, "_make_junction", junctions.make, raising=False)
+
+    def build(home, k, journal=""):
+        built.append(k)
+        target, evidence = home / "sources" / "run-target", home / "area" / ".review-evidence"
+        target.mkdir(parents=True)
+        (target / "outside-marker").write_text("never evidence\n", encoding="utf-8")
+        evidence.mkdir(parents=True)
+        (evidence / "check.log").write_text("ran the checks\n", encoding="utf-8")
+        junctions.make(target, evidence / "linked-dir")
+
+    monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(tmp_path))
+    monkeypatch.setattr(cache, "build", build)
+    listed = _listed(monkeypatch)
+    with cache.stand(1) as first:
+        evidence, kept = first / "area" / ".review-evidence", first.parent / "kept"
+        link, target = evidence / "linked-dir", os.readlink(evidence / "linked-dir")
+        assert [copy for copy in ("bytes", "inodes") if os.path.lexists(kept / copy / link.relative_to(first))] == []
+        assert json.loads((kept / "junctions.json").read_text(encoding="utf-8")) == {"area/.review-evidence/linked-dir": target}
+        pristine = [_identity(path) for path in (evidence / "check.log", evidence)]
+        (evidence / "check.tmp").write_text("a consumer's run\n", encoding="utf-8")
+        os.replace(evidence / "check.tmp", evidence / "check.log")
+        junctions.drop(link)
+    for left in ("released", "in place"):  # the consumer's junction: restored after its release, then kept as it is
+        with cache.stand(1) as again:
+            assert again == first and built == [1] and named.linked(link) and os.readlink(link) == target
+            assert [_identity(path) for path in (evidence / "check.log", evidence)] == pristine
+            gaps = []
+            files = named.retain_named_evidence(again / "area", tmp_path / left, gaps)
+            assert gaps == [{"path": ".review-evidence/linked-dir", "reason": "evidence_symlink"}]
+            assert [row["path"] for row in files] == [".review-evidence/check.log"]
+    assert _through(listed, link) == [], "a copy or a restore listed the target through its junction"
+
+
 def _table(tmp_path, rows: int):
     """A store of one table of ``rows`` rows, written before any meter is installed."""
     import sqlite3

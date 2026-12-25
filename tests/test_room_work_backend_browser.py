@@ -34,13 +34,13 @@ import datetime as _dt
 import json
 import os
 import pathlib
-import threading
 import time
 
 import pytest
 
 from ouroboros import dialogue_store
 from tests import test_ui_smoke_playwright as smoke
+from tests._room_work_model import ALPHA, BRAVO, CHARLIE, TEXT, ScriptedModel
 from tests.test_room_work_browser import ROOM_FACTS
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
 from tests.ui_console_errors import PageErrors
@@ -49,101 +49,19 @@ direct_server_with_data = smoke.direct_server_with_data
 
 pytestmark = [pytest.mark.ui_browser]
 
-ALPHA, BRAVO, CHARLIE = "rw-alpha", "rw-bravo", "rw-charlie"
-TEXT = {
-    ALPHA: "RW-ALPHA-9K: inventory the available tools, then report back.",
-    BRAVO: "RW-BRAVO-9K: draft the weekly summary of the reading notes.",
-    CHARLIE: "RW-CHARLIE-9K: tidy the archived notes.",
-}
 TITLE = {ALPHA: "Inventory of the available tools", BRAVO: "Weekly summary draft", CHARLIE: "Archived notes tidy-up"}
 ASK = "RW-ASK-9K"
-QUESTION = "Which evidence should the weekly summary cite first?"
 PROJECT_HOLD = "RW-PROJECT-9K"
 
 
 # --------------------------------------------------------------------------------------------
-# The scripted model: answers per marker at the mock handler seam (the one the fixture serves).
+# The scripted model answers per marker at the mock handler seam (``tests/_room_work_model.py``).
 
 def _user_text(message):
     content = message.get("content")
     if isinstance(content, list):
         return "\n".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
     return str(content or "")
-
-
-def _reply(handler, payload, message, finish):
-    streaming = payload.get("stream") is True
-    if streaming and message.get("tool_calls"):
-        message = {**message, "tool_calls": [{**call, "index": index}
-                                             for index, call in enumerate(message["tool_calls"])]}
-    choice = {"index": 0, "finish_reason": finish, ("delta" if streaming else "message"): message}
-    answer = {"id": "rw-completion", "object": "chat.completion", "choices": [choice],
-              "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
-    body = (f"data: {json.dumps(answer)}\n\ndata: [DONE]\n\n" if streaming else json.dumps(answer)).encode()
-    try:
-        handler.send_response(200)
-        handler.send_header("Content-Type", "text/event-stream" if streaming else "application/json")
-        handler.send_header("Content-Length", str(len(body)))
-        handler.end_headers()
-        handler.wfile.write(body)
-    except OSError:
-        pass  # the calling worker was stopped while this call was held
-
-
-class ScriptedModel:
-    """``holds`` maps a marker to the Event its FIRST main call waits on; ``ask`` makes a marker's
-    first main call an ``escalate`` that waits for the owner. Everything else answers ``OK``."""
-
-    def __init__(self, monkeypatch, *, holds=(), ask=()):
-        from tests import fixtures_mock_llm
-
-        self.lock = threading.Lock()
-        self.calls: list[tuple[str, bool]] = []
-        self.release = {marker: threading.Event() for marker in holds}
-        self.entered = {marker: threading.Event() for marker in [*holds, *ask]}
-        self.ask = set(ask)
-        self.teardown = threading.Event()
-        monkeypatch.setattr(fixtures_mock_llm._Handler, "do_POST", lambda handler: self.handle(handler))
-
-    def markers(self):
-        return [*self.release, *self.ask]
-
-    def marker(self, payload):
-        from tests.system_e2e.harness import turn_texts
-
-        text = "\n".join(turn_texts(payload))  # the host context notice lists the other works: never a work's own words
-        return next((name for name in self.markers() if name in text), "OTHER")
-
-    def main_calls(self, marker):
-        with self.lock:
-            return self.calls.count((marker, True))
-
-    def handle(self, handler):
-        length = int(handler.headers.get("Content-Length", 0) or 0)
-        payload = json.loads(handler.rfile.read(length) or b"{}")
-        marker, main = self.marker(payload), bool(payload.get("tools"))
-        with self.lock:
-            self.calls.append((marker, main))
-            ordinal = self.calls.count((marker, True))
-        message, finish = {"role": "assistant", "content": "OK"}, "stop"
-        if main and ordinal == 1 and marker in self.entered:
-            self.entered[marker].set()
-        if main and ordinal == 1 and marker in self.release:
-            self.release[marker].wait(600)
-        elif main and ordinal == 1 and marker in self.ask:
-            message, finish = {"role": "assistant", "content": "", "tool_calls": [{
-                "id": "call_rw_question", "type": "function", "function": {"name": "escalate", "arguments": json.dumps({
-                    "question": QUESTION, "wait_for_answer": True,
-                    "options": [{"label": "The primary notes"}, {"label": "The replication"}]})}}]}, "tool_calls"
-        elif main and ordinal == 2 and marker in self.ask:
-            # The wait keeps the turn parked; a call here means it resumed (an answer or a stop).
-            self.teardown.wait(600)
-        _reply(handler, payload, message, finish)
-
-    def finish(self):
-        for event in self.release.values():
-            event.set()
-        self.teardown.set()
 
 
 # --------------------------------------------------------------------------------------------

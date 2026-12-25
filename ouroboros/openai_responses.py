@@ -29,6 +29,8 @@ import json
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.openai_responses_custody import (
+    EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY,
+    following_result_ids,
     mark_consumed,
     message_text,
     native_items_for_replay,
@@ -136,16 +138,22 @@ def _assistant_items(message: Mapping[str, Any]) -> List[Dict[str, Any]]:
 def input_items(target: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """The canonical transcript as Responses input, every role in its own place and order."""
     items: List[Dict[str, Any]] = []
+    from ouroboros.request_wire_contract import canonical_sha256
+
+    target.pop(REPLAYED_TARGET_KEY, None)  # a new projection, even if the caller reused its target
+    target.pop(EXCHANGE_TARGET_KEY, None)
     for index, message in enumerate(messages):
         role = str(message.get("role") or "")
         if role == "assistant":
-            results = []
-            for later in messages[index + 1:]:
-                if str(later.get("role") or "") != "tool":
-                    break
-                results.append(str(later.get("tool_call_id") or ""))
-            native = native_items_for_replay(message, target, results)
-            items.extend(native if native is not None else _assistant_items(message))
+            native = native_items_for_replay(message, target, following_result_ids(messages, index), start=len(items))
+            if native is not None:
+                items.extend(native)
+            else:
+                assistant = _assistant_items(message)
+                if assistant:
+                    target.setdefault(EXCHANGE_TARGET_KEY, []).append(
+                        (len(items), len(assistant), canonical_sha256(assistant), None))
+                items.extend(assistant)
         elif role == "tool":
             items.append({"type": "function_call_output", "call_id": _call_id(message.get("tool_call_id")),
                           "output": _content_parts(message.get("content"))})
@@ -282,6 +290,16 @@ def completion_view(body: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     if unexpected:
         facts["response_unexpected_items"] = unexpected
     return completion, facts
+
+
+def body_usability(body: Mapping[str, Any]) -> str:
+    """``reply_usability`` of one Response as the client reads it: ``completion_view``'s finish and message under
+    the body's own terminal status, so a typed refusal without a valid call is no result and a valid call is one."""
+    from ouroboros._usage_response import reply_usability
+
+    completion, _ = completion_view(body)
+    choice = completion["choices"][0]
+    return reply_usability(choice.get("finish_reason"), body.get("status"), choice["message"])
 
 
 def attach_reply_facts(message: Dict[str, Any], usage: Dict[str, Any], facts: Mapping[str, Any],

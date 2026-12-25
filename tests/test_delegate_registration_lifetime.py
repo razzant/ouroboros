@@ -1,4 +1,5 @@
 """Engine registration lifetime follows the host's continuation authority."""
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -6,8 +7,9 @@ import pytest
 from ouroboros import delegate_collection, delegate_custody as custody
 from ouroboros.delegate_continuation import bind_continuation
 from ouroboros.owner_continue import binding_sha
-from tests._bound_registration import BoundRegistry, owner_facts
+from tests._bound_registration import ROOT, STORE, BoundRegistry, owner_facts
 from tests._store_shared import seed_result, unreadable_result
+from tests.test_delegate_workspace_hold import w, x, _owned_gateway_uses_each_test_transport  # noqa: F401
 
 
 class Gateway(BoundRegistry):
@@ -35,10 +37,11 @@ def result(root, tid, **fields):
                                'status': 'completed', **fields})
 
 
-def seed(root, *, task_id='owner', root_task_id='', source='', project='project', run_id='run', invocation_id=''):
+def seed(root, *, task_id='owner', root_task_id='', source='', project='project', run_id='run', invocation_id='',
+         registration_root=ROOT):
     row = custody.RunCustody(run_id=run_id, task_id=task_id, root_task_id=root_task_id, invocation_id=invocation_id,
                             route_id='route', model='model', project_id=project,
-                            project_owned=True, **owner_facts(), source=source, ledger_root=str(root))
+                            project_owned=True, **owner_facts(root=registration_root), source=source, ledger_root=str(root))
     assert custody.record_started(root, row, shape={'access': 'readonly', 'mode': 'ask'})
     return row
 
@@ -50,6 +53,50 @@ def settle(root, gateway, row):
 
 def sweep(root, gateway, live):
     custody.reconcile_orphaned_runs(root, live, gateway_factory=lambda: gateway)
+
+
+@pytest.mark.parametrize('check', ['first', 'final'])
+def test_busy_workspace_read_keeps_the_ordinary_duty_without_a_failed_release(tmp_path, monkeypatch, check):
+    from contextlib import closing, contextmanager
+
+    from ouroboros import delegate_custody_current as current, delegate_workspace_hold as hold, store
+    from ouroboros.delegate_custody_usage import project_retirement_lock
+    from ouroboros.delegate_registration_policy import engine_facts
+    from tests._store_journal_shared import exclusive_hold, use_journal
+    from tests.test_delegate_workspace_hold import _rows
+
+    use_journal(monkeypatch, 'PERSIST')
+    gateway = Gateway()
+    row = seed(tmp_path)
+    result(tmp_path, 'owner', status='running')
+    settle(tmp_path, gateway, row)
+    result(tmp_path, 'owner')
+    lock, blocked = hold.workspace_lock, []
+
+    @contextmanager
+    def workspace_lock(root, engine, *, timeout_sec=None):
+        with lock(root, engine, timeout_sec=timeout_sec):
+            if not blocked and (timeout_sec == 0) == (check == 'final'):
+                with closing(exclusive_hold(store.store_path(root), wait_sec=0)) as blocker:
+                    blocked.append(check)
+                    try:
+                        yield
+                    finally:
+                        blocker.rollback()
+            else:
+                yield
+
+    monkeypatch.setattr(hold, 'workspace_lock', workspace_lock)
+    with project_retirement_lock(tmp_path, row.project_id, engine=row):
+        outcome = custody.retire_registration_locked(tmp_path, gateway, row, live_task_ids=set())
+    assert blocked == [check] and not gateway.removed
+    assert outcome == (False, 'registration_store_busy')
+    assert current.run(tmp_path, row.run_id).project_owned
+    assert not _rows(tmp_path, custody.PROJECT_RETIRE_FAILED)
+    assert not current.removal_status(tmp_path, row.project_id, engine_facts(gateway))[0]
+    sweep(tmp_path, gateway, set())
+    sweep(tmp_path, gateway, set())
+    assert gateway.removed == [row.project_id] and not current.run(tmp_path, row.run_id).project_owned
 
 
 @pytest.mark.parametrize('terminal', [
@@ -192,20 +239,75 @@ def test_unknown_authority_or_reserved_owner_keeps_registration(tmp_path, monkey
     assert custody.replay(tmp_path)['run'].project_owned
 
 
-@pytest.mark.parametrize('handle', [('owner', 'run-a', 'inv-a'), ('owner', 'run-a', '')])
-def test_reserved_handle_keeps_only_its_registration_until_released(tmp_path, handle):
-    gateway = Gateway()
-    first = seed(tmp_path, run_id='run-a', invocation_id='inv-a', project='project-a')
-    second = seed(tmp_path, run_id='run-b', invocation_id='inv-b', project='project-b')
+@pytest.mark.parametrize('invocation,path_fact', [
+    ('inv-a', 'different'), ('', 'different'), ('inv-a', 'same'), ('inv-a', 'folderless'),
+    ('inv-a', 'missing'), ('inv-a', 'unreadable'),
+])
+def test_reserved_handle_keeps_only_its_registration_until_released(tmp_path, invocation, path_fact):
+    """A reservation keeps its run and any workspace it may be using, not every project in the store."""
+    from ouroboros import delegate_custody_current as current, delegate_workspace_hold as hold, store
+    from ouroboros.observability import write_blob
+
+    roots = {'project-a': ROOT + '-a', 'project-b': ROOT + '-b'}
+
+    class TwoRegistrations(Gateway):
+        def registered_root(self, project_id):
+            return roots.get(project_id)
+
+        def release_registered(self, project_id):
+            roots.pop(project_id)  # this registration exists and is released once
+            return super().release_registered(project_id)
+
+    gateway = TwoRegistrations()
+    root_a, root_b = roots.values()
+    gateway.aliases = {root_b + '-alias': root_b}
+    start = {'task_id': 'owner', 'project_id': 'project-a', 'invocation_id': 'inv-a', 'daemon_store_id': STORE}
+    body = {'prompt': 'Work', 'scope': {'kind': 'project', 'root': root_a},
+            'execution': {'workspaceRoot': root_b + '-alias' if path_fact == 'same' else root_a}}
+    if path_fact == 'unreadable':
+        ref = write_blob(tmp_path / 'retained', body, kind='json')
+        assert custody.emit(tmp_path, custody.START_REQUESTED, {**start, 'request_ref': ref})
+    elif path_fact != 'missing':
+        assert custody.record_start_requested(tmp_path, **start, request={'prompt': 'Work'}
+                                               if path_fact == 'folderless' else body)
+    assert custody.record_start_requested(tmp_path, task_id='owner', project_id='project-b', invocation_id='inv-b',
+                                          daemon_store_id=STORE, request={'prompt': 'Work',
+                                          'execution': {'workspaceRoot': root_b}})
+    first = seed(tmp_path, run_id='run-a', invocation_id='inv-a', project='project-a', registration_root=root_a)
+    second = seed(tmp_path, run_id='run-b', invocation_id='inv-b', project='project-b', registration_root=root_b)
     result(tmp_path, 'owner')
     for row in (first, second):
         settle(tmp_path, gateway, row)
+    with store.open_store(tmp_path, write=False) as txn:
+        assert all(txn.get_row(current.OWED, current.owed_key(pid, {'daemon_store_id': STORE})) is None for pid in roots)
+    recorded = current.run(tmp_path, 'run-a').request_event
+    assert hold._recorded_folders(tmp_path, vars(first), recorded) == {
+        'different': [root_a], 'same': [root_b + '-alias'], 'folderless': [], 'missing': [], 'unreadable': [None],
+    }[path_fact]
+    if path_fact == 'folderless':
+        assert recorded['registration_workspace'] == ''  # known no folder, unlike a missing START
     custody.reconcile_orphaned_runs(tmp_path, set(), gateway_factory=lambda: gateway,
-                                   recoverable_handles={handle})
-    assert gateway.removed == ['project-b']
+                                   recoverable_handles={('owner', 'run-a', invocation)})
+    distinct = path_fact in {'different', 'folderless'}
+    assert gateway.removed == (['project-b'] if distinct else [])
     assert custody.replay(tmp_path)['run-a'].project_owned
+    assert custody.replay(tmp_path)['run-b'].project_owned == (not distinct)
+    assert getattr(gateway, 'asked', []) == {
+        'different': [('project-b', root_a)], 'same': [('project-b', root_b + '-alias')],
+        'folderless': [], 'missing': [], 'unreadable': [],
+    }[path_fact]
     sweep(tmp_path, gateway, set())
-    assert gateway.removed == ['project-b', 'project-a']
+    sweep(tmp_path, gateway, set())
+    if path_fact in {'missing', 'unreadable'}:
+        assert gateway.removed == ['project-a'], 'dropping the handle is not proof of the missing workspace'
+        if path_fact == 'missing':
+            return
+        assert write_blob(tmp_path, body, kind='json')['sha256'] == ref['sha256']  # the exact source is readable again
+        sweep(tmp_path, gateway, set())
+        assert gateway.removed == ['project-a', 'project-b']
+    assert sorted(gateway.removed) == ['project-a', 'project-b']
+    if distinct:
+        assert gateway.removed == ['project-b', 'project-a']
 
 
 @pytest.mark.parametrize('handle', [('other', 'run', 'inv'), ('owner', 'run', 'other')])
@@ -232,13 +334,12 @@ def _counting_full_reads(monkeypatch):
     from ouroboros import delegate_custody_current as current
 
     calls = []
-    original = current.runs
+    original = current.registration_observation
 
     def counted(*args, **kwargs):
-        if len(args) > 1 and args[1] == "project_id=?":
-            calls.append(1)
+        calls.append(1)
         return original(*args, **kwargs)
-    monkeypatch.setattr(current, 'runs', counted)
+    monkeypatch.setattr(current, 'registration_observation', counted)
     monkeypatch.setattr(custody, '_iter_rows', lambda *a, **kw: pytest.fail('chain fold on the sweep'))
     return calls
 
@@ -289,3 +390,240 @@ def test_shared_project_kept_by_a_settled_sharer_reads_the_full_chain_once(tmp_p
     result(tmp_path, 'b')  # an ordinary finish closes the sharer's offer
     sweep(tmp_path, gateway, set())
     assert gateway.removed == ['project']
+
+
+@pytest.mark.parametrize('path', ['direct-before-observe', 'direct-before-gate',
+                                  'custody-alias-before-gate', 'historical-alias-before-gate',
+                                  'historical-direct-before-gate', 'historical-child-root-before-gate'])
+@pytest.mark.parametrize('press', [False, True], ids=['offer-only', 'admitted'])
+def test_late_owner_continue_is_not_an_author_stop_offer(request, monkeypatch, path, press):
+    """A real Continue is already queued, but has not published a START or used the engine."""
+    from ouroboros import delegate_continuation, delegate_workspace_hold as hold, owner_keep, store
+    from ouroboros.delegate_custody_current import run as custody_run
+    from ouroboros.delegate_continuation import still_continuable
+    from ouroboros.owner_continue import continuation_offer, recorded_continuation
+    from ouroboros.owner_mailbox import KIND_OWNER_TEXT, write_owner_message
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests._bound_registration import STORE
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._owner_continue_helpers import NONCE, _running_predecessor
+    from tests.test_continue_author_stop import STOP_AXES
+    from tests.test_delegate_workspace_hold import X, _ended, _owed, _rows, _sweep, _walked
+
+    historical = path.startswith('historical')
+    env = request.getfixturevalue('w' if historical else 'x')
+    if historical:
+        folder, retire = _walked(env)
+        env.root_x, env.alias = str(folder), str(folder.with_name('alias'))
+        env.engine.aliases = {env.alias: env.root_x}
+        (folder / 'work.txt').write_text('kept', encoding='utf-8')
+    else:
+        def retire():
+            return _sweep(env)
+    queue, _, workers = _install_queue(env.root, monkeypatch)
+    assert queue.owns_live_queue(env.root)
+
+    owner, pred = ('t-a', 'parent-root') if path.startswith('historical-child') else ('t-a', 't-a')
+    if path.startswith('historical-direct'):
+        owner = pred = 'direct-root'  # a fresh owner, not the preseeded terminal test scaffold
+
+    def author_stop(root, task):
+        _running_predecessor(root, task)
+        write_owner_message(root, 'Keep the old format too', task, msg_id='owner-2', kind=KIND_OWNER_TEXT)
+        seed_result(root, task, {**load_task_result(root, task), 'status': 'completed',
+                                 'reason_code': 'final_message', 'outcome_axes': STOP_AXES})
+
+    if '-alias-' in path:
+        owner = pred = 'pred-alias'
+        _ended(env, pred, env.alias, 'run-alias', end=author_stop)
+        row = custody_run(env.root, 'run-alias')
+    elif historical:
+        row = custody_run(env.root, 'run-q')
+    else:
+        row = custody.RunCustody(run_id='run-owner', task_id=owner, project_id=X,
+                                 daemon_store_id=STORE, settled=True, terminal_state='succeeded')
+    if owner != pred or path.startswith(('direct', 'historical-direct')):
+        row.task_id, row.root_task_id = owner, pred
+        with store.open_store(env.root, write=True) as txn:
+            txn.put_custody(row.run_id, vars(row), state='closed')
+    if '-alias-' not in path:
+        author_stop(env.root, pred)
+    assert continuation_offer(load_task_result(env.root, pred), pred)['eligible']
+    assert not still_continuable(env.root, row, set()), 'an offer alone does not retain the registration'
+
+    fired, admitted, reproved = [], [], []
+
+    def late():
+        if fired:
+            return
+        fired.append(True)
+        if press:
+            ack = admit_continuation(pred, action_nonce=NONCE)
+            assert ack['ok'] and not ack['held'] and not ack['replay'], ack
+            sid = ack['successor_task_id']
+            admitted.append(sid)
+            assert [pending['id'] for pending in workers.PENDING] == [sid]
+            assert recorded_continuation(env.root, pred, sid)
+            assert not _rows(env.root, custody.START_REQUESTED, sid) and not _rows(env.root, custody.STARTED, sid)
+
+    with monkeypatch.context() as patch:
+        if historical:
+            def observe_authority(drive, entry, *args, **kwargs):
+                verdict = still_continuable(drive, entry, *args, **kwargs)
+                if admitted and entry.run_id == row.run_id:
+                    reproved.append((verdict, store.bounded_wait(1) != 0))
+                return verdict
+
+            patch.setattr(delegate_continuation, 'still_continuable', observe_authority)
+        if path.endswith('observe'):
+            observe = hold.FolderView.observe
+
+            def after_direct(view):
+                if view.project_id == X:
+                    late()
+                return observe(view)
+
+            patch.setattr(hold.FolderView, 'observe', after_direct)
+        else:
+            gate = owner_keep.gate
+
+            def before_gate(root, task_id, **kw):
+                if task_id == pred:
+                    late()
+                return gate(root, task_id, **kw)
+
+            patch.setattr(owner_keep, 'gate', before_gate)
+        first = retire()
+    assert fired == [True], 'test reached the selected release boundary'
+    if press:
+        sid, = admitted
+        assert not env.engine.deletes and env.engine.registered_root(X) == env.root_x, first
+        if historical:
+            expected = ('workspace_wait', 'run_unsettled') if '-alias-' in path else ('held', 'continuable')
+            assert first == expected and reproved == [(True, True)], (first, reproved)
+        else:
+            assert _owed(env.root) == [X]
+        assert still_continuable(env.root, row, set()), 'the actual successor holds'
+        workers.PENDING[:] = []  # finish the queued successor without starting a worker, run or model
+        write_task_result(env.root, sid, 'completed', result='done', root_task_id=sid, reason_code='final_message')
+        assert not still_continuable(env.root, row, set())
+        retire()
+    if not historical:
+        retire()
+        assert not _owed(env.root)
+    assert env.engine.deletes == [X] and env.engine.registered_root(X) is None
+    assert (Path(env.root_x) / 'work.txt').read_text(encoding='utf-8') == 'kept'
+    assert not env.engine.run_posts
+
+
+@pytest.mark.parametrize('consumer', ['helper', 'review_writable'])
+def test_a_project_with_many_settled_adopters_leaves_other_starts_free(w, monkeypatch, consumer):  # noqa: F811
+    """PERSIST: a real B START commits while A is between pages of its own settled bodies. No such body, task
+    ownership read or Keep gate runs inside the route lock, including the final revalidation before release."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event, local
+
+    from ouroboros import delegate_custody_current as current, delegate_workspace_hold as hold
+    from ouroboros import owner_keep, store, store_capture, task_store
+    from supervisor.task_ownership import TaskOwnershipRead
+    from tests._bound_registration import STORE, binding
+    from tests._store_journal_shared import use_journal
+    from tests.test_delegate_workspace_hold import X, _bound_real_lock_wait, _SlowEngine, _start_independent_r, _walked
+
+    use_journal(monkeypatch, 'PERSIST')
+    _bound_real_lock_wait(monkeypatch)
+    monkeypatch.setenv('OUROBOROS_REVIEW_SESSION_ROUTE', 'some-route=weak-model:low')
+    engine = w.use(_SlowEngine(''))
+    folder, _ = _walked(w)
+    (w.root / 'Other').mkdir()
+    artifact = folder / 'work.txt'
+    artifact.write_text('kept', encoding='utf-8')
+    adopters = [custody.RunCustody(run_id=f'adopter-{i:03}', task_id='t-b', project_id=X,
+                    daemon_store_id=STORE, settled=True, project_resolution={**binding(root=str(folder)),
+                    'registration_created': False}, request_event={'invocation_id': '', 'project_id': X,
+                    'registration_workspace': '', 'long_result': 'x' * 32000}) for i in range(130)]
+    with store.open_store(w.root, write=True) as txn:
+        for row in adopters:
+            txn.put_custody(row.run_id, vars(row), state='closed')
+    assert not store.wal_file(store.store_path(w.root))
+    from ouroboros import historical_retirement as hr, delegate_registration_policy as policy
+
+    entered, resume, thread = Event(), Event(), local()
+    pages, locked_work = [], []
+    lock, decode, capture = hold.workspace_lock, current._decode, store_capture.capture
+    load, gate, signatures = TaskOwnershipRead.load, owner_keep.gate, task_store.signatures
+
+    @contextmanager
+    def route_lock(*args, **kw):
+        with lock(*args, **kw):
+            thread.route = True
+            try:
+                yield
+            finally:
+                thread.route = False
+
+    def in_locked_release():
+        return getattr(thread, 'release', False) and getattr(thread, 'route', False)
+
+    def watch_capture(conn, sql, params=(), columns=()):
+        got = capture(conn, sql, params, columns)
+        if getattr(thread, 'release', False) and tuple(columns) == ('run_id', 'facts'):
+            members = [rid for rid, _raw in got.tuples() if rid.startswith('adopter-')]
+            if members:
+                pages.append(len(members))
+                if in_locked_release():
+                    locked_work.append('custody bodies')
+        return got
+
+    def watch_decode(raw):
+        if getattr(thread, 'release', False) and str(raw.get('run_id')).startswith('adopter-'):
+            if in_locked_release():
+                locked_work.append('custody decode')
+            if not entered.is_set():
+                entered.set()
+                assert resume.wait(30), 'the caller never released the suspended observation'
+        return decode(raw)
+
+    def watch_load(reader, task_id):
+        if in_locked_release():
+            locked_work.append('ownership body')
+        return load(reader, task_id)
+
+    def watch_gate(root, task_id, **kw):
+        if in_locked_release():
+            locked_work.append('Keep gate')
+        return gate(root, task_id, **kw)
+
+    def watch_signatures(root, ids):
+        if in_locked_release():
+            locked_work.append(('signatures', sorted(ids)))
+        return signatures(root, ids)
+
+    monkeypatch.setattr(hold, 'workspace_lock', route_lock)
+    monkeypatch.setattr(store_capture, 'capture', watch_capture)
+    monkeypatch.setattr(current, '_decode', watch_decode)
+    monkeypatch.setattr(TaskOwnershipRead, 'load', watch_load)
+    monkeypatch.setattr(owner_keep, 'gate', watch_gate)
+    monkeypatch.setattr(task_store, 'signatures', watch_signatures)
+
+    def retire():
+        thread.release = True
+        run = SimpleNamespace(root=w.root, census=lambda: {'t-c'}, live=lambda _id: False)
+        return hr._attempt(run, hr._copy({}), engine, policy.engine_facts(engine),
+                           {'id': X, 'root': str(folder)})
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        retiring = pool.submit(retire)
+        try:
+            assert entered.wait(10), 'the walk did not read any of its direct adopter bodies'
+            dispatched, outcome = _start_independent_r(w, consumer, 'own-page')
+            assert dispatched and len(engine.run_posts) == 1 and not retiring.done(), outcome
+            assert engine.registered_root(X) == str(folder), 'A still has custody'
+        finally:
+            resume.set()
+        assert retiring.result(timeout=30)[0] == 'removed'
+    assert len(pages) == 3 and max(pages) <= 64 and sum(pages) == len(adopters), pages
+    assert locked_work == [('signatures', ['t-a', 't-b'])], locked_work
+    assert engine.deletes == [X] and artifact.read_text(encoding='utf-8') == 'kept'

@@ -1,5 +1,5 @@
-"""Generation startup and periodic upkeep: custody, delegated runs, cancel intents, owed deliveries,
-orphaned results, held Continues, post-task synthesis and the subscription census. History-sized work runs
+"""Generation startup and upkeep: custody, delegated runs, cancel intents, owed deliveries, orphaned results,
+held Continues, owed checkpoint reads, post-task synthesis and subscription census. History-sized work runs
 off-loop; delegated-snapshot GC fails closed on an unreadable log."""
 
 from __future__ import annotations
@@ -15,9 +15,10 @@ from contextlib import contextmanager
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 from ouroboros.server_process import DATA_DIR, _restart_requested, _supervisor_stop, log
-from ouroboros import display_projections
+from ouroboros import display_projections, host_notice
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
 from ouroboros.utils import utc_now_iso
+from supervisor import schedule_watch
 
 
 def _installed_skill_names():
@@ -48,6 +49,7 @@ _SYNTHESIS_SWEEP_LOCK = threading.Lock()
 _WAL_CHECKPOINT_LOOK_LOCK = threading.Lock()  # the checkpoint lane's look (``store_checkpoint``)
 _OWNER_PAUSE_SWEEP_LOCK = threading.Lock()
 _CONTINUATION_SWEEP_LOCK = threading.Lock()
+_ARCHIVE_RECOVERY_SWEEP_LOCK = threading.Lock()  # one pass across generations (``queue_snapshot.settle_archive_recovery``)
 _COLD_CUSTODY_SWEEP_LOCK = threading.Lock()
 _LAST_COLD_CUSTODY_SWEEP = [0.0]
 _CUSTODY_SWEEP_LOCK = threading.Lock()
@@ -97,7 +99,7 @@ def bind_body_lifespan(drive_root: Any, stop_event: Any, *, collection_ready=Non
 
 def _reconcile_cold_custody(drive_root: Any, stop_event: Any = None, *, saved=()) -> set[str]:
     """Current identities only; requests remain discoverable without an event."""
-    from ouroboros.sleep_custody import carrier_receipt, reconcile
+    from ouroboros.sleep_custody import carrier_keeps_custody, reconcile
     from supervisor import queue
     from supervisor.active_activity import get_direct_activity_registry
 
@@ -109,7 +111,7 @@ def _reconcile_cold_custody(drive_root: Any, stop_event: Any = None, *, saved=()
         root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None) or drive_root
         direct.append({"id": activity.activity_id, "project_id": activity.project_id,
                        "budget_drive_root": str(root)})
-    return reconcile(queue, direct=[*direct, *(task for task in saved if carrier_receipt(task))],
+    return reconcile(queue, direct=[*direct, *(task for task in saved if carrier_keeps_custody(task))],
                      stop_requested=lambda: _stop_requested(stop_event))
 
 
@@ -175,10 +177,11 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
             return
         if step == "cancel_intent_sweep":
             from supervisor.ended_work_helpers import close_abandoned_helpers
-            from supervisor.task_lifecycle import sweep_cancel_intents
+            from supervisor.task_lifecycle import _CANCEL_TERMINALIZED, sweep_cancel_intents
             outcomes = sweep_cancel_intents()
-            if outcomes:
-                log.info("Cancel-intent watchdog settled: %s", outcomes)
+            custody = {tid: out for tid, out in outcomes.items() if out in _CANCEL_TERMINALIZED}
+            if custody:  # claim/settle records, not these outcomes, prove durable intent settlement
+                log.info("Cancel-intent watchdog custody outcomes: %s", custody)
             close_abandoned_helpers()  # discovery only, after the watchdog: the next sweep settles what it requests
         elif step == "terminal_delivery_replay":
             from ouroboros import custody_owed
@@ -206,6 +209,10 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
             released = recheck_held_continuations(stop_requested=lambda: _stop_requested(stop_event))
             if released:
                 log.info("Held Continue re-check released: %s", released)
+        elif step == "archive_recovery":
+            from supervisor import queue
+            from supervisor.queue_snapshot import settle_archive_recovery
+            settle_archive_recovery(queue, stop_requested=lambda: _stop_requested(stop_event))
         elif step == "post_task_synthesis_recovery":
             from ouroboros.agent_task_pipeline import recover_pending_root_post_task_synthesis
             from ouroboros.config import REPO_DIR
@@ -327,10 +334,11 @@ def _periodic_supervisor_maintenance(
     last_custody_reap: list, last_review_reconcile: list, *, stop_event: Any = None, ctx: Any = None,
 ) -> None:
     """Throttled upkeep on the supervisor tick, nothing history-sized inline (INV-24).
-    A tick starts the schedule duty when a pass is due (``schedule_time.pass_due``)
-    and its previous pass ended; the 20 s cadence independently starts cancel, delivery,
+    A tick starts schedule admission and watch reads independently when due and the prior pass has ended
+    (``schedule_time.pass_due``, ``schedule_watch.reads_due``); the 20 s cadence starts cancel, delivery,
     question, notice, usage and synthesis duties and the WAL checkpoint lane's look, plus the
-    held-Continue re-check while a pending Continue waits under its writer hold, and owes the
+    held-Continue re-check while a pending Continue waits under its writer hold and the archive
+    recovery while a queued row's archive read is owed, and owes the
     owner-Pause look (started by the tick that finds it owed, or that a member transition marked); every 600 s
     the custody block (reaping, delegated runs, the engine's route-health facts, then the working copies'
     retirers); every 300 s the reconcile
@@ -345,7 +353,7 @@ def _periodic_supervisor_maintenance(
     if _stop_requested(stop_event):
         return
     now = time.time()
-    from supervisor import queue
+    from supervisor import queue, schedule_time
     from ouroboros import custody_owed
     from ouroboros.dialogue_retry import bind_wake
 
@@ -364,6 +372,9 @@ def _periodic_supervisor_maintenance(
         # A writer hold installs no root fence: the held row itself is the cheap
         # scheduling hint, and the off-loop pass re-reads the queue under its lock.
         held = (host_duty("held_continuation_recheck"),) if held_continuation_predecessors(queue.PENDING) else ()
+        from supervisor.queue_snapshot import archive_recovery_owed
+        # Rolling-checkpoint reads PENDING still owes (a returned successor's exact digest, a settling pause): this cadence.
+        owed = (host_duty("archive_recovery"),) if archive_recovery_owed(queue) else ()
         # A remote run's end has no transition: its tree is due on this cadence, not on every tick. A pass
         # still running is this cadence's look (never back to back): its stall is journaled like any duty's.
         from supervisor.owner_pause_control import request_settlement_look
@@ -372,7 +383,7 @@ def _periodic_supervisor_maintenance(
             _duty_busy(_OWNER_PAUSE_SWEEP_LOCK, BODY_MAINTENANCE_INTERVAL_SEC)
         else:
             request_settlement_look()
-        for duty in (*TWENTY_SECOND_DUTIES, *held):  # the one 20 s group of HOST_DUTIES, dispatched together
+        for duty in (*TWENTY_SECOND_DUTIES, *held, *owed):  # the one 20 s group of HOST_DUTIES, dispatched together
             if duty.latch.acquire(blocking=False):
                 _start_maintenance_thread(duty.latch, duty.name, duty.run,
                                           (pathlib.Path(DATA_DIR), duty.name, duty.latch, stop_event))
@@ -425,16 +436,15 @@ def _periodic_supervisor_maintenance(
     from ouroboros.maintenance import child as maintenance_child
     if maintenance_child.owed():  # a process's first look, or a job scheduled since: reserve the owed lanes only
         _tick_maintenance_child()
-    # When a pass has something new to decide (a due instant, a table write, rows waiting on other
-    # facts: ``schedule_time.pass_due``), never merely per tick; a pass still running skips this one.
-    from supervisor.schedule_time import pass_due
-    if not pass_due(queue.DRIVE_ROOT, now):
-        pass
-    elif _SCHEDULE_SWEEP_LOCK.acquire(blocking=False):
-        _start_maintenance_thread(_SCHEDULE_SWEEP_LOCK, "schedule-admission", _run_schedule_duty,
-                                  (stop_event, _SCHEDULE_SWEEP_LOCK))
-    else:
-        _duty_busy(_SCHEDULE_SWEEP_LOCK, BODY_MAINTENANCE_INTERVAL_SEC)
+    for duty, due, stalled in (
+            (HostDuty("schedule-admission", _SCHEDULE_SWEEP_LOCK, _run_schedule_duty),
+             schedule_time.pass_due, BODY_MAINTENANCE_INTERVAL_SEC),
+            (host_duty("schedule-watch"), schedule_watch.reads_due, CUSTODY_SWEEP_SEC)):
+        if due(queue.DRIVE_ROOT, now):  # something new to decide, never merely per tick; a running pass skips this one
+            if duty.latch.acquire(blocking=False):  # independent lanes: a long watch read never blocks admission
+                _start_maintenance_thread(duty.latch, duty.name, duty.run, (stop_event, duty.latch))
+            else:
+                _duty_busy(duty.latch, stalled)
     dispatch_display_projections(ctx)
 
 
@@ -471,48 +481,47 @@ def _run_periodic_custody_sweep(stop_event: Any = None, latch: Any = None) -> No
                                  name="owned-daemon-latch-retry", daemon=True).start()
         except Exception:
             log.debug("Owned daemon latch release failed", exc_info=True)
-        # One guard for the steps (a failure still ends the pass), but the row names WHICH died:
-        # unnamed at DEBUG, weeks of silent non-reaping looked healthy.
-        step = "reap_orphaned_processes"
-        try:
+        # Each step under its own guard and named in its own row (unnamed at DEBUG, weeks of silent
+        # non-reaping looked healthy): one that keeps raising never skips the others, and the delegated
+        # reconcile below is its generation's only one (a boot runs none: ``_startup_custody_sweep``).
+        def _reap() -> None:
             from ouroboros.claudexor_daemon import CUSTODY_PURPOSE
             from ouroboros.process_custody import reap_orphaned_processes
-            from ouroboros.process_scope import settle_task_scopes
 
-            if _stop_requested(stop_event):
-                return
             reap_orphaned_processes(
                 DATA_DIR, running_task_ids=_live_task_ids,
                 live_owner_skills=_installed_skill_names(),
                 retained_purposes={CUSTODY_PURPOSE},
             )
-            step = "settle_task_scopes"  # ended tasks' leftovers, on positive terminal evidence only (abrupt death)
-            if _stop_requested(stop_event):
-                return
+
+        def _settle_scopes() -> None:  # ended tasks' leftovers, on positive terminal evidence only (abrupt death)
+            from ouroboros.process_scope import settle_task_scopes
+
             settle_task_scopes(DATA_DIR, _live_task_ids)
-            # A delegated Claudexor run is an orphan under exactly the same predicate: its owning task is
-            # no longer running. It has no pid, so the process reaper cannot see it, yet it still spends.
-            step = "reconcile_delegated_runs"
-            if _stop_requested(stop_event):
-                return
-            _reconcile_delegated_runs(_live_task_ids, stop_event=stop_event)
-            step = "cursor_refresh_settled_terminals"
-            if _stop_requested(stop_event):
-                return
-            _cursor_refresh_settled_terminals(_live_task_ids)
-            # The engine's per-route failure shares, after the runs above settled: attach-only, one row
-            # when they changed, so the Runtime vitals and deep self-review read them without a UI poll.
-            step = "refresh_route_health"
-            if _stop_requested(stop_event):
-                return
+
+        def _route_health() -> None:
             from ouroboros.claudexor_exit_facts import refresh_route_health
 
             refresh_route_health()
-            for name in ("reap_orphaned_processes", "settle_task_scopes", "reconcile_delegated_runs",
-                         "cursor_refresh_settled_terminals", "refresh_route_health"):
-                _step_recovered(name)
-        except Exception:
-            _step_failed(step, "Periodic custody step %s failed")
+
+        for step, run in (
+            ("reap_orphaned_processes", _reap),
+            ("settle_task_scopes", _settle_scopes),
+            # A delegated Claudexor run is an orphan under exactly the same predicate: its owning task is
+            # no longer running. It has no pid, so the process reaper cannot see it, yet it still spends.
+            ("reconcile_delegated_runs", lambda: _reconcile_delegated_runs(_live_task_ids, stop_event=stop_event)),
+            ("cursor_refresh_settled_terminals", lambda: _cursor_refresh_settled_terminals(_live_task_ids)),
+            # The engine's per-route failure shares, after the runs above settled: attach-only, one row
+            # when they changed, so the Runtime vitals and deep self-review read them without a UI poll.
+            ("refresh_route_health", _route_health),
+        ):
+            if _stop_requested(stop_event):
+                return
+            try:
+                if run() is not False:  # the cursor's planned store handoff neither fails nor recovers
+                    _step_recovered(step)
+            except Exception:
+                _step_failed(step, "Periodic custody step %s failed")
         # The working copies', old engine programs' and finished tasks' scratch retirers, after the delegated
         # runs above settled: a server up for weeks retires them too (each keeps what a task, custody, review
         # or daemon holds).
@@ -549,60 +558,74 @@ def _retry_latched_daemon_start() -> None:
         log.warning("Owned daemon retry after latch release failed unexpectedly", exc_info=True)
 
 
-def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None, remote_engines: bool = True) -> None:
-    """Settle or cancel delegated runs whose owning task is gone (startup + tick). The boot pass reaches no remote
-    engine (``remote_engines=False``): the periodic sweep, off the loop, does after readiness."""
-    try:
-        from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
-        from ouroboros.delegate_custody import reconcile_orphaned_runs
-        from ouroboros.delegate_recovery import recoverable_handles, continuation_handles
-        from ouroboros.owner_wait import restore_owner_wait_allowed
-        from supervisor.queue import PENDING, _queue_lock
+def _delegate_wait_custody() -> tuple[set[tuple[str, str, str]], set[str]]:
+    """Protection and exclusions for the current sweep's already-read custody rows."""
+    from itertools import chain
 
-        with _queue_lock:
-            pending_waits = [dict(task) for task in PENDING if task.get("_owner_wait_resume")]
-        continued = {str(task["id"]) for task in pending_waits
-                     if restore_owner_wait_allowed(DATA_DIR, task)}
+    from ouroboros.delegate_recovery import continuation_handles, owner_restart_in_progress, recoverable_handles
+    from ouroboros.delegate_restart_records import RestartLook
+    from ouroboros.owner_wait import restore_owner_wait_allowed
+    from supervisor.queue import PENDING, RUNNING, _queue_lock
 
-        # Zero admission wait: a daemon in its recovery-only window waits for the next sweep. Once a
-        # stop, restart or panic is in flight the factory is ATTACH-ONLY and nothing is replayed or read
-        # (one predicate, re-asked before each re-POST and each accepted-start read); the one ensure left
-        # here is the latch retry (ARCHITECTURE §9). This admitted sweep is the ONLY surface replaying an
-        # ended task's start; it reads every other owner's accepted start, a paused owner's included.
-        running = lambda: not _stop_requested(stop_event)  # noqa: E731
-        outcomes = reconcile_orphaned_runs(
-            DATA_DIR, running_task_ids=running_task_ids,
-            gateway_factory=lambda: (read_owned_gateway() if _stop_requested(stop_event)
-                                     else ensure_owned_gateway(admission_wait_sec=0)),
-            recoverable_handles=recoverable_handles(DATA_DIR) | continuation_handles(DATA_DIR, continued),
-            replay_pending=running, observe_pending=running, remote_engines=remote_engines, attach_remote=running,
-        )
-        if outcomes:
-            log.info("Delegated-run reconciliation handled %d orphan(s): %s", len(outcomes), outcomes)
-            # A run settled here may belong to a task whose stored terminal result
-            # carries an unreconciled disclosure that would lie forever (nanny-leaf
-            # S1). Audit-only refresh; never cancels.
-            from ouroboros.delegate_terminal import refresh_terminal_reconciliation
+    with _queue_lock:
+        pending_waits = [dict(task) for task in PENDING if task.get("_owner_wait_resume")]
+        # The worker cannot act before the warm grant removes this exact handoff under Q, before
+        # put(resume_granted). Since the sweep read its candidates first, new starts after the grant
+        # cannot be in this selection. Never subtract these ids from the physical live census.
+        detached = {str(task["id"]) for task in chain(pending_waits, (m.get("task") or {} for m in RUNNING.values()))
+                    if task.get("id") and isinstance(wait := task.get("_owner_wait_resume"), dict)
+                    and wait.get("without_delegates") is True and wait.get("state") == "waiting"
+                    and wait.get("wait_id") and wait.get("source_ref") and wait.get("task_attempt") == task.get("_attempt", 1)}
+    # Share only the receipt look, not the boot's bypass of the live owner-Restart latch.
+    look = RestartLook(DATA_DIR)
+    continued = {str(task["id"]) for task in pending_waits
+                 if not owner_restart_in_progress(DATA_DIR) and restore_owner_wait_allowed(
+                     DATA_DIR, task, protect_delegates=True, boot_look=look)}
+    return recoverable_handles(DATA_DIR, look=look) | continuation_handles(DATA_DIR, continued), detached
 
-            for tid in {str(o.get("task_id") or "") for o in outcomes
-                        if o.get("task_id") and (o.get("settled") or str(
-                            o.get("action") or "") in (
-                                "absent", "cancelled", "invocation_retired"))}:
-                try:
-                    refresh_terminal_reconciliation(DATA_DIR, tid)
-                except Exception:
-                    log.debug("Sweep terminal-result refresh failed for %s", tid, exc_info=True)
-    except Exception:
-        log.debug("Delegated-run reconciliation failed", exc_info=True)
+
+def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) -> None:
+    """Reconcile orphans and observe delegates left by a returned wait in the off-loop periodic step. A boot
+    runs none; its generation's first pass, due on the first tick, follows readiness. A failure of the pass reaches
+    that step's guard (a named row and its streak); one task's terminal-result refresh stays best effort."""
+    from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
+    from ouroboros.delegate_custody import reconcile_orphaned_runs
+    from ouroboros.delegate_custody_reconcile import prepare_periodic_pause_claim_guard
+    from ouroboros.owned_shutdown import stop_begun
+    from ouroboros.server_control import panic_termination_requested
+
+    # Restart grace and Panic make this sweep attach-only before the stop events. Only the sweep replays ended
+    # owners' starts; it observes live/paused owners. Recovery-only daemons wait for the next sweep (§9).
+    running = lambda: not (stop_begun() or panic_termination_requested() or _stop_requested(stop_event))  # noqa: E731
+    outcomes = reconcile_orphaned_runs(
+        DATA_DIR, running_task_ids=running_task_ids,
+        gateway_factory=lambda: ensure_owned_gateway(admission_wait_sec=0) if running() else read_owned_gateway(),
+        owner_wait_custody=_delegate_wait_custody,
+        replay_pending=running, observe_pending=running, attach_remote=running,
+        pause_claim_guard=lambda task, tree, fence, member: prepare_periodic_pause_claim_guard(
+            DATA_DIR, task, tree, fence, member, admitted=running),
+    )
+    if outcomes:
+        log.info("Delegated-run reconciliation handled %d custody outcome(s): %s", len(outcomes), outcomes)
+        # Refresh stale terminal disclosures (nanny-leaf S1); never cancel here.
+        from ouroboros.delegate_terminal import refresh_terminal_reconciliation
+
+        for tid in {str(o.get("task_id") or "") for o in outcomes
+                    if o.get("task_id") and (o.get("settled") or str(
+                        o.get("action") or "") in (
+                            "absent", "cancelled", "invocation_retired", "invocation_closed"))}:
+            try:
+                refresh_terminal_reconciliation(DATA_DIR, tid)
+            except Exception:
+                log.debug("Sweep terminal-result refresh failed for %s", tid, exc_info=True)
 
 
 def _startup_retired_settings_notice(settings: dict) -> None:
     """Tell the OWNER, in their chat, that retired keys in ``settings.json`` are NOT honored.
 
     ``config.normalize_settings_raw`` reports the loss on the module logger only, which an
-    owner who never opens the Logs panel does not see. The dropped sets come from that same
-    read seam (``config.retired_key_sets_seen``), the sentence is the one the log line uses
-    (``settings_defaults.retired_setting_keys_notice``), and the dedupe is durable:
+    owner who never opens Logs does not see. ``config.retired_key_sets_seen`` supplies the keys;
+    the log and chat share their words (``settings_defaults.retired_setting_keys_parts``). Dedupe:
     ``state.json:retired_settings_notified`` keyed by the exact retired-key set, so a
     restart or a supervisor revival never repeats it. Nothing is sent — and nothing
     marked — while no owner chat is bound: the notice waits for the first boot that has
@@ -611,7 +634,7 @@ def _startup_retired_settings_notice(settings: dict) -> None:
     """
     try:
         from ouroboros.config import retired_key_sets_seen
-        from ouroboros.settings_defaults import retired_setting_keys_notice
+        from ouroboros.settings_defaults import retired_setting_keys_parts
         from supervisor.message_bus import send_with_budget
         from supervisor.state import load_state, update_state
 
@@ -625,11 +648,8 @@ def _startup_retired_settings_notice(settings: dict) -> None:
             marker = ",".join(dropped)
             if marker in notified:
                 continue
-            send_with_budget(
-                owner_chat,
-                "⚙️ Settings: " + retired_setting_keys_notice(dropped),
-                role="system", system_type="retired_settings_notice",
-            )
+            text, meta = host_notice.composed("retired_settings_keys", [{"template": "Settings:"}, *retired_setting_keys_parts(dropped)])
+            send_with_budget(owner_chat, f"⚙️ {text}", role="system", system_type="retired_settings_notice", progress_meta=meta)
             update_state(lambda st, key=marker: _mark_retired_settings_notified(st, key))
     except Exception:
         log.debug("retired settings owner notice failed", exc_info=True)
@@ -658,16 +678,19 @@ def environment_retired_review_keys(environ: Dict[str, str] | None = None) -> tu
                  if str(env.get(key) or "").strip())
 
 
-def environment_review_notice(keys: tuple[str, ...]) -> str:
-    """The ONE sentence (log line and owner chat alike) for review keys found in the environment."""
+def environment_review_notice(keys: tuple[str, ...], *, said: bool = False):
+    """The ONE sentence for review keys found in the environment; with ``said``: ``(text, notice)``, for the owner chat row."""
     plural = len(keys) != 1
-    return (
-        f"⚙️ Settings: the process environment sets {', '.join(keys)}, which {'are' if plural else 'is'} no longer "
+    template = (
+        "Settings: the process environment sets {keys}, which " + ("are" if plural else "is") + " no longer "
         "read: the review lanes and the reviewer lists became the review pool — the rows of the subagent "
         "catalog marked “Reviewer” (OUROBOROS_SUBAGENTS, Settings → Agents). "
-        f"{'Those values were' if plural else 'That value was'} not applied; the install's own pool runs. "
-        "To configure the pool from the environment, set OUROBOROS_SUBAGENTS to a catalog with marked rows."
-    )
+        + ("Those values were" if plural else "That value was") + " not applied; the install's own pool runs. "
+        "To configure the pool from the environment, set OUROBOROS_SUBAGENTS to a catalog with marked rows.")
+    if said:
+        text, said = host_notice.phrase("environment_review_keys", template, keys=", ".join(keys))
+        return f"⚙️ {text}", said
+    return "⚙️ " + template.format(keys=", ".join(keys))
 
 
 def _startup_environment_review_notice() -> None:
@@ -693,7 +716,8 @@ def _startup_environment_review_notice() -> None:
         notified = state.get("retired_settings_notified")
         if marker in (notified if isinstance(notified, dict) else {}):
             return
-        send_with_budget(owner_chat, text, role="system", system_type="retired_settings_notice")
+        text, said = environment_review_notice(keys, said=True)
+        send_with_budget(owner_chat, text, role="system", system_type="retired_settings_notice", progress_meta=said)
         update_state(lambda st: _mark_retired_settings_notified(st, marker))
     except Exception:
         log.debug("environment review keys owner notice failed", exc_info=True)
@@ -774,40 +798,44 @@ def _startup_review_pool_notice(settings: dict) -> None:
             if receipts.close_as_history(outcome, document, update_state, digest, record):
                 continue
             in_force = receipts.environment_catalog_in_force(outcome, document, settings)
-            text = (_environment_pool_message(snapshot_path, in_force) if in_force is not None else
-                    owner_message(outcome, snapshot_path, environment_retired_keys=environment_retired_review_keys()))
+            text, meta = (_environment_pool_message(snapshot_path, in_force) if in_force is not None else
+                          owner_message(outcome, snapshot_path, environment_retired_keys=environment_retired_review_keys(), said=True))
             if not text:
                 continue
-            send_with_budget(owner_chat, text, role="system", system_type=REVIEW_POOL_NOTICE_TYPE)
+            send_with_budget(owner_chat, text, role="system", system_type=REVIEW_POOL_NOTICE_TYPE,
+                             **({"progress_meta": meta} if meta else {}))
             receipts.mark_reported(update_state, digest, record)
     except Exception:
         log.debug("review pool migration notice failed", exc_info=True)
 
 
-def _environment_pool_message(snapshot_path: str, catalog_text: str) -> str:
-    """The ONE owner-chat message when the catalog the environment carries, not the factory
-    rows the migration prepared, is the review pool: it names what runs, and says loudly
-    when no row is marked (``pool_empty``: the Main model reviews alone)."""
+def _environment_pool_message(snapshot_path: str, catalog_text: str) -> tuple[str, dict]:
+    """One notice about the actual environment pool. Its raw rows, errors and paths are literal values."""
     from ouroboros import reviewer_slot_config as rs
     from ouroboros.review_pool_migration import ROLLBACK_SENTENCE
 
-    where = (f"Snapshot: {snapshot_path}. {ROLLBACK_SENTENCE}" if snapshot_path
+    where = ("Snapshot: {snapshot}. " + ROLLBACK_SENTENCE if snapshot_path
              else "No snapshot could be written, so there is no rollback source.")
-    head = ("⚙️ Review pool: the subagent catalog set in the environment (OUROBOROS_SUBAGENTS) is in force. "
+    head = ("Review pool: the subagent catalog set in the environment (OUROBOROS_SUBAGENTS) is in force. "
             "This document had no review settings of its own (no authored review lanes, no saved subagent "
             "catalog), so the factory reviewer rows were prepared for it — but a catalog the environment "
             "carries is explicit configuration and runs instead; the factory rows do not.")
     state = rs.review_pool_state(catalog_text)
+    values = {"snapshot": snapshot_path} if snapshot_path else {}
     if state["state"] == "error":
-        body = f"That catalog cannot be read ({state['error']}): no review runs until it is repaired."
+        body = "That catalog cannot be read ({error}): no review runs until it is repaired."
+        values["error"] = state["error"]
     elif state["state"] == "empty":
         body = ("None of its rows is marked “Reviewer”, so the review pool is empty (pool_empty): the Main model "
                 "reviews alone, one model with no second opinion.")
     else:
         rows = rs.review_pool_rows({"OUROBOROS_SUBAGENTS": catalog_text})
-        body = (f"{len(rows)} reviewer rows, {len({row.target_id for row in rows})} distinct models: "
-                + "; ".join(f"{row.slot_id} ({row.target_id})" for row in rows) + ".")
-    return "\n".join([head, body, f"{where} Adjust in Settings → Agents or in the environment."])
+        body = "{n} reviewer rows, {models} distinct models: {rows}."
+        values.update(n=len(rows), models=len({row.target_id for row in rows}),
+                      rows="; ".join(f"{row.slot_id} ({row.target_id})" for row in rows))
+    template = "\n".join([head, body, f"{where} Adjust in Settings → Agents or in the environment."])
+    text, meta = host_notice.phrase("review_pool_environment", template, **values)
+    return f"⚙️ {text}", meta
 
 
 def _prune_event(event_type: str, keys: tuple, **reports: dict) -> None:
@@ -842,7 +870,7 @@ def _prune_worktrees() -> None:
         from supervisor.queue import task_settlement_liveness
 
         reasons: Dict[str, str] = {}
-        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons)
+        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons, stop=_stop_requested)
         holds = maintenance_jobs.Holds()
         for path, reason in sorted(reasons.items()):
             holds.note(reason, path)
@@ -917,10 +945,14 @@ def _memory_journal_sizes(root: pathlib.Path) -> Dict[str, Any]:
     return {"errors": errors, "journal_bytes": sizes}
 
 
-def _startup_prune_sweeps(*, preserve_task_sources=False, recovery_report=None):
+def _startup_prune_sweeps(*, preserve_task_sources=False, recovery_report=None, saved_queue_gap=""):
     """Boot's housekeeping: note whether recovery left a gap and what it left unresolved, reap the fallback
     scripts (only before intake, when none can be live) and observe the memory journals' sizes once per generation.
     History-sized retirers run in the maintenance child; queue-owned copies stay on the custody pass."""
+    if saved_queue_gap:
+        report = recovery_report or {}
+        recovery_report = {**report, "errors": [f"Saved queue set aside: {saved_queue_gap}", *report.get("errors", [])]}
+        preserve_task_sources = True  # a valid replacement does not establish the missing queue's ownership
     _STARTUP_RECOVERY_GAPS[0] = bool(preserve_task_sources and (
         recovery_report is None or recovery_report.get("errors") or "*" in recovery_report.get("unresolved", [])))
     from ouroboros.maintenance_retirement import record_startup
@@ -971,24 +1003,30 @@ def _prune_review_checkouts(*, stop_event: Any = None) -> None:
         _retirer_threw("review_checkout_prune", "Review checkout prune failed", exc)
 
 
-def _cursor_refresh_settled_terminals(live_task_ids: Any = None) -> None:
+def _cursor_refresh_settled_terminals(live_task_ids: Any = None) -> bool:
     """Cursor-driven pass: runs settled OUTSIDE a generation's reconcile outcomes (terminal-boundary
     settlements, earlier generations) never reappear in the orphan sweep, so their stored evidence
     would stay stale forever. Bounded to newly appended custody rows per tick; reads the same
-    live-owner source as both custody surfaces (a still-billing owner defers the heal). At BOOT it
-    runs AFTER the D1a backfill (``_startup_custody_sweep``), keeping its ``boot_backfill`` attribution."""
-    try:
-        from ouroboros.delegate_terminal import refresh_recently_settled_terminals
+    live-owner source as both custody surfaces (a still-billing owner defers the heal). Its first run is
+    the first periodic pass, after the boot's D1a backfill (``_startup_custody_sweep``) kept its own
+    ``boot_backfill`` attribution.
+    A failure reaches the periodic step's guard (a named row and its streak); a planned store handoff
+    (migration, retirement) returns False, neither failure nor recovery."""
+    from ouroboros.delegate_terminal import refresh_recently_settled_terminals
+    from ouroboros.store import StoreMigrating, StoreRetired
 
-        refreshed = refresh_recently_settled_terminals(DATA_DIR, live_task_ids=live_task_ids)
-        if refreshed:
-            log.info("Cursor refresh healed %d stale terminal result(s)", refreshed)
-    except Exception:
-        log.debug("Cursor terminal-refresh pass failed", exc_info=True)
+    try:
+        refreshed = refresh_recently_settled_terminals(DATA_DIR, live_task_ids=live_task_ids, propagate_handoff=True)
+    except (StoreMigrating, StoreRetired):
+        return False
+    if refreshed:
+        log.info("Cursor refresh healed %d stale terminal result(s)", refreshed)
+    return True
 
 
 def _startup_custody_sweep() -> None:
-    """Both custody surfaces, swept once per generation at supervisor startup.
+    """Local custody repair, once per generation at supervisor startup, never waiting on an engine or SSH; delegated
+    runs wait for the generation's first periodic pass, due on the first tick after readiness.
 
     Live owners can survive an in-process supervisor revival. The shared
     installation daemon and those owners keep their existing custody.
@@ -1032,14 +1070,14 @@ def _startup_custody_sweep() -> None:
                 "Startup custody sweep left prior-generation peer SSH masters alive: %s", unsettled)
     except Exception:
         log.debug("Prior-generation peer SSH startup settle failed", exc_info=True)
-    _reconcile_delegated_runs(_live_task_ids, remote_engines=False)  # a boot never waits on SSH
     try:
-        # D1a boot backfill, ONCE per generation and AFTER the orphan reconcile
-        # (so this generation's settlements are already visible to the audit):
-        # a run settled in a PREVIOUS generation never appears in any current
-        # pass's outcomes, so the sweep-side refresh above can never reach its
-        # task's stored disclosure — the backfill joins from the stored terminal
-        # results instead and heals every generation-crossing stale row.
+        # D1a boot backfill, ONCE per generation. A boot runs no orphan reconcile (it never waits on
+        # an engine or on SSH): this generation's settlements are healed by the first periodic pass,
+        # whose reconcile parks every closing receipt in ``delegated_runs`` for the cursor refresh run
+        # right after it (``_cursor_refresh_settled_terminals``). A run settled in a PREVIOUS
+        # generation never appears in any current pass's outcomes, so that refresh can never reach its
+        # task's stored disclosure — the backfill joins from the stored terminal results instead and
+        # heals every generation-crossing stale row, before ``startup:task_recovery`` publishes cards.
         from ouroboros.delegate_terminal import backfill_terminal_reconciliations
 
         refreshed = backfill_terminal_reconciliations(DATA_DIR)
@@ -1139,7 +1177,7 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
 
         # This process's closed operations retry a failed final pointer; a dead controller's open one goes.
         retire_dead_review_pointers_softly(DATA_DIR, stop=lambda: _stop_requested(stop_event))
-        replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows only
+        replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows, then held paid waves
         if _stop_requested(stop_event):
             return
         try:
@@ -1149,7 +1187,7 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
             raise
         if not _stop_requested(stop_event):  # history-sized named jobs: the maintenance children, never here
             from ouroboros.maintenance import child
-            child.request(retry=True)  # both lanes owe a look; trash retries unchanged entries atomically
+            child.request(retry=True)  # the lanes owe a look; trash retries unchanged entries atomically
             _tick_maintenance_child()
         _step_recovered("reconcile_sweep")
     except Exception:
@@ -1164,9 +1202,9 @@ def _tick_maintenance_child() -> None:
     thread reads the job facts and spawns its child only when one is due. No argument: the supervisor's patched
     stand-ins and the cost contract call it bare, and a lane no producer asked for reserves no look."""
     from ouroboros.config import REPO_DIR
-    from ouroboros.maintenance import child
+    from ouroboros.server_boot import maintenance_lanes
 
-    child.tick(pathlib.Path(DATA_DIR), pathlib.Path(REPO_DIR), owed_only=True)
+    maintenance_lanes().tick(pathlib.Path(DATA_DIR), pathlib.Path(REPO_DIR), owed_only=True)
 
 
 class HostDuty(NamedTuple):
@@ -1187,7 +1225,9 @@ class HostDuty(NamedTuple):
 # child's) are the two other recurring passes of a server process. tests/test_cost_contract.py B7
 # drives each of the three families twice over a scale root and requires the second pass to rest;
 # tests/test_duty_inventory.py fails when the tick starts a pass this table does not name, or a
-# row here names a pass the tick never starts.
+# row here names a pass the tick never starts. The serving lifespan's own 6 h update-check
+# thread (``server_boot.update_check_cadence``) is started outside this tick and carries its
+# checks in ``tests/test_update_check_duty.py``.
 HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("cancel_intent_sweep", _CANCEL_INTENT_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("terminal_delivery_replay", _DELIVERY_SWEEP_LOCK, _run_terminal_duty),
@@ -1197,6 +1237,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("post_task_synthesis_recovery", _SYNTHESIS_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("wal_checkpoint_look", _WAL_CHECKPOINT_LOOK_LOCK, _run_terminal_duty),
     HostDuty("held_continuation_recheck", _CONTINUATION_SWEEP_LOCK, _run_terminal_duty),
+    HostDuty("archive_recovery", _ARCHIVE_RECOVERY_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("owner_pause_settlement", _OWNER_PAUSE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("cold-custody", _COLD_CUSTODY_SWEEP_LOCK, _run_cold_custody),
     HostDuty("custody-maintenance", _CUSTODY_SWEEP_LOCK, _run_periodic_custody_sweep),
@@ -1205,6 +1246,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("schedule-admission", _SCHEDULE_SWEEP_LOCK, _run_schedule_duty),
     HostDuty("subscription-census", _CENSUS_SWEEP_LOCK, _run_census_duty),
     HostDuty(display_projections.DUTY_NAME, display_projections.LATCH, display_projections.project),
+    HostDuty("schedule-watch", schedule_watch.LATCH, schedule_watch.run_duty),
 )
 TWENTY_SECOND_DUTIES = HOST_DUTIES[:7]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
 
@@ -1239,27 +1281,29 @@ def _young_counted(report: Dict[str, Any]) -> Dict[str, Any]:
 
 def _run_drive_custody_pass(stop_event: Any = None) -> None:
     """The settled canonical mailboxes the loop thread's seam left (unread inputs to carry),
-    then settle terminal child and direct drives past retention (a cancelled subagent's at
-    once) through ``task_custody.settle_child_drive`` with the supervisor's probe and
+    then settle terminal child and direct drives past retention (consider cancelled helpers early)
+    through ``task_custody.settle_child_drive`` with the supervisor's probe and
     ownership interlock, at most ``DRIVE_SETTLEMENTS_PER_PASS`` attempts per layout and
     pass, continuing from the previous pass's cursor; crashed-settlement staging is swept
     first. Off the loop thread: each settlement may copy and hash a child store. It stays in
     the server: the queue lock and the liveness probe are this process's. The cursor and each
-    layout's rest (``task_custody.layout_basis``: the layout directory, the terminal-write counter,
+    layout's rest (``drive_pruning.layout_basis``: the layout directory, the terminal-write counter,
     the server generation, the retention setting, the release, plus the earliest retention instant
     of a drive left young) are the ``drive_settlement`` job row; the verdicts of retained drives are
     the ``drive_settlement_verdicts`` meta row, decoded only by a lap that walks. Both are written
     only when they move, so a restart neither restarts the lap nor re-hashes an unchanged retained
     drive, a layout whose inputs stand is not even listed, a task completing elsewhere costs one
     indexed read of the rows written terminal since, and a new drive its creator published
-    (``task_custody.record_drive_arrival``) one look at that drive, its row forgotten here. A drive
+    (``drive_pruning.record_drive_arrival``) one look at that drive, its row forgotten here. A drive
     kept because its custody is not proven is material evidence in the event. The moved drives'
     deletion and the pending child-ref promotions are the maintenance child's jobs."""
     from ouroboros import maintenance_jobs, store
     from ouroboros.headless import (DRIVE_SETTLEMENTS_PER_PASS, HEADLESS_TASKS_DIR, TASK_DRIVES_DIR,
                                     prune_headless_task_drives, prune_task_drives)
     from ouroboros.owner_mailbox import sweep_settled_owner_mailboxes
-    from ouroboros.task_custody import forget_arrivals, sweep_custody_leftovers
+    from supervisor.message_bus import try_get_bridge  # #5099: a receipt this sweep moves reaches open surfaces live
+    from ouroboros.drive_pruning import forget_arrivals
+    from ouroboros.task_custody import sweep_custody_leftovers
     from supervisor.queue import task_settlement_interlock, task_settlement_liveness
 
     def stop() -> bool:
@@ -1268,8 +1312,9 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
     root = pathlib.Path(DATA_DIR)
     sweep_custody_leftovers(root)
     # Canonical mailboxes the loop thread's seam left because unread rows carry inputs to
-    # verify or copy: carried and unlinked here, off the loop thread.
-    mailboxes = sweep_settled_owner_mailboxes(root, stop=stop)
+    # verify or copy: carried and unlinked here, off the loop thread; this process serves the queue, so its live bus
+    # carries each receipt the sweep moves (a process without one passes none and stays durable only).
+    mailboxes = sweep_settled_owner_mailboxes(root, stop=stop, bridge=try_get_bridge())
     row = maintenance_jobs.job(root, "drive_settlement") or {}
     cursors = {key: str(value or "") for key, value in (row.get("cursor") or {}).items()}
     rests = {key: dict(value) for key, value in (row.get("rest") or {}).items() if isinstance(value, dict)}
@@ -1392,7 +1437,7 @@ def _publish_expired_quiz_frames(expired: list) -> None:
         log.debug("Expired-quiz frames after orphan reconcile were not sent", exc_info=True)
 
 
-def _startup_live_task_ids(drive_root: pathlib.Path, *, include_pending: bool = False) -> set[str]:
+def _startup_live_task_ids(drive_root: pathlib.Path, *, include_pending: bool = False, saved=None) -> set[str]:
     """Existing queue/direct/post-task owners; recovery also preserves pending work."""
     from ouroboros.post_task_checkpoint import POST_TASK_SYNTHESIS_INFLIGHT, POST_TASK_SYNTHESIS_LOCK
     from supervisor import queue, workers
@@ -1412,15 +1457,15 @@ def _startup_live_task_ids(drive_root: pathlib.Path, *, include_pending: bool = 
     if include_pending:
         # No-provider startup has not restored PENDING. The saved continuation
         # remains owned by queue restore, never by file/post-task recovery.
-        from ouroboros.task_status import _load_queue_snapshot
-        snapshot = _load_queue_snapshot(pathlib.Path(drive_root))
-        if snapshot.get("_snapshot_invalid"):
-            raise ValueError("startup pending ownership is unreadable")
-        ids.update(str(row["task"].get("id") or "") for row in snapshot.get("pending", [])
-                   if isinstance(row, dict) and isinstance(row.get("task"), dict)
-                   and row["task"].get("_owner_wait_resume"))
-        saved = [row["task"] for row in snapshot.get("pending", [])
-                 if isinstance(row, dict) and isinstance(row.get("task"), dict)]
+        if saved is None:
+            from ouroboros.task_status import _load_queue_snapshot
+
+            snapshot = _load_queue_snapshot(pathlib.Path(drive_root))
+            if snapshot.get("_snapshot_invalid"):
+                raise ValueError("startup pending ownership is unreadable")
+            saved = [row["task"] for row in snapshot.get("pending", [])
+                     if isinstance(row, dict) and isinstance(row.get("task"), dict)]
+        ids.update(str(task.get("id") or "") for task in saved if task.get("_owner_wait_resume"))
         ids.update(accepted_owner_ids(queue, direct=saved))
     return ids - {""}
 
@@ -1451,13 +1496,16 @@ def _recover_terminal_task_files(drive_root: pathlib.Path, protected: set[str]) 
 def _run_startup_task_recovery(
     drive_root: pathlib.Path, repo_dir: pathlib.Path, *, skip_live_data: bool,
     prior_worker_pids: set[int] | None = None,
+    providerless_hold: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """File recovery precedes the orphan reconcile and the caller's actual prune.
 
     Provider boot calls this from the supervisor, after process custody; the
     no-provider lifespan calls it without spawning anything. There is no racing
-    lifespan recovery once a supervisor can run. Unknown/live prior ownership
-    defers the destructive work, without waiting or resurrecting a model task.
+    lifespan recovery once a supervisor can run. Unknown/live prior ownership, or a
+    saved queue the restore would not read as it is (``read_saved_queue``: unreadable,
+    an absence not confirmed, damaged or newer) or whose restore raised, defers the
+    destructive work, without waiting or resurrecting a model task.
     A completed pass then resumes the replies a restart left owed to linked
     Ouroboroses (``server_boot.resume_peer_replies``); a deferred one leaves them owed.
     """
@@ -1468,8 +1516,14 @@ def _run_startup_task_recovery(
     from ouroboros.store import StoreMigrating
     from ouroboros.store_switch import require_published
 
+    def keep_owed_stops():
+        if providerless_hold is not None and providerless_hold():
+            from ouroboros.server_boot import start_held_boot_stops
+
+            start_held_boot_stops(drive_root, providerless_hold)
+
     try:
-        require_published(drive_root)  # the store is published before any recovery write (P1)
+        boot = require_published(drive_root) or {}  # published before any recovery write (P1)
     except StoreMigrating as exc:
         report["errors"].append("store_not_published")
         log.warning("Startup task recovery deferred: %s", exc)
@@ -1477,25 +1531,31 @@ def _run_startup_task_recovery(
     if prior_worker_pids is None or any(pid_is_alive(pid) for pid in prior_worker_pids):
         report["errors"].append("prior_worker_ownership_unconfirmed")
         log.warning("Startup file/task recovery deferred: prior worker ownership is unconfirmed")
+        keep_owed_stops()
         return report
     report["prior_workers_ended"] = True  # the one positive answer; an early return above leaves it unknown
     try:
-        from ouroboros.task_status import _load_queue_snapshot
-        snapshot = _load_queue_snapshot(pathlib.Path(drive_root))
-        saved = [row["task"] for row in snapshot.get("pending", [])
+        from ouroboros.queue_observation import read_saved_queue
+        from supervisor.queue_snapshot import _RESTORE_FAILED, QUEUE_SNAPSHOT_SCHEMA_VERSION
+        found = read_saved_queue(drive_root, schema_version=QUEUE_SNAPSHOT_SCHEMA_VERSION, with_liveness=False)
+        key = str(pathlib.Path(drive_root, "state", "queue_snapshot.json").absolute())
+        if found.status not in {"ok", "missing"} or key in _RESTORE_FAILED:
+            raise RuntimeError("saved task queue undecided")  # nothing is reconciled against a queue not read (#5136)
+        saved = [row["task"] for row in found.document.get("pending", [])
                  if isinstance(row, dict) and isinstance(row.get("task"), dict)]
         _reconcile_cold_custody(drive_root, saved=saved)
         from supervisor.workspace_preparation import recover_interrupted_preparations
         preparations = recover_interrupted_preparations(drive_root, stop=_stop_requested)
-        protected = _startup_live_task_ids(drive_root, include_pending=True)
+        protected = _startup_live_task_ids(drive_root, include_pending=True, saved=saved)
     except Exception as exc:
         report["errors"].append(f"startup_ownership_unconfirmed: {type(exc).__name__}")
         log.warning("Startup task recovery deferred: live/pending ownership is unreadable", exc_info=True)
+        keep_owed_stops()  # a providerless start has neither SavedQueueWait nor an immediate custody tick
         return report
     intent_errors = []
     try:  # its own step: an unsettled new-work intent is no reason to skip the file recovery below
-        from ouroboros.promotion_intent import reconcile_promotion_intents
-        reconcile_promotion_intents(drive_root, protected=protected)
+        from ouroboros.gateway.routing_decision import reconcile_picker_intents  # also gives back their cards
+        reconcile_picker_intents(drive_root, protected=protected)
     except Exception:
         intent_errors.append("promotion_intent_reconcile_failed")
         log.warning("Startup new-work intent reconciliation deferred", exc_info=True)
@@ -1503,6 +1563,11 @@ def _run_startup_task_recovery(
     report["unresolved"].extend(preparations["retained"] + preparations["uncertain"])
     report["errors"].extend(f"preparation:{item}" for item in preparations["errors"])
     report["errors"].extend(intent_errors)
+    boot_report = boot.get("report") or {}
+    if boot_report.get("cancel_latch_recheck_error"):
+        report["errors"].append("cancel_latch_recheck_deferred")  # a new latch hold might not have been recorded
+    if (boot_report.get("question_publications") or {}).get("error"):
+        report["errors"].append("question_publications_deferred")  # a new question hold might not have committed
     excluded = protected | set(report["unresolved"])
     if report["errors"]:
         log.warning("Startup task file recovery has gaps: %s", report)
@@ -1527,13 +1592,8 @@ def _run_startup_task_recovery(
     except Exception:
         report["errors"].append("synthesis_recovery_failed")
         log.warning("Root post-task synthesis recovery at startup failed", exc_info=True)
-    from ouroboros.obligations import members
-    try:
-        report["unresolved"].extend(facts.get("task_id", identity) for identity, facts in members(drive_root, "unknowns").items())
-    except Exception:
-        report["unresolved"].append("*")
-        report["errors"].append("unknown_obligations_unavailable")
-        log.warning("Startup repair gaps unavailable; destructive pruning remains deferred", exc_info=True)
+    from ouroboros.startup_task_files import recheck_recovery_gaps
+    recheck_recovery_gaps(drive_root, report, log=log)
     from ouroboros.server_boot import resume_peer_replies
 
     resume_peer_replies(drive_root)  # their producers are reconciled above

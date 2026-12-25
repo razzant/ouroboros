@@ -1,17 +1,12 @@
 # Creating Skills for Ouroboros
 
-This is the practical guide for **writing your own skills** that
-Ouroboros can install, review, enable, and execute. It is the
-single place where the manifest schema, the `PluginAPI`, the review
-checklist, the lifecycle (install → review → enable → execute), the
-widget render schemas, skill sources and publishing are explained
-together.
+Before writing a skill, search connected sources with `skill_search`;
+preview a result with `skill_search(id="<source>/<name>")`.
 
-If you are looking for the *runtime* architecture (how the loader
-imports plugins, how the review pipeline is wired, etc.),
-read [`docs/ARCHITECTURE.md`](ARCHITECTURE.md). If you want to know
-exactly what a reviewer model is asked to check, read the "Skill
-Review Checklist" section of [`docs/CHECKLISTS.md`](CHECKLISTS.md).
+This guide covers manifests, PluginAPI, widgets and the lifecycle from
+authoring through publication. See [Architecture](ARCHITECTURE.md) for the
+runtime and [Skill Review Checklist](CHECKLISTS.md#skill-review-checklist)
+for review criteria.
 
 ## What is a skill?
 
@@ -22,9 +17,9 @@ review or acceptance before they run. Disk copies use the configured review;
 source installs also support trusted-source acceptance and, in Cyber Pro only,
 Ouroboros's recorded self-check (see "Sources and publishing"). Skills authored by the current Ouroboros agent session carry
 both payload-local `.self_authored.json` and owner-state
-`data/state/skills/<name>/self_authored.json` markers for provenance
-only: they are admitted like any other disk copy, by the review the current
-mode requires (see **Review** under the lifecycle below).
+`data/state/skills/<name>/self_authored.json`. These markers and install history
+record provenance. The same admission rules apply as for any other disk copy
+(see **Review** under the lifecycle below).
 
 **Owner attestation (Skip review / Turn on anyway).** For a skill from any
 origin, the OWNER may skip the expensive LLM review of its exact bytes via the
@@ -349,9 +344,12 @@ holds them, so keep the label and the text short. A press does the chip's
 
 A `message.action` appears on Ouroboros's saved replies, never on the owner's
 own rows or on work cards: an icon control between the reply's Reply and Copy
-(its accessible name is `label`, its tooltip `title`) and an item in the row's
-menu, in words. Its `skill.request` with `with: message` POSTs JSON
-`{text, row_id}`: the reply's plain words and its row address. With
+(beside Reply alone on a question card, which has no Copy; its accessible name
+is `label`, its tooltip `title`) and an item in the row's menu, in words. Its
+`skill.request` with `with: message` POSTs JSON `{text, row_id}`: the words the
+reader sees (a question card's question alone, never its answers or field; a
+formula once, as its TeX; a code block's lines without its label or Copy; a link
+as its label) and its row address. With
 `with: draft` it POSTs `{text}`, the visible room's draft; with `none`, `{}`.
 A 2xx answer may carry `{notice}`, shown as one line (otherwise "<label>:
 done."). A failure shows one line naming the label and keeps the draft;
@@ -436,14 +434,15 @@ flowchart LR
   `data/state/skills/<name>/install.json`, outside the payload. ClawHub
   installs also keep their `.clawhub.json` sidecar; skills installed from the
   hub by earlier versions keep `.ouroboroshub.json`.
-- **Review** uses `skill_review` → `review_change(subject="skill")` (`tools/review_skill.py`).
-  Panel composition, verdicts and author acceptance follow the [Skill Review Checklist](CHECKLISTS.md#skill-review-checklist),
-  not a separate skill policy. A `surface="skill"` ledger record projects into `review.json`, bound to all runtime-reachable
-  payload bytes; edits stale it. Change-focused review sees the manifest, changed files and diff, with unchanged files
-  readable, and judges the whole skill. Authors may finish through
-  `skill_review(author_disposition="accepted", author_rationale=…)` with current preflight; see “Skill Review Checklist” below.
-  An addressed owner message can return the tool pending while reviewers finish; the same call later collects at $0.
-  `.self_authored.json` and installation history are provenance, never approval; self-authored skills use the same lifecycle.
+- **Review** uses `skill_review` → `review_change(subject="skill")` under the
+  [Skill Review Checklist](CHECKLISTS.md#skill-review-checklist). The panel judges
+  the whole skill, with unchanged files readable during change-focused review.
+  For an installed payload, the originating job projects the ledger verdict into
+  `review.json` and resumes setup only for matching bytes. Edits stale it.
+  Authors can finish with `author_disposition="accepted"`, `author_rationale`
+  and current preflight. A returned `review_reference` with the skill name
+  reads the record at $0, even after edits or uninstall, without running setup;
+  only its recipient task or recorded Continue can read it.
 - **Isolated deps** (pip / npm / uv / node) install into
   `data/skills/<bucket>/<name>/.ouroboros_env/`. Status is recorded
   in `data/state/skills/<name>/deps.json`. On the app's host Python specs install with the app's own pip, at least
@@ -476,6 +475,55 @@ flowchart LR
   through the in-process loader; extensions with reviewed isolated deps are
   cataloged and dispatched in short-lived child processes so a dependency crash
   or Rust/C abort cannot crash the server.
+
+### Review a local replacement before switching
+
+Use an ordinary top-level task. Name the local External, OuroborosHub or ClawHub
+skill by its installed directory. Put the complete replacement in a separate
+folder under `active_workspace`, `task_drive`, `artifact_store`, `user_files`
+or `deliverables` and give its readable relative path. Include exactly one
+root manifest (`SKILL.md` or `skill.json`); limits are 32 MiB, 2,048 entries
+and 32 levels. Omit links (including hard links), special files, VCS metadata,
+host state, caches and environments. Built-ins, deployment-managed skills,
+connected folders and installed Git trees are excluded. Activation with
+loadable native executables requires Cyber Pro.
+
+1. Review the staged copy while the installed version stays in place:
+   ```text
+   skill_review(skill="weather", candidate={"root": "active_workspace", "path": "release/weather"})
+   ```
+   Reviewers get the frozen files and a list of empty directories and POSIX
+   owner-executable files. `Replacement preview` lists keys, permissions, dependencies and possible
+   downtime. Even a byte-identical replacement can need new grants for keys
+   allowed through a secret form, or a dependency rebuild. Save the whole
+   `Review reference:` JSON as `ref`, including
+   `job_id` when present. Read it at $0 with
+   `skill_review(skill="weather", review_reference=ref)`. Wait for a settled
+   independent verdict. At least one responding, counted reviewer must have received
+   the full payload brief or a usable path to the frozen copy. A remote session needs
+   the full brief inline. Readback reports `candidate_review_evidence`.
+2. To switch, use the same package and returned reference:
+   ```text
+   skill_update(name="weather", mode="activate",
+                candidate={"root": "active_workspace", "path": "release/weather"},
+                review_reference=ref)
+   ```
+   Activation needs payload write access. It reruns preflight and applies the
+   current review gate without ordering a panel. Review again if either package
+   changed, including an executable flag or empty folder. Let pending reviews and source
+   updates finish. On `skill_in_use`, retry after the Live call, script tree, skill-bound
+   MCP session, extension load or child request (including any stream) ends. The volume
+   must support a native rename that refuses to replace an existing folder.
+3. Read `activation` and `readiness_blockers`. Off stays Off; if the result is
+   `installed_awaiting_grants`, use **Grant access** for those files. If it is
+   `installed_blocked` (for example, a conflicting skill is on), resolve the
+   named blocker. Check `extension_peer_reconcile` for affected extensions.
+   When server reconciliation was requested or failed, check
+   `list_skills(name="weather")` and try the skill once ready. `previous_kept`
+   names the previous folder when found, usually `.rollback/<name>.previous`.
+   With `restored: true`, fix the cause and retry using the same reference if
+   both inputs still match. On `restore_failed`, keep the reported copies and
+   journal in place for recovery.
 
 ## Data layout for stateful skills
 
@@ -733,13 +781,13 @@ Both lists use the same fields. Unknown keys or an ID repeated anywhere reject t
 - `task_session` and `browser_policy` control call lifetime (DEVELOPMENT §12).
   `browser_policy` requires `task_session: true`.
 
-When the skill is accepted for its current bytes, enabled, has its blocking grants and its packages are
-ready, its card offers **Connect tools**. The owner confirms the listed servers and
-any others that turning MCP on would start. Connect sets `MCP_ENABLED` and writes
-one row per declaration (`id`, `name`, `enabled`, `transport: stdio`, `skill`, both flags).
-It preserves other settings, skips identical writes and refuses ID conflicts.
-For `skill_owner_action(action="connect_mcp")`, use `preview: true` first, then the
-owner's answer as `owner_source` with the preview's `settings_digest`.
+Once the current bytes are accepted, the skill is on, blocking grants are in place and packages are ready,
+**Connect tools** asks the owner to confirm the declared servers and any other enabled servers that MCP
+would start. Connect sets `MCP_ENABLED` and keeps one row per declaration (`id`, `name`, `enabled`,
+`transport: stdio`, `skill`, both flags). Other settings stay as they were; inherited servers stay at launch,
+including their credentials. Connect skips identical writes and refuses ID conflicts.
+For `skill_owner_action(action="connect_mcp")`, use `preview: true` first, then the owner's answer as
+`owner_source` with the preview's `settings_digest` (CLIENT_CONTRACT §11).
 
 The row stores no command. Listing, Test and calls derive binary, entry, cwd and flags from the installed
 skill. Moving it or the runtime needs no reconnect. The skill supplies granted settings
@@ -907,6 +955,7 @@ calls and runtime behaviours:
 | `inject_chat` | With the owner's `inject_chat` grant, `POST /chat/inject` accepts text, an inline image or `attachments` (`[{path, name?, mime?}]`: up to 25 regular files confined to the skill's state root, copied without the former 50 MiB cap to `data/uploads` and staged for the task; file-only messages need no text). The bundled Telegram owner bridge may send a failed download as `{name, mime?, size?, unavailable, limit_bytes?}` instead of a file (`unavailable` is `too_large` or `download_failed`), without a path or bytes and with an optional caption. Optional `reply_to` names a row or `task:<task_id>` as a reference (routing only for the bundled [Telegram bridge](../skills/telegram/SKILL.md)'s Project Reply). For one authored row, sibling `reply_excerpt: {text, start_utf16}` is the sender’s rendered citation (CLIENT_CONTRACT §5). Optional `ui_control` (`{name}`) marks text one of the skill's controls composed (an inline button's command): the press is the owner's and the words are not, so the host writes no owner message for it (it takes no `client_message_id`; `owner_text`, malformed or combined: `400`). The same grant lets the skill relay the owner's decision-card answer through `POST /chat/decision` (`{request_id, decision_id, option_index?, comment?}`, the `POST /api/decisions` contract); only the bundled Telegram bridge may add `surface` (`{kind: "telegram", conversation_id, bot_id}`) to retain the reply address of a late answer (other skills: 400; malformed: ignored), and `attachments` (one `/chat/inject` item: its parked file or failed-download fact) so a Reply answers with its file and verbatim caption, or the file alone (other skills: 400). The host stores it like any owner upload and records it only with that request's own winner: a replayed request or a losing one keeps no copy, and the answer reaches the asking work with the file staged or the reason it never arrived. The bridge's `{request_id, decision_id, rejoin: true}` reads, writing and delivering nothing, whether that very request is the recorded answer (200 with the receipt a replay returns, else 404 `request_not_recorded`; 503 when unreadable): the first lookup of an ordinary Reply to a question is the read that decides receiving, and only an authoritative `request_not_recorded` for an open question lets the bridge receive the file — an unreadable or unreachable read downloads and submits nothing, sends one notice that the receipt could not be confirmed and never replays that question by itself, while ordinary polling goes on; a redelivered update rejoins its answer without receiving it again, a known answered or closed card is final before any download, and an unknown outcome is settled by request, never by equal words or bytes. A message that carries a `client_message_id` becomes an addressable operation: the host answers with its `operation_ref` (`<chat_id>:<client_message_id>`) on 202, 200 and 504; a repeated delivery of the same message — matching words, ordered attachments (byte identity or delivery failure facts), Reply address, and excerpt text and UTF-16 offset — rejoins it instead of enqueueing again (a different message under a reused id is refused with 409; a `reply_excerpt` with no readable authored source with 400, named or not); `503` with `code: "not_accepted"` allows the same delivery to retry, not a delivery with unknown outcome; an inline image and the attachments also appear in the owner's chat bubble from the host's stored copy, while the image still reaches the model as before (inline bytes that are not a proven image are kept as an ordinary file and never sent as an image; base64 over 50 MiB decoded is refused with 413); `GET /chat/operations/{operation_ref}` reports the skill's own accepted message (`pending`, `running` with its task or turn, the durable answer (a host notice's is its phrase, with its `notice`: code, step, raw details and line), a terminal task status, or `lost` after a host restart or when the host's own acceptance write failed); and `POST /chat/cancel` (`{operation_ref, reason?}`) runs the existing cancellation owner on work that message started, answering `cancelled`, `already_terminal`, `unresolved` or `cancel_unsupported` — never a cancellation that did not happen. |
 | `presence` | A reviewed transport skill may submit authenticated non-owner conversation events to the Host Service Presence boundary and poll only their correlated late work. Requires an explicit content-hash-bound owner grant. |
 | `notify_owner` | The skill may tell the owner one thing through `POST /notify` after an explicit owner permission grant (see "Telling the owner something" below): one bounded plain sentence the host shows in the owner's chat as a System row signed with the skill's name. It wakes no model; narrower than `inject_chat`. |
+| `project_notice` | With the owner's grant, the skill may leave one signed line in an open Project it names through `POST /project-notice` (see "Leaving a note in a Project" below). It wakes no model and is not mirrored. |
 
 `chat.typing` is a start/resume/activity-change wake, not proof of an active
 reply or an exactly-once start. The bundled Telegram bridge reads the internal
@@ -1006,8 +1055,8 @@ link that hold it: a check that failed, is still running or never ran sends the 
 armed. A draft that is no token (a space or line break inside, more than 512 characters) is said so in the page and
 never checked or sent; the identity route answers it 400, never `refused`. Finish saves the token alone in its one
 settings write, never the code; the completion route refuses a card's values from the Telegram Mini App, since a code names the account's owner.
-Once that write is saved, the owner's consent (the code and the options) is noted in `state/skill_starter.json`
-(`connections`), never in Settings or a log. Once the skill serves, the host makes one post of every
+Before that write the owner's consent (the code and the options) is noted in `state/skill_starter.json`
+(`connections`), never in Settings or a log; a code that cannot be noted saves nothing. Once the skill serves, the host makes one post of every
 `store: skill_settings` value of the card that shares a route (here the code and the option) to
 `/api/extensions/<skill>/<route>` from the server itself over
 loopback, so the route's own guard (owner changes only from the owner's local session) reads it as local; no request
@@ -1038,14 +1087,14 @@ re-seed, an update before its review or Skip). A granted key is read as currentl
 value the owner saved, rotated or deleted during a running task, while that task keeps
 its own model, account and review settings; a value your code already copied or cached,
 a running companion's environment included, is not refreshed for you ("Asking the owner for a secret"). Host permissions such as `inject_chat`, `presence`,
-`notify_owner` and chat event subscriptions also require explicit owner consent for the accepted version. The
+`notify_owner`, `project_notice` and chat event subscriptions also require explicit owner consent for the accepted version. The
 desktop launcher's owner-grant bridge records these grants.
 
 Grants bind to exact bytes. A Repair started from Skills for the same local or Hub installation can keep
 explicitly granted, still-requested keys after a verified text edit and a clean or warnings review of those files.
 Revoked keys, host permissions, reinstalls and catalog updates do not inherit grants this way. Off stays Off.
-An extension's `notify_owner` granted to the earlier files is only held: the extension loads with its keys, and
-`POST /notify` refuses until it is granted for the repaired files. A script's missing permission still refuses its run.
+An extension's `notify_owner` or `project_notice` granted to the earlier files is only held: the extension loads
+with its keys, and `POST /notify` or `/project-notice` refuses until it is granted for the repaired files. A script's missing permission still refuses its run.
 Old grants still cover their unchanged files. Without a proven link, use **Grant access** after review if auto-grants
 are off; no value needs re-entering. That explicit grant can follow the next verified Repair.
 
@@ -1054,7 +1103,7 @@ UTF-8 stdio setting where the host starts the process itself — a Python script
 extension's own Python process ("Manifest schema", script stdio).
 
 Missing host permissions, protected core keys and keys covered by the last grant decision block enablement
-(`toggle_skill` returns `SKILL_TOGGLE_ERROR`, `code: "grants"`). Pending fields and a held `notify_owner` do not. The
+(`toggle_skill` returns `SKILL_TOGGLE_ERROR`, `code: "grants"`). Pending fields and a held `notify_owner` or `project_notice` do not. The
 Skills card offers **Grant access**; granting, enabling and recording who wrote the files are separate.
 
 `OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS` defaults on (Settings → Permissions and checks). Executable review,
@@ -1073,7 +1122,8 @@ polling and justified owner-event mirroring. Their review and runtime obligation
 trailing text included) as emergency intent. Only the positively bound owner/chat pair can stop, or, while no
 pair is bound yet (a slot read as positively free), a positive private sender: the bridge decides who that is.
 Unavailable or unauthorized Panic returns `503 {ok:false,error}` and never falls through to ordinary
-chat; this refusal of command-looking text is intentional. Accepted Panic returns `202 {ok:true,status:"accepted"}`,
+chat; this refusal of command-looking text is intentional. `503` with `code: "panic_unconfirmed"` (up to 1.5 s) means
+the stop already runs, its saved stop unconfirmed (durability unknown: it may still be saved): never resend it. Accepted Panic returns `202 {ok:true,status:"accepted"}`,
 without a correlated operation or delivery replay, even with `client_message_id`. Telegram exposes owner
 Panic in every command mode, including strict; it sends once. Its clock-dependent rejection of old messages
 and boundary-second limits are defined in `CLIENT_CONTRACT.md` §15. A rejected message's previous outcome
@@ -1131,7 +1181,7 @@ contributes:
 - `effect` is one fact with three consumers: Advises (autonomy) refuses everything but a declared read; a Silent or
   Paused place refuses all but reads aimed at it; the Safety Supervisor skips declared reads at Outgoing and + Commands and
   reads `message` as words (a flagged call of any tool returns to the mind once; an identical call from a later step
-  lets a SUSPICIOUS one through, and a DANGEROUS one in Cyber Pro, recorded; elsewhere a DANGEROUS one waits for your
+  lets a SUSPICIOUS one through once, and a DANGEROUS one in Cyber Pro, recorded; elsewhere a DANGEROUS one waits for your
   human's card holding the words and destination, and with no verdict words wait in every mode). A tool that reads
   or writes depending on its arguments is `write`, unless its `sends:` block declares which calls deliver words: a
   call whose every `when` selector holds one of its listed values is `message`, attributed by that block's
@@ -1140,19 +1190,21 @@ contributes:
   reads speech from argument names, and no verdict marks a call speech. A built-in tool without declarations, such
   as `github_write`, declares no words (it can carry a comment body): outside Cyber Pro a DANGEROUS call of it waits
   for its exact call on your human's card, and in Cyber Pro its unread hold stays advice. An MCP tool is a declared
-  read when its configured server marks it `readOnlyHint: true`, otherwise `write`; that hint is trusted, so a server
-  lying about a write runs it unchecked, and Advises may call the tools a server marks read-only.
+  read when its configured server marks it `readOnlyHint: true` (a server annotation, not a review), otherwise
+  `write`; a server lying about a write runs it unchecked, and Advises may call the tools a server marks read-only.
 - `gesture` adds or removes a reaction-like response on one message, never speech, a pin or an edit. A focus sees its
   door beside the send doors, `message` prefilled only from `event.message.message_id`. With no send door a non-silent
   finish is still posted, so a reaction alone finishes `silent=true`.
 - `target`/`conversation`/`thread` attribute each destination; dotted names select nested arguments. Where Places
   apply, independent lists of several conversations and several threads refuse non-read calls, even without `touches`.
-  `text` (default: the argument named `text`) names the words: your human's
-  answer on a card holding those exact words as whole lines and every place and address the call reaches (each
-  place's label, and its exact address where another it reaches shares that label; each recipient outside a place's
-  own conversation; each group address with its effect, as `write: Drafts · account A`) sends the message in every
-  mode, held, flagged or before any check (a call declaring neither, such as an MCP tool, uses its exact call for
-  that card); the host checks the card was answered, not the answer.
+  `text` (default: `text`) names the words. Where mode and deployment policy allow, your human's answer on a card
+  holding them once as whole lines and, outside them, exactly the places and addresses the call reaches, a line each
+  (`Audience:` and a place's route and place, or another recipient with the account and thread its call names and
+  your skill's name, as canonical JSON; no card answers for a broad or blank account; a group address alike after its
+  effect, as `write: {"account_id": "A", "connector": "mail", "conversation_id": "Drafts"}`) can release the call
+  before a check (one declaring neither: its exact call). Later or unordered owner input requires a reading;
+  an unavailable check cannot release that stale card. The host checks that the card was answered, not what the
+  answer meant, and promises no send.
   Declare `account_id` for multi-account writes:
   an exact account outside all applicable Place scopes remains an ordinary tool target, including in Acts.
   Unresolved targets inside applicable scopes retain the Silent/Paused hold. Use the same canonical account key
@@ -1542,6 +1594,13 @@ an external request already accepted by the provider.
 Paused, consciousness Off/Panic, or no matching wake returns `silent` (heard).
 That final decision stays on the accepted room record: a retry stays silent after On,
 without creating a task document or retained context-source blob for the heard event.
+A matching event is heard the same way, final, once the total budget is spent and the focus it would start needs
+paid admission (a known positive or unknown API price, or a route whose own receipts showed a charge: reason
+`budget_exhausted` in the local history; a focus whose next call can still run free, a known $0 tariff included,
+still starts, priced here by its text tariff, so a call that then sends an attached image to a model whose tariff
+charges media separately is refused at that call; raising the budget later wakes nothing); a cost ledger that
+cannot be read returns `cost_accounting_unavailable` with `disposition: retry` and `retry_after` instead, never a
+heard answer.
 A connector that saw `GET /identity.presence_attention_version: 1` sends `attention_version: 1`
 on `POST /presence/turn` or as a query parameter on `GET /presence/work/{work_ref}`. A successful
 view adds `attention: {decision}`: `heard` (saved), `handed_off` (accepted by running work, not
@@ -1555,7 +1614,7 @@ An exhausted or unknown allowance returns `consciousness_allowance_exhausted`,
 offer it again after that time; it is never a heard answer. Physical capacity keeps the existing
 `presence_capacity_full` retry response. A matching event focuses consciousness in
 that room under the owner's autonomy level and allowance, independently of its own
-clock. Before allowance, rate or capacity is consulted, the conversation's current author, else its
+clock. Before the total budget, allowance, rate or capacity is consulted, the conversation's current author, else its
 sole reader (a promoted or follow-up root of this place and conversation whose loop reads mail or
 is in an unheld cold sleep, or an author parked for its review or private question, whose wait
 wakes and retakes the conversation before any model call), receives later arrivals as typed
@@ -1990,8 +2049,9 @@ print a concise success/failure marker or write structured state under
 
 ## Returning a later answer (`POST /late_result`)
 
-A connector with the existing `presence` grant may opt in on the manifest's reviewed message-tool row:
-`late_result: true` means that tool sends a request expecting an answer. Other tools get no reference. A supported
+A connector with the existing `presence` grant may opt in on its reviewed message-tool row; an unmodified
+built-in without a Place may too, without the grant: `late_result: true` means that tool sends a request expecting
+an answer. Other tools get no reference. A supported
 host advertises `late_result_version: 1` from `/identity`. After normal tool admission it can supply `ctx.call_ref`
 for that call in a proven local Main or Project. Keep it private, never in the peer request, tool output, or UI.
 A Place without a local-only route, unknown address, or older host supplies no usable reference: keep the answer
@@ -2051,27 +2111,62 @@ at the moment you chose (a calendar keeps its own clock).
 Prefer `inject_chat` when the event needs Ouroboros to think or act (it starts a
 turn); `notify_owner` is for facts the owner should simply see.
 
+## Leaving a note in a Project (`POST /project-notice`)
+
+A skill that files short facts into the owner's Projects (a mailbox's "Delivery
+moved to Friday" in the Project it routes mail to) declares `project_notice`,
+an ordinary grant like `notify_owner` (auto-grant or **Grant access**; Off and
+Repair as any grant) covering every open Project, later ones too. The skill
+names the destination, from its own settings:
+
+```json
+{"project_id":"mail","delivery_key":"mailbox:42","text":"A parcel is ready for pickup."}
+```
+
+These three fields form the request. `text` is one plain line up to 400
+characters; `delivery_key` is your stable id of 1–128 ASCII letters, digits or
+`_.:-`. An ID naming no open Project (unknown, closed, or Main) returns `403`
+and writes nothing. Only `"project_id": null` names Main, under `notify_owner`:
+this installation's Main, never `/notify`'s primary chat. `GET /identity`
+advertises `project_notice_version: 2`.
+
+A line owed to the room a work ran in may add `expected_incarnation`, that
+Project room's identity when the line was decided (`incarnation` of
+`extension_late_result.letter_room`). A Project closed and reopened since is
+another room: `403`. While the host cannot prove the identity: `503`.
+
+The host writes one System row (`system_type: "project_notice"`) signed
+`Notice · <skill>` in that room alone. A Reply names the skill; memory reads
+its words as program data. Older kernels see only the receipt line. No mirror,
+task or model turn starts on delivery.
+
+The token authenticates the skill on entry. After reading the body and waiting
+for the writer, the host rechecks enablement, executable acceptance, content
+hash and current grant (`403` on refusal). A started write settles even if
+the client leaves. No grant lock: later Off or update does not retract admission.
+A Project close before commit refuses the write; a later close leaves it intact.
+
+Only `200 {ok, chat_id, ts, notice_ref}` confirms the row; then drop the queue
+entry. After a timeout, disconnect, `429` or `503`, retry the same key and text.
+An admitted retry returns the original `notice_ref` and `ts`, even after restart
+or an update with its own grant. On `403` stop automatic retries: an earlier
+attempt may already have committed. Changed text with the same key in that
+Project returns `409`; invalid input returns `400`.
+
 ## Iterative skill development
 
-The recommended closed-loop workflow is:
+Edit the installed payload (see [paths](#top-level-short-form-authoring-including-light-mode)),
+or [stage a replacement](#review-a-local-replacement-before-switching) to keep the
+installed version serving. For installed edits, run `skill_preflight(skill="<name>")` then
+`skill_review(skill="<name>")`; read a running result by reference when it settles.
+A new review after an edit or inconclusive wave may dispatch another paid panel.
+Fix critical findings. Fix advisory findings or record why you accept them.
+Review the resulting bytes, resolve setup and grants, then enable if needed.
 
-1. Edit the skill payload under `data/skills/external/<name>/`,
-   `data/skills/clawhub/<name>/`, or `data/skills/ouroboroshub/<name>/`.
-2. Run `skill_preflight(skill="<name>")` for cheap syntax/manifest checks.
-3. Run `skill_review(skill="<name>")` and address every critical finding.
-4. Inspect each advisory finding and either fix it or record why it is
-   accepted for now.
-5. Enable the skill, grant required keys/permissions (or use the auto-grant
-   setting for reviewed closed-loop development), then run `skill_exec`.
-6. Read stdout/stderr and `skill_exec_finished` / `skill_exec_failed` events,
-   fix the payload, and repeat until the skill works.
-7. For a visible widget or Settings change, after enablement open at least one
-   relevant real consumer flow in an available browser and inspect the rendered
-   evidence with vision. A saved screenshot that was not viewed is not
-   verification. Choose states, viewports, and additional engines by risk;
-   mobile/WebKit are not a universal matrix. If evidence you
-   judge necessary is unavailable, report the result as degraded/best-effort
-   and name the gap.
+Run the skill, inspect stdout/stderr and `skill_exec_finished` / `skill_exec_failed`,
+and iterate. For widget or Settings changes, open a real browser flow after
+enablement and inspect the rendered result yourself. Choose states, viewports
+and engines by risk. Report degraded/best-effort if necessary evidence is missing.
 
 ## PluginAPI reference
 
@@ -2100,7 +2195,10 @@ or an install-basis acceptance) is refused until the field is declared.
 `register_realtime_provider(name, *, route, session, catalog)` publishes an in-process
 provider as `<skill>:<name>`, with the `realtime_provider` permission. `RealtimeRoute`
 names its accounting provider, socket endpoint and model prefix. `ProviderCatalog`
-names models, default, voices, vision, honoured settings and credential setting names;
+names models, default, voices, vision, honoured settings and credential setting names, plus
+one `privacy` sentence naming where the call's audio, any frames and its context go — stated
+as what the vendor receives, not as a closed list of the context's contents, since that varies
+by call; it stands beside the engine choice, permanently, with no separate confirmation.
 `RouteFacts` carries the conversation window, accepted-input evidence, working reserve,
 units (`provider` or `estimator`), source and date. Acceptance never raises or invalidates the window.
 An unknown window stays unknown. Credentials use ordinary `get_settings` grants.
@@ -2116,13 +2214,11 @@ this way, so its first named action needs no schema-enablement reconnect.
 loaded provider and its credential grants. Beta defaults off. No connection duration
 or per-call dollar limit exists; responses share the ordinary spending limit.
 
-`handler(host)` receives the `LiveHost` protocol in `contracts/live_conversation.py`. Additive `prepare_session(options)` (None on older hosts) returns a silent successor lease with async `run(consume)`/`close()` and `caught_up` (canonical arrivals delivered on adoption). Additive `ContextUpdate.respond` (default true; false delivers catch-up history without asking an answer). Providers opt in with `LiveSession.silent_context_updates=True` (absent: sequential renewal); `context_updates_carry_model_role=False`: an answer after a successor's seal earns one refit per renewal. Additive `take_mail_answer()` claims an unanswered durable mailbox delivery after cancellation; old hosts: false; returned mailbox rows still request an answer. Additive `take_mail_rows()` returns, once, what that waiter would have received (a fresh fit holds them; a native resume writes them before their pointer; old hosts: none). Additive `tool_requested(call)` records a provider's call as a host fact before its effect (old hosts: None); `record_fact(text)` records the call's own observations, such as a hearing gap (else `observe_context`).
-The host owns admission, current canonical history, ordinary context fitting, tools,
-mailbox, accounting and Stop. The feature owns call state, media, captions, languages
-and session renewal. It calls `session(consume, LiveOptions(...))`; every reopen
-refits current rows and schemas through the ordinary window ladder. Feature then owner
-instructions are in the fit. Known overflow the ladder cannot fit refuses
-with a typed sentence. Provider windows use the route's ordinary density
+`handler(host)` takes `LiveHost` (`contracts/live_conversation.py`). `prepare_session(options)` returns a silent lease with async `run(consume)`/`close()` and `caught_up` (arrivals delivered on adoption); older hosts return None. Use a wrapper from `opening_attempt()`, when available, as `await attempt(method, *args)` for prepare, refit or resume of the same unsent replacement. Discard it on adoption or returning to service. `ContextUpdate.respond=False` catches up silently (default true). Ahead prep requires `LiveSession.silent_context_updates=True`; `context_updates_carry_model_role=False` earns one refit per renewal for an answer after its seal. `take_mail_answer()` claims durable unanswered mail after cancellation (old hosts: false; returned rows still ask an answer). `take_mail_rows()` takes that read's rows once (fresh fits hold them; resume writes before their pointer; old hosts: none). `tool_requested(call)` records the engine's call before its effect (old hosts: None); `record_fact(text)` saves a call observation, such as a hearing gap (else `observe_context`).
+The host owns admission, context, history, tools, mailbox, accounting and Stop. The feature moves media,
+captions and languages and asks for renewals. `session(consume, LiveOptions(...))` fits current rows, schemas
+and feature then owner instructions at every open. An unserved lease yields to accepted End; bundled
+`connect_provider` checks again after adapter settings. Overflow refuses typed. Provider windows use ordinary density
 (cold 1.0); split text-input usage calibrates selected text only, never media. Estimator
 windows use raw chars/4 (Grok usage omits instructions, teaches no density) and renew before their line, except under
 the bundled call a `serves_past_window` session (Grok), whose reserve is live room, not a renewal point.
@@ -2140,7 +2236,7 @@ output-limit evidence in `LiveOptions.model_output_bound_tokens`. A provider own
 layout and normalization, and must never cut selected input. It reports each response's
 start, finish, status and usage axes, including interrupted/tool-only responses.
 `connected_seconds` is a cumulative connection watermark, including idle and closing
-time. For optional delivery evidence, shared `JsonSession.hold_context` and `hold_tool_call` record rows only after delivery, and `capture_response_context(response_id)` snapshots what that response held before queued updates are released. They also bound answers: an ordinary result or typed room request is answered only by a response begun after its rows are held (after a fresh switch, the pointer asking for its answer) that ends without `continues` and, where captured, held them at its end (without hooks, after the send returns). Older/external providers without these hooks keep exposure unknown; setup or queued results never prove exposure.
+time. For optional delivery evidence, shared `JsonSession.hold_context` and `hold_tool_call` record rows only after delivery, and `capture_response_context(response_id)` snapshots what that response held before queued updates are released. They also bound answers: an ordinary result or typed room request is answered only by a response begun after its rows are held (after a fresh switch, the pointer asking for its answer) that ends without `continues` and, where captured, held them at its end (without hooks, after the send returns). Older/external providers without these hooks keep exposure unknown; setup or queued results never prove exposure. The host may bind `before_answer_context` (awaited before an answer the adapter itself writes). An adapter that declares `LiveSession.checks_rows_at_write` (default `False`; inheriting `JsonSession` is no declaration) has the host read each marked held-note row again inside every write that carries it, as that write's last await: `JsonSession.write_rows(rows, build, still=..., sent=...)` for a queued update's or an answer's row, recorded only after that row's own last write, and `write_opening_rows(payload, positions)` for an opening write. Call both only where the session has them: an older host has neither and marks no row. Without the declaration the host hands over no held-note source row that states positions unless a provider of the call already holds it or an accepted request carried it; every other row travels.
 The factory's `observe("usage", raw)` reports JSON
 `{"usage": {...}, "raw_usage": {...}}` for that physical connection; `close()` emits
 its final sample before returning. Samples and responses share one watermark. The call's
@@ -2311,7 +2407,9 @@ A declaration carries no credentials (`client_id`/`client_secret` are refused): 
 `scope_spellings` lists alternate response words for one declared permission. The card shows each literal before
 consent; only primary words are requested. This is not permission to widen an earlier grant. `skill_preflight`
 reports invalid entries (`sign_in_schema`). Each skill and account has its own grant. A new sign-in and its return need the skill's current bytes admitted as the Host Service admits them (executable review in any mode, enabled); leaving one never does.
-The Host Service routes take the skill from `x-skill-token`, never from the body:
+In a scheduled watch, return complete JSON. The host treats `complete: false`, true `partial`, `truncated` or `has_more`, or nonempty `omitted`, `next_cursor` or `nextCursor` at the top level as incomplete. Nest application fields with these meanings under a data key instead.
+
+The Host Service identifies the skill by `x-skill-token`. During a scheduled watch read, keep work in the handler's context (propagate it to any threads); its token works only for `/identity`, `/sign-in/accounts` and `/sign-in/token` and expires when the handler returns:
 
 - `GET /sign-in/accounts` → `{ok, services: [{id, label, accounts: [{key, label, subject, verified, state, reason?,
   scope, client_label, via, consent, legacy_generation?, connection_id?}]}]}`. A store that cannot be read answers `SIGN_IN_UNAVAILABLE` (503), never an empty list; `legacy_generation` comes from the saved grant. A confirmed account's opaque `connection_id` stays through refreshes and its subject's later consent (any client); a sign-in after Disconnect gets another. A missing one proves nothing.
@@ -2853,13 +2951,12 @@ Rules every module author follows:
   — a second window or device runs a second instance. A program that must be a
   singleton, be supervised, or be independent of any window is a
   `companion_process`, not a widget.
-- **Hidden pages are throttled by the browser, not by the host.** In
-  Chromium-based browsers animation frames pause while the page is hidden;
-  timers, audio, and bridged requests continue at the rate the browser allows.
-  The macOS desktop shell (WKWebView) does not throttle hidden frames; the
-  Windows shell (WebView2) and ordinary Chromium browsers pause animation
-  frames while hidden. No tick rate is promised. Keep work that must progress
-  off `requestAnimationFrame`.
+- **Hidden pages are throttled by the browser, not by the host.** While the
+  page or the widgets view is hidden, Chromium-based browsers and the Windows
+  shell (WebView2) pause a kept frame's animation frames, and the macOS shell
+  (WKWebView) may slow or stop them; timers, audio, and bridged requests
+  continue at the rate the browser allows. No tick rate is promised. Keep work
+  that must progress off `requestAnimationFrame`.
 - **A visible placement starts the card.** Installation and enabling do not execute
   browser code themselves. Showing Widgets, showing Costs for a card placed there,
   or adding a card to either page while it is open can start it under its launch policy.
@@ -3075,8 +3172,9 @@ password values are not retained across renders. Table presentations are the
 closed number/status/link set and an unsafe URL renders as text. Charts keep
 unknown/non-finite values as `null`, use `spanGaps=false`, and expose an ARIA
 label plus an expandable same-data semantic table (also the Chart.js fallback).
-Kanban drag/drop and the native `Move to` control call the same `on_move` route
-with `{card_id, column_id}` and share busy/error state. A `status` component can
+Kanban drag/drop (a column takes only its own board's card, never a file or
+text) and the native `Move to` control call the same `on_move` route with
+`{card_id, column_id}` and share busy/error state. A `status` component can
 also observe `refreshing`: a background poll refetch that already has
 data keeps the content and shows a thin indicator instead of a loading swap —
 your declared `loading` label is reused unless you declare a `refreshing` one.
@@ -3149,9 +3247,19 @@ bundling is uninstalled on update when its copy is unchanged (its grants survive
 and stays as the owner's copy when edited or when another folder uses its name;
 `design_demo` was merged into `ui_design` this way. An owner's edited `ui_design`
 keeps its own text, which may still name `design_demo`.
+`consilium` is a bundled instruction too: one page on leading a council of independent
+minds from first views to a checked result, with no references and no tools; recommended and
+on by default like `ui_design`.
 `unix_computer_use`, `windows_computer_use` and `ui_look` are bundled extensions; `ui_look` adds one
 read-only tool that runs `ui_design`'s live stand, so `ui_design` stays an instruction that delegated
 sessions keep in their index.
+`desktop_agents` (default on) lists Claude Code, Codex, Cursor and Antigravity chats and sends signed letters
+without screen control. Codex queues only with `delivery: next_turn`; `current_turn_only` refuses. Cursor Send Now
+can interrupt and declares a separate write. Possible Codex entries hold their thread; queueing, take and sole-input
+reply differ (`SKILL.md`). Replies use the tool or `/late_result`, else a `peer-reply:<ref>` pointer in the room.
+First use may add a Cursor or Antigravity config entry with backup and one notice (only the settings notice goes
+to Main if no local room). Off leaves it inert; uninstall and Reset await removal (`desktop_agent_connect` or
+manual). `contracts/skill_payload_policy.py::SKILL_OUTSIDE_SETTINGS` owns the file list.
 
 Non-declared delegated sessions receive an index of enabled, accepted or reviewed
 instruction skills from every installed bucket: bounded descriptions, triggers and
@@ -3192,19 +3300,16 @@ until the owner skips the review. The basis a skill was
 installed under is recorded in `data/state/skills/<name>/install.json` and does
 not change when the source's trust changes later.
 
-For `skill_install` and `skill_update` from a source that reviews each skill,
-the configured review decides (`check: "review"`, the default): the skill runs
-when the reviewers leave no blockers, and outside Cyber Pro only the owner skips
-a review. In Cyber Pro, where Ouroboros acts on its own judgment, it may instead
-record its own check (`check: "self"` after reading the exact release, with
-`check_notes` of 1–2000 characters explaining why it may run). The record holds
-`basis: "self_check"`; an edit invalidates it, and outside Cyber Pro that basis
-admits nothing. A trusted source ignores this choice and says so in the result.
-Every acceptance path keeps preflight, the owner's auto-grant setting,
-dependencies and readiness. Who reviews follows the review pool: Ouroboros may name
-`reviewers` (one or more pool rows) and must state why when it narrows the panel;
-outside Cyber Pro at least one counted; a review the owner starts
-uses the whole pool. Unmarked rows it adds are advisers: heard, never counted.
+For source `skill_install` and `skill_update`, `check: "review"` is the default
+under review trust; blockers need owner Skip outside Cyber Pro. Cyber Pro may
+choose `check: "self"` after reading the exact release, with `check_notes`
+(1–2000 characters); `basis: "self_check"` admits only those bytes and only in
+Cyber Pro. Trusted sources report this choice as ignored. All acceptance paths
+keep preflight, auto-grant policy, dependencies and readiness. Panel composition
+follows the [Skill Review Checklist](CHECKLISTS.md#skill-review-checklist): name
+enabled `reviewers` with a reason when narrowing, and at least one counted row
+outside Cyber Pro. Owner-started reviews use the whole pool; unticked advisers
+do not count.
 
 Add source takes any Git address (`https://`, `ssh://`, `git@host:path`,
 `file://`) or a folder on the computer running Ouroboros. A repository is read at
@@ -3257,15 +3362,22 @@ its update offers replace (the previous payload is kept as `.previous`), keep, o
 to merge**, which merges three-way when the original release can still be
 fetched.
 
-A review-basis replacement stays off while reviewed and keeps the previous
-payload, lifecycle state and install record durably. Executable new bytes keep
-the update; blockers (`review_blockers`), preflight failure (`preflight_failed`),
-an interrupted review (`review_unfinished`), or files/dependencies that could
-not be installed (`landing_failed`) restore the previous copy and its state,
-recording `update_rejected` with that reason. An owner Skip during
-review accepts the new bytes. After a rejection, **Update without review**
-(`skip_review: true`, replace only) installs that release with exact-digest
-`owner_skip` acceptance; preflight still runs. A later update clears the rejection.
+A source replacement under review trust lands first and stays off pending its
+review. Keep the old skill serving with [local replacement review](#review-a-local-replacement-before-switching)
+instead. Source updates retain the previous files, lifecycle and install record.
+Blockers (`review_blockers`), failed preflight (`preflight_failed`), interrupted
+review (`review_unfinished`) or landing/dependency failure (`landing_failed`)
+restore them and record `update_rejected`. Edits made since landing stay only
+with their own exact-byte acceptance (for example, from Repair). Otherwise the
+edited folder moves to `.rollback/<name>.changed-<id>` (reported as
+`update_rejected.changed_files`) without setup or enablement, then the previous
+copy returns. A digest match counts as unchanged only without omitted entries
+such as editor, VCS or package folders or links; host caches and file modes are
+not compared. Replace, a ClawHub overwrite, or another source's install over a
+missing manifest ends a pending update by the same rule. Owner Skip accepts
+the new bytes; after rejection **Update without review** (`skip_review: true`,
+replace only) records exact-digest `owner_skip` after preflight. A later update
+clears the rejection.
 
 Builds set `OUROBOROS_STARTER_SKILLS` to catalog ids from any source. Only an
 absent value or `""` selects the defaults; `[]` and `"[]"` select none.
@@ -3360,10 +3472,19 @@ author finish before retrying; scanner approval alone supplies neither.
 The audit pass records the suppressed exact line as an audited false positive.
 Remove or rotate a real credential instead of allowing it.
 
-Packaged installs include Betterleaks 1.8.1. A source checkout installs the
-exact pinned runtime explicitly with:
+New packaged builds include Betterleaks 1.10.1. An in-app Update does not
+replace the scanner bundled with an older application. For a source checkout,
+or when publish preflight asks for the new pinned scanner, install it with:
 
 `python -m ouroboros.betterleaks_runtime install`
+
+The upstream macOS scanner binaries target macOS 13.0 or later. Skill
+publication with this scanner on macOS 12 has not been verified.
+
+The scan keeps the path coverage it had under Betterleaks 1.8.1: Ouroboros
+supplies that release's default path prefilter, so the Bun lockfile exemption
+added in 1.10 does not apply. The rules and finding filters are the pinned
+1.10.1 defaults.
 
 Publish never downloads the scanner automatically. Typed failures return the
 completed stage, external effects, and a repair hint; Ouroboros decides whether

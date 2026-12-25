@@ -7,8 +7,8 @@ reference, raw bytes back to back. `<task>[.<gen>].members.json` is the authorit
 pack_sha256, created_at) and members (sha256, kind, size, offset, path for handles).
 New large packs may concatenate streams between members; optional `xz_frames` records
 pairs of uncompressed and compressed byte starts. Sequential readers ignore this map.
-`index.sqlite` is a cache of where each sha256 lies: Ouroboros's packing pass alone rebuilds it
-from the sidecars when it is missing or damaged; a task's own evidence is read without it.
+`index.sqlite` is a cache of where each sha256 lies: Ouroboros's `evidence_index` maintenance job alone
+rebuilds it from the sidecars when it is missing or damaged; a task's own evidence is read without it.
 
 Ouroboros reads packed members in place. To get loose files back without the app:
 

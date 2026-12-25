@@ -1,6 +1,7 @@
 """Private settings authority shared by the Telegram extension and companion."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -43,7 +44,53 @@ if not any(getattr(item, "_telegram_proxy_auth_filter", False) for item in _sock
 
 
 class TelegramSettingsError(RuntimeError):
-    pass
+    """A refused read or write of the settings; ``phase`` names the step a write was refused at."""
+
+    phase = ""
+
+
+def _refused(message: str, phase: str) -> TelegramSettingsError:
+    error = TelegramSettingsError(message)
+    error.phase = phase
+    return error
+
+
+def _refusal_facts(error: BaseException) -> str:
+    """What a refused write met, for a log line: its step, then its cause's class and codes; never a path, a value or
+    the cause's own words, which can carry both."""
+    cause = error.__cause__
+    facts = [f"phase={getattr(error, 'phase', '') or 'unknown'}"]
+    if cause is not None:
+        facts.append(f"error={type(cause).__name__}")
+        for name in ("errno", "winerror"):
+            value = getattr(cause, name, None)
+            if isinstance(value, int):
+                facts.append(f"{name}={value}")
+    return " ".join(facts)
+
+
+def _replace_held_open(error: BaseException) -> bool:
+    """The rename onto the settings was refused because another handle held them open without delete sharing, as
+    CPython's own ``open`` does: Windows answers ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32) and the
+    reader lets go within moments (``utils.replace_atomic`` waits out the same refusal). POSIX never refuses it."""
+    cause = error.__cause__
+    return (getattr(error, "phase", "") == "replace" and isinstance(cause, PermissionError)
+            and getattr(cause, "winerror", None) in (5, 32))
+
+
+def _file_identity(path: Path) -> Optional[tuple[int, ...]]:
+    """Which file stands at ``path``: () when none, None when it cannot be told: its stat refused, or a volume that
+    gives no file ID (``st_ino`` 0; only a non-zero one identifies a file, per ``os.stat_result``), where a later write
+    of the same values can keep the time and size too. Every write renames a new file into place
+    (``merge_settings_if``), so even a write that stored the same values shows as another file where the volume gives
+    each file its own ID."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size) if info.st_ino else None
 
 
 def _settings_path(state_dir: Path) -> Path:
@@ -231,8 +278,9 @@ def miniapp_enabled(state_dir: Path) -> bool:
     return raw in _TRUE
 
 
-def merge_settings(state_dir: Path, patch: dict[str, Any], api: Any = None) -> dict[str, Any]:
-    return merge_settings_if(state_dir, lambda _current: patch, api)[1]
+def merge_settings(state_dir: Path, patch: Any, api: Any = None) -> dict[str, Any]:
+    """Apply ``patch``, or what it decides from the settings inside their lock (``merge_settings_if``)."""
+    return merge_settings_if(state_dir, patch if callable(patch) else lambda _current: patch, api)[1]
 
 
 def _commit(api: Any, write: Any) -> None:
@@ -246,7 +294,7 @@ def _commit(api: Any, write: Any) -> None:
     try:
         commit_while_published(api, write)
     except StalePublicationError as exc:
-        raise TelegramSettingsError("This Telegram skill was reinstalled meanwhile; nothing was saved.") from exc
+        raise _refused("This Telegram skill was reinstalled meanwhile; nothing was saved.", "publication") from exc
 
 
 def merge_settings_if(state_dir: Path, decide: Any, api: Any = None) -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
@@ -255,13 +303,13 @@ def merge_settings_if(state_dir: Path, decide: Any, api: Any = None) -> tuple[Op
     With the writer's ``api`` the write lands only while that publication is still the live one (``_commit``)."""
     path = _settings_path(state_dir)
     lock_path = path.with_name(_LOCK_NAME)
+    tmp, phase = path.with_name(f".{path.name}.tmp-{os.getpid()}"), "read"
     if path_is_link_or_reparse(lock_path):
-        raise TelegramSettingsError("Telegram settings lock is unsafe.")
+        raise _refused("Telegram settings lock is unsafe.", "lock")
     try:
         fd = acquire_file_lock(lock_path, timeout_sec=2.0)
     except Exception as exc:
-        raise TelegramSettingsError("Telegram settings are busy.") from exc
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+        raise _refused("Telegram settings are busy.", "lock") from exc
     try:
         current = load_settings(path.parent)
         patch = decide(dict(current))
@@ -269,21 +317,32 @@ def merge_settings_if(state_dir: Path, decide: Any, api: Any = None) -> tuple[Op
             return None, current
         current.update(patch)
         encoded = json.dumps(current, ensure_ascii=False, indent=2, sort_keys=True)
+        phase = "write"
         tmp.write_text(encoded, encoding="utf-8")
         try:
             tmp.chmod(0o600)
         except OSError:
             pass
-        _commit(api, lambda: os.replace(tmp, path))
+
+        def replace() -> None:  # the step a refusal names "replace": this rename and nothing else
+            nonlocal phase
+            phase = "replace"
+            os.replace(tmp, path)
+
+        phase = "publication"
+        _commit(api, replace)
         return patch, current
+    except TelegramSettingsError as exc:
+        exc.phase = exc.phase or phase
+        raise
     except OSError as exc:
-        raise TelegramSettingsError("Could not persist Telegram settings.") from exc
+        raise _refused("Could not persist Telegram settings.", phase) from exc
     finally:
-        release_file_lock(fd)
-        try:
+        try:  # before the lock lets in the next write of this process (another thread), which uses this name
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+        release_file_lock(fd)
 
 
 def request_may_change_owner(request: Any) -> bool:
@@ -311,6 +370,7 @@ _SETTINGS_FORM_KEYS = (
 _PAIRING_CODE_FIELD, _PAIRING_DIGEST_KEY = "TELEGRAM_PAIRING_CODE", "TELEGRAM_PAIRING_DIGEST"
 _PAIRING_SPENT_KEY = "TELEGRAM_PAIRING_SPENT"  # lib/telegram_pairing.SPENT_KEY
 _PAIRING_CODE = re.compile(r"[A-Za-z0-9_-]{22,64}")
+_PAIRING_LINK = re.compile(r"[0-9a-f]{64}")
 
 
 def _pairing_digest(code: Any, stored: dict) -> str | None:
@@ -323,6 +383,25 @@ def _pairing_digest(code: Any, stored: dict) -> str | None:
     return None if armed == str(stored.get(_PAIRING_SPENT_KEY) or "").strip() else armed  # a binding spent it
 
 
+def _owner_decision(payload: dict, code: Any, names_owner: bool, setup: Any):
+    """A local Save's write, decided on the settings as they stand inside their lock: the code a setup post arms, and,
+    where the owner names the owner chat, the link that spends: the wizard's (``setup``), else the armed one. An
+    unverified record or a malformed field names none, and the spent mark that stands is then kept."""
+    def decide(current: dict) -> dict:
+        patch = dict(payload)
+        armed = _pairing_digest(code, current)
+        if armed:
+            patch[_PAIRING_DIGEST_KEY] = armed
+        if names_owner:  # like a binding: neither link becomes a second way in after a later unbind
+            patch[_PAIRING_DIGEST_KEY] = ""
+            for link in (setup, armed, current.get(_PAIRING_DIGEST_KEY)):
+                if isinstance(link, str) and _PAIRING_LINK.fullmatch(link):
+                    patch[_PAIRING_SPENT_KEY] = link
+                    break
+        return patch
+    return decide
+
+
 def _waiting_setup_link(api) -> Optional[str]:
     """The digest of the wizard's link still waiting for this skill (``lib/telegram_pairing.awaited_setup_link``)."""
     try:
@@ -330,6 +409,21 @@ def _waiting_setup_link(api) -> Optional[str]:
     except ImportError:  # direct execution from scripts/companion.py: it never names the owner chat
         return None
     return awaited_setup_link(api)
+
+
+# A Save whose rename met the settings held open (``_replace_held_open``) writes again after these pauses, each
+# attempt under the lock with its own read, decision and publication check, and never sleeps inside either. It writes
+# again only over the very file its refused attempt read (``_file_identity`` and contents), so a write that landed
+# meanwhile stands, even one of the same values; where that file cannot be told, the Save answers its refusal at once.
+_HELD_OPEN_RETRY_SEC = (0.05, 0.1, 0.2, 0.4)
+
+
+def _log(api: Any, level: str, message: str) -> None:
+    write = getattr(api, "log", None)
+    if callable(write):
+        write(level, message)
+    else:  # the companion's direct execution and bare test doubles
+        logging.getLogger(__name__).log(logging.INFO if level == "info" else logging.WARNING, message)
 
 
 def make_settings_save(api, setup_link: Any = None):
@@ -401,23 +495,15 @@ def make_settings_save(api, setup_link: Any = None):
             saved_files_dir = validate_telegram_files_dir(stored.get("TELEGRAM_API_FILES_DIR")) or ""
         except ValueError:
             saved_files_dir = None
-        owner_ignored = server_ignored = False
-        if _PAIRING_CODE_FIELD in data:  # names who becomes the owner: the local session only, like the chat ID
-            armed = _pairing_digest(data.get(_PAIRING_CODE_FIELD), stored) if request_may_change_owner(request) else None
-            owner_ignored |= not request_may_change_owner(request)
-            if armed:
-                payload[_PAIRING_DIGEST_KEY] = armed
-        if request_may_change_owner(request) and str(payload.get("TELEGRAM_CHAT_ID") or "").strip():
-            # The owner names the owner chat: like a binding, it spends the posted code and the wizard's waiting link,
-            # so neither becomes a second way in after a later unbind.
-            payload[_PAIRING_DIGEST_KEY] = ""
+        local = request_may_change_owner(request)
+        owner_ignored, server_ignored = _PAIRING_CODE_FIELD in data and not local, False
+        names_owner, setup = local and bool(str(payload.get("TELEGRAM_CHAT_ID") or "").strip()), None
+        if names_owner:
             try:
-                spent = setup_link()
+                setup = setup_link()  # before the locked read of the settings: the order a moving code cannot slip
             except Exception:  # noqa: BLE001 — an unreadable record names no link to spend
-                spent = None
-            if spent:
-                payload[_PAIRING_SPENT_KEY] = spent
-        if not request_may_change_owner(request):
+                setup = None
+        if not local:
             if "TELEGRAM_CHAT_ID" in payload:
                 payload.pop("TELEGRAM_CHAT_ID", None)
                 owner_ignored = True
@@ -427,13 +513,34 @@ def make_settings_save(api, setup_link: Any = None):
                 server_ignored |= validate_telegram_api_base(payload.pop("TELEGRAM_API_BASE")) != saved_server
             if "TELEGRAM_API_FILES_DIR" in payload:
                 server_ignored |= payload.pop("TELEGRAM_API_FILES_DIR") != saved_files_dir
-        try:
-            merge_settings(Path(api.get_state_dir()), payload, api)
-        except TelegramSettingsError as exc:
-            return JSONResponse(
-                {"ok": False, "message": str(exc)},
-                status_code=409,
-            )
+        # A code names who becomes the owner: the local session only, like the chat ID.
+        code = data.get(_PAIRING_CODE_FIELD) if local else None
+        decide, read, state_dir = _owner_decision(payload, code, names_owner, setup), [], Path(api.get_state_dir())
+
+        def attempt(current: dict) -> dict:
+            seen = (_file_identity(_settings_path(state_dir)), current)  # inside the lock, like ``current``
+            # Writing again needs the very file the refused attempt read: another tab's Save, a binding, the quiet-mode
+            # toggle, the language migration or an edit outside Ouroboros may have written meanwhile, even the same
+            # values, or the file may no longer be told.
+            if read and seen != read[0]:
+                raise _refused("Could not persist Telegram settings.", "recheck")
+            read.append(seen)
+            return decide(current)
+
+        for pause in (*_HELD_OPEN_RETRY_SEC, None):
+            try:
+                merge_settings(state_dir, attempt, api)
+                break
+            except TelegramSettingsError as exc:
+                # Only a rename refused while the settings were held open writes again, over a file it can tell again.
+                if pause is None or not _replace_held_open(exc) or read[0][0] is None:
+                    _log(api, "warning", f"Telegram settings were not saved ({_refusal_facts(exc)}).")
+                    return JSONResponse(
+                        {"ok": False, "message": str(exc)},
+                        status_code=409,
+                    )
+                _log(api, "info", f"Telegram settings save retries after a refusal ({_refusal_facts(exc)}).")
+                await asyncio.sleep(pause)
         message = "Telegram settings saved."
         if "TELEGRAM_PROXY" in payload:
             message += " Saved Telegram proxy: " + ("configured." if payload["TELEGRAM_PROXY"] else "cleared.")

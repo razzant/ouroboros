@@ -1,4 +1,5 @@
 """Native gestures on the Accounts renderer, with only synthetic transport."""
+import copy
 from urllib.parse import urlsplit
 
 import pytest
@@ -236,3 +237,258 @@ def test_multi_family_login_mount_follows_the_active_job(resources_ui):
     expect(second.locator('[data-login-card]')).to_be_visible()
     expect(first.locator('[data-login-card]')).to_have_count(0)
     assert login_calls == [("claude", "claude-default"), ("codex", "codex-default")]
+
+
+# Claudexor #793, synthetic: the engine's own fixed sentence for an Antigravity account Google refuses where it runs.
+REFUSAL = ("Your current account is not eligible for Antigravity, because it is not currently available in "
+           "your location.")
+# Google's sentence stands alone on the meta line: no separator after it, and the next fact starts below it.
+STANDS_ALONE = """el => { const next = el.nextElementSibling, box = el.getBoundingClientRect();
+    return ['none', 'normal'].includes(getComputedStyle(el, '::after').content)
+        && (!next || next.getBoundingClientRect().top >= box.bottom - 1); }"""
+
+
+@pytest.mark.parametrize("modality", ["pointer", "space"])
+def test_a_refusal_reaching_an_open_row_keeps_a_held_sign_in_gesture_inert(resources_ui, modality):
+    """The row the owner is about to sign in learns at a poll that Google refuses the account where the engine runs:
+    Sign in leaves, the keyboard lands on the row's More in place, and the press held through the change starts no
+    sign-in and opens nothing. The switch and Remove stay."""
+    from playwright.sync_api import expect
+
+    ui = resources_ui
+    page = fixture_page(ui)
+    status = ui["fixture"]["status"]
+    status["harnesses"].append({"id": "agy", "display_name": "Antigravity", "enabled": True, "status": "ok",
+                               "models": []})
+    agy = {"harness_id": "agy", "profile_id": "abroad", "verification": "failed", "availability": "unavailable"}
+    status["profiles"]["profiles"].append({
+        "profile": {"harness_id": "agy", "profile_id": "abroad", "display_name": "Abroad", "enabled": True},
+        "status": agy, "identity": {"label": "Abroad"}})
+    ObservationTransport(ui)
+    logins = []
+
+    def login(route):
+        logins.append(route.request.post_data_json)
+        route.fulfill(status=409, json={"code": "fixture_refusal", "error": "Synthetic request only"})
+
+    page.route("**/api/claudexor/login", login)
+    page.set_viewport_size({"width": 1000, "height": 681})
+    page.goto(ui["url"] + "/#settings")
+    accounts.open_settings(page, "accounts/agy")
+    store_call(page, "s.refresh({afterCurrent: true})")
+    row = page.locator('.harness-account-row[data-harness="agy"][data-profile="abroad"]')
+    sign_in, more = row.locator("[data-harness-login]"), row.locator("[data-resources]")
+    expect(sign_in).to_have_text("Sign in")
+    if modality == "space":
+        sign_in.focus()
+        page.keyboard.down("Space")
+    else:
+        sign_in.scroll_into_view_if_needed()
+        point = center(sign_in)
+        assert_at(sign_in, point)
+        page.mouse.move(*point)
+        page.mouse.down()
+    stood = more.bounding_box()["y"]
+    agy.update(availability="available", verification="failed", verification_source="vendor",
+               verification_reason="unsupported_location", detail=REFUSAL, last_verified_at="2026-12-13T08:00:00.000Z")
+    store_call(page, "s.observe({afterCurrent: true})")
+    expect(row.locator(".harness-account-main .ui-status")).to_have_text("Signed in · Unavailable in this location")
+    expect(row.locator(".meta-fact[data-statement]")).to_have_text(agy["detail"])
+    assert row.locator(".meta-fact[data-statement]").evaluate(STANDS_ALONE), "a separator trails Google's sentence"
+    expect(sign_in).to_have_count(0)
+    expect(row.get_by_role("switch")).to_be_checked()
+    expect(row.locator("[data-harness-remove]")).to_have_count(1)
+    if modality == "space":
+        expect(more).to_be_focused()
+        page.keyboard.down("Space")  # the held key repeats, now on More
+        page.keyboard.up("Space")
+    else:
+        page.mouse.up()
+    page.evaluate(SETTLED)
+    # Its sentence grows the row around More, which stays where it stood: the list moves, if anything, never More.
+    assert abs(more.bounding_box()["y"] - stood) <= 1, "Handing the keyboard to More must not move it"
+    assert not logins, "A press begun on the removed Sign in must never start a sign-in"
+    expect(more).to_have_attribute("aria-expanded", "false")
+    more.press("Enter")  # a deliberate new press opens it
+    expect(more).to_have_attribute("aria-expanded", "true")
+    assert not logins
+    accounts.capture(page, f"agy-refusal-{modality}")
+
+
+@pytest.mark.parametrize("start", ["top", "mid-list"])
+def test_the_more_that_takes_the_keyboard_stays_put_through_a_refusal_and_its_recovery(resources_ui, start):
+    """#793 on a phone, with the keyboard on the open row's Sign in, read from the list's top or from mid-list. Google's
+    refusal arrives (a neighbour moves above the row, the sentence above its More), then its recovery, with no owner
+    scroll between: each repaint keeps the row's More, which took the keyboard, where it stood on screen."""
+    from playwright.sync_api import expect
+
+    ui = resources_ui
+    page = fixture_page(ui)
+    status = ui["fixture"]["status"]
+    status["harnesses"].append({"id": "agy", "display_name": "Antigravity", "enabled": True, "status": "ok",
+                               "models": []})
+
+    def account(profile_id, **state):
+        status["profiles"]["profiles"].append({
+            "profile": {"harness_id": "agy", "profile_id": profile_id, "display_name": profile_id, "enabled": True},
+            "status": {"harness_id": "agy", "profile_id": profile_id, "verification_source": "vendor", **state},
+            "identity": {"label": profile_id}})
+        return status["profiles"]["profiles"][-1]["status"]
+
+    abroad = account("abroad", availability="available", verification="failed")  # no reason yet: it asks to sign in
+    account("expired", availability="unavailable", verification="failed")
+    if start == "mid-list":
+        for number in range(6):
+            account(f"home-{number}", availability="available", verification="passed")
+    ObservationTransport(ui)
+    # Keep mobile single-column width (390px); for top-of-list, omit the >3-account quota card and match
+    # open_accounts' 960px phone height so both More and Sign in below it clear the bottom fade at scrollTop == 0.
+    page.set_viewport_size({"width": 390, "height": 960 if start == "top" else 844})
+    page.goto(ui["url"] + "/#settings")
+    accounts.open_settings(page, "accounts/agy")
+    store_call(page, "s.refresh({afterCurrent: true})")
+    rows = page.locator('.harness-account-row[data-harness="agy"]')
+    row = page.locator('.harness-account-row[data-harness="agy"][data-profile="abroad"]')
+    more, sign_in = row.locator("[data-resources]"), row.locator("[data-harness-login]")
+    expect(rows.first).to_have_attribute("data-profile", "abroad")
+    page.locator('[data-settings-page="accounts/agy"][data-settings-arrive]').wait_for(state="detached")
+    on_screen = """(el) => {
+        const box = el.closest('[data-settings-page]');
+        const b = box.getBoundingClientRect(), r = el.getBoundingClientRect();
+        return {
+            scrollTop: box.scrollTop,
+            inView: r.height > 0 && r.top >= Math.max(0, b.top) && r.bottom <= Math.min(innerHeight, b.bottom),
+        };
+    }"""
+    if start == "mid-list":
+        # Position More mid-list before clicking so Playwright does not scroll the container during click().
+        more.evaluate("""(el) => {
+            const box = el.closest('[data-settings-page]');
+            box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top - 48;
+        }""")
+    page.evaluate(SETTLED)
+    before_click = more.evaluate(on_screen)
+    assert (before_click["scrollTop"] > 0) == (start == "mid-list"), (
+        f"the list must start from {start}, scrollTop={before_click['scrollTop']}")
+    assert before_click["inView"], f"More must be on-screen before click in {start}: {before_click}"
+    more.click()
+    expect(more).to_have_attribute("aria-expanded", "true")
+    page.evaluate(SETTLED)
+    after_click = more.evaluate(on_screen)
+    assert after_click["inView"], f"More must remain on-screen after click in {start}: {after_click}"
+    assert sign_in.evaluate(on_screen)["inView"], f"Sign in must be on-screen before focus in {start}"
+    sign_in.focus()
+    page.evaluate(SETTLED)
+    expect(sign_in).to_be_focused()
+    after_focus = sign_in.evaluate(on_screen)
+    more_after_focus = more.evaluate(on_screen)
+    assert after_focus["inView"] and more_after_focus["inView"], (
+        f"More and Sign in must both stay on-screen after focus in {start}: {more_after_focus}, {after_focus}")
+    if start == "top":
+        assert after_click["scrollTop"] == 0 and after_focus["scrollTop"] == 0, (
+            f"top setup must stay at scrollTop == 0 (after click={after_click['scrollTop']}, focus={after_focus['scrollTop']})")
+    else:
+        assert after_click["scrollTop"] > 0 and abs(after_focus["scrollTop"] - before_click["scrollTop"]) <= 1, (
+            f"mid-list setup must stay scrolled without focus jump ({before_click['scrollTop']} -> {after_click['scrollTop']} -> {after_focus['scrollTop']})")
+    for change in ("refusal", "recovery"):
+        stood = more.bounding_box()["y"]
+        if change == "refusal":
+            abroad.update(verification_reason="unsupported_location", detail=REFUSAL,
+                          last_verified_at="2026-12-13T08:00:00.000Z")
+        else:
+            abroad.pop("verification_reason")
+            abroad.update(verification="passed", detail="Antigravity accepted the account.",
+                          last_verified_at="2026-12-13T09:00:00.000Z")
+        store_call(page, "s.observe({afterCurrent: true})")
+        if change == "refusal":
+            expect(row.locator(".meta-fact[data-statement]")).to_have_text(abroad["detail"])
+            assert row.locator(".meta-fact[data-statement]").evaluate(STANDS_ALONE), "a separator trails the sentence"
+            expect(rows.first).to_have_attribute("data-profile", "expired")  # a neighbour moved above the row
+            expect(sign_in).to_have_count(0)
+        else:
+            expect(row.locator(".meta-fact[data-statement]")).to_have_count(0)
+            expect(sign_in).to_have_count(1)
+        expect(more).to_be_focused()
+        page.evaluate(SETTLED)
+        assert abs(more.bounding_box()["y"] - stood) <= 1, f"the {change} moved the More the keyboard is on"
+        expect(more).to_have_attribute("aria-expanded", "true")
+
+
+def test_a_refused_row_keeps_its_translated_words_and_an_empty_ring_until_it_recovers(resources_ui):
+    """#793 on a page read in French. A poll brings Google's refusal of an account with a fresh reading of its window:
+    rotation does not take it, so its row lights no ring, and its More still shows what was measured. The next poll,
+    which changes only a neighbour, keeps the words the overlay translated in that new row and on the family's Add,
+    nodes and all; the recovery drops the refusal and lights the ring."""
+    from playwright.sync_api import expect
+
+    ui = resources_ui
+    page = fixture_page(ui)
+    status = ui["fixture"]["status"]
+    status["harnesses"].append({"id": "agy", "display_name": "Antigravity", "enabled": True, "status": "ok",
+                               "models": []})
+
+    def account(profile_id, **state):
+        status["profiles"]["profiles"].append({
+            "profile": {"harness_id": "agy", "profile_id": profile_id, "display_name": profile_id, "enabled": True},
+            "status": {"harness_id": "agy", "profile_id": profile_id, "verification_source": "vendor", **state},
+            "identity": {"label": profile_id}})
+        return status["profiles"]["profiles"][-1]["status"]
+
+    home = account("home", availability="available", verification="passed")
+    transport = ObservationTransport(ui)
+    page.set_viewport_size({"width": 1000, "height": 681})
+    page.goto(ui["url"] + "/#settings")
+    accounts.open_settings(page, "accounts/agy")
+    store_call(page, "s.refresh({afterCurrent: true})")
+    add = page.locator('.agent-family-card[data-family="agy"] [data-family-add]')
+    expect(add).to_have_text("Add account")
+    french = {"Add account": "Ajouter un compte",
+              "Signed in · Unavailable in this location": "Connecté · Indisponible dans cette région",
+              REFUSAL: "Ce compte n'est pas éligible à Antigravity dans votre région."}
+    page.evaluate("""async (words) => {
+        const {applyPayload} = await import('/static/modules/i18n.js');
+        const entries = Object.fromEntries(Object.entries(words).map(([source, text]) => [source, {text}]));
+        applyPayload({language: 'fr', english: false, revision: 1, entries});
+    }""", french)
+    expect(add).to_have_text(french["Add account"])
+    reading = copy.deepcopy(ui["wire"]["quota"]["snapshots"][0])  # fresh and unscoped: a quarter of it used
+    reading["subject"].update(harness="agy", subject_id="abroad")
+    for constraint, used in zip(reading["constraints"], [0.25, 0.1]):
+        constraint["used_ratio"] = used
+    status["quota"].append(reading)
+    abroad = account("abroad", availability="available", verification="failed",
+                     verification_reason="unsupported_location", detail=REFUSAL,
+                     last_verified_at="2026-12-13T08:00:00.000Z")
+    store_call(page, "s.observe({afterCurrent: true})")
+    row = page.locator('.harness-account-row[data-harness="agy"][data-profile="abroad"]')
+    badge, statement = row.locator(".harness-account-main .ui-status"), row.locator(".meta-fact[data-statement]")
+    lit = row.locator(".harness-account-mark .settings-gauge-lit")
+    # The overlay translates text in place, so these nodes last until a read writes them: the new row's words, Add's.
+    row.evaluate("""row => { window.__kept = [row.querySelector('.harness-account-main .ui-status'),
+        row.querySelector('.meta-fact[data-statement]'),
+        document.querySelector('.agent-family-card[data-family="agy"] [data-family-add]').firstChild]; }""")
+    expect(badge).to_have_text(french["Signed in · Unavailable in this location"])
+    expect(statement).to_have_text(french[REFUSAL])
+    expect(row.locator(".harness-account-mark .settings-gauge-rail")).to_have_count(1)
+    expect(lit).to_have_count(0)
+    neighbour = page.locator('.harness-account-row[data-harness="agy"][data-profile="home"] .meta-fact')
+    facts, polls = neighbour.count(), transport.calls.count("passive")
+    home["last_verified_at"] = "2026-12-13T09:00:00.000Z"
+    store_call(page, "s.observe({afterCurrent: true})")
+    page.evaluate(SETTLED)
+    assert transport.calls.count("passive") > polls
+    expect(neighbour).to_have_count(facts + 1)  # the read was painted: the neighbour's check arrived
+    assert page.evaluate("window.__kept.every(node => node.isConnected)"), "a read saying the same rewrote words"
+    expect(statement).to_have_text(french[REFUSAL])
+    expect(add).to_have_text(french["Add account"])
+    row.locator("[data-resources]").click()
+    expect(row.locator(".account-resource-panel")).to_contain_text("25% used")
+    accounts.capture(page, "agy-refusal-translated")
+    abroad.pop("verification_reason")
+    abroad.update(verification="passed", detail="Antigravity accepted the account.",
+                  last_verified_at="2026-12-13T09:00:00.000Z")
+    store_call(page, "s.observe({afterCurrent: true})")
+    expect(statement).to_have_count(0)
+    expect(badge).to_have_count(0)
+    expect(lit).to_have_count(1)
+    accounts.capture(page, "agy-recovered-translated")

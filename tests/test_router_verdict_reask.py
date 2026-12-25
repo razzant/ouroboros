@@ -27,12 +27,11 @@ from ouroboros.llm_routing import _resolve_or_provider
 from ouroboros.llm_stream import AssembledResponse, ProviderStreamError
 from ouroboros.loop_llm_call import classify_llm_exception
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
+from tests._openrouter_wire import CREDITS, http_error
 from tests._usage_store_testing import ledger_rows
 
 MODEL = "anthropic/claude-opus-5.5"
 OVERFLOW = "prompt is too long: 1067828 tokens > 1000000 maximum"
-CREDITS = ("This request's maximum cost exceeds your available credits. "
-           "Add credits, or lower max_tokens or prompt size.")
 
 
 def receipt(*statuses, providers=("Anthropic",)):
@@ -78,14 +77,6 @@ class Wire:
 
     async def aclose(self):
         pass
-
-
-def http_error(status, body):
-    """A real SDK status error: ``body`` keeps only ``error``; the read response keeps all."""
-    response = httpx.Response(status, json=body, request=httpx.Request(
-        "POST", "https://openrouter.ai/api/v1/chat/completions"))
-    error_class = openai.BadRequestError if status == 400 else openai.APIStatusError
-    return error_class(f"Error code: {status} - {json.dumps(body)}", response=response, body=body.get("error", body))
 
 
 def target(provider="openrouter"):
@@ -151,8 +142,10 @@ def routing(send):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_masked_402_is_reasked_once_and_the_upstream_overflow_classifies(isolated, asynchronous):
-    outcome, sends = drive([Wire(MASKED), Wire(UPSTREAM)], asynchronous=asynchronous)
+@pytest.mark.parametrize("byok", [False, True], ids=["shared-capacity", "byok-label-without-a-bill"])
+def test_masked_402_is_reasked_once_and_the_upstream_overflow_classifies(isolated, asynchronous, byok):
+    masked = {**MASKED, "openrouter_metadata": {**MASKED["openrouter_metadata"], "is_byok": byok}}
+    outcome, sends = drive([Wire(masked), Wire(UPSTREAM)], asynchronous=asynchronous)
 
     assert len(sends) == 2
     assert "allow_fallbacks" not in routing(sends[0])
@@ -247,6 +240,32 @@ def test_no_reask_after_model_output_arrived(isolated, asynchronous):
     assert outcome.stream_receipt["model_output_received"] is True
 
 
+@pytest.mark.parametrize("carrier", ["sse-with-prior-usage", "body-with-usage", "http-with-usage", "missing-verdict"])
+def test_the_masked_verdict_does_not_erase_work_or_prove_an_incomplete_stream_ended(isolated, carrier):
+    from ouroboros.llm_stream import IncompleteProviderStream
+
+    usage = {"prompt_tokens": 10, "completion_tokens": 0, "cost": 0.01}
+    counters = {"id": "gen-402", "choices": [], "usage": usage}
+    body = {**MASKED, "choices": [], "usage": usage}
+    reply = {"sse-with-prior-usage": Wire(counters, MASKED), "body-with-usage": AssembledResponse(body),
+             "http-with-usage": http_error(402, body), "missing-verdict": Wire(counters)}[carrier]
+    outcome, sends = drive([reply], kwargs=request_kwargs(stream=carrier in {"sse-with-prior-usage", "missing-verdict"}))
+    assert len(sends) == 1
+    if carrier == "missing-verdict":
+        assert type(outcome) is IncompleteProviderStream
+    elif carrier == "sse-with-prior-usage":
+        assert isinstance(outcome, ProviderStreamError) and outcome.stream_receipt["model_output_received"] is False
+
+
+def test_reask_keeps_the_wallet_evidence_inside_the_router_receipt(isolated):
+    body = {**MASKED, "openrouter_metadata": {**MASKED["openrouter_metadata"], "is_byok": True},
+            "usage": {"cost": 0, "cost_details": {"upstream_inference_cost": .03}}}
+    outcome, sends = drive([Wire(body)])
+    assert isinstance(outcome, ProviderStreamError) and len(sends) == 1
+    row, = ledger_rows(isolated)
+    assert row["state"] == "unresolved" and row.get("cost_usd") is None and not row.get("cost_final")
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_no_reask_inside_a_single_physical_send_scope(isolated, asynchronous):
     with single_physical_send(lambda reservation: None):
@@ -324,11 +343,11 @@ def test_openrouter_targets_ask_for_the_routing_receipt():
 @pytest.fixture
 def global_routing(monkeypatch):
     """The global ``OUROBOROS_OR_PROVIDER`` seen by the routing resolver, other keys untouched."""
-    import ouroboros.llm_routing as llm_routing
+    from ouroboros import llm_route_options
 
-    real = llm_routing.runtime_setting
+    real = llm_route_options.runtime_setting
     value = json.dumps({"data_collection": "deny", "allow_fallbacks": True})
-    monkeypatch.setattr(llm_routing, "runtime_setting", lambda key, *args, **kwargs: (
+    monkeypatch.setattr(llm_route_options, "runtime_setting", lambda key, *args, **kwargs: (
         value if key == "OUROBOROS_OR_PROVIDER" else real(key, *args, **kwargs)))
     return json.loads(value)
 

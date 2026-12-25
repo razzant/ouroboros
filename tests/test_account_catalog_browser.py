@@ -197,7 +197,7 @@ def test_partial_account_refresh_keeps_draft_and_only_failed_account_history(acc
     assert source.evaluate("e => e === window.accountSourceNode")
     assert account.evaluate("e => e === window.accountPinNode")
     assert account.input_value() == ""
-    # The catalogue's own result line stands on the Models list (model_roles.js mountModels); an editor's page
+    # The catalogue's own result line stands on the Models list (settings_models.js mountModels); an editor's page
     # says the gap on its row (Main's status above, an agent's status below).
     options = suggestions(page, field, {"catalog-shared", "catalog-only-b"})
     assert set(options) - {DRAFT_MODEL} == {"catalog-shared", "catalog-only-b"}
@@ -225,7 +225,7 @@ def test_models_auto_does_not_borrow_largest_context_or_processing_modes(account
 
     ui = account_catalog_ui
     ui["settings"]["OUROBOROS_MODEL"] = f"claudexor::{SOURCE}=catalog-shared"
-    ui["settings"]["OUROBOROS_PROCESSING_PREFERENCE"] = "fast"
+    ui["settings"]["OUROBOROS_MODEL_PROCESSING_PREFERENCES"] = {"main": "fast"}
     page, row, _, field, account = editor(ui, "Models")
     row.locator("summary").click()
     note = row.locator("[data-model-context-note]")

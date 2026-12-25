@@ -1,27 +1,65 @@
-"""One-writer lanes: a Project's and a recorded external folder's (multi-project, v6.32.0).
+"""One-writer lanes: a shared working folder's (multi-project, v6.32.0; folders only since #4538).
 
 Pure functions the assignment pass (``supervisor/dispatch_choice``, ``worker_assignment``) reads under the
-queue lock: a PENDING task skips this pass while another tree holds its Project's lane or its folder's.
-Parallelism happens between Projects with different folders, between folders, and through subagent swarms
-WITHIN a task; independent pooled work in one external folder waits its turn, whichever room it belongs to.
+queue lock: a PENDING task skips this pass while another tree holds the lane of the folder it works in. Works
+wait for each other only when they share a working folder, whichever room or scope each belongs to (owner,
+08.12.2026): the folder a row records (its Project's, or one chosen for it), or Ouroboros's own checkout where
+body work edits it in place. Works with no shared folder run at the same time; one that needs another sees it
+among its running works and can wait for it itself. Spending limits are not a lane's concern.
 
-``project_id == ""`` means "no lane": ordinary unscoped tasks never serialize against each other, folder or
-not (a bare workspace task is given its folder's derived Project at admission). Subagents carry their parent's
-stored ``project_id`` but hold no lease of their own — the parent task IS the writer and its swarm must not
-deadlock against itself, so only top-level (non-subagent) tasks count as lane occupants; the lane is their
-tree's (``lane_holders``). A conversation-lane turn (an owner's room turn, a wake, a Presence body) holds no
-lease either: it answers beside the room's work, so a Resume or Continue it grants starts at once.
+Lanes belong to trees (``lane_holders``): a writing subagent waits for its in-place folder and its tree's folder
+(``wait_folders``). A live in-place writer keeps its actual folder for its running or sleeping tree even if the root moves.
+A read-only subagent waits for none and keeps none. A conversation-lane turn (an
+owner's room turn, a wake, a Presence body) holds none: it answers beside the room's work, so a Resume or Continue
+it grants starts at once.
 
-A folder lane compares the string a row records (``workspace_root`` in ``external`` mode, or a pending move's
-projection ``_placement_folder``) as admission already normalized it: no filesystem, registry or history read,
-no nested folders. It orders background starts; it promises no protection against every file race.
+A held lane uses the folder a row's tools bind to. A pending move's ``_placement_folder`` is what it waits for
+at readmission, not what the sleeping tree holds. Without an external folder, an explicit ``system_repo`` intent
+holds the serving checkout only on an in-place (non-Git) install, as read once off Q (``note_serving_body``).
+Rows share a lane by recorded name, the volume's
+kept spelling, or an observed directory file ID (#5153, including volumes that preserve the caller's spelling).
+The chooser reads file IDs off Q, refreshing previously compared rows and lane holders before using them again;
+an unreadable ID is no alias proof. Readmission binds only a folder the chooser read (``spellings_read``). The
+row's own path stays what its tools bind and its wait names. These comparisons do no I/O under Q and folders
+never nest. Task-owned roots (body candidates on a Git install, acting children's copies,
+folderless scratch) and read-only focuses hold none. It orders background starts; it promises no protection
+against every file race. Work that picks the serving checkout mid-run holds no lane for it (disclosed): an unscoped
+root that defaults to the system repository on an in-place install, Cyber Pro's explicit ``in_place`` choice on a
+Git install, and a folderless project root writing ``root="system_repo"`` on an in-place install.
 """
 
 from __future__ import annotations
 
+import pathlib
 from typing import Any, Dict, Iterable, Set
 
 from ouroboros.task_carrier import LANE_CONVERSATION
+
+_SERVING_BODY: list = [None]  # this process's one reading (``note_serving_body``): the checkout, "" or None (unread)
+_SPELLINGS = "_folder_spellings"  # on a row: {folder string: that folder's physical spelling} (``keep_spellings``)
+_FILE_IDS = "_folder_file_ids"  # in memory only; not a queue/restore authority
+
+
+def note_serving_body(repo_dir: Any) -> str:
+    """The folder body work in place shares, read once per process outside the queue lock: the serving checkout
+    ``repo_dir``, spelled as admission spells a folder, when Git reads it as no working tree at all (a wheel or
+    image install edits it in place), else ``""`` (a Git body: its roots author task-owned candidates). A refused or
+    failed probe is unknown, so not in place. The supervisor reads it where it learns its checkout (``workers.init``);
+    a worker at its first lane read (``native_task_wait.tree_folder_waits``). Later calls keep the first reading."""
+    if _SERVING_BODY[0] is None and repo_dir:
+        from ouroboros.body_candidate import _serving_worktree
+
+        try:
+            in_place = _serving_worktree(repo_dir) is False
+        except Exception:
+            in_place = False
+        _SERVING_BODY[0] = str(pathlib.Path(repo_dir).expanduser().resolve(strict=False)) if in_place else ""
+    return _SERVING_BODY[0] or ""
+
+
+def serving_body() -> str:
+    """This process's reading of the in-place serving checkout (``note_serving_body``), ``""`` when none."""
+    return _SERVING_BODY[0] or ""
 
 
 def _as_task(item: Any) -> Any:
@@ -40,28 +78,9 @@ def _task_project_id(task: Any) -> str:
 
 
 def _is_lane_occupant(task: Any) -> bool:
-    """Top-level project-scoped tasks occupy the lane; subagents do not."""
+    """A top-level row, eligible for the root's lane and its public wait projection."""
     task = _as_task(task)
-    if not isinstance(task, dict):
-        return False
-    if str(task.get("delegation_role") or "") == "subagent":
-        return False
-    return bool(_task_project_id(task))
-
-
-def running_project_ids(running: Iterable[Any]) -> Set[str]:
-    """Project ids currently holding a writer lease.
-
-    ``running`` is the supervisor's RUNNING mapping values (or any iterable of
-    task dicts); read under the queue lock by the caller. A conversation-lane
-    turn is known by its RUNNING row's ``lane``: a bare task dict always counts.
-    """
-    out: Set[str] = set()
-    for task in running or ():
-        conversation = isinstance(task, dict) and task.get("lane") == LANE_CONVERSATION  # its RUNNING row's carrier
-        if _is_lane_occupant(task) and not conversation:
-            out.add(_task_project_id(task))
-    return out
+    return isinstance(task, dict) and str(task.get("delegation_role") or "") != "subagent"
 
 
 def _tree(task: Any) -> str:
@@ -70,22 +89,202 @@ def _tree(task: Any) -> str:
     return str(task.get("root_task_id") or task.get("id") or "") if isinstance(task, dict) else ""
 
 
+def recorded_folder(task: Dict[str, Any]) -> str:
+    """The shared root a row's tools bind to: a top-level row's ``workspace_root`` beside any mode, as
+    ``ToolContext.is_workspace_mode`` binds it (every door but ``/api/tasks``'s free string records ``external``); a
+    subagent's only where it works in place, ``external`` or ``external_workspace`` mode (its copies, genesis projects
+    and read-only focuses are task-owned). A pending move reads its kept folder here too
+    (``project_placement.placement_folder``)."""
+    mode = str(task.get("workspace_mode") or "").strip()
+    bound = mode in ("external", "external_workspace") or bool(mode) and _is_lane_occupant(task)
+    return str(task.get("workspace_root") or "") if bound else ""
+
+
+def _intent(task: Dict[str, Any]) -> Dict[str, Any]:
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    return metadata["resource_intent"] if isinstance(metadata.get("resource_intent"), dict) else {}
+
+
+def _body_lane(task: Dict[str, Any]) -> str:
+    """The in-place serving checkout for a row admitted with an explicit ``system_repo`` intent, else ``""``."""
+    return serving_body() if _intent(task).get("kind") == "system_repo" else ""
+
+
 def lane_folder(task: Any) -> str:
-    """The external folder whose lane a lane occupant holds, as its row records it, else ``""``. A pending move's
-    projection (``_placement_folder``, ``project_placement.placement_folder``) stands for the folder its readmission
-    will select."""
+    """The shared folder whose lane a top-level row holds, as its row records it, else ``""``: its external folder
+    (a pending move's projection ``_placement_folder``, ``project_placement.placement_folder``, stands for the one its
+    readmission will select), else the in-place serving checkout its explicit ``system_repo`` intent works in."""
     task = _as_task(task)
     if not _is_lane_occupant(task):
         return ""
-    if "_placement_folder" in task:
-        return str(task.get("_placement_folder") or "")
-    return str(task.get("workspace_root") or "") if task.get("workspace_mode") == "external" else ""
+    placement = task.get("_placement_folder")  # publication encodes an unset field as null, not as an empty move
+    folder = recorded_folder(task) if placement is None else str(placement)
+    return folder or _body_lane(task)
 
 
-def _lanes(task: Any) -> tuple:
-    """The lanes a lane occupant holds: its Project's id, and ``("folder", path)`` for its recorded folder."""
-    folder = lane_folder(task)
-    return ((_task_project_id(task),) + ((("folder", folder),) if folder else ())) if _is_lane_occupant(task) else ()
+def _reads_only(task: Any) -> bool:
+    """A subagent whose tools resolve to the read-only preset as execution binds them
+    (``tool_access_roots.task_tool_profile``: its frozen ``tool_profile``, else its constraint, else the read-only floor
+    of a child with no valid one): it writes nothing, so it waits for no folder and keeps none for its tree."""
+    from ouroboros.tool_access_roots import task_tool_profile
+
+    task = _as_task(task)
+    return (isinstance(task, dict) and not _is_lane_occupant(task)
+            and task_tool_profile(task) == "local_readonly_subagent")
+
+
+def wait_folders(task: Any) -> tuple:
+    """The folders ``task`` waits for before it starts, the one it is shown by first: a top-level row's own lane
+    (``lane_folder``). A subagent holds none. A read-only one (``_reads_only``) writes nothing, so it waits for no
+    folder, the one it reads included. A writing one waits for every shared folder it writes: the one it writes in
+    place (``recorded_folder``), then its tree's, the one its admission inherited from the work that scheduled it (an
+    ``explicit_resource`` intent's root), else the in-place checkout an inherited ``system_repo`` intent names."""
+    task = _as_task(task)
+    if not isinstance(task, dict):
+        return ()
+    if _is_lane_occupant(task):
+        return tuple(filter(None, (lane_folder(task),)))
+    if _reads_only(task):
+        return ()
+    intent = _intent(task)
+    inherited = str(intent.get("root") or "") if intent.get("kind") == "explicit_resource" else ""
+    return tuple(dict.fromkeys(filter(None, (recorded_folder(task), inherited or _body_lane(task)))))
+
+
+def folder_spellings(folders: Iterable[str]) -> Dict[str, str]:
+    """Off the queue lock (it reads the filesystem): each folder string, and the path admission resolves it to, to
+    that folder's physical spelling: resolved, then as its volume keeps it (``workspace_admission.kept_path``: on
+    macOS the case and Unicode form stored on disk; elsewhere the resolved path). A failed read keeps the string;
+    ``folder_file_ids`` covers aliases for which the OS kept spelling is not available."""
+    from ouroboros.workspace_admission import kept_path
+
+    spelled: Dict[str, str] = {}
+    for folder in filter(None, folders or ()):
+        try:
+            resolved = pathlib.Path(folder).expanduser().resolve(strict=False)
+            spelled[folder] = spelled[str(resolved)] = str(kept_path(resolved))
+        except (OSError, RuntimeError, ValueError):
+            spelled.setdefault(folder, folder)
+    return spelled
+
+
+def folder_file_ids(folders: Iterable[str]) -> dict[str, tuple[int, int]]:
+    """Off Q: at most one stat per distinct address. An absent, unreadable or unidentifiable path has no ID."""
+    from ouroboros.workspace_admission import directory_file_id
+
+    return {name: identity for name in dict.fromkeys(filter(None, folders))
+            if (identity := directory_file_id(pathlib.Path(name))) is not None}
+
+
+def read_spellings(task: Any) -> Dict[str, str]:
+    """Off the queue lock: ``folder_spellings`` of each folder ``task``'s lane may read before the chooser looks
+    again: those it waits for, and a top-level row's recorded one and its admitted room's (a pending move's
+    selection, ``project_placement.placement_folder``; readmission binds that room's folder resolved)."""
+    task = _as_task(task)
+    if not isinstance(task, dict):
+        return {}
+    folders = list(wait_folders(task))
+    if _is_lane_occupant(task):
+        admitted = task.get("_project_admission") if isinstance(task.get("_project_admission"), dict) else {}
+        room = admitted.get("project") if isinstance(admitted.get("project"), dict) else {}
+        folders += [recorded_folder(task), str(room.get("working_dir") or "").strip()]
+    return folder_spellings(dict.fromkeys(folders))
+
+
+def keep_spellings(task: Dict[str, Any], spelled: Dict[str, str]) -> None:
+    """Under the queue lock or before a row is queued: the row's reading of its folders (``read_spellings``),
+    replacing an earlier one. A pending move (``_placement_folder``) keeps all of it, folders read as written too: its
+    readmission binds only a folder this reading holds (``spellings_read``). Any other row keeps the folders its
+    volume spells otherwise, none when all read as written. A lane reads only the entry of the string the row names
+    now, so a changed folder is never compared by another folder's spelling."""
+    moving = "_placement_folder" in task
+    kept = {folder: physical for folder, physical in (spelled or {}).items() if moving or physical != folder}
+    if kept:
+        task[_SPELLINGS] = kept
+    else:
+        task.pop(_SPELLINGS, None)
+
+
+def spellings_read(task: Any) -> Dict[str, str]:
+    """``task``'s last reading (``keep_spellings``): each folder string read off the lock, to its physical spelling;
+    ``{}`` for none. A pending move's holds every folder it read, so a folder missing from it was not read."""
+    task = _as_task(task)
+    spelled = task.get(_SPELLINGS) if isinstance(task, dict) else None
+    return dict(spelled) if isinstance(spelled, dict) else {}
+
+
+def spell_folders(rows: Iterable[Any]) -> None:
+    """Read each row's folders afresh, off Q: on restore, or on demand for a native wait's possible holders."""
+    reads = [(task, read_spellings(task)) for task in rows or () if isinstance(task, dict)]
+    file_ids = folder_file_ids(name for _, spelled in reads for name in spelled)
+    for task, spelled in reads:
+        keep_spellings(task, spelled)
+        keep_file_ids(task, spelled, file_ids)
+
+
+def keep_file_ids(task: dict, folders: Iterable[str], file_ids: dict) -> None:
+    """Replace, never union, the file IDs for this row's exact names. A failed repeat read clears the old fact."""
+    kept = {folder: file_ids[folder] for folder in folders if folder in file_ids}
+    if kept:
+        task[_FILE_IDS] = kept
+    else:
+        task.pop(_FILE_IDS, None)
+
+
+def without_folder_observations(task: dict) -> dict:
+    """The row without its process-local folder observations, for publication and legacy snapshot reads."""
+    return {key: value for key, value in task.items() if key not in (_SPELLINGS, _FILE_IDS)}
+
+
+def folders_to_refresh(running: Iterable[Any], pending: Iterable[Any]) -> Iterable[tuple[dict, tuple]]:
+    """Under Q: addresses to re-observe before using a file ID in the next chooser pass. Running/claimed and
+    sleeping roots may hold lanes; already compared pending writers may be waiting behind them or be ready now."""
+    from supervisor.conversation_lane import resumes_on_lane
+
+    running, pending = list(running), list(pending)
+    sleepers = _sleepers(pending)
+    roots = _live_lane_roots(running, sleepers)
+    for item in running:
+        if folder := _running_folder(item, roots):
+            yield _as_task(item), (folder,)
+    for row in pending:
+        if isinstance(row, dict) and not resumes_on_lane(row):
+            held = sleepers.get(id(row), (None, "", False))[1]
+            if held or _FILE_IDS in row:
+                folders = tuple(dict.fromkeys(filter(None, (*wait_folders(row), held))))
+                yield row, folders
+
+
+def _names(task: Any, folder: str) -> tuple:
+    """``folder`` as ``task`` names it, then its physical spelling where the row's reading gives another one."""
+    task = _as_task(task)
+    spelled = task.get(_SPELLINGS) if isinstance(task, dict) else None
+    physical = str(spelled.get(folder) or folder) if isinstance(spelled, dict) and folder else folder
+    return tuple(dict.fromkeys((folder, physical)))
+
+
+def _keys(task: Any, folder: str) -> tuple:
+    """Match either role of a pathname, and only file ID to file ID."""
+    names = tuple((kind, name) for name in _names(task, folder) for kind in ("folder", "spelling"))
+    return names + _file_key(task, folder)
+
+
+def _file_key(task: Any, folder: str) -> tuple:
+    row = _as_task(task)
+    identity = (row.get(_FILE_IDS) or {}).get(folder) if isinstance(row, dict) else None
+    return (("directory", identity),) if identity else ()
+
+
+def same_folder(task: Any, folder: str, other: str) -> bool:
+    """Whether two folder strings name one lane under the task's observed spelling and file ID evidence."""
+    return folder == other or bool(set(_keys(task, folder)) & set(_keys(task, other)))
+
+
+def _lanes(task: Any, folder: str) -> tuple:
+    """A held folder and its spelling and file ID keys, else ``()``."""
+    if not folder:
+        return ()
+    return (("folder", folder),) + tuple(("spelling", name) for name in _names(task, folder)[1:]) + _file_key(task, folder)
 
 
 def _asleep(task: Dict[str, Any]) -> bool:
@@ -94,91 +293,130 @@ def _asleep(task: Dict[str, Any]) -> bool:
     return isinstance(marker, dict) and marker.get("reason") == "sleep"
 
 
-def lane_holders(running: Iterable[Any], pending: Iterable[Any]) -> Dict[Any, Set[str]]:
-    """The trees (root ids) holding each lane (a Project's id, ``("folder", path)``); the caller holds the
-    queue lock. A running top-level writer holds its lanes, and ``("folder", path, "acting")`` names the
-    trees whose running, claimed or chosen row is in that folder now. A queued one keeps its lanes while its
-    tree lives: its accepted cold custody, or, asleep (a sleep is its wait), a running or claimed member.
-    A tree whose members are only queued takes its lanes back together or not at all, the first queued such
-    tree first: only when no other tree holds any of them, so a tree that released its lanes takes them back
-    only once all are free, no two trees wait on each other, and a free folder is never kept for a tree
-    whose Project another tree holds."""
-    from ouroboros.sleep_custody import carrier_receipt
+def _sleepers(pending: Iterable[Any]) -> dict[int, tuple[dict, str, bool]]:
+    """Pooled sleepers by row identity: the row, its actual folder, and accepted cold custody."""
+    from ouroboros.sleep_custody import carrier_keeps_custody
+    from supervisor.conversation_lane import resumes_on_lane
 
+    observed = {}
+    for task in pending:
+        if _is_lane_occupant(task) and (task.get("_budget_pause") or task.get("_budget_pause_resume")):
+            cold = carrier_keeps_custody(task, project_lane=True)
+            if (cold or _asleep(task)) and not resumes_on_lane(task):
+                observed[id(task)] = (task, recorded_folder(task) or _body_lane(task), cold)
+    return observed
+
+
+def sleeping_folder(task: dict) -> str:
+    """A sleeper's execution folder, irrespective of a pending move's destination."""
+    return _sleepers((task,)).get(id(task), (None, "", False))[1]
+
+
+def _pooled(item: Any) -> bool:
+    return not isinstance(item, dict) or item.get("lane") != LANE_CONVERSATION
+
+
+def _live_lane_roots(running: Iterable[Any], sleepers: dict) -> set[str]:
+    return ({_tree(item) for item in running if _is_lane_occupant(item) and _pooled(item)}
+            | {_tree(task) for task, _, _ in sleepers.values()})
+
+
+def _running_folder(item: Any, roots: set[str]) -> str:
+    """The root's running/claimed/selected lane, or the actual shared path a live child can write."""
+    if not _pooled(item):
+        return ""
+    if _is_lane_occupant(item):
+        return lane_folder(item)
+    task, tree = _as_task(item), _tree(item)
+    return recorded_folder(task) if tree and tree in roots and not _reads_only(task) else ""
+
+
+def lane_holders(running: Iterable[Any], pending: Iterable[Any], *, reacquire: bool = True) -> Dict[tuple, Set[str]]:
+    """The trees (root ids) holding each folder's lane and its spelling or file ID aliases (``_lanes``); the
+    caller holds the queue lock.
+    Running roots and their in-place writers hold their actual folders. The separate ``"acting"`` key names
+    running, claimed or chosen writers for arbitration between already held lanes. A queued root keeps its execution
+    folder for accepted cold custody or while asleep with a running or claimed member. A tree whose members are only queued
+    takes its lanes back together or not at all, the first queued such tree first: only when no other tree holds any
+    of them, so a tree that released its lanes takes them back only once all are free. Two sleeping trees whose
+    helpers write in place into each other's folders wait for each other until a wake, a Stop or a Resume of one of
+    them (disclosed: reserving helpers' folders as well cost parked writers their wake sources). A read-only helper
+    neither keeps nor takes back its tree's lane. ``reacquire=False`` reports only current holders; native waits can
+    find a live tree's held path without resolving aliases for the rest of the queue."""
     running, pending = list(running or ()), [task for task in pending or () if isinstance(task, dict)]
-    holders: Dict[Any, Set[str]] = {}
+    holders: Dict[tuple, Set[str]] = {}
+    sleepers = _sleepers(pending)
+    roots = _live_lane_roots(running, sleepers)
     for item in running:
-        if not (isinstance(item, dict) and item.get("lane") == LANE_CONVERSATION):
-            for lane in _lanes(item):
-                holders.setdefault(lane, set()).add(_tree(item))
-                if isinstance(lane, tuple):
-                    holders.setdefault(lane + ("acting",), set()).add(_tree(item))
-    sleepers = [task for task in pending if _is_lane_occupant(task)
-                and (_asleep(task) or carrier_receipt(task).get("retains_project_lane"))]
-    acting, queued, returning = {_tree(item) for item in running}, {}, []  # returning: queued-only trees, in order
-    for task in pending if sleepers else ():
-        queued.setdefault(_tree(task), set()).add(str(task.get("id") or ""))
-    for task in sleepers:
+        for lane in _lanes(item, _running_folder(item, roots)):
+            holders.setdefault(lane, set()).add(_tree(item))
+            holders.setdefault(lane + ("acting",), set()).add(_tree(item))
+    acting = {_tree(item) for item in running if not _reads_only(item)}
+    queued, returning = {}, []  # returning: queued-only trees, in order
+    for task in pending if sleepers and reacquire else ():
+        if not _reads_only(task):
+            queued.setdefault(_tree(task), set()).add(str(task.get("id") or ""))
+    for task, folder, cold in sleepers.values():
+        if not folder:
+            continue
         tree = _tree(task)
-        if carrier_receipt(task).get("retains_project_lane") or tree in acting:
-            for lane in _lanes(task):
+        if cold or tree in acting:
+            for lane in _lanes(task, folder):
                 holders.setdefault(lane, set()).add(tree)
         elif queued.get(tree, set()) - {str(task.get("id") or "")}:
-            returning.append((tree, _lanes(task)))
-    for tree, lanes in returning:
-        if not any(lane in holders for lane in lanes):
-            holders.update((lane, {tree}) for lane in lanes)
+            returning.append((tree, task, folder))
+    for tree, task, folder in returning:
+        if not any(key in holders for key in _keys(task, folder)):
+            holders.update((lane, {tree}) for lane in _lanes(task, folder))
     return holders
 
 
-def _folder_holders(candidate: Any, holders: Dict[Any, Set[str]]) -> Set[str]:
-    """The other trees ``candidate``'s folder waits for. A tree that does not hold the folder waits for every
-    holder, a cold one included; one already holding it (a sleeper returning) waits only for those acting
-    in it now, never for another merely cold holder, so earlier holders of one folder never lock each other."""
-    folder, tree = lane_folder(candidate), _tree(candidate)
-    held = holders.get(("folder", folder), set()) if folder else set()
-    others = held - {tree}
-    return others & holders.get(("folder", folder, "acting"), set()) if tree in held else others
+def _folder_holders(candidate: Any, holders: Dict[tuple, Set[str]]) -> Set[str]:
+    """The other trees ``candidate`` waits for in the folders it waits on (``wait_folders``), each read alone. A tree
+    that does not hold a folder waits for every holder of it, a cold one included; one already holding it (a sleeper
+    returning, a member of its tree) waits only for those acting in it now, never for another merely cold holder, so
+    earlier holders of one folder never lock each other."""
+    tree, blockers = _tree(candidate), set()
+    for folder in wait_folders(candidate):
+        keys = _keys(candidate, folder)
+        held = set().union(*(holders.get(key, ()) for key in keys))
+        acting = set().union(*(holders.get(key + ("acting",), ()) for key in keys))
+        others = held - {tree}
+        blockers |= others & acting if tree in held else others
+    return blockers
 
 
-def candidate_is_leasable(candidate: Dict[str, Any], running_ids: Set[str], *,
-                         holders: Dict[Any, Set[str]] | None = None) -> bool:
-    """True when ``candidate`` may be assigned now under the one-writer rule: never beside a lane
-    another tree holds (``lane_holders``; its folder's by ``_folder_holders``), and a top-level task
-    never beside a running writer of its Project."""
-    project = _task_project_id(candidate)
-    if project and (holders or {}).get(project, set()) - {_tree(candidate)}:
-        return False
-    if _folder_holders(candidate, holders or {}):
-        return False
-    return not _is_lane_occupant(candidate) or project not in running_ids
+def candidate_is_leasable(candidate: Dict[str, Any], holders: Dict[tuple, Set[str]]) -> bool:
+    """True when ``candidate`` may be assigned now under the one-writer rule: never beside another tree that holds
+    the folder it waits on (``lane_holders``, ``_folder_holders``)."""
+    return not _folder_holders(candidate, holders or {})
 
 
 def folder_projects(rows: Iterable[Any]) -> Dict[tuple, str]:
-    """Each ``(tree, recorded folder)`` of the queue's rows (RUNNING metas or tasks) to that tree's Project, the
-    first row first: the Project a folder wait names its holder by (``lane_wait``), built once per read."""
+    """Map each ``(tree, lane path or file ID)`` to its first row's Project for ``lane_wait`` attribution."""
     projects: Dict[tuple, str] = {}
-    for row in map(_as_task, rows or ()):
-        if lane_folder(row):
-            projects.setdefault((_tree(row), lane_folder(row)), _task_project_id(row))
+    for item in rows or ():
+        row = _as_task(item)
+        folders = ((lane_folder(row), sleeping_folder(row)) if _is_lane_occupant(row)
+                   else (recorded_folder(row),) if isinstance(row, dict) and not _reads_only(row) else ())
+        for folder in folders:
+            for _kind, identity in _lanes(row, folder):
+                projects.setdefault((_tree(row), identity), _task_project_id(row))
     return projects
 
 
-def lane_wait(candidate: Dict[str, Any], holders: Dict[Any, Set[str]], projects: Dict[tuple, str]) -> Dict[str, Any]:
-    """The tree that keeps lane occupant ``candidate`` out now, ``{lane, task_id, project_id}`` (``lane``
-    ``"project"`` or ``"folder"``, the latter with its ``folder``), else ``{}``; reads and changes nothing. Its
-    Project's lane first, the nearer cause; the first blocker in sorted order; a folder holder's Project from
-    ``projects`` (``folder_projects``)."""
+def lane_wait(candidate: Dict[str, Any], holders: Dict[tuple, Set[str]], projects: Dict[tuple, str]) -> Dict[str, Any]:
+    """The tree that keeps top-level ``candidate`` out of its folder's lane now, ``{lane: "folder", task_id,
+    project_id, folder}`` (the holder's Project from ``projects``, ``folder_projects``), else ``{}``; reads and
+    changes nothing. The first blocker in sorted order; a subagent waits with its tree and names nobody."""
     if not _is_lane_occupant(candidate):
         return {}
-    project, folder = _task_project_id(candidate), lane_folder(candidate)
-    blockers = sorted(holders.get(project, set()) - {_tree(candidate)})
-    if blockers:
-        return {"lane": "project", "task_id": blockers[0], "project_id": project}
     blockers = sorted(_folder_holders(candidate, holders))
     if not blockers:
         return {}
-    return {"lane": "folder", "task_id": blockers[0], "project_id": projects.get((blockers[0], folder), ""),
+    folder = lane_folder(candidate)  # the row's own string, whichever spelling the holder records
+    named = [(blockers[0], identity) for _, identity in _keys(candidate, folder) if (blockers[0], identity) in projects]
+    return {"lane": "folder", "task_id": blockers[0], "project_id": projects[named[0]] if named else "",
             "folder": folder}
 
 
@@ -204,11 +442,12 @@ def task_lane_project_state(running: Any, pending: Any, tid: Any) -> dict:
 
 
 def mark_task_project(running: Any, pending: Any, tid: Any, pid: Any, *, authority: str = "",
-                      project: dict | None = None, restore: dict | None = None) -> bool:
+                      project: dict | None = None, restore: dict | None = None, bound_at: str | None = None) -> bool:
     """Mark PENDING work only, under Q, after its durable binding commits.
 
     RUNNING owns its old execution lease until it leaves that execution. Folder
-    and admission evidence are refreshed together at its next assignment.
+    and admission evidence are refreshed together at its next assignment. A
+    repeat of the same binding does not replace an already admitted basis.
     """
     key = str(tid or "")
     scope = str(pid or "").strip()
@@ -225,12 +464,18 @@ def mark_task_project(running: Any, pending: Any, tid: Any, pid: Any, *, authori
         str(row.get("project_id") or "").strip() not in ("", scope) for row in rows
     ):
         return False
+    from ouroboros.project_placement import applied_placement
+    from ouroboros.sleep_custody import carrier_keeps_custody
+
     updated = False
     if project is not None:
         from ouroboros.project_admission import project_admission_basis, validate_project_admission
 
         basis = validate_project_admission(project_admission_basis(scope, project, frozen=True))
     for row in rows:
+        if authority == "binding" and (row.get("_launch_claim") or carrier_keeps_custody(row, project_lane=True)
+                                       or bound_at and applied_placement(row) == bound_at):
+            continue  # a claim, a retained carrier or the applied stamp already owns this execution
         row["project_id"] = scope
         if restore is not None:
             for field in ("project_id", "_project_admission"):
@@ -247,10 +492,20 @@ def mark_task_project(running: Any, pending: Any, tid: Any, pid: Any, *, authori
 __all__ = [
     "candidate_is_leasable",
     "folder_projects",
+    "folder_spellings",
+    "keep_spellings",
     "lane_folder",
     "lane_holders",
     "lane_wait",
     "mark_task_project",
-    "running_project_ids",
+    "note_serving_body",
+    "read_spellings",
+    "recorded_folder",
+    "same_folder",
+    "serving_body",
+    "sleeping_folder",
+    "spell_folders",
+    "spellings_read",
     "task_lane_project_state",
+    "wait_folders",
 ]

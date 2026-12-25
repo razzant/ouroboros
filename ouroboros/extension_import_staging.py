@@ -1,7 +1,7 @@
 """Staged import trees for in-process extensions, and their reclamation.
 
-Completed trees are addressed by reviewed content and runtime/dependency
-identity. Processes share the bytes, keeping PID references until unload;
+Completed trees are addressed by reviewed content, the physical source folder
+and runtime/dependency identity. Processes share the bytes, keeping PID references until unload;
 reclamation requires both an obsolete identity and dead owners. Publication,
 reference acquisition and sweeping use the same cross-process lock. Under a
 deployment's execution domain a tree is imported only once its files hash to
@@ -22,7 +22,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Optional, Sequence
+from typing import Optional
 
 from ouroboros.config import WORKER_SPAWN_GRACE_SEC
 from ouroboros.extension_isolated_deps import is_skill_cache_path
@@ -95,21 +95,24 @@ def _stage_extension_import_tree(
 
 
 def extension_import_identity(skill: LoadedSkill) -> str:
-    """The installer's fingerprint owns dependency changes, not the review hash. A generation that checks staged
-    trees against trusted bytes (an execution domain) names that check, so it never reuses an unchecked tree."""
+    """The physical folder distinguishes staged replacements with identical bytes but different layout. The
+    installer's fingerprint owns dependency changes. An execution domain also names its staged-byte check."""
     from ouroboros.deployment_policy import trusted_extensions
     from ouroboros.marketplace.isolated_deps import FINGERPRINT_FILENAME
 
     executable = pathlib.Path(sys.executable).resolve()
     st = executable.stat()
-    fingerprint = skill.skill_dir / ".ouroboros_env" / FINGERPRINT_FILENAME
+    source = skill.skill_dir.resolve()
+    folder = source.stat()
+    fingerprint = source / ".ouroboros_env" / FINGERPRINT_FILENAME
     try:
         deps = fingerprint.read_bytes()
     except FileNotFoundError:
         deps = b""
     runtime = hashlib.sha256(repr((
         str(executable), st.st_size, st.st_mtime_ns, sys.version,
-        sys.prefix, sys.platform, str(skill.skill_dir.resolve()),
+        sys.prefix, sys.platform, str(source), folder.st_dev, folder.st_ino,
+        getattr(folder, "st_birthtime_ns", getattr(folder, "st_birthtime", None)),
         *(("trusted_bytes_checked",) if trusted_extensions() is not None else ()),
     )).encode("utf-8") + deps).hexdigest()
     # Hash both complete identities into one leaf; spelling both adds 65 path
@@ -224,13 +227,12 @@ def _sweep_stale_extension_imports(
     drive_root: pathlib.Path,
     skill_name: str,
     *,
-    keep: Sequence[pathlib.Path] = (),
-    keep_hashes: Sequence[str] = (),
+    current: LoadedSkill | None = None,
 ) -> None:
     """Remove orphan staged import trees without touching skill state/payload.
 
     Content trees (``sha256-<identity>``, see _stage_extension_import_tree) are shared by
-    boots and workers: one is reaped only when no live extension keeps its content hash
+    boots and workers: one is reaped only when it is neither current nor used locally
     AND every owner PID in its ``complete.json`` and ``owners/`` is dead. Per-PID leaves
     of older bodies (``<owner_pid>-<uuid>``) are reaped only when their owner is dead AND
     their mtime is past the spawn grace, so a peer still loading one is left alone;
@@ -240,16 +242,15 @@ def _sweep_stale_extension_imports(
     if not root.exists() or not root.is_dir():
         return
     with extension_cache_lock(state_dir, "imports"):
-        _sweep_import_trees(root, skill_name, keep, keep_hashes)
-
-
-def _sweep_import_trees(root, skill_name, keep, keep_hashes):
-    keep_resolved = set()
-    for path in keep or ():
         try:
-            keep_resolved.add(path.resolve(strict=False))
+            current_identity = extension_import_identity(current) if current is not None else ""
         except OSError:
-            pass
+            return  # the selected folder or runtime cannot be placed; keep its caches
+        _sweep_import_trees(root, skill_name, current_identity)
+
+
+def _sweep_import_trees(root, skill_name, current_identity):
+    keep_resolved = set()
     with _lock:
         bundle = _extensions.get(skill_name)
         if bundle and bundle.import_root:
@@ -267,13 +268,13 @@ def _sweep_import_trees(root, skill_name, keep, keep_hashes):
             resolved = child.resolve(strict=False)
         except OSError:
             resolved = child
-        if resolved in keep_resolved:
+        if child.name == current_identity or resolved in keep_resolved:
             continue
         if not child.is_dir():
             continue
         if child.name.startswith("sha256-"):
             complete = read_json_dict(child / "complete.json")
-            if not complete or complete.get("content_hash") in keep_hashes:
+            if not complete:
                 continue
             owners = {int(complete["owner_pid"])}
             owners.update(int(p.name) for p in (child / "owners").glob("*") if p.name.isdigit())

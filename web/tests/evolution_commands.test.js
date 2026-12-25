@@ -149,13 +149,14 @@ test('a Start the runtime has not applied yet says Starting… beside the Pause 
         return Response.json(String(url).includes('evolution-data') ? NO_HISTORY : runtime);
     };
     const opened = [];
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'evolution' };
     let dispose;
     try {
         const mount = env.doc.createElement('div');
         env.doc.body.append(mount);
         const ws = new WS('ws://unused');
-        ({ dispose } = initEvolution({ ws, mount, state: { activePage: 'dashboard', dashboardActiveSubtab: 'evolution' },
-            dialog: async () => ({ confirmed: true, value: '' }), openDashboardTab: (tab) => opened.push(tab) }));
+        ({ dispose } = initEvolution({ ws, mount, state, dialog: async () => ({ confirmed: true, value: '' }),
+            openDashboardTab: (tab) => opened.push(`Dashboard › ${tab}`), openSettings: (path) => opened.push(`Settings › ${path}`) }));
         ws.emit('open');
         await flush();
         const ids = () => env.doc.getElementById('evo-review').parent.children.filter((node) => !node.hidden).map((node) => node.id);
@@ -179,7 +180,11 @@ test('a Start the runtime has not applied yet says Starting… beside the Pause 
         // Its door's sign is drawn after its words: the chevron, for the Consciousness page beside it in Dashboard.
         assert.deepEqual([mind.children.length, mind.children[0]?.className, mind.children[0]?.getAttribute('data-out')], [1, 'ui-door-sign', null]);
         mind.click();
-        assert.deepEqual(opened, ['consciousness']);
+        assert.deepEqual(opened.splice(0), ['Dashboard › consciousness']);
+        // Evolution shown under Settings' list: the same press opens Consciousness there, the page beside it in Settings.
+        Object.assign(state, { activePage: 'settings', settingsPath: 'evolution' });
+        mind.click();
+        assert.deepEqual(opened.splice(0), ['Settings › consciousness'], 'the door stays under the list the person is in');
     } finally {
         dispose?.();
         globalThis.fetch = savedFetch;

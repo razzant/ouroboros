@@ -68,7 +68,11 @@ def test_notice_reaches_the_owner_chat_once_per_retired_key_set(boot_state, sent
     assert len(sent) == 1, sent
     chat_id, text, kwargs = sent[0]
     assert chat_id == 1
-    assert kwargs == {"role": "system", "system_type": "retired_settings_notice"}
+    assert kwargs["role"] == "system" and kwargs["system_type"] == "retired_settings_notice"
+    notice = kwargs["progress_meta"]["notice"]
+    assert notice["code"] == "retired_settings_keys"
+    assert all("OUROBOROS_REVIEW_MODELS" not in part["template"] for part in notice["parts"])
+    assert "⚙️ " + " ".join(part["template"].format(**part["values"]) for part in notice["parts"]) == text
     for key in ("OUROBOROS_REVIEW_MODELS", "OUROBOROS_SCOPE_REVIEW_MODEL"):
         assert key in text, key
     assert "NOT honored" in text
@@ -233,7 +237,7 @@ def test_the_supervisor_boot_calls_the_notices_after_the_queue_restore():
     and the state file are initialised, next to the other boot-time owner notices; the
     environment fact and then the review-pool report follow the retired-keys notice."""
     source = (pathlib.Path(__file__).resolve().parents[1] / "server.py").read_text(encoding="utf-8")
-    body = source.split("def _run_supervisor(settings: dict) -> None:", 1)[1].split("\ndef ", 1)[0]
+    body = source.split("def _run_supervisor(", 1)[1].split("\ndef ", 1)[0]
     assert "_startup_retired_settings_notice(settings)" in body
     assert "_startup_review_pool_notice(settings)" in body
     assert body.index("restore_pending_from_snapshot(") < body.index("_startup_retired_settings_notice(settings)")
@@ -285,7 +289,12 @@ def test_review_keys_in_the_environment_are_one_loud_fact_not_a_configuration(no
     assert len(warnings) == 2, "the log line is loud at every boot"
     assert len(sent) == 1, sent
     chat_id, text, kwargs = sent[0]
-    assert chat_id == 1 and kwargs == {"role": "system", "system_type": "retired_settings_notice"}
+    assert chat_id == 1 and {key: kwargs[key] for key in kwargs if key != "progress_meta"} == {
+        "role": "system", "system_type": "retired_settings_notice"}
+    notice = kwargs["progress_meta"]["notice"]
+    assert notice["code"] == "environment_review_keys" and notice["values"] == {
+        "keys": "OUROBOROS_REVIEWER_SLOTS, OUROBOROS_EFFORT_REVIEW"}
+    assert text == warnings[0] == "⚙️ " + notice["template"].format(**notice["values"])  # the mark stays out of the template
     assert text == warnings[0]
     assert "OUROBOROS_REVIEWER_SLOTS, OUROBOROS_EFFORT_REVIEW" in text and "are no longer read" in text
     assert "OUROBOROS_SUBAGENTS" in text and "Settings → Agents" in text and "not applied" in text

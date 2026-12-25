@@ -58,6 +58,19 @@ def _wire_queue(monkeypatch, queue):
     monkeypatch.setattr(workers, "get_event_q", lambda: queue)
 
 
+def _record_steer(root, event, status, **override):
+    source = event["quotes"][0]["source"]
+    fields = {"source_chat_id": source["chat_id"], "source_row_address": source["address"],
+              "routing_token": event["routing_token"], "target": event["target_task_id"], **override}
+    assert append_chat_annotation(root, event["client_message_id"], action="steer_task", status=status, **fields)
+
+
+def _journal(root):
+    """Every saved routing row in append order (a test journal stays below the compaction size)."""
+    path = root / "logs" / "chat_annotations.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
 def test_decision_id_parse_keeps_colons_inside_the_message_id():
     assert parse_routing_decision_id("routing:cm:with:colons:tok") == ("cm:with:colons", "tok")
     assert parse_routing_decision_id("routing:cm-1:tok-1") == ("cm-1", "tok-1")
@@ -151,6 +164,38 @@ def test_steer_click_dispatches_the_verbatim_message_and_settles(tmp_path, monke
         tmp_path, request_id="r2", decision_id="routing:cm-1:tok-1", option_index=1)
     assert (status, body["error"]) == (409, "decision_closed")
     assert len(queue.events) == 1  # neither replay nor loser re-dispatched
+
+
+@pytest.mark.parametrize("when", ["first-wait", "at-append", "after-close"])
+def test_picker_closes_and_replays_when_its_steer_was_already_read(tmp_path, monkeypatch, when):
+    from ouroboros import project_dialogue
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path, chat_id=1)
+    queue = _Queue(on_put=lambda evt: _record_steer(tmp_path, evt, "read" if when == "first-wait" else "delivered"))
+    _wire_queue(monkeypatch, queue)
+    if when == "at-append":
+        def before_closing(*args, **kwargs):
+            # The old outside-lock reread would have already seen only the delivered row.
+            if kwargs["routing_token"] == "tok-1" and kwargs["status"] == "delivered":
+                _record_steer(tmp_path, queue.events[0], "read")
+            return append_chat_annotation(*args, **kwargs)
+
+        monkeypatch.setattr(project_dialogue, "append_chat_annotation", before_closing)
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 0}
+    status, body = handle_routing_decision(tmp_path, **click)
+    closing_status = "delivered" if when == "after-close" else "read"
+    assert (status, body["state"], body["dispatched"], body["answered_index"]) == (200, "answered", closing_status, 0)
+    (evt,) = queue.events
+    source = evt["quotes"][0]["source"]
+    scope = {"source_chat_id": source["chat_id"], "source_row_address": source["address"]}
+    closing = chat_annotation_receipt(tmp_path, "cm-1", "tok-1", **scope)
+    assert (closing["status"], closing["detail"]) == (closing_status, "request:r1")
+    if when == "after-close":
+        _record_steer(tmp_path, evt, "read")
+    assert chat_annotation_receipt(tmp_path, "cm-1", evt["routing_token"], **scope)["status"] == "read"
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["duplicate"], body["dispatched"], len(queue.events)) == (200, True, "read", 1)
 
 
 @pytest.mark.parametrize("recarry", [False, True])
@@ -378,6 +423,46 @@ def test_existing_task_picker_click_does_not_apply_or_report_new_root_effort(tmp
     assert relay_row["task_id"] == "t-live" and relay_row["relay"]["quotes"][0]["text"] == "original owner words"
 
 
+def test_torn_steer_mail_reopens_the_saved_picker_for_the_same_choice(tmp_path, monkeypatch):
+    """A relay append that tore before its row was whole is refused under the mail lock: the saved card reopens
+    with its options, and the same choice then delivers once beside the skipped fragment."""
+    from ouroboros import utils
+    from ouroboros.owner_mailbox import _mailbox_path, mail_records
+    from ouroboros.task_results import write_task_result
+
+    client, click, card, queue, workers, _frames = _manual_picker(tmp_path, monkeypatch)
+    workers.PENDING.append({"id": "t-live", "type": "task", "chat_id": 7, "root_task_id": "t-live"})
+    write_task_result(tmp_path, "t-live", "scheduled", root_task_id="t-live")
+    append, torn = utils.append_jsonl, []
+
+    def tear_first_relay(path, entry, **kwargs):
+        if path.name != "t-live.jsonl" or entry.get("kind") != "relay_entry" or torn:
+            return append(path, entry, **kwargs)
+        torn.append(entry["msg_id"])
+        kwargs["outcome"]["write_attempted"] = True
+        path.write_text('{"kind":', encoding="utf-8")
+        return False
+
+    monkeypatch.setattr(utils, "append_jsonl", tear_first_relay)
+    click["option_index"] = 0
+    first = client.post("/api/decisions", json=click)
+    assert first.status_code == 409, first.text
+    assert (first.json()["state"], first.json()["reason"], first.json()["cause"]) == (
+        "open", "mailbox_write_failed", "Not delivered: the message could not be saved")
+    reopened = chat_annotation_receipt(tmp_path, "cm-1", card["routing_token"])
+    assert reopened["status"] == "needs_manual_target"
+    assert [row["action"] for row in reopened["options"]] == ["steer_task", "new_task_in_project"]
+    second = client.post("/api/decisions", json=click)
+    assert second.status_code == 200 and second.json()["dispatched"] == "delivered", second.text
+    mailbox = _mailbox_path(tmp_path, "t-live")
+    assert [row["msg_id"] for row in mail_records(mailbox)] == torn
+    assert mailbox.read_text().splitlines()[0] == '{"kind":'
+    steers = [event for event in queue.events if event.get("type") == "steer_task"]
+    assert len(steers) == 2 and steers[0]["routing_token"] == steers[1]["routing_token"]
+    closing = chat_annotation_receipt(tmp_path, "cm-1", card["routing_token"])
+    assert (closing["status"], closing["detail"]) == ("delivered", "request:r1")
+
+
 def test_dead_queue_returns_a_retriable_503(tmp_path, monkeypatch):
     import supervisor.workers as workers
 
@@ -390,9 +475,295 @@ def test_dead_queue_returns_a_retriable_503(tmp_path, monkeypatch):
     monkeypatch.setattr(workers, "get_event_q", _broken)
     status, body = handle_routing_decision(
         tmp_path, request_id="r1", decision_id="routing:cm-1:tok-1", option_index=0)
-    assert (status, body["error"]) == (503, "dispatch_unavailable")
-    # The refusal row is untouched: the card stays open for a real retry.
+    assert (status, body["error"], body["state"]) == (503, "dispatch_unavailable", "open")
+    # The prequeue refusal reopens the card, so another press can actually dispatch.
     assert chat_annotation_receipt(tmp_path, "cm-1", "tok-1")["status"] == "needs_manual_target"
+    queue = _Queue(on_put=lambda evt: _record_steer(tmp_path, evt, "delivered"))
+    _wire_queue(monkeypatch, queue)
+    status, body = handle_routing_decision(tmp_path, request_id="r1", decision_id="routing:cm-1:tok-1", option_index=0)
+    assert (status, body["dispatched"], len(queue.events)) == (200, "delivered", 1)
+
+
+@pytest.mark.parametrize("fault", ["landed", "not-landed", "rival-same-choice"])
+def test_claim_whose_append_raises_reopens_only_its_own_unhanded_claim(tmp_path, monkeypatch, fault):
+    """The claim row can land before its fsync fails. Nothing was handed off yet: the card reopens only from the row
+    this click wrote (its one-time claim_id), a claim that never landed leaves it open, and another click's claim of
+    the same request and option, landing first, keeps the card."""
+    import errno
+    import os
+
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.project_dialogue import unique_inbound_message
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path, chat_id=1)
+    address = format_address(row_address(unique_inbound_message(tmp_path, {1}, "cm-1")))
+    journal = tmp_path / "logs" / "chat_annotations.jsonl"
+    queue = _Queue(on_put=lambda event: _record_steer(tmp_path, event, "delivered"))
+    _wire_queue(monkeypatch, queue)
+    real_open, real_fsync, faults = os.open, os.fsync, []
+
+    def fail_once():
+        faults.append(fault)
+        raise OSError(errno.EIO, "synthetic journal failure")
+
+    def journal_open(path, flags, *args, **kwargs):
+        if path == str(journal) and flags & os.O_APPEND and fault != "landed" and not faults:
+            if fault == "rival-same-choice":  # another click's identical claim lands first
+                with journal.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({
+                        "ts": "2026-10-06T12:00:01+00:00", "type": "chat_annotation", "client_message_id": "cm-1",
+                        "source_chat_id": 1, "source_row_address": address, "action": "route_decision", "target": "",
+                        "status": "dispatch_pending", "routing_token": "tok-1", "reason": "claimed_option:0",
+                        "detail": "request:r1", "claim_id": "rival", "options": OPTIONS}) + "\n")
+            fail_once()
+        return real_open(path, flags, *args, **kwargs)
+
+    def journal_fsync(fd):
+        real_fsync(fd)
+        if fault == "landed" and not faults and os.fstat(fd).st_ino == journal.stat().st_ino:
+            fail_once()
+
+    monkeypatch.setattr(os, "open", journal_open)
+    monkeypatch.setattr(os, "fsync", journal_fsync)
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 0}
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert faults == [fault] and not queue.events
+    card = chat_annotation_receipt(tmp_path, "cm-1", "tok-1")
+    if fault == "rival-same-choice":
+        assert (status, body["error"], body["state"]) == (409, "dispatch_in_flight", "pending")
+        assert (card["status"], card["detail"], card["claim_id"]) == ("dispatch_pending", "request:r1", "rival")
+        return
+    assert (status, body["error"], body["state"]) == (503, "dispatch_unavailable", "open")
+    assert card["status"] == "needs_manual_target"
+    assert [row["action"] for row in card["options"]] == ["steer_task", "new_task_in_project"]
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["dispatched"], len(queue.events)) == (200, "delivered", 1)
+
+
+@pytest.mark.parametrize("journal", ["busy", "rival-claim"])
+def test_a_claim_that_does_not_land_answers_with_the_card_the_journal_holds(tmp_path, monkeypatch, journal):
+    """The claim's compare-and-append returns False when it lost and when the journal lock stayed busy. A busy
+    journal compared and wrote nothing: the card is still open for the same choice, which then delivers once. A
+    claim another click landed first keeps the card under that click."""
+    from ouroboros import chat_annotations
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.project_dialogue import unique_inbound_message
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path, chat_id=1)
+    address = format_address(row_address(unique_inbound_message(tmp_path, {1}, "cm-1")))
+    path = tmp_path / "logs" / "chat_annotations.jsonl"
+    queue = _Queue(on_put=lambda event: _record_steer(tmp_path, event, "delivered"))
+    _wire_queue(monkeypatch, queue)
+    real_lock, locks = chat_annotations.acquire_exclusive_file_lock, []
+
+    def contended_once(*args, **kwargs):
+        locks.append(journal)
+        if len(locks) == 1 and journal == "busy":
+            return None  # the lock wait ran out: nothing was compared or written
+        if len(locks) == 1:  # another click's claim of the other option landed first
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "ts": "2026-10-06T12:00:01+00:00", "type": "chat_annotation", "client_message_id": "cm-1",
+                    "source_chat_id": 1, "source_row_address": address, "action": "route_decision", "target": "",
+                    "status": "dispatch_pending", "routing_token": "tok-1", "reason": "claimed_option:1",
+                    "detail": "request:r2", "claim_id": "rival", "options": OPTIONS}) + "\n")
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(chat_annotations, "acquire_exclusive_file_lock", contended_once)
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 0}
+    status, body = handle_routing_decision(tmp_path, **click)
+    card = chat_annotation_receipt(tmp_path, "cm-1", "tok-1")
+    assert not queue.events
+    if journal == "rival-claim":
+        assert (status, body["error"], body["state"]) == (409, "dispatch_in_flight", "pending")
+        assert (card["status"], card["detail"], card["claim_id"]) == ("dispatch_pending", "request:r2", "rival")
+        return
+    assert (status, body["error"], body["state"]) == (503, "dispatch_unavailable", "open")
+    assert card["status"] == "needs_manual_target"
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["dispatched"], len(queue.events)) == (200, "delivered", 1)
+
+
+@pytest.mark.parametrize("fault", ["queue-down", "claim-raised"])
+def test_an_unsent_steer_claim_whose_reopen_fails_stays_for_its_own_replay(tmp_path, monkeypatch, fault):
+    """Nothing reached the queue (it was down, or the claim's own append raised after its row landed), and the
+    reopen of that unsent claim met a busy journal. The claim stays, so the click answers 503 without a state: the
+    window keeps the card and its request, whose replay reopens the claim, claims again and sends once. Another
+    request still waits behind the claim."""
+    import errno
+    import os
+
+    import supervisor.workers as workers
+    from ouroboros import chat_annotations
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path, chat_id=1)
+    path = tmp_path / "logs" / "chat_annotations.jsonl"
+    real_lock, real_fsync, locks, faults = chat_annotations.acquire_exclusive_file_lock, os.fsync, [], []
+
+    def busy_for_the_reopen(*args, **kwargs):
+        locks.append(len(locks) + 1)  # 1: the claim, 2: the reopen of that unsent claim
+        return None if len(locks) == 2 else real_lock(*args, **kwargs)
+
+    def queue_down():
+        raise RuntimeError("supervisor down")
+
+    def fail_once_after_the_claim_lands(fd):
+        real_fsync(fd)
+        if not faults and os.fstat(fd).st_ino == path.stat().st_ino:
+            faults.append("claim landed")
+            raise OSError(errno.EIO, "synthetic journal failure")
+
+    monkeypatch.setattr(chat_annotations, "acquire_exclusive_file_lock", busy_for_the_reopen)
+    if fault == "queue-down":
+        monkeypatch.setattr(workers, "get_event_q", queue_down)
+    else:
+        _wire_queue(monkeypatch, _Queue())
+        monkeypatch.setattr(os, "fsync", fail_once_after_the_claim_lands)
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 0}
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["error"], "state" in body, locks) == (503, "dispatch_unavailable", False, [1, 2])
+    card = chat_annotation_receipt(tmp_path, "cm-1", "tok-1")
+    assert (card["status"], card["detail"]) == ("dispatch_pending", "request:r1")
+    status, body = handle_routing_decision(tmp_path, **{**click, "request_id": "r2", "option_index": 1})
+    assert (status, body["error"], body["state"]) == (409, "dispatch_in_flight", "pending")
+    queue = _Queue(on_put=lambda event: _record_steer(tmp_path, event, "delivered"))
+    _wire_queue(monkeypatch, queue)
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["dispatched"], len(queue.events)) == (200, "delivered", 1)
+    closing = chat_annotation_receipt(tmp_path, "cm-1", "tok-1")
+    assert (closing["status"], closing["detail"]) == ("delivered", "request:r1")
+
+
+def test_overlapping_same_request_promotion_retry_waits_out_a_failed_claim_window(tmp_path, monkeypatch):
+    """The claim row can land before its fsync fails. While the failing click still owns that window — it is
+    entitled to reopen its unhanded claim — an overlapping same-request retry of the same option is refused
+    without putting an event or writing a promotion intent; once the card reopens, the same retry claims,
+    hands off exactly one event and settles."""
+    import errno
+    import os
+    import threading
+
+    from ouroboros import routing_wait
+    from ouroboros.task_results import load_task_result
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path, chat_id=1)
+    queue = _Queue()
+    _wire_queue(monkeypatch, queue)
+    monkeypatch.setattr(routing_wait, "wait_for_promotion_admission",
+                        lambda _root, _task_id, token, **_kwargs: {"status": "scheduled", "routing_token": token})
+    journal = tmp_path / "logs" / "chat_annotations.jsonl"
+    real_fsync, faults = os.fsync, []
+    row_landed, reopen = threading.Event(), threading.Event()
+
+    def fail_once_after_the_claim_row_lands(fd):
+        real_fsync(fd)
+        if not faults and os.fstat(fd).st_ino == journal.stat().st_ino:
+            faults.append("claim landed")
+            row_landed.set()  # the first click hangs between its visible claim and its handoff or reopen
+            assert reopen.wait(10)
+            raise OSError(errno.EIO, "synthetic journal failure")
+
+    monkeypatch.setattr(os, "fsync", fail_once_after_the_claim_row_lands)
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 1}
+    _, task_id = _derived_identity("cm-1", "tok-1", 1)
+    first = {}
+
+    def first_click():
+        first["answer"] = handle_routing_decision(tmp_path, **click)
+
+    thread = threading.Thread(target=first_click)
+    thread.start()
+    try:
+        assert row_landed.wait(10), "the first click never reached its claim row"
+        status, body = handle_routing_decision(tmp_path, **click)
+        assert queue.events == [] and first == {}
+        assert (status, body["error"], body["state"]) == (409, "dispatch_in_flight", "pending")
+        assert load_task_result(tmp_path, task_id) is None
+    finally:
+        reopen.set()
+        thread.join(10)
+    assert not thread.is_alive() and faults == ["claim landed"]
+    status, body = first["answer"]
+    assert (status, body["error"]) == (503, "dispatch_unavailable")
+    card = chat_annotation_receipt(tmp_path, "cm-1", "tok-1")
+    assert card["status"] == "needs_manual_target"
+    assert [row["action"] for row in card["options"]] == ["steer_task", "new_task_in_project"]
+    # The retried click now claims for itself, hands off exactly one event and settles from admission.
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["dispatched"], body["task_id"]) == (200, "scheduled", task_id)
+    (event,) = queue.events
+    assert event["type"] == "promote_chat_to_task"
+    stored = load_task_result(tmp_path, task_id) or {}
+    assert (stored.get("status"), (stored.get("promotion_admission") or {}).get("status")) == ("requested", "emitted")
+    closing = chat_annotation_receipt(tmp_path, "cm-1", "tok-1")
+    assert (closing["status"], closing["detail"]) == ("scheduled", "request:r1")
+
+
+@pytest.mark.parametrize("failure", ["saved-unconfirmed", "torn", "queue-response-lost"])
+def test_picker_rejoins_uncertain_steer_without_a_second_dispatch(tmp_path, monkeypatch, failure):
+    from ouroboros import routing_wait
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path)
+    monkeypatch.setattr(routing_wait, "_confirm_wait_sec", lambda _timeout: 0)
+
+    def first_result(event):
+        if failure == "saved-unconfirmed":
+            _record_steer(tmp_path, event, "unconfirmed", reason="mailbox_write_unconfirmed")
+        elif failure == "torn":
+            path = tmp_path / "logs" / "chat_annotations.jsonl"
+            with path.open("ab") as fh:
+                fh.write(b'{"type":"chat_annotation","routing_token":"' + event["routing_token"].encode("ascii"))
+        else:
+            raise BrokenPipeError("lost reply after queue acceptance")  # _Queue already took the event
+
+    queue = _Queue(on_put=first_result)
+    _wire_queue(monkeypatch, queue)
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 0}
+    for _ in range(2):
+        status, body = handle_routing_decision(tmp_path, **click)
+        assert (status, body["error"], body["state"]) == (503, "dispatch_unconfirmed", "unconfirmed")
+    status, body = handle_routing_decision(tmp_path, **{**click, "request_id": "r2"})
+    assert (status, body["error"]) == (409, "dispatch_in_flight")
+    status, body = handle_routing_decision(tmp_path, **{**click, "option_index": 1})
+    assert (status, body["error"]) == (409, "request_option_mismatch")
+    (event,) = queue.events
+    _record_steer(tmp_path, event, "read" if failure == "saved-unconfirmed" else "delivered")
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["dispatched"], body["duplicate"], len(queue.events)) == (
+        200, "read" if failure == "saved-unconfirmed" else "delivered", True, 1)
+
+
+@pytest.mark.parametrize("foreign", ["target", "source"])
+def test_picker_recovery_does_not_borrow_a_different_steer_receipt(tmp_path, monkeypatch, foreign):
+    from ouroboros import routing_wait
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.project_dialogue import unique_inbound_message
+
+    _seed_origin(tmp_path, chat_id=1)
+    address = format_address(row_address(unique_inbound_message(tmp_path, {1}, "cm-1")))
+    _seed_refusal(tmp_path, source_chat_id=1, source_row_address=address)
+    queue = _Queue()
+    _wire_queue(monkeypatch, queue)
+    monkeypatch.setattr(routing_wait, "_confirm_wait_sec", lambda _timeout: 0)
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 0}
+    assert handle_routing_decision(tmp_path, **click)[0] == 503
+    (event,) = queue.events
+    if foreign == "source":
+        _seed_origin(tmp_path, chat_id=7, text="other room's row")
+        other = unique_inbound_message(tmp_path, {7}, "cm-1")
+        _record_steer(tmp_path, event, "read", source_chat_id=7, source_row_address=format_address(row_address(other)))
+    else:
+        _record_steer(tmp_path, event, "read", target="another-work")
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["error"], len(queue.events)) == (503, "dispatch_unconfirmed", 1)
+    source = event["quotes"][0]["source"]
+    claim = chat_annotation_receipt(tmp_path, "cm-1", "tok-1", source_chat_id=1, source_row_address=source["address"])
+    assert claim["status"] == "dispatch_pending"
 
 
 def test_ingress_routes_the_routing_family(tmp_path, monkeypatch):
@@ -480,12 +851,345 @@ def test_rejected_dispatch_reopens_the_original_card(tmp_path, monkeypatch):
     assert reopened["attachment_manifest"] == [{"path": "/up/a.png", "label": "a"}]
 
 
+@pytest.mark.parametrize("second", ["delivered", "refused-again", "late-refusal"])
+def test_repicked_steer_waits_past_its_own_earlier_refusal(tmp_path, monkeypatch, second):
+    """Re-picking a refused steer reuses its derived token. Only a receipt after the new claim answers it: the
+    wait keeps polling past the old refusal, and a refusal that lands after the wait still reopens on replay."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import routing_wait
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path, chat_id=1)
+    later = {"delivered": ("delivered", {}), "refused-again": ("needs_manual_target", {"reason": "target_finished"})}
+    pending = [later[second]] if second in later else []
+
+    def first_refusal(event):
+        if len(queue.events) == 1:
+            _record_steer(tmp_path, event, "needs_manual_target", reason="target_closed")
+
+    def sleep(_seconds):  # the new dispatch answers only while its click is already waiting
+        if pending and len(queue.events) == 2:
+            status, extra = pending.pop()
+            _record_steer(tmp_path, queue.events[1], status, **extra)
+
+    queue = _Queue(on_put=first_refusal)
+    _wire_queue(monkeypatch, queue)
+    monkeypatch.setattr(routing_wait, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+    monkeypatch.setattr(routing_wait, "_confirm_wait_sec", lambda _timeout: 0 if second == "late-refusal" else 5)
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 0}
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["state"], body["reason"]) == (409, "open", "target_closed")
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert len(queue.events) == 2 and queue.events[0]["routing_token"] == queue.events[1]["routing_token"]
+    if second == "late-refusal":
+        assert (status, body["state"], body["reason"]) == (503, "unconfirmed", "confirmation_timeout")
+        _record_steer(tmp_path, queue.events[1], "needs_manual_target", reason="target_finished")
+        status, body = handle_routing_decision(tmp_path, **click)
+    card = chat_annotation_receipt(tmp_path, "cm-1", "tok-1")
+    if second == "delivered":
+        assert (status, body["dispatched"], card["status"]) == (200, "delivered", "delivered")
+    else:
+        assert (status, body["state"], body["reason"]) == (409, "open", "target_finished")
+        assert card["status"] == "needs_manual_target"
+        assert [row["action"] for row in card["options"]] == ["steer_task", "new_task_in_project"]
+    assert len(queue.events) == 2
+
+
+def test_late_refusal_never_reopens_an_identical_later_claim(tmp_path, monkeypatch):
+    """Two handlers of one choice read one steer refusal. The replay reopens, the same request and option claim and
+    send again, then the first handler's reopen runs: a sent steer's refusal reopens only right after its own claim
+    row, so the new dispatch keeps the card until its own receipt closes it."""
+    from ouroboros import routing_wait
+    from ouroboros.gateway import routing_decision
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path, chat_id=1)
+
+    def supervisor(event):
+        if len(queue.events) == 1:
+            _record_steer(tmp_path, event, "needs_manual_target", reason="target_closed")
+
+    queue = _Queue(on_put=supervisor)
+    _wire_queue(monkeypatch, queue)
+    monkeypatch.setattr(routing_wait, "_confirm_wait_sec", lambda _timeout: 0)
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 0}
+    reopen, nested = routing_decision._reopen_claim, []
+
+    def late_reopen(*args, **kwargs):
+        if not nested:  # the first handler has read the refusal; its write waits behind both clicks below
+            nested.append("first handler")
+            nested.append(handle_routing_decision(tmp_path, **click))  # the replay reads it and reopens
+            nested.append(handle_routing_decision(tmp_path, **click))  # the same choice claims and sends again
+        return reopen(*args, **kwargs)
+
+    monkeypatch.setattr(routing_decision, "_reopen_claim", late_reopen)
+    status, body = handle_routing_decision(tmp_path, **click)
+    _, (replayed, replay_body), (repicked, repick_body) = nested
+    assert (replayed, replay_body["state"], replay_body["reason"]) == (409, "open", "target_closed")
+    assert (repicked, repick_body["state"]) == (503, "unconfirmed")
+    assert (status, body["state"], body["reason"]) == (503, "unconfirmed", "routing_receipt_unavailable")
+    card = chat_annotation_receipt(tmp_path, "cm-1", "tok-1")
+    assert (card["status"], card["detail"], card["reason"]) == ("dispatch_pending", "request:r1", "claimed_option:0")
+    assert len(queue.events) == 2 and queue.events[0]["routing_token"] == queue.events[1]["routing_token"]
+    _record_steer(tmp_path, queue.events[1], "delivered")
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["dispatched"], len(queue.events)) == (200, "delivered", 2)
+
+
+@pytest.mark.parametrize("late", ["reopen", "closure"])
+def test_late_promotion_outcome_never_overrides_a_later_act(tmp_path, monkeypatch, late):
+    """A promotion's refusal reopens, and its admission closes, the card only in order after its own claim: an
+    earlier click's late write never replaces a later steer's closing or another act on the same message."""
+    from ouroboros import routing_wait
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path, chat_id=1)
+    promote = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 1}
+
+    def supervisor(event):
+        if event["type"] == "steer_task":
+            _record_steer(tmp_path, event, "delivered")
+        elif len(queue.events) == 1:  # the first admission's own receipt; replaying it writes none
+            assert append_chat_annotation(
+                tmp_path, "cm-1", action="route_to_project", target=event["task_id"], routing_token=event["routing_token"],
+                status="needs_manual_target" if late == "reopen" else "scheduled")
+
+    queue = _Queue(on_put=supervisor)
+    _wire_queue(monkeypatch, queue)
+    waits = []
+
+    def admission(_root, _task_id, dispatch_token, **_kwargs):
+        waits.append(dispatch_token)
+        if len(waits) == 1 and late == "reopen":
+            # While the first click waits, its retry reads the same refusal and reopens; the owner then steers.
+            status, body = handle_routing_decision(tmp_path, **promote)
+            assert (status, body["state"]) == (409, "open")
+            status, body = handle_routing_decision(tmp_path, **{**promote, "option_index": 0})
+            assert (status, body["dispatched"]) == (200, "delivered")
+        elif len(waits) == 1:
+            # Another act on the same message supersedes the card before the admission is read.
+            assert append_chat_annotation(tmp_path, "cm-1", action="steer_task", target="t-other",
+                                          status="delivered", routing_token="tok-other")
+        return {"status": "rejected" if late == "reopen" else "scheduled", "reason": "worker_pool_unavailable",
+                "routing_token": dispatch_token}
+
+    monkeypatch.setattr(routing_wait, "wait_for_promotion_admission", admission)
+    status, body = handle_routing_decision(tmp_path, **promote)
+    if late == "reopen":
+        # Its reopen loses to the steer this same request recorded later: the click answers with that closing.
+        assert (status, body["state"], body["dispatched"], body["answered_index"]) == (200, "answered", "delivered", 0)
+        card = chat_annotation_receipt(tmp_path, "cm-1", "tok-1")
+        assert (card["action"], card["status"], card["reason"]) == ("steer_task", "delivered", "answered_option:0")
+    else:
+        assert (status, body["dispatched"]) == (200, "scheduled")
+        status, body = handle_routing_decision(tmp_path, **{**promote, "request_id": "r2"})
+        assert (status, body["state"]) == (409, "superseded")
+
+
+def test_a_transient_promotion_refusal_reopens_the_card_live_and_a_delayed_repick_waits_for_its_admission(
+        tmp_path, monkeypatch):
+    """The exact-id lookup could not read the task store once: admission refuses as task_id_lookup_failed and keeps
+    the replayable intent. The supervisor reopens the card after that claim and sends it after the refusal's ACK; the
+    click answers with the refusal it recorded. The owner picks New task again, and that handoff still sits in the
+    queue while the click waits: the earlier refusal of the same derived token never answers it, its own admission
+    does, under the same task id and token."""
+    import time
+    from types import SimpleNamespace
+
+    from ouroboros import routing_wait
+    from ouroboros.task_results import load_task_result
+    from supervisor import queue as supervisor_queue
+
+    client, click, card, queue, workers, frames = _manual_picker(tmp_path, monkeypatch)
+    token = card["routing_token"]
+    dispatch_token, task_id = _derived_identity("cm-1", token, 1)
+    real_reserve, reservations = supervisor_queue.reserve_task_admission, []
+
+    def reserve(*args, **kwargs):
+        reservations.append(args[:2])
+        if len(reservations) == 1:  # what the real reservation answers when the store read fails
+            return {"status": "blocked", "reason": "task_id_lookup_failed"}
+        return real_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor_queue, "reserve_task_admission", reserve)
+    first = client.post("/api/decisions", json={**click, "option_index": 1})
+    assert first.status_code == 409, first.text
+    body = first.json()
+    assert (body["error"], body["state"], body["reason"]) == ("dispatch_rejected", "open", "task_id_lookup_failed")
+    assert body["cause"] == "Not started: the task record could not be read"
+    stored = load_task_result(tmp_path, task_id) or {}
+    assert (stored.get("status"), (stored.get("promotion_admission") or {}).get("status")) == ("requested", "emitted")
+    annotations = [frame for frame in frames if frame.get("type") == "message_annotation"]
+    [refusal] = [frame for frame in annotations if frame.get("routing_token") == dispatch_token]
+    shown, reopened = [frame for frame in annotations if frame.get("routing_token") == token]
+    assert (refusal["status"], refusal["cause"], "options" in refusal) == ("needs_manual_target", body["cause"], False)
+    assert frames.index(refusal) < frames.index(reopened)
+    claim = next(row for row in _journal(tmp_path) if row.get("status") == "dispatch_pending")
+    assert (reopened["action"], reopened["status"], reopened["chat_id"]) == ("route_decision", "needs_manual_target", 7)
+    assert [option["action"] for option in reopened["options"]] == ["steer_task", "new_task_in_project"]
+    assert reopened["source_row_address"] == claim["source_row_address"]
+    dispatch, held = queue._on_put, []
+    monkeypatch.setattr(queue, "_on_put", held.append)  # the re-pick's handoff waits until its click is waiting
+    monkeypatch.setattr(routing_wait, "_confirm_wait_sec", lambda _timeout: 5)
+    monkeypatch.setattr(routing_wait, "time", SimpleNamespace(
+        monotonic=time.monotonic, sleep=lambda _seconds: [dispatch(held.pop(0)) for _ in list(held)]))
+    second = client.post("/api/decisions", json={**click, "request_id": "r2", "option_index": 1})
+    assert second.status_code == 200, second.text
+    assert (second.json()["dispatched"], second.json()["task_id"]) == ("scheduled", task_id)
+    [task] = workers.PENDING
+    assert (task["id"], held, reservations) == (task_id, [], [(task_id, dispatch_token)] * 2)
+    stored = load_task_result(tmp_path, task_id) or {}
+    assert (stored.get("status"), stored["promotion_admission"]["routing_token"]) == ("scheduled", dispatch_token)
+    card_rows = [(row["status"], row.get("detail", "")) for row in _journal(tmp_path)
+                 if row.get("routing_token") == token]
+    assert card_rows == [("needs_manual_target", ""), ("dispatch_pending", "request:r1"), ("needs_manual_target", ""),
+                         ("dispatch_pending", "request:r2"), ("scheduled", "request:r2")]
+
+
+@pytest.mark.parametrize("first", ["refused", "admitted"])
+def test_a_queued_twin_of_a_settled_promotion_admits_nothing_and_says_nothing(tmp_path, monkeypatch, first):
+    """A New task click times out while the supervisor is busy, and its exact replay queues an identical twin (one
+    task id, token and claim). The first copy settles: refused while the task store cannot be read, which keeps the
+    replayable intent and reopens the card, so the owner steers instead; or admitted while the click no longer
+    waits. The twin then meets that later act on its card and admits nothing. A store read failing for it never
+    writes a second refusal that reopens the card over the admitted task, and no second ACK follows."""
+    from ouroboros import routing_wait
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import queue as supervisor_queue
+
+    client, click, card, queue, workers, frames = _manual_picker(tmp_path, monkeypatch)
+    workers.PENDING.append({"id": "t-live", "type": "task", "chat_id": 7, "root_task_id": "t-live"})
+    write_task_result(tmp_path, "t-live", "scheduled", root_task_id="t-live")
+    token = card["routing_token"]
+    dispatch_token, task_id = _derived_identity("cm-1", token, 1)
+    real_reserve, reservations = supervisor_queue.reserve_task_admission, []
+
+    def reserve(*args, **kwargs):
+        reservations.append(args[:2])
+        if len(reservations) == (1 if first == "refused" else 2):  # the exact-id store read fails
+            return {"status": "blocked", "reason": "task_id_lookup_failed"}
+        return real_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor_queue, "reserve_task_admission", reserve)
+    dispatch, held = queue._on_put, []
+    monkeypatch.setattr(queue, "_on_put", held.append)
+    monkeypatch.setattr(routing_wait, "_confirm_wait_sec", lambda _timeout: 0)
+    promote = {**click, "option_index": 1}
+    for _ in range(2):
+        answer = client.post("/api/decisions", json=promote)
+        assert (answer.status_code, answer.json()["error"]) == (503, "dispatch_unconfirmed"), answer.text
+    copy, twin = held
+    assert copy is not twin and all(copy[key] == twin[key] for key in ("task_id", "routing_token", "picker_claim"))
+    claim = next(row for row in _journal(tmp_path) if row.get("status") == "dispatch_pending")
+    assert (twin["picker_claim"]["claim_id"], twin["picker_claim"]["source_chat_id"]) == (claim["claim_id"], 7)
+    assert "picker_claim" not in load_task_result(tmp_path, task_id)["promotion_intent"]
+    dispatch(held.pop(0))
+    monkeypatch.setattr(queue, "_on_put", dispatch)
+    steer = client.post("/api/decisions", json={**click, "request_id": "r2", "option_index": 0})
+    if first == "refused":  # the reopened card took another choice
+        assert (steer.status_code, steer.json()["dispatched"]) == (200, "delivered"), steer.text
+    else:  # the admitted copy still holds its claim: nothing else is sent
+        assert (steer.status_code, steer.json()["state"]) == (409, "pending"), steer.text
+    shown = len(frames)
+    dispatch(held.pop())
+    assert (held, reservations, len(frames)) == ([], [(task_id, dispatch_token)], shown)
+    assert [row["status"] for row in _journal(tmp_path) if row.get("routing_token") == dispatch_token] == (
+        ["needs_manual_target"] if first == "refused" else ["scheduled"])
+    stored = load_task_result(tmp_path, task_id) or {}
+    if first == "refused":
+        assert [task["id"] for task in workers.PENDING] == ["t-live"]
+        assert (stored["status"], stored["promotion_admission"]["status"]) == ("requested", "emitted")
+        assert [event["type"] for event in queue.events[1:]] == ["promote_chat_to_task"] * 2 + ["steer_task"]
+        assert chat_annotation_receipt(tmp_path, "cm-1", token)["status"] == "delivered"
+    else:
+        assert sorted(task["id"] for task in workers.PENDING) == sorted(["t-live", task_id])
+        assert (stored["status"], stored["promotion_admission"]["status"]) == ("scheduled", "scheduled")
+        assert [event["type"] for event in queue.events[1:]] == ["promote_chat_to_task"] * 2
+        assert chat_annotation_receipt(tmp_path, "cm-1", token)["status"] == "dispatch_pending"
+
+
+def test_a_steer_refused_after_its_click_timed_out_reopens_the_card_live(tmp_path, monkeypatch):
+    """A steer handed to the queue answers 503 unconfirmed while its reader has not answered, and its claim stays.
+    The supervisor refuses it later (the work is no longer running), when no wait reads that refusal: it reopens
+    the card after that exact claim itself and sends it after the refusal's ACK. The window picks again; one steer
+    and one new task are all the effects."""
+    from ouroboros import routing_wait
+
+    client, click, card, queue, workers, frames = _manual_picker(tmp_path, monkeypatch)
+    token = card["routing_token"]
+    dispatch, held = queue._on_put, []
+    monkeypatch.setattr(queue, "_on_put", held.append)
+    monkeypatch.setattr(routing_wait, "_confirm_wait_sec", lambda _timeout: 0)
+    first = client.post("/api/decisions", json={**click, "option_index": 0})
+    assert first.status_code == 503, first.text
+    assert (first.json()["error"], first.json()["state"]) == ("dispatch_unconfirmed", "unconfirmed")
+    assert chat_annotation_receipt(tmp_path, "cm-1", token)["status"] == "dispatch_pending"
+    dispatch(held.pop())  # the supervisor reads the steer only now: t-live is not a running work
+    dispatch_token, _ = _derived_identity("cm-1", token, 0)
+    annotations = [frame for frame in frames if frame.get("type") == "message_annotation"]
+    [refusal] = [frame for frame in annotations if frame.get("routing_token") == dispatch_token]
+    shown, reopened = [frame for frame in annotations if frame.get("routing_token") == token]
+    assert (refusal["status"], refusal["cause"]) == (
+        "needs_manual_target", "Not delivered: that task is no longer running")
+    assert frames.index(refusal) < frames.index(reopened)
+    assert (reopened["status"], [option["action"] for option in reopened["options"]]) == (
+        "needs_manual_target", ["steer_task", "new_task_in_project"])
+    assert chat_annotation_receipt(tmp_path, "cm-1", token)["status"] == "needs_manual_target"
+    monkeypatch.setattr(queue, "_on_put", dispatch)
+    second = client.post("/api/decisions", json={**click, "request_id": "r2", "option_index": 1})
+    assert second.status_code == 200 and second.json()["dispatched"] == "scheduled", second.text
+    [task] = workers.PENDING
+    assert [event["type"] for event in queue.events[1:]] == ["steer_task", "promote_chat_to_task"]
+
+
+def test_unconfirmed_promotion_handoff_keeps_its_claim_for_the_idempotent_replay(tmp_path, monkeypatch):
+    """A lost queue response cannot tell whether the new task left, and a replay failing before its own handoff
+    cannot tell for the first one: neither reopens the card for another option. The same request then sends the
+    identical event again (one derived task id and token), and its admission closes the card."""
+    import supervisor.workers as workers
+    from ouroboros import routing_wait
+
+    _seed_refusal(tmp_path)
+    _seed_origin(tmp_path, chat_id=1)
+
+    class _LostResponse(_Queue):
+        def put_nowait(self, evt):
+            super().put_nowait(evt)
+            if len(self.events) == 1:
+                raise RuntimeError("queue response lost")
+
+    def queue_down():
+        raise RuntimeError("supervisor down")
+
+    queue = _LostResponse()
+    _wire_queue(monkeypatch, queue)
+    monkeypatch.setattr(routing_wait, "wait_for_promotion_admission",
+                        lambda _root, _task_id, token, **_kwargs: {"status": "scheduled", "routing_token": token})
+    click = {"request_id": "r1", "decision_id": "routing:cm-1:tok-1", "option_index": 1}
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["error"], body["reason"]) == (503, "dispatch_unconfirmed", "queue_handoff_unconfirmed")
+    assert chat_annotation_receipt(tmp_path, "cm-1", "tok-1")["status"] == "dispatch_pending"
+    monkeypatch.setattr(workers, "get_event_q", queue_down)
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["error"], "state" in body) == (503, "dispatch_unavailable", False)
+    assert chat_annotation_receipt(tmp_path, "cm-1", "tok-1")["status"] == "dispatch_pending"
+    _wire_queue(monkeypatch, queue)
+    status, body = handle_routing_decision(tmp_path, **click)
+    assert (status, body["dispatched"]) == (200, "scheduled")
+    first, second = queue.events
+    assert (first["task_id"], first["routing_token"]) == (second["task_id"], second["routing_token"])
+    assert chat_annotation_receipt(tmp_path, "cm-1", "tok-1")["status"] == "scheduled"
+
+
 def test_competing_click_refused_while_dispatch_pending(tmp_path, monkeypatch):
     """M3: first-wins BEFORE the side effect — while r1's dispatch is
     unconfirmed, a different request cannot dispatch a second event; r1's
     replay re-enters and settles."""
     import ouroboros.routing_wait as rw
 
+    real_wait = rw.wait_for_routing_annotation
     _seed_refusal(tmp_path)
     _seed_origin(tmp_path)
     queue = _Queue()
@@ -501,14 +1205,13 @@ def test_competing_click_refused_while_dispatch_pending(tmp_path, monkeypatch):
         tmp_path, request_id="r2", decision_id="routing:cm-1:tok-1", option_index=1)
     assert (status, body["error"], body["state"]) == (409, "dispatch_in_flight", "pending")
     assert len(queue.events) == 1
-    # The winner's replay re-dispatches the SAME identity and settles.
-    monkeypatch.setattr(rw, "wait_for_routing_annotation",
-                        lambda *a, **k: {"status": "delivered"})
+    # The first dispatch lands late; rejoining its receipt does not resend.
+    _record_steer(tmp_path, queue.events[0], "delivered")
+    monkeypatch.setattr(rw, "wait_for_routing_annotation", real_wait)
     status, body = handle_routing_decision(
         tmp_path, request_id="r1", decision_id="routing:cm-1:tok-1", option_index=0)
     assert status == 200 and body["dispatched"] == "delivered"
-    assert len(queue.events) == 2
-    assert queue.events[0]["routing_token"] == queue.events[1]["routing_token"]
+    assert len(queue.events) == 1
 
 
 def test_actionable_refusal_persists_the_numbered_list_for_the_router(monkeypatch, tmp_path):
@@ -549,6 +1252,7 @@ def test_same_request_id_cannot_switch_options_and_stale_tokens_cannot_claim(
     superseded card can dispatch a second identity."""
     import ouroboros.routing_wait as rw
 
+    real_wait = rw.wait_for_routing_annotation
     _seed_refusal(tmp_path)
     _seed_origin(tmp_path)
     queue = _Queue()
@@ -567,11 +1271,14 @@ def test_same_request_id_cannot_switch_options_and_stale_tokens_cannot_claim(
     # card can no longer claim (its receipt is gone -> superseded), and the
     # fresh card claims fine.
     _seed_refusal(tmp_path, token="tok-2")
+    # An old reply arriving after the new card does not restore the old claim.
+    _record_steer(tmp_path, queue.events[0], "delivered")
     status, body = handle_routing_decision(
         tmp_path, request_id="r9", decision_id="routing:cm-1:tok-1", option_index=0)
     assert (status, body["state"]) == (409, "superseded")
-    monkeypatch.setattr(rw, "wait_for_routing_annotation",
-                        lambda *a, **k: {"status": "delivered"})
+    _seed_refusal(tmp_path, token="tok-2")
+    queue._on_put = lambda event: _record_steer(tmp_path, event, "delivered")
+    monkeypatch.setattr(rw, "wait_for_routing_annotation", real_wait)
     status, body = handle_routing_decision(
         tmp_path, request_id="r2", decision_id="routing:cm-1:tok-2", option_index=0)
     assert status == 200 and len(queue.events) == 2

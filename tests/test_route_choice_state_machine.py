@@ -234,7 +234,6 @@ def test_primary_answer_after_fallback_walk_rejoins_its_own_choice(tmp_path, stu
         calls.append((call.active_model, call.model_role))
         return {"role": "assistant", "content": "answer"}, 0.0, "max"
     monkeypatch.setattr(loop_mod, "_call_round_model", answer)
-    monkeypatch.setattr("ouroboros.fallback_cooldown.is_cooling_down", lambda *_a: False)
     messages = [{"role": "user", "content": "go"}]
     def walk(model):
         result = _run_cross_model_fallback_chain(

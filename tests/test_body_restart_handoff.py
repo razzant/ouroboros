@@ -51,6 +51,7 @@ def _cold_boot(tmp_path, monkeypatch, *, fault="", absent_streams=False, with_tr
         "data_dir": str(data), "old": old, "cand": new, "branch": "ouroboros", "switch": [],
     }), encoding="utf-8")
     if with_transaction:
+        from ouroboros.delegate_restart_records import active_path
         from ouroboros.utils import atomic_write_json
         from supervisor.restart_retention import prepare_restart_returns
 
@@ -61,7 +62,7 @@ def _cold_boot(tmp_path, monkeypatch, *, fault="", absent_streams=False, with_tr
         transaction.update(supervisor_pid=101, supervisor_birth="win-filetime:1", successor_pid=202,
                            successor_birth="win-filetime:999" if fault == "helper_birth" else "win-filetime:2")
         recovery._write_restart_transaction(data, transaction)
-        active = recovery._active_restart_transaction_path(data)
+        active = active_path(data)
         atomic_write_json(active, {**json.loads(active.read_text(encoding="utf-8")), "supervisor_pid": 101})
     env = {recovery.PLANNED_RESTART_PARENT_ENV: "77"}
     if with_transaction:

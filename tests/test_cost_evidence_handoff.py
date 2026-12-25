@@ -26,11 +26,12 @@ def _attempt(amount, knowledge="exact"):
     return {"usageCost": {"cashUsd": amount, "cashKnowledge": knowledge}}
 
 
+@pytest.mark.parametrize("booked", [False, True], ids=["unbooked", "booked"])
 @pytest.mark.parametrize(("state", "output_failure", "attempts", "summary", "amount", "estimated", "partial"), [
     pytest.param("succeeded", False, [_attempt(2), _attempt(None, "unknown")], {"spendUsd": 2}, 2, False, True, id='succeeded-False-partial-exact'),
     pytest.param("succeeded", False, [_attempt(2, "estimated")], {"spendUsd": 99}, 2, True, False, id='succeeded-False-estimate'),
     pytest.param("succeeded", False, [None], {"spendUsd": 99}, None, False, True, id='succeeded-False-malformed-attempt'),
-    pytest.param("succeeded", False, None, {"spendUsd": True}, None, False, False, id='succeeded-False-legacy-invalid'),
+    pytest.param("succeeded", False, None, {"spendUsd": True}, None, False, True, id='succeeded-False-legacy-invalid'),
     pytest.param("failed", False, [_attempt(None, "unknown")], {"spendUsd": 0}, None, False, True, id='failed-False-unknown'),
     pytest.param("failed", False, [_attempt(2, "estimated"), _attempt(None, "unknown")], {"spendUsd": 2}, 2, True, True, id='failed-False-partial-estimate'),
     pytest.param("failed", False, None, {"spendUsd": 2}, 2, False, False, id='failed-False-legacy-exact'),
@@ -39,20 +40,28 @@ def _attempt(amount, knowledge="exact"):
     pytest.param("succeeded", True, None, {"spendUsd": 2, "spendEstimated": True}, 2, True, False, id='succeeded-True-legacy-estimate'),
 ])
 def test_attach_only_cash_reaches_actor_persisted_event_and_live_frame_once(
-    tmp_path, monkeypatch, forbid_effects, attempts, summary, amount, estimated, partial, state, output_failure,
+    tmp_path, monkeypatch, forbid_effects, attempts, summary, amount, estimated, partial, state, output_failure, booked,
 ):
-    from ouroboros import review_operation, review_session_custody
+    from ouroboros import delegate_collection, review_operation, review_session_custody
     from supervisor.events_budget import _handle_llm_usage
 
     monkeypatch.setattr("ouroboros.delegate_custody_usage._EMITTED_SESSION_USAGE", {})
-    monkeypatch.setattr(accounting, "record_subscription_session",
-                        lambda *a, **kw: pytest.fail("attach-only collection tried to write money"))
     detail = {"summary": {"state": state, "runId": "run-cash", **summary},
               "primaryOutput": {"text": PASS, "truncated": False}}
     if attempts is not None:
         detail["attemptExecution"] = attempts
     calls = _observe(monkeypatch, detail)
-    _started(tmp_path, run_id="run-cash")
+    if booked:
+        _started(tmp_path)
+        entry = custody.RunCustody(run_id="run-cash", task_id="collect-root", root_task_id="collect-root",
+                                   invocation_id="inv-op-session", source="review_substrate_commit",
+                                   route_id="codex", ledger_root=str(tmp_path), review_slot_id="s")
+        assert custody.record_started(tmp_path, entry)
+        assert delegate_collection.record_terminal_money(tmp_path, entry, detail)["ledger_recorded"]
+    else:
+        _started(tmp_path, run_id="run-cash")  # No review-owned custody authorizes a write.
+    monkeypatch.setattr(accounting, "record_subscription_session",
+                        lambda *a, **kw: pytest.fail("collection tried to duplicate or misattribute a charge"))
     run, ctx = _session_run(), _ctx(tmp_path)
     if output_failure:  # the collector's own reader of the run's answers fails, as an unreadable daemon makes it
         original = review_session_custody.full_session_answer
@@ -65,10 +74,10 @@ def test_attach_only_cash_reaches_actor_persisted_event_and_live_frame_once(
     actor, fact = _collect(run, tmp_path, ctx)
     assert fact == review_operation.COLLECTED
     assert actor["status"] == ("ok" if state == "succeeded" else "error")
-    final = amount is not None and not estimated and not partial
+    final = booked and amount is not None and not estimated and not partial
     facts = actor["usage"]
     assert {key: facts[key] for key in ("cost_disclosed_usd", "cost_estimated", "cost_partial", "cost_final")} == {
-        "cost_disclosed_usd": amount, "cost_estimated": estimated, "cost_partial": partial, "cost_final": final,
+        "cost_disclosed_usd": amount, "cost_estimated": estimated, "cost_partial": partial or not booked, "cost_final": final,
     }
     if attempts is not None:
         assert facts["attempt_execution"] == attempts
@@ -83,7 +92,7 @@ def test_attach_only_cash_reaches_actor_persisted_event_and_live_frame_once(
     captured = []
     _handle_llm_usage(event, SimpleNamespace(DRIVE_ROOT=tmp_path,
         bridge=SimpleNamespace(push_log=captured.append)))
-    persisted = [json.loads(line) for line in (tmp_path / "logs/events.jsonl").read_text().splitlines()]
+    persisted = [json.loads(line) for line in (tmp_path / "logs/events.jsonl").read_text(encoding="utf-8").splitlines()]
     stored, = [row for row in persisted if row.get("type") == "llm_usage"]
     assert captured == [stored]
     assert (stored["cost"], stored["cost_known"], stored["cost_final"]) == (amount if final else None, final, final)

@@ -234,3 +234,244 @@ def test_a_retry_of_an_accepted_press_converges_instead_of_reaching_a_later_cont
     assert again["duplicate"] is True and again["delivery"] == "forwarded"
     assert drain_owner_entries(tmp_path, "successor", set()) == []
     assert len(_inbox(bridge)) == 1, "one owner message for one press"
+
+
+@pytest.mark.parametrize(("lookup_fails", "reader_reads", "continues", "capture"), [
+    (False, True, False, "exact"), (True, True, True, "exact"),
+    (True, False, True, "exact"), (True, False, True, "missing"),
+    (True, False, True, "different_press"),
+])
+def test_uncertain_card_mail_never_reaches_a_second_reader(
+    tmp_path, monkeypatch, lookup_fails, reader_reads, continues, capture,
+):
+    from ouroboros import card_store, owner_mailbox as mailbox, utils
+    from ouroboros.task_results import write_task_result
+    from tests.test_question_answer_routing import continue_to, runtime
+
+    app, bridge, q, task = runtime(tmp_path, monkeypatch)
+    card = _card(tmp_path, 1, task_id="asker", bridge=bridge)
+    decision_id = f"card:{card['card_id']}:book"
+    press = {"decision_id": decision_id, "request_id": "r1", "revision": 1}
+    recovery = {"decision_id": decision_id, "request_id": "r1", "recover": True}
+    path = mailbox._mailbox_path(tmp_path, "asker")
+    write, holds = utils._write_fd_fully, mailbox._holds
+    close = utils.os.close
+    mailbox_fds, injected = set(), []
+
+    def complete_write(fd, data, target):
+        write(fd, data, target)
+        if target == path:
+            mailbox_fds.add(fd)
+
+    def lost_close_receipt(fd):
+        fault = fd in mailbox_fds
+        mailbox_fds.discard(fd)
+        close(fd)
+        if fault:
+            injected.append(fd)
+            raise OSError("mailbox write completed; its close receipt was lost")
+
+    def unavailable(target, msg_id):
+        if target == path and lookup_fails:
+            raise OSError("mailbox lookup failed")
+        return holds(target, msg_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "_write_fd_fully", complete_write)
+        patch.setattr(utils.os, "close", lost_close_receipt)
+        patch.setattr(mailbox, "_holds", unavailable)
+        first = _post(app, press)
+        assert first.status_code == (202 if lookup_fails else 200), first.text
+        if lookup_fails:
+            assert first.json()["reason_code"] == "mailbox_write_unconfirmed"
+            assert _post(app, recovery).status_code == 202  # lookup still fails: no append or fresh turn
+    assert len(injected) == 1
+    [entry] = mailbox.drain_owner_entries(tmp_path, "asker")
+    assert entry["card_press"]["request_id"] == "r1"
+    if reader_reads:
+        model, directives = _read(tmp_path, "asker")
+        assert model.count("The owner pressed «Book it»") == 1 and directives == ["Book it"]
+        [stored] = card_store.load_card(tmp_path, card["card_id"])["submissions"]
+        assert stored["read_at"] and stored["delivered"] == "delivered"
+    q.RUNNING.pop("asker")
+    if capture == "missing":
+        path.unlink()  # lost before the terminal capture, which now has no placement evidence
+    write_task_result(tmp_path, "asker", status="completed", chat_id=1)
+    if capture == "different_press":
+        import json
+
+        from ouroboros.task_store import patch_document
+
+        def different_press(result):
+            archive = result["owner_mailbox"]
+            [raw] = archive["rows"]
+            row = json.loads(raw)
+            row["card_press"]["submission"]["label"] = "Different press"
+            return {**result, "owner_mailbox": {**archive, "rows": [json.dumps(row)]}}
+
+        patch_document(tmp_path, "asker", different_press)
+    # Terminal publication captured exact owner mail if readable; the original files can now be gone.
+    path.unlink(missing_ok=True)
+    mailbox._ack_path(tmp_path, "asker").unlink(missing_ok=True)
+    if continues:
+        continue_to(tmp_path)
+        q.RUNNING["successor"] = {"task": {**task, "id": "successor"}}
+    response = _post(app, recovery)
+    delivered = reader_reads or capture == "exact"
+    assert response.status_code == (200 if delivered else 202), response.text
+    assert response.json()["delivery"] == ("delivered" if delivered else "owed")
+    assert response.json()["duplicate"] is True
+    [stored] = card_store.load_card(tmp_path, card["card_id"])["submissions"]
+    assert bool(stored.get("read_at")) is reader_reads  # capture can prove placement only
+    assert mailbox.drain_owner_entries(tmp_path, "successor") == [] and _inbox(bridge) == []
+
+
+@pytest.mark.parametrize("fault", ["mkdir", "foreign", "unreadable_identity", "admission_recheck", "frame"])
+def test_card_mail_preparation_failure_allows_same_press_to_reach_the_live_reader(tmp_path, monkeypatch, fault):
+    from pathlib import Path
+
+    from ouroboros import card_store, install_identity, owner_mailbox as mailbox
+    from ouroboros.gateway import card_decision as cd, task_decision as td
+    from ouroboros.install_identity import StoreForeign
+    from ouroboros.store import StoreError
+    from tests.test_question_answer_routing import runtime
+
+    app, bridge, _q, _task = runtime(tmp_path, monkeypatch)
+    card = _card(tmp_path, 1, task_id="asker", bridge=bridge)
+    decision_id = f"card:{card['card_id']}:book"
+    path = mailbox._mailbox_path(tmp_path, "asker")
+    mkdir, holder = Path.mkdir, td._mail_holder
+    calls = []
+
+    def refuse_mkdir(self, *args, **kwargs):
+        if self == path.parent:
+            raise OSError("mailbox directory temporarily unavailable")
+        return mkdir(self, *args, **kwargs)
+
+    def foreign_mailbox(*args):
+        raise StoreForeign(tmp_path, tmp_path / "other-install")
+
+    def unreadable_identity(_root):
+        raise StoreError("install identity unreadable")
+
+    write = mailbox.write_owner_message
+
+    def write_with_unreadable_identity(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(install_identity, "require_owned_root", unreadable_identity)
+            with pytest.raises(StoreError, match="install identity unreadable"):
+                write(tmp_path, "Ordinary owner text", "asker", require_absent_on_failure=True)
+            return write(*args, **kwargs)
+
+    def refuse_recheck(task_id):
+        calls.append(task_id)
+        if calls == ["asker", "asker"]:
+            raise OSError("could not recheck mailbox admission")
+        return holder(task_id)
+
+    def refuse_frame(*args, **kwargs):
+        raise OSError("could not prepare the card frame")
+
+    with monkeypatch.context() as patch:
+        if fault == "mkdir":
+            patch.setattr(Path, "mkdir", refuse_mkdir)
+        elif fault == "foreign":
+            patch.setattr(mailbox, "_mailbox_path", foreign_mailbox)
+        elif fault == "unreadable_identity":
+            patch.setattr(mailbox, "write_owner_message", write_with_unreadable_identity)
+        elif fault == "admission_recheck":
+            patch.setattr(td, "_mail_holder", refuse_recheck)
+        else:
+            patch.setattr(cd, "card_input_frame", refuse_frame)
+        response = _post(app, {"decision_id": decision_id, "request_id": "r1", "revision": 1})
+        assert response.status_code == 202, response.text
+        assert response.json()["reason_code"] == ("card_delivery_failed" if fault == "frame" else "mailbox_write_failed")
+        [stored] = card_store.load_card(tmp_path, card["card_id"])["submissions"]
+        assert stored["delivered"] == "owed" and "mailbox_target" not in stored
+        assert not path.exists()
+    recovery = {"decision_id": decision_id, "request_id": "r1", "recover": True}
+    for _ in range(2):
+        response = _post(app, recovery)
+        assert response.status_code == 200 and response.json()["duplicate"] is True
+        assert response.json()["delivery"] == "delivered"
+    [entry] = mailbox.drain_owner_entries(tmp_path, "asker")
+    assert entry["card_press"]["request_id"] == "r1" and _inbox(bridge) == []
+
+
+@pytest.mark.parametrize("settlement", ["waiting", "read_before_mark", "lost_mark_receipt"])
+def test_card_broadcast_uses_committed_delivery_when_a_followup_read_fails(tmp_path, monkeypatch, settlement):
+    from ouroboros import card_store
+    from ouroboros.gateway import task_decision as td
+    from tests.test_question_answer_routing import runtime
+
+    app, bridge, _q, task = runtime(tmp_path, monkeypatch)
+    card = _card(tmp_path, 1, task_id="asker", bridge=bridge)
+    frames = []
+    monkeypatch.setattr(td, "_mail_holder", lambda _task_id: (task, "task_not_reading"))
+    monkeypatch.setattr(bridge, "broadcast", frames.append)
+    load, mark = card_store.load_card, card_store.mark_delivery
+    committed = False
+
+    def mark_then_lose_read(root, card_id, request_id, delivery, reason):
+        nonlocal committed
+        if settlement == "read_before_mark":
+            card_store.acknowledge_press(root, card_id, request_id, recipient="asker")
+        result = mark(root, card_id, request_id, delivery, reason)
+        committed = True
+        if settlement == "lost_mark_receipt":
+            raise OSError("the commit succeeded but its receipt was lost")
+        return result
+
+    def load_before_mark(*args):
+        if committed:
+            raise OSError("the read after the committed delivery is unavailable")
+        return load(*args)
+
+    monkeypatch.setattr(card_store, "mark_delivery", mark_then_lose_read)
+    monkeypatch.setattr(card_store, "load_card", load_before_mark)
+    response = _post(app, {"request_id": "r1", "revision": 1, "decision_id": f"card:{card['card_id']}:book"})
+    answer = response.json()
+    if settlement == "lost_mark_receipt":
+        assert response.status_code == 202 and answer["reason_code"] == "card_delivery_failed"
+        assert not any(frame["type"] == "card_state" for frame in frames), "do not publish the pre-delivery snapshot"
+        return
+    assert response.status_code == 200, response.text
+    [frame] = [frame for frame in frames if frame["type"] == "card_state"]
+    [row] = frame["submissions_summary"]
+    expected = "awaiting_recipient_read" if settlement == "waiting" else None
+    assert frame["card"]["card_id"] == card["card_id"]
+    assert answer["delivery"] == row["delivery"] == "delivered"
+    assert row["request_id"] == "r1"
+    assert answer.get("reason_code") == row.get("reason_code") == expected
+
+
+def test_an_append_refused_before_writing_allows_recovery_to_a_continue(tmp_path, monkeypatch):
+    from ouroboros import owner_mailbox as mailbox, utils
+    from ouroboros.task_results import write_task_result
+    from tests.test_question_answer_routing import continue_to, runtime
+
+    app, bridge, q, task = runtime(tmp_path, monkeypatch)
+    card = _card(tmp_path, 1, task_id="asker", bridge=bridge)
+    decision_id = f"card:{card['card_id']}:book"
+    press = {"decision_id": decision_id, "request_id": "r1", "revision": 1}
+    path = mailbox._mailbox_path(tmp_path, "asker")
+    open_append = utils._open_jsonl_append
+
+    def refuse(target):
+        if target == path:
+            raise OSError("could not open mailbox; no write began")
+        return open_append(target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(utils, "_open_jsonl_append", refuse)
+        response = _post(app, press)
+    assert response.status_code == 202 and response.json()["reason_code"] == "mailbox_write_failed"
+    assert not path.exists()
+    q.RUNNING.pop("asker")
+    write_task_result(tmp_path, "asker", status="completed", chat_id=1)
+    continue_to(tmp_path)
+    q.RUNNING["successor"] = {"task": {**task, "id": "successor"}}
+    response = _post(app, {"decision_id": decision_id, "request_id": "r1", "recover": True})
+    assert response.status_code == 200 and response.json()["duplicate"] is True
+    [entry] = mailbox.drain_owner_entries(tmp_path, "successor")
+    assert entry["card_press"]["request_id"] == "r1" and _inbox(bridge) == []

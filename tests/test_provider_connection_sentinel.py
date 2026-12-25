@@ -138,6 +138,15 @@ def test_provider_test_through_the_named_connection_uses_its_key(recorded):
 # The resolver and the kind table own the names; defaults and masking declare them.
 OWNERS = {"ouroboros/provider_models.py", "ouroboros/llm_routing.py",
           "ouroboros/settings_defaults.py", "ouroboros/secret_masking.py"}
+# Settings handles these exact fields without selecting a credential for a call.
+SETTINGS_FIELDS = {
+    "ouroboros/gateway/owner_authorship.py": {"ZAI_PLAN", "MINIMAX_REGION"},  # Undo for explicit empty choices
+    "ouroboros/settings_launch_inputs.py": {
+        CONNECTIONS_KEY,  # edits of inherited connection rows
+        "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED",  # exclude saved consent from launch input
+    },
+    "ouroboros/settings_integrity.py": {"OPENAI_BASE_URL"},  # omit an empty SDK endpoint in child environments
+}
 # Every other production module that names one, and why it may.
 JUSTIFIED = {
     "ouroboros/contracts/plugin_api.py": "frozen skill ABI: FORBIDDEN_SKILL_SETTINGS declares the owner-granted keys",
@@ -168,10 +177,13 @@ def test_only_the_resolver_names_provider_credential_settings():
                for path in [*files, REPO / "server.py", REPO / "launcher.py"]}
     readers = {name for name, text in sources.items()
                if any(key in text for key in ROUTE_CREDENTIAL_SETTING_KEYS) and _named_settings(text)}
-    assert readers - OWNERS == set(JUSTIFIED), (
+    for name, fields in SETTINGS_FIELDS.items():
+        assert _named_settings(sources[name]) == fields, name
+    expected = set(JUSTIFIED) | SETTINGS_FIELDS.keys()
+    assert readers - OWNERS == expected, (
         "a production module reads a provider credential setting by name; resolve the route instead "
-        f"(llm_routing.resolve_target) or justify it here: unexpected={sorted(readers - OWNERS - set(JUSTIFIED))}, "
-        f"stale={sorted(set(JUSTIFIED) - readers)}")
+        f"(llm_routing.resolve_target) or justify it here: unexpected={sorted(readers - OWNERS - expected)}, "
+        f"stale={sorted(expected - readers)}")
 
 
 def test_the_guard_sees_a_literal_read_and_ignores_a_docstring():

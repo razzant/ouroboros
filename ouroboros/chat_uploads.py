@@ -29,15 +29,16 @@ ingress critical section, so DELETE and acceptance are serialized and an
 accepted original is never removed. After a restart nothing is pending: DELETE
 fails closed and an unaccepted copy stays (no second store tracks it).
 
-A task that copies a held row's files reads them here too: staging specs under
-the root the row was read from (``upload_specs``), and rows verified against their
-saved identity for a successor's own copy (``quoted_inputs``).
+A task's view uses this same store: upload staging specs for a relay or birth
+(``upload_specs``), verified paths for selected birth files, and retained inputs
+for a successor's own copy (``quoted_inputs``).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import pathlib
@@ -64,6 +65,8 @@ PLACEHOLDER_TEXTS = ("(image attached)", "(file attached)", "(attachment unavail
 # Media a transport never received (over its download cap, or a failed download): no bytes, no upload.
 DELIVERY_FAILURES = ("too_large", "download_failed")
 _MIME_RE = re.compile(r"[\w.+-]{1,100}/[\w.+-]{1,100}", re.ASCII)
+NOT_GIVEN = "not given to this work"
+log = logging.getLogger(__name__)
 
 
 def attachment_placeholder(image_base64: Any, metadata: Any) -> str:
@@ -139,6 +142,12 @@ _DOCUMENT_LABELS = {".md": "text/markdown", ".markdown": "text/markdown",
                     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
 
 
+def bmp_header(head: bytes) -> bool:
+    """Whether ``head`` opens a BMP: ``BM`` and a whole DIB header size field that a bitmap declares (text may begin
+    with ``BM``, and a field cut short by the end of the bytes reads as a smaller number)."""
+    return len(head) >= 18 and head[:2] == b"BM" and int.from_bytes(head[14:18], "little") in {12, 40, 52, 56, 108, 124}
+
+
 def _iso_bmff(head: bytes, ext: str) -> Optional[Tuple[str, str]]:
     size = int.from_bytes(head[0:4], "big")
     major = head[8:12]
@@ -171,7 +180,8 @@ def file_media(path: pathlib.Path) -> Tuple[str, str]:
 def detect_media(head: bytes, name: str) -> Tuple[str, str]:
     """``(mime, kind)`` from the first bytes; ``kind`` is image/video/audio only for a
     recognized media signature. Anything else — SVG, HTML, PDF, archives, unknown —
-    is ``file`` with its extension's MIME as a label (never served inline)."""
+    is ``file`` with its extension's MIME as a label (never served inline); a ``%PDF-`` signature labels a PDF
+    whatever its name, as every later reader of the file judges it (``tools/vision_media.media_kind``)."""
     head = bytes(head or b"")[:_HEAD_BYTES]
     ext = pathlib.PurePosixPath(str(name or "")).suffix.lower()
     signatures = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
@@ -179,10 +189,12 @@ def detect_media(head: bytes, name: str) -> Tuple[str, str]:
     for magic, mime in signatures:
         if head.startswith(magic):
             return mime, "image"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf", "file"
     detected: Optional[Tuple[str, str]] = None
     if head[:4] == b"RIFF" and head[8:12] in {b"WEBP", b"WAVE"}:
         detected = ("image/webp", "image") if head[8:12] == b"WEBP" else ("audio/wav", "audio")
-    elif head[:2] == b"BM" and ext == ".bmp" and int.from_bytes(head[14:18], "little") in {12, 40, 52, 56, 108, 124}:
+    elif ext == ".bmp" and bmp_header(head):
         detected = "image/bmp", "image"
     elif head[4:8] == b"ftyp":
         detected = _iso_bmff(head, ext)
@@ -392,16 +404,6 @@ def attachment_ref_delivery_block(refs: Any) -> str:
     return _delivery_block(delivery_failure_line(ref.get("name") or "attachment", ref["unavailable"], ref.get("ordinal", ordinal), ref)
                            for ordinal, ref in enumerate(refs if isinstance(refs, list) else [])
                            if isinstance(ref, dict) and ref.get("unavailable") in DELIVERY_FAILURES and not ref.get("upload"))
-
-
-def attachment_reply_context(target: Any) -> str:
-    """An ordinary Reply's exact resolved source, only when it records a transport refusal."""
-    facts = attachment_ref_delivery_block(target.get("attachments"))
-    if not facts or not target.get("address"):
-        return ""
-    return "\n".join(part for part in (
-        f"[Reply source from {target.get('author') or 'author not recorded'} at {target['address']}]",
-        target.get("text"), facts) if part)
 
 
 def retained_attachments_note(files: Any) -> str:
@@ -772,6 +774,83 @@ def upload_specs(row: Any, root: Any) -> List[Dict[str, Any]]:
         path = str(uploads_dir(root) / upload) if upload and not ref.get("unavailable") else ""
         specs.append({**ref, "path": path, "label": str(ref.get("name") or "attachment")})
     return specs
+
+
+def stage_quoted(ctx, entry, row) -> list:
+    """Stage a quoted row's files on the recipient's drive from their saved uploads, by saved hash.
+    An existing copy is kept. The row's own source root takes precedence over the relay's."""
+    from ouroboros.artifacts import stage_task_attachments
+    from ouroboros.tool_access import canonical_data_root
+
+    root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or canonical_data_root(ctx)
+    return stage_task_attachments(ctx.drive_root, ctx.task_id, upload_specs(row, root))
+
+
+def _attachment_reader(relpath: str) -> str:
+    return f"read_file(root='artifact_store', path='{relpath}')"
+
+
+def selected_birth_files(drive_root: Any, task_id: str, rows: list[dict], contract: Mapping[str, Any],
+                         *, late_rows: set[str]) -> list[dict]:
+    """Name already selected copies in the view, returning only rows allowed to stage new files.
+
+    The row owner supplies ``late_rows`` before merging carriers; neither a printed word nor a
+    matching byte sequence under a different upload name proves a later row or a selected copy.
+    """
+    from ouroboros.artifacts import _safe_attachment_name, held_attachment_manifest
+
+    paths = set(contract["inherited_attachment_paths"])
+    copies = set()
+    if paths and any(row.get("attachments") and row.get("row_sha256") not in late_rows for row in rows):
+        try:
+            copies = {(item["relpath"], item.get("sha256"), item.get("size"))
+                      for item in held_attachment_manifest((drive_root,), task_id, dict(contract))
+                      if item.get("status") == "staged" and item.get("relpath") in paths}
+        except (OSError, RuntimeError, TypeError, ValueError):
+            log.debug("owner words: selected copies could not be read for %s", task_id, exc_info=True)
+    fresh = []
+    for row in rows:
+        if row.get("row_sha256") in late_rows:
+            fresh.append(row)
+            continue
+        for ref in row.get("attachments") or ():
+            uid = upload_id(ref.get("upload"))
+            names = (uid, _safe_attachment_name(uid)) if uid and copies else ()
+            identity = (ref.get("sha256"), ref.get("size"))
+            for name in names:
+                relpath = f"attachments/{name}"
+                if (relpath, *identity) in copies:
+                    ref["staged"] = _attachment_reader(relpath)
+                    break
+            else:
+                if not str(ref.get("staged") or "").startswith(NOT_GIVEN):
+                    ref["staged"] = f"{NOT_GIVEN}: no selected copy for this work"
+    return fresh
+
+
+def stage_birth_files(source_root: Any, drive_root: Any, task_id: str, rows: list[dict]) -> None:
+    """Stage eligible owner rows from saved uploads, by hash, into the selected child drive.
+
+    Rows marked as context-only keep their reason. Every attempted file keeps its staged reader
+    or rejection; a copy failure never refuses the birth. Declared helpers and grandchildren use
+    the same staging path as other helpers.
+    """
+    from ouroboros.artifacts import stage_task_attachments
+
+    for row in rows:
+        refs = row.get("attachments") or ()
+        if not refs or any(str(ref.get("staged") or "").startswith(NOT_GIVEN) for ref in refs):
+            continue
+        try:
+            specs = upload_specs(row, row.get("_owner_source_root") or source_root)
+            manifest = stage_task_attachments(drive_root, task_id, specs)
+        except Exception as exc:  # the file stays named; the birth block is never refused over a copy
+            log.warning("owner words: files of a row not staged at the birth of %s (%s: %s)",
+                        task_id, type(exc).__name__, exc)
+            continue
+        for ref, item in zip(refs, manifest):
+            ref["staged"] = (_attachment_reader(item["relpath"]) if item["status"] == "staged"
+                             else f"not staged: {item.get('reason') or 'unknown'}")
 
 
 def quoted_inputs(root, refs: list) -> list:

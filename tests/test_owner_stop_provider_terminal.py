@@ -11,15 +11,16 @@ from ouroboros import agent_task_pipeline as pipeline, loop, loop_transport
 from ouroboros import usage_accounting as accounting
 from ouroboros.project_dialogue import _completion_verdict, completion_status_label
 from ouroboros.task_results import load_task_result, write_task_result
-from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_control_id
+from supervisor.owner_stop import HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_control_id
 from supervisor.queue import _request_finalization_grace as request_finalization_grace
 from tests.test_owner_stop_terminal_command import _press
 from tests.test_transport_death_retry import _LedgerLLM, _ledger, _loop_kwargs, _no_chain
 from tests._shared import saved_settings
 
 
-def _stop_during_unknown_wait(root, monkeypatch, button):
-    """Stub only model/network/timing seams; publish real intent and mailbox control."""
+def _stop_during_unknown_wait(root, monkeypatch, button, task=None):
+    """Stub only model/network/timing seams; publish real intent and mailbox control (``button`` None: no control, the
+    outage's own wait bound ends it). ``task``: the admitted task the real terminal writer receives."""
     write_task_result(root, "t-death", "running", chat_id=1, _is_direct_chat=True)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
@@ -39,6 +40,12 @@ def _stop_during_unknown_wait(root, monkeypatch, button):
 
     def press():
         assert not accepted
+        if button == "host":  # a teardown's quiet control (``inline_carrier.arm_inline_stop``): no intent of anyone's
+            intent, reason = {}, REASON_OWNER_STOPPED_DIRECT_TURN
+            mid = request_finalization_grace(root, "t-death", reason, chat_id=1, stamp=1, quiet=True,
+                                            control_text=f"{reason}\n{HOST_STOP_PREFIX}server_shutdown")
+            accepted.update(intent=intent, reason=reason, message_id=mid)
+            return
         intent = _press(root, "t-death", button)
         reason = REASON_OWNER_STOPPED_DIRECT_TURN if button == "stop_now" else "owner_requested_finalization"
         mid = request_finalization_grace(root, "t-death", reason, chat_id=1, stamp=1,
@@ -54,7 +61,10 @@ def _stop_during_unknown_wait(root, monkeypatch, button):
         return False  # reach the recovery probe without another provider call
 
     def recovered(*_args, **_kwargs):
-        assert button == "stop_now"
+        assert button != "wrap_up"
+        if button is None:
+            clock[0] += 3600000  # the outage alone: upstream still unobserved when the real wait bound expires
+            return None
         press()  # after the first peek, before the physical continuation is granted
         clock[0] += 3600000  # the real wait bound expires before its next iteration
         return {"kind": "upstream_http", "status_code": 200}
@@ -64,7 +74,7 @@ def _stop_during_unknown_wait(root, monkeypatch, button):
     with accounting.usage_scope(accounting.UsageScope(drive_root=root, task_id="t-death",
                                                     root_task_id="t-death", global_limit_usd=100.0)):
         text, usage, trace = loop.run_llm_loop(**kwargs)
-    assert llm.calls == 1 and accepted
+    assert llm.calls == 1 and bool(accepted) is (button is not None)
     assert usage["reason_code"] == "provider_unavailable"
     assert usage["execution_status"] == "infra_failed"
     assert usage["_last_llm_error_kind"] == "provider_outcome_unknown"
@@ -72,13 +82,13 @@ def _stop_during_unknown_wait(root, monkeypatch, button):
     ledger = _ledger(root)
     assert len(ledger) == 1 and ledger[0]["state"] == "unresolved"
     assert accounting.usage_projection(root)["unresolved_upper_bound_usd"] == 1.0
-    if button == "stop_now":
+    if button in ("stop_now", "host"):
         assert ctx._transport_repeat_control_reason == REASON_OWNER_STOPPED_DIRECT_TURN
         assert ctx._skip_post_task_synthesis is True
     monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *_a, **_kw: None)
     events = []
     pipeline.emit_task_results(SimpleNamespace(drive_root=root, repo_dir=root), None, None, events,
-        {"id": "t-death", "type": "task", "chat_id": 1, "_is_direct_chat": True},
+        task or {"id": "t-death", "type": "task", "chat_id": 1, "_is_direct_chat": True},
         text, usage, trace, 0.0, root / "logs", ctx=ctx)
     stored = load_task_result(root, "t-death")
     if stored.get("root_phase_checkpoint"):
@@ -89,6 +99,26 @@ def _stop_during_unknown_wait(root, monkeypatch, button):
     assert stored["outcome_axes"]["execution"]["status"] == "infra_failed"
     assert _ledger(root) == ledger, "publishing Stop does not settle the unknown provider attempt"
     return stored, next(e for e in events if e["type"] == "send_message"), accepted
+
+
+@pytest.mark.parametrize("button", ["host", "stop_now"])
+def test_a_teardown_ending_the_provider_wait_is_the_hosts_never_the_owners(tmp_path, monkeypatch, button):
+    """C14 F2: the host's teardown control, peeked from the provider wait before a resend
+    (``loop_transport.transport_repeat_stop_requested``), ends it on the same no-resend rail as Stop now, keeps the
+    provider's unknown facts, and records the host's origin: its words say a restart or shutdown stopped the turn,
+    and no decided end reads it as my human's. My human's Stop now stays the owner's request."""
+    from ouroboros.task_finalization import ended_by, owner_ended
+
+    stored, final, _accepted = _stop_during_unknown_wait(tmp_path, monkeypatch, button)
+    if button == "host":
+        assert stored["cancel_origin"] == {"source": "server_shutdown",
+                                           "control_reason": REASON_OWNER_STOPPED_DIRECT_TURN}
+        assert "A restart or shutdown stopped this turn while " in stored["terminal_provider_notice"]
+        assert "owner" not in stored["terminal_provider_notice"].lower() and "owner" not in final["text"].lower()
+        assert ended_by(stored) == "" and not owner_ended(stored)
+    else:
+        assert stored["terminal_provider_notice"].startswith("⚠️ The owner requested Stop while ")
+        assert owner_ended(stored)
 
 
 @pytest.mark.parametrize("button,word", [("stop_now", "Stopped"), ("wrap_up", "Failed")])

@@ -251,7 +251,8 @@ def test_browser_wait_controls_apply_once_and_only_to_light(integrated_wait, per
     latest = flow.canonical()["model_waits"][flow.wait_id]
     assert latest["revision"] > flow.first["revision"]
     row.locator("[data-wait-auto]").click()  # A rejected toggle returns to checked.
-    page.wait_for_function("() => document.querySelector('[data-wait-notice]').textContent.includes('stale_model_wait')")
+    row.locator("[data-wait-notice]").filter(
+        has_text="This wait has changed. Check its current state before trying again.").wait_for()
     assert flow.responses[-1]["status"] == 409
     assert flow.responses[-1]["body"]["reason_code"] == "stale_model_wait"
     assert "pending_action" not in flow.canonical()["model_waits"][flow.wait_id]
@@ -292,7 +293,7 @@ def test_browser_wait_controls_apply_once_and_only_to_light(integrated_wait, per
         assert flow.canonical()["model_waits"][flow.wait_id]["state"] == "waiting"
         assert page.locator(".model-wait-row").count() == 1
         if persist_role:
-            saved = json.loads(flow.settings_path.read_text())
+            saved = json.loads(flow.settings_path.read_text(encoding="utf-8"))
             assert saved["OUROBOROS_MODEL"] == MODEL
             assert saved["OUROBOROS_MODEL_LIGHT"] == "openai::owner-model"
             accounts = saved["OUROBOROS_MODEL_ACCOUNTS"]

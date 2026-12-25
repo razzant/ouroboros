@@ -487,7 +487,9 @@ export function createWidgetWidths(list, options) {
         list.style.setProperty('--widget-slot-h', `${items[at].offsetHeight}px`);
         list.dataset.widgetMoving = 'true';
     };
-    const relayout = () => {
+    // `now`: laid out within the call (Widgets shown again). A new width of the board's scroller is laid out before it
+    // paints (masonry.js `followWidthOf`), so that no frame paints its cards at the old widths, wider than the board.
+    const relayout = (now = false) => {
         // The card being adjusted replaced or removed (a new revision, its skill turned off) puts its foot away.
         if (adjusting && (!adjusting.card.isConnected || adjusting.card.hasAttribute('data-widget-removed'))) endAdjust();
         // A card replaced or removed while one of its edges is dragged (a new revision, its skill turned off) ends that
@@ -501,7 +503,8 @@ export function createWidgetWidths(list, options) {
         }
         const spans = ownerSpans(sizes());
         if (drag?.width) spans[drag.key] = drag.width;
-        disposeBoard = applyMasonry(list, { order: preview || options.tabs().map(widgetKey), spans, held, onLayout });
+        disposeBoard = applyMasonry(list, { order: preview || options.tabs().map(widgetKey), spans, held, onLayout,
+            followWidthOf: list.parentElement, now: now === true });
     };
 
     const flush = () => {

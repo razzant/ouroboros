@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CAUSES, EMPTY_LIST, KEPT_REASONS, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, confirmCopy, doneSentences, doorOffered, freeSum, goLabel, holdsPhrase, manualConfirmCopy, manualFacts, manualKnown, manualOf, notStarted, resultSentences, savedGroups, sumComplete, trayHtml, trayState } from '../modules/storage_free.js';
+import { CAUSES, EMPTY_LIST, KEPT_REASONS, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, confirmCopy, doneSentences, doorOffered, freeSum, goLabel, holdsPhrase, manualConfirmCopy, manualFacts, manualKnown, manualOf, namesPending, notStarted, resultSentences, savedGroups, sumComplete, trayHtml, trayState } from '../modules/storage_free.js';
 
 // Text is escaped through document.createElement, as a browser's innerHTML does.
 globalThis.document = globalThis.document || {
@@ -12,15 +12,17 @@ globalThis.document = globalThis.document || {
 };
 
 const GB = 1e9;
-const NOW = new Date('2026-10-17T18:00:00Z');
-const volume = { free_bytes: 148 * GB, total_bytes: 4000 * GB, observed_at: '2026-10-17T15:40:00Z' };
+// Local wall clocks (an ISO text without a zone is local time): the day and clock said are these in every time zone.
+const local = (wall) => new Date(wall).toISOString();
+const NOW = new Date('2026-10-17T18:00:00');
+const volume = { free_bytes: 148 * GB, total_bytes: 4000 * GB, observed_at: local('2026-10-17T15:40:00') };
 const group = (id, overrides = {}) => ({
     id, count: 1629, inside_wait: 1620, in_use: 11, unreadable: 0, bytes: 6.84 * GB, bytes_complete: true,
     items: [{ id: 'direct:cde295b6', name: 'Run the QA wave on branch…', bytes: 1.966 * GB }], ...overrides,
 });
 const entry = (id, overrides = {}) => ({
     id, group: 'work_folders', kind: 'work_folder', name: `Task ${id}`, path: `/data/state/headless_tasks/${id}`, task_id: id, bytes: 1 * GB, bytes_complete: true,
-    eligible_after: '2026-11-03T08:00:00Z', reason: null, outcome: null, ...overrides,
+    eligible_after: local('2026-11-03T08:00:00'), reason: null, outcome: null, ...overrides,
 });
 const rows = () => [entry('a'), entry('b', { kind: 'working_copy', bytes: 2 * GB }), entry('c', { kind: 'environment', bytes: 0.5 * GB, eligible_after: null })];
 const pool = (overrides = {}) => ({ count: 3, bytes: 3.5 * GB, bytes_complete: true, kinds: { work_folder: 1, working_copy: 1, environment: 1 },
@@ -49,14 +51,27 @@ test('at rest the flow is empty and the door stands alone; every phase up to Don
         'before a check a sentence, never a figure (U070)');
     assert.equal(trayState(free('idle')), 'rest');
     assert.deepEqual(['rest', 'empty', 'listing', 'ready', 'running', 'done', 'failed'].filter(doorOffered), ['rest', 'empty']);
-    const listing = trayHtml(free('listing', { done: 1240, total: 1661, pool: pool({ bytes: 5.1 * GB, bytes_complete: false }) }), read());
-    assert.match(listing, /Checking for files to remove · 1,240 of 1,661 folders · 5\.1 GB so far\. Nothing is removed\./);
+    const listing = trayHtml(free('listing', { pool: null, revision: 0 }), read());
+    assert.match(listing, /Checking for files to remove\. Nothing is removed\./);
     assert.match(listing, /data-free-stop[^>]*>Stop</);
-    assert.doesNotMatch(listing, /type="checkbox"|data-free-go/, 'no list of technical groups while it lists');
-    assert.match(trayHtml(free('listing', { done: 1, total: 2, pool: null, groups: [group('work_folders', { bytes: 3 * GB })] }), read()), /3\.0 GB so far/);
-    const noSizeYet = trayHtml(free('listing', { done: 1, total: 2, pool: pool({ bytes: null, bytes_complete: false }) }), read());
-    assert.match(noSizeYet, /Checking for files to remove · 1 of 2 folders\. Nothing is removed\./);
-    assert.doesNotMatch(noSizeYet, /0 bytes|so far/, 'a pool with no size yet is never zero');
+    assert.doesNotMatch(listing, /type="checkbox"|data-free-go|data-free-measure/, 'no list of technical groups while it lists');
+    assert.doesNotMatch(listing, /·|bytes|so far/, 'a listing without a known count invents no progress figures');
+});
+
+test('the current listing shows a real stage; only its own Stop holds the progress line', () => {
+    const current = { stage: 'working_copies', operation: 'current', plan: null, pool: null, done: 4, total: 24 };
+    const old = { operation: 'earlier', phase: 'listing', state: 'requested' };
+    assert.match(trayHtml(free('listing', { ...current, stop: old }), read()), /Checking worktrees · 4 of 24/);
+    const pending = trayHtml(free('listing', { ...current, stop: { ...old, operation: 'current' } }), read());
+    assert.match(pending, /Stopping the check[\s\S]*data-free-stop[^>]+aria-disabled="true"/);
+    assert.doesNotMatch(pending, /data-free-go|Check stopped/);
+    const unresolved = free('idle', { ...current, operation: null, stop: { ...old, operation: 'current', state: 'exit_unconfirmed' } });
+    const warning = /<p [^>]*data-tone="warn"[^>]*>The check may still be running after Stop\. Check again before removing anything\.<\/p>/;
+    assert.match(trayHtml(unresolved, read()), warning);
+    assert.doesNotMatch(trayHtml(unresolved, read()), /Stopping the check|Check stopped/);
+    const stopped = trayHtml({ ...unresolved, stop: { ...unresolved.stop, state: 'stopped' } }, read());
+    assert.match(stopped, /Check stopped/);
+    assert.doesNotMatch(stopped, /data-tone="warn"|The check may still be running/);
 });
 
 test('ready names the exact composition and its observed size, one Remove last, the details folded', () => {
@@ -110,7 +125,7 @@ test('Review the carries every row’s real facts, the counts follow the choice,
     assert.match(ready, /Selected[\s\S]*2\.0 GB[\s\S]*1 of 3 items/);
     assert.match(ready, /1 of 3 items/);
     assert.match(ready, />Remove 1 selected item</);
-    assert.match(ready, /Task a[\s\S]*1\.0 GB[\s\S]*Work folder · the app may clear this by itself from 3 Nov at \d\d:\d\d[\s\S]*\/data\/state\/headless_tasks\/a/);
+    assert.match(ready, /Task a[\s\S]*1\.0 GB[\s\S]*Work folder · the app may clear this by itself from 3 Nov at 08:00[\s\S]*\/data\/state\/headless_tasks\/a/);
     assert.match(ready, /Task c[\s\S]*Temporary environment · the app does not clear this by itself/);
     const none = trayHtml(free('ready'), read(rows(), { chosen: [] }));
     assert.match(none, /Selected[\s\S]*Nothing/);
@@ -165,6 +180,77 @@ test('an unknown or incomplete size is never zero: the row, the sum, the saved g
     assert.equal(copy.confirmLabel, 'Free 5.1 GB or more');
 });
 
+test('a list ready before its sizes says they are not counted, offers Count sizes, and Remove never waits for it', () => {
+    const unsized = (groups) => groups.map((entry) => ({ ...entry, bytes: null, bytes_complete: false, items: [] }));
+    const listed = (overrides = {}) => free('ready', { revision: 0, pool: pool({ bytes: null, bytes_complete: false }), groups: unsized([...both(), ...saved()]), ...overrides });
+    const items = rows().map((item) => ({ ...item, bytes: null, bytes_complete: false }));
+    const ready = trayHtml(listed(), read(items), 7, { now: NOW });
+    assert.deepEqual(
+        [...ready.matchAll(/class="storage-cleanup-amount"[^>]*>([^<]*)</g)].map(([, value]) => value),
+        ['3 items', '3 of 3 items'],
+    );
+    assert.match(ready, /data-free-sizes><p[^>]*>Counting sizes for this list is optional\.<\/p><button[^>]*data-free-measure[^>]*>Count sizes</);
+    assert.match(ready, /storage-free-size is-qualified"[^>]*>not counted</, 'each row says its size is not counted yet');
+    assert.match(ready, /btn-primary[^>]*data-free-go[^>]*>Remove 3 selected items</, 'Remove stands on the whole list, its sizes uncounted');
+    assert.doesNotMatch(ready, /0 bytes|size unknown|could not be read/, 'not counted is said as such: never zero, never unknown');
+    assert.doesNotMatch(ready, /free space can grow/, 'no size is explained before one is counted');
+
+    const measuring = trayHtml(listed({ state: 'measuring', done: 2, total: 5 }), read(items), 7, { now: NOW });
+    assert.equal(trayState(listed({ state: 'measuring' }), true), 'ready', 'a list being counted stays the review, even dismissed');
+    assert.equal(trayState(listed(), true), 'rest');
+    assert.match(measuring, /storage-progress[^>]*>[\s\S]*Counting sizes in every group · 2 of 5\. Nothing is removed\.[\s\S]*data-free-stop[^>]*>Stop</);
+    assert.match(measuring, /data-free-go[^>]*aria-disabled="true"[^>]*>Counting sizes…</, 'the list waits for the count it asked for');
+    assert.doesNotMatch(measuring, /data-free-measure|data-free-cancel/, 'one Stop: it gives the list back as it was');
+    assert.match(trayHtml(listed({ state: 'measuring' }), read(items)), /Counting sizes\. Nothing is removed\./, 'no "0 of 0" before the first total');
+
+    const failed = trayHtml(listed({ error: 'The disk did not answer.' }), read(items));
+    assert.match(failed, /Sizes could not be counted: The disk did not answer\.[\s\S]*data-free-measure[^>]*>Count sizes</);
+    assert.match(failed, />Remove 3 selected items</, 'a failed count takes nothing away');
+    const busy = trayHtml(listed(), read(items, { sending: true }));
+    assert.match(busy, /data-free-measure[^>]*aria-disabled="true"[^>]*>Count sizes</, 'nothing new while Remove is out');
+    const asked = trayHtml(listed(), read(items, { sending: 'count' }));
+    assert.match(asked, /data-free-measure[^>]*aria-disabled="true"[^>]*>Sending…</, 'Count sizes is out');
+    assert.match(asked, /data-free-cancel[^>]*aria-disabled="true"[\s\S]*btn-default[^>]*data-free-go[^>]*aria-disabled="true"[^>]*>Remove 3 selected items</, 'the rest waits under its own words');
+    assert.equal((asked.match(/data-free-pick="\d+"[^>]*disabled/g) || []).length, 3);
+    assert.doesNotMatch(asked, /Counting sizes…|Counting sizes in|data-free-stop/, 'nothing says yet that the server counts');
+    const counted = trayHtml(free('ready', { revision: 1, groups: both() }), read(), 7, { now: NOW });
+    assert.doesNotMatch(counted, /data-free-sizes|data-free-measure|Not counted|not counted/, 'counted: the row is gone');
+
+    // Saved groups alone, with no ordinary item, keep their count; their capsule and dialog say what is not counted.
+    const savedOnly = listed({ pool: pool({ count: 0, bytes: 0, bytes_complete: true, kinds: {}, excluded: [] }), groups: unsized(saved()) });
+    assert.match(trayHtml(savedOnly, read([]), 7, { now: NOW }), /data-free-measure[^>]*>Count sizes</);
+    assert.match(trayHtml(savedOnly, read([], { sending: 'count' })), /data-free-preview[^>]*aria-disabled="true"[^>]*>Check again</, 'a new list waits for the count asked of this one');
+    const checked = new Set(['review_evidence', 'result_pins']);
+    const screen = trayHtml(savedOnly, { ...read([]), saved: true, checked });
+    assert.match(screen, /data-free-sizes[\s\S]*data-free-measure[^>]*>Count sizes</);
+    assert.match(screen, /storage-free-size is-qualified"[^>]*>not counted</);
+    assert.match(screen, /data-free-saved-go[^>]*>Free, size not counted</);
+    assert.match(screen, />Gone for good\.</, 'the loss is said, a size is not explained');
+    assert.match(trayHtml(savedOnly, { ...read([]), saved: true, checked, sending: 'count' }),
+        /data-free-saved-back[^>]*aria-disabled="true"[\s\S]*data-free-saved-go[^>]*aria-disabled="true"[^>]*>Free, size not counted</);
+    assert.match(trayHtml(listed({ state: 'measuring', groups: unsized(saved()) }), { ...read([]), saved: true, checked }),
+        /data-free-saved-go[^>]*aria-disabled="true"[^>]*>Counting sizes…</);
+    const copy = confirmCopy(savedOnly, checked);
+    assert.match(copy.body, /^This removes the checked folders for good; their sizes are not counted\./);
+    assert.deepEqual(copy.details.rows.map((row) => row.value), ['not counted · 40 reviewer folders', 'not counted · 3 results']);
+    assert.equal(copy.confirmLabel, 'Free, size not counted');
+});
+
+test('removing from a list never counted says no size, never zero; a partial count is a floor', () => {
+    const removing = trayHtml(free('running', { revision: 0, total: 3, run: run({ selected: 3, done: 1, removed: 0, removed_bytes: 0, deleting: 1, deleting_bytes: null, bytes_complete: false, kept: [] }) }), read());
+    assert.match(removing, /Removing · 1 of 3\. You can leave this tab\. 1 is still being deleted\./);
+    assert.doesNotMatch(removing, /0 bytes|counted size/);
+    const partial = trayHtml(free('running', { total: 3, run: run({ selected: 3, done: 2, removed: 2, removed_bytes: 2 * GB, bytes_complete: false, deleting: 0, kept: [] }) }), read());
+    assert.match(partial, /Removing · 2 of 3 · at least 2\.0 GB of their counted size gone so far\./);
+    const said = (overrides) => resultSentences(free('done', { run: run({ removed: 2, deleting: 0, kept: [], ...overrides }) }), volume, NOW).rest[0];
+    assert.equal(said({ removed_bytes: 1e9, bytes_complete: false }), 'Their counted size was at least 1.0 GB.');
+    assert.equal(said({ removed_bytes: null, bytes_complete: false }), 'Free now: 148 GB, read today at 15:40.', 'an uncounted size is left out');
+    assert.equal(said({ removed: 0, removed_bytes: 0 }), 'Their counted size was 0 bytes.', 'a counted list says its zero');
+    const never = free('done', { revision: 0, run: run({ removed: 0, removed_bytes: 0, deleting: 1, deleting_bytes: null, bytes_complete: false, kept: [] }) });
+    assert.equal(resultSentences(never, volume, NOW).rest[0], 'Free now: 148 GB, read today at 15:40.', 'the result of a list never counted says no size, as its progress did');
+    assert.doesNotMatch(trayHtml(never, read(), 7, { now: NOW, volume }), /counted size|0 bytes/);
+});
+
 test('a page that would leave an item missing or counted twice is refused, a moved version says so', () => {
     const fresh = () => EMPTY_LIST();
     const page = (overrides = {}) => ({ plan: 'p', view: 'pool', version: 'p', total: 3, counts: {}, next_cursor: 2, items: [entry('a'), entry('b')], ...overrides });
@@ -188,13 +274,19 @@ test('a page that would leave an item missing or counted twice is refused, a mov
     const growing = fresh();
     acceptPage(growing, page(), scope);
     assert.equal(acceptPage(growing, page({ total: 5, items: [entry('c')] }), { plan: 'p', view: 'pool' }), 'incomplete');
+    // A page of another version than the summary shown (another window counted) is not taken, even as a first page.
+    const counted = fresh();
+    assert.equal(acceptPage(counted, page({ version: 'p.0' }), { ...scope, version: 'p.1' }), 'revision');
+    assert.deepEqual([counted.items.length, counted.version], [0, ''], 'the list stays as it was');
+    assert.equal(acceptPage(counted, page({ version: 'p.1' }), { ...scope, version: 'p.1' }), '');
+    assert.equal(acceptPage(fresh(), page({ version: 'p.0' }), scope), '', 'a server without a summary version is read as before');
 });
 
 test('counts of one read as one: in use, kept, deleting, stuck, failed and not started', () => {
     const one = trayHtml(free('ready', { groups: [group('review_evidence', { count: 2, inside_wait: 0, in_use: 1, unreadable: 1 })] }), { ...read(), saved: true });
-    assert.match(one, /1 stays; each item names its reason below\. 1 stays: its task record could not be read\./);
+    assert.match(one, /1 stays\. Choose Back to see Kept\. 1 stays: its task record could not be read\./);
     const many = trayHtml(free('ready', { groups: [group('review_evidence', { count: 5, inside_wait: 0, in_use: 2, unreadable: 3 })] }), { ...read(), saved: true });
-    assert.match(many, /2 stay; each item names its reason below\. 3 stay: their task record could not be read\./);
+    assert.match(many, /2 stay\. Choose Back to see Kept\. 3 stay: their task record could not be read\./);
     assert.deepEqual(doneSentences(free('done', { run: run({ removed: 1, removed_bytes: 1e9, deleting: 1, deleting_bytes: 1e6, stuck: 1, failed: 1, not_started: 1,
         kept: [{ reason: 'in_use', count: 1 }] }) })), [
         '1 could not be deleted.', '1 could not be deleted yet; the app retries at its next maintenance run.',
@@ -225,18 +317,19 @@ test('running, done, stopped and failed read in the owner\'s words; the result l
     const done = trayHtml(free('done', { groups: both(), run: run() }), read(), 7, { volume, now: NOW });
     assert.doesNotMatch(done, /data-tone="warn"/, 'a kept item is a fact, not a failure');
     assert.match(done, /Removed 1,584 items\./);
-    assert.match(done, /Their counted size was 8\.2 GB\. Free now: 148 GB, read today at \d\d:\d\d\. 3 are still being deleted\. 11 were kept: their results are not copied yet\. 3 were kept: still in use\. The next count will show the new total\./);
+    assert.match(done, /Their counted size was 8\.2 GB\. Free now: 148 GB, read today at 15:40\. 3 are still being deleted\. 11 were kept: their results are not copied yet\. 3 were kept: still in use\. The next count will show the new total\./);
     assert.doesNotMatch(done, /freed|reclaimed|data-free-preview/, 'no promise of space, no second start before Done');
     assert.match(done, /data-free-done[^>]*>Done</);
     assert.deepEqual(resultSentences(free('done', { run: run({ removed: 1, removed_bytes: 1e9, deleting: 0, kept: [] }) }), volume, NOW).rest.slice(0, 2),
-        ['Their counted size was 1.0 GB.', `Free now: 148 GB, read today at ${new Date(volume.observed_at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}.`]);
+        ['Their counted size was 1.0 GB.', 'Free now: 148 GB, read today at 15:40.']);
     const problems = trayHtml(free('done', { run: run({ failed: 2, stuck: 1 }) }), read());
     assert.ok(problems.indexOf('data-tone="warn"') < problems.indexOf('Removed 1,584 items.'), 'what went wrong comes first');
     assert.match(problems, /2 could not be deleted\. 1 could not be deleted yet/);
     const stopped = trayHtml(free('stopped', { groups: both(), run: run({ stopped: true, removed: 2, not_started: 7, deleting: 2 }) }), read());
-    assert.match(stopped, /Removed 2 items, then stopped\. The rest was left as it was\./);
-    assert.match(stopped, /2 are still being deleted\./);
-    assert.match(stopped, /7 were not started and stay as they were\./);
+    assert.match(stopped, /Removed 2 items, then stopped\. 2 are still being deleted\. 7 were not started and stay as they were\.</, 'all three parts lead together');
+    for (const once of [/still being deleted/g, /were not started/g]) assert.equal(stopped.match(once).length, 1, 'each is said once');
+    assert.doesNotMatch(stopped, /The rest was left/, 'what is still being deleted is not left as it was');
+    assert.equal(resultSentences(free('stopped', { run: run({ stopped: true, removed: 2, not_started: 0, deleting: 0, kept: [] }) })).lead, 'Removed 2 items, then stopped.');
     assert.equal(trayState(free('stopped', { run: null })), 'rest', 'a stopped listing leaves nothing to report');
     assert.equal(trayState(free('done', { run: run() }), true), 'rest', 'Done dismisses the result');
     const failed = trayHtml(free('failed', { error: 'The sizes could not be read.', pool: null }), read());
@@ -247,6 +340,56 @@ test('running, done, stopped and failed read in the owner\'s words; the result l
     assert.equal(notStarted('busy'), 'Nothing was removed. Something else is still running.');
     assert.equal(notStarted('selection_conflict'), 'Nothing was removed. Try again.');
     for (const html of [running, done, stopped, failed]) assert.doesNotMatch(html, AVOIDED);
+});
+
+test('what a screen reader hears of a result names a pending deletion without the figures each poll moves', () => {
+    const spoken = (overrides) => resultSentences(free('done', { run: run({ kept: [], ...overrides }) })).spoken;
+    assert.equal(spoken({ stopped: true, removed: 2, deleting: 2, not_started: 7 }), 'Removal stopped; some items are still being deleted. 7 were not started and stay as they were.');
+    assert.equal(spoken({ stopped: true, removed: 3, deleting: 1, not_started: 7 }), spoken({ stopped: true, removed: 2, deleting: 2, not_started: 7 }), 'one more gone changes nothing heard');
+    assert.equal(spoken({ stopped: true, removed: 4, deleting: 0, not_started: 7 }), 'Removed 4 items, then stopped. 7 were not started and stay as they were.', 'settled, the figures are said');
+    assert.equal(spoken({ removed: 1584, deleting: 3 }), 'Removal ended; some items are still being deleted.');
+    assert.equal(spoken({ removed: 1587, deleting: 0 }), 'Removed 1,587 items.');
+});
+
+test('a run whose Stop could not confirm a read\'s exit says so first, beside what is gone and what stays, never as a clean stop', () => {
+    const stop = { operation: 'run-1', phase: 'running', state: 'exit_unconfirmed' };
+    const halted = free('stopped', { stop, groups: both(), run: run({ stopped: true, removed: 2, not_started: 7, deleting: 2, kept: [] }) });
+    const said = resultSentences(halted);
+    const warning = 'A cleanup command may still be running after Stop. Check what was removed before trying again.';
+    assert.deepEqual(said.problems, [warning]);
+    assert.equal(said.lead, 'Removed 2 items before Stop. 2 are still being deleted. 7 were not started and stay as they were.');
+    assert.equal(said.spoken, 'Removal ended; some items are still being deleted. 7 were not started and stay as they were.');
+    const html = trayHtml(halted, read());
+    assert.ok(html.indexOf('data-tone="warn"') < html.indexOf('Removed 2 items before Stop.'), 'the unconfirmed exit comes first');
+    assert.doesNotMatch(html, /then stopped|Nothing was removed/, 'neither a clean stop nor a listing\'s sentence for a run that removed items');
+    // Stop accepted after the last item: the run is done, what it removed stands, the exit is still said.
+    const after = resultSentences(free('done', { stop, run: run({ removed: 3, deleting: 0, kept: [] }) }));
+    assert.deepEqual([after.problems, after.lead], [[warning], 'Removed 3 items.']);
+    const unknown = resultSentences(free('stopped', { stop, run: run({ stopped: true, removed: 0, deleting: 0, kept: [] }) }));
+    assert.match(unknown.lead, /^No removals confirmed\./);
+    const clean = resultSentences(free('stopped', { stop: { ...stop, state: 'stopped' }, run: run({ stopped: true, removed: 2, not_started: 0, deleting: 0, kept: [] }) }));
+    assert.deepEqual([clean.problems, clean.lead], [[], 'Removed 2 items, then stopped.'], 'a confirmed Stop reads as before');
+});
+
+const LATER = 'When the count ends or is stopped, a new list can be checked.';
+
+test('a lost answer or a changed list beside a running count says what happened and leaves only its Stop, on every screen', () => {
+    const counting = free('measuring', { revision: 0, total: 4, done: 1, groups: saved(), pool: manualPool(3) });
+    const screens = [['review', 'Remove', (flow) => read(rows(), flow)], ['saved groups', 'Free', (flow) => ({ ...read(rows(), flow), saved: true, checked: new Set(['review_evidence']) })],
+        ['copies', 'Discard', (flow) => byHand(copies(3), { chosen: ['m0'], ...flow })]];
+    for (const [label, action, flow] of screens) {
+        const lost = trayHtml(counting, flow({ postUnknown: action }));
+        assert.ok(lost.includes(`The answer to ${action} was lost. It may still start, so nothing is sent again from this list. ${LATER}`), label);
+        const changed = trayHtml(counting, flow({ outdated: 'refused' }));
+        assert.ok(changed.includes(`The list changed. ${LATER} Nothing was removed.`), label);
+        for (const html of [lost, changed]) {
+            assert.match(html, /Counting sizes in every group · 1 of 4\. Nothing is removed\.[\s\S]*data-free-stop[^>]*>Stop</, label);
+            assert.doesNotMatch(html, /data-free-preview|[Cc]heck again|btn-danger|btn-primary/, `${label}: no check that cannot start, no send`);
+        }
+        const after = trayHtml({ ...counting, state: 'ready', revision: 1 }, flow({ postUnknown: action }));
+        assert.match(after, /Check again for a new one\.[\s\S]*data-free-preview[^>]*>Check again</, `${label}: the count over, the way on is back`);
+        assert.doesNotMatch(after, /btn-danger|btn-primary/, `${label}: and still nothing to send`);
+    }
 });
 
 test('a failed free run preserves partial removals and reports its error first', () => {
@@ -286,6 +429,15 @@ test('each item keeps its own outcome and reason, in the server’s order; a los
     assert.doesNotMatch(lost, /Each item \(/);
 });
 
+test('a copy held by a folder Git could not list names that folder', () => {
+    const excluded = { ...EMPTY_LIST(), total: 1, complete: true, want: 100, items: [
+        entry('x', { reason: 'capture_unproven', cause: 'unlistable_directory', cause_path: 'outputs/inbox', bytes: null,
+            bytes_complete: false, kind: 'working_copy' }),
+    ] };
+    const html = trayHtml(free('ready', { groups: [...both(), ...saved()] }), { ...read(), excluded });
+    assert.match(html, /Worktree · Git could not list a folder inside it: outputs\/inbox/);
+});
+
 test('what the pool leaves out is named by reason, item by item, and the saved groups are read-only until asked for', () => {
     const excluded = { ...EMPTY_LIST(), total: 3, complete: true, want: 100, items: [
         entry('x', { reason: 'capture_unproven', bytes: null, bytes_complete: false, kind: 'working_copy' }),
@@ -293,8 +445,13 @@ test('what the pool leaves out is named by reason, item by item, and the saved g
     ] };
     const html = trayHtml(free('ready', { groups: [...both(), ...saved()] }), { ...read(), excluded });
     assert.match(html, /Kept ·[\s\S]*2 unique work not verified saved · 1 still in use/);
-    const reasons = trayHtml(free('ready', { pool: pool({ excluded: [{ reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 }] }) }), read());
-    assert.match(reasons, /1 files only a patch rule calls disposable · 2 for another reason/, 'a reason this client lacks words for is still counted');
+    const reasons = trayHtml(free('ready', { pool: pool({ excluded: [
+        { reason: 'unproven_excluded_inputs', count: 1 }, { reason: 'never_seen_before', count: 2 },
+        { reason: 'checkout_ownership_unproven', count: 1 }, { reason: 'checkout_git_locked', count: 1 },
+    ] }) }), read());
+    assert.match(reasons, /1 a repository or files outside its patch could not be saved first · 2 for another reason/, 'a reason this client lacks words for is still counted');
+    assert.match(reasons, /1 without proof the folder belongs to this review copy/, 'Kept does not imply a live reader');
+    assert.match(reasons, /1 locked by Git/);
     assert.match(html, /data-free-excluded="capture_unproven"[\s\S]*Worktree · unique work not verified saved/);
     assert.match(html, /data-free-excluded="unreadable_record"[\s\S]*Other item · their task record could not be read[\s\S]*\/data\/state\/headless_tasks\/z\.json/);
     assert.doesNotMatch(html.split('data-free-excluded')[1], /size unknown/, 'an item the pool leaves out is not sized, which says nothing');
@@ -368,7 +525,7 @@ test('names from the server are escaped text; titles and accessible names are fi
 
 // Revision 4 of the backend contract (sections 2 and 3): every typed reason a page, a pool or a run's kept rows can carry.
 const CONTRACT_REASONS = ['results_pending', 'in_use', 'busy', 'unreadable_record', 'restart', 'other', 'capture_unproven', 'retained_evidence',
-    'undeclared_environment', 'owner_keep', 'changed', 'unproven_excluded_inputs', 'advanced_group', 'payload_offer'];
+    'undeclared_environment', 'owner_keep', 'changed', 'unproven_excluded_inputs', 'checkout_ownership_unproven', 'checkout_git_locked', 'advanced_group', 'payload_offer'];
 
 test('every reason the server can send has its own words; none falls through to "another reason"', () => {
     for (const reason of CONTRACT_REASONS.filter((name) => name !== 'other')) {
@@ -382,20 +539,24 @@ test('every reason the server can send has its own words; none falls through to 
 // retirers send (`storage_free._KEPT_REASONS`, the seat and checkout listers), and the hold classes the five server
 // retirers, the retirement job's closed recovery gate (`source_recovery_pending`) and the compression job's log plane
 // (`closed_set_unrecorded`, `prior_workers_unconfirmed`, `closed_set_changed`) report on a place's remover line.
-const CONTRACT_CAUSES = ['child_result_unadopted', 'child_refs_pending', 'call_inventory_pending', 'call_inventory_changed',
+const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_refs_pending', 'call_inventory_pending', 'call_inventory_changed',
     'inputs_uncustodied', 'unread_mailbox_uncustodied', 'verification_receipts_uncustodied', 'raw_evidence_uncustodied',
     'artifact_source_missing', 'canonical_changed', 'drive_occupant_changed', 'canonical_not_settled', 'post_work_open',
     'artifacts_not_terminal', 'child_drive_mismatch', 'task_live', 'liveness_unknown', 'owner_processes_live', 'owner_not_terminal',
     'task_not_terminal', 'parent_not_terminal', 'parent_decision_pending', 'parent_unreadable', 'not_proven_over',
+    'related_work_active', 'related_work_unreadable', 'continuation_pending', 'task_process_exit_unconfirmed',
+    'task_process_custody_unreadable', 'populated_gitlink',
     'custody_held', 'owner_paused', 'review_custody_active',
-    'seat_checking', 'operation_live', 'review_environment_held', 'copy_source_in_use', 'copy_records_unreadable', 'copy_records_changed',
+    'seat_checking', 'operation_live', 'checkout_ownership_unproven', 'checkout_git_locked', 'review_environment_held', 'copy_source_in_use', 'copy_records_unreadable', 'copy_records_changed',
     'custody_busy', 'mailbox_busy', 'store_busy', 'record_busy',
     'task_result_unreadable', 'unread_mailbox_unreadable', 'record_unreadable', 'review_state_unreadable', 'marker_unreadable',
     'capture_unproven', 'capture_incomplete', 'retained_process_environment', 'undeclared_environment', 'producer_retained',
     'changed', 'nothing_unsaved', 'nested_repository', 'commits_unprotected', 'unproven_excluded_inputs', 'owner_keep',
     'generation_closed', 'in_use', 'run_open', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
-    'younger_than_retention', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
-    'closed_set_changed'];
+    'younger_than_retention', 'no_call_records', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
+    'closed_set_changed', 'child_container_changed', 'child_artifact_store_unsafe', 'child_artifact_store_unreadable',
+    'owner_receipt_owed',
+    'artifact_registration_unreadable', 'unlistable_directory'];
 
 test('every exact cause reads its own words from the one map, the same in the Free tray and on the Storage line', () => {
     const escape = (said) => said.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -418,6 +579,23 @@ test('a saved state the queue holds is said true whether a work may load it or t
     const said = holdsPhrase({ holds: [{ class: 'lent_to_receiver', count: 2 }] }, NOW);
     assert.match(said, /^holding 2: 2 a queued or running work may still load it/);
     assert.match(said, /or the queue could not be read$/);
+});
+
+test('a saved state held without request proof implies neither absence nor a promised future check', () => {
+    // #5376: missing, unreadable or oversized history provides no proof, even if the task made many model requests.
+    for (const count of [1, 2]) {
+        const said = holdsPhrase({ holds: [{ class: 'no_call_records', count }] }, NOW);
+        assert.ok(said.startsWith(`holding ${count}: ${count} `), said);
+        assert.match(said, /\bwithout\b.*\bverified model request\b.*\btask’s records\b/);
+        assert.doesNotMatch(said, /\b(awaiting|waiting|yet|will|none)\b/);
+    }
+});
+
+test('a busy store hold does not identify which store was busy', () => {
+    // A proof read can meet contention in the call container or pack index even when the task store was readable.
+    const said = holdsPhrase({ holds: [{ class: 'store_busy', count: 2 }] }, NOW);
+    assert.match(said, /\ba store\b.*\bbusy\b/);
+    assert.doesNotMatch(said, /\b(?:task store|call container|pack index)\b/);
 });
 
 test('saved-group items the pool leaves out are counted by the saved groups, not under what cannot go', () => {
@@ -512,9 +690,9 @@ test('a plan holding only copies by hand is still a review, and an item left out
         copy('x'), entry('y', { reason: 'in_use', availability: 'none', bytes: null }), entry('z', { reason: 'advanced_group', availability: 'saved_group', kind: 'other', bytes: null }) ] };
     const html = trayHtml(free('ready', { pool: pool({ manual: { count: 1, bytes: 2 * GB, bytes_complete: true }, excluded: [
         { reason: 'capture_unproven', count: 1, manual_count: 1 }, { reason: 'in_use', count: 1 }, { reason: 'advanced_group', count: 1 }] }) }), { ...read(), excluded: listed });
-    assert.match(html, /data-free-excluded="capture_unproven" data-availability="manual_discard"[\s\S]*Worktree · unique work not verified saved · can be discarded by hand/);
-    assert.doesNotMatch(html.match(/data-free-excluded="in_use"[\s\S]*?<\/li>/)[0], /discarded by hand/);
-    assert.doesNotMatch(html.match(/data-free-excluded="advanced_group"[\s\S]*?<\/li>/)[0], /discarded by hand/);
+    assert.match(html, /data-free-excluded="capture_unproven" data-availability="manual_discard"[\s\S]*Worktree · unique work not verified saved · can be reviewed by hand/);
+    assert.doesNotMatch(html.match(/data-free-excluded="in_use"[\s\S]*?<\/li>/)[0], /reviewed by hand/);
+    assert.doesNotMatch(html.match(/data-free-excluded="advanced_group"[\s\S]*?<\/li>/)[0], /reviewed by hand/);
     assert.match(html, /Kept · 1 still in use</);
 });
 
@@ -604,6 +782,8 @@ test('while Discard is out or its answer is lost the screen takes no new choice 
     assert.match(sending, /data-free-manual-back[^>]*aria-disabled="true"/);
     assert.match(sending, /data-free-manual-none[^>]*aria-disabled="true"/);
     assert.equal((sending.match(/data-free-manual-pick="\d+"[^>]*disabled/g) || []).length, 3);
+    const asked = trayHtml(free('ready', { revision: 0, pool: manualPool(3) }), byHand(copies(3), { chosen: ['m0'], sending: 'count' }));
+    assert.match(asked, /data-free-manual-back[^>]*aria-disabled="true"[\s\S]*data-free-manual-go[^>]*aria-disabled="true"[^>]*>Discard 1 copy</, 'a count out holds them under their own words');
     const confirming = trayHtml(free('ready', { pool: manualPool(3) }), byHand(copies(3), { chosen: ['m0'], postUnknown: 'Discard', confirming: true }));
     assert.match(confirming, /The answer to Discard was lost\. Reading what the server says now; nothing is sent again\./);
     assert.match(confirming, /Checking what happened…/);
@@ -630,6 +810,46 @@ test('the dialog says the whole copy goes with what is not verified saved in it,
     assert.equal(single.confirmLabel, 'Discard 1 copy');
 });
 
+test('a copy whose loss lies in whole folders is named before their count, its files and folders apart, the unlisted too; counted, its dialog says both', () => {
+    const listed = [{ path: 'vendor/a', bytes: null, folder: true }, { path: 'vendor/b', bytes: null, folder: true },
+        ...Array.from({ length: 48 }, (_, index) => ({ path: `big/f${index}.bin`, bytes: 1e5 }))];
+    const loss = { not_proven_saved_count: 61, omitted_count: 11, folder_count: 3 };
+    const waiting = copy('m1', { manual: unsaved({ ...loss, not_proven_saved_bytes: null, needs_count: true, not_proven_saved: listed }) });
+    const screen = (revision) => trayHtml(free('ready', { revision, pool: manualPool(2, { manual: { count: 2, bytes: 4 * GB, bytes_complete: true, needs_count: 1 } }) }), byHand([copy('m0'), waiting]));
+    const html = screen(0);
+    assert.match(html, /data-key="manual-m1"[^>]*disabled/, 'withheld until its folders are counted');
+    assert.match(html, /Part of what it would lose is in a folder not counted yet\. It can be chosen after counting\.[\s\S]*Show 2 whole folders and 48 files[\s\S]*vendor\/a[\s\S]*size not counted[\s\S]*Whole folder, with everything in it[\s\S]*Not listed: 1 whole folder and 10 files\./);
+    assert.match(html, /1 copy can be chosen after counting\.[\s\S]*data-free-measure/);
+    assert.match(html, />Gone for good\.</, 'the loss is said, a size is not explained');
+    // Counted and still waiting: the count could not read all of a folder. The same count again is offered, for when it can.
+    const unread = screen(1);
+    assert.match(unread, /data-key="manual-m1"[^>]*disabled/, 'an unknown loss is never chosen');
+    assert.match(unread, /The count could not read all of a folder in it, so what it would lose is not known\. Once the folder can be read, count sizes again to choose it\.[\s\S]*vendor\/a[\s\S]*could not be read in full/);
+    assert.match(unread, /1 copy holds a folder the count could not read in full\. Once it can be read, count again\.[\s\S]*data-free-measure/);
+    assert.doesNotMatch(unread, /not counted|after counting/, 'a counted folder is never called not counted yet');
+    const counted = copy('m1', { manual: unsaved({ ...loss, not_proven_saved_bytes: 9 * GB, not_proven_saved: listed.map((row) => (row.folder ? { ...row, bytes: 3 * GB } : row)) }) });
+    assert.match(trayHtml(free('ready', { revision: 2, pool: manualPool(2) }), byHand([copy('m0'), counted])), /3 whole folders and 58 files not verified saved · 9\.0 GB\.[\s\S]*vendor\/a[\s\S]*3\.0 GB/);
+    const dialog = manualConfirmCopy(byHand([copy('m0'), counted]).manual, new Set(['m0', 'm1']));
+    assert.equal(dialog.body, 'This deletes 2 copies whole. 3 whole folders and 61 files in them are not verified saved (9.0 GB) and can be lost for good. Task results, history and commits on a branch that stays are kept.');
+    assert.deepEqual(dialog.details.rows.map((row) => row.value), ['2.0 GB · 3 files not verified saved', '2.0 GB · 3 whole folders and 58 files not verified saved']);
+    // Without `folder_count` the folders listed are all of them.
+    const older = copy('m2', { manual: unsaved({ not_proven_saved_count: 4, not_proven_saved_bytes: 5.2e6, not_proven_saved: [{ path: 'vendor/a', bytes: 1e6, folder: true }, ...unsaved().not_proven_saved] }) });
+    assert.match(trayHtml(free('ready', { pool: manualPool(1) }), byHand([older])), /1 whole folder and 3 files not verified saved · 5\.2 MB\.[\s\S]*Show 1 whole folder and 3 files/);
+});
+
+test('the saved groups neither say nor offer a count only copies shown elsewhere wait for; a count whose answer was lost is checked, never called failed', () => {
+    const counted = free('ready', { revision: 1, groups: saved(), pool: manualPool(2, { manual: { count: 2, bytes: 4 * GB, bytes_complete: true, needs_count: 1 } }) });
+    const savedScreen = (envelope) => trayHtml(envelope, { ...read(), saved: true, checked: new Set() });
+    assert.match(trayHtml(counted, read()), /1 copy holds a folder the count could not read in full\. Once it can be read, count again\.[\s\S]*data-free-measure/, 'the review holds the copies row it is about');
+    assert.match(trayHtml({ ...counted, error: 'The disk did not answer.' }, read()), /Sizes could not be counted: The disk did not answer\. 1 copy holds a folder the count could not read in full\. Once it can be read, count again\.</, 'a failed count and the copy still waiting for one are said together');
+    assert.doesNotMatch(savedScreen(counted), /data-free-sizes|after counting|could not read/);
+    assert.doesNotMatch(savedScreen({ ...counted, error: 'The disk did not answer.' }), /data-free-sizes/, 'a failed count for those copies is said where they are');
+    assert.match(savedScreen({ ...counted, revision: 0 }), /data-free-sizes><p[^>]*>Counting sizes for this list is optional\.<\/p><button[^>]*data-free-measure/, 'its own sizes still offer the count');
+    const lost = trayHtml({ ...counted, revision: 0 }, { ...read(), confirming: 'count' });
+    assert.match(lost, /data-free-sizes><p[^>]*>The answer to Count sizes was lost\. Checking whether the count started…<\/p><button[^>]*data-free-measure[^>]*aria-disabled="true"[^>]*>Count sizes</);
+    assert.doesNotMatch(lost, /could not be counted/);
+});
+
 const MARKER = 'retention marker or unreadable subtree: /var/tmp/obs-1/held/OUROBOROS_RETAINED.txt';
 const marked = (id, overrides = {}) => entry(id, { group: 'service_folders', kind: 'scratch', bytes: 5e6, eligible_after: null, reason: 'retained_evidence',
     cause: 'producer_retained', path: `/data/state/custody_trash/${id}+scratch-1`, availability: 'manual_discard',
@@ -642,7 +862,7 @@ test('marked session scratch reads as scratch its run kept, never as a copy; cop
     assert.match(door, /1 session scratch its run marked to keep[\s\S]*5\.0 MB[\s\S]*>Choose scratch…</);
     assert.doesNotMatch(door, /finished cop(?:y|ies)|Choose copies/);
     const left = trayHtml(free('ready', { pool: scratchPool }), { ...read(), excluded: { ...EMPTY_LIST(), total: 1, complete: true, want: 100, items: [marked('s')] } });
-    assert.match(left, /data-free-excluded="retained_evidence"[\s\S]*Session scratch · its producer marked it to keep · can be discarded by hand/);
+    assert.match(left, /data-free-excluded="retained_evidence"[\s\S]*Session scratch · its producer marked it to keep · can be reviewed by hand/);
     const html = trayHtml(free('ready', { pool: scratchPool }), byHand([marked('s')], { chosen: ['s'] }));
     assert.match(html, /<h3[^>]*>Session scratch marked to keep<\/h3>/);
     assert.doesNotMatch(html, /[Cc]op(?:y|ies)|commits on a branch/, 'nothing on the screen calls it a copy');
@@ -718,4 +938,78 @@ test('preservation causes remain kept outcomes rather than becoming deletion fai
     assert.match(html, /raw evidence is not saved yet/);
     assert.match(html, /the source of a saved artifact could not be found/);
     assert.match(html, /the environment has no recorded owner/);
+});
+
+test('another POST out (a Refresh sizes) holds every send of the flow, never a choice, Cancel or the count\'s Stop', () => {
+    const waiting = trayHtml(free('ready', { revision: 0, groups: saved() }), read(rows(), { waiting: true }));
+    assert.match(waiting, /btn-default[^>]*data-free-go[^>]*aria-disabled="true"[^>]*>Remove 3 selected items</, 'Remove says it waits, in the neutral tone');
+    assert.match(waiting, /data-free-measure[^>]*aria-disabled="true"[^>]*>Count sizes</);
+    assert.doesNotMatch(waiting, /data-free-(cancel|all|none|saved)[^>]*aria-disabled/, 'Cancel, the choices and the way to the saved groups stay live');
+    assert.equal((waiting.match(/data-free-pick="\d+"[^>]*disabled/g) || []).length, 0, 'each box can still change');
+    const savedScreen = trayHtml(free('ready', { groups: saved() }), { ...read(), saved: true, checked: new Set(['result_pins']), waiting: true });
+    assert.match(savedScreen, /btn-default[^>]*data-free-saved-go[^>]*aria-disabled="true"[^>]*>Free 200 KB</, 'no held text on red');
+    assert.doesNotMatch(savedScreen, /data-free-group="[^"]*"[^>]*disabled|data-free-saved-back[^>]*aria-disabled/);
+    const copiesScreen = trayHtml(free('ready', { pool: manualPool(3) }), byHand(copies(3), { chosen: ['m0'], waiting: true }));
+    assert.match(copiesScreen, /btn-default[^>]*data-free-manual-go[^>]*aria-disabled="true"[^>]*>Discard 1 copy</);
+    assert.equal((copiesScreen.match(/data-free-manual-pick="\d+"[^>]*disabled/g) || []).length, 0);
+    assert.doesNotMatch(copiesScreen, /data-free-manual-(none|back)[^>]*aria-disabled/);
+    const counting = trayHtml(free('measuring', { revision: 0, total: 4, done: 1 }), read(rows(), { waiting: true }));
+    assert.doesNotMatch(counting, /data-free-stop[^>]*aria-disabled/, 'the count\'s own Stop goes beside it');
+    assert.match(trayHtml(free('ready'), read(rows(), { outdated: 'read', waiting: true })), /data-free-preview[^>]*aria-disabled="true"[^>]*>Check again</);
+    assert.doesNotMatch(trayHtml(free('ready', { revision: 0 }), read()), /data-free-(go|measure)[^>]*aria-disabled/, 'nothing out: both live');
+});
+
+test('the leftover environments\' group says it also deletes the ordinary list\'s temporary environments, and the dialog names them', () => {
+    const leftover = group('service_folders', { count: 4, inside_wait: 0, in_use: 0, bytes: 3 * GB });
+    const env = entry('env1', { group: 'service_folders', kind: 'environment', name: 'Port the header', path: '/copies/dlg_env1.env' });
+    const flow = { ...read([entry('a'), env]), saved: true, checked: new Set(['service_folders']) };
+    const ready = free('ready', { groups: [leftover], pool: pool({ count: 2, kinds: { work_folder: 1, environment: 1 } }) });
+    assert.match(trayHtml(ready, flow), /Leftover environments and test-run records[\s\S]*It also deletes 1 temporary environment of the ordinary list, chosen there or not\./);
+    const dialog = confirmCopy(ready, flow.checked, flow.pool.items);
+    assert.match(dialog.body, /It also deletes 1 temporary environment of the ordinary list, chosen there or not\.$/);
+    assert.deepEqual(dialog.details.rows.at(-1), { label: 'Port the header', value: 'Temporary environment of the ordinary list · /copies/dlg_env1.env' });
+    assert.equal(dialog.details.rows.length, 2, 'the work folder of the pool is not named');
+    const unread = confirmCopy(ready, flow.checked);
+    assert.match(unread.body, /It also deletes 1 temporary environment/, 'the count stands without the list read');
+    assert.equal(unread.details.rows.length, 1);
+    const none = free('ready', { groups: [leftover], pool: pool({ count: 1, kinds: { work_folder: 1 } }) });
+    assert.doesNotMatch(trayHtml(none, flow) + confirmCopy(none, flow.checked, flow.pool.items).body, /also deletes/, 'no overlap, no sentence');
+    const other = free('ready', { groups: saved(), pool: ready.pool });
+    assert.doesNotMatch(confirmCopy(other, new Set(['result_pins']), flow.pool.items).body, /also deletes/, 'only that group overlaps the pool');
+});
+
+test('a release that moved only part of its files says so on its row and, from the rows read, in the result', () => {
+    const items = [entry('p1', { kind: 'payload', outcome: 'deleting', cause: 'release_partial' }), entry('p2', { kind: 'payload', outcome: 'removed', cause: 'release_partial' }),
+        entry('p3', { kind: 'payload', outcome: 'removed' })];
+    const html = trayHtml(free('done', { run: run({ selected: 3, removed: 2, deleting: 1, kept: [] }) }), { ...read(), outcomes: { ...EMPTY_LIST(), total: 3, want: 100, complete: true, items } });
+    assert.match(html, /data-outcome="deleting"[\s\S]*Moved aside; still being deleted\. Some files were left in place\./);
+    assert.match(html, /data-outcome="removed"[^]*?Stored files of finished work · Released\. Some files were left in place\./, 'never a plain Removed for it');
+    assert.match(html, /2 releases among the results read left some files in place\./);
+    const whole = html.slice(html.indexOf('Task p3'));
+    assert.match(whole, /Stored files of finished work · Removed\./);
+    assert.doesNotMatch(whole, /Some files were left in place\./, 'a whole release says nothing of the kind');
+    assert.doesNotMatch(html, AVOIDED);
+    const unread = trayHtml(free('done', { run: run({ selected: 3, removed: 2, deleting: 1, kept: [] }) }), read());
+    assert.doesNotMatch(unread, /left some files|Some files were left/, 'unread results are not claimed either way');
+    const offered = pool({ manual: { count: 1, bytes: 7e9, bytes_complete: true, payloads: 1 } });
+    assert.equal(resultSentences(free('done', { pool: offered, run: run({ removed: 2, kept: [] }) })).lead, 'Finished with 2 items.', 'a by-hand release claims no removal');
+    assert.match(resultSentences(free('done', { pool: offered, run: run({ removed: 2, kept: [], stopped: true }) })).lead, /^Finished with 2 items, then stopped\./);
+    assert.equal(resultSentences(free('done', { pool: offered, run: run({ groups: [{ id: 'work_folders' }], removed: 2, kept: [] }) })).lead, 'Removed 2 items.');
+    assert.equal(resultSentences(free('done', { run: run({ removed: 2, kept: [] }) })).lead, 'Removed 2 items.', 'no heavy files offered: the old words');
+});
+
+test('Free for the leftover environments waits for the ordinary list it overlaps, says why, and retries a failed read; other groups do not wait', () => {
+    const leftover = group('service_folders', { count: 4, inside_wait: 0, in_use: 0, bytes: 3 * GB });
+    const ready = free('ready', { groups: [leftover, ...saved()] });
+    const late = (pooled, checked = ['service_folders']) => ({ ...read(), pool: { ...EMPTY_LIST(), want: Infinity, total: 3, ...pooled }, saved: true, checked: new Set(checked) });
+    const reading = trayHtml(ready, late({ items: rows().slice(0, 1), loading: true }));
+    assert.match(reading, /Reading the ordinary list to name the temporary environments that go too…/);
+    assert.match(reading, /btn-default[^>]*data-free-saved-go[^>]*aria-disabled="true"[^>]*>Reading the list…</, 'no Free until every name is read');
+    assert.doesNotMatch(reading, /data-free-group="[^"]*"[^>]*disabled/, 'the choices stay');
+    const failed = trayHtml(ready, late({ items: [], error: 'read' }));
+    assert.match(failed, /cannot be named yet\.[\s\S]*data-free-retry-pool[^>]*>Try again</);
+    assert.doesNotMatch(trayHtml(ready, late({ loading: true, items: [] }, ['result_pins'])), /Reading the list…|to name the temporary|cannot be named yet/, 'another group goes at once');
+    assert.doesNotMatch(trayHtml(ready, { ...read(), saved: true, checked: new Set(['service_folders']) }), /Reading the list…|to name the temporary|cannot be named yet/, 'read whole: Free stands');
+    assert.equal(namesPending(ready, late({ loading: true })), true);
+    assert.equal(namesPending(free('ready', { groups: [leftover], pool: pool({ kinds: { work_folder: 1 } }) }), late({ loading: true })), false, 'nothing overlaps: nothing to wait for');
 });

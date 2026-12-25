@@ -52,16 +52,25 @@ def _counts_as_execution(call) -> bool:
 
 def task_tool_metrics(llm_trace: dict) -> dict:
     """Project recorded calls once, less one whose handler a cut batch proved it never entered; unknown names never
-    become an empty census."""
+    become an empty census. The counted errors whose outer wait ended are named by invocation in
+    ``wait_ended_invocation_ids`` (empty if all counted errors were of another kind). A card retires that error once its
+    invocation succeeds, never rewriting the count (DESIGN "Conversation activity block")."""
     unavailable = bool(llm_trace.get("loop_evidence_unavailable"))
     rows = llm_trace.get("tool_calls") or []
     calls = [call for call in rows if _counts_as_execution(call)]
+    # A host refusal or a control's interruption is no failed tool.
+    errors = [call for call in rows if isinstance(call, dict) and call.get("is_error")
+              and call.get("status") not in SAFETY_HELD_STATUSES | {HOST_INTERRUPTED} and not is_plain_step_refusal(call)]
+    # Restored watches include their invocation. Without a saved manifest only its identity survives.
+    waits = []
+    for call in errors:
+        watch = call.get("late_watch")
+        identity = watch.get("invocation_id") if isinstance(watch, dict) else call.get("wait_ended_invocation_id")
+        if identity:
+            waits.append(identity)
     metrics = {
         "tool_calls": None if unavailable else len(calls),
-        "tool_errors": None if unavailable else sum(  # a host refusal or a control's interruption is no failed tool
-            1 for call in rows if isinstance(call, dict) and call.get("is_error")
-            and call.get("status") not in SAFETY_HELD_STATUSES | {HOST_INTERRUPTED}
-            and not is_plain_step_refusal(call)),
+        "tool_errors": None if unavailable else len(errors),
         # The addressing calls among them (tool_capabilities owns the family), so
         # a replayed block can tell a receipt-only turn from real work without
         # a client list of tool names.
@@ -70,6 +79,7 @@ def task_tool_metrics(llm_trace: dict) -> dict:
         "completion_tool_calls": None if unavailable else sum(
             1 for call in calls if isinstance(call, dict) and call.get("completion_control") is True and not call.get("is_error")),
         "tool_call_counts": None,
+        **({"wait_ended_invocation_ids": waits} if errors and not unavailable else {}),
     }
     if unavailable or llm_trace.get("recovered_post_task_synthesis") or not isinstance(llm_trace.get("tool_calls"), list):
         return metrics

@@ -12,15 +12,15 @@ import copy
 import pathlib
 import queue
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
-from ouroboros import task_pacing
+from ouroboros import held_note_relay, task_pacing
 from ouroboros.context import build_incoming_user_content
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, WHOLE_CATEGORY
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, QUOTE_HANDLES_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
-from ouroboros.loop_messages import _append_addressed_reply_context, _append_reply_context
+from ouroboros.reply_source import addressed_target, append_reply_source
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
 from ouroboros.loop_transport import TransportWaitEpisode, finalize_now_transport_terminal as _finalize_now_transport_terminal
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
@@ -118,11 +118,12 @@ def _append_direct_input(messages, owner_ctx, drive_root, task_id, injected):
     owner_content = _owner_content(injected, drive_root, task_id, attachment_facts=attachment_facts)
     ref = injected.get("origin_message_ref")
     held = _stamp_row(owner_ctx, injected)
-    target = _append_addressed_reply_context(messages, owner_ctx, drive_root, injected.get("reply_reference"),
-        owner_row=held if isinstance(ref, dict) and ref.get("row_sha256") else None)
+    owner_row = held if isinstance(ref, dict) and ref.get("row_sha256") else None
+    target, root = addressed_target(owner_ctx, drive_root, injected.get("reply_reference"), owner_row)
     _loop()._record_owner_directive(owner_ctx, source="direct_incoming", content=owner_content,
         origin=_arrival(held or injected, held=bool(held)), msg_id=str(injected.get("client_message_id") or injected.get("msg_id") or ""),
         reply_to=target or None)
+    append_reply_source(messages, owner_ctx, target, root, owner_row=owner_row, owner=True)  # now in the corpus
     _loop()._append_or_merge_user_content(messages, _loop()._owner_marked_content(owner_content), slot=owner_ctx, kind=OWNER_WORDS_KIND)
     from ouroboros.owner_held_state import stamp_input
 
@@ -288,7 +289,7 @@ def _drain_incoming_messages(
 
                         stage_live_letter(owner_ctx, entry)  # a finish holds only for one it owes (``owed_letter``)
                         continue  # only an addressed physical request may get this letter; no transcript ACK here
-                    _append_addressed_reply_context(messages, owner_ctx, drive_root, note.get("reply_reference"))
+                    append_reply_source(messages, owner_ctx, *addressed_target(owner_ctx, drive_root, note.get("reply_reference")))
                     controls["agent_note"] = True  # a fresh signed input earns consideration, not owner authority
                 arrival = entry.get("place_arrival") if isinstance(entry.get("place_arrival"), dict) else {}
                 if provenance == "place_event":
@@ -325,17 +326,18 @@ def _drain_incoming_messages(
                                                                            kind=SECRET_OUTCOME_ROW_KIND))
                     ack_content(entry)
                     continue
-            from ouroboros.answer_facts import OWNER_CARD_INPUT, card_input, submission_evidence_lines
+            from ouroboros.answer_facts import (OWNER_CARD_INPUT, accepted_answer_stamp, card_input,
+                                                submission_evidence_lines)
             from ouroboros.owner_words import OWNER_PRESS
             from ouroboros.safety_evidence import mailbox_mail_kind
             living = card_input(entry, getattr(owner_ctx, "budget_drive_root", None) or drive_root)
             if kind in (KIND_QUIZ_CLOSED, KIND_CARD_INPUT):
                 if kind == KIND_CARD_INPUT and living.get("source") == OWNER_CARD_INPUT:
-                    dmsg = "\n".join(["[Card input] " + living["content"],
-                                      *submission_evidence_lines(living, opening=True)])
+                    dmsg = "\n".join(["[Card input] " + living["content"], *submission_evidence_lines(living, opening=True)])
                 _loop()._record_owner_directive(
                     owner_ctx, source=living.get("source", "owner_mailbox"), content=living.get("content", dmsg),
-                    origin={**_arrival(received=entry.get("ts")), "source_task_id": living.get("source_task_id"),
+                    origin={**_arrival(received=entry.get("ts")), **accepted_answer_stamp(living, retained=True),
+                            "source_task_id": living.get("source_task_id"),
                             "mail_kind": mailbox_mail_kind(entry, living)},  # its writer's typed kind (never its id or words)
                     reply_to=living.get("reply_to"), msg_id=str(entry.get("msg_id") or ""))
                 _loop()._append_or_merge_user_message(messages, dmsg, slot=owner_ctx, kind=OWNER_WORDS_KIND)
@@ -345,18 +347,17 @@ def _drain_incoming_messages(
                 ack_content(entry)
                 continue
             if kind == KIND_QUIZ_ANSWER:
+                from ouroboros.owner_quiz import mailbox_answer_model_text
                 from ouroboros.owner_relay import owner_row_address
 
                 source, held = _record_quiz_delivery(owner_ctx, entry, dmsg)
                 attachment_facts: Dict[str, Any] = {}
                 # A Reply's staged image reaches the asker as owner mail's does (this delivery's manifest only).
-                content = (
-                    _owner_content(entry, drive_root, task_id, attachment_facts=attachment_facts)
-                    if (entry.get("attachment_manifest") or entry.get("attachment_manifest_ref"))
-                    else None
-                )
+                model_entry = {**entry, "text": mailbox_answer_model_text(entry, task_id)}
+                content = _owner_content(model_entry, drive_root, task_id, attachment_facts=attachment_facts) if (
+                    entry.get("attachment_manifest") or entry.get("attachment_manifest_ref")) else None
                 deliver_quiz_answer(
-                    entry, task_id, event_queue,
+                    model_entry, task_id, event_queue,
                     lambda text: _loop()._append_or_merge_user_content(messages, content, slot=owner_ctx,
                                                                        kind=OWNER_WORDS_KIND)
                     if isinstance(content, list) else
@@ -373,7 +374,6 @@ def _drain_incoming_messages(
                     mark_press_arrival(owner_ctx, messages[-1])
                 ack_content(entry)
                 continue
-            # A late answer keeps the owner's act or words separately from the full stored card frame.
             chats = str(getattr(owner_ctx, "budget_drive_root", "") or "") or drive_root  # the room's rows
             model_msg, card_files = dmsg, False
             if entry.get("late_answer") is not None:
@@ -393,7 +393,7 @@ def _drain_incoming_messages(
             attachment_facts = {}
             owner_content = _owner_content({**entry, "text": model_msg}, drive_root, task_id,
                                            attachment_facts=attachment_facts)
-            from ouroboros.answer_facts import row_source
+            from ouroboros.answer_facts import accepted_answer_stamp, row_source
             from ouroboros.delegated_owner_projection import copy_fields
             from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, reply_target
 
@@ -403,8 +403,8 @@ def _drain_incoming_messages(
                       or (held or {}).get("_owner_reply_target")
                       or reply_target(chats, entry.get("reply_reference")))
             ref = entry.get("origin_message_ref")
-            _append_reply_context(messages, target, owner_ctx, root=chats,
-                                  owner_row=held if isinstance(ref, dict) and ref.get("row_sha256") else None)
+            owner_row = held if isinstance(ref, dict) and ref.get("row_sha256") else None
+            accepted = ref.get("ts") if isinstance(ref, dict) and ref.get("row_sha256") and ref.get("client_message_id") == entry.get("client_message_id") else None
             if isinstance(fallback := entry.get("work_reply_fallback"), dict) and fallback:
                 from ouroboros.work_reply import append_fallback_context
                 append_fallback_context(messages, fallback, reply_target=target, reply_reference=entry.get("reply_reference"))
@@ -417,13 +417,14 @@ def _drain_incoming_messages(
                 words=None if living else dmsg,
                 msg_id=str(entry.get("msg_id") or ""),
                 # Keep the physical identity, the card fields and the writer's typed kind apart from the mailbox delivery id.
-                origin={**_arrival(held, entry.get("ts"), held=True), "client_message_id": entry.get("client_message_id"),
-                        "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"),
+                origin={**_arrival(held or {"ts": accepted}, entry.get("ts"), held=bool(held)), "client_message_id": entry.get("client_message_id"),
+                        "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"), **accepted_answer_stamp(living, retained=True),
                         "mail_kind": mailbox_mail_kind(entry, living, source=source), **copy_fields(entry)},
-                reply_to=target or (None if held else accepted_work_card(entry.get("reply_reference"))) or None,  # no row: its card
+                reply_to=target or accepted_work_card(held.get("reply_to") if held else entry.get("reply_reference")) or None,
                 attachments=living.get("attachments") or (((held or {}).get("attachments")
                             or delivery_manifest_refs(entry.get("attachment_manifest"))) if fact else None),
             )
+            append_reply_source(messages, owner_ctx, target, chats, owner_row=owner_row, owner=True)  # in the corpus now
             arrivals.append(_append_owner_mail_input(messages, owner_ctx, entry, owner_content, fact, wordless=bool(fact and not model_msg)))
             stamp_input(owner_ctx, messages[arrivals[-1]], held, addressed=True)
             _note_owner_contribution(owner_ctx, messages[arrivals[-1]], "mailbox_input", attachment_facts, owner_words=not bool(fact and not model_msg))
@@ -477,19 +478,20 @@ def _note_owner_contribution(ctx, row, form, attachment_facts=None, *, owner_wor
 
 
 def _show_held_quote_handles(owner_ctx: Any, messages: List[Dict[str, Any]]) -> None:
-    """Show this turn's available quote handles when their list changes."""
+    """Show this turn's quote handles in a bound row of their own unless the newest such row already holds them."""
     if owner_ctx is not None and getattr(owner_ctx, "_held_owner_messages", None) and (
             getattr(owner_ctx, "task_metadata", None) or {}).get("delegation_role") != "subagent":
-        handles = list(owner_ctx._held_owner_messages)  # a helper has no verb that takes a handle: no list for it
-        if handles != getattr(owner_ctx, "_quote_handles_shown", None):
-            _loop()._append_or_merge_user_message(messages,
-                "[Host fact: owner_quote_handles held by this turn]\n" + json.dumps(handles), slot=owner_ctx)
-            owner_ctx._quote_handles_shown = handles
+        # A helper has no verb that takes a handle: no list for it. A fold keeps the newest row whole beside my
+        # human's words (``context_budget.owner_context_rows``); a restore or renewal without it shows it again.
+        text = "[Host fact: owner_quote_handles held by this turn]\n" + json.dumps(list(owner_ctx._held_owner_messages))
+        if text != next((row.get("content") for row in reversed(messages)
+                         if row.get(HOST_CONTEXT_KIND_KEY) == QUOTE_HANDLES_KIND), None):
+            _loop()._append_or_merge_user_message(messages, text, slot=owner_ctx, kind=QUOTE_HANDLES_KIND, bound=True)
 
 
 def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
     """Record the live answer and its card before delivery; return its input type and held source, if any."""
-    from ouroboros.answer_facts import answer_source, bound_card_facts
+    from ouroboros.answer_facts import accepted_answer_stamp, answer_source, bound_card_facts
     from ouroboros.owner_quiz import late_answer_owner_text
     from ouroboros.owner_relay import retain_owner_message
     from ouroboros.owner_words import answered_card_reply
@@ -503,7 +505,7 @@ def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
     source = answer_source(answer)
     _loop()._record_owner_directive(
         ctx, source=source, content=text, msg_id=str(entry.get("msg_id") or ""),
-        origin={"source_task_id": delivery.get("task_id"), "quiz_id": delivery.get("quiz_id"),  # no held row: its snapshot's facts
+        origin={"source_task_id": delivery.get("task_id"), "quiz_id": delivery.get("quiz_id"), **accepted_answer_stamp(answer),
                 **_arrival(held, entry.get("ts"), held=True), **({} if held else bound_card_facts(answer, delivery.get("task_id")))},
         reply_to=answered_card_reply(answer, delivery.get("task_id")),
         attachments=answer.get("attachments") if isinstance(answer, dict) else None,  # a Reply's file, words or none
@@ -522,12 +524,10 @@ def _context_overflow_retries(tool_ctx: Any, record: str = "_context_overflow_re
 
 
 def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundContext) -> List[Dict[str, Any]]:
-    """The round's transcript maintenance before the send: the mind's pending authored
-    view (Main fit owns every automatic decision), then -- on the transcript that will
-    actually go out -- the host roster of independent roots as a TAIL row when it changed
-    (owner 6C; held back one round after an applied fold), and the mark changes no row or memory_mark result in view states yet
-    (``mark_anchors.append_mark_changes``). These rows follow any view so they are never
-    folded into a rewrite, and precede the acceptance observation and the seal."""
+    """Apply the authored view; Main fit owns automatic cuts. Append changed roster, marks and held-note facts to the outgoing
+    tail, after the rewrite but before acceptance and sealing. A fresh fold defers the roster one round (owner 6C);
+    append_mark_changes adds only changes no visible row or memory_mark result states yet."""
+    from ouroboros.loop_routes import settle_max_ask
     from ouroboros.mark_anchors import append_mark_changes
     from ouroboros.peer_roster import maybe_append_roster_note
     from ouroboros.tools.owner_delivery import publish_pending_owner_dialogue
@@ -537,7 +537,8 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
     selected_names = getattr(ctx.tools._ctx, "_pending_tool_schema_names", None)
     authored = isinstance(pending, dict) or (pending is None and selected_names is not None)
     if authored:
-        messages = _run_authored_context_view(messages, ctx, pending, selected_names)
+        viewed = _run_authored_context_view(messages, ctx, pending, selected_names)
+        messages = settle_max_ask(ctx.tools._ctx, pending, viewed)
     elif pending is not None:
         # A count-only request saved by an earlier version named a helper summarizer that no longer exists.
         ctx.tools._ctx._pending_compaction = None
@@ -560,6 +561,7 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
     from ouroboros.skill_context_snapshot import maybe_append_skill_snapshots
     maybe_append_skill_snapshots(ctx.tools._ctx, messages, ctx.drive_root)
     append_mark_changes(ctx.tools._ctx, messages)
+    held_note_relay.append_round_changes(ctx, messages)
     return messages
 
 
@@ -588,11 +590,13 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
 
     Two ``at_source`` counts point at the candidate receipt's address (``receipt_source``): the ``context_view`` event
     counts each structure equal to the retained receipt's (keys or elements) instead of repeating it; the receipt row
-    of an applied fold counts ``bodies_removed`` and ``notes_kept``, whose lists (and ``restore_checkpoint``) the
-    stored receipt carries; when that receipt could not be stored, the row carries them itself."""
+    of an applied fold counts what left (tool turns, calls, other rows) and stayed, and samples the removed turns
+    (``fold_facts_view``), whose lists the stored receipt carries; unstored, the row carries those lists itself."""
     from ouroboros.context_budget import ContextReclaimRequest, authored_view_fields
-    from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256
+    from ouroboros.context_compaction import context_reclaim_transcript_sha256
+    from ouroboros.review_history import complete_reads, read_refusal
     from ouroboros.tool_policy import remember_nano_selection, request_tool_schema_selection, select_tool_schemas
+    from ouroboros.tools import compact_context as compact
     from ouroboros.tools.tool_discovery import restore_text_schema_source
 
     tool_ctx = ctx.tools._ctx
@@ -626,7 +630,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             getattr(tool_ctx, "context_fit_plan", None), candidate, selected,
             mode, getattr(tool_ctx, "active_effort", "medium"), str(ctx.round_idx),
             usage=getattr(tool_ctx, "_accumulated_usage", None))
-    memory_plan, memory_price = None, None
+    memory_plan, memory_price, plain_fit = None, None, fit_candidate  # plain_fit: in the memory form now held
     addresses = proposal.get("view_address") or ()
     if addresses:
         from ouroboros import memory_floor, section_floor
@@ -643,8 +647,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             return messages
         memory_price = {"view_address": list(addresses), "re_read_input_tokens_estimate": memory_floor.view_tokens(json.dumps(
             messages, ensure_ascii=False)), "basis": "system prefix changes; later cached input may be re-read"}
-        original_fit = fit_candidate
-        fit_candidate = lambda candidate, selected: original_fit(memory_plan.reproject_transcript(candidate, mode), selected)
+        fit_candidate = lambda candidate, selected: plain_fit(memory_plan.reproject_transcript(candidate, mode), selected)
     if pending is None:
         # Schema-only enablement uses the same candidate fit/publication. It
         # does not fabricate an authored note or rewrite existing history.
@@ -668,14 +671,13 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             measurement_basis="cold_estimate", measurement_density=1.0, reclaim_goal_tokens=0,
             **authored_view_fields(proposal),
         )
-        candidate, result = compact_tool_history_llm(
+        candidate, receipt = compact.materialize_authored_view(
             messages, request=request, observed_messages=observed["messages"],
             observed_tool_schemas=observed["tool_schemas"], tool_schemas=schemas,
             fit_candidate=fit_candidate, drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs).parent,
             task_id=ctx.task_id, trace_refs_by_tool_call_id=reclaim_trace_refs(tool_ctx),
             exposed_units=observed.get("exposed_units"), written_at=proposal.get("written_at"),
         )
-        receipt = asdict(result)
         from ouroboros.context_source_view import fold_note_position, retire_host_rows_after_fold
         candidate = retire_host_rows_after_fold(candidate, receipt, observed_messages=observed["messages"],
                                                 keep_unit_ids=request.keep_unit_ids)
@@ -683,49 +685,51 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             from ouroboros.review_history_view import retain_transfer_only_checkpoint
             try:
                 receipt = retain_transfer_only_checkpoint(tool_ctx, observed["messages"], receipt)
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                receipt.update(status="selection_failed", review_selection_error=str(exc))
+            except compact.SELECTION_FAILURES as exc:
+                receipt = compact.selection_failure(receipt, exc)
         if receipt["status"] == "applied" and receipt.get("selection_fingerprint"):
             # Only an authored selection changes review presentation. Restoring
             # source rows leaves the existing selected account and indexes intact.
             from ouroboros.review_history_view import prepare_review_view, refresh_compacted_review_context
             try:
-                review_pointer, review_capsule, review_transfers, expected_selection = prepare_review_view(
-                    tool_ctx, candidate, receipt, proposal.get("review_transfers") or [], proposal.get("review_notes") or [])
-                # The mind's own review selection (review_notes/transfers) replaces the index in place; an ordinary
-                # fold changes no index before its note.
-                floor = None if proposal.get("review_notes") or proposal.get("review_transfers") else fold_note_position(
-                    candidate, receipt)
-                candidate = refresh_compacted_review_context(tool_ctx, candidate, floor=floor, **(
-                    {"selection": review_pointer} if review_pointer else {}))
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                receipt.update(status="selection_failed", review_selection_error=f"{type(exc).__name__}: {exc}")
-                candidate = messages
-                ctx.emit_progress("Context view kept unchanged: review source/selection custody could not be retained.")
+                with complete_reads():  # the selection and its projection, from reads no refusal cut short
+                    review_pointer, review_capsule, review_transfers, expected_selection = prepare_review_view(
+                        tool_ctx, candidate, receipt, proposal.get("review_transfers") or [], proposal.get("review_notes") or [])
+                    # The mind's own review selection (review_notes/transfers) replaces the index in place; an ordinary
+                    # fold changes no index before its note.
+                    floor = None if proposal.get("review_notes") or proposal.get("review_transfers") else fold_note_position(
+                        candidate, receipt)
+                    candidate = refresh_compacted_review_context(tool_ctx, candidate, floor=floor, **(
+                        {"selection": review_pointer} if review_pointer else {}))
+            except compact.SELECTION_FAILURES as exc:
+                receipt = compact.selection_failure(receipt, exc)
     if memory_plan is not None and receipt["status"] in ("applied", "no_op"):
         from ouroboros.memory_floor import owner_note_capsule
         try:
-            note = owner_note_capsule(memory_plan, addresses, proposal.get("working_note", ""), request,
-                drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs).parent, task_id=ctx.task_id, mode=mode,
-                written_at=proposal.get("written_at"))
+            with complete_reads():
+                note = owner_note_capsule(memory_plan, addresses, proposal.get("working_note", ""), request,
+                    drive_root=ctx.drive_root or pathlib.Path(ctx.drive_logs).parent, task_id=ctx.task_id, mode=mode,
+                    written_at=proposal.get("written_at"))
             candidate = memory_plan.reproject_transcript(candidate, mode) + ([note] if note else [])
             receipt.update(status="applied", memory_view=memory_price)
-        except ValueError as exc:
-            candidate, receipt = messages, {"status": "selection_failed", "reason": str(exc)}
+        except compact.SELECTION_FAILURES as exc:
+            refusal = read_refusal(exc)
+            if refusal is None and not isinstance(exc, ValueError):
+                raise
+            receipt = (compact.selection_failure(receipt, exc) if refusal is not None else
+                       {"status": "selection_failed", "reason": str(exc)})
     # A manifest row a call carries stays true; a text turn names its tools in the connections map.
     if receipt["status"] == "applied" and any(row.get('_host_context_kind') == 'tool_manifest' for row in candidate):
         from ouroboros.tools.tool_discovery import update_resident_notice
         candidate = copy.deepcopy(candidate)
         update_resident_notice(ctx.tools, schemas, candidate)
     if pending is not None:  # an applied view's facts, kept with the receipt they appear in
-        from ouroboros.tools.compact_context import fold_receipt_facts
-        receipt.update(fold_receipt_facts(proposal["observed"]["messages"], candidate, receipt))
+        receipt.update(compact.fold_receipt_facts(proposal["observed"]["messages"], candidate, receipt))
     receipt_source, retained_receipt = None, None
-    if receipt["status"] != "no_op":
+    if receipt["status"] not in ("no_op", "selection_failed"):  # a failed fold's row: ``kept_view``
         from ouroboros.artifacts import store_actor_source_bytes
         import hashlib
-        from ouroboros.tools.compact_context import receipt_head
-        head = receipt_head(receipt, proposal["observed"]["messages"] if pending is not None else None, candidate)
+        head = compact.receipt_head(receipt, proposal["observed"]["messages"] if pending is not None else None, candidate)
 
         raw = json.dumps({"stage": "candidate_materialization", "published": False,
                           "receipt": receipt}, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -747,40 +751,34 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
                               source, task_id=ctx.task_id)
                 retained_receipt = copy.deepcopy(receipt)
                 receipt_source = {**source, "task_id": ctx.task_id}
-            except (OSError, ValueError) as exc:
-                # Local model receipt remains valid; the event keeps all structures. The raise does not tell a
-                # temporary failure from a lasting one (an owed walk raises OSError, an unavailable source a
-                # ValueError, each for both), so the view names the error itself.
-                notice["receipt_retention_error"] = f"{type(exc).__name__}: {exc}"
+            except compact.RECEIPT_RETENTION_FAILURES as exc:
+                # The local receipt remains valid; the event keeps all structures.
+                notice["receipt_retention_error"] = compact.receipt_retention_error(exc)
         except (OSError, ValueError):
             notice = {**head, "receipt_source": "unavailable"}
         if memory_price:
             notice["memory_view"] = memory_price
         if receipt["status"] == "applied":  # what the fold freed and kept; the next request's count measures its re-read
-            from ouroboros.tools.compact_context import FOLD_FACT_KEYS, residue_by_kind
-            # Counts only beside the receipt's address (its lists and restore checkpoint are there); without one, inline.
-            at_source = {key: len(receipt[key]) for key in ("bodies_removed", "notes_kept") if receipt.get(key)}
-            facts = (((key, receipt.get(key)) for key in FOLD_FACT_KEYS) if notice["receipt_source"] == "unavailable"
-                     else (("replaced_notes", receipt.get("replaced_notes")), ("at_source", at_source)))
-            notice.update(reclaimed_tokens=receipt.get("reclaimed_tokens"), residue=residue_by_kind(candidate),
+            observed = proposal["observed"]["messages"] if pending is not None else None  # what the fold counted
+            facts = compact.fold_facts_view(receipt, observed, stored=notice["receipt_source"] != "unavailable")  # else inline
+            notice.update(reclaimed_tokens=receipt.get("reclaimed_tokens"), residue=compact.residue_by_kind(candidate),
                           resulting_input_tokens=(receipt.get("fit") or {}).get("estimated_input_tokens"),
-                          basis="host estimates", **{key: value for key, value in facts if value})
+                          basis="host estimates", **{key: value for key, value in facts.items() if value})
         exceptions = receipt.get("request_exceptions") or []
         if receipt.get("inherited_selections_unapplied"):
             notice["inherited_selections_unapplied"] = receipt["inherited_selections_unapplied"]
         if exceptions:
             notice["request_exceptions"] = exceptions
-        from ouroboros.tools.compact_context import receipt_row
-        with_receipt = [*candidate, receipt_row(notice)]
+        with_receipt = [*candidate, compact.receipt_row(notice)]
         try:
             final_fit = fit_candidate(copy.deepcopy(with_receipt), copy.deepcopy(schemas))
-            for detail in ("request_exceptions", "bodies_removed", "notes_kept"):
+            for detail in ("sample", "request_exceptions", "bodies_removed", "notes_kept"):
                 if final_fit.get("accepted") is True or detail not in notice:
                     continue  # optional detail must not undo a fitting view; the counted omission names the receipt
                 notice[f"{detail}_omitted"] = len(notice.pop(detail))  # an inline list (no address); notes stay in view
                 if detail == "bodies_removed":
                     notice.pop("restore_checkpoint", None)
-                with_receipt = [*candidate, receipt_row(notice)]
+                with_receipt = [*candidate, compact.receipt_row(notice)]
                 final_fit = fit_candidate(copy.deepcopy(with_receipt), copy.deepcopy(schemas))
         except Exception as exc:
             final_fit = {"accepted": False, "reason": type(exc).__name__}
@@ -797,10 +795,11 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
             publish_review_history_view(tool_ctx, review_capsule, receipt, transfers=review_transfers,
                                         pointer=review_pointer, expected_selection=expected_selection)
             receipt["selected_review_history_view"] = review_pointer
-        except (OSError, ValueError, TypeError, KeyError) as exc:
-            receipt.update(status="selection_failed", review_selection_error=f"{type(exc).__name__}: {exc}")
-            candidate = messages
-            ctx.emit_progress("Context view kept unchanged: the review selection was not durably published.")
+        except compact.SELECTION_FAILURES as exc:
+            receipt = compact.selection_failure(receipt, exc, publishing=True)
+    if receipt["status"] == "selection_failed":  # the earlier view, its arrivals and why, as the next request goes
+        candidate = compact.kept_view(messages, receipt, lambda rows: plain_fit(rows, copy.deepcopy(current_tools)))
+        ctx.emit_progress("Context view kept unchanged: this fold could not be applied.")
     if receipt["status"] == "applied":
         if memory_plan is not None:
             tool_ctx.context_fit_plan = tool_ctx._authored_memory_plan = memory_plan
@@ -931,6 +930,10 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[st
     _loop()._finalize_forced_services(ctx, llm_trace)
     ctx.accumulated_usage["execution_status"] = "failed"
     ctx.accumulated_usage["reason_code"] = REASON_OWNER_REQUESTED_FINALIZATION
+    from supervisor.owner_stop import host_stop_origin
+    # The accepted frame names the host (``owner_stop.host_stop_source``); an open Stop still wins at the terminal.
+    if host := host_stop_origin(getattr(tool_ctx, "_host_stop_source", "")):
+        ctx.accumulated_usage["cancel_origin"] = host
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None:
         return _loop()._forced_fallback_result(
@@ -939,7 +942,7 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[st
         )
     return _loop()._forced_fallback_result(
         ctx, llm_trace,
-        "⏹ The owner stopped this chat turn; no further work was done.",
+        f"⏹ {'A restart or shutdown' if host else 'The owner'} stopped this chat turn; no further work was done.",
         REASON_OWNER_REQUESTED_FINALIZATION, source="owner_stopped_direct_turn",
     )
 
@@ -979,23 +982,29 @@ def _handle_provider_unavailable(
     output is ``host_salvage``, the host's own notice ``host_notice``, model
     candidates ``model_final``). Read the recognized control here so ordinary
     and delegated-hold terminal paths share the same cause."""
+    owner_ctx = getattr(ctx.tools, "_ctx", None)
     if control_reason is None:
-        owner_ctx = getattr(ctx.tools, "_ctx", None)
         control_reason = str(getattr(owner_ctx, "_transport_repeat_control_reason", "") or "")
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, host_stop_origin, owner_stop_origin
+    if host := host_stop_origin(getattr(owner_ctx, "_host_stop_source", "")):  # the accepted frame's alone
+        ctx.accumulated_usage["cancel_origin"] = host  # the host's teardown ended the wait; its notice says so
     result = _loop()._provider_unavailable_result(
         ctx, error_kind=error_kind, wait_cause=wait_cause, waited_sec=waited_sec,
         interactive=interactive, control_reason=control_reason,
     )
-    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_origin
-
+    if host:
+        result[1].setdefault("cancel_origin", host)
     if control_reason == REASON_OWNER_STOPPED_DIRECT_TURN and result[1].get("reason_code") == "provider_unavailable":
         # This accepted Stop ended the wait. Keep the provider failure/UNKNOWN
         # facts, carrying the control beside them on the existing stop origin.
-        owner_ctx = getattr(ctx.tools, "_ctx", None)
         root = getattr(owner_ctx, "budget_drive_root", None) or ctx.drive_root
         origin = owner_stop_origin(root, ctx.task_id) if root else {}
         if origin.get("stop_policy") == "immediate":
             result[1]["cancel_origin"] = {**origin, "control_reason": control_reason}
+    elif control_reason == REASON_OWNER_REQUESTED_FINALIZATION:
+        # An accepted Wrap up ended the wait: the forced rail's record (``trace_refs``) keeps it beside the provider's
+        # facts, as a model wait's control (``_handle_model_wait_control``); cause and stop origin stay as composed.
+        result[2].setdefault("forced_finalization", {})["control_reason"] = control_reason
     return result
 
 
@@ -1003,16 +1012,16 @@ def _loop_exit_after_exception(
     exc: BaseException, ctx: Optional[_RoundLimitContext], exit_ctx: Any, llm_trace: Dict[str, Any],
     transport_episode: Optional[TransportWaitEpisode],
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """A tool admission or budget-pause HOLD can end on the task's own controls
-    OUTSIDE the model-call try. Normalize the physical admission's typed control
-    through the same helper, then rejoin the SAME rails a live wait uses (a
-    truthful no-call deadline/stop terminal), never the generic task exception. An
-    interruption those rails already routed once (the model-call handler re-raises
-    Stop for the supervisor's settlement) and every other exception re-raise with
-    their loop evidence attached."""
+    """Return a refused opening as its own notice. Outside the model-call try, route controls ending tool
+    admission or a budget hold through the same no-call deadline/stop rails as a live wait. Re-raise already
+    routed controls (including Stop for supervisor settlement) and all other errors with their loop evidence."""
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import ModelWaitInterrupted, propagate_model_control
+    from supervisor.worker_chat_lane import ConversationRefusal
 
+    if isinstance(exc, ConversationRefusal):
+        exit_ctx.accumulated_usage.update(exc.usage)
+        return exc.owner_text, exit_ctx.accumulated_usage, llm_trace
     if isinstance(exc, PhysicalDispatchInterrupted):
         try:
             propagate_model_control(exc, role="main")
@@ -1030,7 +1039,7 @@ def _loop_exit_after_exception(
 
 
 def _handle_model_wait_control(
-    ctx: _RoundLimitContext, error: Any, *, transport_episode: Optional[TransportWaitEpisode] = None,
+    ctx: _RoundLimitContext, error: Any, *, transport_episode: Optional[TransportWaitEpisode] = None, post_batch=False,
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
     """Rejoin the existing terminal rails after a model call yields to control.
 
@@ -1039,7 +1048,7 @@ def _handle_model_wait_control(
     remains the supervisor's death-then-settlement transaction.
     """
     from ouroboros.cancel_intents import STOP_POLICY_IMMEDIATE, active_intent, stop_policy
-    from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait
+    from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, pause_control_kind
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
     reason = error.control_reason
@@ -1050,7 +1059,7 @@ def _handle_model_wait_control(
     error.control_rails_seen = True
     if reason in {"owner_model", OWNER_WORDS_WAITING, "route_moved"}:  # route_moved: route_choice.ROUTE_MOVED_WAKE
         return None  # a refused call's wait or a granted repeat yielded; the next drain applies the primary or the words
-    if reason == "owner_launch_authority_unavailable":
+    if reason == "owner_launch_authority_unavailable" and not post_batch:
         # Only the positively unsent handoff waits, and only on positive lock contention;
         # sent effects never retry. Reuse this task's live stack and control/deadline
         # checks, no scheduler. Any other physical cause (permission, identity, kernel)
@@ -1087,6 +1096,11 @@ def _handle_model_wait_control(
                     raise
             reason = error.control_reason
             break
+
+    def keep_ledger_attempts(*ids: str) -> None:
+        usage = ctx.accumulated_usage
+        usage["ledger_attempt_ids"] = list(dict.fromkeys((*usage.get("ledger_attempt_ids", []), *ids)))
+
     if reason == "owner_pause":
         # Before request bytes (a pre-dispatch wait or the send's launch
         # handoff) nothing is in flight. After them the receiver abandoned its
@@ -1096,22 +1110,23 @@ def _handle_model_wait_control(
 
         if getattr(error, "receiver_abandoned", False):
             abandoned = list(getattr(error, "ledger_attempt_ids", None) or [])
-            ctx.accumulated_usage["ledger_attempt_ids"] = list(dict.fromkeys([
-                *ctx.accumulated_usage.get("ledger_attempt_ids", []), *abandoned]))
+            keep_ledger_attempts(*abandoned)
             owner_ctx = getattr(ctx.tools, "_ctx", None)
             if owner_ctx is not None:
                 owner_ctx._abandoned_model_attempts = list(dict.fromkeys([
                     *(getattr(owner_ctx, "_abandoned_model_attempts", None) or []), *abandoned]))
+        if post_batch:
+            from ouroboros.working_checkpoint import save_before_effects
+            save_before_effects(ctx, "post_batch")
         enter_owner_pause(ctx)
         return None
-    if reason == "owner_pause_authority_unreadable" or reason.startswith("owner_launch_authority_unavailable"):
-        # An unreadable owner-Pause fence or launch lock is neither a Stop nor money: the same work
-        # is saved on the technical rail where that capture works; otherwise this typed cause ends it.
-        from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, request_pause
-
-        request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
-        raise error
     if reason not in {"cancelled", "finalize_requested", "deadline", "execution_deadline", "absolute_ceiling", "accounting_wait_expired"}:
+        if pause_control_kind(error) == "authority":
+            # An unreadable owner-Pause fence or launch lock is neither a Stop nor money. Save the
+            # same work on the technical rail if it can be captured; otherwise keep this typed cause.
+            from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, request_pause
+
+            request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
         raise error
     owner = current_model_wait()
     root = ctx.status_drive_root or ctx.drive_root
@@ -1130,11 +1145,7 @@ def _handle_model_wait_control(
     )
     capture = getattr(error, "physical_attempt_capture", None)
     unknown = outcome_unknown_on_chain(error)
-    ctx.accumulated_usage["ledger_attempt_ids"] = list(dict.fromkeys([
-        *ctx.accumulated_usage.get("ledger_attempt_ids", []),
-        *getattr(error, "ledger_attempt_ids", []),
-        *([capture.attempt_id] if capture is not None else []),
-    ]))
+    keep_ledger_attempts(*getattr(error, "ledger_attempt_ids", []), *([capture.attempt_id] if capture is not None else []))
     if unknown:
         ctx.accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
     control_text = str(controls.get("finalize_now") or "")
@@ -1287,10 +1298,8 @@ def _maybe_early_finalize(
         return None
     # An active episode owns the deadline sliver: its last free redial +
     # no-resend terminal replace the paid deadline_local finalize call.
-    if transport_episode is None:
-        deadline_result = _maybe_deadline_local_finalize(limit_ctx, tools)
-        if deadline_result is not None:
-            return deadline_result
+    if transport_episode is None and (deadline_result := _maybe_deadline_local_finalize(limit_ctx, tools)) is not None:
+        return deadline_result
     # Typed soft landing: the ledger fence stays the untouched backstop;
     # an exhausted ceiling wraps up BEFORE spending a round, even in an outage.
     return _loop()._soft_land_exhausted_ceiling(limit_ctx, cost_ceiling) if cost_ceiling is not None else None
@@ -1325,24 +1334,12 @@ def _finalize_limit_ctx(
 # ---------------------------------------------------------------------------
 
 
-def _publish_reclaimed_transcript(ctx: Any, rebuilt: list, *, by: str = "compaction") -> None:
-    """Publish a reclaim candidate as the live transcript (the same seams every pass uses).
-
-    ``by`` names the rewrite for the next send's prefix record: a refusal pass or a renewal is no fold."""
-    invalidate_task_cache_splits(ctx.task_id)
-    ctx.messages[:] = rebuilt
-    sanction_rewrite(ctx.tools._ctx, by)
-    ctx.tools._ctx.messages = ctx.messages
-    _loop().seal_task_transcript(ctx.messages)
-    prune_reclaim_trace_refs(ctx.tools._ctx, ctx.messages)
-
-
-def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False, refresh_facts=False) -> Any:
-    """Measure ``messages`` as the sealed candidate with its next facts line; the live round stays untouched."""
+def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False, refresh_facts=False, in_place=False) -> Any:
+    """Measure ``messages`` as the sealed candidate with its next facts line; the live round stays untouched (``in_place``: they are the caller's own copy, left prepared as measured)."""
     from ouroboros.loop_messages import append_context_facts
 
     trial = copy.copy(ctx)
-    trial.messages = copy.deepcopy(messages)
+    trial.messages = messages if in_place else copy.deepcopy(messages)
     trial.accumulated_usage = dict(ctx.accumulated_usage)
     trial.tools = copy.copy(ctx.tools)
     trial.tools._ctx = copy.copy(ctx.tools._ctx)
@@ -1407,7 +1404,9 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
            if policy and rung == "bodies" else {}),
     )
     if receipt.status == "applied":
-        _publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
+        from ouroboros.context_renewal import publish_reclaimed_transcript
+
+        publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
         if policy is not None:
             policy["facts_priced"] = True
     elif first:
@@ -1480,7 +1479,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     if (selected_mode == mode and carried(after) == carried(before)
             and (trial is None or trial.schemas == ctx.tool_schemas and not trial.notice)):
         return False
-    from ouroboros.loop_model_call import _adopt_view_facts, _shown, map_at_parts
+    from ouroboros.loop_model_call import _adopt_view_facts, map_at_parts, shown_fields
 
     maps_retry = mode == "max" and selected_mode == "low"
     books_only = maps_retry and map_at_parts(after) and (  # named only where the Map really stepped
@@ -1500,7 +1499,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
         "checkpoint_kind": "context_fit_low_retry" if books_only else "context_memory_coarsened", "round": ctx.round_idx,
         **({"preferred_mode": plan.preferred_mode, "owner_visible": True} if maps_retry else {}),
-        "route_fp": measurement.route_fp, **_shown(rebound, mode),
+        "route_fp": measurement.route_fp, **shown_fields(mode),
         "window_tokens": rebound.window_tokens,
         "input_tokens_estimate": measurement.estimated_input_tokens,
     })
@@ -1590,11 +1589,11 @@ def _shorten_book_map(ctx: Any) -> bool:
     ctx.messages[:] = stepped.reproject_transcript(ctx.messages, mode)
     rewrite_view(ctx.tools._ctx, ctx.task_id, "book_map_shortened")
     ctx.tools._ctx.messages = ctx.messages
-    from ouroboros.loop_model_call import _adopt_view_facts, _shown
+    from ouroboros.loop_model_call import _adopt_view_facts, shown_fields
 
     _adopt_view_facts(ctx.tools._ctx, stepped, mode)
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {  # one owner-visible fact per yield
         "checkpoint_kind": "context_fit_low_retry", "round": ctx.round_idx, "route_fp": str(stepped.route_fp or ""),
         "book_map": stepped.projection(mode).memory_facts["host_sections_addressed"][-1]["section_id"],
-        **_shown(stepped, mode), "owner_visible": True})
+        **shown_fields(mode), "owner_visible": True})
     return True

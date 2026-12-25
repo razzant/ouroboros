@@ -387,7 +387,11 @@ def test_refused_garden_relay_reports_the_act_and_marks_only_identified_quotes(t
     if primary == "peas":
         [(chat, text, notice)] = notices
         assert chat == 1 and frame["cause"] in text and notice["system_type"] == "steer_not_delivered"
-        assert notice["progress_meta"] == {"routing_notice_carrier": "system", "reply_to": {}}
+        meta = dict(notice["progress_meta"])
+        recipe = meta.pop("notice")
+        assert meta == {"routing_notice_carrier": "system", "reply_to": {}}
+        assert (recipe["code"], recipe["template"]) == ("routing_refusal", "{title} · " + frame["cause"])
+        assert text == recipe["template"].format(**recipe["values"])
     else:
         assert not notices and frame["routing_notice_carrier"] == "routing_ack"
 

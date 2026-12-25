@@ -242,6 +242,24 @@ def test_a_running_root_says_no_tails_its_own_status_already_says_it_runs(tmp_pa
     assert unlisted_live_work(tmp_path, {"r"}) == []  # its tree is listed: nothing moves into other_live_work
 
 
+def test_a_waiting_root_that_states_no_root_names_its_trees_accepted_start(tmp_path):
+    """A root's queue row may state no root: its own id is its tree's. While it waits, its row names the accepted
+    start a finished helper of that tree holds; the entry this read keeps for the root's own row lists nothing by
+    itself, so the start draws no row in other_live_work."""
+    from ouroboros.owner_wait import set_owner_wait
+    from tests._owner_pause_ended_helpers import _decide, _pending
+
+    write_task_result(tmp_path, "w", "running", title="Asleep", chat_id=1)
+    write_task_result(tmp_path, "h", "completed", parent_task_id="w", root_task_id="w")
+    assert _decide(tmp_path, _pending(tmp_path, "h", "lost", tree="w"))
+    set_owner_wait(tmp_path, "w", {"state": "waiting", "reason": "sleep", "task_attempt": 1})
+    _snapshot(tmp_path, running=[{"id": "w", "attempt": 1, "task": {"id": "w", "chat_id": 1}}])
+    [row] = independent_roots(tmp_path)["roots"]
+    assert row["waiting"], row
+    assert [(tail["state"], tail["ids"]) for tail in row.get("tails") or ()] == [("unknown", ["lost"])], row
+    assert unlisted_live_work(tmp_path, set()) == [], "a start lists no tree, the root's own entry included"
+
+
 def test_an_unreadable_custody_leaves_the_roster_incomplete(tmp_path, monkeypatch):
     """Runs the roster could not read are a gap it discloses, never a quiet tree."""
     from ouroboros.gateway import work_projection

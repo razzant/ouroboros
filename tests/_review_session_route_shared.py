@@ -226,6 +226,38 @@ def _agent_slot(**overrides):
     return ReviewSlot(**base)
 
 
+def hold_first_observation(monkeypatch, *, timeout=10):
+    """Hold the original run at its first read until the caller has seen a pending seat."""
+    import threading
+    from ouroboros import review_custody
+
+    entered, release, settled = threading.Event(), threading.Event(), threading.Event()
+    get_run, settle = FakeGateway.get_run, review_custody._settle_review_attempt
+
+    def delayed(self, *args, **kwargs):
+        entered.set()
+        assert release.wait(timeout)
+        return get_run(self, *args, **kwargs)
+
+    def completed(*args, **kwargs):
+        settle(*args, **kwargs)
+        settled.set()
+
+    # Let the real worker reach the first read. Only then expire the observer's
+    # window, with the response still held until the caller sees the pending seat.
+    clock = review_custody.monotonic_now
+    window = 30.0
+
+    def observer_now(slot):
+        return clock(slot) + (window if entered.is_set() else 0.0)
+
+    monkeypatch.setattr(FakeGateway, "get_run", delayed)
+    monkeypatch.setattr(review_custody, "_settle_review_attempt", completed)
+    monkeypatch.setattr(review_custody, "_logical_timeout", lambda *_: window)
+    monkeypatch.setattr(review_custody, "monotonic_now", observer_now)
+    return entered, release, settled
+
+
 def elapse_during_review_preparation(monkeypatch, elapsed, *, opened=1000.0, slot_id=None):
     """Advance the first request's slot clock during preparation; leave other seats real if named."""
     from ouroboros import effort_evidence, model_wait, review_custody, review_execution, review_substrate
@@ -271,3 +303,29 @@ def _run_session_directly(tmp_path, **overrides):
             invocation[key] = overrides.pop(key)
     kwargs.update(overrides)
     return run_delegated_review_session(invocation=SessionInvocation(**invocation), **kwargs)
+
+
+def _record_pending_review_invocation(
+    drive_root, *, invocation_id: str, task_id: str = "t-b", request=None, **facts,
+):
+    route_id = "fake-review"
+    body = request or {
+        "prompt": "review this",
+        "instructions": "stored review instructions",
+        "authPreference": "subscription",
+        "mode": "ask",
+        "access": "readonly",
+        "scope": {"kind": "project", "root": "/tmp/fake-repo"},
+        "harnesses": [route_id],
+        "primaryHarness": route_id,
+        "maxSeconds": 30,
+        "model": "fake-small",
+        "effort": "low",
+    }
+    assert custody.record_start_requested(
+        drive_root, run_id="", task_id=task_id,
+        idempotency_key="stored-logical-key", invocation_id=invocation_id,
+        max_seconds=30, request=body, project_id="proj-owned",
+        project_owned=True, route=route_id, surface="scope_review",
+        slot_id="scope_slot_1", **facts,
+    )

@@ -65,6 +65,87 @@ def _recovery(root, repo):
     return maintenance._run_startup_task_recovery(root, repo, skip_live_data=False, prior_worker_pids=set())
 
 
+@pytest.mark.parametrize("case", ["answer-only", "workspace-capture-pending", "inherited-retry-capture",
+                                 "physical-retry-answer-only"])
+def test_wrap_up_boot_waits_for_ordinary_root_copyback_before_owing_final(roots, monkeypatch, case):
+    import time
+
+    from ouroboros import cancel_intents as ci, obligations, task_custody
+    from supervisor import task_lifecycle as lifecycle, terminal_delivery as delivery
+    from tests._cancel_intents_shared import _CaptureQueue, _write_root_retry_pair
+
+    root, repo = roots
+    tid, chat = "wrapup-root-no-retry", 77
+    inherited = case in {"inherited-retry-capture", "physical-retry-answer-only"}
+    capture_owed = case in {"inherited-retry-capture", "workspace-capture-pending"}
+    predecessor = "wrapup-predecessor"
+    stop_target = predecessor if case == "inherited-retry-capture" else tid
+    fields = {}
+    if capture_owed:
+        repo.mkdir()
+        (repo / "untouched.txt").write_text("current shared file", encoding="utf-8")
+        fields = {"workspace_root": str(repo), "artifact_status": "pending"}
+    if inherited:
+        _write_root_retry_pair(root, predecessor, tid, new_status="running")
+    write_task_result(root, tid, "running", chat_id=chat, **fields, **({"task_attempt": 2} if inherited else {}))
+    stop = ci.request_cancel(root, stop_target, source="http_graceful", scope=ci.SCOPE_CASCADE,
+                             requested_stop_policy=ci.STOP_POLICY_FINALIZE, allow_settled_target=inherited)
+    answer = "full retained answer"
+    if inherited:
+        child = headless.prepare_task_drive(root, predecessor, "empty")
+        obligations.drive_started(root, {"id": tid, "drive_root": str(child)})
+        write_task_result(child, tid, "completed", result=answer, task_attempt=2, drive_root=str(child),
+                          root_task_id=predecessor, original_task_id=predecessor, timeout_retry_from=predecessor)
+    else:
+        child = _terminal(root, tid)
+    write_task_result(child, tid, "completed", chat_id=chat, terminal_origin="model_final", **fields)
+    early = write_task_result(root, tid, "completed", chat_id=chat)
+    if case == "physical-retry-answer-only":
+        assert not {"result", "child_drive_root", "drive_root", "workspace_root"}.intersection(early)
+        assert obligations.members(root, "pending_drives")[tid]["drive_root"] == str(child)
+        assert headless.terminal_task_files_ready(root, early, early)  # only the unaddressed check passes
+    did = delivery.delivery_id_for(tid, answer)
+    lost_bus = _CaptureQueue()
+    with monkeypatch.context() as loss:
+        loss.setattr(delivery, "register_pending_delivery", lambda *_a, **_kw: False)
+        event = delivery.build_completed_result_event(root, early, tid, load_task_result(child, tid, strict=True))
+        assert delivery.enqueue_terminal_delivery_outcome(root, event, event_queue=lost_bus) == delivery.ENQUEUE_QUEUED_UNREGISTERED
+    assert not delivery.pending_deliveries(root, strict=True)
+
+    bus = _CaptureQueue()  # a new supervisor cannot see the lost frame
+    monkeypatch.setattr("supervisor.workers.get_event_q", lambda *, create=True: bus)
+    monkeypatch.setattr(headless, "PUBLICATION_LOCK_SEC", 0.05)
+    monkeypatch.setattr(delivery, "deliver_cascade_summary", lambda *_a, **_kw: pytest.fail("duplicate tree receipt"))
+
+    def sweep():
+        return lifecycle.sweep_cancel_intents(now=time.time() + 60)
+
+    with task_custody.task_custody_lock(root, tid) as locked:
+        assert locked
+        if not inherited:
+            assert tid in _recovery(root, repo)["unresolved"]
+        assert "result" not in load_task_result(root, tid, strict=True)
+        assert sweep() == {stop_target: lifecycle.CANCEL_FAILED}
+        assert ci.active_intent(root, stop_target, strict=True)["request_id"] == stop["request_id"]
+        assert not delivery.pending_deliveries(root, strict=True) and not bus.events
+    assert sweep() == {stop_target: lifecycle.CANCEL_CANCELLED}
+    stored = load_task_result(root, tid, strict=True)
+    assert stored["result"] == answer  # no second boot required
+    if capture_owed:
+        assert stored["artifact_status"] == "ready"
+        manifest = headless.current_workspace_manifest(root, tid, stored)
+        assert json.loads(manifest.read_text(encoding="utf-8"))["workspace_root"] == str(repo.resolve())
+        assert (repo / "untouched.txt").read_text(encoding="utf-8") == "current shared file"
+    owed, = delivery.pending_deliveries(root, strict=True)
+    assert (owed["delivery_id"], owed["chat_id"], owed["text"]) == (did, chat, answer)
+    assert not ci.active_intents(root, strict=True)
+    assert not sweep() and delivery.pending_deliveries(root, strict=True) == [owed]
+    if case == "physical-retry-answer-only":
+        from supervisor import cancel_publication, queue
+
+        assert cancel_publication.failed_cancel_is_resolved(queue, tid)  # a fresh check accepts the recovered end
+
+
 @pytest.mark.parametrize("family", ["headless", "task_drives"])
 def test_saved_body_and_sources_precede_orphan_reader_and_actual_prune(roots, monkeypatch, family):
     root, repo = roots
@@ -199,16 +280,33 @@ def test_host_terminal_without_child_terminal_does_not_disable_retention(
     assert result_signature(root, task_id) == settled_bytes
 
 
-def test_no_provider_unrestored_wait_is_preserved_but_other_saved_work_recovers(roots, monkeypatch):
+@pytest.mark.parametrize("late_fault", [None, "second_snapshot_read", "heartbeat_read"])
+def test_no_provider_unrestored_wait_is_preserved_but_other_saved_work_recovers(roots, monkeypatch, late_fault):
+    from pathlib import Path
+
     root, repo = roots
     _terminal(root, "dead")
     waiting = _terminal(root, "waiting", phase="running")
-    (root / "state/queue_snapshot.json").write_text(json.dumps({"pending": [{"task": {
-        "id": "waiting", "_owner_wait_resume": {"wait_id": "saved-question"}}}]}))
+    (root / "state/queue_snapshot.json").write_text(json.dumps({"running": [], "pending": [{"task": {
+        "id": "waiting", "_owner_wait_resume": {"wait_id": "saved-question"}}}]}))  # both lanes, as writers save them
+    if late_fault == "second_snapshot_read":
+        monkeypatch.setattr("ouroboros.task_status._load_queue_snapshot", lambda _root: {"_snapshot_missing": True})
+    elif late_fault == "heartbeat_read":
+        read = Path.read_bytes
+
+        def unreadable_certificate(path):
+            if path == root / "state/queue.alive":
+                raise PermissionError("only the heartbeat file is unreadable")
+            return read(path)
+
+        monkeypatch.setattr(Path, "read_bytes", unreadable_certificate)
+    resumed = []
+    monkeypatch.setattr("ouroboros.server_boot.resume_peer_replies", resumed.append)
     before = load_task_result(root, "waiting")
     report = _recovery(root, repo)
     assert report["protected"] == ["waiting"] and report["recovered"] == ["dead"]
     assert load_task_result(root, "waiting") == before and waiting.exists()
+    assert resumed == [root]
 
 
 def test_live_data_test_guard_precedes_every_recovery_read(roots, monkeypatch):
@@ -415,6 +513,13 @@ def test_periodic_bulk_work_does_not_block_drain_or_duplicate_sweep(roots, monke
     schedule_pass = threading.Lock()
     schedule_pass.acquire()  # a schedule pass already runs: this test pins the other cadences
     monkeypatch.setattr(maintenance, "_SCHEDULE_SWEEP_LOCK", schedule_pass)
+    # An owner Pause left by another test would start its own settlement thread on this tick.
+    from supervisor import queue, task_lifecycle
+    from tests._budget_pause_exact_helpers import _install_fresh_supervisor_memory
+
+    _install_fresh_supervisor_memory(monkeypatch)
+    monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {})
+    monkeypatch.setattr(task_lifecycle, "BUDGET_ROOT_FENCES", queue.BUDGET_ROOT_FENCES)
     monkeypatch.setattr(maintenance, "_LAST_CANCEL_INTENT_SWEEP", [0.0])
     monkeypatch.setattr(maintenance, "time", SimpleNamespace(time=lambda: clock[0]))
 
@@ -511,6 +616,797 @@ def test_real_supervisor_orders_custody_recovery_before_prune(roots, monkeypatch
     assert server._supervisor_error is None
     assert order == ["dialogue", "capture-pids", "restore", "kill", "spawn", "custody", "recover", ("prune", True)], \
         "the dialogue is attached before any repair; recovery precedes the prune"
+
+
+@pytest.mark.parametrize("hold", ["none", "missing", "live", "same-task", "unknown-asker", "recovery-error",
+                                 "question-repair-write", "unknown-set-reread", "question-source-eio"])
+def test_repaired_read_gap_reaches_the_supervisors_real_script_sweep(roots, monkeypatch, caplog, hold):
+    import errno
+    import os
+    from pathlib import Path
+    import server
+    from ouroboros import obligations, owner_quiz, startup_migrations, store
+    from ouroboros.post_task_checkpoint import POST_TASK_SYNTHESIS_INFLIGHT
+    from ouroboros.terminal_projection import SETTLEMENT_SETTLED, settle_terminal_projection
+    from tests.test_server_shutdown import _supervisor_harness
+
+    root, _repo = roots
+    startup_migrations.prepare_startup_state(root)
+    write_task_result(root, "repaired", "completed", chat_id=0, result="retained outside the live sets",
+                      owner_quiz={"old-question": {"quiz_id": "old-question", "state": "expired_terminal",
+                                                   "question": "Old question", "options": ["Yes", "No"]}})
+    # This task really completed before the boot being tested. Let the normal owner settle
+    # its card debt before probing whether the gap repair leaves the terminal bytes alone.
+    assert settle_terminal_projection(root, "repaired") == SETTLEMENT_SETTLED
+    obligations.add(root, "unknowns", "task:repaired", {"task_id": "repaired", "reason": "JSONDecodeError"})
+    gap = {"task_id": "repaired", "quiz_id": "old-question", "reason": "publication_address_missing"}
+    question_key = "question:repaired:old-question"
+    obligations.record_gap(root, question_key, **gap)
+    original_gap = obligations.members(root, "unknowns")[question_key]
+    question = owner_quiz.quiz_states(root, "repaired")["old-question"]
+    assert question["state"] == "expired_terminal" and "publication_chat_id" not in question
+    if hold == "missing":
+        obligations.add(root, "unknowns", "task:absent", {"task_id": "absent", "reason": "result_missing"})
+    elif hold == "live":
+        monkeypatch.setitem(POST_TASK_SYNTHESIS_INFLIGHT, (str(root.resolve()), "repaired"), SimpleNamespace(closed=False))
+    elif hold == "same-task":
+        obligations.record_gap(root, "other:repaired", task_id="repaired", reason="another unresolved cause")
+    elif hold == "unknown-asker":
+        obligations.record_gap(root, "question:unknown:old-question", **{**gap, "task_id": "unknown"})
+    elif hold == "recovery-error":
+        def failed_synthesis(*_args, **_kwargs):
+            raise OSError("synthetic recovery refusal")
+
+        monkeypatch.setattr("ouroboros.agent_task_pipeline.recover_pending_root_post_task_synthesis", failed_synthesis)
+    elif hold == "question-source-eio":
+        source = root / "memory" / "dialogue_meta.json"
+        source.parent.mkdir(exist_ok=True)
+        source.write_text('{"last_consolidated_offset":10}', encoding="utf-8")
+        opened = Path.open
+
+        def refuse_cursor(path, *args, **kwargs):
+            if path == source:
+                raise OSError(errno.EIO, "synthetic cursor read failure", str(path))
+            return opened(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", refuse_cursor)
+    elif hold in {"question-repair-write", "unknown-set-reread"}:
+        from ouroboros import dialogue_store
+
+        dialogue_store.append(root, "chat", {"direction": "out", "type": "quiz", "task_id": "repaired",
+                              "chat_id": 0, "quiz": {"quiz_id": "old-question"}})
+        members = obligations.members
+        unread = True
+
+        def fail_publication(*_a, **_kw):
+            if hold == "unknown-set-reread":
+                def unreadable(drive, name):
+                    nonlocal unread
+                    if unread and drive == root and name == "unknowns":
+                        unread = False
+                        raise store.StoreBusy("synthetic set read refusal after repair")
+                    return members(drive, name)
+
+                monkeypatch.setattr(obligations, "members", unreadable)
+            raise store.StoreBusy("synthetic question write refusal")
+
+        monkeypatch.setattr(owner_quiz, "record_publication", fail_publication)
+    directory = root / "tmp_scripts"
+    directory.mkdir()
+    old, young, foreign = [directory / name for name in
+                           (f"script_{'1' * 32}.py", f"script_{'a' * 32}.mjs", "script_notes.txt")]
+    for file in (old, young, foreign):
+        file.write_text("synthetic inert file", encoding="utf-8")
+    for file in (old, foreign):
+        os.utime(file, (1, 1))
+
+    _supervisor_harness(monkeypatch, root, ["stop"])
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda *_: set())
+    prune_reports = []
+
+    def observe_prune(**kwargs):
+        prune_reports.append(kwargs["recovery_report"])
+        maintenance._startup_prune_sweeps(**kwargs)
+
+    monkeypatch.setattr(server, "_startup_prune_sweeps", observe_prune)
+    with store.open_store(root, write=False) as txn:
+        saved = txn.body_text("repaired")
+    server._run_supervisor({})
+    assert server._supervisor_error is None
+    assert old.exists() is (hold not in {"none", "question-repair-write", "question-source-eio"})
+    assert young.exists() and foreign.exists()
+    gaps = obligations.members(root, "unknowns")
+    assert "task:repaired" not in gaps
+    if hold == "question-source-eio":
+        assert gaps[question_key]["reason"] == "publication_history_unavailable"
+        assert gaps[question_key]["history_gaps"] == [{"kind": "generation_unreadable", "error": "OSError"}]
+    else:
+        assert gaps[question_key] == original_gap
+    assert owner_quiz.quiz_states(root, "repaired")["old-question"] == question
+    [report] = prune_reports
+    if hold == "unknown-set-reread":
+        assert "*" in report["unresolved"] and "unknown_obligations_unavailable" in report["errors"]
+    else:
+        assert "repaired" in report["unresolved"]  # diagnostics still see a retained name
+    if hold in {"question-repair-write", "question-source-eio"}:
+        assert not (report["errors"] or report["script_blockers"] or "*" in report["unresolved"])
+    if hold == "question-repair-write":
+        assert "Startup recheck_question_gaps deferred" in caplog.text
+    with store.open_store(root, write=False) as txn:
+        assert txn.body_text("repaired") == saved
+        assert txn.meta("startup_recovery")["gaps"] is (hold in {"recovery-error", "unknown-set-reread"})
+
+
+@pytest.mark.parametrize(("case", "first_boot_busy", "protected_first"), [
+    pytest.param("watchdog", False, False, id="watchdog"),
+    pytest.param("natural", False, False, id="natural"),
+    pytest.param("natural", True, False, id="first-eligible-boot-busy"),
+    pytest.param("natural", False, True, id="independent-protected-work"),
+])
+def test_imported_retry_latches_release_the_real_script_sweep(roots, monkeypatch, case, first_boot_busy, protected_first):
+    import os
+    import time
+
+    import server
+    from ouroboros import cancel_intents as ci, obligations, startup_migrations, store, store_switch
+    from ouroboros.delegate_continuation import still_continuable
+    from ouroboros.delegate_custody import RunCustody
+    from ouroboros.gateway import tasks
+    from ouroboros.startup_task_files import startup_tree_exclusions
+    from ouroboros.task_status import effective_task_result
+    from ouroboros.terminal_projection import SETTLEMENT_SETTLED, settle_terminal_projection
+    from supervisor import queue, task_lifecycle, terminal_delivery, workers
+    from supervisor.task_ownership import observe_cancel_retry
+    from supervisor.queue_snapshot import _fence_snapshot_running_rows
+    from supervisor.task_admission import _working_attempt_refusal
+    from tests._cancel_intents_shared import _CaptureQueue
+    from tests.test_server_shutdown import _supervisor_harness
+
+    root, repo = roots
+    original, leaf = attempts = ("a-original", "b-retry")
+    source = root / "task_results"
+    source.mkdir()
+    for tid in attempts:
+        # The pre-7.0 shape, with neither a schema stamp nor a cancel-intents file.
+        document = {"task_id": tid, "status": "cancel_requested", "chat_id": 77,
+                    "root_task_id": original, "delegation_role": "root", "result": "Old cancellation request"}
+        if tid == leaf:
+            document.update(original_task_id=original, timeout_retry_from=original, supersedes_task_id=original)
+        else:
+            document.update(superseded_by=leaf, retry_task_id=leaf)
+        (source / f"{tid}.json").write_text(json.dumps(document), encoding="utf-8")
+
+    assert startup_migrations.prepare_startup_state(root, repo_dir=repo)["results"] == len(attempts)
+    assert not (queue.PENDING or queue.RUNNING or workers.WORKERS)
+    intent = ci.active_intent(root, leaf, strict=True)
+    assert set(ci.active_intents(root)) == {leaf} and intent["scope"] == ci.SCOPE_SINGLE
+    gap, legacy = f"cancel-latch:{original}", f"task:{original}"
+    assert gap in obligations.members(root, "unknowns")
+    obligations.record_gap(root, legacy, task_id=original, reason="cancel_latch_migration_failed")
+    assert all(ci.cancel_pending(root, tid, strict=True) for tid in attempts)
+    assert set(attempts) <= startup_tree_exclusions(root)[0]
+    entry = RunCustody(run_id="run-original", task_id=original, settled=True, terminal_state="succeeded")
+    assert still_continuable(root, entry, set())
+
+    bus = _CaptureQueue()
+    monkeypatch.setattr(workers, "get_event_q", lambda **_kw: bus)
+
+    def saved(tid):
+        with store.open_store(root, write=False) as txn:
+            return txn.body_text(tid)
+
+    if case == "natural":
+        write_task_result(root, leaf, "completed", result="  already completed\n")
+        assert settle_terminal_projection(root, leaf) == SETTLEMENT_SETTLED
+        before = saved(leaf)
+    outcome = task_lifecycle.sweep_cancel_intents(now=time.time() + 60)
+    assert outcome == {leaf: task_lifecycle.CANCEL_ALREADY_SETTLED if case == "natural"
+                       else task_lifecycle.CANCEL_CANCELLED}
+    assert ci.active_intents(root, include_close=True, strict=True) == {}
+    receipts = terminal_delivery.pending_deliveries(root, strict=True)
+    if case == "natural":
+        assert saved(leaf) == before
+        assert load_task_result(root, leaf, strict=True)["result"] == "  already completed\n"
+        # The existing physical Stop may account for normal final delivery. A predecessor may not owe another.
+        for receipt in receipts:
+            assert receipt["task_id"] == leaf and receipt["delivery_id"].startswith(f"final:{leaf}:")
+            assert terminal_delivery.register_delivery(root, receipt["delivery_id"])
+    else:
+        receipt, = receipts
+        assert receipt["delivery_id"] == f"cancel:{leaf}:{intent['request_id']}"
+        assert terminal_delivery.register_delivery(root, receipt["delivery_id"])
+        # The watchdog commits the cancellation and transport independently of the Main projection.
+        ended = json.loads(saved(leaf))
+        assert settle_terminal_projection(root, leaf) == SETTLEMENT_SETTLED
+        projected = json.loads(saved(leaf))
+        assert {key: projected[key] for key in ("status", "result", "cancel_receipt")} == {
+            key: ended[key] for key in ("status", "result", "cancel_receipt")}
+
+    registry = terminal_delivery._registry_path(root)
+    receipt_bytes = registry.read_bytes() if registry.exists() else None
+
+    captured = {tid: saved(tid) for tid in attempts}
+    directory = root / "tmp_scripts"
+    directory.mkdir()
+    first_script = directory / f"script_{1:032x}.py"
+    opened = store.open_store
+    barrier_hits = []
+
+    def busy(drive, **kwargs):
+        if drive == root and kwargs.get("write") and kwargs.get("barrier") and kwargs.get("wait_sec") == 0:
+            barrier_hits.append(drive)
+            raise store.StoreBusy("transient contention in the old boot latch barrier")
+        return opened(drive, **kwargs)
+
+    for i in (1, 2, 3):
+        script = directory / f"script_{i:032x}.py"
+        script.write_bytes(b"inert")
+        os.utime(script, (1, 1))
+        contended = first_boot_busy and i == 1
+        protected = protected_first and i == 1
+        if protected:
+            write_task_result(root, "independent-work", "scheduled")
+        with monkeypatch.context() as contention:
+            if contended:
+                contention.setattr(store, "open_store", busy)
+            report = startup_migrations.prepare_startup_state(root, repo_dir=repo)
+        assert report["status"] == "unchanged"
+        prune_reports = []
+
+        def prune(**kwargs):
+            prune_reports.append(kwargs["recovery_report"])
+            maintenance._startup_prune_sweeps(**kwargs)
+
+        with monkeypatch.context() as boot:
+            _supervisor_harness(boot, root, ["stop"])
+            boot.setattr(store_switch, "require_published", lambda *_a: {"status": "published", "report": report})
+            boot.setattr(server, "_startup_worker_pids", lambda *_a: set())
+            boot.setattr(server, "_startup_prune_sweeps", prune)
+            if protected:
+                pending = [{"id": "independent-work", "type": "task"}]
+                boot.setattr(queue, "PENDING", pending)
+                boot.setattr(workers, "PENDING", pending)
+            server._run_supervisor({})
+            assert server._supervisor_error is None
+
+        [recovery] = prune_reports
+        assert not (queue.PENDING or queue.RUNNING)
+        if contended:
+            assert barrier_hits == [root]  # the first eligible migration reached the real write-entry seam
+            assert not recovery["errors"] and set(recovery["script_blockers"]) == {original}
+            assert first_script.read_bytes() == b"inert"
+            assert {gap, legacy} <= obligations.members(root, "unknowns").keys()
+            assert ci.active_intents(root, include_close=True, strict=True) == {}
+            assert {tid: saved(tid) for tid in attempts} == captured
+            continue
+        if protected:
+            assert recovery["protected"] == ["independent-work"]
+            assert not (recovery["script_blockers"] or recovery["errors"])
+            assert not ({gap, legacy} & obligations.members(root, "unknowns").keys())
+            assert script.read_bytes() == b"inert"
+            write_task_result(root, "independent-work", "completed", result="saved")
+            continue  # the unprotected boot must remove this very script, not only one created later
+        assert not script.exists(), f"LEGACY_RETRY_LATCH_BLOCKED_SCRIPT_SWEEP script_blockers={recovery.get('script_blockers')}"
+        assert not first_script.exists()  # the next boot also sweeps what the first boot had to keep
+        assert not ({gap, legacy} & obligations.members(root, "unknowns").keys())
+        assert original not in obligations.members(root, "nonterminal")
+        assert startup_tree_exclusions(root) == (set(), "")
+
+    assert all(not ci.cancel_pending(root, tid, strict=strict) for tid in attempts for strict in (True, False))
+    assert all(not queue.task_subtree_is_live(tid) for tid in attempts)
+    assert all(ci.immediate_stop(root, tid) is None for tid in attempts)
+    # Real consumers must see the ended retry without re-admitting either physical attempt.
+    observed = observe_cancel_retry(queue, original)
+    assert observed is not None and observed[1:] == (leaf, json.loads(captured[leaf])["status"])
+    assert not queue.task_has_live_ownership(original)
+    if case == "natural":
+        assert not still_continuable(root, entry, set())
+        assert still_continuable(root, entry, {leaf})  # a supplied census owner still holds
+    assert tasks._record_stop(original, cascade=False, stop_action_id="late-stop") is None
+    assert tasks._record_stop(original, cascade=True, stop_action_id="late-tree-stop") is None
+    assert not task_lifecycle.sweep_cancel_intents(now=time.time() + 60)
+    assert not terminal_delivery.pending_deliveries(root, strict=True)
+    assert all(terminal_delivery.already_delivered(root, item["delivery_id"]) for item in receipts)
+    assert (registry.read_bytes() if registry.exists() else None) == receipt_bytes
+    assert saved(leaf) == captured[leaf]
+    assert json.loads(saved(original)) == {**json.loads(captured[original]), "status": "interrupted",
+                                           "status_reconciled_from": "cancel_requested"}
+    row = load_task_result(root, original, strict=True)
+    history = effective_task_result(root, row, materialize_artifacts=False)
+    assert history["task_id"] == leaf
+    assert [(item["task_id"], item["status"]) for item in history["retry_lineage"]] == [(original, "interrupted")]
+    assert _working_attempt_refusal({"id": original, "_attempt": 2}, row,
+                                    {"retained_work_dispatch_protocol": 1}) == "task_terminal"
+    # A stale running snapshot has no right to arm a new stop for the replaced attempt.
+    assert _fence_snapshot_running_rows([{"id": original}], restored_ids=set()) == []
+    assert ci.active_intents(root, include_close=True, strict=True) == {}
+
+
+def test_orphan_reconcile_keeps_ordinary_interrupted_retry_eligible(roots):
+    from ouroboros import obligations, owner_quiz, store
+    from ouroboros.startup_task_files import startup_tree_exclusions
+    from ouroboros.task_status import effective_task_result, reconcile_orphaned_running_tasks
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    root, _ = roots
+    predecessor, retry, quiz = "ordinary-original", "ordinary-retry", "old-question"
+    _write_root_retry_pair(root, predecessor, retry, new_status="completed")
+    write_task_result(root, retry, "completed", result="  retry answer\n")
+    owner_quiz.record_asked(root, predecessor, quiz_id=quiz, question="Continue?",
+                            options=["Yes", "No"], wait_for_answer=True)
+    row = write_task_result(root, predecessor, "interrupted", owner_wait={"state": "waiting", "quiz_id": quiz})
+    assert effective_task_result(root, row, materialize_artifacts=False)["task_id"] == retry
+    assert predecessor in obligations.members(root, "nonterminal")
+    assert startup_tree_exclusions(root) == ({predecessor, retry}, "")
+    assert owner_quiz.quiz_states(root, predecessor)[quiz]["state"] == "open"
+    with store.open_store(root, write=False) as txn:
+        retry_before = txn.body_text(retry)
+
+    expired = []
+    assert reconcile_orphaned_running_tasks(root, expired_quizzes=expired) == 1
+    stored = load_task_result(root, predecessor, strict=True)
+    assert (stored["task_id"], stored["status"], stored["result"]) == (predecessor, "completed", "  retry answer\n")
+    assert expired == [(predecessor, quiz)]
+    assert owner_quiz.quiz_states(root, predecessor)[quiz]["state"] == "expired_terminal"
+    assert stored["owner_wait"]["state"] == "expired_terminal"
+    assert startup_tree_exclusions(root) == (set(), "")
+    with store.open_store(root, write=False) as txn:
+        assert txn.body_text(retry) == retry_before
+
+
+@pytest.mark.parametrize("source_debt", ["none", "handoff", "child"])
+def test_discharged_retry_drive_membership_survives_patch_and_legacy_reimport(tmp_path, source_debt):
+    from ouroboros import cancel_intents as ci, obligations, store, store_import, task_store
+    from ouroboros.startup_task_files import startup_tree_exclusions
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    tid, leaf = "original", "replacement"
+    _write_root_retry_pair(tmp_path, tid, leaf)
+    assert tid in obligations.members(tmp_path, "nonterminal")
+    assert startup_tree_exclusions(tmp_path) == ({tid, leaf}, "")  # the ordinary scheduled retry still needs its source
+    write_task_result(tmp_path, tid, "cancel_requested")
+    write_task_result(tmp_path, leaf, "completed", result="replacement answer")
+    if source_debt == "handoff":
+        obligations.drive_started(tmp_path, {"id": tid, "_phase_generation": "owner-1", "drive_root": str(tmp_path)})
+    elif source_debt == "child":
+        child = tmp_path / "task_drives" / tid
+        child.mkdir(parents=True)
+        write_task_result(child, tid, "running", result="not yet adopted")
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.row(tid, "pending_drive") == 1  # the transition from an ordinary interrupted attempt was sticky
+        debt = txn.get_row("pending_drives", tid)
+    assert startup_tree_exclusions(tmp_path) == ({tid, leaf}, "")
+
+    def check():
+        assert tid not in obligations.members(tmp_path, "nonterminal")
+        assert startup_tree_exclusions(tmp_path) == (set() if source_debt == "none" else {tid, leaf}, "")
+        with store.open_store(tmp_path, write=False) as txn:
+            assert txn.row(tid, "pending_drive") == int(source_debt == "child")
+            assert txn.get_row("pending_drives", tid) == debt
+
+    assert ci.migrate_legacy_cancel_latches(tmp_path) == []
+    assert not ci.cancel_pending(tmp_path, tid, strict=True)
+    check()
+    patched = task_store.patch_document(tmp_path, tid, lambda row: {**row, "result": "patched history"})
+    check()
+    legacy = tmp_path / "task_results" / f"{tid}.json"
+    legacy.parent.mkdir(exist_ok=True)
+    legacy.write_text(json.dumps({**patched, "result": "reimported history"}), encoding="utf-8")
+    assert store_import.run_legacy_reconcile(tmp_path)["state"] == "done"
+    assert load_task_result(tmp_path, tid, strict=True)["result"] == "reimported history"
+    check()
+
+
+@pytest.mark.parametrize("race", ["other-pass-committed", "new-legacy-claim", "write-failed"])
+def test_latch_failure_debt_is_bound_to_the_current_result_and_both_claim_keys(tmp_path, monkeypatch, race):
+    from ouroboros import cancel_intents as ci, obligations, store
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    tid, leaf = "original", "replacement"
+    _write_root_retry_pair(tmp_path, tid, leaf, new_status="completed")
+    write_task_result(tmp_path, tid, "cancel_requested")
+    legacy_key = f"task:{tid}"
+    canonical_key = f"cancel-latch:{tid}"
+    facts = {"task_id": tid, "reason": "cancel_latch_migration_failed"}
+    if race != "write-failed":
+        obligations.record_gap(tmp_path, legacy_key, **facts)
+    real_discharge = ci._discharge_retry_latch
+    advanced = []
+
+    def interleave(root, task_id, stamp, claims):
+        assert task_id == tid and canonical_key not in claims
+        if race == "other-pass-committed":
+            real_discharge(root, task_id, stamp, claims)
+            assert not ci.cancel_pending(root, tid, strict=True)
+            return real_discharge(root, task_id, stamp, claims)  # this pass now has an obsolete witness
+        if race == "new-legacy-claim":
+            obligations.record_gap(root, legacy_key, **facts)
+            advanced.append(obligations.members(root, "unknowns")[legacy_key])
+            assert advanced[0] != claims[legacy_key]
+        raise store.StoreBusy("synthetic discharge write failure")
+
+    monkeypatch.setattr(ci, "_discharge_retry_latch", interleave)
+    assert ci.migrate_legacy_cancel_latches(tmp_path) == []
+    gaps = obligations.members(tmp_path, "unknowns")
+    if race == "write-failed":
+        assert ci.cancel_pending(tmp_path, tid, strict=True)
+        assert set(gaps) == {canonical_key} and gaps[canonical_key]["reason"] == facts["reason"]
+    elif race == "new-legacy-claim":
+        assert ci.cancel_pending(tmp_path, tid, strict=True)
+        assert gaps == {legacy_key: advanced[0]}
+    else:
+        assert gaps == {} and not ci.cancel_pending(tmp_path, tid, strict=True)
+
+
+@pytest.mark.parametrize("fault", ["changed-link", "unreadable-leaf", "live-retry", "busy", "commit-busy", "new-claim",
+                                   "old-single", "close", "wrap-up", "corrupt-projection"])
+def test_retry_latch_recovery_does_not_discharge_an_unproved_or_independent_hold(tmp_path, monkeypatch, fault):
+    from ouroboros import cancel_intents as ci, obligations, startup_migrations, store, task_store
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    root, leaf = "a-original", "b-retry"
+    key = f"cancel-latch:{root}"
+    _write_root_retry_pair(tmp_path, root, leaf, new_status="running" if fault == "live-retry" else "completed")
+    write_task_result(tmp_path, root, "cancel_requested")
+    facts = {"task_id": root, "reason": "cancel_latch_migration_failed"}
+    obligations.record_gap(tmp_path, key, **facts)
+    obligations.record_gap(tmp_path, "another-owner:" + root, task_id=root, reason="unrelated claim")
+    original_gap = obligations.members(tmp_path, "unknowns")[key]
+    with store.open_store(tmp_path, write=False) as txn:
+        selected = ci.cancel_latch_candidates(txn)
+
+    if fault == "old-single":
+        ci.request_cancel(tmp_path, leaf, source="http_single", allow_settled_target=True)
+    elif fault == "wrap-up":
+        ci.request_cancel(tmp_path, leaf, source="agent_tool", requested_stop_policy=ci.STOP_POLICY_FINALIZE,
+                          allow_settled_target=True)
+    elif fault == "close":
+        ci.request_cancel(tmp_path, leaf, source=ci.PARKED_CLOSE_SOURCE,
+                          parked_close={"token": "exact-park", "group_request": "group"}, allow_settled_target=True)
+    authority = ci.active_intents(tmp_path, include_close=True, strict=True)
+    if fault == "changed-link":
+        # New data after collecting candidates, before the under-lock authority check.
+        task_store.patch_document(tmp_path, leaf, lambda row: {**row, "supersedes_task_id": "another-work"})
+    elif fault == "new-claim":
+        obligations.record_gap(tmp_path, key, **facts)
+        replacement = obligations.members(tmp_path, "unknowns")[key]
+        assert replacement != original_gap
+    leaf_before = load_task_result(tmp_path, leaf, strict=True)
+
+    with monkeypatch.context() as change:
+        if fault == "unreadable-leaf":
+            unreadable_result(change, leaf, root=tmp_path)
+        elif fault == "busy":
+            opened = store.open_store
+
+            def busy(drive, **kwargs):
+                if drive == tmp_path and kwargs.get("wait_sec") == 0:
+                    raise store.StoreBusy("synthetic contention opening the latch proof")
+                return opened(drive, **kwargs)
+
+            change.setattr(store, "open_store", busy)
+        elif fault == "commit-busy":
+            commit = store.commit
+
+            def fail_latch_commit(conn):
+                status = conn.execute("SELECT status FROM tasks WHERE task_id=?", (root,)).fetchone()
+                if status is not None and status[0] == "interrupted":
+                    raise store.StoreBusy("synthetic rollback-journal commit contention")
+                return commit(conn)
+
+            change.setattr(store, "commit", fail_latch_commit)
+        elif fault == "corrupt-projection":
+            projection = tmp_path / "state" / "cancel_intents.json"
+            projection.parent.mkdir(exist_ok=True)
+            projection.write_text('{"intents":{"park-close:other":{}}}', encoding="utf-8")
+        assert ci.migrate_legacy_cancel_latches(tmp_path, candidates=selected) == []
+        if fault == "corrupt-projection":
+            with pytest.raises(ci.CancelIntentProjectionCorrupt):
+                ci.cancel_pending(tmp_path, root, strict=True)
+            assert projection.read_text(encoding="utf-8") == '{"intents":{"park-close:other":{}}}'
+            projection.unlink()
+        else:
+            assert ci.cancel_pending(tmp_path, root, strict=True)
+
+    remaining = obligations.members(tmp_path, "unknowns")
+    assert key in remaining and "another-owner:" + root in remaining
+    assert ci.active_intents(tmp_path, include_close=True, strict=True) == authority
+    assert load_task_result(tmp_path, leaf, strict=True) == leaf_before
+    if fault == "new-claim":
+        assert remaining[key] == replacement
+        startup_migrations.prepare_startup_state(tmp_path)
+        assert set(obligations.members(tmp_path, "unknowns")) == {"another-owner:" + root}
+
+
+def test_boot_keeps_unproved_retry_history_beyond_the_legacy_pair(tmp_path):
+    from ouroboros import cancel_intents as ci, obligations, startup_migrations
+    from ouroboros.delegate_continuation import still_continuable
+    from ouroboros.delegate_custody import RunCustody
+    from ouroboros.startup_task_files import startup_tree_exclusions
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    root, middle, leaf = "a-original", "b-retry", "c-retry"
+    startup_migrations.prepare_startup_state(tmp_path)
+    _write_root_retry_pair(tmp_path, root, middle, new_status="cancel_requested")
+    write_task_result(tmp_path, root, "cancel_requested")
+    write_task_result(tmp_path, middle, "cancel_requested", retry_task_id=leaf, superseded_by=leaf)
+    write_task_result(tmp_path, leaf, "completed", result="keep this result", root_task_id=root,
+                      delegation_role="root", supersedes_task_id=middle, original_task_id=middle, timeout_retry_from=middle)
+    ids = (root, middle, leaf)
+    before = {tid: load_task_result(tmp_path, tid, strict=True) for tid in ids}
+    entry = RunCustody(run_id="run-original", task_id=root, settled=True, terminal_state="succeeded")
+    for _ in range(2):
+        startup_migrations.prepare_startup_state(tmp_path)
+        assert {tid: load_task_result(tmp_path, tid, strict=True) for tid in ids} == before
+        assert ci.active_intents(tmp_path, include_close=True, strict=True) == {}
+        assert {f"cancel-latch:{tid}" for tid in (root, middle)} <= obligations.members(tmp_path, "unknowns").keys()
+        assert {root, middle} <= startup_tree_exclusions(tmp_path)[0]
+        assert still_continuable(tmp_path, entry, set())
+
+
+def test_registration_census_rejects_overlong_retry_by_bound(tmp_path, monkeypatch, caplog):
+    from ouroboros.delegate_continuation import still_continuable
+    from ouroboros.delegate_custody import RunCustody
+    from supervisor import queue
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    root, middle, leaf = "a-original", "b-retry", "c-retry"
+    _write_root_retry_pair(tmp_path, root, middle, new_status="interrupted")
+    write_task_result(tmp_path, root, "interrupted", status_reconciled_from="cancel_requested")
+    write_task_result(tmp_path, middle, "interrupted", retry_task_id=leaf, superseded_by=leaf)
+    write_task_result(tmp_path, leaf, "completed", root_task_id=root, delegation_role="root",
+                      supersedes_task_id=middle, original_task_id=middle, timeout_retry_from=middle)
+    # Damage stands for an unsupported stored history, not a second permitted retry.
+    monkeypatch.setattr(queue, "owns_live_queue", lambda _drive: False)
+    entry = RunCustody(run_id="run-original", task_id=root, settled=True, terminal_state="succeeded")
+    with caplog.at_level("DEBUG", logger="ouroboros.delegate_continuation"):
+        assert still_continuable(tmp_path, entry, set())
+    assert "exceeds retry authority" in caplog.text
+
+
+@pytest.mark.parametrize("fault", ["second-read-busy", "changed-signature", "bind-busy", "hold-write-busy"])
+def test_first_question_hold_survives_failed_classification_until_ordinary_restart(roots, monkeypatch, fault):
+    import os
+    import server
+    from ouroboros import dialogue_store as ds, obligations, owner_quiz, startup_migrations as migrations, store
+    from ouroboros import store_switch, task_results, task_store
+    from tests.test_server_shutdown import _supervisor_harness
+
+    root, repo = roots
+    tid, qid = "older", "first-ask"
+    write_task_result(root, tid, "completed", result="kept", chat_id=1,
+                      owner_quiz={qid: {"quiz_id": qid, "state": "expired_terminal", "options": ["Yes", "No"]}})
+    key = f"question-document:{tid}"
+    assert not obligations.members(root, "unknowns")
+    if fault == "bind-busy":
+        ds.append(root, "chat", {"direction": "out", "type": "quiz", "task_id": tid, "chat_id": 1,
+                                 "quiz": {"quiz_id": qid}})
+    script = root / "tmp_scripts" / f"script_{'1' * 32}.py"
+    script.parent.mkdir()
+    script.write_bytes(b"inert")
+    os.utime(script, (1, 1))
+    read = task_results.load_task_result
+    writes = obligations.put_gap
+    seen = []
+
+    def busy(*_a, **_kw):
+        raise store.StoreBusy("synthetic question recovery contention")
+
+    def confirming_read(base, task_id, **kwargs):
+        if base == root and task_id == tid and kwargs.get("signed"):
+            seen.append(task_id)
+            if len(seen) == 2:
+                if fault == "changed-signature":
+                    # Keep the exact same block but invalidate the first task snapshot.
+                    task_store.patch_document(root, tid, lambda row: {**row, "result": "new revision"})
+                else:
+                    busy()
+        return read(base, task_id, **kwargs)
+
+    def deny_first_hold(txn, identity, facts):
+        return busy() if identity == key else writes(txn, identity, facts)
+
+    with monkeypatch.context() as stall:
+        if fault == "bind-busy":
+            stall.setattr(owner_quiz, "record_publication", busy)
+        else:
+            stall.setattr(task_results, "load_task_result", confirming_read)
+        if fault == "hold-write-busy":
+            stall.setattr(obligations, "put_gap", deny_first_hold)
+        first_boot = migrations.prepare_startup_state(root, repo_dir=repo)
+    assert fault == "bind-busy" or len(seen) >= 2
+    unknowns = obligations.members(root, "unknowns")
+    if fault == "hold-write-busy":
+        assert first_boot["question_publications"]["error"] == "StoreBusy" and not unknowns
+        assert not migrations.watermarks(root).get("question_publications_generation")
+    else:
+        assert first_boot["question_publications"] == {"bound": 0, "unknown": 1}
+        assert set(unknowns) == {key} and unknowns[key]["claim"]
+
+    def supervise(bootstrap, *, index_available=True):
+        with monkeypatch.context() as boot:
+            _supervisor_harness(boot, root, ["stop"])
+            boot.setattr(store_switch, "require_published", lambda *_a: {"status": "published", "report": bootstrap})
+            boot.setattr(server, "_startup_worker_pids", lambda *_a: set())
+            boot.setattr(server, "_startup_prune_sweeps", maintenance._startup_prune_sweeps)
+            if not index_available:  # the same boot cannot yet improve the producer's incomplete proof
+                probe = ds.range_coverage
+                boot.setattr(ds, "range_coverage", lambda *a, **kw: {**probe(*a, **kw), "imported": False})
+            server._run_supervisor({})
+            assert server._supervisor_error is None
+
+    supervise(first_boot, index_available=False)
+    assert script.read_bytes() == b"inert"
+    with store.open_store(root, write=False) as txn:
+        assert txn.meta("startup_recovery")["gaps"] is (fault == "hold-write-busy")
+    supervise(migrations.prepare_startup_state(root, repo_dir=repo))
+    assert not script.exists() and key not in obligations.members(root, "unknowns")
+    if fault == "bind-busy":
+        assert owner_quiz.quiz_states(root, tid)[qid]["publication_chat_id"] == 1
+    else:
+        unknown = obligations.members(root, "unknowns")[f"question:{tid}:{qid}"]
+        assert unknown["reason"] == "publication_address_missing"
+
+
+@pytest.mark.parametrize("fault", ["meta-eio", "malformed-blocks", "foreign-claim"])
+def test_recovered_question_map_hands_off_despite_unreadable_negative_history(roots, monkeypatch, fault):
+    import errno
+    import os
+    from pathlib import Path
+
+    import server
+    from ouroboros import dialogue_store, maintenance_jobs, obligations, owner_quiz, startup_migrations as migrations
+    from ouroboros.memory import Memory
+    from ouroboros.store_import import run_legacy_reconcile
+    from ouroboros.terminal_projection import SETTLEMENT_SETTLED, settle_terminal_projection
+    from tests.test_server_shutdown import _supervisor_harness
+
+    root, repo = roots
+    tid, qid = "recovered", "closing"
+    coarse, key = f"question-document:{tid}", f"question:{tid}:{qid}"
+    migrations.prepare_startup_state(root, repo_dir=repo)
+    write_task_result(root, tid, "completed", chat_id=0, result="kept", owner_quiz={
+        q: {"quiz_id": q, "state": "expired_terminal", "options": ["Yes", "No"]} for q in (qid, "shown")})
+    assert settle_terminal_projection(root, tid) == SETTLEMENT_SETTLED
+    assert owner_quiz.record_closed(root, tid, quiz_id=qid, reason="Withdrawn", actor_task_id=tid)["ok"]
+    owner_quiz.record_quiz_delivery_failure(root, tid, qid, "publication_address_unknown")
+    owed = owner_quiz.quiz_states(root, tid)[qid]
+    unreadable = unreadable_result(monkeypatch, tid, root=root)
+    migrations.migrate_question_publications(root, legacy=True)
+    migrations.prepare_startup_state(root, repo_dir=repo)
+    assert run_legacy_reconcile(root)["state"] == "done"
+    exhausted = {"attempts": 2, "state": "rebuild_required"}
+    assert migrations.watermarks(root)["question_publication_retry"] == exhausted
+    held = obligations.members(root, "unknowns")
+    assert set(held) == {coarse}
+    unreadable["on"] = False
+
+    dialogue_store.append(root, "chat", {"direction": "out", "type": "quiz", "task_id": tid,
+                         "chat_id": 1, "quiz": {"quiz_id": "shown"}})
+    memory = root / "memory"
+    memory.mkdir(exist_ok=True)
+    if fault == "meta-eio":
+        source, error, opened = memory / "dialogue_meta.json", "OSError", Path.open
+        source.write_text('{"last_consolidated_offset":10}', encoding="utf-8")
+
+        def refuse_cursor(path, *args, **kwargs):
+            if path == source:
+                raise OSError(errno.EIO, "synthetic cursor read failure", str(path))
+            return opened(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", refuse_cursor)
+    else:
+        error = "JSONDecodeError"
+        (memory / "dialogue_blocks.json").write_text("[malformed", encoding="utf-8")
+    blocked = fault == "foreign-claim"
+    if blocked:
+        obligations.record_gap(root, key, task_id=tid, quiz_id=qid, reason="another owner")
+        held = obligations.members(root, "unknowns")
+
+    directory = root / "tmp_scripts"
+    directory.mkdir()
+    foreign = directory / "script_notes.txt"
+    foreign.write_bytes(b"not ours")
+    os.utime(foreign, (1, 1))
+    monkeypatch.setattr(Memory, "read_chat_generations", lambda *_a, **_k: pytest.fail("full history on ordinary boot"))
+    for attempt in (1, 2):
+        orphan = directory / f"script_{attempt:032x}.py"
+        orphan.write_bytes(b"synthetic orphan")
+        os.utime(orphan, (1, 1))
+        migrations.prepare_startup_state(root, repo_dir=repo)
+        with monkeypatch.context() as boot:
+            _supervisor_harness(boot, root, ["stop"])
+            boot.setattr(server, "_startup_worker_pids", lambda *_: set())
+            boot.setattr(server, "_startup_prune_sweeps", maintenance._startup_prune_sweeps)
+            server._run_supervisor({})
+            assert server._supervisor_error is None
+        assert orphan.exists() is blocked and foreign.read_bytes() == b"not ours"
+        quizzes = owner_quiz.quiz_states(root, tid)
+        assert quizzes[qid] == owed and owed["delivery"]["state"] == "owed"
+        assert (quizzes["shown"]["publication_chat_id"], quizzes["shown"]["publication_evidence"]) == (1, "history")
+        assert tid in obligations.members(root, "owner_questions")
+        gaps = obligations.members(root, "unknowns")
+        if not blocked and attempt == 1:
+            assert set(gaps) == {key} and gaps[key]["claim"]
+            assert gaps[key]["reason"] == "publication_history_unavailable"
+            assert gaps[key]["history_gaps"] == [{"kind": "generation_unreadable", "error": error}]
+            held = gaps
+        assert gaps == held  # the replacement or the foreign claim is unchanged at the next boot
+        assert migrations.watermarks(root)["question_publication_retry"] == exhausted
+        assert maintenance_jobs.job(root, "legacy_reconcile")["state"] == "done"
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy-gap", "claimed-gap"])
+def test_old_body_removal_discharges_only_admission_debt_before_cleanup(roots, monkeypatch, legacy):
+    import errno
+    import hashlib
+    import os
+    from pathlib import Path
+
+    import server
+    from ouroboros import maintenance_jobs, maintenance_retirement, obligations, store, store_import
+    from supervisor import workspace_preparation as prep
+    from tests.test_server_shutdown import _supervisor_harness
+    from tests.test_store_import import add_set_member, reconcile_legacy, result, write_result
+
+    root, _ = roots
+    tid, token = "removed", "a" * 32
+    path = write_result(root, result(tid, prep.STATUS_REQUESTED, **{
+        prep.MARKER: {"token": token, "phase": prep.ADMITTING}}))
+    facts = {"task_id": tid, "reason": prep.ADMISSION_UNCERTAIN, "phase": prep.ADMITTING, "preparation_token": token}
+    key = f"{'task' if legacy else 'workspace-admission'}:{tid}"
+    if legacy:
+        add_set_member(root, "unknowns", key, facts)  # the pre-claim writer's actual shape
+    store_import.ensure_current_store(root, with_children=False)
+    if not legacy:
+        obligations.record_gap(root, key, **facts)
+    before = load_task_result(root, tid, strict=True, signed=True)
+    scandir = os.scandir
+
+    def unreadable_results(directory):
+        if Path(directory) == path.parent:
+            raise PermissionError(errno.EACCES, 'synthetic task-results listing failure', directory)
+        return scandir(directory)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'scandir', unreadable_results)
+        with pytest.raises(store.StoreError, match='task results not readable'):
+            store_import.run_legacy_reconcile(root)
+    assert maintenance_jobs.job(root, 'legacy_reconcile')['state'] == 'failed'
+    assert load_task_result(root, tid, strict=True, signed=True) == before
+    assert set(obligations.members(root, 'unknowns')) == {key}
+    assert not list((path.parent / 'quarantine').glob(f'{tid}.deleted-*.json'))
+    path.unlink()  # the older body deleted its result, not the obligation set
+    assert reconcile_legacy(root)["deleted"] == 1
+    assert load_task_result(root, tid, strict=True, signed=True) == (None, None)
+    assert set(obligations.members(root, "unknowns")) == {key}  # no second gap that can mask this test
+    [backup] = (root / "task_results/quarantine").glob(f"{tid}.deleted-*.json")
+    saved = backup.read_bytes()
+    assert json.loads(saved)[prep.MARKER]["token"] == token
+
+    script = root / "tmp_scripts" / f"script_{'1' * 32}.py"
+    log = root / "services/unrelated/demo.log"
+    tree = root / "task_trees/unrelated"
+    tree.mkdir(parents=True)
+    for file in (script, log):
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"synthetic old data")
+    for old in (script, log, tree):
+        os.utime(old, (1, 1))
+
+    with monkeypatch.context() as boot:  # its service-retirement double must not reach the maintenance job
+        _supervisor_harness(boot, root, ["stop"])
+        boot.setattr(server, "_startup_worker_pids", lambda *_: set())
+        boot.setattr(server, "_startup_prune_sweeps", maintenance._startup_prune_sweeps)
+        server._run_supervisor({})
+        assert server._supervisor_error is None
+    background.run_job(root, maintenance_retirement.JOB)
+    assert not tree.exists() and not log.exists()
+    assert not script.exists() and obligations.members(root, "unknowns") == {}
+    assert "holds" not in maintenance_jobs.job(root, maintenance_retirement.JOB)
+    digest = hashlib.sha256(b"synthetic old data").hexdigest()
+    assert (root / "observability/service_logs" / f"{digest}.log").read_bytes() == b"synthetic old data"
+    assert backup.read_bytes() == saved  # the compatibility backup was never cleanup material
 
 
 def test_supervisor_init_failure_keeps_boot_recovery_owner():

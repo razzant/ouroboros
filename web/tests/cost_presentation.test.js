@@ -154,7 +154,7 @@ test('a bare per-round cost_usd delta is NOT task cost (v6.82 P1)', () => {
     // evidence — so it must render nothing and produce no sticky projection.
     assert.deepEqual(taskCostMeta({ cost_usd: 0.03 }), []);
     assert.equal(taskCostProjection({ cost_usd: 0.03 }, '2026-07-29T00:00:00Z'), null);
-    // Nor is a frame that merely carries the NAMES: chat.js `costMetaKeys`
+    // Nor is a frame that merely carries the NAMES: chat_activity.js `cardMetaKeys`
     // materializes all twelve as own properties valued `undefined`, and a key
     // without a value is not accounting evidence.
     assert.deepEqual(taskCostMeta({
@@ -316,11 +316,11 @@ test('cost dashboard sets the limit against known spend, open holds beside it (#
     // $2 known of $10: the $24 of holds is said beside it and kept in Details, never added in as spending.
     assert.deepEqual([shown.spent, shown.of], ['$2', 'of $10']);
     assert.equal(shown.left, '$8 left');
-    assert.equal(shown.open, 'Not counted: up to $20 in calls without a known price', 'the unresolved upper bound, said as a worst case and never as spending');
+    assert.equal(shown.open, 'Not counted: up to $20 in tracked unresolved charges');
     assert.equal(shown.reached, false);
     assert.equal(shown.share, 20);
     assert.deepEqual(shown.facts.map(([label]) => label), ['Final', 'Confirmed', 'Estimated', 'Reserved',
-        'Unresolved upper bound', 'Calls without a price', 'Physical attempts'], 'the accounting terms are the record\'s');
+        'Unresolved upper bound', 'Usage records without a complete price', 'Physical attempts'], 'the accounting terms are the record\'s');
     assert.deepEqual(['Confirmed', 'Estimated', 'Reserved', 'Unresolved upper bound'].map((label) => Object.fromEntries(shown.facts)[label]),
         ['$1.50', '$0.50', '$4.00', '$20.00']);
 });
@@ -342,6 +342,29 @@ test('the known spend leads grouped like money, says what is left, and a reached
     assert.equal(reached.share, 100);
     const unlimited = view({ settled_usd: 12.5, limit_usd: 0 });
     assert.deepEqual([unlimited.spent, unlimited.of, unlimited.left, unlimited.share], ['$13', '', 'No limit set', null]);
+});
+
+test('the Total budget note names unpriced usage even without a dollar bound or a physical call', () => {
+    const view = (unknown, calls, known = 0, bound = 0) => costDashboardPresentation({ total_calls: calls, accounting: {
+        available: true, limit_usd: 200, settled_usd: known, confirmed_usd: known, estimated_usd: 0,
+        reserved_usd: 0, unresolved_upper_bound_usd: bound, unknown_unmetered: unknown,
+    } });
+    const session = view(1, 0);
+    assert.equal(session.open, 'For 1 usage record without a complete price, only known amounts count.');
+    assert.deepEqual([session.spent, session.of, session.left], ['$0', 'of $200', '$200 left']);
+    assert.deepEqual(Object.entries(Object.fromEntries(session.facts)).slice(-3), [
+        ['Unresolved upper bound', '$0.00'], ['Usage records without a complete price', '1'], ['Physical attempts', '0'],
+    ]);
+    // Raw attempts and delegated sessions can share the ledger; the two counts are not interchangeable.
+    const mixed = view(14, 10);
+    assert.equal(mixed.open, 'For 14 usage records without a complete price, only known amounts count.');
+    assert.equal(Object.fromEntries(mixed.facts)['Physical attempts'], '10');
+    const partial = view(1_402, 8, 3, 1.25);
+    assert.equal(partial.spent, '$3');
+    assert.equal(partial.open,
+        'For 1,402 usage records without a complete price, only known amounts count. Not counted: up to $2 in tracked unresolved charges');
+    assert.equal(view(0, 0).open, '');
+    assert.deepEqual(view(null, 0), { state: 'unavailable' });
 });
 
 test('a breakdown cell is its amount in the card\'s words, what it leaves out on the face under it, never a free zero', () => {
@@ -756,6 +779,8 @@ test('Costs tables say what they group by: provider, a model over every provider
     assert.equal(breakdownRowName('cost-by-model-cat', 'other'), 'No current role');
     assert.equal(breakdownRowName('cost-by-model-cat', 'main'), 'Main');
     assert.equal(breakdownRowName('cost-by-model-cat', 'unattributed'), 'unattributed');
+    assert.equal(breakdownRowName('cost-by-task-cat', 'commit_review_review'), 'Code review');
+    assert.equal(breakdownRowName('cost-by-task-cat', 'result_review_review'), 'Result review');
     assert.equal(breakdownRowName('cost-by-model', 'anthropic/claude-opus-5.5'), 'anthropic/claude-opus-5.5');
 });
 
@@ -765,12 +790,24 @@ test('Costs tables say what they group by: provider, a model over every provider
 // Its field is a setting row: what a typed limit sends or refuses, and what a save says, are checked in
 // costs_limits.test.js and settings_rows.test.js.
 
+// A fixed minute in a named zone, worded as the device's locale words it (`21:41 UTC` in English).
+const clockIn = (timeZone, iso) => new Date(iso).toLocaleTimeString([],
+    { hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short', timeZone });
+
 test('room returns by a whole minute after its instant, in a named zone, never early and never from the past', () => {
     const now = Date.UTC(2026, 10, 10, 19, 0);
-    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'UTC' }), '21:41 UTC');
-    assert.equal(roomTimeText('2026-11-10T21:41:00+00:00', { now, timeZone: 'UTC' }), '21:42 UTC', 'after the instant itself');
-    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'Europe/Moscow' }), 'Nov 11, 00:41 GMT+3',
+    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'UTC' }), clockIn('UTC', '2026-11-10T21:41:00Z'));
+    assert.equal(roomTimeText('2026-11-10T21:41:00+00:00', { now, timeZone: 'UTC' }), clockIn('UTC', '2026-11-10T21:42:00Z'), 'after the instant itself');
+    // 00:41 on 11 November in Moscow: `Nov 11, 00:41 GMT+3` in English.
+    const moscowAt = '2026-11-11T00:41:00+03:00';
+    assert.equal(roomTimeText('2026-11-10T21:40:30+00:00', { now, timeZone: 'Europe/Moscow' }),
+        `${new Date(moscowAt).toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'Europe/Moscow' })}, ${clockIn('Europe/Moscow', moscowAt)}`,
         'another day there carries its date');
+    // 23:59:30 in Moscow returns at 00:00 on 11 November: the day is the rounded minute's, not the instant's.
+    const moscowMidnight = '2026-11-11T00:00:00+03:00';
+    assert.equal(roomTimeText('2026-11-10T20:59:30+00:00', { now, timeZone: 'Europe/Moscow' }),
+        `${new Date(moscowMidnight).toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'Europe/Moscow' })}, ${clockIn('Europe/Moscow', moscowMidnight)}`,
+        'a minute rounded past midnight carries the next day');
     assert.equal(roomTimeText('2026-11-10T18:59:00+00:00', { now, timeZone: 'UTC' }), '', 'a passed instant says nothing');
     assert.equal(roomTimeText('', { now }), '');
     assert.equal(roomTimeText('soon', { now }), '');
@@ -788,13 +825,13 @@ test('the allowance under its field: the clock\'s own spend, what it leaves out,
             meter: { spent: '$13', of: 'of $300', share: (12.4 / 300) * 100, left: '$287 left', reached: false, note: '' } });
     const open = allowancePresentation(state({ status: 'sleeping', spent_24h_usd: 12.4, daily_usd: 300,
         allowance_status: 'available', allowance_open_rows: 2, unknown_unmetered: 3 }), { now });
-    // What the number leaves out is said after it in words, where a floor sign stood before it.
-    assert.equal(open.spend, '$13 of $300 in the last 24 hours; 3 calls without a known price and calls in progress are not counted',
-        'calls still open beside calls without a price: both are said, as the meter\'s note says them');
-    assert.equal(open.meter.note, 'Not counted: 3 calls without a known price and calls in progress');
+    const coverage = 'For 3 usage records without a complete price, only known amounts count. The total may change as accounting settles.';
+    assert.equal(open.spend, `$13 of $300 in the last 24 hours. ${coverage}`);
+    assert.equal(open.meter.note, coverage);
     const pending = allowancePresentation(state({ status: 'sleeping', spent_24h_usd: 0, daily_usd: 20,
         allowance_status: 'available', allowance_open_rows: 1 }), { now });
     assert.equal(pending.spend, '$0 so far of $20 in the last 24 hours', 'a call still open is no final $0');
+    assert.equal(pending.meter.note, 'The total may change as accounting settles.');
     const unread = allowancePresentation(state({ status: 'allowance_unknown', daily_usd: 300, allowance_status: 'allowance_unknown' }), { now });
     assert.equal(unread.spend, 'What it spent in the last 24 hours is unknown.');
     assert.deepEqual(unread.lines, [{ text: 'The usage ledger could not be read, so whether consciousness has room is unknown.', tone: 'muted' }]);
@@ -809,7 +846,7 @@ test('a reached limit says what waits and, only when it can, a conditional time 
         allowance_room_after: '2026-11-10T21:40:30+00:00' };
     assert.deepEqual(allowancePresentation(state(reached), { now, timeZone: 'UTC' }).lines, [{ tone: 'warn',
         text: 'Consciousness limit reached: new wake-ups, replies in places and its own tasks wait.',
-        note: 'If its charges stay as they are, there is room again by 21:41 UTC.' }]);
+        note: `If its charges stay as they are, there is room again by ${clockIn('UTC', '2026-11-10T21:41:00Z')}.` }]);
     for (const roomAfter of ['', '2026-11-10T18:00:00+00:00']) {  // withheld by the host, or stale by now
         assert.deepEqual(allowancePresentation(state({ ...reached, allowance_room_after: roomAfter }), { now }).lines, [{ tone: 'warn',
             text: 'Consciousness limit reached: new wake-ups, replies in places and its own tasks wait.',
@@ -834,7 +871,7 @@ test('a wake held at the allowance it started with is said apart from room retur
     const both = allowancePresentation(state({ ...HELD, allowance_status: 'exhausted', allowance_room_after: '2026-11-10T21:40:30+00:00',
         live_wake_hold: { cause: 'allowance_and_cap', ceiling_usd: 50 } }), { now, timeZone: 'UTC' }).lines;
     assert.equal(both.length, 2, 'the window and the wake are two facts');
-    assert.match(both[0].note, /^If its charges stay as they are, there is room again by 21:41 UTC\.$/);
+    assert.equal(both[0].note, `If its charges stay as they are, there is room again by ${clockIn('UTC', '2026-11-10T21:41:00Z')}.`);
     assert.equal(both[1].text, 'The consciousness wake-up is paused at its allowance ($50.00, the per-task cap too).');
     // Other proven causes are said only where they are money; the rest keep their card's word on the Consciousness tab.
     assert.deepEqual(allowancePresentation(state({ ...HELD, live_wake_hold: { cause: 'per_task_cap', ceiling_usd: 10 } }), { now }).lines,
@@ -971,7 +1008,7 @@ test('the Total budget card says its own wake held by that budget, read again wh
     const focused = door();
     let answerSpend = () => {};
     routes.set('/api/cost-breakdown', () => new Promise((resolve) => { answerSpend = resolve; }));
-    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'dashboard:costs', row: 'TOTAL_BUDGET' } }));
+    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'costs', row: 'TOTAL_BUDGET' } }));
     await settle();
     assert.deepEqual([said(), door() === focused], [LINE, true], 'the wake\'s state read again keeps its door');
     answerSpend(response({ total_calls: 1, by_model: {}, accounting: {
@@ -981,13 +1018,100 @@ test('the Total budget card says its own wake held by that budget, read again wh
     assert.deepEqual([said(), door() === focused], [LINE, true], 'a late spend reply touches neither its words nor its door');
     // A failed spend read: still the one line.
     routes.set('/api/cost-breakdown', response({ error: 'busy' }, 503));
-    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'dashboard:costs', row: 'TOTAL_BUDGET' } }));
+    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'costs', row: 'TOTAL_BUDGET' } }));
     await settle();
     assert.deepEqual([said(), door() === focused], [LINE, true]);
     const before = reads();
     consciousness = heldBy('owner');
-    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'dashboard:costs', row: 'TOTAL_BUDGET' } }));
+    window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'costs', row: 'TOTAL_BUDGET' } }));
     await settle();
     assert.equal(reads(), before + 1);
     assert.equal(said(), '', 'what holds the wake now is not the total budget');
+});
+
+// A selection's boundaries leave a node when the node is taken out of the document or its children or text are written
+// (the DOM's removing and replace steps), so a selection in a row outlives a read only where the read does none of these
+// to the row or its cells. The stub has no Range: this records each such step on one row and its cells.
+function selectionWitness(tbody, tr) {
+    const steps = [];
+    const watch = (node, name) => {
+        const remove = node.remove.bind(node);
+        node.remove = () => { steps.push(`${name} taken out`); remove(); };
+        for (const key of ['textContent', 'innerHTML']) {
+            const own = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), key);
+            Object.defineProperty(node, key, { configurable: true, get: () => own.get.call(node),
+                set: (value) => { steps.push(`${name} ${key} written`); own.set.call(node, value); } });
+        }
+    };
+    watch(tr, 'row');
+    tr.children.forEach((cell, at) => watch(cell, `cell ${at}`));
+    return () => [...steps, ...(tbody.children.includes(tr) ? [] : ['row no longer in the table'])];
+}
+
+test('a Costs breakdown row whose words stay keeps its nodes and place through an equal read, rows moving up and down around it and one entering', async (t) => {
+    const { mount, routes, window } = setup(t);
+    const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    const settle = async () => { for (let turn = 0; turn < 8; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    // The server lists the buckets most costly first; the table shows eight before "Show all".
+    let costs = Object.fromEntries([9, 8, 7, 6, 5, 4, 3, 2, 1].map((cost, n) => [`Fixture model ${n}`, cost]));
+    const ranked = () => Object.entries(costs).sort((a, b) => b[1] - a[1]);
+    routes.set('/api/cost-breakdown', () => response({ total_calls: 18,
+        by_model: Object.fromEntries(ranked().map(([name, cost]) => [name, { cost, calls: 2 }])),
+        accounting: { available: true, cost_final: true, non_final_rows: 0, unknown_unmetered: 0, confirmed_usd: 45, estimated_usd: 0,
+            reserved_usd: 0, unresolved_upper_bound_usd: 0, settled_usd: 45, limit_usd: 100 } }));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 100 }));
+    routes.set('/api/consciousness', response({ error: 'busy' }, 503));
+    routes.set('/api/state', response({ error: 'busy' }, 503));
+    initCosts({ mount, state: { activePage: 'dashboard' }, openDashboardTab: async () => {} });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    const tbody = mount.querySelector('#cost-by-model').querySelector('tbody');
+    const shown = () => tbody.children.map((tr) => `${tr.children[0].textContent} ${tr.children[2].textContent}`);
+    const expected = () => ranked().slice(0, 8).map(([name, cost]) => `${name} ${costBucketPresentation({ cost, calls: 2 }).text}`);
+    const refresh = async (change) => {
+        costs = { ...costs, ...change };
+        await mount.querySelector('#btn-refresh-costs').fire('click');
+        await settle();
+    };
+    assert.deepEqual(shown(), expected());
+    const reader = tbody.children[3];
+    assert.equal(reader.children[0].textContent, 'Fixture model 3', 'the row whose words a reader selects');
+    const touched = selectionWitness(tbody, reader);
+    await refresh({});
+    assert.deepEqual(touched(), [], 'an equal read writes nothing in the row and takes nothing out');
+    await refresh({ 'Fixture model 6': 9.5 });
+    assert.deepEqual(shown().slice(0, 2), ['Fixture model 6 $9.50', 'Fixture model 0 $9.00'], 'a row whose cost rose moved up');
+    await refresh({ 'Fixture model 1': 1.5 });
+    assert.deepEqual(shown().slice(-2), ['Fixture model 7 $2.00', 'Fixture model 1 $1.50'], 'a row whose cost fell moved down');
+    await refresh({ 'Fixture model 8': 4.5 });
+    assert.equal(shown().includes('Fixture model 1 $1.50'), false, 'the ninth row left the eight shown');
+    assert.deepEqual(shown(), expected(), 'the table says each read in its order');
+    assert.deepEqual(touched(), [], 'rows moving, entering and leaving around it leave its nodes untouched and in the table');
+});
+
+test('a Costs breakdown row keeps its nodes and place when a neighbour passes it by a raw cost its cents do not show', async (t) => {
+    const { mount, routes, window } = setup(t);
+    const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    const settle = async () => { for (let turn = 0; turn < 8; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    // The ledger orders the buckets by their raw cost, kept to six places (gateway/cost_breakdown.py); the cells say cents.
+    let costs = { Reader: 1.003, Neighbor: 1.001 };
+    routes.set('/api/cost-breakdown', () => response({ total_calls: 4,
+        by_model: Object.fromEntries(Object.entries(costs).sort((a, b) => b[1] - a[1]).map(([name, cost]) => [name, { cost, calls: 2 }])),
+        accounting: { available: true, cost_final: true, non_final_rows: 0, unknown_unmetered: 0, confirmed_usd: 2, estimated_usd: 0,
+            reserved_usd: 0, unresolved_upper_bound_usd: 0, settled_usd: 2, limit_usd: 100 } }));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 100 }));
+    routes.set('/api/consciousness', response({ error: 'busy' }, 503));
+    routes.set('/api/state', response({ error: 'busy' }, 503));
+    initCosts({ mount, state: { activePage: 'dashboard' }, openDashboardTab: async () => {} });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+    await settle();
+    const tbody = mount.querySelector('#cost-by-model').querySelector('tbody');
+    const shown = () => tbody.children.map((tr) => `${tr.children[0].textContent} ${tr.children[2].textContent}`);
+    assert.deepEqual(shown(), ['Reader $1.00', 'Neighbor $1.00']);
+    const touched = selectionWitness(tbody, tbody.children[0]);
+    costs = { ...costs, Neighbor: 1.004 };
+    await mount.querySelector('#btn-refresh-costs').fire('click');
+    await settle();
+    assert.deepEqual(shown(), ['Neighbor $1.00', 'Reader $1.00'], 'the neighbour whose raw cost rose is put first');
+    assert.deepEqual(touched(), [], 'the row whose bucket did not change is neither taken out nor written');
 });

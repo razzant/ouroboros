@@ -34,12 +34,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable, Iterable, MutableMapping, Optional
+from typing import Callable, Iterable, Mapping, MutableMapping, Optional
 
 BUNDLED_GIT_DIR = "git-standalone"
 APPLE_GIT_STUB = "/usr/bin/git"
@@ -47,10 +48,121 @@ SELECTED_GIT_ENV = "OUROBOROS_GIT"  # the chosen executable, absolute: app-owned
 _RELOCATION_VARIABLES = ("GIT_EXEC_PATH", "GIT_TEMPLATE_DIR")
 _SEARCH_SECONDS = 20.0  # the whole search: the person's Gits, xcode-select and the bundled copy
 _PROBE_SECONDS = 10.0  # one program's share of it
+BOOT_CHECKOUT_TIMEOUT_SEC = 5.0  # bound on each local metadata query
+SOURCE_BOOTSTRAP_PENDING = "ouroboros-source-bootstrap-pending"
+_REPOSITORY_OVERRIDES = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_NAMESPACE", "GIT_SHALLOW_FILE",
+)
 
 
 class GitUnverified(TimeoutError):
     """The search's time ran out before this Git (its path, ``str()``) could be judged: no choice, not "missing"."""
+
+
+class BootCheckoutUnverified(RuntimeError):
+    """The automatic startup writer cannot establish its target; leave it alone."""
+
+
+def read_git_marker(path: Path, limit: int) -> bytes:
+    """Read a complete, small regular Git record; only an absent path raises FileNotFoundError."""
+    original = path.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise ValueError(f"{path.name} is not a regular file")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError as exc:
+        raise ValueError(f"{path.name} disappeared during the read") from exc
+    with os.fdopen(fd, "rb") as stream:
+        observed = os.fstat(stream.fileno())
+        if not stat.S_ISREG(observed.st_mode) or not os.path.samestat(original, observed):
+            raise ValueError(f"{path.name} changed during the read")
+        value = stream.read(limit + 1)
+    if len(value) > limit:
+        raise ValueError(f"{path.name} is too large")
+    return value.removesuffix(b"\n").removesuffix(b"\r")
+
+
+def without_repository_overrides(env: Mapping[str, str]) -> dict[str, str]:
+    """Child environment for Git working in an independently owned repository."""
+    return {name: value for name, value in env.items() if name not in _REPOSITORY_OVERRIDES}
+
+
+def require_local_git_environment(env: Mapping[str, str] | None = None) -> None:
+    effective = os.environ if env is None else env
+    overrides = [name for name in _REPOSITORY_OVERRIDES if name in effective]
+    if overrides:
+        raise BootCheckoutUnverified(f"Git repository overrides are set ({', '.join(overrides)})")
+
+
+def _path_line(raw: bytes) -> str:
+    """One Git pathname, not a list of lines: POSIX paths may contain LF or CR."""
+    if not raw.endswith(b"\n"):
+        raise BootCheckoutUnverified("Git did not return a terminated pathname")
+    value = raw[:-1]
+    return os.fsdecode(value.removesuffix(b"\r") if os.name == "nt" else value)
+
+
+def checkout_for_boot(repo: Path, capture: Callable[[list[str]], tuple[int, bytes, bytes]], *,
+                      env: Mapping[str, str] | None = None) -> bool:
+    """True for the local checkout, False for a genuinely absent .git; all doubt refuses writes.
+
+    Startup has no authority from another Git command's environment. Refuse repository-local
+    overrides without changing process settings, the selected Git, or user/system Git config.
+    Capture runs the same Git as the next writer, in this repo under its real environment.
+    """
+    require_local_git_environment(env)
+    marker = repo / ".git"
+    try:
+        try:
+            mode = marker.lstat().st_mode
+        except FileNotFoundError:
+            return False
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)) or marker.resolve() != repo.resolve() / ".git":
+            raise BootCheckoutUnverified(".git is not a local Git directory or gitfile")
+        gitdir = marker
+        if stat.S_ISREG(mode):
+            pointer = read_git_marker(marker, 65536)
+            if not pointer.startswith(b"gitdir: ") or pointer == b"gitdir: ":
+                raise BootCheckoutUnverified("the .git file is not a Git directory pointer")
+            gitdir = repo / os.fsdecode(pointer.removeprefix(b"gitdir: "))
+        elif os.path.lexists(marker / "commondir"):
+            raise BootCheckoutUnverified("the local .git directory redirects its common metadata")
+        else:
+            try:
+                (marker / SOURCE_BOOTSTRAP_PENDING).lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise BootCheckoutUnverified("Source archive Git setup did not finish. Inspect the local checkout and "
+                                             f"clear .git/{SOURCE_BOOTSTRAP_PENDING} only after repairing it")
+        for option, expected in (("--show-toplevel", repo), ("--absolute-git-dir", gitdir)):
+            rc, raw, stderr = capture(["rev-parse", option])
+            if rc:
+                raise BootCheckoutUnverified(f"Git could not identify this checkout (exit {rc}): "
+                                             f"{os.fsdecode(stderr).strip()}")
+            actual = _path_line(raw)
+            if not os.path.isabs(actual) or not os.path.samefile(expected, actual):
+                raise BootCheckoutUnverified("Git resolved another worktree or Git directory instead of this checkout")
+        if stat.S_ISREG(mode):
+            # A copied gitfile can report cwd as the top level. Linked worktrees return to .git;
+            # submodules and separate Git directories can bind the worktree in local config.
+            try:
+                backlink = read_git_marker(gitdir / "gitdir", 65536)
+            except FileNotFoundError:
+                rc, worktree, _ = capture(["config", "--local", "--path", "--get", "core.worktree"])
+                if rc == 0 and worktree and os.path.samefile(repo, gitdir / _path_line(worktree)):
+                    return True
+            else:
+                if backlink and os.path.samefile(marker, gitdir / os.fsdecode(backlink)):
+                    return True
+            raise BootCheckoutUnverified("the gitfile does not bind its Git directory back to this checkout")
+    except (InterruptedError, BootCheckoutUnverified):
+        raise  # Stop must not become a fail-soft bootstrap
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise BootCheckoutUnverified(f"Git checkout could not be verified: {exc}") from exc
+    return True
 
 
 def bundled_git_root(bundle_dir, platform: str = sys.platform) -> Optional[Path]:

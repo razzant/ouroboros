@@ -486,7 +486,7 @@ def test_a_failed_probe_between_the_candidate_and_the_send_keeps_the_priced_byte
 def _sent_images_then_eviction(acting, with_reasoning):
     """Ten images already sent, then an eleventh evicts six of them (stamped on the live slot)."""
     from ouroboros import transcript_prefix
-    from ouroboros.context_budget import LIVE_IMAGE_BLOCKS_HIGH_WATER
+    from ouroboros.context_budget import MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER
     from ouroboros.loop_messages import _append_or_merge_user_content
     from ouroboros.tools.compact_context import record_context_view
     from tests.test_reasoning_binding import signed
@@ -494,7 +494,7 @@ def _sent_images_then_eviction(acting, with_reasoning):
     ctx, slot = acting.ctx, acting.tools._ctx
     slot.task_id = ctx.task_id
     image = deepcopy(ctx.messages[1]["content"][0])
-    ctx.messages[1]["content"] = [deepcopy(image) for _ in range(LIVE_IMAGE_BLOCKS_HIGH_WATER)]
+    ctx.messages[1]["content"] = [deepcopy(image) for _ in range(MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER)]
     if with_reasoning:
         ctx.messages.append({"role": "assistant", "content": "Prior response", "reasoning_details": [signed("thought")]})
     before = deepcopy(ctx.messages)

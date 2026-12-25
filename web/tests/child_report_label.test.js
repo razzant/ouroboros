@@ -73,12 +73,24 @@ test('a helper the host could not start leads its line with the cause; the notic
         // The route its configured row named (restored on the terminal frame) reads as refused, never "outcome unknown".
         assert.equal(refused.executorChip.label, 'Claude Code · blocked', code);
     }
-    // Another failure keeps its own words on the line; its cause stays in Details.
+    // Another failure also leads its line with the cause recorded for that attempt (#4285): the most specific one
+    // it carries, the generic sentence when only that is known. The child's authored partial report stays in
+    // Details, ahead of the cause, under the neutral marker; with no recorded cause its own words keep the line.
     const partial = 'Two of three sources were read before the provider stopped answering.';
-    const other = summarizeChatLiveEvent(child({ subagent_event: 'failed', status: 'failed', result: partial,
-        reason_code: 'provider_unavailable' }));
-    assert.equal(other.activityPreview, partial);
-    assert.ok(other.fullBody.endsWith('The task could not get a usable model answer, so it could not finish'), other.fullBody);
+    const generic = 'The task could not get a usable model answer, so it could not finish';
+    const failedWith = (fields) => summarizeChatLiveEvent(child({ subagent_event: 'failed', status: 'failed', result: partial, ...fields }));
+    const other = failedWith({ reason_code: 'provider_unavailable' });
+    assert.equal(other.phase, 'error');
+    assert.equal(other.activityPreview, generic);
+    assert.ok(!other.activityLead, 'a failure is not a report to its parent');
+    assert.equal(other.fullBody, `[RESULT]\n${partial}\n\n${generic}`);
+    const timedOut = failedWith({ reason_code: 'provider_unavailable',
+        completion_notice: { provider_incident: 'The provider timed out again on retry.' } });
+    assert.equal(timedOut.activityPreview, 'The provider timed out again on retry.');
+    assert.equal(timedOut.fullBody, `[RESULT]\n${partial}\n\nThe provider timed out again on retry.`);
+    const unexplained = failedWith({});
+    assert.equal(unexplained.activityPreview, partial);
+    assert.equal(unexplained.fullBody, `[RESULT]\n${partial}`);
 });
 
 test('the expanded line leads with the label on its own line, as a timeline label (semibold, then a copyable break)', () => {
@@ -133,14 +145,48 @@ test('a replayed child card shows the label on its collapsed line', async () => 
     try {
         await instance.refreshHistory({ revision: 1 });
         await new Promise((resolve) => setTimeout(resolve, 25));
-        const walk = (node) => node.dataset?.taskId === 'child-1' ? node
-            : (node.children || []).reduce((hit, next) => hit || walk(next), null);
-        const card = walk(globalThis.document.byId.get('chat-messages'));
+        const root = walkCard(globalThis.document.byId.get('chat-messages'), 'root-1');
+        const card = walkCard(root, 'child-1');
         assert.ok(card, 'the child card is minted inside its root');
+        assert.equal(card.dataset.parentTaskId, 'root-1');
         const line = card.querySelector('[data-live-activity]');
         assert.equal(line?.dataset.lead, 'Report to parent');
         assert.doesNotMatch(line?.textContent || '', /Report to parent/);
         assert.match(line?.textContent || '', /The shared class is a false word/);
+    } finally {
+        instance.destroy();
+        restoreDom(prior);
+    }
+});
+
+test('a replayed failed child stays under its own parent, Failed, its line leading with the recorded cause', async () => {
+    const rows = [
+        { chat_id: 2, role: 'system', is_progress: true, content: 'Reading the brief.', narration: true,
+          ts: '2026-10-25T13:35:40Z', task_id: 'root-1' },
+        { ...child({ subagent_event: 'failed', status: 'failed', reason_code: 'provider_unavailable',
+            result: 'Two of three sources were read before the provider stopped answering.',
+            completion_notice: { provider_incident: 'The provider timed out again on retry.' } }),
+          role: 'system', content: '', text: '', narration: false },
+    ];
+    const { prior, mount } = installDom(async (url) => (String(url).startsWith('/api/chat/history')
+        ? { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, messages: rows, window: { complete: true } }) }
+        : { ok: true, json: async () => ({ active_direct_turns: [] }) }));
+    const ws = { on() { return () => {}; }, isConnected: () => true, send() {} };
+    let generation = 0;
+    const stateSnapshots = { begin: () => ({ generation: ++generation, requestedAt: Date.now() }),
+        gate() { return Promise.resolve(this.begin()); }, isCurrent: () => true, apply() {} };
+    const instance = createChatInstance({ ws, state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
+        updateUnreadBadge() {}, stateSnapshots, chatId: 2, idPrefix: 'chat', mountEl: mount, asPanel: true });
+    try {
+        await instance.refreshHistory({ revision: 1 });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const card = walkCard(walkCard(globalThis.document.byId.get('chat-messages'), 'root-1'), 'child-1');
+        assert.ok(card, 'the failed child is minted inside its own root');
+        assert.equal(card.dataset.parentTaskId, 'root-1');
+        assert.equal(card.querySelector('[data-live-phase]')?.textContent, 'Failed');
+        const line = card.querySelector('[data-live-activity]');
+        assert.equal(line?.textContent, 'The provider timed out again on retry.');
+        assert.equal(line?.dataset.lead, undefined);
     } finally {
         instance.destroy();
         restoreDom(prior);

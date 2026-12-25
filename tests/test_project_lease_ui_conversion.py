@@ -99,12 +99,14 @@ def test_ui_conversion_persists_pending_scope_across_restart(tmp_path, monkeypat
 
 
 def test_running_mark_is_noop_pending_mark_follows_binding():
-    from ouroboros.project_lease import mark_task_project, running_project_ids
+    from ouroboros.project_lease import lane_holders, mark_task_project
 
-    running = {"one": {"task": {"id": "one", "project_id": "old"}}}
+    running = {"one": {"task": {"id": "one", "project_id": "old", "workspace_root": "/work/old",
+                                "workspace_mode": "external"}}}
     pending = [{"id": "two", "project_id": "old"}]
     assert not mark_task_project(running, pending, "one", "new", authority="binding")
-    assert running_project_ids(running.values()) == {"old"}
+    assert running["one"]["task"]["project_id"] == "old", "RUNNING keeps its room until it leaves that execution"
+    assert lane_holders(running.values(), pending)[("folder", "/work/old")] == {"one"}, "and its folder's lane"
     assert not mark_task_project(running, pending, "two", "new")
     assert mark_task_project(running, pending, "two", "new", authority="binding")
     assert pending[0]["project_id"] == "new"

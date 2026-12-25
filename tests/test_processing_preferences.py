@@ -29,10 +29,10 @@ def actor_settings(preference=None, **row_fields):
 def test_equal_model_roles_and_ordered_fallback_keep_independent_preferences():
     settings = {GLOBAL: "fast", ROLES: {"main": "standard", "light": "economy",
                 "fallback": ["", "standard", "economy"]},
-                "OUROBOROS_MODEL": "same", "OUROBOROS_MODEL_LIGHT": "same"}
+                "OUROBOROS_MODEL": "same", "OUROBOROS_MODEL_LIGHT": "same", "OUROBOROS_MODEL_VISION": "same"}
     assert [resolve_processing_preference(role, settings=settings) for role in
-            ("main", "light", "vision", "fallback:0", "fallback:1", "fallback:2")] == [
-                "standard", "economy", "fast", "fast", "standard", "economy"]
+            ("main", "light", "vision", "consciousness", "fallback:0", "fallback:1", "fallback:2")] == [
+                "standard", "economy", "fast", "standard", "fast", "standard", "economy"]
     assert resolve_processing_preference("main", override="", settings=settings) == ""
     assert resolve_processing_preference("main", override="economy", settings=settings) == "economy"
     assert resolve_processing_preference(settings={}) == ""
@@ -47,6 +47,9 @@ def test_unconfigured_cross_model_fallback_keeps_the_acting_role_intent(monkeypa
     task = {"task_metadata": {"configured_subagent": snapshot}}
     assert task_processing_preference(task, model_role="subagent:critic") == "economy"
     assert task_processing_preference(task, model_role="fallback:0") == "economy"
+    # Empty Light inherits Main's ordinary tier (3A) before retired env fallback.
+    assert task_processing_preference(task, model_role="light") == "standard"
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai::other-light")
     assert task_processing_preference(task, model_role="light") == "fast"
 
 

@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import datetime
+import json
+import os
 import queue as stdqueue
 import threading
 from types import SimpleNamespace
@@ -29,7 +31,8 @@ def request(env, acting, tid="receipt-child"):
 
 def install_worker(env, monkeypatch):
     from supervisor import state
-    state.init(env.data, total_budget_limit=1000)
+    state.init(env.data)
+    monkeypatch.setenv("TOTAL_BUDGET", "1000")
     state.init_state()
     delivered = []
     # Assignment opens only a ready slot of a live process birth (on-demand pool).
@@ -203,8 +206,33 @@ def test_hard_receipt_write_failure_keeps_existing_refusal(env, monkeypatch, act
 
 
 
+def _catalog_mark(text, subagent_id) -> str:
+    """Whether a catalog (JSON text, as settings and the environment hold it) has a row whose id is ``subagent_id``,
+    without its contents; both ids stripped, as selection compares them, and nothing else of the catalog checked.
+    none: no text; unreadable: not a JSON object, ``items`` not a list, or a row without a non-empty string id;
+    no rows: ``items`` is an empty list."""
+    if text in (None, ""):
+        return "none"
+    try:
+        catalog = json.loads(text) if isinstance(text, str) else text
+    except (TypeError, ValueError):
+        return "unreadable"
+    rows = catalog.get("items") if isinstance(catalog, dict) else None
+    if not isinstance(rows, list):
+        return "unreadable"
+    ids = [row.get("subagent_id") if isinstance(row, dict) else None for row in rows]
+    if not all(isinstance(row_id, str) and row_id.strip() for row_id in ids):
+        return "unreadable"
+    wanted = str(subagent_id or "").strip()
+    present = wanted in {row_id.strip() for row_id in ids}
+    return f"{len(ids)} row(s); row id {wanted!r} {'present' if present else 'absent'}" if ids else "no rows"
+
+
 @pytest.mark.parametrize("journal", ["PERSIST", "WAL"])
 def test_registered_schedule_subagent_reaches_one_worker_after_real_receipt_contention(env, monkeypatch, journal):
+    from ouroboros import settings_integrity
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from ouroboros.tools import control_scheduling
     from ouroboros.tools.registry import ToolRegistry
     from tests._shared import configure_test_subagent
 
@@ -213,6 +241,25 @@ def test_registered_schedule_subagent_reaches_one_worker_after_real_receipt_cont
     write_task_result(env.data, "root", "running", root_task_id="root",
                       task_contract={"delegation_budget": {"may_delegate": True, "may_fan_out": True}})
     subagent_id = configure_test_subagent(monkeypatch, kind="api_model", target="openai/fixture-model")
+    # #3851: a schedule refused naming an unknown subagent, before any contention. The real selection runs untouched;
+    # the catalog it was handed, the environment at its entry and whether the task snapshot holds the catalog key are
+    # kept as they came and described without their contents only if the schedule is refused. They are observations:
+    # neither says which reader or overlay built the catalog, nor that the snapshot is stale.
+    select, handed = control_scheduling.select_subagent_snapshot, []
+
+    def observed(settings, **kwargs):
+        environ, snapshot = settings_integrity.read_environ(), settings_integrity._TASK_SETTINGS.get()
+        handed.append((kwargs.get("subagent_id"), settings.get(SUBAGENTS_SETTING), environ is os.environ,
+                       environ.get(SUBAGENTS_SETTING), snapshot is not None and SUBAGENTS_SETTING in snapshot.settings))
+        return select(settings, **kwargs)
+
+    def handed_marks():
+        return [{"catalog handed to select": _catalog_mark(given, asked),
+                 f"{'process' if process else 'bound'} environment at select entry": _catalog_mark(environment, asked),
+                 "task snapshot holds the catalog key": held}
+                for asked, given, process, environment, held in handed] or "selection not reached"
+
+    monkeypatch.setattr(control_scheduling, "select_subagent_snapshot", observed)
     registry = ToolRegistry(repo_dir=env.source, drive_root=env.data)
     registry._ctx.task_id = registry._ctx.root_task_id = "root"
     registry._ctx.current_chat_id = 7
@@ -221,7 +268,7 @@ def test_registered_schedule_subagent_reaches_one_worker_after_real_receipt_cont
     result = registry.execute_result("schedule_subagent", {
         "subagent_id": subagent_id, "objective": "Inspect the source", "expected_output": "One finding",
         "memory_mode": "empty", "write_surface": "read_only"})
-    assert result.status == "ok", result.text
+    assert result.status == "ok", f"{result.text} (catalogs: {handed_marks()})"
     event = bus.get(timeout=2)
     assert event["type"] == "schedule_subagent" and bus.empty()
     tid = event["task_id"]

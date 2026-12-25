@@ -6,21 +6,25 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { STATUS_READ_LIFETIME_MS } from '../modules/claudexor_status_store.js';
+import { STATUS_READ_LIFETIME_MS, accountRows } from '../modules/claudexor_status_store.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { AUTONOMY_LEVELS } from '../modules/consciousness_autonomy.js';
 import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/consciousness_dashboard.js';
 import { allowancePresentation, costDashboardPresentation, initCosts, subscriptionDoors } from '../modules/costs.js';
 import { focusSettingRow, initDashboard, mountTabSettings } from '../modules/dashboard.js';
+import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { SAFETY_LEVELS } from '../modules/consciousness_words.js';
 import { CODE_PREFIX, applyPayload, setMissTransport } from '../modules/i18n.js';
 import { campaignView, initEvolution, whenMode, whenName, whenWords } from '../modules/evolution.js';
 import { CODECS, GUARDED_WRITERS, HIDDEN_WHEN, bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow,
     settingsSnapshot } from '../modules/settings_controls.js';
+import { quotaSummary } from '../modules/harness_accounts.js';
 import { spendGapsWords } from '../modules/route_editor_primitives.js';
+import { quotaBars } from '../modules/settings_accounts.js';
 import { ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { initStorage } from '../modules/storage.js';
-import { initUpdates } from '../modules/updates.js';
+import { initUpdateStatus } from '../modules/update_status.js';
+import { initUpdates, updateReadingForDashboard, updateVerdict } from '../modules/updates.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -64,12 +68,12 @@ function settingsServer(t, values = {}) {
 }
 
 const MOVED = {
-    'dashboard:consciousness': ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX',
+    'consciousness': ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX',
         'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', 'OUROBOROS_PRESENCE_MAX_ACTIVE'],
-    'dashboard:evolution': ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE',
+    'evolution': ['OUROBOROS_POST_TASK_EVOLUTION', 'OUROBOROS_POST_TASK_EVOLUTION_CADENCE',
         'OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD', 'OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE'],
-    'dashboard:updates': ['OUROBOROS_UPDATE_CHANNEL'],
-    'dashboard:storage': ['OUROBOROS_GC_RETENTION_DAYS'],
+    'updates': ['OUROBOROS_UPDATE_CHANNEL'],
+    'storage': ['OUROBOROS_GC_RETENTION_DAYS'],
 };
 
 test('each moved key is written by exactly one row, on its own tab; the doors write none and are found elsewhere', () => {
@@ -78,10 +82,10 @@ test('each moved key is written by exactly one row, on its own tab; the doors wr
         assert.deepEqual(rowsOf(page).flatMap((row) => row.keys).sort(), [...keys].sort(), `${page} writes nothing else`);
     }
     assert.deepEqual(rowById('OUROBOROS_BG_WAKEUP').keys, ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'], 'the wake range is one row');
-    assert.deepEqual(rowsOf('dashboard:consciousness').map((row) => row.id), ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP',
+    assert.deepEqual(rowsOf('consciousness').map((row) => row.id), ['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP',
         'OUROBOROS_CONSCIOUSNESS_MAX_TASKS', 'consciousness-allowance', 'OUROBOROS_PRESENCE_MAX_ACTIVE', 'consciousness-model', 'consciousness-safety',
         'consciousness-places', 'consciousness-evolution']);
-    assert.deepEqual(rowsOf('dashboard:consciousness', { fold: true }).map((row) => row.id), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
+    assert.deepEqual(rowsOf('consciousness', { fold: true }).map((row) => row.id), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
     for (const id of ['consciousness-allowance', 'consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution']) {
         const door = rowById(id);
         assert.deepEqual([door.control.kind, door.keys, door.aliases], ['door', [], []], `${id}: search finds its setting in its own home`);
@@ -207,7 +211,7 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.deepEqual(sections.map(ids), [['OUROBOROS_CONSCIOUSNESS_AUTONOMY', 'OUROBOROS_BG_WAKEUP', 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS',
         'consciousness-allowance', 'OUROBOROS_PRESENCE_MAX_ACTIVE'],
     ['consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution']], 'the doors in the picture\'s order');
-    assert.deepEqual(ids(card).sort(), rowsOf('dashboard:consciousness').map((row) => row.id).sort(), 'every row of the tab is drawn once');
+    assert.deepEqual(ids(card).sort(), rowsOf('consciousness').map((row) => row.id).sort(), 'every row of the tab is drawn once');
     const fold = card.querySelector('[data-settings-fold]');
     assert.equal(fold.querySelector('summary').textContent, 'More: conversations at once');
     assert.deepEqual(ids(fold), ['OUROBOROS_PRESENCE_MAX_ACTIVE']);
@@ -234,7 +238,7 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     const safetyDoor = rowNode(card, 'consciousness-safety');
     const safetyMeta = safetyDoor.querySelector('.ui-row-meta');
     const safetyCaption = safetyMeta.querySelector('[data-row-caption]');
-    assert.equal(safetyCaption.textContent, 'Checks selected commands without inspecting the files they run or limiting program access.');
+    assert.equal(safetyCaption.textContent, 'Checks selected commands and edits. It does not inspect files a command loads or restrict program access.');
     assert.equal(safetyDoor.hasAttribute('data-no-meta'), false, 'the caption is shown');
     for (const [stored, value] of [['light', 'Outgoing'], ['off', 'Off'], ['unrecognized', ''], [undefined, ''], ['full', '+ Commands']]) {
         if (stored === undefined) delete server.stored.OUROBOROS_CONSCIOUSNESS_SAFETY_MODE;
@@ -244,7 +248,7 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
         assert.equal(rowNode(card, 'consciousness-safety'), safetyDoor, 'the same door survives a settings read');
         assert.equal(safetyMeta.querySelector('[data-row-caption]'), safetyCaption);
         assert.equal(safetyDoor.querySelector('[data-row-value]').textContent, value);
-        assert.equal(safetyCaption.textContent, stored === 'full' ? 'Checks selected commands without inspecting the files they run or limiting program access.' : '');
+        assert.equal(safetyCaption.textContent, stored === 'full' ? 'Checks selected commands and edits. It does not inspect files a command loads or restrict program access.' : '');
         assert.equal(safetyDoor.hasAttribute('data-no-meta'), stored !== 'full');
     }
     // The summary's refresh (every 20 s) and a save elsewhere repaint around the card: its nodes and a typed draft stay.
@@ -265,17 +269,18 @@ test('Consciousness: its cards are drawn once beside the summary; a refresh leav
     assert.equal(result(card, 'OUROBOROS_CONSCIOUSNESS_MAX_TASKS'), 'Saved · applies from the next wake · was 5 · Undo');
     // A range upside down is refused in its row; nothing is sent.
     const [shortest, longest] = range.querySelectorAll('[data-setting-control]');
-    shortest.value = '120';
-    longest.value = '5';
-    await card.fire('change', { target: longest });
-    await settle();
+    const type = async (field, value) => {
+        field.value = value;
+        await card.fire('input', { target: field });
+        await card.fire('change', { target: field });
+        await settle();
+    };
+    await type(longest, '3');
     assert.equal(result(card, 'OUROBOROS_BG_WAKEUP'), 'Not saved. The shortest wait is above the longest.');
     assert.equal(server.posts.length, 1);
     // A saved range says itself anew in minutes or hours.
-    shortest.value = '10';
-    longest.value = '10';
-    await card.fire('change', { target: longest });
-    await settle();
+    await type(longest, '10');
+    await type(shortest, '10');
     assert.equal(range.querySelector('[data-row-caption]').textContent, 'It wakes every 10 minutes.');
     // The allowance door opens its row in Costs; the model door its role in Models, which leads back here; the places
     // door opens Circles.
@@ -313,7 +318,13 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
         rows.paint();
         const node = rowNode(host, range.id);
         const fields = node.querySelectorAll('[data-setting-control]');
-        const type = async (a, b) => { fields[0].value = a; fields[1].value = b; await host.fire('change', { target: fields[1] }); await settle(); };
+        const type = async (a, b) => {
+            for (const [i, value] of [a, b].entries()) if (fields[i].value !== value) {
+                fields[i].value = value;
+                await host.fire('input', { target: fields[i] });
+            }
+            await host.fire('change', { target: fields[1] }); await settle();
+        };
         return { host, rows, fields, type, seen: () => [...fields.map((input) => input.value), node.querySelector('[data-setting-unit]').textContent],
             names: () => fields.map((input) => input.getAttribute('aria-label')), line: () => result(host, range.id) };
     };
@@ -330,14 +341,14 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     // once saved, and "was" says the old pair as it read.
     let view = await mount([300, 7200]);
     await view.type('1.5', '120');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 });
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } });
     assert.deepEqual([view.seen(), view.names()], [['90', '7200', 's'], inSeconds]);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 5 to 120 min · Undo');
     // Undo puts back the exact seconds, on the tokens the save installed, and they read in minutes again.
     const installed = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
     await view.host.fire('click', { target: rowNode(view.host, range.id).querySelector('[data-setting-undo]') });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 7200, if_unchanged: installed });
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, if_unchanged: installed });
     assert.deepEqual([server.stored[MIN], server.stored[MAX]], [300, 7200]);
     assert.deepEqual(view.seen(), ['5', '120', 'min']);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 90 to 7200 s · Undo');
@@ -353,7 +364,8 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     assert.equal(server.posts.length, sent);
     // A decimal comma, as a phone's decimal key types it in many languages, reads as the point in minutes.
     await view.type('1,5', '120');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 }, 'one and a half minutes, typed with a comma');
+    const patch = () => Object.fromEntries(Object.entries(server.posts.at(-1)).filter(([key]) => key !== 'if_unchanged'));
+    assert.deepEqual(patch(), { [MIN]: 90 }, 'one and a half minutes, typed with a comma');
     // In seconds the seconds go out as typed, and the bound is said in seconds.
     view = await mount([301, 3600]);
     for (const typed of [['59', '3600'], ['90,5', '3600']]) {
@@ -361,22 +373,22 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
         assert.equal(view.line(), 'Not saved. Enter a number, 60 or more.', `${typed.join(' to ')}: seconds read as before`);
     }
     await view.type('301', '7200');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 301, [MAX]: 7200 });
+    assert.deepEqual(patch(), { [MAX]: 7200 });
     assert.equal(view.line(), 'Saved · applies from the next wake · was 301 to 3600 s · Undo');
     // A decimal minute goes out as the whole second it names: 1.01 min is 60.6 s, so 61 s.
     view = await mount([300, 3600]);
     await view.type('1.01', '60');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 61, [MAX]: 3600 }, 'rounded to a whole second');
+    assert.deepEqual(patch(), { [MIN]: 61 }, 'rounded to a whole second');
     // Undo from a pair that was not whole minutes puts its exact seconds back, on the tokens the save installed, and the
     // pair reads in seconds again.
     view = await mount([300, 3601]);
     await view.type('300', '3600');
-    assert.deepEqual([server.posts.at(-1), view.seen(), view.names()], [{ [MIN]: 300, [MAX]: 3600 }, ['5', '60', 'min'], inMinutes]);
+    assert.deepEqual([patch(), view.seen(), view.names()], [{ [MAX]: 3600 }, ['5', '60', 'min'], inMinutes]);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 300 to 3601 s · Undo');
     const fromSave = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
     await view.host.fire('click', { target: rowNode(view.host, range.id).querySelector('[data-setting-undo]') });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 3601, if_unchanged: fromSave }, 'the exact old seconds, on the installed tokens');
+    assert.deepEqual(server.posts.at(-1), { [MAX]: 3601, if_unchanged: fromSave }, 'the exact old seconds, on the installed tokens');
     assert.deepEqual([view.seen(), view.names()], [['300', '3601', 's'], inSeconds]);
     assert.equal(view.line(), 'Saved · applies from the next wake · was 5 to 60 min · Undo');
     // The unit never changes under a field in use: from 90 to 300 s the shortest becomes 120 s (whole minutes now)
@@ -387,13 +399,13 @@ test('the wake range reads in minutes while both bounds are whole minutes; secon
     view.fields[1].focus();
     await view.host.fire('change', { target: view.fields[0] });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 120, [MAX]: 300 });
+    assert.deepEqual(patch(), { [MIN]: 120 });
     view.rows.paint();
     assert.deepEqual(view.seen(), ['120', '300', 's'], 'the unit holds while a field of the range is in use');
     view.fields[1].value = '600';
     await view.host.fire('change', { target: view.fields[1] });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 120, [MAX]: 600 }, 'its 600 is seconds, as it read');
+    assert.deepEqual(patch(), { [MAX]: 600 }, 'its 600 is seconds, as it read');
     // Moving between its two fields keeps the unit (while focus moves, the engine has no focused element)...
     globalThis.document.activeElement = null;
     await view.host.fire('focusout', { target: view.fields[1], relatedTarget: view.fields[0] });
@@ -452,7 +464,7 @@ test('the wake range writes its fields\' names and its unit word only when its u
     fields[0].value = '1.5';
     await host.fire('change', { target: fields[0] });
     await settle();
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, [MAX]: 7200 });
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 90, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } });
     assert.deepEqual(writes.splice(0).sort(), ['Longest wait, in seconds', 'Shortest wait, in seconds', 's'], 'a unit change writes once');
     overlay();
     writes.splice(0);
@@ -477,9 +489,16 @@ test('Undo on the wake range and the evolution choice sends the old values back 
     const press = async (id) => { await host.fire('click', { target: undo(id) }); await settle(); };
     // The range: both old numbers go back in one body, each key under the token its own save installed.
     const [shortest, longest] = rowNode(host, range.id).querySelectorAll('[data-setting-control]');
-    const type = async (a, b) => { shortest.value = a; longest.value = b; await host.fire('change', { target: longest }); await settle(); };
+    const type = async (a, b) => {
+        shortest.value = a;
+        await host.fire('input', { target: shortest });
+        longest.value = b;
+        await host.fire('input', { target: longest });
+        await host.fire('change', { target: longest }); await settle();
+    };
     await type('10', '60');
-    assert.deepEqual(server.posts.at(-1), { [MIN]: 600, [MAX]: 3600 }, 'typed in minutes, sent in seconds');
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 600, [MAX]: 3600, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } },
+        'both edited bounds in seconds, each protected');
     assert.equal(result(host, range.id), 'Saved · applies from the next wake · was 5 to 120 min · Undo');
     const installed = { [MIN]: server.tokens[MIN], [MAX]: server.tokens[MAX] };
     await press(range.id);
@@ -511,6 +530,67 @@ test('Undo on the wake range and the evolution choice sends the old values back 
     await press(when.id);
     assert.deepEqual(server.stored, stored, 'a stale token on one key of the pair writes neither');
     assert.equal(result(host, when.id), 'Changed on another device. This is the current value.');
+    rows.dispose();
+});
+
+test('wake bounds keep refused and queued edits, but validate a clean bound against its new read', async (t) => {
+    const [MIN, MAX] = ['OUROBOROS_BG_WAKEUP_MIN', 'OUROBOROS_BG_WAKEUP_MAX'];
+    const range = rowById('OUROBOROS_BG_WAKEUP');
+    const server = settingsServer(t, { [MIN]: 300, [MAX]: 600 });
+    const host = new NodeStub();
+    server.mount.appendChild(host);
+    host.innerHTML = settingsRow(range);
+    const rows = bindSettingRows(host);
+    await readSettings();
+    const [shortest, longest] = host.querySelectorAll('[data-setting-control]');
+    const type = async (field, value) => {
+        field.value = value;
+        await host.fire('input', { target: field });
+        await host.fire('change', { target: field });
+        await settle();
+    };
+    await type(shortest, '15');
+    assert.deepEqual([shortest.value, longest.value, server.posts], ['15', '10', []]);
+    assert.match(result(host, range.id), /shortest wait is above/);
+    await type(longest, '20');
+    assert.deepEqual(server.posts, [{ [MIN]: 900, [MAX]: 1200, if_unchanged: { [MIN]: `${MIN}@0`, [MAX]: `${MAX}@0` } }]);
+    const tokens = { ...server.tokens };
+    await host.fire('click', { target: host.querySelector('[data-setting-undo]') });
+    await settle();
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 300, [MAX]: 600, if_unchanged: tokens });
+    assert.deepEqual([shortest.value, longest.value], ['5', '10']);
+
+    longest.focus();  // a field may still display its previous text while it has focus
+    server.stored[MAX] = 1200;
+    server.tokens[MAX] = 'another-device';
+    await readSettings();
+    assert.equal(longest.value, '10');
+    const before = server.tokens[MIN];
+    await type(shortest, '15');
+    assert.deepEqual(server.posts.at(-1), { [MIN]: 900, if_unchanged: { [MIN]: before, [MAX]: 'another-device' } });
+    assert.equal(server.stored[MAX], 1200);
+    globalThis.document.activeElement = null;
+    await host.fire('focusout', { target: longest });
+    assert.equal(longest.value, '20');
+
+    const gate = deferred(), route = server.routes.get('/api/settings');
+    t.after(() => gate.resolve());
+    server.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method === 'POST') await gate.promise;
+        return route(url, init);
+    });
+    const count = server.posts.length;
+    await type(shortest, '10');
+    assert.equal(shortest.disabled || longest.disabled, false, 'the pair can still be edited');
+    await type(longest, '25');
+    await type(shortest, '15');  // as it was before the pending write, not as it will be afterwards
+    await type(longest, '30');
+    assert.deepEqual([shortest.value, longest.value], ['15', '30']);
+    gate.resolve();
+    await settle();
+    assert.deepEqual(server.posts.slice(count).map(({ if_unchanged, ...body }) => body), [{ [MIN]: 600 }, { [MIN]: 900, [MAX]: 1800 }]);
+    assert.equal(server.posts.at(-1).if_unchanged[MIN], `${MIN}@6`, 'the follow-up uses the landed first write’s token');
+    assert.deepEqual([server.stored[MIN], server.stored[MAX], shortest.value, longest.value], [900, 1800, '15', '30']);
     rows.dispose();
 });
 
@@ -791,7 +871,7 @@ test('a card says what its rows add from the last read, and only then: captions 
     // A card without `rows` takes every row no other card names; its title and lead are text, never markup.
     const [first, rest] = host.querySelectorAll('section');
     assert.deepEqual(first.querySelectorAll('[data-setting-row]').map((node) => node.dataset.settingRow), ['OUROBOROS_CONSCIOUSNESS_MAX_TASKS', 'consciousness-allowance']);
-    assert.equal(rest.querySelectorAll('[data-setting-row]').length, rowsOf('dashboard:consciousness').length - 2);
+    assert.equal(rest.querySelectorAll('[data-setting-row]').length, rowsOf('consciousness').length - 2);
     assert.deepEqual([rest.querySelector('.dashboard-card-title').textContent, rest.querySelector('.dashboard-settings-lead').textContent, rest.querySelector('b')],
         ['B &lt;b&gt;', 'L &amp; l', null]);
     mounted.dispose();
@@ -952,6 +1032,783 @@ test('the Dashboard owns only its list level; a jump keeps its return while its 
     dashboard.destroy();
 });
 
+// ---- The list's answers: one reading of each quantity on one screen ----------------------------------------------
+
+test('the Updates row says its open page; left, the newer of the page\'s and the header\'s answers: a newer check wins, an older never', (t) => {
+    const { mount } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    const row = dashboard.page.querySelector('[data-dashboard-tab="updates"]');
+    const said = () => row.querySelector('[data-dashboard-answer]').textContent;
+    const status = (latest, at) => ({ current_version: '7.13.2', latest_version: latest, available: true, safe_to_apply: true,
+        behind: 7, local_changes: 'absent', checked_at: at });
+    const [first, second, third] = ['2026-11-29T17:00:00Z', '2026-11-29T18:00:00Z', '2026-11-29T19:00:00Z'];
+    dashboard.noteUpdateStatus(status('7.13.3', first));
+    assert.equal(said(), '7.13.2 → 7.13.3', 'before the page answers, the header\'s reading');
+    dashboard.setTabAnswer('updates', { text: '7.13.2 → 7.13.3', owner: true, checkedAt: first });
+    dashboard.noteUpdateStatus(status('7.13.4', second));
+    assert.equal(said(), '7.13.2 → 7.13.3', 'while the page is open the row says what the page says');
+    dashboard.activateTab('costs');
+    assert.equal(said(), '7.13.2 → 7.13.4', 'left, the header\'s newer check is not held behind the page\'s older answer');
+    dashboard.setTabAnswer('updates', { text: 'Loading update status…', owner: false, checkedAt: first });
+    assert.equal(said(), '7.13.2 → 7.13.4', 'a later answer about an older check takes nothing back');
+    dashboard.setTabAnswer('updates', { text: 'Ouroboros needs a restart before updates can continue', owner: false, checkedAt: second });
+    dashboard.noteUpdateStatus(status('7.13.4', second));
+    assert.equal(said(), 'Ouroboros needs a restart before updates can continue',
+        'of one check, the answer that changed last; the header painting the same status again is nothing new');
+    dashboard.noteUpdateStatus(status('7.13.5', third));
+    assert.equal(said(), '7.13.2 → 7.13.5');
+    dashboard.activateTab('updates');
+    assert.equal(said(), 'Ouroboros needs a restart before updates can continue', 'open again, the page\'s own answer until it reads');
+    dashboard.destroy();
+});
+
+test('the closed Dashboard Updates row drops an offer on a fresh checkout refusal', (t) => {
+    const { mount } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const dashboard = initDashboard({ state: { activePage: 'dashboard', dashboardActiveSubtab: 'costs' } });
+    const row = dashboard.page.querySelector('[data-dashboard-tab="updates"]');
+    const said = () => row.querySelector('[data-dashboard-answer]').textContent;
+    const offer = { managed: true, update_channel: 'development', current_version: '7.13.2', current_sha: 'a'.repeat(40),
+        latest_version: '7.13.3', available: true, safe_to_apply: true, check_ok: true, checked_at: '2026-12-06T12:00:00Z',
+        local_changes: 'absent' };
+    const refused = { ...offer, current_sha: '', latest_version: '', available: false, safe_to_apply: false,
+        check_ok: false, checked_at: '', warnings: ['git_checkout_unverified:proof unavailable'] };
+    dashboard.noteUpdateStatus(offer, { ticket: 2 });
+    assert.equal(said(), '7.13.2 → 7.13.3');
+    dashboard.noteUpdateStatus(refused, { ticket: 1 });
+    assert.equal(said(), '7.13.2 → 7.13.3');
+    dashboard.noteUpdateStatus(refused, { ticket: 3 });
+    assert.equal(said(), 'Updates are waiting for Git');
+    dashboard.noteUpdateStatus(offer, { ticket: 2 });
+    assert.equal(said(), 'Updates are waiting for Git');
+    const checked = { ...offer, checked_at: '2026-12-06T12:10:00Z' };
+    dashboard.noteUpdateStatus(checked, { ticket: 4 });
+    dashboard.noteUpdateStatus(checked, { ticket: 6 }); // New observation even though the printed offer is unchanged.
+    dashboard.noteUpdateStatus(refused, { ticket: 5 });
+    assert.equal(said(), '7.13.2 → 7.13.3');
+    dashboard.destroy();
+});
+
+test('the Updates row follows the channel the header read even under an older stamp; a late answer of the channel it left changes nothing', (t) => {
+    const { mount } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    const row = dashboard.page.querySelector('[data-dashboard-tab="updates"]');
+    const said = () => row.querySelector('[data-dashboard-answer]').textContent;
+    const status = (channel, latest, at) => ({ update_channel: channel, current_version: '7.13.2', latest_version: latest,
+        available: true, safe_to_apply: true, behind: 7, local_changes: 'absent', checked_at: at });
+    const page = (channel, latest, at) => ({ text: `7.13.2 → ${latest}`, owner: true, checkedAt: at, channel });
+    dashboard.noteUpdateStatus(status('development', '7.13.5', '2026-11-29T18:00:00Z'));
+    dashboard.setTabAnswer('updates', page('development', '7.13.5', '2026-11-29T18:00:00Z'));
+    dashboard.activateTab('costs');
+    assert.equal(said(), '7.13.2 → 7.13.5');
+    dashboard.noteUpdateStatus(status('stable', '7.13.3', '2026-11-29T17:00:00Z'));
+    assert.equal(said(), '7.13.2 → 7.13.3', 'a check of another channel is that channel\'s first reading, not an older one');
+    dashboard.setTabAnswer('updates', page('development', '7.13.6', '2026-11-29T18:30:00Z'));
+    assert.equal(said(), '7.13.2 → 7.13.3', 'a late page answer of the channel the header left takes nothing back');
+    dashboard.activateTab('updates');
+    assert.equal(said(), '7.13.2 → 7.13.6', 'open, the row says what its page says');
+    dashboard.setTabAnswer('updates', page('stable', '7.13.3', '2026-11-29T17:00:00Z'));
+    dashboard.activateTab('costs');
+    assert.equal(said(), '7.13.2 → 7.13.3', 'the page caught up with the channel');
+    dashboard.destroy();
+});
+
+test('Dashboard short answers reformat the same Updates and Storage readings without another read or losing selection', async (t) => {
+    const { mount, routes, document, window, ws, calls } = settingsServer(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    const panel = (tab) => dashboard.page.querySelector(`#dashboard-panel-${tab}`);
+    const answer = (tab) => dashboard.page.querySelector(`[data-dashboard-tab="${tab}"]`).querySelector('[data-dashboard-answer]');
+    const publish = (tab) => (reading) => dashboard.setTabAnswer(tab, reading);
+    const seen = { update_channel: 'stable', current_version: '7.13.3', available: false, checked_at: '2026-12-05T12:00:00Z' };
+    routes.set('/api/update/status', response({ ...seen, check_ok: true }));
+    const failed = { ...seen, check_ok: false };
+    dashboard.noteUpdateStatus(failed);
+    initUpdates({ mount: panel('updates'), state, ws, onTabAnswer: publish('updates') });
+    shown(window, 'updates');
+    await settle();
+    const heading = panel('updates').querySelector('#updates-summary');
+    const check = panel('updates').querySelector('#btn-update-primary');
+    const order = [];
+    const language = (payload) => {
+        globalThis.document = undefined; // the DOM stub tests the event consumers, not the overlay's browser traversal
+        try { applyPayload(payload); } finally { globalThis.document = document; }
+        window.dispatchEvent(new CustomEvent('ouro:language-changed'));
+    };
+    setMissTransport(() => Promise.resolve(null));
+    t.after(() => {
+        const previous = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window, document });
+        try { dashboard.destroy(); } finally { Object.assign(globalThis, previous); }
+        applyPayload({ language: 'en', english: true });
+    });
+    const ru = { language: 'ru', english: false, entries: {
+        'Up to date · {version}': { text: 'Актуальна {version}' },
+        'Could not check': { text: 'Проверка не удалась' },
+        '{count} bytes': { text: '{count} байта' },
+        'This count stopped: {reason}. Showing the count from {when}.': { text: 'Сбой: {reason}. Замер от {when}.' },
+        'Literal fixture reason': { text: 'A raw diagnostic must not become chrome' },
+    } };
+    check.focus();
+    const beforeUpdate = calls.length;
+    language(ru);
+    order.push([heading.textContent, answer('updates').textContent]);
+    assert.ok(panel('updates').querySelector('#updates-summary') === heading);
+    assert.ok(document.activeElement === check);
+    assert.equal(calls.length, beforeUpdate);
+    language({ ...ru, entries: { ...ru.entries, 'Up to date · 7.13.3': { text: 'Авторская строка 7.13.3', provenance: 'owner' } } });
+    order.push([heading.textContent, answer('updates').textContent]);
+    assert.equal(calls.length, beforeUpdate);
+
+    routes.set('/api/storage', response({ count: { bytes: 23, finished_at: seen.checked_at, places: [] }, error: { message: 'Literal fixture reason.' } }));
+    const storage = initStorage({ mount: panel('storage'), state, onTabAnswer: publish('storage') });
+    dashboard.activateTab('storage');
+    await settle();
+    const total = panel('storage').querySelector('.storage-total');
+    const measure = panel('storage').querySelector('[data-storage-action="measure"]');
+    const detail = panel('storage').querySelector('[data-storage-status]');
+    const leaf = document.createTextNode(total.textContent);
+    Object.defineProperty(leaf, 'length', { get: () => leaf.data.length });
+    total.textContent = ''; total.appendChild(leaf); // NodeStub stores ordinary HTML words inline; make this one a DOM Text.
+    let restored;
+    document.getSelection = () => ({ rangeCount: 1, anchorNode: leaf, focusNode: leaf, anchorOffset: leaf.length, focusOffset: 0,
+        setBaseAndExtent: (...args) => { restored = args; } });
+    measure.focus();
+    const beforeStorage = calls.length;
+    language({ language: 'en', english: true });
+    order.push([total.textContent, answer('storage').textContent]);
+    assert.equal(calls.length, beforeStorage);
+    assert.equal(detail.textContent.includes('Literal fixture reason'), true, 'the real reason is a literal in a translated sentence');
+    assert.ok(panel('storage').querySelector('.storage-total') === total);
+    assert.ok(document.activeElement === measure);
+    language(ru);
+    order.push([total.textContent, answer('storage').textContent]);
+    // Repeating the header after a dictionary change is still the same observation, even at equal checked_at.
+    dashboard.noteUpdateStatus(failed);
+    order.push(answer('updates').textContent);
+    dashboard.noteUpdateStatus({ ...failed, update_channel: 'development', checked_at: '2026-12-05T11:00:00Z' });
+    dashboard.setTabAnswer('updates', { text: 'Stale channel', channel: 'stable', checkedAt: seen.checked_at });
+    order.push(answer('updates').textContent);
+    assert.equal(calls.length, beforeStorage);
+    storage.destroy();
+    const diagnostic = JSON.stringify(order);
+    assert.deepEqual(order, [['Актуальна 7.13.3', 'Актуальна 7.13.3'], ['Авторская строка 7.13.3', 'Авторская строка 7.13.3'],
+        ['23 bytes', '23 bytes'], ['23 байта', '23 байта'], 'Актуальна 7.13.3', 'Проверка не удалась'], diagnostic);
+    assert.ok(total.firstChild === leaf);
+    assert.ok(restored?.length === 4 && restored[0] === leaf && restored[2] === leaf, 'both ends on the same Text');
+    assert.deepEqual([restored[1], restored[3]], ['23 байта'.length, 0], 'preserve the backward selection');
+});
+
+test('the Updates row keeps a selected version on its words when the words around it change language or repeat', (t) => {
+    const { mount, document, window } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    setMissTransport(() => Promise.resolve(null));
+    const quietly = (payload) => {
+        const kept = globalThis.document;
+        globalThis.document = undefined; // the DOM stub tests the event consumers, not the overlay's browser traversal
+        try { applyPayload(payload); } finally { globalThis.document = kept; }
+    };
+    t.after(() => quietly({ language: 'en', english: true }));
+    const language = (payload) => { quietly(payload); window.dispatchEvent(new CustomEvent('ouro:language-changed')); };
+    const current = { update_channel: 'stable', current_version: '7.13.3', available: false, check_ok: true, checked_at: '2026-12-05T12:00:00Z' };
+    dashboard.noteUpdateStatus(current);
+    const words = dashboard.page.querySelector('[data-dashboard-tab="updates"]').querySelector('[data-dashboard-answer]');
+    let data = words.textContent, writes = 0;
+    const leaf = document.createTextNode('');
+    Object.defineProperty(leaf, 'data', { get: () => data, set: (value) => { writes += 1; data = value; } });
+    words.textContent = ''; words.appendChild(leaf); // NodeStub stores ordinary words inline; make these one DOM Text.
+    const selection = { rangeCount: 1, anchorNode: leaf, focusNode: leaf, anchorOffset: 0, focusOffset: 0,
+        setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) { Object.assign(selection, { anchorNode, anchorOffset, focusNode, focusOffset }); } };
+    document.getSelection = () => selection;
+    const select = (backward) => {
+        const from = data.indexOf('7.13.3');
+        Object.assign(selection, backward ? { anchorOffset: from + 6, focusOffset: from } : { anchorOffset: from, focusOffset: from + 6 });
+    };
+    const selected = () => [data.slice(Math.min(selection.anchorOffset, selection.focusOffset), Math.max(selection.anchorOffset, selection.focusOffset)),
+        selection.anchorOffset > selection.focusOffset];
+    assert.equal(data, 'Up to date · 7.13.3');
+    select(false);
+    language({ language: 'ru', english: false, entries: { 'Up to date · {version}': { text: 'Актуальна {version}' } } });
+    assert.deepEqual([data, ...selected(), words.firstChild === leaf], ['Актуальна 7.13.3', '7.13.3', false, true],
+        'the version keeps its selection when the words before it are said in another language');
+    select(true);
+    language({ language: 'en', english: true });
+    assert.deepEqual([data, ...selected()], ['Up to date · 7.13.3', '7.13.3', true], 'a backward selection stays backward');
+    const held = [writes, selection.anchorOffset, selection.focusOffset];
+    dashboard.noteUpdateStatus({ ...current });
+    assert.deepEqual([writes, selection.anchorOffset, selection.focusOffset], held, 'the same reading again writes nothing');
+    dashboard.destroy();
+});
+
+test('a channel saved while the page and the version row have answers out: nothing of the channel left returns, on the page or its closed row, and the new selection\'s reading follows', async (t) => {
+    const { mount, routes, window, ws, calls } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    // The column's version row, where the header (update_status.js) puts its check.
+    const foot = new NodeStub(); foot.className = 'sidebar-foot-meta'; mount.append(foot);
+    const version = new NodeStub('span'); version.id = 'nav-version'; version.textContent = '7.13.3'; foot.append(version);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    const panel = dashboard.page.querySelector('#dashboard-panel-updates');
+    const row = () => dashboard.page.querySelector('[data-dashboard-tab="updates"]').querySelector('[data-dashboard-answer]').textContent;
+    const summary = () => panel.querySelector('#updates-summary').textContent;
+    const checks = () => calls.filter((url) => url === '/api/update/check').length;
+    // A description writer that can still save: its door stands through the change of selection (afterChannelSave).
+    const writer = { request: { task_id: 'describe-1', status: 'requested' } };
+    const stable = { update_channel: 'stable', current_version: '7.13.3', available: false, check_ok: true,
+        checked_at: '2026-12-05T12:00:00Z', letter: writer };
+    const pageReads = [], posts = [], headerReads = [], published = [];
+    routes.set('/api/update/status', () => new Promise((resolve) => pageReads.push(resolve)));
+    routes.set('/api/update/check', () => new Promise((resolve) => posts.push(resolve)));
+    initUpdates({ mount: panel, state, ws, onTabAnswer: (reading) => { published.push(reading.key); dashboard.setTabAnswer('updates', reading); } });
+    // The header reads on its own; its presses go through api_client.updateCheck, which coalesces them by selection.
+    const header = initUpdateStatus({ readStatus: () => new Promise((resolve) => headerReads.push(resolve)),
+        onStatus: dashboard.noteUpdateStatus });
+    const checker = mount.querySelector('#nav-version-check');
+    headerReads.shift()({ ...stable });
+    shown(window, 'updates');
+    await settle();
+    pageReads.shift()(response({ ...stable }));
+    await settle();
+    const primary = panel.querySelector('#btn-update-primary');
+    assert.deepEqual([published.at(-1), primary.dataset.action], ['Up to date · 7.13.3', 'check']);
+    // The version row's check of Stable fails: the row holds that failure, and the closed Dashboard row would say it.
+    checker.dispatchEvent({ type: 'click' });
+    await settle();
+    posts.shift()(response({ update_channel: 'stable', current_version: '7.13.3', available: false, check_ok: false,
+        warnings: ['E_OLD_CHANNEL'], checked_at: stable.checked_at }));
+    await settle();
+    // Then, all for Stable: the page's passive read is out, its Check waits behind it, and the version row checks again.
+    ws.emit('update_progress_changed');
+    await primary.fire('click', { target: primary });
+    checker.dispatchEvent({ type: 'click' });
+    await settle();
+    const card = panel.querySelector('[data-updates-settings]');
+    const at = published.length;
+    await card.fire('click', { target: card.querySelectorAll('[data-setting-value]').find((choice) => choice.dataset.settingValue === 'qa') });
+    await settle();
+    assert.deepEqual([published.at(-1), panel.querySelector('#updates-meta').textContent.includes('stable'),
+        Boolean(panel.querySelector('#updates-letter-task').querySelector('[data-open-task="describe-1"]'))],
+    ['Loading update status…', false, true], 'the save keeps the writer\'s door and nothing of Stable');
+    dashboard.activateTab('costs');
+    assert.equal(row(), 'Update status is unknown', 'the closed row keeps no failure of the channel left');
+    const before = checks();
+    // The page's read of Stable answers late and is dropped; its waiting Check runs for the new selection with a POST
+    // of its own, never joining the version row's Stable check still out.
+    pageReads.shift()(response({ ...stable }));
+    await settle();
+    assert.deepEqual([checks() - before, summary(), row()], [1, 'Checking the official channel…', 'Checking the official channel…']);
+    // The version row's own first read names QA; then its Stable check answers late, with an offer.
+    headerReads.shift()({ update_channel: 'qa', current_version: '7.13.3', available: false, check_ok: null,
+        warnings: ['official_status_requires_check'] });
+    await settle();
+    assert.equal(row(), 'Not checked');
+    posts.shift()(response({ update_channel: 'stable', current_version: '7.13.3', latest_version: '7.13.9', available: true,
+        safe_to_apply: true, local_changes: 'absent', check_ok: true, checked_at: '2026-12-05T12:01:00Z' }));
+    await settle();
+    assert.deepEqual([row(), mount.querySelector('#update-pill').hidden], ['Not checked', true], 'the late offer of Stable shows nowhere');
+    posts.shift()(response({ update_channel: 'qa', current_version: '7.13.3', latest_version: '7.14.0', available: true,
+        safe_to_apply: true, local_changes: 'absent', check_ok: true, checked_at: '2026-12-05T12:05:00Z', letter: writer }));
+    await settle();
+    const stale = ['Could not check', 'Up to date · 7.13.3', '7.13.3 → 7.13.9'];
+    assert.deepEqual([published.slice(at).some((key) => stale.includes(key)), summary(), row()],
+        [false, 'Update available: 7.13.3 → 7.14.0', '7.13.3 → 7.14.0'], 'the first check of QA is the page\'s and the row\'s');
+    header.dispose();
+    dashboard.destroy();
+});
+
+test('a late unchecked header read of the same channel keeps the closed Updates offer, but newer facts still speak', async (t) => {
+    const { mount, routes, window, document, ws, calls } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'qa' });
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const foot = new NodeStub(); foot.className = 'sidebar-foot-meta'; mount.append(foot);
+    const version = new NodeStub('span'); version.id = 'nav-version'; version.textContent = '7.13.3'; foot.append(version);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    const panel = dashboard.page.querySelector('#dashboard-panel-updates');
+    const tab = dashboard.page.querySelector('[data-dashboard-tab="updates"]');
+    const row = () => [tab.querySelector('[data-dashboard-answer]').textContent, tab.querySelector('.dashboard-row-mark').hidden];
+    const unchecked = { update_channel: 'qa', current_version: '7.13.3', available: false, check_ok: null,
+        warnings: ['official_status_requires_check'] };
+    const writer = { request: { task_id: 'describe-1', status: 'requested' } };
+    const offer = { ...unchecked, latest_version: '7.14.0', available: true, safe_to_apply: true,
+        local_changes: 'absent', checked_at: '2026-12-05T12:05:00Z', check_ok: true, letter: writer };
+    routes.set('/api/update/status', response({ ...unchecked, letter: writer }));
+    routes.set('/api/update/check', response(offer));
+    initUpdates({ mount: panel, state, ws, onTabAnswer: (answer) => dashboard.setTabAnswer('updates', answer) });
+    const reads = [];
+    const header = initUpdateStatus({ readStatus: () => new Promise((resolve) => reads.push(resolve)), onStatus: dashboard.noteUpdateStatus });
+    t.after(() => {
+        const previous = { window: globalThis.window, document: globalThis.document };
+        Object.assign(globalThis, { window, document });
+        try {
+            header.dispose();
+            dashboard.destroy();
+        } finally { Object.assign(globalThis, previous); }
+    });
+    shown(window, 'updates');
+    await settle();
+    assert.deepEqual(row(), ['Not checked', true]);
+    await panel.querySelector('#btn-update-primary').fire('click');
+    await settle();
+    dashboard.activateTab('costs');
+    assert.deepEqual(row(), ['7.13.3 → 7.14.0', false]);
+    const before = calls.length;
+    reads.shift()(unchecked); // its snapshot was captured before the panel's check
+    await settle();
+    const afterLate = row();
+    assert.equal(calls.length, before, 'publishing the delayed status causes no new request');
+    assert.equal(reads.length, 0, 'neither reader retries to arbitrate the closed row');
+
+    const observe = async (status) => {
+        const read = header.refresh();
+        reads.shift()(status);
+        await read;
+        return row();
+    };
+    const restart = await observe({ ...unchecked, update_progress: { operation_id: 'update-1', result: 'restart_required' } });
+    const upToDate = await observe({ ...unchecked, warnings: [], checked_at: '2026-12-05T12:06:00Z',
+        update_progress: { operation_id: 'update-1', outcome: 'applied' }, update_tx: { active: false } });
+    const otherChannel = await observe({ ...unchecked, update_channel: 'stable' });
+    assert.deepEqual([afterLate, restart, upToDate, otherChannel], [
+        ['7.13.3 → 7.14.0', false], ['The update needs a restart that could not be requested automatically', true],
+        ['Up to date · 7.13.3', true], ['Not checked', true],
+    ]);
+});
+
+test('the closed Updates row keeps a checked channel during an unread panel snapshot, but follows newer installation stages', async (t) => {
+    const { mount, routes, window, ws } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'qa' });
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    const panel = dashboard.page.querySelector('#dashboard-panel-updates');
+    const tab = dashboard.page.querySelector('[data-dashboard-tab="updates"]');
+    const row = () => tab.querySelector('[data-dashboard-answer]').textContent;
+    const summary = () => panel.querySelector('#updates-summary').textContent;
+    const pending = deferred();
+    const old = { update_channel: 'qa', current_version: '7.13.3', available: false, check_ok: null,
+        warnings: ['official_status_requires_check'], update_tx: { active: false }, update_progress: {} };
+    const offer = { ...old, current_version: '7.13.3', latest_version: '7.14.0', available: true, safe_to_apply: true,
+        check_ok: true, checked_at: '2026-12-06T12:10:00Z', warnings: [] };
+    initUpdates({ mount: panel, state, ws, onTabAnswer: (answer) => dashboard.setTabAnswer('updates', answer) });
+    routes.set('/api/update/status', () => pending.promise);
+    shown(window, 'updates');
+    dashboard.activateTab('costs');
+    dashboard.noteUpdateStatus(offer);
+    pending.resolve(response(old));
+    await settle();
+    assert.deepEqual([summary(), row()], ['Official update status has not been checked yet.', '7.13.3 → 7.14.0']);
+    const failed = deferred();
+    routes.set('/api/update/status', () => failed.promise);
+    dashboard.activateTab('updates');
+    dashboard.activateTab('costs');
+    assert.equal(row(), '7.13.3 → 7.14.0', 'a new panel read does not make a checked channel unknown');
+    failed.resolve(response({ error: 'unreadable test snapshot' }, 503));
+    await settle();
+    assert.deepEqual([/unknown|Could not refresh/i.test(summary()), row()], [true, '7.13.3 → 7.14.0']);
+    const observe = async (value) => {
+        routes.set('/api/update/status', response(value));
+        ws.emit('update_progress_changed');
+        await settle();
+        return row();
+    };
+    const earlier = { ...offer, checked_at: '2026-12-06T12:00:00Z' };
+    const applying = { operation_id: 'test-operation', active: true, stage: 'applying', current_generation: true,
+        started_at: '2026-12-06T12:11:00Z', stage_started_at: '2026-12-06T12:12:00Z' };
+    assert.equal(await observe({ ...earlier, update_progress: applying }), 'Applying the update…');
+    assert.equal(await observe({ ...earlier, update_progress: { operation_id: 'state_unreadable', outcome: 'unknown', current_generation: false } }),
+        'Applying the update…', 'an unorderable attempt is not a later stage');
+    dashboard.noteUpdateStatus({ ...offer, checked_at: '2026-12-06T12:13:00Z' });
+    assert.equal(row(), 'Applying the update…', 'a check of the offer does not settle an attempt');
+    const finished = { ...applying, active: false, outcome: 'applied', outcome_at: '2026-12-06T12:14:00Z' };
+    const current = { ...offer, available: false, current_version: '7.14.0', checked_at: '2026-12-06T12:15:00Z', update_progress: finished };
+    dashboard.noteUpdateStatus(current);
+    assert.equal(row(), 'Up to date · 7.14.0');
+    assert.equal(await observe({ ...earlier, update_progress: applying }), 'Up to date · 7.14.0', 'a late old stage cannot replace a settled attempt');
+    const next = { ...applying, operation_id: 'test-next-operation', started_at: '2026-12-06T12:16:00Z', active: false,
+        stage: 'checking', stage_started_at: '2026-12-06T12:17:00Z' };
+    assert.equal(await observe({ ...earlier, update_progress: next,
+        update_tx: { active: true, phase: 'pending_boot_smoke', pre_restart_smoke: 'passed' } }),
+    'An update is waiting for a restart to finish');
+    dashboard.destroy();
+});
+
+test('the closed Updates row keeps an attempt its executor ended, or a restart it waits for, against a late running record or an earlier snapshot; a later operation or a shown transaction still speaks', async (t) => {
+    const { mount, routes, window, ws, calls } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'qa' });
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    const panel = dashboard.page.querySelector('#dashboard-panel-updates');
+    const row = () => dashboard.page.querySelector('[data-dashboard-tab="updates"]').querySelector('[data-dashboard-answer]').textContent;
+    const offer = { update_channel: 'qa', current_version: '7.13.3', latest_version: '7.14.0', available: true, safe_to_apply: true,
+        local_changes: 'absent', check_ok: true, checked_at: '2026-12-06T12:10:00Z', warnings: [], update_tx: { active: false }, update_progress: {} };
+    routes.set('/api/update/status', response(offer));
+    initUpdates({ mount: panel, state, ws, onTabAnswer: (answer) => dashboard.setTabAnswer('updates', answer) });
+    shown(window, 'updates');
+    await settle();
+    dashboard.activateTab('costs');
+    // The panel's late reads: each answers a status captured earlier than the header's.
+    const late = async (facts) => {
+        routes.set('/api/update/status', response({ ...offer, ...facts }));
+        ws.emit('update_progress_changed');
+        await settle();
+        return row();
+    };
+    const restart = 'The update needs a restart that could not be requested automatically';
+    // A restart record without stamps, then a late answer that read no attempt and no open transaction.
+    dashboard.noteUpdateStatus({ ...offer, update_progress: { operation_id: 'op-0', active: false, result: 'restart_required' } });
+    assert.deepEqual([row(), await late({ update_progress: {}, update_tx: { active: false } })], [restart, restart]);
+    // The executor ends an attempt (`active: false` and its result) without a new stamp: the same moment, a further step.
+    const running = { operation_id: 'op-1', active: true, stage: 'applying', current_generation: true,
+        started_at: '2026-12-06T12:11:00Z', stage_started_at: '2026-12-06T12:12:00Z' };
+    dashboard.noteUpdateStatus({ ...offer, update_progress: { ...running, active: false, result: 'restart_required', restart_required: true } });
+    const seen = [row(), await late({ update_progress: running }), await late({ update_progress: {} }),
+        await late({ update_progress: { operation_id: 'op-1', active: true, current_generation: true } })];
+    assert.deepEqual(seen, [restart, restart, restart, restart],
+        'neither the running record of that moment, a snapshot from before the attempt nor an unstamped running copy takes the restart back');
+    // A reviewed resolution: its admission ends the next operation's executor while the transaction stays open.
+    const assisted = { ...running, operation_id: 'op-2', started_at: '2026-12-06T12:20:00Z', stage_started_at: '2026-12-06T12:21:00Z' };
+    dashboard.noteUpdateStatus({ ...offer, update_progress: { ...assisted, active: false, result: 'assisted_started' },
+        update_tx: { active: true, phase: 'assisted_resolution' } });
+    const resolving = 'A conflicting update is being resolved under review';
+    assert.deepEqual([row(), await late({ update_progress: assisted })], [resolving, resolving]);
+    // A later operation is not held back by the one that ended, and a transaction shown without a readable record speaks.
+    const next = { operation_id: 'op-4', active: true, stage: 'applying', current_generation: true,
+        started_at: '2026-12-06T12:30:00Z', stage_started_at: '2026-12-06T12:30:00Z' };
+    assert.equal(await late({ update_progress: next }), 'Applying the update…');
+    const reads = () => calls.filter((url) => url === '/api/update/status').length;
+    const before = reads();
+    assert.equal(await late({ update_progress: { operation_id: 'state_unreadable', active: false, outcome: 'unknown',
+        reason: 'state_unreadable', current_generation: false }, update_tx: { active: true, phase: 'gate_blocked' } }),
+    'An update attempt stopped mid-flight and needs recovery');
+    assert.deepEqual([reads() - before, calls.includes('/api/update/check')], [1, false], 'the row asks for nothing: the one read is the panel\'s own');
+    dashboard.destroy();
+});
+
+test('the closed Updates row keeps a failed first check and a known check against a passive or unread answer of the same channel; a healthy header reading replaces an unread one', (t) => {
+    const { mount } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'costs' };
+    const dashboard = initDashboard({ state });
+    const row = () => dashboard.page.querySelector('[data-dashboard-tab="updates"]').querySelector('[data-dashboard-answer]').textContent;
+    // What the open page publishes (updates.js render), here for a read under way or one that did not arrive.
+    const page = (status, phase = '') => dashboard.setTabAnswer('updates', updateReadingForDashboard(status, updateVerdict(status, phase), phase));
+    const unread = (facts = {}) => ({ warnings: ['status_error:Failed to fetch'], letter_unavailable: true, check_ok: null, checked_at: null, ...facts });
+    const unchecked = { update_channel: 'qa', current_version: '7.13.3', available: false, check_ok: null,
+        warnings: ['official_status_requires_check'] };
+    page(unread());
+    const first = row();
+    dashboard.noteUpdateStatus(unchecked);
+    const healed = row();
+    page(unread());
+    page({ ...unchecked }, 'loading');
+    assert.deepEqual([first, healed, row()], ['Update status is unknown', 'Not checked', 'Not checked'],
+        'an unread or loading page never takes "Not checked" back; the header\'s reading replaced the unread one');
+    // The first explicit check of the channel fails: nothing older or passive of that channel takes the failure back.
+    dashboard.noteUpdateStatus({ ...unchecked, check_ok: false, warnings: ['E_NETWORK'] });
+    const failed = row();
+    page({ ...unchecked });
+    page(unread());
+    assert.deepEqual([failed, row()], ['Could not check', 'Could not check']);
+    // A checked channel stays through the page's own unread Check (which names no channel) and a passive read.
+    const offer = { ...unchecked, latest_version: '7.14.0', available: true, safe_to_apply: true, local_changes: 'absent',
+        check_ok: true, checked_at: '2026-12-06T12:10:00Z', warnings: [] };
+    dashboard.noteUpdateStatus(offer);
+    page(unread({ check_ok: false, checked_at: offer.checked_at }));
+    page({ ...unchecked });
+    assert.equal(row(), '7.13.3 → 7.14.0');
+    dashboard.noteUpdateStatus({ ...offer, check_ok: false, warnings: ['E_NETWORK'] });
+    assert.equal(row(), 'Could not check', 'a failed check that names the channel is that channel\'s reading');
+    dashboard.destroy();
+});
+
+test('the closed Updates row orders installation readings with no attempt record to compare by when they were asked: an earlier read answering late takes no recovery back, a later one does', async (t) => {
+    const { mount, routes, window, ws } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'qa' });
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    const panel = dashboard.page.querySelector('#dashboard-panel-updates');
+    const row = () => dashboard.page.querySelector('[data-dashboard-tab="updates"]').querySelector('[data-dashboard-answer]').textContent;
+    const offer = { update_channel: 'qa', current_version: '7.13.3', latest_version: '7.14.0', available: true, safe_to_apply: true,
+        local_changes: 'absent', check_ok: true, checked_at: '2026-12-06T12:10:00Z', warnings: [], update_tx: { active: false }, update_progress: {} };
+    // The server's own shapes: an open transaction beside no attempt record, and beside an unreadable one (no stamps).
+    const blocked = { ...offer, update_tx: { active: true, phase: 'gate_blocked' } };
+    const unreadable = { ...blocked, update_progress: { operation_id: 'state_unreadable', active: false, outcome: 'unknown',
+        reason: 'state_unreadable', current_generation: false } };
+    const replies = [];
+    routes.set('/api/update/status', () => new Promise((resolve) => replies.push(resolve)));
+    initUpdates({ mount: panel, state, ws, onTabAnswer: (answer) => dashboard.setTabAnswer('updates', answer) });
+    const header = initUpdateStatus({ onStatus: dashboard.noteUpdateStatus }); // reads through api_client, as in the app
+    await settle();
+    replies.shift()(response(offer));
+    shown(window, 'updates');
+    await settle();
+    replies.shift()(response(offer));
+    await settle();
+    dashboard.activateTab('costs');
+    const ask = async (reader) => {
+        if (reader === 'page') shown(window, 'updates'); else void header.refresh();
+        await settle();
+        return replies.shift();
+    };
+    const answer = async (reply, status) => { reply(response(status)); await settle(); return row(); };
+    const recovery = 'An update attempt stopped mid-flight and needs recovery';
+    // The page asks first, the header second; the header's answer comes first and shows the open transaction.
+    let page = await ask('page');
+    let head = await ask('header');
+    const seen = [await answer(head, blocked), await answer(page, offer), await answer(await ask('header'), offer)];
+    // Reversed after an unreadable record: the page's later read shows it; the header's earlier one answers after it.
+    head = await ask('header');
+    page = await ask('page');
+    seen.push(await answer(page, unreadable), await answer(head, offer), await answer(await ask('header'), offer));
+    assert.deepEqual(seen, [recovery, recovery, '7.13.3 → 7.14.0', recovery, recovery, '7.13.3 → 7.14.0']);
+    assert.equal(replies.length, 0, 'every read the row shows was asked for by its reader');
+    header.dispose();
+    dashboard.destroy();
+});
+
+for (const press of ['describe', 'check']) {
+    test(`a first ${press} that failed with no readable answer, on the page or the version row, ends the closed row's "Not checked" for that channel only`, async (t) => {
+        const { mount, routes, window, ws } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'qa' });
+        const content = new NodeStub(); content.id = 'content'; mount.append(content);
+        const foot = new NodeStub(); foot.className = 'sidebar-foot-meta'; mount.append(foot);
+        const version = new NodeStub('span'); version.id = 'nav-version'; version.textContent = '7.13.3'; foot.append(version);
+        const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+        const dashboard = initDashboard({ state });
+        const panel = dashboard.page.querySelector('#dashboard-panel-updates');
+        const row = () => dashboard.page.querySelector('[data-dashboard-tab="updates"]').querySelector('[data-dashboard-answer]').textContent;
+        // A description writer that can still save makes the page's press the plain Check (headlineAction).
+        const letter = press === 'check' ? { letter: { request: { task_id: 'describe-1', status: 'requested' } } } : {};
+        const unchecked = (channel) => ({ update_channel: channel, current_version: '7.13.3', available: false, check_ok: null,
+            warnings: ['official_status_requires_check'], ...letter });
+        const gateway = response({ error: 'Bad gateway' }, 502);
+        routes.set('/api/update/status', response(unchecked('qa')));
+        routes.set('/api/update/check', gateway);
+        routes.set('/api/update/description', gateway);
+        initUpdates({ mount: panel, state, ws, onTabAnswer: (answer) => dashboard.setTabAnswer('updates', answer) });
+        const header = initUpdateStatus({ onStatus: dashboard.noteUpdateStatus });
+        shown(window, 'updates');
+        await settle();
+        const seen = [];
+        const closed = () => { dashboard.activateTab('costs'); seen.push(row()); };
+        closed();
+        dashboard.activateTab('updates');
+        await settle();
+        const primary = panel.querySelector('#btn-update-primary');
+        assert.equal(primary.dataset.action, press);
+        await primary.fire('click', { target: primary });
+        await settle();
+        const pageSaid = panel.querySelector('#updates-summary').textContent;
+        closed();
+        void header.refresh(); // a passive read of the same channel does not take the failure back
+        await settle();
+        seen.push(row());
+        // Another window chose Stable and the header reads it first: QA's failure says nothing of Stable, then or later.
+        routes.set('/api/update/status', response(unchecked('stable')));
+        void header.refresh();
+        await settle();
+        seen.push(row());
+        window.dispatchEvent(new CustomEvent('ouro:language-changed'));
+        seen.push(row());
+        // The version row's own check of Stable fails the same way.
+        mount.querySelector('#nav-version-check').dispatchEvent({ type: 'click' });
+        await settle();
+        seen.push(row());
+        assert.deepEqual([pageSaid, seen], ['Could not check the official update channel.',
+            ['Not checked', 'Could not check', 'Could not check', 'Not checked', 'Not checked', 'Could not check']]);
+        header.dispose();
+        dashboard.destroy();
+    });
+}
+
+for (const outcome of ['queued', 'check_failed', 'unreadable']) {
+    test(`late Check and describe ${outcome} cannot speak once the header's read shows the channel another window chose`, async (t) => {
+        const { mount, routes, window, ws, calls, document } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+        const content = new NodeStub(); content.id = 'content'; mount.append(content);
+        const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+        const dashboard = initDashboard({ state });
+        const panel = dashboard.page.querySelector('#dashboard-panel-updates');
+        const row = () => dashboard.page.querySelector('[data-dashboard-tab="updates"]').querySelector('[data-dashboard-answer]').textContent;
+        const stable = { update_channel: 'stable', current_version: '7.13.3', available: false, check_ok: null,
+            warnings: ['official_status_requires_check'] };
+        const pending = deferred();
+        routes.set('/api/update/status', response(stable));
+        routes.set('/api/update/description', () => pending.promise);
+        initUpdates({ mount: panel, state, ws, onTabAnswer: (answer) => dashboard.setTabAnswer('updates', answer) });
+        const header = initUpdateStatus({ onStatus: dashboard.noteUpdateStatus });
+        shown(window, 'updates');
+        await settle();
+        const primary = panel.querySelector('#btn-update-primary');
+        const click = primary.fire('click');
+        await settle();
+        // No save here and no read of the page's own: only the header's read shows the new selection.
+        routes.set('/api/update/status', response({ ...stable, update_channel: 'qa', check_ok: true,
+            checked_at: '2026-12-06T12:05:00Z', warnings: [] }));
+        await header.refresh();
+        await settle();
+        const held = [primary.dataset.action, primary.disabled];
+        const before = calls.length;
+        pending.resolve(outcome === 'unreadable' ? response({ error: 'Old receipt not readable', reason: 'task_status_unknown', task_id: 'old-press' }, 503)
+            : response({ status: outcome, task_id: outcome === 'queued' ? 'old-press' : undefined,
+                update: { ...stable, check_ok: false, warnings: ['OLD_CHECK_REASON'], official_tags: [{ tag: 'v7.13.9-old' }] } }));
+        await click;
+        await settle();
+        assert.equal(/old-press|Old receipt|OLD_CHECK_REASON|v7\.13\.9-old|This check found|Description is up to date|No new update to describe|Could not check/
+            .test(panel.textContent + document.body.textContent), false, 'nothing of the old reply on the page or in a toast');
+        assert.deepEqual(held, ['describe', true], 'the one request still out holds the description controls');
+        assert.deepEqual([primary.dataset.action, primary.disabled], ['describe', false], 'after it settles the new selection can be checked');
+        dashboard.activateTab('costs');
+        assert.equal(row(), 'Up to date · 7.13.3', 'the closed row says the channel the header read');
+        assert.deepEqual([calls.filter((url) => url === '/api/update/description').length, calls.length - before], [1, 0],
+            'a late old reply needs no extra request to reproduce or cancel it');
+        header.dispose();
+        dashboard.destroy();
+    });
+}
+
+for (const outcome of ['queued', 'current', 'no_update', 'check_failed', 'unreadable']) {
+    test(`late Check and describe ${outcome} cannot speak for a saved selection`, async (t) => {
+        const { mount, window, ws, routes, calls, document } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+        const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+        const stable = { update_channel: 'stable', current_version: '7.13.3', available: false, check_ok: null,
+            warnings: ['official_status_requires_check'] };
+        const qa = { ...stable, update_channel: 'qa', letter_unavailable: true };
+        const pending = deferred();
+        routes.set('/api/update/status', response(stable));
+        routes.set('/api/update/description', () => pending.promise);
+        initUpdates({ mount, state, ws });
+        shown(window, 'updates');
+        await settle();
+        const primary = mount.querySelector('#btn-update-primary');
+        assert.equal(primary.dataset.action, 'describe');
+        const click = primary.fire('click');
+        await settle();
+        routes.set('/api/update/status', response(qa));
+        const card = mount.querySelector('[data-updates-settings]');
+        const choice = card.querySelectorAll('[data-setting-value]').find((item) => item.dataset.settingValue === 'qa');
+        await card.fire('click', { target: choice });
+        await settle();
+        const before = calls.length;
+        pending.resolve(outcome === 'unreadable' ? response({ error: 'Old receipt not readable', reason: 'task_status_unknown', task_id: 'old-press' }, 503)
+            : response({ status: outcome, task_id: outcome === 'queued' ? 'old-press' : undefined,
+                update: { ...stable, check_ok: false, warnings: ['OLD_CHECK_REASON'] } }));
+        await click;
+        await settle();
+        assert.equal(primary.dataset.action, 'describe');
+        assert.equal(mount.querySelector('#updates-meta').textContent.includes('qa'), true);
+        assert.equal(/old-press|Old receipt|OLD_CHECK_REASON|This check found|Description is up to date|No new update to describe/.test(document.body.textContent), false);
+        assert.equal(calls.filter((url) => url === '/api/update/description').length, 1);
+        assert.equal(calls.length, before, 'a late old reply needs no extra request to reproduce or cancel it');
+    });
+}
+
+for (const outcome of ['queued', 'check_failed', 'unreadable']) {
+    test(`late Check and describe ${outcome} cannot speak once a read shows the channel another window chose`, async (t) => {
+        const { mount, window, ws, routes, calls, document } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+        const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+        const stable = { update_channel: 'stable', current_version: '7.13.3', available: false, check_ok: null,
+            warnings: ['official_status_requires_check'] };
+        const pending = deferred();
+        routes.set('/api/update/status', response(stable));
+        routes.set('/api/update/description', () => pending.promise);
+        initUpdates({ mount, state, ws });
+        shown(window, 'updates');
+        await settle();
+        const primary = mount.querySelector('#btn-update-primary');
+        const click = primary.fire('click');
+        await settle();
+        // No save here: this tab learns of the new selection only by its next read.
+        routes.set('/api/update/status', response({ ...stable, update_channel: 'qa', check_ok: true,
+            checked_at: '2026-12-06T12:05:00Z', warnings: [] }));
+        ws.emit('update_progress_changed');
+        await settle();
+        const held = [primary.dataset.action, primary.disabled];
+        const before = calls.length;
+        pending.resolve(outcome === 'unreadable' ? response({ error: 'Old receipt not readable', reason: 'task_status_unknown', task_id: 'old-press' }, 503)
+            : response({ status: outcome, task_id: outcome === 'queued' ? 'old-press' : undefined,
+                update: { ...stable, check_ok: false, warnings: ['OLD_CHECK_REASON'], official_tags: [{ tag: 'v7.13.9-old' }] } }));
+        await click;
+        await settle();
+        assert.deepEqual(held, ['describe', true], 'the one request still out holds the description controls');
+        assert.deepEqual([primary.dataset.action, primary.disabled, mount.querySelector('#updates-summary').textContent,
+            mount.querySelector('#updates-meta').textContent.includes('qa')],
+        ['describe', false, 'Up to date · 7.13.3', true], 'the new channel\'s check stays');
+        assert.equal(/old-press|Old receipt|OLD_CHECK_REASON|v7\.13\.9-old|This check found|Description is up to date|No new update to describe/
+            .test(mount.textContent + document.body.textContent), false, 'nothing of the old reply on the page or in a toast');
+        assert.equal(calls.filter((url) => url === '/api/update/description').length, 1);
+        assert.equal(calls.length, before, 'a late old reply needs no extra request to reproduce or cancel it');
+    });
+}
+
+test('an accepted channel save redraws without losing the local Restart now action while its new status is pending', async (t) => {
+    const { mount, window, document, ws, routes, calls } = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const dashboard = initDashboard({ state });
+    const panel = dashboard.page.querySelector('#dashboard-panel-updates');
+    const tab = dashboard.page.querySelector('[data-dashboard-tab="updates"]');
+    const stable = { update_channel: 'stable', current_version: '7.13.3', check_ok: true,
+        checked_at: '2026-12-05T12:00:00Z', available: false };
+    routes.set('/api/update/status', response(stable));
+    routes.set('/api/update/preflight', response({ merge_plan: { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) } }));
+    routes.set('/api/update/apply', response({ status: 'restart_required' }));
+    initUpdates({ mount: panel, state, ws, onTabAnswer: (answer) => dashboard.setTabAnswer('updates', answer) });
+    shown(window, 'updates');
+    await settle();
+    dashboard.noteUpdateStatus({ ...stable, checked_at: '2026-12-05T12:01:00Z' });
+    dashboard.activateTab('costs');
+    const replace = mount.querySelector('#btn-update-replace');
+    const replacing = replace.fire('click');
+    await settle();
+    const dialog = document.body.querySelector('.confirm-dialog-backdrop');
+    assert.ok(Boolean(dialog), 'the existing Replace confirmation is shown');
+    await dialog.fire('click', { target: dialog.querySelector('[data-confirm-ok]') });
+    await replacing;
+    await settle();
+    const read = deferred();
+    routes.set('/api/update/status', () => read.promise);
+    const saved = mount.querySelector('[data-updates-settings]');
+    const qa = saved.querySelectorAll('[data-setting-value]').find((choice) => choice.dataset.settingValue === 'qa');
+    const action = () => mount.querySelector('#btn-update-primary').dataset.action;
+    const statusReads = () => calls.filter((url) => url === '/api/update/status').length;
+    assert.equal(action(), 'restart', 'the Apply reply, before any status receipt, offers Restart');
+    assert.match(tab.querySelector('[data-dashboard-answer]').textContent, /needs a restart/);
+    const before = statusReads();
+    await saved.fire('click', { target: qa });
+    await settle();
+    const pending = [action(), statusReads() - before, mount.querySelector('#updates-meta').textContent.includes('stable')];
+    read.resolve(response({ update_channel: 'qa', check_ok: null, warnings: ['official_status_requires_check'],
+        update_progress: { operation_id: 'update-1', result: 'restart_required' } }));
+    await settle();
+    assert.deepEqual([pending, action()], [['restart', 1, false], 'restart']);
+    dashboard.destroy();
+});
+
+test('the Costs row says its open meter\'s amount; its owner mark is work the limit stopped, never a meter at its limit', (t) => {
+    const { mount, window } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    let snapshot = { spent_usd: 18, budget_limit: 100, accounting: { available: true }, main_attention: [] };
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'costs' };
+    const dashboard = initDashboard({ state, stateSnapshots: { latest: () => snapshot } });
+    const row = dashboard.page.querySelector('[data-dashboard-tab="costs"]');
+    const mark = row.querySelector('.dashboard-row-mark');
+    const said = () => [row.querySelector('[data-dashboard-answer]').textContent, mark.hidden ? '' : mark.dataset.hue];
+    dashboard.setTabAnswer('costs', { text: '$100 of $100' });
+    assert.deepEqual(said(), ['$100 of $100', ''], 'the meter\'s amount; a spent limit alone waits for no one');
+    snapshot = { ...snapshot, main_attention: [{ task_id: 'stopped', attention_reason: 'budget' }] };
+    dashboard.setTabAnswer('costs', { text: '$13 of $100' });
+    assert.deepEqual(said(), ['$13 of $100', 'owner'], 'a task the limit stopped waits for the owner, whatever the meter says');
+    dashboard.activateTab('logs');
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'logs' } }));
+    assert.deepEqual(said(), ['$18 of $100', 'owner'], 'closed, the state\'s reading with the same mark');
+    dashboard.destroy();
+});
+
 // ---- Costs › Subscriptions: the passive quota read --------------------------------------------------------------
 
 const NOW = Date.parse('2026-11-11T12:00:00Z');
@@ -1003,6 +1860,64 @@ test('Subscriptions: one door per kind of account in counted facts (never an ave
     }
     assert.deepEqual(subscriptionDoors(null, { transportError: 'HTTP 502' }).map((door) => door.meta), ['The accounts could not be read now.']);
     assert.deepEqual(subscriptionDoors(passive({ profiles: { profiles: [] }, quota: [] }), { nowMs: NOW }).map((door) => door.meta), ['No subscription account yet.']);
+});
+
+test('Subscriptions: an account Google refuses where it runs takes no turn and has no room, said apart from the owner\'s switch (#793)', () => {
+    // Claudexor #793, synthetic: Google refuses "abroad" where the engine runs, typed on its own status; "home" has room.
+    const refused = { availability: 'available', verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location',
+        detail: 'Your current account is not eligible for Antigravity, because it is not currently available in your location.' };
+    const agy = (id, name, status = {}, enabled = true) => ({ profile: { harness_id: 'agy', profile_id: id, display_name: name, enabled },
+        status: { harness_id: 'agy', profile_id: id, ...status }, identity: {} });
+    const doors = subscriptionDoors(passive({ profiles: { profiles: [agy('home', 'Home'), agy('abroad', 'Abroad', refused),
+        agy('spare', 'Spare', refused, false)] }, quota: [windowOf('agy', 'home', 0.3, inHours(4))],
+        quota_absences: [{ subject: { harness: 'agy', subject_id: 'abroad' }, reason: 'refresh_failed', detail: refused.detail }] }), { nowMs: NOW });
+    assert.deepEqual(doors[0], { path: 'accounts/agy', name: 'Antigravity', harness: 'agy', value: 'Has room', tone: '',
+        meta: '1 in rotation · 1 unavailable in this location · 1 out of rotation' });
+    // Alone it leaves none in rotation, and its failed usage read is no measurement of room.
+    const alone = subscriptionDoors(passive({ profiles: { profiles: [agy('abroad', 'Abroad', refused)] }, quota: [] }), { nowMs: NOW });
+    assert.deepEqual([alone[0].value, alone[0].tone, alone[0].meta], ['None in rotation', '', '1 unavailable in this location']);
+});
+
+test('Subscriptions count a failed sign-in as Accounts does: waiting for its owner, never in rotation or room by its older window (#793)', () => {
+    // Synthetic Antigravity accounts: two signed in, one Google refuses where the engine runs, one whose sign-in expired.
+    const typed = { availability: 'available', verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location',
+        detail: 'Your current account is not eligible for Antigravity, because it is not currently available in your location.' };
+    const untyped = { availability: 'available', verification: 'failed', verification_source: 'vendor', detail: typed.detail };
+    const expired = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor', detail: 'Session expired.' };
+    const passed = { availability: 'available', verification: 'passed', verification_source: 'vendor' };
+    const agy = (id, status, enabled = true) => ({ profile: { harness_id: 'agy', profile_id: id, display_name: id, enabled },
+        status: { harness_id: 'agy', profile_id: id, ...status }, identity: {} });
+    const quota = [windowOf('agy', 'home', 0.3, inHours(4)), windowOf('agy', 'work', 1, inHours(6)), windowOf('agy', 'lapsed', 0.1, inHours(3))];
+    const mixed = passive({ profiles: { profiles: [agy('home', passed), agy('work', passed), agy('abroad', typed), agy('lapsed', expired)] }, quota });
+    const [door] = subscriptionDoors(mixed, { nowMs: NOW });
+    assert.deepEqual([door.value, door.tone, door.meta], ['1 of 2 have room', '',
+        '2 in rotation · 1 at the limit · next reset in 6h · 1 unavailable in this location · 1 needs sign-in']);
+    const { words } = quotaBars(accountRows(mixed), mixed);
+    for (const fact of ['2 in rotation', '1 unavailable in this location', '1 needs sign-in']) assert.ok(words.includes(fact), words);
+    // The expired account's window stays its own reading; only this summary no longer counts it as room.
+    assert.match(quotaSummary(quota, 'agy', 'lapsed', { nowMs: NOW }).label, /^10% used/);
+    // Google's words without the type (an older engine) are an ordinary failed sign-in; an unknown login stays in rotation,
+    // not checked, and a switched-off account stays out of rotation whatever its sign-in.
+    const plain = passive({ profiles: { profiles: [agy('home', passed), agy('fresh', { availability: 'unknown', verification: 'not_run' }),
+        agy('abroad', untyped), agy('lapsed', expired), agy('spare', expired, false)] }, quota });
+    assert.deepEqual(subscriptionDoors(plain, { nowMs: NOW }).slice(0, 1).map(({ value, meta }) => [value, meta]),
+        [['1 of 2 have room', '2 in rotation · 1 not checked · 2 need sign-in · 1 out of rotation']]);
+});
+
+test('Subscriptions: a failed token or key check takes no turn and asks for no native sign-in (#793)', () => {
+    // Only config_dir_login supports native login. An older engine may name no kind at all.
+    const failed = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor', detail: 'Session expired.' };
+    const passed = { availability: 'available', verification: 'passed', verification_source: 'vendor' };
+    const claude = (id, kind, status, enabled = true) => ({ profile: { harness_id: 'claude', profile_id: id, display_name: id, enabled,
+        ...(kind ? { credential_kind: kind } : {}) }, status: { harness_id: 'claude', profile_id: id, ...status }, identity: {} });
+    const quota = [windowOf('claude', 'max', 0.4, inHours(3)), windowOf('claude', 'key', 0.1, inHours(4)), windowOf('claude', 'token', 0.1, inHours(5))];
+    const mixed = passive({ profiles: { profiles: [
+        claude('max', 'config_dir_login', passed), claude('key', 'api_key', failed), claude('token', 'oauth_token', failed),
+        claude('lapsed', 'config_dir_login', failed), claude('legacy', '', failed), claude('spare', 'api_key', failed, false)] }, quota });
+    assert.deepEqual(subscriptionDoors(mixed, { nowMs: NOW }).slice(0, 1).map(({ value, meta }) => [value, meta]),
+        [['Has room', '1 in rotation · 2 need sign-in · 2 failed verification · 1 out of rotation']]);
+    // The window stays the account's own reading, even though it can no longer count as room.
+    assert.match(quotaSummary(quota, 'claude', 'key', { nowMs: NOW }).label, /^10% used/);
 });
 
 test('Costs reads subscriptions only through the passive view, on show and Refresh, and its doors open Accounts with a way back', async (t) => {
@@ -1483,7 +2398,7 @@ test('Costs reads nothing for a setting saved while its page is not drawn, its o
     const { dashboard, calls, window, open } = costsInDashboard(t);
     const base = calls.length;
     const saved = (detail = { source: 'settings' }) => window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail }));
-    const own = (row) => ({ source: 'settings-row', page: 'dashboard:costs', row });  // a save of Costs' own row that lands after Back
+    const own = (row) => ({ source: 'settings-row', page: 'costs', row });  // a save of Costs' own row that lands after Back
     await arrowsToCosts(dashboard);
     saved();
     saved(own('TOTAL_BUDGET'));
@@ -1606,7 +2521,7 @@ test('Costs gives back what it took when its owner destroys it: its socket, its 
 
 test('the app that mounts Costs destroys it with its other pages when the window goes', () => {
     const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
-    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls \}\);/.test(app),
+    assert.ok(/const costs = initCosts\(\{ \.\.\.ctx, mount: document\.getElementById\('dashboard-panel-costs'\), setControls: dashboardControls\.setControls, onTabAnswer: tabAnswer\('costs'\) \}\);/.test(app),
         'the owner keeps what initCosts answers, and hands it the band as it hands Logs');
     assert.ok(/costs\.destroy\(\);/.test(app.slice(app.indexOf("window.addEventListener('pagehide'"))), 'and gives it back where the other pages are');
 });
@@ -2035,6 +2950,9 @@ test('a reconnect still reads once for a neighbouring tab the Dashboard shows, a
     const ws = socket();
     const env = costsInDashboard(t, { twoPanes: true, ws });
     const reads = () => env.calls.filter((call) => call === COSTS.settings).length;
+    // The neighbour's rows, mounted in its panel as its page mounts them: a page on screen is one the app has mounted.
+    const neighbour = mountTabSettings(env.dashboard.page.querySelector('#dashboard-panel-consciousness'), 'consciousness', { state: env.state });
+    t.after(() => neighbour.dispose());
     env.dashboard.activateTab('consciousness');
     await settle();
     const base = reads();
@@ -2402,10 +3320,11 @@ test('a tab drawn before any read is no value; a read made elsewhere paints its 
     assert.deepEqual(facts(), [[], [true, true, true], 'Reading…']);
     assert.deepEqual(server.calls, [], 'a tab not shown reads nothing');
     await readSettings();  // Settings read it for one of its pages
-    assert.deepEqual(facts(), [['qa'], [false, false, false], '']);
+    // The row's own line takes its words back in the place "Reading…" held: the choices under it stay where they were.
+    assert.deepEqual(facts(), [['qa'], [false, false, false], 'What Update installs.']);
     // A row of another page saved: the tab repaints from the last read, which it never made itself.
     server.window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'models', row: 'OUROBOROS_MODEL' } }));
-    assert.deepEqual(facts(), [['qa'], [false, false, false], '']);
+    assert.deepEqual(facts(), [['qa'], [false, false, false], row.meta]);
     mounted.dispose();
 });
 
@@ -2437,11 +3356,150 @@ test('a shown Dashboard tab recovers its failed first read on reconnect; first o
     document.hidden = false;
     await reconnect();
     assert.equal(reads(), failed + 1);
-    assert.equal(meta.textContent, '');
+    assert.equal(meta.textContent, rowById('OUROBOROS_UPDATE_CHANNEL').meta);
     assert.ok(choices.every((button) => !button.disabled), 'the shown tab recovered without reopening');
     state.dashboardActiveSubtab = 'logs'; await reconnect();
     assert.equal(reads(), failed + 1, 'a tab with no settings needs no read');
     dashboard.destroy(); settings.dispose();
     state.dashboardActiveSubtab = 'updates'; await reconnect();
     assert.equal(reads(), failed + 1, 'disposal releases the socket subscription');
+});
+
+test('a card whose rows are all left out takes no room after a reconnect read as after its own; a card with a row shown stays', async (t) => {
+    const server = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+    const content = new NodeStub(); content.id = 'content'; server.mount.appendChild(content);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+    const listeners = new Set();
+    const ws = { on: (type, fn) => { listeners.add(fn); return () => listeners.delete(fn); } };
+    const reconnect = async () => { listeners.forEach((fn) => fn({ previouslyConnected: true })); await settle(); };
+    const dashboard = initDashboard({ state, ws });
+    const host = dashboard.page.querySelector('#dashboard-panel-updates');
+    const original = server.routes.get('/api/settings');
+    server.routes.set('/api/settings', () => response({ error: 'offline' }, 500));
+    const row = rowById('OUROBOROS_UPDATE_CHANNEL');
+    const settings = mountTabSettings(host, 'updates', { state, cards: [{ label: 'Which updates', solo: true }],
+        custom: () => row.control.options.map((option) => `<button data-setting-value="${option.value}">${option.label}</button>`).join('') });
+    await settle();
+    const card = host.querySelector('section');
+    const facts = () => [rowNode(card, 'OUROBOROS_UPDATE_CHANNEL').hidden, card.hidden];
+    assert.deepEqual(facts(), [false, false], 'the first read failed: the row says so and its card stands');
+    // A deployment that updates the installation itself: the reconnect's read leaves the row out, and its card with it.
+    server.routes.set('/api/settings', () => response({ OUROBOROS_UPDATE_CHANNEL: 'stable', _meta: { policy_state: { deployment: { managed: true } } } }));
+    await reconnect();
+    assert.deepEqual(facts(), [true, true], 'the reconnect read hides the card whose every row it left out');
+    // The same document read on an ordinary install: the row returns and its card with it, whichever read brings it.
+    server.routes.set('/api/settings', original);
+    await reconnect();
+    assert.deepEqual(facts(), [false, false], 'a card with a row shown stays');
+    dashboard.destroy(); settings.dispose();
+});
+
+test('a card whose rows are all left out hides after a reconnect read whatever its row\'s write left: refused, unknown, or still out and then refused', async (t) => {
+    for (const mode of ['refused', 'unknown', 'busy']) {
+        const server = settingsServer(t, { OUROBOROS_UPDATE_CHANNEL: 'stable' });
+        const content = new NodeStub(); content.id = 'content'; server.mount.appendChild(content);
+        const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates' };
+        const listeners = new Set();
+        const ws = { on: (type, fn) => { listeners.add(fn); return () => listeners.delete(fn); } };
+        const reconnect = async () => { listeners.forEach((fn) => fn({ previouslyConnected: true })); await settle(); };
+        const dashboard = initDashboard({ state, ws });
+        const host = dashboard.page.querySelector('#dashboard-panel-updates');
+        const ordinary = server.routes.get('/api/settings');
+        let managed = false;
+        let post = null;
+        server.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST' && mode === 'unknown') throw new TypeError('Failed to fetch');
+            if (init.method === 'POST' && mode === 'busy') { post = deferred(); await post.promise; }
+            if (init.method === 'POST') return response({ saved: false, error: 'OUROBOROS_UPDATE_CHANNEL is fixed by this deployment.' }, 403);
+            return managed ? response({ OUROBOROS_UPDATE_CHANNEL: 'stable', _meta: { policy_state: { deployment: { managed: true } } } }) : ordinary(url, init);
+        });
+        const row = rowById('OUROBOROS_UPDATE_CHANNEL');
+        const settings = mountTabSettings(host, 'updates', { state, cards: [{ label: 'Which updates', solo: true }],
+            custom: () => row.control.options.map((option) => `<button data-setting-value="${option.value}">${option.label}</button>`).join('') });
+        await settle();
+        const card = host.querySelector('section');
+        const node = rowNode(card, 'OUROBOROS_UPDATE_CHANNEL');
+        const facts = () => [node.hidden, card.hidden];
+        assert.deepEqual(facts(), [false, false], `${mode}: read on an ordinary install, the row and its card stand`);
+        await host.fire('click', { target: node.querySelectorAll('[data-setting-value]').find((choice) => choice.dataset.settingValue === 'qa') });
+        await settle();
+        assert.ok(mode === 'busy' ? post : result(card, 'OUROBOROS_UPDATE_CHANNEL'), `${mode}: the write is out or its outcome is said`);
+        // The deployment starts to update the installation itself; the reconnect's read leaves the row out, its card with it.
+        managed = true;
+        await reconnect();
+        assert.deepEqual(facts(), [true, true], `${mode}: the reconnect read hides the card whose every row it left out`);
+        if (post) { post.resolve(); await settle(); assert.deepEqual(facts(), [true, true], `${mode}: the write refused after it changes nothing`); }
+        // An ordinary document again: the row returns and its card with it.
+        managed = false;
+        await reconnect();
+        assert.deepEqual(facts(), [false, false], `${mode}: a card with a row shown stays`);
+        dashboard.destroy(); settings.dispose();
+    }
+});
+
+test('a tab\'s settings are read when either list shows its page, left when it leaves, and read again at a reconnect for the page on screen', async (t) => {
+    // Storage's one body with its row, in its Dashboard panel as storage.js mounts them, and Settings' level for it
+    // (live_pages.js). The lists speak as the app's do: the shell's place, the Dashboard's tab, Settings' level.
+    const server = settingsServer(t, { OUROBOROS_GC_RETENTION_DAYS: 7 });
+    const content = new NodeStub(); content.id = 'content'; server.mount.appendChild(content);
+    const state = { activePage: 'chat', dashboardActiveSubtab: 'activity', settingsPath: '' };
+    const sockets = new Set();
+    const ws = { on: (_type, fn) => { sockets.add(fn); return () => sockets.delete(fn); } };
+    const reconnect = async () => { sockets.forEach((fn) => fn({ previouslyConnected: true })); await settle(); };
+    const dashboard = initDashboard({ state, ws });
+    const panel = dashboard.page.querySelector('#dashboard-panel-storage');
+    const body = new NodeStub(); body.className = 'dashboard-body';
+    panel.appendChild(body);
+    const unmount = mountLivePage('storage', { state, body });
+    const rows = mountTabSettings(body, 'storage', { state });
+    const level = new NodeStub('section');
+    hostLivePage('storage', level);
+    t.after(() => { rows.dispose(); unmount(); dashboard.destroy(); });
+    const reads = () => server.calls.filter((url) => url === '/api/settings').length;
+    const place = (page) => { state.activePage = page; server.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } })); };
+    const levelOf = (path) => { state.settingsPath = path; settingsShows(path, 'opened'); };
+    // Settings saved from somewhere that names no row (another window, a page that writes the document whole).
+    const savedElsewhere = async () => { server.window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings' } })); await settle(); };
+    await settle();
+    assert.equal(reads(), 0, 'no list shows the page: nothing is read');
+    await reconnect();
+    await savedElsewhere();
+    assert.equal(reads(), 0, 'nor at a reconnect, nor for a save elsewhere');
+    // Settings opens the page: its rows are read where the one body now stands.
+    place('settings');
+    levelOf('storage');
+    await settle();
+    assert.deepEqual([reads(), body.parentElement, rowNode(body, 'OUROBOROS_GC_RETENTION_DAYS') !== null], [1, level, true], 'read once under Settings, in the one body');
+    await savedElsewhere();
+    assert.equal(reads(), 2, 'a save elsewhere reads again for a page Settings shows');
+    await reconnect();
+    assert.equal(reads(), 3, 'and so does a reconnect');
+    // Another level of Settings: the page has left, and nobody reads for it.
+    levelOf('models');
+    await reconnect();
+    await savedElsewhere();
+    assert.equal(reads(), 3, 'a page no list shows is read for by nobody');
+    // The Dashboard takes the body back and reads; a reconnect reads once more there.
+    place('dashboard');
+    dashboard.activateTab('storage');
+    await settle();
+    assert.deepEqual([reads(), body.parentElement], [4, panel], 'read under the Dashboard, in its panel again');
+    await reconnect();
+    assert.equal(reads(), 5);
+});
+
+test('Costs keeps its Refresh in the page, in sight, where no band took it', async (t) => {
+    // app.js hands Costs the Dashboard's band (`setControls`), and the control then goes with the page to the band of the
+    // list that shows it (live_pages.js). Mounted without a band the page keeps its own button, shown or not.
+    const { mount, routes, window } = setup(t);
+    for (const path of ['/api/cost-breakdown', '/api/settings', '/api/consciousness', '/api/claudexor/status?view=quota']) routes.set(path, response({}, 503));
+    const state = { activePage: 'chat', dashboardActiveSubtab: 'costs' };
+    const costs = initCosts({ mount, state, openSettings() {}, openDashboardTab() {} });
+    t.after(() => costs.destroy());
+    const refresh = mount.querySelector('#page-costs').querySelector('#btn-refresh-costs');
+    assert.deepEqual([Boolean(refresh), refresh.hidden], [true, false], 'in the page, not hidden, while no list shows the page');
+    state.activePage = 'dashboard';
+    shown(window, 'costs');
+    await settle();
+    assert.deepEqual([refresh.parentElement, refresh.hidden], [mount.querySelector('#page-costs'), false], 'and where the page is shown');
 });

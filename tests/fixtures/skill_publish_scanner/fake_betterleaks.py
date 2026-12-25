@@ -60,7 +60,7 @@ def _version(mode: str) -> int:
         return 0
     if mode == "version_nonzero":
         return 3
-    sys.stdout.write("1.8.1\n")
+    sys.stdout.write("1.10.1\n")
     return 0
 
 
@@ -206,7 +206,7 @@ def _detect(args: list[str], mode: str) -> int:
     if mode == "report_null":
         payload = None
     else:
-        payload = rows or None
+        payload = rows
     report.write_text(json.dumps(payload), encoding="utf-8")
     return 0
 

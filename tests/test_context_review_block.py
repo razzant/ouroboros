@@ -109,6 +109,19 @@ def _handles() -> dict[str, str]:
     return roster_handles(parse_configured_subagents(os.environ[SUBAGENTS_SETTING]), dict(os.environ))
 
 
+@pytest.mark.parametrize("last_amount", [None, 0.0, 0.37], ids=["unpriced-credit", "zero", "charged"])
+def test_latest_review_price_keeps_execution_kind_beside_subscription_hint(monkeypatch, last_amount):
+    from ouroboros import reviewer_slot_config
+
+    monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
+    kind = "unknown" if last_amount is None else "measured"
+    last = {"ts": "2026-12-15", "status": "error", "cost_kind": kind, "cost_usd": last_amount}
+    monkeypatch.setattr(reviewer_slot_config, "reviewer_slot_last_executions", lambda: {"session-key": last})
+    row = _activity()["session-key"]
+    assert row["cost_hint"] == SESSION_SEAT_COST_HINT
+    assert (row["cost_kind"], row["cost_usd"], row["last_review"]) == (kind, last_amount, last)
+
+
 def test_the_pool_is_the_marked_rows_named_by_their_catalog_handle(tmp_path, monkeypatch):
     monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
     block, text = _block()
@@ -315,11 +328,19 @@ def test_both_context_paths_carry_the_block(tmp_path, monkeypatch):
     monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
     env, memory = _make_env_and_memory(tmp_path)
     shared = context._capture_context_core(env, memory, {"id": "root", "type": "task", "text": "w"}, None, None)
-    declared = context._capture_context_core(env, memory, {
+    plan = context.build_context_fit_plan(env, memory, {
         "id": "child", "type": "task", "delegation_role": "subagent", "text": "Q",
         "configured_subagent": {"route": {"kind": "api_model"}}, "task_contract": {"input_sources": "declared"},
-    }, None, None)
+    }, preferred_mode="low", route_resolver=lambda *_a, **_kw: (
+        {"provider": "fixture", "model": "fixture"},
+        types.SimpleNamespace(route_fp="", status="confirmed", stale=False, window_tokens=1_000_000)))
 
+    from ouroboros.context_view_facts import system_block_origins
+
+    declared = plan.core
+    message = plan.projection("low").system_message()
+    (index,) = [i for i, block in enumerate(message["content"]) if _HEADER in block["text"]]
+    assert system_block_origins(message, plan, "low")[index] == "shared context"
     assert _decode(shared.semi_stable_text)["source"] == "structured"
     assert _decode(declared.semi_stable_text) == _decode(shared.semi_stable_text)
     assert _HEADER not in shared.dynamic_text + declared.dynamic_text
@@ -369,7 +390,7 @@ def test_a_refused_ledger_is_read_once_per_category_per_build_and_the_next_build
     even when the source refuses (the refusal is kept for the rest of the build), a session seat never reads it,
     and the NEXT build — its own reader — may try again at once and publishes both prices."""
     from ouroboros import config, review_price as rp, usage_store
-    from ouroboros.review_price import PLAN_USAGE_CATEGORY, REVIEW_USAGE_CATEGORY
+    from ouroboros.review_price import PLAN_USAGE_CATEGORY, REVIEW_USAGE_CATEGORY, SKILL_USAGE_CATEGORY
 
     monkeypatch.setenv(SUBAGENTS_SETTING, _POOL)
     monkeypatch.setattr(config, "resolve_data_dir", lambda: str(tmp_path))
@@ -382,16 +403,16 @@ def test_a_refused_ledger_is_read_once_per_category_per_build_and_the_next_build
 
     monkeypatch.setattr(usage_store, "read", refusing)
     cold = _activity()
-    assert len(reads) == 2, "review and plan categories: one attempted read each, whatever the seat count"
+    assert len(reads) == 3, "commit review, skill review and plan: one attempted read each, whatever the seat count"
     assert cold["session-key"]["cost_hint"] == SESSION_SEAT_COST_HINT
     assert cold["critic-key"]["cost_hint"] == cold["packet-key"]["cost_hint"] == COST_UNKNOWN_HINT
     assert cold["critic-key"]["plan_cost_hint"] == cold["packet-key"]["plan_cost_hint"] == COST_UNKNOWN_HINT
 
     class _Ledger:  # the import lands: both categories answer with priced seats
         def __enter__(self):
-            return types.SimpleNamespace(review_seat_costs=lambda category, limit: [
+            return types.SimpleNamespace(review_seat_costs=lambda _predicate, args, limit: [
                 {"row_id": "critic-key", "models": "openai/gpt-5.6-terra,gpt-5.6-terra", "priced": True,
-                 "usd": 0.0 if category == REVIEW_USAGE_CATEGORY else 1.25},
+                 "usd": 0.0 if args[0] == REVIEW_USAGE_CATEGORY else 1.25},
                 {"row_id": "packet-key", "models": "openai/gpt-5.6-sol,gpt-5.6-sol", "priced": True, "usd": 2.5}])
 
         def __exit__(self, *_exc):
@@ -400,15 +421,15 @@ def test_a_refused_ledger_is_read_once_per_category_per_build_and_the_next_build
     reads.clear()
     monkeypatch.setattr(usage_store, "read", lambda *_a, **_kw: reads.append("read") or _Ledger())
     warm = _activity()
-    assert len(reads) == 2, "the refusal kept nothing: the next build reads each category again, once"
-    # A measured zero shares the local route's wording, but a paid route still has its own plan price.
-    assert warm["critic-key"]["cost_hint"] == "no API cost per review"
+    assert len(reads) == 3, "the refusal kept nothing: the next build reads each category again, once"
+    # A measured zero shares the local route's wording, but a paid route still has its own skill and plan prices.
+    assert warm["critic-key"]["cost_hint"] == "no API cost per commit review · ≈$1.25 per skill review (1 measured)"
     assert warm["critic-key"]["plan_cost_hint"] == "≈$1.25 per plan ask (1 measured)"
-    assert warm["packet-key"]["cost_hint"] == "≈$2.50 per review (1 measured)"
+    assert warm["packet-key"]["cost_hint"] == "≈$2.50 per commit review (1 measured) · ≈$2.50 per skill review (1 measured)"
     assert warm["packet-key"]["plan_cost_hint"] == "≈$2.50 per plan ask (1 measured)"
     assert warm["session-key"]["cost_hint"] == SESSION_SEAT_COST_HINT
     assert "plan_cost_hint" not in warm["session-key"]
-    for category in (REVIEW_USAGE_CATEGORY, PLAN_USAGE_CATEGORY):
+    for category in (REVIEW_USAGE_CATEGORY, SKILL_USAGE_CATEGORY, PLAN_USAGE_CATEGORY):
         path = tmp_path / "state" / f"review_price_table.{category}.json"
         payload = json.loads(path.read_text(encoding="utf-8"))
         assert payload["category"] == category and payload["prices"], category

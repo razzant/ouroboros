@@ -13,6 +13,7 @@ from __future__ import annotations
 import pathlib
 from typing import Any
 from ouroboros.store import StoreError
+from ouroboros.tool_access_types import ResolvedResourceBinding
 
 
 def _access():
@@ -45,6 +46,7 @@ def canonical_runtime_path(ctx: Any, canonical_root: pathlib.Path, rel: str) -> 
 
 def capture_parent_workspace(ctx: Any) -> dict[str, str]:
     """Capture the parent's actual focus before choosing the child's folder."""
+    from ouroboros import work_domain
     from ouroboros.tools.tool_resolution import active_repo_dir_for
 
     access = _access()
@@ -61,7 +63,7 @@ def capture_parent_workspace(ctx: Any) -> dict[str, str]:
         source = "task_drive"
     else:
         source = "system_repo"
-    return {"root": str(active_repo_dir_for(ctx).resolve(strict=False)),
+    return {"root": str(work_domain.settle(active_repo_dir_for(ctx))),
             "mode": str(getattr(ctx, "workspace_mode", "") or ""), "source": source}
 
 
@@ -128,11 +130,106 @@ def inherited_read_base(ctx: Any, root: str, target: pathlib.Path) -> pathlib.Pa
     return max(bases, key=lambda base: len(base.parts), default=None)
 
 
+def shell_on_this_host(ctx: Any) -> bool:
+    """Whether this actor's shell runs on the host filesystem its file tools read (no container or pinned executor)."""
+    from ouroboros.workspace_executor import executor_ref_from_ctx
+
+    try:
+        executor = executor_ref_from_ctx(ctx)
+    except (ValueError, TypeError):
+        return False
+    return executor is None or (executor.kind == "local" and not executor.forbids_host_fallback)
+
+
+def _actor_holds_shell(ctx: Any, profile: str) -> bool:
+    from ouroboros.tools.registry_guards import _disabled_tools
+
+    if "run_command" in _disabled_tools(ctx):
+        return False
+    access = _access()
+    return "shell" in access._POLICY.get(access._effective_policy_profile(profile), {}).get("user_files", set())
+
+
+def host_reach(ctx: Any) -> bool:
+    """Whether a top-level actor meets the Fork 1B host-reach preconditions (owner 10.12, 4B/1B): a top-level
+    principal (Light, Advanced, Pro, Cyber Pro) whose shell runs on this same host filesystem, has no Presence
+    ceiling or disabled shell, and has no configured user_files jail. Children keep their own path class."""
+    import os
+    from ouroboros.presence_authority import presence_ceiling_from_context
+
+    access = _access()
+    profile = access.active_tool_profile(ctx)
+    if profile in {"local_readonly_subagent", "acting_subagent"} or presence_ceiling_from_context(ctx) is not None:
+        return False
+    if (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip():
+        return False
+    return _actor_holds_shell(ctx, profile) and shell_on_this_host(ctx)
+
+
+def outside_home_allowed(ctx: Any) -> bool:
+    """Whether explicit ``user_files`` / shell cwd may reach paths outside home: preserves external-workspace
+    reach (including Presence ceilings checked downstream) alongside unjailed host-shell top-level principals."""
+    access = _access()
+    if access.active_tool_profile(ctx) in {"local_readonly_subagent", "acting_subagent"}:
+        return False
+    return access.is_external_workspace(ctx) or host_reach(ctx)
+
+
+def host_file_reach(ctx: Any, operation: str) -> bool:
+    """Whether an absolute path unclaimed by any finite root auto-routes directly to ``user_files`` on first call."""
+    access = _access()
+    return (host_reach(ctx)
+            and access.decide_tool_access(profile=access.active_tool_profile(ctx),
+                                          root="user_files", operation=operation).allow)
+
+
+def host_reach_hint(ctx: Any, root: str, operation: str, target: pathlib.Path | None = None) -> str:
+    """Actionable hint when an explicit non-user_files root rejects a path this host's user_files admits."""
+    if root == "user_files" or not host_file_reach(ctx, operation):
+        return ""
+    if target is not None and _access().user_files_path_block_reason(ctx, target, operation=operation):
+        return ""
+    return " Your shell reaches it on this host, and so does this call with root='user_files'."
+
+
+def _under_runtime_or_serving(ctx: Any, text: str) -> bool:
+    from ouroboros.body_candidate import serving_alias_root
+    from ouroboros.tool_access_user_files import runtime_owned_roots
+    from ouroboros.tools.tool_resolution import active_repo_dir_for
+
+    access = _access()
+    try:
+        target = pathlib.Path(text).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    try:
+        active = active_repo_dir_for(ctx)
+        ws_bases = [active] + ([alias] if (alias := serving_alias_root(ctx, active)) is not None else [])
+        if any(access.path_is_relative_to(target, base) for base in ws_bases):
+            return True
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        pass
+    try:
+        rt_bases = [access.canonical_data_root(ctx), *runtime_owned_roots(ctx)]
+        return any(access.path_is_relative_to(target, base) or access._path_is_relative_to_casefold(target, base)
+                   for base in rt_bases)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def inferred_outside_root(ctx: Any, path: str, operation: str) -> str:
+    """Fallback ``user_files`` root for an absolute path outside every finite root, serving alias, and runtime root."""
+    access = _access()
+    if not access.is_absolute_path_text(path) or _under_runtime_or_serving(ctx, path):
+        return ""
+    return "user_files" if host_file_reach(ctx, operation) else ""
+
+
 def read_allows_outside_home(ctx: Any) -> bool:
     """Inherit the parent's READ path class without changing action authority."""
     access = _access()
     if access.active_tool_profile(ctx) not in {"local_readonly_subagent", "acting_subagent"}:
-        return access.is_external_workspace(ctx)
+        return outside_home_allowed(ctx)
     found_edge = False
     for record in _parent_records(ctx):
         edge = _value(record, "parent_workspace")
@@ -154,18 +251,48 @@ def readonly_start_folder(value: Any) -> str:
 
 def admit_child_start_folder(ctx: Any, value: Any, params: dict) -> str:
     """Select an existing parent READ binding; the folder grants no authority."""
+    return str(child_start_folder_binding(ctx, value, params).target_path)
+
+
+def child_start_folder_binding(ctx: Any, value: Any, params: dict, *, exact: bool = False) -> ResolvedResourceBinding:
+    """The physical read binding behind a selected review or child starting folder."""
     if str(params.get("write_surface") or "").strip().lower() == "genesis":
         raise ValueError("workspace_root cannot select a starting folder for genesis, which creates its own empty project; "
                          "omit workspace_root")
     from ouroboros.workspace_executor import executor_ref_from_ctx
     from ouroboros.workspace_executor_paths import map_executor_backend_folder
 
-    executor = executor_ref_from_ctx(ctx)
-    folder = readonly_start_folder(map_executor_backend_folder(executor, value))
-    write_root = map_executor_backend_folder(executor, params.get("write_root") or "")
-    if (str(params.get("write_surface") or "").strip().lower() == "external_workspace" and write_root
-            and pathlib.Path(write_root).expanduser().resolve(strict=False) != pathlib.Path(folder)):
-        raise ValueError("workspace_root and write_root name different folders; omit one of them or pass the same folder")
+    if exact:
+        from ouroboros import work_domain
+        from ouroboros.tool_access_roots import refuse_unusable_work_root
+        from ouroboros.workspace_executor_paths import BackendPathNoMatch
+
+        # A work path's own spelling takes precedence over an executor alias or service-side resolution.
+        address = str(value)
+        if address != address.strip():
+            raise ValueError("the existing read binding cannot preserve whitespace at the edge of this folder name")
+        if work_domain.managed():
+            if ".." in pathlib.Path(value).parts:
+                raise ValueError("name a direct absolute review folder in a managed deployment")
+            selected = work_domain.settle(value)
+            if not work_domain.is_work(selected):
+                try:
+                    selected = work_domain.mapped_host_path(address)
+                except BackendPathNoMatch:
+                    pass  # an address outside all mappings is an ordinary service folder
+        else:
+            selected = work_domain.settle(map_executor_backend_folder(executor_ref_from_ctx(ctx), value))
+        refuse_unusable_work_root(selected, launch=True)
+        if not work_domain.is_work(selected) and not selected.is_dir():
+            raise ValueError(f"workspace_root is not a directory: {value}")
+        folder = str(selected)
+    else:
+        executor = executor_ref_from_ctx(ctx)
+        folder = readonly_start_folder(map_executor_backend_folder(executor, value))
+        write_root = map_executor_backend_folder(executor, params.get("write_root") or "")
+        if (str(params.get("write_surface") or "").strip().lower() == "external_workspace" and write_root
+                and pathlib.Path(write_root).expanduser().resolve(strict=False) != pathlib.Path(folder)):
+            raise ValueError("workspace_root and write_root name different folders; omit one of them or pass the same folder")
     from ouroboros.tools.tool_resolution import _root_containing_absolute_path
 
     root = _root_containing_absolute_path(ctx, "read_file", folder)
@@ -173,11 +300,13 @@ def admit_child_start_folder(ctx: Any, value: Any, params: dict) -> str:
     # user_files even when no finite root contains the address. Its existing
     # resolver decides that reach, including refusals for ordinary parents.
     binding = _access().build_resolved_resource_binding(
-        ctx, root=root or "user_files", operation="read", path=folder)
-    return str(binding.target_path)
+        ctx, root=root or "user_files", operation="read", path=folder, allow_virtual=False)
+    if exact and str(binding.target_path) != folder:
+        raise ValueError("the existing read binding selected a different folder; review cannot preserve this address")
+    return binding
 
 
-def scheduled_origin(ctx: Any) -> str:
+def scheduled_origin(ctx: Any, *, strict: bool = False) -> str:
     """The task a scheduled follow-up was registered from, for READS only (#1488, owner 2026-10-13 A).
 
     Related and independent schedules alike: the origin's materials, not its money,
@@ -187,11 +316,13 @@ def scheduled_origin(ctx: Any) -> str:
     that root's origin and nothing further back. Absent or malformed grants nothing.
     An unreadable receipt grants nothing NOW and is read again next time: only what a
     completed read showed is remembered for this actor, never a transient fault.
+    ``strict``: an unreadable receipt raises instead, for a reader that would otherwise take
+    the origin's absence for a completed answer.
     Disclosed default cost: each folderless readonly start without a nonempty ``input_files``
-    selection stages every permitted lineage file (``delegate_readonly_inputs``), the origin's
-    whole ``task_drive``/``artifact_store`` included: a clone where the volume shares blocks,
-    else a full stream; one unreadable origin file refuses it. A nonempty selection replaces
-    this automatic walk.
+    selection stages eligible lineage files, including the origin's (``delegate_readonly_inputs``).
+    The attachment selector excludes ancestor attachment copies. Staging clones where the volume
+    shares blocks, else streams the bytes; one unreadable eligible file or receipt (``strict``)
+    refuses it. A nonempty selection replaces this automatic walk.
     """
     meta = getattr(ctx, "task_metadata", None)
     root_id = str((meta if isinstance(meta, dict) else {}).get("root_task_id") or getattr(ctx, "task_id", "") or "")
@@ -201,8 +332,14 @@ def scheduled_origin(ctx: Any) -> str:
     try:
         from ouroboros.task_results import load_task_result, validate_task_id
 
-        row = load_task_result(_access().canonical_data_root(ctx), validate_task_id(root_id), strict=True) or {}
+        task_id = validate_task_id(root_id)
     except Exception:
+        return ""  # no root of its own: no receipt names an origin
+    try:
+        row = load_task_result(_access().canonical_data_root(ctx), task_id, strict=True) or {}
+    except Exception:
+        if strict:
+            raise
         return ""  # unknown is not absence: deny this read, ask the receipt again on the next one
     origin = ""
     try:

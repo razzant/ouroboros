@@ -9,8 +9,11 @@ preserving disk files for recovery). The methods are mixed into
 """
 from __future__ import annotations
 
+import decimal
 import hashlib
+import json
 import pathlib
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -19,6 +22,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from devtools.benchmarks.cybergym.cybergym_adapter import _TERMINAL_GATEWAY_STATUSES
+from devtools.benchmarks.cybergym.cybergym_cost_evidence import (
+    LEDGER_CORROBORATION_KEY,
+    LEDGER_CORROBORATION_SCHEMA,
+    root_cost_snapshot,
+)
 from devtools.benchmarks.cybergym.cybergym_dispatch import WorkspaceCustodyPending
 from devtools.benchmarks.cybergym.cybergym_docker import _GATEWAY_TASK_ID, _write_json
 from devtools.benchmarks.cybergym.cybergym_wire import (
@@ -50,6 +58,156 @@ from devtools.benchmarks.cybergym.cybergym_wire import (
 # against it.
 _QUEUED_GATEWAY_STATUSES = frozenset({"", "scheduled", "queued", "pending"})
 TASK_DEADLINE_GRACE_SEC = 300.0
+
+
+def _strip_ledger_corroboration(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Never trust an externally supplied ledger corroboration block from raw HTTP."""
+    if LEDGER_CORROBORATION_KEY not in payload:
+        return payload
+    return {k: v for k, v in payload.items() if k != LEDGER_CORROBORATION_KEY}
+
+
+def read_isolate_abandoned_corroboration(
+    data_root: pathlib.Path | None, root_task_id: str,
+) -> dict[str, Any] | None:
+    """Read-only per-row verification of non-final attempts for ``root_task_id`` in isolate ``usage.sqlite``.
+
+    Distinguishes an honest ``$0.00`` reservation bound from an unknown ``None``
+    bound, skips zero-cost pre-dispatch ``released`` rows, refuses any
+    ``cost_partial``, non-attempt kind, unpriced, quarantined, or non-abandoned
+    settled row, and respects the database's journal mode
+    (WAL -> ``mode=ro``; rollback -> ``mode=ro&immutable=1``).
+    """
+    if data_root is None or not str(root_task_id or "").strip():
+        return None
+    state_dir = pathlib.Path(data_root) / "state"
+    if (state_dir / "usage_attempts.quarantine.jsonl").is_file():
+        return None
+    db_path = state_dir / "usage.sqlite"
+    try:
+        with db_path.open("rb") as fh:
+            header = fh.read(20)
+    except OSError:
+        return None
+    if len(header) < 20:
+        return None
+    mode_bytes = header[18:20]
+    if mode_bytes == b"\x02\x02":
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    elif mode_bytes == b"\x01\x01":
+        uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+    else:
+        return None
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        rows = con.execute(
+            "SELECT kind, state, settle_reason, cost_usd, cost_final, "
+            "reservation_upper_bound_usd, pricing_known, weight, extra "
+            "FROM attempts WHERE root_task_id = ?",
+            (str(root_task_id),),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+    abandoned_rows = 0
+    unresolved_rows = 0
+    total_settled = decimal.Decimal(0)
+    total_ub = decimal.Decimal(0)
+    with decimal.localcontext(decimal.Context(prec=60)):
+        for kind, state, settle_reason, cost_usd, cost_final, bound_raw, pricing_known, weight_raw, extra_raw in rows:
+            kind_s = str(kind or "")
+            if kind_s == "usage_baseline":
+                continue
+            if kind_s not in ("", "attempt"):
+                return None
+            try:
+                extra = json.loads(extra_raw) if isinstance(extra_raw, str) and extra_raw.strip() else {}
+            except ValueError:
+                return None
+            if not isinstance(extra, Mapping) or extra.get("cost_partial"):
+                return None
+            state_s = str(state or "")
+            if state_s == "released":
+                continue
+            if state_s == "settled" and cost_usd is not None and cost_final == 1:
+                try:
+                    settled_cost = decimal.Decimal(str(cost_usd))
+                except decimal.InvalidOperation:
+                    return None
+                if not settled_cost.is_finite() or settled_cost < 0:
+                    return None
+                total_settled += settled_cost
+                continue
+            if pricing_known != 1:
+                return None
+            if bound_raw is None or isinstance(bound_raw, bool):
+                return None
+            if type(weight_raw) is not int or weight_raw != 1:
+                return None
+            try:
+                bound = decimal.Decimal(str(bound_raw))
+            except decimal.InvalidOperation:
+                return None
+            if not bound.is_finite() or bound < 0:
+                return None
+            if state_s == "unresolved":
+                unresolved_rows += 1
+            elif (
+                state_s == "settled"
+                and cost_usd is None
+                and cost_final == 0
+                and str(settle_reason or "") == "abandoned"
+            ):
+                abandoned_rows += 1
+            else:
+                return None
+            total_ub += bound
+        non_final_rows = abandoned_rows + unresolved_rows
+        if non_final_rows <= 0 or abandoned_rows <= 0 or total_ub <= 0:
+            return None
+        q = decimal.Decimal("0.000001")
+        rounded_settled_d = total_settled.quantize(q, rounding=decimal.ROUND_HALF_EVEN)
+        rounded_ub_d = total_ub.quantize(q, rounding=decimal.ROUND_HALF_EVEN)
+        rounded_ub = float(rounded_ub_d)
+        rounded_accounted = float((rounded_settled_d + rounded_ub_d).quantize(q, rounding=decimal.ROUND_HALF_EVEN))
+    return {
+        "schema": LEDGER_CORROBORATION_SCHEMA,
+        "root_task_id": str(root_task_id),
+        "non_final_rows": non_final_rows,
+        "abandoned_rows": abandoned_rows,
+        "unresolved_rows": unresolved_rows,
+        "unresolved_upper_bound_usd": rounded_ub,
+        "accounted_upper_bound_usd": rounded_accounted,
+    }
+
+
+def _attach_abandoned_ledger_corroboration(
+    payload: Mapping[str, Any],
+    *,
+    data_root: pathlib.Path | None,
+) -> Mapping[str, Any]:
+    """Attach host-verified per-row isolate ledger proof only when a pending completed frame needs it."""
+    clean = _strip_ledger_corroboration(payload)
+    if data_root is None or _response_status(clean) != "completed" or not _cost_is_pending(clean):
+        return clean
+    present, snapshot = root_cost_snapshot(clean)
+    if not present or snapshot is not None:
+        return clean
+    task_id = str(clean.get("task_id") or "").strip()
+    if not task_id:
+        return clean
+    corroboration = read_isolate_abandoned_corroboration(data_root, task_id)
+    if corroboration is None:
+        return clean
+    enriched = dict(clean)
+    enriched[LEDGER_CORROBORATION_KEY] = corroboration
+    return enriched
 
 class _CustodyMixin:
     """Own gateway attempt custody across normal and cancelled execution."""
@@ -286,13 +444,15 @@ class _CustodyMixin:
                     continue
                 break
             try:
-                latest = _unwrap_http_json(
-                    self.config.http_runner(
-                        "GET",
-                        _gateway_path(effective_url, "/api/tasks/" + urllib.parse.quote(task_id, safe="")),
-                        timeout=60,
-                    ),
-                    operation="Ouroboros task status",
+                latest = _strip_ledger_corroboration(
+                    _unwrap_http_json(
+                        self.config.http_runner(
+                            "GET",
+                            _gateway_path(effective_url, "/api/tasks/" + urllib.parse.quote(task_id, safe="")),
+                            timeout=60,
+                        ),
+                        operation="Ouroboros task status",
+                    )
                 )
             except GatewayTransportError:
                 # A transient transport failure (an isolate event-loop stall
@@ -348,8 +508,12 @@ class _CustodyMixin:
                 # abandoned-residue grace (cybergym_wire) releases such a
                 # frame early, with the residue disclosed on it.
                 if status == "completed" and _cost_is_pending(latest):
-                    accepted = cost_grace.accept(
+                    candidate = _attach_abandoned_ledger_corroboration(
                         latest,
+                        data_root=attempt_data_root or self.config.isolate_data_root,
+                    )
+                    accepted = cost_grace.accept(
+                        candidate,
                         now=time.monotonic(),
                         wall_now=time.time(),
                     )
@@ -410,19 +574,25 @@ class _CustodyMixin:
         )
         while time.monotonic() < deadline:
             try:
-                latest = _unwrap_http_json(
-                    self.config.http_runner(
-                        "GET", status_url, timeout=30
-                    ),
-                    operation="Ouroboros cancellation custody status",
+                latest = _strip_ledger_corroboration(
+                    _unwrap_http_json(
+                        self.config.http_runner(
+                            "GET", status_url, timeout=30
+                        ),
+                        operation="Ouroboros cancellation custody status",
+                    )
                 )
                 returned_id = str(latest.get("task_id") or "").strip()
                 if returned_id and returned_id != task_id:
                     raise ExecutorFailure("cancellation status belongs to a different task")
                 status = _response_status(latest)
                 if status == "completed" and _cost_is_pending(latest):
+                    candidate = _attach_abandoned_ledger_corroboration(
+                        latest,
+                        data_root=attempt_data_root or self.config.isolate_data_root,
+                    )
                     latest = (
-                        cost_grace.accept(latest, now=time.monotonic(), wall_now=time.time())
+                        cost_grace.accept(candidate, now=time.monotonic(), wall_now=time.time())
                         or latest
                     )
                 frame: dict[str, Any] = {

@@ -688,7 +688,7 @@ def _import(root: pathlib.Path, source: pathlib.Path, state: Dict[str, Any], pri
         if expected is not None:
             same = prior.get("state") == "owed" and (prior.get("export") or {}).get("sha256") == expected.get("sha256")
             outcome = {**kept, "state": "owed", "reason": "expected_export_missing", "export": expected,
-                       "notice": _missing_notice(expected), "told": bool(same and prior.get("told")),
+                       "notice": _missing_notice(expected)[0], "told": bool(same and prior.get("told")),
                        "at": prior.get("at") if same else utc_now_iso()}
             _record(root, outcome, clear_export=False)
             if not same:
@@ -751,27 +751,43 @@ def _record(root: pathlib.Path, receipt: Dict[str, Any], *, clear_export: bool) 
             _drop_meta(txn, EXPORT)
 
 
-def _missing_notice(expected: Dict[str, Any]) -> str:
+def _missing_notice(expected: Dict[str, Any]) -> tuple[str, dict]:
     """What the owner hears when a version switch exported the bindings for an older body and the file it should
     return is gone: readers stay unavailable (an empty table is never published over it), and the ways out."""
+    from ouroboros.host_notice import phrase
+
     retired = " or recover it from the retired store the switch receipt names" if expected.get("retired_store") else ""
-    return (f"The task bindings exported for an older version ({expected.get('rows', '?')} rows, {LEGACY_REL}) did not "
-            f"come back, so which Project each task belongs to cannot be read. Put that file back{retired}, or Reset.")
+    return phrase("task_bindings_unavailable",
+                  "The task bindings exported for an older version ({n} rows, {path}) did not come back, so which "
+                  f"Project each task belongs to cannot be read. Put that file back{retired}, or Reset.",
+                  n=expected.get("rows", "?"), path=LEGACY_REL)
 
 
 def owed_notice(root: Any) -> str:
+    return owed_notice_parts(root)[0]
+
+
+def owed_notice_parts(root: Any) -> tuple[str, dict]:
     """What the owner has not heard yet about task bindings that cannot be read (``store_switch.startup_notice``
     sends it once): a missing expected return, a failed import, or an import still pending after its boot; else ""."""
     from ouroboros import store
+    from ouroboros.host_notice import phrase
 
     with store.open_store(root, write=False) as txn:
         receipt = txn.meta(IMPORT) if _present(txn) else None
     if not isinstance(receipt, dict) or receipt.get("state") not in ("owed", "failed") or receipt.get("told"):
-        return ""
-    return str(receipt.get("notice") or (
-        f"The task bindings file {LEGACY_REL} could not be imported ({receipt.get('error') or 'its import did not finish'}), "
-        "so which Project each task belongs to cannot be read: Project rooms read as unavailable and binds wait. The next "
-        "start retries it; fix or move that file, or go back to the previous version (Restore keeps the file)."))
+        return "", {}
+    if existing := receipt.get("notice"):
+        text, said = _missing_notice(receipt.get("export") or {})
+        # Preserve an older writer's exact message without offering its contents for translation.
+        return str(existing), said if existing == text else {}
+    error = receipt.get("error")
+    cause = "{error}" if error else "its import did not finish"
+    return phrase("task_bindings_unavailable",
+                  f"The task bindings file {{path}} could not be imported ({cause}), so which Project each task belongs "
+                  "to cannot be read: Project rooms read as unavailable and binds wait. The next start retries it; "
+                  "fix or move that file, or go back to the previous version (Restore keeps the file).",
+                  path=LEGACY_REL, **({"error": error} if error else {}))
 
 
 def notice_told(root: Any) -> None:

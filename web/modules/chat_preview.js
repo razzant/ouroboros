@@ -29,6 +29,7 @@
  * bubble draws (a host notice's line), so neither the order nor the words fork. */
 import { compareTimelineOrder, nextRevisionOrder, timelineTime } from './chat_timeline_order.js';
 import { hostRowDisplayText } from './host_notice_text.js';
+import { tx } from './i18n.js';
 
 // The record names the form, under the one key every eraser of every earlier version removes: entries are read only
 // beside it, so such an eraser (it takes this key alone) still takes their words at this version's next touch.
@@ -240,7 +241,15 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
             ...(Number.isFinite(at) ? { at, ...(tsTail ? { tsTail } : {}) } : {}),
             ...(source ? { pos: [source, String(position.offset)] } : {}) };
         });
-    const note = (state) => { if (root) root.firstElementChild.textContent = `Saved text preview · ${state}`; };
+    const resayLabel = () => {
+        if (!root) return false;
+        const banner = root.firstElementChild;
+        const words = retiring ? tx('Saved text preview · retained until selection is released')
+            : stale ? tx('Saved text preview · not current') : tx('Saved text preview · updating');
+        if (banner.textContent === words) return false;
+        banner.textContent = words;
+        return true;
+    };
     const drop = () => { root?.remove(); root = null; retiring = false; };
     const covers = ([start, startOffset, end, endOffset]) => {
         try {
@@ -262,7 +271,7 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
         landed = true;
         if (!root) return;
         retiring = true;
-        if (held()) note('retained until selection is released');
+        if (held()) resayLabel();
         else mutate(() => { drop(); return true; });
     };
     const onSelection = () => { if (retiring) retire(); };
@@ -283,7 +292,7 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
             root.dataset.savedPreview = 'true';
             root.append(doc.createElement('div'));
             root.firstElementChild.className = 'chat-load-older-note';
-            note(stale ? 'not current' : 'updating');
+            resayLabel();
             for (const row of rows) {
                 const bubble = doc.createElement('div');
                 bubble.className = `chat-bubble ${row.role}`;
@@ -296,11 +305,15 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
                 }
                 root.append(bubble);
             }
-            feed.prepend(root);
+            // A late preview belongs below the history edge, where Retry and its notice clearance stay put.
+            const first = feed.firstElementChild;
+            if (first?.classList.contains('chat-load-older')) first.after(root);
+            else feed.prepend(root);
             return true;
         },
         /** A painted copy stands in the feed: the room has words to come in with (app.js's docked panel). */
         shown: () => Boolean(root),
+        resayLabel,
         /** The room's newest window, admitted (chat.js): its rows replace this room's. A window that could not read
          * the conversation stream, or a refusal, keeps its entry; a bounded `complete: false` window is a window. */
         save(messages, { window: frame = null, reason_code: refused = '' } = {}) {
@@ -342,7 +355,7 @@ export function createChatPreview({ feed, room, label, mutate, kept = () => null
         /** The room's newest read failed: a refusal discards, anything else labels the text, now or as it paints. */
         failed(error) {
             if (refusal(error)) discard();
-            else { stale = true; note('not current'); }
+            else { stale = true; resayLabel(); }
         },
         destroy() {
             disposed = true;

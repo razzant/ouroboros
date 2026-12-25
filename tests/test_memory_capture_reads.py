@@ -190,7 +190,6 @@ def test_earlier_roots_working_notes_add_one_batch_read_and_no_source_reads(tmp_
 def test_working_notes_projection_follows_real_fold_publication_and_exact_reader(tmp_path):
     import json
     import hashlib
-    from pathlib import Path
     from types import SimpleNamespace
     from ouroboros.main_context_authority import publish_working_notes, retained_reader
     from ouroboros.task_results import write_task_result, load_working_note_results
@@ -207,8 +206,11 @@ def test_working_notes_projection_follows_real_fold_publication_and_exact_reader
     ref = publish_working_notes(env, folded)
     view = mv.capture_memory_view(tmp_path, made["task"], made["spec"])
     assert ref["sha256"] in view.room["lane2"][0]["line"] and NOTE not in json.dumps(view.room)
+    from tests._source_store_helpers import read_retained_source_bytes
+
     reader = retained_reader(tmp_path, task, ref)
-    raw = Path(reader["arguments"]["path"]).read_bytes()
+    assert reader["arguments"]["path"]
+    raw = read_retained_source_bytes(tmp_path, task, ref)
     assert hashlib.sha256(raw).hexdigest() == ref["sha256"]
     assert NOTE in json.loads(raw)["notes"][0]
     write_task_result(tmp_path, task, "completed", result="new terminal result")

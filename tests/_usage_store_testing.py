@@ -128,3 +128,49 @@ def dispatched_attempts(root: pathlib.Path) -> List[Dict[str, Any]]:
     Each keeps the dispatch context (``physical_context``) it was sent with."""
     return [row for row in attempt_rows_in_start_order(root)
             if row.get("state") == "dispatched" or int(row.get("revision") or 0) >= 3]
+
+
+def fresh_tariff_reads(monkeypatch, lists: Dict[str, Dict[str, Any]] | None = None):
+    """A fresh process's tariff catalog (``ouroboros.pricing``), the network never touched: every catalog read is
+    counted in ``reads`` as ``(route model, thread name, queue lock held)`` and answers ``lists[model]`` (no rows for a
+    model it does not list); ``gate`` (set) holds reads open while cleared; ``settled()`` waits for reads in flight.
+    The cache dicts are this test's own, so no answer leaks into another test."""
+    import threading
+    from types import SimpleNamespace
+
+    from ouroboros import pricing
+    from supervisor import queue
+
+    for name in ("_cached_pricing", "_pricing_fetched_at", "_pricing_observed_at", "_pricing_retry_after"):
+        monkeypatch.setattr(pricing, name, {})
+    monkeypatch.setattr(pricing, "_pricing_fetch_in_progress", set())
+    book = SimpleNamespace(reads=[], gate=threading.Event(), lists=dict(lists or {}))
+    book.gate.set()
+
+    def fetch(provider, route_model=""):
+        book.reads.append((route_model, threading.current_thread().name, queue._queue_lock._is_owned()))
+        assert book.gate.wait(5)
+        return dict(book.lists.get(route_model, {}))
+
+    def settled():
+        for _ in range(500):
+            if not pricing._pricing_fetch_in_progress:
+                return True
+            threading.Event().wait(0.01)
+        return False
+
+    monkeypatch.setattr(pricing, "_fetch_live_rows", fetch)
+    book.settled = settled
+    return book
+
+
+def endpoint_tariff(*rates, tag: str = "vendor"):
+    """One endpoint-tagged tariff row ``(input, cache read, cache write, output)`` of the ordinary Standard tier."""
+    from ouroboros.pricing import PricingSchedule
+
+    return PricingSchedule(rates, source={"endpoint_tag": tag, "service_tier": None, "processing": "standard"})
+
+
+FREE_TARIFFS = {"vendor/free-model": {"vendor": endpoint_tariff(0.0, None, None, 0.0)},
+                "vendor/paid-model": {"vendor": endpoint_tariff(0.0, None, None, 0.0),
+                                      "pricey": endpoint_tariff(1.0, None, None, 2.0, tag="pricey")}}

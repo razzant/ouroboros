@@ -365,8 +365,9 @@ def test_only_a_read_pause_is_a_held_launch(fence, tmp_path, monkeypatch):
                                      owner_pause.OwnerPauseRefused("owner_pause_authority_unreadable")])
 def test_a_fenced_replay_of_an_ordinary_lost_start_stays_lost(tmp_path, monkeypatch, fake_route, refusal):
     """Only a selected continuation's send is held for Resume: an ordinary recovered start keeps its old refusal,
-    its key and bytes, and its seat's custody stays lost (never re-posted), whether the Pause was read or not."""
+    key and bytes. A confirmed Pause leaves lookup-only custody; an unreadable fence supplies no new permission."""
     from ouroboros import review_custody, review_execution
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
 
     legacy_retry_store(monkeypatch)
     state = {}
@@ -387,7 +388,9 @@ def test_a_fenced_replay_of_an_ordinary_lost_start_stays_lost(tmp_path, monkeypa
     with pytest.raises(review_execution.ReviewRouteUnavailable) as caught:
         start()
     assert caught.value.held_before_send is False and FakeGateway.instances[-1].start_requests == []
-    assert review_custody._worker_exception_operation_state(caught.value, state) == "custody_lost"
+    assert caught.value.code == (REVIEW_START_LOOKUP_ONLY if refusal.held else str(refusal))
+    assert review_custody._worker_exception_operation_state(caught.value, state) == (
+        "in_flight" if refusal.held else "custody_lost")
     record = custody.invocation_record(tmp_path, token)
     assert record["state"] == "pending" and record["request"] == saved and state["pending_invocation_id"] == token
 
@@ -399,7 +402,8 @@ def _deciding_operation(**facts):
     """The bound review operation of a selected continuation: the deciding task owns its controls."""
     author = SimpleNamespace(task_id="deciding-task", root_task_id="deciding-task", drive_root=facts.pop("root"))
     return SimpleNamespace(continuation_author=author, continuation_pause_seen=facts.get("paused", False),
-                           control_state=facts.get("state", ""), control=lambda: facts.get("control"))
+                           control_state=facts.get("state", ""),
+                           control=lambda *, strict_current=False, propagate_busy=False: facts.get("control"))
 
 
 @pytest.mark.parametrize("case", ["budget_pause", "owner_pause_at_launch", "pause_and_stop", "wave_task_fenced"])
@@ -409,15 +413,18 @@ def test_a_paused_replay_of_a_start_whose_post_was_entered_keeps_its_key_and_sta
     budget pause, or its read Pause at launch, refuses the replay before any POST and keeps its key and bytes pending,
     but its fate stays unknown (lost, re-sent only by an explicit choice's exact replay). A coinciding Stop ends it as
     Stop. The wave task's own fence does not decide whether the deciding task may send."""
-    from ouroboros import budget_pause, review_custody, review_execution
+    from ouroboros import budget_pause, review_custody, review_execution, review_ledger
     from ouroboros.review_continuation import PREFIX
     from ouroboros.review_operation import bind_review_operation
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
 
     legacy_retry_store(monkeypatch)
+    monkeypatch.setattr(review_ledger, "load_record", lambda _root, _record: {
+        "task_id": "wave-task", "surface": "change", "subject": {"kind": "worktree"}})
     state = {}
     invocation = review_execution.SessionInvocation(
         task_id="wave-task", surface="scope_review", slot_id="scope_slot_1", timeout_sec=30, retry_state=state,
-        owner_deadline_at="2099-01-01T00:00:00+00:00", operation_id=f"{PREFIX}synthetic")
+        owner_deadline_at="2099-01-01T00:00:00+00:00", operation_id=f"{PREFIX}synthetic", review_record_id="other-reader")
 
     def start():
         return review_execution.run_delegated_review_session(
@@ -444,11 +451,12 @@ def test_a_paused_replay_of_a_start_whose_post_was_entered_keeps_its_key_and_sta
         else:
             with pytest.raises(review_execution.ReviewRouteUnavailable) as caught:
                 start()
-            code = {"budget_pause": "budget_pausing_no_send", "owner_pause_at_launch": "owner_pause",
+            code = {"budget_pause": "budget_pausing_no_send", "owner_pause_at_launch": REVIEW_START_LOOKUP_ONLY,
                     "pause_and_stop": "review_continuation_author_fenced"}[case]
             assert (caught.value.code, caught.value.held_before_send) == (code, False)
             assert FakeGateway.instances[-1].start_requests == []
-            assert review_custody._worker_exception_operation_state(caught.value, state) == "custody_lost"
+            assert review_custody._worker_exception_operation_state(caught.value, state) == (
+                "in_flight" if case == "owner_pause_at_launch" else "custody_lost")
     record = custody.invocation_record(tmp_path, token)
     assert record["state"] == "pending" and record["request"] == saved and state["pending_invocation_id"] == token
 
@@ -488,7 +496,7 @@ def test_a_pause_holds_a_continuation_send_only_while_its_start_was_never_handed
     if control == "pause_after_a_handoff":  # an earlier admitted send marked it, then its POST lost its reply
         pausing["on"] = False
         with bind_review_operation(_deciding_operation(root=tmp_path)):
-            continuation_send_admitted(invocation, None, {"prompt": "continue"}, "fake-model", tmp_path)
+            continuation_send_admitted(invocation, None, tmp_path)
         assert custody.invocation_record(tmp_path, "selected-token")["handoff"] == "entered"
         pausing["on"] = True
     if control == "durable_stop":
@@ -500,7 +508,7 @@ def test_a_pause_holds_a_continuation_send_only_while_its_start_was_never_handed
     end = -1.0 if control == "pause_and_window_closed" else None
     with bind_review_operation(_deciding_operation(root=tmp_path, **facts)), \
             pytest.raises(ReviewRouteUnavailable) as caught:
-        continuation_send_admitted(invocation, end, {"prompt": "continue"}, "fake-model", tmp_path)
+        continuation_send_admitted(invocation, end, tmp_path)
     held = control in {"budget_pause", "owner_pause"}
     assert caught.value.held_before_send is held
     assert caught.value.code == {
@@ -517,15 +525,188 @@ def test_a_pause_holds_a_continuation_send_only_while_its_start_was_never_handed
 def test_a_handoff_mark_that_did_not_land_sends_nothing_and_claims_nothing(tmp_path, monkeypatch):
     """The mark precedes the transport call: when it does not land, the send is refused before any POST, unknown (not
     held), and the record keeps the fact it had."""
+    from ouroboros.owner_pause import run_operation
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_operation import bind_review_operation
-    from ouroboros.review_session_custody import continuation_send_admitted
+    from ouroboros.review_session_custody import review_start_submission
 
     invocation = _selected_start(tmp_path)
+    invocation.continuation_sends = {}
     real = custody.emit
     monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **kw: False if kind == custody.START_HANDOFF
                         else real(root, kind, payload, **kw))
+    posted = []
+    submission = review_start_submission(invocation, None, tmp_path, None, lambda: posted.append("POST"),
+                                         request={"prompt": "continue"})
     with bind_review_operation(_deciding_operation(root=tmp_path)), pytest.raises(ReviewRouteUnavailable) as caught:
-        continuation_send_admitted(invocation, None, {"prompt": "continue"}, "fake-model", tmp_path)
+        run_operation(None, submission)
     assert (caught.value.code, caught.value.held_before_send) == ("review_continuation_handoff_unrecorded", False)
+    assert custody.invocation_record(tmp_path, "selected-token")["handoff"] == "unsent" and not posted
+    assert invocation.continuation_sends == {}
+
+
+@pytest.mark.parametrize("prior, first", [("unsent", True), ("entered", False)])
+def test_checked_handoff_notes_the_sending_call_first_or_repost(tmp_path, prior, first):
+    from ouroboros.owner_pause import run_operation
+    from ouroboros.review_operation import bind_review_operation
+    from ouroboros.review_session_custody import review_start_submission
+
+    invocation = _selected_start(tmp_path, handoff=prior)
+    invocation.continuation_sends = {}
+
+    def post():
+        assert custody.invocation_record(tmp_path, "selected-token")["handoff"] == "entered"
+        return dict(invocation.continuation_sends)
+
+    with bind_review_operation(_deciding_operation(root=tmp_path)):
+        submission = review_start_submission(invocation, None, tmp_path, None, post, request={"prompt": "continue"})
+        assert run_operation(None, submission) == {invocation.operation_id: first}
+
+
+def _busy_launch_once(monkeypatch, meanwhile, ready=lambda: True):
+    """The launch admission finds its root lock busy once; meanwhile lands before that wait reads its controls."""
+    acquire, busy = owner_pause.launch_lock, []
+
+    def launch_lock(*args, wait=True):
+        if wait or busy or not ready():
+            return acquire(*args, wait=wait)
+        busy.append(True)
+        meanwhile()
+        raise owner_pause.LaunchBusy("contention")
+
+    monkeypatch.setattr(owner_pause, "launch_lock", launch_lock)
+    return busy
+
+
+def _owner_stop(root, task):
+    from ouroboros.cancel_intents import request_cancel
+
+    assert request_cancel(root, task, reason="owner Stop", source="owner", requested_by="owner",
+                          requested_stop_policy="immediate")["request_id"]
+
+
+@pytest.mark.parametrize("closed", [True, False], ids=["closure-recorded", "closure-dropped"])
+def test_a_stop_read_by_a_busy_launch_keeps_a_fresh_reviews_refusal_and_custody(tmp_path, monkeypatch, fake_route, closed):
+    """The cancelled wait is named by this author's own Stop. The seat drops its token only once its own START_FAILED
+    is proven; otherwise the exact key stays in flight, for lookup only."""
+    from ouroboros import review_custody, review_execution
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+
+    write_task_result(tmp_path, "t-b", "running", root_task_id="t-b")
+    state, tokens, emit = {}, [], custody.emit
+
+    def stop():
+        tokens.append(state["pending_invocation_id"])
+        _owner_stop(tmp_path, "t-b")
+
+    busy = _busy_launch_once(monkeypatch, stop, ready=lambda: "pending_invocation_id" in state)
+    if not closed:
+        monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **kw: False if kind == custody.START_FAILED
+                            else emit(root, kind, payload, **kw))
+    invocation = review_execution.SessionInvocation(
+        task_id="t-b", surface="scope_review", slot_id="scope_slot_1", timeout_sec=30, retry_state=state,
+        owner_deadline_at="2099-01-01T00:00:00+00:00")
+    with task_model_wait_scope(task={"id": "t-b", "_attempt": 1}, drive_root=tmp_path, event_queue=None,
+                               worker_slot_held=False, owner_control=lambda: "cancelled" if busy else None), \
+            pytest.raises(review_execution.ReviewRouteUnavailable) as caught:
+        review_execution.run_delegated_review_session(
+            prompt="review this", root="/tmp/fake-repo", custody_drive=tmp_path, invocation=invocation)
+    [token] = tokens
+    assert busy == [True] and FakeGateway.instances[-1].start_requests == []
+    assert caught.value.code == ("stopped" if closed else REVIEW_START_LOOKUP_ONLY)
+    assert getattr(caught.value, "delegated_start_unsent", False) is closed
+    assert custody.invocation_record(tmp_path, token)["state"] == ("failed_definite" if closed else "pending")
+    assert state.get("pending_invocation_id") == (None if closed else token)
+    assert review_custody._worker_exception_operation_state(caught.value, state) == (
+        "not_dispatched" if closed else "in_flight")
+
+
+def _deciding_submission(root, monkeypatch, post=None):
+    """A selected continuation's recorded START as its send submits it; the deciding task is its launch source."""
+    from ouroboros import review_session_custody
+
+    monkeypatch.setattr(review_session_custody, "prepare_live_review_reader", lambda *_a, **_k: None)
+    operation, invocation = _deciding_operation(root=root), _selected_start(root)
+    invocation.continuation_sends = {}
+    return operation, invocation, review_session_custody.review_start_submission(
+        invocation, None, root, operation.continuation_author, post, request={"prompt": "continue"})
+
+
+def test_a_stop_read_by_a_busy_launch_is_the_deciding_tasks_refusal_of_a_selected_continuation(tmp_path, monkeypatch):
+    """It refuses before the handoff mark: the recorded START stays pending and unsent with its key."""
+    from ouroboros import review_custody
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_operation import bind_review_operation
+
+    posted = []
+    operation, invocation, submission = _deciding_submission(tmp_path, monkeypatch, lambda: posted.append("POST"))
+    author = operation.continuation_author
+    write_task_result(tmp_path, author.task_id, "running", root_task_id=author.task_id)
+    busy = _busy_launch_once(monkeypatch, lambda: _owner_stop(tmp_path, author.task_id))
+    with bind_review_operation(operation), task_model_wait_scope(
+            task={"id": author.task_id, "_attempt": 1}, drive_root=tmp_path, event_queue=None, worker_slot_held=False,
+            owner_control=lambda: "cancelled" if busy else None), pytest.raises(ReviewRouteUnavailable) as caught:
+        owner_pause.run_operation(author, submission)
+    assert busy == [True] and not posted and invocation.continuation_sends == {}
+    assert (caught.value.code, caught.value.held_before_send) == ("review_continuation_author_fenced", False)
+    assert review_custody._worker_exception_operation_state(caught.value, invocation.retry_state) == "custody_lost"
+    record = custody.invocation_record(tmp_path, "selected-token")
+    assert (record["state"], record["handoff"], record["request"]) == ("pending", "unsent", {"prompt": "continue"})
+
+
+@pytest.mark.parametrize("control, stopped", [("owner_restart", True), ("cancelled", False)])
+def test_a_launch_wait_this_authors_stop_does_not_explain_keeps_its_interruption(tmp_path, monkeypatch, control, stopped):
+    """Another control beside this author's recorded Stop, or a cancelled wait that this author has no Stop for."""
+    from ouroboros.review_operation import bind_review_operation
+
+    operation, _invocation, submission = _deciding_submission(tmp_path, monkeypatch)
+    refused = PhysicalDispatchInterrupted(control)
+    with bind_review_operation(operation), pytest.raises(PhysicalDispatchInterrupted) as caught, submission.admission():
+        if stopped:
+            _owner_stop(tmp_path, operation.continuation_author.task_id)
+        raise refused
+    assert caught.value is refused
     assert custody.invocation_record(tmp_path, "selected-token")["handoff"] == "unsent"
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_a_selected_continuation_meets_its_window_after_the_last_author_read(tmp_path, monkeypatch, ended):
+    import time
+
+    from ouroboros import review_custody, review_session_custody
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_operation import bind_review_operation
+
+    invocation = _selected_start(tmp_path)
+    invocation.continuation_sends = {}
+    read = review_session_custody.require_review_start_current
+    refuse_past = review_session_custody._refuse_past
+    waited, posted = [], []
+
+    def slow_read(*args, **kwargs):
+        read(*args, **kwargs)
+        if custody.invocation_record(tmp_path, "selected-token")["handoff"] == "entered":
+            waited.append(ended)
+
+    monkeypatch.setattr(review_session_custody, "require_review_start_current", slow_read)
+    monkeypatch.setattr(review_session_custody, "_refuse_past",
+                        lambda end: refuse_past(time.monotonic() if any(waited) else end))
+    submission = review_session_custody.review_start_submission(
+        invocation, time.monotonic() + 600, tmp_path, None, lambda: posted.append("POST"),
+        request={"prompt": "continue"},
+    )
+    with bind_review_operation(_deciding_operation(root=tmp_path)):
+        if ended:
+            with pytest.raises(ReviewRouteUnavailable) as caught:
+                owner_pause.run_operation(None, submission)
+            assert (caught.value.code, caught.value.held_before_send) == ("continuation_window_ended", False)
+            assert review_custody._worker_exception_operation_state(
+                caught.value, invocation.retry_state) == "custody_lost"
+        else:
+            owner_pause.run_operation(None, submission)
+    assert waited == [ended] and posted == ([] if ended else ["POST"])
+    assert invocation.continuation_sends == ({} if ended else {invocation.operation_id: True})
+    record = custody.invocation_record(tmp_path, "selected-token")
+    assert (record["state"], record["handoff"], record["request"]) == (
+        "pending", "entered", {"prompt": "continue"},
+    )

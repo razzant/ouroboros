@@ -105,7 +105,7 @@ def _install_fixture(
     return archive, artifact, target
 
 
-def test_pin_matrix_is_immutable_complete_and_bound_to_official_v181_release():
+def test_pin_matrix_is_immutable_complete_and_bound_to_official_release():
     assert set(runtime.BETTERLEAKS_ARTIFACTS) == {
         "darwin-arm64",
         "darwin-x64",
@@ -119,19 +119,19 @@ def test_pin_matrix_is_immutable_complete_and_bound_to_official_v181_release():
             iter(runtime.BETTERLEAKS_ARTIFACTS.values())
         )
     expected_checksums = {
-        "darwin-arm64": "8e80f33b5f2a7426b390347b9fd466033723cb94b6bdffa7572632e2eaec964e",
-        "darwin-x64": "6abc37df76f881cffae406aa2cec72bea6e6ae64b4e771b3ed21b4aac472ed10",
-        "linux-arm64": "bbb578b12a2f65d7082ab436abf37724232bc71d8a078e3c41336574420f1b48",
-        "linux-x64": "efa407244e1ea8e35f582b8a42becdeac08bdead04f68eb752adda722d583c2a",
-        "windows-arm64": "aa12beb9ce1f6a911da91e1d0d8a72d7e68daf56a52a53f930038fd81f10f0ba",
-        "windows-x64": "94310d028285a1bcce7f160bc19eb62f87de6460c95bfd4319151ef5b501ed3f",
+        "darwin-arm64": "ca91eb3b006f15478411f235b5e2712fb15cea74f6701ebadc2364efe0af1403",
+        "darwin-x64": "1ae2e3885d161918d8ad2e911e205e73f0d9ffba52c85b38126586c52d355ef4",
+        "linux-arm64": "62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf",
+        "linux-x64": "c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e",
+        "windows-arm64": "f93d26dfc7b939f967c74e3f908b44faec1b1cb6ffb29c75c0a1d7e713ab8f70",
+        "windows-x64": "53d4b37635a999992fb8e1d79f8215279315cbb3b4139314289b69407e79143d",
     }
     for key, artifact in runtime.BETTERLEAKS_ARTIFACTS.items():
         artifact.validate()
-        assert artifact.version == "1.8.1"
-        assert artifact.release_commit == "5eab48332cc48565864514e3bc6de89df091a7c4"
+        assert artifact.version == "1.10.1"
+        assert artifact.release_commit == "39d5bdcf34db54e944facac5cf6e8b03db5e2b99"
         assert artifact.archive_url == (
-            "https://github.com/betterleaks/betterleaks/releases/download/v1.8.1/" + artifact.archive_name
+            "https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/" + artifact.archive_name
         )
         assert artifact.archive_sha256 == expected_checksums[key]
         assert artifact.license_sha256 == runtime.BETTERLEAKS_LICENSE_SHA256
@@ -218,7 +218,7 @@ def test_managed_resolver_uses_exact_versioned_location_and_never_path(tmp_path,
     assert resolved.ready and resolved.source == "managed"
     assert resolved.binary_sha256 == _sha(_BINARY)
     assert pathlib.Path(resolved.binary_path) == pathlib.Path(installed.binary_path)
-    assert pathlib.Path(resolved.binary_path).is_relative_to(tmp_path / "data" / "state" / "betterleaks" / "v1.8.1")
+    assert pathlib.Path(resolved.binary_path).is_relative_to(tmp_path / "data" / "state" / "betterleaks" / "v1.10.1")
     assert pathlib.Path(resolved.binary_path) != random_path_binary
 
 

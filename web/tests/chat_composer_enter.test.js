@@ -1,9 +1,33 @@
+test('a file\'s recipient is taken at Send, before the room\'s pending settings save lands', async () => {
+    const stored = `${'0'.repeat(31)}2_clip.mp4`;
+    const f = deferredSaveRoom({ uploads: () => ({ ok: true, filename: stored, display_name: 'clip.mp4', mime: 'video/mp4',
+        view: { name: 'clip.mp4', kind: 'video', available: true, size: 3, url: `/api/files/download?upload=${stored}` } }) });
+    try {
+        const shown = (model, witness) => f.instance.hydrateStateSnapshot({ main_route: { model, use_local: false },
+            main_chat: { model_choice: { kind: 'main' } }, media_recipients: { [`${model}|0`]: witness },
+            effort_range: { min: 'low', recommended: 'medium', max: 'high' } });
+        shown('openrouter::google/gemini-fixture', 'w-gemini');
+        f.stageFiles([['clip.mp4', 'video/mp4']]);
+        f.type('What is on screen when the tone starts?');
+        f.beginSave();
+        f.press();
+        await f.settle();
+        assert.equal(f.frames.length, 0, 'Send waits for the save');
+        shown('openrouter::google/gemini-fallback-fixture', 'w-other');  // another window moves Main during the save
+        f.resolveSave(true);
+        await f.settle();
+        assert.equal(f.frames.length, 1);
+        assert.deepEqual(f.frames[0].attachment_recipient, { model: 'openrouter::google/gemini-fixture', use_local: false,
+            witness: 'w-gemini' }, 'the recipient the capsule showed when Send was pressed');
+    } finally { f.close(); }
+});
 // The Main and Project composer is a message field (docs/DESIGN.md "Controls and editable
 // choices"): Enter presses Send, so the key takes Send's own path (pending upload, empty text);
 // Shift+Enter is a line break, and a composing or held Enter sends nothing.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
+import { SETTINGS_NOT_SAVED } from '../modules/composer.js';
 import { WS } from '../modules/ws.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, roomKey } from './chat_dom_fixture.js';
 
@@ -100,7 +124,7 @@ test('production WS interception reaches the composer without a chat bubble or s
         if (priorSocket === undefined) delete globalThis.WebSocket;
         else globalThis.WebSocket = priorSocket;
     });
-    globalThis.pywebview = { api: { panic_stop: async () => { stopped++; return { status: 'stopping' }; } } };
+    globalThis.pywebview = { api: { panic_stop: async () => { stopped++; return { status: 'stopping', persisted: true }; } } };
     ws.connect = () => assert.fail('Panic must not reconnect');
     const c = composer({ transport: ws });
     try {
@@ -130,11 +154,11 @@ for (const door of ['socket', 'bridge']) for (const newer of [false, true]) {
         ws.connect = () => assert.fail('no reconnect');
         let accept;
         if (door === 'bridge') {
-            globalThis.pywebview = { api: { panic_stop: () => new Promise(resolve => { accept = () => resolve({ status: 'stopping' }); }) } };
+            globalThis.pywebview = { api: { panic_stop: () => new Promise(resolve => { accept = () => resolve({ status: 'stopping', persisted: true }); }) } };
             t.after(() => delete globalThis.pywebview);
         } else accept = () => {
             const event = new Event('message');
-            event.data = JSON.stringify({ type: 'panic_accepted' });
+            event.data = JSON.stringify({ type: 'panic_accepted', persisted: true });
             socket.dispatchEvent(event);
         };
         const reply = { address: 'row:1@a#1', role: 'assistant', snippet: 'Kept reply', kind: 'message' };
@@ -164,6 +188,31 @@ for (const door of ['socket', 'bridge']) for (const newer of [false, true]) {
         } finally { c.close(); }
     });
 }
+
+// A core before #5015 sent this frame before saving the stop (#5015): its bare ``panic_accepted`` is
+// that core's final answer, unconfirmed, so the sent command stays in the field and nothing resends.
+test('a bare socket panic_accepted keeps the typed Panic draft and sends nothing again', async () => {
+    const ws = new WS('ws://unused');
+    const socket = new EventTarget();
+    const sent = [];
+    Object.assign(socket, { readyState: 1, bufferedAmount: 0, send: text => sent.push(JSON.parse(text)) });
+    ws.ws = socket;
+    ws.connect = () => assert.fail('no reconnect');
+    const c = composer({ transport: ws });
+    document.body = new ElementStub('body', document);
+    try {
+        c.draft('/panic');
+        c.press();
+        const event = new Event('message');
+        event.data = JSON.stringify({ type: 'panic_accepted' });
+        socket.dispatchEvent(event);
+        await Promise.resolve();
+        assert.equal(c.input.value, '/panic');
+        assert.equal(sessionStorage.getItem(roomKey('ouro_chat_draft')), '/panic');
+        assert.equal(sent.length, 1);
+        assert.deepEqual(ws._pendingMessages, []);
+    } finally { c.close(); }
+});
 
 test('unconfirmed typed Panic retains its saved draft after socket close', async () => {
     const ws = new WS('ws://unused');
@@ -236,7 +285,8 @@ test('Send waits for a pending effort-range save; a refused save keeps the draft
         assert.equal(frames[0].content, 'use the new level');
         assert.equal(send.disabled, false);
         assert.equal(control.dataset.saving, 'false');
-        // A refusal: the sentence goes to the toast, the field keeps the draft.
+        // A refusal: its reason goes to the control's toast; the field keeps the draft and says at once that nothing
+        // was sent, whatever room the page's notices have.
         document.body = new ElementStub('body', document);  // the toast stack's host
         for (const listener of rec.listeners.get('keydown')) listener({ key: 'ArrowLeft', currentTarget: rec, preventDefault() {} });
         input.value = 'still here';
@@ -249,6 +299,7 @@ test('Send waits for a pending effort-range save; a refused save keeps the draft
         assert.equal(input.value, 'still here');
         assert.equal(send.disabled, false);
         assert.equal(rec.getAttribute('aria-valuetext'), 'High', 'the control shows the server value again');
+        assert.equal(document.byId.get('chat-send-failure').textContent, SETTINGS_NOT_SAVED, 'the field says nothing was sent');
     } finally { instance.destroy(); restoreDom(env.prior); }
 });
 
@@ -358,6 +409,22 @@ test('an accepted Panic during the settings save stops the pending send before i
         await f.settle();
         assert.equal(f.frames.length, 0, 'no chat frame follows an accepted Panic');
         assert.equal(f.input.value, 'check the schedule', 'the newer draft stays untouched');
+    } finally { f.close(); restoreBus(); }
+});
+
+test('a save refused after an accepted Panic ends the pending send without a word on the field', async () => {
+    const restoreBus = panicBus();
+    const f = deferredSaveRoom();
+    try {
+        f.beginSave();
+        f.type('check the schedule');
+        f.press();
+        f.firePanic();
+        f.resolveSave(false);
+        await f.settle();
+        assert.equal(f.frames.length, 0, 'no chat frame follows an accepted Panic');
+        assert.equal(f.input.value, 'check the schedule', 'the draft stays');
+        assert.equal(document.byId.get('chat-send-failure').textContent, '', 'the Panic, not the refusal, ended this message');
     } finally { f.close(); restoreBus(); }
 });
 
@@ -495,7 +562,7 @@ test('a selected reply queued offline frees the field, says so on its own bubble
         const bubble = f.bubble('cm-1');
         assert.ok(bubble.classList.contains('pending'));
         assert.equal(f.notes(bubble).length, 1, 'the bubble itself says where the message is');
-        assert.match(bubble.innerHTML, /<div class="msg-pending">Queued until reconnect<\/div>/);  // the stub keeps no text nodes
+        assert.match(bubble.innerHTML, /<div class="msg-pending" data-pending-code="chat\.pending\.queued">Queued until reconnect<\/div>/);
         assert.ok(bubble.children.some((child) => child.dataset.excerpt === '1'), 'with its quote');
         f.press();
         await f.settle();
@@ -616,4 +683,40 @@ for (const newerText of [false, true]) test(`a kept badge keeps its upload after
         assert.deepEqual(keptVersion?.uploads?.map((item) => item.filename), [names[1]],
             'the kept badge keeps its own completed upload and so survives a reload');
     } finally { f.close(); }
+});
+
+test('a file\'s recipient is the model the capsule showed at Send, before its upload; Send again keeps it', async () => {
+    const stored = `${'0'.repeat(31)}1_clip.mp4`;
+    let release;
+    const f = deferredSaveRoom({ uploads: () => new Promise((resolve) => { release = resolve; }).then(() => ({ ok: true,
+        filename: stored, display_name: 'clip.mp4', mime: 'video/mp4',
+        view: { name: 'clip.mp4', kind: 'video', available: true, size: 3, url: `/api/files/download?upload=${stored}` } })) });
+    let kept;
+    try {
+        // The host's word for each shown route's recipient (`/api/state` `media_recipients`), opaque to the page.
+        const shown = (model, witness) => f.instance.hydrateStateSnapshot({ main_route: { model, use_local: false },
+            main_chat: { model_choice: { kind: 'main' } }, media_recipients: { [`${model}|0`]: witness },
+            effort_range: { min: 'low', recommended: 'medium', max: 'high' } });
+        shown('openrouter::google/gemini-fixture', 'w-gemini');
+        f.stageFiles([['clip.mp4', 'video/mp4']]);
+        f.type('When does the tone start?');
+        f.press();
+        await f.settle();
+        shown('openrouter::google/gemini-fallback-fixture', 'w-other');  // another window moves Main during the upload
+        release();
+        await f.settle();
+        const [frame] = f.frames;
+        assert.deepEqual(frame.attachment_recipient, { model: 'openrouter::google/gemini-fixture', use_local: false, witness: 'w-gemini' });
+        f.type('words alone');
+        f.press();
+        await f.settle();
+        assert.equal(f.frames.at(-1).attachment_recipient, undefined, 'a message without files names no recipient');
+        kept = globalThis.sessionStorage.getItem(roomKey('ouro_chat_unconfirmed'));
+    } finally { f.close(); }
+    const again = deferredSaveRoom({ kept });
+    try {
+        for (let i = 0; i < 200 && again.actions(again.bubble('cm-1')).length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+        again.bubble('cm-1').querySelector('[data-unconfirmed-action="retry"]').click();
+        assert.deepEqual(again.frames.at(-1).attachment_recipient, { model: 'openrouter::google/gemini-fixture', use_local: false, witness: 'w-gemini' });
+    } finally { again.close(); }
 });

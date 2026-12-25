@@ -7,7 +7,9 @@ import tempfile
 
 import pytest
 
-from ouroboros import delegate_custody, headless, owner_keep, session_scratch, task_custody, test_environment
+from ouroboros import (
+    delegate_custody, headless, maintenance_retirement, owner_keep, session_scratch, task_custody, test_environment,
+)
 from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME, release_finished_scratch, session_service_directories
 from tests._shared import retire_synthetic_retention
 from tests._store_shared import read_result, seed_result
@@ -236,10 +238,9 @@ def test_exact_child_disposition_releases_despite_parent_run_custody(tmp_path):
 
 
 @pytest.mark.parametrize("release", ["integrated", "explicit_cancel", "lead_over"])
-def test_an_unaccepted_cancelled_childs_drive_settles_while_the_trash_keeps_its_scratch(tmp_path, release):
-    """A child cancelled without its parent's word is not accepted. Its drive settles (its own bytes are custodied),
-    which never deletes the scratch: the trash pass keeps it in its own entry until the parent's exact-result
-    decision, its explicit cancel or its proven end."""
+def test_an_unaccepted_cancelled_childs_drive_outlives_early_session_scratch_release(tmp_path, release):
+    """Keep both under a live parent; the scratch's exact decision or cancel
+    can release it earlier than the ordinary drive, which needs the work's end."""
     from types import SimpleNamespace
 
     from ouroboros import artifacts
@@ -262,11 +263,8 @@ def test_an_unaccepted_cancelled_childs_drive_settles_while_the_trash_keeps_its_
     write_task_result(data, CHILD, "cancelled", result="Cancelled.", child_drive_root=str(drive),
                       parent_task_id=LEAD, root_task_id=LEAD, delegation_role="subagent")
     assert _classes(release_finished_scratch(data, OVER)) == [PENDING]
-    assert task_custody.settle_child_drive(data, CHILD, drive, live=OVER)["status"] == "removed"
-    report = task_custody.remove_custody_trash(data)
-    assert (report["removed"], _classes(report)) == (1, [PENDING]) and (scratch / "snapshot.sqlite").is_file()
-    [entry] = (data / "state" / "custody_trash").iterdir()
-    assert entry.name.startswith(f"{CHILD}+scratch-")
+    assert task_custody.settle_child_drive(data, CHILD, drive, live=OVER)["reason"] == "related_work_active"
+    assert pathlib.Path(capture["path"]).is_file() and (scratch / "snapshot.sqlite").is_file()
     if release == "integrated":
         _decide(data, "integrated")
     elif release == "explicit_cancel":
@@ -274,7 +272,13 @@ def test_an_unaccepted_cancelled_childs_drive_settles_while_the_trash_keeps_its_
     else:
         write_task_result(data, LEAD, "completed")
         _queue(data)
+    assert release_finished_scratch(data, OVER)["released"]
     assert task_custody.remove_custody_trash(data)["removed"] == 1 and not scratch.exists()
+    if release != "lead_over":
+        assert task_custody.settle_child_drive(data, CHILD, drive, live=OVER)["reason"] == "related_work_active"
+        write_task_result(data, LEAD, "completed")
+    assert task_custody.settle_child_drive(data, CHILD, drive, live=OVER)["status"] == "removed"
+    assert (data / "task_results" / "artifacts" / CHILD / capture["name"]).is_file()
 
 
 @pytest.mark.parametrize("child", [CHILD, "data"])
@@ -467,7 +471,7 @@ def test_continue_claim_cannot_enter_after_the_final_chain_read(tmp_path, monkey
     from ouroboros import force_remove, review_thread_retention, subagent_worktrees
 
     data, scratch, entry = _handed_child(tmp_path)
-    original, lock = review_thread_retention._continued_roots, task_custody.task_custody_lock
+    original_continued_roots, lock = review_thread_retention._continued_roots, task_custody.task_custody_lock
     reads, blocked, removed = [], [], []
     prove = subagent_worktrees._task_proven_over
 
@@ -479,7 +483,7 @@ def test_continue_claim_cannot_enter_after_the_final_chain_read(tmp_path, monkey
     monkeypatch.setattr(subagent_worktrees, "_task_proven_over", prove_off_lock)
 
     def interleave(root, task):
-        result = original(root, task)
+        result = original_continued_roots(root, task)
         reads.append(task)
         if len(reads) == 2:  # final read under the predecessor's custody lock
             with pytest.raises(ValueError, match="continuation_custody_busy"):
@@ -487,10 +491,10 @@ def test_continue_claim_cannot_enter_after_the_final_chain_read(tmp_path, monkey
             blocked.append(True)
         return result
 
-    remove = force_remove.force_rmtree
+    original_force_remove_child = force_remove.force_remove_child
 
-    def remove_off_lock(path):
-        if pathlib.Path(path) == scratch.parent:
+    def remove_off_lock(path, *, remove):
+        if pathlib.Path(path) == scratch:
             record = entry / SESSION_SCRATCH_DIRNAME / "snap-1" / "scratch.json"
             assert json.loads(record.read_text())[session_scratch.RELEASE_ACCEPTED]
             # Physical deletion holds neither lock, and a later Continue is allowed.
@@ -498,10 +502,10 @@ def test_continue_claim_cannot_enter_after_the_final_chain_read(tmp_path, monkey
             with lock(data, CHILD, timeout_sec=0) as held:
                 assert held
             removed.append(True)
-        return remove(path)
+        return original_force_remove_child(path, remove=remove)
 
     monkeypatch.setattr(review_thread_retention, "_continued_roots", interleave)
-    monkeypatch.setattr(force_remove, "force_rmtree", remove_off_lock)
+    monkeypatch.setattr(force_remove, "force_remove_child", remove_off_lock)
     assert task_custody.remove_custody_trash(data)["removed"] == 1
     assert blocked == removed == [True] and not scratch.exists()
 
@@ -560,21 +564,21 @@ def test_accepted_child_removal_retries_without_claiming_keep_can_rescue_it(tmp_
     from ouroboros import force_remove
 
     data, scratch, entry = _handed_child(tmp_path)
-    original, answers = force_remove.force_rmtree, []
+    original, answers = force_remove.force_remove_child, []
 
-    def failed(path):
-        if pathlib.Path(path) == scratch.parent:
+    def failed(path, *, remove):
+        if pathlib.Path(path) == scratch:
             answers.append(owner_keep.set_owner_keep(data, CHILD, keep=True, source={"basis": "test"}))
             raise PermissionError("synthetic interrupted removal")
-        return original(path)
+        return original(path, remove=remove)
 
-    monkeypatch.setattr(force_remove, "force_rmtree", failed)
+    monkeypatch.setattr(force_remove, "force_remove_child", failed)
     assert _classes(task_custody.remove_custody_trash(data)) == ["removal_failed"]
     assert str(scratch.parent) in answers[0]["retired"] and str(scratch.parent) not in answers[0]["retained"]
     assert scratch.is_dir() and entry.is_dir()
     _claim_lead(data)  # a claim after acceptance cannot undo it, including after a remover restart
     _next(data, "running")
-    monkeypatch.setattr(force_remove, "force_rmtree", original)
+    monkeypatch.setattr(force_remove, "force_remove_child", original)
     assert task_custody.remove_custody_trash(data)["removed"] == 1 and not scratch.exists()
 
 
@@ -846,7 +850,7 @@ def test_a_failed_folder_sync_after_the_acceptance_rename_retries_and_completes(
         return original(path)
 
     monkeypatch.setattr(utils, "fsync_folder", flaky)
-    real_remove = task_custody._remove_entry
+    real_remove = maintenance_retirement._remove_entry
 
     def removing(what):
         # the real remover boundary: the acceptance bit is read from the record BEFORE the
@@ -855,7 +859,7 @@ def test_a_failed_folder_sync_after_the_acceptance_rename_retries_and_completes(
         seen["bit"] = True
         return real_remove(what)
 
-    monkeypatch.setattr(task_custody, "_remove_entry", removing)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", removing)
     report = task_custody.remove_custody_trash(data)
     assert report["removed"] == 1 and len(calls) == 3 and not scratch.exists()
     assert seen["bit"] and not record.exists() and not entry.exists()
@@ -922,6 +926,69 @@ def test_a_later_exact_deferral_keeps_a_cancelled_childs_scratch_while_parent_li
     assert _classes(release_finished_scratch(data, OVER)) == [PENDING] and scratch.is_dir()
     _decide(data, "integrated")
     assert release_finished_scratch(data, OVER)["released"]
+
+
+def test_an_unread_decision_never_releases_a_cancelled_childs_scratch(tmp_path, monkeypatch):
+    """A settled cancellation is the child's own recorded state, not its parent's decision: while the exact
+    decision cannot be read, the deferral recorded on that same result must not pass as no decision and let
+    the cancellation release the scratch. The parent line stays live, so nothing else can stand in for it."""
+    from ouroboros import task_status, task_tree_ledger
+
+    data, scratch = _child(tmp_path)  # LEAD's row runs: no proved line behind the child either
+    seed_result(data, CHILD, {"status": "cancelled", "parent_decision": "cancelled", "parent_task_id": LEAD,
+                              "root_task_id": LEAD, "delegation_role": "subagent"})
+    assert session_scratch.parent_hold(data, CHILD, OVER) == ""  # readable, no decision: its cancellation decides
+    _decide(data, "deferred")  # the parent's own decision on the child's current result: still owed
+    assert [row["payload"]["disposition"] for row in task_tree_ledger.tree_ledger_rows(LEAD, data_root=data)] == [
+        "deferred"]  # recorded, and not yet read by any pass below
+    assert _classes(release_finished_scratch(data, OVER)) == [PENDING] and scratch.is_dir()
+
+    def interrupted(*_args, **_kwargs):
+        raise OSError("fixture: task-tree read interrupted")
+
+    with monkeypatch.context() as patched:  # task_status projects this failure as child_result_disposition_read_status
+        patched.setattr(task_tree_ledger, "tree_ledger_rows", interrupted)
+        # The pass reads its own projection of the same row: the patch must reach it, or this test proves nothing.
+        assert task_status.load_effective_task_result(data, CHILD)["child_result_disposition_read_status"] == "unavailable"
+        assert session_scratch.parent_hold(data, CHILD, OVER) == PENDING, "an unread decision is not a decision"
+        report = release_finished_scratch(data, OVER)
+        assert _classes(report) == [PENDING] and not report["released"]
+        assert _record(data, CHILD).is_file() and (scratch / "env" / "pyvenv.cfg").is_file()
+
+    assert _classes(release_finished_scratch(data, OVER)) == [PENDING]  # the deferral holds it once it is read
+    _decide(data, "integrated")
+    assert release_finished_scratch(data, OVER)["released"]
+
+
+def test_a_handed_off_scratch_waits_for_a_readable_decision_before_removal(tmp_path, monkeypatch):
+    """The trash pass accepts a cancelled child's deletion only on a decision it can read: the deferral on the
+    handed-off record, unreadable for one pass, must leave the scratch standing, and only the parent's later
+    decision removes it."""
+    from ouroboros import task_status, task_tree_ledger
+
+    data, scratch = _child(tmp_path)
+    seed_result(data, CHILD, {"status": "cancelled", "parent_decision": "cancelled", "parent_task_id": LEAD,
+                              "root_task_id": LEAD, "delegation_role": "subagent"})
+    assert release_finished_scratch(data, OVER)["released"]  # readable, no decision yet: the handoff happens
+    _decide(data, "deferred")  # the parent defers the same, now handed off result
+    assert [row["payload"]["disposition"] for row in task_tree_ledger.tree_ledger_rows(LEAD, data_root=data)] == [
+        "deferred"]  # recorded, and not yet read by the removal pass below
+    _queue(data, running=[LEAD])  # the parent line is live, as the passes below read it
+
+    def interrupted(*_args, **_kwargs):
+        raise OSError("fixture: task-tree read interrupted")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(task_tree_ledger, "tree_ledger_rows", interrupted)
+        # The remover reads the same projection: the patch must reach it, or this test proves nothing.
+        assert task_status.load_effective_task_result(data, CHILD)["child_result_disposition_read_status"] == "unavailable"
+        report = task_custody.remove_custody_trash(data)
+        assert report["removed"] == 0 and _classes(report) == [PENDING]
+        assert (scratch / "env" / "pyvenv.cfg").is_file()
+
+    assert _classes(task_custody.remove_custody_trash(data)) == [PENDING] and scratch.is_dir()  # deferred: kept
+    _decide(data, "integrated")
+    assert task_custody.remove_custody_trash(data)["removed"] == 1 and not scratch.exists()
 
 
 def _pred_child(tmp_path, monkeypatch):

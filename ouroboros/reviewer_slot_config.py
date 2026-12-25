@@ -37,6 +37,8 @@ import threading
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from ouroboros.review_session_usage import incomplete_review_cash, review_cost_facts, review_credit_observed
+
 if TYPE_CHECKING:  # annotation-only; review_records imports this module's leaves at call time
     from ouroboros.review_records import ReviewSlot
 
@@ -142,7 +144,7 @@ def _validate_concrete_session_target(route: RouteSpec, where: str) -> None:
         )
 
 
-def _catalog_row_slot(row: Any, settings: Any, *, where: str = "") -> ConfiguredReviewerSlot:
+def _catalog_row_slot(row: Any, settings: Any, *, where: str = "", allow_env_fallback: bool = False) -> ConfiguredReviewerSlot:
     """ONE catalog row as the frozen reviewer row every review surface runs.
 
     ``slot_id`` IS the row's stored id; model, route, pin, effort, processing and
@@ -154,7 +156,7 @@ def _catalog_row_slot(row: Any, settings: Any, *, where: str = "") -> Configured
     where = where or f"row {row.subagent_id!r}"
     route = seat_route(row.subagent_id, row.route, settings)
     processing = resolve_processing_preference(
-        override=row.processing_preference or None, settings=dict(settings or {}))
+        override=row.processing_preference or None, settings=dict(settings or {}), allow_env_fallback=allow_env_fallback)
     if route.is_session:
         _validate_concrete_session_target(route, where)
         return ConfiguredReviewerSlot(
@@ -198,14 +200,14 @@ def _parse_catalog(settings: Any) -> Any:
     return with_computers(parse_configured_subagents(raw), settings)  # names rows; a seat is placed per row
 
 
-def _pool_rows(settings: Any) -> List[ConfiguredReviewerSlot]:
+def _pool_rows(settings: Any, *, allow_env_fallback: bool = False) -> List[ConfiguredReviewerSlot]:
     """The pool under ``settings``: enabled rows the owner marked review-eligible,
     in catalog order. The catalog's global switch is deliberately not consulted."""
     config = _parse_catalog(settings)
     if config is None:
         return []
     return [
-        _catalog_row_slot(row, settings, where=f"items[{index}]")
+        _catalog_row_slot(row, settings, where=f"items[{index}]", allow_env_fallback=allow_env_fallback)
         for index, row in enumerate(config.items)
         if row.enabled and row.review_eligible
     ]
@@ -215,7 +217,7 @@ def review_pool_rows(snapshot: Any = None) -> List[ConfiguredReviewerSlot]:
     """The owner's marked rows as frozen reviewer rows (not yet delivery slots): catalog
     order, ``slot_id == subagent_id``, ``[]`` for an empty pool (the Main seat the surfaces
     then run is not a catalog row). ``snapshot`` as in :func:`review_pool_slots`."""
-    return _pool_rows(_catalog_settings(snapshot))
+    return _pool_rows(_catalog_settings(snapshot), allow_env_fallback=snapshot is None)
 
 
 def catalog_review_row(snapshot: Any, selector: str) -> ConfiguredReviewerSlot:
@@ -237,7 +239,7 @@ def catalog_review_row(snapshot: Any, selector: str) -> ConfiguredReviewerSlot:
         raise ValueError(f"{SUBAGENTS_SETTING}: {code}: {detail}")
     if not row.enabled:
         raise ValueError(f"{SUBAGENTS_SETTING}: row {selector!r} is switched off (enabled: false)")
-    return _catalog_row_slot(row, settings)
+    return _catalog_row_slot(row, settings, allow_env_fallback=snapshot is None)
 
 
 def main_review_row(snapshot: Any = None) -> ConfiguredReviewerSlot:
@@ -347,25 +349,6 @@ def review_strictness(mode: Optional[str] = None) -> str:
     return "cyber_pro" if mode_has_unrestricted_agency(mode if mode is not None else get_runtime_mode()) else "advisory"
 
 
-def review_cost_facts(cost: Any, *, route: str = "", model: str = "", provider: str = "",
-                      observed: Any = None) -> Dict[str, Any]:
-    """Measured money, subscription delivery or unknown; never estimate a receipt.
-
-    ``route``/``model`` are the requested row, ``provider`` the one it resolves to where the caller knows its
-    lane. ``observed`` is the route the attempt was witnessed on (an execution row's or a ledger seat's
-    ``effective``): once it names a session, a model or a provider, that route decides the kind, so money measured
-    on another provider is never filed under the requested subscription. The amount never decides the route."""
-    from ouroboros.provider_models import provider_for_model
-
-    seen = observed if isinstance(observed, dict) and observed.get("route") else {}
-    if str(seen.get("route") or "").split(":", 1)[0] == ROUTE_KIND_SESSION or seen.get("model") or seen.get("provider"):
-        route, model, provider = str(seen["route"]).split(":", 1)[0], str(seen.get("model") or ""), str(seen.get("provider") or "")
-    subscription = route == ROUTE_KIND_SESSION or (provider or provider_for_model(model)) == "claudexor"
-    known = isinstance(cost, (int, float)) and not isinstance(cost, bool)
-    return {"cost_usd": cost if known else None,
-            "cost_kind": "subscription" if subscription else "measured" if known else "unknown"}
-
-
 # Surfaces with a counted floor outside Cyber Pro: a named subset needs at least one
 # ticked reviewer and a reason when it narrows the pool. ``result_required`` is the host fact "this is a Required root result wave"
 # (``review_result.required_root_wave``), never a model argument. Auto, a child and
@@ -429,9 +412,8 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
     seats = [PoolSeat(slot, tuple(seat_parts(slot))) for slot in selected]
     seats.extend(PoolSeat(slot, tuple(seat_parts(slot)), surface != "preflight")
                  for slot in named if slot.slot_id not in by_id)
-    ignored = []
-    for name in coupling_only:
-        slot = resolve(name)
+    coupling, ignored = [(name, resolve(name)) for name in coupling_only], []
+    for name, slot in coupling:
         if any(seat.slot.slot_id == slot.slot_id for seat in seats):
             ignored.append(name)
         else:
@@ -451,6 +433,7 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
         "composition": "full_pool" if not named else "composed",
         "reason_missing": narrowed and not str(reason).strip(),
         "reviewers_requested": list(reviewers), "coupling_only": list(coupling_only), "coupling_only_ignored": ignored,
+        "requested_role_ids": {"reviewers": sorted(requested), "coupling_only": sorted({slot.slot_id for _, slot in coupling})},
         "additional": [seat.slot.slot_id for seat in seats if seat.additional], "not_reached": [],
         "assigned": [seat.slot.slot_id for seat in seats if not seat.additional],
         "seats": sum(not seat.additional for seat in seats), "additional_seats": sum(seat.additional for seat in seats),
@@ -530,8 +513,7 @@ def _delivery_slot(
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_substrate import ReviewSlot
 
-    # ABI-4: the local-route fact is read off the typed target constructed at
-    # the review seam, not re-derived per model string here.
+    # Only an API row can use the local lane of its resolved typed target.
     return ReviewSlot(
         slot_id=row.slot_id,
         model=row.target_id,
@@ -539,7 +521,8 @@ def _delivery_slot(
         # "this row runs at the caller's order" (clamped into the range while it binds).
         declared_effort=default_effort if _order_applies(row, default_effort) else "",
         role_hint=role_hint,
-        use_local=(row.use_local if row.use_local is not None else resolved_review_model_target(row.target_id).provider_route == "local"),
+        use_local=not row.is_session and (row.use_local if row.use_local is not None else
+                                          resolved_review_model_target(row.target_id).provider_route == "local"),
         route=(ReviewRouteKind.AGENT_SESSION if row.is_session
                else ReviewRouteKind.API_CHAT),
         session_target=row.session_target,
@@ -559,7 +542,7 @@ def review_pool_slots(
     snapshot: Any = None,
     *,
     role_hint: str = "",
-    default_effort: str = "",
+    default_effort: str = "", effort_range_override: Optional[Dict[str, str]] = None,
     **slot_fields: Any,
 ) -> List[Any]:
     """THE review pool as ``ReviewSlot`` rows — the one builder every review
@@ -588,8 +571,8 @@ def review_pool_slots(
     # A review wave starts inside a running task: its seats read the owner's CURRENT range
     # once, together, so the decision, the roster fingerprint and the ordered-weaker
     # baseline of one build agree (the parent task keeps the range it started with).
-    rng = live_effort_range()
-    rows = _pool_rows(_catalog_settings(snapshot)) or [main_review_row(snapshot)]
+    rng = live_effort_range() if effort_range_override is None else effort_range_override
+    rows = _pool_rows(_catalog_settings(snapshot), allow_env_fallback=snapshot is None) or [main_review_row(snapshot)]
     return [
         _delivery_slot(row, role_hint=role_hint, default_effort=default_effort, rng=rng, **slot_fields)
         for row in rows
@@ -838,7 +821,8 @@ def reviewer_slot_execution_rows(surface: str, actors: Any, slots_by_id: Dict[st
             "capability_delta": usage.get("capability_delta") or [],
             "status": str(getattr(actor, "status", "") or ""),
             **review_cost_facts(reported_review_cost(usage), route=route_kind, model=str(getattr(slot, "model", "") or ""),
-                                observed=effective),
+                                observed=effective, incomplete=incomplete_review_cash(usage),
+                                credit_selected=dispatched and review_credit_observed(usage)),
             **({"review_record_id": str(record_id)} if record_id else {}),
         }
         # B1: typed failure facts, present only when the substrate carried them
@@ -964,10 +948,10 @@ def public_slot_executions(entries: Dict[str, Any]) -> Dict[str, Any]:
     """GET /api/review-pool shows review-card ``cost: {kind, usd}`` (§11.4), never ``cost_usd``.
     Keep the stored receipts and their money intact."""
     from ouroboros.review_execution_projection import public_slot_execution
-    from ouroboros.review_projection import _seat_cost
+    from ouroboros.review_session_usage import seat_operation_cost
 
     return {slot: {**{key: value for key, value in shown.items() if key not in ("cost_usd", "cost_kind")},
-                   "cost": _seat_cost(shown)}
+                   "cost": seat_operation_cost(shown)}
             if isinstance(shown, dict) and {"cost_usd", "cost_kind"} & shown.keys() else shown
             for slot, entry in (entries or {}).items() for shown in (public_slot_execution(entry),)}
 

@@ -56,6 +56,9 @@ REFUSAL_REASONS = (
     "project_scope_conflict", "missing_task_or_project", "ensure_project_scope_failed",
     # the parallel receipt producer (ouroboros/server_owner_routing.py), the owner bot's Reply included
     "project_unavailable", "reply_target_unavailable",
+    # a turn that took my human's words and ended without finishing (ouroboros/unanswered_owner_mail.py)
+    "turn_ended_unread", "turn_stopped_before_finishing", "turn_ended_before_finishing",
+    "turn_finished_without_reply",
     # route_to_project's typed abstention (ouroboros/tools/control_routing.py)
     "target_unspecified", "invalid_project_id", "target_not_found",
 )
@@ -108,6 +111,7 @@ def test_every_refusal_reason_has_a_short_factual_phrase():
         ("promote_chat_to_task", "needs_manual_target", "Not started"),
         ("promote_chat_to_task", "rejected", "Not started"),
         ("steer_task", "needs_manual_target", "Not delivered"),
+        ("mailbox_delivery", "unanswered", "Not answered"),
     ],
 )
 def test_prefix_follows_the_act_and_its_outcome(action, status, expected):
@@ -223,9 +227,14 @@ def test_cancel_refusal_is_one_system_notice_only_when_no_owner_receipt_can_tell
     else:
         # No bridge handed the ACK over, so no owner receipt can tell it, labelled or not: this row is the
         # notice's carrier, answering no owner row (the host accepted none under "owner-message" here).
-        assert notices == [(chat_id, "Review · " + routing_refusal_cause("steer_task", "rejected", "cancel_pending"), {
+        cause = routing_refusal_cause("steer_task", "rejected", "cancel_pending")
+        assert notices == [(chat_id, "Review · " + cause, {
             "role": "system", "system_type": "steer_not_delivered", "task_id": "target",
-            "progress_meta": {"routing_notice_carrier": "system", "reply_to": {}},
+            "progress_meta": {
+                "routing_notice_carrier": "system", "reply_to": {},
+                "notice": {"code": "routing_refusal", "template": "{title} · " + cause,
+                           "values": {"title": "Review"}},
+            },
         })]
 
 

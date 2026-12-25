@@ -18,6 +18,7 @@ from subprocess import Popen
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
+from ouroboros.confined_files import open_confined_file
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.tool_access import (
     ResolvedResourceBinding,
@@ -157,30 +158,32 @@ def _run_check(cmd: List[str], cwd: pathlib.Path) -> Dict[str, Any]:
     except CommandAdmissionClosed as exc:  # refused before any child existed: no process facts to publish
         return {"returncode": None, "stdout": "", "stderr": str(exc), "timeout": False,
                 "pre_exec_failure": type(exc).__name__}
+    stop_by = None
     try:
         try:
             stdout, stderr = proc.communicate(timeout=_PREFLIGHT_TIMEOUT_SEC)
         except subprocess.TimeoutExpired:
+            stop_by, requested = time.monotonic() + 2, False
             try:
-                _kill_process_group(proc)
+                requested = _kill_process_group(proc, deadline=stop_by)
             except Exception:  # pragma: no cover
                 log.debug("kill_process_tree failed", exc_info=True)
             try:
-                stdout, stderr = proc.communicate(timeout=2)
+                stdout, stderr = proc.communicate(timeout=max(0.0, stop_by - time.monotonic()))
             except Exception:
                 stdout, stderr = b"", b""
             publish_process_facts(
-                started_ts=_check_started_ts, timed_out=True, killed_by_host=True,
+                started_ts=_check_started_ts, timed_out=True, killed_by_host=requested is True,
             )
             return {
                 "returncode": None,
                 "stdout": stdout.decode("utf-8", errors="replace")[:_PREFLIGHT_MAX_OUTPUT_BYTES],
                 "stderr": stderr.decode("utf-8", errors="replace")[:_PREFLIGHT_MAX_OUTPUT_BYTES],
                 "timeout": True,
-                "killed_by_host": True,
+                "killed_by_host": requested is True,
             }
     finally:
-        retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+        retire_tracked(proc, deadline=stop_by)  # a running root, or a dead root's live or unknown tree, stays named
     returncode = int(proc.returncode or 0)
     if returncode < 0:
         # A validator killed by something OTHER than our deadline (the macOS
@@ -415,12 +418,36 @@ def _enclosing_function_bindings(
     return frozenset(bindings)
 
 
-def _registered_ui_schema_findings(plugin_path: pathlib.Path, *, source_name: str) -> List[Dict[str, Any]]:
-    """Analyze only actual PluginAPI UI registration calls, without executing code."""
+def _confined_entry(skill_dir: pathlib.Path, name: str) -> Optional[pathlib.Path]:
+    """Resolve a declared entry to a regular file's relative position before opening it."""
+    declared = pathlib.Path(name)
+    if declared.anchor or not declared.parts or ".." in declared.parts or name.startswith("~"):
+        return None
     try:
-        tree = ast.parse(plugin_path.read_text(encoding="utf-8"), filename=str(plugin_path))
+        root = skill_dir.resolve()
+        path = (root / declared).resolve(strict=True)
+        relative = path.relative_to(root)
+        return relative if path.is_file() else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _read_plugin_tree(skill_dir: pathlib.Path, entry: pathlib.Path) -> Optional[ast.Module]:
+    # Open the checked relative path without following any substituted links.
+    try:
+        handle, _ = open_confined_file(skill_dir, entry.parts)
+        with handle:
+            return ast.parse(handle.read().decode("utf-8"), filename=str(skill_dir / entry))
     except Exception:
+        return None  # the ordinary syntax check reports parse failures
+
+
+def _registered_ui_schema_findings(skill_dir: pathlib.Path, entry: pathlib.Path) -> List[Dict[str, Any]]:
+    """Analyze only actual PluginAPI UI registration calls, without executing code."""
+    tree = _read_plugin_tree(skill_dir, entry)
+    if tree is None:
         return []
+    source_name = entry.as_posix()
     assignments: Dict[str, ast.AST] = {}
     helpers: Dict[str, ast.AST] = {}
     for node in tree.body:
@@ -552,14 +579,9 @@ def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillMan
                          "detail": "; ".join(problems) if problems else "valid sign-in declaration"})
     if manifest is not None and isinstance(manifest.ui_tab, dict):
         findings.append(_validate_widget_render(manifest.ui_tab.get("render"), source="manifest.ui_tab.render"))
-    entry_name = str(manifest.entry or "plugin.py") if manifest is not None else "plugin.py"
-    plugin = (skill_dir / entry_name).resolve()
-    try:
-        relative_plugin = plugin.relative_to(skill_dir.resolve())
-    except ValueError:
-        relative_plugin = None  # Still check manifest entries when the plugin escapes.
-    if relative_plugin is not None and plugin.is_file():
-        findings.extend(_registered_ui_schema_findings(plugin, source_name=relative_plugin.as_posix()))
+    entry_name = (manifest.entry if manifest is not None else "") or "plugin.py"
+    if (entry := _confined_entry(skill_dir, entry_name)) is not None:
+        findings.extend(_registered_ui_schema_findings(skill_dir, entry))
     eligible = None
     for row in list(findings):
         entry_row = _widget_entry_exists_finding(skill_dir, row)
@@ -585,8 +607,8 @@ def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[Skil
     """Statically catch common PluginAPI calls whose manifest permission is missing."""
     if manifest is None or not manifest.is_extension():
         return []
-    plugin = skill_dir / (manifest.entry or "plugin.py")
-    if not plugin.is_file():
+    plugin = _confined_entry(skill_dir, manifest.entry or "plugin.py")
+    if plugin is None or (tree := _read_plugin_tree(skill_dir, plugin)) is None:
         return []
     required_by_call = {
         "register_route": "route",
@@ -597,10 +619,6 @@ def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[Skil
         "send_ws_message": "ws_handler",
         "get_settings": "read_settings",
     }
-    try:
-        tree = ast.parse(plugin.read_text(encoding="utf-8"), filename=str(plugin))
-    except Exception:
-        return []
     # Receiver proof (#447 A6): a method NAME alone does not prove a PluginAPI
     # call — `OtherLibrary().get_settings()` made a skill permanently
     # non-executable (STATUS_PENDING, no advisory override). Only a call whose
@@ -669,24 +687,25 @@ def _handle_skill_preflight(
     skill: str = "",
     paths: Optional[List[str]] = None,
     _resolved_binding: ResolvedResourceBinding | None = None,
+    _loaded: Any = None,  # host-owned candidate snapshot, never a public argument
     **_kwargs: Any,
 ) -> str:
     skill_name = str(skill or "").strip()
     if not skill_name:
         return "⚠️ SKILL_PREFLIGHT_ERROR: 'skill' is required."
 
-    try:
-        binding = _resolved_binding or build_resolved_resource_binding(
-            ctx, root="skill_payload", operation="review", path=".",
-            skill_name=skill_name,
-        )
-    except Exception as exc:
-        return f"⚠️ SKILL_PREFLIGHT_ERROR: {exc}"
-    loaded = load_bound_skill(binding)
+    loaded = _loaded
+    if loaded is None:
+        try:
+            binding = _resolved_binding or build_resolved_resource_binding(
+                ctx, root="skill_payload", operation="review", path=".", skill_name=skill_name)
+        except Exception as exc:
+            return f"⚠️ SKILL_PREFLIGHT_ERROR: {exc}"
+        loaded = load_bound_skill(binding)
     if loaded is None:
         return f"⚠️ SKILL_PREFLIGHT_ERROR: skill {skill_name!r} not found."
 
-    skill_dir = binding.base_path
+    skill_dir = loaded.skill_dir
 
     # Broken manifests still become findings; keep other validators running.
     manifest_findings: List[Dict[str, Any]] = []
@@ -706,21 +725,16 @@ def _handle_skill_preflight(
             text = manifest_path.read_text(encoding="utf-8")
             manifest = parse_skill_manifest_text(text)
             manifest_findings.append({"item": "manifest_parse", "ok": True, "detail": "ok"})
-            widget_findings.extend(_widget_schema_findings(skill_dir, manifest))
-            permission_findings.extend(_plugin_permission_findings(skill_dir, manifest))
             # Legacy presence declarations are migration input, not an executable profile.
             if manifest.entry:
-                entry = (skill_dir / manifest.entry).resolve()
-                ok = entry.is_file()
-                try:
-                    entry.relative_to(skill_dir)
-                except ValueError:
-                    ok = False
+                ok = _confined_entry(skill_dir, manifest.entry) is not None
                 manifest_findings.append({
                     "item": "manifest_entry_exists",
                     "ok": ok,
                     "detail": manifest.entry if ok else f"missing or escaping entry: {manifest.entry}",
                 })
+            widget_findings.extend(_widget_schema_findings(skill_dir, manifest))
+            permission_findings.extend(_plugin_permission_findings(skill_dir, manifest))
             for script in manifest.scripts or []:
                 name = str(script.get("name") or "").strip()
                 if not name:

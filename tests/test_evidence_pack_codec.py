@@ -6,7 +6,6 @@ import json
 import lzma
 import os
 import sqlite3
-import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -15,9 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import evidence_packer as packer
 from ouroboros import evidence_packs as packs
 from ouroboros.artifacts import store_actor_source_bytes
+from tests import _legacy_packs as legacy
 from tests._packed_read_probe import count_decoding, count_packed_reads
 from tests.test_evidence_packs import _handle_path, _task
 from tests.test_evidence_packs import root as root
@@ -49,57 +48,9 @@ def _observe_index(monkeypatch, on_query):
     monkeypatch.setattr(packs, "open_index", observed)
 
 
-def test_pack_uses_stdlib_compressor_and_exactly_one_xz_stream(root, monkeypatch):
-    _task(root, "stream", blobs=3)
-    # Prime only the platform tier probe: no codec or external helper may run below.
-    packs.index_tier(root)
-    calls = []
-    compressor = lzma.LZMACompressor
-
-    def compress(*args, **kwargs):
-        calls.append(kwargs)
-        return compressor(*args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(lzma, "LZMACompressor", compress)
-        patch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("codec subprocess"))
-        assert packer.run_pass(root)["faults"] == 0
-    assert len(calls) == 1
-    assert calls[0]["filters"][0]["preset"] == 1
-    path = packs.packs_dir(root) / "stream.xz"
-    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
-    raw = decoder.decompress(path.read_bytes())
-    assert decoder.eof and decoder.unused_data == b""
-    sidecar = json.loads(path.with_suffix(".members.json").read_text())
-    assert "xz_frames" not in sidecar
-    legacy = compressor(format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, filters=calls[0]["filters"])
-    assert path.read_bytes() == legacy.compress(raw) + legacy.flush()
-    assert len(raw) == sidecar["raw_total"]
-    for member in sidecar["members"]:
-        body = raw[member["offset"]:member["offset"] + member["size"]]
-        assert len(body) == member["size"] and hashlib.sha256(body).hexdigest() == member["sha256"]
-
-
-def test_member_at_frame_limit_stays_and_next_byte_starts_new_stream(root, monkeypatch):
-    assert packs.XZ_FRAME_BYTES == 4 * 1024**3
-    monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 8)
-    # Checkpoint first, then the one-byte blobs in SHA order: A fits exactly, B would be byte nine.
-    refs, _ = _task(root, "boundary", blobs=2, payloads=[b"A", b"B"], handle=b"1234567")
-    assert packer.run_pass(root)["faults"] == 0
-    path = packs.packs_dir(root) / "boundary.xz"
-    packed = path.read_bytes()
-    first = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
-    assert first.decompress(packed) == b"1234567A" and first.eof
-    second_start = len(packed) - len(first.unused_data)
-    assert packs.read_sidecar(path.with_suffix(".members.json"))["xz_frames"] == [[0, 0], [8, second_start]]
-    origins = _decoder_origins(monkeypatch)
-    assert packs.blob_bytes(root, refs[1]) == b"B"
-    assert origins == [second_start]
-
-
 def test_reader_ascending_backward_and_replaced_pack_cursors(root):
     _, _ = _task(root, "cursor", blobs=2)
-    packer.run_pass(root)
+    assert legacy.pack_settled(root)["packed"] == 1
     sidecar = packs.read_sidecar(packs.packs_dir(root) / "cursor.members.json")
     path = packs.packs_dir(root) / "cursor.xz"
     expected = lzma.decompress(path.read_bytes())
@@ -134,7 +85,7 @@ def test_cold_late_member_decodes_only_its_frame(root, monkeypatch, lookup):
         ref = store_actor_source_bytes(root, task, category="context_checkpoints", source_id="z-checkpoint",
                                        data=bodies[-1], extension="md")
     monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 128 << 10)
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
     if lookup == "anchor":
         sidecar = packs.read_sidecar(packs.packs_dir(root) / f"{task}.members.json")
         assert [m["path"] for m in sidecar["members"][:2]] == [first["path"], ref["path"]]
@@ -172,7 +123,7 @@ def test_seekable_pack_keeps_the_forward_cursor(root, monkeypatch):
     bodies = [b"a" * (20 << 10), b"b" * (30 << 10), b"c" * (40 << 10)]
     refs, _ = _task(root, task, blobs=len(bodies), payloads=bodies, handle=b"p" * (120 << 10))
     monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 128 << 10)
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
     counts = count_decoding(monkeypatch)
     assert packs.blob_bytes(root, refs[0], task_id=task) == bodies[0]
     starts = counts["starts"]
@@ -187,7 +138,7 @@ def test_sequential_cursor_can_jump_back_to_a_late_frame(root, monkeypatch):
     prefix = b"p" * (256 << 10)
     refs, _ = _task(root, task, blobs=3, payloads=bodies, handle=prefix)
     monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 128 << 10)
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
     directory = packs.packs_dir(root)
     sidecar = packs.read_sidecar(directory / f"{task}.members.json")
     late = next(m for m in sidecar["members"] if m["sha256"] == refs[-1]["sha256"])
@@ -209,7 +160,7 @@ def test_small_member_rereads_inside_late_frame(root, monkeypatch):
                                      data=data, extension="md")
             for name, data in (("z1", prefix), ("z2", target), ("z3", tail))]
     monkeypatch.setattr(packs, "XZ_FRAME_BYTES", len(prefix) + len(target) + len(tail))
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
     sidecar = packs.read_sidecar(packs.packs_dir(root) / f"{task}.members.json")
     assert len(sidecar["xz_frames"]) == 2
     assert sidecar["members"][2]["offset"] == sidecar["xz_frames"][1][0] + len(prefix)
@@ -264,7 +215,7 @@ def test_evicted_active_reader_allows_other_pack_to_finish(root, monkeypatch):
 def test_failed_frame_query_keeps_verified_placement(root, monkeypatch, error, marked):
     monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 32)
     refs, _ = _task(root, "optional", blobs=1, handle=b"p" * 64, payloads=[b"record"])
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
     failing, seen = packs._FRAME_SQL, []
 
     def inject(sql):
@@ -286,7 +237,7 @@ def test_index_asks_for_frames_only_on_applicable_content_reads(root, monkeypatc
     monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 32)
     small, _ = _task(root, "small", blobs=1, handle=b"s", payloads=[b"plain"])
     framed, _ = _task(root, "framed", blobs=2, handle=b"", payloads=[b"one", b"q" * 64])
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 2
     seen = []
     _observe_index(monkeypatch, seen.append)
     for ref, body in ((small[0], b"plain"), (framed[0], b"one")):
@@ -306,7 +257,7 @@ def test_index_asks_for_frames_only_on_applicable_content_reads(root, monkeypatc
 def test_retained_handle_ignores_member_frame_extension(root, monkeypatch):
     child, task, body = root / "retained", "checkpoint", b"saved checkpoint"
     _, ref = _task(child, task, blobs=0, handle=body)
-    assert packer.run_pass(child)["faults"] == 0
+    assert legacy.pack_settled(child)["packed"] == 1
     path = packs.packs_dir(child) / f"{task}.members.json"
     sidecar = packs.read_sidecar(path)
     sidecar["members"][0]["frame"] = "annotation"
@@ -326,7 +277,7 @@ def test_read_with_old_index_and_rebuild_restores_acceleration(root, monkeypatch
     bodies = [b"", b"p" * (3 << 20), b"q" * (4 << 20)]
     refs, _ = _task(root, task, blobs=3, payloads=bodies)
     monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 2 << 20)
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
     with packs.open_index(root, write=True) as conn:
         assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "2"
         conn.execute("DROP TABLE xz_frames")  # what an older index builder produces
@@ -363,7 +314,7 @@ def test_bad_seek_hint_preserves_verified_bytes(root, monkeypatch, lookup):
         ref = store_actor_source_bytes(root, task, category="context_checkpoints", source_id="z-checkpoint",
                                        data=late, extension="md")
     monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 128 << 10)
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
     if lookup != "confined":
         sidecar = packs.read_sidecar(packs.packs_dir(root) / f"{task}.members.json")
         first_hint, next_hint, _ = sidecar["xz_frames"][1:]
@@ -404,39 +355,13 @@ def test_bad_seek_hint_preserves_verified_bytes(root, monkeypatch, lookup):
         assert len(opens) == 1
 
 
-@pytest.mark.parametrize("damage", ["raw_offset", "packed_offset", "member_offset", "non_crc64"])
-def test_wrong_frame_metadata_or_check_cannot_verify(root, monkeypatch, damage):
-    task = "damaged-frame"
-    _task(root, task, blobs=2, payloads=[b"p" * 60, b"q" * 80], handle=b"h" * 246)
-    monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 200)
-    assert packer.run_pass(root)["faults"] == 0
-    directory = packs.packs_dir(root)
-    sidecar_path, path = directory / f"{task}.members.json", directory / f"{task}.xz"
-    sidecar = packs.read_sidecar(sidecar_path)
-    if damage == "raw_offset":
-        sidecar["xz_frames"][1][0] -= 1
-    elif damage == "packed_offset":
-        sidecar["xz_frames"][1][1] -= 1
-    elif damage == "member_offset":
-        # Inside the second stream; neither the sorted order nor its frame origin changes.
-        sidecar["members"][2]["offset"] += 1
-    else:
-        cut = sidecar["xz_frames"][1][1]
-        raw = path.read_bytes()
-        changed = raw[:cut] + lzma.compress(lzma.decompress(raw[cut:]), check=lzma.CHECK_CRC32)
-        path.write_bytes(changed)
-        sidecar.update(packed_total=len(changed), pack_sha256=hashlib.sha256(changed).hexdigest())
-    with pytest.raises(packs.EvidenceCorrupt, match="evidence_corrupt"):
-        packs.verify_pack(path, sidecar)
-
-
-def test_unusable_frame_map_allows_read_and_restore_but_cannot_remove_loose(root, monkeypatch):
+def test_unusable_frame_map_allows_read_and_restore(root, monkeypatch):
     task, prefix = "bad-map", b"p" * 512
     refs, first = _task(root, task, blobs=1, payloads=[b"blob"], handle=prefix)
     tail = store_actor_source_bytes(root, task, category="context_checkpoints", source_id="z-checkpoint",
                                     data=b"tail", extension="md")
     monkeypatch.setattr(packs, "XZ_FRAME_BYTES", 200)
-    assert packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] == 1
     directory = packs.packs_dir(root)
     sidecar_path = directory / f"{task}.members.json"
     first_path, tail_path = (_handle_path(root, task, ref) for ref in (first, tail))
@@ -449,18 +374,15 @@ def test_unusable_frame_map_allows_read_and_restore_but_cannot_remove_loose(root
     (directory / packs.DAMAGED_MARK).touch()
     assert packs.ensure_index(root)["unreadable"] == 0
     assert packs.blob_bytes(root, refs[0]) == b"blob"
-    assert packs.pending_restore_bytes(root) == len(prefix) + len(b"tail")
     assert packs.handle_bytes(root, task, tail["path"]) == b"tail"
     assert packs.restore_checkpoint_handles(root)["handles"] == 2
-    with pytest.raises(packs.EvidenceCorrupt, match="invalid XZ frame map"):
-        packs.pack_task(root, task)
     assert first_path.read_bytes() == prefix and tail_path.read_bytes() == b"tail"
 
 
 @pytest.mark.parametrize("damage", ["wrong_total", "escaped_handle", "overlap"])
-def test_invalid_sidecar_structure_refuses_restore_and_preflight(root, damage):
+def test_invalid_sidecar_structure_refuses_the_checkpoint_restore(root, damage):
     _task(root, "shape", blobs=1)
-    packer.run_pass(root)
+    assert legacy.pack_settled(root)["packed"] == 1
     path = packs.packs_dir(root) / "shape.members.json"
     original = path.read_bytes()
     sidecar = json.loads(original)
@@ -473,9 +395,7 @@ def test_invalid_sidecar_structure_refuses_restore_and_preflight(root, damage):
     else:
         sidecar["members"][1]["offset"] = 0
     path.write_text(json.dumps(sidecar), encoding="utf-8")
-    for operation in (packs.pending_restore_bytes, packs.restore_checkpoint_handles):
-        with pytest.raises(packs.SidecarCorrupt, match="evidence_corrupt"):
-            operation(root)
+    with pytest.raises(packs.SidecarCorrupt, match="evidence_corrupt"):
+        packs.restore_checkpoint_handles(root)
     path.write_bytes(original)
-    assert packs.pending_restore_bytes(root) > 0
     assert packs.restore_checkpoint_handles(root)["handles"] == 1

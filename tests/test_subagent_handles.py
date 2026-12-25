@@ -537,11 +537,9 @@ def test_the_startup_receipt_and_the_start_result_name_the_snapshots_own_handle(
 
 
 def test_a_processing_only_save_may_create_effective_twins_by_decision(monkeypatch):
-    """A deliberate residual, pinned: uniqueness is judged only when a save changes
-    the ROSTER. Turning the global processing preference to `fast` makes an
-    inheriting row and an explicit-`fast` row one engine, and that save is
-    ACCEPTED (the roster is untouched); the live roster then tells them apart as
-    `<handle>~<stored id>`, and the next roster edit is judged."""
+    """Global OUROBOROS_PROCESSING_PREFERENCE is retired (1A) and does not migrate onto Subagents,
+    so saving it no longer turns an inheriting row into a twin; when a legacy document or Docker env
+    still creates effective twins, the live roster disambiguates them as `<handle>~<stored id>`."""
     from ouroboros.configured_subagents import serialize_configured_subagents
     from ouroboros.subagent_runtime import model_visible_subagent_catalog
 
@@ -552,10 +550,12 @@ def test_a_processing_only_save_may_create_effective_twins_by_decision(monkeypat
     accepted, saved = _post_settings(
         monkeypatch, {"OUROBOROS_SUBAGENTS": roster, "OUROBOROS_PROCESSING_PREFERENCE": "fast"}, stored)
     assert accepted.status_code == 200, accepted.body[:300]
-    assert saved["OUROBOROS_PROCESSING_PREFERENCE"] == "fast"
-    names = [row["subagent_id"] for row in model_visible_subagent_catalog(saved)["rows"]]
-    assert names == ["x-ai/grok-4.6/fast~inherits", "x-ai/grok-4.6/fast~explicit"]
-
-    reworded = {"enabled": True, "items": [{**rows[0], "recommended_use": "new words"}, rows[1]]}
-    refused, _ = _post_settings(monkeypatch, {"OUROBOROS_SUBAGENTS": reworded}, saved)
-    assert refused.status_code == 400 and b"same engine" in refused.body
+    assert "OUROBOROS_PROCESSING_PREFERENCE" not in saved
+    assert [row["subagent_id"] for row in model_visible_subagent_catalog(saved)["rows"]] == [
+        "x-ai/grok-4.6", "x-ai/grok-4.6/fast",
+    ]
+    # Under a legacy dict still carrying retired OUROBOROS_PROCESSING_PREFERENCE, twins stay disambiguated.
+    legacy = {**saved, "OUROBOROS_PROCESSING_PREFERENCE": "fast"}
+    assert [row["subagent_id"] for row in model_visible_subagent_catalog(legacy)["rows"]] == [
+        "x-ai/grok-4.6/fast~inherits", "x-ai/grok-4.6/fast~explicit",
+    ]

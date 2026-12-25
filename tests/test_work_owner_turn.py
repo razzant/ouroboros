@@ -284,12 +284,14 @@ def test_real_stop_and_review_states_are_nobodys_turn_with_or_without_the_measur
     """The owner's own Pause settling, paused with a review it let finish, and paused: no amber in Main, no action in
     its pill, and the projection the measurement placed is the one the census rows alone gave. Real queue rows, the
     real Pause and its fence; only the review operation's liveness is answered."""
-    from ouroboros import owner_pause, review_operation
+    from ouroboros import owner_pause, review_operation, usage_store
     from ouroboros.gateway import state as gateway_state
     from supervisor.owner_pause_control import request_owner_pause
     from tests._budget_pause_exact_helpers import _install_queue
 
     _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    # As at boot, publish the ledger before Pause logs an event. A display read cannot import it.
+    usage_store.migrate_from_journal(tmp_path, initialize_journal=True)
     write_task_result(tmp_path, "orbit-root", STATUS_RUNNING, chat_id=1, root_task_id="orbit-root")
     write_task_result(tmp_path, "orbit-child", STATUS_RUNNING, chat_id=1, root_task_id="orbit-root",
                       parent_task_id="orbit-root", delegation_role="subagent")

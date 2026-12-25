@@ -37,6 +37,13 @@ from ouroboros.task_tree_ledger import TREE_NOTES_HEADING
 log = logging.getLogger(__name__)
 LEASE_KEY = "start_lease"  # beside a chosen cold sleep's continuation (``owner_wait.continuation_state``)
 KEPT = "kept"
+#: What a cold sleep's return can send, as the waiting tool tells it (``tools/control_task_results.py``): these words
+#: state the rule of ``broken_by`` and ``rebind_kept`` and change with it. They promise no more than the rule holds:
+#: a start it cannot verify, or one the window no longer fits, is captured again.
+COLD_WAKE_WORDS = (
+    f"a return under {int(transcript_prefix.ENTRIES_KEPT_SEC // 60)} minutes after your last answered request started "
+    "can reuse that request as its prefix, as a warm wake does, if it still fits and route, account, app run and "
+    "what binds you match; an explicit Resume, a control or an unread instruction captures the start again")
 RETURN_CHANGES_NAME = "ouroboros_return_changes"  # ``return_changes``; a later one replaces it (``context_source_view``)
 
 BIND, TELL, CARRY = "bind", "tell", "carry"
@@ -157,11 +164,11 @@ def _words(core: Any) -> Optional[list[str]]:
     (``_row_id``); ``None`` when the view cannot tell: a store's gap, or a Project whose journal it could not read
     (an unread source never means nothing new). A work in Main has no room of its own (``owner_words``), and a marked
     row is told with its mark."""
-    from ouroboros.memory_view import MAIN_ROOM, snapshot_from_json
+    from ouroboros.memory_view import MAIN_ROOM
 
-    if not core.memory_view_json:
+    view = core.memory_view
+    if view is None:
         return []
-    view = snapshot_from_json(core.memory_view_json)
     room, own = view.room or {}, view.owner_words_sources
     rows, gaps = [row for row in own.get("rows") or () if row.get("carrier") != "marked"], [*(own.get("gaps") or ())]
     if str(room.get("room_id") or MAIN_ROOM) != MAIN_ROOM:

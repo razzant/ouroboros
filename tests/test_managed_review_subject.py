@@ -196,12 +196,14 @@ def test_frozen_system_index_of_a_managed_resolution_is_the_managed_artifact(tmp
     """§6 Subject operation: freezing the system repo's ``index`` goes through
     the gate's own managed path — the frozen subject carries the SAME artifact
     and S tree as ``managed_review_subject(surface="gate")``, records the gate
-    binding tree, and the wave's capture seam keeps reading the system index
-    through the live managed call (byte-identical to today)."""
-    from ouroboros.tools.review import _capture_triad_staged_diff
+    binding tree, and the wave uses this artifact rather than rebuilding a
+    managed subject on the live index."""
+    from ouroboros.tools.review import _capture_triad_staged_diff, _subject_changed_paths
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
 
     repo, ctx, _tx = _managed_resolution_repo(tmp_path, monkeypatch)
+    _git(repo, "config", "diff.renames", "true")
+    assert _git(repo, "mv", "keep.txt", "kept.txt").returncode == 0
     frozen = freeze_subject(ctx, ReviewSubjectSpec(
         root_kind="system_repo", root=str(repo), kind="index", surface="commit_gate", layer="body"))
     subject = managed_review_subject(ctx, repo)
@@ -214,11 +216,15 @@ def test_frozen_system_index_of_a_managed_resolution_is_the_managed_artifact(tmp
     assert frozen.name_status == subject.name_status
     assert frozen.tree_sha in ctx._last_review_subject_trees  # the gate's binding assert input
     assert frozen.render_prompt_diff(unified=0) == capture_review_diff(ctx, repo, unified=0)
-    # The triad capture seam: the system index is read through the live managed
-    # call (same artifact, same S tree), not replayed from the frozen copy.
+    # The same frozen artifact is the triad's reviewed subset; preflight sees the full candidate.
     diff_text, seam_subject, block = _capture_triad_staged_diff(ctx, str(repo), frozen=frozen)
     assert block is None and diff_text == frozen.diff_text
     assert seam_subject is not None and seam_subject.staged_tree == frozen.tree_sha
+    paths, preflight = _subject_changed_paths(frozen, repo)
+    assert "official.txt" in paths and ("A", "official.txt") in preflight
+    assert ("D", "keep.txt") in preflight and ("A", "kept.txt") in preflight
+    assert "kept.txt" in paths and "keep.txt" not in paths
+    assert "official.txt" not in seam_subject.touched_paths() and "resolver_note.txt" in seam_subject.touched_paths()
 
 
 def test_gate_subject_binding_mismatch_blocks_commit(tmp_path, monkeypatch):
@@ -281,6 +287,70 @@ def test_gate_subject_binding_mismatch_blocks_commit(tmp_path, monkeypatch):
     )
     # No mismatch block; the outcome returns before Git (#1741).
     assert outcome["status"] == "reviewed"
+
+
+def test_clean_ours_resolution_reaches_normal_review_with_both_parents(tmp_path, monkeypatch):
+    from ouroboros.tools import git as git_mod
+    from ouroboros.tools.registry import ToolContext
+    from tests.test_update_merge_assisted import _authority_metadata, _point_at
+
+    repo = tmp_path / "ours"
+    repo.mkdir()
+    for command in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"],
+                    ["config", "commit.gpgsign", "false"]):
+        assert _git(repo, *command).returncode == 0
+    for name, text in {"BIBLE.md": "test constitution\n", ".gitignore": "*.tmp\n", "VERSION": "1.0.0\n",
+                       "choice.txt": "base\n"}.items():
+        (repo / name).write_text(text, encoding="utf-8")
+    assert _git(repo, "add", "-A").returncode == 0
+    assert _git(repo, "commit", "-qm", "base").returncode == 0
+    branch = _git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+    assert _git(repo, "checkout", "-qb", "official").returncode == 0
+    (repo / "choice.txt").write_text("the official choice\n", encoding="utf-8")
+    assert _git(repo, "commit", "-qam", "official").returncode == 0
+    target = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert _git(repo, "checkout", "-q", branch).returncode == 0
+    (repo / "choice.txt").write_text("the local choice\n", encoding="utf-8")
+    assert _git(repo, "commit", "-qam", "local").returncode == 0
+    pre = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _point_at(monkeypatch, tmp_path, repo, branch)
+    ok, message, mechanical = update_merge.materialize_assisted_merge_live(branch, pre, target, pre)
+    assert ok and mechanical, message
+    (repo / "choice.txt").write_text("the local choice\n", encoding="utf-8")
+    assert _git(repo, "add", "choice.txt").returncode == 0
+    assert not _git(repo, "status", "--porcelain").stdout
+    tx = {"phase": "assisted_resolution", "task_id": "resolver", "pre_update_sha": pre, "pre_update_branch": branch,
+          "target_sha": target, "m0_tree": mechanical}
+    update_merge.write_update_tx(tx)
+    witnesses = []
+
+    def simulated_panel(ctx, *_a, **_kw):
+        subject = managed_review_subject(ctx, repo)
+        assert subject.full_candidate_paths == 0 and subject.touched_paths() == ["choice.txt"]
+        assert "the local choice" in subject.render_prompt_diff()
+        witnesses.append(subject.staged_tree)
+        return None, None, "", []
+
+    monkeypatch.setattr("ouroboros.commit_admission.release_metadata_diagnostics", lambda *_a, **_kw: {
+        "status": "not_applicable", "findings": [], "unavailable": []})
+    monkeypatch.setattr(git_mod, "_run_review_preflight_tests", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git_mod, "_run_parallel_review", simulated_panel)
+    monkeypatch.setattr(git_mod, "_aggregate_review_verdict", lambda *_a, **_kw: (False, "", "", [], []))
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "data", branch_dev=branch,
+                      task_id="resolver", task_metadata=_authority_metadata(tx))
+    git_mod._reset_commit_review_state(ctx)
+    result = git_mod._run_reviewed_stage_cycle(ctx, "keep local choice", 0, require_release_tag=False,
+                                               skip_advisory_pre_review=True)
+    assert result["status"] == "reviewed", result
+    assert result["pre_fingerprint"]["binding"]["parents"] == [pre, target]
+    assert witnesses == [_git(repo, "rev-parse", "HEAD^{tree}").stdout.strip()]
+    assert update_merge._merge_head_sha() == target and _git(repo, "rev-parse", "HEAD").stdout.strip() == pre
+
+    # The same clean index does not authorize an ordinary commit, even beside a MERGE_HEAD.
+    ordinary = ToolContext(repo_dir=repo, drive_root=tmp_path / "data", task_id="someone-else")
+    _paths, _snapshot, refused = git_mod._stage_candidate_for_review(
+        ordinary, "ordinary no-op", 0, paths=None, came_from_detached_checkout=False)
+    assert "GIT_NO_CHANGES" in refused["message"] and len(witnesses) == 1
 
 
 def test_non_managed_capture_is_byte_identical(tmp_path, monkeypatch):
@@ -841,7 +911,14 @@ def test_m0_missing_gate_fallback_body_is_pinned_index_tree(tmp_path, monkeypatc
         lambda *a, **k: pytest.fail("fallback re-captured --cached instead of the pinned S"),
     )
     rendered = subject.render_prompt_diff()
+    pinned = _git(repo, "rev-parse", "HEAD").stdout.strip()  # the re-parented base: a root commit, no HEAD^
+    expected = rs._tree_delta_diff(repo, pinned, subject.staged_tree, 0)
+    other = tx["pre_update_sha"]  # another real commit of this fixture; its delta to S differs from the pinned one
+    assert other != pinned and rs._tree_delta_diff(repo, other, subject.staged_tree, 0) != expected
+    moved = _git(repo, "update-ref", "HEAD", other)
+    assert moved.returncode == 0, moved.stderr
     compact = subject.render_prompt_diff(unified=0)
+    assert compact.endswith(expected)
 
     for body in (rendered, compact):
         assert "EVIL-PAYLOAD" in body          # what commits IS what is rendered

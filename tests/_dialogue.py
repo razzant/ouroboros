@@ -119,3 +119,26 @@ def seed(root: pathlib.Path, *, archives: Dict[str, Iterable[Any]] = None, live:
         write_segment(root / "archive" / name, entries)
     for stream, entries in (live or {}).items():
         write_segment(root / "logs" / f"{stream}.jsonl", entries)
+
+
+def resume_chat_import(root: Any, monkeypatch: Any, delayed: Iterable[Any], fresh: Iterable[Any]) -> None:
+    """Reserve old coordinates, append live rows, then let the import assign ordinals."""
+    from ouroboros import dialogue_import as di, store
+
+    def interrupt(*_args):
+        raise SystemExit("interrupted")
+
+    confirm_first_use(root)
+    di.cutover(root)
+    dialogue_store.append(root, "chat", {"chat_id": 1, "direction": "in", "ts": "2026-11-04T10:00:00+00:00",
+                                         "text": "before the downgrade"})
+    di.export_for_older_body(root)
+    seed(root, live={"chat": delayed})
+    with monkeypatch.context() as stopped:
+        stopped.setattr(di, "import_segment", interrupt)
+        with pytest.raises(SystemExit, match="interrupted"):
+            di.cutover(root)
+    store.close_connections()
+    for row in fresh:
+        dialogue_store.append(root, "chat", row)
+    di.cutover(root)

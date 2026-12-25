@@ -19,6 +19,7 @@ import pytest
 from PIL import Image
 
 from tests import test_subscription_setup_browser as setup_browser
+from tests._task_map_shared import pick_on_map
 from tests.test_design_system_gate_browser import seed_page
 from tests.test_shell_interactions_browser import DRAWER, boot, chromium_ui, evidence, saved_history
 
@@ -332,6 +333,7 @@ def with_work_card(page):
     frame(role='system', system_type='host_progress', task_id='child-1', card_row='timeline', card_row_id='sys-1',
           card_row_revision=1, content='Worker paused for verification', ts='2026-11-24T10:00:09+00:00', **LINEAGE)
     page.wait_for_selector(ROOT)
+    pick_on_map(page, 'child-1')  # the helper is read under its root's map once the reader picks it there
     page.evaluate("""() => { for (const id of ['root-1', 'child-1']) {
         const card = document.querySelector(`.chat-live-card[data-task-id="${id}"]`);
         if (card && card.dataset.expanded !== '1') card.querySelector('[data-live-disclosure]').click(); } }""")
@@ -349,10 +351,18 @@ def rows(page, line):
     return page.evaluate(ROWS, {'line': line, 'child': CHILD, 'root': ROOT})
 
 
+def reach(page, line):
+    """The reader scrolls the line to where a finger can meet it: a pick holds the reading place, so a helper's lines may
+    lie under the composer or past the screen's edge until the reader brings them up."""
+    page.evaluate("sel => document.querySelector(sel).scrollIntoView({block: 'center'})", line)
+    page.wait_for_timeout(250)
+    return page.evaluate(ROW, line)
+
+
 def long_press(page, finger, line):
     """A finger held on `line` through the sink and the lift, then lifted off; the menu closed by a press on the feed.
     Returns each moment's rows and the frames at rest and while lifted."""
-    box = page.evaluate(ROW, line)
+    box = reach(page, line)
     mid = box['y'] + box['h'] / 2
     rest = page.screenshot()
     finger.send('touchStart', box['x'] + 40, box['y'] + min(box['h'] / 2, 24))
@@ -374,7 +384,7 @@ def long_press(page, finger, line):
 
 def swipe_left(page, finger, line):
     """A finger dragged 120 px to the left from the line's right end: the line mid-drag, and after release."""
-    box = page.evaluate(ROW, line)
+    box = reach(page, line)
     start = (box['x'] + box['w'] - 30, box['y'] + min(box['h'] / 2, 24))
     finger.send('touchStart', *start)
     finger.path(start, (start[0] - 120, start[1] + 2), steps=10)
@@ -422,10 +432,12 @@ def test_a_line_inside_a_work_card_answers_for_the_target_the_reader_meant(chrom
         assert 'reply' not in menu and 'copy' in menu and fact['lift']['line']['label'] == 'Work actions', facts
         assert fact['hold'][owner]['press'] == 'hold' and fact['lift'][owner]['press'] == 'lift', facts
         assert fact['lift']['line']['press'] == '' and fact['closed'][owner]['press'] == '', facts
-    assert bare_root['lift']['line']['menu'] == ['copy', 'pause', 'stop'], ("the root's commands, as its own card offers", facts)
+    # The root's commands as its own card offers them: this live card has no census read yet, so the card's own
+    # pre-census rule (task_origin.isCardConvertible) still offers Turn into project, and the menu names it first.
+    assert bare_root['lift']['line']['menu'] == ['copy', 'turn-into-project', 'pause', 'stop'], ("the root's commands, as its own card offers", facts)
     assert bare_root['lift']['child']['press'] == '' and bare_child['lift']['root']['press'] == '', facts
     assert bare_root['pixels']['feed'][1] < bare_root['pixels']['feed'][0] * 0.85, ('the lifted card dims the feed', facts)
-    assert facts['right_click']['menu'] == ['copy', 'pause', 'stop'], ('a right button gives the same menu', facts)
+    assert facts['right_click']['menu'] == ['copy', 'turn-into-project', 'pause', 'stop'], ('a right button gives the same menu', facts)
     # The swipe: a bare line neither moves nor quotes its card; an addressed line follows the finger and quotes itself.
     for name in ('bare_child', 'bare_root'):
         moved = facts['swipe'][name]

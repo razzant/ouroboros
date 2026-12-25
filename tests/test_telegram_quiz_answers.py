@@ -530,6 +530,50 @@ def test_waiting_line_is_localized_and_dropped_from_the_settled_text(tmp_path, m
     assert record["text"].splitlines()[-1] == "2. ★ postgres — scales, needs a server"
 
 
+@pytest.mark.parametrize("question,stake,shown", [
+    ("Publish [the post [draft]]({row})?", "See [the review]({row}).",
+     "Question: Publish the post [draft]?\nAt stake: See the review.\n"),
+    ('Publish [the post]({row} "its row") on [the\nsite](https://example.com)?', "See [the\nreview](<{row}>).",
+     "Question: Publish the post on [the\nsite](https://example.com)?\nAt stake: See the\nreview.\n"),
+], ids=["a label with brackets", "a title, angle brackets and a wrapped label"])
+def test_a_link_to_a_saved_row_in_the_question_or_its_stake_reads_as_its_words_sent_and_settled(
+        tmp_path, monkeypatch, question, stake, shown):
+    """The card is plain text: its Markdown fields as the app draws them (the question and its stake) show a link to a
+    saved row as its words, in the card sent and in the text its answered edit keeps; any other link stays as written."""
+    plugin = _load_plugin()
+    address = "row:7@2026-01-01T00:00:00+00:00#0123456789ab"
+    event = {**_FULL_EVENT, "question": question.format(row=address), "stake": stake.format(row=address)}
+    _api, calls, _token, record = _send_full_card(plugin, tmp_path, monkeypatch, event)
+    sent = calls[0][1]["text"]
+    assert shown in sent
+    assert "row:" not in sent and "row:" not in record["text"]
+    assert "parse_mode" not in calls[0][1]
+
+
+def test_a_link_to_a_saved_row_written_as_code_stays_code_in_the_plain_card(tmp_path, monkeypatch):
+    """Code keeps its text in the card as in the app: a row link inside a fenced block or a code span is sent as
+    written, in the card and its kept text; one outside them still reads as its words."""
+    plugin = _load_plugin()
+    address = "row:7@2026-01-01T00:00:00+00:00#0123456789ab"
+    fenced = f"```md\n[the post]({address})\n```"
+    event = {**_FULL_EVENT, "question": f"Is this right?\n{fenced}\nSee [the review]({address}).",
+             "stake": f"`[x]({address})` and `` `[y]({address})` `` stay."}
+    _api, calls, _token, record = _send_full_card(plugin, tmp_path, monkeypatch, event)
+    sent = calls[0][1]["text"]
+    assert f"{fenced}\nSee the review.\n" in sent and f"`[x]({address})` and `` `[y]({address})` `` stay." in sent
+    assert fenced in record["text"]
+
+
+def test_a_code_span_over_a_line_end_keeps_its_row_link_while_a_link_after_it_reads_as_words():
+    """A code span may cross a line's end, as in the app: the link written in it stays as written, the same link just
+    after it reads as its words."""
+    quiz = _load_plugin().telegram_quiz
+    address = "row:7@2026-01-01T00:00:00+00:00#0123456789ab"
+    question = f"Format check: ``[first line\nsecond line]({address})``.\n\nRead [first line\nsecond line]({address})."
+    assert quiz.render_quiz_text(question, ["OK"], "", "").startswith(
+        f"Question: Format check: ``[first line\nsecond line]({address})``.\n\nRead first line\nsecond line.\n")
+
+
 def test_old_event_without_project_facts_or_details_keeps_the_plain_card(tmp_path, monkeypatch):
     plugin = _load_plugin()
     _api, calls, _token, record = _send_full_card(plugin, tmp_path, monkeypatch, dict(_EVENT))

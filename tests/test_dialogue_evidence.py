@@ -167,11 +167,13 @@ def test_steered_delivery_joins_exact_source_id_and_keeps_changed_text(tmp_path)
     assert distinct['text'].count('Use B') == 2
 
 
-def test_incoming_attachment_names_follow_the_existing_history_annotation(tmp_path):
+@pytest.mark.parametrize("message_id", ["owner-upload", 4242, 0])
+def test_incoming_attachment_names_follow_the_existing_history_annotation(tmp_path, message_id):
     import asyncio
     import json
     from types import SimpleNamespace
     from ouroboros.artifacts import stage_task_attachments
+    from ouroboros.chat_chain import format_address, row_address
     from ouroboros.dialogue_evidence import read_room_source, _row_projection
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.project_dialogue import append_chat_annotation
@@ -181,15 +183,25 @@ def test_incoming_attachment_names_follow_the_existing_history_annotation(tmp_pa
     upload.write_bytes(b'%PDF-1.4\nBINARY_PAYLOAD_NOT_DIALOGUE\n')
     manifest = stage_task_attachments(tmp_path, 'prior-task', [str(upload)])
     assert manifest[0]['label'] == 'board-forecast.pdf'
-    log_chat('in', 1, 0, 'Use the attached forecast', source='web',
-             client_message_id='owner-upload', drive_root=tmp_path)
-    append_chat_annotation(tmp_path, 'owner-upload', action='new_task', target='prior-task',
-                           status='scheduled', attachment_manifest=manifest)
+    placed = {}
+    if isinstance(message_id, int):
+        row = {"direction": "in", "chat_id": 1, "ts": "2026-09-01T00:00:00Z", "source": "web",
+               "client_message_id": message_id, "text": "Use the attached forecast"}
+        dialogue_test.seed(tmp_path, live={"chat": [row]})
+        dialogue_test.import_all(tmp_path)
+        placed = {"source_chat_id": 1, "source_row_address": format_address(row_address(row))}
+    else:
+        log_chat('in', 1, 0, 'Use the attached forecast', source='web',
+                 client_message_id=message_id, drive_root=tmp_path)
+    assert append_chat_annotation(tmp_path, str(message_id), action='new_task', target='prior-task',
+                                  status='scheduled', attachment_manifest=manifest, **placed)
     history = asyncio.run(make_chat_history_endpoint(tmp_path)(
         SimpleNamespace(query_params={'n_human': '20', 'thread': '1'})))
-    owner = next(row for row in json.loads(history.body)['messages'] if row.get('client_message_id') == 'owner-upload')
+    owner = next(row for row in json.loads(history.body)['messages'] if row.get('client_message_id') == str(message_id))
     source = read_room_source(tmp_path, 1)
-    assert source['rows'][0]['attachments'][0]['label'] == owner['chat_annotation']['attachment_manifest'][0]['label']
+    [evidence] = source['rows']
+    assert evidence['attachments'][0]['label'] == owner['chat_annotation']['attachment_manifest'][0]['label']
+    assert evidence['client_message_id'] == message_id and evidence['row_address'] == owner['row_address']
     assert 'BINARY_PAYLOAD_NOT_DIALOGUE' not in source['text']
     direct = _row_projection({'direction': 'in', 'attachment_manifest': manifest}, 'mailbox', 1, tmp_path)
     assert direct['attachments'][0]['label'] == 'board-forecast.pdf'
@@ -226,6 +238,98 @@ def test_room_source_keeps_distinct_messages_and_links_only_identified_delivery(
         assert "mailbox_deliveries" not in a
         [delivery] = [row for row in source["rows"] if row["stream"] == "mailbox"]
         assert delivery["text"] == first["text"]
+
+
+def test_room_source_reads_only_the_receipts_its_rows_can_wear(tmp_path, monkeypatch):
+    """#3415: the room source reduces and places the receipts of its own rows' client ids alone, and they read as the
+    whole journal's do: an addressed act, an older act placed by the one row wearing its id, the latest of two acts."""
+    from ouroboros import chat_annotations, dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.dialogue_evidence import chat_evidence_reader, read_room_source
+    from ouroboros.project_dialogue import append_chat_annotation
+    from ouroboros.tools.plan_evidence import resolve_evidence
+
+    rows = [{"direction": "in", "chat_id": 1, "client_message_id": message, "text": f"words {message}",
+             "ts": f"2026-09-01T10:0{index}:00+00:00"} for index, message in enumerate(("addressed", "older", "later"))]
+    dialogue_test.seed(tmp_path, live={"chat": rows})
+    dialogue_test.import_all(tmp_path)
+    address = {row["client_message_id"]: format_address(row_address(row)) for row in rows}
+
+    def receipt(message, label, **placed):
+        assert append_chat_annotation(tmp_path, message, action="new_task", target="t", status="scheduled",
+                                      attachment_manifest=[{"label": label, "abs_path": "/tmp/" + label}], **placed)
+
+    receipt("addressed", "a.pdf", source_chat_id=1, source_row_address=address["addressed"])
+    receipt("older", "b.pdf")  # an older receipt: no room or row stated
+    for index in range(40):
+        receipt(f"elsewhere-{index}", "x.pdf", **({"source_chat_id": 7} if index % 2 else {}))
+    receipt("later", "c1.pdf", source_chat_id=1, source_row_address=address["later"])
+    receipt("later", "c2.pdf", source_chat_id=1, source_row_address=address["later"])
+    asked, real = [], dialogue_store.annotation_sources
+    monkeypatch.setattr(dialogue_store, "annotation_sources",
+                        lambda root, ids: asked.append(set(ids)) or real(root, ids))
+    own = read_room_source(tmp_path, 1)
+    assert asked == [{"older"}]
+    assert [row["attachments"] for row in own["rows"]] == [
+        [{"label": "a.pdf"}], [{"label": "b.pdf"}], [{"label": "c2.pdf"}]]
+    whole = chat_annotations.addressed_chat_annotations
+    with monkeypatch.context() as patch:
+        patch.setattr(chat_annotations, "addressed_chat_annotations", lambda root, **_selected: whole(root))
+        journal = read_room_source(tmp_path, 1)
+    assert "elsewhere-0" in asked[1] and (journal["text"], journal["sha256"]) == (own["text"], own["sha256"])
+
+    def unreadable(_root, ids):
+        asked.append(set(ids))
+        raise dialogue_store.StoreBusy("fixture contention during receipt placement")
+
+    monkeypatch.setattr(dialogue_store, "annotation_sources", unreadable)
+    manifest = resolve_evidence(["chat:1"], active_root=tmp_path, allowed_roots=[],
+                                resolve_chat=chat_evidence_reader(tmp_path))
+    [attached] = manifest["attached"]
+    assert asked[2:] == [{"older"}]  # only one placement read, even when it fails
+    assert {"locator": "chat:1", "reason": "chat_history_gap:annotation_placement_unavailable"} in manifest["omissions"]
+    assert all(text in attached["text"] for text in ("a.pdf", "c2.pdf", "words older", address["older"]))
+    assert "b.pdf" not in attached["text"] and "x.pdf" not in attached["text"]
+
+
+def test_plan_evidence_skips_the_receipt_journal_when_no_row_needs_attachment_fallback(tmp_path, monkeypatch):
+    import json
+
+    from ouroboros import artifacts, chat_annotations
+    from ouroboros.dialogue_evidence import chat_evidence_reader
+    from ouroboros.tools.plan_evidence import resolve_evidence
+
+    rows = [
+        {"client_message_id": "out", "direction": "out"},
+        {"client_message_id": "inline", "attachment_manifest": [{"label": "inline.pdf"}]},
+        {"client_message_id": "ref", "attachment_manifest_ref": {"fixture": True}},
+    ]
+    dialogue_test.seed(tmp_path, live={"chat": [
+        {"chat_id": 1, "direction": "in", "ts": f"2026-09-01T10:0{i}:00Z", "text": "keep", **row}
+        for i, row in enumerate(rows)
+    ]})
+    dialogue_test.import_all(tmp_path)
+    for row in rows:
+        assert chat_annotations.append_chat_annotation(
+            tmp_path, row["client_message_id"], action="new_task", status="scheduled",
+            attachment_manifest=[{"label": "redundant.pdf"}])
+    monkeypatch.setattr(artifacts, "resolve_attachment_manifest", lambda *_args: [{"label": "referenced.pdf"}])
+    reads, journal = [], chat_annotations._journal_rows
+    monkeypatch.setattr(chat_annotations, "_journal_rows", lambda path: reads.append(path) or journal(path))
+
+    def busy(_root, ids):
+        reads.append(set(ids))
+        raise dialogue_store.StoreBusy("fixture contention during receipt placement")
+
+    monkeypatch.setattr(dialogue_store, "annotation_sources", busy)
+    manifest = resolve_evidence(["chat:1"], active_root=tmp_path, allowed_roots=[],
+                                resolve_chat=chat_evidence_reader(tmp_path))
+    [attached] = manifest["attached"]
+    evidence = [json.loads(line) for line in attached["text"].split("\n")[1:] if line]
+    assert [row.get("attachments") for row in evidence] == [
+        None, [{"label": "inline.pdf"}], [{"label": "referenced.pdf"}]]
+    assert not reads
+    assert {"locator": "chat:1", "reason": "chat_history_gap:annotation_placement_unavailable"} not in manifest["omissions"]
 
 
 def test_retained_file_only_origin_keeps_file_metadata_and_host_placeholder(tmp_path):
@@ -270,7 +374,8 @@ def test_opening_keeps_display_separate_from_accepted_input(tmp_path, kind):
     card_id = None
     if kind == "press":
         record_asked(source, asker, quiz_id="map-choice", question="Which map?", options=[label])
-        record_answered(source, asker, quiz_id="map-choice", option_index=0, comment="", request_id="choice-1")
+        receipt = record_answered(source, asker, quiz_id="map-choice", option_index=0, comment="", request_id="choice-1")
+        assert receipt["ok"] and receipt["block"]["answered_index"] == 0
         original.update(text="1. " + label, late_answer={"task_id": asker, "quiz_id": "map-choice"})
     elif kind == "form":
         card_id = write_card(source, chat_id=1, task_id=asker, title="Map notes", fallback_text="Map notes",
@@ -311,10 +416,21 @@ def test_opening_keeps_display_separate_from_accepted_input(tmp_path, kind):
     if kind == "press":
         from ouroboros.answer_facts import retained_card_input
 
-        assert typed["source"] == "owner_press" and typed["pressed"] == display
-        assert evidence["author"] == "host" and "wrote no words" in evidence["text"]
-        assert "wrote no words" in words[0]["text"] and f"text of task {asker}" in words[0]["text"]
+        assert typed["source"] == "owner_press" and typed["pressed"] == typed["content"] == display == f"1. {label}"
+        assert typed["quiz_id"] == "map-choice" and "reply_to" not in typed
+        assert (typed["answer_accepted_at"] == authority["input"]["answer_accepted_at"]
+                == words[0]["answer_accepted_at"] == receipt["block"]["answered_at"])
+        # The flat opening names the task that published the choice, without the card's author evidence.
+        [press] = words
+        assert press["answer_input"]["shown"] == display
+        assert press["answer_input"]["source_task_id"] == asker and press["answer_input"]["quiz_id"] == "map-choice"
+        assert evidence["author"] == "host"
+        assert evidence["text"] == press["text"] == (
+            f"(host record: my human pressed «1. {label}» and wrote no words; the label is text from the recorded card)")
         accepted = {**retained_card_input(original, source), **ref}
+        assert accepted["reply_to"] == {"address": f"quiz map-choice of task {asker}",
+                                        "author": f"Ouroboros, task {asker}",
+                                        "text": f"Which map?\n1. {label}\n(host record: my human pressed option 1)"}
         draft = project_main_task_authority({**record, "metadata": {
             "objective_author": {"kind": "task", "task_id": "drafting-task"}, "owner_corpus": [accepted]}})
         # Ordinary dedup sees the very same raw string (the clicked label), not coverage of the owner's act.

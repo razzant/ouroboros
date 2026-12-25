@@ -381,10 +381,10 @@ test('#516 the card meta line separates its parts with real text, not a CSS gap'
     // The renderer joins the executor block with the rest through the meta line's one joiner (each separator
     // rides inside the part before it), instead of concatenating it onto the first fact.
     const activitySource = readFileSync(new URL('../modules/chat_activity.js', import.meta.url), 'utf8');
-    const renderer = activitySource.slice(
-        activitySource.indexOf('export function renderLiveCardMeta'),
-        activitySource.indexOf('export function ownLiveActionsEl'),
-    );
+    const start = activitySource.indexOf('export function renderLiveCardMeta');
+    const end = activitySource.indexOf('export function ensureLiveActionsEl', start);
+    assert.ok(start >= 0 && end > start);
+    const renderer = activitySource.slice(start, end);
     assert.match(renderer, /metaLineHtml\(\[\s*chip \? executorIdentityMarkup\(/);
     assert.doesNotMatch(renderer, /\.join\(' · '\)/);
     // The visual-only spacing that stood in for the separator is gone.

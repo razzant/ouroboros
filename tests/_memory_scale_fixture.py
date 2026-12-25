@@ -1,10 +1,11 @@
 """Owner-shaped counts and measured text lengths; no private owner content."""
+from ouroboros.memory_view_job import canonical_view
 from dataclasses import replace
 import json
 import random
 from types import SimpleNamespace
 
-from ouroboros import context_fit as cf, memory_view as mv
+from ouroboros import context_fit as cf
 from ouroboros.section_floor import HostSection
 from tests import _memory_view_synthetic as syn
 
@@ -86,7 +87,7 @@ def core(root, snap=None):
         body_map=text('## Body map', BODY_MAP), body_map_parts=text('## Body map (parts and addresses)', BODY_MAP_PARTS),
         development_md='', semi_stable_text='\n\n'.join(stable), dynamic_head_text='\n\n'.join(head), dynamic_text='\n\n'.join(dynamic),
         semi_stable_sections=stable, dynamic_head_sections=head, dynamic_sections=dynamic,
-        memory_view_json=mv.snapshot_json(snap), user_content_json=json.dumps('Continue in this room.'),
+        memory_view=canonical_view(snap), user_content_json=json.dumps('Continue in this room.'),
         section_root=str(root), section_task_id='scale-fit')
 
 

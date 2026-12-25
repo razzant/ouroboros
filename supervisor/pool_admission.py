@@ -8,7 +8,8 @@ non-anonymous ``file_bounded_upper_bytes`` under kernel ``warn`` pressure ``leve
 ``MemAvailable`` within this process's own cgroup limits; Windows's ``psutil``), ``R`` is the host
 reserve (``config.HOST_MEMORY_RESERVE_FRACTION`` of the total), ``T`` the typical size of one of our workers (the mean
 of the live workers' own heartbeat reports, both lanes; else this generation's last ``worker_ready`` size; else
-unknown) and ``B`` the processes of both lanes still starting. With no project process acting or starting one start is
+unknown) plus, for a start only, what its memory-view job takes while it reads (``view_job_size``: the job's own peak,
+gone with it, published apart as ``view_job_bytes``), and ``B`` the processes of both lanes still starting. With no project process acting or starting one start is
 admitted without room (the floor), within the owner's cap and readiness fence; with measured memory but unknown ``T``,
 only that floor admits. A confirmed critical verdict admits nothing, the floor included (owner choice, 2026-11-14): the
 chosen row waits queued, the dated facts say ``memory_pressure_critical``, Stop ends it as any queued row, and the first
@@ -163,6 +164,16 @@ def typical_size(slots: Iterable[Any], live: Optional[list] = None) -> Tuple[Opt
     return None, "unknown"
 
 
+def view_job_size(slots: Iterable[Any]) -> int:
+    """What a start takes while its memory view is read (``memory_view_job``): the largest peak a live worker's last job
+    measured of itself, 0 before any ran. The job is gone when its read is, so no process's own size holds it: a
+    measure of its own, beside the workers' typical size and never inside it."""
+    from supervisor.worker_pool_lifecycle import is_worker_slot
+
+    return max((job["bytes"] for slot in slots if (job := getattr(slot, "view_job", None))
+                and job["pid"] in (None, slot.proc.pid) and is_worker_slot(slot) and slot.proc.is_alive()), default=0)
+
+
 def _loaded(slot: Any) -> Optional[Dict[str, Any]]:
     """The report pricing this process. A real loaded reading qualifies it and dates its baseline.
     Later resident growth counts across handoffs. Only a peak baseline can use a larger lifetime peak."""
@@ -258,6 +269,7 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
         typical, basis, residents = loaded_load(slots, workers.RUNNING)
     else:
         typical, basis = typical_size(slots)
+    job = view_job_size(slots)
     if memory is None:
         starts, why = max(floor, room if room is not None else int(starting == 0)), reading.unmeasured
     elif memory.pressure is True:
@@ -267,8 +279,10 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
     elif residents is not None and basis not in LOADED:  # a size before any load sizes no burst: the floor only
         starts, why = floor, "worker_size_unproven"
     else:
-        charge = sum(max(0, typical - size) for size in residents or ())
-        fits = max(0, memory.admission_room_bytes - charge) // typical - starting
+        # A start is its worker once loaded and, while it loads, the job that reads its view: a new start is charged
+        # both, and so is each acting process not yet sized loaded (its job may still be reading).
+        charge = sum(max(0, typical + job - size) for size in residents or ())
+        fits = max(0, memory.admission_room_bytes - charge) // (typical + job) - starting
         starts, why = max(floor, fits), "memory_room" if fits > 0 else "memory_full"
     starts = starts if room is None else min(starts, room)
     _FACTS.clear()
@@ -278,7 +292,8 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
         "admission_available_bytes": memory and memory.admission_bytes,
         "reserve_bytes": memory and memory.reserve_bytes,
         "pressure": memory and {True: "critical", False: "not_critical"}.get(memory.pressure, "unknown"),
-        "typical_worker_bytes": typical, "typical_basis": basis, "starting_processes": starting,
+        "typical_worker_bytes": typical, "typical_basis": basis, **({"view_job_bytes": job} if job else {}),
+        "starting_processes": starting,
         "starts_admitted": starts, "reason": why,
         **({} if residents is None else {"unsized_processes": len(residents),
                                          **({} if charge is None else {"unsized_charge_bytes": charge})})})

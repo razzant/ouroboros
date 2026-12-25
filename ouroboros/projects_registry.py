@@ -12,7 +12,7 @@ import uuid
 import pathlib
 import threading
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Any, Dict, Iterator, List, Optional
+from typing import AbstractSet, Any, Dict, Iterator, List, Literal, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
 from ouroboros.composer_cognition import (_seed_rows as _seed_cognition_rows, ensure_project_cognition, main_cognition,
@@ -20,7 +20,7 @@ from ouroboros.composer_cognition import (_seed_rows as _seed_cognition_rows, en
                                           project_processing_choice)
 from ouroboros.contracts.schema_versions import with_schema_version
 from ouroboros.project_facts import can_be_workspace_shelf, project_display_name, sanitize_project_id
-from ouroboros.project_closure import apply_closed, select_projects
+from ouroboros.project_closure import apply_closed, closed_identity, select_projects
 from ouroboros.project_sources import apply_folder, require_durable_folder
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget, open_store
 from ouroboros.store_capture import capture
@@ -61,7 +61,7 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTR
 from ouroboros.project_admission import (  # noqa: E402, F401
     ProjectAdmissionError, _strict_admission_snapshot, display_registry_snapshot,
     project_admission_basis, project_admission_guard, project_admission_view,
-    project_scope_admission, task_project_membership, validate_project_admission,
+    project_scope_admission, reserved_rooms, task_project_membership, validate_project_admission,
 )
 
 
@@ -94,8 +94,8 @@ def _validated_name(value: Any, fallback: str = "") -> str:
     return name
 
 
-def _save(drive_root: Any, data: Dict[str, Any]) -> None:
-    recovery.save(drive_root, with_schema_version(data, recovery.SCHEMA_VERSION))
+def _save(drive_root: Any, data: Dict[str, Any], *, cell=None) -> None:
+    recovery.save(drive_root, with_schema_version(data, recovery.SCHEMA_VERSION), cell=cell)
 
 
 # Closed enum of typed origin-absence reasons. ``producer_missing_ref`` is the
@@ -190,7 +190,7 @@ def bind_task_to_project(
     origin: Dict[str, Any],
     admission_basis: Optional[dict] = None,
     execution_readmission: bool = False,
-    reopen_closed: bool = True,
+    reopen_closed: bool | Literal["after_admission"] = True,
 ) -> Dict[str, Any]:
     """Durably bind an existing task/live card to a project thread.
 
@@ -202,6 +202,8 @@ def bind_task_to_project(
     valid ref UPGRADES a ref-less existing row (one-way enrichment); an existing valid ref is never changed.
     The registry writer lock spans the ACTIVE check and the store commit (deletion is linearized by it); the
     store's wait is what remains of that lock's own budget, a shorter inherited one kept (``StoreBusy`` past it).
+    ``reopen_closed=False`` requires an open room at the exact chat address. ``"after_admission"`` allows a
+    closed room at that address without changing its closure: Continue is only preparing its binding here.
     """
     tid = str(task_id or "").strip()
     pid = sanitize_project_id(project_id)
@@ -209,7 +211,9 @@ def bind_task_to_project(
         raise ValueError("task_id is required")
     if not pid:
         raise ValueError(f"unusable project id: {project_id!r}")
-    if reopen_closed and admission_basis is None and get_reserved_project(drive_root, pid) is None:
+    defer_reopen = reopen_closed == "after_admission"
+    reopen_now = bool(reopen_closed) and not defer_reopen
+    if reopen_now and admission_basis is None and get_reserved_project(drive_root, pid) is None:
         _validated_origin(origin, int(chat_id) if chat_id is not None else project_chat_id(pid))
         create_project(drive_root, pid)
     store_bindings.prepare(drive_root)  # the schema and a first-touch import, before either lock
@@ -223,7 +227,7 @@ def bind_task_to_project(
         if not isinstance(project, dict) or project.get("lifecycle") != PROJECT_ACTIVE:
             lifecycle = project.get("lifecycle") if isinstance(project, dict) else "missing"
             raise ValueError(f"project {pid!r} is {lifecycle}; it cannot accept bindings")
-        if not reopen_closed and ("closed" in project or project.get("chat_id") != chat_id):
+        if not reopen_now and (project.get("chat_id") != chat_id or (not defer_reopen and "closed" in project)):
             raise ValueError("the local Project return address no longer accepts bindings")
         try:
             resolved_chat = int(chat_id if chat_id is not None else project.get("chat_id"))
@@ -242,9 +246,16 @@ def bind_task_to_project(
         }
         with acquisition_budget(max(0.0, _REGISTRY_WAIT_SEC - (time.monotonic() - requested))):
             row, outcome, start, end = store_bindings.bind(drive_root, row, origin_fields)
-        if reopen_closed and outcome == "inserted" and "closed" in project:
+        if reopen_now and outcome == "inserted" and "closed" in project:
             apply_closed(project, None)
-            _save(drive_root, registry_data)
+            try:
+                _save(drive_root, registry_data)
+            except OSError:
+                if not execution_readmission:
+                    raise
+                # The placement binding already committed. Leave the closure as the registry records it;
+                # rejecting the move here would make a preparing turn miss its already accepted room.
+                log.warning("Placement of %s committed; reopening %s failed", tid, pid, exc_info=True)
     if outcome == "inserted":
         touch_project(drive_root, pid)
     if outcome != "unchanged":
@@ -479,6 +490,22 @@ def _read_lineage(drive_root: Any, task_ids: Any, *, strict: bool = False) -> Op
     return facts
 
 
+def _reply_registry_identity(root: Any) -> Optional[tuple]:
+    """Files owning a strict reservation read: the primary and the profile witness that admits it."""
+    from ouroboros.launch_roots import witness_path
+
+    def identity(path):
+        try:
+            return utils.file_identity(path.stat())
+        except FileNotFoundError:
+            return None
+
+    try:
+        return identity(_registry_path(root)), identity(witness_path(root))
+    except OSError:
+        return None  # A stat failure disqualifies a loan, not the strict source read.
+
+
 class RoomResolver:
     """One rule for live/history/cognition: nearest explicit binding on task→parent→…,
     then root; else own admitted registered Project chat (never project_id), else 0
@@ -490,16 +517,52 @@ class RoomResolver:
     display resolver takes its process's last map and keeps none of the answers it gives from it. A strict caller's
     one registry read (``reserved``, rows by id) answers Project membership, not a parse per task."""
 
-    __slots__ = ("root", "_bindings", "_answers", "misses", "_projects", "strict", "current", "reserved")
+    __slots__ = ("root", "_bindings", "_answers", "misses", "_projects", "strict", "current", "reserved",
+                 "_reply_homes", "_pending_answers")
 
     def __init__(self, drive_root: Any, *, strict: bool = False, reserved: Optional[dict] = None,
                  current: bool = False) -> None:
         self.root, self.strict, self.reserved = drive_root, strict, reserved if strict else None
         self.current = strict or current
         self._bindings = self._answers = None  # read at the first question: a resolver asked nothing reads nothing
+        self._reply_homes = None
+        self._pending_answers: Optional[Dict[str, int]] = None
         self.misses: set = set()
-        self._projects: Optional[frozenset] = (
+        self._projects: Optional[AbstractSet[int]] = (
             None if self.reserved is None else frozenset(row["chat_id"] for row in self.reserved.values()) - {0})
+
+    @classmethod
+    def read_source_reply(cls, root, visibility, read):
+        """Lend only validated reservations, never another source's resolver or failed reads.
+
+        A create followed by a bind can otherwise pair today's binding with yesterday's registry. Deletion
+        can also change a selected home without changing its binding. Check the loan after the pure read
+        (which may never need bindings). On change, use the original strict path for this source.
+        """
+        if visibility is not None:
+            key = ("source_reply_reservations", str(root))
+            held = visibility.get(key)
+            if held is None and (stamp := _reply_registry_identity(root)) is not None:
+                rows = reserved_rooms(root)
+                held = (stamp, {row["id"]: row for row in rows}, {row["chat_id"]: row for row in rows})
+            if held is not None:
+                rooms = cls(root, strict=True)
+                stamp, rooms.reserved, rooms._reply_homes = held
+                rooms._projects = rooms._reply_homes.keys()
+                reply = read(rooms, rooms._projects)
+                if stamp == _reply_registry_identity(root):
+                    if stamp[0] is not None:  # First-use absence also depends on other stores' history.
+                        visibility[key] = held
+                    return reply
+                visibility.pop(key, None)
+        return read(cls(root, strict=True), reserved_project_chat_ids(root, strict=True))
+
+    def home_reservations(self, chat_id: int) -> Optional[list]:
+        """Candidates for a strict home lookup, or None to read the registry now."""
+        if self._reply_homes is not None:
+            row = self._reply_homes.get(chat_id)
+            return [row] if row is not None else []
+        return None if self.reserved is None else list(self.reserved.values())
 
     @property
     def bindings(self) -> Dict[str, Any]:
@@ -519,6 +582,21 @@ class RoomResolver:
     def answers(self) -> Dict[str, int]:
         self.bindings  # the map first: the answers are keyed by it
         return self._answers
+
+    @contextmanager
+    def defer_answers(self) -> Iterator[None]:
+        """Reuse warm answers; nested reads join the enclosing read's pending answers until it succeeds."""
+        if self._pending_answers is not None:
+            yield
+            return
+        self._pending_answers = pending = {}
+        try:
+            yield
+        finally:
+            self._pending_answers = None
+        # Publish to the captured revision's dict without replacing another reader's accepted answer.
+        for tid, answer in pending.items():
+            self._answers.setdefault(tid, answer)
 
     def _facts(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Cached or read facts; ``{}`` for a known miss; ``None`` when unavailable now."""
@@ -541,21 +619,39 @@ class RoomResolver:
         tid = str(task_id or "").strip()
         return (self._facts(tid) if tid else None) or {}
 
-    def _bound(self, task_id: str) -> int:
+    def binding_chat(self, task_id: str) -> int:
+        """Explicit binding at this id, without ancestry, under this resolver's snapshot and rules."""
         row = project_binding_for_task(self.root, task_id, strict=self.current, bindings_snapshot=self.bindings)
+        chat = _binding_chat(row, self.current)
         if self.strict and row:
             project = (get_reserved_project(self.root, row["project_id"], strict=True) if self.reserved is None
                        else self.reserved.get(row["project_id"]))
-            if not project or type(project.get("chat_id")) is not int:
+            if self._reply_homes is not None and project is not None:
+                project = _routing_row(project)
+            registered = store_bindings.room_address(project.get("chat_id") if project else None)
+            if not registered:
                 raise ValueError("project_source_unknown")
-            return project["chat_id"]
-        return _binding_chat(row, self.current)
+            return registered
+        return chat
+
+    def opening_chat(self, binding: Dict[str, Any]) -> int:
+        """Check a founding reference's room in the captured registry using the read-side lens, not task placement."""
+        from ouroboros.project_dialogue import lens_bindings
+
+        project = (self.reserved or {}).get(_checked(binding)["project_id"])
+        chat = store_bindings.room_address(project.get("chat_id") if project else None)
+        if not chat or not lens_bindings({chat: binding}, chat):
+            raise ValueError("project_source_unknown")
+        return chat
 
     def __call__(self, task_id: Any, parent_task_id: Any = "", root_task_id: Any = "") -> int:
         tid = str(task_id or "").strip()
         if not tid:
             return 0
-        answer = self.answers.get(tid)
+        answers, pending = self.answers, self._pending_answers
+        answer = pending.get(tid) if pending is not None else None
+        if answer is None:
+            answer = answers.get(tid)
         if answer is not None:
             return answer
         reads: List[Optional[Dict[str, Any]]] = []  # ``None``: an ancestor the store could not answer
@@ -563,7 +659,7 @@ class RoomResolver:
         cur, parent, chat = tid, str(parent_task_id or "").strip(), 0
         while cur and cur not in chain:
             chain.append(cur)
-            if chat := self._bound(cur):
+            if chat := self.binding_chat(cur):
                 break
             if not parent:
                 reads.append(self._facts(cur))
@@ -574,14 +670,14 @@ class RoomResolver:
         own = own or {}
         if not chat:
             root = str(root_task_id or "").strip() or own.get("root_task_id", "")
-            chat = self._bound(root) if root and root not in chain else 0
+            chat = self.binding_chat(root) if root and root not in chain else 0
             if not chat and own.get("chat_id"):
                 if self._projects is None:
                     self._projects = (frozenset(reserved_project_chat_ids(self.root, strict=True)) if self.strict
                                       else project_thread_chat_ids(self.root))
                 chat = own["chat_id"] if own["chat_id"] in self._projects else 0
         if (chat or own) and None not in reads:  # an incomplete ancestry read is never memoized
-            self.answers[tid] = chat
+            (answers if pending is None else pending)[tid] = chat
         return chat
 
     def warm(self, task_ids: Any) -> bool:
@@ -606,7 +702,7 @@ class RoomResolver:
     def _ends_walk(self, task_id: str) -> bool:
         """The rule's walk ends at a task bound to a Project; a binding that cannot be read ends nothing here."""
         try:
-            return bool(self._bound(task_id))
+            return bool(self.binding_chat(task_id))
         except Exception:
             return False
 
@@ -915,15 +1011,11 @@ def mirrored_answer(result: Any, phase: str) -> Dict[str, str]:
 
 
 def create_project(
-    drive_root: Any,
-    project_id: str,
-    *,
-    name: str = "",
-    working_dir: str = "",
-    origin: str = "owner",
+    drive_root: Any, project_id: str, *, name: str = "", working_dir: str = "", origin: str = "owner",
     admission_basis: Optional[dict] = None,
     initial_choice: Optional[dict] = None,
     settings: Optional[dict] = None,
+    provenance: str = "", clone_url: str = "", trusted_at: str = "",
 ) -> Dict[str, Any]:
     """Register an active room with deterministic chat id and an optional folder; a NEW row never
     names a host-managed temporary copy (``TemporaryCopyRefused``), a replay returns its row as it is.
@@ -932,7 +1024,8 @@ def create_project(
     ``initial_choice``: the model its start was allowed to name for it, which no existing row takes. A settings
     document that is there but cannot be read refuses only a NEW row (``SettingsDocumentUnknown``): its values are
     unknown, so no default is written in their place; a replay needs none. ``settings``: that one strict read when
-    the caller made it before an effect of its own (a clone, a paid naming), so an unreadable document refuses before it."""
+    the caller made it before an effect of its own (a clone, a paid naming), so an unreadable document refuses before it.
+    Initial source facts describe the prepared folder and are saved with that new row, never on replay."""
     pid = sanitize_project_id(project_id)
     if not pid:
         raise ValueError(f"unusable project id: {project_id!r}")
@@ -992,6 +1085,8 @@ def create_project(
             "pinned": False,
             "delete_error": "",
         }
+        if provenance or clone_url or trusted_at:
+            entry.update(provenance=provenance, clone_url=clone_url, trusted_at=trusted_at)
         data["projects"].append(entry)
         _save(drive_root, data)
         log.info("Project registered: %s (chat_id=%s)", pid, entry["chat_id"])
@@ -1000,7 +1095,7 @@ def create_project(
 
 def update_project(
     drive_root: Any, project_id: str, *, only_if_empty: tuple = (), admission_basis: Optional[dict] = None,
-    return_changed: bool = False, lock_wait_sec: float = 4.0, **updates: Any,
+    return_changed: bool = False, lock_wait_sec: float = 4.0, expected_closure: tuple | None = None, **updates: Any,
 ) -> Optional[Dict[str, Any] | tuple[Dict[str, Any], bool]]:
     """Update metadata, including ``closed={at, by, note}`` or None to reopen.
     Provenance/clone_url/trusted_at are historical attach facts, not live Git data.
@@ -1024,10 +1119,12 @@ def update_project(
             with project_admission_guard(drive_root, admission_basis):
                 pass  # the writer lock keeps this comparison valid through _save
         data = _load(drive_root, strict=True, project_id=pid)
-        for entry in data["projects"]:
+        for index, entry in enumerate(data["projects"]):
             if entry.get("id") != pid or entry.get("lifecycle") != PROJECT_ACTIVE:
                 continue
             original = dict(entry)
+            if expected_closure is not None and closed_identity(entry) != expected_closure:
+                return (original, False) if return_changed else original
             for key, value in updates.items():
                 if key not in allowed or key in only_if_empty and (
                         str(entry.get(key) or "").strip() or key == "working_dir" and "no_folder" in entry):
@@ -1043,7 +1140,11 @@ def update_project(
                 else:
                     entry[key] = value
             if entry != original:
-                _save(drive_root, data)
+                field = next(iter(updates)) if len(updates) == 1 else None
+                if field in ("last_active_at", "pinned"):
+                    _save(drive_root, data, cell=(index, field))
+                else:
+                    _save(drive_root, data)
             return (dict(entry), entry != original) if return_changed else dict(entry)
     return None
 
@@ -1294,10 +1395,13 @@ def ensure_project_workspace(drive_root: Any, project_id: str, repo_dir: Any,
     """Choose the existing folder, or provision one only while the row names none and no ``no_folder``.
 
     Preparation callers can consume the exact chosen row with return_project;
-    reading again after provisioning would lose an intervening rebind/ABA.
+    reading again after provisioning would lose an intervening rebind/ABA. A
+    refused work-root setting raises ``WorkRootUnavailable`` with the repair.
     """
     entry = create_project(drive_root, project_id, admission_basis=admission_basis)
     if not str(entry.get("working_dir") or "").strip() and "no_folder" not in entry:
+        from ouroboros.launch_roots import WorkRootUnavailable
+
         try:
             from ouroboros.genesis_project import provision_genesis_project
 
@@ -1308,6 +1412,8 @@ def ensure_project_workspace(drive_root: Any, project_id: str, repo_dir: Any,
             entry = update_project(drive_root, entry["id"], working_dir=str(handle.path),
                                    only_if_empty=("working_dir",),
                                    admission_basis=project_admission_basis(entry["id"], entry))
+        except WorkRootUnavailable:
+            raise
         except Exception:
             log.warning("Project workspace provisioning failed for %s", project_id, exc_info=True)
             entry = None
@@ -1409,7 +1515,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
             "chat_id": project.get("chat_id"),
             "working_dir": project.get("working_dir") or "",
             "cognition": project_cognition(project, cognition),
-            "model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project),
+            "model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project), **({"processing_choice_copied": True} if project.get("processing_choice_copied") is True else {}),
             "provenance": project.get("provenance") or "",
             "last_active_at": project.get("last_active_at") or "",
             **({key: project[key] for key in ("last_message_at", "last_message_source")} if "last_message_at" in project else {}),

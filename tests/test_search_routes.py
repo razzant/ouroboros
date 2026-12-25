@@ -726,9 +726,13 @@ def test_the_web_search_slot_plans_the_legs_its_configured_search_sends(main, se
     chat_only = provider_credential_plan({**live, "OUROBOROS_WEBSEARCH_BACKEND": "ddgs"})["planned_keys"]
     assert set(provider_credential_plan(live)["planned_keys"]) == set(chat_only) | search_keys
     out = build_isolated_settings(live, OUROBOROS_MODEL=main, OUROBOROS_MODEL_LIGHT=main)
-    assert {key for key in ("OPENAI_API_KEY", "OPENAI_API_SURFACE", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY")
-            if key in out} >= (
-        search_keys - {"OUROBOROS_CONNECTIONS"})
+    granted = {key for key in ("OPENAI_API_KEY", "OPENAI_API_SURFACE", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY")
+               if key in out}
+    # A named leg's connection travels as its row, never as its kind's flat keys: they serve only the
+    # built-in connection, which no route of this run takes.
+    named_only = {"OPENAI_API_KEY", "OPENAI_API_SURFACE"} if search.startswith("openai@") else set()
+    assert granted >= search_keys - {"OUROBOROS_CONNECTIONS"} - named_only and not granted & named_only
+    assert ("OUROBOROS_CONNECTIONS" in out) == ("OUROBOROS_CONNECTIONS" in search_keys)
     first = resolve_web_search_route(settings=out)["legs"][0]
     target = resolve_web_search_route(settings=live)["legs"][0]
     assert (first["source"], first["model"], first.get("connection", "")) == (
@@ -933,5 +937,7 @@ def test_the_search_slot_plans_deepseek_credentials_only_for_its_explicit_source
             'OPENROUTER_API_KEY': 'or', 'DEEPSEEK_API_KEY': 'ds', 'OUROBOROS_CONNECTIONS': [_OPENAI_WORK, _DEEPSEEK_WORK]}
     assert set(provider_credential_plan(live)['planned_keys']) & {'DEEPSEEK_API_KEY', 'OUROBOROS_CONNECTIONS'} == planned
     out = build_isolated_settings(live)  # the isolated benchmark run searches as the saved document does
-    assert ('DEEPSEEK_API_KEY' in out) == bool(planned)
+    # The named leg reads its row (it travels); the flat key serves only the built-in connection.
+    assert ('DEEPSEEK_API_KEY' in out) == (bool(planned) and not saved.startswith('deepseek@'))
+    assert ('OUROBOROS_CONNECTIONS' in out) == ('OUROBOROS_CONNECTIONS' in planned)
     assert resolve_web_search_route(settings=out)['legs'] == resolve_web_search_route(settings=live)['legs']

@@ -57,7 +57,7 @@ def room(tmp_path, monkeypatch):
         monkeypatch.setattr("ouroboros.presence_admission.focus_allowance",
                             lambda _root: {"status": "available", "remaining_usd": 2, "settled_usd": 1})
         monkeypatch.setattr("ouroboros.presence_context._own_work_section", lambda *_args: "")
-        async def authenticated(*_args):
+        async def authenticated(*_args, allow_watch_sign_in=False):
             return "bridge", {}
         monkeypatch.setattr(host_service, "_authenticated", authenticated)
         calls = []

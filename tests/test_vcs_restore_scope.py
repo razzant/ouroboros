@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import stat
 import subprocess
 
 import pytest
@@ -55,13 +56,16 @@ def _lay_project(folder: pathlib.Path) -> None:
 
 
 @pytest.fixture
-def project(tmp_path):
+def project(tmp_path, request):
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
     repo, data, system = tmp_path / "project", tmp_path / "data", tmp_path / "system"
     template = world("vcs-restore-scope-project", _lay_project)
-    for root in (repo, system):
-        clone_repository(template / root.name, root)
+    clone_repository(template / system.name, system)
+    if getattr(request, "param", None) == "unborn":
+        git_repository(repo, unborn=True)
+    else:
+        clone_repository(template / repo.name, repo)
     data.mkdir()
     registry = ToolRegistry(system, data)
     registry.set_context(ToolContext(repo_dir=system, system_repo_dir=system, drive_root=data,
@@ -87,9 +91,9 @@ def _outside(repo: pathlib.Path) -> tuple:
 
 def _changes(repo: pathlib.Path, form: str) -> list:
     """One scope's uncommitted change of the named form; returns the paths to restore."""
-    if form == "staged_addition":
+    if form in {"staged_addition", "intent_to_add"}:
         (repo / "new.txt").write_text("staged new\n", encoding="utf-8")
-        _git(repo, "add", "new.txt")
+        _git(repo, "add", *(["-N"] if form == "intent_to_add" else []), "new.txt")
         return ["new.txt"]
     if form == "untracked_only":
         (repo / "untracked.txt").write_text("untracked\n", encoding="utf-8")
@@ -116,8 +120,7 @@ def _changes(repo: pathlib.Path, form: str) -> list:
     return [*_changes(repo, "staged_addition"), *_changes(repo, "untracked_only"), *_changes(repo, "modified")]
 
 
-@pytest.mark.parametrize("form", ["staged_addition", "rename",
-                                  "mixed"])
+@pytest.mark.parametrize("form", ["staged_addition", "intent_to_add", "rename", "mixed"])
 def test_scoped_restore_matches_head_inside_and_keeps_everything_outside(project, form):
     registry, repo = project
     outside = _outside(repo)
@@ -189,6 +192,73 @@ def test_changed_names_are_restored_literally(project, name, scope, neighbor):
     assert (repo / neighbor).read_text(encoding="utf-8") == "neighbor's own change\n"
 
 
+@pytest.mark.parametrize("key", [
+    "GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+])
+def test_restore_scope_is_unchanged_by_inherited_git_pathspec_modes(project, monkeypatch, key):
+    registry, repo = project
+    tracked = repo / "dir" / "a.txt"
+    original = tracked.read_bytes()
+    _changes(repo, "directory")  # modified file, staged addition, and untracked file below a subdirectory
+    neighbor = repo / "dir" / "keep.TXT"  # matches only under case-insensitive pathspecs
+    neighbor.write_bytes(b"keep staged bytes\n")
+    _git(repo, "add", "dir/keep.TXT")
+    neighbor.write_bytes(b"keep different working bytes\n")
+    index = _git(repo, "ls-files", "-s", "--", "dir/keep.TXT")
+    paths = ["dir/a.txt", "dir/*.txt"]  # the exact path still enters the plan if Git ignores the glob
+
+    with monkeypatch.context() as env:
+        env.setenv(key, "1")
+        preview = _restore(registry, paths=paths, confirm=False)
+        result = _restore(registry, paths=paths)
+        assert os.environ[key] == "1"
+
+    assert "confirm=true" in preview and "dir/keep.TXT" not in preview, preview
+    assert all(p in preview for p in ("dir/a.txt", "dir/staged.txt", "dir/nested/loose.txt")), preview
+    assert "Restored 3 path(s)" in result and "RESTORE_" not in result, result
+    assert tracked.read_bytes() == original
+    assert not (repo / "dir" / "staged.txt").exists() and not (repo / "dir" / "nested" / "loose.txt").exists()
+    assert _status(repo) == ["AM dir/keep.TXT"]
+    assert _git(repo, "ls-files", "-s", "--", "dir/keep.TXT") == index
+    assert neighbor.read_bytes() == b"keep different working bytes\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="these are literal POSIX filenames")
+@pytest.mark.parametrize("name,neighbors", [
+    (r"docs\a", ("docs/a", "docsa")),  # neither a separator nor a Git glob escape
+    (r"dir\..", ("neighbor.txt",)),  # not the whole repository
+    ("x:notes", ("neighbor.txt",)),  # no drive-relative syntax on POSIX
+])
+def test_posix_selection_names_only_the_literal_file(project, name, neighbors):
+    registry, repo = project
+    for path in (name, *neighbors):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_bytes(b"base\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "names")
+    for path in (name, *neighbors):
+        (repo / path).write_bytes(b"edited\n")
+
+    preview = _restore(registry, paths=[name], confirm=False)
+    result = _restore(registry, paths=[name])
+
+    assert all(path not in preview for path in neighbors), preview
+    assert "Restored 1 path(s)" in result, result
+    assert (repo / name).read_bytes() == b"base\n"
+    assert all((repo / path).read_bytes() == b"edited\n" for path in neighbors)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows pathspec")
+def test_windows_backslash_glob_selects_below_the_folder(project):
+    registry, repo = project
+    _changes(repo, "directory")
+
+    result = _restore(registry, paths=[r"dir\a.*"])
+
+    assert "Restored 1 path(s)" in result, result
+    assert _status(repo, "dir") == ["?? dir/nested/loose.txt", "A  dir/staged.txt"]
+
+
 def test_an_untracked_nested_repository_is_kept_and_reported(project):
     """``git clean -fd`` deliberately skips a nested repository, whose history may exist nowhere
     else: the restore keeps it and says the scope still differs instead of claiming HEAD."""
@@ -202,6 +272,35 @@ def test_an_untracked_nested_repository_is_kept_and_reported(project):
     assert "RESTORE_PARTIAL" in result and "vendor/" in result and "matches HEAD" not in result, result
     assert (repo / "vendor" / "unique.txt").read_text(encoding="utf-8") == "history only here\n"
     assert _status(repo) == ["?? vendor/"]
+
+
+def test_restore_keeps_a_moved_submodule_checkout_even_when_gitmodules_hides_it(project):
+    registry, repo = project
+    name = "deps/lib"
+    sub = git_repository(repo / name, identity=True)
+    old = _git(sub, "rev-parse", "HEAD").strip()
+    (repo / ".gitmodules").write_bytes(b'[submodule "lib"]\n\tpath = deps/lib\n\turl = ./unused\n\tignore = all\n')
+    _git(repo, "add", ".gitmodules")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{old},{name}")
+    _git(repo, "commit", "-qm", "pin submodule")
+    _git(sub, "commit", "--allow-empty", "-qm", "advance checkout")
+    moved = _git(sub, "rev-parse", "HEAD").strip()
+    assert moved != old
+    (sub / "work.txt").write_bytes(b"work inside the submodule\n")
+    tracked = repo / "tracked.txt"
+    base = tracked.read_bytes()
+    tracked.write_bytes(b"visible change\n")
+    assert _status(repo) == [" M tracked.txt"]
+
+    preview = _restore(registry, confirm=False)
+    result = _restore(registry)
+
+    assert all(f"{name}; held: occupied submodule" in text for text in (preview, result)), (preview, result)
+    assert "RESTORE_PARTIAL" in result and "matches HEAD" not in result, result
+    assert _git(repo, "rev-parse", f":{name}").strip() == old
+    assert _git(sub, "rev-parse", "HEAD").strip() == moved
+    assert (sub / "work.txt").read_bytes() == b"work inside the submodule\n"
+    assert tracked.read_bytes() == base
 
 
 @pytest.mark.parametrize("paths", [None, ["new-folder"]])
@@ -336,6 +435,134 @@ def test_a_folder_turned_into_a_file_returns_inside_its_scope_only(project, path
         assert (repo / "loose.txt").exists() is bool(paths)  # the untracked neighbor goes with the whole scope
 
 
+@pytest.mark.parametrize("on_disk", [True, False])
+def test_restore_head_file_wont_displace_an_unselected_staged_child(project, on_disk):
+    registry, repo = project
+    _git(repo, "rm", "tracked.txt")
+    folder = repo / "tracked.txt"
+    folder.mkdir()
+    child = folder / "outside-selection.bin"
+    child.write_bytes(b"only staged copy\n")
+    _git(repo, "add", "tracked.txt/outside-selection.bin")
+    if not on_disk:
+        child.unlink()
+        folder.rmdir()
+    paths = ["track*d.txt"]  # the staged deletion, not the new descendant
+    index = _git(repo, "ls-files", "-s")
+    assert _status(repo, *paths) == ["D  tracked.txt"]
+
+    preview = _restore(registry, paths=paths, confirm=False)
+    result = _restore(registry, paths=paths)
+
+    assert "tracked.txt; held" in preview and "unselected index entry" in preview, preview
+    assert "RESTORE_PARTIAL" in result and "tracked.txt; held" in result, result
+    assert _git(repo, "ls-files", "-s") == index and child.exists() is on_disk
+    if on_disk:
+        assert child.read_bytes() == b"only staged copy\n"
+
+
+@pytest.mark.parametrize("intent", [False, True], ids=["staged", "intent-to-add"])
+def test_restoring_only_a_staged_replacement_does_not_checkout_head_children(project, intent):
+    registry, repo = project
+    _git(repo, "rm", "dir/a.txt")
+    (repo / "dir").write_bytes(b"staged stem\n")
+    _git(repo, "add", *(["-N"] if intent else []), "dir")
+    paths = ["di?" if intent else "*ir"]  # the replacement, not the staged deletion below it
+    assert _status(repo, *paths) == [" A dir" if intent else "A  dir"]
+
+    result = _restore(registry, paths=paths)
+
+    assert "Restored 1 path(s)" in result and not (repo / "dir").exists(), result
+    assert _git(repo, "ls-files", "--", "dir") == ""
+    assert _status(repo, "dir/a.txt") == ["D  dir/a.txt"]
+
+
+@pytest.mark.parametrize("occupant", ["untracked", "ignored", "fifo"])
+def test_staged_deletion_only_discards_a_replacement_when_it_is_selected(project, occupant):
+    registry, repo = project
+    path = repo / "deleted.txt"
+    original = path.read_bytes()
+    _git(repo, "rm", "deleted.txt")
+    if occupant == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("requires a FIFO")
+        os.mkfifo(path)
+    else:
+        path.write_bytes(b"replacement\n")
+        if occupant == "ignored":
+            rule = repo / ".gitignore"
+            rule.write_bytes(rule.read_bytes() + b"/deleted.txt\n")
+            assert _status(repo, "deleted.txt") == ["D  deleted.txt"]
+    args = {"paths": ["deleted.txt"]}
+
+    preview = _restore(registry, confirm=False, **args)
+    result = _restore(registry, **args)
+
+    if occupant == "untracked":
+        assert "D / -, - / untracked" in preview and "Restored 1 path(s)" in result, (preview, result)
+        assert _status(repo, "deleted.txt") == []
+        assert path.read_bytes() == original
+    else:
+        assert "held" in preview and "RESTORE_PARTIAL" in result, (preview, result)
+        assert _git(repo, "ls-files", "--", "deleted.txt") == ""
+        if occupant == "fifo":
+            assert stat.S_ISFIFO(path.lstat().st_mode)
+        else:
+            assert path.read_bytes() == b"replacement\n"
+            assert (repo / ".gitignore").read_bytes().endswith(b"/deleted.txt\n")
+
+
+def test_case_only_rename_restores_both_sides_but_not_through_an_unselected_alias(project):
+    registry, repo = project
+    path = repo / "old.txt"
+    original = path.read_bytes()
+    insensitive = (repo / "OLD.txt").exists()
+    _git(repo, "mv", "old.txt", "OLD.txt")
+    (repo / "OLD.txt").write_bytes(b"new work\n")
+    index = _git(repo, "ls-files", "-s", "--", "OLD.txt")
+
+    narrow = _restore(registry, paths=["old.txt"])
+
+    assert ("RESTORE_PARTIAL" in narrow) is insensitive, narrow
+    assert _git(repo, "ls-files", "-s", "--", "OLD.txt") == index
+    assert (repo / "OLD.txt").read_bytes() == b"new work\n"
+    full = _restore(registry, paths=["old.txt", "OLD.txt"])
+    assert "RESTORE_" not in full and _status(repo) == [], full
+    assert "OLD.txt" not in os.listdir(repo) and path.read_bytes() == original
+
+
+@pytest.mark.parametrize("code", ["UU", "UD"])
+def test_restore_one_conflict_keeps_the_other_paths_index_stages(project, code):
+    registry, repo = project
+    path = repo / "tracked.txt"
+    original = path.read_bytes()
+    stages = []
+    for name in ("tracked.txt", "neighbor.txt"):
+        base = _git(repo, "rev-parse", f"HEAD:{name}").strip()
+        ours = _git(repo, "rev-parse", "HEAD:old.txt").strip()
+        theirs = _git(repo, "rev-parse", "HEAD:deleted.txt").strip()
+        stages.append(f"0 {'0' * len(base)}\t{name}\n")
+        sides = (base, ours) if name == "tracked.txt" and code == "UD" else (base, ours, theirs)
+        stages.extend(f"100644 {oid} {i}\t{name}\n" for i, oid in enumerate(sides, 1))
+        (repo / name).write_bytes(b"uncommitted resolution\n")
+    subprocess.run(["git", "update-index", "--index-info"], cwd=repo, check=True, input="".join(stages).encode())
+    index = _git(repo, "ls-files", "-s", "--", "neighbor.txt")
+    assert _status(repo, "tracked.txt") == [f"{code} tracked.txt"]
+    selected = _git(repo, "ls-files", "-s", "--", "tracked.txt")
+    preview = _restore(registry, paths=["tracked.txt"], confirm=False)
+    assert _git(repo, "ls-files", "-s", "--", "tracked.txt") == selected
+    assert path.read_bytes() == b"uncommitted resolution\n"
+
+    result = _restore(registry, paths=["tracked.txt"])
+
+    for text in (preview, result):
+        assert f"conflict {code} (working entry: file)  tracked.txt; restore index and file" in text, text
+    assert "Restored 1 path(s)" in result and _status(repo, "tracked.txt") == [], result
+    assert path.read_bytes() == original
+    assert _git(repo, "ls-files", "-s", "--", "neighbor.txt") == index
+    assert (repo / "neighbor.txt").read_bytes() == b"uncommitted resolution\n"
+
+
 def test_preview_names_the_scope_with_staged_changes_and_additions(project):
     registry, repo = project
     _outside(repo)
@@ -358,6 +585,314 @@ def test_nothing_in_scope_is_an_honest_no_op(project):
 
     assert "Nothing to restore" in result and "Restored" not in result, result
     assert _status(repo) == before
+
+
+@pytest.mark.parametrize("staged_deletion", [False, True])
+def test_restore_keeps_a_unicode_file_ignored_under_gits_native_spelling(project, staged_deletion):
+    registry, repo = project
+    nfc, nfd = "caf\u00e9.txt", "cafe\u0301.txt"
+    _git(repo, "config", "core.precomposeunicode", "true")
+    (repo / ".gitignore").write_bytes(f"/{nfc}\n".encode())
+    _git(repo, "add", ".gitignore")
+    if staged_deletion:
+        (repo / nfc).write_bytes(b"old tracked version\n")
+        _git(repo, "add", "-f", "--", nfc)
+    _git(repo, "commit", "-qm", "Unicode ignore rule")
+    if staged_deletion:
+        _git(repo, "rm", "-q", "--", nfc)
+    kept = repo / nfd
+    kept.write_bytes(b"initially ignored bytes\n")
+    if any(row.startswith("?? ") for row in _status(repo)):
+        pytest.skip("requires Git's native directory precomposition")
+    raw_rows = _git(repo, "-c", "core.precomposeunicode=false", "status", "--porcelain=v1", "-z",
+                    "--untracked-files=all", "--no-renames").split("\0")
+    assert f"?? {nfd}" in raw_rows
+    assert _status(repo) == ([f"D  {nfc}"] if staged_deletion else [])
+    loose = repo / "libre\u0301.txt"
+    loose.write_bytes(b"nonignored Unicode file\n")
+    edited = repo / "tracked.txt"
+    base = edited.read_bytes()
+    edited.write_bytes(b"visible edit\n")
+    index = _git(repo, "ls-files", "-s", "-z")
+
+    preview = _restore(registry, confirm=False)
+    assert kept.read_bytes() == b"initially ignored bytes\n"
+    result = _restore(registry)
+
+    assert kept.read_bytes() == b"initially ignored bytes\n"
+    assert _git(repo, "ls-files", "-s", "-z") == index
+    assert edited.read_bytes() == base and not loose.exists(), (preview, result)
+    if staged_deletion:
+        assert f"{nfc}; held: a staged deletion has a working entry outside the discard set" in preview, preview
+        assert "RESTORE_PARTIAL" in result and nfc in result and "matches HEAD" not in result, result
+    else:
+        assert nfd not in preview and nfc not in preview and "RESTORE_" not in result, (preview, result)
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "subfolder"])
+@pytest.mark.parametrize("selected", [False, True], ids=["native-miss", "native-match"])
+@pytest.mark.parametrize("staged_deletion", [False, True], ids=["loose", "recreated"])
+def test_restore_unicode_glob_uses_native_scope_for_preview_and_apply(project, nested, selected, staged_deletion):
+    registry, repo = project
+    folder = repo / "dir" if nested else repo
+    registry._ctx.workspace_root = folder
+    composed, decomposed = "caf\u00e91[ab].txt", "cafe\u03011[ab].txt"
+    physical, neighbor = folder / decomposed, folder / "cafe\u03011a.txt"
+    staged_name = (folder / composed).relative_to(repo).as_posix()
+    _git(repo, "config", "core.precomposeunicode", "true")
+    if staged_deletion:
+        (folder / composed).write_bytes(b"HEAD bytes\n")
+        _git(repo, "add", "--", staged_name)
+        _git(repo, "commit", "-qm", "one selected candidate")
+        _git(repo, "rm", "--", staged_name)
+    physical.write_bytes(b"working bytes\n")
+    neighbor.write_bytes(b"outside the mask\n")
+    raw_name = physical.relative_to(repo).as_posix()
+    raw_rows = _git(repo, "-c", "core.precomposeunicode=false", "status", "--porcelain=v1", "-z",
+                    "--untracked-files=all").split("\0")
+    if f"?? {staged_name}" not in _status(repo) or f"?? {raw_name}" not in raw_rows:
+        pytest.skip("requires different native and physical names in Git status")
+    scope = [(("caf\u00e9" if selected else "cafe") + "*].txt")]
+    before = _git(repo, "ls-files", "-s", "-z")
+
+    preview = _restore(registry, paths=scope, confirm=False)
+    assert physical.read_bytes() == b"working bytes\n" and _git(repo, "ls-files", "-s", "-z") == before
+    result = _restore(registry, paths=scope)
+
+    assert neighbor.read_bytes() == b"outside the mask\n"
+    if not selected:
+        assert "Nothing to restore" in preview and "Nothing to restore" in result, (preview, result)
+        assert physical.read_bytes() == b"working bytes\n" and _git(repo, "ls-files", "-s", "-z") == before
+    elif staged_deletion:
+        assert "restore index and file" in preview and "Restored 1 path(s)" in result, (preview, result)
+        assert physical.read_bytes() == b"HEAD bytes\n" and _git(repo, "show", f":{staged_name}") == "HEAD bytes\n"
+    else:
+        assert raw_name in preview and "Restored 1 path(s)" in result, (preview, result)
+        assert not physical.exists() and _git(repo, "ls-files", "-s", "-z") == before
+
+
+@pytest.mark.parametrize("reverse,scope,edited", [
+    (False, "file", True),
+    (False, "file-slash", True),
+    (False, "file-dot", True),
+    (True, "directory", True),
+    (True, "directory-slash", True),
+    (True, "directory-dot", True),
+    (False, "bound-glob", True),
+    (True, "all", True),
+    (False, "all", False),
+])
+def test_restore_uses_the_one_indexed_name_of_a_unicode_alias(project, reverse, scope, edited):
+    from ouroboros.tools.registry import ToolContext
+
+    registry, repo = project
+    nfc, nfd = "caf\u00e9", "cafe\u0301"
+    a, b = (nfd, nfc) if reverse else (nfc, nfd)
+    indexed, disk = f"{a}/{b}.txt", f"{b}/{a}.txt"
+    working = repo / disk
+    working.parent.mkdir()
+    working.write_bytes(b"base\n")
+    if not (repo / indexed).exists():
+        pytest.skip("requires a filesystem that aliases these Unicode spellings")
+    assert (repo / indexed).samefile(working)
+    raw = ("-c", "core.precomposeunicode=false")
+    blob = _git(repo, "hash-object", "-w", "--", disk).strip()
+    # Pin the index spelling independently of the spelling returned by readdir.
+    _git(repo, *raw, "update-index", "--add", "--cacheinfo", f"100644,{blob},{indexed}")
+    _git(repo, *raw, "commit", "-qm", "Unicode spelling")
+    _git(repo, "config", "core.precomposeunicode", "false" if reverse else "true")
+    index = _git(repo, *raw, "ls-files", "-s", "-z")
+    assert f"\t{indexed}\0" in index and f"\t{disk}\0" not in index
+
+    paths = {"file": [disk], "file-slash": [disk + "/"], "file-dot": [disk + "/."],
+             "directory": [b], "directory-slash": [b + "/"], "directory-dot": [b + "/."],
+             "bound-glob": ["*.txt"], "all": []}[scope]
+    if scope == "bound-glob":
+        system = repo.parent / "system"
+        registry.set_context(ToolContext(repo_dir=system, system_repo_dir=system, drive_root=repo.parent / "data",
+                                         workspace_root=working.parent, workspace_mode="external",
+                                         task_id="restore-test"))
+    outside = _outside(repo) if paths else None
+    before = outside() if outside else None
+    body = b"worktree edit longer than base\n" if edited else b"base\n"
+    working.write_bytes(body)
+    index = _git(repo, *raw, "ls-files", "-s", "-z")
+
+    preview = _restore(registry, paths=paths, confirm=False)
+    assert working.read_bytes() == body and _git(repo, *raw, "ls-files", "-s", "-z") == index
+    result = _restore(registry, paths=paths)
+
+    selected_edit = edited and scope not in {"file-slash", "file-dot"}
+    if selected_edit:
+        assert indexed in preview and "restore index and file" in preview and "untracked" not in preview, preview
+        assert ("Restored 1 path(s)" if paths else "Working directory matches HEAD") in result, result
+    else:
+        assert "Nothing to restore" in preview and "Nothing to restore" in result, (preview, result)
+    assert "RESTORE_" not in result, result
+    assert (repo / indexed).read_bytes() == working.read_bytes() == (b"base\n" if selected_edit else body)
+    assert _git(repo, *raw, "ls-files", "-s", "-z") == index
+    if outside:
+        assert outside() == before
+
+
+@pytest.mark.parametrize("staged_deletion", [False, True])
+def test_restore_resolves_disk_spelling_with_case_and_normalization_change(project, staged_deletion):
+    registry, repo = project
+    indexed, disk = "caf\u00e9.txt", "CAFE\u0301.TXT"
+    working = repo / disk
+    working.write_bytes(b"base\n")
+    if not (repo / indexed).exists():
+        pytest.skip("requires a filesystem aliasing both case and Unicode normalization")
+    assert (repo / indexed).samefile(working)
+
+    _git(repo, "config", "core.precomposeunicode", "false")
+    blob = _git(repo, "hash-object", "-w", "--", disk).strip()
+    _git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{indexed}")
+    _git(repo, "commit", "-qm", "index spelling")
+    if staged_deletion:
+        _git(repo, "update-index", "--force-remove", "--", indexed)
+    edited = b"uncommitted working version\n"
+    working.write_bytes(edited)
+
+    outside = _outside(repo)
+    before = outside()
+    index = _git(repo, "ls-files", "-s", "-z")
+
+    preview = _restore(registry, confirm=False, paths=[disk])
+    assert indexed in preview and "restore index and file" in preview, preview
+    assert working.read_bytes() == edited and _git(repo, "ls-files", "-s", "-z") == index
+
+    result = _restore(registry, paths=[disk])
+    assert "Restored 1 path(s)" in result and "RESTORE_" not in result, result
+    assert (repo / indexed).read_bytes() == b"base\n"
+    assert _git(repo, "show", f":{indexed}") == "base\n"
+    assert outside() == before
+
+
+@pytest.mark.parametrize("staged_deletion", [False, True], ids=["modified", "recreated"])
+def test_native_untracked_row_does_not_survive_restore_to_decomposed_index_name(project, staged_deletion):
+    registry, repo = project
+    indexed, disk = "cafe\u0301.txt", "caf\u00e9.txt"
+    path, alias = repo / indexed, repo / disk
+    base, edited = b"base\n", b"only working version before restore\n"
+    path.write_bytes(base)
+    if not alias.exists() or not path.samefile(alias):
+        pytest.skip("requires one directory entry for the two Unicode spellings")
+    _git(repo, "config", "core.precomposeunicode", "true")
+    raw = ("-c", "core.precomposeunicode=false")
+    blob = _git(repo, *raw, "hash-object", "-w", "--", indexed).strip()
+    _git(repo, *raw, "update-index", "--add", "--cacheinfo", f"100644,{blob},{indexed}")
+    _git(repo, *raw, "commit", "-qm", "decomposed index name")
+    entry = (*raw, "ls-files", "-s", "-z", "--", indexed)
+    original = _git(repo, *entry)
+    assert f"\t{indexed}\0" in original
+    if indexed not in os.listdir(repo) or f"?? {disk}" not in _status(repo):
+        pytest.skip("requires Git to report the already-indexed physical name as native untracked")
+    if staged_deletion:
+        _git(repo, *raw, "rm", "--cached", "--", indexed)
+    path.unlink()
+    alias.write_bytes(edited)
+    outside = _outside(repo)
+    before = outside()
+    index = _git(repo, *entry)
+
+    preview = _restore(registry, paths=[disk], confirm=False)
+    assert _git(repo, *entry) == index and alias.read_bytes() == edited
+    assert indexed in preview and "restore index and file" in preview, preview
+    assert ("D / -, - / untracked" in preview) is staged_deletion, preview
+    result = _restore(registry, paths=[disk])
+
+    assert "Restored 1 path(s)" in result and "RESTORE_" not in result, result
+    assert set(os.listdir(repo)) & {indexed, disk} == {indexed}
+    assert path.read_bytes() == base and _git(repo, *entry) == original
+    assert outside() == before
+
+
+def test_restore_keeps_distinct_unicode_entries_distinct_even_when_hard_linked(project):
+    registry, repo = project
+    nfc, nfd = "caf\u00e9.txt", "cafe\u0301.txt"
+    tracked, loose = repo / nfc, repo / nfd
+    tracked.write_bytes(b"tracked bytes\n")
+    if loose.exists():
+        pytest.skip("requires two distinct directory entries")
+    raw = ("-c", "core.precomposeunicode=false")
+    _git(repo, *raw, "add", "--", nfc)
+    _git(repo, *raw, "commit", "-qm", "tracked Unicode name")
+    try:
+        os.link(tracked, loose)
+    except OSError as exc:
+        pytest.skip(f"requires hard links: {exc}")
+    index = _git(repo, *raw, "ls-files", "-s", "-z")
+
+    preview = _restore(registry, paths=[nfd], confirm=False)
+    result = _restore(registry, paths=[nfd])
+
+    assert nfd in preview and "untracked" in preview and nfc not in preview, preview
+    assert "Restored 1 path(s)" in result and "RESTORE_" not in result, result
+    assert not loose.exists() and tracked.read_bytes() == b"tracked bytes\n"
+    assert _git(repo, *raw, "ls-files", "-s", "-z") == index
+
+
+@pytest.mark.parametrize("project", ["unborn"], indirect=True)
+@pytest.mark.parametrize("intent", [False, True], ids=["staged", "intent-to-add"])
+def test_unborn_branch_only_cleans_untracked_without_discarding_the_index(project, intent):
+    registry, repo = project
+    first, loose = repo / "first.txt", repo / "loose.txt"
+    first.write_bytes(b"first staged version\n")
+    _git(repo, "add", *(["-N"] if intent else []), first.name)
+    first.write_bytes(b"different working version\n")
+    loose.write_bytes(b"untracked\n")
+    index = _git(repo, "ls-files", "-s", "-z")
+    before = _status(repo)
+    assert index and any(row.endswith(first.name) for row in before)
+
+    for confirm in (False, True):
+        refused = _restore(registry, confirm=confirm)  # both paths selected
+        assert "HEAD has no commit" in refused and "RESTORE_BLOCKED" in refused, refused
+        assert first.read_bytes() == b"different working version\n" and loose.read_bytes() == b"untracked\n"
+        assert _git(repo, "ls-files", "-s", "-z") == index and _status(repo) == before
+
+    removed = _restore(registry, paths=[loose.name])
+
+    assert "Removed 1 untracked path(s)" in removed and "to HEAD" not in removed, removed
+    assert not loose.exists() and first.read_bytes() == b"different working version\n"
+    assert _git(repo, "ls-files", "-s", "-z") == index and _status(repo) == [row for row in before if row != "?? loose.txt"]
+
+
+def test_restore_leaves_an_orphan_with_prior_head_history_untouched(project):
+    registry, repo = project
+    _git(repo, "switch", "--orphan", "orphan")
+    assert (repo / ".git/logs/HEAD").stat().st_size > 0
+    loose = repo / "loose.txt"
+    loose.write_bytes(b"new work\n")
+    index = _git(repo, "ls-files", "-s", "-z")
+    result = _restore(registry, paths=[loose.name])
+    assert "could not be read or verified as unborn" in result, result
+    assert loose.read_bytes() == b"new work\n" and _git(repo, "ls-files", "-s", "-z") == index
+
+
+def test_head_moving_during_the_plan_stops_before_discarding_files(project, monkeypatch):
+    from ouroboros.tools import git_vcs_ops
+
+    registry, repo = project
+    tracked, loose = repo / "tracked.txt", repo / "loose.txt"
+    tracked.write_bytes(b"tracked edit\n")
+    loose.write_bytes(b"untracked\n")
+    head = _git(repo, "rev-parse", "HEAD")
+    plan_restore = git_vcs_ops._plan_restore
+
+    def advance_head(*args):
+        plan = plan_restore(*args)
+        _git(repo, "commit", "--allow-empty", "-qm", "advance HEAD")
+        return plan
+
+    monkeypatch.setattr(git_vcs_ops, "_plan_restore", advance_head)
+    result = _restore(registry)
+
+    assert _git(repo, "rev-parse", "HEAD") != head
+    assert "Target HEAD changed" in result and "RESTORE_BLOCKED" in result, result
+    assert tracked.read_bytes() == b"tracked edit\n" and loose.read_bytes() == b"untracked\n"
+    assert _status(repo) == [" M tracked.txt", "?? loose.txt"]
 
 
 def test_index_lock_failure_is_reported_and_changes_nothing(project):

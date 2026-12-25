@@ -5,6 +5,7 @@ import pytest
 
 from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.presence_authority import PresenceAuthorityError, presence_ceiling_allows_binding, presence_ceiling_allows_delegated_read, presence_ceiling_allows_delegated_surface, presence_ceiling_allows_tool, presence_ceiling_from_payload, presence_ceiling_payload
+from tests._presence_authority_fixtures import _resolution
 from tests.frozen_presence_authority import build_presence_capability_ceiling
 from tests.frozen_presence_capabilities import (
     PresenceArgumentBinding,
@@ -19,22 +20,6 @@ from tests.frozen_presence_capabilities import (
 from tests.frozen_presence_runtime import ResolvedPresenceRuntime
 from ouroboros.tool_access import ResolvedResourceBinding
 from ouroboros.tools.registry import ToolContext, ToolEntry, ToolRegistry
-
-
-def _resolution(*targets, required=True):
-    selections = tuple(
-        PresenceSelection(str(index + 1) * 64, target) for index, target in enumerate(targets)
-    )
-    return PresenceProfileResolution(
-        active=selections,
-        missing_required=() if required else (object(),),
-        missing_optional=(),
-        orphaned=(),
-        runtime=ResolvedPresenceRuntime("main", 10, 10, False),
-        profile_fingerprint="a" * 64,
-        selection_fingerprint="b" * 64,
-        required_selections_present=required,
-    )
 
 
 def test_ceiling_compiles_exact_tools_scripts_resources_and_digest():

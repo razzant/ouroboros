@@ -232,7 +232,7 @@ async def _bounded_body(request: Request) -> bytes | None:
 
 async def api_widget_fault_post(request: Request) -> JSONResponse:
     """``WidgetFaultRequest`` → ``200 {ok, logged}``; ``400`` another shape, ``413`` a body past 8 KiB, ``503`` the
-    row could not be appended. The row has no task: no task's context or card reads it (``GET /api/logs/events``
+    append was not confirmed. The row has no task: no task's context or card reads it (``GET /api/logs/events``
     does), it never becomes a chat row or a notification, and it is the page's report, not a verified execution."""
     import json
 
@@ -254,15 +254,28 @@ async def api_widget_fault_post(request: Request) -> JSONResponse:
     if record is None:
         return json_error("expected skill, tab_id, revision, where (board|costs|message), kind (error|rejection|csp), "
                           f"message (<= {FAULT_MESSAGE_MAX}), source (<= {FAULT_SOURCE_MAX}) and a line number", 400)
-    admitted, suppressed = _fault_admit(f"{record['skill']}:{record['tab_id']}", time.monotonic())
+    widget = f"{record['skill']}:{record['tab_id']}"
+    admitted, suppressed = _fault_admit(widget, time.monotonic())
     if not admitted:
         return JSONResponse({"ok": True, "logged": False})
     row = {"ts": utc_now_iso(), "type": "widget_fault", "reported_by": "page", **record,
            **({"suppressed_count": suppressed} if suppressed else {})}
     path = request_drive_root(request) / "logs" / "events.jsonl"
-    if not await run_sync_to_completion(append_jsonl, path, redact_projection(row).value):
-        return json_error("the widget fault row was not written", 503)
-    return JSONResponse({"ok": True, "logged": True})
+    write_outcome = {}
+    try:
+        if await run_sync_to_completion(append_jsonl, path, redact_projection(row).value,
+                                        ensure_record_boundary=True, require_lock=True, outcome=write_outcome):
+            return JSONResponse({"ok": True, "logged": True})
+    except OSError:
+        pass  # Creating the log directory can fail before append_jsonl takes its lock.
+    finally:
+        # The append may already carry the count. Only a proven refusal returns it to the
+        # current window, without reopening either rate budget or resurrecting an evicted key.
+        if suppressed and write_outcome.get("write_attempted") is False:
+            window = _FAULT_WINDOWS.get(widget)
+            if window is not None:
+                window[2] += suppressed
+    return json_error("the widget fault write was not confirmed", 503)
 
 
 __all__ = [

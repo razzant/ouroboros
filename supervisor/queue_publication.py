@@ -22,7 +22,9 @@ on the publication, outside Q. The tick's own writes leave the supervisor thread
 backlog; the tick reports each completed write failure once, and after ``LOOP_CRASH_LIMIT`` consecutive
 failures answers False until a write lands. While the boot still owes its late decision on saved pause
 envelopes (their index was unreadable), the tick answers None and a barrier False: no publication replaces
-the saved queue before that decision. A process with no live tick publisher (startup, shutdown, tests)
+the saved queue before that decision. A saved queue no restore of this process has decided (unreadable, newer,
+damaged under an Emergency Stop or not yet copied aside, or failing to apply: #5136) is kept the same way, tick
+and barrier answering None. A process with no live tick publisher (startup, shutdown, tests)
 publishes synchronously from every mark. A process-ending door (``pre_restart_exit``; the shutdown kill as
 ``server_shutdown``) publishes embedded rows without the shared table, so an older body restores after a
 rollback; an export in another form never counts as that door's publication.
@@ -40,12 +42,17 @@ import uuid
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
+from ouroboros.delegate_restart_records import receiver_revoked
 from ouroboros.project_admission import carried_basis
-from ouroboros.queue_observation import POOL_COUNT_KEYS as _POOL_COUNT_KEYS, QUEUE_ALIVE_FRESH_SEC, SHARED_KEY
-from ouroboros.shared_values import TOKEN_PATTERN, token
+from ouroboros.queue_observation import POOL_COUNT_KEYS as _POOL_COUNT_KEYS, QUEUE_ALIVE_FRESH_SEC, SHARED_KEY, shared_value_slots
+from ouroboros.shared_values import TOKEN_PATTERN, token, token_digest
 from ouroboros.subagents import subagent_intent_fields
 from ouroboros.utils import machine_json, read_json_dict, utc_now_iso, write_text_atomic
-from supervisor.queue_snapshot import QUEUE_SNAPSHOT_SCHEMA_VERSION, _PENDING_FIELDS, _keeps_saved_queue, retry_pausing_envelopes
+from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD
+from supervisor.queue_snapshot import (QUEUE_SNAPSHOT_SCHEMA_VERSION, RESTORE_PUBLICATION, _PENDING_FIELDS,
+                                       _keeps_saved_queue, retry_pausing_envelopes)
+from supervisor.restart_returns import spend_queue_return
+from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 from supervisor.work_stop_migration import FORMAT_KEY, FORMAT_VERSION
 
 
@@ -69,11 +76,18 @@ _FORCED_REASONS = frozenset({"startup", "pre_restart_exit", "server_shutdown"})
 #: The process-ending doors: their publication embeds every row whole, without the shared table,
 #: so an older body restores it after a rollback (the restart exit; the shutdown kill of every door).
 _EXPORT_REASONS = frozenset({"pre_restart_exit", "server_shutdown"})
-#: A restored probe's own publication. Once an export was taken while the process is ending (``_supervisor_stop``, set
-#: first by the teardown, a signal or a fault; or ``_restart_requested``, set once a restart's preparation succeeded),
-#: a late one (a writer still open because the loop outlived the teardown's bounded join) keeps that export's form.
-#: Ordinary edits never do, nor do that preparation's own exports, taken by the running loop before either flag.
+#: A restored probe's own publication.
 _LOCATED_REASON = "legacy_park_receipt_located"
+#: Late writers. Once an export was taken while the process is ending (``_supervisor_stop``, set first by the teardown,
+#: a signal or a fault; or ``_restart_requested``, set once a restart's preparation succeeded), a late one keeps that
+#: export's form: a restored probe's (a writer still open because the loop outlived the teardown's bounded join) and a
+#: durable admission's save or withdrawal (published outside Q, so it may land after an export taken meanwhile; it does
+#: so from when a returning stop names its returns, ``queue.RETURNS_NAMED``, before that stop's own exports), as does
+#: the mark of a host admission's row kept under Q, made after it (``queue.enqueue_with_admission_receipt``'s ``mark``).
+#: Ordinary edits never do, nor do that preparation's own exports, taken by the running loop before either flag.
+_ADMISSION_REASONS = frozenset({"agent_restart_admission", "agent_restart_admission_unconfirmed",
+                                "update_description_requested", "deep_self_review_enqueued", "evolution_task_enqueued"})
+_LATE_REASONS = frozenset({_LOCATED_REASON, *_ADMISSION_REASONS})
 _ALIVE_NAME = "queue.alive"
 _SNAPSHOT_NAME = "queue_snapshot.json"
 _DISPATCH_NAME = "queue_dispatch.json"
@@ -88,9 +102,11 @@ _REPORTED_TASK_FACTS = ("model_waits", "focus")
 
 # Captures take sequence numbers under Q. published_seq includes failed barriers: an older capture
 # must never resurrect their permissions. published and census describe successful writes only.
-# Failed writes require a complete rewrite. The tick accounts for each failure once.
+# Failed writes require a complete rewrite. The tick accounts for each failure once. admission_gaps: the tokens of
+# open durable admissions (``queue.DURABLE_ADMISSIONS``) whose row some capture left out (``admission_saved``).
 _STATE: Dict[str, Any] = {"revision": 0, "published": 0, "reason": "", "kept": None, "census": None,
-                          "park_confirmations": (0, []), "park_activity": {}, "park_activity_captured": set(),
+                          "park_confirmations": (0, []), "admission_holds": (), "admission_gaps": set(),
+                          "park_activity": {}, "park_activity_captured": set(),
                           "process_export": False, "capture_seq": 0, "published_seq": 0, "write_failed": False,
                           "failed_writes": 0, "failures_answered": 0, "failed_streak": 0,
                           "alive_heartbeats": None, "alive_pool": None, "alive_written_at": 0.0, "waits": {}}
@@ -211,9 +227,9 @@ def reset() -> None:
     """A new queue generation (``queue.init``): nothing marked, nothing published, no tick publisher, no writer."""
     global _PUBLISHER, _WRITER
     _STATE.update(revision=0, published=0, reason="", kept=None, census=None, park_confirmations=(0, []),
-                  park_activity={}, park_activity_captured=set(), process_export=False,
+                  admission_holds=(), admission_gaps=set(), park_activity={}, park_activity_captured=set(),
                   capture_seq=0, published_seq=0, write_failed=False, failed_writes=0, failures_answered=0, failed_streak=0,
-                  alive_heartbeats=None, alive_pool=None, alive_written_at=0.0, waits={})
+                  process_export=False, alive_heartbeats=None, alive_pool=None, alive_written_at=0.0, waits={})
     _PUBLISHER = None
     ended, _WRITER = _WRITER, _TickWriter()  # rebound first: a capture of the ended generation is refused by identity
     ended.stop()
@@ -245,8 +261,9 @@ def tick_publisher_started() -> None:
     _PUBLISHER = threading.current_thread()
 
 
-def tick_publisher_alive() -> bool:
-    return _PUBLISHER is not None and _PUBLISHER.is_alive()
+def tick_publisher_alive(publisher: threading.Thread | None = None) -> bool:
+    current = _PUBLISHER
+    return current is not None and (publisher is None or current is publisher) and current.is_alive()
 
 
 def queue_revision() -> int:
@@ -295,6 +312,18 @@ def park_certified(task, ticket):
     leaves its task; a write of a later capture that no longer held it certifies nothing for it."""
     return getattr(ticket, "certified", False) or any(
         item is task and held is ticket for item, _marker, held in _STATE["park_confirmations"][1])
+
+
+def admission_saved(task, token):
+    """Under Q: the capture written last carried this very row under this very admission hold, its own barrier's
+    capture or a later one that overtook it; no write failed since (the bundle on disk is unknown then); and no capture
+    taken while that admission was open left the row out (``admission_gaps``, recorded by ``_capture``). Invariant for
+    a capture still hanging: ``_publish`` never lands a capture older than one already landed, so only a later capture
+    can still replace the bundle, and each of those carries the row too. A True barrier proves that a write landed,
+    never that this row was in it (``queue.enqueue_with_admission_receipt``)."""
+    held = _STATE["admission_holds"]
+    return (not _STATE["write_failed"] and token not in _STATE["admission_gaps"]
+            and any(item is task and hold == token for item, hold in held))
 
 
 def current_park_activity(event_id):
@@ -398,6 +427,8 @@ def _publish_now(reason: str) -> Optional[bool]:
         if capture is None:
             return None
         result = _publish(capture)
+        if not result and capture["receiver_revoked"] != receiver_revoked():
+            continue  # Restore changed its grant while this document was materialized; capture the holds
         if result or not capture["forced"] or _STATE["published_seq"] <= capture["seq"]:
             return result
 
@@ -508,16 +539,28 @@ def _census(pool: Optional[Dict[str, Any]] = None) -> str:
 
 
 def _custody_key() -> tuple:
-    """Under Q: what the kept decision depends on (the revision, and whether a restore owns the saved queue)."""
-    from supervisor.queue_snapshot import _RESTORED, _RESTORING
+    """Under Q: what the kept decision depends on (the revision, and whether a restore owns or left the saved queue)."""
+    from supervisor.queue_snapshot import _RESTORE_FAILED, _RESTORED, _RESTORING
 
     key = str(_queue().QUEUE_SNAPSHOT_PATH.absolute())
-    return (_STATE["revision"], key in _RESTORED, _RESTORING.get(key))
+    return (_STATE["revision"], key in _RESTORED, _RESTORING.get(key), _RESTORE_FAILED.get(key))
 
 
 def _kept_by_memo() -> bool:
     """Under Q: the saved queue was decided kept at this same custody, so nothing is copied or counted."""
     return _STATE["kept"] is not None and _STATE["kept"] == _custody_key()
+
+
+def saved_queue_blocks_absence() -> bool:
+    """Off Q: the live maps cannot prove absence while saved work can still return."""
+    from supervisor.queue_snapshot import saved_queue_decision, saved_return_unconfirmed, snapshot_names_work
+
+    q = _queue()
+    if saved_queue_decision() is True or saved_return_unconfirmed(q.DRIVE_ROOT):
+        return True
+    # Restore decides the live maps before its publication. A failed first write can leave the old rows on disk.
+    path, published = q.QUEUE_SNAPSHOT_PATH, q.QUEUE_PUBLICATION
+    return (published is None or published[0] != path or _STATE["write_failed"]) and snapshot_names_work(path, require_readable=True)
 
 
 def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[str, Any]] = None,
@@ -539,11 +582,17 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         log.info("Queue snapshot kept (reason=%s): this process has not taken the saved queue into custody", reason)
         _STATE["kept"] = _custody_key()
         return None
+    from ouroboros.project_lease import without_folder_observations
     from supervisor.dispatch_choice import lane_waits
 
     waits = lane_waits() if waits is None else waits  # beside the row (who keeps its lane now), never in its task
     _STATE["waits"] = waits
     pending_rows, park_confirmations = [], []
+    admission_holds = tuple((t, t[ADMISSION_RECEIPT_HOLD]) for t in pending_items if t.get(ADMISSION_RECEIPT_HOLD))
+    with _queue()._DURABLE_SETTLED:  # Q, then the admissions' own condition, as close_durable_admissions takes them
+        open_admissions = set(_queue().DURABLE_ADMISSIONS)
+    carried = {hold for t, hold in admission_holds if not t.get("_terminalization_retry")}  # the decision's own row
+    _STATE["admission_gaps"] = (_STATE["admission_gaps"] & open_admissions) | (open_admissions - carried)
     for t in pending_items:
         ticket = t.get("_park_confirmation")
         if isinstance(ticket, (str, dict)) and ticket and isinstance(t.get("_budget_pause"), dict):
@@ -559,7 +608,8 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
                              **{key: t[key] for key in ('admitted_dispatch', '_project_scope_none', '_working_recovery', '_seed_return',
                                                         # #939: the execution budget and its carried clock offset travel with the row.
                                                         'execution_timeout_sec', '_execution_consumed_sec', '_execution_handoff_sec',
-                                                        '_execution_owner',  # its carrier: a returned turn keeps its lane
+                                                        '_execution_owner', PROGRESS_ANCESTORS_FIELD,  # carrier and admitted order
+                                                        '_archive_refusal_unsaid',  # restart_retention.REFUSAL_UNSAID
                                                         ) if key in t}}),
             **({"lane_wait": waits[str(t.get("id") or "")]} if str(t.get("id") or "") in waits else {}),
         })
@@ -567,7 +617,7 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
     for task_id, meta in running_items:
         task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
         running_rows.append({"id": task_id, "type": task.get("type"), "priority": task.get("priority"),
-                             **_frozen(_row_facts(meta)), "task": _frozen(task)})
+                             **_frozen(_row_facts(meta)), "task": _frozen(without_folder_observations(task))})
     from ouroboros.server_restart import _AGENT_RESTART_REPLY, agent_restart_snapshot
 
     _STATE["park_activity_captured"].update(_STATE["park_activity"])
@@ -578,11 +628,13 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
             _STATE["process_export"] = True
     return {
         "revision": _STATE["revision"], "seq": _STATE["capture_seq"], "census": census,
-        "reason": reason, "rollback_readable": reason in _EXPORT_REASONS or (
-            reason == _LOCATED_REASON and _STATE["process_export"]),
+        "reason": reason, "rollback_readable": reason in _EXPORT_REASONS or reason in _LATE_REASONS and (
+            _STATE["process_export"] or reason in _ADMISSION_REASONS and bool(_queue().RETURNS_NAMED)),
         "forced": reason in _FORCED_REASONS,
         "pending": pending_rows, "running": running_rows, "park_confirmations": park_confirmations,
-        "park_activity": list(_STATE["park_activity"].values()),
+        "admission_holds": admission_holds, "park_activity": list(_STATE["park_activity"].values()),
+        "restore_publication": _queue().PRIOR_DIRECT_ROOTS.get(RESTORE_PUBLICATION),
+        "receiver_revoked": receiver_revoked(),
         "acceptance_fences": acceptance_fences, "budget_root_fences": budget_root_fences,
         "pool": pool,
         "restart_intent": agent_restart_snapshot(), "restart_reply": dict(_AGENT_RESTART_REPLY),
@@ -693,21 +745,15 @@ def _share_replicated(payload: Dict[str, Any]) -> str:
     counts: Dict[str, int] = {}  # text -> its places
     places = []  # (container, key, value, text) of every large value, in document order
 
-    def count(container: Dict[str, Any], key: str, value: Any) -> None:
+    for container, key, value in shared_value_slots(payload):
+        if token_digest(value):  # also when the digest matches something this write would share
+            payload[FORMAT_KEY] = 1
+            return machine_json(payload)  # nothing rewritten yet; embedded rows have no reference grammar
         if (text := _large_text(value)) is not None:
             text = kept.setdefault(text, text)
             counts[text] = counts.get(text, 0) + 1
             places.append((container, key, value, text))
 
-    for lane in ("pending", "running"):
-        for row in payload[lane]:
-            task = row["task"]
-            for key, value in task.items():
-                if key == "metadata" and isinstance(value, dict):
-                    for name, item in value.items():
-                        count(value, name, item)
-                else:
-                    count(task, key, value)
     prefix, holes = uuid.uuid4().hex, {}  # placeholder address (this publication's own) -> the text it stands for
 
     def hole(text: str) -> Dict[str, str]:
@@ -807,6 +853,8 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
     """
     documents, encoded = _documents(capture)
     with _PUBLISH_LOCK:
+        if capture["receiver_revoked"] != receiver_revoked():
+            return False  # a captured return cannot be published after revocation
         if _queue().PRIOR_DIRECT_ROOTS.get("retry_pausing_envelopes"):
             return False
         if writer is not None and writer is not _WRITER:
@@ -845,14 +893,18 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
                         write(_DISPATCH_NAME, early, machine_json(early))
                 if _SNAPSHOT_NAME in stale:
                     write(_SNAPSHOT_NAME, documents[_SNAPSHOT_NAME], encoded[_SNAPSHOT_NAME])
+            if capture["receiver_revoked"] != receiver_revoked():
+                raise OSError("Restore revoked the captured returns before queue certification")
             pool = _certified_pool(capture["pool"])
             if changed or _alive_due(capture["heartbeats"], pool):
                 _certify(state, snapshot_generation, capture["heartbeats"], pool)
             if _DISPATCH_NAME in stale and early is not dispatch:
                 write(_DISPATCH_NAME, dispatch, encoded[_DISPATCH_NAME])
+            _complete_restore_publication(_queue(), capture.get("restore_publication"))
             if changed:
                 _queue().QUEUE_PUBLICATION = (_queue().QUEUE_SNAPSHOT_PATH, encoded, snapshot_generation)
             _STATE["park_confirmations"] = capture["revision"], capture["park_confirmations"]
+            _STATE["admission_holds"] = capture["admission_holds"]  # the held rows the bundle on disk now carries
             for _task, _marker, ticket in capture["park_confirmations"]:
                 if hasattr(ticket, "certified"):
                     ticket.certified = True  # its moved turn may be answered even after the ticket leaves
@@ -872,6 +924,20 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
             _STATE["failed_streak"] += 1  # ...and at the loop's limit, on every tick until a write lands
             log.warning("Failed to persist queue snapshot (reason=%s)", capture["reason"], exc_info=True)
             return False
+
+
+def _complete_restore_publication(q, handover) -> None:
+    """Only under the publisher lock after the completed write, never while reading the pause envelopes."""
+    if handover is None or handover is not q.PRIOR_DIRECT_ROOTS.get(RESTORE_PUBLICATION):
+        return
+    from supervisor.direct_roots import release_direct_roots
+
+    transaction, fragment = handover
+    if not spend_queue_return(q.DRIVE_ROOT, transaction, waiting=None):
+        raise OSError("The restored queue was saved; its restart return still awaits acknowledgement")
+    if fragment is not None:
+        release_direct_roots(q.DRIVE_ROOT, fragment)
+    q.PRIOR_DIRECT_ROOTS.pop(RESTORE_PUBLICATION)
 
 
 def _refresh_alive(pool: Dict[str, Any], measured_after: int) -> Optional[bool]:

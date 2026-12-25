@@ -3,13 +3,16 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import { apiClient, updateStrategyForPlan } from '../modules/api_client.js';
-import { updateAttemptView, updatePillDetail, updatePillText, verifiedUpdatePlan } from '../modules/update_status.js';
+import { bindUpdateRefreshEvents, heldStatusOutranks, updateAttemptView, updatePillDetail, updatePillText, updateReadTicket, verifiedUpdatePlan } from '../modules/update_status.js';
 import {
     applyFailureText,
+    initUpdates,
     updateVerdict,
-    bindUpdateRefreshEvents,
     restartStatusCanSettle,
+    statusReadFailed,
 } from '../modules/updates.js';
+import { hostLivePage, settingsShows } from '../modules/live_pages.js';
+import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 
 test('update failure renders the rollback stash disclosure without losing diagnostics', () => {
@@ -233,7 +236,7 @@ test('restart refresh waits for a real reconnect before honoring boot status', (
     const binding = bindUpdateRefreshEvents({
         ws,
         getPhase: () => phase,
-        reconcileRestart: (options) => { restartReads.push(options); },
+        reconcileRestart: () => { restartReads.push(binding.restartEvidence(updateReadTicket())); },
         loadStatus: () => { ordinaryReads += 1; },
     });
 
@@ -275,7 +278,7 @@ test('a reconnect reads a deferred boot from status even when its cue was missed
     const ws = new FakeWS();
     const restartReads = [];
     const binding = bindUpdateRefreshEvents({
-        ws, getPhase: () => 'restarting', reconcileRestart: (options) => { restartReads.push(options); }, loadStatus: () => {},
+        ws, getPhase: () => 'restarting', reconcileRestart: () => { restartReads.push(binding.restartEvidence(updateReadTicket())); }, loadStatus: () => {},
     });
     binding.beginRestarting();
     ws.emit('update_progress_changed');  // the cue, sent while this browser was still disconnected
@@ -301,7 +304,7 @@ test('a post-reconnect restart read that proved nothing is read again, status on
     const reads = [];
     const binding = bindUpdateRefreshEvents({
         ws, getPhase: () => phase,
-        reconcileRestart: async (options) => { reads.push(options); return unread; },
+        reconcileRestart: async () => { reads.push(binding.restartEvidence(updateReadTicket())); return unread; },
         loadStatus: () => { throw new Error('an ordinary read or command during restarting'); },
     });
     const tick = async (ms) => { t.mock.timers.tick(ms); await settle(); };
@@ -353,23 +356,21 @@ function restartPanel(t) {
         assert.ok(from >= 0 && to > from, start);
         return src.slice(from, to);
     };
-    const body = [
-        section('function statusReadFailed(data)', '\n\nfunction '),
-        section('const RESTART_BOOT_PHASES', '// The live `log` frames').replaceAll('export function', 'function'),
-        section('    async function reconcileRestartStatus(', '    let statusRefreshPromise'),
-    ].join('\n');
+    const body = section('    function restartObservation', '    let statusRefreshPromise');
     const waiting = [];
     const commands = [];
     const apiClient = new Proxy({}, { get: (target, name) => (name === 'updateStatus'
         ? () => new Promise((resolve, reject) => waiting.push({ resolve, reject }))
         : (...args) => commands.push([name, args])) });
     const ws = new FakeWS();
-    const panel = Function('apiClient', 'ws', `'use strict'; let phase = 'restarting', latestStatus = null,
+    const panel = Function('apiClient', 'readEvidence', 'statusReadFailed', 'restartStatusCanSettle', 'updateReadTicket', `'use strict'; let phase = 'restarting', latestStatus = null,
         unrefreshedReceipt = null, restartNeeded = true, restartReconcileInFlight = false,
-        restartReconcileQueued = false, restartReconcileAfterBootNotice = false;
-        const render = () => {}; const setPhase = (next) => { phase = next; }; const retainUnreadLetter = (data) => data;
+        restartReconcileQueued = false;
+        const restartRefresh = { restartEvidence: readEvidence };
+        const render = () => {}; const setPhase = (next) => { phase = next; }; const keepUnreadLetter = (data) => data; const tookRead = () => {};
+        let latestTicket = 0;
         ${body}
-        return { reconcileRestartStatus, phase: () => phase };`)(apiClient, ws);
+        return { reconcileRestartStatus, phase: () => phase };`)(apiClient, (ticket) => binding.restartEvidence(ticket), statusReadFailed, restartStatusCanSettle, updateReadTicket);
     const binding = bindUpdateRefreshEvents({ ws, getPhase: panel.phase, reconcileRestart: panel.reconcileRestartStatus,
         loadStatus: () => { throw new Error('an ordinary read during restarting'); } });
     binding.beginRestarting();
@@ -383,6 +384,7 @@ const ANSWERS = {
     error: (read) => read.resolve({ ...BOOT, boot_deferred: true, warnings: ['status_error:test'] }),
     pending: (read) => read.resolve(BOOT),
     deferred: (read) => read.resolve({ ...BOOT, boot_deferred: true }),
+    refusal: (read) => read.resolve({ ...BOOT, available: false, check_ok: false, warnings: ['git_checkout_unverified:test'] }),
 };
 const EVENTS = { open: 'open', close: 'close', ready: 'update_status_ready', progress: 'update_progress_changed' };
 // Played step by step: a socket event, the answer to the oldest waiting read, the reread's pause (wait), then the
@@ -392,6 +394,7 @@ const ORDERS = {
     'a failed read is read again until status answers; an answered boot phase waits for the next cue':
         'open fail R wait error R wait pending R wait none progress deferred S',
     'a reread alone reads the deferred boot whose cue was missed': 'open fail wait deferred S',
+    'a reread can instead settle a checkout refusal without a ready cue': 'open fail wait refusal S wait none',
     'one socket keeps its ready for a later cue\'s read': 'open pending ready fail progress pending S',
     'and for its reread': 'open pending ready fail wait pending S',
     'a reopened socket does not inherit it; its own ready counts':
@@ -454,12 +457,116 @@ test('restart reconciliation waits only for boot-owned transaction phases', () =
     }), true);
 });
 
+test('a verified Git hold replaces Restarting without claiming a new checkout or recovery action', () => {
+    const detail = 'git_checkout_unverified:synthetic failure at local .git';
+    const data = { managed: true, check_ok: false, warnings: [detail],
+        update_tx: { active: true, phase: 'assisted_resolution', assisted_recovery_held: true } };
+    const previous = { ...data, warnings: [], check_ok: true, checked_at: '2026-12-13T20:00:00Z' };
+    assert.equal(heldStatusOutranks(previous, 3, data, 4), false, 'older green check cannot hide the hold');
+    assert.equal(heldStatusOutranks(previous, 5, data, 4), true, 'older response cannot override a newer read');
+    assert.equal(restartStatusCanSettle(data), true);
+    const verdict = updateVerdict(data, 'restarting');
+    assert.equal(verdict.headline, 'Updates are waiting for Git.');
+    assert.match(verdict.hint, /restart the server process/);
+    assert.deepEqual(verdict.action, { id: 'check', label: 'Check again' });
+    assert.deepEqual(verdict.codes, [detail]);
+    assert.deepEqual(verdict.warnings, []);
+});
+
 test('all successful restart paths share one lifecycle entry', () => {
     const source = readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
     assert.equal((source.match(/setPhase\('restarting'\)/g) || []).length, 1);
     // Definition plus rollback, ordinary apply, recovery replace, and Restart now.
     assert.equal((source.match(/enterRestarting\(\)/g) || []).length, 5);
     assert.doesNotMatch(source, /restartNeeded = false;\s*enterRestarting\(\)/);
+});
+
+
+test('a showing of Updates reads the server under either list: at rest it says the status, and a restart that is owed or asked for stands over what a server that still owes it answers', async (t) => {
+    // The real panel on the seam that tells it when it is on screen (live_pages.js). Replace and Restart are answered here in
+    // memory, so nothing is updated and nothing restarts. The status is answered as the server answers it: an update on
+    // offer, and from the moment its Replace answered "restart required" that attempt too, as every status read then holds
+    // it (ouroboros/gateway/update_progress.py `_finish`, `_public`: the record ends `restart_required` for the generation
+    // that serves; gateway/control.py `_managed_update_payload`: its transaction stays open, its check before the restart passed).
+    const { mount, window, document, ws, routes } = setup(t);
+    const reply = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data) });
+    const asked = { status: 0, versions: 0, sent: [] };
+    const OWED = { update_tx: { active: true, phase: 'pending_boot_smoke', task_id: '', restart_required: false, attempt_id: 'tx-1', pre_restart_smoke: 'passed' },
+        update_progress: { operation_id: 'op-1', generation: 'server-1', current_generation: true, active: false, stage: 'checking', result: 'restart_required',
+            restart_required: true, error: 'restart callback is unavailable', outcome: '', tx_attempt_id: 'tx-1',
+            started_at: '2026-12-07T00:01:00Z', stage_started_at: '2026-12-07T00:01:10Z' } };
+    let holds = {};
+    const answer = (path, body, then = () => {}) => routes.set(path, (_url, init = {}) => { asked.sent.push(`${init.method} ${path}`); then(); return reply(body); });
+    routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+    routes.set('/api/update/status', () => { asked.status += 1; return reply({ managed: true, update_channel: 'stable', available: true, check_ok: true,
+        safe_to_apply: true, behind: 1, latest_version: '2.0', checked_at: '2026-12-07T00:00:00Z', ...holds }); });
+    routes.set('/api/git/log', () => { asked.versions += 1; return reply({ commits: [], tags: [] }); });
+    answer('/api/update/preflight', { merge_plan: { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) } });
+    answer('/api/update/apply', { status: 'restart_required', error: 'restart callback is unavailable' }, () => { holds = OWED; });
+    answer('/api/command', { ok: true });
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'updates', settingsPath: '' };
+    initUpdates({ mount, ws, state });
+    const level = new NodeStub('section');  // Settings' place for the page
+    hostLivePage('updates', level);
+    const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const place = (page) => { state.activePage = page; window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page } })); };
+    const tab = (name) => { state.dashboardActiveSubtab = name; window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: name } })); };
+    // The four showings: the Dashboard returned to with the page open, its tab chosen again, and the same two under Settings.
+    const showings = {
+        'the Dashboard returned to': async () => { place('chat'); await settle(); place('dashboard'); await settle(); },
+        'its tab chosen again': async () => { tab('costs'); await settle(); tab('updates'); await settle(); },
+        'Settings returned to': async () => { place('chat'); settingsShows(''); await settle(); place('settings'); settingsShows('updates', 'returned'); await settle(); },
+        'its Settings row pressed': async () => { settingsShows(''); await settle(); settingsShows('updates', 'opened'); await settle(); },
+    };
+    const underSettings = async () => { state.settingsPath = 'updates'; place('settings'); settingsShows('updates', 'opened'); await settle(); };
+    const underDashboard = async () => { state.settingsPath = ''; settingsShows(''); place('dashboard'); await settle(); };
+    const primary = mount.querySelector('#btn-update-primary');
+    const body = mount.querySelector('#page-updates');
+    const panel = () => [body.querySelector('#updates-summary').textContent, primary.textContent, primary.disabled];
+    const reads = () => [asked.status, asked.versions];
+    // Every showing asks the server: a return the status alone, once; an opening the status and the versions.
+    const everyShowing = async (expected, words) => {
+        let [status, versions] = reads();
+        for (const [how, show] of Object.entries(showings)) {
+            if (how === 'Settings returned to') { await underSettings(); [status, versions] = reads(); }
+            await show();
+            const opened = how === 'its tab chosen again' || how === 'its Settings row pressed';
+            assert.deepEqual([panel(), reads()], [expected, [status += 1, versions += opened ? 1 : 0]], `${how}: ${words}`);
+        }
+        assert.equal(body.parentElement, level, 'the one body stands under Settings while Settings shows it');
+        await underDashboard();
+        assert.deepEqual([panel(), body.parentElement], [expected, mount], `back under the Dashboard, which takes the body back: ${words}`);
+    };
+    tab('updates');
+    await settle();
+    const offer = panel();
+    assert.deepEqual([offer[1], offer[2], reads()], ['Update to 2.0', false, [1, 1]], 'at rest the panel offers the update the status names');
+    await everyShowing(offer, 'an ordinary showing reads again');
+
+    // Recovery's Replace is answered "landed, restart it yourself": the panel owes a restart and says how.
+    const replaced = body.querySelector('#btn-update-replace').fire('click');
+    await settle();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    await dialog.parentElement.fire('click', { target: dialog.querySelector('[data-confirm-ok]') });
+    await replaced;
+    await settle();
+    const owed = panel();
+    assert.deepEqual(owed, ['The update needs a restart that could not be requested automatically.', 'Restart now', false]);
+    await everyShowing(owed, 'the server is asked, still owes the restart, and the instruction stays: no read puts the update offer in its place');
+
+    // Restart now is asked for: the control waits, disabled, for the reconnect, whatever a showing reads meanwhile.
+    await primary.fire('click');
+    await settle();
+    const waiting = panel();
+    assert.deepEqual(waiting, ['Restarting the server…', 'Restarting…', true]);
+    for (const [how, show] of Object.entries(showings)) {
+        if (how === 'Settings returned to') await underSettings();
+        await show();
+        assert.deepEqual(panel(), waiting, `${how}: a pending restart stays pending: no second Update or Restart is offered`);
+    }
+    await underDashboard();
+    assert.deepEqual(panel(), waiting, 'back under the Dashboard: a pending restart stays pending');
+    assert.deepEqual(asked.sent, ['POST /api/update/preflight', 'POST /api/update/apply', 'POST /api/command'], 'each action was asked once');
 });
 
 

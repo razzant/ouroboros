@@ -202,7 +202,7 @@ def test_run_child_marks_only_post_popen_exceptions(tmp_path, monkeypatch):
     monkeypatch.setattr(
         extension_process_runner.subprocess, "Popen", lambda *_a, **_k: _FakeProc()
     )
-    monkeypatch.setattr(extension_process_runner, "_kill_process_group", lambda _p: None)
+    monkeypatch.setattr(extension_process_runner, "_kill_process_group", lambda _p, **_kw: False)
     try:
         extension_process_runner._run_child(dict(payload), **kwargs)
         raise AssertionError("missing protocol result must raise")
@@ -246,7 +246,7 @@ def test_run_child_marks_registration_exceptions(tmp_path, monkeypatch):
         extension_process_runner.subprocess, "Popen",
         lambda *_a, **_k: _fake_proc_cls(monkeypatch)(),
     )
-    monkeypatch.setattr(extension_process_runner, "_kill_process_group", lambda _p: None)
+    monkeypatch.setattr(extension_process_runner, "_kill_process_group", lambda _p, **_kw: False)
 
     class _BoomSet:
         def add(self, _proc):
@@ -279,7 +279,7 @@ def test_run_child_cleanup_exception_over_a_marked_one_stays_marked(tmp_path, mo
         extension_process_runner.subprocess, "Popen",
         lambda *_a, **_k: _fake_proc_cls(monkeypatch)(),
     )
-    monkeypatch.setattr(extension_process_runner, "_kill_process_group", lambda _p: None)
+    monkeypatch.setattr(extension_process_runner, "_kill_process_group", lambda _p, **_kw: False)
 
     class _ExplodingSet(set):  # the per-call import tree is gone; the census discard is a cleanup step
         def discard(self, _item):

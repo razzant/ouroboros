@@ -339,7 +339,7 @@ def refresh_world_profile(output_path: str, repo_dir: str = "", data_dir: str = 
                 "old_sha256": sha256(raw).hexdigest(), "new_sha256": sha256(new_raw).hexdigest(),
                 "old_content": text, "new_content": spliced,
                 "old_preview": text[:500], "new_preview": spliced[:500],
-            })
+            }, ensure_record_boundary=True, require_lock=True)
             if journaled is False:
                 return False
         write_bytes_atomic(path, new_raw)

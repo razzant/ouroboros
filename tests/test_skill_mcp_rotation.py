@@ -1,10 +1,12 @@
 """Granted settings rotation: the normal lister publishes a new catalog for existing workers."""
 from __future__ import annotations
 
+import asyncio
 import json
 import queue
 import types
 import threading
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -488,10 +490,20 @@ def test_transport_rejects_changed_grants_before_launch_and_keeps_one_snapshot(i
 
     monkeypatch.setattr(work_skill_payloads, "launch", copy_launch)
     monkeypatch.setattr(execution_domain, "attached_launch", lambda *args: attached.append(args))
-    monkeypatch.setattr(mcp_client, "_stdio_with_diagnostics", lambda params, *_: params)
+
+    @asynccontextmanager
+    async def prepared(params, *_):
+        yield params
+
+    monkeypatch.setattr(mcp_client, "_stdio_with_diagnostics", prepared)
+
+    async def opened(target, host=None):
+        async with mcp_client._transport_factory(target, host) as params:
+            return params
+
     _write(config.SETTINGS_PATH, {**config.load_settings(), "WEATHER_API_KEY": rotated})
     with pytest.raises(work_domain.WorkDomainRefused, match="settings changed since it was bound") as refused:
-        mcp_client._transport_factory(cfg)
+        asyncio.run(opened(cfg))
     assert refused.value.mcp_unsent_joined is True
     assert not copies and not attached
     assert mcp_catalog.identity(cfg) == identity
@@ -509,7 +521,7 @@ def test_transport_rejects_changed_grants_before_launch_and_keeps_one_snapshot(i
         return snapshot
 
     monkeypatch.setattr(skill_mcp, "_skill_env", rotate_after_read)
-    params = mcp_client._transport_factory(rebound, {"OUROBOROS_BROWSER_GUARD": "test-guard"})
+    params = asyncio.run(opened(rebound, {"OUROBOROS_BROWSER_GUARD": "test-guard"}))
     assert len(reads) == 1 and len(attached) == 1 and len(copies) == int(managed)
     assert params.env.get("WEATHER_API_KEY", "") == rotated
     assert params.env["OUROBOROS_BROWSER_GUARD"] == "test-guard"

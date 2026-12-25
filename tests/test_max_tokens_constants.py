@@ -61,8 +61,7 @@ def test_llm_client_default_max_tokens():
 
 
 def test_main_loop_explicit_max_tokens():
-    """The task loop pins its 64K reserve even if client defaults move; a fitted round may ask up to the 128K
-    ceiling only where its route proves it (``context_budget.main_reply_ceiling``)."""
+    """Pin the 64K reserve and 128K Auto ceiling, distinct from an explicit owner maximum with proven reply room."""
     from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
 
@@ -182,7 +181,7 @@ def test_review_input_limit_is_density_calibrated(monkeypatch, tmp_path):
 
     def cap_for(model: str) -> int:
         return calibrated_input_token_limit(
-            model, context_window=1_000_000, output_reserve=100_000,
+            model, context_window=_review_window(model, 1_000_000), output_reserve=100_000,
             tokenizer_margin=155_000, drive_root=tmp_path,
         )
 
@@ -195,6 +194,12 @@ def test_review_input_limit_is_density_calibrated(monkeypatch, tmp_path):
     # the historical absolute-margin form remains an upper bound for ANY model.
     for spelling in ("anthropic::claude-fable-5", "fable-5", "~mythos-5", "openai/gpt-5.5"):
         assert cap_for(spelling) <= 1_000_000 - 100_000 - 155_000
+
+
+def _review_window(model, size):
+    from ouroboros.reviewer_window import SizedWindow
+    from tests.test_review_density_probe_gate import _scope
+    return SizedWindow(size, density_scope=_scope(model))
 
 
 def test_calibrated_input_limit_shared_helper(tmp_path, monkeypatch):
@@ -215,7 +220,7 @@ def test_calibrated_input_limit_shared_helper(tmp_path, monkeypatch):
 
     def limit(model):
         return calibrated_input_token_limit(
-            model, context_window=1_000_000, output_reserve=100_000,
+            model, context_window=_review_window(model, 1_000_000), output_reserve=100_000,
             tokenizer_margin=155_000, drive_root=tmp_path,
         )
 
@@ -232,6 +237,7 @@ def test_calibrated_input_limit_shared_helper(tmp_path, monkeypatch):
     record_token_density(
         tmp_path, "anthropic/claude-fable-5",
         prompt_chars=chars, prompt_tokens=int(legacy_density * chars / 4),
+        tokenizer=_review_window("anthropic/claude-fable-5", 0).density_scope,
     )
     assert limit("anthropic/claude-fable-5") == int(900_000 / 1.65)
 
@@ -240,6 +246,7 @@ def test_calibrated_input_limit_shared_helper(tmp_path, monkeypatch):
     # bounded above by the historical absolute-margin form (745K here).
     record_token_density(
         tmp_path, "openai/gpt-5.5", prompt_chars=chars, prompt_tokens=int(1.0 * chars / 4),
+        tokenizer=_review_window("openai/gpt-5.5", 0).density_scope,
     )
     assert limit("openai/gpt-5.5") == 1_000_000 - 100_000 - 155_000  # margin-bounded
     assert limit("openai/gpt-5.5") > int(900_000 / COLD_START_TOKEN_DENSITY)
@@ -259,10 +266,11 @@ def test_scope_cap_of_an_unwitnessed_reviewer_ignores_another_models_witness(tmp
     _DENSITY_MEMO.clear()
     record_token_density(
         tmp_path, "google/gemini-3.8-flash", prompt_chars=900_708, prompt_tokens=407_767,
+        tokenizer=_review_window("google/gemini-3.8-flash", 0).density_scope,
     )
 
     cap = calibrated_input_token_limit(
-        "openai/gpt-5.6-terra", context_window=1_050_000, output_reserve=100_000,
+        "openai/gpt-5.6-terra", context_window=_review_window("openai/gpt-5.6-terra", 1_050_000), output_reserve=100_000,
         tokenizer_margin=155_000, drive_root=tmp_path,
     )
     assert cap == int((1_050_000 - 100_000) / COLD_START_TOKEN_DENSITY) == 575_757
@@ -282,7 +290,7 @@ def test_measured_density_never_loosens_a_models_own_review_pack_cap(tmp_path, m
     from ouroboros.capability_evidence import (
         _DENSITY_MEMO,
         record_token_density,
-        resolve_token_density,
+        resolve_review_token_density,
     )
     from ouroboros.tools.review_helpers import calibrated_input_token_limit
 
@@ -291,19 +299,20 @@ def test_measured_density_never_loosens_a_models_own_review_pack_cap(tmp_path, m
 
     def limit(model):
         return calibrated_input_token_limit(
-            model, context_window=1_000_000, output_reserve=100_000,
+            model, context_window=_review_window(model, 1_000_000), output_reserve=100_000,
             tokenizer_margin=155_000, drive_root=tmp_path,
         )
 
     cold = limit("anthropic/claude-fable-5")
+    tokenizer = _review_window("anthropic/claude-fable-5", 0).density_scope
     chars = 4_000_000
 
     # A real code-heavy pack measures 1.58 on this identity: the cap TIGHTENS.
     record_token_density(
-        tmp_path, "anthropic/claude-fable-5",
+        tmp_path, "anthropic/claude-fable-5", tokenizer=tokenizer,
         prompt_chars=chars, prompt_tokens=int(1.58 * chars / 4),
     )
-    density, source = resolve_token_density(tmp_path, "anthropic/claude-fable-5")
+    density, source = resolve_review_token_density(tmp_path, "anthropic/claude-fable-5", tokenizer=tokenizer)
     assert source == "measured"
     tightened = limit("anthropic/claude-fable-5")
     assert tightened <= cold
@@ -312,16 +321,16 @@ def test_measured_density_never_loosens_a_models_own_review_pack_cap(tmp_path, m
     # the fresh dense witness remains retained, so the cap does NOT loosen back.
     _DENSITY_MEMO.clear()
     record_token_density(
-        tmp_path, "anthropic/claude-fable-5",
+        tmp_path, "anthropic/claude-fable-5", tokenizer=tokenizer,
         prompt_chars=chars, prompt_tokens=int(1.1 * chars / 4),
     )
-    assert resolve_token_density(tmp_path, "anthropic/claude-fable-5")[0] == density
+    assert resolve_review_token_density(tmp_path, "anthropic/claude-fable-5", tokenizer=tokenizer)[0] == density
     assert limit("anthropic/claude-fable-5") == tightened
 
     # A measured DENSER value still tightens further (the direction that prevents 400s).
     _DENSITY_MEMO.clear()
     record_token_density(
-        tmp_path, "anthropic/claude-fable-5",
+        tmp_path, "anthropic/claude-fable-5", tokenizer=tokenizer,
         prompt_chars=chars, prompt_tokens=int(2.0 * chars / 4),
     )
     assert limit("anthropic/claude-fable-5") < tightened

@@ -17,10 +17,9 @@ paths — is read from that one checkout):
   or diff byte, serialized as ``_multi_model_review_async`` sends it: the
   constitutional head + the stable prefix + the governance tail and dynamic
   scaffolding rendered with an empty pack and diff + the fixed user turn — the
-  quorum input limit of the rows that RECEIVE the packet (resolved by
-  ``row_plan_retrieves``, exactly as ``review`` filters them before
-  ``fit_triad_prompt``; native and session rows retrieve with their own tools
-  and never constrain the ladder), and the
+  quorum input limit and scoped density of the rows that RECEIVE the packet
+  (the same frozen seats, reserves and vote rule as the gate; native and
+  session rows retrieve with their own tools and have no packet budget), and the
   headroom that limit leaves for the pack + diff. A panel whose every row
   retrieves gets the explicit "no API pack is assembled for this panel" instead
   of a number.
@@ -36,12 +35,12 @@ the working tree, so a checkout with an unstaged edit or an untracked file is
 refused with the typed :class:`MeasuredCheckoutDirty` (exit 2) instead of
 measured across two changes.
 
-Offline by construction: reviewer windows are read from the Capability Evidence
-CACHE only (``capability_evidence.probe(allow_fetch=False)`` under
-``$OUROBOROS_DATA_DIR``) — an unknown route is disclosed and sized at the fit
-ladder's own full-window default, never probed or persisted; the o200k BPE is
-served from the local tiktoken cache only (``TIKTOKEN_CACHE_DIR``) and a missing
-BPE is a typed, disclosed miss, never a download. Nothing is dispatched.
+Offline by construction: the gate's resolver reads settings, retained capability
+evidence and read-only owned-server facts without fetching remote metadata or
+publishing observations. Unknown capacity uses the gate's layout assumption;
+an unbound tokenizer stays cold. The o200k BPE is separately read from the local
+tiktoken cache (``TIKTOKEN_CACHE_DIR``); a missing BPE is disclosed, never
+downloaded. Nothing is dispatched.
 
 Usage::
 
@@ -128,7 +127,7 @@ def _staged_entries(repo: pathlib.Path) -> list[tuple[str, str, str]]:
 def _porcelain(repo: pathlib.Path) -> str:
     """``git status --porcelain`` — the worktree state the one-change invariant reads."""
     return subprocess.run(
-        ["git", "status", "--porcelain"], cwd=str(repo), check=True, capture_output=True, text=True).stdout
+        ["git", "--no-optional-locks", "status", "--porcelain"], cwd=str(repo), check=True, capture_output=True, text=True).stdout
 
 
 def _require_index_is_worktree(porcelain: str) -> None:
@@ -170,23 +169,8 @@ def _checklist_section(repo: pathlib.Path) -> str:
     return f"{section}\n\n{archive}" if archive else section
 
 
-def _governance_usable_window(models: list[str]) -> int:
-    """The usable input window the packet's governance share is taken against,
-    by ``review._triad_governance_usable_window``'s own arithmetic on cache-only
-    windows (the runtime keys it by slot id; this measurer has models only)."""
-    from ouroboros.tools import review as _rv
-
-    usable: dict[str, int] = {}
-    for model in models:
-        window, _evidence = _cached_window(model)
-        output_reserve, tokenizer_margin = _rv.window_scaled_reserves(
-            window, output_reserve=_rv._review_output_budget(), tokenizer_margin=50_000)
-        usable[model] = max(0, int(window) - int(output_reserve) - int(tokenizer_margin))
-    return int(_rv._quorum_input_token_limit(list(usable), usable)) if usable else 0
-
-
 def _governance_prefix(
-    repo: pathlib.Path, touched_paths: list[str], api_models: list[str],
+    repo: pathlib.Path, touched_paths: list[str], usable_window: int | None,
 ) -> dict[str, str]:
     """The governance regions exactly as `_prepare_unified_review` assembles them.
 
@@ -206,11 +190,11 @@ def _governance_prefix(
         repo,
         surface="triad",
         touched_paths=touched_paths,
-        usable_window_tokens=_governance_usable_window(api_models),
+        usable_window_tokens=usable_window,
         delivery="packet",
         checklist_section_text=checklist,
         already_inline=("BIBLE.md", "docs/CHECKLISTS_ARCHIVE.md"),
-    ) if api_models else GovernanceContext()
+    ) if usable_window is not None else GovernanceContext()
     stable = review._REVIEW_PROMPT_TEMPLATE_STABLE.format(
         preamble=review.review_preamble("body"),
         critical_calibration=review.CRITICAL_FINDING_CALIBRATION,
@@ -272,59 +256,45 @@ def _zero_diff_message(repo: pathlib.Path, prefix: dict[str, str], paths: list[s
     }
 
 
-def _cached_window(model: str) -> tuple[int, str]:
-    """``(sizing window, evidence)`` for one api row from the Capability Evidence CACHE.
+def _cached_window(model: str, **binding) -> tuple[int, str]:
+    """The gate's bound sizing window, without fetching or publishing evidence."""
+    from ouroboros.reviewer_window import resolve_reviewer_window
 
-    The same route derivation as ``reviewer_window.resolve_reviewer_window``
-    (``reviewer_route`` + ``review_model_uses_local``), read through
-    ``capability_evidence.probe(allow_fetch=False)`` — the hot-path reader that
-    returns a fresh record as-is, an expired one marked stale and ``unprobeable``
-    for an absent one, and never fetches provider metadata or writes the store.
-    An unknown window is disclosed and sized exactly as the fit ladder sizes it
-    (``reviewer_context_window``'s full-window default), so the limit derived here
-    is the limit the ladder would compute on the same cache."""
-    from ouroboros.capability_evidence import probe
-    from ouroboros.config import DATA_DIR
-    from ouroboros.provider_models import review_model_uses_local
-    from ouroboros.reviewer_window import REVIEWER_FULL_WINDOW, ReviewerWindow, reviewer_route
-
-    use_local = review_model_uses_local(model)
-    provider, base_url = reviewer_route(model)
-    ev = probe(DATA_DIR, provider="local" if use_local else provider, model=model,
-               base_url=base_url, use_local=use_local, allow_fetch=False)
-    window = ReviewerWindow(
-        window_tokens=int(getattr(ev, "window_tokens", 0) or 0),
-        status=str(getattr(ev, "status", "") or ""),
-        stale=bool(getattr(ev, "stale", False)),
-        observed_at=str(getattr(ev, "ts", "") or ""),
-        model=model,
-    )
-    if window.window_tokens > 0:
-        return window.sizing_window(), f"{window.status}{' stale' if window.stale else ''} (cache-only)"
-    return window.sizing_window(), (
-        f"window unknown (cache-only); sized at the ladder's {REVIEWER_FULL_WINDOW:,} default")
+    resolved = resolve_reviewer_window(model, allow_fetch=False, **binding)
+    window = resolved.sizing_window()
+    if resolved.window_tokens > 0 or (resolved.window_record and resolved.window_record.boundary is not None):
+        locality = "read-only owned server" if resolved.use_local else "cache-only"
+        return window, f"{resolved.status}{' stale' if resolved.stale else ''} ({locality})"
+    note = "window unknown (cache-only)"
+    return window, (f"{note}; sized at the ladder's {window:,} default" if window else
+                    f"{note}; kept the ladder's input budget")
 
 
-def _quorum_limit(models: list[str]) -> tuple[int, dict[str, dict]]:
-    """The panel's quorum input limit exactly as ``fit_triad_prompt`` derives it, on
-    cache-only windows; the per-slot rows disclose window, evidence and limit."""
-    from ouroboros.tools import review as _rv
+def _quorum_limit(seats: list, votes=None) -> tuple[int, dict[str, dict], int]:
+    """Packet cap and governance share from the same cache-only recipient sizing."""
+    from ouroboros.reviewer_window import reviewer_input_limit, reviewer_window_binding
+    from ouroboros.tools.review_admission import packet_quorum_limit, packet_slot_reserves
+    from ouroboros.tools.review_helpers import calibrated_input_token_limit, review_token_density
 
-    slots: dict[str, dict] = {}
-    for model in models:
-        window, evidence = _cached_window(model)
-        output_reserve, margin = _rv.window_scaled_reserves(
-            window, output_reserve=_rv._review_output_budget(), tokenizer_margin=50_000)
-        limit = max(0, _rv.calibrated_input_token_limit(
-            model, context_window=window, output_reserve=output_reserve,
-            tokenizer_margin=margin, budget_cap=_rv.REVIEW_PROMPT_TOKEN_BUDGET))
-        slots[model] = {"window": window, "evidence": evidence, "input_limit_chars_div_4": limit}
-    return int(_rv._quorum_input_token_limit(
-        models, {m: s["input_limit_chars_div_4"] for m, s in slots.items()})), slots
+    slots, limits, usable = {}, {}, {}
+    for seat in seats:
+        model, sid, binding = seat.model, seat.slot_id, reviewer_window_binding(seat)
+        window, evidence = _cached_window(model, **binding)
+        reserve, margin = packet_slot_reserves(model, window, binding)
+        density, source = review_token_density(model, window, binding=binding)
+        limits[sid] = max(0, calibrated_input_token_limit(
+            model, context_window=window, output_reserve=reserve, tokenizer_margin=margin,
+            binding=binding, density=density))
+        usable[sid] = max(0, reviewer_input_limit(window, reserve) - margin)
+        slots[sid] = {"model": model, "window": int(window), "evidence": evidence, "density": density,
+                      "density_source": source, "input_limit_chars_div_4": limits[sid]}
+    keys = list(slots)
+    return packet_quorum_limit(keys, limits, votes), slots, packet_quorum_limit(keys, usable, votes)
 
 
 def measure(repo: pathlib.Path) -> dict:
     from ouroboros.reviewer_slot_config import commit_triad_delivery
+    from ouroboros.tools.review_admission import packet_seats
     from ouroboros.tools.review_file_pack import build_touched_file_pack, triad_pack_exclusions
 
     try:
@@ -337,9 +307,12 @@ def measure(repo: pathlib.Path) -> dict:
     _require_index_is_worktree(porcelain)
     # The governance selection is change-relative and packet-only, so the panel
     # is resolved first: an all-retrieving panel assembles neither.
-    panel_rows = _panel_rows(commit_triad_delivery())
-    api_models = [row["model"] for row in panel_rows if row["receives_pack"]]
-    prefix = _governance_prefix(repo, paths, api_models)
+    plan = commit_triad_delivery()
+    panel_rows = _panel_rows(plan)
+    indices = [index for index, row in enumerate(panel_rows) if row["receives_pack"]]
+    api_models = [panel_rows[index]["model"] for index in indices]
+    limit, slots, usable = _quorum_limit(*packet_seats(plan, indices)) if indices else (None, {}, None)
+    prefix = _governance_prefix(repo, paths, usable)
 
     def _pack(exclude: set[str], note: str) -> str:
         section, omitted = build_touched_file_pack(repo, paths, exclude_paths=exclude)
@@ -366,8 +339,7 @@ def measure(repo: pathlib.Path) -> dict:
         "api_pack_models": api_models,
         "zero_diff_message_chars_div_4": zero_tokens,
     }
-    if api_models:
-        limit, slots = _quorum_limit(api_models)
+    if limit is not None:
         headroom = limit - zero_tokens
         fit.update({
             "slots": slots,
@@ -459,8 +431,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"api pack rows {fit['api_pack_models']}: quorum input limit "
               f"{fit['quorum_input_limit_chars_div_4']:,} [{fit['units']}]")
-        for model, slot in fit["slots"].items():
-            print(f"  {model:36} window {slot['window']:>9,} — {slot['evidence']}; slot limit {slot['input_limit_chars_div_4']:,}")
+        for sid, slot in fit["slots"].items():
+            print(f"  {sid}: {slot['model']} — window {slot['window']:>9,} ({slot['evidence']}); "
+                  f"density {slot['density']:.3f} ({slot['density_source']}); slot limit {slot['input_limit_chars_div_4']:,}")
         print(f"headroom after the zero-diff message: {fit['headroom_after_zero_diff_message']:,}; "
               f"for the pack + diff: before {fit['headroom_for_diff_before']:,} -> after {fit['headroom_for_diff_after']:,}")
         print(f"  (fit_triad_prompt sizes stable prefix + dynamic tail only; it does not count the "

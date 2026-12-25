@@ -20,7 +20,7 @@ from typing import Iterable
 # Minimal witnesses of the contracts verification and every install rely on. Inventory
 # checks read book chapters, runtime text, tracked paths and UI sources as data, not imports (#3188).
 # Replacing a witness is a verifier change and requires full qualification.
-# The whole Node lane is unconditional in both runners, outside this Python list.
+# The Node lane runs in both runners with a floor of its own (NODE_FLOOR_TESTS below).
 FLOOR_TESTS = {
     "tests/test_contracts.py": "frozen ABI and tool/context protocols",
     "tests/test_gateway_parity.py": "HTTP/WS wire schemas and router parity",
@@ -34,13 +34,53 @@ FLOOR_TESTS = {
 }
 
 SELECTION_RULE = ("floor + changed tests + direct importers of changed code, tests and test helpers "
-                  "+ the interface's static witnesses when web/ changes + authored widening")
+                  "+ the interface's static witnesses when web/ changes + the book witnesses when a runtime book "
+                  "changes + the voice census when a runtime Python source changes + authored widening; "
+                  "Node: its floor, or every web test when the lane's inputs change")
 # The interface's static witnesses read web/ as data, which no import traces: a stylesheet edited alone ran none
 # of them and left the target red (#3308, #3311). By name, with no dependency analysis: web/tests/ counts too,
 # since a witness runs a fixture from there in Node, and so does a numbered release, whose version carrier
 # web/modules/api_types.js is such a file (the eighteen take ten seconds).
 _INTERFACE_SOURCES = (".css", ".js", ".html")
 _STATIC_WITNESS = re.compile(r"tests/test_\w+_static\.py")
+# These read the books the body loads at run time (BIBLE.md, docs/**/*.md, prompts/) and the domain manifest as
+# data too: a chapter edited alone ran none of them (#5178). By name, the tests that build a real request or packet
+# from them (the chapters a body plan inlines, the checklist sections a review carries), not every reader of
+# Markdown. A tree without one (a synthetic one) skips it.
+BOOK_WITNESSES = ("tests/test_nano_reference_capacity.py", "tests/test_reference_book_pack_assembly.py",
+                  "tests/test_review_governance_delivery.py", "tests/test_review_session_scope_wiring.py",
+                  "tests/test_two_part_brief.py")
+DOMAIN_WITNESSES = ("tests/test_domain_manifest.py", "tests/test_domain_report.py")
+_DOMAINS = "ouroboros/domains.toml"
+# The voice census (tests/test_host_message_voice.py) reads the runtime Python roots the same way — source
+# text, never imports (#5639): a chat/send site or host row can appear wherever a producer is added, edited
+# or removed, so any changed Python source under those roots selects it, alone beside the ordinary scope.
+# A tree without it (a synthetic one) skips it; the selection tests pin these roots to the corpus the
+# census itself scans, so a census that starts scanning other roots turns its selector red.
+VOICE_CENSUS = "tests/test_host_message_voice.py"
+
+
+def voice_census_input(path: str) -> bool:
+    """A changed Python source of the runtime roots the voice census scans."""
+    posix = PurePosixPath(path)
+    return posix.suffix == ".py" and (path == "server.py"
+                                      or bool(posix.parts) and posix.parts[0] in ("ouroboros", "supervisor"))
+# The Node lane (web/tests/*.test.js) is no import graph either. A selected run takes this floor, the web tests that
+# read Python sources as data (#5253: the whole lane took 404 of a selected run's 666 s on a loaded Mac). The lane's
+# own inputs (web/, skills/, tests/fixtures/, what picks its Node), a full tier, each-commit history, a deferred leg
+# and a floor member the tree lacks run every web test; a tree without the suite, none. A missing Node is never waived.
+NODE_FLOOR_TESTS = {
+    "tests/chat_preview.test.js": "ouroboros/server_auth.py",
+    "tests/consciousness_settings.test.js": "ouroboros/gateway/safety_settings.py",
+    "tests/host_notice_text.test.js": "host notices across ouroboros/, supervisor/ and server.py",
+    "tests/reason_detail.test.js": "the loop's reasons in ouroboros/loop*.py and outcomes.py",
+    "tests/window_chrome_script.test.js": "ouroboros/launcher_window_chrome.py",
+    "tests/wire_contract.test.js": "the gateway's wire contracts and the modules that build them",
+}
+_NODE_INPUTS = ("web/", "skills/", "tests/fixtures/")
+_NODE_RUNTIME = frozenset({  # the pin and the modules `preflight_node.resolve_node` reaches it through
+    "ouroboros/claudexor_runtime_pin.json", "ouroboros/node_runtime.py", "ouroboros/platform_layer.py",
+    "ouroboros/claudexor_runtime.py", "ouroboros/claudexor_node_seed.py"})
 # Bind the policy this process loaded, even if its source changes later on disk.
 _POLICY_SOURCE = Path(__file__).read_bytes()
 _APPARATUS = frozenset({
@@ -49,7 +89,7 @@ _APPARATUS = frozenset({
     "web/package.json", "web/package-lock.json", "site/pnpm-lock.yaml",
     "ouroboros/preflight_runner.py", "ouroboros/preflight_probe.py", "ouroboros/preflight_node.py",
     "ouroboros/preflight_case_facts.py", "ouroboros/preflight_diagnosis.py", "ouroboros/preflight_reading.py",
-    "ouroboros/test_bytecode.py",
+    "ouroboros/test_bytecode.py", "ouroboros/preflight_packages.py",
     "ouroboros/preflight_receipts.py", "ouroboros/commit_admission.py",
     "ouroboros/test_selection.py", "ouroboros/preflight_inventory.py",
     "ouroboros/preflight_qualification.py", "scripts/run_tests.py", "scripts/safe_test.py",
@@ -283,6 +323,7 @@ class TestSelection:
     extra_tests: tuple[str, ...] = ()
     full_tests: bool = False
     test_reason: str = ""
+    node_tests: tuple[str, ...] | None = None  # web-relative; None: every web test, (): none in the tree (node_scope)
 
     def scope(self) -> dict:
         """The selection inputs a durable selected record binds beside its workload."""
@@ -290,16 +331,44 @@ class TestSelection:
                 "extra_tests": list(self.extra_tests), "full_tests": self.full_tests, "test_reason": self.test_reason}
 
     def record(self) -> dict:
-        record = {**asdict(self), "rule": SELECTION_RULE, "omitted_files": self.available - len(self.files)}
+        """What a run records of this selection, as its JSON copies read back (lists, never tuples)."""
+        record = json.loads(json.dumps({**asdict(self), "rule": SELECTION_RULE,
+                                        "omitted_files": self.available - len(self.files)}))
         # A full run would list every module; its count and the rule say the same far smaller.
         record["files"] = record["expected_files"] = list(self.files) if self.tier == "selected" else []
         record["file_count"] = len(self.files)
         return record
 
 
-def select_from_paths(repo: Path, paths: Iterable[str], *, base: str,
-                      extra_tests=(), full_tests=False, test_reason="", each_commit=False) -> TestSelection:
-    """Pure candidate scan seam, also used for historical shadow comparisons."""
+def _runtime_book(path: str) -> bool:
+    head = PurePosixPath(path).parts[:1]
+    return path in ("BIBLE.md", _DOMAINS) or head == ("prompts",) or (head == ("docs",) and path.endswith(".md"))
+
+
+def node_scope(changed: Iterable[str], available: Iterable[str], *, whole: bool = False):
+    """``(tests, reasons)`` of the Node lane: ``tests`` is ``None`` for every web test in ``available``
+    (web-relative, as ``preflight_node.candidate_node_tests`` lists them), ``()`` when there are none (no lane,
+    never a whole one), else the floor a selected run executes. The runners and the receipts that later qualify a
+    commit read this one policy."""
+    available = set(available)
+    if not available:
+        return (), []
+    if whole:
+        return None, []
+    inputs = [(path, "Node lane input changed: every web test runs") for path in changed
+              if path.startswith(_NODE_INPUTS) or path in _NODE_RUNTIME]
+    missing = [(f"web/{path}", "Node floor member missing: every web test runs")
+               for path in NODE_FLOOR_TESTS if path not in available]
+    if inputs or missing:
+        return None, inputs + missing
+    return tuple(sorted(NODE_FLOOR_TESTS)), [(f"web/{path}", "Node floor: reads " + reads)
+                                             for path, reads in NODE_FLOOR_TESTS.items()]
+
+
+def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_tests=(), full_tests=False,
+                      test_reason="", each_commit=False, whole_node=False) -> TestSelection:
+    """Pure candidate scan seam, also used for historical shadow comparisons. ``whole_node`` asks for every web
+    test and changes nothing else (the CLI's --defer-full leg)."""
     repo = Path(repo)
     extra = validate_widening(repo, extra_tests, full_tests, test_reason)
     missing = [path for path in FLOOR_TESTS if not (repo / path).is_file()]
@@ -342,23 +411,38 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str,
         witnesses = [path for path in files if _STATIC_WITNESS.fullmatch(path)]
         selected.update(witnesses)
         reasons.extend((path, "static witness of the interface: web/ changed") for path in witnesses)
+    books = {p for p in changed if _runtime_book(p)}
+    if not full and books:
+        named = {**dict.fromkeys(BOOK_WITNESSES, "book witness: a runtime book changed"),
+                 **dict.fromkeys(DOMAIN_WITNESSES if _DOMAINS in books else (), f"domain witness: {_DOMAINS} changed")}
+        present = {path: why for path, why in named.items() if path in files}  # a synthetic tree lacks them
+        selected.update(present)
+        reasons.extend(present.items())
+    if not full and VOICE_CENSUS in files and any(voice_census_input(p) for p in changed):
+        selected.add(VOICE_CENSUS)
+        reasons.append((VOICE_CENSUS, "voice census: a scanned runtime Python source changed"))
     reasons.extend((p, "author widening: " + test_reason.strip()) for p in extra)
     selected.update(extra)
+    from ouroboros.preflight_node import candidate_node_tests
+
+    node_tests, node_reasons = node_scope(changed, candidate_node_tests(repo),
+                                          whole=bool(full) or each_commit or whole_node)
     return TestSelection("full" if full else "selected", base, files if full else tuple(sorted(selected)),
-                         tuple(sorted(reasons + full)), changed, policy_digest(), len(files), extra, full_tests,
-                         test_reason.strip())
+                         tuple(sorted(reasons + full + node_reasons)), changed, policy_digest(), len(files), extra,
+                         full_tests, test_reason.strip(), node_tests)
 
 
 def policy_digest() -> str:
     """The loaded selection policy; its source digest binds policy changes before any version label."""
-    return hashlib.sha256(_POLICY_SOURCE + json.dumps(FLOOR_TESTS, sort_keys=True).encode()).hexdigest()
+    floors = json.dumps([FLOOR_TESTS, NODE_FLOOR_TESTS], sort_keys=True).encode()
+    return hashlib.sha256(_POLICY_SOURCE + floors).hexdigest()
 
 
 def select_tests(repo: Path, *, base="HEAD", extra_tests=(), full_tests=False, test_reason="",
-                 each_commit=False) -> TestSelection:
+                 each_commit=False, whole_node=False) -> TestSelection:
     oid, paths = changed_paths(Path(repo), base, each_commit=each_commit)
-    return select_from_paths(Path(repo), paths, base=oid, extra_tests=extra_tests,
-                             full_tests=full_tests, test_reason=test_reason, each_commit=each_commit)
+    return select_from_paths(Path(repo), paths, base=oid, extra_tests=extra_tests, full_tests=full_tests,
+                             test_reason=test_reason, each_commit=each_commit, whole_node=whole_node)
 
 
 def inherit_widening(repo: Path, request: dict, earlier: dict) -> dict:
@@ -384,7 +468,7 @@ def widening_properties() -> dict:
         "full_tests": {"type": "boolean", "default": False,
                        "description": "Request the full battery for broad or unresolved impact; explain in test_reason. Managed updates and adoption/evolution publication require full; local adoption may use an exact whole-delta selection. See DEVELOPMENT: The tiered commit and CI gates for publication limits."},
         "test_reason": {"type": "string", "default": "",
-                        "description": "Why extra_tests or full_tests widens verification; retained with the commit's test evidence."},
+                        "description": "Why extra_tests or full_tests widens verification, or why skip_tests is enough; retained with the commit's test evidence and shown to reviewers."},
     }
 
 
@@ -392,13 +476,15 @@ def bind_commit_test_request(ctx, kwargs) -> str:
     ctx._commit_call_notes = []  # a commit call's notes start here (``review_collection.note_commit_call``)
     request = {key: kwargs.pop(key, default) for key, default in
                (("extra_tests", []), ("full_tests", False), ("test_reason", ""))}
-    skipped: list = []
+    supplied, skipped = dict(request), []
     try:
         request["extra_tests"] = validate_widening(Path(ctx.repo_dir), **{
             "extra_tests": request["extra_tests"], "full_tests": request["full_tests"], "reason": request["test_reason"]},
             skipped=skipped)
     except ValueError as exc:
         return f"⚠️ TOOL_ARG_ERROR: {exc}. Nothing was staged or reviewed."
+    # The words as supplied, in their order, once their shape is valid: reviewers read them.
+    ctx._commit_test_words = {**supplied, "extra_tests": list(supplied["extra_tests"])}
     if skipped:  # what the tests preflight cannot run is disclosed, never a refusal of the commit (06.11)
         ctx._commit_call_notes.append("extra_tests skipped (only Python test modules tests/test_*.py of this "
                                       f"repository run in the tests preflight): {', '.join(skipped)}.")

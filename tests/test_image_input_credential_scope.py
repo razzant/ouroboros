@@ -144,6 +144,86 @@ def test_openrouter_catalog_stays_public_while_its_refusals_keep_their_key(gatew
         dict(target, api_key=KEY_C), catalog=False)
 
 
+ROWS = [{"id": "vendor/sees", "input_modalities": ["text", "image", "video", "file"]},
+       {"id": "vendor/blind", "input_modalities": ["text"]}]
+RELAY = "https://relay.invalid/api/v1/"
+
+
+def _stated(model):
+    return (vision.route_image_input(model).verdict, vision.route_media_input(model, "video").verdict,
+            vision.route_media_input(model, "audio").verdict)
+
+
+def test_the_public_openrouter_catalog_serves_every_saved_key_under_one_record(gateway, monkeypatch):
+    """The picker's ``/models`` read of a saved OpenRouter connection (the built-in key or a named one) records image, video,
+    audio and file input under the public API's one scope, the scope the keyless boot read uses: another key, another
+    connection and a key saved later read it without another request. A draft's read records nothing; no key reaches the
+    record."""
+    settings = {"OPENROUTER_API_KEY": KEY_A, "OUROBOROS_CONNECTIONS": json.dumps([
+        {"kind": "openrouter", "name": "named", "api_key": KEY_B}])}
+    configure(monkeypatch, settings)
+    gateway.answers = {KEY_A: ROWS, KEY_B: ROWS}
+    discover()
+    assert sorted(gateway.requests) == sorted((KEY_A, KEY_B)) and sorted(gateway.recorded) == sorted((KEY_A, KEY_B))
+    assert len(evidence._read(gateway.root)[vision.EVIDENCE_NAMESPACE]) == 1
+    for model in ("openrouter::vendor/sees", "openrouter@named::vendor/sees"):
+        assert vision.route_image_input(model).verdict is True
+        for kind, stated in (("video", True), ("audio", False), ("file", True)):
+            fact = vision.route_media_input(model, kind)
+            assert (fact.verdict, fact.source) == (stated, "the OpenRouter /models catalog")
+    for model in ("openrouter::vendor/blind", "openrouter@named::vendor/blind"):
+        assert vision.route_image_input(model).verdict is False
+        assert vision.route_media_input(model, "video").verdict is False
+    reads = len(gateway.requests)
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", KEY_C)  # a statement of the public catalog serves every key
+    assert _stated("openrouter@named::vendor/sees") == _stated("openrouter::vendor/sees") == (True, True, False)
+    before = _store_text(gateway.root)
+    draft = {**settings, "OUROBOROS_CONNECTIONS": json.dumps([  # the same endpoint under a key typed, not saved
+        {"kind": "openrouter", "name": "named", "api_key": KEY_C}])}
+    asyncio.run(models.draft_catalog(settings, draft, {KEY_C}, provider_id="openrouter@named"))  # a draft: no write
+    assert len(gateway.requests) == reads + 1 and _store_text(gateway.root) == before
+    assert all(key not in _store_text(gateway.root) for key in (KEY_A, KEY_B, KEY_C))
+
+
+def test_two_keys_of_a_private_openrouter_endpoint_keep_their_own_statements(gateway, monkeypatch):
+    """An endpoint of OpenRouter's kind that is not its public API may answer each account differently, so its catalog
+    statement is the key's own, as a compatible endpoint's is. The private address is the built-in connection's endpoint
+    (``OPENROUTER_BASE_URL``): discovery reads it with the saved key, and a route sending another key to the same
+    address keeps that key's own statement. A key that read nothing there reads no other key's "no"."""
+    from ouroboros import openrouter_attribution
+    from ouroboros.llm import LLMClient
+
+    sees, blind = [[{"id": "vendor/m", "input_modalities": ["text", "image", "video"]}],
+                   [{"id": "vendor/m", "input_modalities": ["text"]}]]  # each key's own catalog
+    gateway.answers = {KEY_A: blind, KEY_B: sees}
+    monkeypatch.setattr(openrouter_attribution, "OPENROUTER_BASE_URL", RELAY)
+    configure(monkeypatch, {"OPENROUTER_API_KEY": KEY_A})
+    discover()
+    reads = len(gateway.requests)
+    assert gateway.recorded == [KEY_A]
+    assert _stated("openrouter::vendor/m") == (False, False, False)  # the saved key's catalog: text only
+
+    other = LLMClient(api_key=KEY_B)._resolve_remote_target("vendor/m")  # another account at the same address
+    assert (other["base_url"], other["api_key"]) == (RELAY, KEY_B)
+    asyncio.run(models._connection_loader("openrouter", other, True)(models.httpx.AsyncClient()))  # its own read
+    assert gateway.recorded == [KEY_A, KEY_B] and len(gateway.requests) == reads + 1
+    saved, others = vision.image_route_scope(dict(other, api_key=KEY_A)), vision.image_route_scope(other)
+    records = evidence._read(gateway.root)[vision.EVIDENCE_NAMESPACE]
+    assert set(records) == {saved, others}  # two statements of one address; neither replaced the other
+    assert (records[others]["media"], records[saved]["media"]) == ({"vendor/m": ["video"]}, {"vendor/m": []})
+    assert _stated("openrouter::vendor/m") == (False, False, False)  # the saved key still reads its own
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", KEY_C)  # saved later: it read nothing here
+    assert _stated("openrouter::vendor/m") == (None, None, None)
+    assert len(gateway.requests) == reads + 1  # unknown, so pixels go; nothing is fetched
+
+    public = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"}
+    assert vision.image_route_scope(dict(public, api_key=KEY_A)) == vision.image_route_scope(public)  # one public record
+    assert others not in {saved, vision.image_route_scope(public)}
+    assert all(key not in _store_text(gateway.root) for key in (KEY_A, KEY_B, KEY_C))
+
+
 def test_an_unparseable_endpoint_keeps_its_refusal_and_the_caption_choice_moves_on(gateway, monkeypatch):
     """``urlsplit`` cannot parse ``http://[::1``, so that route has no image scope. Its refusal key falls
     back to the model alone (``image_route_key``'s existing boundary) on record and lookup alike, and

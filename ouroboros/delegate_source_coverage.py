@@ -300,7 +300,8 @@ def record_started_custody(
     continuation_of: str = "", capture_id: str = "", snapshot_task_id: str = "", max_seconds_basis: str = "",
     row_effort: Optional[str] = None, row_processing: Optional[str] = None, plan_facts: Optional[dict] = None,
     daemon_store_id: str = "", engine_ref: Optional[dict] = None, observed_state: str = "",
-    held_out: Optional[Dict[str, Any]] = None,
+    held_out: Optional[Dict[str, Any]] = None, beside: Optional[Mapping[str, Any]] = None,
+    persistent: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[str, bool]:
     """Write the one STARTED custody row, including the source binding: ``(run id custody holds, durable)``.
 
@@ -319,9 +320,12 @@ def record_started_custody(
     (``delegate_custody.admitted_store_id``); "" leaves the run unbound.
     ``engine_ref`` independently keeps the managed endpoint chosen before POST. ``held_out`` receives what the
     binding decision read of a binding it adopted (``delegate_accepted.bind_started``), for the start's own answer.
+    The process-local handle keeps compact ``request_event`` metadata without a published row: the preparation
+    gap and reasoning choice (submitted Persistent or ordinary replacement). No request body.
     """
 
     from ouroboros import delegate_custody as custody_module
+    from ouroboros.helper_receipt import recorded_start_metadata
 
     metadata = getattr(ctx, "task_metadata", {}) or {}
     metadata = metadata if isinstance(metadata, dict) else {}
@@ -366,6 +370,7 @@ def record_started_custody(
         capture_id=str(capture_id or ""),
         snapshot_task_id=str(snapshot_task_id or ""),
         engine_ref=dict(engine_ref or {}),
+        request_event=recorded_start_metadata({**(beside or {}), "persistent": persistent}),
     )
     entry, recorded = custody_module.bind_started(
         drive, entry, observed_state=observed_state, held_out=held_out,

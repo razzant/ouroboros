@@ -1,16 +1,12 @@
 """Canonical Project dialogue projections and routing annotations.
 
-Project conversion stores a reference to the original owner row on the immutable
-task binding. A Project room projects that row instead of copying it into
-``chat.jsonl``. Terminal task projections append to that same canonical biography;
-``chat_annotations.jsonl`` is presentation-first and owns no Project state; its
-token-bound ``needs_manual_target`` decision card is the one routing-authority
-exception.
+Project conversion keeps the original owner-row reference on the immutable task binding. The room projects
+that row without copying it into ``chat.jsonl``; terminal task projections append to the canonical biography.
+``chat_annotations.jsonl`` owns no Project state; only its token-bound ``needs_manual_target`` decision card
+carries routing authority.
 """
 
 from __future__ import annotations
-
-from ouroboros.room_membership import room_membership  # noqa: F401 — public compatibility surface
 
 import hashlib
 import json
@@ -18,11 +14,19 @@ import logging
 import pathlib
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from ouroboros.answer_facts import (
+    OWNER_CARD_INPUT, OWNER_PRESS, accepted_answer_stamp, form_reading_adds_facts, has_living_card, is_answered_card,
+    press_record, pressed_option_record, retained_card_input, retained_reads_more, submitted_fields_line,
+    unavailable_submission, unrecorded_entry_input,
+)
+from ouroboros.owner_source import same_answer_submission
 from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and writers use this public surface
     AGENT_RECEIPT_ID_PREFIX, ROUTING_DESTINATION_FIELDS, ROUTING_RECEIPT_FIELDS,
     append_chat_annotation, chat_annotation_receipt, latest_chat_annotations, scoped_chat_annotations,
 )
+from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
 from ouroboros.review_records import recorded_author_stop
+from ouroboros.room_membership import room_membership  # noqa: F401 — public compatibility surface
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE, provider_incident_line, schedule_report_run
 from ouroboros import dialogue_store
 from ouroboros.utils import strip_markdown
@@ -33,7 +37,7 @@ log = logging.getLogger(__name__)
 # The closed lifecycle vocabulary of a Project question, shared with
 # web/modules/question_presentation.js: one leading word answers "is there an
 # unanswered question for me?", the rest is context. Both sides are pinned on the
-# rows this module actually emits by web/tests/fixtures/question_presentation_parity.json.
+# emitted rows in web/tests/fixtures/question_presentation_parity.json.
 QUESTION_STATUS = {
     "waiting": "Waiting for your answer",
     "open": "Unanswered",
@@ -167,7 +171,8 @@ def project_question_pointer(row: Dict[str, Any], block: Any, project: Any,
 
 def _text_sha256(value: Any) -> str:
     normalized = " ".join(str(value or "").split())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    # Keep old UTF-8 digests and distinguish surrogate code points from literal backslashes.
+    return hashlib.sha256(normalized.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def build_owner_message_ref(*, chat_id: int, client_message_id: str, ts: str, text: str) -> Dict[str, Any]:
@@ -240,7 +245,7 @@ def physical_origin_refs(root: Any, bindings: List[Dict[str, Any]]) -> List[Opti
             for ref in refs]
 
 
-def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None, gaps=None) -> List[Dict[str, Any]]:
+def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None, gaps=None, gap_notices=None) -> List[Dict[str, Any]]:
     """Origin rows a Project lens can SYNTHESIZE when the canonical row is gone.
 
     Only bindings that carry ``source_text`` qualify (cross-thread origins — the
@@ -255,9 +260,8 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     an exact address one by one (``resolve_owner_message_source``); a recorded
     visibility with an exact address reads no chat. The room's rows come with their copies by the room index
     (``store_bindings.room_rows``), supplied rows get theirs (``with_texts``); a store that cannot answer raises."""
-    from ouroboros.answer_facts import form_reading_adds_facts, has_living_card
-
     from ouroboros.chat_chain import source_row_id
+    from ouroboros.host_notice import record_origin_gap
     from ouroboros.room_membership import binding_origin_allowed
     from ouroboros.store import StoreError
     from ouroboros.store_bindings import room_address, room_rows, with_texts
@@ -266,8 +270,8 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     for row in room_rows(drive_root, project_chat_id) if bindings is None else with_texts(drive_root, bindings):
         same_chat = room_address(row.get("project_chat_id")) == int(project_chat_id or 0)  # an exact room, never coerced
         ref, text = row.get("source_ref"), row.get("source_text")
-        if same_chat and row.get("source_text_unreadable") and gaps is not None:  # store_bindings.COPY_UNREADABLE
-            gaps.add(f"The retained opening of Project work {row.get('task_id')} could not be read (its stored copy is missing or damaged).")
+        if same_chat and row.get("source_text_unreadable"):  # store_bindings.COPY_UNREADABLE
+            record_origin_gap(gaps, gap_notices, "origin_unreadable", task=row.get("task_id"))
         if not (same_chat and isinstance(ref, dict) and _source_ref_identity(ref) is not None
                 and ref.get("chat_id") is not None
                 and isinstance(text, str) and text and ref.get("text_sha256") == _text_sha256(text)):
@@ -290,8 +294,7 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
             except (OSError, StoreError):
                 pass
         if "source_projectable" not in row and original is None:
-            if gaps is not None:
-                gaps.add("The visibility of a retained project opening could not be verified.")
+            record_origin_gap(gaps, gap_notices, "origin_visibility")
             continue
         if original is not None and not binding_origin_allowed(int(ref["chat_id"]), original):
             continue
@@ -304,7 +307,9 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
                 if (form_reading_adds_facts(old, typed) if form else (
                         typed.get("source") not in (None, "owner_card_input") and (
                             old.get("source") in (None, "owner_card_input") or "content" not in old and "content" in typed))):
-                    seen[identity]["source_input"] = typed
+                    seen[identity]["source_input"] = {**(accepted_answer_stamp(old, retained=True) if same_answer_submission(old, typed, bound=True) else {}), **typed}
+                elif same_answer_submission(old, typed, bound=True):
+                    seen[identity]["source_input"] = {**accepted_answer_stamp(typed, retained=True), **old}
             continue
         media = row.get("source_attachments")
         rows.append(seen.setdefault(identity, {"ref": dict(ref), "text": text, "origin_id": project_origin_identity(ref),
@@ -316,11 +321,8 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
 
 
 def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = None) -> Dict[str, Any]:
-    """A bound physical row's card fact beside its display text; ``retained`` must name that same opening.
-    A complete accepted fact survives an unavailable submission; neither a label nor a bubble supplies form words."""
+    """A bound opening's card fact, not its display text; ``retained`` must name that same opening."""
     from copy import deepcopy
-    from ouroboros.answer_facts import (OWNER_CARD_INPUT, OWNER_PRESS, retained_card_input, retained_reads_more,
-                                        unrecorded_entry_input)
 
     saved = {}
     if isinstance(retained, dict) and retained.get("source") in (OWNER_PRESS, OWNER_CARD_INPUT, "owner_quiz_answer", "owner_mailbox"):
@@ -332,27 +334,25 @@ def opening_input(row: Optional[Dict[str, Any]], root: Any, *, retained: Any = N
             saved["entered_fields"] = list(retained["entered_fields"])
         if "form" in retained and (retained["form"] is None or type(retained["form"]) is bool):
             saved["form"] = retained["form"]
-        # A form saved as words before its typed fields were kept (#3769) reads as data whose authorship is unknown.
-        saved = unrecorded_entry_input(saved)
+        saved = unrecorded_entry_input({**saved, **accepted_answer_stamp(retained, retained=True)})  # #3769: untyped forms are data of unknown authorship
     item = retained_card_input(row, row.get("_owner_source_root") or root) if row is not None else {}
     if not item:
         return saved
-    if retained_reads_more(item, saved):
-        return saved
+    same = same_answer_submission(item, saved, bound=True)  # retained is bound to this opening, not a card address
+    if same and retained_reads_more(item, saved):
+        return {**accepted_answer_stamp(item, retained=True), **saved}
     reply = item.get("reply_to") if isinstance(item.get("reply_to"), dict) else {}
     return {"source": item["source"], "source_task_id": str(item.get("source_task_id") or ""), "content": item["content"],
+            **(accepted_answer_stamp(saved, retained=True) if same else {}),
+            **accepted_answer_stamp(item, retained=True),
             **{key: value for key, value in (("quiz_id", item.get("quiz_id")), ("card_id", reply.get("card_id")),
                                           ("pressed", item.get("pressed") or reply.get("pressed_label"))) if value},
             **{key: reply[key] for key in ("submitted_values", "entered_fields", "form") if key in reply}}
 
 
-def opening_words(origin: Dict[str, Any]) -> Dict[str, Any]:
-    """One ``project_origin_rows`` row as the corpus item a words reader renders (``owner_words._words_rows``):
-    its time, digest and files beside the original words or the card fact. On old living-form projections the display
-    bubble is not a substitute for missing values. The recorded option rides beside words as the asker's label."""
-    from ouroboros.answer_facts import (OWNER_CARD_INPUT, OWNER_PRESS, pressed_option_record, unavailable_submission,
-                                        unrecorded_entry_input)
-
+def opening_words(origin: Dict[str, Any], *, legacy_quiz_reply: bool = False) -> Dict[str, Any]:
+    """Project opening words or card fact with delivery time, digest and files. Flat quiz copies know their publisher,
+    not their author. Use ``legacy_quiz_reply`` only to compare a prior compact reading field for field."""
     ref = origin.get("ref") if isinstance(origin.get("ref"), dict) else {}
     typed = unrecorded_entry_input(origin["source_input"]) if isinstance(origin.get("source_input"), dict) else {}
     source, content = typed.get("source") or "origin_message", typed.get("content")
@@ -367,14 +367,16 @@ def opening_words(origin: Dict[str, Any]) -> Dict[str, Any]:
     item = {"source": source, "ts": str(ref.get("ts") or ""), "content": content,
             **({"row_sha256": ref["row_sha256"]} if ref.get("row_sha256") else {}),
             **({"attachments": origin["attachments"]} if origin.get("attachments") else {}),
-            **{key: typed[key] for key in ("source_task_id", "quiz_id", "card_id") if typed.get(key)},
+            **accepted_answer_stamp(typed, retained=True), **{key: typed[key] for key in ("source_task_id", "quiz_id", "card_id") if typed.get(key)},
             **{key: typed[key] for key in ("submitted_values", "entered_fields", "form") if key in typed}}
     asker, card = typed.get("source_task_id"), typed.get("quiz_id") or typed.get("card_id")
     living = bool(typed.get("card_id"))
     if asker and card and (living or source != OWNER_PRESS) and ((pressed := typed.get("pressed")) or typed.get("quiz_id")):
+        attributed = living or legacy_quiz_reply
         item["reply_to"] = {"address": f"{'card' if living else 'quiz'} {card} of task {asker}",
-                            "author": f"Ouroboros, task {asker}",
-                            "text": pressed_option_record(pressed, asker) if pressed and source != OWNER_PRESS else "",
+                            "author": f"Ouroboros, task {asker}" if attributed else "an unrecorded author",
+                            "text": (pressed_option_record(pressed, asker, author_unrecorded=not attributed)
+                                     if pressed and source != OWNER_PRESS else ""),
                             **{key: typed[key] for key in ("card_id", "submitted_values", "entered_fields", "form") if key in typed},
                             **({"pressed_label": pressed} if living and pressed else {})}
     return item
@@ -384,15 +386,13 @@ def opening_view(origin: Dict[str, Any]) -> Dict[str, Any]:
     """A line reader's view of one retained opening (``opening_words``): ``text`` stands under my human's name, their
     words unchanged, or the host's record of a press without words (``answer_facts.press_record``) or of an input whose
     words are unknown. The card and submitted fields stand beside those words under ``host_lines``."""
-    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, press_record, submitted_fields_line
-
     item = opening_words(origin)
     text = (press_record(item["content"], item.get("source_task_id"), card=item) if item["source"] == OWNER_PRESS else
             f"(host record: {item['content']})" if item["source"] == OWNER_CARD_INPUT and item["content"] else item["content"])
     card = item.get("reply_to")
     fields = submitted_fields_line(item)
-    lines = [f"[{card['author']}: the card my human answered, not my human's words; "
-             f"{card['address']}] {card['text']}"] if card and card.get("text") else []
+    lines = [f"[{card['author']}: the card my human answered, not my human's words; {card['address']}]"
+             + (f" {card['text']}" if card.get("text") else "")] if card and (card.get("text") or is_answered_card(card)) else []
     return {"source": item["source"], "text": text, "host_lines": lines + ([fields] if fields else [])}
 
 
@@ -499,7 +499,7 @@ def owner_message_entries(drive_root: Any, refs: Iterable[Any]) -> Dict[tuple, A
     Each answers with its first stored occurrence (an identical replay is the same source) or None: no row, two
     distinct rows its saved fields cannot tell apart, or a partial address while the import still runs (a row still
     importing may share it; an unread line hides only itself). It never requires the import (``owner_message_entry``)."""
-    from ouroboros.chat_chain import source_row_id
+    from ouroboros.chat_chain import indexed_stamps, source_row_id
     from ouroboros.owner_relay import source_words
 
     wanted = {key: ref for ref in refs if isinstance(ref, dict) and (key := _source_ref_identity(ref)) is not None}
@@ -511,7 +511,7 @@ def owner_message_entries(drive_root: Any, refs: Iterable[Any]) -> Dict[tuple, A
         if client_id and not physical:
             clients.add(client_id)
         elif ts:
-            stamps.update((room, ts) for room in ([chat_id, None] if chat_id == 1 else [chat_id]))  # a missing chat is 1
+            stamps.update((room, key) for room in legacy_owner_source_chat_keys(chat_id) for key in indexed_stamps(ts))
         else:
             rooms.setdefault(chat_id, set()).add(digest)
     candidates = list(dialogue_store.iter_probes(drive_root, "chat", [("client_message_id", client) for client in sorted(clients)]))
@@ -553,13 +553,10 @@ def routing_target_label(
         return fallback
 
 
-# Q3=A: the HOST owns the owner-facing sentence for a REFUSED routing act. One factual PHRASE per typed reason (what the
-# producer branch observed: ≤ 60 chars, lower-case start, no codes, no trailing period); the prefix comes from the ACT
-# and its outcome in routing_refusal_cause, so one reason reads "Not started: …" on a promote and "Not moved: …" on a
-# scope bind. The receipt under the owner's message, the host-initiated System row and the picker's 409 toast all read
-# this table; the browser renders the sentence verbatim (no client table). Tool results to the agent read the same
-# table: they keep the machine prefix and code, then append these words. A reason without a row stays raw
-# ("Not started (<reason>)") so a new refusal is visible before it has words.
+# Q3=A: the HOST owns the owner-facing sentence for a REFUSED routing act: one factual PHRASE per typed reason (≤ 60 chars,
+# lower-case start, no codes, no trailing period) after the prefix its act and outcome give (routing_refusal_cause).
+# Receipts, System rows, the picker’s 409 toast (verbatim) and tool results (after the code) read this table.
+# An unmapped reason stays visible in raw form ("Not started (<reason>)").
 ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "workspace_unusable": "the working folder can't be used",
     "workspace_provisioning_failed": "no working folder could be created for the project",
@@ -623,6 +620,10 @@ ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "target_unspecified": "no destination was chosen",
     "invalid_project_id": "that project id is not valid",
     "target_not_found": "that project does not exist",
+    "turn_ended_unread": "the turn ended before reading this message",  # unanswered_owner_mail: the turn's own ending
+    "turn_stopped_before_finishing": "the turn was stopped before finishing",
+    "turn_ended_before_finishing": "the turn ended before finishing",
+    "turn_finished_without_reply": "the turn finished without replying to this message",
 }
 
 # Host refusals and relay answers stand in their source chat regardless of the task's room;
@@ -651,26 +652,24 @@ _LANDED_ROUTING_STATUSES = frozenset({"scheduled", "delivered", "read", "pending
 
 
 def routing_refusal_cause(action: str, status: str, reason: str, options: Any = None) -> str:
-    """The owner-facing sentence for one routing receipt; "" when the act landed
-    or when the picker keeps «Choose a target» (a refusal WITH options).
+    """The owner-facing sentence for one routing receipt; "" when the act landed or when the picker keeps «Choose a target» (a refusal WITH options).
 
-    The prefix states only what the act's outcome proves: an UNCONFIRMED act
-    reads "Not confirmed" whatever it was; a refused steer "Not delivered"; a
-    refused scope bind "Not moved"; every other refused act (promote, route,
-    skill repair) "Not started". An unconfirmed act with an unknown reason
-    reads as the honest "may or may not have started"; any other unknown reason
-    stays raw (``Not started (<reason>)`` — DESIGN sanctions raw over invented)."""
+    The prefix states only what the act's outcome proves: an UNCONFIRMED act reads "Not confirmed" whatever it was;
+    a turn that took the message and ended without finishing "Not answered"; a refused steer "Not delivered"; a refused
+    scope bind "Not moved"; every other refused act "Not started". An unconfirmed act with an unknown reason reads as
+    the honest "may or may not have started"; any other unknown reason stays raw
+    (``Not started (<reason>)`` — DESIGN sanctions raw over invented)."""
     status_text = str(status or "").strip()
-    if status_text in _LANDED_ROUTING_STATUSES:
+    if status_text in _LANDED_ROUTING_STATUSES or (status_text == "needs_manual_target" and isinstance(options, list) and options):
         return ""
-    if status_text == "needs_manual_target" and isinstance(options, list) and options:
-        return ""
-    prefix = "Not confirmed" if status_text == "unconfirmed" else {
+    prefix = {"unconfirmed": "Not confirmed", "unanswered": "Not answered"}.get(status_text) or {
         "steer_task": "Not delivered", "mailbox_delivery": "Not delivered", "ensure_project_scope": "Not moved",
     }.get(str(action or "").strip(), "Not started")
     reason_text = str(reason or "").strip()
     phrase = ROUTING_REFUSAL_CAUSES.get(reason_text, "")
     if phrase:
+        if reason_text == "workspace_provisioning_failed" and prefix == "Not started":
+            return f"{prefix}: {phrase}. Open the project's Working folder"
         return f"{prefix}: {phrase}"
     if status_text == "unconfirmed":
         return "Not confirmed: the task may or may not have started"
@@ -707,8 +706,12 @@ TASK_CAUSE_PHRASES = {
     "admission_close_unconfirmed": "Reviewers approved this answer; the supervisor did not confirm that task admission was closed.",
     "author_stop": "Ouroboros stopped with unfinished work.",
     "review_outcome_received": "Ouroboros received the reviewers' outcome and finished on that.",
-    "author_finish": "Ouroboros delivered this answer without the reviewers' sign-off.",
-    "author_finish_pending": "Ouroboros delivered this answer before the reviewers answered; their verdict is kept when it arrives.",
+    "author_finish": "Ouroboros chose to finish with this answer without the reviewers' sign-off.",  # the decision, never its delivery (``finish_cause``)
+    "author_finish_pending": "Ouroboros chose to finish before the reviewers' verdict; it is kept when it arrives.",
+    "author_finish_over_fail": "Ouroboros received the reviewers' FAIL of this answer and chose to finish with it unchanged.",
+    "author_finish_revised": "The reviewers judged an earlier version of this answer; Ouroboros chose to finish with a revised one they did not review.",
+    "author_finish_revised_unjudged": "No verdict formed on the review of an earlier version of this answer; Ouroboros chose to finish with a revised one nobody reviewed.",
+    "author_finish_revised_unsent": "The review of an earlier version of this answer was never sent; Ouroboros chose to finish with a revised one nobody reviewed.",
     "review_degraded": "The reviewers did not reach a verdict on this answer.",
     "infra_failure": "The review could not run because of an infrastructure failure, so there is no verdict.",
     "acceptance_preparation_failed": "Ouroboros could not assemble the evidence for this answer's review, so this preparation attempt dispatched no new reviewers; the work itself is kept.",
@@ -723,6 +726,7 @@ TASK_CAUSE_PHRASES = {
     "no_actionable_changes": "The re-review was not clean and suggested nothing to change.",
     "identical_acceptance_refused": "Nothing had changed since the last review, so the recorded verdict stands.",
     "review_skipped_deadline_reserve": "There was not enough time left to review the answer.",
+    "result_review_not_dispatched": "The required review of this answer was not sent.",
     "delivery_binding_superseded": "The answer or its evidence changed, so the earlier review no longer covered it.",
     "owner_followup": "A new message from you arrived, so the review was set aside for it.",
     "evidence_refresh": "The work changed after the review was frozen, so it no longer covered the answer.",
@@ -752,6 +756,7 @@ TASK_CAUSE_PHRASES = {
     "budget_exhausted": "The task ran out of budget before it could finish cleanly",
     "billing_authority_unreadable": "Ouroboros could not read this task's billing authority, so it admitted no further paid call; budget exhaustion was not established",
     "control_authority_unreadable": "Ouroboros could not read a control this task needs before a call, so it admitted none; budget exhaustion was not established",
+    SAFETY_RECORD_UNWRITABLE: "This work's Safety record could not keep the objection a reading raised to a call, so the call did not run; budget exhaustion was not established",
     "billing_authority_refused": "This task's billing lineage was missing or not its own, so it admitted no further paid call; budget exhaustion was not established",
     # The other forced-finalization rails (outcomes.BEST_EFFORT_REASON_CODES, ACCEPTANCE_BYPASS_REASON_BY_RAIL keys):
     # the loop's typed reason_code when a limit ended it; each names only its limit, the status word says the rest.
@@ -782,6 +787,8 @@ TASK_CAUSE_PHRASES = {
     # #869: the provider-death rail's terminal words; the amount of retained text is
     # said by the notice, this clause only names why the task ended.
     "provider_unavailable": "The task could not get a usable model answer, so it could not finish",
+    "resource_refusal_no_resend": "Model access did not become available, so the task could not finish.",
+    "subscription_window_exhausted": "Model subscription quota ran out before the task could finish.",
     "accounting_wait_expired": "Accounting access did not recover within this turn’s wait window",
     "delivery_control_degraded": "Ouroboros's final delivery instruction could not be applied, so the answer stands as delivered.",
     "authoring_handover_incomplete": "The saved result records an incomplete model handover.",
@@ -794,17 +801,18 @@ TASK_CAUSE_PHRASES = {
     "configured_actor_first_refused": "First coding attempt: start refused.",
     "configured_actor_not_started": "First coding attempt did not start.",
     "delegated_custody_unreconciled": "Some delegated work was never reconciled.",
-    # The one non-reason-code key: the task-result FIELD terminal_plan_review_open
-    # (task_finalization.terminal_result_fields), a standing limitation of the
-    # answer rather than the thing that ended the task.
+    # The one non-reason-code key, a task-result FIELD (task_finalization.terminal_result_fields): a standing
+    # limitation of the answer rather than the thing that ended the task.
     "terminal_plan_review_open": "The plan review was still open when this answer was delivered",
     "child_results_deferred": "Some sub-task results were deferred instead of being folded into this answer",
+    "child_dispositions_unavailable": "Some decisions about sub-task results could not be read.",
     "tool_failure": "A tool this task used failed and nothing recovered it",
-    "receipt_absent": "No recorded check or result review examined this result after its last change; this does not establish whether other checks ran.",
+    "receipt_absent": "No confirmed check run or result review examined the latest result; other checks may have run.",
     "verification_red_unreconciled": "A check did not pass and no later run recorded as the same check passed; this record does not say whether other checks passed after it.",
     "children_undecided": "Some finished sub-task results carry no recorded decision on how this answer used them.",
     "expected_output_ungrounded": "A retired check recorded no tool calls or structured answer; it does not assess the written result.",
     "residual_tool_errors_without_review": "Tool errors remain in the record.",
+    "dangerous_safety_return_overridden": "Ouroboros repeated a call the Safety Supervisor had read as DANGEROUS, and the host let it through.",
     "artifacts_unavailable": "Some result files are missing or could not be preserved.",
     "partial_result": "The result is partial; remaining work is described in task details.",
     "task_exception": "The task stopped on an internal error",
@@ -830,7 +838,9 @@ TASK_CAUSE_PHRASES = {
     # The Done card's delivery disposition (terminal_projection._project_row): not reason codes but the
     # row-level warning keys of a delivery the host could not confirm; terminal_delivery_clause adds the copy pointer.
     "terminal_delivery_exhausted": "Sending the final answer was not confirmed after the delivery attempts ran out",
-    "terminal_delivery_unknown": "Delivery of the final answer could not be confirmed because the delivery registry could not be read; the result is in task details.",
+    "terminal_delivery_unknown": "Delivery of this final answer is unconfirmed. The result is in task details.",
+    "answer_sent": "Ouroboros sent this exact answer to the task's room.",  # beside an author's finish (FINISH_DELIVERY)
+    "answer_delivery_unconfirmed": "Sending this exact answer to the task's room is not confirmed.",
     # Presentation only, not a producer's reason code; the exact code remains in details.
     "reason_undescribed": "The recorded reason has no description yet.",
 }
@@ -844,6 +854,10 @@ def _cause_phrase(code: str, undescribed: Optional[List[str]] = None) -> str:
     return TASK_CAUSE_PHRASES["reason_undescribed"]
 
 
+TERMINAL_DELIVERY_REGISTRY_UNREADABLE = ("Delivery of the final answer could not be confirmed because the delivery "
+                                         "registry could not be read. The result is in task details.")
+
+
 def terminal_delivery_clause(delivery: dict) -> str:
     """The card's one sentence about a delivery the host could not confirm (exhausted / unknown).
 
@@ -851,6 +865,8 @@ def terminal_delivery_clause(delivery: dict) -> str:
     does not — never a claimed copy. The browser twin is terminalDeliveryClause.
     """
     state = delivery.get("state")
+    if state == "unknown" and delivery.get("registry") == "unreadable":
+        return TERMINAL_DELIVERY_REGISTRY_UNREADABLE
     if state == "exhausted" and delivery.get("scope") == "task":
         return "Delivery attempts ran out for a terminal message from this task. The affected answer is unknown."
     sentence = TASK_CAUSE_PHRASES.get(f"terminal_delivery_{state}", "")
@@ -1038,15 +1054,6 @@ def resolve_legacy_continuation_narrative(
     return None
 
 
-def _append_terminal_task_projection(
-    drive_root: Any, task_id: str, task: Dict[str, Any], result: Dict[str, Any],
-    task_done_event: Dict[str, Any],
-) -> bool:
-    from ouroboros.terminal_projection import append_terminal_projection
-
-    return append_terminal_projection(drive_root, task_id, task, task_done_event, result=result)
-
-
 def historical_terminal_projection(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Small immutable lifecycle observation, never revived review/cost truth."""
     from ouroboros.task_status import SETTLED_STATUSES
@@ -1071,9 +1078,9 @@ def append_terminal_task_projection(
 ) -> bool:
     """Fail-soft terminal projection; lifecycle cleanup must always continue."""
     try:
-        return _append_terminal_task_projection(
-            drive_root, task_id, task, result, task_done_event,
-        )
+        from ouroboros.terminal_projection import append_terminal_projection
+
+        return append_terminal_projection(drive_root, task_id, task, task_done_event, result=result)
     except Exception:
         log.warning("Failed to append canonical terminal projection for %s", task_id, exc_info=True)
         return False
@@ -1133,25 +1140,6 @@ def _completion_excerpt(result: Dict[str, Any], *, chat_id: Any = None,
     if _stop_receipt_reached_chat(result, chat_id):
         return f"{SALVAGE_EXCERPT_LABEL}."
     return f"{SALVAGE_EXCERPT_LABEL}: {excerpt}"
-
-
-def _custody_debt_reason(reason: str, result: Dict[str, Any], event: Dict[str, Any]) -> tuple:
-    """Current debt stands beside the execution cause, including a retained rail.
-
-    The debt is the record's current list, never its reason (#1583), and healing
-    rewrites only that list. Absence is not proof of reconciliation. An older row's
-    custody stamp is read beneath, from its typed execution reason.
-    """
-    from ouroboros.outcomes import WARN_DELEGATED_CUSTODY_UNRECONCILED, current_custody_debt
-
-    execution_reason = ""
-    for source in (result, event):
-        axes = source.get("outcome_axes") if isinstance(source.get("outcome_axes"), dict) else {}
-        execution = axes.get("execution") if isinstance(axes.get("execution"), dict) else {}
-        typed = _code_text(execution.get("reason_code"))  # a stamp read back as the cause names none
-        execution_reason = execution_reason or ("" if typed == WARN_DELEGATED_CUSTODY_UNRECONCILED else typed)
-    return (execution_reason if reason == WARN_DELEGATED_CUSTODY_UNRECONCILED else reason,
-            WARN_DELEGATED_CUSTODY_UNRECONCILED if current_custody_debt(result, event) else "")
 
 
 # Open-review classes stating a standing limitation (never the merely awaited); all but unreadable say the work went on.
@@ -1223,21 +1211,26 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     """
     from ouroboros.outcomes import (
         ACCEPTANCE_ACCEPTED, ACCEPTANCE_BYPASS_REASON_BY_RAIL, REASON_FINAL_MESSAGE, REASON_OWNER_REQUESTED_FINALIZATION, DETAIL_ONLY_WARNINGS,
-        WARN_DELEGATED_CUSTODY_UNRECONCILED, WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW, WARN_VERIFICATION_RED, plan_review_awaiting,
+        WARN_DELEGATED_CUSTODY_UNRECONCILED, WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW, WARN_VERIFICATION_RED,
+        current_custody_debt, plan_review_awaiting,
     )
     from ouroboros.tool_error_words import (
         configured_actor_cause_key, first_attempt_clause_key, red_check_phrase, residual_tool_errors_phrase)
 
     first_attempt = ""  # the first coding attempt's proven fact, stated beside a different primary reason
-    decision: Dict[str, Any] = {}
+    review: Dict[str, Any] = {}  # the decision and what its author's finish went over (``finish_cause``)
     veto: Dict[str, Any] = {}
     objective: Dict[str, Any] = {}
     completion: Dict[str, Any] = {}
     execution: Dict[str, Any] = {}
     artifacts: Dict[str, Any] = {}
+    unstamped_execution_reason = ""
     for source in (event, result):
         axes = source.get("outcome_axes") if isinstance(source.get("outcome_axes"), dict) else {}
         execution = axes.get("execution") if isinstance(axes.get("execution"), dict) else execution
+        typed = _code_text(execution.get("reason_code"))
+        if typed and typed != WARN_DELEGATED_CUSTODY_UNRECONCILED:
+            unstamped_execution_reason = typed
         artifacts = axes.get("artifacts") if isinstance(axes.get("artifacts"), dict) else artifacts
         value = source.get("task_completion", execution.get("task_completion"))
         if isinstance(value, dict):
@@ -1245,20 +1238,23 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
         objective = axes.get("objective") if isinstance(axes.get("objective"), dict) else objective
         if isinstance(objective.get("receipt_veto"), dict):
             veto = objective["receipt_veto"]
-        canonical = axes.get("review") if isinstance(axes.get("review"), dict) else None
-        holder = canonical if canonical is not None else source.get("review_status")
-        value = holder.get("acceptance_decision") if isinstance(holder, dict) else None
-        decision = value if isinstance(value, dict) else ({} if canonical is not None else decision)
+        if isinstance(canonical := axes.get("review"), dict):
+            review = canonical
+        elif isinstance(old := source.get("review_status"), dict) and isinstance(old.get("acceptance_decision"), dict):
+            review = {"acceptance_decision": old["acceptance_decision"]}
+    decision = raw_decision if isinstance(raw_decision := review.get("acceptance_decision"), dict) else {}
     status = str(decision.get("status") or "").strip()
     cause = str(decision.get("reason") or "")
     raw_reason = _code_text(result.get("reason_code") or event.get("reason_code"))
+    record = {**event, **result}
     origin = result.get("cancel_origin") or event.get("cancel_origin")
     phase = outcome_phase(result, event)
     from supervisor.owner_stop import owner_stop_ending
     stopped = owner_stop_ending({"reason_code": raw_reason, "cancel_origin": origin,
                                  "outcome_axes": {"execution": execution}})[1] == "stop"
-    reason, custody = _custody_debt_reason(raw_reason, result, event)
-    typed = _code_text(execution.get("reason_code"))
+    # An old custody stamp can hide the cause; current debt is a separate fact (#1583).
+    reason = unstamped_execution_reason if raw_reason == WARN_DELEGATED_CUSTODY_UNRECONCILED else raw_reason
+    custody = WARN_DELEGATED_CUSTODY_UNRECONCILED if current_custody_debt(result, event) else ""
     earlier = execution.get("earlier_stop") if phase == "cancelled" else None
     if ((reason in {REASON_FINAL_MESSAGE, ""} and typed != WARN_DELEGATED_CUSTODY_UNRECONCILED)
             or (typed == "cancelled" and reason == earlier)):
@@ -1297,9 +1293,12 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
         # state a debt the same record shows as empty. The recorded open-review
         # reason speaks through the wave's class when the record names one.
         detail = veto.get("detail") if veto.get("reason") == reason else ""
+        from ouroboros.task_finalization import resource_refusal_cause
         from ouroboros.working_checkpoint import delivered_answer_cause
         key = configured_actor_cause_key(_plan_review_key(result, event, reason) if reason == "plan_review_advisory"
-                                         else delivered_answer_cause({**event, **result}, reason) or reason, execution)
+                                         else delivered_answer_cause(record, reason) or resource_refusal_cause(record, reason), execution)
+        if key == "resource_refusal_no_resend" and record.get("card_quota_refusal") is True:
+            key = "subscription_window_exhausted"
         incident = provider_incident_line(result) if phase == "error" and reason in {"provider_unavailable", "context_capacity"} else ""
         clause = (" ".join(strip_markdown(str(detail)).split()) if detail
                   else incident or _cause_phrase(key, undescribed))
@@ -1309,16 +1308,15 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
         clause = ""
     warnings = list(objective.get("warnings") or []) if isinstance(objective.get("warnings"), list) else []
     warnings.append(objective.get("warning") or "")
-    excluded = {"", "delegated_custody_unreconciled", "terminal_delivery_unknown", "terminal_delivery_exhausted"}
+    from ouroboros.project_completion_facts import FINISH_DELIVERY, finish_cause
+    excluded = {"", "delegated_custody_unreconciled", "terminal_delivery_unknown", "terminal_delivery_exhausted",
+                *FINISH_DELIVERY, *(DETAIL_ONLY_WARNINGS if not include_review_details else ())}
     context = [f"Earlier recorded stop: {_cause_phrase(earlier, undescribed)}"] if isinstance(earlier, str) and earlier else []
     if phase == "cancelled" and execution.get("cancel_policy_reason") == "evolution_disabled_in_light_mode":
         context.insert(0, TASK_CAUSE_PHRASES["evolution_disabled_in_light_mode"])
-    if not include_review_details:
-        excluded |= DETAIL_ONLY_WARNINGS
     # The failure the record holds, in owner words; a record without the fact keeps its code's sentence.
     named = {WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW: residual_tool_errors_phrase(execution), WARN_VERIFICATION_RED: red_check_phrase(objective)}
     warning_clauses = [named.get(str(w)) or TASK_CAUSE_PHRASES.get(str(w), str(w)) for w in warnings if str(w) not in excluded]
-    record = {**event, **result}
     bundle = record.get("artifact_bundle") if isinstance(record.get("artifact_bundle"), dict) else {}
     artifact_status = bundle.get("status") or record.get("artifact_status") or artifacts.get("status")
     if artifact_status in {"failed", "missing"}:
@@ -1333,7 +1331,9 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     remainder_clause = ("Uncommitted files in the saved candidate could not be checked" if remainder.get("state") == "unknown"
                         else f"{count} uncommitted file{'s' if count != 1 else ''} remain{'s' if count == 1 else ''} in the saved candidate"
                         if remainder.get("state") == "known" and type(count) is int and count > 0 else "")
-    line = _join_cause_clauses([clause, first_attempt, *context, *warning_clauses, _cause_phrase(review_cause, undescribed),
+    line = _join_cause_clauses([clause, first_attempt, *context, *warning_clauses,
+                                _cause_phrase(finish_cause(review_cause, review.get("author_finish_over")), undescribed),
+                                *(TASK_CAUSE_PHRASES[code] for code in FINISH_DELIVERY if code in warnings),
                                 _author_stop_rationale(decision, completion), remainder_clause,
                                 str((execution.get("evolution_cleanup") or {}).get("line") or ""),
                                 *_incident_cause_clauses(decision, reason),

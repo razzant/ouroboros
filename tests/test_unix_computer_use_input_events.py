@@ -468,11 +468,21 @@ def test_a_sequence_with_a_character_no_key_gives_is_refused_whole_and_an_unread
 
 
 def test_what_was_posted_decides_the_mark():
-    empty = mac_input.posted_effect({"ok": True, "observed_effect": True, "posted": 0})
+    empty = mac_input.posted_effect({"ok": True, "observed_effect": True, "posted": 0}, "")
     assert "observed_effect" not in empty and "nothing" in empty["note"]
-    switched = mac_input.posted_effect({"ok": True, "observed_effect": True, "posted": 0, "target": {"activated": True}})
+    switched = mac_input.posted_effect({"ok": True, "observed_effect": True, "posted": 0, "target": {"activated": True}}, "")
     assert switched["observed_effect"] is True and switched["activation_done"] is True
-    partial = mac_input.posted_effect({"ok": False, "posted": 4, "chars_sent": 2, "chars_total": 9})
+    partial = mac_input.posted_effect({"ok": False, "posted": 4, "chars_sent": 2, "chars_total": 9}, "")
     assert partial["observed_effect"] is True and "4 event(s) (2 of 9 characters)" in partial["note"]
-    assert mac_input.posted_effect({"ok": True, "observed_effect": True, "posted": 3}) == {"ok": True, "observed_effect": True, "posted": 3}
-    assert mac_input.posted_effect({"ok": False, "dispatched": None}) == {"ok": False, "dispatched": None}, "no count: unknown"
+    assert mac_input.posted_effect({"ok": True, "observed_effect": True, "posted": 3}, "") == {"ok": True, "observed_effect": True, "posted": 3}
+    assert mac_input.posted_effect({"ok": False, "dispatched": None}, "") == {"ok": False, "dispatched": None}, "no count: unknown"
+
+
+def test_ssh_program_frames_the_actual_typing_and_lookup_replies():
+    ops = ([{"op": "type", "text": "hi"}], [{"op": "resolve", "chars": ["h"]}])
+    typed, resolved = runs(*({"spec": json.loads(mac_input.argv(steps, remote=True)[-1]), "layout": ABC} for steps in ops))
+    for result in (typed, resolved):
+        clean(result)
+        assert result["returned"].startswith("__INPUT_RESULT__ "), result
+    assert mac_input.answer_fields('{"posted":123}\n', typed["returned"] + "\n", ssh=True)["chars_sent"] == 2
+    assert mac_input.resolve_refusal(0, "login banner\n", resolved["returned"] + "\n", ssh=True) is None

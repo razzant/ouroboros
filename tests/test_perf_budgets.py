@@ -151,8 +151,7 @@ def test_api_state_warm_path_replays_ledger_zero_times_and_projects_once(
     from ouroboros.gateway.state import api_state
     from supervisor import queue, state, workers
 
-    root = _seeded_accounting_root(tmp_path, monkeypatch)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 7.5)
+    root = _seeded_accounting_root(tmp_path, monkeypatch)  # TOTAL_BUDGET=7.5 in its environment
     monkeypatch.setattr(state, "DRIVE_ROOT", str(root))
     monkeypatch.setattr(state, "load_state", lambda: {"current_branch": "ouroboros"})
     monkeypatch.setattr(workers, "WORKERS", {})
@@ -269,10 +268,10 @@ def _install_ledger_read_counters(monkeypatch):
             counters["full_reads"].append(str(txn.root))
         return real_attempts(txn, where, params)
 
-    def counted_attempt_rows(txn, where="1", params=()):
+    def counted_attempt_rows(txn, where="1", params=(), **kwargs):
         if str(where).strip() == "1":  # the same scan, captured in one step
             counters["full_reads"].append(str(txn.root))
-        return real_attempt_rows(txn, where, params)
+        return real_attempt_rows(txn, where, params, **kwargs)
 
     def counted_projection(*args, **kwargs):
         counters["projections"].append(kwargs)

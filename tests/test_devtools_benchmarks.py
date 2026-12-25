@@ -276,8 +276,7 @@ def test_executable_devtools_entrypoints_support_direct_help():
 
 
 def test_harness_bench_fast_wrapper_builds_ouroboros_run_command():
-    # Inline CLI shape plus the fixed-model actor, without legacy model slots.
-    # Encoder owns bytes; test checks only the launcher wiring.
+    # Check the CLI wiring and its fixed-model environment. The encoder owns the bytes.
     from devtools.benchmarks.harness_bench_fast import ouroboros_cli_wrapper as w
 
     assert hasattr(w, "main")
@@ -286,7 +285,7 @@ def test_harness_bench_fast_wrapper_builds_ouroboros_run_command():
     ).read_text(encoding="utf-8")
     for token in ('"run",', '"--memory-mode",', '"--quiet",', '"--result-json-out",', '"--actor-id",'):
         assert token in src, token
-    assert "fixed_model_actor_snapshot(args.model, target=env)\n" in src
+    assert "fixed_model_actor_snapshot(args.model, target=env, target_is_env=True)\n" in src
     assert '"OUROBOROS_MODEL_HEAVY": args.model' not in src
     assert "OUROBOROS_MODEL_CODE" not in src
 
@@ -484,17 +483,24 @@ def test_gaia_sanitized_env_preserves_pinned_websearch_backend_key(monkeypatch):
     assert "OPENAI_API_KEY" not in env_ddgs
 
 
-def test_gaia_openai_websearch_pin_drops_base_url(monkeypatch):
-    # Official OpenAI web_search is disabled when OPENAI_BASE_URL is set, so an 'openai'
-    # web pin must drop it EVEN when an openai:: model would otherwise carry it.
+def test_gaia_openai_websearch_does_not_unbind_legacy_pair(monkeypatch):
     import devtools.benchmarks.gaia.run_gaia as run_gaia
 
-    monkeypatch.setenv("OPENAI_API_KEY", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "FAKE-compatibility-key")
+    monkeypatch.delenv("OPENAI_COMPATIBLE_BASE_URL", raising=False)
     monkeypatch.setenv("OPENAI_BASE_URL", "https://compat.example/v1")
 
     env = run_gaia._sanitized_host_env("openai::gpt-5.5", websearch_backend="openai")
-    assert env["OPENAI_API_KEY"] == "openai"
-    assert "OPENAI_BASE_URL" not in env  # dropped so official web_search stays enabled
+    assert "OPENAI_API_KEY" not in env and "OPENAI_BASE_URL" not in env
+
+    env = run_gaia._sanitized_host_env("openai-compatible::test/main", websearch_backend="openai")
+    assert env["OPENAI_API_KEY"] == "FAKE-compatibility-key"
+    assert env["OPENAI_BASE_URL"] == "https://compat.example/v1"
+
+    monkeypatch.delenv("OPENAI_BASE_URL")
+    monkeypatch.setenv("OPENAI_API_KEY", "FAKE-official-key")
+    env = run_gaia._sanitized_host_env("openai::gpt-5.5", websearch_backend="openai")
+    assert env["OPENAI_API_KEY"] == "FAKE-official-key" and "OPENAI_BASE_URL" not in env
 
 
 def test_gaia_render_injects_keys_and_free_host_service_port(tmp_path, monkeypatch):
@@ -1610,7 +1616,7 @@ _PROVIDER_ROUTE_ENV_KEYS = tuple(
 def _scrub_model_route_env(monkeypatch):
     from devtools.benchmarks.common.manifests import MODEL_SLOT_KEYS
 
-    for key in (*_PROVIDER_ROUTE_ENV_KEYS, *MODEL_SLOT_KEYS):
+    for key in (*_PROVIDER_ROUTE_ENV_KEYS, *MODEL_SLOT_KEYS, "OUROBOROS_CONNECTIONS"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -7313,6 +7319,11 @@ def test_scrub_sweeps_and_verifies_json_escaped_forms_not_only_the_literal(tmp_p
     expanded = scrub.expand_encoded_forms({"QUOTE_TOKEN": awkward["QUOTE_TOKEN"]})
     assert expanded["QUOTE_TOKEN"] == awkward["QUOTE_TOKEN"]
     assert expanded["QUOTE_TOKEN:json"] == 'FAKEfake-quote-\\"-0000000001'
+    # The same value inside a JSON document that is itself echoed into JSON is encoded twice, and three
+    # times when that document keeps it inside a JSON string (saved connection rows); no deeper form.
+    assert expanded["QUOTE_TOKEN:json:json"] == 'FAKEfake-quote-\\\\\\"-0000000001'
+    assert expanded["QUOTE_TOKEN:json:json:json"] == "FAKEfake-quote-" + "\\" * 7 + '"-0000000001'
+    assert "QUOTE_TOKEN:json:json:json:json" not in expanded
 
     # 2. A harbor-shaped tree holding each value in BOTH serializer configurations, plus the raw
     #    literals in an un-redacted log (harbor's traceback path).
@@ -7364,9 +7375,231 @@ def test_scrub_sweeps_and_verifies_json_escaped_forms_not_only_the_literal(tmp_p
     planted = (job / "lock.json").read_text(encoding="utf-8")
     assert 'FAKEfake-quote-\\"-0000000001' in planted        # escaped form only
     assert awkward["QUOTE_TOKEN"] not in planted             # literal is NOT on disk
-    monkeypatch.setattr(scrub, "_sweep_file", lambda path, secrets: (0, []))  # verify pass alone
+    monkeypatch.setattr(scrub, "_sweep_file", lambda path, secrets: 0)  # verify pass alone
     monkeypatch.setattr(sys, "argv", list(argv))
     assert scrub.main() == 1
+
+
+def test_scrub_refuses_a_copy_whose_earlier_run_did_not_finish(tmp_path, monkeypatch, capsys):
+    """An embedded settings field can be the only source of a value. Once a stopped run has blanked it,
+    a rerun cannot look for its echoes, so the copy is refused instead of certified; a refusal that
+    happens before the first write keeps the copy reusable."""
+    from devtools.benchmarks.terminal_bench import scrub_submission_secrets as scrub
+
+    embedded = 'FAKEfake-embedded-only-"-000000007'    # obviously fake; never a credential
+    supplied = "FAKEfake-supplied-other-000000008"
+    sources = tmp_path / "fake_settings.json"
+    sources.write_text(json.dumps({"OPENROUTER_API_KEY": supplied}), encoding="utf-8")
+
+    def build(root):
+        settings, other = (root / trial / "ouroboros-data" / "settings.json" for trial in ("t1", "t2"))
+        for path, data in ((settings, {"GITHUB_TOKEN": embedded}), (other, {"NOTE": embedded})):
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(data), encoding="utf-8")
+        echo = root / "trajectory.json"
+        echo.write_text(json.dumps({"tool_output": settings.read_text(encoding="utf-8")}), encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", ["scrub", "--root", str(root), "--secrets-from", str(sources)])
+        return settings, other, echo
+
+    def snapshot(root):
+        return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    def assert_refused(root):
+        before = snapshot(root)
+        capsys.readouterr()
+        assert scrub.main() == 2
+        err = capsys.readouterr().err
+        assert "did not finish" in err and "fresh copy" in err and "FAKEfake" not in err
+        assert snapshot(root) == before
+
+    def stop(path, secrets):
+        raise KeyboardInterrupt
+
+    # Stopped after the settings were blanked and before any echo was swept.
+    root = tmp_path / "stopped"
+    settings, _other, echo = build(root)
+    with monkeypatch.context() as patch:
+        patch.setattr(scrub, "_sweep_file", stop)
+        with pytest.raises(KeyboardInterrupt):
+            scrub.main()
+    assert json.loads(settings.read_text(encoding="utf-8"))["GITHUB_TOKEN"] == ""
+    assert "FAKEfake-embedded-only" in echo.read_text(encoding="utf-8")
+    assert (root / scrub.INCOMPLETE_MARKER).is_file()
+    assert_refused(root)
+    # Pointing the tool at a parent of the unfinished copy does not certify it either.
+    monkeypatch.setattr(sys, "argv", ["scrub", "--root", str(tmp_path), "--secrets-from", str(sources)])
+    assert_refused(root)
+
+    # A run whose verify pass fails leaves the same mark.
+    root = tmp_path / "failed"
+    build(root)
+    with monkeypatch.context() as patch:
+        patch.setattr(scrub, "_sweep_file", lambda path, secrets: 0)
+        assert scrub.main() == 1
+    assert_refused(root)
+
+    # A non-text or unreadable file is found before the first write; the copy stays usable.
+    root = tmp_path / "fresh"
+    settings, other, echo = build(root)
+    blocked = root / "blocked.bin"
+    real_read_bytes = Path.read_bytes
+
+    def locked_read_bytes(path):
+        if path == blocked:
+            raise PermissionError(13, "locked")
+        return real_read_bytes(path)
+
+    for content, locked in ((b"\xff" + supplied.encode(), False), (b"unreadable", True)):
+        blocked.write_bytes(content)
+        before = snapshot(root)
+        with monkeypatch.context() as patch:
+            if locked:
+                patch.setattr(Path, "read_bytes", locked_read_bytes)
+            assert scrub.main() == 2
+        assert snapshot(root) == before
+    blocked.unlink()
+    for _rerun in range(2):    # an ordinary rerun of a finished copy still succeeds
+        assert scrub.main() == 0
+        assert not (root / scrub.INCOMPLETE_MARKER).exists()
+    assert json.loads(settings.read_text(encoding="utf-8"))["GITHUB_TOKEN"] == ""
+    assert json.loads(other.read_text(encoding="utf-8"))["NOTE"].startswith("<REDACTED:")
+    echoed = json.loads(json.loads(echo.read_text(encoding="utf-8"))["tool_output"])
+    assert echoed["GITHUB_TOKEN"].startswith("<REDACTED:")
+
+
+def test_scrub_never_certifies_what_it_could_not_read(tmp_path, monkeypatch, capsys):
+    """A directory that cannot be listed or settings that cannot be parsed may hold a value or an
+    echo of one, so the run stops before any write instead of skipping them and reporting clean."""
+    from devtools.benchmarks.terminal_bench import scrub_submission_secrets as scrub
+
+    value = "FAKEfake-unread-000000009"    # obviously fake; never a credential
+    sources = tmp_path / "fake_keys.txt"
+    sources.write_text(f"OPENROUTER_API_KEY: {value}\n", encoding="utf-8")
+    root = tmp_path / "job"
+    settings = root / "t1" / "ouroboros-data" / "settings.json"
+    hidden = root / "hidden"
+    echo = hidden / "trace.txt"
+    for path, text in ((settings, "{}"), (echo, value)):
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["scrub", "--root", str(root), "--secrets-from", str(sources)])
+
+    def snapshot():
+        return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    def locked(owner, name, target):
+        real = getattr(owner, name)
+
+        def call(path, *args, **kwargs):
+            if Path(path) == target:
+                raise PermissionError(13, "locked")
+            return real(path, *args, **kwargs)
+
+        return call
+
+    def assert_refused(reason, *lock):
+        before = snapshot()
+        capsys.readouterr()
+        with monkeypatch.context() as patch:
+            if lock:
+                patch.setattr(lock[0], lock[1], locked(*lock))
+            assert scrub.main() == 2
+        err = capsys.readouterr().err
+        assert reason in err and "Never delete" in err and value not in err
+        assert snapshot() == before and not (root / scrub.INCOMPLETE_MARKER).exists()
+
+    assert_refused("cannot be listed", scrub.os, "listdir", hidden)
+    assert_refused("cannot be inspected", Path, "lstat", echo)
+    assert_refused("cannot be discovered", Path, "read_text", settings)
+    for content in (b'{"GITHUB_TOKEN": ', b'{"NOTE": "\xff"}', b"[]", b'{"OUROBOROS_CONNECTIONS": "[{"}'):
+        settings.write_bytes(content)
+        assert_refused("cannot be discovered")
+    settings.write_text(json.dumps({"OUROBOROS_CONNECTIONS": ""}), encoding="utf-8")
+
+    # An explicit source that cannot be read fails the run with the copy untouched.
+    before = snapshot()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", locked(Path, "read_text", sources))
+        assert scrub.main() == 2
+    captured = capsys.readouterr()
+    assert "--secrets-from #1: cannot be read as UTF-8" in captured.err and value not in captured.err
+    assert "verify_leftovers=" not in captured.out
+    assert snapshot() == before
+
+    # A file that turns unreadable after the rewrite began is unverified: no success, the mark stays.
+    real_sweep = scrub._sweep_file
+
+    with monkeypatch.context() as patch:
+        def sweep_then_lock(path, secrets):
+            count = real_sweep(path, secrets)
+            patch.setattr(Path, "read_bytes", locked(Path, "read_bytes", echo))
+            return count
+
+        patch.setattr(scrub, "_sweep_file", sweep_then_lock)
+        capsys.readouterr()
+        assert scrub.main() == 1
+    assert "UNVERIFIED" in capsys.readouterr().err
+    assert (root / scrub.INCOMPLETE_MARKER).is_file()
+
+
+@pytest.mark.parametrize("form", ["list", "encoded-list", "cut-document", "cut-list", "wrong-list-shape",
+                                  "duplicate-field", "non-utf8", "declared-json", "short-flat", "short-named"])
+def test_scrub_requires_a_complete_explicit_settings_source(tmp_path, monkeypatch, capsys, form):
+    from devtools.benchmarks.terminal_bench import scrub_submission_secrets as scrub
+
+    named_key = 'FAKE-external-key-094521-"'
+    listed_key = "FAKE-listed-key-091221:tail"
+    short = "s7Q9"
+    rows = [{"kind": "aimlapi", "name": "judge", "api_key": short if form == "short-named" else named_key}]
+    serialized = json.dumps(rows)
+    document = {"OUROBOROS_CONNECTIONS": rows, "OUROBOROS_SAFETY_MAX_TOKENS": "1234"}
+    if form in {"encoded-list", "cut-list"}:
+        document["OUROBOROS_CONNECTIONS"] = serialized[:-1] if form == "cut-list" else serialized
+    if form == "wrong-list-shape":
+        document["OUROBOROS_CONNECTIONS"] = rows[0]
+    if form == "short-flat":
+        document["AIMLAPI_API_KEY"] = short
+    content = json.dumps(document).encode()
+    if form == "cut-document":
+        content = content[:-1]
+    elif form == "duplicate-field":
+        content = content[:-1] + b', "OUROBOROS_CONNECTIONS": []}'
+    elif form == "non-utf8":
+        content += b"\xff"
+    elif form == "declared-json":
+        content = f"judge: {named_key}\n".encode()
+
+    # Content identifies a settings object even in a .txt file; a .json declaration does not fall back.
+    source = tmp_path / ("explicit.json" if form == "declared-json" else "explicit.txt")
+    source.write_bytes(content)
+    control = tmp_path / "more-keys.txt"
+    control.write_text(f"arbitrary label:   {listed_key}   \n", encoding="utf-8")
+    root = tmp_path / "job"
+    root.mkdir()
+    trace = root / "trace.json"
+    before = json.dumps({"trace": [named_key, listed_key, short, "1234"]}).encode()
+    trace.write_bytes(before)
+    monkeypatch.setattr(sys, "argv", ["scrub", "--root", str(root), "--secrets-from", str(control),
+                                     "--secrets-from", str(source)])
+    result = scrub.main()
+    output = capsys.readouterr()
+    assert all(piece not in output.out + output.err for piece in ("FAKE-external-key", listed_key, short))
+    assert not (root / scrub.INCOMPLETE_MARKER).exists()
+    assert source.read_bytes() == content
+    if form in {"list", "encoded-list"}:
+        assert result == 0 and "verify_leftovers=0" in output.out
+        named, listed, unrelated, public = json.loads(trace.read_bytes())["trace"]
+        assert named.startswith("<REDACTED:OUROBOROS_CONNECTIONS:AIMLAPI_API_KEY")
+        assert listed == "<REDACTED:arbitrary label>"
+        assert (unrelated, public) == (short, "1234")
+    else:
+        assert result == 2 and "verify_leftovers=" not in output.out
+        assert "REFUSING TO SCRUB: --secrets-from #2" in output.err
+        if form.startswith("short-"):
+            assert "credential fields shorter than 8 chars" in output.err
+            assert ("OUROBOROS_CONNECTIONS:AIMLAPI_API_KEY" if form == "short-named"
+                    else "AIMLAPI_API_KEY") in output.err
+        assert trace.read_bytes() == before
 
 
 def test_run_tb_submission_subtree_is_derived_from_the_dataset():
@@ -7757,8 +7990,8 @@ def test_scrubber_refuses_symlinks_instead_of_writing_through_them(tmp_path, cap
       had its real keys replaced with `<REDACTED:...>` by the tool meant to protect them.
       `cp -a` preserves symlinks, so the procedural "run this on a COPY" rule does not
       help — the copy carries the same link.
-    * `rglob` does not descend through a DIRECTORY symlink, yet the verify pass still
-      printed `verify_leftovers=0` and exited 0. The tool certified a tree it had never
+    * The tree walk does not descend through a DIRECTORY symlink, yet the verify pass
+      still printed `verify_leftovers=0` and exited 0. The tool certified a tree it had never
       read, for content reachable under --root and about to be uploaded publicly.
 
     The second is the one that matters most: silent non-coverage reported as cleanliness

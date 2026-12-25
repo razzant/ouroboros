@@ -150,6 +150,7 @@ def test_pro_lowering_ratchets_use_effective_boot_mode(cyber_settings, monkeypat
 def test_cyber_generic_post_saves_controls_and_preserves_fact_provenance(cyber_settings, monkeypatch):
     from ouroboros import config as cfg
     from ouroboros.gateway import settings as settings_mod
+    from ouroboros.gateway.owner_settings import settings_change_notice
 
     app = _settings_app(monkeypatch, cyber_settings)
     monkeypatch.setattr(settings_mod, "_apply_settings_to_env", cfg.apply_settings_to_env)
@@ -181,6 +182,11 @@ def test_cyber_generic_post_saves_controls_and_preserves_fact_provenance(cyber_s
     change, later_change = (event for event in events if event.get("action") == "settings_changed")
     assert change["changes"]["OUROBOROS_SAFETY_MODE"] == {"old": "full", "new": "off"}
     assert change["changes"]["OUROBOROS_CONTEXT_MODE"] == {"old": "max", "new": "low"}
+    text, fields = settings_change_notice(change["changes"], change)
+    assert "OUROBOROS_CONTEXT_MODE: max → low." in text
+    context = next(part for part in fields["notice"]["parts"] if part["values"].get("setting") == "OUROBOROS_CONTEXT_MODE")
+    assert context["terms"] == {"old": {"text": "Max", "scope": ".chat-context-strip"},
+                                "new": {"text": "Low", "scope": ".chat-context-strip"}}
     assert change["changes"]["OUROBOROS_TASK_REVIEW_MODE"] == {"old": "required", "new": "auto"}
     assert change["changes"]["OUROBOROS_RUNTIME_MODE"] == {"old": "cyber_pro", "new": "pro"}
     assert change["changes"]["SERVICE_API_KEY"] == {"withheld": "secret"}
@@ -1682,6 +1688,198 @@ def row_client(isolated_settings, monkeypatch):
         yield client, isolated_settings, app
 
 
+@pytest.mark.parametrize("off", [False, True], ids=["enabled", "disabled"])
+def test_builtin_connection_edits_are_bound_to_the_shown_pair(row_client, off, monkeypatch):
+    """Settings windows can share an identical mask while seeing different credentials and servers."""
+    from ouroboros.gateway import models
+    from ouroboros.llm import LLMClient
+
+    client, path, app = row_client
+    kind, keys = "openai-compatible", "OUROBOROS_CONNECTIONS"
+    url, key = "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY"
+    initial = {url: "https://first.invalid/v1", key: "synthetic-old-shared-prefix-a"}
+    app.routes.append(Route("/api/providers/test", models.api_provider_test, methods=["POST"]))
+    discovered, probed = [], []
+
+    def probe(self, model, *, settings):
+        target = self._resolve_remote_target(model, settings=settings)
+        probed.append((target["base_url"], target["api_key"]))
+        return {"ok": True}
+
+    monkeypatch.setattr(models, "_discover_provider_test_model",
+                        lambda _, settings: discovered.append(settings[url]) or f"{kind}::fixture-model")
+    monkeypatch.setattr(LLMClient, "probe_provider_readiness", probe)
+    if off:
+        initial[keys] = [{"kind": kind, "name": "default", "enabled": False}]
+    response = client.post("/api/settings", json=initial)
+    assert response.status_code == 200, response.text
+
+    def connection(document):
+        return next(item for item in document["_meta"]["connections"] if item["id"] == kind)
+
+    first = client.get("/api/settings").json()
+    with TestClient(app) as other:
+        response = other.post("/api/settings", json={url: "https://second.invalid/v1", key: "synthetic-old-shared-prefix-b"})
+        assert response.status_code == 200, response.text
+    current = client.get("/api/settings").json()
+    assert first[key] == current[key], "the differently bound credentials have the same visible mask"
+    assert connection(first)["enabled"] is not off and connection(current)["enabled"] is not off
+    assert (connection(first)["revision"] == connection(current)["revision"]) is off
+    assert connection(first)["edit_revision"] != connection(current)["edit_revision"]
+    assert "synthetic-old" not in json.dumps(connection(current))
+
+    before = path.read_bytes()
+    payload = {"provider_id": kind, "api_key_setting": key, "overrides": {key: "synthetic-draft"}}
+    stale = client.post("/api/providers/test", json={**payload, "connection_edit": connection(first)["edit_revision"]})
+    assert (stale.status_code, stale.json()["code"], discovered, probed) == (409, "settings_changed_elsewhere", [], [])
+    current_revision = connection(current)["edit_revision"]
+    wrong = client.post("/api/providers/test", json={**payload, "connection_edit": current_revision.replace(kind, "openai")})
+    assert wrong.status_code == 400 and not discovered and not probed
+    target_b = ("https://second.invalid/v1", "synthetic-old-shared-prefix-b")
+    for overrides, expected in (({}, target_b), ({url: "https://draft.invalid/v1", key: "synthetic-draft"},
+                                                ("https://draft.invalid/v1", "synthetic-draft"))):
+        tested = client.post("/api/providers/test", json={**payload, "connection_edit": current_revision, "overrides": overrides})
+        assert tested.status_code == 200 and tested.json()["ok"] is True, tested.text
+        assert probed[-1] == expected
+    # An earlier client still uses the historical, unconditioned compatible pair resolution.
+    legacy = client.post("/api/providers/test", json={"provider_id": kind, "overrides": {}})
+    assert legacy.status_code == 200 and legacy.json()["ok"] is True, legacy.text
+    assert probed[-1] == target_b
+    assert path.read_bytes() == before
+    for replacement in ("synthetic-wrong-connection", ""):
+        refused = client.post("/api/settings", json={key: replacement,
+            "if_unchanged": {"connection_edit": connection(first)["edit_revision"]}})
+        assert (refused.status_code, refused.json()["code"], refused.json()["saved"]) == (409, "settings_changed_elsewhere", False)
+        assert path.read_bytes() == before
+    saved = client.post("/api/settings", json={key: "synthetic-intended-rotation",
+        "if_unchanged": {"connection_edit": connection(current)["edit_revision"]}})
+    assert saved.status_code == 200, saved.text
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert (document[url], document[key]) == ("https://second.invalid/v1", "synthetic-intended-rotation")
+
+
+def test_switch_receipt_names_the_installed_binding_without_adopting_another_write(row_client):
+    client, path, _ = row_client
+    kind, keys, key = "openai-compatible", "OUROBOROS_CONNECTIONS", "OPENAI_COMPATIBLE_API_KEY"
+    seed = client.post("/api/settings", json={"OPENAI_COMPATIBLE_BASE_URL": "https://fixture.invalid/v1", key: "synthetic-before-switch"})
+    assert seed.status_code == 200, seed.text
+
+    def revision(document):
+        return next(row["edit_revision"] for row in document["_meta"]["connections"] if row["id"] == kind)
+
+    shown = client.get("/api/settings").json()
+    toggle = client.post("/api/settings", json={keys: [{"kind": kind, "name": "default", "enabled": False}],
+        "if_unchanged": {keys: shown["_meta"]["tokens"][keys], "connection_edit": revision(shown)}})
+    assert toggle.status_code == 200, toggle.text
+    installed = toggle.json()["connection_edit"]
+    assert installed != revision(shown) and installed == revision(client.get("/api/settings").json())
+    body = {key: "synthetic-after-switch", "if_unchanged": {"connection_edit": installed}}
+    saved = client.post("/api/settings", json=body)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["connection_edit"] == revision(client.get("/api/settings").json())
+    before = path.read_bytes()
+    assert client.post("/api/settings", json={**body, key: "synthetic-stale"}).status_code == 409
+    assert path.read_bytes() == before
+    later = client.post("/api/settings", json={key: "synthetic-without-condition"})
+    assert later.status_code == 200 and "connection_edit" not in later.json()
+
+
+def test_turn_on_checks_the_displayed_disabled_binding_under_the_settings_lock(row_client):
+    client, path, app = row_client
+    kind, keys = "openai-compatible", "OUROBOROS_CONNECTIONS"
+    address = "OPENAI_COMPATIBLE_BASE_URL"
+    seed = client.post("/api/settings", json={address: "https://old.invalid/v1",
+        "OPENAI_COMPATIBLE_API_KEY": "synthetic-key", keys: [{"kind": kind, "name": "default", "enabled": False}]})
+    assert seed.status_code == 200, seed.text
+
+    def binding():
+        meta = client.get("/api/settings").json()["_meta"]
+        row = next(entry for entry in meta["connections"] if entry["id"] == kind)
+        return row, {keys: meta["tokens"][keys], "connection_edit": row["edit_revision"]}
+
+    first, condition = binding()
+    assert first["enabled"] is False
+    with TestClient(app) as other:
+        moved = other.post("/api/settings", json={address: "https://new.invalid/v1",
+                                                "OPENAI_COMPATIBLE_API_KEY": "synthetic-new-key"})
+    assert moved.status_code == 200, moved.text
+    current, latest = binding()
+    assert current["enabled"] is False and condition[keys] == latest[keys]
+    assert condition["connection_edit"] != latest["connection_edit"]
+    before = path.read_bytes()
+    refused = client.post("/api/settings", json={keys: [], "if_unchanged": condition})
+    assert refused.status_code == 409 and refused.json()["code"] == "settings_changed_elsewhere"
+    assert path.read_bytes() == before
+    saved = client.post("/api/settings", json={keys: [], "if_unchanged": latest})
+    assert saved.status_code == 200, saved.text
+    assert binding()[0]["enabled"] is True
+
+
+def test_editor_revision_binds_the_latent_legacy_pair_without_moving_dispatch(row_client):
+    client, path, _ = row_client
+    url = "OPENAI_COMPATIBLE_BASE_URL"
+    initial = {url: "https://dedicated.invalid/v1", "OPENAI_COMPATIBLE_API_KEY": "synthetic-dedicated",
+               "OPENAI_BASE_URL": "https://legacy.invalid/v1", "OPENAI_API_KEY": "synthetic-legacy-first"}
+    response = client.post("/api/settings", json=initial)
+    assert response.status_code == 200, response.text
+
+    def compatible():
+        return next(row for row in client.get("/api/settings").json()["_meta"]["connections"] if row["id"] == "openai-compatible")
+
+    shown = compatible()
+    response = client.post("/api/settings", json={"OPENAI_API_KEY": "synthetic-legacy-second"})
+    assert response.status_code == 200, response.text
+    current = compatible()
+    assert shown["revision"] == current["revision"] and shown["edit_revision"] != current["edit_revision"]
+    before = path.read_bytes()
+    refused = client.post("/api/settings", json={url: "", "if_unchanged": {"connection_edit": shown["edit_revision"]}})
+    assert refused.status_code == 409 and refused.json()["saved"] is False
+    assert path.read_bytes() == before
+
+
+def test_settings_tier_map_witness_distinguishes_launch_migration_and_empty_saved_map(row_client, monkeypatch):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    client, path, _ = row_client
+    original = json.loads(path.read_text(encoding="utf-8"))
+    launch = {"main": "standard"}
+    monkeypatch.setenv(tiers, json.dumps(launch))
+    for extra, saved in (({}, False), ({legacy: "fast", tiers: launch}, False), ({tiers: launch}, True), ({tiers: {}}, True)):
+        path.write_text(json.dumps({**original, **extra}), encoding="utf-8")
+        response = client.get("/api/settings")
+        assert response.status_code == 200, response.text
+        shown = response.json()
+        assert (shown["_meta"].get("role_tiers_saved") is True) == saved
+        if legacy not in extra:
+            assert json.loads(shown[tiers]) == extra.get(tiers, launch)
+        else:
+            assert json.loads(shown[tiers])["safety"] == "fast" and "retained_tier" not in shown["_meta"]
+
+
+def test_settings_refuses_changed_launch_input_hidden_by_the_current_tier_fill(row_client, monkeypatch):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    client, path, _ = row_client
+    original = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**original, legacy: "fast", "OUROBOROS_MODEL_LIGHT": ""}), encoding="utf-8")
+    monkeypatch.setenv(tiers, '{"main":"standard"}')
+    shown = client.get("/api/settings").json()
+    monkeypatch.setenv(tiers, '{"main":"standard","safety":"fast"}')
+    fresh = client.get("/api/settings").json()
+    assert json.loads(fresh[tiers]) == json.loads(shown[tiers])
+    assert fresh["_meta"]["tokens"][tiers] != shown["_meta"]["tokens"][tiers]
+
+    body = {"settings": {"OUROBOROS_MODEL_SAFETY": ""}, "if_unchanged": {tiers: shown["_meta"]["tokens"][tiers]}}
+    before = path.read_bytes()
+    refused = client.post("/api/owner/safety-model", json=body)
+    assert (refused.status_code, refused.json()["code"], refused.json()["saved"]) == (409, "settings_changed_elsewhere", False)
+    assert path.read_bytes() == before
+    body["if_unchanged"][tiers] = fresh["_meta"]["tokens"][tiers]
+    saved = client.post("/api/owner/safety-model", json=body)
+    assert saved.status_code == 200, saved.text
+    assert json.loads(client.get("/api/settings").json()[tiers])["safety"] == "fast"
+
+
 def _mcp_row(name):
     return {"id": name, "name": name, "enabled": True, "transport": "streamable_http",
             "url": "https://example.test/mcp", "allowed_tools": []}
@@ -1716,6 +1914,43 @@ def test_owner_only_generic_write_names_its_endpoint_only_outside_cyber(row_clie
     saved = client.post("/api/settings", json={key: "light"})
     assert saved.status_code == 200 and key not in saved.json().get("ignored_keys", {})
     assert json.loads(path.read_text(encoding="utf-8"))[key] == "light"
+
+
+@pytest.mark.parametrize("key,first,second,chosen,peer", [
+    ("OUROBOROS_MODEL_VISION", "openai/vision-a", "openai/vision-b", "openai/vision-c", ""),
+    ("OUROBOROS_MODEL_CONSCIOUSNESS", "openai/wake-a", "openai/wake-b", "openai/wake-c", ""),
+    ("OUROBOROS_WEBSEARCH_MODEL", "openai/search-a", "openai/search-b", "openai/search-c", "OUROBOROS_WEBSEARCH_BACKEND"),
+    ("OUROBOROS_WEBSEARCH_BACKEND", "openrouter", "openai", "ddgs", "OUROBOROS_WEBSEARCH_MODEL"),
+], ids=["vision", "consciousness", "search-model", "search-source"])
+def test_model_editor_tokens_bind_unsaved_launch_values(row_client, monkeypatch, key, first, second, chosen, peer):
+    client, path, _ = row_client
+    url = "/api/settings"
+    before = path.read_bytes()
+    assert key not in json.loads(before)
+
+    def read(expected):
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert response.json()[key] == expected
+        return response.json()["_meta"]["tokens"]
+
+    monkeypatch.setenv(key, first)
+    held = read(first)
+    monkeypatch.setenv(key, second)  # a new server launch input, with the same settings document
+    fresh = read(second)
+    conditions = {peer: fresh[peer]} if peer else {}  # search refreshes the unedited peer before Save
+    refused = client.post(url, json={key: chosen, "if_unchanged": {**conditions, key: held[key]}})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["code"] == "settings_changed_elsewhere"
+    assert refused.json()["saved"] is False and path.read_bytes() == before
+
+    saved = client.post(url, json={key: chosen, "if_unchanged": {**conditions, key: fresh[key]}})
+    assert saved.status_code == 200, saved.text
+    assert json.loads(path.read_bytes())[key] == chosen
+    installed = saved.json()["changes"][key]["token"]
+    assert installed == read(chosen)[key]
+    monkeypatch.setenv(key, first)
+    assert installed == read(chosen)[key]  # the pinned setting outranks the changed launch input now
 
 
 def test_main_ultrafast_checks_the_connection_the_generic_save_would_install(row_client):
@@ -2456,20 +2691,26 @@ def test_a_partial_write_that_chooses_the_gpu_number_lands_it_with_its_marker(la
     assert (saved[_GPU], saved[_GPU_MARK], saved["TOTAL_BUDGET"], _in_force()[_GPU]) == (chosen, 1, 20, chosen)
 
 
-def test_a_settings_save_of_another_value_keeps_the_saved_window_and_ends_the_gpu_migration(monkeypatch,
-                                                                                         launch_document):
-    """Saving only the budget writes the whole document in force (``persisted_settings``): the saved 16,384 window
-    stays as saved, and the unmarked old 0, read as Auto, lands as Auto with its marker, which ends the one-time
-    migration (owner, 29.11.2026). An environment that mirrors the old numbers moves neither, and the receipt names
-    only the budget (Astra r4 C1)."""
+def test_a_settings_save_of_another_value_keeps_the_saved_window_and_leaves_the_gpu_number_unchosen(monkeypatch,
+                                                                                                  launch_document):
+    """Saving only the budget writes only the budget (owner, 13.12.2026, #5044): the saved 16,384 window stays as saved,
+    and the unmarked old 0, read as Auto, lands as Auto without its marker, as a decision leaves it. A save that names
+    the GPU number lands it with its marker, which ends the one-time migration (owner, 29.11.2026). An environment that
+    mirrors the old numbers moves neither, and each receipt names only what moved (Astra r4 C1)."""
     launch_document.write_text(json.dumps({"TOTAL_BUDGET": 10, _GPU: 0, _WINDOW: 16384}), encoding="utf-8")
     monkeypatch.setenv(_GPU, "0")
     monkeypatch.setenv(_WINDOW, "49152")
-    response = TestClient(_settings_app(monkeypatch, launch_document)).post("/api/settings", json={"TOTAL_BUDGET": 20})
+    client = TestClient(_settings_app(monkeypatch, launch_document))
+    response = client.post("/api/settings", json={"TOTAL_BUDGET": 20})
     assert response.status_code == 200, response.text
     assert set(response.json()["changes"]) == {"TOTAL_BUDGET"}, response.json()["changes"]
     saved = _saved(launch_document)
-    assert (saved[_GPU], saved[_GPU_MARK], saved[_WINDOW]) == (-1, 1, 16384), saved
+    assert (saved[_GPU], _GPU_MARK in saved, saved[_WINDOW], saved["TOTAL_BUDGET"]) == (-1, False, 16384, 20), saved
+    assert (_in_force()[_GPU], _in_force()[_WINDOW]) == (-1, 16384)
+    chosen = client.post("/api/settings", json={_GPU: -1})
+    assert chosen.status_code == 200 and _GPU not in chosen.json()["changes"], chosen.text
+    saved = _saved(launch_document)
+    assert (saved[_GPU], saved[_GPU_MARK], saved[_WINDOW], saved["TOTAL_BUDGET"]) == (-1, 1, 16384, 20), saved
     assert (_in_force()[_GPU], _in_force()[_WINDOW]) == (-1, 16384)
 
 

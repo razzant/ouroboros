@@ -53,6 +53,101 @@ def head_references(row: Dict[str, Any]) -> Dict[str, Any]:
     return {"held_heads": copy.deepcopy(row["held_heads"])} if names else {}
 
 
+def replay_input_evidence(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Host facts on this start, not part of the wire body or its held-head storage encoding."""
+    return {key: copy.deepcopy(row[key]) for key in ("held_heads", "linked_source_bindings") if key in row}
+
+
+RETRY_INPUTS_UNVERIFIED = "retry_linked_inputs_unverified"
+
+
+def check_replay_inputs(ctx: Any, evidence: Dict[str, Any]) -> None:
+    """Re-prove current authority for a possible first send; do not render or replace the recorded payload."""
+    from ouroboros.delegate_resume import StartHeld
+    from ouroboros.held_note_sources import session_selection, session_sources_current
+    from ouroboros.held_notes import sent_heads
+
+    try:
+        selection = session_selection(ctx)
+        current = {(head["topic"], head["revision"]) for head in sent_heads(selection.entries)} if selection else set()
+        valid = (selection is not None and not selection.problem
+                 and all((head["topic"], head["revision"]) in current for head in evidence.get("held_heads", ()))
+                 and ("linked_source_bindings" not in evidence
+                      or session_sources_current(ctx, selection, evidence["linked_source_bindings"])))
+    except Exception as exc:  # missing or malformed evidence permits lookup only
+        raise StartHeld(RETRY_INPUTS_UNVERIFIED) from exc
+    if not valid:
+        raise StartHeld(RETRY_INPUTS_UNVERIFIED)
+
+
+def handoff_check(ctx: Any, gateway: Any, recovering: bool, replay_evidence: Any, held: Any, linked: Dict[str, str]):
+    """What a staging remote engine runs after its copy is staged and before its POST (``None``: nothing). A retry
+    re-proves its recorded inputs and, failing, stays pending (``StartHeld``). A fresh start that quotes linked rows
+    proves its captured heads and sources the same way, but nothing of this call is unknown yet: a failure refuses
+    unsent (``linked_inputs_withdrawn``) before its posting marker; the gateway's own unsent cleanup then retires
+    the copy and closes the permission, and ``_settle_failed_start`` calls the start definitely unrun only where
+    that closure is confirmed. Zero-link starts and local engines get no check."""
+    import functools
+
+    if not getattr(gateway, "stages_workspace", False):
+        return None
+    if recovering:
+        return functools.partial(check_replay_inputs, ctx, replay_evidence) if replay_evidence else None
+    if not linked:
+        return None
+    return functools.partial(withdrawn_before_post, ctx, {**({"held_heads": held} if held else {}),
+                                                         "linked_source_bindings": dict(linked)})
+
+
+def start_input_handoff(ctx, gateway, key, recovering, evidence, held, linked):
+    """Keep the legacy staging hook and re-prove claimed prompt sources at both wire sends."""
+    from functools import partial
+
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.delegate_resume import StartHeld
+    from ouroboros.model_wait import current_model_wait
+
+    if evidence:
+        check_replay_inputs(ctx, evidence)
+
+    def admit_ordinary():
+        if (owner := current_model_wait()) and (reason := owner.control_reason(strict_current=True)):
+            raise StartHeld(reason)
+
+    before_create(key, admit_ordinary)
+    if not getattr(gateway, "stages_workspace", False) and (evidence or held or linked):
+        before_create(key, partial(check_replay_inputs, ctx, evidence or {
+            **({"held_heads": held} if held else {}), **({"linked_source_bindings": linked} if linked else {})}))
+    return handoff_check(ctx, gateway, recovering, evidence, held, linked)
+
+
+def submit_start(ctx, drive, gateway, key, body, *, recovering, evidence, held, linked, workspace):
+    """Apply the local start's read-only create check; the staging gateway checks its own wire scope."""
+    from functools import partial
+
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.delegate_plan import read_start_scope_trust
+
+    hook = start_input_handoff(ctx, gateway, key, recovering, evidence, held, linked)
+    staged = getattr(gateway, "stages_workspace", False)
+    if not staged and body.get("access") == "full":
+        before_create(key, create_check=partial(read_start_scope_trust, gateway, drive, body, workspace))
+    return gateway.start_run(body, idempotency_key=key, **({"recovering": True} if staged and recovering else {}),
+                             **({"before_post": hook} if hook else {}))
+
+
+def withdrawn_before_post(ctx: Any, evidence: Dict[str, Any]) -> None:
+    from ouroboros.delegate_resume import StartHeld
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    try:
+        check_replay_inputs(ctx, evidence)
+    except StartHeld as exc:
+        raise ClaudexorUnavailable("linked_inputs_withdrawn", "The captured note revisions and permission for the "
+                                   "linked words could not be confirmed after staging, so no run request was "
+                                   "submitted and no linked words were sent.") from exc
+
+
 def request_shape(body):
     """Bounded no-write evidence, never a replay envelope. A staged copy's return reads its producer's binding here."""
     body = body if isinstance(body, dict) else {}
@@ -78,6 +173,8 @@ def pending_invocations(
     ``rows`` folds a chain snapshot (the importer, the forensic replays, the tests)."""
 
     from ouroboros import delegate_custody as c
+    from ouroboros.delegate_invocation import CLAIM, MODE
+    from ouroboros.helper_receipt import recorded_start_metadata
 
     if rows is None:
         from ouroboros.delegate_custody_current import pending
@@ -99,7 +196,8 @@ def pending_invocations(
                 "operation_id": str(row.get("operation_id") or ""),
                 "request": row.get("request") if isinstance(row.get("request"), dict) else None,
                 "request_ref": row.get("request_ref"),
-                **head_references(row),
+                **replay_input_evidence(row),
+                **({"held_heads_inline": True} if row.get("held_heads_inline") else {}),
                 **({"request_shape": copy.deepcopy(row["request_shape"])} if "request_shape" in row else
                    {"request_shape": request_shape(row["request"])} if isinstance(row.get("request"), dict) else {}),
                 "route": str(row.get("route") or ""),
@@ -111,6 +209,7 @@ def pending_invocations(
                    if "project_persistent" in row else {}),
                 "idempotency_key": str(row.get("idempotency_key") or ""),
                 **store_facts(row),  # the facts replay_store_unproven reads
+                **recorded_start_metadata(row),  # a restarted caller's first receipt may be this pending record
                 "root_task_id": str(row.get("root_task_id") or ""),
                 "parent_task_id": str(row.get("parent_task_id") or ""),
                 "category": str(row.get("category") or "subagent"),
@@ -123,7 +222,8 @@ def pending_invocations(
                 "authority_source": str(row.get("authority_source") or ""),
                 # A pending continuation names the run whose snapshot it takes over.
                 **{key: str(row.get(key) or "") for key in ("continuation_of", "capture_id", "snapshot_task_id")},
-                **{key: copy.deepcopy(row[key]) for key in ("execution_mode", "effective_access", "thread_id", "authority_ceiling", "promotion") if key in row},
+                **{key: copy.deepcopy(row[key]) for key in ("execution_mode", "effective_access", "thread_id", "authority_ceiling", "promotion",
+                                                          MODE) if key in row},  # MODE: it creates only through a start claim
                 # Copies: the source rows are the caller's snapshot.
                 "resource_ref": copy.deepcopy(row.get("resource_ref")) if isinstance(row.get("resource_ref"), dict) else {},
                 # The engine bound before the POST (``execution_domain``): a replay goes there or nowhere.
@@ -133,6 +233,7 @@ def pending_invocations(
                 "config_fingerprint": str(row.get("config_fingerprint") or ""),
                 "work_order_fingerprint": str(row.get("work_order_fingerprint") or ""),
                 "work_order_coverage": str(row.get("work_order_coverage") or ""),
+                **({"independent_start": True} if row.get("independent_start") is True else {}),
                 "authority_fingerprint": str(row.get("authority_fingerprint") or ""),
                 **{key: copy.deepcopy(row[key]) for key in ("processing", "row_processing") if key in row},
                 "work_order_source_request": (
@@ -140,6 +241,13 @@ def pending_invocations(
                     if isinstance(row.get("work_order_source_request"), dict) else {}
                 ),
             }
+            if row.get(MODE) is True:
+                found[invocation_id][CLAIM] = None
+        elif (invocation_id in found and invocation_id not in state and (kind in (c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED)
+                or (kind == c.ENGINE_CLAIM and found[invocation_id].get(CLAIM, ...) is None))):
+            from ouroboros.delegate_invocation import claim_facts
+
+            found[invocation_id].update(claim_facts(row))
         elif kind == c.START_RISK_ACCEPTED and invocation_id in found and invocation_id not in state:
             found[invocation_id].setdefault("resume_decisions", {})[row["resuming_task_id"]] = row["decision"]
         elif kind == c.STARTED:
@@ -235,7 +343,8 @@ def remote_phase_admits(txn: Any, event: Dict[str, Any]) -> bool:
 
 def current_rows(root, rows):
     """Typed open facts only. Legacy gaps keep their identity until the child backfills them."""
-    from ouroboros.delegate_invocation import decision_facts
+    from ouroboros.delegate_invocation import CLAIM, MODE, RECEIPT, claim_facts, decision_facts
+    from ouroboros.helper_receipt import recorded_start_metadata
 
     pending = []
     for facts in rows:
@@ -244,7 +353,15 @@ def current_rows(root, rows):
         source = facts["request"]
         for record in projected:
             record.update(decision_facts(facts))
-            record.update(store_facts(source), **head_references(source))  # a cached projection may predate a fact its row holds
+            if MODE in source:
+                record[MODE] = source[MODE]
+            record.pop(CLAIM, None)  # the cached projection cannot certify even an empty claim slot
+            record.pop(RECEIPT, None)
+            record.update(claim_facts(facts))
+            # A cached projection may predate a fact its row holds. Retain both proof and storage encoding.
+            record.update(store_facts(source), **replay_input_evidence(source), **recorded_start_metadata(source))
+            if source.get("held_heads_inline"):
+                record["held_heads_inline"] = True
             if isinstance(facts.get("containment_fault"), dict):  # the open row's own incident (``remote_stops``)
                 record["containment_fault"] = copy.deepcopy(facts["containment_fault"])
             if facts.get("remote_start_phase"):  # how far its remote start got (``remote_engines``)
@@ -345,7 +462,7 @@ def replay_store_unproven(record: Dict[str, Any], serving_store_id: Any, *, requ
 
 
 def request_body(drive_root: Any, row: Dict[str, Any], *,
-                 raise_unavailable: bool = False) -> Optional[Dict[str, Any]]:
+                 raise_unavailable: bool = False, raise_source_busy: bool = False) -> Optional[Dict[str, Any]]:
     """Resolve the canonical replay envelope, legacy inline first, then raw CAS.
 
     The raw CAS blob holds the full unredacted envelope, stored before the
@@ -356,7 +473,7 @@ def request_body(drive_root: Any, row: Dict[str, Any], *,
     whose bytes cannot be located now (the envelope or a held head's text) is
     unknown too, never unrecorded: ``raise_unavailable`` hands its
     ``EvidenceUnavailable`` to a caller that would otherwise record the request as
-    unrecorded.
+    unrecorded. ``raise_source_busy`` passes only typed contention to a collector.
     """
     inline = row.get("request")
     if isinstance(inline, dict) and inline:
@@ -364,7 +481,7 @@ def request_body(drive_root: Any, row: Dict[str, Any], *,
     ref = row.get("request_ref")
     if not isinstance(ref, dict) or not ref:
         return None
-    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.evidence_packs import EvidenceUnavailable, evidence_read_contended
     from ouroboros.observability import read_blob_ref
 
     try:
@@ -374,11 +491,10 @@ def request_body(drive_root: Any, row: Dict[str, Any], *,
             body = {**body, "instructions": _splice(body["instructions"], lambda sha, size: read_blob_ref(
                 pathlib.Path(drive_root), {"sha256": sha, "kind": "txt", "encoding": "gzip", "size": size},
                 expected_kind="txt", task_id=task_id))}
-    except EvidenceUnavailable:
-        if raise_unavailable:
+    except Exception as exc:
+        if ((raise_unavailable and isinstance(exc, EvidenceUnavailable))
+                or (raise_source_busy and evidence_read_contended(exc))):
             raise
-        return None
-    except Exception:
         return None
     return body if isinstance(body, dict) and body else None
 

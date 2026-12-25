@@ -701,9 +701,12 @@ SIDEBAR_FACTS = """() => {
     const foot = box('.sidebar-foot-meta'), projects = box('#nav-projects');
     const top = sel => { const r = box(sel); return r ? Math.round(r.top) : null; };
     const edge = side.getBoundingClientRect().bottom - parseFloat(getComputedStyle(side).paddingBottom);
+    const settings = side.querySelector('.nav-rail [data-nav-page="settings"]');
     return {rows: rows.map((e) => e.querySelector('[data-project-id]').dataset.projectId),
             railTop: top('.nav-rail'), sectionsTop: top('.nav-rail [data-nav-page="circles"]'),
             settingsTop: top('.nav-rail [data-nav-page="settings"]'),
+            settingsHeight: settings ? Math.round(settings.getBoundingClientRect().height) : null,
+            railRow: Math.round(parseFloat(getComputedStyle(side).getPropertyValue('--nav-rail-row'))),
             versionTop: foot.top, versionHeight: foot.height, versionGap: edge - foot.bottom,
             projectsHidden: side.querySelector('#nav-projects').hidden,
             projectGap: projects.height ? foot.top - projects.bottom : null,
@@ -714,9 +717,10 @@ SIDEBAR_FACTS = """() => {
                 .map(e => e.dataset.navProjectId)};
 }"""
 
-# style.css: the column's row gap (--space-1, 4 px) plus the foot line's own margin above it (--sidebar-foot-gap =
-# max(--space-2, (--touch-target-min - --sidebar-foot-line) / 2) = max(8, (44 - 28) / 2) = 8 px). The version row
-# stands this far off the Projects list in every phase and at both documented sizes.
+# style.css: the column's row gap (--space-1, 4 px) plus the foot row's own margin above it (--sidebar-foot-gap =
+# max(--space-2, (--touch-target-min - --sidebar-foot-line) / 2) = max(8, (min - 28) / 2) = 8 px, at a mouse's 36 px
+# minimum and a finger's 44 px alike). The version row stands this far off the Projects list in every phase and at
+# both documented sizes.
 SIDEBAR_FOOT_GAP = 12
 
 
@@ -780,7 +784,13 @@ def test_filtering_projects_keeps_the_pins_rail_and_version_in_place(shell_ui, t
             for key in ('railTop', 'sectionsTop', 'settingsTop'):
                 assert abs(side[key] - facts['open'][key]) <= 1, (phase, key, facts)
         assert side['versionOutsideRail'] and not side['columnScrolls'], (phase, facts)
-        assert side['versionHeight'] == pytest.approx(28, abs=0.5), (phase, 'one small row', facts)
+        # The row is one rail row tall (style.css .sidebar-foot-meta: min-height --nav-rail-row, 36 px docked,
+        # 44 px in the drawer), measured from the stylesheet itself rather than assumed, so its middle is the
+        # Settings gear's in every state: plain, busy, answer or offer.
+        assert side['versionHeight'] == pytest.approx(side['railRow'], abs=0.5), (phase, 'a rail row tall', facts)
+        if side['settingsHeight'] is not None:
+            assert side['settingsHeight'] == pytest.approx(side['railRow'], abs=0.5), (phase, 'the rail row itself', facts)
+            assert side['versionTop'] == pytest.approx(side['settingsTop'], abs=1), (phase, 'the gear\'s line', facts)
         assert abs(side['versionGap']) <= 1, (phase, 'row ends at the content edge', facts)
         if phase != 'before_projects':
             # The row meets the list on the design's own spacing, from both sides: a foot adrift at the column's

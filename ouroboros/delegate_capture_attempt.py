@@ -25,13 +25,22 @@ POLICY = "immutable-named-evidence-v1"
 GENERATION = uuid.uuid4().hex
 
 
-def failure_retry(exc):
-    """Retry typed transport/IO failures; permission repairs need new input or an explicit attempt."""
+def failure_retry(exc, *, first_directory_entry=None):
+    """Retry typed read failures; permission repairs need new input or an explicit attempt."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, DAEMON_BUSY_CODES
 
     if isinstance(exc, ClaudexorUnavailable):
         if exc.status_code in (410, 413):
             return "changed_input"  # Reclaimed/over-cap bytes cannot heal with another generation.
+        if first_directory_entry is not None and not exc.status_code:
+            if exc.code == "run_store_mismatch":
+                return "transient"  # Before GET; the next pass must still prove the same store.
+            if exc.store_refusal_route is not None and first_directory_entry.window_started_at is not None:
+                from ouroboros.execution_domain import engine_key
+
+                if (first_directory_entry.daemon_store_id and engine_key(first_directory_entry) == (
+                        exc.store_refusal_route, first_directory_entry.daemon_store_id)):
+                    return "transient"  # The bound resolver got as far as proving the recorded route, not its store.
         problem = getattr(exc, "problem", {})
         retryable = problem.get("retryable") if isinstance(problem, dict) else None
         if retryable is None:

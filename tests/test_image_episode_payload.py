@@ -73,8 +73,8 @@ def test_completed_episode_keeps_tool_before_image_after_real_eviction(tmp_path,
             assert answer["content"][0]["type"] == "tool_result"
             assert answer["content"][0]["content"] == result
         record_property(mode + "_payload", json.dumps(payload, ensure_ascii=False, sort_keys=True))
-    from ouroboros.context_budget import LIVE_IMAGE_BLOCKS_HIGH_WATER
-    assert _evict_stale_image_blocks(messages, incoming=LIVE_IMAGE_BLOCKS_HIGH_WATER)
+    from ouroboros.context_budget import MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER
+    assert _evict_stale_image_blocks(messages, incoming=MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER)
     assert messages[-1] == original[-1] and messages[-1]["content"] == result
     evicted = copy.deepcopy(messages)
     after = _wire(messages, provider)

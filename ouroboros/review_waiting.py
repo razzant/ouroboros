@@ -124,7 +124,7 @@ def select_helpers(ctx, wake_on=None):
         if wake_on is not None and not isinstance(wake_on, dict):
             raise ValueError("wake_on must be an object of explicit source ids")
         args = dict(wake_on or {})
-        unknown = set(args) - {"senders", "tasks", "runs", "reviewers", "wake_at"}
+        unknown = set(args) - {"senders", "tasks", "runs", "reviewers", "wake_at"}  # an older call's senders: tasks
         if unknown:
             raise ValueError("wake_on: unknown selectors " + ", ".join(sorted(unknown)))
         chosen = selectors(ctx, **args)
@@ -157,14 +157,16 @@ def bind_panel(ctx, panel):
 
 
 def bind_roster(ctx, rows):
-    """Freeze the selected copies to their wave/operation/slot before workers start."""
+    """Freeze the selected copies to their wave/operation/slot before workers start. The wave is the one their sends
+    bill (``review_records.resolve_review_wave``): the purchase a wave's usage scope names, else the paid-cycle key."""
     from ouroboros.review_pause import _RECEPTIVE
+    from ouroboros.usage_accounting import current_usage_scope
 
     state = getattr(ctx, "_review_wait_selection", None) or {}
     chosen = state.get("selection") or {}
     selected = set(chosen.get("reviewer_slots") or ())
-    chosen["reviewers"] = [{"wave_id": str(getattr(ctx, "_current_review_retry_key", "") or ""),
-                            "operation_id": row["operation_id"], "slot_id": row["slot_id"]}
+    wave = getattr(current_usage_scope(), "review_wave_id", "") or getattr(ctx, "_current_review_retry_key", "")
+    chosen["reviewers"] = [{"wave_id": str(wave or ""), "operation_id": row["operation_id"], "slot_id": row["slot_id"]}
                            for row in rows if row.get("slot_id") in selected and row.get("operation_id")
                            and not (row.get("review_plan") or {}).get("additional")]
     if _RECEPTIVE.get() is not None:
@@ -272,22 +274,63 @@ def wake_reason(ctx, state, *, entries=()):
         return ""
 
 
+def left_wake_message(ctx, retry_key):
+    """Describe only this call's wait-only exit, not historical wait state or a nested wave."""
+    from ouroboros.review_pause import ADDRESSED_EVENT, HELPER_EVENT, PROGRESS_EVENT, REVIEW_EVENT, TIME_EVENT
+
+    reasons = {row.get("reason") for row in (getattr(ctx, "_review_detached_operations", None) or ())
+               if retry_key and row.get("retry_key") == retry_key}
+    if reasons & {HELPER_EVENT, REVIEW_EVENT, TIME_EVENT}:
+        return "A selected outcome or wake time was ready"
+    if ADDRESSED_EVENT in reasons:
+        return "An addressed message reached you"
+    if PROGRESS_EVENT in reasons:
+        return "A progress update was due"
+    return ""  # Pause (or no observation) does not prove a wait-only exit.
+
+
 def wake_on_schema():
     return {"type": "object", "additionalProperties": False,
-            "description": "End only this wait on selected mail, task/run terminals, counted reviewer outcomes or wake_at. "
+            "description": "End only this wait on a selected task's letter or terminal, run terminals, counted reviewer outcomes or wake_at. "
                            "Explicit ids only; omitted/empty means the whole wave plus mail/control attention. "
                            "Owner input, responsible-child questions and host-marked waking place arrivals bypass selectors; context-only place arrivals stay unread until a genuine wake. Reviewers continue; waking grants no landing. "
                            "Panel waves only; subject=system retains its synchronous report wait.",
             "properties": {**{key: {"type": "array", "items": {"type": "string"}, "description": description}
                               for key, description in {
-                                  "senders": "Task ids whose mail wakes you.", "tasks": "Readable task ids whose terminal wakes you.",
+                                  "tasks": "Readable task ids whose letter or terminal wakes you.",
                                   "runs": "Your ordinary delegated run ids whose terminal wakes you.",
                                   "reviewers": "Counted row ids/handles in this ask; answer or terminal unavailability wakes you."}.items()},
                            "wake_at": {"type": "string", "description": "Absolute ISO-8601 time with timezone."}}}
 
 
+class ReviewRecordUnreadable(Exception):
+    """``revise_readable`` failed before its mutation ran: the record could not be read, its ledger lock taken or its
+    id admitted. Nothing was written and no listener was checked."""
+
+
+def revise_readable(drive, record_id, mutate):
+    """``review_ledger.revise_record`` telling a failure before ``mutate`` ran apart (#3418): ``None`` when the record
+    is absent, ``ReviewRecordUnreadable`` when it could not be read or locked, so nothing was written. A failure once
+    ``mutate`` ran, its own included, propagates unchanged: the write may already be durable."""
+    from ouroboros.review_ledger import revise_record
+
+    ran = []
+
+    def mutating(record):
+        ran.append(record_id)
+        return mutate(record)
+    try:
+        return revise_record(drive, record_id, mutating)
+    except (OSError, ValueError) as exc:
+        if ran:
+            raise
+        raise ReviewRecordUnreadable(f"{type(exc).__name__}: {exc}") from exc
+
+
 def save_wait(ctx, record_id, state):
-    from ouroboros.review_ledger import RecordUnchanged, ledger_root, revise_record
+    """Merge this listener's wait into its record. ``None``: nothing saved (no such record, or another listener's);
+    ``ReviewRecordUnreadable``: the record could not be read or locked, so nothing was written (``revise_readable``)."""
+    from ouroboros.review_ledger import RecordUnchanged, ledger_root
 
     own = str(getattr(ctx, "task_id", "") or "")
     accepted = False
@@ -320,7 +363,7 @@ def save_wait(ctx, record_id, state):
         record["waiting"] = merged
         return record
 
-    record = revise_record(ledger_root(ctx), record_id, merge)
+    record = revise_readable(ledger_root(ctx), record_id, merge)
     if not accepted or not record:
         return None
     if (record.get("waiting") or {}).get("duty_id"):
@@ -376,14 +419,15 @@ def delivery_ready(ctx, state):
     return ready
 
 
-def publish_delivery(ctx, text, record, rendered_rows=None):
+def publish_delivery(ctx, text, record, rendered_rows=None, rendered_verdict=""):
     """Publish exact receipt metadata beside the result; producing it is not an ACK.
 
     A receipt names only what this response carries. ``rendered_rows`` are the record's rows as ``text`` renders
     them (a review payload's own ``rows``): their outcomes go on the wait's cursor and their states are certified,
     never what a later read of ``record`` holds, so a seat that settled after the text was rendered stays
     unreceived. A response that renders no ledger rows (a commit's own report) certifies no outcome state, and its
-    cursor keeps naming ``record``'s outcomes."""
+    cursor keeps naming ``record``'s outcomes. ``rendered_verdict`` is the settled verdict that same text names (a
+    result review's whole payload); a receipt without it names no verdict (``review_result._told_last``)."""
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, _published_tool_result, _classify_legacy_text
 
     record_id = str(record.get("record_id") or "")
@@ -401,7 +445,8 @@ def publish_delivery(ctx, text, record, rendered_rows=None):
     receipt = {"record_id": record_id, "helpers": [row["id"] for row in helpers if not row["id"].startswith("review:")],
                "outcomes": sorted({_outcome_token(identity) for identity in outcome_ids(shown)}
                                   | {row["id"] for row in helpers if row["id"].startswith("review:")}),
-               "questions": questions, "outcome_states": [] if rendered_rows is None else outcome_states(shown)}
+               "questions": questions, "outcome_states": [] if rendered_rows is None else outcome_states(shown),
+               **({"verdict": rendered_verdict} if rendered_verdict and rendered_rows is not None else {})}
     suffix = "\n\n[Selected results] " + json.dumps(helpers) if helpers else ""
     if questions:
         suffix += "\n\n[Responsible child questions] " + json.dumps(questions)
@@ -528,6 +573,15 @@ def _call(tool, **arguments):
     return {"tool": tool, "arguments": arguments}
 
 
+def skill_review_read_args(record):
+    """Only a named skill and its recorded bytes can enter the reference-only tool."""
+    subject = record.get("subject") or {}
+    if record.get("record_id") and subject.get("skill") and subject.get("tree_sha"):
+        return {"skill": subject["skill"], "review_reference": {
+            "record_id": record["record_id"], "content_hash": subject["tree_sha"]}}
+    return {}
+
+
 def _reference_gap(reason, *, reader=None):
     return {"status": "reference_unavailable", "reason": reason, **({"reader": reader} if reader else {}),
             "note": "Read the original review's tool result or settlement notice if retained; do not start a replacement review."}
@@ -563,7 +617,6 @@ def _recorded_wait_wave(ctx, drive, entry, operation):
 
     left = getattr(ctx, "_left_review_wait", None) or {}
     if (isinstance(left, dict) and (left.get("attempt_task_id") or left.get("task_id")) == entry.task_id
-            and left.get("retry_key") == entry.review_wave_id
             and left.get("record_id") and (found := matching(left["record_id"]))):
         return found  # exact checkpoint address, even after rotation
     # Reuse the task-card's bounded hot projection; never search the archival index or attempt history.
@@ -606,9 +659,9 @@ def _review_wait_redirect(ctx, entry):
     stored = _call("query_data", op="json", kind="review_ledger", ids=[record["record_id"]])
     kind = record.get("surface")
     if kind == "skill":
-        # skill_review(reference-only) currently enters normal review, NOT the continuation collector.
-        return {"status": "read_existing", "surface": "skill", **stored,
-                "note": "This reads the saved skill review; it does not collect a still-running seat."}
+        # Older ledger entries can lack the digest the skill reader requires.
+        args = skill_review_read_args(record)
+        return {"status": "read_existing", "surface": "skill", **(_call("skill_review", **args) if args else stored)}
     if kind not in {"commit_gate", "change", "preflight", "result"}:
         return _reference_gap("review_surface_has_no_reference_collector", reader=stored)
     reference = reference_for(record)

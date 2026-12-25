@@ -32,7 +32,8 @@ def seed_terminal_history(root, row):
     """
     terminal = _project_row(row["task_id"], row, {}, {"chat_id": 1})
     legacy = {key: value for key, value in terminal.items() if key not in (
-        "summary_kind", "outcome_authority", "quiet_effective", "wake_silent", "wake_summary", "suggested_name")}
+        "summary_kind", "outcome_authority", "quiet_effective", "wake_silent", "wake_summary", "suggested_name",
+        "named_by_summary")}
     legacy.update(summary_id="legacy:" + row["task_id"], ts="2026-10-24T07:49:00+00:00")
     append_call_row({}, root / "logs", {"task_id": row["task_id"], "ts": legacy["ts"],
         "type": "tool_call", "tool": "run_command", "invocation_id": row["task_id"] + "-call", "is_error": False})

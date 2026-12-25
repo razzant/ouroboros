@@ -29,6 +29,7 @@ from tests._budget_pause_exact_helpers import (  # noqa: F401 -- shared fixtures
     _pause,
     _supervisor_ctx,
 )
+from tests._source_store_helpers import delete_source
 
 
 def test_explicit_resume_relaxes_the_last_fit_two_reservation_rail(monkeypatch):
@@ -84,15 +85,16 @@ def test_unrestorable_source_holds_the_row_with_its_marker_and_a_later_grant_rel
     """A corrupt/missing source never drops or cancels the saved pause: the row is
     HELD beside its marker, refuses Resume typed while unreadable, and the grant
     that re-validates a readable source releases the hold."""
-    from ouroboros import budget_pause
+    from ouroboros import budget_pause, task_source_store as tss
     from ouroboros.work_stop import continuation_refusal
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
     task, row = _parked(tmp_path, monkeypatch, task_id="corrupt-1")
-    source = _source_file(tmp_path, "corrupt-1", row)
-    original = source.read_bytes()
-    source.unlink()
+    rel = str(row["source_ref"]["path"])
+    original = tss.get_source_bytes(tmp_path, "corrupt-1", rel)
+    assert isinstance(original, bytes)
+    delete_source(tmp_path, "corrupt-1", rel)
     assert budget_pause.budget_pause_restore_refusal(tmp_path, task) == budget_pause.RESTORE_REFUSAL_SOURCE_UNREADABLE
     queue.persist_queue_snapshot(reason="test")
     workers.PENDING[:] = []
@@ -108,7 +110,7 @@ def test_unrestorable_source_holds_the_row_with_its_marker_and_a_later_grant_rel
     assert sent == []  # held, not assignable
     assert queue.resume_budget_paused_task("corrupt-1")["error"] == "pause_source_unreadable"
     assert "_budget_pause" in held and bool(continuation_refusal(held))  # retained, still held
-    source.write_bytes(original)
+    tss.put_source(tmp_path, "corrupt-1", rel, original, category="context_checkpoints", source_id="budget-pause")
     granted = queue.resume_budget_paused_task("corrupt-1")
     assert granted["ok"] is True and "released_hold" not in granted
     assert not continuation_refusal(held) and "_budget_pause_hold" not in held and "_budget_pause_resume" in held
@@ -529,7 +531,7 @@ def test_owner_wait_keeps_the_budget_paused_carrier_across_a_planned_restart(tmp
     """F5: the ONE serializer carries the paused interval, so a task that was budget
     paused and later parks in an owner wait resumes on the SAME execution clock.
     Without it the restart's finite-lifetime reader charges the pause as execution."""
-    from ouroboros import config, model_wait, owner_wait
+    from ouroboros import config, delegate_restart_records, model_wait, owner_wait
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
 
     write_task_result(tmp_path, "wait-5", STATUS_RUNNING, result="running")
@@ -548,9 +550,8 @@ def test_owner_wait_keeps_the_budget_paused_carrier_across_a_planned_restart(tmp
     assert model_wait.execution_elapsed_seconds(meta, now) == pytest.approx(370.0, abs=5.0)
 
     owner_wait.set_owner_wait(tmp_path, "wait-5", {**handoff, "state": "waiting", "started_at": started})
-    monkeypatch.setattr("ouroboros.delegate_recovery._read_restart_transaction",
-                        lambda _root, _tid: {"status": "normal_exit_acknowledged", "task_ids": ["wait-5"]})
-    monkeypatch.setattr("ouroboros.delegate_recovery._ack_direct_exec_successor", lambda _root: None)
+    delegate_restart_records.write(tmp_path, {
+        "transaction_id": "tx-5", "status": "normal_exit_acknowledged", "task_ids": ["wait-5"]})
     monkeypatch.setattr("ouroboros.cancel_intents.has_active_intent", lambda *_a, **_k: False)
     monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: 500.0)
     row = {"id": "wait-5", "_owner_wait_resume": {**handoff, "restart_transaction_id": "tx-5",
@@ -738,7 +739,7 @@ def test_assignment_keeps_a_paused_roots_reason_over_the_selection_it_ran_under(
     from ouroboros.task_results import load_task_result, write_task_result
     from supervisor.events_budget import BUDGET_HOLD_KEY, budget_hold_fact, budget_resume_dispatch_allowed, install_exact_budget_pause
     from supervisor.owner_pause_control import request_owner_pause
-    from supervisor.restart_retention import hold_stopped_queue
+    from supervisor.restart_returns import hold_stopped_queue
     from tests._budget_pause_exact_helpers import _fast_hold, _mock_pause_observation
     from tests.test_budget_pause_lineage import _member_ctx, _park, _sup
 
@@ -821,3 +822,42 @@ def test_restart_finds_source_backed_direct_park_without_queue_or_handover(tmp_p
     assert (row["pause_source"], row["state"], row["source_ref"]) == (
         "restart_during_pausing", "paused", saved.value.pause["source_ref"])
     assert row["cause"] == workers.PENDING[0]["_budget_pause"]["cause"]
+
+
+def test_same_process_queue_init_preserves_the_saved_root_fence(tmp_path, monkeypatch):
+    """Re-initializing the same live, non-empty queue (same root, same process) keeps the root latch this process
+    holds and its owed reread of unreadable saved pauses: restore returns early over a live PENDING and never rereads
+    the saved latches, so a cleared map would publish the pause away. A new binding carries nothing over."""
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import queue as queue_module
+    from supervisor import task_lifecycle
+    from supervisor.events_budget import _set_root_budget_pause_locked
+
+    fences = {}  # one isolated map behind both names, as the queue re-exports task_lifecycle's
+    monkeypatch.setattr(queue_module, "BUDGET_ROOT_FENCES", fences)
+    monkeypatch.setattr(task_lifecycle, "BUDGET_ROOT_FENCES", fences)
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    with queue._queue_lock:
+        member = _fenced_member(workers, "m-reinit", "root-reinit")
+        before = dict(_set_root_budget_pause_locked("root-reinit", {"reason": "owner"}))
+    assert before["cause"] == "owner_pause" and before["fence_id"] and before["paused_at"]
+    assert queue.publish_queue_snapshot("before_reinit") is True
+    assert load_queue_document(tmp_path, fresh=True)["budget_root_fences"] == [before]
+
+    queue.init(tmp_path)
+    assert queue.restore_pending_from_snapshot() == 0 and workers.PENDING == [member]
+    assert queue.BUDGET_ROOT_FENCES == {"root-reinit": before}
+    assert queue.publish_queue_snapshot("after_reinit") is True
+    assert load_queue_document(tmp_path, fresh=True)["budget_root_fences"] == [before]
+
+    # The owed reread itself, apart from any publication (none runs its handler here): kept by the same queue.
+    owed = {"door": "app_stop", "fences": (set(), False, False)}
+    queue.PRIOR_DIRECT_ROOTS["retry_pausing_envelopes"] = owed
+    queue.init(tmp_path)
+    assert queue.PRIOR_DIRECT_ROOTS.get("retry_pausing_envelopes") is owed
+    assert queue.BUDGET_ROOT_FENCES == {"root-reinit": before}
+
+    other = tmp_path / "other"
+    other.mkdir()
+    queue.init(other)
+    assert queue.BUDGET_ROOT_FENCES == {} and "retry_pausing_envelopes" not in queue.PRIOR_DIRECT_ROOTS

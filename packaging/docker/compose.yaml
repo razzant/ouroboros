@@ -39,6 +39,7 @@ services:
       OUROBOROS_SUBAGENT_PROJECTS_ROOT: /work/projects
       OUROBOROS_SUBAGENT_WORKTREE_ROOT: /work/subagent_worktrees
       OUROBOROS_DELIVERABLES_ROOT: /work/Deliverables
+      OUROBOROS_FILE_BROWSER_DEFAULT: /work
       HOME: /home/ouroboros
     volumes:
       - image-data:/data

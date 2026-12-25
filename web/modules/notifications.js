@@ -955,8 +955,11 @@ export function createNotifier({
     /* ONE subscription per client, on the shared socket. Rooms come and go; the
        socket and this notifier do not. `ownerVisibleChat` keeps machine traffic
        out: the hidden partition (chat 0) and A2A (negative) never notify, and
-       an unknown positive chat id is not assumed to be the owner's. */
-    function attach({ ws, ownerVisibleChat, mainChatId = MAIN_CHAT_ID } = {}) {
+       an unknown positive chat id is not assumed to be the owner's. A frame
+       dropped only because its Project-stamped room is unknown (a room can be
+       registered without `projects_changed`) asks `onUnknownRoom(id)` (the page
+       reads its state) and is routed once more when that settles. */
+    function attach({ ws, ownerVisibleChat, mainChatId = MAIN_CHAT_ID, onUnknownRoom } = {}) {
         if (!ws?.on) return () => {};
         const disposers = [];
         const known = (id) => Boolean(ownerVisibleChat ? ownerVisibleChat(id) : id === mainChatId);
@@ -972,13 +975,20 @@ export function createNotifier({
             if (!Number.isFinite(id) || id <= 0) return false;
             return known(id) || !projectStamped(frame, envelope);
         };
-        const route = (frame, kind, envelope) => {
+        const route = (frame, kind, envelope, again = false) => {
             if (destroyed || !frame || typeof frame !== 'object') return;
             try {
                 const raw = frame.chat_id !== undefined && frame.chat_id !== null
                     ? frame.chat_id : envelope?.chat_id;
-                if (!visible(raw, frame, envelope)) return;
                 const id = Number(raw);
+                if (!visible(raw, frame, envelope)) {
+                    // A positive id is dropped only as a stamped room not yet learned: one read, then one more route.
+                    if (!again && onUnknownRoom && Number.isFinite(id) && id > 0) {
+                        const retry = () => route(frame, kind, envelope, true);
+                        void new Promise((settle) => settle(onUnknownRoom(id))).then(retry, retry);
+                    }
+                    return;
+                }
                 const inProjectRoom = projectStamped(frame, envelope)
                     || (Number.isFinite(id) && id > 0 && id !== mainChatId && known(id));
                 const context = { kind, isMain: !inProjectRoom };

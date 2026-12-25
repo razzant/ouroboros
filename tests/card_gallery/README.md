@@ -84,8 +84,8 @@ seams — header routing, the one-snapshot rule, scene validation, the reads-onl
 A task card or Share scene is one task in a data root of its own: its narration through the worker's emit and the
 supervisor's send handler, its answer through the end-of-task pipeline (`emit_task_results`) and that handler, a
 running or paused task as the queue keeps it, and then the gateway's history, census and task-detail readers. The
-recording pins the clock and uuid4 and names the root `/gallery-data`; the free host-facts row is left out (its stored
-row names the temporary folders, so its address would differ by machine). Settings › Agents reads the settings
+recording pins the clock, counts only terminal projection tokens and names the root `/gallery-data`. It omits the
+free host-facts row: temporary folder names would change its address by machine. Settings › Agents reads the settings
 producer's answer for a synthetic roster, cut to the keys the page reads (the rest name the machine's folders), beside
 the review pool the same roster gives.
 

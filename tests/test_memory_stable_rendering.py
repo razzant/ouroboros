@@ -1,4 +1,5 @@
 """Source revisions and selected forms, rather than start allowances, determine memory bytes."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ def test_two_production_starts_keep_story_and_authored_note_bytes(monkeypatch):
     original, snap = plan()
     note = {"id": "note-one", "date": "2026-10-22", "role": "root", "text": "A durable thought.\nIts reason."}
     snap = dataclasses.replace(snap, room={**snap.room, "notes": [note]})
-    core = dataclasses.replace(original.core, memory_view_json=mv.snapshot_json(snap))
+    core = dataclasses.replace(original.core, memory_view=canonical_view(snap))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     def start(window, source=core):
         return cf.build_context_fit_plan(None, source, {"id": "story001", "type": "task"}, preferred_mode="max",
@@ -24,7 +25,7 @@ def test_two_production_starts_keep_story_and_authored_note_bytes(monkeypatch):
     assert blocks(small) == blocks(large)
     assert "A durable thought." in json.dumps(blocks(small))
     changed = dataclasses.replace(snap, room={**snap.room, "notes": [{**note, "text": "A corrected thought."}]})
-    revised = start(200_000, dataclasses.replace(core, memory_view_json=mv.snapshot_json(changed)))
+    revised = start(200_000, dataclasses.replace(core, memory_view=canonical_view(changed)))
     assert blocks(revised) != blocks(small)
     assert blocks(revised)[:-1] == blocks(small)[:-1]  # only the authored room note changed
 

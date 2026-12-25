@@ -22,8 +22,14 @@ def _reset_writer_admission(monkeypatch):
     import supervisor.restart_retention as retention
     import supervisor.workers as workers
     from ouroboros import store_switch
+    from supervisor import queue, queue_publication, queue_snapshot
 
     monkeypatch.setattr(retention, "_update_returns", {})
+    monkeypatch.setattr(queue_snapshot, "_RESTORING", {})  # this process's boot owes or failed no restore (#5136)
+    monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {})
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", {str(queue.QUEUE_SNAPSHOT_PATH.absolute())})
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: True)
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)  # real Git matrix: test_update_preconditions
     # The synthetic SHAs here name no tree: the subject is the ordinary door, whose target
     # carries the store (the authority switch of a store-less target: test_store_activation).
@@ -31,6 +37,30 @@ def _reset_writer_admission(monkeypatch):
     workers.open_repo_writer_admission()
     yield
     workers.open_repo_writer_admission()
+
+
+@pytest.mark.parametrize("door, strategy, expected", [
+    ("smart", "", "apply-1"), ("replace_recovery", "replace", "apply-1"),
+    ("manual_rollback", "", ""), ("replace_recovery", "", ""),
+])
+def test_rollback_preserves_only_the_matching_apply_return_during_marker_cleanup(monkeypatch, door, strategy, expected):
+    from supervisor import git_ops_reset, update_merge, workers
+
+    workers.close_repo_writer_admission("managed_update:" + door, "" if door == "manual_rollback" else "apply-1")
+    monkeypatch.setattr(git_ops_reset, "_record_checkout_facts", lambda facts: None)
+    monkeypatch.setattr(update_merge, "_log_supervisor", lambda event: True)
+    seen = []
+
+    def clear():
+        seen.append((workers.repo_writer_admission_closed(), workers._repo_writer_return_id))
+        return True
+
+    monkeypatch.setattr(update_merge, "clear_update_tx", clear)
+    monkeypatch.setattr(workers, "open_repo_writer_admission_after_update_abort", workers.open_repo_writer_admission)
+    ok, _ = update_merge._finish_rollback({"strategy": strategy}, BASE, "ouroboros", "smoke",
+                                          update_merge.StashRestoreResult("restored"), True)
+    assert ok and seen == [("managed_update:rollback", expected)]
+    assert not workers.repo_writer_admission_closed() and not workers._repo_writer_return_id
 
 
 def _plan(**over):
@@ -65,6 +95,21 @@ def _body(response):
     return json.loads(response.body)
 
 
+def _no_ignored_at_risk(monkeypatch):
+    """Stub the ignored-file precheck where fake Git names no tree it could read
+    (its real-Git matrix lives in test_git_ops_rescue_snapshot); records each target checked."""
+    import supervisor.git_ops_rescue as git_ops_rescue
+
+    checked = []
+
+    def _refusal(target_ref="HEAD", **_kwargs):
+        checked.append(target_ref)
+        return ""
+
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", _refusal)
+    return checked
+
+
 def _review_catalog(*routes):
     """An owner catalog the real pool builder turns into ReviewSlots (#1881)."""
     return json.dumps({"enabled": True, "items": [
@@ -89,7 +134,7 @@ def test_update_has_no_filename_based_protected_route():
 def test_other_owner_repo_mutations_share_the_managed_update_lock():
     for endpoint in (control.api_reset, control.rollback_through_door, control.api_git_promote):
         assert "_acquire_repo_mutation_lock" in inspect.getsource(endpoint)
-    assert "rollback_through_door" in inspect.getsource(control._git_rollback_fenced)
+    assert "rollback_through_door" in inspect.getsource(control.api_git_rollback)
     # Reset must not unlink the directory containing the lock while holding it.
     reset_source = inspect.getsource(control.api_reset)
     assert '"locks"' not in reset_source
@@ -100,11 +145,13 @@ def test_manual_restore_uses_writer_fence_before_reset(monkeypatch):
 
     lock = object()
     released = []
+    monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")  # the writer fence is the unit under test
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (lock, None))
     monkeypatch.setattr(control, "_release_repo_mutation_lock", released.append)
     monkeypatch.setattr(
         git_ops, "git_capture", lambda _cmd: (0, TARGET, "")
     )
+    checked = _no_ignored_at_risk(monkeypatch)  # synthetic SHA: the precheck is the stub's to clear
     monkeypatch.setattr(
         control, "_quiesce_repo_writers", lambda _reason: ["active:direct_chat"]
     )
@@ -121,6 +168,7 @@ def test_manual_restore_uses_writer_fence_before_reset(monkeypatch):
     assert response.status_code == 409
     assert _body(response)["reason"] == "update_writer_fence_blocked"
     assert released == [lock]
+    assert checked == [TARGET]  # the door checks the exact resolved SHA before stopping any writer
 
 
 def test_repo_mutation_lock_contention_is_a_clear_409(monkeypatch):
@@ -223,9 +271,9 @@ def test_restore_keeps_the_event_loop_responsive(monkeypatch):
     def blocked_restore(*_args, **_kwargs):
         started.set()
         assert release.wait(2)
-        return JSONResponse({"status": "ok"})
+        return 200, {"status": "ok"}
 
-    monkeypatch.setattr(control, "_git_rollback_fenced", blocked_restore)
+    monkeypatch.setattr(control, "rollback_through_door", blocked_restore)
 
     async def exercise():
         task = asyncio.create_task(control.api_git_rollback(_Request({"target": "v1"})))
@@ -367,18 +415,19 @@ def test_smart_update_routes_conflicting_plan_to_assisted(monkeypatch):
 
 
 def test_assisted_update_refuses_before_mutation_when_budget_is_exhausted(monkeypatch):
-    import supervisor.git_ops as git_ops
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
+
     import supervisor.state as state
 
     monkeypatch.setattr(state, "load_state", lambda: {})
     monkeypatch.setattr(state, "budget_remaining", lambda *_args, **_kwargs: 0.0)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
     monkeypatch.setattr(
-        git_ops,
-        "_create_rescue_snapshot",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("budget refusal must happen before rescue/materialization")
-        ),
+        "supervisor.workers.handoff_repo_writer_admission",
+        lambda *_args, **_kwargs: pytest.fail("budget refusal must precede resolver setup"),
     )
 
     response = control._start_assisted_merge_fenced(_plan(
@@ -392,6 +441,154 @@ def test_assisted_update_refuses_before_mutation_when_budget_is_exhausted(monkey
     assert "needs model budget" in _body(response)["error"]
 
 
+@pytest.mark.parametrize("restore", ["pre_init", "owed", "running", "failed", "after_restore", "finishes_during_unwind"])
+def test_assisted_update_waits_for_the_saved_queue_restore_before_any_mutation(monkeypatch, restore):
+    """Unwind the refused assisted update without staging conflicts or starting any worker ahead of boot."""
+    import supervisor.git_ops as git_ops
+    from ouroboros import config
+    from supervisor import queue, queue_publication, queue_snapshot, update_merge, workers
+
+    monkeypatch.setattr(config, "load_settings", lambda **_: {}
+                        if restore == "pre_init" else {"OPENROUTER_API_KEY": "synthetic-key"})
+    key = str(queue.QUEUE_SNAPSHOT_PATH.absolute())
+    monkeypatch.setattr(queue_snapshot, "_RESTORED", set())  # no restore of this process decided it
+    ready = threading.Event()
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", ready.is_set)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", False)  # this generation's boot has not spawned its pool yet
+    if restore == "pre_init":  # the door serves before workers.init and in a service without a provider: none owed
+        monkeypatch.setattr(queue, "INITIALIZED", False)
+    elif restore == "failed":
+        monkeypatch.setattr(queue_snapshot, "_RESTORE_FAILED", {key: "unreadable"})
+    elif restore == "after_restore":
+        queue_snapshot._RESTORED.add(key)
+    else:  # owed by queue init, or being read on the boot thread
+        monkeypatch.setattr(queue_snapshot, "_RESTORING", {key: queue_snapshot._OWED if restore == "owed" else 0})
+    restored_stashes, spawned = [], []
+    tx = {"phase": "stashing_local_work", "stash_sha": "fixture-stash", "local_work_carrier": "stash"}
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
+
+    def restore_stash(tx, context):
+        restored_stashes.append((tx["stash_sha"], context))
+        if restore == "finishes_during_unwind":  # the queue decided; the boot thread still owns its first spawn
+            queue_snapshot._RESTORED.add(key)
+        return SimpleNamespace(note="local work restored", complete=True)
+
+    monkeypatch.setattr(update_merge, "restore_stash_with_marker", restore_stash)
+    monkeypatch.setattr(update_merge, "clear_update_tx", lambda: True)
+    monkeypatch.setattr(workers, "WORKERS", {})
+    monkeypatch.setattr(workers, "RUNNING", {})
+    monkeypatch.setattr(workers, "spawn_workers", lambda *args, **kwargs: spawned.append((args, kwargs)))
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("the saved queue's wait refuses before rescue/materialization")))
+    workers.close_repo_writer_admission("managed_update:smart")
+
+    response = control._start_assisted_merge_fenced(_plan(
+        kind="conflicting", local_dirty_count=1, code_conflict_paths=["local.py"],
+    ), tx)
+
+    needed = "Set up a model provider in Settings" if restore == "pre_init" else "restored its saved task queue"
+    assert response.status_code == 409 and needed in _body(response)["error"]
+    assert _body(response)["stash_note"] == "local work restored"
+    assert restored_stashes == [("fixture-stash", "assisted_admission_failed")]
+    assert not workers.repo_writer_admission_closed()
+    assert spawned == []
+
+    queue_snapshot._RESTORING.clear()
+    queue_snapshot._RESTORE_FAILED.clear()
+    queue_snapshot._RESTORED.add(key)
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    assert queue_snapshot.saved_queue_decision() is False
+    workers.close_repo_writer_admission("managed_update:smart")
+    control._respawn_workers_after_failed_update()
+    assert spawned == [] and not workers.repo_writer_admission_closed(), "queue decided; boot still owns the first spawn"
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", True)  # its boot spawned the pool; its loop has not ticked yet
+    workers.close_repo_writer_admission("managed_update:smart")
+    control._respawn_workers_after_failed_update()
+    assert len(spawned) == 1 and not ready.is_set() and not workers.repo_writer_admission_closed()
+
+
+@pytest.mark.parametrize("queue_state", ["undecided", "pre_init", "after_restore", "providerless"])
+def test_smart_apply_refuses_a_conflict_before_stopping_anything_while_the_queue_waits(monkeypatch, queue_state):
+    from ouroboros import config
+    from supervisor import queue, queue_publication, queue_snapshot, update_merge
+
+    monkeypatch.setattr(config, "load_settings", lambda **_: {}
+                        if queue_state == "providerless" else {"OPENROUTER_API_KEY": "synthetic-key"})
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **kw: _plan(kind="conflicting"))
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: {})
+    monkeypatch.setattr(update_merge, "acquire_update_lock", lambda: object())
+    monkeypatch.setattr(update_merge, "release_update_lock", lambda lock: None)
+    monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
+    if queue_state in ("pre_init", "providerless"):
+        monkeypatch.setattr(queue, "INITIALIZED", False)
+    elif queue_state == "after_restore":
+        monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: False)
+    else:
+        monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: True)
+    monkeypatch.setattr(control, "_quiesce_repo_writers", lambda *a: pytest.fail("refusal must not prepare a new door"))
+    monkeypatch.setattr(control.update_progress, "begin", lambda **kw: pytest.fail("refusal is not an admitted attempt"))
+    reply = control._apply_smart_update_fenced(None, expected_base_sha=BASE, expected_target_sha=TARGET)
+    needed = "Set up a model provider in Settings" if queue_state == "providerless" else "restored its saved task queue"
+    assert reply.status_code == 409 and needed in _body(reply)["error"]
+
+
+@pytest.mark.parametrize("queue_state", ["undecided", "pre_init", "after_restore"])
+def test_a_dirty_conflict_is_stashed_and_its_clean_replan_applies_while_the_queue_waits(monkeypatch, queue_state):
+    """Only a conflict on an already clean base is refused before the stop: an unstaged edit that conflicts goes through
+    the stash, and the clean replan applies like any clean update; a conflict left after it meets the assisted refusal
+    (#5136)."""
+    from supervisor import queue, queue_publication, queue_snapshot
+
+    if queue_state == "pre_init":
+        monkeypatch.setattr(queue, "INITIALIZED", False)
+    elif queue_state == "after_restore":
+        monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: False)
+    else:
+        monkeypatch.setattr(queue_snapshot, "saved_queue_decision", lambda: True)
+    dirty = _plan(kind="conflicting", local_dirty_count=2, merge_commit="", code_conflict_paths=["ouroboros/loop.py"])
+    stops = []
+    _wire_smart(monkeypatch, [dirty, _plan()])
+    monkeypatch.setattr(control, "_quiesce_repo_writers", lambda reason: stops.append(reason) or [])
+    monkeypatch.setattr(control, "_apply_clean_merge_fenced",
+                        lambda _request, plan, _tx: JSONResponse({"route": "clean", "target": plan["target_sha"]}))
+    monkeypatch.setattr(control, "_start_assisted_merge_fenced",
+                        lambda *_args: pytest.fail("a clean replan never reaches the assisted lane"))
+
+    response = asyncio.run(control._apply_smart_update(_Request(), expected_base_sha=BASE, expected_target_sha=TARGET))
+
+    assert _body(response) == {"route": "clean", "target": TARGET} and stops == ["smart"]
+
+
+def test_a_conflict_left_after_the_clean_replan_restarts_the_pool_its_boot_spawned_before_the_first_tick(monkeypatch):
+    """The boot restored the saved queue and made its only spawn; its loop has not ticked. A dirty conflict passes the
+    early refusal and stops that pool, its clean replan still conflicts and the assisted lane refuses on the queue's
+    wait: the unwind restarts the pool exactly once, as no later boot step would (R4-06, #5136)."""
+    from ouroboros import config
+    from supervisor import queue_publication, workers
+
+    monkeypatch.setattr(config, "load_settings", lambda **_: {"OPENROUTER_API_KEY": "synthetic-key"})
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda: False)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", True)
+    monkeypatch.setattr(workers, "WORKERS", {})
+    monkeypatch.setattr(workers, "RUNNING", {})
+    spawned, stops = [], []
+    monkeypatch.setattr(workers, "spawn_workers", lambda *args, **kwargs: spawned.append((args, kwargs)))
+    conflict = {"kind": "conflicting", "merge_commit": "", "code_conflict_paths": ["ouroboros/loop.py"]}
+    _wire_smart(monkeypatch, [_plan(local_dirty_count=2, **conflict), _plan(**conflict)])
+
+    def quiesce(reason):  # the writer fence stops the pool behind a closed admission, as the real one does
+        stops.append(reason)
+        workers.close_repo_writer_admission(f"managed_update:{reason}")
+        return []
+
+    monkeypatch.setattr(control, "_quiesce_repo_writers", quiesce)
+
+    response = asyncio.run(control._apply_smart_update(_Request(), expected_base_sha=BASE, expected_target_sha=TARGET))
+
+    assert response.status_code == 409 and "restored its saved task queue" in _body(response)["error"]
+    assert stops == ["smart"] and len(spawned) == 1 and not workers.repo_writer_admission_closed()
+
+
 @pytest.mark.parametrize("remaining", [0.4, 0.0])
 def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch, tmp_path, remaining):
     """#1487: the assisted update's money preflight is the reservation's own rule.
@@ -402,13 +599,18 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
     import ouroboros.usage_admission as usage_admission
     import supervisor.git_ops as git_ops
     import supervisor.state as state
+    from tests._usage_store_testing import fresh_tariff_reads
 
-    class ReachedRescue(Exception):
+    class Admitted(Exception):
         pass
 
     monkeypatch.setattr(state, "load_state", lambda: {})
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: remaining)
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: remaining)  # live, too
+    fresh_tariff_reads(monkeypatch)  # #5062: no catalog prices its actors, so at no room they pay
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    monkeypatch.setattr("supervisor.queue_snapshot.saved_queue_ready", lambda: True)
+    monkeypatch.setattr("supervisor.update_merge.existing_failed_update_ref", lambda *_a, **_kw: "")
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
     (tmp_path / "logs").mkdir()
     api_row, priced = {"kind": "api_model", "target_id": "openai/gpt-test"}, []
@@ -422,9 +624,9 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
             "remaining_usd": kwargs.get("remaining_usd_override"),
         },
     )
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot",
-                        lambda *_a, **_k: (_ for _ in ()).throw(ReachedRescue()))
-    plan = _plan(kind="conflicting", local_dirty_count=0, local_snapshot=BASE, code_conflict_paths=["local.py"])
+    monkeypatch.setattr("supervisor.workers.handoff_repo_writer_admission",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(Admitted()))
+    plan = _plan(kind="conflicting", code_conflict_paths=["local.py"])
     tx = {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"}
 
     if remaining <= 0:
@@ -432,7 +634,7 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
         assert response.status_code == 409
         assert "needs model budget" in _body(response)["error"]
         return
-    with pytest.raises(ReachedRescue):
+    with pytest.raises(Admitted):  # passed money admission; stop before the real resolver setup
         control._start_assisted_merge_fenced(plan, tx)
     events = [json.loads(line) for line in (tmp_path / "logs" / "supervisor.jsonl").read_text().splitlines()]
     estimate = [e for e in events if e["type"] == "managed_update_wave_estimate"]
@@ -441,6 +643,20 @@ def test_assisted_update_money_preflight_decides_on_known_room_only(monkeypatch,
     assert len(estimate) == 1 and estimate[0]["estimated_wave_usd"] == 3.21
     assert estimate[0]["exceeds_known_remaining"] is True and estimate[0]["remaining_usd"] == 0.4
     assert not [e for e in events if e["type"] == "managed_update_wave_floor_refused"]
+
+
+def _reach_the_global_limit(root, monkeypatch):
+    """$1 known against a $1 TOTAL_BUDGET: the reached global limit at which only paid seats are refused."""
+    from ouroboros import usage_accounting as ua, usage_store
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    (root / "state").mkdir(parents=True, exist_ok=True)
+    usage_store.migrate_from_journal(root)
+    spent = ua.reserve_attempt(ua.AttemptRequest(model="openai/gpt-5.2", provider="openai", reservation_usd=1.0,
+                                                 drive_root=root, task_id="spender", root_task_id="spender",
+                                                 source="test", global_limit_usd=1.0))
+    ua.mark_dispatched(spent)
+    ua.settle_attempt(spent, {}, cost_usd=1.0, cost_final=True)
 
 
 _PRICED_ROW = {"kind": "api_model", "target_id": "openai/gpt-test"}
@@ -461,11 +677,10 @@ def test_assisted_update_admits_and_prices_the_selected_review_seat(monkeypatch,
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.review_substrate import ReviewSlot
     from ouroboros.tools.review_admission import managed_update_wave_estimate
-    from supervisor import state, worker_assignment
+    from supervisor import state
 
-    monkeypatch.setattr(worker_assignment, "needs_paid_admission", lambda task: False)
+    monkeypatch.setattr("ouroboros.usage_admission.needs_paid_admission", lambda *_a, **_k: False)
     monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
     monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "")
     monkeypatch.delenv("OUROBOROS_REVIEW_MAX_TOKENS", raising=False)
     slots = [ReviewSlot("session", "codex=fixture", route=ReviewRouteKind.AGENT_SESSION),
@@ -479,11 +694,34 @@ def test_assisted_update_admits_and_prices_the_selected_review_seat(monkeypatch,
     monkeypatch.setattr(pricing, "_cached_pricing", {key: rows})
     monkeypatch.setattr(pricing, "_pricing_fetched_at", {key: time.time()})
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: pytest.fail(f"unexpected fetch {args}"))
+    _reach_the_global_limit(tmp_path, monkeypatch)  # a reached limit asks which seats need paid admission
 
     assert control._assisted_update_pays() is pays
     event = managed_update_wave_estimate(0.0)
     assert event["estimated_wave_usd"] == estimate
     assert event["unpriced_slots"] == int(estimate is None) and event["session_slots"] == 1
+
+
+@pytest.mark.parametrize(("seat", "pays"), [("vendor/free-model", False), ("vendor/paid-model", True)])
+def test_assisted_update_reads_a_cold_seat_tariff_on_its_request_thread(monkeypatch, tmp_path, seat, pays):
+    """#5062: at a reached limit the assisted update reads, on its own request thread, the tariff of an API reviewer
+    seat this process does not hold: an all-$0 seat is admitted, a positive one refuses; nothing else reads one."""
+    import threading
+    from ouroboros import reviewer_slot_config
+    from ouroboros.review_substrate import ReviewSlot
+    from supervisor import state
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    monkeypatch.setattr(state, "DRIVE_ROOT", tmp_path)
+    # The one live limit, read by Main's question and the wave's global axis alike: a zero allowance, reached.
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)
+    monkeypatch.setenv("OUROBOROS_MODEL", "claudexor::codex=gpt-6-astra")  # Main, its resolver, runs free
+    monkeypatch.setenv("OUROBOROS_OR_PROVIDER", "")
+    monkeypatch.setattr(reviewer_slot_config, "review_pool_slots",
+                        lambda: [ReviewSlot("critic", seat, use_local=False, processing_preference="")])
+    assert control._assisted_update_pays() is pays
+    assert [(model, thread) for model, thread, _q in tariffs.reads] == [(seat, threading.current_thread().name)]
 
 
 @pytest.mark.parametrize(("pool", "wave"), [
@@ -517,7 +755,8 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
     (tmp_path / "logs").mkdir()
     calls = []
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: None)
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot",
+                        lambda *_a, **_k: calls.append("rescue") or {"path": str(tmp_path / "rescue")})
     monkeypatch.setattr(
         git_ops, "_collect_repo_sync_state",
         lambda: {
@@ -535,6 +774,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
         return 0, "", ""
 
     monkeypatch.setattr(git_ops, "git_capture", _capture)
+    checked = _no_ignored_at_risk(monkeypatch)  # synthetic SHAs: the precheck is the stub's to clear
     monkeypatch.setattr(state, "load_state", lambda: {"owner_chat_id": 1})
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 10.0)
     monkeypatch.setattr(update_merge, "create_rescue_local_ref", lambda _sha: True)
@@ -584,6 +824,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
     response = control._start_assisted_merge_fenced(_plan(
         kind="conflicting", local_dirty_count=1,
         local_snapshot=BASE, code_conflict_paths=["ouroboros/config.py"],
+        _ignored_merge_tree="d" * 40, _ignored_conflict_trees=("e" * 40, "f" * 40),
     ), {"phase": "stashing_local_work", "stash_sha": "", "local_work_carrier": "none"})
 
     assert response.status_code == expected_status
@@ -591,7 +832,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
         # The owner-control path is preloaded AFTER the resolver proof and BEFORE
         # the first destructive step writes conflict markers into the tree (#283).
         assert calls == [
-            "close_gate", f"resolver_ready:{BASE}", "preload", "tx:materializing_assisted",
+            "close_gate", f"resolver_ready:{BASE}", "preload", "rescue", "tx:materializing_assisted",
             "materialize", "tx:assisted_resolution", "enqueue",
         ]
     else:
@@ -603,6 +844,7 @@ def test_assisted_resolver_boots_before_conflicts_reach_live_tree(
     [estimate] = [e for e in events if str(e.get("type")).startswith("managed_update_wave_estimate")]
     assert estimate == {"ts": estimate["ts"], "type": "managed_update_wave_estimate",
                         "exceeds_known_remaining": False, "remaining_usd": 10.0, **wave}
+    assert checked == (["d" * 40] if ready else [])  # one transition check, not a second check of HEAD
 
 
 def test_stash_lookup_unknown_keeps_the_durable_tx_for_boot(monkeypatch):
@@ -613,6 +855,8 @@ def test_stash_lookup_unknown_keeps_the_durable_tx_for_boot(monkeypatch):
     import supervisor.update_merge as update_merge
 
     monkeypatch.setattr(git_ops, "git_capture", lambda cmd: (0, " M dirty.txt", ""))
+    checked = _no_ignored_at_risk(monkeypatch)  # synthetic dirty tree: stub the precheck
+    monkeypatch.setattr("supervisor.git_ops_rescue.checked_update_rescue", lambda *_a: ("/rescue", ""))
     writes, cleared = [], []
     monkeypatch.setattr(update_merge, "write_update_tx", lambda tx: writes.append(dict(tx)))
     monkeypatch.setattr(
@@ -631,9 +875,37 @@ def test_stash_lookup_unknown_keeps_the_durable_tx_for_boot(monkeypatch):
 
     assert tx is None and failure is not None
     assert failure.status_code == 409
-    assert _body(failure)["reason"] == "stash_lookup_unknown"
+    body = _body(failure)
+    assert body["reason"] == "stash_lookup_unknown" and body["rescue_path"] == "/rescue"
+    assert "untracked" in body["stash_note"] and "normalize" in body["stash_note"]
     assert writes, "the durable stashing_local_work tx was never written"
+    assert writes[0]["stash_rescue_path"] == "/rescue"
     assert cleared == [], "the tx was cleared — boot can no longer recover the stash"
+    assert checked == ["HEAD"]  # the stash prologue checks HEAD: git stash push -u resets to it
+
+
+def test_prestash_refusal_uses_stash_order_and_publishes_optional_recovery_fields(monkeypatch):
+    from ouroboros.gateway.schema import contract_document
+    from supervisor import git_ops, git_ops_rescue, update_merge
+
+    monkeypatch.setattr(git_ops, "git_capture", lambda _cmd: (0, "?? draft.txt", ""))
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
+    checks = []
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda **kw: checks.append(kw) or "")
+    monkeypatch.setattr(git_ops_rescue, "checked_update_rescue", lambda *_a: ("/partial-rescue", "copy incomplete"))
+    monkeypatch.setattr(update_merge, "stash_local_changes_for_update", lambda _id: pytest.fail("unsafe stash started"))
+
+    tx, response = control._stash_local_work_fenced(branch="ouroboros", base_sha=BASE, target_sha=TARGET, plan={})
+
+    assert checks == [{"before_stash": True}]
+    assert tx is None and response.status_code == 409
+    body = _body(response)
+    assert body["rescue_path"] == "/partial-rescue" and body["reason"] == "update_rescue_incomplete"
+    schemas = contract_document()["schemas"]
+    plan = schemas["UpdatePreflightResponse"]["properties"]["merge_plan"]
+    for schema, field in ((schemas["UpdateApplyErrorResponse"], "rescue_path"), (plan, "reason")):
+        assert schema["properties"][field]["type"] == "string"
+        assert field not in schema.get("required", ())
 
 
 def test_resolver_fence_blockers_still_unwind_the_stash(monkeypatch):
@@ -747,7 +1019,7 @@ def test_clean_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
 
     writes = []
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
-    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: None)
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", lambda *_a, **_k: {"path": "/rescue"})
     monkeypatch.setattr(
         git_ops, "_collect_repo_sync_state",
         lambda: {
@@ -765,6 +1037,7 @@ def test_clean_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
         return 0, "", ""
 
     monkeypatch.setattr(git_ops, "git_capture", _capture)
+    checked = _no_ignored_at_risk(monkeypatch)  # synthetic SHAs: the precheck is the stub's to clear
     monkeypatch.setattr(update_merge, "write_update_tx", lambda tx: writes.append(dict(tx)))
     monkeypatch.setattr(update_merge, "apply_managed_merge_update", lambda *_a: (True, "ok"))
     monkeypatch.setattr(update_merge, "update_restart_smoke", lambda: {"ok": True})
@@ -777,6 +1050,7 @@ def test_clean_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
 
     assert response.status_code == 200
     assert [tx["pre_restart_smoke"] for tx in writes] == ["pending", "passed"]
+    assert checked == [TARGET]  # the late check clears the exact merge commit before applying
 
 
 def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
@@ -785,6 +1059,7 @@ def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
 
     writes = []
     plans = iter([_plan(), _plan()])
+    checked = _no_ignored_at_risk(monkeypatch)
     monkeypatch.setattr(git_ops, "BRANCH_DEV", "ouroboros")
     monkeypatch.setattr(git_ops, "_write_update_intent", lambda _intent: None)
     monkeypatch.setattr(git_ops, "checkout_and_reset", lambda *_a, **_k: (True, "ok"))
@@ -809,6 +1084,7 @@ def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
 
     assert response.status_code == 200
     assert [tx["pre_restart_smoke"] for tx in writes] == ["pending", "pending", "passed"]
+    assert checked == [TARGET]
 
 
 @pytest.mark.parametrize("service, blocked", [
@@ -818,13 +1094,18 @@ def test_replace_apply_publishes_smoke_proof_only_after_pass(monkeypatch):
     ({"state": "stopped", "cleanup_dispatched": False}, True),
 ])
 def test_writer_fence_order(monkeypatch, service, blocked):
+    import ouroboros.maintenance as maintenance
     import ouroboros.process_custody as process_custody
     import ouroboros.tools.services as services
+    import supervisor.restart_retention as returns
     import supervisor.workers as workers
 
-    calls = []
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason: calls.append("close"))
+    calls, capture = [], returns.capture_update_returns
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
+    # The server's own maintenance yields after the direct drain and before anything is captured or stopped.
+    monkeypatch.setattr(maintenance.child, "settle", lambda _window: calls.append("yield") or [])
+    monkeypatch.setattr(returns, "capture_update_returns", lambda *a, **kw: calls.append("capture") or capture(*a, **kw))
     monkeypatch.setattr(
         workers,
         "kill_workers_for_update",
@@ -848,14 +1129,14 @@ def test_writer_fence_order(monkeypatch, service, blocked):
     )
 
     assert control._quiesce_repo_writers("test") == (["service:test"] if blocked else [])
-    assert calls == ["close", "drain", "kill_workers", "kill_services", "quiesce_custody"]
+    assert calls == ["close", "drain", "yield", "capture", "kill_workers", "kill_services", "quiesce_custody"]
 
 
 def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
     import supervisor.workers as workers
 
     calls = []
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason: calls.append("close"))
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
     monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or ["direct_chat"])
     monkeypatch.setattr(workers, "open_repo_writer_admission", lambda: calls.append("open"))
     monkeypatch.setattr(
@@ -868,6 +1149,118 @@ def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
 
     assert blockers == ["active:direct_chat"]
     assert calls == ["close", "drain", "open"]
+
+
+@pytest.mark.parametrize("held, blockers, returned, restart, says", [
+    # An open gate with no teardown: this attempt stopped nothing, whatever the blocker is called.
+    (False, ["maintenance:promotion"], None, False, "stopped no work"),
+    (False, ["owner_wait_handoff:RuntimeError: boom"], None, False, "stopped no work"),
+    (False, ["active:Main conversation"], None, False, "No work was stopped"),
+    # A closed gate: work is held, by this attempt's teardown or by an earlier refused stop a second Update met
+    # (that one stopped nothing itself, so the sentence names the held work and no stop of this attempt).
+    (True, ["custody_service:4242"], None, True, "Work is held"),
+    (True, ["worker:7"], None, True, "Work is held"),
+    (True, ["saved_work_handoff:RuntimeError: previous update return handoff is still unresolved"], None, True,
+     "Work is held"),
+    # The one path that returns work after a teardown (the history reader): its outcome decides.
+    (False, ["room history reader stop unconfirmed"], True, False, "released its hold"),
+    (False, ["room history reader stop unconfirmed"], False, True, "workers did not start again"),
+])
+def test_a_fence_refusal_reports_what_it_left_behind(held, blockers, returned, restart, says):
+    """``restart_required`` follows facts, not the blocker's spelling: the writer gate still closed, or a return
+    after teardown that left no pool. A refusal that stopped nothing asks for no restart (razzant/ouroboros#5681),
+    and each sentence says only what its facts establish: the instruction to restart exactly with the flag."""
+    import supervisor.workers as workers
+
+    if held:
+        workers.close_repo_writer_admission("managed_update:smart", "return-id")
+    try:
+        body = _body(control._fence_failure(blockers, returned=returned))
+    finally:
+        workers.open_repo_writer_admission()
+    assert (body["reason"], body["blockers"], body["restart_required"]) == ("update_writer_fence_blocked", blockers, restart)
+    assert says in body["error"], body["error"]
+    assert ("Restart Ouroboros to continue" in body["error"]) is restart, body["error"]
+    assert "repository was not changed" in body["error"]
+
+
+def test_a_fence_refusal_beside_a_stash_note_leaves_the_local_files_to_the_note():
+    """The stash unwind may have left local files in the stash: its note says where they are, so the sentence
+    beside it does not call the repository unchanged (the resolver refusal is the one path that carries a note)."""
+    import supervisor.workers as workers
+
+    workers.close_repo_writer_admission("managed_update:smart", "return-id")
+    try:
+        body = _body(control._fence_failure(["resolver:worker:7"], stash_note="they stay in update stash aaaaaaaaaaaa"))
+    finally:
+        workers.open_repo_writer_admission()
+    assert body["restart_required"] is True and body["stash_note"] == "they stay in update stash aaaaaaaaaaaa"
+    assert "Nothing was applied" in body["error"] and "Work is held" in body["error"]
+    assert "repository was not changed" not in body["error"]
+
+
+@pytest.mark.parametrize("reopened, boot_started, start, expected", [
+    (True, True, lambda **_kw: True, True),
+    (True, False, lambda **_kw: pytest.fail("boot owns the first start"), True),
+    (False, True, lambda **_kw: pytest.fail("no pool behind a held gate"), False),
+    (True, True, lambda **_kw: False, False),  # the pool stays disabled for another reason
+    (True, True, lambda **_kw: (_ for _ in ()).throw(OSError("no process")), False),  # the owed start failed
+])
+def test_the_abort_recovery_reports_whether_work_can_run_again(monkeypatch, reopened, boot_started, start, expected):
+    """A reopened gate is not a working pool: the recovery answers for both, so the refusal after a returned
+    teardown keeps Restart on screen when the owed pool start failed."""
+    import supervisor.workers as workers
+
+    monkeypatch.setattr(workers, "open_repo_writer_admission_after_update_abort", lambda _reason="": reopened)
+    monkeypatch.setattr(workers, "BOOT_POOL_STARTED", boot_started)
+    monkeypatch.setattr(workers, "ensure_worker_pool_started", start)
+    assert control._respawn_workers_after_failed_update() is expected
+
+
+def test_unsettled_maintenance_declines_before_any_capture_or_kill(monkeypatch):
+    """A helper of the server that will not end costs this one attempt: the gate reopens with no return captured,
+    no handoff prepared and no worker touched (razzant/ouroboros#5681)."""
+    import ouroboros.maintenance as maintenance
+    import supervisor.restart_retention as returns
+    import supervisor.workers as workers
+    from ouroboros.config import REPO_WRITER_DRAIN_SEC
+
+    calls = []
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
+    monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
+    monkeypatch.setattr(workers, "open_repo_writer_admission", lambda: calls.append("open"))
+    monkeypatch.setattr(maintenance.child, "settle", lambda window: calls.append(("yield", window)) or ["promotion"])
+    monkeypatch.setattr(returns, "capture_update_returns", lambda *_a, **_kw: calls.append("capture"))
+    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **_kwargs: calls.append("kill") or [])
+
+    assert control._quiesce_repo_writers("test") == ["maintenance:promotion"]
+    assert calls == ["close", "drain", ("yield", REPO_WRITER_DRAIN_SEC), "open"]
+
+
+def test_the_door_asks_no_lane_of_a_maintenance_module_this_process_never_loaded(monkeypatch):
+    """A process that never loaded the maintenance module has no lane and no child. The door settles nothing there
+    and imports nothing after its gate is closed, so Restore still works on a tree where that module cannot be
+    imported; a loaded module's lanes are asked (the order test above)."""
+    import sys
+
+    import ouroboros.maintenance as maintenance
+    import supervisor.restart_retention as returns
+    import supervisor.workers as workers
+
+    calls = []
+
+    def capture(*_a, **_kw):
+        calls.append("capture")
+        raise RuntimeError("far enough")
+
+    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda _reason, return_id: calls.append("close"))
+    monkeypatch.setattr(workers, "drain_repo_writers", lambda: calls.append("drain") or [])
+    monkeypatch.setattr(maintenance.child, "settle", lambda _window: pytest.fail("no lane was ever dispatched"))
+    monkeypatch.setattr(returns, "capture_update_returns", capture)
+    monkeypatch.delitem(sys.modules, "ouroboros.maintenance")
+
+    assert control._quiesce_repo_writers("test") == ["saved_work_handoff:RuntimeError: far enough"]
+    assert calls == ["close", "drain", "capture"] and "ouroboros.maintenance" not in sys.modules
 
 
 def test_durable_assisted_tx_keeps_pending_tasks_behind_the_writer_gate(

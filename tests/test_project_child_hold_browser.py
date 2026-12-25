@@ -14,6 +14,7 @@ import pytest
 from ouroboros import dialogue_store
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 from tests._shared import producer_evidence_dir
+from tests._task_map_shared import pick_on_map
 from tests._work_projection_shared import state_fields
 from tests.test_project_admission_refusal_browser import _producers
 from tests.test_project_authority_outages import _uncertain_child
@@ -143,6 +144,8 @@ def test_nested_child_wait_and_same_id_recovery(direct_server_with_data, tmp_pat
                   subagent_task_id="held", parent_task_id="parent", root_task_id="parent", subagent_role="researcher")
             page.locator('.chat-live-card[data-task-id="parent"] > [data-live-summary-button] [data-live-disclosure]').click()
             child_card = page.locator(CHILD)
+            child_card.wait_for(state="attached")
+            pick_on_map(page, "held")  # a helper is read under its root's map once picked there (DESIGN §5)
             child_card.wait_for(state="visible")
             # The scheduled receipt precedes the authoritative pending queue read.
             page.wait_for_function("() => document.querySelector('.chat-live-card[data-task-id=held] [data-live-phase]')?.textContent === 'Queued'")
@@ -170,6 +173,8 @@ def test_nested_child_wait_and_same_id_recovery(direct_server_with_data, tmp_pat
                 parent = page.locator('.chat-live-card[data-task-id="parent"]')
                 if parent.get_attribute("data-expanded") != "1":
                     parent.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
+                if episode == "reload":  # a reloaded room opens on its root; the live socket kept the pick it had
+                    pick_on_map(page, "held")
                 assert _chip_mark(child_card.locator('[data-live-phase]')) == STILL
                 shot(page, episode)
             page.evaluate("() => window.__heldCard = document.querySelector('.chat-live-card[data-task-id=held]')")
@@ -321,6 +326,8 @@ def test_held_tree_header_updates_on_child_reply_without_detail_polling(direct_s
                   subagent_task_id="held", parent_task_id="parent", root_task_id="parent", subagent_role="researcher")
             page.locator('.chat-live-card[data-task-id="parent"] > [data-live-summary-button] [data-live-disclosure]').click()
             child_card = page.locator(CHILD)
+            child_card.wait_for(state="attached")
+            pick_on_map(page, "held")  # a helper is read under its root's map once picked there (DESIGN §5)
             child_card.wait_for(state="visible")
             # A nested card says its own member's state (#3929): the server's projection has the child queued.
             assert child_card.locator('[data-live-phase]').inner_text() == "Queued"

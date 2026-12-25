@@ -17,12 +17,13 @@ Usage: `python devtools/context_fit_report.py --data ROOT --room ID --window TOK
 [--caller direct|root]`; other options: `--mode max|low|nano`, `--json`, `--ratio R`, `--dump FILE`. `--session-provider
 gemini_live|grok_realtime|openai_realtime` (direct caller only) also runs the real conversation host's tool selection
 and session-candidate seam with bundled default model/options and cached output limit (call tools, driver
-instructions, provider wire), never connecting. Output names missing inputs;
+instructions, provider wire), never connecting. `--told-reply-cost` compares two ordinary renders using one capture
+and emits aggregate estimates (see devtools/README.md). Output names missing inputs;
 `devtools._context_fit_session.measure_session` measures a retained host. SQLite uses `mode=ro&immutable=1`; ROOT
 writes are forbidden, while content-addressed blobs go to scratch so the measured context keeps the server's pointers.
 A live or unknown PID/lock, or WAL, needs `--snapshot`: no liveness probe, WAL recovered in a private copy. Changing
-inputs, stale indexes and external local skill sources are refused. Live process scanning is unavailable and adds no
-text to the measured input; this estimates a fit, not provider acceptance.
+inputs, stale indexes, unavailable current task bindings and external local skill sources are refused. Live process
+scanning is unavailable and adds no text to the measured input; this estimates a fit, not provider acceptance.
 """
 from __future__ import annotations
 
@@ -58,7 +59,8 @@ def view_counts(snapshot, level):
 
 
 def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=None, fit=None,
-                 route=None, route_facts=None, response_limit=None, task=None, ratio=1.0, dump=None):
+                 route=None, route_facts=None, response_limit=None, task=None, ratio=1.0, dump=None,
+                 told_reply_cost=False):
     """Observe the existing fitter, including the last frame of a typed refusal.
 
     ``task`` is the task ``core`` was captured for: its caller kind sets the role and the start work room, so the
@@ -69,27 +71,15 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
     from ouroboros.section_floor import section_views
     from ouroboros.tool_policy import select_tool_schemas
     from devtools._context_fit_accounting import declared_evidence, physical_fit, cold_density
-    snapshot = mv.snapshot_from_json(core.memory_view_json)
+    if told_reply_cost and (prepared is not None or dump is not None):
+        raise Unmeasurable('Told reply cost compares ordinary first requests and produces aggregate output only.')
+    snapshot = core.memory_view
     if not snapshot.active:
         raise ValueError('Memory capture is unavailable; a partial view cannot certify a fit')
-    frames, memory = [], []
-    system, render = cf._system_blocks, mf.render_view_for_mode
-
-    def capture_system(*args, **kwargs):
-        result = system(*args, **kwargs)
-        frames.append((kwargs.get('mode') or (args[4] if len(args) > 4 else mode), kwargs.get('addressed', {})))
-        return result
-
-    def capture_memory(*args, **kwargs):
-        result = render(*args, **kwargs)
-        memory.append(result)
-        return result
-
     evidence = declared_evidence(window, reserve, route_facts, response_limit)
     route = route or {'provider': 'diagnostic', 'model': 'diagnostic'}
     failure, plan = None, prepared
-    with cold_density(ratio), patch.object(
-            cf, '_system_blocks', capture_system), patch.object(mf, 'render_view_for_mode', capture_memory):
+    with cold_density(ratio):
         try:
             if plan is None:
                 plan = cf.build_context_fit_plan(SimpleNamespace(drive_root=root), core, task or {
@@ -98,25 +88,25 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
                     route_resolver=lambda *a, **kw: (route, evidence))
         except cf.MinimumViewUnfit as exc:
             failure = exc
-    selected = plan.initial_mode if plan else frames[-1][0]
-    sent = schemas if prepared is not None else list(select_tool_schemas(schemas, context_mode=selected).schemas)
+    selected = failure.mode if failure else plan.initial_mode
+    sent = list(failure.schemas) if failure else (
+        schemas if prepared is not None else list(select_tool_schemas(schemas, context_mode=selected).schemas))
     projection = plan.projection(selected) if plan else None
     book_mode = 'low' if selected == 'nano' else selected
     governance = cf._governance_blocks(None, core, mode=book_mode)
+    sections = (*core.semi_stable_sections, *core.dynamic_head_sections, *core.dynamic_sections, *governance[0])
     if projection:
         facts = projection.memory_facts
         level = mf.kept_level(snapshot, facts)
-        addressed = section_views((*core.semi_stable_sections, *core.dynamic_head_sections, *core.dynamic_sections, *governance[0]),
-                                  facts.get('host_sections_addressed', ()))
+        addressed = section_views(sections, facts.get('host_sections_addressed', ()))
         if fit is None:
             with cold_density(ratio):
                 fit = physical_fit(plan, plan.messages_for(selected), sent, root=root)
         input_tokens = fit['measurement']['estimated_input_tokens']
     else:
-        facts = memory[-1].facts if memory else {}
-        level = mf.kept_level(snapshot, facts) if memory else mv.FloorLevel(tuple(
+        level = failure.level or mv.FloorLevel(tuple(
             (step, tuple(ident for s, ident, *_ in mf.floor_elements(snapshot) if s == step)) for step in mf.LADDER))
-        addressed = frames[-1][1]
+        addressed = section_views(sections, failure.host_sections)
         input_tokens = failure.estimated_input_tokens
     blocks = []
 
@@ -193,23 +183,27 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
     blocks.append(dict(block='headings, floor note and envelope', form='framing',
                        tokens=input_tokens - sum(row['tokens'] for row in blocks)))
     actual_reserve = failure.response_reserve_tokens if failure else fit['measurement']['response_reserve_tokens']
-    capacity = window if failure else fit['measurement']['capacity_total_tokens']
-    margin = capacity - actual_reserve - input_tokens
-    profile = fit['measurement']['profile'] if fit else ('owner_' if selected == mode else 'task_local_') + selected
     record = replace(evidence.window_record, reserve=actual_reserve) if failure else cf.resolve_window(
         plan, actual_reserve, root=root, bound=plan.window_witness_bound)
+    # A refused offline start has a declared total; the fitter's equivalent frame can exceed it when reserve > total.
+    capacity = record.total.tokens if failure else fit['measurement']['capacity_total_tokens']
+    margin = capacity - actual_reserve - input_tokens
+    profile = fit['measurement']['profile'] if fit else ('owner_' if selected == mode else 'task_local_') + selected
     target = context_budget.context_mode_limits(selected, mode, actual_reserve)[0]
     budget = context_budget.request_context_budget(window_tokens=capacity, output_reserve_tokens=actual_reserve,
         non_memory_tokens=0, target_tokens=target, margin_count=snapshot.spec.work_room_levels,
         boundary_tokens=record.boundary)
     start_room = budget['working_margin_tokens']
     requested_room = start_room if prepared is None else 0  # a renewal asks for no new start room (owner 5A)
+    start_shortfall = max(0, requested_room - margin)
+    # The refusal's work-room deficit prices fixed input only, using the work room it actually charged.
+    work_deficit = (max(0, failure.work_room_tokens - (margin + failure.memory_view_tokens)) if failure
+                    else start_shortfall if prepared is None else 0)
     result = dict(mode=selected, requested_mode=mode, density=ratio, window=capacity, reserve=actual_reserve,
         input_tokens=input_tokens, total_tokens=input_tokens + actual_reserve, margin_tokens=margin,
         verdict='MinimumViewUnfit' if failure else 'context_capacity' if fit.get('refusal') else 'fits',
-        deficit_tokens=failure.deficit_tokens if failure else max(0, -margin),
-        work_room_deficit_tokens=failure.work_room_deficit_tokens if failure else max(0, start_room - margin) if prepared is None else 0,
-        ladder=dict(level.steps), ladder_basis='selected' if projection or memory else 'minimum bound before ladder',
+        deficit_tokens=max(0, -margin), work_room_deficit_tokens=work_deficit,
+        ladder=dict(level.steps), ladder_basis='selected' if projection or failure.level is not None else 'minimum bound before ladder',
         view={**view_counts(snapshot, level), 'work_room_tokens': margin, 'requested_work_room_tokens': requested_room},
         blocks=blocks, profile=profile, work_room_levels=snapshot.spec.work_room_levels,
         start_work_room_tokens=requested_room, work_room_applies_to_verdict=False,
@@ -218,7 +212,7 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
                     'room_after_reserve_tokens': margin, 'start_work_room_tokens': requested_room,
                     'start_input_allowance_tokens': budget['with_margin_tokens'],
                     'room_above_start_tokens': margin - requested_room,
-                    'start_room_shortfall_tokens': max(0, requested_room - margin)},
+                    'start_room_shortfall_tokens': start_shortfall},
         window_record=asdict(record), fit=fit, tools={'count': len(sent), 'by_surface': surface_counts(sent)},
         phase='prepared_candidate' if prepared is not None else 'task_preparation',
         input_basis='minimum_bound_not_a_candidate' if failure else 'measured_candidate',
@@ -237,12 +231,70 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
         result['reply_allowance'] = fit['measurement']['reply_allowance_tokens']
     else:
         result['diagnostic_notes'].append(
-            'MinimumViewUnfit is a fresh-start refusal, not a session verdict; the input number is a lower bound, not a sent candidate.')
+            'MinimumViewUnfit is a fresh-start refusal, not a session verdict; the input number is a lower bound, not a sent candidate. '
+            'Deficits use the declared total. The fixed/work-room deficit excludes memory and uses the work room charged by the refusal.')
+    if told_reply_cost:
+        if result['verdict'] != 'fits':
+            raise Unmeasurable('Told reply cost needs a fitting ordinary first-request candidate.')
+        result['told_reply_cost'] = compare_told_replies(plan, sent, level, fit, root=root, ratio=ratio)
     if dump is not None and plan is None:
         result['diagnostic_notes'].append('No start text is written: the start was refused.')
     elif dump is not None:
         Path(dump).write_text(start_text(plan.messages_for(selected)), encoding='utf-8')
     return result
+
+
+def compare_told_replies(plan, schemas, level, baseline_fit, *, root, ratio):
+    """Price a single change to the selected memory forms on the same captured first request."""
+    from devtools._context_fit_accounting import cold_density, physical_fit
+    from devtools._context_fit_forms import told_reply_candidates
+    from ouroboros import memory_floor as mf
+
+    def totals(fit):
+        measurement = fit['measurement']
+        raw, used = (measurement[key] for key in ('raw_input_tokens', 'estimated_input_tokens'))
+        total = used + measurement['response_reserve_tokens']
+        return dict(raw_input_tokens=raw, input_tokens=used, total_tokens=total,
+                    margin_tokens=measurement['capacity_total_tokens'] - total)
+
+    mode, snapshot = plan.initial_mode, plan.core.memory_view
+    ids, excluded = told_reply_candidates(snapshot, level)
+    counts = {'eligible_replies': len(ids), 'excluded_replies': excluded}
+    if not ids:
+        # Both sides are the original start. Redrawing it can lose a start-only note about a shortfall.
+        return {**counts, 'control': totals(baseline_fit), 'alternate': totals(baseline_fit),
+                'input_tokens_saved': 0, 'alternate_verdict': 'fits'}
+    baseline = plan.messages_for(mode)
+    with cold_density(ratio):
+        try:
+            control = mf.select_view(plan, mode, ())
+            alternate = mf.select_view(plan, mode, [f'F6w:{ident}' for ident in sorted(ids)])
+        except ValueError as exc:
+            raise Unmeasurable('Told reply cost could not redraw the selected memory forms.') from exc
+        control_messages = control.messages_for(mode)
+        if control_messages != baseline:
+            raise Unmeasurable('Told reply cost could not reproduce the original request in the control redraw.')
+        alternate_messages = alternate.messages_for(mode)
+        shown = mf.kept_level(snapshot, alternate.projection(mode).memory_facts)
+        expected = {step: set(rows) for step, rows in level.addressed}
+        expected.setdefault('F6w', set()).update(ids)
+        if ({step: set(rows) for step, rows in shown.addressed} != expected
+                or shown.by_budget != level.by_budget or alternate_messages[1:] != control_messages[1:]):
+            raise Unmeasurable('Told reply cost could not preserve the other forms or request messages.')
+        before = physical_fit(control, control_messages, schemas, root=root)
+        after = physical_fit(alternate, alternate_messages, schemas, root=root)
+
+    fixed = ('capacity_total_tokens', 'response_reserve_tokens', 'measurement_density', 'profile')
+    a, b = before['measurement'], after['measurement']
+    original = baseline_fit['measurement']
+    if (before.get('refusal') or any(a[key] != b[key] or a[key] != original[key] for key in fixed)
+            or any(a[key] != original[key] for key in ('raw_input_tokens', 'estimated_input_tokens'))):
+        raise Unmeasurable('Told reply cost could not reproduce the original measurement geometry.')
+
+    control_totals, alternate_totals = totals(before), totals(after)
+    return {**counts, 'control': control_totals, 'alternate': alternate_totals,
+            'input_tokens_saved': control_totals['input_tokens'] - alternate_totals['input_tokens'],
+            'alternate_verdict': 'context_capacity' if after.get('refusal') else 'fits'}
 
 
 CALLERS = ('direct', 'root')
@@ -343,22 +395,53 @@ def tool_facts(registry, result, *, requested_mode, requested_count):
 
 
 def report(root, room, window, reserve, mode='max', snapshot=False, session_provider=None, caller='direct', ratio=1.0,
-           dump=None):
+           dump=None, *, told_reply_cost=False):
     from devtools._context_fit_readonly import readonly_inputs, server_alive, snapshot_root
+    from ouroboros import store, store_bindings
     from ouroboros.test_environment import default_temp_parent
+    if told_reply_cost and (session_provider or dump is not None):
+        raise Unmeasurable('Told reply cost compares ordinary first requests and produces aggregate output only.')
     root = Path(root).resolve(strict=True)
     source_root = root
     if not snapshot and server_alive(root):  # --snapshot measures a private copy and never probes liveness
         raise ValueError('The data root has a live server or uncertain admission; use --snapshot')
     with tempfile.TemporaryDirectory(prefix='context-fit-', dir=default_temp_parent()) as directory:
-        scratch = Path(directory)
+        scratch = Path(directory).resolve()
+        snapshot_pending_files = None
         if snapshot:
             copied = scratch / 'data'
             copied.mkdir()
-            snapshot_root(root, copied)
+            try:
+                snapshot_pending_files = snapshot_root(root, copied)
+            except store.StoreError as exc:
+                raise Unmeasurable(f'The source current task store is unavailable ({type(exc).__name__}); '
+                                   'use a copy with a published current store.') from exc
             root = copied
         with patch.dict(os.environ, {'OUROBOROS_DATA_DIR': str(root), 'OUROBOROS_SETTINGS_PATH': str(root / 'settings.json')}):
-            with readonly_inputs(root, source_root=source_root, scratch_root=scratch / 'observability'):
+            with (readonly_inputs(root, source_root=source_root, scratch_root=scratch / 'observability',
+                                  snapshot_pending_files=snapshot_pending_files),
+                  store_bindings.one_read()):
+                # Pin a successful strict read before display can substitute a stale or empty map.
+                require_readable = store_bindings._require_readable
+
+                def require_complete_bindings(state):
+                    require_readable(state)
+                    if state['import']:
+                        return
+                    # Before boot records 'owed', only the legacy file can tell us an import is due.
+                    try:
+                        absent = store_bindings._no_file(store_bindings.legacy_path(root))
+                    except OSError as exc:
+                        raise store.StoreError('Legacy Project binding input cannot be inspected') from exc
+                    if not absent:
+                        raise store.StoreMigrating('Legacy Project bindings have no import receipt')
+
+                try:
+                    with patch.object(store_bindings, '_require_readable', require_complete_bindings):
+                        store_bindings.projection(root)
+                except (store.StoreError, sqlite3.Error) as exc:
+                    raise Unmeasurable(f'Current task facts or Project bindings are unavailable ({type(exc).__name__}); '
+                                       'use a copy with a published current store and a completed binding import.') from exc
                 from ouroboros import context
                 from ouroboros.memory import Memory
                 from ouroboros.memory_view import view_role
@@ -380,7 +463,8 @@ def report(root, room, window, reserve, mode='max', snapshot=False, session_prov
                 else:
                     facts, limit = ordinary_route(reserve)
                     result = measure_core(core, schemas, root=root, window=window, reserve=reserve, mode=mode, task=task,
-                                          route_facts=facts, response_limit=limit, ratio=ratio, dump=dump)
+                                          route_facts=facts, response_limit=limit, ratio=ratio, dump=dump,
+                                          told_reply_cost=told_reply_cost)
                 result['caller'] = {'kind': caller, 'role': view_role(task), 'task_fields': sorted(
                     {*task, *(f'metadata.{key}' for key in task.get('metadata', ()))}
                     - {'id', 'chat_id', 'type', 'text', 'metadata'})}
@@ -411,6 +495,8 @@ def main(argv=None):
     parser.add_argument('--ratio', type=float, default=1.0,
                         help="the route's density, provider tokens per estimator token (chars/4), as its usage measured it")
     parser.add_argument('--dump', type=Path, help="write the start's text to this file (outside the data root)")
+    parser.add_argument('--told-reply-cost', action='store_true',
+                        help='price folding whole replies in other conversations where their summaries stay visible')
     args = parser.parse_args(argv)
     if args.window <= 0 or args.reserve <= 0 or args.ratio <= 0:
         parser.error('window, reserve and ratio must be positive')
@@ -418,6 +504,8 @@ def main(argv=None):
         parser.error('--session-provider measures a live call, which is a direct caller')
     if args.session_provider and (args.dump or args.ratio != 1.0):
         parser.error('--dump and --ratio measure the ordinary start, not a call host')
+    if args.told_reply_cost and (args.session_provider or args.dump is not None):
+        parser.error('--told-reply-cost is aggregate only and cannot be used with --session-provider or --dump')
     if args.dump and args.dump.resolve().is_relative_to(args.data.resolve()):
         parser.error('--dump writes outside the data root')
     previous_logging = logging.root.manager.disable
@@ -426,7 +514,7 @@ def main(argv=None):
     logging.disable(logging.CRITICAL)  # Never echo private source text or settings through capture warnings.
     try:
         result = report(args.data, args.room, args.window, args.reserve, args.mode, args.snapshot, args.session_provider,
-                        args.caller, args.ratio, args.dump)
+                        args.caller, args.ratio, args.dump, told_reply_cost=args.told_reply_cost)
     except Unmeasurable as exc:
         print(f'Context measurement unavailable: {exc}', file=sys.stderr)
         return 2
@@ -459,6 +547,8 @@ def main(argv=None):
               f"shortfall {math['start_room_shortfall_tokens']}; start input allowance {math['start_input_allowance_tokens']}")
         for note in result['diagnostic_notes']:
             print('Diagnostic: ' + note)
+        if 'told_reply_cost' in result:
+            print('Told reply cost: ' + json.dumps(result['told_reply_cost']))
     return 0 if result['verdict'] == 'fits' else 1
 
 

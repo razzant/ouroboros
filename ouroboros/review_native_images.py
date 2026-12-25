@@ -21,6 +21,42 @@ def staged_image_registry(registry):
     return private
 
 
+def route_image_gap(slot):
+    """Why this review seat's route cannot take images ("" when it can or is not known not to): our own lane that
+    carries no image bytes, or the route's model metadata listing no image input. Shared by tool-round staging and
+    the packet seat's authored frames (``review_frames.frames_for_send``)."""
+    from ouroboros.vision_routing import _image_input_verdict, _metadata_says_no, own_lane_without_images
+
+    lane = {"use_local": bool(slot.use_local)}
+    if reason := own_lane_without_images(slot.model, **lane):
+        return reason
+    verdict = _image_input_verdict(slot.model, model_role=f"reviewer:{slot.slot_id}", **lane,
+                                   model_account_override=slot.session_profile)
+    return _metadata_says_no(slot.model) if verdict is False else ""
+
+
+def image_refusal_reason(error):
+    """The provider's refusal of a request that carried images, by the shared recognition, else "". Only a provider's
+    answer is one: an interrupt, a cancellation and the owner's own controls (a budget, billing or control-authority
+    refusal and every other accounting stop, a pause, a model wait cut short) are never read as a refusal of the
+    image, whatever their words say, so no caller sends again what they refused."""
+    from ouroboros.budget_pause import BudgetPauseRequested
+    from ouroboros.llm_attempt import is_size_refusal
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.owner_pause import OwnerPauseRefused
+    from ouroboros.usage_ledger import UsageAccountingError
+    from ouroboros.vision_routing import completed_image_refusal
+
+    if not isinstance(error, Exception) or isinstance(error, (
+            UsageAccountingError, BudgetPauseRequested, OwnerPauseRefused, ModelWaitInterrupted)):
+        return ""
+    if is_size_refusal(error):
+        return "provider context window refused the request containing this image; original retained"
+    if refusal := completed_image_refusal(error):
+        return f"provider refused the request containing this image: {refusal}; original retained"
+    return ""
+
+
 def _blocks(messages):
     for message in messages:
         if isinstance(message.get("content"), list):
@@ -103,16 +139,9 @@ class NativeReviewImages:
 
     def prepare(self, messages, slot):
         from ouroboros.vision_image_limits import prepare_route_images
-        from ouroboros.vision_routing import _image_input_verdict, _metadata_says_no, own_lane_without_images
 
         originals = list(_blocks(messages))
-        reason = ""
-        if originals:
-            lane = {"use_local": bool(slot.use_local)}
-            reason = own_lane_without_images(slot.model, **lane)
-            if not reason and _image_input_verdict(slot.model, model_role=f"reviewer:{slot.slot_id}", **lane,
-                                                  model_account_override=slot.session_profile) is False:
-                reason = _metadata_says_no(slot.model)
+        reason = route_image_gap(slot) if originals else ""
         gaps = {}
 
         def omit(block):
@@ -171,16 +200,8 @@ class NativeReviewImages:
 
     def refuse_send(self, error, slot, round_idx, serialized_chars):
         """The provider's own answer by the shared recognition, never estimates."""
-        from ouroboros.llm_attempt import is_size_refusal
-        from ouroboros.vision_routing import completed_image_refusal
-
-        if not self.candidates:
-            return False
-        if is_size_refusal(error):
-            reason = "provider context window refused the request containing this image; original retained"
-        elif refusal := completed_image_refusal(error):
-            reason = f"provider refused the request containing this image: {refusal}; original retained"
-        else:
+        reason = image_refusal_reason(error) if self.candidates else ""
+        if not reason:
             return False
         for image_id, candidate in self.candidates.items():
             self.refusals[(image_id, slot.model, slot.session_profile)] = reason

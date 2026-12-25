@@ -564,7 +564,7 @@ def _run_shell(step, tmp_path, *, diagnostic="viewport", result=0, scope="all"):
         pytest.skip("workflow shell unavailable on this host")
     args = tmp_path / "args"
     command = step["run"].replace("${{ runner.temp }}", str(tmp_path)).replace("${{ matrix.shard }}", "2")
-    command = command.replace("${{ matrix.shards }}", "4").replace("${{ strategy.job-total }}", "14")
+    command = command.replace("${{ matrix.shards }}", "4").replace("${{ strategy.job-total }}", "20")
     command = command.replace("${{ runner.os == 'Windows' && format('--default-suite-shard={0}/8', matrix.shard) || '' }}",
                               "--default-suite-shard=2/8")
     stub = ('xvfb-run() { test "$1" = -a || return 97; shift; DISPLAY=:ci-test "$@"; }\n'
@@ -732,28 +732,35 @@ def _ui_shard_counts(text):
 
 
 def test_the_ui_shard_count_is_one_number_wherever_the_workflow_states_it():
-    """Fourteen since run 44786693905 cut four of nine shards at the session limit on slower runners (nine by decision
-    on run 42833510999): a partial bump would leave nodes unrun or reconcile the wrong lane."""
+    """Runs 49104680146 and 49219885343 hit the step limit on four and five of fourteen shards.
+    A partial bump would leave nodes unrun or reconcile the wrong lane."""
     text = (ROOT / ".github/workflows/ui-browser.yml").read_text(encoding="utf-8")
     counts = _ui_shard_counts(text)
-    assert all(count == [14] for count in counts.values()), counts
+    assert all(count == [20] for count in counts.values()), counts
     # The guard still catches a partial bump: a matrix grown alone, or a reconciliation left behind.
-    grown = text.replace("shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]", "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]")
-    assert _ui_shard_counts(grown)["reconcile count"] == [14] and _ui_shard_counts(grown)["matrix"] == [15]
-    assert _ui_shard_counts(text.replace("--count 14 ", "--count 9 "))["reconcile count"] == [9]
+    grown = text.replace(f"shard: {list(range(1, 21))}", f"shard: {list(range(1, 22))}")
+    assert _ui_shard_counts(grown)["reconcile count"] == [20] and _ui_shard_counts(grown)["matrix"] == [21]
+    assert _ui_shard_counts(text.replace("--count 20 ", "--count 14 "))["reconcile count"] == [14]
 
 
-def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path):
+def test_full_lane_runs_as_twenty_guarded_shards_under_step_ceilings(tmp_path):
     job = _workflow("ui-browser.yml")["jobs"]["ui-shard"]
     steps = _steps("ui-browser.yml", "ui-shard")
     assert job["needs"] == "scope" and job["if"] == FULL_LANE
-    assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 15))}}
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 21))}}
     install, lane, tools = steps["install_browsers"], steps["ui_tests"], steps["browser_tools"]
-    # The lane itself drives the built-in browser in Chromium (tests/test_observer_view_browser.py): every shard lets
-    # Chromium's sandbox start before the lane, under the lane's own condition, not only shard 1 before the tools smoke.
+    # The host lane and tools smoke both need sandboxed Chromium, even when only the tools smoke can run.
     sandbox, order = steps["chromium_sandbox"], [step.get("id") for step in job["steps"]]
     assert order.index("install_browsers") < order.index("chromium_sandbox") < order.index("ui_tests")
-    assert sandbox["if"] == lane["if"] and "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in sandbox["run"]
+    assert sandbox["if"] == "${{ !cancelled() && steps.install_browsers.outcome == 'success' }}"
+    assert "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in sandbox["run"]
+    from tests.test_windows_signing_release import expression_value
+
+    ready = {f"steps.{name}.outcome": "success" for name in ("fetch_plan", "install_caddy", "chromium_sandbox")}
+    assert expression_value(lane["if"], ready) and not expression_value(lane["if"], {**ready, "cancelled": True})
+    for dependency in ready:
+        assert not expression_value(lane["if"], {**ready, dependency: "failure"}), dependency
+        assert not expression_value(lane["if"], {**ready, dependency: "skipped"}), dependency
     # Nothing opts the lane or the smoke out of the sandbox, in an env block, a run line or a $GITHUB_ENV write: they
     # prove Chromium with it on (chromium_runtime.SANDBOX_ENV).
     assert "OUROBOROS_CHROMIUM_SANDBOX" not in (ROOT / ".github/workflows/ui-browser.yml").read_text(encoding="utf-8")
@@ -767,7 +774,7 @@ def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path)
     completed, args = _run_shell(lane, tmp_path)
     assert completed.returncode == 0, completed.stderr
     assert args[args.index("pytest") + 1:][:4] == ["tests/", "-m", "ui_browser", "--require-ui-browser"]
-    assert "--ui-browser-shard=2/14" in args and "--session-timeout=4500" in args
+    assert "--ui-browser-shard=2/20" in args and "--session-timeout=4500" in args
     # A hung test fails alone at its per-test timeout (SIGALRM on this Linux runner); nothing narrows the lane.
     assert [arg for arg in args if arg.startswith("--timeout")] == ["--timeout=900"]
     assert not any(arg.startswith(("-k", "--deselect", "--ignore", "--lf", "-x", "-n")) for arg in args)
@@ -776,7 +783,8 @@ def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path)
                         "--accepted"]
     assert "--ui-browser-shard=${{ matrix.shard }}/${{ strategy.job-total }}" in lane["run"]
     # Browser tools keep their manual/tag condition, independent of the host lane's outcome, on one shard.
-    assert "matrix.shard == 1" in tools["if"] and "steps.ui_tests" not in tools["if"]
+    assert "matrix.shard == 1" in tools["if"] and "steps.chromium_sandbox.outcome == 'success'" in tools["if"]
+    assert not any(f"steps.{name}" in tools["if"] for name in ("fetch_plan", "install_caddy", "ui_tests"))
     assert "github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')" in tools["if"]
     # The real headed visibility fixture must reach an X server; preserving only
     # the pytest argv would miss the Linux setup failure this wrapper repairs.
@@ -803,9 +811,12 @@ def test_every_shard_installs_the_digest_pinned_official_caddy_its_lane_needs(tm
     steps = _steps("ui-browser.yml", "ui-shard")
     install, lane = steps["install_caddy"], steps["ui_tests"]
     order = [step.get("id") for step in job["steps"]]
-    assert order.index("setup_python") < order.index("install_caddy") < order.index("ui_tests")
+    assert order.index("setup_python") < order.index("install_caddy") < order.index("fetch_plan") < order.index("ui_tests")
     assert install["env"] == {"CADDY_VERSION": "2.11.7", "CADDY_SHA256": CADDY_SHA256}
     assert "if" not in install and "continue-on-error" not in install
+    fetch = steps["fetch_plan"]
+    assert fetch["if"] == steps["install_browsers"]["if"] == "${{ !cancelled() && steps.setup_python.outcome == 'success' }}"
+    assert "continue-on-error" not in fetch
     assert ("https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/"
             "caddy_${CADDY_VERSION}_linux_amd64.tar.gz") in install["run"]
     assert lane["env"][CADDY_ENV] == "${{ steps.install_caddy.outputs.path }}"
@@ -859,6 +870,10 @@ def test_lane_manifest_is_an_unsharded_collection_whose_upload_is_mandatory(tmp_
     for shard_only in ("--ui-browser-shard", "matrix", "playwright install", "--session-timeout"):
         assert shard_only not in str(job), shard_only
     collect, lane = steps["ui_manifest"], _steps("ui-browser.yml", "ui-shard")["ui_tests"]
+    order = [step.get("id") for step in job["steps"]]
+    assert order.index("fetch_plan") < order.index("ui_manifest")
+    # GitHub's default success condition must still block collection on a failed plan read.
+    assert "if" not in collect and "continue-on-error" not in steps["fetch_plan"]
     completed, args = _run_shell(collect, tmp_path)
     assert completed.returncode == 0, completed.stderr
     assert args[args.index("pytest") + 1:][:5] == [

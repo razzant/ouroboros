@@ -178,7 +178,7 @@ CASES = {
 
 @pytest.mark.parametrize("form", ["native", "text"])
 @pytest.mark.parametrize("case", chosen_rows(list(CASES), 0, 2))
-def test_forced_native_and_text_completion_select_the_same_result(at_limit, form, case):
+def test_forced_native_and_text_completion_select_the_same_result(at_limit, form, case, monkeypatch):
     turn = at_limit
     text, usage, trace, bus = turn.run([call("chat_history", {}), FORMS[form](CASES[case])])
     assert len(turn.calls) == 2, "one forced call; no repair or retry"
@@ -195,9 +195,30 @@ def test_forced_native_and_text_completion_select_the_same_result(at_limit, form
     assert stored.get("wake_silent") is (True if silent else None)
     assert stored.get("wake_summary") == (SUMMARY if case == "silent-summary" else None)
     if silent:
+        from ouroboros import i18n_memory
+        from ouroboros.host_notice import notice_line
+
         [notice] = sends(pending)
         assert notice["terminal_origin"] == "host_notice"
-        assert notice["text"].startswith("⚠️ This run chose to finish without a message, but it ended best_effort")
+        template = "⚠️ This run chose to finish without a message, but it ended {status} ({reason})."
+        values = {"status": "best_effort", "reason": "round_limit"}
+        expected = template.format_map(values)
+        parts = [{"template": template, "values": values}]
+        if selected:
+            kept = "Its internal result stays in the task details."
+            parts.append({"template": kept, "values": {}})
+            expected += " " + kept
+        assert notice["progress_meta"]["notice"] == {"code": "silent_run_outcome", "parts": parts}
+        assert notice["text"] == expected and expected in stored["terminal_host_notice"]
+        translations = {i18n_memory.key_text(template): {"text": "Исход: {status} ({reason})."}}
+        translated = "Исход: best_effort (round_limit)."
+        if selected:
+            translations[i18n_memory.key_text(kept)] = {"text": "Внутренний результат в деталях."}
+            translated += " Внутренний результат в деталях."
+        monkeypatch.setattr(i18n_memory, "cached_memory", lambda _root, _tag: {"entries": translations})
+        row = {**notice, **notice["progress_meta"]}
+        assert notice_line(row, "ru", drive_root=turn.root) == translated
+        assert notice_line(row, "en", drive_root=turn.root) == expected
         assert not selected or selected not in spoken, "internal words are never spoken"
     else:
         assert selected in spoken
@@ -881,6 +902,10 @@ def test_a_forced_end_after_a_live_message_keeps_the_fact_that_the_run_spoke(at_
         [notice] = sends(pending)
         assert notice["terminal_origin"] == "host_notice"
         assert notice["text"].startswith("⚠️ This run sent a message earlier and then ended best_effort (round_limit).")
+        assert notice["progress_meta"]["notice"]["parts"][0] == {
+            "template": "⚠️ This run sent a message earlier and then ended {status} ({reason}).",
+            "values": {"status": "best_effort", "reason": "round_limit"},
+        }
         assert "chose to finish without a message" not in notice["text"]
 
 

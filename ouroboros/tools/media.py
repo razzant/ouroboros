@@ -156,11 +156,15 @@ def _select_pages(spec: str, total: int) -> tuple[List[int], str, str]:
 
 def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = "", start_char: int = 0) -> str:
     """Extract the embedded TEXT layer of selected PDF pages (shared by ocr_pdf and
-    extract_pdf_text). This is not OCR: a page without a text layer is a named gap, and
-    a selection with no text at all is the typed OCR_PDF_SCANNED_UNAVAILABLE notice
-    (view_image/vlm_query a rendered page instead). Every page the result does not
-    deliver is named; a partly delivered page can resume with ``pages`` and
-    ``start_char``. Reuses the view_image local-file trust boundary."""
+    extract_pdf_text). This is not OCR: a page without a text layer is a named gap whose
+    content was not read, and a selection with no text at all is the typed
+    OCR_PDF_SCANNED_UNAVAILABLE notice. Nothing in the product renders a page: only a caller
+    that may call run_script and view_image (``arg_feedback.repair_call_available``) is told
+    that a page it draws itself can be looked at. Every page the result does not deliver is
+    named; a partly delivered page can resume with ``pages`` and ``start_char``. Reuses the
+    view_image local-file trust boundary."""
+    from ouroboros.tools.arg_feedback import repair_call_available
+
     fp, err = _resolve_local_file(ctx, path, max_bytes=_OCR_PDF_MAX_BYTES)
     if err:
         return err
@@ -220,12 +224,15 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
     def counted(numbers: List[int]) -> str:
         return f"{len(numbers)} page(s) {_page_spans(numbers)}"
 
+    drawn = ("; a page you draw to an image with your own tools can be looked at with view_image" if empty
+             and repair_call_available(ctx, "run_script") and repair_call_available(ctx, "view_image") else "")
     gaps: List[str] = []
     if cut_in:
         gaps.append(f"page {cut_in}: text cut at the {_OCR_PDF_MAX_CHARS}-char cap; the rest of this page is not delivered; "
                     f"continue with pages=\"{cut_in}\", start_char={next_char}")
     if empty and delivered:
-        gaps.append(f"{counted(empty)}: no text layer (scanned/image-only?); render and view_image/vlm_query them")
+        gaps.append(f"{counted(empty)}: no text layer (scanned/image-only?); this tool reads only that layer (no OCR), "
+                    f"so their content was not read{drawn}")
     gaps += [f"{counted(numbers)}: extraction failed ({kind})" for kind, numbers in failed.items()]
     if unread := selected[attempted:]:
         why = " and ".join(([f"max_pages={cap}"] if len(selected) > cap else [])
@@ -241,8 +248,8 @@ def _ocr_pdf(ctx: ToolContext, path: str = "", max_pages: int = 0, pages: str = 
         return f"{head}\n\n" + "\n\n".join(sections) + tail
     if empty:
         return (f"⚠️ OCR_PDF_SCANNED_UNAVAILABLE: no extractable text layer on {counted(empty)} of {total} "
-                "(likely scanned/image-only). This tool reads the embedded text layer only; it does not OCR — "
-                "render a page to an image and view_image it (or vlm_query it) instead." + tail)
+                "(likely scanned/image-only). This tool reads the embedded text layer only; it does not OCR, "
+                f"so their content was not read{drawn}." + tail)
     return (f"⚠️ OCR_PDF_UNAVAILABLE: text extraction failed on each of the {counted(selected[:attempted])} "
             f"attempted (of {total}); no text was delivered." + tail)
 
@@ -341,14 +348,19 @@ def _resolve_ffmpeg() -> str | None:
 
 
 def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = "", max_frames: int = 5) -> str:
-    """Extract selected video frames with ffmpeg when available."""
+    """Extract selected video frames with ffmpeg when available; without it, the typed notice names the
+    run_script workaround, and view_image after it, only to a caller that may call each
+    (``arg_feedback.repair_call_available``)."""
+    from ouroboros.tools.arg_feedback import repair_call_available
+
     ffmpeg = _resolve_ffmpeg()
     if not ffmpeg:
         return (
-            "⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: no ffmpeg found (venv/bundled bin, "
-            "imageio-ffmpeg, or PATH). Workaround: extract frames yourself with "
-            "python+cv2 (`cv2.VideoCapture` + `cv2.imwrite`) via run_script, then "
-            "inspect the saved frames with view_image."
+            "⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: no ffmpeg found (venv/bundled bin, imageio-ffmpeg, or PATH)."
+            + (" Workaround: extract frames yourself with python+cv2 (`cv2.VideoCapture` + `cv2.imwrite`) via "
+               "run_script" + (", then inspect the saved frames with view_image."
+                               if repair_call_available(ctx, "view_image") else ".")
+               if repair_call_available(ctx, "run_script") else "")
         )
     fp, err = _resolve_local_file(ctx, path, max_bytes=_VIDEO_MAX_BYTES)
     if err:
@@ -364,12 +376,24 @@ def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = ""
     raw_times = raw_times[:count]
     from ouroboros.tool_access import resource_root_path
 
-    frames_root = (resource_root_path(ctx, "artifact_store") / "video_frames").resolve(strict=False)
-    frames_root.mkdir(parents=True, exist_ok=True)
-    # One new directory per call: repeating a video and its timestamps never
-    # overwrites the frames an earlier call returned.
+    # A native review episode cuts into its own scratch, removed when it ends (``review_native_episode``): the reviewed
+    # task's store holds that task's deliverables. Every other caller keeps its frames as its task's derived output.
+    scratch = (getattr(ctx, "task_metadata", None) or {}).get("native_episode_scratch")
+    frames_root = ((pathlib.Path(scratch) if scratch else resource_root_path(ctx, "artifact_store"))
+                   / "video_frames").resolve(strict=False)
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", fp.stem)[:60] or "video"
-    out_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"{stem}_", dir=frames_root))
+    try:  # an episode's scratch is never re-created: a call that outlived its episode writes nothing
+        frames_root.mkdir(parents=not scratch, exist_ok=True)
+        # One new directory per call: repeating a video and its timestamps never
+        # overwrites the frames an earlier call returned.
+        out_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"{stem}_", dir=frames_root))
+    except FileNotFoundError:
+        if not scratch:
+            raise
+        return ("⚠️ EXTRACT_VIDEO_FRAMES_UNAVAILABLE: the review episode this call belongs to has ended and its "
+                "scratch is gone; no frames were written.")
+    # A native seat's network is off: what a playlist input names opens only as a local file (or inline data).
+    limit = ["-protocol_whitelist", "file,crypto,data"] if scratch else []
     written: list[str] = []
     errors: list[str] = []
     for idx, ts in enumerate(raw_times, start=1):
@@ -381,7 +405,8 @@ def _extract_video_frames(ctx: ToolContext, path: str = "", timestamps: str = ""
             errors.append(f"invalid timestamp {ts!r}")
             continue
         out = out_dir / f"frame_{idx:02d}_{ts}s.jpg"
-        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", ts, "-i", str(fp), "-frames:v", "1", "-n", str(out)]
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", ts, *limit, "-i", str(fp), "-frames:v", "1", "-n",
+               str(out)]
         try:
             from ouroboros.tools.shell import _tracked_subprocess_run
 
@@ -415,8 +440,8 @@ def _pdf_text_schema(name: str, lead: str) -> dict:
         "name": name,
         "description": (
             lead + " Reports every omitted page and its reason. Resume a partial page with pages and the returned "
-            "start_char; reads use current PDF bytes. This is not OCR: no text layer returns "
-            "OCR_PDF_SCANNED_UNAVAILABLE. Render scanned pages and use view_image or vlm_query."
+            "start_char; reads use current PDF bytes. This is not OCR: a page without a text layer is named "
+            "and its content is not read; no text layer at all returns OCR_PDF_SCANNED_UNAVAILABLE."
         ),
         "parameters": {
             "type": "object",
@@ -556,9 +581,10 @@ def get_tools() -> List[ToolEntry]:
                 "name": "extract_video_frames",
                 "description": (
                     "Extract still frames from a local video file using ffmpeg when available. "
-                    "Each call writes its frames into a new directory under artifact_store/video_frames (earlier "
-                    "extractions are kept) and returns their paths for view_image. "
-                    "PREFER this + view_image for any question about a video's VISUAL content (what is shown, "
+                    "Each call writes its frames into a new directory under artifact_store/video_frames (a review "
+                    "episode's: its own scratch; earlier extractions are kept) and returns the paths of the JPEGs it "
+                    "could extract, each the picture the video shows at its timestamp. "
+                    "PREFER these frames for any question about a video's VISUAL content (what is shown, "
                     "colors, counts, text on screen) — a clean extracted frame beats a browser screenshot of a "
                     "compressed player, and transcripts carry no visuals at all. "
                     "Returns a typed EXTRACT_VIDEO_FRAMES_UNAVAILABLE notice when ffmpeg or the file is unavailable."

@@ -9,6 +9,20 @@ from ouroboros.memory_inventory import VIEW_TRACE_KEY
 _TASK = {"type": "task", "text": "hi", "id": "tmain", "chat_id": 1}
 
 
+def _proven(window, *, mode="max", profile="owner_max", kind="total", **extra):
+    """A measured Main context on a typed window, as carried to physical admission."""
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS as reserve
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    limit = WindowLimit(window, kind, "provider_metadata", "2026-11-29T00:00:00+00:00")
+    return PhysicalAttemptContext(
+        profile=profile, rendered_mode=mode, measurement_basis="fresh_route_usage", route_fp="r", round_id="x:round:1",
+        target_total_tokens=None, capacity_total_tokens=window, context_target_miss=False, automatic_pass_used=False,
+        measurement_density=1.0, response_reserve_tokens=reserve, window_record=WindowRecord("r", **{kind: limit}, reserve=reserve),
+        **extra)
+
+
 def _built(tmp_path, monkeypatch, *, books=80_000, ratio=None, page_chars=0):
     """``(core, plan(window, **kw))`` on the shared installation; Max's books grown by ``books`` characters
     so that Max's fixed part exceeds Low's (the test repository's own books are smaller than its nav map)."""
@@ -39,7 +53,7 @@ def _built(tmp_path, monkeypatch, *, books=80_000, ratio=None, page_chars=0):
 def _built_with_map_parts(tmp_path, monkeypatch, *, headings, body="", ratio=None):
     """``_built`` whose pressure is a real Body Map (``_reference_book_fixtures.booked``): ``headings`` mechanisms of
     ``body`` size the Map whole, which Max holds, while its parts and addresses stay short, the lawful step a frame
-    the window lowered takes (``memory_floor.lowered_maps``; the capture's reader is ``section_root``)."""
+    the window lowered takes (``section_floor.lowered_maps``; the capture's reader is ``section_root``)."""
     from types import SimpleNamespace
 
     from ouroboros import context, context_fit

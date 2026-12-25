@@ -12,7 +12,11 @@ from tests.test_project_hold_recovery import worker
 from tests.test_body_candidate import body as body
 from tests.body_candidate_support import make_ctx
 from ouroboros.projects_registry import create_project, project_binding_for_task
-from ouroboros.project_placement import append_placement_notice, move_task_to_project, placement_basis, readmit_placement
+from ouroboros.project_lease import spell_folders
+from ouroboros.project_placement import (
+    append_placement_notice, move_task_to_project, placement_basis, prepare_moved_workspace, readmit_placement,
+    refresh_pending_placement,
+)
 from supervisor.events_project_routing import _handle_promote_chat_to_task
 from supervisor import workers
 
@@ -41,13 +45,17 @@ def test_explicit_resource_survives_real_placement_assignment(host, tmp_path, mo
     move_task_to_project(host.root, "one", "room", origin=ORIGIN,
                         basis=placement_basis(host.root, "one", "room"), running=workers.RUNNING, pending=host.pending)
     sent = worker(host, monkeypatch)
-    workers.RUNNING["occupied"] = {"task": {"id": "occupied", "project_id": "room"}}
-    workers.assign_tasks()
-    assert not sent and task.get("workspace_root") == before.get("workspace_root")
-    workers.RUNNING.clear()
-    workers.assign_tasks()
-    assert [t["id"] for t in sent] == ["one"]
     expected = str(source) if pinned else str(destination) if destination_has_folder else ""
+    occupied = {"id": "occupied", "project_id": "room"}
+    if expected:  # #4538: only a work in the folder this one will write keeps it waiting, its resources unchanged
+        occupied.update(workspace_root=expected, workspace_mode="external")
+    workers.RUNNING["occupied"] = {"task": occupied}
+    workers.assign_tasks()
+    if expected:
+        assert not sent and task.get("workspace_root") == before.get("workspace_root")
+        workers.RUNNING.clear()
+        workers.assign_tasks()
+    assert [t["id"] for t in sent] == ["one"], "no shared folder: it starts beside the room's running work"
     assert sent[0].get("workspace_root", "") == expected
     assert sent[0]["task_contract"]["workspace"]["root"] == expected
     assert sent[0]["project_id"] == "room"
@@ -61,13 +69,13 @@ def _room(data, tmp_path):
     return destination
 
 
-def _place(data, serving, task, monkeypatch):
+def _place(data, task, monkeypatch):
     """The real move of one PENDING row and its next-boundary readmission."""
     monkeypatch.setattr("supervisor.queue.persist_queue_snapshot", lambda **kw: True)
     monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda event: None))
     move_task_to_project(data, task["id"], "room", origin=ORIGIN, basis=placement_basis(data, task["id"], "room"),
                          running={}, pending=[task])
-    assert readmit_placement(data, task, repo_dir=serving, running={}, pending=[task])
+    assert readmit_placement(data, task, running={}, pending=[task])
 
 
 def _started(serving, data, task, monkeypatch):
@@ -126,7 +134,7 @@ def test_readmitted_direct_actor_keeps_its_resource_in_every_default_consumer(bo
             "metadata": {} if kept == "body" else {"resource_intent": {"kind": "explicit_none"}}}
     if kept == "body":
         candidate = Path(body_candidate.prepare(make_ctx(serving, data, "one", is_direct_chat=True))["path"])
-    _place(data, serving, task, monkeypatch)
+    _place(data, task, monkeypatch)
     assert task["workspace_root"] == "" and "body_candidate" not in task["metadata"]
     assert task["metadata"]["resource_intent"]["kind"] == ("system_repo" if kept == "body" else "explicit_none")
     agent, ctx = _started(serving, data, task, monkeypatch)
@@ -175,7 +183,7 @@ def test_continuation_keeps_the_body_it_inherits_at_its_first_write(body, tmp_pa
               "arguments": {"task_id": "pred-1", "include_authority": True}}
     task = {"id": "succ-1", "type": "task", "text": "Continue", "chat_id": 1, "root_task_id": "succ-1",
             "metadata": {}, "predecessor_authority_source": source}
-    _place(data, serving, task, monkeypatch)
+    _place(data, task, monkeypatch)
     assert task["workspace_root"] == "" and task["metadata"]["resource_intent"] == {"kind": "system_repo"}
     agent, ctx = _started(serving, data, task, monkeypatch)
     assert not body_candidate.is_bound(ctx) and body_candidate.find("succ-1") is None
@@ -271,9 +279,12 @@ def test_placed_continue_keeps_the_resource_its_predecessor_chose(host, body, tm
     expected = str({"folder": folder, "legacy": folder, "room_default": destination}.get(producer, ""))
     assert sent[0].get("workspace_root", "") == sent[0]["task_contract"]["workspace"]["root"] == expected
     assert sent[0]["project_id"] == "room"
-    # Children copy the label by value; a follow-up carries it (an unlabelled one recovers from the record).
+    # Children copy the label by value; a follow-up carries it, and an unlabelled one records its author's own folder
+    # when it is written, the one this successor runs in (never a wait on an unknown folder at fire time).
     assert sent[0]["metadata"].get("resource_intent") == chosen
-    assert followup_resource_intent(SimpleNamespace(), sent[0]["metadata"], "room") == (chosen or {})
+    author = SimpleNamespace(workspace_root=sent[0].get("workspace_root"), task_contract=sent[0]["task_contract"])
+    assert followup_resource_intent(author, sent[0]["metadata"], "room") == (
+        chosen or {"kind": "explicit_resource", "root": expected})
     assert carried == [chosen, chosen]  # the queue row, and the result a never-started successor hands on
 
 
@@ -288,7 +299,10 @@ def test_notice_reports_actual_boundary_folder_once_after_prior_move(host, tmp_p
                           task_metadata={}, active_repo_dir=lambda: destination)
     messages = []
     assert append_placement_notice(ctx, messages)
-    assert readmit_placement(host.root, task, repo_dir=workers.REPO_DIR, running={}, pending=[task])
+    assert refresh_pending_placement(host.root, task, lane=True)  # the chooser's look at the row, then its folders
+    spell_folders([task])
+    task["_placement_workspace_check"] = prepare_moved_workspace(host.root, task, repo_dir=workers.REPO_DIR)
+    assert readmit_placement(host.root, task, running={}, pending=[task])
     ctx.task_metadata = task["metadata"]
     assert append_placement_notice(ctx, messages)
     assert str(destination) in messages[-1]["content"]

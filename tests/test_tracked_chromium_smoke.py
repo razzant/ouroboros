@@ -114,7 +114,7 @@ def _descendants(rows: dict, root: int) -> set:
     return found
 
 
-def _tree(root: int, profile: str) -> dict:
+def _tree(root: int, profile: str, job) -> dict:
     """This run's processes while the page is open, each pinned by birth: the command's descendants, and the
     browser its unique profile names (outside the command's group on POSIX) with the browser's children."""
     rows = _process_rows()
@@ -122,7 +122,20 @@ def _tree(root: int, profile: str) -> dict:
     for browser in [pid for pid, (_ppid, cmd) in rows.items()
                     if profile in cmd and "--type=" not in cmd and pid != root]:
         pids |= {browser, *_descendants(rows, browser)}
-    return {pid: (rows[pid][1], platform_layer.process_start_time(pid)) for pid in sorted(pids) if pid in rows}
+    tree = {pid: (rows[pid][1], platform_layer.process_start_time(pid)) for pid in sorted(pids) if pid in rows}
+    if not platform_layer.IS_WINDOWS:
+        return tree
+
+    from ouroboros.process_overload import _in_job
+
+    assert job is not None, "the command was not born into its own Job (log: 'runs without its own Job')"
+    # A stale parent PID can name our command while the child belongs to an older process.
+    # Check for escaped browser processes before handing only Job members to the wait and cleanup.
+    members = {pid: facts for pid, facts in tree.items() if _in_job(pid, job)}
+    outside = {pid: cmd[:160] for pid, (cmd, _) in tree.items() if pid not in members
+               and (profile in cmd or "--type=" in cmd or "run-driver" in cmd or "--no-sandbox" in cmd)}
+    assert not outside, f"processes of this run outside the command's Job while the page is open: {outside}"
+    return members
 
 
 def _gone(pid: int, birth: str) -> bool:
@@ -196,20 +209,11 @@ def test_sandboxed_chromium_inside_a_tracked_command_ends_with_its_command(sandb
             time.sleep(0.05)
         assert json.loads(ready.read_text(encoding="utf-8")) == {"title": "contained smoke", "text": "tracked"}
         [proc] = list(registry)
-        tree = _tree(proc.pid, str(profile))
+        job = proc.__dict__.get("_ouroboros_job")
+        tree = _tree(proc.pid, str(profile), job)
         kinds = _kinds(tree)
         assert "renderer" in kinds, f"no renderer of this run while its page is open: {kinds}"
         assert not [pid for pid, (cmd, _birth) in tree.items() if "--no-sandbox" in cmd], "its sandbox is off"
-        job = proc.__dict__.get("_ouroboros_job")
-        if os.name == "nt":
-            from ouroboros.process_overload import _in_job
-
-            assert job is not None, "the command was not born into its own Job (log: 'runs without its own Job')"
-            # Chromium's processes and its driver; a console host the system attaches is not a member by design
-            ours = {pid: cmd for pid, (cmd, _birth) in tree.items()
-                    if str(profile) in cmd or "--type=" in cmd or "run-driver" in cmd}
-            outside = {pid: cmd[:160] for pid, cmd in ours.items() if not _in_job(pid, job)}
-            assert not outside, f"processes of this run outside the command's Job while the page is open: {outside}"
 
         if ending == "normal exit":
             go.write_text("close", encoding="utf-8")

@@ -7,7 +7,7 @@ import logging
 from typing import Any, Dict
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
 from ouroboros.config import load_settings
@@ -200,12 +200,26 @@ async def api_mcp_import_preview(request: Request) -> JSONResponse:
     return JSONResponse(preview_import(body["text"], body["servers"]), headers=headers)
 
 
+async def api_mcp_client_document(_request: Request) -> Response:
+    """GET /auth/mcp-client.json — this server's client ID metadata document for MCP sign-ins, public like the
+    rest of ``/auth/`` (an authorization server fetches it); 404 while ``OUROBOROS_MCP_PUBLIC_BASE`` names no usable
+    origin. Its contents come from that setting alone, never from the request."""
+    from ouroboros import mcp_oauth
+
+    base = mcp_oauth.public_base()
+    if not base:
+        return PlainTextResponse("Not Found", status_code=404)
+    return JSONResponse(mcp_oauth.client_document(base))
+
+
 def mcp_routes() -> list[Route]:
-    """The MCP family: saved status and refresh, a remote server's sign-in, the draft Test and the import preview."""
+    """The MCP family: saved status and refresh, a remote server's sign-in and its client document, the draft Test
+    and the import preview."""
     return [
         Route("/api/mcp/status", endpoint=api_mcp_status, methods=["GET"]),
         Route("/api/mcp/refresh", endpoint=api_mcp_refresh, methods=["POST"]),
         Route("/api/mcp/sign-in", endpoint=api_mcp_sign_in, methods=["POST"]),
+        Route("/auth/mcp-client.json", endpoint=api_mcp_client_document, methods=["GET"]),
         Route("/api/mcp/test", endpoint=api_mcp_test, methods=["POST"]),
         Route("/api/mcp/import/preview", endpoint=api_mcp_import_preview, methods=["POST"]),
     ]

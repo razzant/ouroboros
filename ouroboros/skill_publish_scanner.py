@@ -26,7 +26,45 @@ from ouroboros.process_custody import spawn_supervised
 
 BETTERLEAKS_ENGINE = "betterleaks"
 
-_HOST_CONFIG_BYTES = b'title = "Ouroboros skill publish"\n\n[extend]\nuseDefault = true\n'
+# Betterleaks 1.10 added Bun lockfiles to its default path prefilter. A nonempty
+# top-level prefilter replaces only that default prefilter (upstream
+# config/config.go extend, release commit 39d5bdcf); the default rules and the
+# global finding filter are still inherited. Supplying the 1.8.1/1.9.0 default
+# here keeps publication's path coverage unchanged across the upgrade. These
+# bytes feed _HOST_CONFIG_SHA256 and so every scan contract.
+_PRIOR_PATH_PREFILTER = rb"""matchesAny(attributes["path"], [
+  `gitleaks\.toml`,
+  `(?i)\.(?:bmp|gif|jpe?g|png|svg|tiff?)$`,
+  `(?i)\.(?:eot|[ot]tf|woff2?)$`,
+  `(?i)\.(?:docx?|xlsx?|pdf|bin|socket|vsidx|v2|suo|wsuo|dll|pdb|exe|gltf)$`,
+  `go\.(?:mod|sum|work(?:\.sum)?)$`,
+  `(?:^|/)vendor/modules\.txt$`,
+  `(?:^|/)vendor/(?:github\.com|golang\.org/x|google\.golang\.org|gopkg\.in|istio\.io|k8s\.io|sigs\.k8s\.io)(?:/.*)?$`,
+  `(?:^|/)gradlew(?:\.bat)?$`,
+  `(?:^|/)gradle\.lockfile$`,
+  `(?:^|/)mvnw(?:\.cmd)?$`,
+  `(?:^|/)\.mvn/wrapper/MavenWrapperDownloader\.java$`,
+  `(?:^|/)node_modules(?:/.*)?$`,
+  `(?:^|/)(?:deno\.lock|npm-shrinkwrap\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$`,
+  `(?:^|/)bower_components(?:/.*)?$`,
+  `(?:^|/)(?:angular|bootstrap|jquery(?:-?ui)?|plotly|swagger-?ui)[a-zA-Z0-9.-]*(?:\.min)?\.js(?:\.map)?$`,
+  `(?:^|/)javascript\.json$`,
+  `(?:^|/)(?:Pipfile|poetry)\.lock$`,
+  `(?i)(?:^|/)(?:v?env|virtualenv)/lib(?:64)?(?:/.*)?$`,
+  `(?i)(?:^|/)(?:lib(?:64)?/python[23](?:\.\d{1,2})+|python/[23](?:\.\d{1,2})+/lib(?:64)?)(?:/.*)?$`,
+  `(?i)(?:^|/)[a-z0-9_.]+-[0-9.]+\.dist-info(?:/.+)?$`,
+  `(?:^|/)vendor/(?:bundle|ruby)(?:/.*?)?$`,
+  `\.gem$`,
+  `verification-metadata\.xml`,
+  `Database.refactorlog`,
+  `(?:^|/)\.git$`
+])
+"""
+_HOST_CONFIG_BYTES = (
+    b'title = "Ouroboros skill publish"\n'
+    b"prefilter = '''\n" + _PRIOR_PATH_PREFILTER + b"'''\n"
+    b"\n[extend]\nuseDefault = true\n"
+)
 _HOST_CONFIG_SHA256 = hashlib.sha256(_HOST_CONFIG_BYTES).hexdigest()
 _PAYLOAD_IGNORE_FILENAMES = frozenset({".betterleaksignore", ".gitleaksignore"})
 _SCANNER_ENV_KEYS = frozenset(

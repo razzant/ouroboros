@@ -1434,8 +1434,9 @@ def test_children_roster_projection_discloses_the_capped_tail(tmp_path):
 
 def test_wait_for_tasks_phantom_only_set_short_circuits_the_window(tmp_path, monkeypatch):
     """A wait set in which NOTHING was ever minted ends after the registration
-    grace instead of blocking the whole requested window — and says so."""
+    grace and uses that observation for the reply without probing a third time."""
 
+    from ouroboros import task_tree_ledger as ledger
     from ouroboros.tools import control
     # The wait internals live in the extracted owner leaf (v7 D07 split):
     # _wait_for_tasks reads the grace knob from its own module, so the
@@ -1445,7 +1446,17 @@ def test_wait_for_tasks_phantom_only_set_short_circuits_the_window(tmp_path, mon
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     write_queue_document(state_dir / "queue_snapshot.json", {"pending": [], "running": []})
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(control_task_results, "_UNMINTED_WAIT_GRACE_SEC", 0.1)
+
+    probe_reads = {"n": 0}
+    real_probe = control_task_results._unminted_wait_probe
+
+    def count_probe(*args, **kwargs):
+        probe_reads["n"] += 1
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(control_task_results, "_unminted_wait_probe", count_probe)
 
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="waitparent3", task_metadata={})
     started = time.monotonic()
@@ -1453,6 +1464,7 @@ def test_wait_for_tasks_phantom_only_set_short_circuits_the_window(tmp_path, mon
     elapsed = time.monotonic() - started
 
     assert elapsed < 30, "phantom-only wait must not block for the requested window"
+    assert probe_reads["n"] == 2, "entry and post-grace probes suffice"
     short = payload["wait_short_circuited"]
     assert short["reason"] == "all_task_ids_unminted"
     assert short["requested_timeout_sec"] == 600.0
@@ -1463,40 +1475,44 @@ def test_wait_for_tasks_phantom_only_set_short_circuits_the_window(tmp_path, mon
 
 
 def test_wait_for_tasks_id_minted_during_grace_keeps_waiting(tmp_path, monkeypatch):
-    """The grace is for the registration race: an id that becomes real during it
-    is a genuine child, so the wait resumes with the remaining window."""
+    """An ID can appear on the ledger before it has a result or queue row."""
 
+    from ouroboros import task_tree_ledger as ledger
     from ouroboros.task_results import STATUS_COMPLETED, write_task_result
-    from ouroboros.tools import control
-    # The wait internals live in the extracted owner leaf (v7 D07 split):
-    # _wait_for_tasks reads the grace knob and the minted-ids probe from its
-    # own module, so the interceptions target the leaf, not the facade.
-    from ouroboros.tools import control_task_results
+    from ouroboros.tools import control, control_task_results
 
     state_dir = tmp_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     write_queue_document(state_dir / "queue_snapshot.json", {"pending": [], "running": []})
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(control_task_results, "_UNMINTED_WAIT_GRACE_SEC", 0.1)
 
-    real_calls = {"n": 0}
-    original = control_task_results._unminted_wait_ids
+    windows = []
+    real_wait = control_task_results.wait_for_effective_tasks
+    real_rows = ledger.tree_ledger_rows
 
-    def _mint_after_grace(ctx, drive_root, task_ids):
-        real_calls["n"] += 1
-        if real_calls["n"] > 1:
-            # The child registered during the grace window.
+    def rows(root_id):
+        if root_id == "waitparent4" and windows:
+            return [{"child_task_id": "latechild1"}]
+        return real_rows(root_id)
+
+    def register_and_observe(drive_root, ids, *, timeout_sec, **kwargs):
+        windows.append(float(timeout_sec))
+        if len(windows) == 2:
             write_task_result(
                 tmp_path, "latechild1", STATUS_COMPLETED, result="registered late",
                 parent_task_id="waitparent4", root_task_id="waitparent4",
                 delegation_role="subagent",
             )
-        return original(ctx, drive_root, task_ids)
+        return real_wait(drive_root, ids, timeout_sec=timeout_sec, **kwargs)
 
-    monkeypatch.setattr(control_task_results, "_unminted_wait_ids", _mint_after_grace)
+    monkeypatch.setattr(ledger, "tree_ledger_rows", rows)
+    monkeypatch.setattr(control_task_results, "wait_for_effective_tasks", register_and_observe)
     ctx = SimpleNamespace(drive_root=tmp_path, task_id="waitparent4", task_metadata={})
     payload = json.loads(control._wait_for_tasks(ctx, ["latechild1"], timeout_sec=5))
 
     assert "wait_short_circuited" not in payload
+    assert windows[0] == 0.1 and len(windows) == 2
     assert payload["timeout_sec"] == 5.0
     assert payload["tasks"]["latechild1"]["status"] == STATUS_COMPLETED
 
@@ -1519,6 +1535,259 @@ def test_wait_for_tasks_queue_scheduled_id_is_not_unknown(tmp_path):
     assert "unknown_task_ids" not in payload
     assert "children_roster" not in payload
     assert "unknown_task_id" not in payload["tasks"]["queuedonly1"]
+    # The queue-only child (a queue row, no result yet) keeps its cost like every
+    # compact child: the SSOT projection of the empty record — honest null,
+    # never final — and still no invented result hash.
+    row = payload["tasks"]["queuedonly1"]
+    assert row["accounted_upper_bound_usd"] is None
+    assert row["cost_final"] is False
+    assert "child_result_sha256" not in row
+
+
+def test_wait_preflight_does_not_call_ids_unminted_when_the_ledger_cannot_be_read(tmp_path, monkeypatch):
+    """An unread tree ledger proves no absence: only ids no OTHER surface shows are affected, and
+    a readable ledger still brands a phantom unminted (the existing wait and sleep distinctions)."""
+
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.task_results import STATUS_COMPLETED, write_task_result
+    from ouroboros.tools import control_task_results as results
+    from ouroboros.tools.control import _wait_for_tasks
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write_queue_document(state_dir / "queue_snapshot.json", {"pending": [], "running": []})
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    write_task_result(tmp_path, "realchild5", STATUS_COMPLETED, result="done", parent_task_id="waitparent5",
+                      root_task_id="waitparent5", delegation_role="subagent")
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="waitparent5", task_metadata={})
+    ids = ["realchild5", "phantomid5"]
+
+    assert results._unminted_wait_ids(ctx, tmp_path, ids) == ["phantomid5"]  # every surface readable
+    assert json.loads(_wait_for_tasks(ctx, ids, timeout_sec=0))["unknown_task_ids"] == ["phantomid5"]
+
+    reads = []
+
+    def unreadable(*_args, **_kwargs):
+        reads.append(1)
+        raise OSError(5, "Synthetic ledger read failure")
+
+    monkeypatch.setattr(ledger, "tree_ledger_rows", unreadable)
+    assert results._unminted_wait_ids(ctx, tmp_path, ["phantomid5"]) == []
+    assert reads == [1], "no retry in one preflight for an ID without a result"
+    assert "unknown_task_ids" not in json.loads(_wait_for_tasks(ctx, ids, timeout_sec=0))
+
+
+def test_wait_probe_splits_proven_unknown_from_unvalidated(tmp_path, monkeypatch):
+    """R2-1: the preflight returns TWO lists. A readable ledger with no trace
+    for an id proves it unknown; a ledger that itself cannot be read proves
+    nothing, so such an id lands in the unvalidated half — a read error is
+    never turned into a false unknown. Ids the queue or results confirm stay
+    out of both lists."""
+
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from ouroboros.tools import control_task_results as results
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write_queue_document(state_dir / "queue_snapshot.json", {"pending": [], "running": []})
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    write_task_result(tmp_path, "realchild9", STATUS_SCHEDULED, result="", parent_task_id="waitparent9",
+                      root_task_id="waitparent9", delegation_role="subagent")
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="waitparent9", task_metadata={})
+    ids = ["realchild9", "phantomid9", "maybechild9"]
+
+    # Every surface readable: phantommid9 proven unknown, maybechild9 named by
+    # nothing — also proven unknown while the ledger reads fine.
+    assert results._unminted_wait_probe(ctx, tmp_path, ids) == (["phantomid9", "maybechild9"], [])
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError(5, "Synthetic ledger read failure")
+
+    monkeypatch.setattr(ledger, "tree_ledger_rows", unreadable)
+    assert results._unminted_wait_probe(ctx, tmp_path, ids) == ([], ["phantomid9", "maybechild9"])
+    # The legacy surface keeps its fail-soft contract: no unknowns at all.
+    assert results._unminted_wait_ids(ctx, tmp_path, ids) == []
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_wait_for_tasks_all_unvalidated_set_uses_registration_grace(tmp_path, monkeypatch, recovers):
+    """Use the grace even when the ledger is unreadable on entry, then re-probe."""
+
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.tools import control
+    from ouroboros.tools import control_task_results
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write_queue_document(state_dir / "queue_snapshot.json", {"pending": [], "running": []})
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(control_task_results, "_UNMINTED_WAIT_GRACE_SEC", 0.1)
+    windows = []
+    real_wait = control_task_results.wait_for_effective_tasks
+    real_rows = ledger.tree_ledger_rows
+
+    def read_rows(*args, **kwargs):
+        if not recovers or not windows:
+            raise OSError(5, "Synthetic ledger read failure")
+        return real_rows(*args, **kwargs)
+
+    def observe_window(*args, timeout_sec, **kwargs):
+        windows.append(timeout_sec)
+        return real_wait(*args, timeout_sec=timeout_sec, **kwargs)
+
+    monkeypatch.setattr(ledger, "tree_ledger_rows", read_rows)
+    monkeypatch.setattr(control_task_results, "wait_for_effective_tasks", observe_window)
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="waitparent7", task_metadata={})
+    payload = json.loads(control._wait_for_tasks(ctx, ["maybechild1"], timeout_sec=600))
+
+    assert windows == [0.1]
+    short = payload["wait_short_circuited"]
+    assert short["requested_timeout_sec"] == 600.0
+    if recovers:
+        assert short["reason"] == "all_task_ids_unminted"
+        assert payload["unknown_task_ids"] == ["maybechild1"]
+        assert "unvalidated_task_ids" not in payload
+    else:
+        assert short["reason"] == "all_task_ids_unvalidated"
+        assert payload["unvalidated_task_ids"] == ["maybechild1"]
+        assert "unknown_task_ids" not in payload
+        assert "ledger could not be read" in short["note"]
+
+
+def test_wait_for_tasks_mixed_set_with_ledger_outage_keeps_waiting(tmp_path, monkeypatch):
+    """R2-1, the mixed set over a REAL window (longer than the registration
+    grace, not zero): with a REAL (queue-registered) id beside an unvalidated
+    one, the wait is an ordinary wait — the real id is never short-circuited
+    by its sibling's unproven absence — and after the window the unvalidated
+    id is disclosed by its own name, never silently dropped and never counted
+    live. A readable ledger still brands an unnamed id a proven phantom; an
+    UNREADABLE one proves no absence: no invented hash, the projected status
+    stays the literal 'unknown', and the live sibling stays live through both."""
+
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from ouroboros.tools import control
+    from ouroboros.tools import control_task_results
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write_queue_document(state_dir / "queue_snapshot.json", {"pending": [], "running": []})
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(control_task_results, "_UNMINTED_WAIT_GRACE_SEC", 0.1)
+    write_task_result(tmp_path, "livechild7", STATUS_SCHEDULED, result="")
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError(5, "Synthetic ledger read failure")
+
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="waitparent8", task_metadata={})
+    ids = ["livechild7", "maybechild2"]
+    windows = []
+    real_wait = control_task_results.wait_for_effective_tasks
+
+    def observe_window(*args, timeout_sec, **kwargs):
+        windows.append(timeout_sec)
+        return real_wait(*args, timeout_sec=timeout_sec, **kwargs)
+
+    monkeypatch.setattr(control_task_results, "wait_for_effective_tasks", observe_window)
+
+    # Readable ledger, actual full window: the phantom is branded unknown and
+    # the live sibling carries the expiry.
+    payload = json.loads(control._wait_for_tasks(ctx, ids, timeout_sec=1))
+    assert payload["unknown_task_ids"] == ["maybechild2"]
+    assert "wait_short_circuited" not in payload
+    assert payload["wait_expired_with_live_children"]["live_task_ids"] == ["livechild7"]
+
+    monkeypatch.setattr(ledger, "tree_ledger_rows", unreadable)
+    payload = json.loads(control._wait_for_tasks(ctx, ids, timeout_sec=1))
+
+    assert windows == [1.0, 1.0]
+    assert "wait_short_circuited" not in payload  # a real id keeps the ordinary wait
+    tasks = payload["tasks"]
+    # The ledger is still unreadable at projection time, so absence stays
+    # unproven: no phantom label, but the id is disclosed by its own name —
+    # never dropped, never counted live.
+    assert "unknown_task_ids" not in payload
+    assert payload["unvalidated_task_ids"] == ["maybechild2"]
+    assert tasks["maybechild2"]["status"] == "unknown"
+    assert "child_result_sha256" not in tasks["maybechild2"]
+    assert payload["wait_expired_with_live_children"]["live_task_ids"] == ["livechild7"]
+
+
+@pytest.mark.parametrize("minted", [False, True])
+def test_wait_for_tasks_mixed_set_refreshes_unvalidated_id_before_the_reply(tmp_path, monkeypatch, minted):
+    """R5: the entry probe's failed ledger read must not brand a mixed wait's
+    tentative id unverified forever. The wait keeps its FULL window (a real
+    sibling is never grace-split or short-circuited), and the ONE final probe
+    refreshes both unresolved groups together: a ledger that recovered proves
+    the id either genuinely unminted (the repair-roster surface) or named by
+    the tree (a recovered known — no phantom label, no unvalidated residue,
+    null cost, false finality, no invented hash). Entry probe plus one final
+    refresh, never a third; the registered sibling stays live through both."""
+
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+    from ouroboros.tools import control
+    from ouroboros.tools import control_task_results
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    write_queue_document(state_dir / "queue_snapshot.json", {"pending": [], "running": []})
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(control_task_results, "_UNMINTED_WAIT_GRACE_SEC", 0.1)
+    write_task_result(tmp_path, "livechild7", STATUS_SCHEDULED, result="")
+
+    reads = []
+
+    def read_rows(*_args, **_kwargs):
+        reads.append(1)
+        if len(reads) == 1:  # the entry probe: the ledger is down
+            raise OSError(5, "Synthetic ledger read failure")
+        # Recovered. Either nothing names the tentative id, or the tree does
+        # while no result or queue row does — a ledger-only newly known id.
+        return ([{"task_id": "maybechild2", "parent_task_id": "waitparent8"}]
+                if minted else [])
+
+    probes = []
+    real_probe = control_task_results._unminted_wait_probe
+    real_wait = control_task_results.wait_for_effective_tasks
+    windows = []
+
+    def counting_probe(ctx, status_drive_root, task_ids):
+        probes.append(list(task_ids))
+        return real_probe(ctx, status_drive_root, task_ids)
+
+    def observe_window(*args, timeout_sec, **kwargs):
+        windows.append(timeout_sec)
+        return real_wait(*args, timeout_sec=timeout_sec, **kwargs)
+
+    monkeypatch.setattr(ledger, "tree_ledger_rows", read_rows)
+    monkeypatch.setattr(control_task_results, "_unminted_wait_probe", counting_probe)
+    monkeypatch.setattr(control_task_results, "wait_for_effective_tasks", observe_window)
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="waitparent8", task_metadata={})
+    payload = json.loads(control._wait_for_tasks(ctx, ["livechild7", "maybechild2"], timeout_sec=1))
+
+    assert windows == [1.0], "a real sibling keeps the FULL mixed window"
+    assert probes == [["livechild7", "maybechild2"], ["maybechild2"]], \
+        "the entry probe, then one final refresh of both unresolved groups"
+    assert "wait_short_circuited" not in payload
+    tasks = payload["tasks"]
+    if minted:
+        # Recovered known: no phantom label, no unvalidated residue; the id
+        # stays unresolved-but-real with null cost, false finality, no hash.
+        assert "unknown_task_ids" not in payload
+        assert "unvalidated_task_ids" not in payload
+        row = tasks["maybechild2"]
+        assert row["status"] == "unknown"
+        assert row["accounted_upper_bound_usd"] is None
+        assert row["cost_final"] is False
+        assert "child_result_sha256" not in row
+    else:
+        # Genuinely unminted: the repair-roster surface, by its own name.
+        assert payload["unknown_task_ids"] == ["maybechild2"]
+        assert "unvalidated_task_ids" not in payload
+        assert tasks["maybechild2"]["unknown_task_id"] is True
+    assert payload["wait_expired_with_live_children"]["live_task_ids"] == ["livechild7"]
 
 
 def test_recent_tasks_includes_outcome_contract_and_ledger(tmp_path):
@@ -2022,12 +2291,16 @@ def test_handle_schedule_task_admits_identical_siblings_without_semantic_veto(tm
 
 
 def test_handle_schedule_task_accepts_unique_subagent_with_lineage_and_constraint(tmp_path, monkeypatch):
-    from supervisor import events as ev_module
-    from ouroboros.task_results import STATUS_SCHEDULED
+    import errno
+    import io
+
     from ouroboros import task_tree_ledger as ledger
+    from ouroboros.task_results import STATUS_FAILED, STATUS_SCHEDULED
+    from ouroboros.tools import tool_result
     from ouroboros.tools.join_ledger import _override_delegation_constraint
-    from ouroboros.tools.task_tree import _tree_note
     from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.task_tree import _tree_note
+    from supervisor import events as ev_module
 
     monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
     root = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root123")
@@ -2056,7 +2329,6 @@ def test_handle_schedule_task_accepts_unique_subagent_with_lineage_and_constrain
 
     event = {
         "type": "schedule_subagent",
-        "task_id": "child123",
         "objective": "Inspect scheduling",
         "expected_output": "Findings table",
         "constraints": "No writes",
@@ -2069,22 +2341,80 @@ def test_handle_schedule_task_accepts_unique_subagent_with_lineage_and_constrain
         "actor_id": "subagent:reviewer",
         "delegation_role": "subagent",
         "memory_mode": "forked",
-        "drive_root": str(tmp_path / "state" / "headless_tasks" / "child123" / "data"),
-        "child_drive_root": str(tmp_path / "state" / "headless_tasks" / "child123" / "data"),
         "budget_drive_root": str(tmp_path),
         "task_constraint": {"mode": "skill_repair", "allow_enable": True, "allow_review": True},
     }
+
+    def schedule(tid, **overrides):
+        drive = str(tmp_path / "state" / "headless_tasks" / tid / "data")
+        ev_module._handle_schedule_task(dict(event, task_id=tid, drive_root=drive,
+                                            child_drive_root=drive, **overrides), FakeCtx())
+
+    assert _tree_note(root, "note", "Inspection started").startswith("OK:")
     assert _tree_note(root, "delegation_constraint", "Wait for the inspection",
                       payload={"constraint_id": "hold", "directive": "halt_fanout"}).startswith("OK:")
-    held_id = "held-child"
-    held_drive = str(tmp_path / "state" / "headless_tasks" / held_id / "data")
-    ev_module._handle_schedule_task(dict(event, task_id=held_id, drive_root=held_drive,
-                                        child_drive_root=held_drive), FakeCtx())
+    path = ledger.tree_ledger_path("root123")
+    with path.open("ab") as stream:
+        stream.write(b"{broken json\n")
+    before = path.read_bytes()
+    real_open = pathlib.Path.open
+
+    class InterruptedLedger(io.FileIO):
+        def __next__(self):
+            if self.tell():
+                raise OSError(errno.EIO, "Synthetic ledger read failure")
+            return super().__next__()
+
+    def open_with_fault(file, mode="r", *args, **kwargs):
+        if file == path and mode == "rb":
+            return InterruptedLedger(file)
+        return real_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(pathlib.Path, "open", open_with_fault)
+        schedule("unreadable-child")
+        assert not enqueued
+        rejected = read_result(tmp_path, "unreadable-child")
+        assert rejected["status"] == STATUS_FAILED
+        assert rejected["reason_code"] == "delegation_constraint_ledger_unreadable"
+        assert rejected["admission_outcome"] == "never_admitted"
+        (_, text, notice), = sent
+        assert notice["task_id"] == "parent123" and notice["system_type"] == "subagent_admission_notice"
+        assert not notice["progress_meta"]["accepted"]
+        # Two audiences: the stored result (parent model) keeps the retry
+        # instruction; the owner's localized card says WHY the subtask did not
+        # start and no longer tells the owner to submit a new request.
+        assert "ledger" in rejected["result"] and "new request" in rejected["result"]
+        assert "ledger" in text and "check delegation limits" not in text and "new request" not in text
+        shown = notice["progress_meta"]  # the owner's card carries the producer's localizable template once
+        assert shown["notice"]["code"] == "task_schedule_refused"
+        assert shown["error"] == text.removeprefix("⚠️ ")
+        assert "{task_id}" in shown["notice"]["template"]
+        assert shown["notice"]["values"]["task_id"] == "unreadable-child"
+
+        schedule("capability-child", required_capabilities=["write"])
+        rejected_cap = read_result(tmp_path, "capability-child")
+        assert rejected_cap["status"] == STATUS_FAILED
+        assert rejected_cap["reason_code"] == "capability_profile_mismatch"
+        assert not enqueued
+
+        with pytest.raises(OSError):
+            ledger.open_delegation_constraints("root123")
+        sentinel = object()
+        token = tool_result._install_tool_result_sidecar(root, sentinel)
+        try:
+            _override_delegation_constraint(root, "hold", "Do not override blind")
+            assert tool_result._published_tool_result(root, sentinel).code == "TOOL_ERROR"
+        finally:
+            tool_result._restore_tool_result_sidecar(token)
+    assert path.read_bytes() == before
+
+    schedule("held-child")
     assert not enqueued
-    assert "delegation_constraint_halt_fanout" in read_result(tmp_path, held_id)["result"]
+    assert read_result(tmp_path, "held-child")["reason_code"] == "delegation_constraint_halt_fanout"
     assert _override_delegation_constraint(root, "hold", "Inspection complete").startswith("OK:")
     sent.clear()
-    ev_module._handle_schedule_task(event, FakeCtx())
+    schedule("child123")  # the malformed line remains; the valid override releases the hold
 
     assert len(enqueued) == 1
     task = enqueued[0]

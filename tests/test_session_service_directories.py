@@ -23,11 +23,16 @@ import pytest
 
 from ouroboros import delegate_custody as custody
 from ouroboros import session_scratch, session_scratch_allocation, test_environment, workspace_preflight
-from ouroboros.delegate_start_instructions import scratch_fact
+from ouroboros.delegate_start_instructions import UNOWNED_SCRATCH, scratch_fact, scratch_place
+from ouroboros.deployment_policy import DeploymentPolicyError
+from ouroboros.helper_receipt import recorded_beside, service_gaps
 from ouroboros.workspace_preflight import (
     PACKAGE_DOWNLOADS_DIRNAME,
+    SCRATCH_UNAVAILABLE,
+    SERVICE_DIRECTORIES_UNAVAILABLE,
     SESSION_SCRATCH_DIRNAME,
     ServiceDirectories,
+    preparation_failure,
     session_environment_facts,
     session_service_directories,
 )
@@ -35,11 +40,13 @@ from tests._private_scratch import (  # noqa: F401 -- autouse fixture, also impo
     _synthetic_temp_parent,
     private_children,
     qualifying_home,
+    scratch_allocations,
 )
 from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transport fixture
     _owned_gateway_uses_each_test_transport,
     _select_transport_access,
 )
+from tests._shared import suite_python
 
 GRANTED = {"accessControl": {"auxiliaryWritableRoots": True}}
 CACHES = (("uv", "UV_CACHE_DIR"), ("pip", "PIP_CACHE_DIR"), ("npm", "npm_config_cache"))
@@ -186,15 +193,60 @@ def test_full_access_owns_its_scratch_and_negotiates_nothing(tmp_path, row):
     assert _prepare(tmp_path, catalog, access="full") == owned  # the same key names the same folder again
 
 
-def test_a_full_access_scratch_that_cannot_be_made_is_a_typed_gap(tmp_path):
-    (tmp_path / "data").write_text("not a folder\n", encoding="utf-8")
-    gap = _prepare(tmp_path, _Catalog(GRANTED), access="full")
-    assert gap.roots == () and gap.scratch == ""
-    assert gap.limitation.startswith(workspace_preflight.SCRATCH_UNAVAILABLE + ":")
-    text = workspace_preflight.session_service_facts(gap, tmp_path / "elsewhere")
-    assert "no disposable scratch could be made for this run (scratch_unavailable:" in text
-    assert f"({scratch_fact()}), where nothing owns or removes it, and report that gap" in text
-    assert "your engine grants this run none" not in text
+@pytest.mark.parametrize("access, unusable, code", [
+    ("full", "task_drives", SCRATCH_UNAVAILABLE),
+    ("workspace_write", PACKAGE_DOWNLOADS_DIRNAME, SERVICE_DIRECTORIES_UNAVAILABLE),  # the download cache alone
+])
+def test_a_preparation_that_cannot_be_made_is_a_typed_gap_of_the_host(tmp_path, monkeypatch, access, unusable, code):
+    """What was due is what is called missing: a grant fails whole, so a lost cache folder is never called a scratch.
+    The facts say it of the host, not the engine, and leave the one rule for another place to the run's instructions;
+    a failed environment read loses none of it."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / unusable).write_text("not a folder\n", encoding="utf-8")
+    gap = _prepare(tmp_path, _Catalog(GRANTED), access=access)
+    assert gap.roots == () and gap.scratch == "" and preparation_failure(gap.limitation) == code
+    text = workspace_preflight.session_service_facts(gap, data)
+    assert text.count(gap.limitation) == 1 and "your engine grants this run none" not in text
+    assert scratch_fact() not in text and UNOWNED_SCRATCH not in text
+    place = scratch_place(gap)
+    assert place.startswith(scratch_fact()) and place.count(gap.limitation) == 1
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("the copy cannot be listed")
+
+    monkeypatch.setattr(workspace_preflight, "_environment_facts", unreadable)
+    assert text.rstrip("\n") in session_environment_facts(tmp_path / "copy", data_root=data, service=gap)
+
+
+@pytest.mark.parametrize("limitation", [
+    "", "auxiliary_roots_unsupported: fixture", "thread_turns_carry_no_grant: fixture",  # nothing was due
+    None, "another_code", {"code": SCRATCH_UNAVAILABLE},  # a row this host never wrote
+])
+def test_only_a_failed_preparation_is_a_gap_of_its_run(limitation):
+    assert preparation_failure(limitation) == "" and recorded_beside({"service_gap": limitation}) == {}
+    assert scratch_place(ServiceDirectories(limitation=limitation)) == scratch_place() == scratch_fact()
+
+
+def test_a_remote_engines_facts_name_its_own_host_folders_and_never_a_shared_cache(tmp_path):
+    """On a remote engine every folder the facts name is this run's own on that host, made empty and removed with
+    it: a granted scratch and download caches, or the full-access scratch beside a cache this computer keeps to
+    itself. Nothing there is called shared or durable, as this computer's own cache is."""
+    data = tmp_path / "data"
+    grant = _prepare(tmp_path, _Catalog(GRANTED))
+    owned = _prepare(tmp_path, _Catalog(GRANTED), access="full")
+    assert grant.roots and owned.scratch and not owned.roots
+    own = "this run's own folder on the engine's host, removed with its host folder and never captured."
+    for service in (grant, owned):
+        here, there = (workspace_preflight.session_service_facts(service, data, remote=remote) for remote in (0, 1))
+        assert "Shared download cache" in here and "Shared download cache" not in there
+        assert own in there and own not in here and f"the scratch {service.scratch} for disposable" in there
+    there = workspace_preflight.session_service_facts(grant, data, remote=True)
+    assert ("- Download caches on the engine's host: this run's own folders, empty at start, removed with its host "
+            "folder and never shared across sessions: " + ", ".join(
+                f"{variable}={root}" for (_name, variable), root in zip(CACHES, grant.roots[1:]))) in there
+    assert ("- Download cache: the Ouroboros host's package-download cache is local to that computer and is not "
+            "mounted on this remote engine") in workspace_preflight.session_service_facts(owned, data, remote=True)
 
 
 POSIX = pytest.mark.skipif(os.name != "posix", reason="the private scratch home is a macOS and Linux path")
@@ -514,21 +566,133 @@ def test_unrelated_data_link_does_not_keep_a_retired_drive(tmp_path):
     assert (outside / "keep.txt").read_text(encoding="utf-8") == "untouched"
 
 
-def test_failed_scratch_removal_keeps_its_ownership_record(tmp_path, monkeypatch):
-    from ouroboros import force_remove, task_custody
+def test_partial_scratch_removal_keeps_its_nonce_and_retries_through_trash(tmp_path, monkeypatch):
+    from ouroboros import task_custody
 
     grant = _prepare(tmp_path, _Catalog(GRANTED))
+    workspace = pathlib.Path(grant.scratch)
+    marker = workspace.parent / session_scratch.SCRATCH_MARKER
+    nonce = marker.read_bytes()
+    gone, busy = workspace / "removable.txt", workspace / "d18-partial-busy.txt"
+    gone.write_bytes(b"disposable")
+    busy.write_bytes(b"still on disk")
+    sibling = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED), task_id="task-2").scratch) / "sibling.txt"
+    sibling.write_bytes(b"another task")
     data = tmp_path / "data"
     drive = data / "task_drives/task-1"
     assert task_custody.settle_child_drive(data, "task-1", drive, live=lambda _tid: False,
                                           admission_rollback=True)["status"] == "removed"
     [retired] = (data / "state/custody_trash").iterdir()
-    original_remove = force_remove.force_rmtree
-    monkeypatch.setattr(force_remove, "force_rmtree",
-                        lambda path: None if pathlib.Path(path) == pathlib.Path(grant.scratch).parent else original_remove(path))
-    assert task_custody.remove_custody_trash(data)["stuck"]
-    assert pathlib.Path(grant.scratch).is_dir()
-    assert (retired / SESSION_SCRATCH_DIRNAME / "snap-1/scratch.json").is_file()
+    record = retired / SESSION_SCRATCH_DIRNAME / "snap-1/scratch.json"
+    original = os.unlink
+
+    def one_refusal(path, *args, **kwargs):
+        # shutil supplies a relative entry plus dir_fd on POSIX, an absolute path on Windows.
+        if pathlib.Path(path).name == busy.name:
+            raise PermissionError("synthetic refusal on a single scratch file")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "unlink", one_refusal)
+        report = task_custody.remove_custody_trash(data)
+    assert [hold["class"] for hold in report["holds"]] == ["removal_failed"] and report["stuck"]
+    assert not gone.exists() and busy.read_bytes() == b"still on disk"  # partial, not a refused no-op
+    assert marker.read_bytes() == nonce and session_scratch.recorded_scratch(record) == workspace.parent
+    assert task_custody.remove_custody_trash(data) == {"removed": 1, "stuck": {}, "holds": []}
+    assert not workspace.parent.exists() and not retired.exists()
+    assert sibling.read_bytes() == b"another task"
+
+
+@pytest.mark.parametrize("change", ["nonce", "container", "new_child", "after_marker"])
+def test_scratch_final_phase_refuses_changed_proof_or_payload(tmp_path, monkeypatch, change):
+    from ouroboros import force_remove, task_custody
+
+    workspace = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED)).scratch)
+    container = workspace.parent
+    marker, newcomer = container / session_scratch.SCRATCH_MARKER, container / "new.txt"
+    nonce = marker.read_bytes()
+    other = (b"0" if nonce[0] != ord("0") else b"1") + nonce[1:]
+    data = tmp_path / "data"
+    assert task_custody.settle_child_drive(data, "task-1", data / "task_drives/task-1",
+                                          live=lambda _tid: False, admission_rollback=True)["status"] == "removed"
+    [retired] = (data / "state/custody_trash").iterdir()
+    record = retired / SESSION_SCRATCH_DIRNAME / "snap-1/scratch.json"
+    remove_child, rmdir = force_remove.force_remove_child, pathlib.Path.rmdir
+    fired = []
+
+    def after_payload(path, *, remove):
+        remove_child(path, remove=remove)
+        if path == workspace and change != "after_marker":
+            fired.append(change)
+            if change == "nonce":
+                marker.write_bytes(other)
+            elif change == "container":
+                container.rename(container.with_name(container.name + "-old"))
+                container.mkdir()
+                marker.write_bytes(nonce)  # restoration at the same address is for a fresh proof, not this pass
+            else:
+                newcomer.write_bytes(b"new payload")
+
+    def during_rmdir(path):
+        if path == container and change == "after_marker":
+            assert not marker.exists() and not list(container.iterdir())
+            newcomer.write_bytes(b"new payload")
+            fired.append(change)
+        return rmdir(path)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(force_remove, "force_remove_child", after_payload)
+        fault.setattr(pathlib.Path, "rmdir", during_rmdir)
+        report = task_custody.remove_custody_trash(data)
+    assert fired == [change] and report["stuck"] and record.is_file()
+    assert not workspace.exists()
+    if change in ("new_child", "after_marker"):
+        assert newcomer.read_bytes() == b"new payload"
+    if change == "after_marker":
+        assert not marker.exists()
+        held = task_custody.remove_custody_trash(data)
+        assert [hold["class"] for hold in held["holds"]] == ["identity_unverified"]
+        assert newcomer.read_bytes() == b"new payload" and not marker.exists()
+    else:
+        assert marker.read_bytes() == (other if change == "nonce" else nonce)
+
+
+def test_scratch_release_unlinks_a_container_child_link_without_touching_its_target(tmp_path):
+    from ouroboros import task_custody
+
+    workspace = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED)).scratch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sentinel").write_bytes(b"keep outside")
+    _symlink_or_skip(workspace.parent / "linked-directory", outside)
+    data = tmp_path / "data"
+    assert task_custody.settle_child_drive(data, "task-1", data / "task_drives/task-1",
+                                          live=lambda _tid: False, admission_rollback=True)["status"] == "removed"
+    assert task_custody.remove_custody_trash(data)["removed"] == 1
+    assert not workspace.parent.exists() and (outside / "sentinel").read_bytes() == b"keep outside"
+
+
+def test_scratch_retries_one_permission_refusal_on_the_same_empty_shell(tmp_path, monkeypatch):
+    from ouroboros import task_custody
+
+    container = pathlib.Path(_prepare(tmp_path, _Catalog(GRANTED)).scratch).parent
+    data = tmp_path / "data"
+    assert task_custody.settle_child_drive(data, "task-1", data / "task_drives/task-1",
+                                          live=lambda _tid: False, admission_rollback=True)["status"] == "removed"
+    original = pathlib.Path.rmdir
+    attempts = []
+
+    def transient(path):
+        if path == container:
+            assert not list(container.iterdir())
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise PermissionError("synthetic transient rmdir refusal")
+        return original(path)
+
+    monkeypatch.setattr(pathlib.Path, "rmdir", transient)
+    assert task_custody.remove_custody_trash(data) == {"removed": 1, "stuck": {}, "holds": []}
+    assert attempts == [container, container] and not container.exists()
 
 
 def test_replaced_short_directory_is_neither_granted_nor_deleted(tmp_path):
@@ -586,7 +750,7 @@ def test_real_bus_through_safe_test_uses_the_actual_short_grant(tmp_path, monkey
     repo = pathlib.Path(__file__).resolve().parents[1]
     evidence = evidence_directory(repo)  # the outer safe_test's durable destination, not tmp_path
     command = [sys.executable, "-I", "-S", str(repo / "scripts/safe_test.py"), "--temp-parent", str(scratch),
-               "--evidence-dir", str(evidence / "consumer"), "--timeout", "90", "--", sys.executable,
+               "--evidence-dir", str(evidence / "consumer"), "--timeout", "90", "--", suite_python(),
                "-m", "pytest", "-q", "-o", "addopts=", "tests/test_replay_membership_real_bus.py"]
     (evidence / "consumer-command.json").write_text(json.dumps(command), encoding="utf-8")
     (evidence / "start-request.json").write_text(json.dumps(request), encoding="utf-8")
@@ -615,7 +779,7 @@ def test_the_facts_name_exactly_the_granted_places_and_a_limitation_as_one(tmp_p
     body = session_environment_facts(copy, data_root=data, body=True, write_root=folder, service=grant)
     assert f"({scratch_fact(launcher=True, granted=grant.scratch)});" in body
     assert f"pass --temp-parent {grant.scratch}, this run's disposable scratch" in body
-    assert (f"disposable process state (in {grant.scratch}, this run's disposable scratch), since "
+    assert ("disposable process state (follow this run's execution binding for temporary files), since "
             f"this session writes only in {folder}, a folder of the copy") in body
     assert f"the scratch {grant.scratch} for disposable process state" in body
     for (_name, variable), root in zip(CACHES, grant.roots[1:]):
@@ -629,8 +793,91 @@ def test_the_facts_name_exactly_the_granted_places_and_a_limitation_as_one(tmp_p
     assert "your engine grants this run none (auxiliary_roots_unsupported: fixture)" in limited
     assert "report that limitation rather than widen access or work around it" in limited
     assert "your harness may not permit writing it" in limited and "granted to this run" not in limited
+    failed = session_environment_facts(copy, data_root=data, service=ServiceDirectories(
+        limitation=f"{SCRATCH_UNAVAILABLE}: fixture"))  # full access: the scratch failed, its cache rights did not
+    assert "no disposable scratch could be made for this run" in failed
+    assert "your full access reaches it" in failed and "your harness may not permit writing it" not in failed
     assert session_environment_facts(copy, data_root=data) == session_environment_facts(
         copy, data_root=data, service=ServiceDirectories())  # nothing negotiated: the facts as before
+
+
+def test_a_managed_work_domain_is_not_told_of_this_computers_cache_unless_it_was_granted_its_own(tmp_path, monkeypatch):
+    """The data root's cache is this computer's: a managed domain reaches only the caches granted to it, so a run with
+    none (full access) is not pointed at the local path, while a grant still names its own folders."""
+    data = tmp_path / "data"
+    local = str(workspace_preflight.package_downloads_root(data))
+    owned = ServiceDirectories(scratch=str(tmp_path / "w"))
+    failed = ServiceDirectories(limitation=f"{SCRATCH_UNAVAILABLE}: fixture")
+    granted = ServiceDirectories(roots=(str(tmp_path / "w"), *(str(tmp_path / "c" / name) for name, _v in CACHES)),
+                                 scratch=str(tmp_path / "w"))
+    probed, real = [], pathlib.Path.stat
+
+    def probe(self, *args, **kwargs):
+        probed.append(str(self))
+        return real(self, *args, **kwargs)
+
+    def unusable():
+        raise DeploymentPolicyError("fixture")
+
+    monkeypatch.setattr(pathlib.Path, "stat", probe)
+    for managed in (lambda: True, unusable):  # an unusable policy assures no reach either
+        monkeypatch.setattr(workspace_preflight.work_domain, "managed", managed)
+        text = workspace_preflight.session_service_facts(owned, data)
+        assert local not in text and "Shared download cache" not in text
+        assert "none was granted to this run" in text
+        assert f"the scratch {owned.scratch} for disposable" in text
+        text = workspace_preflight.session_service_facts(failed, data)
+        assert failed.limitation in text and "none was granted to this run" in text
+        assert local not in text and "your full access reaches it" not in text
+        named = workspace_preflight.session_service_facts(granted, data)
+        assert "granted to this run; present" in named and local not in named
+        assert all(f"{variable}={root}" in named for (_name, variable), root in zip(CACHES, granted.roots[1:]))
+    assert local not in probed
+    monkeypatch.setattr(workspace_preflight.work_domain, "managed", lambda: False)
+    assert "granted to this run; present" in workspace_preflight.session_service_facts(granted, data)
+    for service in (owned, failed, granted):
+        assert local not in workspace_preflight.session_service_facts(service, data, remote=True)
+    assert not probed  # a grant's recorded folders are its presence; a remote cache is never probed here
+    unmanaged = workspace_preflight.session_service_facts(owned, data)
+    assert "your full access reaches it" in unmanaged and f"UV_CACHE_DIR={local}" in unmanaged
+    assert "created on first use" in unmanaged and probed == [local]
+
+
+@pytest.mark.parametrize("unreadable_cache", [True, False], ids=["unreadable", "not-directory"])
+def test_unusable_cache_does_not_obscure_a_scratch_allocation_failure(tmp_path, monkeypatch, unreadable_cache):
+    monkeypatch.setattr(workspace_preflight, "_host_tools", lambda: "tools observed")
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "task_drives").write_text("not a folder\n", encoding="utf-8")
+    service = _prepare(tmp_path, _Catalog(GRANTED), access="full")
+    assert preparation_failure(service.limitation) == SCRATCH_UNAVAILABLE
+    cache, real = workspace_preflight.package_downloads_root(data), pathlib.Path.stat
+    probed = []
+    expected = "not readable here: PermissionError" if unreadable_cache else "not a directory"
+    if not unreadable_cache:
+        cache.write_text("not a directory\n", encoding="utf-8")
+
+    def probe(self, *args, **kwargs):
+        if self == cache:
+            probed.append(self)
+            if unreadable_cache:
+                raise PermissionError(13, "Permission denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "stat", probe)
+    facts = session_environment_facts(tmp_path / "copy", data_root=data, service=service)
+    assert service.limitation in facts and "no disposable scratch could be made for this run" in facts
+    assert f"- Download cache: {expected};" in facts and "PROJECT ENVIRONMENT facts unavailable" not in facts
+    assert "your full access reaches it" not in facts and "UV_CACHE_DIR=" not in facts and probed == [cache]
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("the copy cannot be listed")
+
+    monkeypatch.setattr(workspace_preflight, "_dependency_files", unreadable)  # now the fallback renders them
+    facts = session_environment_facts(tmp_path / "copy", data_root=data, service=service)
+    assert "PROJECT ENVIRONMENT facts unavailable (OSError: the copy cannot be listed)" in facts
+    assert service.limitation in facts and f"- Download cache: {expected};" in facts
+    assert "your full access reaches it" not in facts and "UV_CACHE_DIR=" not in facts and probed == [cache, cache]
 
 
 # --------------------------------------------------------------------------- delegated starts
@@ -680,6 +927,75 @@ def test_an_unsupported_route_starts_unchanged_and_hears_its_limitation(tmp_path
     assert f"keep it outside every Git working tree ({scratch_fact()})" in text  # the default place, as before
     assert not (tmp_path / "task_drives" / ctx.task_id / SESSION_SCRATCH_DIRNAME).exists()
     assert not (tmp_path / PACKAGE_DOWNLOADS_DIRNAME).exists()
+
+
+@pytest.mark.parametrize("answer", ["resent", "found_accepted", "accepted_behind_its_error"])
+def test_every_later_receipt_of_a_start_repeats_the_gap_it_recorded(tmp_path, monkeypatch, answer):
+    """A starter may meet its start only later: replayed under its key, found already accepted, or accepted behind the
+    error that answered its POST. The host could make the folders by then, yet nothing is prepared again and each
+    receipt repeats the recorded code, as the unknown start's own pending receipt did first and a further retry of the
+    bound start does."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from tests._delegate_start_shared import _start
+
+    def lookup(_body, *, idempotency_key):
+        reads.append(idempotency_key)
+        return {"status": "found", "storeId": "fixture-store", "handle": {
+            "jobId": "job-gap", "runId": "run-gap", "state": "running"}}
+
+    reads, start = [], dict(acting=True, run_id="run-gap", harness_row=GRANTED)
+    behind, code = answer == "accepted_behind_its_error", SERVICE_DIRECTORIES_UNAVAILABLE
+    with monkeypatch.context() as full_disk:
+        scratch_allocations(full_disk, made=False)
+        request, payload, _ctx, _calls = _start(
+            tmp_path, full_disk, **start, lookup=lookup if behind else None, start_error=ClaudexorUnavailable(
+                "request_invalid" if behind else "daemon_unreachable", "fixture", status_code=400 if behind else 503))
+    attempts = scratch_allocations(monkeypatch, made=True)
+    token = payload["invocation_id" if behind else "pending_invocation_id"]
+    if not behind:
+        assert payload["service_gap"] == code, payload  # its outcome unknown, the start's own receipt already says it
+        again, payload, _ctx, _calls = _start(tmp_path, monkeypatch, **start, start_kwargs={"retry_of": token},
+                                              lookup=lookup if answer == "found_accepted" else None)
+        assert again == (request if answer == "resent" else None), "its recorded bytes, or no second start"
+    assert payload["status"] == "started" and payload["run_id"] == "run-gap", payload
+    assert payload["service_gap"] == code and service_gaps(code)[0] in payload["note"], payload
+    _request, bound, _ctx, calls = _start(tmp_path, monkeypatch, **start, start_kwargs={"retry_of": token})
+    assert (bound["reason"], bound["service_gap"], calls) == ("invocation_already_started", code, [])
+    assert attempts == [] and reads == ([] if answer == "resent" else [token])
+
+
+def test_a_start_left_pending_names_its_gap_while_no_run_is_bound(tmp_path, monkeypatch):
+    """A queued handle that names no run leaves its start pending, and so does a retry whose lookup the engine answers
+    with no run to bind: each of these receipts already names the code the start recorded, while nothing is sent or
+    prepared again."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from tests._delegate_start_shared import _start
+
+    def lookup(_body, *, idempotency_key):  # the engine answers for this start, yet binds no run to it
+        reads.append(idempotency_key)
+        raise ClaudexorUnavailable("request_invalid", "fixture", status_code=409)
+
+    reads, attempts, start = [], scratch_allocations(monkeypatch, made=False), dict(acting=True, harness_row=GRANTED)
+    _request, queued, _ctx, _calls = _start(tmp_path, monkeypatch, **start, run_id="")
+    token = queued["pending_invocation_id"]
+    _request, unbound, _ctx, calls = _start(tmp_path, monkeypatch, **start, run_id="run-gap", lookup=lookup,
+                                            start_kwargs={"retry_of": token})
+    assert (queued["reason"], unbound["reason"], unbound["pending_invocation_id"]) == (
+        "queued_without_run_id", "accepted_start_refused", token), unbound
+    assert queued["service_gap"] == unbound["service_gap"] == SERVICE_DIRECTORIES_UNAVAILABLE
+    assert (calls, reads, len(attempts)) == ([], [token], 1)
+    root = custody.custody_root(_ctx)  # the pending record a restarted caller reads says it too, from either reader
+    for rows in (None, custody.custody_rows(root)):
+        assert [row["service_gap"] for row in custody.pending_invocations(root, rows)] == [
+            SERVICE_DIRECTORIES_UNAVAILABLE]
+
+    def no_engine(*_a, **_k):
+        raise ClaudexorUnavailable("daemon_unreachable", "fixture")
+
+    monkeypatch.setattr("ouroboros.execution_domain.start_engine", no_engine)
+    _request, away, _ctx, _calls = _start(tmp_path, monkeypatch, **start, run_id="run-gap",
+                                          start_kwargs={"retry_of": token})
+    assert (away["pending_invocation_id"], away["service_gap"]) == (token, SERVICE_DIRECTORIES_UNAVAILABLE), away
 
 
 def test_a_readonly_start_negotiates_nothing(tmp_path, monkeypatch):
@@ -806,8 +1122,9 @@ def test_a_folder_session_gets_a_legal_environment_place_without_its_source(tmp_
         for tree in (clone, start_folder, project.resolve(), folder.resolve()):
             assert root != tree and tree not in root.parents and root not in tree.parents
     text = request["instructions"]
-    assert (f"disposable process state (in {scratch}, this run's disposable scratch), since this "
-            f"session writes only in {start_folder}, a folder of the copy") in text
+    assert f"in {scratch}, this run's disposable scratch" in text
+    assert "follow this run's execution binding for temporary files" in text
+    assert f"session writes only in {start_folder}, a folder of the copy" in text
     assert "safe_test" not in text  # a foreign project is sent to no launcher of the body
     assert pathlib.Path(request["execution"]["workspaceRoot"]).resolve() == start_folder
 
@@ -830,7 +1147,8 @@ def test_full_access_names_its_owned_disposable_scratch_and_sends_no_grant(tmp_p
     text = request["instructions"]
     assert scratch.is_dir() and not any(scratch.iterdir())
     # Declared before use: where it is, that it is disposable, who removes it, what does not come back.
-    assert f"disposable process state (in {scratch}, this run's disposable scratch), since this session" in text
+    assert f"in {scratch}, this run's disposable scratch" in text
+    assert "follow this run's execution binding for temporary files" in text
     assert f"no engine grant is sent, since full access already reaches it: the scratch {scratch} for" in text
     assert DISPOSABLE_SCRATCH in text and "your full access reaches it" in text
     assert "grants this run" not in text and scratch_fact() not in text

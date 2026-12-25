@@ -182,6 +182,24 @@ def test_rows_appended_after_the_cutover_continue_the_same_counting(tmp_path):
     assert dp.ordinal_at(child, "chat", appended.seq) == (2, 1) and dp.row_at_position(child, 0).row == owner("only-live")
 
 
+def test_position_window_distinguishes_absent_chat_from_a_missing_live_ledger_entry(tmp_path):
+    # A copied chronicle can name a nonzero frontier before this root has written any dialogue.
+    assert dp.position_window(tmp_path, 1, upper=0) == (0, 0)
+    assert not ds.present(tmp_path)
+
+    ds.create(tmp_path)  # the first cutover has not yet set the live unit's absolute base
+    with pytest.raises(ds.StoreMigrating, match="still importing"):
+        dp.position_window(tmp_path, 1, upper=0)
+
+    first = ds.append(tmp_path, "chat", owner("first"))
+    second = ds.append(tmp_path, "chat", owner("second"))
+    assert dp.position_window(tmp_path, 1, upper=second.end) == (first.end, second.end)
+    with ds.transaction(tmp_path, write=True) as conn:
+        conn.execute("DELETE FROM import_ledger WHERE id=(SELECT live FROM streams WHERE stream='chat')")
+    with pytest.raises(store.StoreError, match="live ledger entry is missing"):
+        dp.position_window(tmp_path, 1, upper=second.end)
+
+
 def test_generation_cursors_resolve_as_the_old_consolidation_reader_did(tmp_path):
     chain_root(tmp_path, non_object=False)
     live = tmp_path / "logs" / "chat.jsonl"
@@ -316,7 +334,7 @@ def test_repeated_generation_signatures_keep_every_alias(tmp_path):
     assert [ds.row_at(tmp_path, "chat", seq).row for seq in first] == [shared, shared] and first == sorted(first)
     second = ds.legacy_candidates(tmp_path, gen, 2)
     assert [row.row["client_message_id"] for row in second] == ["first-second", "second-second"], "chain order"
-    assert ds.resolve_legacy(tmp_path, gen, 2).row == second[0].row and ds.legacy_candidates(tmp_path, gen, 3) == []
+    assert ds.legacy_candidates(tmp_path, gen, 3) == []
     assert ds.legacy_address(tmp_path, second[1].seq) == (gen, 2) and ds.legacy_address(tmp_path, first[1]) == (gen, 1)
     assert ds.legacy_generation(tmp_path, gen)["name"] == "chat_20261001T000000.jsonl", "the first generation, as the chain reader chose"
     for row in second:  # the old reader told the aliases apart by the row's own hash; the candidates let a caller do the same
@@ -428,7 +446,7 @@ def test_a_store_of_another_schema_version_is_refused_and_never_replaced(tmp_pat
     lambda root, row: dp.row_at_ordinal(root, "chat", dp.ordinal_at(root, "chat", row.seq).ordinal),
     lambda root, row: dp.generation_row(root, gen_of(root, "chat_20261016T000000.jsonl"), 0),
     lambda root, row: dp.skipped_between(root, "chat", lower=row.seq),
-    lambda root, row: ds.resolve_legacy(root, gen_of(root, "chat_20261016T000000.jsonl"), 1),
+    lambda root, row: ds.legacy_candidates(root, gen_of(root, "chat_20261016T000000.jsonl"), 1),
 ], 0, 1, 5))
 def test_count_and_address_probes_are_indexed_and_cost_the_same_with_thirty_rooms(tmp_path, monkeypatch, read):
     results, statements = {}, []

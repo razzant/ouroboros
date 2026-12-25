@@ -71,11 +71,11 @@ class _Barrier:
         self.drive, self.pending, self.settled, self.row_extra = drive, set(pending), dict(settled), dict(row_extra or {})
         self.calls, self.sent = [], {}
 
-    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None):
+    def __call__(self, request, *, slots, drive_root, llm, usage_ctx=None, bind_pending_invocation=None, reserved_operations=None):
         self.calls.append([s.slot_id for s in slots])
         actors = []
         for slot in slots:
-            operation = f"op-{slot.slot_id}-{len(self.calls)}"
+            operation = (reserved_operations or {}).get(slot.slot_id) or f"op-{slot.slot_id}-{len(self.calls)}"
             _persist_prompt(drive_root, request, slot, operation)
             self.sent[slot.slot_id] = (request, slot, operation)
             if slot.slot_id in self.pending:
@@ -98,6 +98,37 @@ def _rows(harness, task_id="task-1"):
 
 # ---------------------------------------------------------------- D6: the organ collects through the shared collector
 
+@pytest.mark.parametrize("status", [413, 503])
+def test_cold_read_keeps_an_unbound_producers_transport_failure_without_resending(harness, status):
+    """The original error is on the producer, not the pending seat. An HTTP response could be
+    from lookup, so it explains the failure without proving that no request reached the engine."""
+    from ouroboros import delegate_custody as custody
+
+    harness.state["slots"] = _slots(("s1", "m/a", "session"))
+    token = "inv-s1"
+    barrier = _install(harness, _Barrier(harness.drive, pending={"s1"}, row_extra={"s1": {"pending_invocation_id": token}}))
+    _write(harness.make_ctx(), ask="council")
+    request, slot, operation = barrier.sent["s1"]
+    binding = {**review_operation_binding(request, slot, operation), "pending_invocation_id": token}
+    custody.emit(harness.drive, custody.START_REQUESTED, {
+        "invocation_id": token, "operation_id": operation, "task_id": request.task_id, "root_task_id": request.task_id,
+        "surface": "plan_review", "slot_id": slot.slot_id, "request": {"prompt": "review", "harnesses": ["codex"]}})
+    actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="error", error="request body too large",
+        operation_id=operation, operation_state="in_flight", late_result_pending=True, http_status=status,
+        failure_code="invalid_request", recovery_binding=binding, usage={"pending_invocation_id": token})
+    persist_call(harness.drive, task_id=request.task_id, call_id=f"{operation}_error", call_type="plan_review_error",
+        payload={"producer_outcome": asdict(actor), "usage": actor.usage, "error": actor.error},
+        manifest={"producer_complete": True, "review_operation_binding": binding})
+    cold = harness.make_ctx()
+    cold.task_attempt = 2
+    text, _result = _call(cold)
+    seat = _rows(harness)["s1"]
+    assert f"transport status {status}" in text and f"transport status {status}" in seat["error"], (text, seat)
+    assert f"HTTP {status}" not in seat["error"]  # even a locally synthesised 503 is possible
+    assert seat["status"] == "pending" and seat["unresolved"] and seat["operation_state"] == "custody_lost"
+    assert barrier.calls == [["s1"]]
+
+
 def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api_seat_unknown(harness):
     """03 D6 (probe P3 inverted): after a process loss a paid delegated seat whose answer
     exists in the engine reaches the author attach-only; a dead API seat is unresolved —
@@ -106,10 +137,15 @@ def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api
     barrier = _install(harness, _Barrier(harness.drive, pending={"s1", "s2"}, row_extra={"s1": {"pending_invocation_id": "inv-s1"}}))
     observed = []
 
-    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None):
+    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
+                prompt_ref=None, raise_source_busy=False, delivery_status=None, decide_claim=False, unattended=False,
+                held_refusal=None):
+        assert held_refusal is None
+        assert not unattended  # The author is reading this plan.
+        assert prompt_ref and raise_source_busy  # the Plan collector must propagate source-read contention
         observed.append((operation_id, controller_known))
         return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", operation_id=operation_id,
-                                 operation_state="late_settled",
+                                 operation_state="late_settled", prompt_ref=prompt_ref,
                                  raw_text=_reply("The delegated run finished.", objections=[("o1", "late objection")])), review_operation.COLLECTED
 
     harness.monkeypatch.setattr(review_operation, "_observe_delegated_review", observe)
@@ -192,11 +228,16 @@ def test_a_v2_wave_still_owed_at_upgrade_reaches_the_author_as_history_without_w
     before = json.dumps(read_result(harness.drive, "task-1")["plan_review_state"], sort_keys=True)
     finished = {"text": ""}
 
-    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None):  # attach-only
+    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None,
+                prompt_ref=None, raise_source_busy=False, delivery_status=None, decide_claim=False, unattended=False,
+                held_refusal=None):
+        assert held_refusal is None
+        assert not unattended  # The live author is reading the old wave.
+        assert prompt_ref
         if not finished["text"]:
             return _frozen_actor(row, slot), review_operation.DEFERRED  # still running
         return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", raw_text=finished["text"],
-                                 operation_id=operation_id, operation_state="late_settled"), review_operation.COLLECTED
+                                 operation_id=operation_id, operation_state="late_settled", prompt_ref=prompt_ref), review_operation.COLLECTED
 
     harness.monkeypatch.setattr(review_operation, "_observe_delegated_review", observe)
     sub = harness.install({})
@@ -413,7 +454,7 @@ def _drive_released_wave(tmp_path, monkeypatch, *, delay_s2=0.0, fail_s2=""):
     request.drain_deadline = time.monotonic()
     real_update, left = plan_record.update_participant, {"once": fail_s2 == "once"}
 
-    def interfered_update(root, task_id, *, ask_id, seat_id, facts):
+    def interfered_update(root, task_id, *, ask_id, seat_id, facts, **dispatch):
         if seat_id == "s2" and facts.get("status") == "answered":
             if delay_s2:
                 time.sleep(delay_s2)
@@ -421,7 +462,7 @@ def _drive_released_wave(tmp_path, monkeypatch, *, delay_s2=0.0, fail_s2=""):
             if fail_s2 == "always" or (left["once"] and own_hook):
                 left["once"] = False
                 raise StoreError("store busy (fixture)")
-        return real_update(root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts)
+        return real_update(root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts, **dispatch)
 
     monkeypatch.setattr(plan_record, "update_participant", interfered_update)
     import ouroboros.review_custody as custody

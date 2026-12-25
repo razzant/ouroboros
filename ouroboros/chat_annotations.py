@@ -17,6 +17,7 @@ from itertools import chain
 from typing import Any, Dict, Optional
 
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+from ouroboros.store import StoreError
 from ouroboros.utils import iter_jsonl_objects, jsonl_append_lock_path, replace_atomic, utc_now_iso, write_bytes_atomic
 
 log = logging.getLogger(__name__)
@@ -366,12 +367,12 @@ def owner_row_receipt(role, client_message_id, annotations, chat_id=None, addres
     return InferredPlacement(view) if isinstance(annotation, InferredPlacement) else view
 
 
-def _placed_annotations(root, *, by_token=False, message_ids=None, weak_readers=()):
+def _placed_annotations(root, *, by_token=False, message_ids=None, weak_readers=(), placement_gaps=None):
     index = _annotation_index(pathlib.Path(root) / "logs" / _ANNOTATIONS_NAME, by_token=by_token, message_ids=message_ids)
-    return _place_annotation_index(root, index, weak_readers=weak_readers)
+    return _place_annotation_index(root, index, weak_readers=weak_readers, placement_gaps=placement_gaps)
 
 
-def _place_annotation_index(root, index, *, weak_readers=()):
+def _place_annotation_index(root, index, *, weak_readers=(), placement_gaps=None):
     """Place a copied index in one lookup, preserving append order and stated unplacement."""
     from ouroboros.dialogue_store import annotation_sources
     from ouroboros.store import StoreError
@@ -379,8 +380,10 @@ def _place_annotation_index(root, index, *, weak_readers=()):
     weak = {key[1] for key in index if key[-1] == ""}  # omitted keys only: a stated-unplaced key is ``None``
     weak.update(weak_readers)
     try:
-        legacy = annotation_sources(root, weak) if index else {}
-    except (OSError, StoreError):
+        legacy = annotation_sources(root, weak) if index and weak else {}
+    except (OSError, StoreError) as exc:
+        if placement_gaps is not None:
+            placement_gaps.append({"kind": "annotation_placement_unavailable", "detail": type(exc).__name__})
         legacy = {}
     placed = {}
     for (room, message, *token, address), row in index.items():
@@ -412,9 +415,9 @@ def message_receipts(root, sources):
     return [(key[1], row) for key, row in placed.items() if key[:3] in requested]
 
 
-def addressed_chat_annotations(root, *, by_token=False, message_ids=None):
-    """Only receipts a physical owner row can wear."""
-    placed, _ = _placed_annotations(root, by_token=by_token, message_ids=message_ids)
+def addressed_chat_annotations(root, *, by_token=False, message_ids=None, placement_gaps=None):
+    """Only receipts a physical owner row can wear. Append any legacy lookup failure to ``placement_gaps``."""
+    placed, _ = _placed_annotations(root, by_token=by_token, message_ids=message_ids, placement_gaps=placement_gaps)
     return {key: row for key, row in placed.items() if key[2]}
 
 
@@ -481,17 +484,23 @@ def placed_token_receipts(root, message_ids, token):
 
 
 def latest_picker_annotation(root, message_id, token):
-    """The latest act on this picker's original, or the one known status of a superseded token."""
+    """The room and the newest two acts on this picker's one physical source, in append order.
+
+    The prior act can establish that a dispatch receipt belongs to this picker. An intervening act
+    on the same source supersedes the picker even if the old dispatch's receipt arrives after it.
+    """
     placed, _ = _placed_annotations(root, by_token=True, message_ids={message_id})
-    latest, owners = {}, set()
+    acts, owners = {}, set()
     for (room, _, address, act), row in placed.items():
-        latest[room, address] = row
+        pair = acts.setdefault((room, address), [])
+        pair[:] = [row, *pair[:1]]
         if act == token:
             owners.add((room, address))
     if len(owners) == 1:
         source = owners.pop()
-        return source[0], latest[source]
-    return None, next(iter(latest.values())) if len(latest) == 1 else {}
+        newest, *prior = acts[source]
+        return source[0], newest, prior[0] if prior else {}
+    return None, next(iter(acts.values()))[0] if len(acts) == 1 else {}, {}
 
 
 def _compatible_annotations(path, *, by_token=False, scoped=False, message_ids=None):
@@ -590,7 +599,8 @@ def _compact_annotations_locked(drive_root: Any, path: pathlib.Path) -> None:
                         and (snapshot.size, snapshot.mtime_ns) == (stat.st_size, stat.st_mtime_ns)):
                     snapshot.generation = published
         return
-    data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+    # Repack accepted JSON without changing escape-only values or the normal UTF-8 spelling.
+    data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8", "backslashreplace")
     generation = uuid.uuid4().hex
     tmp = path.with_name(f".{path.name}.tmp.{generation}")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
@@ -624,6 +634,46 @@ ROUTING_RECEIPT_FIELDS = ("source_row_address", "action", "target", "target_labe
                           "attachment_manifest", "reasoning_effort", *ROUTING_DESTINATION_FIELDS)
 
 
+def _settle_picker_claim(root, row, proof, retained_read):
+    """Order a picker outcome after its own claim, under the append lock (#198).
+
+    The row is written only while the exact claim (its one-time ``claim_id``, token, source, request and option) is
+    the card's newest act, or is followed only by the derived act's receipt (``proof["dispatch_token"]``) with the
+    same verdict. So a late outcome never overrides a later choice, an identical later claim of the same request and
+    option included, and a receipt written before this claim is not its outcome. A promotion's admission is its
+    verdict. A steer's receipt (``proof["target"]``) is the verdict and gives the closing its status; while the claim
+    is still newest, a steer reopens only when its writer proves nothing was handed off (``proof["unsent"]``)."""
+    room, newest, prior = latest_picker_annotation(root, row["client_message_id"], row["routing_token"])
+
+    def exact(claim):
+        return (claim.get("source_row_address") == row["source_row_address"]
+                and claim.get("routing_token") == row["routing_token"] and claim.get("status") == "dispatch_pending"
+                and claim.get("detail") == proof["detail"] and claim.get("reason") == proof["reason"]
+                and claim.get("claim_id", "") == proof.get("claim_id", ""))
+
+    if room != row.get("source_chat_id") or not row.get("source_row_address"):
+        return False
+    refusal, steer = row["status"] == "needs_manual_target", "target" in proof
+    if exact(newest):
+        return not steer or refusal and bool(proof.get("unsent"))
+    if not exact(prior) or newest.get("routing_token") != proof["dispatch_token"]:
+        return False
+    status = newest.get("status")
+    if not steer:
+        return (status in {"rejected", "needs_manual_target"}) == refusal
+    if newest.get("action") != "steer_task" or newest.get("target") != proof["target"]:
+        return False
+    if refusal:
+        return status in {"rejected", "needs_manual_target"}
+    if status not in {"delivered", "read"}:
+        return False
+    row["status"] = status
+    row.update({key: newest[key] for key in ROUTING_DESTINATION_FIELDS if key in newest})
+    if status == "read" and retained_read is not None:
+        retained_read.update(newest)
+    return True
+
+
 def _unterminated(fd) -> bool:
     """Whether the journal ends without a newline: a writer stopped between a record's bytes and its LF, a tail cut
     by a power loss, or a foreign append. The next record then starts its own line behind one LF, so it never joins
@@ -655,10 +705,15 @@ def append_chat_annotation(
     attachment_manifest: Any = None,
     require_latest_status: Any = None,
     require_latest_token: Any = None,
+    require_latest_fields: Any = None,
     source_chat_id: Optional[int] = None,
     reasoning_effort: str = "", source_row_address: str = "",
     project_name: str = "", target_task_ids: Any = None, target_titles: Any = None,
     source_unplaced: bool = False,
+    require_latest_absent: bool = False,
+    retained_read: Optional[dict] = None,
+    picker_claim: Optional[dict] = None,
+    claim_id: str = "",
 ) -> bool:
     """Append one compact UI annotation.
 
@@ -676,10 +731,19 @@ def append_chat_annotation(
     a compare-and-append under the annotations lock: the row is written only
     while the message's CURRENT latest status is in the set — the first-wins
     claim seam of the routing picker (#198). Absent/None keeps plain append.
+    ``require_latest_fields`` (a mapping) adds that each named field of that latest row equals its value.
 
     A record its writer left without the final newline gets one LF before this
     record (``_unterminated``), inside the same lock and fsync.
 
+    ``require_latest_absent`` requires an empty exact binding under the same lock. A late open
+    mailbox receipt for the same accepted row and task cannot replace its settled unanswered fact.
+
+    For an exact steer, an already saved read wins over a late delivery status of that same act.
+    Return False without appending and pass the kept row out via ``retained_read`` so live publication can agree.
+    A ``picker_claim`` writes a picker's outcome only in order after its exact claim (``_settle_picker_claim``);
+    a steer's read supplies the status on the closing row and is also returned through ``retained_read``.
+    ``claim_id`` is a picker claim row's one-time id, compared by its outcomes.
     """
     message_id = str(client_message_id or "").strip()
     if not message_id:
@@ -707,6 +771,8 @@ def append_chat_annotation(
         row["reason"] = str(reason)[:200]
     if str(detail or ""):
         row["detail"] = str(detail)[:1000]
+    if str(claim_id or ""):
+        row["claim_id"] = str(claim_id)[:64]
     if str(cause or ""):
         # Q3=A: the host-owned owner-facing sentence for a refused act; the
         # browser renders it verbatim on the receipt line (reason stays a code).
@@ -726,7 +792,24 @@ def append_chat_annotation(
     if lock_fd is None:
         return False
     try:
-        if require_latest_status is not None or require_latest_token is not None:
+        from ouroboros.unanswered_owner_mail import UNANSWERED
+
+        if picker_claim is not None:
+            if not _settle_picker_claim(drive_root, row, picker_claim, retained_read):
+                return False
+        elif (action == "steer_task" and status in {"delivered", "unconfirmed"} and source_chat_id is not None
+                and source_row_address and row["target"] and (token := row.get("routing_token"))):
+            message = row["client_message_id"]
+            prior = _annotation_index(path, by_token=True, message_ids={message}).get(
+                (source_chat_id, message, token, source_row_address))
+            if (prior and prior.get("action") == action and prior.get("target") == row["target"]
+                    and prior.get("status") == "read"):
+                if retained_read is not None:
+                    retained_read.update(prior)
+                return False
+        opening = bool(source_row_address and action == "mailbox_delivery" and status in {"delivered", "read", "unconfirmed"})
+        requires_row = require_latest_status is not None or require_latest_token is not None or bool(require_latest_fields)
+        if opening or require_latest_absent or requires_row:
             if source_row_address:
                 latest = addressed_chat_annotations(drive_root, message_ids={message_id}).get(
                     (source_chat_id, message_id, source_row_address))
@@ -735,11 +818,18 @@ def append_chat_annotation(
                 latest = _compatible_annotations(path, scoped=scoped, message_ids={message_id}).get(
                     (source_chat_id, message_id) if scoped else message_id)
             if latest is None:
-                return False
-            if require_latest_status is not None and latest.get("status", "") not in require_latest_status:
-                return False
-            if require_latest_token is not None and latest.get("routing_token", "") not in require_latest_token:
-                return False
+                if requires_row and not require_latest_absent:
+                    return False
+            else:
+                if require_latest_absent or (opening and latest.get("action") == action
+                                             and latest.get("target") == row["target"] and latest.get("status") == UNANSWERED):
+                    return False
+                if require_latest_status is not None and latest.get("status", "") not in require_latest_status:
+                    return False
+                if require_latest_token is not None and latest.get("routing_token", "") not in require_latest_token:
+                    return False
+                if any(latest.get(key) != value for key, value in dict(require_latest_fields or {}).items()):
+                    return False
         data = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
         fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
         try:
@@ -749,7 +839,11 @@ def append_chat_annotation(
             os.fsync(fd)
         finally:
             os.close(fd)
-        _compact_annotations_locked(drive_root, path)
+        try:
+            _compact_annotations_locked(drive_root, path)
+        except (OSError, StoreError):
+            # The append is durable. Maintenance can retry on a later append; its failure must not suppress the ACK.
+            log.warning("Routing receipt saved; journal compaction deferred", exc_info=True)
         return True
     finally:
         release_exclusive_file_lock(lock_path, lock_fd)

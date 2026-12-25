@@ -20,8 +20,7 @@ def git(repo, *args):
 def repository(tmp_path, monkeypatch):
     from supervisor import git_ops
 
-    repo = tmp_path / "repo"
-    git_repository(repo, unborn=True)
+    repo = git_repository(tmp_path / "repo")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
@@ -60,9 +59,10 @@ def test_token_only_colab_does_not_connect_or_fetch(repo_slug, tmp_path, monkeyp
 def test_colab_only_restores_the_previously_chosen_copy(tmp_path, monkeypatch):
     from ouroboros import colab_bootstrap
     from supervisor import git_ops
+    from tests._workspace_git import git_repository
 
     calls = []
-    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo, data = git_repository(tmp_path / "repo"), tmp_path / "data"
     monkeypatch.setattr(git_ops, "init", lambda *_a, **_k: None)
 
     def configure(slug, token):
@@ -276,9 +276,8 @@ def test_a_rotated_token_reaches_only_the_connected_chosen_copy(case, origin, st
 
     from ouroboros.gateway import settings
     from ouroboros.repo_remotes import OriginEndpoints
-    from supervisor import git_ops, git_ops_remotes, queue, state
+    from supervisor import git_ops, git_ops_remotes, queue
 
-    monkeypatch.setattr(state, "refresh_budget_from_settings", lambda _settings: None)
     monkeypatch.setattr(queue, "refresh_timeouts_from_settings", lambda _settings: None)
     monkeypatch.setattr(git_ops, "_git_network_bounded", unexpected)
     if origin:

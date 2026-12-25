@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import pathlib
 from types import SimpleNamespace
 
 import pytest
@@ -469,14 +470,24 @@ def _reserve_model_request(root, task_id, root_task_id):
                                                 task_id=task_id, root_task_id=root_task_id))
 
 
-@pytest.mark.parametrize("tie", ["unattributed", "custody", "model_request"])
+@pytest.mark.parametrize("tie", ["unattributed", "custody", "model_request", "abandoned"])
 def test_continue_is_held_only_by_a_damaged_row_tied_to_its_tree(tmp_path, monkeypatch, tie):
     from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import _running_predecessor
     from tests.test_owner_continue import NONCE, _interrupted
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    if tie == "abandoned":
+        from ouroboros import usage_accounting as ua
+
+        _running_predecessor(tmp_path, "pred-1")
+        with store.open_store(tmp_path, write=True) as txn:
+            _task(txn, "kid", parent_task_id="pred-1", root_task_id="pred-1")
+        reservation = _reserve_model_request(tmp_path, "kid", "pred-1")
+        ua.mark_dispatched(reservation)
+        ua.terminalize_abandoned_attempt(reservation, reason="fixture")
     _interrupted(tmp_path, "pred-1")
-    _damage(tmp_path, "kid", "torn", **({"parent_task_id": "pred-1"} if tie == "parent" else {}))
+    _damage(tmp_path, "kid", "torn")
     if tie == "custody":
         with store.open_store(tmp_path, write=True) as txn:
             txn.put_custody("run-k", {"run_id": "run-k", "task_id": "kid", "root_task_id": "pred-1"}, state="held")
@@ -509,10 +520,11 @@ def _dispatched_model_request(root, task_id, root_task_id):
     ua.mark_dispatched(_reserve_model_request(root, task_id, root_task_id))
 
 
-def _project_sleeper(ctx):
-    """A top-level project sleeper: its cold sleep is the one that releases its tree's project lane, so its tree's
-    census, damaged members included, holds it (``model_sleep.cold_blockers``)."""
+def _folder_sleeper(ctx):
+    """A root holding a folder's lane (#4538): its cold sleep is the one that releases it, so its tree's census,
+    damaged members included, holds it (``model_sleep.cold_blockers``)."""
     ctx.task_metadata["project_id"] = "room"
+    ctx.workspace_root, ctx.workspace_mode = str(pathlib.Path(str(ctx.drive_root)) / "room-folder"), "external"
     return ctx
 
 
@@ -531,7 +543,7 @@ def test_a_cold_sleep_is_refused_only_by_its_own_damaged_member(tmp_path, tie):
 
     _result(tmp_path, "sleeper")
     _cold_tie(tmp_path, tie)
-    ctx = _project_sleeper(_ctx(tmp_path))
+    ctx = _folder_sleeper(_ctx(tmp_path))
     chosen = model_sleep.selectors(ctx, wake_after_sec=60)
     if tie in ("child", "model_request"):  # a sent model request of the root ties it as a typed parent does
         with pytest.raises(model_sleep.ColdSleepBlocked, match="member_record_unreadable kid"):
@@ -551,7 +563,7 @@ def test_an_unreadable_model_request_set_holds_a_cold_sleep_beside_damage_it_cou
 
     _result(tmp_path, "sleeper")
     _cold_tie(tmp_path, "model_request")
-    ctx = _project_sleeper(_ctx(tmp_path))
+    ctx = _folder_sleeper(_ctx(tmp_path))
     chosen = model_sleep.selectors(ctx, wake_after_sec=60)
 
     def unreadable(*_a, **_k):
@@ -584,7 +596,7 @@ def test_a_census_names_no_gap_while_a_link_source_is_unreadable(tmp_path, monke
         raise OSError("link source unreadable")
 
     if source == "model_requests":
-        monkeypatch.setattr(owner_pause, "tree_model_requests", unreadable)
+        monkeypatch.setattr(owner_pause, "tree_model_custody", unreadable)
     else:
         # The census's revision reads the same custody rows: a store that cannot answer one cannot answer
         # the other. While it does answer and nothing moved, the ids read at that revision are known.
@@ -608,7 +620,7 @@ def test_the_round_boundary_refuses_a_cold_sleep_its_tree_now_ties(tmp_path, mon
     _result(tmp_path, "sleeper")
     _cold_tie(tmp_path, tie)
     ctx, limit_ctx = _loop_ctx(tmp_path, "sleeper")
-    _project_sleeper(ctx)
+    _folder_sleeper(ctx)
     _fast_hold(monkeypatch, budget_pause)
     _quiet_external(monkeypatch, budget_pause)
     ctx._model_sleep = {"sleep_id": "s1", "mode": "cold", **model_sleep.selectors(ctx, wake_after_sec=60)}
@@ -633,7 +645,7 @@ def test_the_final_checkpoint_holds_on_a_tie_sent_after_the_round_boundary_until
 
     _result(tmp_path, "sleeper")
     ctx, limit_ctx = _loop_ctx(tmp_path, "sleeper")
-    _project_sleeper(ctx)
+    _folder_sleeper(ctx)
     _quiet_external(monkeypatch, budget_pause)
     ctx._model_sleep = {"sleep_id": "s1", "mode": "cold", **model_sleep.selectors(ctx, wake_after_sec=60)}
     original, census, holds, sent = model_sleep.cold_blockers, [], [], []

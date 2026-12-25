@@ -876,6 +876,30 @@ def test_ancestry_walks_back_over_proved_hops_only_and_reads_no_other_root(tmp_p
         (_ for _ in ()).throw(OSError("result unreadable")) if task_id == "first" else real(root, task_id, **kw)))
     assert continuation_ancestry(tmp_path, successor) == (successor,)  # the answer is the same either way
     assert continuation_ancestry(tmp_path, successor, gaps) == (successor,) and gaps == [successor]
+
+
+def test_a_delegated_child_continues_nothing_and_is_no_lineage_gap(tmp_path):
+    """A child's own row answers its account with itself alone; a child row that names a continuation and an
+    unreadable row still leave the gap a reader must see."""
+    import ouroboros.task_results as task_results
+    from ouroboros.task_results import write_task_result
+    from supervisor.continuation_admission import continuation_ancestry
+
+    write_task_result(tmp_path, "child-1", "running", chat_id=7)
+    _patch(tmp_path, "child-1", parent_task_id="root-1")
+    gaps: list = []
+    assert continuation_ancestry(tmp_path, "child-1", gaps) == ("child-1",) and gaps == []
+    _patch(tmp_path, "child-1", metadata={"continuation": {"predecessor_task_id": "root-0"}})
+    assert continuation_ancestry(tmp_path, "child-1", gaps) == ("child-1",) and gaps == ["child-1"]
+    gaps.clear()
+    real = task_results.load_task_result
+    try:
+        task_results.load_task_result = lambda *a, **kw: (_ for _ in ()).throw(OSError("unreadable"))
+        assert continuation_ancestry(tmp_path, "child-1", gaps) == ("child-1",) and gaps == ["child-1"]
+    finally:
+        task_results.load_task_result = real
+
+
 def test_a_typed_refusal_at_capture_sends_nothing_even_to_a_handed_stub(monkeypatch):
     """A selected Light whose connection cannot serve refuses at capture (``resolve_target``), before any send: the
     handed stub is never asked and the conversion's outcome records the route as unavailable."""

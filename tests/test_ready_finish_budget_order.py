@@ -30,6 +30,14 @@ from tests.test_presence_explicit_final import room as room  # fixture
 
 pytestmark = [pytest.mark.usefixtures("provider_catalog_offline")]
 
+
+@pytest.fixture(autouse=True)
+def _tariff_catalog_offline(monkeypatch):
+    """No live price catalog either: a door that asks a route's tariff here (#5062) reads this test's own empty cache."""
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)
+
 SCHEDULED = {"schedule_id": "s-ready-finish", "occurrence_id": "o-1"}
 
 

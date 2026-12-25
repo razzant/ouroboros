@@ -333,8 +333,9 @@ tables, never `sqlite_*` internals or shadow pages. Every string it carries (tab
 column and type names, schema SQL, TEXT values) is redacted before JSON encoding, whose
 `\uXXXX` escapes would hide a non-ASCII secret from the byte scans after it, and a BLOB
 on its raw bytes before base64, typed `{"$type": "blob", ...}`. Not covered: a value
-kept compressed or otherwise encoded in any column (the writers of these stores in this
-tree declare TEXT/INTEGER/REAL columns and encode nothing; a later writer may), and a
+kept compressed or otherwise encoded in any column (no writer of these stores in this
+tree encodes one; a dialogue store at version 4 or later, which may keep progress rows
+compressed, or one that keeps a dialogue body as bytes is withheld as `packed_dialogue`), and a
 secret already stored JSON-escaped (a quote, backslash or control character inside JSON
 text), which the byte redaction of the copied journals misses alike. An export is all or
 nothing: a failed check or read, or residue in the finished file, withholds that store

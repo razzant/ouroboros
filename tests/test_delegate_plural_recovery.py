@@ -278,6 +278,7 @@ def test_orphan_protection_names_handles_instead_of_every_run_of_the_task(tmp_pa
 @pytest.mark.parametrize("bad", [None, "birth", "handle"])
 def test_windows_generation_proof_applies_to_each_holder(tmp_path, monkeypatch, bad):
     from ouroboros import platform_layer
+    from ouroboros.delegate_restart_records import active_path
 
     task, _ctx = task_and_context(tmp_path)
     task["_working_recovery"] = {}
@@ -292,7 +293,7 @@ def test_windows_generation_proof_applies_to_each_holder(tmp_path, monkeypatch, 
     recovery._write_restart_transaction(tmp_path, {"transaction_id": "active", **{k: tx[k] for k in (
         "supervisor_pid", "prepared_at")}})
     # The active locator names the transaction, not itself.
-    recovery._active_restart_transaction_path(tmp_path).write_text(json.dumps({
+    active_path(tmp_path).write_text(json.dumps({
         "transaction_id": "tx", "supervisor_pid": pid, "prepared_at": "stable"}))
     monkeypatch.setattr(recovery, "IS_WINDOWS", True)
     monkeypatch.setattr(platform_layer, "process_start_time", lambda _pid: "child")
@@ -300,7 +301,8 @@ def test_windows_generation_proof_applies_to_each_holder(tmp_path, monkeypatch, 
                                         "exit_code": 1 if bad == "exit" else 42}
     monkeypatch.setattr(recovery, "observe_restart_parent", lambda: parent)
     monkeypatch.setenv(recovery.PLANNED_RESTART_TRANSACTION_ENV, "tx")
-    monkeypatch.setattr(recovery, "veto_handoff", lambda _root, _tid, reason: {"reason": reason})
+    monkeypatch.setattr(recovery, "veto_handoff", lambda _root, _tid, reason, **_kw: {"reason": reason})
+    recovery.receive_restart_return(tmp_path)
     kept = recovery.pre_adopt_planned_handoffs(tmp_path, [task])
     assert kept == ({"root"} if bad is None else set())
     if bad is None:

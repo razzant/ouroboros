@@ -306,7 +306,13 @@ _SAVE_REFUSALS = {
     "Telegram settings are invalid.": "invalid_stored",
     "Telegram settings are an unsafe link.": "unsafe_link",
     "Telegram state must be a real directory.": "state_directory",
+    "This Telegram skill was reinstalled meanwhile; nothing was saved.": "stale_publication",
 }
+# The Save's own lines about a refusal (``telegram_settings._refusal_facts``). One is reported only in this closed
+# form, its step and its error's class and integer codes; any other line with the same start reads "unrecognized".
+_SAVE_FACTS = ("Telegram settings were not saved", "Telegram settings save retries")
+_SAVE_FACT = re.compile(r"Telegram settings (?:were not saved|save retries after a refusal) \(phase=[a-z]+"
+                        r"(?: error=[A-Za-z][A-Za-z0-9]*)?(?: errno=-?[0-9]+)?(?: winerror=[0-9]+)?\)\.")
 
 
 def _refusal_class(reply) -> str:
@@ -320,10 +326,37 @@ def _refusal_class(reply) -> str:
     return f"HTTP {status if isinstance(status, int) else 'unknown'}, class={kind}"
 
 
+def _save_facts(api) -> list[str]:
+    return [message if _SAVE_FACT.fullmatch(message) else "unrecognized"
+            for _level, message in api.logs if message.startswith(_SAVE_FACTS)]
+
+
 def _save(plugin, api, base: str) -> None:
     reply = asyncio.run(plugin._make_settings_save(api)(_RouteRequest({"TELEGRAM_API_BASE": base}, host="127.0.0.1")))
     if reply.status_code != 200:  # the corrected save must succeed; only its safe class is reported
         pytest.fail(f"the save was refused: {_refusal_class(reply)}")
+
+
+def _save_while_read(plugin, api, settings, base: str) -> None:
+    """The Save while the test holds exactly the settings file open for reading, as the parked poller's check or a
+    scanner holds it for a moment. CPython opens it without delete sharing, so Windows refuses a rename onto it;
+    POSIX does not. The Save's first report of a refusal lets the file go; a refused Save names what it met."""
+    held = open(settings, "rb")  # noqa: SIM115 — closed by the Save's first refusal, or below
+    log = api.log
+
+    def observed(level, message, **fields):
+        log(level, message, **fields)
+        if message.startswith(_SAVE_FACTS):
+            held.close()
+
+    api.log = observed
+    try:
+        _save(plugin, api, base)
+    except pytest.fail.Exception as refused:
+        pytest.fail(f"{refused}; {_save_facts(api) or 'no step recorded'}")
+    finally:
+        api.log = log
+        held.close()
 
 
 def _status(state) -> dict:
@@ -334,7 +367,8 @@ def _status(state) -> dict:
 _UNREADABLE = "Telegram settings could not be read while polling waits; still waiting."
 
 
-def _refusal_then_correction(tmp_path, monkeypatch, *, refused_at_startup: bool, read_failure: bool = False):
+def _refusal_then_correction(tmp_path, monkeypatch, *, refused_at_startup: bool, read_failure: bool = False,
+                             held_open: bool = False):
     plugin, _api_mod, _notifier = _load()
     monkeypatch.setattr(plugin, "_HONOR_ENV_PROXIES", False)
     monkeypatch.setattr(sys.modules[f"{_PACKAGE}.lib.telegram_poll_binding"], "_PARK_CHECK_SEC", 0.02)
@@ -367,7 +401,10 @@ def _refusal_then_correction(tmp_path, monkeypatch, *, refused_at_startup: bool,
                 assert len(refusing.calls) == 1 and not future.done()
                 assert api.logs.count(("warning", _UNREADABLE)) == 1
             corrected.push(_owner_message("after"))
-            _save(plugin, api, corrected.origin)
+            if held_open:
+                _save_while_read(plugin, api, state / "settings.json", corrected.origin)
+            else:
+                _save(plugin, api, corrected.origin)
             _wait(lambda: "after" in _texts(received) and len(corrected.methods("getUpdates")) >= 2)
         finally:
             if future is not None:
@@ -392,6 +429,21 @@ def test_a_refusal_at_startup_parks_polling_until_a_corrected_save(tmp_path, mon
 
 def test_a_settings_read_failure_while_parked_asks_nothing_and_resumes_nothing(tmp_path, monkeypatch):
     _refusal_then_correction(tmp_path, monkeypatch, refused_at_startup=False, read_failure=True)
+
+
+def test_a_corrected_save_meeting_the_settings_held_open_lands_and_names_what_it_met(tmp_path, monkeypatch):
+    """#4385, a probe that tells the platforms apart: the corrected Save meets exactly the test's settings file held
+    open. On Windows the first rename is refused as a sharing violation (5 or 32) and the Save writes again once the
+    file is let go; elsewhere a reader never refuses a rename. Either way it is one Save, the refused server was
+    asked once, and polling resumes on the corrected one."""
+    api = _refusal_then_correction(tmp_path, monkeypatch, refused_at_startup=True, held_open=True)
+    met = _save_facts(api)
+    if sys.platform == "win32":
+        assert met and re.fullmatch(r"Telegram settings save retries after a refusal \(phase=replace "
+                                    r"error=PermissionError errno=13 winerror=(5|32)\)\.", met[0]), met
+        assert all(line.startswith("Telegram settings save retries") for line in met), met
+    else:
+        assert met == []
 
 
 def _parked(tmp_path, monkeypatch):

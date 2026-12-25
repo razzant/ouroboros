@@ -54,21 +54,23 @@ def test_the_ceiling_is_inclusive_and_nothing_is_ever_cut():
     assert mirrored_answer(_result(result=exact), "done") == {"completion_answer": exact}
 
 
-def _enqueue_row(tmp_path, monkeypatch, result):
+def _enqueue_row(tmp_path, monkeypatch, result, title="Ship release", *, before=None):
     from ouroboros.project_dialogue import enqueue_project_completion_summary
     from ouroboros.projects_registry import bind_task_to_project, create_project
 
     project = create_project(tmp_path, "launch", name="Launch")
     bind_task_to_project(tmp_path, "root-project", project["id"], project["chat_id"],
                          origin={"absent": "system"})
+    if before:
+        before(project)
     queued = []
     monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery",
                         lambda _root, event, **_kw: queued.append(dict(event)) or True)
     ctx = types.SimpleNamespace(DRIVE_ROOT=tmp_path)
-    root = {"id": "root-project", "project_id": "launch", "title": "Ship release",
+    root = {"id": "root-project", "project_id": "launch", "title": title,
             "chat_id": project["chat_id"]}
     row = {"task_id": "root-project", "status": "completed", "project_id": "launch",
-           "title": "Ship release", **result}
+           "title": title, **result}
     done = {"status": "completed", "outcome_axes": {"execution": {"status": "ok"}}}
     assert enqueue_project_completion_summary(
         ctx.DRIVE_ROOT, {"status": "completed"}, "root-project", root, row, done) is True
@@ -153,8 +155,11 @@ def test_the_answer_survives_live_frame_durable_row_and_history_replay(monkeypat
         "cause": "The recorded reason has no description yet.", "undescribed": ["future_reason"]}
 
 
-@pytest.mark.parametrize("sentence", ["Empty tables now export as a header-only CSV.",
-    "Empty tables now export as a header-only CSV.\n\n42 rows at /tmp/export.csv. The owner checks next.", "   ", None])
+_EMPTY = "Empty tables now export as a header-only CSV."
+
+
+@pytest.mark.parametrize("sentence", [_EMPTY, _EMPTY + "\n\n42 rows at /tmp/export.csv. The owner checks next.",
+                                      "Empty tables export, e.g. CSV and JSON. Done.", "   ", None])
 def test_the_roots_closing_sentence_rides_its_row_live_durable_and_replayed(monkeypatch, tmp_path, sentence):
     """The portal of a work that moved into a Project settles from this row, not from the task record, so the
     root's own closing sentence (``wake_summary``) rides it whole or not at all (DESIGN "Work portal")."""
@@ -186,7 +191,84 @@ def test_the_roots_closing_sentence_rides_its_row_live_durable_and_replayed(monk
                     if row.get("system_type") == "project_completion_summary")
     assert live["wake_summary"] == stored["wake_summary"] == sentence
     from ouroboros.gateway.ws import _encode
-    assert json.loads(_encode(live))["wake_summary"] == replayed["wake_summary"] == "Empty tables now export as a header-only CSV."
+    # Main's real insertion and decode keep only the whole gist; each read projects its sentence and longer line anew.
+    shown = [(row["wake_summary"], row.get("wake_line")) for row in (json.loads(_encode(live)), replayed)]
+    line = "Empty tables export, e.g. CSV and JSON." if "e.g." in sentence else None
+    assert shown == [(_EMPTY if line is None else "Empty tables export, e.g.", line)] * 2
+    assert "wake_line" not in stored
+
+
+_SCHEDULED = {"schedule_occurrence": {"schedule_id": "weekly", "token": "t1"}}  # a run its sentence names
+_HEADING = "Итог\n\n**Готово**, в т. ч. таблицы. Ошибок нет."
+_APART = ["Ready!", "Ready! also checked the tables."]
+
+
+@pytest.mark.parametrize("title, metadata, gist, name, task_name, mark, kept, head", [
+    # The producer cut the name (task_finalization: heading and Markdown included): one plain line.
+    ("", _SCHEDULED, _HEADING, "Итог\n\n**Готово**, в т.", "Итог Готово, в т.", True, True, ["Итог Готово, в т. ч. таблицы.", ""]),
+    # The same row stored before the mark existed: the name, its line apart.
+    ("", _SCHEDULED, _HEADING, "Итог\n\n**Готово**, в т.", "Итог Готово, в т.", True, False,
+     ["Итог Готово, в т.", "Итог\n\n**Готово**, в т. ч. таблицы."]),
+    # An authored title, or an ordinary root's coined name, of the sentence's own words; a name sharing 79 characters.
+    ("Ready!", _SCHEDULED, "Ready! also checked the tables. Next.", "Ready!", "Ready!", None, True, _APART),
+    ("", {}, "Ready! also checked the tables. Next.", "Ready!", "Ready!", None, True, _APART),
+    ("", _SCHEDULED, "a" * 90 + ". and on. Next.", "a" * 90 + " other", "a" * 79 + "…", None, True,
+     ["a" * 79 + "…", "a" * 90 + ". and on."]),
+    # One whole sentence past the presented name's 80 characters: said whole, once.
+    ("", _SCHEDULED, "a" * 90 + ".", "a" * 90 + ".", "a" * 79 + "…", True, True, ["a" * 90 + ".", ""]),
+])
+def test_a_portal_says_its_closing_line_once_only_on_its_producers_word_on_the_real_mirror_path(
+        monkeypatch, tmp_path, title, metadata, gist, name, task_name, mark, kept, head):
+    """Keep the words after an abbreviation (#4054). The real Main path: publication, the bus's insertion, the
+    stored row, a history read with no result to read and again after a later name of the same attempt, then a raw
+    task_named and an older room row of the work before and after them, or a reopened Main's start row alone. The portal
+    reads only its row's own frozen facts, so its head is one plain line or its name; the stored row keeps the whole gist."""
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.gateway.ws import _encode
+    from ouroboros.task_results import write_task_result
+    from tests.test_gateway_history import _browser
+
+    event = _enqueue_row(tmp_path / "queued", monkeypatch, _result(wake_summary=gist, suggested_name=name, metadata=metadata),
+                         title=title)
+    meta = event["progress_meta"]
+    assert (meta["task_name"], meta.get("named_by_summary")) == (task_name, mark)
+    if not kept:
+        del meta["named_by_summary"]
+    bridge = message_bus.LocalChatBridge({})
+    frames = []
+    bridge._broadcast_fn = frames.append
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "s", "owner_id": 7})
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
+    dialogue_test.confirm_first_use(tmp_path)
+    message_bus.send_with_budget(1, event["text"], task_id="root-project", role="system",
+                                 system_type="project_completion_summary", progress_meta=meta)
+    live = json.loads(_encode(next(frame for frame in frames if frame.get("type") == "chat")))
+
+    def replayed():
+        response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+        return next(row for row in json.loads(response.body.decode("utf-8"))["messages"]
+                    if row.get("system_type") == "project_completion_summary")
+
+    unread = replayed()
+    write_task_result(tmp_path, "root-project", "completed", suggested_name="A later name", title="A later name",
+                      wake_summary=gist)  # the same attempt renamed after its row was published
+    later = replayed()
+    portal = [live, unread, later]
+    assert all(row.get("named_by_summary") == meta.get("named_by_summary") and "title" not in row
+               and row["task_name"] == task_name for row in portal), "no later result gives the frozen row an origin"
+    # The raw name before and after the row where it is the row's own (a task_named, an older room row); a reopened Main
+    # has only its start row's name, or none.
+    for told in ({"name": name if mark or len(name) < 80 else "", "late_name": True, "start": "Таблицы"},
+                 {"start": "Таблицы"}, {}):
+        shown = _browser(portal, portal=True, **told)
+        assert shown["heads"] == [head] * 3, (told, shown["heads"])
+    assert "**" not in head[0] and "\n" not in head[0]
+    stored = next(row for row in dialogue_test.log_rows(tmp_path / "logs" / "chat.jsonl")
+                  if row.get("type") == "project_completion_summary")
+    assert (stored["wake_summary"], stored.get("named_by_summary"), "wake_line" in stored) == (
+        gist, meta.get("named_by_summary"), False)
 
 
 @pytest.mark.usefixtures("provider_catalog_offline")
@@ -319,3 +401,231 @@ def test_a_no_answer_ending_carries_its_web_facts_beside_its_unchanged_text(tmp_
     assert (notice["phase"], notice["detail"], notice["salvage"]) == ("error", canonical, salvage)
     assert notice["cause"] == (canonical if known else TASK_CAUSE_PHRASES["reason_undescribed"])
     assert notice["undescribed"] == ([] if known else [reason])
+
+
+def _deliver(root, monkeypatch, chat_id, text, *, ts, task_id="root-project", delivery_id=""):
+    """A saved row of ``chat_id`` delivering ``text``, named as an answer's delivery names it: by the id of its
+    bytes (``delivery_id_for``), or ``delivery_id`` (a Stop receipt's). Returns its address."""
+    from ouroboros.chat_chain import format_address, row_address
+    from supervisor.terminal_delivery import delivery_id_for
+
+    bridge = message_bus.LocalChatBridge({})
+    bridge._broadcast_fn = lambda _frame: None
+    monkeypatch.setattr(message_bus, "DATA_DIR", root)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "s", "owner_id": 7})
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
+    did = delivery_id or delivery_id_for(task_id, text)
+    message_bus.send_with_budget(chat_id, text, task_id=task_id, ts=ts, progress_meta={"delivery_id": did})
+    return format_address(row_address(next(row for row in dialogue_test.chat_rows(root) if row.get("ts") == ts)))
+
+
+@pytest.mark.parametrize("deliveries", [1, 0, 2])
+def test_the_copy_names_the_one_row_that_delivered_its_answer(tmp_path, monkeypatch, deliveries):
+    """Its Project reference lands on the answer's own row (DESIGN "Project completion mirror"): the row whose delivery
+    id is this answer's, found by identity alone. None, or two, leave it unknown, and the key is ABSENT."""
+    dialogue_test.confirm_first_use(tmp_path)
+    delivered = []
+
+    def deliver(project):
+        # The same work's other words, delivered just before, are never taken for its answer.
+        _deliver(tmp_path, monkeypatch, project["chat_id"], "Merging now.", ts="2025-01-02T03:04:05.000000+00:00")
+        delivered.extend(_deliver(tmp_path, monkeypatch, project["chat_id"], ANSWER,
+                                  ts=f"2025-01-02T03:04:0{6 + n}.000000+00:00") for n in range(deliveries))
+
+    event = _enqueue_row(tmp_path, monkeypatch, _result(), before=deliver)
+    assert event["progress_meta"].get("project_row_address") == (delivered[0] if deliveries == 1 else None)
+    assert event["text"] == "Launch › Ship release · Done"  # what Telegram and Main's own context read is unchanged
+
+
+@pytest.mark.parametrize("ending", ["stop", "host_salvage", "host_notice", "recovered"])
+def test_only_an_authored_answer_names_its_row(tmp_path, monkeypatch, ending):
+    """A Stop receipt or host-written text is no answer to open, so the copy's door lands on its work (DESIGN "Project
+    completion mirror") even where the room holds the row that delivered that receipt or text. An authored answer the
+    host recovered keeps its row, whatever status the ending folded."""
+    from ouroboros.project_completion_facts import answer_row
+    from ouroboros.projects_registry import create_project
+    from supervisor.terminal_delivery import delivery_id_for
+
+    dialogue_test.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "launch", name="Launch")
+    ts = "2025-01-02T03:04:05.000000+00:00"
+    if ending == "stop":
+        receipt = "cancel:root-project:episode-1"
+        _deliver(tmp_path, monkeypatch, project["chat_id"], "Stopped.", ts=ts, delivery_id=receipt)
+        row = _result(status="cancelled", cancel_receipt={"settled_status": "cancelled", "delivery_id": receipt},
+                      cancel_origin={"request_id": "episode-1"})
+    elif ending == "recovered":
+        address = _deliver(tmp_path, monkeypatch, project["chat_id"], ANSWER, ts=ts)
+        row = _result(status="failed", reason_code="finalization_incomplete",
+                      finalization_recovery={"delivery_id": delivery_id_for("root-project", ANSWER)})
+    else:
+        _deliver(tmp_path, monkeypatch, project["chat_id"], ANSWER, ts=ts)
+        row = _result(status="completed", terminal_origin=ending)
+    expected = {"project_row_address": address} if ending == "recovered" else {}
+    assert answer_row(tmp_path, {**row, "task_id": "root-project"}) == expected
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["current", "kept_copy"])
+def test_an_answer_delivered_with_its_custody_rows_still_names_its_own_row(tmp_path, monkeypatch, kept):
+    """An authored final that leaves work open is delivered with its custody notice and retained work as rows of their
+    own, whose ids extend the answer's (``bundled_rows``): no second delivery of it. The copy's door still opens the
+    answer's own row, by the current answer's id and from the whole answer an older copy kept."""
+    from ouroboros.owner_stop_receipt import EVENT_FIELD
+    from ouroboros.project_completion_facts import answer_row, copied_answer_row
+    from ouroboros.projects_registry import create_project
+    from supervisor.events_chat_delivery import bundled_rows
+    from supervisor.terminal_delivery import delivery_id_for
+
+    dialogue_test.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "launch", name="Launch")
+    words, did = "Done: PR #7 merged.", delivery_id_for("root-project", "Done: PR #7 merged.")
+    _answer, rows = bundled_rows({"task_id": "root-project", "text": words, "delivery_id": did,
+                                  "terminal_custody_notice": "Delegated work is still open.",
+                                  EVENT_FIELD: {"text": "Kept: the open run's files."}})
+    assert [row["delivery_id"] for row in rows] == [f"{did}:custody_notice", f"{did}:retained_work"]
+    address = _deliver(tmp_path, monkeypatch, project["chat_id"], words, ts="2025-01-02T03:04:05.000000+00:00")
+    for n, row in enumerate(rows):
+        _deliver(tmp_path, monkeypatch, project["chat_id"], row["text"], ts=f"2025-01-02T03:04:0{6 + n}.000000+00:00",
+                 delivery_id=row["delivery_id"])
+    copy = {"type": "project_completion_summary", "task_id": "root-project", "completion_answer": words}
+    found = copied_answer_row(tmp_path, copy) if kept else answer_row(tmp_path, {**_result(result=words), "task_id": "root-project"})
+    assert found == {"project_row_address": address}
+
+
+def test_an_older_copy_of_one_of_two_finals_trimmed_alike_names_neither(tmp_path, monkeypatch):
+    """Two attempts delivered words that differ only at their edges, which the copy trimmed (``mirrored_answer``): it
+    could be either's, so its door lands on the work, never on the other attempt's row."""
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.projects_registry import create_project
+
+    dialogue_test.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "launch", name="Launch")
+    for n, words in enumerate(("Done: PR #7 merged.", "Done: PR #7 merged.\n")):
+        _deliver(tmp_path, monkeypatch, project["chat_id"], words, ts=f"2025-01-02T03:04:0{5 + n}.000000+00:00")
+    message_bus.send_with_budget(1, "Launch › Ship release · Done", task_id="root-project", role="system",
+                                 system_type="project_completion_summary",
+                                 progress_meta={"project_id": "launch", "project_name": "Launch", "status": "completed",
+                                                "completion_answer": "Done: PR #7 merged."})
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+    copy = next(row for row in json.loads(response.body.decode("utf-8"))["messages"]
+                if row.get("system_type") == "project_completion_summary")
+    assert "project_row_address" not in copy
+
+
+def test_an_answer_names_its_row_only_once_nothing_older_still_imports(tmp_path, monkeypatch):
+    """The tail's one final 'Done' may be another attempt's while an older segment, still pending, holds the final
+    'Done\\n' this copy trimmed, and the current answer's own id may have a second delivery there: neither names its
+    row, and its door lands on its work, until the import ends. Two rows saved already are unknown at once."""
+    from ouroboros import dialogue_store
+    from ouroboros.project_completion_facts import answer_row, copied_answer_row
+    from ouroboros.projects_registry import create_project
+    from ouroboros.terminal_projection import delivered_answer_address
+
+    dialogue_test.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "launch", name="Launch")
+    done = _deliver(tmp_path, monkeypatch, project["chat_id"], "Done", ts="2025-01-02T03:04:05.000000+00:00")
+    answer = _deliver(tmp_path, monkeypatch, project["chat_id"], ANSWER, ts="2025-01-02T03:04:06.000000+00:00",
+                      task_id="later-root")
+    for n in range(2):
+        _deliver(tmp_path, monkeypatch, project["chat_id"], ANSWER, ts=f"2025-01-02T03:04:0{7 + n}.000000+00:00",
+                 task_id="twice-root")
+    copy = {"type": "project_completion_summary", "task_id": "root-project", "completion_answer": "Done"}
+    exact, twice = {**_result(), "task_id": "later-root"}, {**_result(), "task_id": "twice-root"}
+    assert copied_answer_row(tmp_path, copy) == {"project_row_address": done}
+    assert answer_row(tmp_path, exact) == {"project_row_address": answer}
+    with dialogue_store.transaction(tmp_path, write=True) as conn:
+        conn.execute("INSERT INTO import_ledger (stream, name, base, size, state) "
+                     "VALUES ('chat', 'chat_old.jsonl', 0, 1, 'pending')")
+    assert copied_answer_row(tmp_path, copy) == {} and answer_row(tmp_path, exact) == {}
+    with pytest.raises(dialogue_store.StoreMigrating):
+        delivered_answer_address(tmp_path, exact)
+    assert delivered_answer_address(tmp_path, twice) == ""
+    with dialogue_store.transaction(tmp_path, write=True) as conn:
+        conn.execute("UPDATE import_ledger SET state='done' WHERE name='chat_old.jsonl'")
+    assert copied_answer_row(tmp_path, copy) == {"project_row_address": done}
+    assert answer_row(tmp_path, exact) == {"project_row_address": answer}
+
+
+def test_a_queued_copy_that_named_no_row_is_sent_naming_it_and_its_event_keeps_its_bytes(tmp_path, monkeypatch):
+    """A Main copy queued before it named its answer's row, already carrying its typed notice (so no older view is
+    added), is sent naming the row a history read derives (``copied_answer_row``): its door opens that answer at once,
+    with no reload. The queued event itself is not rewritten."""
+    from collections import deque
+
+    from ouroboros.projects_registry import create_project
+    from supervisor import events_chat_delivery as delivery
+
+    dialogue_test.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "launch", name="Launch")
+    address = _deliver(tmp_path, monkeypatch, project["chat_id"], "Done: PR #7 merged.",
+                       ts="2025-01-02T03:04:05.000000+00:00")
+    frames, errors = [], []
+    message_bus.get_bridge()._broadcast_fn = frames.append
+    monkeypatch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=1000))
+    event = {"type": "send_message", "chat_id": 1, "task_id": "root-project", "text": "Launch › Ship release · Done",
+             "role": "system", "system_type": "project_completion_summary",
+             "progress_meta": {"project_id": "launch", "project_name": "Launch", "status": "completed",
+                               "completion_answer": "Done: PR #7 merged.",
+                               "completion_notice": {"neutral": True, "phase": "ok", "detail": "", "salvage": "",
+                                                     "cause": ""}}}
+    frozen = json.dumps(event, sort_keys=True)
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, task_registry={}, send_with_budget=message_bus.send_with_budget,
+                          append_jsonl=lambda *a: errors.append(a))
+    delivery._handle_send_message(event, ctx)
+    assert not errors
+    live = next(frame for frame in frames if frame.get("system_type") == "project_completion_summary")
+    assert live["project_row_address"] == address
+    assert json.dumps(event, sort_keys=True) == frozen
+
+
+@pytest.mark.parametrize("kept, delivered, rows, derived", [
+    ("Done: PR #7 merged.", "Done: PR #7 merged.", 1, True),  # the copy kept the answer's exact bytes
+    (ANSWER.strip(), ANSWER, 1, False),  # its edges were trimmed: another id, so the place stays unknown
+    ("Done: PR #7 merged.", "Done: PR #7 merged.", 2, False),  # two rows delivered it: unknown, never the nearer
+])
+def test_an_older_copy_finds_its_answers_row_from_the_whole_answer_it_kept(tmp_path, monkeypatch, kept, delivered,
+                                                                           rows, derived):
+    """A Main copy saved before it named its answer's row derives the row when shown, from the whole answer it kept
+    (``completion_answer``) by that text's delivery id; it is never written back."""
+    from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.projects_registry import create_project
+
+    dialogue_test.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "launch", name="Launch")
+    [address, *_] = [_deliver(tmp_path, monkeypatch, project["chat_id"], delivered,
+                              ts=f"2025-01-02T03:04:0{5 + n}.000000+00:00") for n in range(rows)]
+    message_bus.send_with_budget(1, "Launch › Ship release · Done", task_id="root-project", role="system",
+                                 system_type="project_completion_summary",
+                                 progress_meta={"project_id": "launch", "project_name": "Launch", "status": "completed",
+                                                "completion_answer": kept})
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+    copy = next(row for row in json.loads(response.body.decode("utf-8"))["messages"]
+                if row.get("system_type") == "project_completion_summary")
+    assert copy.get("project_row_address") == (address if derived else None)
+    stored = next(row for row in dialogue_test.chat_rows(tmp_path) if row.get("type") == "project_completion_summary")
+    assert "project_row_address" not in stored
+
+
+def test_a_copy_that_names_its_answers_row_keeps_it_live_durable_and_replayed(tmp_path, monkeypatch):
+    from ouroboros.gateway.history import make_chat_history_endpoint
+
+    frames = []
+    bridge = message_bus.LocalChatBridge({})
+    bridge._broadcast_fn = frames.append
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"session_id": "s", "owner_id": 7})
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_a, **_k: None)
+    dialogue_test.confirm_first_use(tmp_path)
+    address = "row:7@2025-01-02T03:04:05+00:00#0123456789ab"
+    message_bus.send_with_budget(1, "Launch › Ship release · Done", task_id="root-project", role="system",
+                                 system_type="project_completion_summary",
+                                 progress_meta={"project_id": "launch", "project_name": "Launch", "status": "completed",
+                                                "completion_answer": ANSWER, "project_row_address": address})
+    live = next(frame for frame in frames if frame.get("type") == "chat")
+    stored = next(row for row in dialogue_test.chat_rows(tmp_path) if row.get("type") == "project_completion_summary")
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"chat_id": "1"})))
+    replayed = next(row for row in json.loads(response.body.decode("utf-8"))["messages"]
+                    if row.get("system_type") == "project_completion_summary")
+    assert live["project_row_address"] == stored["project_row_address"] == replayed["project_row_address"] == address

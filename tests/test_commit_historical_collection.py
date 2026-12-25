@@ -11,10 +11,12 @@ from ouroboros.review_execution import ReviewRouteKind
 from ouroboros.review_records import ReviewActorRecord, ReviewRequest, ReviewSlot
 from ouroboros.review_substrate import run_review_request as _RUN_REVIEW_REQUEST
 from ouroboros.tools.parallel_review import run_parallel_review
+from tests._private_scratch import assert_synthetic_scratch_sent, use_synthetic_temp_parent
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 from tests._review_session_route_shared import (  # noqa: F401 - offline transport fixtures
     FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route,
 )
+from tests._workspace_git import git, git_repository
 
 
 _TASK = "historical-commit"
@@ -63,8 +65,7 @@ def _seat(drive, repo, surface, slot_id, *, complete=True, custody=True, evidenc
 
 @pytest.fixture
 def historical_commit(tmp_path, monkeypatch):
-    repo, drive = tmp_path / "repo", tmp_path / "data"
-    repo.mkdir()
+    repo, drive = git_repository(tmp_path / "repo"), tmp_path / "data"
     ready, prompt = _seat(drive, repo, "multi_model_review", "old-triad")
     unknown, _ = _seat(drive, repo, "multi_model_review", "old-unknown", complete=False, custody=False)
     scope, _ = _seat(drive, repo, "multi_model_review", "old-peer")
@@ -168,9 +169,22 @@ def test_commit_collection_rejects_foreign_or_missing_original_source(historical
     assert triad["old-peer"]["status"] == "responded"  # independent paid answer survives
 
 
-@pytest.mark.parametrize('child_drive', [False, True])
-def test_commit_pending_start_replays_original_token_request_and_rights(historical_commit, monkeypatch, child_drive):
+def _collect_pending_start(historical_commit, monkeypatch, *, child_drive=False, with_record=True):
+    from ouroboros import review_ledger
+    from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
+
     ctx, _ready, unknown, _scope, _prompt = historical_commit
+    # Even the original key can start a new run. Its read-only scope must still hold the recorded index.
+    (ctx.repo_dir / "change.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git(ctx.repo_dir, "add", "change.py")
+    if with_record:
+        attempt = ctx._pending_review_attempt
+        spec = ReviewSubjectSpec(root_kind="system_repo", root=str(ctx.repo_dir), kind="index", layer="body")
+        record = review_ledger.build_commit_gate_record({
+            "subject": freeze_subject(ctx, spec), "task_id": _TASK, "root_task_id": _TASK,
+            "retry_key": _RETRY, "review_contract_fingerprint": _CONTRACT, "triad_raw": attempt.triad_raw_results,
+        })
+        attempt.review_record_id = review_ledger.write_record(ctx.drive_root, record)["record_id"]
     FakeGateway.reset()
     FakeGateway.catalog_entry["id"] = "old-review"
     FakeGateway.detail = _terminal_detail("[]", conformance="passed", model="old-model")
@@ -191,12 +205,28 @@ def test_commit_pending_start_replays_original_token_request_and_rights(historic
         ctx.drive_root.mkdir()
     run_parallel_review(ctx, "collect only")
     starts = [(key, body) for gateway in FakeGateway.instances for key, body in zip(gateway.start_keys, gateway.start_requests)]
-    assert starts == [(unknown["pending_invocation_id"], raw)]
     collected = {row["slot_id"]: row for row in ctx._last_triad_raw_results}["old-unknown"]
     assert collected["operation_id"] == unknown["operation_id"]
     assert collected["recovery_binding"]["pending_invocation_id"] == unknown["pending_invocation_id"]
-    assert collected["status"] == "responded"
     assert not any(gateway.cancels for gateway in FakeGateway.instances)
+    return unknown["pending_invocation_id"], raw, starts, collected
+
+
+@pytest.mark.parametrize('child_drive', [False, True])
+def test_commit_pending_start_replays_original_token_request_and_rights(historical_commit, monkeypatch, child_drive):
+    token, raw, starts, collected = _collect_pending_start(historical_commit, monkeypatch, child_drive=child_drive)
+    assert starts == [(token, raw)]
+    assert collected["status"] == "responded"
+
+
+def test_commit_pending_start_without_original_record_is_lookup_only(historical_commit, monkeypatch):
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY
+
+    token, _raw, starts, collected = _collect_pending_start(historical_commit, monkeypatch, with_record=False)
+    assert starts == []
+    assert collected["failure_code"] == REVIEW_START_LOOKUP_ONLY
+    assert collected["status"] == "pending" and collected["operation_state"] == "in_flight"
+    assert collected["pending_invocation_id"] == token and collected["late_result_pending"] is True
 
 
 def test_new_explicit_commit_review_uses_new_full_roster_and_new_operation(tmp_path, fake_route, monkeypatch):  # noqa: F811
@@ -205,6 +235,7 @@ def test_new_explicit_commit_review_uses_new_full_roster_and_new_operation(tmp_p
     from ouroboros.reviewer_slot_config import commit_triad_delivery
     from ouroboros.tools.review_multi_model import _query_model
 
+    use_synthetic_temp_parent(tmp_path, monkeypatch)
     repo, drive = tmp_path / "new-repo", tmp_path / "new-data"
     repo.mkdir()
     (repo / "source.py").write_text("SOURCE = 'new review'\n")
@@ -236,6 +267,7 @@ def test_new_explicit_commit_review_uses_new_full_roster_and_new_operation(tmp_p
     assert not payload.get("error"), payload
     requests = [body for gateway in FakeGateway.instances for body in gateway.start_requests]
     assert len(requests) == 1 and requests[0]["access"] == "full"
+    assert_synthetic_scratch_sent(tmp_path, requests[0])
     assert requests[0]["execution"]["workspaceRoot"] != str(repo)
     assert payload["slot_id"] == "new-explicit"
     assert payload["operation_id"] and payload["operation_id"] != "op-old-triad"

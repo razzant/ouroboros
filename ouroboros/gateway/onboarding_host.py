@@ -12,7 +12,7 @@ wizard. ``?builtin=1`` explicitly opens recovery. Three consumers share it:
 The route is deliberately SIDE-EFFECT-FREE. Provider-default normalization is
 computed for display only and never persisted: on a genuinely fresh install the
 first bytes of ``settings.json`` must be the owner's own onboarding save, which
-is exactly what the fresh-install proofs (safety-coverage authorship, install
+is exactly what the fresh-install proofs (a new install's defaults, install
 presets) are gated on.
 
 ``GET /api/onboarding/bootstrap`` is the same derivation as JSON for a client
@@ -38,7 +38,6 @@ from typing import Any, Callable, Dict, Optional
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from ouroboros.config import load_settings
 from ouroboros.gateway._helpers import json_error
 from ouroboros.gateway.owner_settings import (
     CommitBoundary,
@@ -48,7 +47,6 @@ from ouroboros.gateway.owner_settings import (
 )
 from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider
-from ouroboros.settings_integrity import skill_settings
 from ouroboros.settings_setup_contract import (
     ATTEMPT_ID_FIELD,
     ONBOARDING_ATTEMPT_KEY,
@@ -83,13 +81,15 @@ def _live_setup(request: Request) -> tuple[dict, dict]:
     step is offered only where completion honors the starter ticks (``skill_starter.starter_choice_open``)."""
     from ouroboros.config import SETTINGS_PATH
     from ouroboros.gateway._helpers import request_drive_root
+    from ouroboros.gateway.onboarding import _setup_read
     from ouroboros.skill_starter import starter_choice_open
 
-    settings, _changed, _keys = apply_runtime_provider_defaults(skill_settings(load_settings))
+    read, document = _setup_read(strict=False)
+    settings, _changed, _keys = apply_runtime_provider_defaults(read)
     enabled, first_state = _consciousness_control(request)
     return settings, build_setup_bootstrap(settings, "web", fresh_install=not SETTINGS_PATH.exists(),
                                            consciousness_enabled=enabled, consciousness_first_state=first_state,
-                                           document=_owner_settings_document(),
+                                           document=document,
                                            starter_choice=starter_choice_open(request_drive_root(request), settings))
 
 

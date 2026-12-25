@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -244,17 +245,16 @@ def _leaves_handed(source):
 
 @pytest.mark.parametrize("state,walks", [
     ({}, True), ({"exact_model_route": True}, False), ({"route_wait_on_primary": True}, True),
-    ({"restored": True}, False), ({"cooling": True}, False), ({"duplicate": True}, False)],
-    ids=["a route follows", "fixed route", "declared primary wait", "restored round", "all cooling", "duplicate of Main"])
+    ({"restored": True}, False), ({"duplicate": True}, False)],
+    ids=["a route follows", "fixed route", "declared primary wait", "restored round", "duplicate of Main"])
 def test_the_leave_is_the_walks_own_admission_of_a_refused_request(monkeypatch, state, walks):
-    """Off exactly where a refused request (``bad_request``) would walk to a route that is not cooling down."""
-    from ouroboros import fallback_cooldown, loop_transport
+    """Off exactly where a refused request (``bad_request``) would walk to another configured route."""
+    from ouroboros import loop_transport
     from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
     from ouroboros.loop_routes import catalogue_optional
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", PRIMARY if state.get("duplicate") else "fb/one")
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: bool(state.get("cooling")))
     slot = SimpleNamespace(exact_model_route=bool(state.get("exact_model_route")),
                            route_wait_on_primary=bool(state.get("route_wait_on_primary")), primary_route=None)
     usage = {RESTORED_UNKNOWN_ROUND_KEY: {"round_id": "r"}} if state.get("restored") else {}
@@ -445,32 +445,29 @@ def test_every_physical_attempt_reads_the_leave_for_the_routes_that_remain(main_
 
 @pytest.mark.parametrize("moment", ["the server's slot wait", "the inner alternating copy"])
 def test_the_leave_is_read_where_the_wire_request_is_built(main_call, monkeypatch, install_http, moment):  # noqa: F811
-    """Astra (S5 r4, 1 and 2): the only Fallback cools down when the round is prepared and its cooldown ends while the
-    tool-less native Ollama send waits for the server's one slot, or between #4770's ordinary copy (a 500) and its
-    alternating copy. The request built after that moment carries the catalogue, as on the development branch, Ollama
-    refuses it and the Fallback answers the round with its tools."""
-    import time
+    """No Fallback is configured when the round is prepared and the owner saves one while the tool-less
+    native Ollama send waits for the server's one slot, or between #4770's ordinary copy (a 500) and its
+    alternating copy. The request built after that moment carries the catalogue, Ollama refuses it and
+    the Fallback answers the round with its tools."""
     from contextlib import contextmanager
-    from ouroboros import fallback_cooldown as cd, loop_llm_call, model_concurrency as mc
+    from ouroboros import loop_llm_call, model_concurrency as mc
     from tests._native_model_testing import _loop_tools, _run_denial_loop, result
     from tests._shared import saved_settings
 
     ctx, gateway, owner, events, _decide, _ = main_call
     other, native, slot = ctx.active_model, "openai-compatible::mock-model", moment.endswith("slot wait")
-    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL=native, OUROBOROS_MODEL_FALLBACKS=other,
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL=native, OUROBOROS_MODEL_FALLBACKS="",
                    OPENAI_COMPATIBLE_BASE_URL="http://127.0.0.1:11434/v1", OPENAI_COMPATIBLE_API_KEY="test-only",
                    OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_CONTEXT_MODE="max", MCP_ENABLED="false",
-                   OUROBOROS_MODEL_MAX_CONCURRENCY="1", OUROBOROS_FALLBACK_COOLDOWN_SEC="30",
-                   OUROBOROS_FALLBACK_COOLDOWN_ENABLED="true")
+                   OUROBOROS_MODEL_MAX_CONCURRENCY="1")
     tools = _loop_tools(ctx, owner)
     tools._ctx.task_model_override, tools._ctx.task_metadata = native, {"model_role": "main"}
     tools._ctx.model_wait_context, tools._ctx.is_direct_chat, owner.worker_slot_held = owner, True, False
-    clock, seen = [time.time()], []
+    seen = []
 
     def reply(body):
         if not slot and not seen:
-            clock[0] += 2
-            seen.append(cd.is_cooling_down(other))
+            seen.append(_owner_saves_fallback(ctx, other))
             return httpx.Response(500, json={"error": "read manifest: input/output error"})
         return _refusing(body)
     server = install_http(_Ollama(["completion"], reply=reply, template_source="gguf_chat_template"))
@@ -479,17 +476,12 @@ def test_the_leave_is_read_where_the_wire_request_is_built(main_call, monkeypatc
     gateway.results, gateway.dispatch = [good, good], ["response_received", "response_received"]
     monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **kw: 0.0)
     monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_: 0)
-    monkeypatch.setattr(cd, "time", SimpleNamespace(time=lambda: clock[0]))
-    cd.reset_for_tests()
-    cd.mark_cooldown(other)
-    clock[0] += cd._cooldown_sec() - 1
-    if slot:  # another holder takes the one slot; it is released, and the cooldown ends, while this send queues
+    if slot:
         real_slot, real_note, holder = mc.model_call_slot, mc._Waiter.note, []
 
         def note(self, admitted=False):
             if self.queued and not admitted and holder:
-                clock[0] += 2
-                seen.append(cd.is_cooling_down(other))
+                seen.append(_owner_saves_fallback(ctx, other))
                 holder.pop().__exit__(None, None, None)
             return real_note(self, admitted)
 
@@ -507,11 +499,8 @@ def test_the_leave_is_read_where_the_wire_request_is_built(main_call, monkeypatc
                     holder.pop().__exit__(None, None, None)
         monkeypatch.setattr(mc._Waiter, "note", note)
         monkeypatch.setattr(mc, "model_call_slot", occupied)
-    try:
-        out, _usage, _trace = _run_denial_loop(ctx, tools, events)
-    finally:
-        cd.reset_for_tests()
-    assert seen == [False], seen
+    out, _usage, _trace = _run_denial_loop(ctx, tools, events)
+    assert seen == [other], seen
     assert server.posts[-1].get("tools"), [len(p.get("tools") or []) for p in server.posts]
     assert "Fallback did the work." in out and len(gateway.uploads[-1][0].get("tools", [])) > 0
 
@@ -616,11 +605,16 @@ def test_a_switchs_send_reads_the_leave_after_its_wait(main_call, monkeypatch, i
     assert _ran_the_tool(gateway, out), out
 
 
-def test_an_ordinary_main_reads_the_leave_after_the_accounting_wait(main_call, monkeypatch, install_http):  # noqa: F811
+@pytest.mark.parametrize("inside", ["accounting", "evidence"])
+def test_an_ordinary_main_reads_the_leave_after_store_writes(main_call, monkeypatch, install_http, inside):  # noqa: F811
     """Astra (S5 r5, 2.6): Main is a tool-less native Ollama model and no Fallback is set when the request is built;
-    while it waits for the usage accounting store the owner saves a working Fallback. The wire reads the leave after
+    while it waits for a usage or evidence write the owner saves a working Fallback. The wire reads the leave after
     that wait: no copy leaves without the catalogue, Ollama refuses the one with it and the Fallback runs the tool."""
-    from ouroboros import _usage_wait as admission, llm_attempt, loop_llm_call
+    from contextlib import contextmanager
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from ouroboros import _usage_wait as admission, llm_attempt, llm_ollama, loop_llm_call
     from tests._native_model_testing import _loop_tools, _run_denial_loop, result
     from tests._shared import saved_settings
     from tests.test_usage_lock_continuity import held_lock
@@ -656,9 +650,152 @@ def test_an_ordinary_main_reads_the_leave_after_the_accounting_wait(main_call, m
             saved.append(_owner_saves_fallback(ctx, other))
             release[0].set()
         return hold(waiter, phase, started, episode)
-    monkeypatch.setattr(llm_attempt, "_execute_candidate", contended)
-    monkeypatch.setattr(admission, "_hold", waiting)
+    if inside == "accounting":
+        monkeypatch.setattr(llm_attempt, "_execute_candidate", contended)
+        monkeypatch.setattr(admission, "_hold", waiting)
+    else:
+        transaction, sequence = ce._store_transaction, llm_ollama._send_load_sequence
+        holding, contending = Event(), Event()
+        entering = False
+
+        def hold_evidence():
+            with transaction(ce.canonical_evidence_root()):
+                holding.set()
+                assert contending.wait(5) and not server.posts
+                saved.append(_owner_saves_fallback(ctx, other))
+
+        @contextmanager
+        def observed(root):
+            if entering and not contending.is_set():
+                acquired = ce._STORE_LOCK.acquire(blocking=False)
+                if acquired:
+                    ce._STORE_LOCK.release()
+                assert not acquired, "the evidence writer did not meet the held lock"
+                contending.set()
+            with transaction(root):
+                yield
+
+        def write(*args, **kwargs):
+            nonlocal entering
+            if saved or not args[-1]:  # only the first withheld copy owns this contention
+                return sequence(*args, **kwargs)
+            with ThreadPoolExecutor(1) as pool:
+                holder = pool.submit(hold_evidence)
+                assert holding.wait(5)
+                entering = True
+                try:
+                    statement = sequence(*args, **kwargs)
+                finally:
+                    entering = False
+                holder.result(timeout=5)
+                return statement
+
+        monkeypatch.setattr(ce, "_store_transaction", observed)
+        monkeypatch.setattr(llm_ollama, "_send_load_sequence", write)
     out, _usage, _trace = _run_denial_loop(ctx, tools, events)
     assert saved == [other]
     assert server.posts and all(p.get("tools") for p in server.posts), [len(p.get("tools") or []) for p in server.posts]
     assert _ran_the_tool(gateway, out), out
+
+
+@pytest.mark.parametrize("flaky", [False, True], ids=["queued-cloud", "intermittent-final-show"])
+def test_main_sends_one_copy_using_fresh_ollama_metadata_after_waiting(
+        main_call, monkeypatch, install_http, flaky):  # noqa: F811
+    """A transient failure can renew the omission once; a cloud tag needs a released copy and a full catalogue."""
+    from contextlib import contextmanager
+
+    from ouroboros import llm_ollama, loop_llm_call, model_concurrency as mc, net_transport
+    from tests._native_model_testing import _loop_tools, _run_denial_loop
+    from tests._shared import saved_settings
+
+    ctx, gateway, owner, events, _decide, _ = main_call
+    native = "openai-compatible::mock-model"
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL=native, OUROBOROS_MODEL_FALLBACKS="",
+                   OPENAI_COMPATIBLE_BASE_URL=TARGET["base_url"], OPENAI_COMPATIBLE_API_KEY="test-only",
+                   OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_CONTEXT_MODE="max", MCP_ENABLED="false",
+                   OUROBOROS_MODEL_MAX_CONCURRENCY="1")
+    tools = _loop_tools(ctx, owner)
+    tools._ctx.task_model_override, tools._ctx.task_metadata = native, {"model_role": "main"}
+    tools._ctx.model_wait_context, tools._ctx.is_direct_chat, owner.worker_slot_held = owner, True, False
+    peer, posts, switched, holder, copies = _Ollama(["completion"]), [], [], [], []
+    peer.reply = lambda body: completed() if peer.shown.get("remote_model") else _refusing(body)
+
+    def serve(request):
+        if flaky and switched and request.url.path == "/api/show" and (len(peer.shows) - switched[0][0]) % 2 == 0:
+            peer.shows.append(json.loads(request.content))
+            return httpx.Response(503, json={"error": "temporary metadata failure"})
+        if request.url.path == "/api/chat":
+            posts.append((net_transport._SEND_CUT.get(), bool(peer.shown.get("remote_model"))))
+        return peer(request)
+
+    install_http(serve)
+    monkeypatch.setattr(ua, "estimate_cost_optional", lambda *_a, **_kw: 0.0)
+    monkeypatch.setattr(loop_llm_call, "_retry_backoff_sec", lambda *_: 0)
+    real_slot, real_note = mc.model_call_slot, mc._Waiter.note
+    prepare = llm_ollama._prepare
+
+    def prepared(*args, **kwargs):
+        payload, request = prepare(*args, **kwargs)
+        copies.append((payload, copy.deepcopy(payload), request.candidate_raw_sha256))
+        return payload, request
+
+    def note(waiter, admitted=False):
+        if waiter.queued and not admitted and holder:
+            switched.append((len(peer.shows), len(posts)))
+            if not flaky:
+                peer.shown.update(remote_model="mock-model", remote_host="https://ollama.com:443",
+                                  manifests=[{"selected": True, "digest": "sha256:cloud"}])
+            holder.pop().__exit__(None, None, None)
+        return real_note(waiter, admitted)
+
+    @contextmanager
+    def occupied(*args, **kwargs):
+        if copies and not switched and not holder:
+            holder.append(real_slot(*args, **kwargs))
+            holder[-1].__enter__()
+        try:
+            with real_slot(*args, **kwargs) as granted:
+                yield granted
+        finally:
+            if holder:
+                holder.pop().__exit__(None, None, None)
+
+    monkeypatch.setattr(mc._Waiter, "note", note)
+    monkeypatch.setattr(mc, "model_call_slot", occupied)
+    monkeypatch.setattr(llm_ollama, "_prepare", prepared)
+    text, _usage, _trace = _run_denial_loop(ctx, tools, events)
+    [(before_show, before_post)] = switched
+    assert before_show and before_post == 0 and len(peer.shows) > before_show
+    assert text == "391" and len(posts) == 1 and not gateway.creates
+    assert bool(peer.posts[0].get("tools")) is not flaky
+    if flaky:
+        assert len(peer.shows) - before_show == 2  # failed confirmation, then the same tag confirmed fresh
+    else:
+        assert posts == [(None, True)]
+    assert [bool(saved.get("tools")) for _, saved, _ in copies] == ([False] if flaky else [False, True])
+    assert all(payload == saved for payload, saved, _ in copies) and len({sha for _, _, sha in copies}) == len(copies)
+
+
+def test_a_lookahead_that_first_finds_native_ollama_prices_an_original_as_the_note_its_send_carries(
+        install_http, monkeypatch):  # noqa: F811
+    """A video original no earlier read mapped reaches the forced rail's lookahead, which is where this route is first
+    found to be native Ollama: the priced copy is the native request with the original as the note the send itself
+    makes (``omit_unmapped_originals``), and pricing sends nothing (Carbon, 2026-12-11)."""
+    from ouroboros.llm import LLMClient
+    from ouroboros.tools.vision_media import media_part
+    from tests._ollama import _compatible_target
+    from tests._vision_media_fixtures import MP4
+
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, "http://127.0.0.1:11434/v1")
+
+    def priced(part):
+        return task_pacing.prospective_wrapup_attempt_request(
+            llm=LLMClient(), messages=[{"role": "user", "content": [{"type": "text", "text": "When does it start?"}, part]}],
+            model="openai-compatible::mock-model", reasoning_effort="high", tools=TOOLS, tools_optional=lambda: False)
+
+    with_original = priced(media_part(MP4, "video/mp4", "video", "clip.mp4"))
+    as_note = priced({"type": "text", "text": "[original omitted from this request: the native Ollama chat wire has no "
+                                              "form for it.]"})
+    assert with_original.candidate_raw_sha256 == as_note.candidate_raw_sha256
+    assert not server.posts, "pricing sends nothing"

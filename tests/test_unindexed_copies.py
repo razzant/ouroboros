@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import body_candidate, review_checking as rc, review_checking_prune as rp
+from ouroboros import body_candidate, genesis_project, review_checking as rc, review_checking_prune as rp
 from ouroboros import subagent_worktrees as trees
 from ouroboros.startup_migrations import prepare_startup_state
 from ouroboros.tools.review_subject import ReviewSubjectSpec, checkout_token, isolated_checkout, round_checkout_repo
@@ -100,12 +100,30 @@ def test_a_new_review_checkout_is_born_unindexed_and_retired(review):
 
 
 def test_a_review_checkout_an_older_body_made_is_reused_in_place_and_retired(review):
+    from ouroboros.tools.review_subject import CHECKOUT_MARKER, CheckoutPreparationUnconfirmed
+
     entry = _retain(review)
     legacy = entry / "repo"
     _git(review.repo, "worktree", "move", str(entry / "repo.noindex"), str(legacy))
+    marker = entry / CHECKOUT_MARKER
+    current = marker.read_bytes()
+    registered = _git(review.repo, "worktree", "list", "--porcelain")
+    # A modern finished marker still names the original folder. A move cannot rebind it.
+    with pytest.raises(CheckoutPreparationUnconfirmed, match="folder or Git pointer changed"):
+        with isolated_checkout(review.ctx, review.spec, token=lambda _identity: review.name):
+            pytest.fail("the moved checkout was offered to a reader")
+    assert marker.read_bytes() == current and (legacy / "a.txt").read_bytes() == b"two\n"
+    assert _git(review.repo, "worktree", "list", "--porcelain") == registered
+
+    # An older body recorded the owner and creation time before it recorded a finished folder identity.
+    record = json.loads(current)
+    older = {key: record[key] for key in ("schema_version", "task_id", "created_at")}
+    marker.write_text(json.dumps(older), encoding="utf-8")
     with isolated_checkout(review.ctx, review.spec, retain=lambda: {"seats": ["late seat"]},
                            token=lambda _identity: review.name) as again:
         assert _same(again.checkout, legacy)
+    assert json.loads(marker.read_bytes()) == older  # no fresh materialization at the same spelling
+    assert _git(review.repo, "worktree", "list", "--porcelain") == registered
     assert legacy.is_dir() and not (entry / "repo.noindex").exists()
     assert _same(round_checkout_repo(review.ctx, RETRY_KEY, REVIEWER), legacy)
     report = _prune(review)
@@ -225,7 +243,7 @@ def test_owner_projects_are_never_born_unindexed(tmp_path, monkeypatch):
     system, data, projects = _source(tmp_path / "system"), tmp_path / "data", tmp_path / "projects"
     data.mkdir()
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
-    project = trees.provision_genesis_project(repo_dir=system, task_id="genesis", projects_root=projects,
-                                              data_dir=data)
+    project = genesis_project.provision_genesis_project(repo_dir=system, task_id="genesis", projects_root=projects,
+                                                        data_dir=data)
     # The name it is born with: the test's own root may itself be unindexed (scripts/safe_test.py).
     assert _same(pathlib.Path(project.path).parent, projects) and SUFFIX not in pathlib.Path(project.path).name

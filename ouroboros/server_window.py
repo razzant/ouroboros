@@ -180,6 +180,22 @@ def server_root(base_url: str) -> str:
     return root[:-3] if root.endswith("/v1") else root
 
 
+def one_loopback_name(endpoint: str) -> str:
+    """One spelling for a server's loopback names (``localhost``, ``127.0.0.1``, ``::1``; scheme, port and path kept),
+    where calls are compared by the server they reach (``project_naming``, ``model_concurrency``): request-wire
+    evidence keeps each exact address."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(endpoint)
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return endpoint
+    if host != "localhost" and str(host_address(host) or "") not in ("127.0.0.1", "::1"):
+        return endpoint
+    return urlunsplit((parts.scheme, f"127.0.0.1:{port}" if port else "127.0.0.1", parts.path, parts.query, ""))
+
+
 #: Names no public DNS serves (RFC 6762, RFC 8375, ICANN .internal) and the usual router/compose suffixes.
 PRIVATE_SUFFIXES = (".local", ".localhost", ".lan", ".internal", ".home.arpa", ".localdomain")
 
@@ -226,10 +242,9 @@ def read_root_window(base_url: str, model: str, headers: Optional[Dict[str, str]
     import httpx
 
     if get is None:
-        from ouroboros.net_transport import verify_kwargs
+        from ouroboros.net_transport import model_read_get
 
-        def get(url, **kwargs):
-            return httpx.get(url, **kwargs, **verify_kwargs())
+        get = model_read_get
 
     root, wanted = server_root(base_url), wanted_ids(model)
     if not root:
@@ -252,11 +267,14 @@ def read_root_window(base_url: str, model: str, headers: Optional[Dict[str, str]
 def local_health_window(model: str) -> int:
     """One live owned instance's window and process binding, never training metadata."""
     try:
+        from ouroboros.density_identity import owned_scope
         from ouroboros.local_model import get_manager
         evidence = get_manager().serving_context_evidence() or {}
         if evidence.get("confirmed") is True:
-            return MetadataWindow(max(0, int(evidence.get("context_window") or 0)), SOURCE_LOCAL_HEALTH,
-                                  str(evidence.get("process_id") or ""))
+            window = MetadataWindow(max(0, int(evidence.get("context_window") or 0)), SOURCE_LOCAL_HEALTH,
+                                    str(evidence.get("process_id") or ""))
+            window.density_scope = owned_scope(evidence)
+            return window
     except Exception:
         pass
     return 0
@@ -264,7 +282,8 @@ def local_health_window(model: str) -> int:
 
 
 def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: str, evidence_root,
-                         headers: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+                         headers: Optional[Dict[str, str]] = None, follow_redirects: bool | None = None,
+                         target: dict | None = None) -> Tuple[int, str]:
     """CW6 (v6.34.0): an OpenAI-compatible server (vLLM, Ollama, LM Studio, TGI, ...)
     commonly publishes the per-model window in GET {base_url}/models (Go: its documented list URL). vLLM's
     ``max_model_len`` and llama.cpp's ``meta.n_ctx`` are the server's own buffer (``server_metadata``), a catalog's
@@ -276,16 +295,15 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
     The caller supplies the route key and evidence root; this reader never resolves another connection.
     """
     try:
-        import httpx
-
         headers = dict(headers or {})
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        from ouroboros.net_transport import verify_kwargs
+        from ouroboros.net_transport import model_read_get
         from ouroboros.opencode_go import compatible_models_url, go_client_headers, go_model_limits, is_go_chat_route
 
         headers.update(go_client_headers(provider, base_url))
-        resp = httpx.get(compatible_models_url(provider, base_url), headers=headers, timeout=5.0, **verify_kwargs())
+        redirect = {} if follow_redirects is None else {"follow_redirects": follow_redirects}
+        resp = model_read_get(compatible_models_url(provider, base_url), headers=headers, timeout=5.0, **redirect)
         resp.raise_for_status()
         payload = resp.json()
         items = payload.get("data") if isinstance(payload, dict) else payload
@@ -306,7 +324,7 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
                    max((positive_limit(item.get("max_output_tokens")) for item in matched), default=0))
         # A listing that was read is an observation even when it publishes no maximum.
         record_metadata_limit(evidence_root, provider=provider, model=model,
-            base_url=base_url, maximum=maximum,
+            base_url=base_url, maximum=maximum, target=target,
             source="OpenCode Go /models limit.output" if go_route else "/models max_output_tokens")
         if go_route:
             window = max((go_model_limits(item)[0] for item in matched), default=0)
@@ -322,6 +340,13 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
         return 0, ""
     except Exception:
         return 0, ""
+
+
+def read_bound_metadata_window(model: str, target: dict, *, evidence_root) -> Tuple[int, str]:
+    """Use one resolved target for the address, credential, headers and redirect policy."""
+    return read_metadata_window(model, target["base_url"], target.get("api_key", ""), provider=target["provider"],
+                                evidence_root=evidence_root, headers=target.get("default_headers"),
+                                follow_redirects=target.get("follow_redirects"), target=target)
 
 
 def owned_local_server_ready(*, timeout: float) -> bool:
@@ -472,10 +497,26 @@ def ollama_server_ready(target: dict, client: Any, *, unnamed_on_absence: bool =
     return ollama_chat_model(response.json() if response.status_code == 200 else None)
 
 
+def ollama_cloud_tag(model: Optional[str]) -> bool:
+    """An exact resolved tag that Ollama forwards for both show and chat."""
+    _, separator, tag = str(model or "").rpartition(":")
+    return bool(separator and (tag == "cloud" or tag.endswith("-cloud")))
+
+
+def ollama_proxy_evidence(shown: Any) -> Optional[bool]:
+    """A nonblank remote host/model is evidence of a proxy; malformed markers cannot establish locality either."""
+    if not isinstance(shown, dict):
+        return None
+    marks = shown.get("remote_model"), shown.get("remote_host")
+    if any(isinstance(mark, str) and mark.strip() for mark in marks):
+        return True
+    return None if any(marks) else False
+
+
 def ollama_chat_model(shown: Any) -> bool:
     """Whether Ollama's own ``/api/show`` answer is about a chat model of this server: no cloud proxy
     (``remote_host``/``remote_model``), the architecture its own file states (``model_info``) and ``completion``."""
-    if not isinstance(shown, dict) or shown.get("remote_model") or shown.get("remote_host"):
+    if ollama_proxy_evidence(shown) is not False:
         return False
     architecture = _dig(shown, ("model_info", "general.architecture"))
     capabilities = shown.get("capabilities")
@@ -495,6 +536,8 @@ def ollama_window_request(provider, model, base_url, *, api_key, headers, target
         target = _ollama_window_target(provider, model, base_url, api_key=api_key, headers=headers)
     if not (target.get("api_key") or target.get("keyless")):
         return None
+    if not allow_fetch and "ollama_density_record" in target:
+        target = dict(target)  # cached sizing must not replace the prepared send's own selection
     identity = _identity(target)
     if target.get("bound_load_window") is not None:
         # Intent captured at task start, usable only if this route later proves native.
@@ -518,12 +561,15 @@ def read_ollama_window(target, requested):
     """Statement for the next load in explicit mode, or the actual model's loaded buffer in Auto."""
     import httpx
     from ouroboros.llm_ollama import OllamaProgramChanged, OllamaRouteUnsettledError, _client_options, _drive, _load_window, _metadata_reader
+    from ouroboros.llm_ollama_policy import note_planned_window
     from ouroboros.utils import transport_no_proxy
 
     try:
         with httpx.Client(**_client_options(target, transport_no_proxy(), READ_TIMEOUT_SEC)) as client:
             selected, loaded = _drive(_load_window(target, requested, sizing_only=True), _metadata_reader(client, target))
-            return selected if requested else loaded
+        if requested and not target.get("settings_test"):
+            target["ollama_plan_baseline"] = note_planned_window(target, requested, selected)
+        return selected if requested else loaded
     except OllamaProgramChanged:
         raise
     except OllamaRouteUnsettledError as error:

@@ -178,8 +178,8 @@ def test_a_ready_result_answers_through_the_tool_result_and_arms_nothing(tmp_pat
     assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
 
 
-def test_the_native_modes_decide_the_terminal_and_a_sibling_terminal_never_wakes_the_wait(tmp_path):
-    from ouroboros import model_sleep
+def test_the_native_modes_decide_the_terminal_and_a_sibling_terminal_never_wakes_the_wait(tmp_path, monkeypatch):
+    from ouroboros import model_sleep, update_generation_facts
     from ouroboros.owner_wait import checkpoint_owner_wait, direct_owner_wait
     from ouroboros.tools.control_task_results import _wait_for_task, _wait_for_tasks
     from supervisor.sleep_wake import _readiness
@@ -188,9 +188,13 @@ def test_the_native_modes_decide_the_terminal_and_a_sibling_terminal_never_wakes
     _child(tmp_path, "parent", parent="")
     for kid in ("kid-a", "kid-b", "kid-c"):
         _child(tmp_path, kid)
+    monkeypatch.setattr(update_generation_facts, "_rss", lambda: (300 * 2 ** 20, "current"))
+    released = json.loads(_wait_for_task(_ctx(tmp_path), "kid-a", sleep_mode="cold"))
+    assert released["reason"] == "sleep_armed" and "process_memory" not in released, "a released process says no size"
     exact = _ctx(tmp_path)
     armed = json.loads(_wait_for_task(exact, "kid-a", sleep_mode="warm"))
     assert armed["reason"] == "sleep_armed" and "wake_at" not in armed
+    assert armed["process_memory"] == "300 MiB (resident size at arming)", "a warm task wait carries what it holds"
     sleep = exact._model_sleep
     assert sleep["tasks"] == ["kid-a"] and sleep["any_mail"] is True, "status/roster readers see the dependency"
     assert sleep["task_wait"] is exact._pending_task_wait and json.loads(json.dumps(sleep)) == sleep
@@ -272,7 +276,7 @@ def test_a_waited_childs_beacon_wakes_the_sleep_once_and_its_notification_reache
         "a shown beacon wakes no later wait"
 
 
-def test_phantom_ids_never_arm_and_the_roster_names_the_real_children(tmp_path):
+def test_phantom_ids_never_arm_and_the_roster_names_the_real_children(tmp_path, monkeypatch):
     from ouroboros.tools.control_task_results import _wait_for_tasks
 
     (tmp_path / "state").mkdir(exist_ok=True)
@@ -284,6 +288,22 @@ def test_phantom_ids_never_arm_and_the_roster_names_the_real_children(tmp_path):
     assert repair["reason"] == "unknown_task_ids" and repair["unknown_task_ids"] == ["ghost-1"]
     assert [row["task_id"] for row in repair["children_roster"]] == ["kid-a"] and repair["slept"] is False
     assert typed is not None and typed.code == "TOOL_ARG_ERROR"
+    assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
+
+    # An unreadable ledger proves no absence, so the preflight no longer refuses "ghost-1" —
+    # but it is still a source with no record anywhere. model_sleep's own readiness (never
+    # mocked here) resolves that immediately as its OWN unknown wake, never a silent park.
+    from ouroboros import task_tree_ledger as ledger
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError(5, "Synthetic ledger read failure")
+
+    monkeypatch.setattr(ledger, "tree_ledger_rows", unreadable)
+    text, typed = _published(ctx, lambda: _wait_for_tasks(ctx, ["kid-a", "ghost-1"], sleep_mode="cold"))
+    woken = json.loads(text)
+    assert woken["reason"] == "ready" and woken["slept"] is False
+    assert woken["woke_by"] == "task_wait:unknown:ghost-1"
+    assert woken["tasks"]["ghost-1"]["status"] == "unknown"
     assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
 
 
@@ -519,6 +539,29 @@ def test_stop_ends_a_faulted_delivery_hold_and_keeps_the_duty_unsent(tmp_path, m
     assert limit.accumulated_usage["budget_pause_hold"]["hold_reason"] == "native_task_wait_undelivered"
 
 
+def test_a_roots_retry_is_held_by_an_ended_childs_open_custody_as_its_root_is_and_a_helper_is_not(tmp_path):
+    """A restored retry of a root (a new physical id; its lineage says root) releases its folder's lane with a cold
+    sleep as the root would, so an ended child's open handoff, which no queued row carries to that lane, holds it; a
+    helper of that tree releases no lane and is not held by its sibling's leftover (Neon F4)."""
+    from ouroboros import model_sleep
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(tmp_path, "parent-2", "running", root_task_id="parent", original_task_id="parent",
+                      timeout_retry_from="parent", delegation_role="root", chat_id=0)
+    _child(tmp_path, "kid-a", "failed", launch_handoffs={"op-1": {"tool": "x"}})
+    _child(tmp_path, "kid-b")
+    chosen = {"tasks": [], "runs": [], "wake_at": "", "any_mail": True}
+    retry, helper = _ctx(tmp_path, "parent-2"), _ctx(tmp_path, "kid-b")
+    retry.root_task_id = helper.root_task_id = "parent"
+    retry.task_metadata = {"root_task_id": "parent", "delegation_role": "root", "original_task_id": "parent",
+                           "timeout_retry_from": "parent"}
+    helper.task_metadata = {"root_task_id": "parent", "parent_task_id": "parent", "delegation_role": "subagent"}
+    for ctx in (retry, helper):
+        ctx.workspace_root, ctx.workspace_mode = str(tmp_path / "proj-folder"), "external"
+    assert {"kind": "member_custody", "detail": "kid-a"} in model_sleep.cold_blockers(retry, chosen=chosen)
+    assert {"kind": "member_custody", "detail": "kid-a"} not in model_sleep.cold_blockers(helper, chosen=chosen)
+
+
 def test_a_send_before_the_cold_park_retires_the_unentered_sleep_and_answers(tmp_path):
     from ouroboros.native_task_wait import deliver_owed
     from ouroboros.tools.control_task_results import _wait_for_task
@@ -528,7 +571,7 @@ def test_a_send_before_the_cold_park_retires_the_unentered_sleep_and_answers(tmp
     _child(tmp_path, "kid-b")  # a running child does not: its own actor watches it and the tree keeps its lane
     _child(tmp_path, "foreign", parent="foreign-root")
     ctx = _ctx(tmp_path)
-    ctx.task_metadata["project_id"] = "proj"  # a top-level project sleeper: its cold sleep releases the tree's lane
+    ctx.workspace_root, ctx.workspace_mode = str(tmp_path / "proj-folder"), "external"  # its cold sleep releases its folder lane
     assert "member_custody kid-a" in _wait_for_task(ctx, "foreign", sleep_mode="cold")
     assert not getattr(ctx, "_pending_task_wait", None) and not getattr(ctx, "_model_sleep", None)
     _child(tmp_path, "kid-a", "failed", launch_handoffs={})
@@ -873,6 +916,59 @@ def test_a_held_dependency_answers_once_and_the_same_wait_then_sleeps_through_th
         assert "Task wait returned before terminal" in notice and "[HELD_DEPENDENCY]" not in notice, "shown once"
 
     assert len(_run(tmp_path, monkeypatch, registry, [_turn(wait("w1")), second, _end(third)])) == 3
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["hold_only", "hold_and_timeout"])
+def test_a_held_native_wait_preserves_readiness_and_its_cursor_through_a_beacon_read_fault(tmp_path, monkeypatch, mixed):
+    from ouroboros import task_tree_ledger as ledger
+    from tests.test_dependency_hold_exposure import _content, _end, _resumed_root, _run, _shown
+
+    _tree, registry, parks = _resumed_root(tmp_path, monkeypatch)
+    ctx, key = registry._ctx, "root-1:child-run"
+    for text in ("already shown", "unseen during outage"):
+        _note("child-run", "blocker", text, root="root-1", parent="root-1")
+    read = ledger.tree_ledger_attention_after
+    old, pending = read("root-1", "", task_ids={"child-run"})
+    prior = {key: {"after_ts": old["ts"], "seen_ids": {ledger.tree_ledger_row_id(old)}}}
+    ctx._wait_attention_cursors = copy.deepcopy(prior)
+    failed_reads, unreadable = [], True
+
+    def attention(*args, **kwargs):
+        if unreadable:
+            failed_reads.append(kwargs["task_ids"])
+            raise OSError("synthetic beacon read fault")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "tree_ledger_attention_after", attention)
+    initial = (_call("w1", "wait_tasks", task_ids=["child-run", "plain"], sleep_mode="warm",
+                     wake_at="2000-01-01T00:00:00Z") if mixed else
+               _call("w1", "wait_task", task_id="child-run", sleep_mode="warm"))
+
+    def second(messages):
+        nonlocal unreadable
+        raw = _content(messages, "w1")
+        assert raw.lstrip().startswith("{"), raw
+        shown = _shown(messages, "w1")
+        assert shown["slept"] is False and shown["beacon_read_failed"] is True
+        if mixed:
+            assert shown["reason"] == "ready" and shown["woke_by"] == "timeout"
+            assert shown["tasks"]["plain"]["status"] == "running"
+        hold = shown["early_return"] if mixed else shown
+        assert hold["reason"] == "dependency_held" and [row["task_id"] for row in hold["held"]] == ["child-run"]
+        assert "beacons" not in hold and "beacons_remaining" not in hold
+        assert len(failed_reads) == 1 and "child-run" in failed_reads[0] and parks == []
+        assert ctx._wait_attention_cursors == prior
+        unreadable = False
+        return _call("w2", "wait_tasks", task_ids=["child-run"], sleep_mode="warm")
+
+    def third(messages):
+        shown = _shown(messages, "w2")
+        assert shown["woke_by"] == "beacon:child-run" and "beacon_read_failed" not in shown
+        assert shown["early_return"]["reason"] == "child_attention_beacon"
+        assert shown["early_return"]["beacons"] == [pending] and parks == []
+        assert ledger.tree_ledger_row_id(pending) in ctx._wait_attention_cursors[key]["seen_ids"]
+
+    assert len(_run(tmp_path, monkeypatch, registry, [initial, second, _end(third)])) == 3
 
 
 def test_a_persistent_source_fault_holds_and_the_owners_pause_keeps_the_duty_until_resume(tmp_path, monkeypatch):

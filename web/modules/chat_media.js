@@ -1,5 +1,5 @@
-import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
-import { tr, fmt } from './i18n.js';
+import { escapeHtmlAttr, escapeHtmlText as escapeHtml, formatMsgTime as messageTime } from './utils.js';
+import { tr, fmt, tx } from './i18n.js';
 import { hostRowDisplayText } from './host_notice_text.js';
 import { AWAY_ICON, SHELL_ICONS, fileIcon, fluentIcon } from './page_icons.js';
 import { disposeNotices, showToast } from './toast.js';
@@ -8,12 +8,14 @@ import { MAX_LINK_ACTIONS } from './api_types.js';
 import { apiFetch, taskArtifactDownloadUrl } from './api_client.js';
 import { bindMenu } from './ui_interactions.js';
 import { stampHistoryNode } from './chat_history_replay.js';
-import { isFileDrag } from './chat_activity.js';
 import { buildAttachmentBlock } from './chat_attachments.js';
 import { createDocumentReader, documentReaderKind } from './document_reader.js';
 import { createChatCards } from './chat_cards.js';
 import { recordCardSource } from './message_actions.js';
 import { artifactNameText } from './result_files.js';
+import { takeFileDrops } from './window_file_drop.js';
+import { authorOf, DEFAULT_AUTHOR } from './chat_reply_quote.js';
+import { writeLeadingText, writeTextInPlace } from './selection_lifecycle.js';
 
 // Player controls draw the set's Regular action glyphs; each button's aria-label names its
 // current action and is rewritten with the icon whenever the state flips.
@@ -101,7 +103,9 @@ export function showTaskIncidentToast(msg) {
     // No tone on the frame (older producers, cancellation_fault) keeps the
     // alarm tone; the text is never parsed for it.
     const text = String(msg?.content || msg?.text || incident);
-    return showToast(hostRowDisplayText({ ...msg, text }), normalizeTone(msg?.toast_tone || 'error', 'error'), { haptic: false });
+    // The words are projected here: a constant template's translation, else the host's sentence with its task and
+    // countdown filled in. Both are the toast's final words; the overlay must not queue them for the generator.
+    return showToast(hostRowDisplayText({ ...msg, text }), normalizeTone(msg?.toast_tone || 'error', 'error'), { haptic: false, translate: false });
 }
 
 // Best-effort teardown of temporary uploads after a failed send; lives with
@@ -179,6 +183,23 @@ export function safeHttpUrl(value) {
  *  ("Telegram · Telegram · …"). The contact's voice line (below) and a work card's origin (task_origin.js) share it. */
 export const placeLabelOnce = (label) => String(label || '').split(' · ').filter((part, i, all) => part !== all[i - 1]).join(' · ');
 
+// Text and media show the same clock. Keep the instant this footer represents, independent of a row's sort anchor.
+export function messageTimeHtml(ts, format = messageTime) {
+    const time = format(ts);
+    return time ? `<div class="msg-time" data-message-time="${escapeHtmlAttr(String(new Date(ts).getTime()))}" title="${escapeHtmlAttr(time.full)}">${escapeHtml(time.short)}</div>` : '';
+}
+
+export function resayMessageTimes(feed) {
+    for (const node of feed.querySelectorAll('.msg-time[data-message-time]')) {
+        const words = [...node.childNodes].find(child => child.nodeType === 3);
+        if (!words) continue;  // A terminal Project row's dedicated spans have their own time renderer.
+        const time = messageTime(new Date(Number(node.dataset.messageTime)));
+        if (!time) continue;
+        if (words.data !== time.short) words.data = time.short;
+        if (node.title !== time.full) node.title = time.full;
+    }
+}
+
 // Host-held source attribution belongs to the voice line, never the author's words.
 export function decorateContactSource(bubble, contact) {
     const sender = bubble.querySelector('.sender');
@@ -186,7 +207,8 @@ export function decorateContactSource(bubble, contact) {
     const href = safeHttpUrl(contact.url);
     const source = document.createElement(href ? 'a' : 'span');
     source.dataset.contactSource = contact.task_id;
-    source.textContent = placeLabelOnce(contact.label || tr('Connected place'));
+    if (!contact.label) source.dataset.contactDefault = '';
+    source.textContent = contact.label ? placeLabelOnce(contact.label) : tx('Connected place');
     source.title = fmt('Source work: {task_id}', { task_id: contact.task_id });
     if (href) {
         source.className = 'md-link';
@@ -199,12 +221,39 @@ export function decorateContactSource(bubble, contact) {
     sender.append(separator, source);
 }
 
-export function bindComposerFileTargets({ page, inputArea, input, stagePendingFiles }) {
+const photoAlt = () => tr('media.photo_attachment', 'Photo attachment');
+const groupWords = kind => kind === 'photos' ? tr('media.multiple_images', 'Multiple images') : tr('media.multiple_files', 'Multiple files');
+function paintCopyWords(button) {
+    const outcome = button.dataset.copyOutcome;
+    const known = outcome === 'copied' ? tr('media.message_copied', 'Message copied')
+        : outcome === 'failed' ? tr('media.copy_failed', 'Copy failed') : null;
+    button.title = known ?? tr('code.copy', 'Copy');
+    button.setAttribute('aria-label', known ?? tr('media.copy_message', 'Copy message'));
+}
+
+/** The mounted row's chrome follows the dictionary; author names, media bytes and button identity stay put. */
+export function resayMediaChrome(feed, retained) {
+    for (const node of feed.querySelectorAll('[data-media-author-default]')) {
+        writeLeadingText(node, authorOf(node.dataset.mediaAuthorDefault), retained);
+    }
+    for (const node of feed.querySelectorAll('[data-contact-source]')) {
+        if (node.dataset.contactDefault !== undefined) writeTextInPlace(node, tx('Connected place'), retained);
+        node.title = fmt('Source work: {task_id}', { task_id: node.dataset.contactSource });
+    }
+    for (const node of feed.querySelectorAll('[data-default-photo-alt]')) node.alt = photoAlt();
+    for (const node of feed.querySelectorAll('[data-media-group-title]')) {
+        writeTextInPlace(node, groupWords(node.dataset.mediaGroupTitle), retained);
+    }
+    for (const node of feed.querySelectorAll('.chat-message-copy')) paintCopyWords(node);
+}
+
+export function bindComposerFileTargets({ page, inputArea, input, hint, isMain, stagePendingFiles }) {
     // The two implicit routes a file takes into the composer beside
-    // "+" → Attach file: an image pasted into the textarea, and a file dropped
-    // anywhere on the page. Both end in the caller's local stager, so
-    // nothing uploads before Send, and the drop target is the whole page
-    // while only the input area shows the active state.
+    // "+" → Attach file: an image pasted into the textarea, and a file dragged
+    // from the desktop and let go anywhere in the window while the room is on
+    // screen (window_file_drop.js: who receives, what lights). Both end in the
+    // caller's local stager, so nothing uploads before Send; the returned
+    // disposer withdraws the room from the window's drags with the composer.
     input.addEventListener('paste', (e) => {
         const items = e.clipboardData && e.clipboardData.items;
         if (!items) return;
@@ -216,10 +265,7 @@ export function bindComposerFileTargets({ page, inputArea, input, stagePendingFi
                 if (!blob) continue;
                 const ext = (item.type.split('/')[1] || 'png').split(';')[0].trim() || 'png';
                 const ts = Date.now() + i;
-                const safeBlob = blob instanceof File
-                    ? new File([blob], `clipboard-${ts}.${ext}`, { type: blob.type })
-                    : new File([blob], `clipboard-${ts}.${ext}`, { type: item.type });
-                pastedImages.push(safeBlob);
+                pastedImages.push(new File([blob], `clipboard-${ts}.${ext}`, { type: blob.type }));  // getAsFile gives a File
             }
         }
         if (!pastedImages.length) return;
@@ -227,34 +273,7 @@ export function bindComposerFileTargets({ page, inputArea, input, stagePendingFi
         stagePendingFiles(pastedImages);
     });
 
-    let fileDragDepth = 0;
-    function setFileDragActive(active) {
-        inputArea.classList.toggle('drag-active', Boolean(active));
-    }
-    page.addEventListener('dragenter', (event) => {
-        if (!isFileDrag(event)) return;
-        event.preventDefault();
-        fileDragDepth += 1;
-        setFileDragActive(true);
-    });
-    page.addEventListener('dragover', (event) => {
-        if (!isFileDrag(event)) return;
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-        setFileDragActive(true);
-    });
-    page.addEventListener('dragleave', (event) => {
-        if (!isFileDrag(event)) return;
-        fileDragDepth = Math.max(0, fileDragDepth - 1);
-        if (fileDragDepth === 0) setFileDragActive(false);
-    });
-    page.addEventListener('drop', (event) => {
-        if (!isFileDrag(event)) return;
-        event.preventDefault();
-        fileDragDepth = 0;
-        setFileDragActive(false);
-        stagePendingFiles(event.dataTransfer?.files || []);
-    });
+    return takeFileDrops({ page, inputArea, hint, main: isMain, stage: stagePendingFiles });
 }
 
 export function createChatMedia({
@@ -312,10 +331,13 @@ export function createChatMedia({
         return timer;
     }
 
-    function messageSender(msg, role) {
-        return role === 'user'
-            ? senderLabel('user', false, '', { source: msg.source || '', senderLabel: msg.sender_label || '' })
-            : 'Ouroboros';
+    function messageAuthor(msg, fallback = 'assistant') {
+        const role = Object.hasOwn(DEFAULT_AUTHOR, msg.role) ? msg.role : fallback;
+        const supplied = msg.sender_label || msg.quiz?.sender_label || (msg.reply_author_default !== true && msg.reply_author_label);
+        if (supplied) return { label: supplied };
+        const label = msg.reply_author_default === true ? DEFAULT_AUTHOR[role]
+            : senderLabel(role, false, '', { source: msg.source || '' });
+        return { label, defaultRole: label === DEFAULT_AUTHOR[role] ? role : '' };
     }
 
     function bubbleFrame(msg, bodyHtml) {
@@ -323,15 +345,14 @@ export function createChatMedia({
         const bubble = document.createElement('div');
         bubble.className = `chat-bubble ${role}`;
         const rawTs = msg.ts || new Date().toISOString();
-        const timeFmt = formatMsgTime(rawTs);
-        const timeHtml = timeFmt
-            ? `<div class="msg-time" title="${escapeHtmlAttr(timeFmt.full)}">${escapeHtml(timeFmt.short)}</div>`
-            : '';
+        const timeHtml = messageTimeHtml(rawTs, formatMsgTime);
+        const { label, defaultRole } = messageAuthor(msg, role);
         bubble.innerHTML = `
-            <div class="sender">${escapeHtml(messageSender(msg, role))}</div>
+            <div class="sender">${escapeHtml(defaultRole ? authorOf(defaultRole) : label)}</div>
             ${bodyHtml}
             ${timeHtml}
         `;
+        if (defaultRole) bubble.querySelector('.sender').dataset.mediaAuthorDefault = defaultRole;
         decorateContactSource(bubble, msg.presence_contact || msg.quiz?.presence_contact);
         stampNodeTimestamp(bubble, rawTs);
         // The row's address makes a delivered photo, file, link card or question a reply target (CONTRACTS K6).
@@ -797,11 +818,12 @@ export function createChatMedia({
     }
 
     function captionMarker(msg, caption) {
-        return caption.trim() && msg.row_address?.startsWith('row:') && !msg.text_placeholder
-            && (msg.role === 'assistant' || msg.role === 'user')
-            ? ` data-reply-caption data-row-address="${escapeHtmlAttr(msg.row_address)}"`
-                + ` data-source-ts="${escapeHtmlAttr(msg.ts || '')}" data-source-author="${escapeHtmlAttr(msg.reply_author_label || messageSender(msg, msg.role))}"`
-            : '';
+        if (!caption.trim() || !msg.row_address?.startsWith('row:') || msg.text_placeholder
+            || (msg.role !== 'assistant' && msg.role !== 'user')) return '';
+        const { label, defaultRole } = messageAuthor(msg);
+        return ` data-reply-caption data-row-address="${escapeHtmlAttr(msg.row_address)}"`
+            + ` data-source-ts="${escapeHtmlAttr(msg.ts || '')}" data-source-author="${escapeHtmlAttr(label)}"`
+            + (defaultRole ? ' data-source-author-default="1"' : '');
     }
 
     function buildMediaBubble(msg) {
@@ -829,7 +851,7 @@ export function createChatMedia({
         const filename = `image.${mime.split('/')[1]?.split('+')[0] || 'png'}`;
         const body = `<div class="message"><div class="chat-gallery-grid">
             <figure class="chat-gallery-item">
-                ${photoHtml(source, 'Photo attachment')}
+                ${photoHtml(source, photoAlt(), ' data-default-photo-alt')}
                 ${caption ? `<figcaption${captionMarker(msg, caption)}>${escapeHtml(caption)}</figcaption>` : ''}
             </figure>
         </div></div>`;
@@ -961,7 +983,8 @@ export function createChatMedia({
             if (!existing.querySelector('.chat-group-title')) {
                 const title = document.createElement('div');
                 title.className = 'chat-group-title';
-                title.textContent = kind === 'photos' ? tr('media.multiple_images', 'Multiple images') : tr('media.multiple_files', 'Multiple files');
+                title.dataset.mediaGroupTitle = kind;
+                title.textContent = groupWords(kind);
                 grid.before(title);
             }
             stampNodeTimestamp(existing, msg.ts || '', { anchor: true });
@@ -1004,8 +1027,7 @@ export function createChatMedia({
         button.type = 'button';
         button.className = 'chat-message-copy ui-hit-area';
         button.innerHTML = SHELL_ICONS.copy;
-        button.title = tr('code.copy', 'Copy');
-        button.setAttribute('aria-label', tr('media.copy_message', 'Copy message'));
+        paintCopyWords(button);
         listen(button, 'click', async () => {
             let ok = true;
             try {
@@ -1016,12 +1038,12 @@ export function createChatMedia({
             }
             // The brief outcome keeps Copy's size and set: a tick for copied, the cross for failed, then Copy again.
             button.innerHTML = fluentIcon(ok ? 'checkmark' : 'dismiss', 14, 'regular');
-            button.title = ok ? tr('media.message_copied', 'Message copied') : tr('media.copy_failed', 'Copy failed');
-            button.setAttribute('aria-label', ok ? tr('media.message_copied', 'Message copied') : tr('media.copy_failed', 'Copy failed'));
+            button.dataset.copyOutcome = ok ? 'copied' : 'failed';
+            paintCopyWords(button);
             later(() => {
                 button.innerHTML = SHELL_ICONS.copy;
-                button.title = tr('code.copy', 'Copy');
-                button.setAttribute('aria-label', tr('media.copy_message', 'Copy message'));
+                delete button.dataset.copyOutcome;
+                paintCopyWords(button);
             }, 1500, button);
         });
         // The bubble class reserves a timestamp gutter under the icon (style.css).

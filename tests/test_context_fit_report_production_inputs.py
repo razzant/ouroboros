@@ -35,6 +35,520 @@ def cli(capsys, root, *args, room=1, mode='low', window=WINDOW, reserve=REPLY_CE
     return code, output.out, output.err
 
 
+def _current_store_world(root):
+    """An admitted child with no room of its own and one real dialogue row written to Main."""
+    from ouroboros import dialogue_store, usage_store
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from tests._store_shared import seed_result
+
+    root.mkdir()
+    memory = root / 'memory'
+    memory.mkdir()
+    (memory / 'identity.md').write_text('# Identity\n\nSynthetic offline identity.\n', encoding='utf-8')
+    (memory / 'scratchpad.md').write_text('# Scratchpad\n\nSynthetic offline notes.\n', encoding='utf-8')
+    project = create_project(root, 'fit-lineage', name='Fitter lineage room')
+    # Only the intermediate parent is bound. The dialogue row carries no lineage hints.
+    seed_result(root, 'fit-root', {'status': 'running', 'chat_id': 1})
+    seed_result(root, 'fit-parent', {'status': 'running', 'chat_id': 1, 'parent_task_id': 'fit-root',
+                                   'root_task_id': 'fit-root', 'delegation_role': 'subagent'})
+    bind_task_to_project(root, 'fit-parent', project['id'], origin={'absent': 'system'})
+    child = {'status': 'pending', 'chat_id': 1, 'parent_task_id': 'fit-parent',
+             'root_task_id': 'fit-root', 'delegation_role': 'subagent'}
+    seed_result(root, 'fit-child', child)
+    dialogue_store.append(root, 'chat', {'chat_id': 1, 'direction': 'out', 'task_id': 'fit-child',
+        'text': 'Observation carried by the stored lineage.', 'ts': '2026-10-23T01:02:03+00:00'}, emit_live=False)
+    ChronicleStore(root).ensure_activated()
+    usage_store.migrate_from_journal(root)
+    offline_fixture(root)
+    return project, child
+
+
+def _assert_running_child(dump, project):
+    text = dump.read_text(encoding='utf-8')
+    # A row from Main maps through its lineage to the parent-bound Project. Only then does
+    # running_by_room put the child there; it cannot resolve ancestry on task facts alone.
+    here = text.split(f"### Project {project['name']} [chat_id={project['chat_id']}]", 1)[1]
+    assert "running get_task_result(task_id='fit-child'): Focus held in the current task body." in here.split('\n### ', 1)[0]
+
+
+def _running_child(root, child):
+    from ouroboros.focus import normalize_focus
+    from tests._store_shared import seed_result
+
+    focus = normalize_focus('Focus held in the current task body.', {'reader': 'get_task_result', 'task_id': 'fit-child'},
+                            task_id='fit-child', authored_at='2026-10-23T01:02:04+00:00')
+    seed_result(root, 'fit-child', {**child, 'status': 'running', 'focus': focus})
+
+
+def test_cli_reads_current_task_facts_and_parent_lineage_even_with_warm_caches(tmp_path, monkeypatch, capsys):
+    from copy import deepcopy
+    import os
+    from pathlib import Path
+    import sqlite3
+
+    from devtools import _context_fit_readonly as readonly
+    from ouroboros import config, context, memory_view_job, projects_registry, store, store_bindings, task_store
+    from supervisor import message_origin
+
+    root, dump = (tmp_path / 'data').resolve(), tmp_path / 'start.txt'
+    project, child = _current_store_world(root)
+    _running_child(root, child)
+    offline_fixture(root)
+    assert projects_registry.RoomResolver(root)('fit-child') == project['chat_id']
+    cache_sites = ((projects_registry, '_TASK_LINEAGE'), (projects_registry, '_ROOM_ANSWERS'), (store_bindings, '_HELD'))
+    lineage, rooms, bindings = caches = tuple(getattr(module, name) for module, name in cache_sites)
+    # The same path/id can be reused for an offline restore. Make the preexisting
+    # process caches disagree with the inspected store; they must not decide the measurement.
+    key = (str(root), 'fit-child')
+    monkeypatch.setitem(lineage, key, {**lineage[key], 'parent_task_id': ''})
+    stale_bindings = {}
+    monkeypatch.setitem(bindings, str(root), (*bindings[str(root)][:3], stale_bindings))
+    monkeypatch.setitem(rooms, str(root), (stale_bindings, {'fit-child': 0}))
+    before, states = fingerprint(root), deepcopy(caches)
+    consumers = store, task_store, projects_registry, message_origin
+    aliases = tuple(module.open_store for module in consumers)
+    environment = os.environ.copy()
+    one_read = store_bindings._ONE_READ
+    config_state = config.DATA_DIR, config.SETTINGS_PATH, config.load_settings, sqlite3.connect, sqlite3.dbapi2.connect
+    monkeypatch.setattr(memory_view_job, 'JOBS_SINCE', 1.0)
+    holds_facts = store.holds_facts
+
+    def no_legacy_scan(data):
+        if Path(data) == root:
+            pytest.fail('existing store did a legacy scan')
+        return holds_facts(data)
+
+    monkeypatch.setattr(store, 'holds_facts', no_legacy_scan)
+    monkeypatch.setattr(readonly, '_strict_legacy_facts',
+                        lambda data: pytest.fail('existing store did a diagnostic legacy scan'))
+    capture = context._capture_context_core
+    current_reads, read_current = [], store_bindings._current
+
+    def tracked_current(data, key):
+        if key == str(root):
+            current_reads.append(key)
+        return read_current(data, key)
+
+    monkeypatch.setattr(store_bindings, '_current', tracked_current)
+
+    def captured_here(*args, **kwargs):
+        assert memory_view_job.JOBS_SINCE is None
+        assert message_origin.open_store is aliases[-1]  # its publication path is not part of the report
+        return capture(*args, **kwargs)
+
+    monkeypatch.setattr(context, '_capture_context_core', captured_here)
+
+    with store_bindings.one_read():
+        outer = one_read.get()
+        outer[str(root)] = stale_bindings
+        code, out, err = cli(capsys, root, '--json', '--dump', str(dump), mode='max', window=1_000_000)
+        assert one_read.get() is outer and outer == {str(root): stale_bindings}
+    assert code == 0, err
+    assert json.loads(out)['verdict'] == 'fits'
+    _assert_running_child(dump, project)
+    assert current_reads == [str(root)], 'the capture shares the diagnostic strict projection'
+
+    # Fail after the real capture used the substituted readers and allocated caches.
+    def interrupted(*args, **kwargs):
+        captured_here(*args, **kwargs)
+        raise RuntimeError('synthetic failed capture')
+
+    def restored():
+        assert tuple(module.open_store for module in consumers) == aliases
+        assert (config.DATA_DIR, config.SETTINGS_PATH, config.load_settings, sqlite3.connect,
+                sqlite3.dbapi2.connect) == config_state
+        assert os.environ == environment
+        assert memory_view_job.JOBS_SINCE == 1.0 and root not in readonly._GUARDED
+        assert store_bindings._ONE_READ is one_read and one_read.get() is None
+        for (module, name), cache, state in zip(cache_sites, caches, states):
+            assert getattr(module, name) is cache and cache == state
+        assert fingerprint(root) == before
+
+    restored()
+    monkeypatch.setattr(context, '_capture_context_core', interrupted)
+    with pytest.raises(RuntimeError, match='synthetic failed capture'):
+        report(root, 1, 1_000_000, REPLY_CEILING)
+    restored()
+
+
+@pytest.mark.parametrize('state', ['owed', 'failed'])
+def test_cli_refuses_unavailable_project_bindings_then_measures_after_recovery(tmp_path, capsys, state):
+    from ouroboros import store, store_bindings
+
+    root, dump = tmp_path / 'data', tmp_path / 'start.txt'
+    project, child = _current_store_world(root)
+    _running_child(root, child)
+    with store.open_store(root, write=True) as txn:
+        txn.set_meta(store_bindings.IMPORT, {'state': state, 'reason': 'private fixture marker'})
+    offline_fixture(root)
+    before = fingerprint(root)
+    dump.write_text('previous report', encoding='utf-8')
+    for options in ((), ('--snapshot',)):
+        code, out, err = cli(capsys, root, '--json', '--dump', str(dump), *options, window=1_000_000)
+        assert code == 2 and not out and 'Project bindings' in err and 'StoreMigrating' in err
+        assert 'private fixture marker' not in err
+        assert dump.read_text(encoding='utf-8') == 'previous report' and fingerprint(root) == before
+
+    assert store_bindings.import_legacy(root)['state'] in {'none', 'done'}
+    offline_fixture(root)
+    before = fingerprint(root)
+    for options in ((), ('--snapshot',)):
+        code, out, err = cli(capsys, root, '--json', '--dump', str(dump), *options, mode='max', window=1_000_000)
+        assert code == 0 and json.loads(out)['verdict'] == 'fits', err
+        _assert_running_child(dump, project)
+        assert fingerprint(root) == before
+
+
+@pytest.mark.parametrize('missing, reason', [('unimported', 'StoreMigrating'), ('retired', 'StoreRetired'),
+                                            ('stamped', 'StoreLost')])
+def test_missing_current_store_never_disguises_saved_facts_as_empty(tmp_path, capsys, missing, reason):
+    from ouroboros import store
+
+    root, dump = tmp_path / 'data', tmp_path / 'start.txt'
+    path = store.store_path(root)
+    path.parent.mkdir(parents=True)
+    if missing == 'unimported':
+        (root / 'task_results').mkdir()
+        (root / 'task_results' / 'fit-fact.json').write_text('{"status":"completed"}', encoding='utf-8')
+    elif missing == 'retired':
+        path.with_name(f'{path.name}.exported-20261023T010000Z').touch()
+    else:
+        (path.parent / 'migrations.json').write_text(json.dumps({store.GENERATION_KEY: store.GENERATION}), encoding='utf-8')
+    assert not path.exists()
+    before = fingerprint(root)
+    for options in ((), ('--snapshot',)):
+        code, out, err = cli(capsys, root, '--json', '--dump', str(dump), *options, window=1_000_000)
+        assert code == 2 and not out and 'current task' in err.lower() and reason in err
+        assert not dump.exists() and fingerprint(root) == before
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+@pytest.mark.parametrize('relative, filename, number, reason', [
+    ('task_results', 'fit-fact.json', 'EACCES', 'StoreError'),
+    ('state/obligations', 'nonterminal.json', 'ENFILE', 'StoreBusy'),
+])
+def test_cli_refuses_an_unreadable_legacy_directory_before_certifying_empty(
+        tmp_path, monkeypatch, capsys, snapshot, relative, filename, number, reason):
+    import errno
+    import os
+    from pathlib import Path
+
+    from ouroboros import dialogue_store, store, usage_store
+    from ouroboros.chronicle_store import ChronicleStore
+
+    root, dump = (tmp_path / 'private-source').resolve(), tmp_path / 'start.txt'
+    memory = root / 'memory'
+    memory.mkdir(parents=True)
+    (memory / 'identity.md').write_text('Synthetic offline identity.', encoding='utf-8')
+    (memory / 'scratchpad.md').write_text('Synthetic offline notes.', encoding='utf-8')
+    dialogue_store.ensure(root)
+    ChronicleStore(root).ensure_activated()
+    usage_store.migrate_from_journal(root)
+    offline_fixture(root)
+    directory = root / relative
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / filename).write_text('{"status":"completed"}' if relative == 'task_results'
+                                     else '{"fit-fact":{"task_id":"fit-fact"}}', encoding='utf-8')
+    assert not store.store_path(root).exists() and not store.generation_stamped(root)
+    assert store.holds_facts(root), 'premise: the legacy directory holds input'
+    before = fingerprint(root)
+    real_scan, calls = os.scandir, []
+
+    def scan(path='.', *args, **kwargs):
+        if not isinstance(path, int) and Path(os.fsdecode(path)) == directory:
+            calls.append(directory)
+            raise OSError(getattr(errno, number), 'private listing error', str(directory))
+        return real_scan(path, *args, **kwargs)
+
+    options = ('--snapshot',) if snapshot else ()
+    with monkeypatch.context() as fault:
+        fault.setattr(os, 'scandir', scan)
+        code, out, err = cli(capsys, root, '--json', '--dump', str(dump), *options, window=1_000_000)
+    assert code == 2 and not out and 'current task' in err.lower() and f'({reason})' in err, err
+    assert 'private listing error' not in err and str(root) not in err
+    assert calls == [directory], 'one strict attempt on the original, with no fallback or retry'
+    assert not dump.exists() and fingerprint(root) == before
+
+    # A readable listing yields positive legacy evidence, not an I/O refusal or an empty store.
+    code, out, err = cli(capsys, root, '--json', '--dump', str(dump), *options, window=1_000_000)
+    assert code == 2 and not out and '(StoreMigrating)' in err, err
+    assert not dump.exists() and fingerprint(root) == before
+
+
+def test_cli_refuses_legacy_bindings_before_the_first_import_receipt(tmp_path, capsys):
+    from ouroboros import store, store_bindings
+
+    root, dump = tmp_path / 'data', tmp_path / 'start.txt'
+    project, child = _current_store_world(root)
+    _running_child(root, child)
+    found, parent = store_bindings.task_row(root, 'fit-parent')
+    assert found and parent['project_chat_id'] == project['chat_id']
+    legacy = store_bindings.legacy_path(root)
+    raw = json.dumps({'_schema_version': store_bindings.LEGACY_SCHEMA_VERSION,
+                      'bindings': {'fit-parent': parent}})
+    legacy.write_text(raw, encoding='utf-8')
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute(f'DELETE FROM {store_bindings.TABLE}')
+        txn.conn.execute('DELETE FROM meta WHERE key=?', (store_bindings.IMPORT,))
+        assert txn.meta(store_bindings.IMPORT) is None and txn.phase() == store.PUBLISHED
+    store_bindings.forget(root)
+    assert store_bindings.projection(root) == {}, 'premise: the normal reader accepts the pre-import interval'
+    offline_fixture(root)
+    before = fingerprint(root)
+    dump.write_text('previous report', encoding='utf-8')
+    for options in ((), ('--snapshot',)):
+        code, out, err = cli(capsys, root, '--json', '--dump', str(dump), *options, window=1_000_000)
+        assert code == 2 and not out and 'Project bindings' in err and '(StoreMigrating)' in err, err
+        assert str(root) not in err
+        assert dump.read_text(encoding='utf-8') == 'previous report' and fingerprint(root) == before
+
+    assert store_bindings.import_legacy(root)['state'] == 'done'
+    legacy.write_text(raw, encoding='utf-8')  # the receipt committed, the byte-identical move can still be owed
+    offline_fixture(root)
+    before = fingerprint(root)
+    for options in ((), ('--snapshot',)):
+        code, out, err = cli(capsys, root, '--json', '--dump', str(dump), *options,
+                             mode='max', window=1_000_000)
+        assert code == 0 and json.loads(out)['verdict'] == 'fits', err
+        _assert_running_child(dump, project)
+        assert fingerprint(root) == before
+
+
+@pytest.mark.parametrize('journal_mode', ['PERSIST', 'WAL'])
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_empty_current_facts_can_be_measured_from_inside_the_data_directory(
+        tmp_path, monkeypatch, capsys, journal_mode, snapshot):
+    import sqlite3
+    from threading import local
+
+    from devtools._context_fit_readonly import readonly_inputs
+    from ouroboros import dialogue_store, store, store_empty, usage_store
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.dialogue_history_evidence import ProjectHistoryImportPending
+    from ouroboros.project_registry_recovery import _lock_path, _MAGIC, registry_path
+    from tests._store_journal_shared import use_journal
+
+    use_journal(monkeypatch, journal_mode)
+    root = (tmp_path / 'data').resolve()
+    memory = root / 'memory'
+    memory.mkdir(parents=True)
+    (memory / 'identity.md').write_text('Synthetic offline identity.', encoding='utf-8')
+    (memory / 'scratchpad.md').write_text('Synthetic offline notes.', encoding='utf-8')
+    monkeypatch.setattr(dialogue_store, 'probed_tier', lambda _: store.TIER_ENFORCED)
+    stored = dialogue_store.ensure(root)
+    ChronicleStore(root).ensure_activated()
+    dialogue_store.append(root, 'chat', {'chat_id': 1, 'direction': 'in', 'text': 'A synthetic owner row.',
+                                        'ts': '2026-10-23T01:02:03+00:00'}, emit_live=False)
+    usage_store.migrate_from_journal(root)
+    assert not registry_path(root).exists()
+    assert not store.store_path(root).exists() and not store.holds_facts(root) and not store.generation_stamped(root)
+    assert dialogue_store.header_tier(root) == store.TIER_ENFORCED
+    assert store.wal_file(stored) is (journal_mode == 'WAL')
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(store_empty, '_IDLE', local())  # force a real SQLite :memory: connect, never a warm handle
+    options = ('--snapshot',) if snapshot else ()
+    read_bindings = (store.counted_connect, dialogue_store.transaction, sqlite3.connect, sqlite3.dbapi2.connect)
+
+    def restored():
+        assert (store.counted_connect, dialogue_store.transaction, sqlite3.connect, sqlite3.dbapi2.connect) == read_bindings
+
+    # The missing registry is first use only after the real reader clears the dialogue import ledger.
+    with dialogue_store.transaction(root, write=True) as db:
+        db.execute("INSERT INTO import_ledger (stream, name, base, size, state) VALUES ('chat', 'owed', 0, 1, 'pending')")
+    offline_fixture(root)
+    before = fingerprint(root)
+    with pytest.raises(ProjectHistoryImportPending):
+        report(root, 1, 1_000_000, REPLY_CEILING, snapshot=snapshot)
+    restored()
+    assert fingerprint(root) == before
+
+    with dialogue_store.transaction(root, write=True) as db:
+        db.execute("DELETE FROM import_ledger WHERE stream='chat' AND name='owed'")
+    offline_fixture(root)
+    before = fingerprint(root)
+    code, out, err = cli(capsys, root, '--json', *options, mode='max', window=1_000_000)
+    assert code == 0, err
+    result = json.loads(out)
+    assert result['verdict'] == 'fits' and result['snapshot'] is snapshot
+    restored()
+    with readonly_inputs(root):
+        with pytest.raises(PermissionError):
+            sqlite3.connect(stored.as_uri() + '?mode=ro&readonly_shm=1', uri=True)
+        with pytest.raises(PermissionError):
+            store.connect(root / 'not-memory.sqlite', store.TIER_ENFORCED, create=True)
+        with pytest.raises(PermissionError):
+            (root / 'forbidden').write_text('not allowed', encoding='utf-8')
+    restored()
+    assert fingerprint(root) == before
+
+    archive = root / 'archive'
+    archive.mkdir(exist_ok=True)
+    segment = archive / 'chat_20261023T111100.jsonl'
+    segment.write_text(json.dumps({'chat_id': 1, 'direction': 'in', 'text': 'A synthetic owner row.',
+                                   'ts': '2026-10-23T01:02:03+00:00'}) + '\n', encoding='utf-8')
+    with dialogue_store.transaction(root, write=True) as db:
+        dialogue_store._set_meta(db, 'archive_stamp', [])  # require the per-segment ledger lookup
+    offline_fixture(root)
+    before = fingerprint(root)
+    code, out, err = cli(capsys, root, '--json', *options, mode='max', window=1_000_000)
+    assert code == 2 and not out and 'ProjectHistoryImportPending' in err, err
+    restored()
+    assert fingerprint(root) == before
+
+    # A stale directory stamp alone does not imply a pending import: the real reader knows this segment.
+    with dialogue_store.transaction(root, write=True) as db:
+        db.execute("INSERT INTO import_ledger (stream, name, base, size, state) VALUES ('chat', ?, 0, ?, 'done')",
+                   (segment.name, segment.stat().st_size))
+    lock = _lock_path(registry_path(root))
+    lock.touch()
+    offline_fixture(root)
+    before = fingerprint(root)
+    code, out, err = cli(capsys, root, '--json', *options, mode='max', window=1_000_000)
+    assert code == 0 and json.loads(out)['verdict'] == 'fits', err
+    restored()
+    assert fingerprint(root) == before and lock.is_file()
+
+    for exchanging in (False, True):
+        if exchanging:
+            lock.unlink()
+            lock.mkdir()
+        else:
+            lock.write_bytes(_MAGIC)
+        before = fingerprint(root)
+        code, out, err = cli(capsys, root, '--json', *options, mode='max', window=1_000_000)
+        assert code == 2 and not out and 'FileNotFoundError' in err, err
+        restored()
+        assert fingerprint(root) == before and lock.is_dir() is exchanging
+    lock.rmdir()
+
+    shelf = root / 'projects' / 'legacy-room'
+    shelf.mkdir(parents=True)
+    before = fingerprint(root)
+    code, out, err = cli(capsys, root, '--json', *options, mode='max', window=1_000_000)
+    assert code == 2 and not out and 'FileNotFoundError' in err, err
+    assert fingerprint(root) == before and shelf.is_dir() and not any(shelf.iterdir())
+    shelf.rmdir()
+
+    # Positive Project history rules out first use even without registry files or task bindings.
+    dialogue_store.append(root, 'chat', {'chat_id': 1, 'direction': 'out', 'type': 'project_started',
+                                        'role': 'system', 'project_id': 'folderless',
+                                        'text': 'A recorded Project.', 'ts': '2026-10-23T02:02:03+00:00'},
+                          emit_live=False)
+    offline_fixture(root)
+    before = fingerprint(root)
+    code, out, err = cli(capsys, root, '--json', *options, mode='max', window=1_000_000)
+    assert code == 2 and not out and 'FileNotFoundError' in err, err
+    restored()
+    assert fingerprint(root) == before
+
+
+@pytest.mark.parametrize('coverage', ['planned', 'ledger', 'pending'])
+def test_first_use_snapshot_keeps_archive_evidence_after_source_changes(tmp_path, monkeypatch, capsys, coverage):
+    from devtools import _context_fit_readonly as readonly
+    from ouroboros import dialogue_history_evidence as history, dialogue_store, store, usage_store
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.dialogue_import import _archive_stamp
+    from ouroboros.project_registry_recovery import registry_path
+    from tests._store_journal_shared import use_journal
+
+    use_journal(monkeypatch, 'PERSIST')
+    root = (tmp_path / 'data').resolve()
+    memory = root / 'memory'
+    memory.mkdir(parents=True)
+    (memory / 'identity.md').write_text('Synthetic offline identity.', encoding='utf-8')
+    (memory / 'scratchpad.md').write_text('Synthetic offline notes.', encoding='utf-8')
+    monkeypatch.setattr(dialogue_store, 'probed_tier', lambda _: store.TIER_ENFORCED)
+    dialogue_store.ensure(root)
+    ChronicleStore(root).ensure_activated()
+    usage_store.migrate_from_journal(root)
+    assert not registry_path(root).exists()
+
+    archive = root / 'archive'
+    archive.mkdir(exist_ok=True)
+    segment = archive / 'chat_20261023T111100.jsonl'
+    segment.write_bytes(b'{}\n')
+    stamp = _archive_stamp(root)
+    with dialogue_store.transaction(root, write=True) as db:
+        dialogue_store._set_meta(db, 'archive_stamp', stamp if coverage == 'planned' else [])
+        if coverage != 'pending':
+            db.execute("INSERT INTO import_ledger (stream, name, base, size, state) VALUES ('chat', ?, 0, ?, 'done')",
+                       (segment.name, segment.stat().st_size))
+    if coverage == 'planned':
+        # An in-place edit moves the segment's size but not the importer's directory stamp.
+        # The planned-stamp branch must run before the per-file ledger comparison.
+        segment.write_bytes(b'{}\n\n')
+        assert _archive_stamp(root) == stamp
+
+    offline_fixture(root)
+    before = fingerprint(root)
+    after_change = None
+    snapshot = readonly.snapshot_root
+    bindings = history._pending_dialogue_files, store.counted_connect, dialogue_store.transaction
+
+    def copy_then_change(source, destination):
+        nonlocal after_change
+        pending_files = snapshot(source, destination)
+        assert not (destination / 'archive').exists()
+        if coverage == 'ledger':
+            segment.write_bytes(b'{}\n\n')
+        else:
+            segment.unlink()
+        after_change = fingerprint(root)
+        return pending_files
+
+    monkeypatch.setattr(readonly, 'snapshot_root', copy_then_change)
+    code, out, err = cli(capsys, root, '--json', '--snapshot', mode='max', window=1_000_000)
+    if coverage == 'pending':
+        assert code == 2 and not out and 'ProjectHistoryImportPending' in err, err
+    else:
+        assert code == 0 and json.loads(out)['verdict'] == 'fits', err
+    assert after_change is not None and after_change != before
+    assert fingerprint(root) == after_change
+    assert (history._pending_dialogue_files, store.counted_connect, dialogue_store.transaction) == bindings
+
+
+def test_cli_snapshot_measures_current_facts_committed_in_wal(tmp_path, monkeypatch):
+    import sqlite3
+    import subprocess
+    from contextlib import closing
+
+    from devtools.context_fit_report import REPO
+    from ouroboros import store
+    from tests._shared import suite_python
+    from tests._store_journal_shared import use_journal
+
+    use_journal(monkeypatch, 'WAL')
+    root, dump = tmp_path / 'data', tmp_path / 'start.txt'
+    project, child = _current_store_world(root)
+    database = store.store_path(root)
+    with closing(sqlite3.connect(database)) as old:
+        assert old.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+        old.execute('BEGIN')
+        assert old.execute("SELECT status FROM tasks WHERE task_id='fit-child'").fetchone() == ('pending',)
+        _running_child(root, child)
+        assert database.with_name(database.name + '-wal').stat().st_size > 0
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1', uri=True)) as frozen:
+            assert frozen.execute("SELECT status FROM tasks WHERE task_id='fit-child'").fetchone() == ('pending',)
+        before = fingerprint(root)
+        # The real CLI uses a fresh interpreter; import both by-name current-store consumers
+        # before it activates its adapters, rather than accidentally testing a lucky import order.
+        command = [str(suite_python()), '-B', '-c',
+            'import runpy; from ouroboros import task_store, projects_registry; '
+            'runpy.run_path("devtools/context_fit_report.py", run_name="__main__")',
+            '--data', str(root), '--room', '1', '--window', '1000000', '--reserve', str(REPLY_CEILING),
+            '--json', '--dump', str(dump)]
+        refused = subprocess.run(command, cwd=REPO, capture_output=True, text=True, timeout=60)
+        assert refused.returncode == 2 and not dump.exists() and not refused.stdout, refused.stderr
+        assert 'Context measurement unavailable' in refused.stderr
+        copied = subprocess.run([*command, '--snapshot'], cwd=REPO, capture_output=True, text=True, timeout=60)
+        assert copied.returncode == 0, copied.stderr
+        result = json.loads(copied.stdout)
+        assert result['snapshot'] and result['verdict'] == 'fits'
+        _assert_running_child(dump, project)
+        assert fingerprint(root) == before
+
+
 def test_cli_default_is_a_direct_turn_with_the_nano_floor_and_discloses_its_tool_source(source, capsys):
     from ouroboros import context_budget
     from ouroboros.memory_view import start_room, view_role
@@ -213,6 +727,31 @@ def test_a_plan_that_falls_to_nano_is_summarized_by_the_selection_it_measured(so
     unlowered = report(root, 1, WINDOW, REPLY_CEILING, 'low')
     assert unlowered['mode'] == 'low' and unlowered['tools']['count'] == requested
     assert 'requested_count' not in unlowered['tools']
+
+
+def test_cli_refusal_prices_the_declared_total_below_the_reserve(source, capsys):
+    root, _folder, _chat = source
+    window, charged_reserve = 4_096, 8_192
+    code, out, _err = cli(capsys, root, '--json', mode='max', window=window, reserve=REPLY_CEILING)
+    result = json.loads(out)
+    assert code == 1 and result['verdict'] == 'MinimumViewUnfit'
+    assert (result['requested_mode'], result['mode'], result['phase']) == ('max', 'nano', 'task_preparation')
+    assert result['fit'] is None and result['ladder_basis'] == 'minimum bound before ladder'
+
+    # No memory was priced in the refusal's before-ladder frame: its entire input bound is fixed.
+    # The fitter clamps usable input to zero, but the report must include the missing reply space.
+    arithmetic = result['arithmetic']
+    assert result['window'] == result['window_record']['total']['tokens'] == window
+    assert arithmetic['requested_window_tokens'] == arithmetic['capacity_tokens'] == arithmetic['boundary_tokens'] == window
+    assert result['reserve'] == arithmetic['response_reserve_tokens'] == charged_reserve
+    assert result['total_tokens'] == result['input_tokens'] + charged_reserve
+    margin = window - result['total_tokens']
+    assert result['margin_tokens'] == arithmetic['room_after_reserve_tokens'] == result['view']['work_room_tokens'] == margin
+    assert result['deficit_tokens'] == -margin
+    assert result['start_work_room_tokens'] == arithmetic['start_work_room_tokens'] == 512
+    assert result['work_room_deficit_tokens'] == arithmetic['start_room_shortfall_tokens'] == 512 - margin
+    assert arithmetic['room_above_start_tokens'] == margin - 512
+    assert arithmetic['start_input_allowance_tokens'] == 0
 
 
 @pytest.fixture

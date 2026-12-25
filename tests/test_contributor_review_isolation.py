@@ -269,9 +269,10 @@ def _fixture_repo(root: pathlib.Path) -> pathlib.Path:
     for args in (("init",), ("config", "user.email", "t@example.com"), ("config", "user.name", "T"),
                  ("config", "core.autocrlf", "false")):
         _git(repo, *args)
-    tracked = _git(REPO, "ls-files", "-co", "--exclude-standard", "ouroboros").splitlines()
+    # The installed review checkout uses the bounded Git runner from supervisor, even without an editable install.
+    tracked = _git(REPO, "ls-files", "-co", "--exclude-standard", "ouroboros", "supervisor").splitlines()
     for rel in (*tracked, *_CARRIERS, "scripts/run_external_review.py",
-                "scripts/contributor_review_evidence.py"):
+                "scripts/contributor_review_evidence.py", "scripts/contributor_session_evidence.py"):
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / rel, target)
@@ -897,16 +898,19 @@ if sys.argv[1:]:
                                 attach_host_engine=False)
 wrapper._load_settings_into_env()
 wrapper._apply_contributor_review_env()
-frozen = wrapper._freeze_contributor_slots(wrapper._resolved_review_config(profile=wrapper._CONTRIBUTOR_PROFILE))
+profile = wrapper._CONTRIBUTOR_PROFILE
+view = wrapper._review_view(wrapper._pinned_default_panel_view(profile))
+frozen = wrapper._freeze_contributor_slots(wrapper._resolved_review_config(profile=profile, view=view), view=view)
 from ouroboros.model_slots import local_lane_label
 from ouroboros.reviewer_slot_config import review_pool_slots
-from ouroboros.settings_integrity import task_settings_scope
+from ouroboros.settings_integrity import settings_read_environ, task_settings_scope
 
 # The frozen pool the wrapper runs (each row labelled with its lane) and the pool the review reads
 # under the view ``main`` binds around the lane: the freeze is what the review dispatches.
 pool = [row["route"]["target_id"] for row in frozen["pool_slots"]]
 assert "OUROBOROS_SUBAGENTS" not in os.environ
-with task_settings_scope(wrapper._review_view(catalog=wrapper._frozen_pool_catalog(frozen))):
+launch = wrapper._review_view(view, catalog=wrapper._frozen_pool_catalog(frozen))
+with task_settings_scope(launch), settings_read_environ(launch.environ):
     assert pool == [local_lane_label(slot.model, slot.use_local) for slot in review_pool_slots()], pool
 print(json.dumps({"pool": pool, "openrouter_probe": wrapper._configured_openrouter_models(frozen)}))
 '''

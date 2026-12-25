@@ -171,9 +171,12 @@ def test_web_project_context_requires_membership_when_numeric_chat_matches(tmp_p
     monkeypatch.setattr(server_owner_routing, "addressable_roots", lambda _ctx: roots)
     monkeypatch.setattr(server_owner_routing, "_route_project_chat_to_running_task", lambda *_a, **_kw: "")
     monkeypatch.setattr(routing, "_recent_root_results", lambda *_a: ([], {}))
-    monkeypatch.setattr(owner_relay, "carry_room_context",
-                        lambda _drive, source, message, members, routed_to, *, reply=None, source_ref=None:
-                        relays.append((source, message, [member["task_id"] for member in members], routed_to, source_ref)))
+
+    def carry(_drive, source, message, members, routed_to, *, reply=None, source_ref=None, delivery_unconfirmed=False):
+        assert delivery_unconfirmed is False
+        relays.append((source, message, [member["task_id"] for member in members], routed_to, source_ref))
+
+    monkeypatch.setattr(owner_relay, "carry_room_context", carry)
 
     row = {"direction": "in", "chat_id": chat, "text": "A note for this Project",
            "ts": "2026-11-20T10:15:00+00:00", "client_message_id": "m-members"}
@@ -182,6 +185,67 @@ def test_web_project_context_requires_membership_when_numeric_chat_matches(tmp_p
     _route(ctx, "m-members", chat_id=chat, row=row)
 
     assert relays == [(chat, "m-members", ["bound-member", "admitted-member"], "", owner_relay.owner_row_source(row)[0])]
+
+
+@pytest.mark.parametrize("from_main", [False, True], ids=["project", "main-mirror"])
+@pytest.mark.parametrize("split_busy", [False, True], ids=["root-snapshot", "snapshot-gap"])
+def test_web_work_reply_carries_only_to_proved_project_members(tmp_path, monkeypatch, from_main, split_busy):
+    from ouroboros import delegate_interactions, dialogue_store
+    from ouroboros.chat_references import resolve_reply
+    from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT, drain_owner_entries
+
+    project = create_project(tmp_path, "project-members")
+    chat = project["chat_id"]
+    split = tmp_path / "other-drive"
+    split.mkdir()
+    tasks = {
+        "target": _root("target", chat_id=chat, project_id=project["id"]),
+        "admitted": _root("admitted", chat_id=chat, project_id=project["id"]),
+        "converted": _root("converted"),
+        # An owner-bot Main turn keeps its physical chat id, even when it equals a Project's number.
+        "private-turn": _root("private-turn", chat_id=chat, _is_direct_chat=True, _project_scope_none=True),
+        "unrelated-split": _root("unrelated-split", drive_root=str(split)),
+    }
+    for tid, task in tasks.items():
+        write_task_result(tmp_path, tid, "running", chat_id=task["chat_id"], title=tid, root_task_id=tid)
+        write_task_result(tmp_path, f"{tid}-helper", "running", parent_task_id=tid, root_task_id=tid,
+                          delegation_role="subagent")
+    bind_task_to_project(tmp_path, "converted", project["id"], origin={"absent": "system"})
+    turns, frames = [], []
+    ctx = _ctx(tmp_path, running={tid: {"task": task} for tid, task in tasks.items()},
+               direct=lambda *args, **kwargs: turns.append((args, kwargs)))
+    assert "private-turn" in {row["task_id"] for row in routing.addressable_roots(ctx).rows(chat)}
+    if split_busy:
+        status = task_store.task_drive_status
+
+        def read_status(root, ids):
+            if root == split:
+                raise store.StoreBusy("unrelated split store busy", reason="contention")
+            return status(root, ids)
+
+        monkeypatch.setattr(task_store, "task_drive_status", read_status)
+        assert routing.addressable_roots(ctx).gap == "StoreBusy"
+    monkeypatch.setattr(delegate_interactions, "place_at_receipt", lambda _root, tree, _rows: frames.append(tree))
+    source = 1 if from_main else chat
+    reply = {**resolve_reply(tmp_path, "task:target"), "work_task_id": "target"}
+    row = dialogue_store.append(tmp_path, "chat", {
+        "direction": "in", "source": "web", "chat_id": source, "text": "Send the revised chart.",
+        "ts": "2026-11-20T10:15:00+00:00", "client_message_id": "project-reply", "reply_to": reply,
+    }).row
+    _route(ctx, "project-reply", chat_id=source, row=row, reply_reference=reply)
+
+    assert not turns
+    [addressed] = drain_owner_entries(tmp_path, "target")
+    assert addressed["work_reply"] is True
+    heard = {"admitted"} if split_busy else {"admitted", "converted"}
+    for tid in heard:
+        [observer] = drain_owner_entries(tmp_path, tid)
+        [member] = drain_owner_entries(tmp_path, f"{tid}-helper")
+        assert observer["host_carried"] == {"went_to": "target", "context_only": True, PROJECT_REPLY_CONTEXT: True}
+        assert member["host_carried"] == {"went_to": "target"} and member["owner_rows"][0]["text"] == row["text"]
+    for tid in tasks.keys() - heard - {"target", "unrelated-split"}:
+        assert drain_owner_entries(tmp_path, tid) == drain_owner_entries(tmp_path, f"{tid}-helper") == []
+    assert sorted(frames) == sorted(heard | {"target"})
 
 
 def test_a_room_row_reaches_the_other_live_roots_as_context_once_whatever_the_routing_outcome(tmp_path, monkeypatch):

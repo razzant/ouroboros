@@ -3,7 +3,11 @@
 A mark may carry an ``anchor`` its author chose: a tool name, optionally with text the
 call's arguments must contain, or a file or directory path a call names. The host
 compares literally and adds the mark's own words, once per task, as a delivery note
-trailing the result the mind is shown (``loop_tool_execution.process_tool_results``): the
+trailing a result the mind is shown (``loop_tool_execution.process_tool_results``): a mark
+tied to a tool alone rides the enable_tools result that shows or loads that tool's schema
+(``tool_discovery`` records the names it opened on the context per call); any other mark,
+and a tool called without its schema being opened (a standing tool, a direct ``call_tool``),
+trails the first matching call's result. The
 batch is measured with it, the trace keeps the clean result beside it as the retained
 producer payload (the ``tool_result`` host-note contract), and the host readers that
 parse a result (acknowledgements, wake exposure, receipts) read it without the note. It
@@ -161,8 +165,10 @@ def _anchored_marks(ctx: Any) -> List[Dict[str, Any]]:
     return marks
 
 
-def anchored_note(ctx: Any, tool: str, args: Any) -> str:
-    """The host note for the anchored marks this call meets for the first time in the task, or ``""``."""
+def anchored_note(ctx: Any, tool: str, args: Any, call_id: str = "") -> str:
+    """The host note for the anchored marks this call meets for the first time in the task, or ``""``: for an
+    enable_tools call also the ``{tool}`` marks of the tools whose schema that call (``call_id``) opened; names
+    recorded outside any call scope (a direct call) go to the first enable_tools row that has none of its own."""
     if ctx is None:
         return ""
     try:
@@ -173,10 +179,16 @@ def anchored_note(ctx: Any, tool: str, args: Any) -> str:
         if delivered is None:
             delivered = set()
             setattr(ctx, _DELIVERED_ATTR, delivered)
+        opened = set()
+        if tool == "enable_tools":  # names this call opened (``tool_discovery._note_opened``), taken once
+            by_call = getattr(ctx, "_schemas_opened", None) or {}
+            opened = by_call.pop(str(call_id or ""), None) or by_call.pop("", None) or set()
+            setattr(ctx, "_schemas_opened", by_call or None)
         notes = []
         for mark in _anchored_marks(ctx):
-            mark_id = str(mark.get("id") or "")
-            if mark_id in delivered or not matches(mark["anchor"], tool, args):
+            mark_id, anchor = str(mark.get("id") or ""), mark["anchor"]
+            if mark_id in delivered or not (matches(anchor, tool, args)
+                                            or (set(anchor) == {"tool"} and anchor["tool"] in opened)):
                 continue
             delivered.add(mark_id)
             notes.append(f"⚠️ Mark I tied to {describe(mark['anchor'])} ({mark_id}): "
@@ -233,7 +245,7 @@ def _change_lines(change: Dict[str, Any], label: Any) -> List[str]:
     lines = [f"- #{change['sequence']} mark {entry['id']}: {what} by {who} at {_minute(change.get('ts'))}; "
              f"[{entry['scope']}; {entry['room']}]" + (f", marked by {entry['by']} on {entry['date']}" if kind != "mark" else "")
              + f"; target {entry['target']}"
-             + (f"; also shown after a task's first call matching {entry['anchor']}" if entry["anchor"] else "")]
+             + (f"; tied to {entry['anchor']}" if entry["anchor"] else "")]
     lines += [indented(entry["text"])] if entry["text"] else []
     lines += [f"{INDENT}quote: " + indented(entry["quote"]).lstrip()] if entry["quote"] else []
     lines += [f"{INDENT}reason: " + indented(change["reason"]).lstrip()] if change.get("reason") else []

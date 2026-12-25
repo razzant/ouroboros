@@ -540,3 +540,152 @@ def test_widget_policy_binding_survives_persisted_pagehide_but_disposes_on_exit(
         page.evaluate("dispatchEvent(new PageTransitionEvent('pagehide', {persisted: false}))")
         trigger.click()
         assert page.locator('body > .skills-card-menu-dialog:not([data-leaving])[open]').count() == 0
+
+
+# Drags on the real boards as an engine sends them (#5036). A card's gesture is its dragstart (the page fills the
+# DataTransfer), a dragover and a drop on a column, then its dragend, dispatched on the card even when an update took it
+# out; a drag from outside the page (a desktop file, words) brings its own data. `over` answers whether the column took
+# the dragover and the drop by the time each reached the document, before any window listener (the window takes a file
+# there itself: window_file_drop.js), and whether the board started a move; `carried` what the dragged node is now.
+KANBAN_DRAGS = """() => {
+    const taken = [];
+    for (const type of ['dragover', 'drop']) document.addEventListener(type, (event) => taken.push(event.defaultPrevented));
+    const board = (widget, key) => document.querySelector(`[data-widget-key="${widget}:main"] [data-widget-kanban-key="id:${key}"]`);
+    const file = () => new File(['report'], 'report.txt', {type: 'text/plain'});
+    let drag = null;
+    const fire = (node, type) => node.dispatchEvent(new DragEvent(type, {bubbles: true, cancelable: true, dataTransfer: drag.transfer}));
+    window.kanban = {
+        supported: Boolean(new DragEvent('drop', {dataTransfer: new DataTransfer()}).dataTransfer),
+        start([widget, key, card]) {
+            drag = {transfer: new DataTransfer(), card: board(widget, key).querySelector(`[data-widget-kanban-card="${card}"]`)};
+            fire(drag.card, 'dragstart');
+            return [...drag.transfer.types];
+        },
+        outside(kind) {
+            drag = {transfer: new DataTransfer(), card: null};
+            if (kind === 'file') drag.transfer.items.add(file()); else drag.transfer.setData('text/plain', 'task');
+            drag.transfer.effectAllowed = 'copyMove';
+        },
+        addFile() { drag.transfer.items.add(file()); },
+        over([widget, key, column]) {
+            taken.length = 0;
+            const target = board(widget, key), node = target.querySelector(`[data-widget-kanban-col="${column}"]`);
+            fire(node, 'dragover');
+            fire(node, 'drop');
+            return {taken: [...taken], moving: target.getAttribute('aria-busy') === 'true'};
+        },
+        carried() { return [drag.card.isConnected, drag.card.dataset.widgetKanbanCard, drag.card.firstElementChild.textContent]; },
+        end() { if (drag.card) fire(drag.card, 'dragend'); drag = null; },
+    };
+}"""
+
+
+@pytest.mark.ui_browser
+@pytest.mark.parametrize("browser_name", ("chromium", "webkit"))
+def test_a_kanban_column_takes_only_its_own_boards_card_drag(browser_name):
+    """A column moves a card only for the drag a card of its own board started, while that card still stands there as
+    it was taken up (#5036). A desktop file that permits copy and move, words naming a card, the card's own drag carrying
+    a file too, a card of another board with the same card id and move route (in this widget, or in another whose board
+    has this board's id) and a card an update replaced, took out or moved to another column are all left alone: nothing
+    moves, before or after a real move. A neighbour's repaint during a gesture keeps it; Chromium's own drag moves."""
+    columns = [{"id": "todo", "label": "To do"}, {"id": "done", "label": "Done"}]
+    tabs = [
+        {"skill": "board_one", "tab_id": "main", "ws_prefix": "ext:board_one:", "render": {
+            "kind": "declarative", "schema_version": 1, "components": [
+                {"type": "kanban", "id": "kanban", "target": "live", "path": "board", "columns": columns, "on_move": {"route": "move"}},
+                {"type": "kanban", "id": "backlog", "columns": columns, "on_move": {"route": "move"},
+                 "cards": [{"id": "task", "label": "Backlog task", "column": "todo"}]},
+                {"type": "subscription", "id": "feed", "event": "tick", "target": "live",
+                 "render": [{"type": "metric", "label": "Cards", "path": "count"}]},
+            ]}},
+        {"skill": "board_two", "tab_id": "main", "render": {
+            "kind": "declarative", "schema_version": 1, "components": [
+                {"type": "kanban", "id": "kanban", "columns": columns, "on_move": {"route": "move"},
+                 "cards": [{"id": "task", "label": "Another widget's task", "column": "todo"}]},
+            ]}},
+    ]
+    live = {"board": [{"id": "task", "label": "Write the report", "column": "todo"},
+                      {"id": "note", "label": "Read the notes", "column": "todo"}]}
+    moves = []
+
+    def move(route):  # the skill moves the card and answers the board it now has
+        body = route.request.post_data_json
+        moves.append((urlsplit(route.request.url).path, body))
+        for card in live["board"]:
+            if card.get("id") == body["card_id"]:
+                card["column"] = body["column_id"]
+        route.fulfill(content_type="application/json", body=json.dumps(live))
+
+    with _page(browser_name, tabs) as (page, _state):
+        page.route("**/move", move)  # registered after the fixture's own routes, it answers first
+        page.locator('[data-widget-key="board_two:main"] [data-widget-kanban-card="task"]').wait_for()
+        page.locator('[data-widget-key="board_one:main"] [data-widget-kanban-key="id:kanban"]').wait_for()
+
+        def tick():
+            page.evaluate("live => fixtureWs.emit('message', {type: 'ext:board_one:tick', data: live})", live)
+
+        def settled():
+            page.wait_for_function("""() => document.querySelector('[data-widget-key="board_one:main"] [data-widget-kanban-key="id:kanban"]')
+                .getAttribute('aria-busy') === 'false'""")
+
+        tick()
+        page.evaluate(KANBAN_DRAGS)
+        assert page.evaluate("kanban.supported"), ("the case: the engine builds a drag with its data", browser_name)
+        took, refused = {"taken": [True, True], "moving": True}, {"taken": [False, False], "moving": False}
+        here = ["board_one", "kanban"]
+        types = page.evaluate("kanban.start(['board_one', 'kanban', 'task'])")
+        assert len(types) == 1 and "text/plain" not in types, ("a card's drag carries its own type, never words", types)
+        assert page.evaluate("column => kanban.over(column)", [*here, "done"]) == took
+        page.evaluate("kanban.end()")
+        settled()
+        assert moves == [("/api/extensions/board_one/move", {"card_id": "task", "column_id": "done"})], moves
+        for kind in ("file", "words"):
+            page.evaluate("kind => kanban.outside(kind)", kind)
+            assert page.evaluate("column => kanban.over(column)", [*here, "todo"]) == refused, kind
+        page.evaluate("kanban.start(['board_one', 'kanban', 'task'])")
+        page.evaluate("kanban.addFile()")
+        assert page.evaluate("column => kanban.over(column)", [*here, "todo"]) == refused, "the card's own drag carrying a file"
+        page.evaluate("kanban.end()")
+        for source in (["board_one", "backlog", "task"], ["board_two", "kanban", "task"]):
+            page.evaluate("source => kanban.start(source)", source)
+            assert page.evaluate("column => kanban.over(column)", [*here, "todo"]) == refused, source
+            page.evaluate("kanban.end()")
+        # An id-less card's id is its place (To do: note, then Alpha as todo-1): a card put above Alpha takes that id,
+        # on the node being dragged.
+        live["board"].append({"label": "Alpha", "column": "todo"})
+        tick()
+        page.evaluate("kanban.start(['board_one', 'kanban', 'todo-1'])")
+        live["board"].insert(2, {"label": "Beta", "column": "todo"})
+        tick()
+        assert page.evaluate("kanban.carried()") == [True, "todo-1", "Beta"], "the case: the dragged node now names another card"
+        assert page.evaluate("column => kanban.over(column)", [*here, "done"]) == refused, "a card an update replaced"
+        page.evaluate("kanban.end()")
+        page.evaluate("kanban.start(['board_one', 'kanban', 'note'])")
+        live["board"] = [card for card in live["board"] if card.get("id") != "note"]
+        tick()
+        assert page.evaluate("kanban.carried()") == [False, "note", "Read the notes"], "the case: the card left the board"
+        assert page.evaluate("column => kanban.over(column)", [*here, "done"]) == refused, "a card an update took out"
+        page.evaluate("kanban.end()")
+        # Another device puts the card taken up back in To do: dropped where it was, it would undo that.
+        page.evaluate("kanban.start(['board_one', 'kanban', 'task'])")
+        next(card for card in live["board"] if card.get("id") == "task")["column"] = "todo"
+        tick()
+        assert page.evaluate("kanban.carried()") == [False, "task", "Write the report"], "the case: drawn anew in To do"
+        assert page.evaluate("column => kanban.over(column)", [*here, "done"]) == refused, "a card an update moved"
+        page.evaluate("kanban.end()")
+        to_done = ("/api/extensions/board_one/move", {"card_id": "task", "column_id": "done"})
+        assert moves == [to_done], moves
+        # The next gesture moves its card, through a repaint that puts a neighbour above it.
+        page.evaluate("kanban.start(['board_one', 'kanban', 'task'])")
+        live["board"].insert(0, {"id": "fresh", "label": "A new card", "column": "todo"})
+        tick()
+        assert page.evaluate("column => kanban.over(column)", [*here, "done"]) == took
+        page.evaluate("kanban.end()")
+        settled()
+        assert moves == [to_done, to_done], moves
+        if browser_name == "chromium":  # the engine's own drag: mouse down on the card's words, moved and let go on To do
+            board = page.locator('[data-widget-key="board_one:main"] [data-widget-kanban-key="id:kanban"]')
+            board.locator('[data-widget-kanban-card="task"] > span').drag_to(
+                board.locator('[data-widget-kanban-col="todo"]'), target_position={"x": 12, "y": 12})
+            board.locator('[data-widget-kanban-col="todo"] [data-widget-kanban-card="task"]').wait_for()
+            assert moves == [to_done, to_done, ("/api/extensions/board_one/move", {"card_id": "task", "column_id": "todo"})], moves

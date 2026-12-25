@@ -1,4 +1,5 @@
-"""A mark tied to an action meets the mind with that action's result, once per task.
+"""A mark tied to an action meets the mind once per task: a mark tied to a tool alone with the
+enable_tools result that opens that tool's schema, otherwise with the first matching call's result.
 
 The anchor is the mind's own choice; the host compares it literally with the call
 and adds the mark's words to what the mind sees, as a trailing host note. Host
@@ -7,6 +8,7 @@ another room's mark and a second call in the same task get nothing.
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 import pathlib
 
@@ -126,13 +128,13 @@ def test_a_malformed_anchor_is_refused_and_the_view_names_the_action(tmp_path):
     assert mark(ctx, "Check the exit code.", {"tool": "run_command", "text": "pytest"})["ok"]
     active = ChronicleStore(tmp_path).active_marks("1")
     assert active[-1]["anchor"] == {"tool": "run_command", "text": "pytest"}
-    assert "also shown after a task's first call matching run_command with 'pytest'" in _memory_read(ctx, room_id="1")
+    assert "tied to run_command with 'pytest'" in _memory_read(ctx, room_id="1")
     shown = _marks_text([{"id": "m1", "scope": "room", "room": "Main", "text": "Check the exit code.", "by": "root",
                           "date": "2026-10-23", "target": "a note", "quote": "", "anchor": "run_command with 'pytest'"},
                          {"id": "m2", "scope": "global", "room": "Main", "text": "Plain.", "by": "root",
                           "date": "2026-10-23", "target": "a note", "quote": "", "anchor": ""}])
-    assert ("also shown after a task's first call matching run_command with 'pytest'" in shown
-            and shown.count("also shown after a task's first call matching") == 1 and "meets me at" not in shown)
+    assert ("tied to run_command with 'pytest'" in shown
+            and shown.count("tied to") == 1 and "meets me at" not in shown)
 
 
 def _probe_registry(tmp_path, monkeypatch, ctx):
@@ -177,6 +179,107 @@ def test_the_mind_sees_the_mark_while_the_host_reads_the_plain_result(tmp_path, 
     assert noted["host_annotations"] == [shown[1].removeprefix("fixture_probe output\n\n")]
     assert read_actor_source_bytes(tmp_path, task_id_for_artifacts(ctx), noted["producer_source_ref"]) == b"fixture_probe output"
     assert "producer_source_ref" not in trace["tool_calls"][0] and "producer_source_ref" not in trace["tool_calls"][2]
+
+
+def _open_then_call(tmp_path, monkeypatch, opening, tools, resident_extra=()):
+    """One task: marks tied to tools, a resident list bound as a loop binds it, then one batch per round:
+    ``enable_tools`` as ``opening`` says, then a plain ``fixture_probe`` call. Returns the context, the rows,
+    the contents the mind was shown and the trace."""
+    from ouroboros.loop_tool_execution import _execute_single_tool, process_tool_results
+    from ouroboros.tools.tool_discovery import bind_resident_schemas
+
+    ctx = ctx_for(tmp_path)
+    for text, anchor in (("EARLY_LESSON", {"tool": "fixture_probe"}), ("TEXT_LESSON", {"tool": "fixture_other", "text": "zz"}),
+                         ("PATH_LESSON", {"path": "docs/"}), ("OPEN_LESSON", {"tool": "enable_tools"})):
+        assert mark(ctx, text, anchor)["ok"]
+    registry = _probe_registry(tmp_path, monkeypatch, ctx)
+    resident = [registry.get_schema_by_name(name) for name in ("enable_tools", "call_tool", *resident_extra)]
+    bind_resident_schemas(registry, resident, gateway=opening == "text")
+    args = {"tools": tools, **({"schema_only": True} if opening == "schema_only" else {})}
+    rows, shown, trace = [], [], {"tool_calls": [], "reasoning_notes": []}
+    for i, (name, call_args) in enumerate((("enable_tools", args), ("fixture_probe", {}))):
+        row = _execute_single_tool(registry, {"id": f"c{i}", "function": {"name": name, "arguments": json.dumps(call_args)}},
+                                   tmp_path / "logs")
+        messages = []
+        process_tool_results([row], messages, trace, lambda _text: None, registry)
+        rows.append(row)
+        shown += [message["content"] for message in messages if message.get("role") == "tool"]
+    return ctx, rows, shown, trace
+
+
+@pytest.mark.parametrize("opening", ["text", "native", "schema_only"])
+def test_a_tool_mark_meets_the_mind_when_enable_tools_opens_that_tool(tmp_path, monkeypatch, opening):
+    """A mark tied to a tool alone rides the enable_tools result that prints or loads its schema, as a host note
+    beside the clean producer text, and the tool's first call then carries nothing; marks whose match needs the call's
+    arguments stay for that call; a mark tied to enable_tools itself still meets its call."""
+    from ouroboros.artifacts import read_actor_source_bytes, task_id_for_artifacts
+
+    tools = "fixture_probe" if opening == "schema_only" else "fixture_probe,fixture_other"
+    ctx, rows, shown, trace = _open_then_call(tmp_path, monkeypatch, opening, tools)
+    opened = shown[0]
+    assert not rows[0]["is_error"] and "EARLY_LESSON" not in rows[0]["result"], rows[0]["result"]
+    assert "⚠️ Mark I tied to fixture_probe (" in opened and "EARLY_LESSON" in opened and "OPEN_LESSON" in opened
+    assert "TEXT_LESSON" not in opened and "PATH_LESSON" not in opened
+    clean = read_actor_source_bytes(tmp_path, task_id_for_artifacts(ctx), trace["tool_calls"][0]["producer_source_ref"])
+    assert clean == rows[0]["result"].encode("utf-8") and b"EARLY_LESSON" not in clean
+    assert shown[1] == "fixture_probe output"  # delivered once, at the opening
+    assert "TEXT_LESSON" in anchored_note(ctx, "fixture_other", {"q": "zz"})
+    assert "PATH_LESSON" in anchored_note(ctx, "read_file", {"path": "docs/a.md"})
+
+
+@pytest.mark.parametrize("opening,tools,resident_extra", [
+    ("text", "no_such_tool", ()), ("schema_only", "no_such_tool", ()), ("native", "fixture_probe", ("fixture_probe",)),
+    ("text", "fixture_other", ()),
+], ids=["unknown", "refused-schema-read", "already-loaded", "unmarked-tool"])
+def test_an_enable_tools_that_opens_no_marked_schema_leaves_the_mark_for_the_call(
+        tmp_path, monkeypatch, opening, tools, resident_extra):
+    """Nothing opened for the marked tool: no note for it at enable_tools, and its first call still delivers it."""
+    _ctx, _rows, shown, _trace = _open_then_call(tmp_path, monkeypatch, opening, tools, resident_extra)
+    assert "EARLY_LESSON" not in shown[0] and "OPEN_LESSON" in shown[0]
+    assert shown[1].startswith("fixture_probe output\n\n⚠️ Mark I tied to fixture_probe (") and "EARLY_LESSON" in shown[1]
+
+
+@pytest.mark.parametrize("case", ["refused-first", "two-schema-reads", "mark-between-opens"])
+def test_each_enable_tools_of_one_batch_carries_the_marks_of_the_schemas_it_opened(tmp_path, monkeypatch, case):
+    """A batch runs every call before any result is delivered: each enable_tools row still carries only the marks of
+    the tools that call opened, and a mark made between two openings meets the later one."""
+    from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls
+    from ouroboros.tools.tool_discovery import bind_resident_schemas
+
+    ctx = ctx_for(tmp_path)
+    assert mark(ctx, "PROBE_LESSON", {"tool": "fixture_probe"})["ok"]
+    if case == "two-schema-reads":
+        assert mark(ctx, "OTHER_LESSON", {"tool": "fixture_other"})["ok"]
+    registry = _probe_registry(tmp_path, monkeypatch, ctx)
+    bind_resident_schemas(registry, [registry.get_schema_by_name(name) for name in ("enable_tools", "call_tool")],
+                          gateway=True)
+    node = json.loads(_chronicle_write(ctx, kind="note", text="a later lesson"))["node_id"]
+    batch = {"refused-first": [("enable_tools", {"tools": "no_such_tool"}), ("enable_tools", {"tools": "fixture_probe"})],
+             "two-schema-reads": [("enable_tools", {"tools": "fixture_probe", "schema_only": True}),
+                                  ("enable_tools", {"tools": "fixture_other", "schema_only": True})],
+             "mark-between-opens": [("enable_tools", {"tools": "fixture_probe"}), ("memory_mark", {
+                 "text": "OTHER_LESSON", "node_id": node, "anchor": {"tool": "fixture_other"}}),
+                 ("enable_tools", {"tools": "fixture_other"})]}[case]
+    anchored_note(ctx, "list_files", {})  # a warmed task: the marks are cached before the batch
+    calls = [{"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+             for i, (name, args) in enumerate(batch)]
+    messages, executor = [{"role": "assistant", "content": "", "tool_calls": calls}], StatefulToolExecutor()
+    try:
+        handle_tool_calls(calls, registry, tmp_path / "logs", ctx.task_id, executor, messages,
+                          {"tool_calls": [], "reasoning_notes": []}, lambda _text: None)
+    finally:
+        executor.shutdown()
+    shown = {row["tool_call_id"]: row["content"] for row in messages if row.get("role") == "tool"}
+    first, last = shown["c0"], shown[f"c{len(calls) - 1}"]
+    if case == "refused-first":
+        assert "PROBE_LESSON" not in first and "PROBE_LESSON" in last, shown
+    elif case == "two-schema-reads":
+        assert "PROBE_LESSON" in first and "OTHER_LESSON" not in first, shown
+        assert "OTHER_LESSON" in last and "PROBE_LESSON" not in last, shown
+    else:
+        assert "PROBE_LESSON" in first and "OTHER_LESSON" not in first and "LESSON" not in shown["c1"], shown
+        assert "OTHER_LESSON" in last and "PROBE_LESSON" not in last, shown
+    assert not getattr(ctx, "_schemas_opened", None)  # every opening was taken by its own row
 
 
 @pytest.mark.parametrize("anchored", [False, True], ids=["control", "anchored"])
@@ -241,7 +344,7 @@ def test_an_anchored_publication_keeps_its_receipt_and_its_pass(tmp_path, monkey
     snapshot, ruleset, repo = "a" * 64, "b" * 64, "OuroborosHub/OuroborosHub"
     payload = serialize_skill_publish_result(
         ok=True, status="pr_opened", reason_code="", skill="demo", snapshot_hash=snapshot,
-        scanner={"engine": "betterleaks", "version": "1.8.1", "ruleset_sha256": ruleset}, completed_stage="pr_opened",
+        scanner={"engine": "betterleaks", "version": "1.10.1", "ruleset_sha256": ruleset}, completed_stage="pr_opened",
         completed_effects=[{"stage": "branch_created", "kind": "branch", "branch": "submit/demo-v1"},
                            {"stage": "commit_created", "kind": "commit", "commit_sha": "c" * 40},
                            {"stage": "pr_opened", "kind": "pull_request"}],
@@ -300,7 +403,7 @@ def _running(root: pathlib.Path, task_id: str, chat_id: int = 1, metadata=None) 
     ctx, task = ctx_for(root, task_id, chat_id), {"id": task_id, "chat_id": chat_id, **(metadata or {})}
     ctx.task_metadata = dict(metadata or {})
     view = mv.capture_memory_view(root, task, mv.view_spec_for_task(task, root, ctx=ctx))
-    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view_json=mv.snapshot_json(view),
+    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view=canonical_view(view),
                                                                 memory_view_sequence=view.chronicle_sequence))
     return ctx
 
@@ -324,7 +427,7 @@ def test_a_mark_another_work_makes_or_releases_while_i_run_acts_from_my_next_cal
     row = messages[-1]["content"]
     assert f"mark {early['mark_id']}: released by root, task other001" in row and "reason: The diff is shown now." in row
     assert f"mark {late['mark_id']}: marked by root, task other001" in row and "ROOM_TWO_LESSON" not in row
-    assert "also shown after a task's first call matching write_file" in row
+    assert "; tied to write_file" in row
     assert anchored_note(me, "edit_text", {"path": "a.py"}) == ""  # released: its anchor no longer fires
     note = anchored_note(me, "write_file", {"path": "b.py"})  # delivered: fires at its first matching call
     assert "LATE_LESSON: run the tests after a write." in note and "ROOM_TWO_LESSON" not in note

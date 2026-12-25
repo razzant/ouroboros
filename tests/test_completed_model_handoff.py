@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -28,6 +29,7 @@ from tests.test_owner_continue import NONCE, _interrupted
 # These waits synchronize events, not a latency promise. Store creation and
 # admission can take seconds under load; keep one bounded deadlock escape.
 _EVENT_TIMEOUT = 60
+_PUBLIC_CHAT_ENDPOINT = "https://openrouter.ai/api/v1/"
 
 
 def _request(root):
@@ -35,9 +37,9 @@ def _request(root):
                              drive_root=root, task_id="root", root_task_id="root")
 
 
-def _http_error():
-    response = httpx.Response(400, request=httpx.Request("POST", "https://provider.invalid/model"),
-                              json={"error": {"type": "invalid_request", "message": "rejected"}})
+def _http_error(url="https://provider.invalid/model"):
+    response = httpx.Response(400, request=httpx.Request("POST", url),
+                              json={"error": {"code": 400, "type": "invalid_request", "message": "rejected"}})
     return httpx.HTTPStatusError("request rejected", request=response.request, response=response)
 
 
@@ -57,8 +59,13 @@ def _handoffs(queue):
     return [row for row in conflicting_writers(queue, "root") if row["kind"] == "model_handoff"]
 
 
-def _failed_send(root, *, asynchronous=False, owner=None, error=None, while_sending=None):
+def _failed_send(root, *, asynchronous=False, owner=None, error=None, while_sending=None, public_chat=False):
     reservations = []
+    request = _request(root)
+    if public_chat:
+        request = replace(request, provider="openrouter", allow_live_fetch=False,
+                          provider_receipt_binding={"endpoint": _PUBLIC_CHAT_ENDPOINT, "credential_sha256": "0" * 64})
+        error = error or _http_error(_PUBLIC_CHAT_ENDPOINT + "chat/completions")
     error = error or _http_error()
 
     def send():
@@ -76,17 +83,18 @@ def _failed_send(root, *, asynchronous=False, owner=None, error=None, while_send
     with ua.usage_scope(scope), (model_wait.operation_wait_scope(owner) if owner else contextlib.nullcontext()):
         with pytest.raises(type(error)):
             if asynchronous:
-                asyncio.run(ua.execute_physical_attempt_async(_request(root), async_send, before_dispatch=before))
+                asyncio.run(ua.execute_physical_attempt_async(request, async_send, before_dispatch=before))
             else:
-                ua.execute_physical_attempt(_request(root), send, before_dispatch=before)
+                ua.execute_physical_attempt(request, send, before_dispatch=before)
     return reservations[0]
 
 
-@pytest.mark.parametrize(("bound", "asynchronous"), [
-    pytest.param(False, False, id='unbound-sync'),
-    pytest.param(True, True, id='bound-async'),
+@pytest.mark.parametrize(("bound", "asynchronous", "panic"), [
+    pytest.param(False, False, False, id='unbound-sync'),
+    pytest.param(True, True, False, id='bound-async'),
+    pytest.param(False, False, True, id='panic-stays'),
 ])
-def test_producer_to_continue_preserves_live_receiver_and_late_money(tmp_path, monkeypatch, asynchronous, bound):
+def test_producer_to_continue_preserves_live_receiver_and_late_money(tmp_path, monkeypatch, asynchronous, bound, panic):
     from supervisor.events_budget import observe_held_budget_selection
 
     queue, _, _ = _install_queue(tmp_path, monkeypatch)
@@ -95,19 +103,24 @@ def test_producer_to_continue_preserves_live_receiver_and_late_money(tmp_path, m
                                     event_queue=None, worker_slot_held=True) if bound else None
     inflight = []
     try:
-        reservation = _failed_send(tmp_path, asynchronous=asynchronous, owner=owner,
+        reservation = _failed_send(tmp_path, asynchronous=asynchronous, owner=owner, public_chat=True,
                                     while_sending=lambda: inflight.extend(_handoffs(queue)))
         assert len(inflight) == 1, "the real sender is still a writer before its error returns"
         before = _row(tmp_path, reservation.attempt_id)
         assert before["state"] == "unresolved" and before.get("cost_usd") is None
         assert before.get("cost_final") is not True
+        assert before["transport_outcome"] == "http_refused" and before["reservation_upper_bound_usd"] == .2
         _assert_http_failure(before)
-        _interrupted(tmp_path, "root")
+        _interrupted(tmp_path, "root", **({"origin": {"source": "panic"}} if panic else {}))
         money = ua.usage_projection(tmp_path)
+        assert money["unresolved_upper_bound_usd"] == .2
 
         assert bool(_handoffs(queue)) is bound
         admitted = admit_continuation("root", action_nonce=NONCE)
-        assert admitted["ok"] and admitted["held"] is bound, admitted
+        if panic:
+            assert admitted == {"ok": False, "error": "stopped_by_owner", "cause": "panic"}
+        else:
+            assert admitted["ok"] and admitted["held"] is bound, admitted
         assert _row(tmp_path, reservation.attempt_id) == before
         assert ua.usage_projection(tmp_path) == money
         if owner:
@@ -120,6 +133,7 @@ def test_producer_to_continue_preserves_live_receiver_and_late_money(tmp_path, m
         after = _row(tmp_path, reservation.attempt_id)
         assert after["settle_reason"] == "late_receipt" and after["cost_usd"] == .03
         assert after["cost_final"] is True and after["physical_failure"] == before["physical_failure"]
+        assert after["transport_outcome"] == "http_refused" and ua.usage_projection(tmp_path)["unresolved_upper_bound_usd"] == 0
     finally:
         if owner:
             owner.close()
@@ -156,10 +170,11 @@ def test_actual_paused_task_resume_observes_completion(tmp_path, monkeypatch, as
     from ouroboros import owner_pause
 
     queue, install = _paused_root(tmp_path, monkeypatch)
-    reservation = _failed_send(tmp_path, asynchronous=asynchronous,
-                                error=_http_error() if terminal_http else httpx.ReadTimeout("outcome unknown"))
+    reservation = _failed_send(tmp_path, asynchronous=asynchronous, public_chat=True,
+                                error=None if terminal_http else httpx.ReadTimeout("outcome unknown"))
     before = _row(tmp_path, reservation.attempt_id)
     assert before["state"] == "unresolved" and before["physical_failure"]["stage"] == "raised_exception"
+    assert before["transport_outcome"] == ("http_refused" if terminal_http else "unknown")
     install()
 
     # The send returned by raising either way: only the remote outcome differs,
@@ -328,15 +343,24 @@ def test_historic_raised_send_uses_only_addressed_open_rows_without_pid_gate(tmp
     assert before["state"] == "unresolved" and before["physical_failure"] == facts
     assert not any(before.get(k) for k in ("local_answer_consumer_id", "local_answer_owner_birth",
                                          "local_answer_task_attempt"))
-    read_attempts = usage_store.Txn.attempt_rows  # the attempts read every reader of this flow takes
+    from ouroboros import _usage_open_sets
+
+    read_attempts, linked = usage_store.Txn.attempt_rows, _usage_open_sets.linked_tasks
     open_reads = []
     with monkeypatch.context() as patch:
-        def addressed_open_only(txn, where="1", params=()):
-            if (where, tuple(params)) != (f"{usage_store._OPEN_PREDICATE} AND root_task_id=?", ("root",)):
-                pytest.fail("completed request classification must read only this root's open attempts")
+        def addressed_open_only(txn, where="1", params=(), *, index=""):
+            assert (where, tuple(params)) == (f"{_usage_open_sets.RECEIVERS} AND root_task_id=?", ("root",))
+            assert index == _usage_open_sets.RECEIVER_ROOT_INDEX
             open_reads.append((where, tuple(params)))
-            return read_attempts(txn, where, params)
+            return read_attempts(txn, where, params, index=index)
+
+        def addressed_links(conn, root_id):
+            assert root_id == "root"
+            open_reads.append(root_id)
+            return linked(conn, root_id)
+
         patch.setattr(usage_store.Txn, "attempt_rows", addressed_open_only)
+        patch.setattr(_usage_open_sets, "linked_tasks", addressed_links)
         assert action_writers(queue, "root") == []
         admitted = admit_continuation("root", action_nonce=NONCE)
         assert admitted["ok"] and not admitted["held"], admitted
@@ -740,7 +764,7 @@ def test_retirement_is_per_attempt_per_tree_and_a_failed_or_taskless_write_stays
     first = _retired(tmp_path)
     assert repair_ended_local_custody(tmp_path, ["root"], root_task_id="root") == [] and _retired(tmp_path) == first
 
-    def swept():  # the boot's sweep reads every open row, of any tree; what it warned
+    def swept():  # the boot's sweep reads possible receivers across all trees; what it warned
         caplog.clear()
         with caplog.at_level("WARNING", logger="ouroboros.local_custody_repair"):
             done = [(r["task_id"], r["receiver"]) for r in reconcile_open_local_custody(tmp_path)]
@@ -787,6 +811,28 @@ def test_a_refused_write_holds_only_its_own_receivers(tmp_path, monkeypatch, ref
         (refused, _SENDER if refused == "unbound" else _SENDER + 1)], "the held one alone, later"
     assert set(_retired(tmp_path)) == set(keys.values()) and _handoffs(queue) == []
     assert {a: _row(tmp_path, a) for a in rows} == rows and ua.usage_projection(tmp_path) == money
+
+
+@pytest.mark.parametrize("pid_type", [int, float], ids=["typed-pid", "legacy-numeric-pid"])
+def test_worker_exit_retires_an_abandoned_receiver_without_consuming_its_price_receipt(tmp_path, monkeypatch, pid_type):
+    from ouroboros import tool_custody
+    from ouroboros.local_custody_repair import retire_process_custody
+
+    write_task_result(tmp_path, "root", "running", root_task_id="root")
+    reservation = ua.reserve_attempt(_request(tmp_path))
+    ua.mark_dispatched(reservation, local_answer_owner_pid=pid_type(_SENDER))
+    ua._transition(reservation, "unresolved", reason="outcome unknown", local_answer_consumer_id="receiver",
+                   local_answer_task_attempt=1, local_answer_owner_birth="100.boot")
+    ua.terminalize_abandoned_attempt(reservation, reason="fixture")
+    old = _row(tmp_path, reservation.attempt_id)
+    monkeypatch.setattr(tool_custody, "retire_process_invocations", lambda *_a, **_kw: [])
+    assert not retire_process_custody(tmp_path, pid=_SENDER + 1, process_birth="100.boot")["receivers"]
+    assert not retire_process_custody(tmp_path, pid=_SENDER, process_birth="101.boot")["receivers"]
+    assert not _retired(tmp_path)
+    assert retire_process_custody(tmp_path, pid=_SENDER, process_birth="100.boot")["receivers"] == 1
+    assert set(_retired(tmp_path)) == {"receiver"} and _row(tmp_path, reservation.attempt_id) == old
+    settled = ua.settle_attempt(reservation, cost_usd=.15, cost_final=True, expected_revision=old["revision"])
+    assert settled["settle_reason"] == "late_receipt" and settled["cost_usd"] == .15
 
 
 def test_unbound_owner_proof_matrix(monkeypatch):

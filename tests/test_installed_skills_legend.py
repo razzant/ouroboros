@@ -1,55 +1,35 @@
-"""The installed-skills legend names every tool of a skill, in an order the cache can keep."""
+"""The Installed Skills section names a skill's own doors only (#4831).
+
+A script skill's ``skill_exec`` entry is configuration and stays on its card. Which extension tools a focus can call,
+and through which door, is told by that focus's own Connections map and tool list: the section reads the same whatever
+this process registered, so it never points a helper, a Presence turn or a voice call at tools it does not have.
+"""
 from types import SimpleNamespace
 
 from ouroboros.context_sections import _build_installed_skills_section
 
 
-def _section(monkeypatch, tmp_path, surfaces):
-    rows = [dict(name='unix_computer_use', enabled=True, executable_review=True, type='extension', version='0.5.2',
-                 review_status='pending', description='Desktop tools.', when_to_use='When asked.',
-                 tool_surfaces=[{'name': f'ext_19_r_unix_computer_use_{n}'} for n in surfaces])]
+def _section(monkeypatch, tmp_path, rows):
     monkeypatch.setattr('ouroboros.skill_loader.summarize_skills', lambda *_: {'skills': rows})
     return _build_installed_skills_section(SimpleNamespace(drive_root=tmp_path), skills=[])
 
 
-def test_the_tool_list_names_every_tool_sorted_whatever_the_registration_order(monkeypatch, tmp_path):
-    """Extension tools are mapped in full inside Block B (Connections); Block C stays compact with a count
-    pointer and identical bytes regardless of registration order."""
-    names = ['list_connections', 'add_connection', 'test_connection', 'activate_connection', 'use_local',
-             'clear_active_connection', 'capabilities', 'screenshot', 'click', 'key', 'type_text', 'scroll']
-    first = _section(monkeypatch, tmp_path, names)
-    assert first == _section(monkeypatch, tmp_path, list(reversed(names)))
-    [line] = [line for line in first.splitlines() if line.startswith('  Tools:')]
-    assert line == f'  Tools: {len(names)} registered tools (listed in Connections)'
-    assert 'ext_19_r_unix_computer_use_' not in line
-    assert first.splitlines()[1] == ('Registered extension tools are listed in Connections and callable via call_tool; '
-                                     'enable_tools("<skill name>") shows all call schemas for that skill.')
-
-
-def test_the_loading_hint_reaches_both_forms_only_beside_registered_tools(monkeypatch, tmp_path):
-    """A skill_exec skill registers no tool, so its name inspects nothing: alone it gets no schema hint, beside an
-    extension the hint is in the full and the compact form, and every skill keeps its name in both forms."""
-    hint = 'enable_tools("<skill name>") shows'
+def _rows(surfaces):
+    extension = dict(name='unix_computer_use', enabled=True, executable_review=True, type='extension', version='0.5.2',
+                     review_status='pending', description='Desktop tools.', when_to_use='When asked.',
+                     tool_surfaces=[{'name': f'ext_19_r_unix_computer_use_{n}'} for n in surfaces])
     script = dict(name='script_tool', enabled=True, executable_review=True, type='script', version='1',
                   review_status='pass', description='Runs a script.', when_to_use='When asked.',
                   runnable_via_skill_exec=True, tool_surfaces=[])
-    monkeypatch.setattr('ouroboros.skill_loader.summarize_skills', lambda *_: {'skills': [script]})
-    alone = _build_installed_skills_section(SimpleNamespace(drive_root=tmp_path), skills=[])
-    assert '  Tools: skill_exec' in alone and hint not in alone and hint not in alone.operative_view
-    assert all('script_tool' in form for form in (alone, alone.operative_view))
-
-    extension = _section(monkeypatch, tmp_path, ['screenshot'])
-    rows = [script, dict(name='unix_computer_use', enabled=True, executable_review=True, type='extension',
-                         description='Desktop tools.', when_to_use='When asked.',
-                         tool_surfaces=[{'name': 'ext_19_r_unix_computer_use_screenshot'}])]
-    monkeypatch.setattr('ouroboros.skill_loader.summarize_skills', lambda *_: {'skills': rows})
-    mixed = _build_installed_skills_section(SimpleNamespace(drive_root=tmp_path), skills=[])
-    for form in (extension, extension.operative_view, mixed, mixed.operative_view):
-        assert hint in form and 'unix_computer_use' in form
-    assert 'script_tool' in mixed.operative_view
+    return [extension, script]
 
 
-def test_an_extension_without_registered_tools_keeps_its_name_and_adds_no_loading_hint(monkeypatch, tmp_path):
-    text = _section(monkeypatch, tmp_path, [])
-    assert '  Tools:' not in text and 'enable_tools' not in text and 'enable_tools' not in text.operative_view
-    assert all('unix_computer_use' in form for form in (text, text.operative_view))
+def test_registered_tools_change_nothing_and_a_script_keeps_its_own_door(monkeypatch, tmp_path):
+    bare = _section(monkeypatch, tmp_path, _rows([]))
+    registered = _section(monkeypatch, tmp_path, _rows(['screenshot', 'click', 'type_text']))
+    assert (registered.full_text, registered.operative_view) == (bare.full_text, bare.operative_view)
+    for text in (registered.full_text, registered.operative_view):
+        assert 'unix_computer_use' in text and 'script_tool' in text
+        assert all(word not in text for word in ('registered tool', 'Connections', 'call_tool', 'enable_tools',
+                                                  'ext_19_r_unix_computer_use_'))
+    assert '  Tools: skill_exec' in registered.full_text

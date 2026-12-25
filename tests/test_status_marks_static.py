@@ -33,17 +33,20 @@ AMBER_REGISTRY = """
 # The owner's move: a question to answer or an action only the owner can take (sign in, a spending limit, a
 # suggested trust to confirm, local changes before an update, an Evolution chip that needs the owner).
 owner | web/ui.css | .status-mark[data-hue="owner"] | color
+owner | web/ui.css | .btn-warn | background, color
+owner | web/ui.css | .btn-warn:not(:disabled):hover | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar-fill | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-text | color
 owner | web/style.css | .costs-spend-bar[data-reached="1"] > i | background
 owner | web/style.css | .chat-live-phase[data-chip-tone="owner"] | background, color
+owner | web/style.css | .task-map-bud[data-hue="owner"] | background
 owner | web/style.css | .chat-question-nav | background, color
 owner | web/style.css | .nav-project-row:not(.active) .nav-project-says[data-kind="ask"] | color
 owner | web/peer_links.css | .peer-letter-word[data-tone="owner"] | color
 owner | web/style.css | .skills-trust-value.is-suggested | color
-owner | web/style.css | .update-pill:is(.has-local, [data-tone="warn"]):not(:disabled) | background, color
-owner | web/style.css | @media (hover: hover) » .update-pill:is(.has-local, [data-tone="warn"]):not(:disabled):hover | background
+owner | web/style.css | .update-notice[data-tone="warn"] | background, color
+owner | web/style.css | @media (hover: hover) » .update-notice[data-tone="warn"]:has(> .btn:not(:disabled):hover) | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] | background
 owner | web/style.css | .chat-question-nav:hover | background
 owner | web/style.css | @media (hover: hover) » .chat-budget-pill[data-attention="1"]:hover | background
@@ -55,6 +58,7 @@ owner | web/room_work.css | .rw-row[data-tone="wait"] .rw-state | color
 owner | web/room_work.css | .rw-trigger[data-tone="wait"] | color
 owner | web/room_work.css | .rw-question | color
 owner | web/room_work.css | .rw-row .rw-pill-question:not(:disabled):hover | background
+owner | web/onboarding.css | .skills-starter-recheck | color
 # A warning worth reading: warn sentences and chips, toasts, notes, warnings inside timelines, reviews, delegated
 # work, Logs events, widget tones, account quota and spent windows, unsaved settings and file drafts, and a work that
 # went to a fallback route by itself (`.model-fallback`: its card's model fact and its word in the Main sheet).

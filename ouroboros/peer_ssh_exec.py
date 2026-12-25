@@ -27,6 +27,7 @@ from ouroboros.peer_ssh_argv import (
     validate_ssh_alias,
 )
 from ouroboros.platform_layer import (
+    IS_WINDOWS,
     kill_process_group_id,
     observe_child_exit,
     process_group_id,
@@ -68,6 +69,9 @@ REASON_SOCKET_PATH_TOO_LONG, REASON_INVALID_CONFIG, REASON_SESSION_NOT_UP, REASO
     "session_not_up",
     "command_timeout",
 )
+REASON_SSH_CONFIG_FORWARDS, REASON_SSH_CONTAINMENT_FAILED, REASON_PEER_CERT_MISMATCH, REASON_SSH_TOO_OLD = (
+    "ssh_config_forwards", "ssh_containment_failed", "peer_cert_mismatch", "ssh_too_old")
+REASON_PEER_DOOR_UNSHAREABLE = "peer_door_unshareable"  # Windows: the provider will not lend ssh.exe the door listener
 
 _SESSION12_RE = re.compile(r"^[0-9a-f]{12}$")
 _LINK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -206,10 +210,14 @@ def select_control_socket_path(local_dir: pathlib.Path, link16: str) -> pathlib.
 
 
 def check_socket_path_lengths(
-    *, local_dir: pathlib.Path, remote_door_dir: str, link16: str, session: str, control_socket: pathlib.Path
+    *, local_dir: pathlib.Path, remote_door_dir: str, link16: str, session: str,
+    control_socket: Optional[pathlib.Path],
 ) -> Optional[PeerSshFailure]:
-    """Verify every Unix socket path fits OpenSSH's 103-byte macOS limit before spawn."""
-    for label, raw in (("local_dir", str(local_dir)), ("remote_door_dir", remote_door_dir)):
+    """Verify every Unix socket path fits OpenSSH's 103-byte macOS limit before spawn.
+
+    Without ``control_socket`` (a Windows opener: loopback TCP locally) only the remote paths are checked."""
+    local = control_socket is not None
+    for label, raw in ((("local_dir", str(local_dir)),) if local else ()) + (("remote_door_dir", remote_door_dir),):
         if any(bad in raw for bad in (":", "\x00", "\n", "\r")):
             return PeerSshFailure(
                 REASON_INVALID_CONFIG, "invalid_socket_dir", f"invalid {label}", occurred_at=utc_now_iso()
@@ -217,12 +225,13 @@ def check_socket_path_lengths(
     local_end, local_door = str(local_dir / f"l-{link16}.sock"), str(local_dir / "door.sock")
     remote_end, remote_door = f"{remote_door_dir}/r-{link16}-{session}.sock", f"{remote_door_dir}/door.sock"
     ctl_str = str(control_socket)
-    for label, byte_len, path_text in (
+    for label, byte_len, path_text in ((
         ("local_end", len(os.fsencode(local_end)), local_end),
         ("local_door", len(os.fsencode(local_door)), local_door),
+        ("control_socket_temp", len(os.fsencode(ctl_str)) + CONTROL_SOCKET_TEMP_SUFFIX_BYTES, ctl_str),
+    ) if local else ()) + (
         ("remote_end", len(remote_end.encode("utf-8")), remote_end),
         ("remote_door", len(remote_door.encode("utf-8")), remote_door),
-        ("control_socket_temp", len(os.fsencode(ctl_str)) + CONTROL_SOCKET_TEMP_SUFFIX_BYTES, ctl_str),
     ):
         if byte_len > MAX_UNIX_SOCKET_PATH_BYTES:
             return PeerSshFailure(
@@ -234,18 +243,32 @@ def check_socket_path_lengths(
     return None
 
 
+_SSHD_DISABLED = ("disabled streamlocal forwarding", "disabled port forwarding")  # sshd's words, sent only at debug1
+
+
 def _compact_stderr_detail(stderr: str) -> str:
     lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
-    important = [ln for ln in lines if not ln.startswith("debug1:") or "disabled streamlocal forwarding" in ln.lower()]
+    important = [ln for ln in lines if not ln.startswith("debug1:") or any(w in ln.lower() for w in _SSHD_DISABLED)]
     return " | ".join((important or lines)[-6:])[:_DETAIL_MAX_CHARS]
+
+
+def _failing_phase(stderr: str) -> Tuple[str, str]:
+    """``(cause, sign-in cause)``, lowercase: ``-v`` debug lines narrate the attempt (sshd's offered sign-in methods
+    too) except sshd's refusal to forward, sent only so; sign-in words count after the last sign-in (a hop's first)."""
+    lines = [ln.strip().lower() for ln in stderr.splitlines()]
+    signed = ("authenticated to ", "debug1: authentication succeeded (")  # 7.7 reports the sign-in at debug1
+    last = max((i for i, ln in enumerate(lines) if ln.startswith(signed)), default=-1)
+    kept = [(i, ln) for i, ln in enumerate(lines) if not ln.startswith(("debug1:", "debug2:", "debug3:"))
+            or "streamlocal forwarding" in ln or "disabled port forwarding" in ln]
+    return "\n".join(ln for _, ln in kept), "\n".join(ln for i, ln in kept if i > last)
 
 
 def classify_ssh_failure(
     stderr: str, *, returncode: Optional[int] = None, was_up: bool = False, stage: str = "master"
 ) -> PeerSshFailure:
-    """Classify OpenSSH stderr into a canonical owner-facing failure reason."""
+    """Classify OpenSSH stderr into a canonical owner-facing failure reason, read from :func:`_failing_phase`."""
     now, raw = utc_now_iso(), stderr or ""
-    low, detail = raw.lower(), _compact_stderr_detail(raw)
+    (low, auth), detail = _failing_phase(raw), _compact_stderr_detail(raw)
     if (
         "remote host identification has changed" in low
         or ("host key for " in low and "has changed" in low)
@@ -258,6 +281,7 @@ def classify_ssh_failure(
         tok in low
         for tok in (
             "server has disabled streamlocal forwarding",
+            "server has disabled port forwarding",
             "streamlocal forwarding is disabled",
             "administratively prohibited",
         )
@@ -276,29 +300,19 @@ def classify_ssh_failure(
             "bad remote forwarding specification",
         )
     ):
-        return PeerSshFailure(REASON_FORWARDING_REFUSED, "path_occupied", detail, returncode, now)
-    if any(
-        tok in low
-        for tok in (
-            "permission denied (",
-            "authentication failed",
-            "enter passphrase",
-            "passphrase for key",
-            "verification code",
-            "keyboard-interactive",
-        )
-    ):
-        sub = "password_or_code" if any(k in low for k in ("password", "keyboard-interactive", "code")) else "publickey"
+        sub = "return_port_refused" if "failed for listen port 0" in low else "path_occupied"  # v3: sshd picks the port
+        return PeerSshFailure(REASON_FORWARDING_REFUSED, sub, detail, returncode, now)
+    if any(tok in auth for tok in ("permission denied (", "authentication failed", "enter passphrase",
+                                   "passphrase for key", "verification code", "keyboard-interactive",
+                                   "too many authentication failures")):  # sshd's MaxAuthTries: the same keys fail
+        sub = ("password_or_code" if any(k in auth for k in ("password", "keyboard-interactive", "code"))
+               else "publickey")
         return PeerSshFailure(REASON_AUTH_REQUIRED, sub, detail, returncode, now)
     # A successful mux/forward only establishes the path to the remote SSH server.
     if stage == "probe":
-        return PeerSshFailure(
-            REASON_REMOTE_DOOR_UNREACHABLE,
-            "open_failed" if "open failed" in low else "probe_failed",
-            detail,
-            returncode,
-            now,
-        )
+        sub = ("peer_cert_mismatch" if "peercertmismatch" in low else  # v3: the type name a failed pin leaves
+               "open_failed" if "open failed" in low else "probe_failed")
+        return PeerSshFailure(REASON_REMOTE_DOOR_UNREACHABLE, sub, detail, returncode, now)
     if was_up and ("not responding" in low or stage == "check"):
         return PeerSshFailure(REASON_SESSION_HUNG, "keepalive_timeout", detail, returncode, now)
     if any(
@@ -461,8 +475,17 @@ def _default_uds_probe(local_end: pathlib.Path, timeout_sec: float) -> Tuple[boo
     )
 
 
+def _win() -> Any:
+    from ouroboros import peer_win_ssh  # the Windows twins (that module imports this one)
+
+    return peer_win_ssh
+
+
 def _build_ssh_env(drive_root: pathlib.Path) -> Dict[str, str]:
     from ouroboros.process_scope import SCOPE_VALUE, installation_marker, shed_scopes
+
+    if IS_WINDOWS:
+        return _win().build_windows_ssh_env(drive_root)
 
     in_pytest = "OUROBOROS_PYTEST_ACTIVE" in os.environ or "PYTEST_CURRENT_TEST" in os.environ
     base = {
@@ -497,6 +520,9 @@ def _read_bounded_command_output(
     stopping: Callable[[], bool],
 ) -> PeerSshCommandResult:
     """Drain both pipes while the bounded command still belongs to a running channel."""
+    if IS_WINDOWS:
+        return _win().read_bounded_windows_output(proc, argv, timeout_sec, stopping=stopping,
+                                                  stdout_max=_STDOUT_MAX_BYTES, stderr_max=_STDERR_MAX_BYTES)
     deadline = time.monotonic() + max(0.1, float(timeout_sec))
     out, err = bytearray(), bytearray()
     err_bytes = 0
@@ -560,6 +586,8 @@ def request_owned_ssh_stop(proc: subprocess.Popen, *, graceful: bool = False) ->
     concurrent poll owns it, do not wait on the Panic path or signal a number
     without its witness; leave settlement to the holder and durable stop.
     """
+    if IS_WINDOWS:  # Job-contained children: TerminateJobObject, no waitpid/process-group witness
+        return _win().request_windows_ssh_stop(proc)
     row = {"pid": proc.pid, "requested": False}
     if proc.returncode is not None:
         return {**row, "exited": True}
@@ -606,6 +634,8 @@ def unsupported_command() -> PeerSshCommandResult:
 
 def retire_custody_row(drive_root: pathlib.Path, proc: subprocess.Popen) -> None:
     row = getattr(proc, "_ouroboros_custody", None)
+    if IS_WINDOWS and proc.poll() is not None:
+        _win().release_windows_job(proc)
     if proc.poll() is not None and isinstance(row, dict):
         try:
             from ouroboros.owned_shutdown import forget_ledgered_rows
@@ -635,6 +665,8 @@ def _run_ssh_subproc(
         nonlocal spawned
         spawned = child
         child._peer_ssh_holder = owner
+        if IS_WINDOWS:  # suspended → kill-on-close Job → resumed, or never run
+            _win().contain_suspended_ssh(child, lambda: shutdown_begun(False))
         # Panic may have snapped its registries while Popen was in flight.
         if shutdown_begun(False):
             request_owned_ssh_stop(child)
@@ -658,11 +690,13 @@ def _run_ssh_subproc(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=_build_ssh_env(drive_root),
+            **(_win().windows_suspended_spawn_kwargs() if IS_WINDOWS else {}),
         )
-    except RuntimeError as exc:
+    except RuntimeError as exc:  # typed on Windows: containment refused (non-retryable) or stopped while suspended
+        refusal = _win().windows_spawn_refusal(exc, spawned) if IS_WINDOWS else OSError(str(exc))
         if spawned is not None:
             _forget_ssh_subproc(spawned)
-        raise OSError(str(exc)) from exc
+        raise refusal from exc
     result = None
     try:
         result = _read_bounded_command_output(proc, argv, timeout_sec, stopping=lambda: shutdown_begun(False))
@@ -719,7 +753,7 @@ def run_bounded_command(
     except FileNotFoundError:
         return PeerSshCommandResult(255, "", "ssh executable not found", False, REASON_SSH_NOT_FOUND)
     except OSError as exc:
-        return PeerSshCommandResult(255, "", str(exc), reason=REASON_SESSION_CLOSED)
+        return PeerSshCommandResult(255, "", str(exc), reason=getattr(exc, "peer_ssh_reason", REASON_SESSION_CLOSED))
     if done.returncode == 255 and not done.overflow and not done.timed_out:
         return replace(done, reason=classify_ssh_failure(done.stderr, returncode=255, was_up=was_up).reason)
     return done
@@ -735,8 +769,9 @@ def run_oneshot_command(
     ssh_executable: Optional[str] = None,
     allow_identity_agent: bool = True,
     shutdown_begun: Callable[[bool], bool],
+    client_version: Optional[Tuple[int, int]] = None,
 ) -> PeerSshCommandResult:
-    """Execute one standalone SSH command without agent or port/socket forwardings."""
+    """Execute one standalone SSH command without agent or port/socket forwardings (``client_version``: Windows)."""
     try:
         validate_ssh_alias(alias)
         remote_cmd = _format_remote_command(command)
@@ -751,6 +786,7 @@ def run_oneshot_command(
         remote_command=remote_cmd,
         allow_identity_agent=allow_identity_agent,
         connect_timeout_sec=connect_timeout_sec,
+        client_version=client_version,
     )
     return run_bounded_command(
         argv, drive_root=pathlib.Path(drive_root), timeout_sec=timeout_sec, was_up=False, shutdown_begun=shutdown_begun

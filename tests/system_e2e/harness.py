@@ -160,6 +160,7 @@ SCENARIOS = {
     # The first «Multibrain» step on the two-install stand (two_isolated_servers).
     "S45": ("two installations of one owner: introduction at both owner doors, a letter refused until the six digits are confirmed on each side, A's delegate_to_ouroboros letter becomes one link-key-authored root on B under its ceiling, B's ask_sender question wakes A asleep in delegate_wait and delegate_answer's answer wakes the same root, B's result returns into A's work; B never starts work on A, B's pause refuses A's next letter before any work and B's revocation makes A's key link_unknown", LANE_MOCK),
     "S46": ("two installations of one owner exchange standalone messages: B, which may not start work on A, writes A a note; with A's consciousness Off the note is saved in the link's room as heard, with no model call and no task there; with it On the next note starts one focus turn whose reply returns to B once, never as the owner's words, and each sender's room shows its words delivered only from the receiver's typed answer", LANE_MOCK),
+    "S47": ("Linux terminal: discover the running installation, join the caller's Project, steer a held turn and render its progress, detach before the answer, then reopen saved history and recall the answer in a new turn", LANE_MOCK),
 }
 
 MOCK_SLUG = "openai-compatible::mock-model"
@@ -272,6 +273,36 @@ class NoticeFrameError(AssertionError):
     """A user turn opens with the local notice's own header but not with its whole frame: an unexpected wire."""
 
 
+def _opens_paged(text: str) -> str:
+    """The end line a paged local send's first message names (the notice's whole header, and that end line nowhere
+    after it), else ""."""
+    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_LOCAL, LOCAL_NOTICE_END
+
+    lead, trail = HOST_CONTEXT_NOTICE_LOCAL.split(LOCAL_NOTICE_END)
+    opening = "[SYSTEM NOTICE]\n" + lead
+    named = _NOTICE_END_LINE.match(text, len(opening)) if text.startswith(opening) else None
+    paged = named and text.startswith(trail + "\n\n", named.end()) and text.find("\n" + named.group(0), named.end()) < 0
+    return named.group(0) if paged else ""
+
+
+def _paged_notice(text: str, end: str):
+    """How a user turn of a paged local send (``ouroboros.local_request_pages``) carries the notice: ``"skip"`` for its
+    host text alone (the first message, which opens with the notice's header and holds no end line, or a later page
+    under its continuation header), the person's text after the end line for the turn's message (its continuation
+    header, the rest, the end line ``end`` its first message named, a blank line), None for any other text. The end
+    line is one neither the record nor the person's words hold (``local_notice_end``): its first occurrence ends it."""
+    from ouroboros.local_request_pages import PAGE_HEAD, TURN_HEAD
+
+    if text.startswith(PAGE_HEAD):
+        return "skip"
+    if text.startswith(TURN_HEAD):
+        closing = text.find("\n" + end + "\n\n")
+        if closing < 0:
+            raise NoticeFrameError(f"a turn's message without its end line {end}: {text[:200]!r}")
+        return text[closing + len(end) + 3:]
+    return None
+
+
 def _after_local_notice(text: str):
     """``text`` past the host context notice it opens with, framed exactly as ``ouroboros.llm_messages.local_notice``
     frames it (``[SYSTEM NOTICE]``, ``HOST_CONTEXT_NOTICE_LOCAL`` naming the end line, a blank line, the body, the end
@@ -324,21 +355,81 @@ def turn_texts(body: dict) -> list:
     loopback (local) routes, where the notice is always sent: on a route that sends none, a first message that itself
     begins with a whole quoted notice frame would lose that quote, so a stand on another route must not use this
     reader unchanged. The strict-template
-    copy of #4770 (adjacent user turns joined by ``\\n\\n---\\n\\n``) keeps the notice at the same place."""
-    texts, first = [], True
+    copy of #4770 (adjacent user turns joined by ``\\n\\n---\\n\\n``) keeps the notice at the same place. A paged send
+    (``ouroboros.local_request_pages``) carries the notice over several messages: its pages are skipped, and the turn's
+    own message keeps what follows the end line (the person's words, then the host rows glued after them)."""
+    texts, first, paged = [], True, ""  # paged: the end line of a paged send whose turn's message is still ahead
     for message in body.get("messages") or []:
         if not isinstance(message, dict) or message.get("role") == "system":
             continue
         if first:
             first = False
             if message.get("role") == "user":
+                if paged := _opens_paged(message_text(message)):
+                    continue  # host text alone: the notice goes on in the messages after it
                 message = _without_local_notice(message)
+        elif paged and message.get("role") == "user":
+            cut = _paged_notice(message_text(message), paged)  # a later page, or the turn's message after the end line
+            if cut == "skip":
+                continue
+            if cut is not None:
+                message, paged = {**message, "content": cut}, ""
         if message.get("role") != "user":
             continue
         text = message_text(message)
         if text.strip():
             texts.append(text)
+    if paged:  # a header without its end line and no turn's message after it: a half-framed notice
+        raise NoticeFrameError(f"local notice never reaches its end line {paged}")
     return texts
+
+
+def stand_inputs(body: dict) -> list[tuple[str, str]]:
+    """Input heads for the browser stands' marker-routed model stubs, not a parser for arbitrary owner text.
+
+    These fixtures put their prompts on the first line of a user row. Bracketed and heading-led rows are context
+    in this fixture grammar (Reply, program history, clock, return facts, etc.), except the named input frames
+    below. Never look inside such a row or split on TURN_SEPARATOR: a quoted body can contain that separator too.
+    Keep only the input line for evidence, excluding any host suffix, quote, image or history glued after it.
+    """
+    from ouroboros.loop_messages import _owner_marked_content
+
+    tag = _owner_marked_content("").rstrip()
+    inputs = []
+    for index, text in enumerate(turn_texts(body)):
+        text = text.lstrip()
+        if text == tag or text.startswith((tag + " ", tag + "\n")):
+            kind, text = "live", text[len(tag):].lstrip()
+        elif index == 0 and text.startswith("[OBJECTIVE_AUTHOR] "):
+            # An authored objective starts after the closed heading (context.build_user_content).
+            head, end, text = text.partition(" [/OBJECTIVE_AUTHOR]\n\n")
+            if not end or "\n" in head:
+                continue
+            kind = "objective"
+        elif index == 0 and text.startswith("[CONTINUE] Continue was requested for task "):
+            kind = "continue"  # owner_continue.work_order_text; its predecessor's words are not this input
+        elif text.startswith(("[", "#")):
+            continue
+        else:
+            kind = "plain"
+        inputs.append((kind, text.partition("\n")[0]))
+    return inputs
+
+
+def stand_marker(inputs, identify):
+    """Newest separate opening supersedes earlier ones; an unmarked live follow-up keeps its current work."""
+    for kind, line in reversed(inputs):
+        marker = identify(line)
+        if marker or kind != "live":
+            return marker
+    return ""
+
+
+def stand_prompt_facts(inputs):
+    """Capture the opening and recent input heads, independently of which marker the stand selected."""
+    shown = inputs if len(inputs) <= 4 else inputs[:1] + inputs[-3:]
+    return {"inputs": [{"kind": kind, "text": line[:512], "chars": len(line), "clipped": len(line) > 512}
+                       for kind, line in shown], "omitted": len(inputs) - len(shown)}
 
 
 def body_text(body: dict) -> str:
@@ -1713,7 +1804,7 @@ def conversation_turn_row(oracle: ArtifactOracle, task_id: str, *, timeout: floa
     Since #2654 an owner turn is not an in-process actor without a queue row: routing
     admits it to a ``WORKERS`` slot with ``lane="conversation"``
     (``supervisor/conversation_lane.py``), publishing its RUNNING row first and never
-    PENDING, outside ``MAX_WORKERS`` and the project leases, with ``_execution_owner``
+    PENDING, outside ``MAX_WORKERS`` and the folder lanes, with ``_execution_owner``
     naming its origin (``direct``) and carrier (``worker``); a ready carrier process
     holds it. Fails by name on a missing row (the retired in-process actor), a PENDING
     row, a project-lane or pooled row, a disclosed inline executor, or a slot no live

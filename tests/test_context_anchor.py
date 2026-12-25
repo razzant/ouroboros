@@ -9,6 +9,7 @@ conversation's own and keep a stated window honest against what the model accept
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -96,6 +97,35 @@ def test_a_substituted_answer_or_unknown_cache_semantics_leave_the_anchor_unchan
     assert main_input_anchor(usage, unknown, rewrite_epoch=0) == (None, None)
     _accept(_settled(usage, prompt=50_000, estimate=40_000, provider="gigachat"), unknown, round_idx=5)
     assert main_input_anchor(usage, unknown, rewrite_epoch=0)[0].input_tokens == 50_000  # no cache: a total
+
+
+@pytest.mark.parametrize("served", ["first", "second", ""], ids=["same-instance", "new-instance", "instance-unproved"])
+def test_an_accepted_local_count_needs_its_own_tokenizer_for_a_new_anchor(served, monkeypatch):
+    from ouroboros import capability_evidence, context_window
+
+    plan = replace(_plan(model="local-fixture", provider="local", window=80_000),
+                   density_scope="first", cold_sample=("route-account-1", "local-fixture", 20_000, 1.5, "medium"))
+    usage = _settled({}, prompt=24_000, estimate=20_000, provider="local")
+    _accept(usage, plan, round_idx=1, candidate=SimpleNamespace(density_scope="first"))
+    assert main_input_anchor(usage, plan)[0].input_tokens == 24_000
+    observations, prices = [], []
+    monkeypatch.setattr(context_window, "record_observation", lambda *a, **kw: observations.append(kw))
+    monkeypatch.setattr(capability_evidence, "record_token_density", lambda *a, **kw: prices.append(kw))
+    _settled(usage, prompt=30_000, estimate=20_000, provider="local")
+    answered = record_input_anchor(usage, plan, round_idx=2, estimate_tokens=20_000,
+                                   candidate=SimpleNamespace(density_scope=served, prompt_tokens_exact=30_000),
+                                   start_price={"calibration": "local-fixture"})
+    assert answered.density_scope == served
+    anchor, floor = main_input_anchor(usage, answered)
+    if served != "first":
+        assert answered.cold_sample is None and main_input_anchor(usage, plan)[1] == 24_000
+    if served:
+        assert (anchor.input_tokens, floor) == (30_000, 30_000)
+        assert [row["accepted"] for row in observations] == [30_000]
+        assert [row["tokenizer"] for row in prices] == [served]
+    else:
+        assert (anchor, floor) == (None, None)
+        assert observations == prices == []
 
 
 def test_a_count_that_cannot_be_this_requests_input_teaches_nothing():
@@ -200,7 +230,7 @@ def test_the_facts_line_states_where_the_size_comes_from():
                           tool_schemas=[], context_fit_plan=None, round_idx=1482, tools=None)
     line = context_facts_line(ctx, money={})
     assert "round 1481 accepted 874,829, +5,171 since" in line
-    assert "window unknown (largest accepted input 903,762)" in line  # no bound plan in this fixture
+    assert "| window unknown | window evidence: largest accepted input 903,762 |" in line  # no bound plan here
     assert "free unknown" in line
     usage.update(_context_capacity_total_tokens=1_000_000, _context_window_reading_tokens=1_000_000)
     assert "free ~54,464" in context_facts_line(ctx, money={})

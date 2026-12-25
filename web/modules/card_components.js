@@ -17,7 +17,11 @@ const COMMIT_TYPES = new Set(['action', 'form']);
 const submitId = (component) => COMMIT_TYPES.has(component?.type) ? component.submit?.id : undefined;
 const SENT = { status: 'success', message: 'Sent ✓' };
 const WAITING = { status: 'success', message: 'Saved · the task reads it when it continues' };
-const OWED = { status: 'warning', message: 'Saved, not delivered yet. Press again to retry.' };
+const OWED = { status: 'warning', message: 'Saved. Delivery not confirmed. Press again to retry.' };
+const OWED_CHECK = { status: 'warning', message: 'Saved. Delivery not confirmed. Press again to check.' };
+const REPEAT_FORM_GUIDANCE = 'Submit the same values you sent before to check or retry it. Different values start a new submission; both could arrive.';
+const OWED_FORM_MATCH = { status: 'warning', message: `Saved. Delivery not confirmed. ${REPEAT_FORM_GUIDANCE}` };
+const OWED_FORM = { status: 'warning', message: 'Delivery of the saved submission is unconfirmed. Submitting again starts a new submission; both could arrive.' };
 const STALE = { status: 'warning', message: 'This card changed since it was drawn. Look at the new version first.' };
 const KEPT_STALE = { status: 'warning', message: 'This kept copy is out of date. In the chat, remove it and keep it again.' };
 
@@ -54,19 +58,22 @@ export async function postCardDecision(body) {
 }
 
 // A recorded press: owed, waiting in its paused author's mailbox until it reads it, or sent.
-const recordedFeedback = (entry) => (entry.delivery === 'owed' ? OWED : entry.reason_code === 'awaiting_recipient_read' ? WAITING : SENT);
+const owedFeedback = (entry, repeatableForm = false) => repeatableForm ? OWED_FORM_MATCH
+    : entry.reason_code === 'mailbox_write_unconfirmed' ? OWED_CHECK : OWED;
+const recordedFeedback = (entry) => (entry.delivery === 'owed' ? owedFeedback(entry) : entry.reason_code === 'awaiting_recipient_read' ? WAITING : SENT);
 
 // What a press's answer means for its control: the feedback it shows, whether the same request id is retried by the
 // next press (no answer, a server failure, delivery still owed), whether the control locks (gone, or a `once`
 // control that already counted) and whether the card changed since it was drawn (`stale`: its current revision).
-function pressOutcome(status, body = {}) {
+function pressOutcome(status, body, repeatableForm) {
     if (status === 200 && body.ok !== false) return { feedback: body.reason_code === 'awaiting_recipient_read' ? WAITING : SENT, sent: true };
-    if (status === 202) return { feedback: OWED, retry: true };
+    if (status === 202) return { feedback: owedFeedback(body, repeatableForm), retry: true };
     if (status === 409 && body.reason_code === 'card_stale') return { feedback: STALE, stale: Number(body.revision) || 1 };
     if (status === 409 && body.reason_code === 'card_action_once') {
         // Another press of this once control won; while it is still owed, the next press retries that one.
         const winner = body.winner || {};
-        if (winner.delivery === 'owed' && winner.request_id) return { feedback: OWED, retryWith: String(winner.request_id) };
+        if (winner.delivery === 'owed' && winner.request_id) return { feedback: owedFeedback(winner), retryWith: String(winner.request_id) };
+        if (winner.reason_code === 'awaiting_recipient_read') return { feedback: WAITING, lock: true };
         return { feedback: { status: 'success', message: 'Already sent ✓' }, lock: true };
     }
     if (status === 404) {
@@ -80,7 +87,8 @@ function pressOutcome(status, body = {}) {
         return { feedback: { status: 'error', message: `Not sent: ${body.error || `HTTP ${status}`}` } };
     }
     const reason = body.error ? `: ${body.error}` : (status ? ` (HTTP ${status})` : '');
-    return { feedback: { status: 'error', message: `Not sent${reason}. Press again to retry.` }, retry: true };
+    const next = repeatableForm ? REPEAT_FORM_GUIDANCE : 'Press again to retry.';
+    return { feedback: { status: 'warning', message: `Submission not confirmed${reason}. ${next}` }, retry: true };
 }
 
 /**
@@ -115,6 +123,10 @@ export function createCardPresses({ cardId, post = postCardDecision, newId = new
         },
         locked: (actionId) => locked.has(actionId),
         lockedFeedback: (actionId) => locked.get(actionId) || null,
+        retainedFormValues(actionId, requestId) {
+            const press = unsettled.get(actionId);
+            return press?.requestId === requestId && press?.request?.values != null;
+        },
         /** The card's `submissions_summary`: each control's latest press decides — owed is retried, a counted `once` locks. */
         adopt(summary, onceIds) {
             const latest = new Map();
@@ -148,7 +160,7 @@ export function createCardPresses({ cardId, post = postCardDecision, newId = new
                 } else if (entry.delivery === 'owed' && entry.request_id && !inFlight.has(actionId) && !locked.has(actionId)
                         && prior?.feedback !== WAITING && (once || !prior || same)) {
                     unsettled.set(actionId, { ...(same ? prior : {}), requestId: entry.request_id, anyValues: once, recorded: true,
-                        ...(same && prior.feedback ? { feedback: OWED } : {}) });
+                        ...(same && prior.feedback ? { feedback: owedFeedback(entry, !once && prior.request?.values != null) } : {}) });
                 }
             }
         },
@@ -175,14 +187,18 @@ export function createCardPresses({ cardId, post = postCardDecision, newId = new
                 answer = { status: 0, body: { error: error?.message || String(error) } };
             }
             inFlight.delete(actionId);
-            let outcome = pressOutcome(answer?.status ?? 0, answer?.body || {});
+            const repeatableForm = !once && values !== null;
+            let outcome = pressOutcome(answer?.status ?? 0, answer?.body || {}, repeatableForm);
             const receipt = flight.receipt;
-            if (receipt && receipt.delivery !== 'owed') {
+            if (once && locked.get(actionId) === SENT) {
+                // The winner's read can arrive in this window before our losing HTTP response.
+                outcome = { sent: true, feedback: SENT };
+            } else if (receipt && receipt.delivery !== 'owed') {
                 // A counted press cannot become unsent; a confirmed read also cannot become a wait again.
                 outcome = { sent: true, feedback: outcome.feedback === SENT ? SENT : recordedFeedback(receipt) };
             } else if (receipt && (outcome.retry || outcome.retryWith === flight.requestId)) {
                 // The original body is no longer needed for recovery, even if HTTP returned no answer.
-                outcome = { feedback: OWED, retry: true, recorded: true };
+                outcome = { feedback: owedFeedback(receipt, repeatableForm), retry: true, recorded: true };
             }
             const feedback = outcome.stale ? { ...outcome.feedback, stale: outcome.stale } : outcome.feedback;
             if (outcome.retryWith) unsettled.set(actionId, { requestId: outcome.retryWith, anyValues: true, recorded: true, feedback });
@@ -260,7 +276,9 @@ export function mountCardComponents(mount, card, { presses = createCardPresses({
             const lockedFeedback = presses.lockedFeedback(id);
             if (lockedFeedback) componentState[slot] = lockedFeedback;
             else if (!presses.pending(id) && ['owed', 'delivered', 'forwarded'].includes(recorded?.delivery)) {
-                const next = recordedFeedback(recorded);
+                const next = recorded.delivery === 'owed' && component.type === 'form' && component.submit.once !== true
+                    ? (presses.retainedFormValues(id, recorded.request_id) ? OWED_FORM_MATCH : OWED_FORM)
+                    : recordedFeedback(recorded);
                 if (!shown || (shown === WAITING && next === SENT) || (shown.requestId && (shown.status !== 'success' || next === SENT))) {
                     componentState[slot] = next !== SENT && recorded.request_id ? { ...next, requestId: recorded.request_id } : next;
                 }

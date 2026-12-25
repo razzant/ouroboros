@@ -208,9 +208,10 @@ def test_the_compact_summary_of_another_store_never_consumes_the_recovered_start
         entry = _bind_without_state(tmp_path, gateway, transport, rid)
     instance, _ = runtime
     monkeypatch.setattr(Engine, "store_identity", "store-b")  # the daemon serves another store now
-    Engine.wakes.append(_wake("timeout", [_summary("running")]))
     instance._watch([entry], hold=False)
-    assert not instance.observation(rid), "an unrecognized summary is no execution fact"
+    fact = instance.observation(rid)
+    assert not fact["answered"] and fact["error_code"] == "run_store_mismatch"
+    assert not Engine.requests and not Engine.detail_reads
     assert current.run(tmp_path, rid).resume_start_state == "unknown"
     assert not _rows(tmp_path, custody.START_STATE_OBSERVED) and not owner_pause.fence_closed(_fence(tmp_path))
     monkeypatch.setattr(Engine, "store_identity", "store-a")  # the genuine store answers again
@@ -218,6 +219,40 @@ def test_the_compact_summary_of_another_store_never_consumes_the_recovered_start
     instance._watch([entry], hold=False)
     assert current.run(tmp_path, rid).resume_start_state == "running"
     assert len(_rows(tmp_path, custody.START_STATE_OBSERVED, "lost")) == 1
+
+
+@pytest.mark.parametrize("detail_fallback", [False, True])
+def test_compact_watch_omits_a_foreign_recovered_run_without_skipping_its_neighbor(tmp_path, runtime, monkeypatch,
+                                                                              detail_fallback):
+    instance, _ = runtime
+    entry = started(tmp_path, daemon_store_id="store-a", window_started_at="")
+    neighbor = started(tmp_path, rid="run-two", tid="task-two", daemon_store_id="store-b", window_started_at="")
+    assert entry.resume_start_state is None and neighbor.resume_start_state is None
+    monkeypatch.setattr(Engine, "store_identity", "store-b")
+    Engine.details.update({entry.run_id: terminal(entry.run_id, "foreign"), neighbor.run_id: terminal(neighbor.run_id)})
+    original_wait = Engine.wait_run_attention
+
+    def wait(self, targets, **kwargs):
+        if targets != [{"runId": obs.PROBE_RUN_ID, "seen": None}]:
+            Engine.wakes.append(ClaudexorUnavailable("not_found", "no such route", status_code=404)
+                if detail_fallback else _wake("attention", [_summary("succeeded")] * len(targets), range(len(targets))))
+        return original_wait(self, targets, **kwargs)
+
+    monkeypatch.setattr(Engine, "wait_run_attention", wait)
+    instance._watch([entry, neighbor], hold=False)
+    assert Engine.requests[0]["targets"] == [{"runId": neighbor.run_id}]
+    assert Engine.detail_reads == [neighbor.run_id]
+    assert current.run(tmp_path, neighbor.run_id).terminal_source
+    assert not current.run(tmp_path, entry.run_id).terminal_source and entry.run_id not in instance.seen
+    assert not instance.observation(entry.run_id)["answered"]
+
+    instance._drop_observer_gateway()
+    monkeypatch.setattr(Engine, "store_identity", "store-a")
+    Engine.details[entry.run_id] = terminal(entry.run_id, "original")
+    instance._observe(entry)
+    fresh = current.run(tmp_path, entry.run_id)
+    assert Engine.detail_reads == [neighbor.run_id, entry.run_id]
+    assert body._read_source(tmp_path, fresh, fresh.terminal_source)["primaryOutput"]["text"] == "original"
 
 
 def test_attention_fetches_the_question_before_the_token_is_acknowledged(tmp_path, runtime):
@@ -352,6 +387,25 @@ def test_a_catalog_hole_never_blocks_the_old_read(tmp_path, runtime):
     step()
     assert Engine.detail_reads == [entry.run_id], "the question could not be asked; the old read ran regardless"
     assert instance.observation(entry.run_id)["run_state"] == "running" and instance._compact_wait is False
+
+
+def test_an_unread_catalog_in_the_pass_switches_nothing_off_and_is_asked_again(tmp_path, runtime, caplog):
+    """The gateway raises ``malformed_response`` for a catalog that is not a list of operation objects (Astra r3):
+    the compact pass reads it as "not supported this beat", never as the wait route's refusal."""
+    instance, step = runtime
+    entry = started(tmp_path)
+    Engine.details[entry.run_id] = {"summary": {"runId": entry.run_id, **RUNNING}, "lastSeq": 1,
+                                    "pendingInteractions": []}
+    Engine.catalog.append(ClaudexorUnavailable("malformed_response", "operation catalog is not a list of objects",
+                                               status_code=200))
+    caplog.set_level(logging.WARNING, logger=body.__name__)
+    step()
+    assert obs._SUPPORT == {} and run_events._SUPPORT == {}, "nothing remembered of a catalog that was not read"
+    assert instance._compact_wait is False and Engine.probes == [] and Engine.requests == []
+    assert not any("compact wait unusable" in record.message for record in caplog.records)
+    step()  # the old read runs and asks the question again: the readable catalog and the probe answer it
+    assert Engine.detail_reads == [entry.run_id] and Engine.probes == [0]
+    assert obs._SUPPORT.get(("4.8.1", "sha-attention")) is True and instance._compact_wait is True
 
 
 @pytest.mark.parametrize("refusal", [_retryable("store_closed"),

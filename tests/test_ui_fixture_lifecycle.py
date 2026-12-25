@@ -27,6 +27,7 @@ from ouroboros.subagent_worktrees import _force_rmtree
 from ouroboros.test_environment import RETENTION_MARKER
 from ouroboros.test_evidence import EVIDENCE_ENV
 from tests import test_ui_smoke_playwright as ui
+from tests._shared import suite_python
 from tests.candidate_checkout import SENTINEL_PATH, VERSION_PATH, CandidateError, candidate_checkout
 from tests.test_candidate_checkout import source as source_fixture
 
@@ -468,10 +469,16 @@ def test_ui_fixture_preserves_reap_diagnostic_when_parent_survives(tmp_path, mon
     monkeypatch.setattr(ui, "_free_port", lambda: 27991)
     monkeypatch.setattr(ui, "_wait_health", lambda _: None)
     monkeypatch.setattr(ui, "_wait_supervisor_ready", lambda _: None)
+    # The interpreter validated is the one launched, with the server's own env and cwd: on POSIX suite_python(), which
+    # keeps a gate's verified managed site (outside a gate it is sys.executable, so a sentinel stands in for it); on
+    # Windows the base interpreter the venv names.
+    chosen = str(getattr(sys, "_base_executable", sys.executable))
+    if os.name != "nt":
+        chosen = str(tmp_path / "suite-python-sentinel" / "bin" / "python")
+        monkeypatch.setattr(ui, "suite_python", lambda: chosen)
     gen = ui.direct_server_with_data.__wrapped__(tmp_path, copy, SimpleNamespace())
     next(gen)
-    # The interpreter validated is the one launched, with the server's own env and cwd.
-    assert probed == spawned and spawned[0][0] == ui._fixture_interpreter()
+    assert probed == spawned and probed[0][0] == spawned[0][0] == chosen
     expected = subprocess.TimeoutExpired if reap_result == "clean" else RuntimeError
     with pytest.raises(expected) as failure:
         gen.close()
@@ -703,7 +710,7 @@ def test_a_real_signal_timeout_in_the_fixtures_readiness_wait_keeps_its_log_past
     evidence = diagnostic_directory(tmp_path / "evidence", "startup-timeout-" + scenario)
     done = subprocess.run(
         [sys.executable, "-I", "-S", str(_REPO / "scripts" / "safe_test.py"), "--evidence-dir", str(evidence), "--",
-         sys.executable, str(entry), "tests/", "-p", "tests.conftest", "-o", "addopts=", "--rootdir", str(suite),
+         suite_python(), str(entry), "tests/", "-p", "tests.conftest", "-o", "addopts=", "--rootdir", str(suite),
          "--confcutdir", str(suite), "-q", "--tb=short", "-p", "no:cacheprovider"],
         cwd=_REPO, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     output = done.stdout + done.stderr

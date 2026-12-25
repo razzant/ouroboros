@@ -381,9 +381,12 @@ def test_keyboard_choice_focus_ring_and_the_chosen_value_survive_save(direct_ser
                 open_settings(page, "permissions")
 
             def press(value: str, key: str) -> None:
+                button = page.locator(f'{group} [data-setting-value="{value}"]')
+                expect(button).to_be_enabled()  # The initial settings read disables the strip until it has a value.
                 page.keyboard.press("Shift")  # keyboard modality: script focus then counts as keyboard focus
-                page.locator(f'{group} [data-setting-value="{value}"]').focus()
-                with page.expect_response('**/api/settings'):
+                button.focus()
+                expect(button).to_be_focused()
+                with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/api/settings")):
                     page.keyboard.press(key)
                 expect(setting_row(page, 'OUROBOROS_TASK_REVIEW_MODE').locator('[data-setting-result]')).to_contain_text('Saved')
 

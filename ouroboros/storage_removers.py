@@ -33,10 +33,10 @@ from ouroboros import maintenance_jobs, store
 # shrink its bytes (job rows), and ``engine``. Every server retirer of a disposable plane is named here, so
 # a pass that keeps everything is a fact the page shows, never a silent no-op.
 PLACE_REMOVERS: Dict[str, tuple] = {
-    "model_calls": ("evidence_packing",),
+    "model_calls": (),
     "engine": ("engine",),
-    "task_results": ("evidence_packing", "record_compression", "runtime_retirement", "saved_states"),
-    "archives": ("evidence_packing", "record_compression"),
+    "task_results": ("record_compression", "runtime_retirement", "saved_states"),
+    "archives": ("record_compression",),
     "work_folders": ("drive_settlement", "custody_trash"),
     "working_copies": ("copy_retirement",),
     "session_scratch": ("session_scratch_release", "custody_trash"),
@@ -62,7 +62,7 @@ _recent_lock = threading.Lock()
 class StorageRemover(TypedDict):
     """One remover of a place: a maintenance job's row, a server retirer pass's row or the engine's last retention pass."""
 
-    id: str  # engine | runtime_retirement | saved_states | custody_trash | evidence_packing | record_compression | drive_settlement | copy_retirement | review_checkout_prune | session_scratch_release | engine_runtime_prune
+    id: str  # engine | runtime_retirement | saved_states | custody_trash | record_compression | drive_settlement | copy_retirement | review_checkout_prune | session_scratch_release | engine_runtime_prune
     state: str  # a job: pending | running | done | failed | never | unsupported | unavailable; the engine: completed | held | truncated | failed | none | unavailable | unsupported
     at: Optional[str]  # the job row's last write; the engine pass's end
     last_error: NotRequired[Dict[str, str]]  # a job whose last run threw: {class, at}, until a run returns normally
@@ -125,8 +125,8 @@ def _job(name: str, rows: Optional[Dict[str, Dict[str, Any]]], place: str) -> St
         since = sorted(str(hold["since"]) for hold in holds if hold.get("since"))
         if since:
             fact["held_since"] = since[0]
-        if row.get("errors"):
-            fact["errors"], fact["first_error"] = len(row["errors"]), str(row["errors"][0])
+    if row.get("errors") and ("holds" in fact or name == _RETIREMENT_JOB):
+        fact["errors"], fact["first_error"] = len(row["errors"]), str(row["errors"][0])
     return fact
 
 
@@ -291,6 +291,8 @@ def _not_ok_phrase(fact: StorageRemover) -> str:
         error = fact.get("last_error")
         if error:
             return f"{fact['id']}: last run threw {error['class']} at {error['at']}"
+        if fact["id"] == _RETIREMENT_JOB and state == "pending" and fact.get("errors"):
+            return f"{_RETIREMENT_JOB}: pending with errors"
         return f"{fact['id']}: {state}" if state in ("failed", "unavailable") else ""
     if state in ("none", "unavailable", "unsupported"):
         return f"engine retention: {state}"

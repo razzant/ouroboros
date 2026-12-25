@@ -241,6 +241,106 @@ def test_a_failed_preparation_leaves_the_incumbent_serving_and_opens_nothing_mor
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('boundary', ['connector_settings', 'connector_deadline', 'post_open_read'])
+def test_owner_end_withdraws_sequential_replacement_before_adoption(host_world, monkeypatch, boundary):
+    """End beats the final native settings read and also closes an already-open wire while a probe is still owned."""
+    from contextvars import ContextVar
+    from threading import Event
+    from types import SimpleNamespace
+    import time
+
+    from ouroboros import config, live_connections, live_conversation, live_usage
+    from ouroboros.extension_plugin_api import PluginAPIImpl
+    from ouroboros.live_connections import PreparedConnection
+    from ouroboros.usage_ledger import UsageLockUnavailable
+
+    fit, check = PreparedConnection._fit, live_conversation.ConversationHost.check
+    settings, budget = PluginAPIImpl.get_settings, live_usage.check_live_budget
+    tagged, entered, unlock = ContextVar('replacement-check', default=False), Event(), Event()
+    second, receives = [], []
+    clock, busy = [0.0], []
+    if boundary == 'connector_deadline':
+        monkeypatch.setattr(config, 'get_task_idle_timeout_sec', lambda: 1)
+        monkeypatch.setattr(live_connections, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    async def fitted(lease, *args, **kwargs):
+        await fit(lease, *args, **kwargs)
+        if lease.view.connection_number == 2:
+            second.append(lease)
+            assert not lease.ahead
+            receive = lease.session.receive
+
+            async def receiving():
+                receives.append(True)
+                return await receive()
+            lease.session.receive = receiving
+
+    def read_settings(api, keys):
+        values = settings(api, keys)
+        if (boundary != 'post_open_read' and second and list(keys) == ['XAI_API_KEY']
+                and asyncio.current_task() is second[-1].task and not entered.is_set()):
+            if boundary == 'connector_deadline':
+                assert busy == [True]
+                clock[0] = 2.0  # the adapter's final settings read crossed the existing wait window
+            else:
+                hub = second[-1].host.hub
+                hub.receive_control(hub.peers()[0].peer_id, {'type': 'bye', 'reason': 'owner_end'})
+            entered.set()
+        return values
+
+    async def checked(host):
+        if (boundary == 'connector_settings' or not second or asyncio.current_task() is not second[-1].task
+                or (boundary == 'post_open_read' and ('open_at' not in second[-1].connection
+                                                      or not second[-1].activate.done()))):
+            return await check(host)
+        token = tagged.set(True)
+        try:
+            return await check(host)
+        finally:
+            tagged.reset(token)
+
+    def held_read(**kwargs):
+        if tagged.get():
+            if boundary == 'post_open_read':
+                entered.set()
+                assert unlock.wait(25), 'test did not release its own read'
+            elif not busy:
+                busy.append(True)
+                refusal = UsageLockUnavailable('synthetic proved contention before the replacement', reason='contention')
+                refusal.rollback_confirmed = True
+                raise refusal
+        return budget(**kwargs)
+
+    monkeypatch.setattr(PreparedConnection, '_fit', fitted)
+    monkeypatch.setattr(PluginAPIImpl, 'get_settings', read_settings)
+    monkeypatch.setattr(live_conversation.ConversationHost, 'check', checked)
+    monkeypatch.setattr(live_usage, 'check_live_budget', held_read)
+
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'grok') as run:
+            await run.wire.websocket.close(code=1012, reason='synthetic service restart')
+            try:
+                assert await asyncio.to_thread(entered.wait, 25), 'did not reach the selected admission phase'
+                if boundary == 'post_open_read':
+                    wire = run.wire
+                    assert wire.number == 2 and not wire.closed
+                    run.page.end()
+                    await asyncio.wait_for(wire.websocket.wait_closed(), 10)
+                    assert not run.running.done(), 'the wire closed, but this read is still owned'
+                elif boundary == 'connector_deadline':
+                    await asyncio.wait_for(asyncio.shield(run.running), 25)
+            finally:
+                unlock.set()
+        assert len(run.provider.connections) == (2 if boundary == 'post_open_read' else 1)
+        assert run.host.connection_number == 1 and not receives
+        assert 'switched_at' not in second[0].connection and all(t.done() for t in run.host._connection_tasks)
+        assert (run.result[1]['execution_status'], run.result[1]['reason_code']) == (
+            ('infra_failed', 'accounting_wait_expired') if boundary == 'connector_deadline' else ('ok', 'finished'))
+        assert all(wire.closed for wire in run.provider.connections)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('ending', ['owner_end', 'owner_stop', 'panic', 'budget_exhausted'])
 @pytest.mark.parametrize('engine,thinking', chosen_rows(ROUTES, 0, 2))
 def test_owner_end_joins_preparation_and_closes_both_sockets(host_world, monkeypatch, engine, thinking, ending):
@@ -388,17 +488,53 @@ def test_an_answer_written_after_the_seal_reaches_the_successor_as_the_models_wo
     person's words and answered the question again. On an engine whose updates cannot carry the model's role the
     candidate is stale and a fresh fit holds the answer in its archive as the model's words; owner and host-fact rows
     still take the one catch-up as theirs, and engines with native assistant items catch the answer up as before.
-    Rows are written as the driver writes them (a spoken answer and the owner's own words with heard=False)."""
+    Rows are written as the driver writes them (a spoken answer and the owner's own words with heard=False).
+
+    #4835: the candidate is the renewal's first preparation, finished, ready and sealed before the row is written; the
+    switch adopts that very lease (or, for the answer on Gemini, refuses it); and the catch-up counts once the successor
+    itself read it, checked again after the stack drained so that no late second copy hides."""
     import threading
     marker = 'E3-ANSWER-AFTER-THE-SEAL'
+    refits = engine == 'gemini' and row == 'answer'
+
+    def delivered(run):
+        """What the successors read of the row: while the call serves, and again once every wire is closed."""
+        wanted = {'answer': 'assistant', 'owner': 'user', 'host-fact': 'user'}[row]
+        updates = [r for wire in run.provider.connections[1:] for r in _update_records(wire) if marker in str(r)]
+        if refits:
+            archive = [r for r in _archive_records(run.provider.connections[-1]) if marker in str(r.get('content'))]
+            assert [(r['role'], r['content']) for r in archive] == [('assistant', marker)], archive
+            assert not updates, 'no candidate got the answer as a user-role update'
+        elif engine == 'gemini':  # one silent catch-up: the complete record, its label and its outer user turn
+            from ouroboros.contracts.realtime import canonical_json
+            openings = [w.number for w in run.provider.connections[1:]
+                        for e in w.sent if 'setup' in e and marker in json.dumps(e)]
+            assert not openings, f'the setup of connection {openings} holds the row: fitted after it, not caught up'
+            content = marker if row == 'owner' else '[Host fact; not owner words]\n' + marker
+            text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(
+                [{'content': content, 'role': 'user'}])
+            frames = [e for w in run.provider.connections[1:] for e in w.sent if marker in json.dumps(e) and 'setup' not in e]
+            assert frames == [{'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': text}]}],
+                                                 'turnComplete': False}}], frames
+        else:
+            native = [r for r in updates if r.get('role') == wanted]
+            assert len(native) == 1 and len(updates) == 1, updates  # caught up natively once, in its own role
 
     async def exercise():
         async with stack(host_world, monkeypatch, engine) as run:
             quiet, allow = run.call.quiet, threading.Event()
             monkeypatch.setattr(run.call, 'quiet', lambda: allow.is_set() and quiet())
             try:
-                await request(run)
-                await run.wait(lambda: run.call.preparing is not None and run.call.preparing.done(), 45)
+                def renew():  # the request's own preparation, read in the very step that asked for it
+                    assert run.call.preparing is None, 'a preparation was already running before the request'
+                    run.call.request_renewal()
+                    return run.call.preparing
+                first = await _on_call_loop(run, renew)
+                assert first is not None, 'the renewal started no preparation'
+                await run.wait(first.done, 45)
+                lease = await _on_call_loop(run, lambda: _ready_lease(first))
+                assert lease.connection['number'] == 2, lease.connection
+                assert marker not in json.dumps(lease.source, default=str), 'the row was written before the seal'
 
                 async def written():
                     if row == 'host-fact':
@@ -410,28 +546,37 @@ def test_an_answer_written_after_the_seal_reaches_the_successor_as_the_models_wo
                 await run.wait(lambda: any(marker in str(r.get('content')) for r in run.host.messages), 45)
             finally:
                 allow.set()
-            refits = engine == 'gemini' and row == 'answer'
             await run.wait(lambda: run.host.connection_number == (3 if refits else 2) and run.call.connected.is_set(), 85)
             await run.quiet()
             assert len(run.provider.connections) == (3 if refits else 2), len(run.provider.connections)
-            wanted = {'answer': 'assistant', 'owner': 'user', 'host-fact': 'user'}[row]
-            updates = [r for wire in run.provider.connections[1:] for r in _update_records(wire) if marker in str(r)]
-            if engine == 'gemini' and row == 'answer':
-                archive = [r for r in _archive_records(run.provider.connections[-1]) if marker in str(r.get('content'))]
-                assert [(r['role'], r['content']) for r in archive] == [('assistant', marker)], archive
-                assert not updates, 'no candidate got the answer as a user-role update'
-            elif engine == 'gemini':  # one silent catch-up: the complete record, its label and its outer user turn
-                from ouroboros.contracts.realtime import canonical_json
-                content = marker if row == 'owner' else '[Host fact; not owner words]\n' + marker
-                text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(
-                    [{'content': content, 'role': 'user'}])
-                frames = [e for w in run.provider.connections[1:] for e in w.sent if marker in json.dumps(e) and 'setup' not in e]
-                assert frames == [{'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': text}]}],
-                                                     'turnComplete': False}}], frames
-            else:
-                native = [r for r in updates if r.get('role') == wanted]
-                assert len(native) == 1 and len(updates) == 1, updates  # caught up natively once, in its own role
+            adopted = await _on_call_loop(run, lambda: (run.host._connection_view is lease.view, lease.caught_up))
+            assert adopted == (not refits, not refits), f'(adopted, caught up) for the sealed candidate: {adopted}'
+            if not refits:  # the catch-up counts once the successor read it, however long its own loop took
+                successor = run.provider.connections[1]
+                try:
+                    await run.wait(lambda: any(marker in json.dumps(e) for e in successor.sent if 'setup' not in e), 45)
+                except AssertionError as exc:
+                    raise AssertionError(f'lost: the adopted successor never read the catch-up: {exc}') from None
+            delivered(run)
+        assert all(wire.closed for wire in run.provider.connections), 'a provider connection outlived the stack'
+        delivered(run)  # drained: every frame the successors read is in, and the one catch-up is still the only copy
     asyncio.run(exercise())
+
+
+async def _on_call_loop(run, read):
+    """``read()`` on the call's own loop, where its preparation task, leases and connection view live."""
+    async def call():
+        return read()
+    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(call(), run.call.writer.get_loop()))
+
+
+def _ready_lease(task):
+    """The first preparation's own outcome: it finished without failing and opened a silent successor."""
+    assert not task.cancelled(), 'the first preparation was cancelled'
+    assert task.exception() is None, f'the first preparation failed: {task.exception()!r}'
+    lease = task.result()
+    assert lease is not None and lease.ahead, f'the first preparation opened no silent successor: {lease!r}'
+    return lease
 
 
 def _archive_records(wire):
@@ -579,16 +724,29 @@ def test_a_renewal_due_while_its_answer_still_plays_seals_after_that_answer(host
 
 def test_a_talking_owner_spends_one_refit_per_renewal_and_the_call_still_switches(host_world, monkeypatch):
     """E3 liveness (E3REV1 Opus P2/FX5): a Gemini candidate dropped for an answer after its seal is refitted once per
-    renewal; an owner who keeps answering sooner than a fit plus an open would otherwise never let the call switch, and
-    a tool result withheld for a fresh connection would wait with it. Here enable_tools' result waits, the owner asks
-    again every exchange, and a candidate opens in 1.2 s: one candidate is spent on the refit, the next is adopted with
-    the late answer caught up as a model-role turn, and the withheld result is served: three sockets, not two, not more."""
+    renewal. An exchange finishes after each candidate seals its setup. The first forces a refit.
+    The second must reach the adopted socket as a model turn, along with the withheld tool result."""
     import base64
-    _slow_open(monkeypatch, 1.2)
 
     async def exercise():
         async with stack(host_world, monkeypatch, 'gemini') as run:
             first = run.wire
+            send = NativeWire.send
+
+            async def exchange_during_setup(wire, raw):
+                if wire.number in (2, 3) and 'setup' in json.loads(raw):
+                    # A sealed candidate cannot take over between VAD and the old socket's answer.
+                    assert run.host.connection_number == 1
+                    item = f'p2-{wire.number}'
+                    answer = f'Brisk answer {wire.number}.'
+                    first.input_start(item)
+                    await run.wait(lambda: run.call.input_open, 60)
+                    run.provider.script.append(('say', answer))
+                    first.input_end(item, f'Brisk question {wire.number}.')
+                    await run.wait(lambda: any(answer in str(r.get('content')) for r in run.host.messages), 60)
+                return await send(wire, raw)
+
+            monkeypatch.setattr(NativeWire, 'send', exchange_during_setup)
             first.begin()
             first.spoken.append('One moment, I will look.')
             pcm = base64.b64encode(b'\x01\x00' * int(24000 * .8)).decode()
@@ -597,25 +755,21 @@ def test_a_talking_owner_spends_one_refit_per_renewal_and_the_call_still_switche
             first.put({'toolCall': {'functionCalls': [{'id': 'p2-call', 'name': 'enable_tools', 'args': {'tools': 'read_file'}}]}})
             first.complete()
             await run.wait(lambda: run.call.tool_refit.is_set(), 60)
-            asked = 0
-            while run.host.connection_number == 1 and asked < 8:
-                await asyncio.sleep(.3)
-                wire = run.provider.connections[run.host.connection_number - 1]
-                wire.input_start(f'p2-{asked}')
-                await asyncio.sleep(.8)
-                run.provider.script.append(('say', f'Brisk answer {asked}.'))
-                wire.input_end(f'p2-{asked}', f'Brisk question {asked}.')
-                await run.wait(lambda: any(f'Brisk answer {asked}.' in str(r.get('content')) for r in run.host.messages), 60)
-                asked += 1
-            assert run.host.connection_number > 1, 'the switch waited for the owner to fall silent'
-            await run.wait(lambda: run.call.connected.is_set() and not run.call.tool_refit.is_set(), 60)
+            await run.wait(lambda: run.host.connection_number > 1 and run.call.connected.is_set()
+                           and not run.call.tool_refit.is_set(), 60)
+            assert len(run.provider.connections) == 3, 'one refit must suffice despite the second late answer'
             serving = run.provider.connections[run.host.connection_number - 1]
-            late = [part['text'] for e in serving.sent for turn in e.get('clientContent', {}).get('turns', ())
-                    if turn['role'] == 'model' for part in turn['parts']]
-            print('P2 owner_asked', asked, 'sockets', len(run.provider.connections), 'late_model_turns', late, flush=True)
-            assert len(run.provider.connections) == 3, (asked, len(run.provider.connections))  # one refit, then adopted
-            assert late and all(text.startswith('Brisk answer ') for text in late), late
-            assert 'p2-call' in json.dumps(serving.sent), 'the withheld result is in the adopted connection'
+
+            def late_answers():
+                return [part['text'] for e in serving.sent for turn in e.get('clientContent', {}).get('turns', ())
+                        if turn['role'] == 'model' for part in turn['parts']]
+
+            await run.wait(lambda: 'Brisk answer 3.' in late_answers(), 60)
+            assert late_answers() == ['Brisk answer 3.']
+            archive = _archive_records(serving)
+            assert [r['role'] for r in archive if 'Brisk answer 2.' in str(r.get('content'))] == ['assistant']
+            result, = [r for r in archive if r['role'] == 'tool' and r.get('tool_call_id') == 'p2-call']
+            assert 'read_file' in result['content'] and 'p2-call' not in first.outputs
     asyncio.run(exercise())
 
 

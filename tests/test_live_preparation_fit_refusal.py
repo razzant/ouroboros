@@ -8,7 +8,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from tests.test_call_task_lifecycle import direct_call as direct_call
-from tests.test_context_minimum_view_unfit import FACTS, build_minimum_view
+from tests._context_start_testing import FACTS, build_minimum_view
 
 
 def _prepare_call(world, tmp_path, monkeypatch, call, shape, *, refine=None):
@@ -175,6 +175,7 @@ def test_end_pressed_during_preparation_stays_the_owners_end(direct_call, tmp_pa
     driver's ending is pinned in ``tests/test_live_fit_refused.py``), and none names the capacity refusal."""
     from ouroboros.realtime_setup import call_ending
     from ouroboros.task_results import load_task_result
+    from supervisor.terminal_delivery import delivery_id_for
 
     world = direct_call
     world.hub.receive_control("owner", {"type": "bye"})
@@ -185,6 +186,10 @@ def test_end_pressed_during_preparation_stays_the_owners_end(direct_call, tmp_pa
     assert world.hub._state.get("detail") == words and not world.hub._state.get("action")  # every sheet: unstarted
     assert [event["reason"] for event in seen.finished] == [usage["reason_code"]]
     assert seen.answers and {row["text"] for row in seen.answers} == {words}
+    for row in seen.answers:
+        assert row["role"] == "system" and row["terminal_origin"] == "host_notice"
+        assert row["delivery_id"] == delivery_id_for(seen.task_id, words)
+        assert row["progress_meta"]["notice"] == {"code": "call_ended", "template": words, "values": {}}
     stored = load_task_result(tmp_path, seen.task_id)
     # The task record classifies that usage as any finished call's (its outcome code is the record's own).
     assert stored["status"] not in ("failed", "infra_failed") and stored["outcome_axes"]["execution"]["status"] == "ok"

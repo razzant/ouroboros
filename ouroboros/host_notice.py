@@ -9,32 +9,34 @@ one typed ``notice`` beside it in the row's ``progress_meta`` (``fields``):
   retry itself says so instead); absent when there is none;
 * ``details`` — the raw facts, behind Details for the owner and beside the phrase for the mind;
 * ``instruction`` — one line the owner acts on, as written: the exact command a step sends him to (a Git command);
-* ``template`` and ``values`` — only for a phrase that carries variable or authored words (a count, a name, the
-  mind's own note): the constant English with ``{name}`` slots, and the words that fill them (``phrase``). The
-  template is what gets translated; the values are inserted as they were written, never translated.
+* ``template`` and ``values`` — constant English with optional ``{name}`` slots (``phrase``). Values stay literal,
+  except for explicit ``terms`` naming slots whose values are closed English UI labels, with the text and optional
+  scope or code of their selector independent of the stored English. ``parts`` can carry several
+  such clauses in one row (for example, one save changes multiple settings).
 
-The row keeps it through persistence, history and live delivery (``message_ingress``, ``gateway.history``); the window
-draws it as it is, and a row without one (older history) keeps the display table ``web/modules/host_notice_text.js``.
-Telegram and Copy take one line from ``notice_line``, which sends it and reads it alike (``view``); Telegram, which has
-no Details, says a notice's ``instruction`` under that line, and never its details (``with_instruction``). The mind
-reads the step and the details beside the phrase (``mind_text``). Words stay
-the producer's: this module holds the steps, the one closed vocabulary every notice shares, and none of the phrases.
-A phrase the translation memory lacks is offered to the generator only when its row is sent, in that install's data
-root; a read never writes and never wakes it.
+The row keeps it through persistence, history and live delivery (``message_ingress``, ``gateway.history``). The window
+can repaint it when translations arrive; Copy reads the displayed line. Older rows without a notice keep the prefix
+table in ``web/modules/host_notice_text.js``. Telegram takes ``notice_line`` and, since it has no Details, shows
+the ``instruction`` below that line and never the raw details (``with_instruction``). The mind
+reads the step and details beside the phrase (``mind_text``). This module owns shared steps, closed legacy outcomes
+and synthetic history templates, seeded by the existing language-event catalog. A producer can offer
+its explicit template or constant UI keys in the install's data root; a read never writes or wakes the generator.
 """
 
 from __future__ import annotations
 
 import logging
 import pathlib
+import re
 import threading
+from functools import cache
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
 # The owner's next steps, one sentence each, said after the phrase. The translation generator fills them by code
 # (``ui_translation`` catalog ``notice.step``); a step uses the displayed name of a control or destination. A row
-# whose host has scheduled its own retry gets a ``retry_self`` step with the first producer that schedules one.
+# whose host has scheduled its own retry says ``retry_self``.
 STEPS: Dict[str, str] = {
     "restart": "Restart Ouroboros to recover.",
     "send_after_restart": "Send it again after Restart.",
@@ -52,16 +54,205 @@ STEPS: Dict[str, str] = {
     "larger_window": ("Choose a model with a larger window and send the request again: in the app, the model button under "
                       "the message box sets it for this chat, and Settings › Models sets the default for chats that "
                       "follow Main."),
+    "retry_main_window": ("If this chat follows Main and the model supports that size, set Context window in "
+                          "Settings › Models › Main, then send the request again. If the model cannot support that size, "
+                          "choose one with a larger window."),
+    "retry_local_context": ("If the local model supports that size, set Context length in Settings › Models › Local model "
+                            "and restart it, then send the request again. Otherwise, choose a model with a larger window."),
+    "retry_ollama_window": ("If this chat follows Main and the model supports that size, set Context window in Settings › "
+                            "Models › Main and send the request again; Ollama may reload the model and use more memory. "
+                            "Otherwise, choose a model with a larger window."),
     "required_book": ("Choose a route with a larger window, change the Context mode, or start a new task without this "
                       "requirement."),
     "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),
+    "update_ouroboros": ("Update Ouroboros to a newer version in Dashboard → Updates; where it runs from a container "
+                         "image, deploy a newer image."),
+    "deploy_newer_ouroboros": "Ask the administrator of this deployment for a newer version of Ouroboros.",
+    "retry_self": "Ouroboros keeps trying by itself.",  # a schedule's watch, whose next check is already set
+    "restore_access": "Restore the existing access, for example by re-enabling the connection. Ouroboros keeps trying by itself.",
+    "rebind_watch": "Ask Ouroboros to set up this subscription again with the connection or item you want to use.",
+    "restore_saved_queue": ("With Ouroboros stopped, restore the task queue from a working backup and keep the current "
+                            "file. Some work may not return."),
+    "check_api_connection": ("Check this key's balance, permissions, or endpoint in Settings → Accounts and keys "
+                             "(or your provider dashboard)."),
+    "contact_org_admin_key": ("This key is managed by your organization; contact your administrator to check its "
+                              "balance or permissions."),
 }
-_STEP_CODE = "code:notice.step."
-_MISSES: Dict[str, set] = {}
-_MISSES_CAP = 2_000  # one process's memory of offered phrases per language; the generator's own queue is bounded too
+_MISSES: Dict[Tuple[str, str], Tuple[int, set[str]]] = {}
+_MISSES_CAP = 2_000  # per dictionary revision; the generator's own queue is bounded too
 _MISSES_LOCK = threading.Lock()
+_COUNT = re.compile(r"(?:0|-?[1-9][0-9]{0,15})\Z")  # drives plural selection only; the wire value stays text
+_SLOT_TOKEN = re.compile(r"\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}|[{}]")  # twin in web/modules/host_notice_text.js
+_WORD = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+# Promotion's outcome words are closed even though its evidence and selected outcome are dynamic. Keep the
+# template-free wire shape so these machine repeats still coalesce.
+PROMOTION_CLAIM_INVALID = "Evolution's promotion was refused: its reviewed campaign claim is no longer valid."
+PROMOTION_FAILED = "Promotion to Stable failed."
+PROMOTION_SUCCESS = {
+    "local": "Development is promoted to Stable.",
+    "pushed": "Development is promoted to Stable and pushed to origin.",
+    "push_failed": "Development is promoted to Stable, but only here: its push to origin failed.",
+}
+
+# A cause boot retries by itself stays in startup status; history has only the owner-ended waits and their close.
+SAVED_QUEUE_WORDS = {
+    "damaged": ("At start, work was held: the saved task queue was damaged and Emergency Stop could not be confirmed, "
+                "so the file was left unchanged.", "restore_saved_queue"),
+    "ambiguous": ("At start, work was held: the saved task queue contained an unresolved reference, so the file was "
+                  "left unchanged.", "restore_saved_queue"),
+    "newer": ("At start, work was held: the saved task queue was written by a newer version of Ouroboros, so the file "
+              "was left unchanged.", "update_ouroboros"),
+    "set_aside": ("The saved task queue is damaged. An exact copy was kept. If startup continues, work listed only in "
+                  "that file will not return.", ""),
+    "read": ("The saved task queue can be read again.", ""),
+}
+
+VERSION_SWITCH_DOORS = {"ui_rollback": "Rollback", "vcs_rollback": "Agent rollback",
+                        "boot_smoke_rollback": "Automatic rollback", "update_replace": "Update"}
+VERSION_SWITCH_CAUSES = {"quiescence_unconfirmed": "the app could not confirm that all running work had stopped",
+                         "second_failure": "the export failed twice and was abandoned",
+                         "abandonment_resumed": "an interrupted export was abandoned and the current data restored"}
+VERSION_SWITCH_NO_CAUSE = "the app stopped before changing versions"
+
+
+def version_switch_copy(door: str, cause: str) -> str:
+    return f"{door} did not happen{': ' + cause if cause else ''}. The app is running the current version."
+
+
+_UPDATE_OUTCOME_LEADS = {
+    "managed_update_rollback_recorded": "The last update will be rolled back as the app restarts",
+    "managed_update_rolled_back": "The last update was rolled back",
+    "managed_update_not_applied": "The last update was not applied",
+    "managed_update_finalized": "The update is in place",
+    "managed_update_unfinished": "The last update did not finish cleanly",
+}
+_UPDATE_STASH_TAILS = {"restored": ", and your local changes were put back.", "": ".", "not_needed": ".",
+                       "preserved": "; Git kept your local changes aside, so they are not lost."}
+_UPDATE_STASH_PENDING = "; your local changes have not been put back yet."
+
+
+def managed_update_source(code: str, stash_status: str) -> str:
+    return _UPDATE_OUTCOME_LEADS[code] + _UPDATE_STASH_TAILS.get(stash_status, _UPDATE_STASH_PENDING)
+
+
+# The code must name the exact closed English: a historical notice code can also accompany raw diagnostics.
+_LEGACY_FIXED_PHRASES = {
+    "budget_exhausted": ("The total budget is spent, so this turn did not start.",
+                         "The total budget is spent, so this task stopped before its next paid call.",
+                         "Background consciousness wake-up stopped when the total budget was spent; unseen observations were kept for the next wake."),
+    "body_adoption_adopted": ("A change Ouroboros prepared for its own code is now running.",),
+    "body_adoption_superseded": ("A change Ouroboros adopted for its own code was replaced by a later checkout.",),
+    "body_adoption_not_applied": ("A change Ouroboros prepared for its own code was not applied; the running code is unchanged.",),
+    "body_adoption_unconfirmed": ("A change Ouroboros prepared for its own code is not confirmed yet.",),
+    "context_capacity": tuple(
+        "The next request, with the development handbook this task requires, does not fit this model's window" + suffix
+        + ". The transcript and any files written so far are saved. "
+        + "If Continue is available, it starts a new episode of the saved work with this same requirement, and may still not fit."
+        for suffix in ("", "; it was not sent")),
+    "deep_self_review_unavailable": ("Deep self-review cannot run on this reviewer row.",
+                                     "Deep self-review could not be queued for this reviewer row."),
+    "deep_self_review_not_admitted": ("Deep self-review could not be queued.",),
+    "deep_self_review_error": ("Deep self-review stopped on an unexpected error.",
+                               "The deep self-review ended without a readable report.",
+                               "The deep self-review ended without a report: its model answered with nothing."),
+    "delivery_unconfirmed": ("A message for a task was not confirmed as sent; no copy could be saved.",
+                             "A message for a task was not confirmed as sent; a copy is saved."),
+    "evolution_admission_refused": ("Evolution is paused: its next cycle was not admitted.",),
+    "evolution_cycle_abandoned": ("An evolution cycle was abandoned: no change was absorbed, and the next cycle can start.",),
+    "evolution_cycle_absorbed": tuple(
+        "After restart, the running version's history included the evolution commit; " + review for review in (
+            "it is not on the recent list of commits that landed despite a failed review or check, or without a review verdict.",
+            "it landed despite a failed review or check, or without a review verdict.",
+            "the recent landing records could not be read to check its review outcome.")),
+    "evolution_start_refused": ("Evolution stayed off: the runtime state could not be read, so no campaign was started.",),
+    "evolution_start_unsaved": ("Evolution did not turn on: the runtime state could not be saved.",),
+    "finalization_withdrawn": ("The stop request was withdrawn because its condition no longer applies; if the task "
+                               "already read it, it may still wrap up.",),
+    "promotion_claim_invalid": (PROMOTION_CLAIM_INVALID,),
+    "promotion_failed": (PROMOTION_FAILED,),
+    "promoted": tuple(PROMOTION_SUCCESS.values()),
+    "realtime_restart_required": ("This call cannot resume here. Start a new call in the room.",),
+    "restart_cancelled": ("The restart was cancelled.",),
+    "rollback_done": ("Ouroboros rolled its code back at its own request, but its restart could not be requested.",
+                      "Ouroboros rolled its code back at its own request, and it is restarting."),
+    "rollback_recorded": ("Ouroboros recorded a rollback at its own request; the code switches at the next restart, which could not be requested.",
+                          "Ouroboros recorded a rollback at its own request; the code switches as it restarts."),
+    "rollback_refused": ("Ouroboros asked to roll its code back, and the rollback was refused.",),
+    "startup_bootstrap": ("Startup could not prepare this code.",
+                          "Startup kept the current files to protect local changes.",
+                          "Startup fell back to the recovery point: the working branch did not pass its import test and keeps that code for repair."),
+    "task_exception": ("This task stopped on an unexpected error.", "This turn stopped on an unexpected error."),
+    "task_reaper_wedged": ("A timed-out worker did not stop after repeated kills; its task keeps running rather than race a "
+                           "process that may still be alive, and its slot is held.",),
+    "conversation_degraded_executor": ("No conversation carrier could start, so this turn continues inside the server process.",),
+    "turn_not_accepted": ("This turn was not accepted.",),
+    "worker_crash_retry_exhausted": ("The task failed because its worker process kept crashing.",),
+    "worker_crash_budget_pausing": ("Worker process died with budget-continuation evidence. The checkpoint was "
+                                    "incomplete, unreadable, or already consumed. Completed actions were not retried; "
+                                    "no exact continuation is available for this attempt.",),
+    "worker_crash_owner_wait": ("Worker process died after an owner-wait checkpoint. Completed actions were not "
+                                "retried; Continue starts a new work from this one's notes, and the saved state "
+                                "goes after the days set in Keep finished work for.",),
+    "worker_checkout_drift": (
+        "A worker's checkout, read after it started, is not a descendant of the commit recorded in state; work continues.",
+        "The running checkout is not a descendant of the commit recorded in state, though the worker matches the server and continues working.",
+        "A worker's checkout, read after it started, could not be compared with the commit recorded in state; work continues.",
+        "The checkout commit recorded in state could not be compared with the running checkout, though the worker matches the server and continues working.",
+    ),
+    "worker_slot_parked": ("A worker never confirmed it was ready, so its slot is set aside.",),
+    "version_switch_refused": tuple(version_switch_copy(door, cause)
+                                    for door in (*VERSION_SWITCH_DOORS.values(), "Version switch")
+                                    for cause in ("", VERSION_SWITCH_NO_CAUSE, *VERSION_SWITCH_CAUSES.values())),
+    **{f"saved_queue_{code}": (text,) for code, (text, _step) in SAVED_QUEUE_WORDS.items()},
+    **{code: tuple(dict.fromkeys(managed_update_source(code, status) for status in (*_UPDATE_STASH_TAILS, "pending")))
+       for code in _UPDATE_OUTCOME_LEADS},
+}
+
+
+def fixed_source(code: str, variant: int = 0) -> str:
+    """English for an explicitly closed producer outcome; never pass diagnostic data to this lookup."""
+    return _LEGACY_FIXED_PHRASES[code][variant]
+
+
+@cache
+def _fixed_phrases() -> dict[str, tuple[str, ...]]:
+    from ouroboros.task_finalization import SALVAGE_INCIDENT_CODES, SERVER_SALVAGE_SUFFIX, fixed_provider_notice_sources
+
+    sources = {**_LEGACY_FIXED_PHRASES, **fixed_provider_notice_sources()}
+    for code in SALVAGE_INCIDENT_CODES:
+        sources[code] += tuple(line + SERVER_SALVAGE_SUFFIX for line in sources[code])
+    return sources
+
+
+def legacy_fixed_sources() -> frozenset[str]:
+    """Exact English recoverable from older generated entries, including passive Resume readers."""
+    from ouroboros.work_stop import fixed_resume_refusal_sources
+
+    sources = frozenset(text for phrases in _fixed_phrases().values() for text in phrases)
+    return sources | fixed_resume_refusal_sources()
+
+
+# Synthetic history rows have no send to offer their templates or terms. Language events queue these same keys.
+HISTORY_TEMPLATES = {
+    "origin_unreadable": "The retained opening of Project work {task} could not be read (its stored copy is missing or damaged).",
+    "origin_visibility": "The visibility of a retained project opening could not be verified.",
+    "origins_omitted": ("{n} more archived Project start message(s) are not shown here; their full copies are kept: "
+                        "ask in this Project for its retained openings."),
+    **{f"skill_{phase}": "Skill {kind}: `{target}` — " + phase
+       for phase in ("queued", "running", "completed", "failed", "cancelled", "stale")},
+    **{f"skill_kind_{kind}": kind for kind in (
+        "operation", "install", "update", "uninstall", "review", "deps", "grant", "enable", "disable", "delete", "connect_mcp",
+    )},
+}
+
+
+def skill_lifecycle_kind_terms(kind: str) -> TermRefs | None:
+    """Only known job kinds are UI vocabulary; the job facts and other values stay literal."""
+    text = HISTORY_TEMPLATES.get(f"skill_kind_{kind}")
+    return {"kind": {"text": text, "scope": '[data-system-type="skill_lifecycle"]'}} if text is not None else None
 
 
 class _Slots(dict):
@@ -69,11 +260,21 @@ class _Slots(dict):
         return "{" + key + "}"
 
 
+TermRefs = Mapping[str, Mapping[str, str]]
+CONTEXT_MODE_NAMES = {"max": "Max", "low": "Low", "nano": "Nano"}
+_CONTEXT_MODE_SCOPE = ".chat-context-strip"
+_CONTEXT_MODE_OPTION = {label: f'[data-mode="{mode}"]' for mode, label in CONTEXT_MODE_NAMES.items()}
+
+
+def context_mode_term(mode: str) -> dict[str, str] | None:
+    """The closed mode labels shared with the Main and Project composer selector."""
+    return {"text": CONTEXT_MODE_NAMES[mode], "scope": _CONTEXT_MODE_SCOPE} if mode in CONTEXT_MODE_NAMES else None
+
+
 def notice(code: str, *, step: str = "", details: Any = "", instruction: Any = "", template: str = "",
-           values: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """A row's ``notice``: the code, the step when there is one, the raw details when there are any, the owner's
-    instruction on one line, and a variable phrase's template with its values. An unknown step is a producer defect,
-    refused here rather than drawn as words nobody wrote."""
+           values: Optional[Mapping[str, Any]] = None, terms: TermRefs | None = None,
+           parts: Optional[list[dict]] = None) -> Dict[str, Any]:
+    """Build the stored notice. An unknown step is a producer defect."""
     if step and step not in STEPS:
         raise ValueError(f"unknown host notice step {step!r}")
     made: Dict[str, Any] = {"code": str(code)}
@@ -83,8 +284,10 @@ def notice(code: str, *, step: str = "", details: Any = "", instruction: Any = "
         made["details"] = raw
     if line := " ".join(str(instruction or "").split()):
         made["instruction"] = line
-    if template:
-        made.update(template=str(template), values={str(k): str(v) for k, v in (values or {}).items()})
+    if parts:
+        made["parts"] = [_part(part) for part in parts]
+    elif template:
+        made.update(_part({"template": template, "values": values, "terms": terms}))
     return made
 
 
@@ -93,11 +296,45 @@ def fields(code: str, **kwargs: Any) -> Dict[str, Any]:
     return {"notice": notice(code, **kwargs)}
 
 
-def phrase(code: str, template: str, *, step: str = "", details: Any = "", **values: Any) -> Tuple[str, Dict[str, Any]]:
-    """A phrase with variable or authored words: ``(text, fields)``, the row's English text with the values in place
-    and its notice carrying the template (translated) and the values (never translated)."""
-    text = str(template).format_map(_Slots({k: str(v) for k, v in values.items()}))
-    return text, fields(code, step=step, details=details, template=template, values=values)
+def phrase(code: str, template: str, *, step: str = "", details: Any = "", terms: TermRefs | None = None,
+           **values: Any) -> Tuple[str, Dict[str, Any]]:
+    """Return the row's English source text and its translatable template, with slots kept separate."""
+    meta = fields(code, step=step, details=details, template=template, terms=terms, values=values)
+    return _english_part(meta["notice"]), meta
+
+
+def _part(source: Mapping[str, Any]) -> Dict[str, Any]:
+    values = source.get("values")
+    values = {str(k): str(v) for k, v in values.items()} if isinstance(values, Mapping) else {}
+    terms = source.get("terms")
+    result = {"template": str(source.get("template") or ""), "values": values}
+    if isinstance(terms, Mapping):
+        normalized = {slot: {k: ref[k] for k in ("text", "scope", "code") if isinstance(ref.get(k), str) and ref[k]}
+                      for slot, ref in terms.items() if slot in values and isinstance(ref, Mapping)
+                      and isinstance(ref.get("text"), str) and ref["text"]}
+        if normalized:
+            result["terms"] = normalized
+    return result
+
+
+def _english_part(part: Mapping[str, Any]) -> str:
+    return str(part.get("template") or "").format_map(_Slots(part.get("values") or {}))
+
+
+def composed(code: str, parts: list[dict]) -> Tuple[str, Dict[str, Any]]:
+    """Several independent clauses in one English row and one structured notice."""
+    meta = fields(code, parts=parts)
+    return " ".join(_english_part(part) for part in meta["notice"].get("parts", ())), meta
+
+
+def record_origin_gap(gaps, gap_notices, kind: str, **values: Any) -> None:
+    """Preserve the English facts read by the mind; the browser also gets the producer's template."""
+    if gaps is not None or gap_notices is not None:
+        text, fields = phrase("origin_omission", HISTORY_TEMPLATES[kind], **values)
+        if gaps is not None:
+            gaps.add(text)
+        if gap_notices is not None:
+            gap_notices[text] = fields
 
 
 def notice_meta(meta: Optional[Mapping[str, Any]], code: str, **kwargs: Any) -> Dict[str, Any]:
@@ -125,13 +362,15 @@ def notice_of(row: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def stored(row: Mapping[str, Any]) -> Dict[str, Any]:
-    """The notice a row persists: its code, step, details, instruction and a variable phrase's template and values,
-    never the line a reader was sent."""
+    """Stored fields only; reader language and step fallback are projections."""
     notice = notice_of(row)
-    kept: Dict[str, Any] = {key: str(notice[key]) for key in ("code", "step", "details", "instruction", "template")
+    kept: Dict[str, Any] = {key: str(notice[key]) for key in ("code", "step", "details", "instruction")
                             if notice.get(key)}
-    if kept.get("template") and isinstance(notice.get("values"), Mapping):
-        kept["values"] = {str(k): str(v) for k, v in notice["values"].items()}
+    parts = notice.get("parts")
+    if isinstance(parts, list) and parts and all(isinstance(part, Mapping) and part.get("template") for part in parts):
+        kept["parts"] = [_part(part) for part in parts]
+    elif notice.get("template"):
+        kept.update(_part(notice))
     return kept
 
 
@@ -153,47 +392,117 @@ def notice_line(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_roo
     return " ".join(part for part in line_parts(row, lang, drive_root=drive_root, record_misses=record_misses) if part)
 
 
+def _authored(row: Mapping[str, Any]) -> bool:
+    return (row.get("role") in ("assistant", "user") or (not row.get("role") and row.get("direction") in ("in", "out"))
+            or row.get("narration") is True or bool(row.get("declared_author")) or row.get("provenance") == "agent_note"
+            or (row.get("system_type") or row.get("type")) in SIGNED_HOST_TYPES)
+
+
 def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root: Optional[pathlib.Path] = None,
                record_misses: bool = False) -> Tuple[str, str]:
-    """``(phrase, step)`` of a host row's one line in the install's language: its phrase, then its step, each part
-    translated before they are joined, on one language: while the phrase has no translation the step stays English.
-    The phrase is a host sentence, translated by its exact text for a notice row and for the technical pause notice
-    (the one row Telegram translated so before notices), or by its template with the values put back as written;
-    every other row keeps its text. A string the memory lacks stays English; ``record_misses`` (a send, never a read)
-    offers it to the generator in ``drive_root``."""
+    """Render the phrase and step from one dictionary snapshot, or both from the English record.
+
+    Only a send can offer keys. A typed step, explicit template or exact known legacy phrase can be queued.
+    Authored, signed and diagnostic text offers nothing; details, instructions and non-term values are literal.
+    """
+    text = str(row.get("text") if row.get("text") is not None else row.get("content") or "")
+    if _authored(row):
+        return text, ""
+    notice = notice_of(row)
+    pause = (row.get("system_type") == "task_pause_notice" and row.get("role") == "system"
+             and row.get("pause_reason") == "authority")
+    if not (notice or pause):
+        return text, ""
+    step = str(notice.get("step") or "")
+    step_text = STEPS.get(step, "")
+    parts = notice.get("parts") or ([notice] if notice.get("template") else [])
+    english_text = " ".join(_english_part(part) for part in parts) if parts else text
     from ouroboros import i18n_memory as memory
     from ouroboros.ui_language import is_english, normalize_language_tag
 
     tag = normalize_language_tag(memory.current_language() if lang is None else lang) or ""
-    english = not tag or is_english(tag)
-    text = str(row.get("text") if row.get("text") is not None else row.get("content") or "").strip()
-    notice = notice_of(row)
-    pause = (row.get("system_type") == "task_pause_notice" and row.get("role") == "system"
-             and row.get("pause_reason") == "authority")
-    said = english or not text  # the phrase is in the install's language (or there is none)
-    if (notice or pause) and not said:
-        template = str(notice.get("template") or "")
-        values = notice.get("values") if isinstance(notice.get("values"), Mapping) else {}
-        key = template or text
-        found = memory.tr(key, tag, drive_root=drive_root)
-        if found is None:
-            if record_misses:
-                _miss(key, tag, {"source": key, "role": "host-text"}, drive_root)
-        else:
-            text = memory.fmt(template, dict(values), tag, drive_root=drive_root) if template else found
-            said = True
-    step = str(notice.get("step") or "")
-    if step not in STEPS:
-        return text, ""
-    words = STEPS[step] if english or not said else memory.tr(_STEP_CODE + step, tag, STEPS[step], drive_root=drive_root)
-    return text, str(words)
+    if not tag or is_english(tag):
+        return english_text, step_text
+    root = memory._drive_root(drive_root)
+    doc = memory.cached_memory(root, tag) or {}
+    entries = doc.get("entries", {})
+    missing = {}
+
+    def localized(source: str, *, code: str = "", scope: str = "", n: int | None = None,
+                  offer: bool = True) -> str | None:
+        key = memory.CODE_PREFIX + code if code else memory.key_text(source)
+        if scope and not code:  # a stable code selects the catalog; CSS scopes apply to text keys only
+            option = _CONTEXT_MODE_OPTION.get(source) if scope == _CONTEXT_MODE_SCOPE else None
+            for selector in ((option, scope) if option else (scope,)):
+                entry = entries.get(key + memory.SCOPE_SEPARATOR + selector)
+                if memory.translates(entry, source) and (scoped := memory.entry_text(entry, doc)) is not None:
+                    return scoped or None
+        entry = entries.get(key)
+        if memory.translates(entry, source) and (value := memory.entry_text(entry, doc, n)):
+            return value
+        if record_misses and offer:
+            missing[key] = source
+        return None
+
+    trusted = record_misses and not parts and text in _fixed_phrases().get(notice.get("code"), ())
+    said = ([_localized_part(part, localized) for part in parts] if parts else [localized(text, offer=trusted) if text else ""])
+    next_step = localized(step_text, code="notice.step." + step) if step_text else ""
+    if missing:
+        _offer_misses(missing, root, tag, int(doc.get("revision") or 0), host_template=True)
+    if next_step is None or any(part is None for part in said):
+        return english_text, step_text
+    return " ".join(said), next_step
+
+
+def host_slot_fields(template: str) -> set[str] | None:
+    """Actual named replacements. Escapes are literal; stray braces and other field syntax are invalid."""
+    fields = set()
+    for token in _SLOT_TOKEN.finditer(template):
+        if token[1]:
+            fields.add(token[1])
+        elif len(token[0]) == 1:
+            return None
+    return fields
+
+
+def interpolation_compatible(source: str, value: str, *, host_template: bool = False) -> bool:
+    fields = host_slot_fields(source)
+    # Text-key imports need no producer stamp when the English exposes plain named slots.
+    # Other dialects (e.g. Python format specs and literal chrome) keep their existing validation.
+    return (not host_template and not fields) or (fields is not None and host_slot_fields(value) == fields)
+
+
+def _localized_part(part, localized) -> str | None:
+    """A clause of only slots and punctuation (``{setting}: {old} → {new}.``) has no word to translate: it is never
+    offered to the generator and renders from its values as written, unless the memory already keeps its phrase;
+    its named terms are still read."""
+    template = part["template"]
+    values = dict(part.get("values") or {})
+    words = bool(_WORD.search(_SLOT_TOKEN.sub("", template)))
+    translated = (localized(template, n=_plural(values)) if words
+                  else localized(template, offer=False) or template)
+    terms = {key: localized(ref["text"], code=ref.get("code", ""), scope=ref.get("scope", ""))
+             for key, ref in (part.get("terms") or {}).items()}
+    if translated is None or any(value is None for value in terms.values()):
+        return None
+    slots = host_slot_fields(translated)
+    filled = {**values, **terms}
+    if slots is None or slots != host_slot_fields(template) or not slots <= filled.keys():
+        return None  # a stored or freshly received translation cannot drop a fact or invent a slot
+    return translated.format_map(filled)
+
+
+def _plural(values: Mapping[str, Any]) -> int | None:
+    count = str(values.get("n", ""))
+    n = int(count) if _COUNT.fullmatch(count) else None
+    return n if n is not None and abs(n) <= 2**53 - 1 else None
 
 
 def with_instruction(row: Mapping[str, Any], line: str) -> str:
     """The text a reader without Details (Telegram) sends for a host row: its one line, then the notice's typed
     ``instruction`` after one blank line, as written; the line alone for every other row (its details stay behind
     Details in the window)."""
-    instruction = str(notice_of(row).get("instruction") or "").strip()
+    instruction = "" if _authored(row) else str(notice_of(row).get("instruction") or "").strip()
     return f"{line}\n\n{instruction}" if line and instruction else line
 
 
@@ -203,15 +512,17 @@ def view(row: Mapping[str, Any], *, drive_root: Optional[pathlib.Path] = None, r
     assembled phrase and step in the install's language, and ``phrase``, that line's phrase alone (a reader that sets
     the step under the phrase). ``{}`` for a row without a notice. Only the send passes ``record_misses``; a read
     (history, search, an operation) neither writes nor wakes the generator."""
-    notice = notice_of(row)
+    notice = {} if _authored(row) else stored(row)
     if not notice:
         return {}
     try:
-        parts = line_parts(row, lang, drive_root=drive_root, record_misses=record_misses)
+        parts = line_parts({**row, "notice": notice}, lang, drive_root=drive_root, record_misses=record_misses)
     except Exception:  # a translation fault never holds the row: the English it was written in stays its line
         log.debug("host notice line not assembled; the stored words stand", exc_info=True)
-        parts = line_parts(row, "")
+        parts = line_parts({**row, "notice": {"code": notice["code"], "step": notice.get("step")}}, "")
     notice["line"], notice["phrase"] = " ".join(part for part in parts if part), parts[0]
+    if step_text := STEPS.get(notice.get("step", "")):
+        notice["step_text"] = step_text
     return {"notice": notice}
 
 
@@ -220,37 +531,72 @@ def step_catalog() -> Dict[str, str]:
     return dict(STEPS)
 
 
-def _miss(key: str, tag: str, context: Dict[str, Any], drive_root: Optional[pathlib.Path]) -> None:
-    """Offer a phrase the memory lacks, once per process and language while the generator's queue holds it; a refusal
-    (a full queue, a failed write) clears the mark so a later send offers it again."""
+def _offer_misses(missing: dict[str, str], root: pathlib.Path, tag: str, revision: int, *, host_template: bool) -> None:
+    """An offer fast-path lasts only for this installation's dictionary revision (Regenerate changes it).
+
+    The generator's queue dedupes across processes and revisions. A refused offer is eligible again.
+    """
+    bucket = (str(root), tag)
     with _MISSES_LOCK:
-        seen = _MISSES.setdefault(tag, set())
-        if key in seen:
-            return
-        if len(seen) >= _MISSES_CAP:
-            seen.clear()
-        seen.add(key)
-    accepted = False
+        prior, seen = _MISSES.get(bucket, (-1, set()))
+        if prior != revision or len(seen) >= _MISSES_CAP:
+            seen = set()
+            _MISSES[bucket] = revision, seen
+        keys = [key for key in missing if key not in seen][:_MISSES_CAP - len(seen)]
+        seen.update(keys)
+    if not keys:
+        return
+    recorded = False
     try:
         from ouroboros import i18n_memory as memory
-        from ouroboros.config import DATA_DIR
         from ouroboros.ui_translation import on_language_event
 
-        root = pathlib.Path(drive_root if drive_root is not None else DATA_DIR)
-        accepted = bool(memory.record_missing(root, tag, [{"key": key, "context": context}])["accepted"])
-        if accepted:
+        result = memory.record_missing(root, tag, [{"key": key, "context": {"source": missing[key], "role": "host-text"}}
+                                                    for key in keys], once=True, host_template=host_template)
+        recorded = not result.get("dropped")
+        if result["accepted"]:
             on_language_event("missing", root, tag)
+    except TimeoutError:
+        log.warning("Host notice translation queue busy for %s; %d offer(s) not recorded", tag, len(keys))
     except Exception:
-        log.debug("host notice: translation miss not recorded", exc_info=True)
-    if not accepted:
+        log.warning("Host notice translation offer failed for %s; %d offer(s) not recorded", tag, len(keys), exc_info=True)
+    if not recorded:
         with _MISSES_LOCK:
-            _MISSES.get(tag, set()).discard(key)
+            seen.difference_update(keys)
 
 
 # --- standalone System rows & lossless machine-repeat coalescing ------------------------------
 
 # Signed/authored System rows whose words belong to their author/signer and never coalesce.
-SIGNED_HOST_TYPES = frozenset({"reminder", "safety_notice", "skill_notice"})
+SIGNED_HOST_TYPES = frozenset({"reminder", "safety_notice", "skill_notice", "project_notice", "agent_note_received"})
+
+
+def project_notice_skill(row: Mapping[str, Any]) -> str:
+    """Issuer from the Project notice writer's row stamp, never the displayed words."""
+    return (str(row.get("source") or "").strip() if row.get("direction") == "system" and row.get("type") == "project_notice"
+            and str(row.get("client_message_id") or "").startswith("project-notice:") else "")
+
+
+def project_notice_receipt(skill: str) -> str:
+    return f"Notice · {skill}"
+
+
+def project_notice_words(row: Mapping[str, Any]) -> str:
+    """The program's exact words. Only the earlier draft stored them after its receipt in ``text``."""
+    if "agent_note_text" in row:
+        body = row["agent_note_text"]
+        return body if isinstance(body, str) else ""
+    receipt, separator, words = str(row.get("text") or "").partition("\n")
+    return words if separator and receipt == project_notice_receipt(project_notice_skill(row)) else ""
+
+
+def project_notice_display(row: Mapping[str, Any]) -> str:
+    """The ordinary signed System bubble (not the canonical text old readers see); empty for other rows."""
+    if not (skill := project_notice_skill(row)):
+        return ""
+    receipt = project_notice_receipt(skill)
+    return f"{receipt}\n{body}" if (body := project_notice_words(row)) else receipt
+
 
 # System/host row types that already have a dedicated task, card, portal, quiz or transport carrier.
 _NON_STANDALONE_HOST_TYPES = frozenset({
@@ -303,7 +649,7 @@ def is_coalescible_machine_notice(row: Mapping[str, Any], author: Mapping[str, A
     if kind in SIGNED_HOST_TYPES:
         return False
     notice = notice_of(row)
-    if not notice or notice.get("template") or notice.get("values"):
+    if not notice or any(notice.get(key) for key in ("template", "values", "parts")):
         return False
     return True
 
@@ -326,8 +672,8 @@ def coalesce_room_host_items(
 
     Preserves all non-coalescible rows verbatim in place. For any group with N > 1 occurrences,
     only the newest occurrence is emitted (keeping its own ``pos``/``address``/``ts`` so read
-    accounting credits only the shown representative) while ``positions`` keeps all raw positions
-    for honest span breaks and ``occurrences`` records N.
+    accounting credits only the shown representative). ``positions`` keeps the occurrences' ordinals and
+    ``stored_bounds`` encloses them by physical coordinate for a reader, irrespective of the display order.
     """
     groups: Dict[str, list[int]] = {}
     for idx, (row_sha, item) in enumerate(pairs):
@@ -351,26 +697,32 @@ def coalesce_room_host_items(
             continue
         if idx in anchor_meta:
             members = [pairs[i][1] for i in anchor_meta[idx]]
-            first, last = members[0], members[-1]
-            stored_low = min(members, key=lambda m: m["pos"])
-            stored_high = max(members, key=lambda m: m["pos"])
-            first_ts = str(first.get("ts") or "time not recorded")
-            last_ts = str(last.get("ts") or "time not recorded")
+            reordered = any("reader_rank" in member for member in members)
+
+            def rank(member):
+                return member.get("reader_rank", member["pos"])
+
+            first, last = min(members, key=rank), max(members, key=rank)
+            positions = tuple(member["pos"] for member in members)
+            a, b = (first, last) if reordered else (members[0], members[-1])
+            first_ts = str(a.get("ts") or "time not recorded")
+            last_ts = str(b.get("ts") or "time not recorded")
             note = (
                 f"\n  [Repeated ×{len(members)}, {first_ts} → {last_ts}; "
-                f"first {first['address']} .. last {last['address']}; interleaved rows remain in place]"
+                f"first {a['address']} .. last {b['address']}; interleaved rows remain in place]"
             )
             item = {
                 **item,
                 "line": item["line"] + note,
-                "first": stored_low["address"],
-                "first_ts": str(stored_low.get("ts") or ""),
-                "first_pos": stored_low["pos"],
-                "last": stored_high["address"],
-                "last_ts": str(stored_high.get("ts") or ""),
-                "last_pos": stored_high["pos"],
-                "stored_bounds": (stored_low["address"], stored_high["address"]),
-                "positions": tuple(m["pos"] for m in members),
+                "first": first["address"],
+                "first_ts": str(first.get("ts") or ""),
+                "first_pos": min(positions),
+                "last": last["address"],
+                "last_ts": str(last.get("ts") or ""),
+                "last_pos": max(positions),
+                "stored_bounds": (first["address"], last["address"]),
+                **({"stored_rank": [rank(first), rank(last)]} if reordered else {}),
+                "positions": positions,
                 "occurrences": len(members),
             }
         out.append(item)

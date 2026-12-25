@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from ouroboros.preflight_inventory import SELECT
 from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR, PARALLEL_PASS_FLAGS, SERIAL_PASS_FLAGS
 from ouroboros.safe_test_supervisor import _GRACE_SEC as SAFE_TEST_INT_WINDOW_SEC
 from tests import conftest
+from tests._shared import suite_python
 from tests.test_selected_test_cli import plugin_scope
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -641,7 +643,7 @@ def test_lane_pass_retry_file_uses_the_external_callers_directory(tmp_path):
     for spelling, path in (("absolute", argsfile), ("relative", argsfile.name)):
         report_dir = evidence / spelling
         result = subprocess.run(
-            [sys.executable, str(REPO / "scripts/run_tests.py"), "--lane-pass", "parallel", f"@{path}",
+            [suite_python(), str(REPO / "scripts/run_tests.py"), "--lane-pass", "parallel", f"@{path}",
              "-q", "--tb=short", f"--ci-evidence-dir={report_dir}"],
             cwd=caller, env=env, capture_output=True, encoding="utf-8", timeout=90,
         )
@@ -1007,6 +1009,7 @@ def test_a_real_xdist_pass_runs_a_resources_tests_in_its_group_on_one_worker(tmp
         argv = _started(command, workers)
         if "-n" in argv:
             argv[argv.index("-n") + 1] = str(workers)
+        argv[0] = suite_python()  # this isolated child imports pytest and xdist although its user site is empty
         child = subprocess.run([*argv, "-p", "tests.conftest", "--rootdir", str(suite), "--confcutdir", str(suite),
                                 "-o", "addopts=", "-p", "no:cacheprovider"], cwd=cwd, env=env, text=True,
                                capture_output=True, timeout=300)
@@ -1056,15 +1059,53 @@ def test_a_real_xdist_pass_runs_a_resources_tests_in_its_group_on_one_worker(tmp
     assert not json.loads((owner / "classification.json").read_text(encoding="utf-8"))["selection_executed"]
 
 
+def _check_miniature_retry(capfd, check):
+    """Capture the nested runner at FD level; only the outer test may report a CI failure."""
+    import traceback
+
+    trace = ""
+    try:
+        check()
+    except (Exception, SystemExit):
+        trace = traceback.format_exc()
+    finally:
+        stdout, stderr = capfd.readouterr()
+    if trace:
+        lines = ["Miniature retry check failed:"]
+        for source, text in (("stdout", stdout), ("stderr", stderr), ("exception", trace)):
+            # Do not re-emit synthetic pytest verdicts or Actions annotation commands from any stream.
+            display = re.sub(r"\b(?:FAILED|ERROR)(?=\s|$)", lambda m: m[0].lower(), text)
+            display = display.replace("::error", "[workflow error]")
+            lines.extend(f"miniature {source} | {line}" for line in display.splitlines())
+        pytest.fail("\n".join(lines), pytrace=False)
+
+
+def test_miniature_retry_labels_fd_output_even_when_a_nested_step_raises(capfd):
+    def broken_step():
+        os.write(1, b"FAILED tests/test_retry_case.py::test_persistent\n"
+                    b"tests/test_retry_case.py::test_transient FAILED")
+        os.write(2, b"::error title=Post-merge red::synthetic nested red\n")
+        raise SystemExit("nested step stopped\n::error::exception detail")
+
+    with pytest.raises(pytest.fail.Exception) as failure:
+        _check_miniature_retry(capfd, broken_step)
+    text = str(failure.value)
+    assert "miniature stdout | failed tests/test_retry_case.py::test_persistent" in text
+    assert "miniature stdout | tests/test_retry_case.py::test_transient failed" in text
+    assert "miniature stderr | [workflow error] title=Post-merge red::synthetic nested red" in text
+    assert "miniature exception | [workflow error]::exception detail" in text
+    assert "FAILED" not in text and "::error" not in text
+    assert not any(capfd.readouterr())
+
+
 @pytest.mark.parametrize("workers", [1, 2])
-def test_the_selected_xdist_retry_distinguishes_persistent_and_flaky_ids(tmp_path, workers, run_tests, monkeypatch):
+def test_the_selected_xdist_retry_distinguishes_persistent_and_flaky_ids(tmp_path, workers, run_tests, monkeypatch, capfd):
     """Keep each exact public ID through loadgroup, the ordinary retry, attribution and the red summary. The pass
     holds two groups (the resource's repeated red; the file's fail-once test and its healthy control), so two
     workers each run one, as the tests themselves record; the retry is one session without workers."""
-    from ouroboros import test_selection
+    from ouroboros import config, host_memory, test_parallelism, test_selection
     from ouroboros.preflight_probe import observed_worker_ids
     from ouroboros.test_evidence import diagnostic_directory
-    from ouroboros.test_parallelism import NESTED_WORKERS_ENV, WORKERS_ENV
     from scripts import post_merge_check as pmc
     from tests.ci_verdicts import TEST_DURATIONS_ENV
 
@@ -1140,21 +1181,16 @@ def test_the_selected_xdist_retry_distinguishes_persistent_and_flaky_ids(tmp_pat
                 "POST_MERGE_CLASSIFY_OUTCOME", "POST_MERGE_ATTRIBUTE_OUTCOME", "POST_MERGE_ROUTE_OUTCOME"):
         monkeypatch.delenv(key, raising=False)
     summary = tmp_path / "summary.md"
-    for key, value in (("PYTHONPATH", REPO), (NESTED_WORKERS_ENV, workers), (WORKERS_ENV, workers),
+    for key, value in (("PYTHONPATH", REPO), (test_parallelism.NESTED_WORKERS_ENV, workers),
+                       (test_parallelism.WORKERS_ENV, workers),
                        (TEST_DURATIONS_ENV, tmp_path / "durations.json"), ("GITHUB_OUTPUT", tmp_path / "outputs"),
                        ("GITHUB_STEP_SUMMARY", summary)):
         monkeypatch.setenv(key, str(value))
+    # The same admission runs as usual, but the miniature fits its requested slots even on a busy Mac.
+    memory = 8 * config.TEST_WORKER_PEAK_RSS_BYTES
+    monkeypatch.setattr(test_parallelism, "physical_memory", lambda: host_memory.MemorySnapshot(memory, memory))
     where = ["--evidence-dir", str(evidence)]
     window = ["--base", base, "--head", head]
-    exit_code = run_tests.main(["--selected", "--base", base, "--each-commit", "--keep-going", *where])
-    assert exit_code == pytest.ExitCode.TESTS_FAILED
-    selection = json.loads((evidence / "selection.json").read_text(encoding="utf-8"))
-    inventory = selection["inventory"]["parallel"]
-    assert selection["tier"] == "selected" and selection["files"] == [module]
-    assert selection["outcomes"] == {"parallel": "failure", "serial": "success"}
-    assert inventory["collection_reports"] == len(observed_worker_ids(evidence)) == workers
-    assert sorted(inventory["expected"]) == sorted(inventory["executed"]) == sorted([persistent, transient, control])
-    assert sorted(inventory["failed"]) == sorted([persistent, transient])
 
     def executed():
         """{process: the ids it ran since the last reading}: an xdist worker's id, "main" for a session without workers."""
@@ -1162,12 +1198,6 @@ def test_the_selected_xdist_retry_distinguishes_persistent_and_flaky_ids(tmp_pat
         for name in rows:
             (ran / name).unlink()
         return rows
-
-    # Every worker that reported also ran tests: with two, each ran one whole group and nothing of the other's.
-    first = executed()
-    assert set(first) == observed_worker_ids(evidence) and len(first) == workers
-    assert sorted(first.values()) == ([[persistent], sorted([transient, control])] if workers == 2
-                                      else [sorted([persistent, transient, control])])
 
     def checked_session(label, calls, *, session_id=None):
         session = pmc.read_session(evidence / label, session_id=session_id)
@@ -1181,33 +1211,51 @@ def test_the_selected_xdist_retry_distinguishes_persistent_and_flaky_ids(tmp_pat
         assert all(row.get("error_type") == "AssertionError" for row in rows if row["outcome"] == "failed")
         return session
 
-    checked_session("parallel", {persistent: "failed", transient: "failed", control: "passed"},
-                    session_id=inventory["session"])
-    assert pmc.main(["classify", *where, *window, "--selected-outcome", "failure"]) == 0
-    retry = checked_session("retry", {persistent: "failed", transient: "passed"})
-    assert retry["selected"] is not None and sorted(retry["selected"]) == sorted([persistent, transient])
-    # The retry is one focused session without workers (post_merge_check.run_pytest): both groups' reds, once each.
-    assert executed() == {"main": sorted([persistent, transient])}
-    classified = json.loads((evidence / "classification.json").read_text(encoding="utf-8"))
-    assert classified["complete"] and classified["selection_executed"]
-    assert classified["not_run"] == {} and classified["problems"] == []
-    assert classified["selection"]["calls"] == {"parallel": 3, "serial": 0}
-    assert [(row["id"], row["pass"], row["retry"]) for row in classified["failed"]] == [(persistent, "parallel", "failed")]
-    assert [(row["id"], row["pass"], row["retry"]) for row in classified["flaky"]] == [(transient, "parallel", "passed")]
+    def check():
+        exit_code = run_tests.main(["--selected", "--base", base, "--each-commit", "--keep-going", *where])
+        assert exit_code == pytest.ExitCode.TESTS_FAILED
+        selection = json.loads((evidence / "selection.json").read_text(encoding="utf-8"))
+        inventory = selection["inventory"]["parallel"]
+        assert selection["tier"] == "selected" and selection["files"] == [module]
+        assert selection["outcomes"] == {"parallel": "failure", "serial": "success"}
+        assert inventory["collection_reports"] == len(observed_worker_ids(evidence)) == workers
+        assert sorted(inventory["expected"]) == sorted(inventory["executed"]) == sorted([persistent, transient, control])
+        assert sorted(inventory["failed"]) == sorted([persistent, transient])
+        # With two workers each reports and runs one whole group; nothing of the other's group crosses over.
+        first = executed()
+        assert set(first) == observed_worker_ids(evidence) and len(first) == workers
+        assert sorted(first.values()) == ([[persistent], sorted([transient, control])] if workers == 2
+                                          else [sorted([persistent, transient, control])])
 
-    assert pmc.main(["attribute", *where, *window, "--work-dir", str(tmp_path)]) == 0
-    attribution = json.loads((evidence / "attribution.json").read_text(encoding="utf-8"))
-    [probe] = attribution["probes"]
-    assert probe["sha"] == base and probe["ids"] == [persistent] and probe["answers"] == {persistent: "pass"}
-    assert attribution["verdicts"] == [{"id": persistent, "verdict": "culprit", "culprit": head, "last_good": base}]
-    # Use the Windows-shaped, test-only summary on both hosts: this fixture does not run Linux's extra gates.
-    assert pmc.main(["summary", *where, "--os", "windows"]) == 1
-    text = summary.read_text(encoding="utf-8")
-    failed_text, _, flaky_text = text.partition("### Flaky (1)")
-    assert text.startswith("## Post-merge check on Windows — RED\n") and "parallel 3, serial empty" in text
-    assert "### Failed checks (1)" in failed_text and f"`{persistent}`" in failed_text and transient not in failed_text
-    assert f"`{transient}`" in flaky_text and persistent not in flaky_text
-    assert "The check is incomplete" not in text and "never ran" not in text
+        checked_session("parallel", {persistent: "failed", transient: "failed", control: "passed"},
+                        session_id=inventory["session"])
+        assert pmc.main(["classify", *where, *window, "--selected-outcome", "failure"]) == 0
+        retry = checked_session("retry", {persistent: "failed", transient: "passed"})
+        assert retry["selected"] is not None and sorted(retry["selected"]) == sorted([persistent, transient])
+        # The retry is one focused session without workers (post_merge_check.run_pytest): both groups' reds, once each.
+        assert executed() == {"main": sorted([persistent, transient])}
+        classified = json.loads((evidence / "classification.json").read_text(encoding="utf-8"))
+        assert classified["complete"] and classified["selection_executed"]
+        assert classified["not_run"] == {} and classified["problems"] == []
+        assert classified["selection"]["calls"] == {"parallel": 3, "serial": 0}
+        assert [(row["id"], row["pass"], row["retry"]) for row in classified["failed"]] == [(persistent, "parallel", "failed")]
+        assert [(row["id"], row["pass"], row["retry"]) for row in classified["flaky"]] == [(transient, "parallel", "passed")]
+
+        assert pmc.main(["attribute", *where, *window, "--work-dir", str(tmp_path)]) == 0
+        attribution = json.loads((evidence / "attribution.json").read_text(encoding="utf-8"))
+        [probe] = attribution["probes"]
+        assert probe["sha"] == base and probe["ids"] == [persistent] and probe["answers"] == {persistent: "pass"}
+        assert attribution["verdicts"] == [{"id": persistent, "verdict": "culprit", "culprit": head, "last_good": base}]
+        # Use the Windows-shaped, test-only summary on both hosts: this fixture does not run Linux's extra gates.
+        assert pmc.main(["summary", *where, "--os", "windows"]) == 1
+        text = summary.read_text(encoding="utf-8")
+        failed_text, _, flaky_text = text.partition("### Flaky (1)")
+        assert text.startswith("## Post-merge check on Windows — RED\n") and "parallel 3, serial empty" in text
+        assert "### Failed checks (1)" in failed_text and f"`{persistent}`" in failed_text and transient not in failed_text
+        assert f"`{transient}`" in flaky_text and persistent not in flaky_text
+        assert "The check is incomplete" not in text and "never ran" not in text
+
+    _check_miniature_retry(capfd, check)
 
 
 def test_the_documented_command_is_the_script():
@@ -1267,7 +1315,7 @@ def test_runner_evidence_stays_with_its_controller_across_nested_and_sequential_
         f"runner = runpy.run_path({str(REPO / 'scripts/run_tests.py')!r})\n"
         f"raise SystemExit(runner['main']({arguments!r}))\n", encoding="utf-8")
     command = [sys.executable, "-I", "-S", str(REPO / "scripts/safe_test.py"),
-               "--temp-parent", str(tmp_path), "--", sys.executable, str(entry)]
+               "--temp-parent", str(tmp_path), "--", suite_python(), str(entry)]
     # Reuse only after the preceding controller exited. The third run reaches pytest but loses its final export.
     history = set()
     for failed_export in (False, False, True):

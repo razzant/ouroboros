@@ -15,6 +15,7 @@ const BOOTSTRAP = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstr
 const SUBSCRIPTION = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
 const SOURCES = SUBSCRIPTION.catalog.model_sources;
 const CODEX = 'claudexor::codex=gpt-test';
+const CODEX_WAIT = 'In Auto, Ouroboros tries accounts with subscription quota for the same model first. Where supported, it can then use available Codex credits for that model with your permission. If no account can run the model, it waits for the reset.';
 const ACCESS = Object.fromEntries(BOOTSTRAP.contract.runtimeModes.map((mode) => [mode.value, mode.label]));
 const PACKET = { enabled: true, items: [{ subagent_id: 'packet', review_eligible: true, delivery: 'packet',
     route: { kind: 'api_model', target_id: 'openai/gpt-5.6-sol' } }] };
@@ -49,7 +50,7 @@ test('the choices lead in the rail\'s order, then the Skills row and the limits;
     const html = summaryOf().step.html();
     assert.deepEqual(rows(html, 'choices'), [['Connected access', 'Codex subscription · no API key'], ['Main model', 'Codex · gpt-test'],
         ['Access level', 'Advanced'], ['Consciousness', 'On · Also on its own']]);
-    assert.deepEqual(rows(html, 'limits'), [['When quota runs out', 'Waits for the reset, then continues']]);
+    assert.deepEqual(rows(html, 'limits'), [['When quota runs out', CODEX_WAIT]]);
     const assignments = rows(html, 'assignments');
     assert.deepEqual(labels(assignments), ['Main', 'Light', 'Safety Supervisor', 'Vision', 'Consciousness model', 'Fallback', 'Agents', 'Reviewers'],
         'every role Start saves, then the agents and the reviewers');
@@ -132,16 +133,17 @@ test('the built-in OpenAI key names its legacy destination even when the compati
     }
 });
 
-test('Safety inherits account, processing and a user-set window only as far as its effective model chain', () => {
-    const draft = { lightModel: '', safetyModel: '', processingPreference: 'standard',
+test('Empty following roles inherit ordinary tier and user-set window along their effective chain while keeping account scope', () => {
+    const draft = { lightModel: '', safetyModel: '',
         modelAccounts: { main: 'fixture-studio' }, modelContextWindows: { main: 200000 },
         modelProcessingPreferences: { main: 'fast' } };
     const assignments = (state) => Object.fromEntries(rows(summaryOf(state).step.html(), 'assignments'));
     const throughMain = assignments(draft);
-    assert.match(throughMain['Safety Supervisor'], /^Uses Light · Codex · gpt-test · Account: fixture-studio · Processing: Fast .* · 200,000 tokens, set by you$/);
-    assert.match(throughMain.Light, /Auto rotation · Processing: Standard/, 'Light keeps its own account and tier scope');
+    assert.match(throughMain['Safety Supervisor'], /^Uses Light · Codex · gpt-test · Account: fixture-studio · Processing: Fast .* · 200,000 tokens, window setting from Main$/);
+    assert.match(throughMain.Light, /Auto rotation · Processing: Fast \(from Models\) · 200,000 tokens, window setting from Main/,
+        'Light keeps Auto rotation while inheriting Main ordinary tier and manual window');
     assert.match(assignments({ ...draft, lightModel: CODEX })['Safety Supervisor'],
-        /^Uses Light · Codex · gpt-test · Auto rotation · Processing: Standard \(from Models\)$/, 'an explicit Light cuts off Main');
+        /^Uses Light · Codex · gpt-test · Auto rotation · Processing: Route default \(inherited\)$/, 'an explicit Light cuts off Main');
     assert.match(assignments({ ...draft, modelAccounts: { ...draft.modelAccounts, safety: 'checker' } })['Safety Supervisor'],
         /Account: checker · Processing: Fast/, 'a Safety pin wins without changing the inherited tier');
 });
@@ -172,6 +174,15 @@ test('each reviewer names the computer its seat runs on and its account or Auto,
         'openai/gpt-5.6-sol · Effort: high · Processing: Route default (inherited)',  // a key names no computer and no account
         `claudexor@test-box::codex=gpt-test (local) · ${tail}`,  // a local lane has neither facet, despite the head
         `claudexor::codex=a::b · Computer: kept-box · Auto rotation · ${tail}`].join('; '));
+});
+
+test('Setup summary shows the effort named by a saved Cursor context selector', () => {
+    const target = 'cursor=context/1m/gemini-4-neon-xhigh';
+    const catalog = { enabled: true, items: [{ subagent_id: 'cursor-1m', review_eligible: true,
+        route: { kind: 'agent_session', target_id: target } }] };
+    const summary = Object.fromEntries(rows(summaryOf({}, { catalog }).step.html(), 'assignments'));
+    assert.match(summary.Reviewers, /cursor=context\/1m\/gemini-4-neon-xhigh .*Effort: X-High/);
+    assert.doesNotMatch(summary.Reviewers, /Effort: Auto/);
 });
 
 test('the assignments open by themselves when a note starts asking to check them, and otherwise stay as the owner left them', () => {
@@ -232,7 +243,7 @@ test('late reads paint the live warning and its rows without re-opening a manual
     assert.equal(warning.hidden, false);
     assert.match(warning.textContent, /Every reviewer is a Packet row/);
     assert.match(hosts.assignments.innerHTML, /openai\/gpt-5\.6-sol/);
-    assert.match(hosts.limits.innerHTML, /When quota runs out<\/strong><span>Tries the Fallback, then waits for the reset/);
+    assert.match(hosts.limits.innerHTML, /When quota runs out<\/strong><span>In Auto, .* available Codex credits .* with your permission\. .*tries the Fallback models before waiting for the reset/);
     assert.match(hosts.assignments.innerHTML, /<strong>Fallback<\/strong><span>OpenRouter · openai\/gpt-5\.6-luna · Processing/);
     assert.match(hosts.choices.innerHTML, /<strong>Main model<\/strong><span>Codex · gpt-test<\/span>/);
     details.open = false;
@@ -247,4 +258,42 @@ test('late reads paint the live warning and its rows without re-opening a manual
     details.open = true;
     step.refresh(root);
     assert.equal(details.open, true, 'a fresh read never closes a manually opened disclosure');
+});
+
+test('a Main on a Kimi Code key is named by its key and how it is paid, with no OpenRouter in the setup', () => {
+    const route = 'openai-compatible@kimi-code::k3.1-pro';
+    const html = summaryOf({ agentsConnected: [], mainModel: route, lightModel: '', fallbackModel: '',
+        connections: [{ kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code',
+            base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-key' }] },
+    { api: true, subscription: false, profile: 'openai-compatible', connected: [] }).step.html();
+    const choices = Object.fromEntries(rows(html, 'choices'));
+    assert.equal(choices['Main model'], 'OpenAI-compatible endpoint · Kimi Code · membership key · k3.1-pro');
+    assert.equal(Object.keys(choices).some((label) => label === 'OpenRouter'), false, 'no OpenRouter key row');
+    assert.match(rows(html, 'assignments')[0][1], /^OpenAI-compatible endpoint · Kimi Code · membership key · k3\.1-pro · Processing/);
+});
+
+// R4: a membership key is quota, not a bill by use. Where it is the only access the API budget rows are not asked; the
+// wait is said as it is (the owner tries again after the reset), never as an automatic continuation.
+test('Kimi Code alone hides the API budget and says the owner tries again; a Fallback goes first; a subscription keeps its own wording', () => {
+    const route = 'openai-compatible@kimi-code::k3.1-pro';
+    const kimi = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code',
+        base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-key' };
+    const only = { api: true, subscription: false, profile: 'openai-compatible', connected: [], quota: true };
+    const kimiDraft = { agentsConnected: [], mainModel: route, lightModel: '', fallbackModel: '', connections: [kimi] };
+    const limits = (draft, read) => rows(summaryOf(draft, read).step.html(), 'limits');
+    assert.deepEqual(limits(kimiDraft, only), [['When quota runs out', 'Waits for you to try again after the reset']]);
+    assert.deepEqual(limits({ ...kimiDraft, fallbackModel: 'openrouter::fixture/owner-fallback' }, only),
+        [['When quota runs out', 'Tries the Fallback, then waits for you to try again after the reset']]);
+    for (const [, text] of limits(kimiDraft, only)) assert.doesNotMatch(text, /continues/, 'no automatic continuation is claimed for a membership key');
+    // Kimi beside a real API key: metered, so the budget rows stay and no quota line is claimed for the paid roles.
+    const mixed = { ...only, quota: false };
+    assert.deepEqual(labels(limits(kimiDraft, mixed)), ['Total API budget', 'Per-task API cap', 'When quota runs out']);
+    // Claude Code alone still keeps the subscription wait; no Codex credit language.
+    assert.deepEqual(limits({ agentsConnected: ['claude'], mainModel: 'claudexor::claude=claude-test', lightModel: '' }, {}),
+        [['When quota runs out', 'Waits for the reset, then continues']]);
+    // A subscription Main and a Kimi key on the Light role: each is said as it is.
+    const both = limits({ ...kimiDraft, mainModel: CODEX, lightModel: route },
+        { ...only, subscription: true, connected: SOURCES, catalog: SUBSCRIPTION.preview.available_subagents });
+    assert.deepEqual(both, [['When quota runs out',
+        `Subscriptions: ${CODEX_WAIT.replace('In Auto', 'in Auto')} Kimi Code key: waits for you to try again after the reset`]]);
 });

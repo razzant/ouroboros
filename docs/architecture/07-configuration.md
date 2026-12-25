@@ -1,8 +1,8 @@
 # 7. Configuration (ouroboros/config.py)
 
-This part gives me my settings and environment: provider routes, model roles, context mode, budgets and paths. Settings have one home and default; the table projects `config.SETTINGS_DEFAULTS`, never a second authority. Owner edits commit through `gateway/owner_settings.py`; a stored setting is not yet the effective value, which environment, defaults and policy normalization decide.
+I configure provider routes, model roles, context mode, budgets and paths. Each has one home and default, projected here from `config.SETTINGS_DEFAULTS`. Owner edits commit through `gateway/owner_settings.py`. Environment, defaults and policy normalization determine the effective value from stored settings.
 
-`ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock while leaves own defaults and vocabularies (§10 invariant 3): `settings_scales.setting_effect` owns the six presentation timings (§3, outside actor snapshots) and `update_channels.py` owns update defaults.
+`ouroboros/config.py` re-exports paths, settings/env I/O, normalization, runtime mode, skills location and PID lock; leaves own defaults and vocabularies (§10 invariant 3). `settings_scales.setting_effect` owns UI timing (§3, outside actor snapshots); `update_channels.py` owns update defaults.
 
 Paths use `OUROBOROS_*` overrides or `launch_roots`' pre-import `APP_ROOT` (`~/Ouroboros`). A direct server defaults `REPO_DIR` to its checkout; with only `APP_ROOT`, it refuses (`AmbiguousDataRoot`) if `~/Ouroboros/data` may contain memory. `resolve_port_file` relocates only the hosting root's port file. Unset work roots follow the initialization witness basis (`home` = `~/Ouroboros`, `app_root` = `APP_ROOT`); an `unknown` basis refuses (`WorkRootUnavailable`) while the two candidates differ. `settings.json` under the data root requires its lock for writes. `secret_masking.py` repairs only disk-recognized placeholders before env precedence, never real env credentials. Under `OUROBOROS_SETTINGS_SHA256`, `settings_integrity.py` treats the isolated child's seeded snapshot as an owner-authored trust root: reads verify every byte without a sibling lock and all writers refuse.
 
@@ -10,36 +10,40 @@ Paths use `OUROBOROS_*` overrides or `launch_roots`' pre-import `APP_ROOT` (`~/O
 
 ### Reading and writing the settings document
 
-`TaskSettingsSnapshot` holds entry Context/Effort, review settings and catalog per task. Resume keeps cognition private (fallback: pre-room env; `RoomResolver`: lineage/conversion). `composer_cognition.py` freezes legacy rooms before Main changes (new projects' own model and `metadata.lead`: CLIENT_CONTRACT §9). Main effort ignores helper bounds (`_effort_range_format=1`). Live Subagents (`OUROBOROS_SUBAGENTS_MODE` in Main, `cognition.subagents_mode` in Projects) defaults to Auto even in legacy rooms; it bypasses checkpoints and Settings only masks it. Immediate keys, writers, granted skill keys and process `env_from_settings` read disk, including clears (credential-free skill children reread it; payloads carry operator env; reload failures disclose prior env and missing values).
+`TaskSettingsSnapshot` holds entry Context/Effort, review settings and catalog per task. Resume keeps cognition private (fallback: pre-room env; `RoomResolver`: lineage/conversion). `composer_cognition.py` freezes legacy rooms before Main changes (new projects' own model and `metadata.lead`: CLIENT_CONTRACT §9). Main effort ignores helper bounds (`_effort_range_format=1`). Live Subagents (`OUROBOROS_SUBAGENTS_MODE` in Main, `cognition.subagents_mode` in Projects) defaults to Auto even in legacy rooms; it bypasses checkpoints and Settings only masks it. Immediate keys, writers, granted skill keys and process `env_from_settings` and `secret_files_from_settings` read disk, including clears (credential-free skill children reread it; payloads carry operator env; reload failures disclose prior env and missing values).
 
 `normalize_settings_raw()` is pure/idempotent, before defaults in `load_settings`, `_owner_read_settings_raw` and `build_colab_settings`. `safety_config.normalize_consciousness_safety` seeds missing coverage from saved owner coverage; explicit choices stay, guards compare the disk-derived value. `review_pool_migration.apply_at_read_seam` maps seats to roster rows, keeps unconvertible keys and seeds factory rows on comma-only/lane-free installs. Retired keys and comma-lists drop permanently with one notice per set, including `OUROBOROS_DELEGATE_WAIT_SEC`/`OUROBOROS_DELEGATE_WAIT_MAX_SEC` (no wait-window setting). Review env keys are inert (one startup notice). Colab budget/mode: launch > saved Drive > `200`/`advanced`, no default worker cap. Read proposes unauthored slots (§2); `apply_runtime_provider_defaults` respells without saving; `apply_settings_to_env` gives children `OUROBOROS_PROJECTED_PROPOSALS`, separate from operator env. Provider Test (except search Model) and credential plans share `provider_models.ACTIVE_MODEL_SETTING_KEYS`, including Safety pins (blank inherits). Unmarked saved `OUROBOROS_MAX_WORKERS=10` (Colab first-launch `1`; explicit launch wins), `OUROBOROS_MODEL_MAX_CONCURRENCY=3`, `OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT=6` read empty, `LOCAL_MODEL_N_GPU_LAYERS=0` reads `-1` in the document (`_UNCHOSEN_*`); windows and others stay; typos read `10`/`3`/`6`. `OUROBOROS_MAX_ROUNDS`, `OUROBOROS_TASK_ABS_CEILING_SEC` and `OUROBOROS_REVIEW_MAX_CYCLES` use `parse_positive_or_unlimited` (`unlimited` → `None`; money, deadlines and Stop/Panic bind; silence triggers attention, §5). The first two take `OPTIONAL_BOUND_LEGACY` (200 rounds / 21600 s, one `upgrade_notices.py` notice) when missing from a document (its creator saves the shipped `unlimited`) or blank, non-positive or malformed. The review limit defaults to `2` for missing/malformed values (`review_cycles.py`). Operations take only real bounds (window, deadline, finite execution). `HOST_MEMORY_RESERVE_FRACTION = 0.10` sets the shared reserve in code (DEVELOPMENT §9).
 
-Five writers (`tests/_shared.py::SETTINGS_WRITERS`; `settings_writers` rejects a sixth, exempting startup `safety_config._migrate_consciousness_safety`) lock `serialize_settings()` writes (`settings_document_mutation` covers projection in-process). `prepare_settings_for_persist` serves `config.save_settings`, `owner_settings._owner_update_settings` and `packaged_cli._save_settings`: refuse unreadable disk, apply deployment policy, call `review_pool_receipts.persist_write_receipts` before losing the pre-image, preserve disk-authored silence and apply context/Safety ratchets. Under the same lock `remote_recipients.judge_settings_write` asks before new scopes reach an engine: consent lands with the change; an unanswered preview saves nothing (CLIENT_CONTRACT §13). Exceptions: `context_mode_compat.normalize_and_persist_context_mode_compat` rewrites only the raw context pair byte-exact without receipts; `colab_bootstrap.write_colab_settings` writes receipts itself before a foreign Drive document (own document: `_owner_write_settings`).
+Five locked `serialize_settings()` writers (`tests/_shared.py::SETTINGS_WRITERS`; startup Safety migration exempt). `prepare_settings_for_persist` refuses unreadable disk, applies context/Safety ratchets and judges deployment policy on what lands, with `unset` and its metadata removed before receipts. First save seeds own-life `full`, owner-work `light` (launch coverage and policy floors apply); omission keeps saved levels. `normalize_and_persist_context_mode_compat` writes only the raw pair, without receipts. Colab proposes roles and mints the catalog on effective connections, but saves only stored rows and layers; foreign Drive has migration receipts (own root: `_owner_write_settings`).
 
-Under one file lock, `_owner_update_settings` checks per-key preconditions, commits canonical bytes atomically, then derives receipts/tokens. Receipt failure cannot undo a save; subsequent sanitized audits cannot fail it (`record_settings_change`, declared origin, Main row per DESIGN). `settings_document_mutation` dates a context switch; `record_context_mode_change` posts one `context_mode_changed` System row in that room. Generic saves bind the read digest, reread/remerge once on miss, then 409; incidental saves (launcher, `set_tool_timeout`, GitHub repo) and endpoint transforms keep other fields (`fields_on_saved_document`, `owner_authorship.py`). `settings_integrity` keeps the two live pool caps' launch inputs behind the environment mirrors: removing a saved choice exposes the launch input after commit, without persisting it. Tokens, last-writer-wins scalars, wire, codes, absences and outcomes: CLIENT_CONTRACT §9.
+Locked `_owner_update_settings` checks conditions and `remote_recipients.judge_settings_write` consent (unanswered preview blocks, CLIENT_CONTRACT §13); commit precedes receipts and sanitized `record_settings_change`. `DecidedSettings`/`fields_on_saved_document` land choices and required effects; whole writers may store all inputs. Digest mismatch rereads/remerges once, then 409. `owner_authorship.py`: scalar Undo inverses (§9). `settings_document_mutation` guards in-process projection. Context switches date a System row in that room; external saves group changes in one Main notice (§5).
 
-Settings brackets a document read with process coverage observations; a changed sample gets one retry, not a claim. The shared writer compares raw coverage tokens under its lock and projects the before and committed documents (`safety_config.supervisor_levels`). A GET publishes no upgrade and changes no task snapshot.
+`settings_launch_inputs.py` separates launch from mirrors: numbers and tier maps use `OUROBOROS_PROJECTED_SETTINGS`; other inputs stay private at launcher/server or pool birth. No choice grants engine trust. A role edit over launch saves an entry layer; existing whole maps still shadow launch. The kept old tier fills only unchosen roles. Unset inherits launch or defaults. Context stays disk-owned; language projects normally. GET brackets process coverage (one retry, no mutation); locked Safety uses raw tokens and `safety_config.supervisor_levels`.
+
+API, MCP and engine lists: without a layer, nonempty saved arrays shadow launch; absent/`[]` inherit. Conditional edits separate local rows from launch choices, exclusions and order; engine edits save only the changed row. Removing/replacing an inherited ID excludes it; local deletion does not. Closed lists stay closed at `[]`; `unset` drops both layers. Colab preserves layers and explicit blanks; older readers may miss them (CLIENT_CONTRACT §9).
+
+Off, withdrawal and exclusion follow ID; On, consent, pinning, grants and editable stdio lifetime bind to the target (`row_binding`; PERSISTENCE §1). HTTP credentials can rotate; stdio binds launch declarations, not referenced values; skill/browser lifetime rules stay. Nonempty tool choices cap changed targets. Settings and Connect refuse a requested enable the effective list would keep off (CLIENT_CONTRACT §11). Files and non-Cyber writers guard key identity.
 
 On a subscription Main, owned (`@default` included) or on a named engine, an unauthored Light inherits Main and Fallbacks take no network route (`server_runtime.subscription_slot_defaults`; any document age, no migration; an older install whose key served such a role is told once, `upgrade_notices.subscription_roles_notice`); an enabled local Fallback lane takes Main's ` (local)` label, which the local box ticked on the only, still empty fallback never saves: that Save writes the box and, beside a saved blank, the choice (`_local_fallback_only: true`), which `server_runtime.local_fallback_only` reads as that label while the box stays ticked and an older reader ignores, reading no chain; a blank saved without it still means no chain, and an absent chain stays absent and follows the box. Clearing the box ends the choice and leaves the chain as it was, so an operator variable the blank kept off stays off. Other saved values, blanks included, and nonempty operator variables (never projected echoes) stay, so a key added for another purpose authors no role; Safety (disk-authored, blank inherits Light) follows Light. Colab and headless read the same defaults; §2 covers the wizard's preview and Start. A known lane travels beside its model (`provider_models`: `use_local`), never read back from the text, since a network id may itself end in ` (local)`: the route followed states it (`route_choice.following_route`), and engine, pin, recipient, window, wire options, cache key and metadata take that one pair (`model_slots.route_binding`, `model_role_option`); an automatic window reads that lane's provider, endpoint and native id (`gateway/settings._active_main_route`, then `llm_routing.resolve_target`). Text that states no lane (an agent row, Vision's or Safety's own slot, a catalog choice omitting `use_local`, an old record, the effort profile) still takes a trailing ` (local)` as the local runtime, so it holds no such network id. On an older install whose engine consent covers only Main, a Light or Safety now following Main there is refused and held (`remote_scope_unconfirmed`, CLIENT_CONTRACT §13) until the owner answers Review what goes there on the engine's page; nothing continues on a paid route meanwhile.
 
 ### LLM output token budgets
 
-OpenRouter/Anthropic-compatible calls send `max_tokens`; direct OpenAI sends `max_completion_tokens` (Responses: `max_output_tokens`), never by model name (§10 invariant 13). Budgets are floors lowered by known route maxima:
+`max_tokens` (OpenRouter/Anthropic-compatible), `max_completion_tokens` (OpenAI Chat) and `max_output_tokens` (Responses) follow the API (§10 inv. 13). Floors yield to known route maxima; growth proof is in §6.6.
 
 | Surface | Output-token budget |
 |---------|---------------------|
 | `LLMClient.chat()` / `chat_async()` defaults | 65,536 |
-| Main task loop (`context_budget` reserve; proven ceiling) | 65,536; 131,072 |
+| Main (`context_budget` reserve; proven Auto ceiling) | 65,536; 131,072 |
 | `LLMClient.vision_query()` and VLM tools (`analyze_screenshot`, `vlm_query`) | 32,768 |
 | Light memory drafts (`consolidator.LIGHT_ANSWER_CEILING_TOKENS`) | 16,384 |
-| Post-task evolution promotion decision (`post_task_evolution`) | 8,192 |
+| Post-task evolution promotion decision (`post_task_evolution`; no `max_tokens`, the client default) | 65,536 |
 | Skill publish PR body generation | 8,192 |
 | Project naming LIGHT one-shot (`project_naming.llm_project_name`) | 256 |
-| Provider Test (`llm_probe`; direct OpenAI's tool call 4,096) | 16 |
+| Provider Test (`llm_probe`; OpenAI tool call 4,096, Kimi Code 512) | 16 |
 
 Naming/translation share one deadline; earliest wins, detached naming costs unpublished. Naming's one view serves slot, target and dispatch and binds the selected connection (its account, else the generation of the document read, so a save before the send refuses); unreadable pins; a typed refusal dispatches no model (an approved server engine may hold the request). Translation and memory consolidation keep their routing: translation binds no connection, a cloud Light without a credential takes the first credentialed slot instead (`ui_translation._light_route`).
 
-On the person's own model (`llm_openai_compatible.local_endpoint`: the built-in model, or an `openai-compatible` server at a private or tailnet address, Ollama's included) naming, translation, semantic dedup and verdict extraction ask effort `none`, elsewhere `low`: they ask `SERVICE_EFFORT`, which the client resolves on the route the attempt finally takes (`resolve_service_effort`, after a Light override or a model change); an explicit dedup level stays, and Safety and memory drafts keep `low`. `none` has three wire forms. A compatible server gets `reasoning_effort: none` (llama.cpp reads it) with `chat_template_kwargs.enable_thinking: false` beside it (vLLM and SGLang with a Qwen template read that; `llm_local.carry_template_effort`). The built-in server gets the switch alone, which it hands to whichever formatter the model's handler selected, over the model's own `chat_template_kwargs`, at count and generation alike (`local_model_server.formatter_with_request_arguments`; a format the vendor registers at import, such as `chatml`, reads no template arguments, so there `none` changes nothing); Main's own work there (model role `main` or `lead`, `llm_local.MAIN_WORK_ROLES`, on its fallback rows too: the loop's send options name the work a `fallback:N` row serves, `model_slots.send_processing_options`) sends it true at every other effort, as llama.cpp's own server does, since a GGUF template may default to false (Gemma 4's, the shipped Qwen3.5-9B preset's) and Main would never reason, while service calls keep the template's default. Native Ollama gets `think: false`, but only at a `private_host` address (`llm_ollama`); a tailnet one (`100.64.0.0/10`, `.ts.net`) gets `none` in the compatible form. Each explicit refusal of a field costs one retry in the form the server takes, the attempt records the mode it sent (the switch alone is `none`), evidence learned with the switch binds to that form (`RequestWireProfile.template_effort`) so a level sent without it keeps its own, a prescribed positive floor is sent without the switch, a timeout never resends, and a one-send rail (verdict extraction, a conversion's name) gets one more send when a local server refuses part of none's form, the host's own choice (`llm_attempt.grant_host_repair_send`). A turn namer whose Light call would share the turn's local slot (its own model choice, `route_choice.task_lead`, else Main's; loopback names of one server are one address) asks no model when that slot is the built-in model or a server whose local engine stated its window (`server_metadata` capability evidence); a gateway on a private address keeps its call. A standing name stays, else `fallback_project_name`, never over a name already saved.
+On the person's own model (`llm_openai_compatible.local_endpoint`: the built-in model, or an `openai-compatible` server at a private or tailnet address, Ollama's included) naming, translation and verdict extraction ask effort `none`, elsewhere `low`: they ask `SERVICE_EFFORT`, which the client resolves on the route the attempt finally takes (`resolve_service_effort`, after a Light override or a model change); Safety and memory drafts keep `low`. `none` has three wire forms. A compatible server gets `reasoning_effort: none` (llama.cpp reads it) with `chat_template_kwargs.enable_thinking: false` beside it (vLLM and SGLang with a Qwen template read that; `llm_local.carry_template_effort`). The built-in server gets the switch alone, which it hands to whichever formatter the model's handler selected, over the model's own `chat_template_kwargs`, at count and generation alike (`local_model_server.formatter_with_request_arguments`; a format the vendor registers at import, such as `chatml`, reads no template arguments, so there `none` changes nothing); Main's own work there (model role `main` or `lead`, `llm_local.MAIN_WORK_ROLES`, on its fallback rows too: the loop's send options name the work a `fallback:N` row serves, `model_slots.send_processing_options`) sends it true at every other effort, as llama.cpp's own server does, since a GGUF template may default to false (Gemma 4's, the shipped Qwen3.5-9B preset's) and Main would never reason, while service calls keep the template's default. Native Ollama gets `think: false`, but only at a `private_host` address (`llm_ollama`); a tailnet one (`100.64.0.0/10`, `.ts.net`) gets `none` in the compatible form. Each explicit refusal of a field costs one retry in the form the server takes, the attempt records the mode it sent (the switch alone is `none`), evidence learned with the switch binds to that form (`RequestWireProfile.template_effort`) so a level sent without it keeps its own, a prescribed positive floor is sent without the switch, a timeout never resends, and a one-send rail (verdict extraction, a conversion's name) gets one more send when a local server refuses part of none's form, the host's own choice (`llm_attempt.grant_host_repair_send`). A turn namer whose Light call would share the turn's local slot (its own model choice, `route_choice.task_lead`, else Main's; loopback names of one server are one address) asks no model when that slot is the built-in model or a server whose local engine stated its window (`server_metadata` capability evidence); a gateway on a private address keeps its call. A standing name stays, else `fallback_project_name`, never over a name already saved.
 
 ### Default settings
 
@@ -54,6 +58,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OPENAI_COMPATIBLE_API_KEY | "" | OpenAI-compatible key |
 | OPENAI_COMPATIBLE_BASE_URL | "" | OpenAI-compatible URL (own key; blank = no auth) |
 | OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED | "" | Unnamed server's consent URL, saved as an id (§6) |
+| OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE | "" | Ollama keeps the model loaded `15m`/`30m` after a reply; empty: its server decides (rows: `ollama_keep_alive`; CLIENT_CONTRACT §4) |
 | CLOUDRU_FOUNDATION_MODELS_API_KEY | "" | Cloud.ru key |
 | CLOUDRU_FOUNDATION_MODELS_BASE_URL | `https://foundation-models.api.cloud.ru/v1` | Cloud.ru base URL |
 | GIGACHAT_CREDENTIALS | "" | Auth key |
@@ -63,14 +68,15 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | GIGACHAT_BASE_URL | `https://api.giga.chat/v1` | Base URL |
 | GIGACHAT_VERIFY_SSL_CERTS | `true` | TLS check |
 | GIGACHAT_PROFANITY_CHECK | "" | Profanity passthrough |
-| OUROBOROS_EXTRA_CA_BUNDLE | "" | Extra CA PEM: providers, HTTPS MCP |
+| OUROBOROS_EXTRA_CA_BUNDLE | "" | Extra CA PEM (§6.6, DEPLOYMENT) |
 | ANTHROPIC_API_KEY | "" | Direct-Anthropic key |
 | MINIMAX_API_KEY | "" | MiniMax key |
 | MINIMAX_REGION | "" | Region (empty = `global_en`) |
 | DEEPSEEK_API_KEY | "" | DeepSeek key (`deepseek::`) |
 | ZAI_API_KEY | "" | Z.ai key (`zai::`) |
-| ZAI_PLAN | "" | Endpoint: empty/`payg` or `coding` |
-| OUROBOROS_CONNECTIONS | [] | Extra direct-provider keys/URLs, never exported |
+| ZAI_PLAN | "" | Save empty selects `payg`; legacy blank inherits launch. `coding` selects Coding Plan. |
+| AIMLAPI_API_KEY | "" | AI/ML API key (`aimlapi::`), masked. Skills need a manifest request and current-byte grant (§13). Rename conflicting custom secrets and their manifest references. |
+| OUROBOROS_CONNECTIONS | [] | Named provider rows: masked credentials, no host env export. Its own skill grant covers the list, AI/ML API included, not flat keys. Launch rows: Turn off, not Remove. |
 | OUROBOROS_ENGINE_CONNECTIONS | [] | Named SSH engines (§6) |
 | OUROBOROS_ENGINE_TRUST | "{}" | Owner-confirmed engine store (§6) |
 | OUROBOROS_ENGINE_SCOPES | "[]" | Recipient and scope consent; checked at send (§6) |
@@ -78,6 +84,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_NEW_SESSIONS_COMPUTER | "" | New sessions: blank selects this computer |
 | OUROBOROS_NETWORK_PASSWORD | "" | Non-loopback HTTP password; unset warns (§8 Docker) |
 | OUROBOROS_SERVER_HOST | 127.0.0.1 | HTTP bind host (`0.0.0.0` Docker/non-loopback) |
+| OUROBOROS_MCP_PUBLIC_BASE | unset | Env-only: this server's public HTTPS origin (`https://host[:port]`, no path) for MCP sign-ins by client ID metadata document; serves `/auth/mcp-client.json` (§4) |
 | OUROBOROS_UI_DIR | "" | UI source (§4, setup/login included): empty builtin, `none`, or trusted dir with `index.html`; restart-required; saved value (blank too) beats env, never exported; merged save never authors absent (`SAVED_CHOICE_SETTINGS`) |
 | OUROBOROS_UPDATE_CHANNEL | `stable` | Feed `stable`/`qa`/`development` (§8) |
 | OUROBOROS_MANAGED_UPDATE_FETCH_TIMEOUT_SEC | 300 | Managed-update fetch ceiling |
@@ -87,9 +94,12 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MODEL_HEAVY | "" | Migration input only, outside `ACTIVE_MODEL_SETTING_KEYS` |
 | OUROBOROS_MODEL_LIGHT | openai/gpt-6-luna | Light model |
 | OUROBOROS_MODEL_SAFETY | (empty) | Safety checker (empty → Light → Main); outside Cyber Pro only owner writes (Safety endpoints, model-wait card) change it; provider re-proposal of unauthored slot saves (audited); deployment checker replaces |
+| OUROBOROS_MODEL_SAFETY_RECHECK | (empty) | Optional blind second Safety checker on flags (empty = Off unless an active legacy `rechecks_flags` row in `OUROBOROS_SUBAGENTS` remains unretired; dedicated runs at `high` effort via owner-only `/api/owner/safety-model`, local/key only, replaces first verdict, retires legacy `rechecks_flags` on save; disabled under deployment checker; applies from next task) |
+| OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT | (empty) | Optional managed-account pin for the dedicated blind second Safety checker (top-level for rollback safety; empty = Auto; owner-only `/api/owner/safety-model`) |
+| OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING | (empty) | Optional processing-tier preference for the dedicated blind second Safety checker (top-level for rollback safety; empty = Auto; owner-only `/api/owner/safety-model`) |
 | OUROBOROS_MODEL_ACCOUNTS | {} | Role managed-account pins (empty = Auto) |
-| OUROBOROS_PROCESSING_PREFERENCE | "" | Global `standard`/`fast`/`economy` (empty = adapter default) |
-| OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role tiers (inherit global; only `main` accepts `ultrafast`) |
+| OUROBOROS_PROCESSING_PREFERENCE | (retired) | Fills blank Main and independent roles on read (`model_slots`): in the saved map, else after the launch map until an explicit map write/unset; its env var falls below role inheritance |
+| OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role tiers (empty single-model roles follow `model_slots.ROLE_FOLLOWS` for ordinary tiers; only `main` accepts `ultrafast`, inherited by `safety` only) |
 | OUROBOROS_MAIN_CHAT_MODEL | "" | Main chat's new-work model, a new room's first (empty: Main's route now) |
 | OUROBOROS_MAIN_CHAT_PROCESSING | "" | Its tier; Ultrafast names a route (API: also its saved revision) |
 | OUROBOROS_MODEL_CONTEXT_WINDOWS | {} | Role context-window assertions (0 = Auto; no reviewer authority). Ollama loads follow §6; a larger load needs RAM/VRAM |
@@ -97,15 +107,13 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_IMAGE_INPUT_MODE | auto | Send-time image routing (`vision_routing.py`) |
 | OUROBOROS_VISION_CAPTION_TIMEOUT_SEC | 90 | Caption ceiling |
 | OUROBOROS_MODEL_CONSCIOUSNESS | "" | Consciousness model (empty inherits) |
-| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage (not owner-guarded; `fallback_cooldown.py`; blank = none) |
+| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage or confirmed provider content denial (unmanaged owner work; not owner-guarded; `failure_classification.py`; blank = none) |
 | OUROBOROS_SERVED_MODEL_REDOS | 2 | Redos when another model answers (0-5) |
-| OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Install-wide fair queue per model/credential/endpoint (awaited turns first; blank: APIs unlimited, built-in send/count/Test share 1; ≤0 off; live in Settings › Models › More; Claudexor owns its queue) |
+| OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Install-wide fair queue per model/credential/endpoint, a local engine's per server (awaited turns first, a background call on a local engine yields to one when every slot is taken, always with blank; blank: 1 for the built-in model, its count and Test, and an own server that stated itself a local engine (`model_concurrency.stated_local_engine`) and that this process reaches directly (`net_transport.reaches_directly`: only there can a send be cut), unlimited elsewhere; ≤0 off everywhere; live in Settings › Models › More; Claudexor owns its queue) |
 | OUROBOROS_PROJECT_NAMING_TIMEOUT_SEC | 60 | Project-naming ceiling |
 | OUROBOROS_PROJECT_NAMING_ASYNC_TIMEOUT_SEC | 8 | Inline naming bound on card→project (`gateway/projects.py`) |
 | OUROBOROS_UI_TRANSLATION_TIMEOUT_SEC | 120 | Translation batch ceiling, slot wait + call (`ui_translation.py`) |
 | OUROBOROS_UI_LANGUAGE | "" | BCP-47 UI language (`""` = not chosen; live; `POST /api/ui/i18n/language` only, `ENDPOINT_WRITTEN_SETTINGS`; §3) |
-| OUROBOROS_FALLBACK_COOLDOWN_ENABLED | true | 429-aware per-process cooldown |
-| OUROBOROS_FALLBACK_COOLDOWN_SEC | 120 | Cooldown window |
 | OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL | 1 | Attempts per model in fallback walk |
 | OUROBOROS_MODEL_DEEP_SELF_REVIEW | (migrated) | Deep-review helper row in `OUROBOROS_SUBAGENTS`, no Reviewer mark (§6) |
 | OUROBOROS_MAX_WORKERS | "" | Acting-project cap (blank: memory admits) |
@@ -113,8 +121,8 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MAX_SUBAGENT_DEPTH | 3 | Subagent tree depth |
 | OUROBOROS_DISABLE_MANAGED_UPDATES | unset | `1` disables managed updates (`git_ops.py`) |
 | OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS | "" | Mutative-subagent Auto override |
-| OUROBOROS_SUBAGENT_WORKTREE_ROOT | "" | Acting-worktree root (empty = basis) |
-| OUROBOROS_SUBAGENT_PROJECTS_ROOT | "" | Projects root (empty = basis) |
+| OUROBOROS_SUBAGENT_WORKTREE_ROOT | "" | Acting-worktree root (Save empty = basis) |
+| OUROBOROS_SUBAGENT_PROJECTS_ROOT | "" | Projects root (Save empty = basis) |
 | OUROBOROS_SUBAGENTS_MODE | auto | Live delegation `off`/`auto`/`swarm` (§6) |
 | OUROBOROS_SUBAGENTS | "" | Catalog (§6, `configured_subagents.py`), saved rows unexported |
 | OUROBOROS_SUBAGENT_HARNESS | "" | Legacy harness migration input |
@@ -126,6 +134,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_PER_TASK_COST_USD | 50.0 | Hard cap per task tree, confirmed + estimated (§6) |
 | OUROBOROS_RUB_USD_RATE | "" | Manual RUB→USD rate |
 | OUROBOROS_PRICING_TTL_SEC | 21600 | Pricing cache TTL |
+| OUROBOROS_MANUAL_PRICING | "" | Owner-set tariffs for catalog-less routes (JSON, USD/1M, read live; `manual_pricing.py`) |
 | OUROBOROS_TOOL_TIMEOUT_SEC | 600 | Default tool timeout |
 | OUROBOROS_FINALIZATION_GRACE_SEC | 120 | Finalization grace |
 | OUROBOROS_WEBSEARCH_MODEL | "" | `web_search` Model (§6) |
@@ -139,7 +148,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_DESKTOP_BACKGROUND | unset | `1` when desktop launcher can run hidden |
 | OUROBOROS_EXTERNAL_HOST_UPDATE | unset | External-host installer supporting `--check` |
 | OUROBOROS_EXTERNAL_HOST_RESULT | unset | Launcher-verified artifact facts for one generation, not a persisted PASS |
-| OUROBOROS_USER_FILES_ROOT | "" | Env-only: `user_files` jail root (empty = `$HOME`) |
+| OUROBOROS_USER_FILES_ROOT | "" | Env-only: `user_files` root (default `$HOME`); if set, confines Project browsing and attachment (dialogs, local `interactive`, `manage_project_folder` choose, `start_task(source=…)`). Mappings: DEPLOYMENT “Execution domain”. |
 | OUROBOROS_CHROMIUM_SANDBOX | unset | `off` = admin Chromium sandbox opt-out (§6) |
 | OUROBOROS_OBSERVABILITY_KEEP_RAW | unset | Truthy persists raw observability payloads |
 | OUROBOROS_REVIEWER_SLOTS | (migrated) | Read once into `OUROBOROS_SUBAGENTS` reviewer rows; unreadable stays for owner (rollback: `before` in `state/review_migrations/<ts>-slots-to-pool.json`) |
@@ -150,7 +159,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_ONBOARDING_CONSCIOUSNESS | "" | Setup Consciousness switch (PERSISTENCE); likewise |
 | OUROBOROS_ONBOARDING_RESET_STARTERS | "" | First completed setup's starter choice, bound to its Reset (PERSISTENCE); likewise |
 | OUROBOROS_TASK_REVIEW_MODE | auto | Result review `auto`/`required`/`off` (§6) |
-| OUROBOROS_SAFETY_MODE | full | Safety mode (fresh desktop wizard may set `light`; lowering owner-guarded, §6) |
+| OUROBOROS_SAFETY_MODE | light | Safety mode of owner work (brand-new installs `light`, an older one without `settings.json` too, told once: `upgrade_notices.fileless_coverage_notice`; existing `settings.json` without it, or any other text, `full`; lowering owner-guarded, §6) |
 | OUROBOROS_CONSCIOUSNESS_SAFETY_MODE | full | Consciousness Safety: own wakes, places and what they start |
 | OUROBOROS_SAFETY_OWNER_RULES | (empty) | Owner standing rules for every mind/check; owner-only |
 | OUROBOROS_SAFETY_MAX_TOKENS | 2000 | Safety output budget |
@@ -167,13 +176,14 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_PREFLIGHT_TIMEOUT_SEC | unset | Bounded preflight budget (`preflight_runner.py`; unset 1800, Android 3600, full none) |
 | OUROBOROS_PREFLIGHT_SERIAL | unset | `1` serial pytest; scrubbed from candidate |
 | OUROBOROS_PREFLIGHT_TEST_WORKERS | unset | Env-only: requested xdist workers, capped by memory and other runs (`test_parallelism.py`); scrubbed from candidate |
-| OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS | true | Auto-grant manifest requests to hash-bound accepted bytes (§13) |
-| OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS | true | Derived Built-in trust (`false` = review) until sources saved |
+| OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS | true | Grant accepted requests before a key is saved (§13) |
+| OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS | true | Built-in trust before sources are saved (`false` = review) |
 | OUROBOROS_CONTEXT_MODE | low | Main `nano`/`low`/`max` (brand-new installs `low`; existing unauthored `settings.json` `max`; owner-only outside Cyber; §6) |
 | OUROBOROS_STANDING_TOOLS | "" | Comma-separated built-in tool names, skill names, `ext_<slug>` extension namespaces, or `mcp_<server>` names whose call schemas are pinned from task start in `low`/`max` (`tool_policy.py`; §6) |
 | OUROBOROS_CONTEXT_MODE_AUTO_LOW | false | Tombstone: normalization writes `false`; persisted `low` honoured only beside it (`context_mode_compat.py`) |
 | OUROBOROS_RUNTIME_MODE | advanced | Access `light`/`advanced`/`pro`/`cyber_pro`, next boot (§6) |
-| OUROBOROS_SKILLS_REPO_PATH | "" | My folder (`my-folder`) in place even with saved sources; removing row clears it, other folders stay |
+| OUROBOROS_SKILLS_REPO_PATH | "" | My folder's location even with saved sources |
+| OUROBOROS_SKILLS_REPO_NAME | "" | My folder's label, independent of location |
 | MCP_ENABLED | false | MCP toggle (§6) |
 | MCP_SERVERS | [] | Saved servers, never exported; changes re-list |
 | MCP_TOOL_TIMEOUT_SEC | 60 | Per listing/tool call |
@@ -185,7 +195,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_STARTER_SKILLS_TURN_ON | true | Enable starter installs when ready (owner Off persists) |
 | OUROBOROS_PROMPT_CACHE_TTL | 1h | Prompt-cache tier `default`/`5m`/`1h` stamped at send |
 | OUROBOROS_EFFORT_MIN | low | Main helper floor (`settings_scales.effort_range`) |
-| OUROBOROS_EFFORT_TASK | medium | Main/project primary effort (Auto helpers clamp) |
+| OUROBOROS_EFFORT_TASK | medium | Main/project primary effort (Auto helpers: when the work's level is unknown) |
 | OUROBOROS_EFFORT_MAX | high | Main helper ceiling; Auto reviewers, evolution and wakes |
 | OUROBOROS_EFFORT_REVIEW | (migrated) | Fills missing triad-seat effort |
 | OUROBOROS_EFFORT_SCOPE_REVIEW | (migrated) | Consumed into scope reviewer rows |
@@ -211,6 +221,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_CLAUDEXOR_QUOTA_REFRESH_TIMEOUT_SEC | 90 | Quota-refresh POST ceiling (1-90) |
 | OUROBOROS_BUNDLE_DIR | unset | Env-only: bundle root for child Node/ripgrep discovery and autostart |
 | OUROBOROS_GIT | unset | Env-only: absolute path of selected Git (`git_selection.py`) |
+| OUROBOROS_HELPER_INPUT_RESERVE_BYTES | unset | Env-only: local helper input copy floor, bytes (0 off; DELEGATED_ADMISSION §3b) |
 | OUROBOROS_BG_WAKEUP_MIN | 900 | Min `set_next_wakeup` step (s), re-read per alarm |
 | OUROBOROS_BG_WAKEUP_MAX | 14400 | Max wake step (s; named time beyond kept; `runtime_limits.WAKE_DEFAULT_SEC` warms prefix cache) |
 | OUROBOROS_CONSCIOUSNESS_AUTONOMY | act | `observe`/`act`/`full`: `act` excludes own code/prompts, evolution, restart and settings; `full` adds evolution (`consciousness_authority.py`) |
@@ -224,7 +235,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_HOST_SERVICE_PORT | 8767 | Host Service loopback port (§12) |
 | OUROBOROS_DESKTOP_KEEP_RUNNING | false | Closing desktop window keeps running (`launcher_background.py`; disk-authored consent) |
 | OUROBOROS_PRESENCE_MAX_ACTIVE | 2 | Cross-process Presence turn cap (UI 1-20) |
-| LOCAL_MODEL_CHAT_FORMAT | "" | Chat template override |
+| LOCAL_MODEL_CHAT_FORMAT | "" | Chat template override; Save empty lets the model file choose |
 | GITHUB_TOKEN | "" | GitHub tools; updates or removes the app's Git credential, never connects a copy. |
 | GITHUB_REPO | "" | An absent key or old default blank inherits the environment. An explicit stop records a revision and keeps code local (§8). |
 | OUROBOROS_FILE_BROWSER_DEFAULT | "" | File Browser root (required on Docker/non-localhost) |
@@ -237,12 +248,13 @@ Save/review reject malformed catalogs (`reviewer_slot_config.review_pool_save_er
 
 #### Direct-provider routes
 
-`parse_model_route`/`llm_routing.resolve_target` map `kind@name::model` onto `OUROBOROS_CONNECTIONS` (missing/disabled → `connection_unavailable`, no fallback key). `compute_direct_review_seats` covers each direct provider; `exclusive_direct_kind` requires one direct kind without OpenRouter, a compatible URL or `OPENAI_BASE_URL`. Proposals (`proposal_connection`: built-in, sole named, else `main_connection_choice`) respell saved ids only for built-in; off-provider Main mints none (DEVELOPMENT "Provider Independence"). Only the official Go Chat URL (ASCII case-insensitive scheme/host, exact path) gets Ouroboros's User-Agent and model-scoped conversation ID (allowance ≠ cash); Claudexor's `opencode` Agent runs the external CLI.
+`parse_model_route`/`llm_routing.resolve_target` map `kind@name::model` onto `OUROBOROS_CONNECTIONS` (missing/disabled → `connection_unavailable`, no fallback key). For `launch_backed` rows (`launch_connection_ids`), see CLIENT_CONTRACT §9. `compute_direct_review_seats` covers direct providers; `exclusive_direct_kind` requires one without OpenRouter, a compatible URL or `OPENAI_BASE_URL`. `proposal_connection` picks built-in, sole named or `main_connection_choice`; only built-in respells saved IDs; off-provider Main mints no proposals; while Main names a removed row, unauthored Light/Fallbacks get no network proposal (saved slots and ticked local lanes stay; DEVELOPMENT "Provider Independence"). Ouroboros's User-Agent goes to the official Go Chat URL (ASCII case-insensitive scheme/host, exact path) and to Kimi Code; only Go also gets a conversation ID, `x-opencode-session` scoped to conversation and model (allowance ≠ cash; OpenRouter's `session_id` is cache stickiness, not this); Claudexor's `opencode` Agent runs the external CLI. A named compatible row's closed `profile` (`compatible_profiles.py`; only Add key writes it; the built-in pair, a bare address and older rows stay generic) binds its key to one canonical endpoint: `qwencloud` (`qwencloud.py`) a listed region's pay-as-you-go Chat URL (https, exact `/compatible-mode/v1`, not Token Plan's), `kimi-code` (`kimi_code.py`) `https://api.kimi.ai/coding/v1`. No key: `CredentialMissing`; another address (not written by Settings): `connection_unavailable` `not_a_qwencloud_endpoint`/`not_a_kimi_code_endpoint`, before any request. Sends follow no redirect, carry only the row's key and headers, no SDK environment (`net_transport.profiled_client`), on an unshared client (`_remote_client_key`); neither profile counts toward `exclusive_direct_kind`, so adding one changes no role. Test needs a model (QwenCloud lists none: `QWENCLOUD_NO_MODEL`). `qwencloud.py` owns its `max_completion_tokens` models, `ultra`→`max` (`reasoning_effort_clamped`), cache `ttl` and 429 codes (`insufficient_quota` rate limit, `Arrearage`/`PostpaidBillOverdue` no credits). `kimi_code.py` owns documented 401/403/429 openings (a 403 membership check is transient, keeping any Retry-After; spent window: `subscription_window_exhausted`, §6.2, no automatic retry), per-key learned limits, unknown cost and quota (no manual tariff), reasoning echoed only on its binding (other Kimi turns `""`) and a tools copy folding four offline-observed schema shapes (rest, and what a local `$ref`/`$dynamicRef` pointer reaches, as is). Kimi chosen only in the composer chip leaves roles that follow Main as they are; as Main, read on Main's lane, it is a subscription Main (`subscription_slot_defaults`): unauthored Light and Fallbacks stay blank, proposing no paid key, as for Codex (a ticked local Fallback stays), and it serves every role and background work like any chosen route. A Save keeps no untyped key across an endpoint or profile change (409 `QWENCLOUD_KEY_ADDRESS_CHANGED`, `PROFILE_KEY_ADDRESS_CHANGED`); Test with a kept key elsewhere: 400 `masked_key_endpoint_changed`. Older versions refuse a profiled list: remove the key before downgrading. The live membership protocol is unqualified.
 
 Direct prefixes hit official APIs while proxies/mirrors (and Z.ai's China host) use `openai-compatible::` (`deepseek/...` and `zai/...` stay OpenRouter); DeepSeek, MiniMax and Z.ai map effort via provider aliases and disclose tier changes as `reasoning_effort_clamped` (probes: DEVELOPMENT "External facts", `provider_models.py`, `llm_openai_compatible.py`):
 - **DeepSeek (`deepseek::`)**: `DEEPSEEK_BASE_URL`, `DEEPSEEK_REASONING_EFFORT_ALIASES`; forced tools disable thinking.
 - **MiniMax**: `MINIMAX_DIRECT_DEFAULTS` (saved choices stay); exact direct `MiniMax-M3.1-Flash` maps none/minimal→low, ultra→max (`MINIMAX_FLASH_EFFORT_ALIASES`); `reasoning_split=true` replays verbatim same-route (display-only details; live wire unverified). Move PAYG M2.7 pins before [18 Nov 2026](https://platform.minimax.io/docs/faq/models.md).
 - **Z.ai (`zai::`)**: GLM via `ZAI_PLAN`/`resolve_zai_base_url` and `ZAI_REASONING_EFFORT_ALIASES` (absent `reasoning_effort` runs at max); forced tool choice keeps its tier; 429 code 1113 is billing (Coding Plan keys on PAYG included), so Test reports `No credits`, not `Rate limited`.
+- **AI/ML API (`aimlapi::`)**: fixed `AIMLAPI_BASE_URL`, no redirects or ambient SDK credentials (`net_transport.profiled_client`); `/models` lists rows typed `openai/chat-completions`. A sole key proposes Main and Light (`AIMLAPI_DIRECT_DEFAULTS`), with no deep-review or Vision pin. Vision follows Main when unset; only an explicit Vision route gets video, audio or PDF originals. Requests use automatic routing without a zero-retention requirement. Loop and ledger take a usable standard price first, then `meta.usage.usd_spent` (the [final stream chunk](https://docs.aimlapi.com/capabilities/request-tracing-and-cost), or also the error object on failure). An explicit zero is a price; an unreadable amount stays `cost_invalid`. No manual tariff applies (`manual_pricing.PINNED_ROUTES`): a zero rate cannot admit paid work at the limit. `meta.provider` names the intermediary's reported upstream, which may not be the ultimate provider ([contributor probes](https://github.com/razzant/ouroboros/pull/5240), 9 Dec 2026). Tests use synthetic frames; no full live reply is recorded.
 - **GigaChat (`gigachat::`)**: native `gigachat` library (`llm_gigachat.py`, not compatible lane), one tool call/turn, omits `reasoning_effort` (hidden reasoning can exhaust the output budget and return empty content); with no live cost source, cost stays unknown, never a static tariff; scope rows retrieve on their own window (§6 Review stack).
 
 ---

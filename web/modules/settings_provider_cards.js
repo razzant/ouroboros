@@ -5,7 +5,8 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 export const providerIconHtml = (card) => (card?.icon ? `<img src="${new URL(card.icon, import.meta.url).href}" alt="" class="settings-provider-icon">` : '');
 
 // A provider card: its head is the card's disclosure plus its own Add key (docs/DESIGN.md §6: a
-// section-level action belongs in its group's header), its body the provider's key rows.
+// section-level action belongs in its group's header), its body the provider's key rows. `presets`: a named key at a
+// fixed address added by its own name beside Add key (setup's compatible card adds Kimi Code), a row like the others.
 function providerCard(card, body) {
     const bodyId = `settings-provider-${card.id}-body`;
     const titleId = `settings-provider-${card.id}-title`;
@@ -20,6 +21,7 @@ function providerCard(card, body) {
                     <span class="settings-provider-hint">${card.hint || ''}</span>
                 </button>
                 <button type="button" class="btn btn-default" data-connection-add="${card.kind}" aria-describedby="${titleId}">Add key</button>
+                ${(card.presets || []).map((preset) => `<button type="button" class="btn btn-default" data-connection-add="${card.kind}" data-connection-preset="${escapeHtml(preset.profile)}">Add ${escapeHtml(preset.title)}</button>`).join('')}
             </div>
             <div class="settings-provider-body" id="${bodyId}"${card.open ? '' : ' hidden'}>
                 ${body}
@@ -34,6 +36,8 @@ function providerCard(card, body) {
 // `credential`: a plain field Remove clears on the built-in key besides its secrets; `required`: an added
 // key cannot be saved without it. `choices`: a field that is one of a few stored words, chosen and never typed
 // (the key choices below); a card's `testNote` says what its Test sends when that differs from the common sentence.
+// `options`: a select asked only where Ollama was found or seen. It is drawn hidden, as the consent box is, and
+// `paintServerCheck` (connection_server_check.js) shows it; where nothing shows it, the stored word travels as loaded.
 export const PROVIDER_CARDS = [
     {
         id: 'openrouter', kind: 'openrouter', title: 'OpenRouter', icon: '../providers/openrouter.ico', hint: 'Default multi-model router', open: true,
@@ -66,6 +70,11 @@ export const PROVIDER_CARDS = [
         fields: [
             { id: 's-openai-compatible-base-url', rowField: 'base_url', settingKey: 'OPENAI_COMPATIBLE_BASE_URL', label: 'Base URL', placeholder: 'https://provider.example/v1', credential: true, required: true },
             { id: 's-openai-compatible-key', rowField: 'api_key', settingKey: 'OPENAI_COMPATIBLE_API_KEY', secret: true, label: 'API key', placeholder: 'No key' },
+            // Nothing stored leaves it to the server's own setting (ouroboros/provider_models.py `OLLAMA_KEEP_ALIVE`).
+            { id: 's-openai-compatible-keep-alive', rowField: 'ollama_keep_alive', settingKey: 'OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE', credential: true,
+                label: 'Keep the model loaded after a reply',
+                options: [{ value: '', label: 'As the server decides' }, { value: '15m', label: '15 minutes' }, { value: '30m', label: '30 minutes' }],
+                help: 'By default Ollama unloads the model after 5 idle minutes, and the next reply waits for it to load. A longer time keeps the model’s memory in use.' },
         ],
         // The owner's consent to send to a private server that names no program (ouroboros/llm_ollama_guard.py). It is
         // stored as the id of the endpoint it covers, so a key whose address changes asks again; drawn on the key's own
@@ -105,6 +114,11 @@ export const PROVIDER_CARDS = [
         note: 'Pick Z.ai as the source in Models or Agents, then choose glm-5.3 or glm-5.3-flash. Coding Plan subscribers: set Plan to <code>coding</code>; the default <code>payg</code> is pay-as-you-go, and a Coding Plan key tested there reports No credits.',
     },
     {
+        id: 'aimlapi', kind: 'aimlapi', title: 'AI/ML API', icon: '', hint: 'Direct OpenAI-compatible runtime, many vendors on one key', advanced: true,
+        fields: [{ id: 's-aimlapi-key', rowField: 'api_key', settingKey: 'AIMLAPI_API_KEY', secret: true, label: 'API key', placeholder: '...' }],
+        note: 'Pick AI/ML API as the source in Models or Agents, then choose a model id from its catalog, for example anthropic/claude-sonnet-5.5 or google/gemini-3.8-flash. Requests use AI/ML API\'s automatic routing, not its zero-retention route; when a reply names the upstream that served it, Ouroboros records it with that call\'s usage. Keys: <a href="https://aimlapi.com/app/keys" target="_blank" rel="noopener">aimlapi.com/app/keys</a>.',
+    },
+    {
         id: 'gigachat', kind: 'gigachat', title: 'GigaChat', icon: '../providers/gigachat.svg', hint: 'Sber GigaChat via the gigachat library', advanced: true,
         fields: [
             { id: 's-gigachat-credentials', rowField: 'credentials', settingKey: 'GIGACHAT_CREDENTIALS', secret: true, label: 'Authorization key', placeholder: 'Base64 client_id:secret (OAuth)' },
@@ -128,26 +142,46 @@ export const PROVIDER_SECRET_KEYS = PROVIDER_CARDS.flatMap((card) => card.fields
     .map((field) => field.settingKey));
 
 const TEST_TITLE = 'Runs a short, bounded test. Provider charges may apply.';
+// A profiled key the launch holds cannot be cleared: this drops a replacement typed over it (settings_connections.js shows it then).
+const KEEP_SAVED_KEY_HTML = '<button type="button" class="btn btn-default" data-connection-keep-saved hidden title="Drop what you typed and keep the key this launch provides">Keep saved key</button>';
 
 function connectionFieldHtml(card, field, { stem, value, builtin, keyName }) {
     const id = builtin ? field.id : `${stem}-${field.rowField.replace(/_/g, '-')}`;
     // The visible label stays short inside its card; the field's accessible name says whose key it is.
+    const accessible = escapeHtml([card.title, keyName, field.label].filter(Boolean).join(' '));
+    if (field.options) {
+        const shown = optionShown(field, value);
+        return `<div class="form-field ui-field" data-connection-ollama hidden><label for="${id}">${field.label}</label>`
+            + `<select id="${id}" class="ui-control" data-connection-field="${field.rowField}" data-applied-value="${escapeHtml(value)}" aria-label="${accessible}" aria-describedby="${id}-note">${
+                field.options.map((option) => `<option value="${option.value}"${option.value === shown ? ' selected' : ''}>${option.label}</option>`).join('')}</select>`
+            + `<div class="ui-field-help" id="${id}-note">${field.help}</div></div>`;
+    }
     const attrs = `id="${id}" name="${builtin && field.secret ? field.settingKey : id}"${builtin && field.secret ? ` data-secret-setting="${field.settingKey}"` : ''}`
-        + ` data-connection-field="${field.rowField}" placeholder="${escapeHtml(field.placeholder)}" aria-label="${escapeHtml([card.title, keyName, field.label].filter(Boolean).join(' '))}"`
+        + ` data-connection-field="${field.rowField}" placeholder="${escapeHtml(field.placeholder)}" aria-label="${accessible}"`
         + `${builtin ? '' : ` value="${escapeHtml(value)}" data-applied-value="${escapeHtml(value)}"`} autocomplete="off" spellcheck="false"`;
-    if (!field.secret) return `<div class="form-field ui-field"><label for="${id}">${field.label}</label><input ${attrs} type="text" class="ui-control"></div>`;
+    if (!field.secret) return `<div class="form-field ui-field"><label for="${id}">${field.label}</label>`
+        + `<input ${attrs} type="text" class="ui-control"${field.help ? ` aria-describedby="${id}-note"` : ''}>`
+        + `${field.help ? `<div class="ui-field-help" id="${id}-note">${escapeHtml(field.help)}</div>` : ''}</div>`;
     return `
         <div class="form-field ui-field">
             <label for="${id}">${field.label}</label>
             <div class="secret-input-row">
                 <input ${attrs} class="secret-input ui-control" type="password">
                 <button type="button" class="btn btn-default secret-toggle" data-target="${id}">Show</button>
-                <button type="button" class="btn btn-default secret-clear" data-target="${id}">Clear</button>
+                <button type="button" class="btn btn-default secret-clear" data-target="${id}">Clear</button>${
+                    card.profile && !builtin ? KEEP_SAVED_KEY_HTML : ''}
             </div>
         </div>`;
 }
 
 const text = (value) => (value === undefined || value === null ? '' : String(value));
+
+/** The option a select field shows for a stored word: that word, or nothing chosen for one that is none of them, which
+ *  is how the send reads it. */
+export function optionShown(field, stored) {
+    const word = text(stored).trim().toLowerCase();
+    return field.options.some((option) => option.value === word) ? word : '';
+}
 
 /* ---- A choice among a key's fields (OpenAI's API) -------------------------------------------------------------------
    Drawn as the strip (docs/DESIGN.md "Controls and editable choices") over a hidden input that holds what travels, so a
@@ -335,7 +369,9 @@ export const connectionConsentHtml = (card) => (card.consent
 /**
  * One API key row (docs/DESIGN.md §6 account-row anatomy): name and status, the meta line, Test /
  * Disable / Remove docked right, then the key's own fields and its quiet result lines. Without `row.uid` it
- * is the card's built-in key ("Default"); an added key's row carries its stored row values. The status, meta
+ * is the card's built-in key ("Default"); an added key's row carries its stored row values, and a profiled card's
+ * (`card.profile`, kimiCodeFormCard) its profile and the profile's `card.note`. A card with `unsavedTestHint`
+ * says it in place of Test while the row is not saved (`row.draft` or `row.unsaved`). The status, meta
  * and action labels are painted by settings_connections.js from the loaded document.
  */
 export function connectionRowHtml(card, row = {}) {
@@ -344,7 +380,7 @@ export function connectionRowHtml(card, row = {}) {
     // An added key carries its kind's choices (OpenAI's API) as on its own page; the built-in key's stand on its page.
     const fields = connectionFieldsHtml(card, row, { choices: !builtin });
     const identity = builtin ? ' data-builtin="1"'
-        : ` data-uid="${escapeHtml(row.uid)}" data-name="${escapeHtml(text(row.name))}"${row.draft ? ' data-draft="1"' : ''}`;
+        : ` data-uid="${escapeHtml(row.uid)}" data-name="${escapeHtml(text(row.name))}"${row.draft ? ' data-draft="1"' : ''}${row.unsaved ? ' data-unsaved="1"' : ''}${card.profile ? ` data-profile="${escapeHtml(card.profile)}"` : ''}`;
     return `
         <div class="harness-account-row connection-row" data-connection-row data-kind="${card.kind}"${identity} data-enabled="${row.enabled === false ? '0' : '1'}">
             <div class="harness-account-main">
@@ -362,8 +398,11 @@ export function connectionRowHtml(card, row = {}) {
                 <div class="form-row">${fields}</div>
                 ${connectionConsentHtml(card)}
                 <div class="settings-inline-status" data-connection-test-status${builtin ? ` data-provider-test-status="${card.kind}"` : ''} role="status" aria-live="polite" aria-atomic="true"></div>
+                ${card.unsavedTestHint ? `<div class="connection-note" data-connection-test-hint hidden>${card.unsavedTestHint}</div>` : ''}
                 <div class="connection-note" data-connection-cache hidden></div>
+                <div class="connection-note" data-connection-launch hidden></div>
                 <div class="connection-note" data-connection-fixed-fields hidden></div>
+                ${card.profile && card.note ? `<div class="connection-note" data-connection-profile-note>${card.note}</div>` : ''}
             </div>
         </div>`;
 }

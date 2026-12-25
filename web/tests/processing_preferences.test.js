@@ -17,7 +17,6 @@ test('role processing survives save/reopen independently of identical model name
     const settings = {
         OUROBOROS_MODEL: 'openai::same', OUROBOROS_MODEL_LIGHT: 'openai::same',
         OUROBOROS_MODEL_FALLBACKS: 'claudexor::codex=gpt-high-fast, openai::same',
-        [PROCESSING_PREFERENCE_KEY]: 'fast',
         [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'standard', light: '', fallback: ['economy', ''] },
     };
     for (let pass = 0; pass < 2; pass += 1) {
@@ -101,12 +100,11 @@ test('only existing execution receipts disclose applied modes; unsupported speed
     assert.doesNotMatch(processingSelectHtml('', 'fast'), /disabled/);
 });
 
-test('onboarding preview and Finish carry the same optional global/role processing values', () => {
+test('onboarding preview and Finish carry per-role processing values without emitting retired global key', () => {
     const baseline = onboardingSettingsDraft({ state: {} });
     assert.ok(!(PROCESSING_PREFERENCE_KEY in baseline));
     const state = { processingPreference: 'fast', modelProcessingPreferences: { main: 'standard', fallback: ['', 'economy'] } };
     const draft = onboardingSettingsDraft({ state });
-    assert.equal(draft[PROCESSING_PREFERENCE_KEY], 'fast');
+    assert.ok(!(PROCESSING_PREFERENCE_KEY in draft));
     assert.deepEqual(draft[MODEL_PROCESSING_PREFERENCES_KEY], state.modelProcessingPreferences);
-    assert.equal(onboardingSettingsDraft({ state: { processingPreference: '' } })[PROCESSING_PREFERENCE_KEY], '');
 });

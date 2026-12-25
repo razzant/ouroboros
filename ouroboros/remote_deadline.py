@@ -1,8 +1,7 @@
 """The engine owns a remote session's absolute deadline (``run-deadline/1``).
 
-Mac renews permission; lost renewals leave the server to stop its own processes. An explicit finish time lets one
-session finish without Mac. The server keeps the deadline from acceptance, including while queued or preparing and
-across daemon restart. The bound includes clock margin and stop grace. ``require`` refuses a weaker boundary.
+The server stops its processes on lost renewal or at an explicit end, even without Mac. The deadline covers queue,
+preparation, restart, clock margin and stop grace from acceptance. ``require`` refuses weaker boundaries.
 
 Wire: opt in with ``X-Claudexor-Capabilities: 1`` on ``POST /v2/handshake``; its Linux declaration supplies
 ``stopGraceSec`` and ``boundary``. Starts carry ``deadline.at`` in server time, continuations too. ``snapshot`` reads
@@ -10,8 +9,7 @@ start/lookup/refusal snapshots (``read_after_start`` reads once if missing); the
 ``_confirm`` keeps origin, stop report and its words (armed, enforcing, expired, closed, else unknown). ``start_refusal``
 and ``end_cause`` distinguish nobody accepted, accepted without a run and terminal (queued alone proves no work ran).
 ``set_remote`` uses ``at`` and ``expectedRevision``; only an armed root or editable successor is settable, never a child.
-Exact Retry, decision rerun or thread-turn replay of a deadline-bound run answers ``409 run_deadline_replay_refused``.
-Remote starts themselves are never sent again under their key: they would carry a different deadline.
+Retry, decision rerun and thread replay: ``409 run_deadline_replay_refused``. A start cannot reuse its key with a new deadline.
 
 One record per invocation in ``state/remote_permissions``: ``_bound`` matches custody, engine, store and invocation,
 never a bare run id. ``live_records``/``current_sessions`` read the live index and custody, not history. An unreadable
@@ -323,9 +321,9 @@ def _ask_key(ask: Any) -> str:
     return str(ask.get("id") or f"{ask.get('sent')}|{ask.get('revision')}|{ask.get('at')}")
 
 
-def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterable[str]] = None) -> None:
-    """Write under ``_held``. An engine read may update its own facts; only settlement of the same saved ask may
-    install its policy, and only its own press may change the pending choice. A terminal or stop remains durable."""
+def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterable[str]] = None, admitted=None) -> bool:
+    """Under ``_held``, keep terminal/stop facts; reads update engine facts, only settling the same ask sets policy,
+    only its press changes pending choice. Optional ``admitted()`` can decline at the final read-to-write boundary."""
     from ouroboros.utils import atomic_write_json
 
     path = _path(str(record["invocation_id"]), root)
@@ -336,10 +334,9 @@ def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterab
     row = {key: value for key, value in record.items() if not str(key).startswith("_")}
     if keys is not None:
         row = {**{k: v for k, v in on_disk.items() if k not in keys}, **{k: row[k] for k in keys if k in row}}
-        if on_disk.get("state") == "terminal":
-            row.update({key: on_disk[key] for key in ("ended", "end_cause") if key in on_disk})
     if on_disk.get("state") == "terminal":
-        row["state"] = "terminal"
+        terminal_keys = ("state",) if keys is None else ("ended", "end_cause", "state")
+        row.update({key: on_disk[key] for key in terminal_keys if key in on_disk})
     row.update({key: on_disk[key] for key in _MONOTONIC_FACTS if on_disk.get(key) and not row.get(key)})
     held = _ask_key(on_disk.get("asked"))
     if held and held == record.get("_settled"):
@@ -353,6 +350,8 @@ def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterab
         row.update({key: on_disk[key] for key in _SNAPSHOT_KEYS if key in on_disk})
     row.pop("_intents_unknown", None)
     live, marker = row.get("state") != "terminal", _marker(root, path.stem)
+    if admitted is not None and not admitted():
+        return False
     (marker.parent if live else path.parent).mkdir(parents=True, exist_ok=True)
     if live:
         marker.touch()
@@ -361,6 +360,7 @@ def _write(record: Mapping[str, Any], root: Any = None, *, keys: Optional[Iterab
     atomic_write_json(path, row)
     if not live:
         marker.unlink(missing_ok=True)
+    return True
 
 
 @contextmanager
@@ -1147,13 +1147,12 @@ def accepted_job(exc: Any, store: str = "") -> Tuple[str, str, str]:
     return job, str(context.get("state") or body.get("state") or ""), relation
 
 
-def start_proven_unrun(exc: BaseException, *, recovering: bool = False) -> bool:
-    """Only the fresh gateway's local no-send or canonical non-admission receipt can retire a start.
-
-    An answer naming a job is never that proof. Recovery cannot close an earlier unknown with this call's refusal.
-    """
-    return not recovering and (getattr(exc, "unsent", False) is True
-                               or getattr(exc, "definite_refusal", False) is True) and not accepted_job(exc)[0]
+def start_proven_unrun(exc: BaseException, *, recovering: bool = False, staged: bool = True) -> bool:
+    """Only a fresh staging gateway's local no-send or canonical non-admission receipt, or a start claim's own proof
+    (``delegate_engine_claims``, on any engine, a recovery's too), can retire a start; an answer naming a job never can."""
+    claim = getattr(exc, "engine_claim", "")
+    return (claim == "refused" if claim else staged and not recovering and (
+        getattr(exc, "unsent", False) is True or getattr(exc, "definite_refusal", False) is True)) and not accepted_job(exc)[0]
 
 
 def start_refusal(invocation_id: str, exc: Any, *, root: Any = None, store: str = "", engine_ref: Any = None, at: Any = None) -> bool:
@@ -1231,7 +1230,7 @@ def _start_accepted(name: str) -> str:
 
 
 def note_posting(gateway: Any, invocation_id: str, *, root: Any = None,
-                 now: Optional[float] = None) -> Dict[str, Any]:
+                 now: Optional[float] = None, author_check=None) -> Dict[str, Any]:
     """Mark the first POST and its refreshed deadline in the same write, after staging."""
     from ouroboros.model_wait import current_model_wait
     from ouroboros.store import StoreError
@@ -1258,9 +1257,11 @@ def note_posting(gateway: Any, invocation_id: str, *, root: Any = None,
     owner = current_model_wait()  # copied into the start worker; the staging handoff was not the POST
     try:  # a stop state that cannot be read now is unknown, never a stop or a Panic: nothing goes out meanwhile
         stop = owner and (owner.control_reason(strict_current=True) or owner.pre_dispatch_pause()) or stop_wanted(record, root)
+        if not stop and author_check is not None:
+            author_check(stamp)  # The sending task may differ from the task awaiting the review.
+            stop = stop_wanted(record, root)
     except (StoreError, OSError, UnicodeError) as exc:
-        raise _unsent("remote_start_control_unreadable", "A stop state (the task's, or the installation's Panic input) "
-                      "could not be read. Nothing was sent.", posted=stamp) from exc
+        raise _unsent("remote_start_control_unreadable", "Could not read Stop or Panic. Nothing was sent to start the run.", posted=stamp) from exc
     if stop:
         raise _unsent("remote_start_stopped", "The session stopped before its POST. Nothing was sent.", posted=stamp)
     return {"at": at}
@@ -1402,8 +1403,8 @@ def _panicked(root: Any = None) -> bool:
     from ouroboros.server_control import panic_termination_requested  # this process's Panic, before its flag lands
     from ouroboros import installation_stop
 
-    return panic_termination_requested() or bool(installation_stop.panic_input(
-        root if root is not None else config.DATA_DIR))
+    return panic_termination_requested() or installation_stop.installation_panic(  # a received input is none (#5015)
+        root if root is not None else config.DATA_DIR, strict=True)
 
 
 def mark_owed(root: Any = None, connections: Optional[Iterable[str]] = None) -> int:

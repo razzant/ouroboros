@@ -97,6 +97,103 @@ def test_build_colab_settings_merges_existing_owner_choices():
     assert out["OPENROUTER_API_KEY"] == "k"
 
 
+def test_colab_rerun_keeps_launch_list_layers_and_authored_blanks(monkeypatch):
+    from ouroboros import config
+    from ouroboros.colab_bootstrap import build_colab_settings
+    from ouroboros.settings_defaults import EXPLICIT_BLANKS_KEY
+    from ouroboros.settings_launch_inputs import list_layer_key
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
+
+    api, mcp, objective = "OUROBOROS_CONNECTIONS", "MCP_SERVERS", "OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE"
+    remote = {"kind": "openrouter", "name": "remote", "api_key": "fixture-launch-key"}
+    local = {"kind": "openrouter", "name": "local", "api_key": "fixture-stored-key"}
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    monkeypatch.setenv(api, json.dumps([remote]))
+    monkeypatch.setenv(mcp, json.dumps([{"id": "hide", "url": "https://fixture.invalid/mcp", "enabled": True}]))
+    monkeypatch.setenv(objective, "operator-supplied objective")
+    existing = {api: [local], mcp: [], objective: "", EXPLICIT_BLANKS_KEY: [objective], "_private_fixture": True,
+                list_layer_key(mcp): {"choices": {"hide": None}},
+                list_layer_key(api): {"choices": {"openrouter@remote": {"label": "Chosen"}},
+                                      "order": ["openrouter@local", "openrouter@remote"]}}
+    built = build_colab_settings({}, existing=existing)
+    assert "_private_fixture" not in built and "fixture-launch-key" not in json.dumps(built)
+    for key in (api, mcp, list_layer_key(api), list_layer_key(mcp), EXPLICIT_BLANKS_KEY):
+        assert built[key] == existing[key]
+    effective = config.settings_of_document(built)
+    assert effective[api] == [local, dict(remote, label="Chosen")] and effective[mcp] == [] and effective[objective] == ""
+
+
+def test_colab_rerun_proposes_main_and_catalog_on_the_effective_connections(tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros.colab_bootstrap import build_colab_settings, write_colab_settings
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from ouroboros.model_slots import (MODEL_CONTEXT_WINDOWS_KEY as windows, MODEL_PROCESSING_PREFERENCES_KEY as tiers,
+                                       PROCESSING_PREFERENCE_KEY as legacy, model_role_option)
+    from ouroboros.provider_models import CONNECTIONS_KEY as api
+    from ouroboros.settings_launch_inputs import list_layer_key, role_map_layer_key
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV
+
+    for key in config.SETTINGS_DEFAULTS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(PROJECTED_PROPOSALS_ENV, "{}")
+    monkeypatch.setenv(PROJECTED_SETTINGS_ENV, "{}")
+    launch = {"kind": "openai", "name": "work", "api_key": "fixture-launch-key"}
+    monkeypatch.setenv(api, json.dumps([launch]))
+    monkeypatch.setenv(windows, '{"main":32000}')
+    monkeypatch.setenv(tiers, '{"main":"standard"}')
+    existing = {api: [{"kind": "openai", "name": "default", "enabled": False}],
+                list_layer_key(api): {"choices": {"openai@work": {"label": "Chosen"}}},
+                windows: '{"vision":64000}', role_map_layer_key(windows): True,
+                tiers: '{"vision":""}', role_map_layer_key(tiers): True, legacy: "fast",
+                "OUROBOROS_MODEL_VISION": "openai@work::fixture-vision",
+                "OUROBOROS_MODEL_CONSCIOUSNESS": "openai@work::fixture-consciousness"}
+    disk = write_colab_settings(tmp_path, build_colab_settings({}, existing=existing)).read_text(encoding="utf-8")
+    saved = json.loads(disk)
+    assert "fixture-launch-key" not in disk
+    assert all(saved[key] == value for key, value in existing.items())
+    assert saved["OUROBOROS_MODEL"].startswith("openai@work::")
+    effective = config.settings_of_document(saved)
+    # With no saved order, the launch row need not occupy the last position.
+    assert len(effective[api]) == 2
+    assert {row["name"]: row for row in effective[api]} == {
+        "default": existing[api][0], "work": dict(launch, label="Chosen"),
+    }
+    assert json.loads(effective[windows]) == {"main": 32000, "vision": 64000}
+    roles = ("main", "consciousness", "vision")
+    assert [model_role_option(tiers, role, settings=effective) for role in roles] == ["standard", "fast", ""]
+    catalog = json.loads(saved[SUBAGENTS_SETTING])["items"]
+    assert any(row.get("review_eligible") and row["route"]["target_id"] == saved["OUROBOROS_MODEL"]
+               and row.get("processing_preference") == "standard" for row in catalog)
+
+    monkeypatch.setenv(windows, '{"main":96000,"vision":48000}')
+    monkeypatch.setenv(tiers, '{"main":"economy","vision":"fast"}')
+    next_launch = config.settings_of_document(saved)
+    assert json.loads(next_launch[windows]) == {"main": 96000, "vision": 64000}
+    assert [model_role_option(tiers, role, settings=next_launch) for role in roles] == ["economy", "fast", ""]
+
+
+@pytest.mark.parametrize("saved,expected", [(None, "standard"), ({}, ""), ({"main": "economy"}, "economy")],
+                         ids=["unset", "saved-empty", "saved-override"])
+def test_colab_rerun_preserves_tier_map_authorship_and_mints_at_the_effective_tier(monkeypatch, saved, expected):
+    from ouroboros import config
+    from ouroboros.colab_bootstrap import build_colab_settings
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, resolve_processing_preference
+
+    monkeypatch.setenv(tiers, '{"main":"standard"}')
+    existing = {"OPENROUTER_API_KEY": "fixture", "OUROBOROS_MODEL": "openrouter::google/gemini-4-neon"}
+    if saved is not None:
+        existing[tiers] = saved
+    built = build_colab_settings({}, existing=existing)
+    if saved is None:
+        assert tiers not in built  # a Drive document that unset the map must not gain one on rerun
+    else:
+        assert json.loads(built[tiers]) == saved
+    assert resolve_processing_preference("main", settings=config.settings_of_document(built)) == expected
+    builder = next(row for row in json.loads(built[SUBAGENTS_SETTING])["items"] if row["subagent_id"] == "primary-builder")
+    assert builder.get("processing_preference", "") == expected
+
+
 @pytest.mark.parametrize("saved,expected", [
     ({}, {}),
     ({"GITHUB_REPO": ""}, {}),
@@ -281,7 +378,16 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
         read_lazy_dependency()
         return writer(name, result)
 
+    def checkout_path(args, options):
+        assert options["timeout"] == 5 and options["env"]["GIT_ALLOW_PROTOCOL"] == ""
+        if local_git.get("checkout_unverified"):
+            return subprocess.CompletedProcess(args, 128, b"", b"unverified fixture")
+        target = repo if args[-1] == "--show-toplevel" else repo / ".git"
+        return subprocess.CompletedProcess(args, 0, os.fsencode(target.resolve()) + b"\n", b"")
+
     def run(args, **kwargs):
+        if args in (["git", "rev-parse", "--show-toplevel"], ["git", "rev-parse", "--absolute-git-dir"]):
+            return checkout_path(args, kwargs)
         if args[:2] == ["git", "--no-replace-objects"]:
             assert kwargs["env"]["GIT_ALLOW_PROTOCOL"] == "" and kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1"
             if args[2] == "show":
@@ -330,6 +436,8 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
                 events.append("child_settings")
 
             def child_git(argv, **options):
+                if argv[1:2] == ["rev-parse"]:
+                    return checkout_path(argv, options)
                 if argv[1] == "--no-replace-objects":
                     assert options["env"]["GIT_ALLOW_PROTOCOL"] == "" and options["timeout"] == 4
                     return code_copy_git(argv[2:])
@@ -349,7 +457,8 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
                 if name == "sys":
                     return SimpleNamespace(argv=["-c", *args[3:]], path=[])
                 if name == "os":
-                    return SimpleNamespace(environ=env, execv=lambda program, argv: execs.append((program, argv)))
+                    return SimpleNamespace(environ=env, name=os.name, path=os.path, fsdecode=os.fsdecode,
+                                           execv=lambda program, argv: execs.append((program, argv)))
                 return builtins.__import__(name, *a, **kw)
 
             execs = []
@@ -489,7 +598,7 @@ def _run_notebook_launch(repo, settings_path, saved, *, legacy_helper=False, mar
     scope = dict(REPO_DIR=repo, DATA_DIR=settings_path.parent, pathlib=pathlib, json=json, contextmanager=contextmanager,
                  deepcopy=deepcopy, re=re,
                  importlib=SimpleNamespace(invalidate_caches=lambda: None),
-                 os=SimpleNamespace(path=os.path, chdir=lambda _: None, environ=environ),
+                 os=SimpleNamespace(path=os.path, name=os.name, fsdecode=os.fsdecode, chdir=lambda _: None, environ=environ),
                  sys=SimpleNamespace(path=[], executable="python", modules=cached),
                  subprocess=SimpleNamespace(run=run, Popen=start_server, SubprocessError=subprocess.SubprocessError),
                  _bootstrap_git=bootstrap_git, _bootstrap_capture=resolve_bridge,
@@ -541,6 +650,19 @@ def test_quickstart_uses_drive_choice_on_a_clean_checkout(tmp_path, drive, env_r
     written = json.loads(path.read_bytes())
     assert written.get("GITHUB_REPO", "") == drive.get("GITHUB_REPO", "")
     assert written.get("_github_local_revision") == drive.get("_github_local_revision")
+
+
+@pytest.mark.parametrize("failure", ["overrides", "checkout_unverified"])
+def test_quickstart_refuses_before_prechannel_fetch_or_settings(tmp_path, failure):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    settings = tmp_path / "settings.json"
+    events, scope = _run_notebook_launch(
+        repo, settings, {"OUROBOROS_UPDATE_CHANNEL": "development"}, expect_stop=True,
+        environ={"GIT_DIR": str(repo / ".git")} if failure == "overrides" else {},
+        local_git={"checkout_unverified": failure == "checkout_unverified"},
+    )
+    assert events == ["lock"] and "Colab Git checkout could not be verified" in scope["stopped"]
 
 
 # An older checkout's server (a released Stable) connects or creates a code copy from a GitHub token alone.
@@ -1549,8 +1671,11 @@ def test_personal_origin_restore_uses_its_bounded_fetch_not_the_latest_check(tmp
 
 def test_colab_official_fetch_preserves_a_separate_push_address(tmp_path, monkeypatch):
     from ouroboros import colab_bootstrap as bootstrap, repo_remotes
+    from supervisor import git_ops_updates
 
     (tmp_path / ".git").mkdir()
+    # This unit's fake Git answers remote commands only; real checkout proof has a separate consumer test.
+    monkeypatch.setattr(git_ops_updates, "local_boot_checkout", lambda repo: repo == tmp_path)
     source = bootstrap.DEFAULT_OFFICIAL_REPO_URL
     split = repo_remotes.OriginEndpoints((source,), ("git@github.com:studio/manual.git",), separate_push=True)
     monkeypatch.setattr(repo_remotes, "origin_endpoints", lambda _: split)
@@ -1581,8 +1706,10 @@ def test_colab_official_fetch_preserves_a_separate_push_address(tmp_path, monkey
 def test_colab_takes_origin_for_the_update_source_only_on_the_same_server(tmp_path, monkeypatch, origin_url,
                                                                            source_url, renamed):
     from ouroboros import colab_bootstrap as bootstrap, repo_remotes
+    from supervisor import git_ops_updates
 
     (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(git_ops_updates, "local_boot_checkout", lambda repo: repo == tmp_path)
     origin = repo_remotes.OriginEndpoints((origin_url,), (origin_url,))
     monkeypatch.setattr(repo_remotes, "origin_endpoints", lambda _: origin)
     commands = []
@@ -1602,6 +1729,21 @@ def test_colab_takes_origin_for_the_update_source_only_on_the_same_server(tmp_pa
     moved = [["git", "remote", "rename", "origin", "managed"], ["git", "remote", "set-url", "managed", source_url]]
     kept = [["git", "remote", "add", "managed", source_url]]  # another server's origin stays the person's
     assert [args for args in commands if args[:2] == ["git", "remote"]] == [["git", "remote"], *(moved if renamed else kept)]
+
+
+def test_colab_refuses_empty_local_git_before_falling_into_outer_repository(tmp_path, monkeypatch):
+    from ouroboros import colab_bootstrap as bootstrap
+    from tests._workspace_git import git_repository, world_git
+
+    outer = git_repository(tmp_path / "outer")
+    checkout = outer / "source"
+    (checkout / ".git").mkdir(parents=True)
+    config_before = (outer / ".git" / "config").read_bytes()
+    monkeypatch.setattr(bootstrap, "_run_colab_git_network", lambda *_a, **_k: pytest.fail("Colab fetched"))
+    with pytest.raises(RuntimeError, match="Git could not identify|another worktree"):
+        bootstrap.clone_or_update_repo(checkout, source_url=str(outer))
+    assert (outer / ".git" / "config").read_bytes() == config_before
+    assert world_git(outer, "remote") == b""
 
 
 def test_clone_or_update_repo_fast_forwards_existing_checkout(tmp_path, monkeypatch):

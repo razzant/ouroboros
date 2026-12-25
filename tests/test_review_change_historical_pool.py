@@ -1,6 +1,5 @@
 """Public change/preflight collection keeps the original operation across pool edits."""
 import json
-import threading
 from pathlib import Path
 
 import pytest
@@ -13,7 +12,7 @@ from ouroboros.tools.preflight_review import _handle_preflight_review
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.review_change import run_review_change
 from tests._review_session_route_shared import (  # noqa: F401
-    FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route,
+    FakeGateway, _owned_gateway_uses_each_test_transport, _terminal_detail, fake_route, hold_first_observation,
 )
 from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
 from tests.test_review_change_end_to_end import staged_body  # noqa: F401
@@ -25,6 +24,7 @@ from tests.test_review_change_end_to_end import staged_body  # noqa: F401
     ("emptied", "preflight"),
     ("malformed", "change"),
     ("ledger_gap", "preflight"),
+    ("removed", "commit_look"),
 ])
 def test_public_collection_keeps_paid_request_and_operation(
         staged_body, fake_route, tmp_path, monkeypatch, surface, catalog_change):  # noqa: F811
@@ -33,30 +33,25 @@ def test_public_collection_keeps_paid_request_and_operation(
     ctx.task_attempt = 1
     set_review_pool(monkeypatch, pool_roster(pool_seat(
         "original-seat", "fake-review=fake-small", kind="agent_session", access="readonly")))
-    entered, release, settled = threading.Event(), threading.Event(), threading.Event()
-    get_run, settle = FakeGateway.get_run, review_custody._settle_review_attempt
-    timeout = review_custody._late_or_timeout_actor
+    if surface != "change":
+        # The context holds the frames a commit call froze (``git._reset_commit_review_state``): the commit's own look
+        # is sent with them (``commit_look``), a public preflight, which names none, never is (``preflight``).
+        from ouroboros.review_frames import freeze_frames_manifest
+        from tests.test_commit_review_task_evidence import _frames_manifest
+
+        ctx._commit_review_frames = freeze_frames_manifest(
+            _frames_manifest(tmp_path / "shots"), data_root=ctx.drive_root, task_id=ctx.task_id)
     FakeGateway.detail = _terminal_detail("[]", conformance="passed")
-
-    def delayed(self, *args, **kwargs):
-        entered.set()
-        assert release.wait(10)
-        return get_run(self, *args, **kwargs)
-
-    def completed(*args, **kwargs):
-        settle(*args, **kwargs)
-        settled.set()
-
-    def admitted_timeout(*args, **kwargs):
-        assert entered.wait(10)
-        return timeout(*args, **kwargs)
-
-    monkeypatch.setattr(FakeGateway, "get_run", delayed)
-    monkeypatch.setattr(review_custody, "_settle_review_attempt", completed)
-    monkeypatch.setattr(review_custody, "_late_or_timeout_actor", admitted_timeout)
-    monkeypatch.setattr(review_custody, "_logical_timeout", lambda *_: .1)
+    entered, release, settled = hold_first_observation(monkeypatch)
 
     def call():
+        if surface == "commit_look":  # the gate's own send of its look; what the look returned is its record, read back
+            from ouroboros.tools.commit_gate import run_commit_preflight
+
+            fact = run_commit_preflight(ctx, "original-seat", commit_message="", goal="same paid task", scope="",
+                                        review_rebuttal="")
+            assert fact.get("record_id"), fact
+            return load_record(ctx.drive_root, fact["record_id"])
         if surface == "preflight":
             return json.loads(_handle_preflight_review(ctx, reviewer="original-seat", goal="same paid task"))
         return run_review_change(ctx, root="system_repo", subject="index", goal="same paid task")
@@ -68,6 +63,8 @@ def test_public_collection_keeps_paid_request_and_operation(
     try:
         original = call()
         assert entered.is_set() and original["state"] == "pending", original
+        # Only the commit's look is a round with frames: the public look on the same context is the round it always was.
+        assert bool(load_record(ctx.drive_root, original["record_id"])["brief"].get("frames")) == (surface == "commit_look")
         [seat] = original["rows"]
         operation = attempt().triad_raw_results[0]["operation_id"]
         before = read_call_payload(ctx.drive_root, task_id=ctx.task_id, call_id=operation + "_prompt")
@@ -96,6 +93,15 @@ def test_public_collection_keeps_paid_request_and_operation(
                                                       ctx=ctx, goal="same paid task")
             assert commit_preflight_choice_error("missing-seat", skipped=False, continuation=False,
                                                    ctx=ctx, goal="a different new task")
+        if surface == "commit_look":
+            # The commit's own check before it stages asks for the open look under the round it was sent as, the frames
+            # it carried included (``review_change_custody.pending_preflight_for_call``): found, the look is collected
+            # though its row is gone; a round nobody sent keeps the refusal of a row that is not enabled.
+            from ouroboros.tools import git as git_mod
+
+            ask = dict(root="", preflight_reviewer="original-seat", skipped=False, continuation=False, reviewers=None, reason="")
+            assert git_mod._commit_request_refusals(ctx, goal="same paid task", **ask)[1] == ""
+            assert "is not an enabled catalog row" in git_mod._commit_request_refusals(ctx, goal="a different new task", **ask)[1]
         monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway",
                             lambda: pytest.fail("collection created a new paid session"))
         collected = call()
@@ -134,28 +140,8 @@ def test_rejoin_keeps_the_paid_waves_history_binding_not_todays_heads(
     ctx.task_attempt = 1
     set_review_pool(monkeypatch, pool_roster(pool_seat(
         "original-seat", "fake-review=fake-small", kind="agent_session", access="readonly")))
-    entered, release, settled = threading.Event(), threading.Event(), threading.Event()
-    get_run, settle = FakeGateway.get_run, review_custody._settle_review_attempt
-    timeout = review_custody._late_or_timeout_actor
     FakeGateway.detail = _terminal_detail("[]", conformance="passed")
-
-    def delayed(self, *args, **kwargs):
-        entered.set()
-        assert release.wait(10)
-        return get_run(self, *args, **kwargs)
-
-    def completed(*args, **kwargs):
-        settle(*args, **kwargs)
-        settled.set()
-
-    def admitted_timeout(*args, **kwargs):
-        assert entered.wait(10)
-        return timeout(*args, **kwargs)
-
-    monkeypatch.setattr(FakeGateway, "get_run", delayed)
-    monkeypatch.setattr(review_custody, "_settle_review_attempt", completed)
-    monkeypatch.setattr(review_custody, "_late_or_timeout_actor", admitted_timeout)
-    monkeypatch.setattr(review_custody, "_logical_timeout", lambda *_: .1)
+    entered, release, settled = hold_first_observation(monkeypatch)
 
     def call():
         return run_review_change(ctx, root="system_repo", subject="index", goal="same paid task")

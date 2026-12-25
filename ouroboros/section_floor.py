@@ -1,19 +1,42 @@
-"""Host section views and exact source retention; memory_floor alone selects the steps.
+"""Host section views, exact source retention and required-book yields.
 
 Captures use existing task source handles and their retention/promotion lifecycle,
 not a second context-view store or cleanup loop. Unknown producers stay whole.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
-from ouroboros.context_layout import GLOBAL_NAVIGATION, TIER0_ALWAYS_FULL
+from ouroboros.context_layout import GLOBAL_NAVIGATION, INDEX_STEPS, TIER0_ALWAYS_FULL
 
 log = logging.getLogger(__name__)
 PROTECTED = TIER0_ALWAYS_FULL
+
+# What a receipt's ``start_room`` names when a Nano start's held-forward rooms, not its window, took the section.
+NANO_RESERVES_ROOM = "nano reserves"
+
+# Optional references stay whole beside tellings, subject to the owned Nano start's reserves.
+OPTIONAL_STEPS = ("design_bible",)
+# The resident Body Map where a frame may step it down to its parts and addresses (``context_layout.body_map_section``:
+# every frame but the owner's Max, which holds it whole). One order in every frame below Max (BIBLE P1; ``map_test``):
+# whole wherever every memory item of that frame stands at a telling or better beside it, at its parts before the
+# frame's limit would put any item below one; never for a target, a desired work room or a requested saving that my
+# memory at its tellings can pay (#3649, the owner's "keep both maps whole"). A cold return keeps the parts list it
+# held, retaining the current full Map when a chapter changed (``replay_book_maps``). A directly required handbook's
+# first request that cannot go out takes it after the optional maps (owner 23.11.2026, 1; ``yield_for_book``).
+BOOK_MAPS = ("body_map",)
+
+
+def reserve_memory_section(section: Union[str, HostSection]) -> bool:
+    """Memory carried in an owned Nano start; a report family can keep its ordinary inventory address."""
+    name = getattr(section, "report_family", "") or getattr(section, "section_id", section)
+    return name.startswith("held_note:") or name in (
+        "identity", "scratchpad", "memory_marks", "shared_understanding", "owner_rules", "project_workpad",
+        *INDEX_STEPS, "story", "room", "program")
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -89,11 +112,12 @@ def labelled_section(section: str, label: Callable[[str], str]) -> str:
 def relocated_text(section: HostSection, reader: str, *, start_room: Union[bool, str] = False) -> str:
     """``start_room``: the step paid this start's allowance while the physical window held the whole request;
     a mode name says the owner's budget for that mode framed it, ``True`` the start's own room. An empty ``reader``:
-    this actor can open no pointer (``memory_floor.OPTIONAL_STEPS`` alone step so), and the section keeps only its
+    this actor can open no pointer (``OPTIONAL_STEPS`` alone step so), and the section keeps only its
     heading and that it is unavailable to this actor: no path or reading instruction it could not follow. A reader
     that is the section's own (``section.reader``: no capture was retained for this actor) is named as the book's
     entry, beside the addresses above that hold each part's opening."""
-    soft = f"the owner's {start_room.capitalize()} mode budget" if isinstance(start_room, str) else "this start's room"
+    soft = ("the rooms a Nano start holds for memory and work" if start_room == NANO_RESERVES_ROOM else
+            f"the owner's {start_room.capitalize()} mode budget" if isinstance(start_room, str) else "this start's room")
     bound = f"{soft}, not for the physical window" if start_room else "the physical window"
     if not reader:
         heading = next((line for line in section.full_text.splitlines() if line.startswith("## ")), section.section_id)
@@ -131,6 +155,114 @@ def section_views(sections: Iterable[HostSection], receipts: Iterable[Mapping]) 
     rows = {row["section_id"]: row for row in receipts}  # a receipt without the flag renders as recorded before it
     return {part.section_id: text for part in sections if part.section_id in rows
             if (text := part.view_for_receipt(rows[part.section_id], rows)) is not None}
+
+
+def tokens_of(chars: int) -> int:
+    """The host's estimate of a text of ``chars`` JSON-escaped characters inside a request (``view_tokens``)."""
+    return max(1, (chars + 5) // 4) if chars else 0
+
+
+def view_tokens(text: str) -> int:
+    """The host's estimate of a text inside a request: its JSON-escaped characters / 4."""
+    from ouroboros.memory_view import json_chars
+
+    return tokens_of(json_chars(str(text))) if text else 0
+
+
+def address_section(part, receipts, addressed, *, root, task_id, retain=None, start_room=False):
+    """Take one host section to its shorter view, its full text retained behind a pointer; for an actor with no
+    reader of a retained text (``root`` empty) the Body Map is pointed at its own source (``HostSection.reader``) and
+    an optional attachment keeps only its heading, named unavailable to this actor (``relocated_text``).
+    ``start_room``: what the step paid when not the physical window (``memory_floor._host_steps``). Returns tokens saved; 0 where
+    the capture failed (the section stays whole) or the shorter view saves nothing."""
+    if part.operative_view is None or len(part.operative_view) >= len(part.full_text):
+        return 0
+    row = {"section_id": part.section_id, "source_ref": None, "reader": part.reader if part.section_id in BOOK_MAPS else ""}
+    if root and task_id:
+        try:
+            row = (retain or retain_section)(part, root=root, task_id=task_id)
+        except (OSError, ValueError):
+            log.warning("Host section capture unavailable; keeping %s whole", part.section_id, exc_info=True)
+            return 0
+    short = relocated_text(part, row["reader"], start_room=start_room)
+    saved = view_tokens(part.full_text) - view_tokens(short)
+    if saved <= 0:
+        return 0
+    addressed[part.section_id] = short
+    receipts.append({**row, "tokens_saved": saved, **({"start_room": start_room} if start_room else {})})
+    return saved
+
+
+def optional_for_book(sections, receipts, *, root, task_id, retain=None):
+    """A start whose directly required handbook would not fit beside its view: each optional attachment takes its map
+    for the window, once, so the admission check runs again on a request no optional attachment holds whole."""
+    receipts, addressed = list(receipts), section_views(sections, receipts)
+    for part in sections:
+        if part.section_id in OPTIONAL_STEPS and part.section_id not in addressed:
+            address_section(part, receipts, addressed, root=root, task_id=task_id, retain=retain)
+    return receipts
+
+
+def yield_for_book(sections, receipts, core, *, retain=None, maps=False):
+    """A required handbook's first request that cannot go out: ``receipts`` with its next yield, or None when none is
+    left. Every optional attachment takes its map first (``optional_for_book``); then, with ``maps`` (an unread
+    integrating Low start), the Body Map at its parts beside its retained full text (owner 23.11.2026, 1). Memory,
+    mode, schemas, reserves and the book stay as chosen."""
+    root, task_id = core.section_root, core.section_task_id
+    stepped = optional_for_book(sections, receipts, root=root, task_id=task_id, retain=retain)
+    if len(stepped) == len(receipts) and maps:
+        stepped = lowered_maps(sections, core, stepped, retain=retain)
+    return stepped if len(stepped) > len(receipts) else None
+
+
+def lowered_maps(sections, core, receipts, *, retain=None):
+    """``receipts`` with the Body Map at its parts and addresses beside its retained full text: the step a measured
+    recount takes before any of my memory goes below a telling (BIBLE P1), all the ``books`` rung of a refusal has to
+    give, a refused first send's lowered frame, and a required handbook's last yield. A start's own frame decides
+    by ``map_test``. Unchanged where the Map has no shorter form here or this actor has neither a reader of a
+    retained text nor the Map's own source reader; a failed capture keeps the Map whole."""
+    root, task_id = core.section_root, core.section_task_id
+    stepped, addressed = list(receipts), section_views(sections, receipts)
+    for name in BOOK_MAPS:
+        part = next((part for part in sections if part.section_id == name), None)
+        if part is not None and name not in addressed and (root and task_id or part.reader):
+            address_section(part, stepped, addressed, root=root if task_id else "", task_id=task_id, retain=retain)
+    return stepped
+
+
+def replay_book_maps(sections, saved, core, *, retain=None):
+    """The parts list a cold return's Low projection or accepted Low view held (``held_notes.restored_capture``).
+    An unchanged Map reuses its verified retained source without writing; when its text changed (or its handle is
+    absent here), the current full Map is retained behind a fresh reader so the short list points to the current Map."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    root, task_id = core.section_root, core.section_task_id
+    maps = {part.section_id: part for part in sections
+            if part.section_id in BOOK_MAPS and part.operative_view is not None and len(part.operative_view) < len(part.full_text)}
+    kept, seen = [], set()
+    for row in saved.get("book_maps", ()) if root and task_id else ():
+        name = row.get("section_id") if isinstance(row, Mapping) and not row.get("predicted") else None
+        if name not in maps or name in seen:
+            continue
+        part, expected, current = maps[name], predicted_section(maps[name]), None
+        if retain is None and (row.get("source_ref"), row.get("reader")) == (expected["source_ref"], expected["reader"]):
+            try:
+                read_actor_source_bytes(root, task_id, row["source_ref"])
+                current = {"section_id": name, "source_ref": row["source_ref"], "reader": row["reader"]}
+            except (OSError, ValueError):
+                current = None
+        if current is None:
+            try:
+                current = (retain or retain_section)(part, root=root, task_id=task_id)
+            except (OSError, ValueError):
+                log.warning("Book map replay capture unavailable; keeping %s whole", name, exc_info=True)
+                continue
+        start_room = row.get("start_room", False)
+        tokens = view_tokens(part.full_text) - view_tokens(relocated_text(part, current["reader"], start_room=start_room))
+        if tokens > 0:
+            seen.add(name)
+            kept.append({**current, "tokens_saved": tokens, **({"start_room": start_room} if start_room else {})})
+    return kept
 
 
 def render_sections(sections: Iterable[HostSection], fallback: str, addressed: Mapping[str, str]) -> str:
@@ -181,7 +313,7 @@ def redrawn(plan: Any, mode: str, rows: Optional[list], request: int, excess: in
 
     def chars(view):
         told = (row["content"] for row in view.rows_of(rows or []) if START_BOUND_KEY in row)
-        return len(view.system_content_json) + sum(map(json_chars, (view.room_data, *told)))
+        return visible_json_chars(view.system_content_json) + sum(map(json_chars, (view.room_data, *told)))
 
     grown = math.ceil((chars(own.projection(mode)) - chars(plan.projection(mode))) / 4)
     return own, request + grown, excess + math.ceil(grown * density), deficit + math.ceil(grown * density)
@@ -256,7 +388,7 @@ def stable_roles(handbook: Iterable[Any]) -> Tuple[str, ...]:
 
 def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room: str = "", mode: str = "",
                    addressed: Optional[Mapping[str, str]] = None, story_whole: bool = True,
-                   trace: Any = None) -> List[Dict[str, Any]]:
+                   trace: Any = None, pages: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
     # All stable items precede C; D exists only for a task's directly required handbook, in any mode, so every
     # other task spends no breakpoint on it. The mode picks the connections map's form in B. Never create an empty
     # cache boundary.
@@ -265,6 +397,8 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     # that head's opening every work repeats (``COMMON_HEAD_KEY``). Installed skills and global marks stay out of it:
     # in a replay of saved starts skills changed too often to stand there, and marks are one section with the room's.
     # Every block keeps its role (``BLOCK_ROLE_KEY``), so a send that joins them can say which lies where.
+    # The head's declaration also carries where the room's closed pages of the record end (``pages``: the room rendered
+    # them, ``memory_view.render_room``), in the room's characters, which start right after the head and its blank line.
     from ouroboros.llm_messages import BLOCK_ROLE_KEY  # here, as its sibling keys are: no transport at import time
 
     addressed = addressed or {}
@@ -273,22 +407,28 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     dynamic = render_sections(core.dynamic_sections, core.dynamic_text, addressed)
     connections = core.connections[mode == "nano"]
     shared = "\n\n".join(part for part in (semi, connections) if part)
-    stable = (common, *handbook, "\n\n".join(part for part in (shared, story) if part))
+    identity = any(part.section_id == "identity" for part in core.semi_stable_sections)
+    shared_origin = ("my story and identity" if identity and story else "my story and shared context" if story
+                     else "identity and shared context" if identity else "shared context")
+    stable = ((common, "core and body map"), *((text, "development book") for text in handbook),
+              ("\n\n".join(part for part in (shared, story) if part), shared_origin))
     head = render_sections(core.dynamic_head_sections, core.dynamic_head_text, addressed)
     blocks = [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}, BLOCK_ROLE_KEY: role}
-              for text, role in zip(stable, stable_roles(handbook)) if text.strip()]
+              for (text, _origin), role in zip(stable, stable_roles(handbook)) if text.strip()]
     if shared.strip() and story.strip():
         from ouroboros.llm_messages import SHARED_HEAD_KEY  # here, as its sibling key is: no transport at import time
 
         blocks[-1][SHARED_HEAD_KEY] = {"chars": len(shared) + 2, "story_whole": bool(story_whole)}
     changing = "\n\n".join(part for part in (head, room, dynamic) if part)
     if trace is not None:
-        trace((common, handbook, (semi, connections), story, head, room, dynamic, stable, changing))
+        # C holds only the parts this focus received (a declared input may have no room or other conversations).
+        trace((common, handbook, (semi, connections), story, head, room, dynamic, stable,
+               (changing, "changing system context")))
     tail = {"type": "text", "text": changing, BLOCK_ROLE_KEY: "C"}
     if head.strip() and len(changing) > len(head):
         from ouroboros.llm_messages import STABLE_HEAD_KEY
 
-        tail[STABLE_HEAD_KEY] = {"chars": len(head)}
+        tail[STABLE_HEAD_KEY] = {"chars": len(head), **({"pages": paged} if (paged := room_pages(room, pages)) else {})}
     # A work keeps the declaration it began with: one resumed from a view without it (a checkpoint of an earlier build)
     # stays without it, so its requests keep the order their entries were written in.
     at = next((i for i, part in enumerate(core.dynamic_head_sections) if part.section_id in GLOBAL_NAVIGATION), None)
@@ -299,6 +439,30 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
         if len(opening) < len(changing) and changing.startswith(opening):
             tail[COMMON_HEAD_KEY] = {"chars": len(opening)}
     return blocks + [tail]
+
+
+def room_pages(room: str, pages: Any) -> Optional[Dict[str, Any]]:
+    """``pages`` (``memory_view.render_room``'s) where they describe the beginning of ``room`` (a required handbook's
+    note may follow it): its length and digest match and it has a closed page; else None."""
+    import hashlib
+
+    chars = pages.get("room_chars") if isinstance(pages, Mapping) else None
+    if (not isinstance(chars, int) or isinstance(chars, bool) or not 0 < chars <= len(room) or not pages.get("ends")
+            or hashlib.sha256(room[:chars].encode("utf-8")).hexdigest() != pages.get("room_sha256")):
+        return None
+    return {key: pages[key] for key in ("room_chars", "room_sha256", "ends", "lane_end")}
+
+
+def visible_json_chars(system_json: str) -> int:
+    """A view's system JSON in characters without its head declaration's ``pages`` (``room_pages``): host facts no
+    send carries, priced as nothing (the declaration is written by ``json.dumps`` with sorted keys)."""
+    from ouroboros.llm_messages import STABLE_HEAD_KEY
+
+    try:
+        pages = (json.loads(system_json)[-1].get(STABLE_HEAD_KEY) or {}).get("pages")
+    except (TypeError, ValueError, IndexError, KeyError, AttributeError):
+        pages = None
+    return len(system_json) - (len(', "pages": ' + json.dumps(pages, ensure_ascii=False, sort_keys=True)) if pages else 0)
 
 
 def reheaded(block: Dict[str, Any], head: str, new_head: str) -> Dict[str, Any]:
@@ -357,7 +521,8 @@ def capture_system_projection(core, governance, story, room, mode, addressed, re
     from ouroboros.context_assembly_trace import observe_system_layout
 
     live = []
-    system = _system_blocks(core, governance, story, room, mode, addressed, whole, trace=live.append)
+    system = _system_blocks(core, governance, story, room, mode, addressed, whole, trace=live.append,
+                            pages=getattr(shown, "room_pages", None))
     report = observe_system_layout(core, governance, addressed, receipts, live, system, story_whole=whole, shown=shown)
     common, handbook, _, _, head, _, _, _, _ = live[0]
     if handbook and handbook[0].strip():

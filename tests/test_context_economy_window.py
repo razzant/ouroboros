@@ -10,6 +10,7 @@ on synthetic data; no provider, model or installation data is read, and no provi
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import copy
 import dataclasses
 import json
@@ -182,16 +183,17 @@ def test_the_facts_line_names_window_room_and_target_excess_apart(monkeypatch):
             "_context_response_reserve_tokens": 65_536, "_context_target_total_tokens": 250_000,
             "_context_anchor_input_tokens": 290_000, "_context_anchor_round": 2}
     line = _facts(monkeypatch, **base, _context_capacity_total_tokens=500_000)
-    assert "free ~134,464" in line and "over target 115,536" in line and "reply floor" not in line
+    assert "free ~134,464" in line and "over target 50,000" in line and "fit reserve" not in line
     assert "round 2 accepted 290,000, +10,000 since" in line
     unknown = _facts(monkeypatch, **base, _context_capacity_total_tokens=None)
-    assert "window unknown" in unknown and "free unknown" in unknown and "over target 115,536" in unknown
+    assert "window unknown" in unknown and "free unknown" in unknown and "over target 50,000" in unknown
     nano = _facts(monkeypatch, **{**base, "_context_prompt_estimate": 60_000, "_context_response_reserve_tokens": 8_192,
                                   "_context_target_total_tokens": 85_000}, _context_capacity_total_tokens=200_000)
-    assert "predicted free ~131,808 (reply floor 8,192)" in nano and "target room 16,808 (reply floor 8,192)" in nano
+    assert "planned reply cap 65,536 (fit reserve 8,192) | predicted free ~131,808 |" in nano
+    assert "target room 16,808 (fit reserve 8,192)" in nano
     cold = _facts(monkeypatch, **{**base, "_context_anchor_input_tokens": None}, _context_capacity_total_tokens=500_000)
     assert "predicted free ~134,464" in cold and "cold chars/4 estimate" in cold
-    assert "reply reservation 65,536" in cold
+    assert "planned reply cap 65,536 | predicted free" in cold
     witness = _facts(monkeypatch, **{**base, "_context_anchor_input_tokens": None,
                                    "_context_measurement_basis": "fresh_model_usage"},
                      _context_capacity_total_tokens=500_000)
@@ -246,7 +248,7 @@ def test_a_max_rebind_charges_tellings_then_maps_at_the_admitted_line(tmp_path, 
     owner = said(1, 'human', 'Keep my requirement verbatim; this is governing.', owner_side=True, immune=True)
     story = [{**page, **({'lead_rule': True} if i < 16 else {})} for i, page in enumerate(pages(48, 12_000))]
     memory = snapshot(story=story, room_facts=room(lane1=[owner]))
-    core = dataclasses.replace(core, memory_view_json=mv.snapshot_json(memory))
+    core = dataclasses.replace(core, memory_view=canonical_view(memory))
     books = {m: cf._governance_blocks(None, core, mode=m) for m in ('max', 'low')}
     view, _ = cf._view_projections(core, books, initial.user_content_json, preferred='max', tool_schemas=[],
         window_tokens=0, known_window=False, output_reserve=initial.output_reserve_tokens, ratio=1)
@@ -291,14 +293,14 @@ def _long_tail(plan):
 
 
 def _short_book_plan(monkeypatch, story, *, development_md="", required=False):
-    from ouroboros import capability_evidence as ce, context_fit as cf, memory_view as mv
+    from ouroboros import capability_evidence as ce, context_fit as cf
     from tests._memory_view_synthetic import room, snapshot
 
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     memory = snapshot(story=story, room_facts=room("1"))
     return cf.build_context_fit_plan(None, cf.ContextCore(
         "Core", "BIBLE", "", development_md, "Identity", "Facts", '"Assignment"',
-        memory_view_json=mv.snapshot_json(memory), development_required=required), {"id": "short-books", "chat_id": 1},
+        memory_view=canonical_view(memory), development_required=required), {"id": "short-books", "chat_id": 1},
         preferred_mode="max", tool_schemas=[], route_resolver=lambda *_a, **_kw: (
             {"model": "original", "provider": "p"}, ce.CapabilityEvidence(1_000_000, "confirmed", "metadata", "home")))
 
@@ -492,7 +494,6 @@ def test_a_route_handover_fits_the_view_in_the_effort_its_next_send_carries(tmp_
     from ouroboros import capability_evidence as ce
     from ouroboros import context, loop_routes, route_choice
     from ouroboros import context_fit as cf
-    from ouroboros import memory_view as mv
     from ouroboros.context_measurement import measure_main_fit
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.transcript_prefix import ORIGINS_ATTR
@@ -507,7 +508,7 @@ def test_a_route_handover_fits_the_view_in_the_effort_its_next_send_carries(tmp_
                         story=[{**page, "lead_rule": True} for page in syn.pages(10, 12_000)])
     core = cf.ContextCore("Core", "BIBLE", "# Architecture\n\n" + "Whole source book. " * 2_000, "", "Identity", "Facts",
                           json.dumps("Assignment. " + "Retained evidence. " * 14_000),
-                          memory_view_json=mv.snapshot_json(snap))
+                          memory_view=canonical_view(snap))
 
     def stated(window):  # the route's stated metadata total
         return ce.CapabilityEvidence(window, "confirmed", "metadata", f"f1-{window}")
@@ -619,11 +620,11 @@ def test_a_cold_restore_keeps_the_tasks_own_start_not_the_restore_fit(tmp_path, 
     its model role, an exact Resume's checkpoint keeps the source's (written before the rebind), and the restore lays
     it onto the new plan before every rebind: the restored task still started in Max, so its Low is ``after_start``.
     A source written before the start was carried (an old checkpoint right after Update) has no known start: it is
-    ``UNKNOWN_START`` through every later checkpoint and restore, its Low names no cause and the next-start read says
-    the original start is not known; nothing is reread and the restore's own fit never becomes the task's start."""
+    ``UNKNOWN_START`` through every later checkpoint and restore and its Low names no cause; nothing is reread and the
+    restore's own fit never becomes the task's start."""
     import ouroboros.context
     import ouroboros.loop
-    from ouroboros import context_fit, memory_floor as mf, memory_view as mv, owner_wait, working_checkpoint
+    from ouroboros import context_fit, owner_wait, working_checkpoint
     from ouroboros.context_fit import UNKNOWN_START
     from ouroboros.context_measurement import mode_cause
     from ouroboros.owner_wait import resume_native_loop
@@ -672,11 +673,6 @@ def test_a_cold_restore_keeps_the_tasks_own_start_not_the_restore_fit(tmp_path, 
         again = json.loads(json.dumps(owner_wait.continuation_state(registry._ctx, [], {}, {}, 4, [], set())))
         assert again["context_start"] == list(expected), name
         assert context_fit.restored_start(fresh, again["context_start"]).start == expected, name
-        lines = "\n".join(mf.counterfactual_lines(mf.counterfactual_starts(
-            rebound, {"as captured": mv.snapshot_from_json(rebound.core.memory_view_json)})))
-        assert ("This task's original start is not known: its continuation did not carry it." in lines) is (
-            name == "legacy") and ("This task started in max" in lines) is (name == "carried"), name
-        assert "This task started in low" not in lines, name
     for malformed in (["", ""], ["huge", ""], ["low", "after_start"], ["low"], "max", {"mode": "max"}):
         assert context_fit.restored_start(fresh, malformed).start == UNKNOWN_START, malformed
 
@@ -689,7 +685,9 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
     the primary pins account-a, its configured fallback account-b, and every production rebind reads it.
     ``holds_reply``: accounts whose stated total is known to hold the reply too (as after a size refusal), so a request
     under way reads it less the whole reserve; any other stated total is read less the reply floor."""
-    from ouroboros import capability_evidence as ce, context, fallback_cooldown, loop_transport
+    from ouroboros import capability_evidence as ce, context, loop_transport
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
     from ouroboros.tool_policy import initial_tool_schemas
     from tests._memory_view_context import world
@@ -703,7 +701,6 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: pytest.fail("no probe"))
     windows = {}
 
@@ -721,7 +718,8 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
         explicit = task.get("credential_profile_id")
         account = (explicit if explicit is not None else "account-b" if task["model_role"] == "fallback:0"
                    else "account-a") or (task.get("model_route") or {}).get("credentialProfileId") or "account-a"
-        return {"model": MODEL, "provider": "claudexor", "options": options(account)}, evidence(account, windows[account])
+        return {"model": MODEL, "provider": "claudexor", "options": options(account),
+                "density_scope": target_scope(resolve_target(MODEL))}, evidence(account, windows[account])
 
     monkeypatch.setattr(context, "_context_fit_route", route)
     tools = _loop_tools(ctx, owner)
@@ -730,7 +728,7 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
     env, memory, _rooms = world(tmp_path / "w")
     task = {"type": "task", "text": task_text, "id": "tmain", "chat_id": 1}
     core = context._capture_context_core(env, memory, task, None, None)
-    core = core if view is None else dataclasses.replace(core, memory_view_json=view)
+    core = core if view is None else dataclasses.replace(core, memory_view=__import__('ouroboros.memory_view', fromlist=['x']).snapshot_from_json(view))
     if books:  # the pressure whole books made before the Map was resident: a Map whose frame a window may lower
         from tests._reference_book_fixtures import booked
 
@@ -739,7 +737,8 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
 
     def plan(window):
         built = context._build_context_fit_plan(env, core, task, preferred_mode=owner_mode, tool_schemas=schemas,
-            route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "claudexor", "options": options("account-a")},
+            route_resolver=lambda *_a, **_kw: ({"model": MODEL, "provider": "claudexor", "options": options("account-a"),
+                                               "density_scope": target_scope(resolve_target(MODEL))},
                                                evidence("account-a", window)))
         return dataclasses.replace(built, model_role="main", model_route=copy.deepcopy(ROUTE))
 
@@ -824,7 +823,7 @@ def test_a_fallback_and_its_return_resend_the_shown_history_byte_for_byte_on_the
     sent = payloads[1]["messages"]
     notice = next(row["content"] for row in sent if str(row["content"]).startswith("[SYSTEM NOTICE]"))
     facts = [row["content"] for row in sent if str(row["content"]).startswith("[CONTEXT_FACTS]")]
-    assert f"window {width[fallback]:,}" in facts[-1] and "target 250,000" in facts[-1]  # the acting route, fresh
+    assert f"window {width[fallback]:,}" in facts[-1] and "250,000" in facts[-1]  # the acting route, fresh
     assert ("### Physical floor" in notice) == bool(built.low_projection.memory_facts["floor"]["steps"])
     rebound = [row for row in _drained(events) if row.get("checkpoint_kind") == "context_fit_route_rebound"]
     assert [(row["window_tokens"], row["view_kept"]) for row in rebound] == [(width[fallback], True), (width[primary], True)]
@@ -837,9 +836,8 @@ def _addressed(plan, mode):
     Compare source identities across hops, while _unfolded checks the actual words.
     """
     from ouroboros import memory_floor as mf
-    from ouroboros.memory_view import snapshot_from_json
 
-    level = mf.kept_level(snapshot_from_json(plan.core.memory_view_json), plan.projection(mode).memory_facts)
+    level = mf.kept_level(plan.core.memory_view, plan.projection(mode).memory_facts)
     return {(step, ident.removeprefix("bare:")) for step, ids in level.addressed for ident in ids}
 
 
@@ -847,10 +845,9 @@ def _unfolded(plan, addressed, message):
     """The elements of ``addressed`` whose whole text ``message`` shows again. A retold room (F3) is never
     one text in a view (its records interleave in story order): its floor fact count answers for it."""
     from ouroboros import memory_floor as mf
-    from ouroboros.memory_view import snapshot_from_json
 
     sent = json.dumps(message, ensure_ascii=False)
-    return [(step, ident) for step, ident, whole, _short in mf.floor_elements(snapshot_from_json(plan.core.memory_view_json))
+    return [(step, ident) for step, ident, whole, _short in mf.floor_elements(plan.core.memory_view)
             if (step, ident) in addressed and whole and json.dumps(whole, ensure_ascii=False)[1:-1] in sent]  # a list
     # form (F5a, F6a, F7a, F8a) has no whole text of its own: it is a form of elements already addressed
 
@@ -1305,7 +1302,6 @@ def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, 
     from ouroboros import memory_floor as mf
     from ouroboros.context_fit import measure_main_fit
     from ouroboros.loop_round_limits import _coarsen_memory_view
-    from ouroboros.memory_view import snapshot_from_json
 
     # With review or delegation history from other tests, host sections alone can pay the second deficit.
     # Capture an empty history so this request exercises memory narrowing.
@@ -1327,7 +1323,7 @@ def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, 
     assert ctx.messages[0] == first.system_message() and ctx.tools._ctx.context_fit_plan is ctx.context_fit_plan
     assert [e["checkpoint_kind"] for e in events] == ["context_memory_coarsened"]
     # A measured deficit is saved in full, from the level the refused view showed: nothing it addressed comes back.
-    snapshot = snapshot_from_json(core.memory_view_json)
+    snapshot = core.memory_view
 
     def addresses(projection):
         return {(step, ident) for step, ids in mf.kept_level(snapshot, projection.memory_facts).addressed for ident in ids}
@@ -1389,7 +1385,7 @@ def test_a_fold_that_only_shortens_the_program_data_row_still_narrows_the_view(t
     note = mv._spoken((addr, row_meta(row), 1), row_author(row), {addr["row_sha256"]: row})
     owner = {**syn.spoken(2, "human", 55), "owner_side": True}
     core = cf.ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", json.dumps("How many books?"),
-                          memory_view_json=mv.snapshot_json(syn.snapshot(room_facts=syn.room(lane1=[note, owner]))))
+                          memory_view=canonical_view(syn.snapshot(room_facts=syn.room(lane1=[note, owner]))))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(ce, "resolve_main_token_density", lambda *_a, **_kw: (1.0, "cold_estimate"))
@@ -1476,7 +1472,7 @@ def test_a_presend_low_fold_publishes_only_the_necessary_concessions(main_call, 
     """The production pre-send floor sends the owner tail intact and names what it actually shortened."""
     from ouroboros import context_fit, memory_floor as mf
     from ouroboros.memory_inventory import shortage_from_trace
-    from ouroboros.memory_view import snapshot_from_json, snapshot_json
+    from ouroboros.memory_view import snapshot_json
     from ouroboros.tool_policy import initial_tool_schemas
     from tests import _memory_view_synthetic as syn
     from ouroboros import loop_model_call
@@ -1538,7 +1534,7 @@ def test_a_presend_low_fold_publishes_only_the_necessary_concessions(main_call, 
     def shows(sent, whole):
         return json.dumps(whole, ensure_ascii=False)[1:-1] in json.dumps(sent, ensure_ascii=False)
 
-    elements = mf.floor_elements(snapshot_from_json(built.core.memory_view_json))
+    elements = mf.floor_elements(built.core.memory_view)
     # List forms reuse the source group's text for pricing. Its disappearance
     # does not assert that this particular list form (rather than a row) was used.
     narrowed = {(step, ident) for step, ident, whole, _short in elements
@@ -1548,9 +1544,10 @@ def test_a_presend_low_fold_publishes_only_the_necessary_concessions(main_call, 
     # test_memory_view_floor).
     folded = {step for step, _ident in narrowed}
     assert "F1" in folded and folded - {"F1"}
-    # Max sends [the Body Map whole, story, rooms notice, turns...]; Low [the Map at its parts, story, rooms notice, ...].
+    # Max sends [the Body Map whole, memory's shared head, my story, rooms notice, turns...]; Low [the Map at its
+    # parts, the same head and story, rooms notice, ...]: the notice is the first item after the leading system ones.
     assert len(json.dumps(low[0])) < len(json.dumps(first[0]))
-    note = low[2]["content"]
+    note = next(row["content"] for row in low if row["role"] != "system")
     assert f"Low cuts for the window ({window} tokens)." in note  # Low, temporarily, for the window (owner 21.11)
     assert "does not hold all of my memory" not in note and "cannot hold" not in note
     # The task's trace keeps the fact of the Low view sent, not the whole Max view of its start: a writer reads
@@ -1716,8 +1713,10 @@ def test_a_chosen_read_on_an_unknown_window_stays_whole_after_an_unmeasured_engi
     assert f"lines 1–{_GIANT_LINE_COUNT + 1} of {_GIANT_LINE_COUNT + 1}" in header \
         and "".join(row.split("\t", 1)[1] + "\n" for row in rows) == giant
     # The pre-send measurement saw the target deficit (no window to fit) and concealed nothing for it.
-    facts = [row["content"] for row in refused if str(row["content"]).startswith("[CONTEXT_FACTS]")][-1]
-    assert "window unknown" in facts and "free unknown" in facts and "over target" in facts
+    # Static "window unknown" stays carried from round 1 (5A); round 2 reports live "free unknown" and "over target".
+    facts_rows = [row["content"] for row in refused if str(row["content"]).startswith("[CONTEXT_FACTS]")]
+    assert any("window unknown" in row for row in facts_rows)
+    assert "free unknown" in facts_rows[-1] and "over target" in facts_rows[-1]
     # No fact justified cutting the chosen body; the configured fallback holds it whole.
     assert text == "LAST LINE: keep the old API alive" and len(gateway.creates) == 3
     assert [payload["account"]["profileId"] for payload, _key in gateway.uploads] == ["account-a", "account-a", "account-b"]

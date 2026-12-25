@@ -139,6 +139,9 @@ def test_a_quiet_run_with_open_delegated_custody_is_never_silenced(wake):
     assert len(shown) == 1 and shown[0]["terminal_origin"] == "host_notice"
     assert shown[0]["text"].startswith("⚠️ This run chose to finish without a message, but it ended ok")
     assert TASK_CAUSE_PHRASES["delegated_custody_unreconciled"] in shown[0]["text"]
+    parts = shown[0]["progress_meta"]["notice"]["parts"]
+    assert parts[1] == {"template": TASK_CAUSE_PHRASES["delegated_custody_unreconciled"], "values": {}}
+    assert parts[2] == {"template": "Its internal result stays in the task details.", "values": {}}
     assert INTERNAL not in _spoken(wake, pending, bus)
     assert stored["result"] == INTERNAL and stored["delegated_runs_unreconciled"] == ["leaf"]
     assert stored["reason_code"] != "delegated_custody_unreconciled"
@@ -635,7 +638,7 @@ def _fail(usage):
 ])
 def test_nonclean_outcome_publishes_a_host_notice_never_the_internal_words(wake, internal, outcome, status):
     """Errors are not hidden behind silence, and words selected as internal never become speech."""
-    from supervisor.terminal_delivery import build_completed_result_event
+    from supervisor.terminal_delivery import build_completed_result_event, delivery_id_for
     from ouroboros.task_finalization import build_sealed_final_package, sealed_final_prompt_section
 
     text, usage, trace, bus = wake.run([finish(internal or None, silent=True)])
@@ -650,6 +653,10 @@ def test_nonclean_outcome_publishes_a_host_notice_never_the_internal_words(wake,
     assert len(shown) == 1 and shown[0]["role"] == "system", "one host-authored row, not the model's voice"
     assert shown[0]["text"].startswith("⚠️ This run chose to finish without a message, but it ended")
     assert f"ended {status} " in shown[0]["text"] and shown[0]["terminal_origin"] == "host_notice"
+    notice = shown[0]["progress_meta"]["notice"]
+    assert notice["code"] == "silent_run_outcome"
+    assert notice["parts"][0]["values"] == {"status": status, "reason": stored["reason_code"] or "unspecified"}
+    assert shown[0]["delivery_id"] == delivery_id_for(TASK_ID, shown[0]["text"])
     # Speech is every chat send, live or buffered, and every owed outbox row (tool-call activity is not speech).
     spoken = json.dumps([shown, sends(drained(bus)), owed_rows(wake.root)], ensure_ascii=False)
     assert owed_rows(wake.root), "the notice is owed like any final"

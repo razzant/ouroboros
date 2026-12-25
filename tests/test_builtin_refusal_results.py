@@ -35,7 +35,8 @@ def _call(ctx, function, *args, **kwargs):
 def test_empty_commit_message_is_an_argument_refusal_before_git(producer, monkeypatch):
     from ouroboros.tools import git, git_review_cycle
 
-    monkeypatch.setattr(git, "_reset_commit_review_state", lambda _ctx: None)
+    # any reset signature (#5180 added this call's flag): the argument refusal is decided before review state matters
+    monkeypatch.setattr(git, "_reset_commit_review_state", lambda *_args, **_kwargs: None)
     ctx = SimpleNamespace()
     function = git._repo_commit_push if producer == "commit" else git_review_cycle._run_non_committing_review_cycle
     result = _call(ctx, function, "")
@@ -242,6 +243,10 @@ def test_a_refused_delegate_call_is_no_longer_recorded_as_a_successful_call(tmp_
     ("daemon_unreachable", "TOOL_REPORTED_FAILURE"),
     ("run_ownership_unknown", "TOOL_REPORTED_FAILURE"),
     ("run_not_owned", "TOOL_REPORTED_FAILURE"),
+    ("initial_invocation_unknown", "TOOL_REPORTED_FAILURE"),
+    ("persistent_effort_conflict", "TOOL_REPORTED_FAILURE"),  # a configured row's pin
+    ("persistent_selector_conflict", "TOOL_ARG_ERROR"),  # an explicit level or plan mode beside Persistent
+    ("persistent_continuation_conflict", "TOOL_ARG_ERROR"),  # explicit mode beside continue_from
 ])
 def test_the_refusal_class_separates_a_substrate_no_from_a_malformed_call(reason, code):
     from ouroboros._outcome_tool_errors import _POLICY_DENIAL_STATUSES
@@ -254,6 +259,30 @@ def test_the_refusal_class_separates_a_substrate_no_from_a_malformed_call(reason
     assert result.code not in {"TOOL_TIMEOUT", "TOOL_ERROR"}
     bucket = TOOL_CODE_SPECS[result.code].outcome_bucket
     assert (bucket in _POLICY_DENIAL_STATUSES) is (code == "TOOL_REPORTED_FAILURE")
+
+
+@pytest.mark.parametrize("selectors,reason,host", [
+    ({}, "persistent_effort_conflict", "TOOL_REPORTED_FAILURE"),
+    ({"effort": "xhigh"}, "persistent_selector_conflict", "TOOL_ARG_ERROR"),
+    ({"mode": "plan"}, "persistent_selector_conflict", "TOOL_ARG_ERROR"),
+])
+def test_persistent_schedule_and_direct_start_publish_the_same_refusal_class(tmp_path, monkeypatch, selectors, reason, host):
+    from ouroboros import subagent_runtime
+    from tests._helper_owner_words_shared import _session_row, _settings, root_context, schedule
+
+    settings = _settings({**_session_row(target="some-route=weak-model", effort="high"), "access": "readonly"})
+    ctx = root_context(tmp_path, settings, monkeypatch)
+    monkeypatch.setattr(subagent_runtime, "runtime_subagent_settings", lambda **_kw: settings)
+    words = "Run this task in Persistent mode"
+    ctx._owner_directives = [{"source": "initial_user", "content": words}]
+    scheduled = _call(ctx, schedule, persistent=words, **selectors)
+    direct = subagent_runtime.delegate_start_entry(ctx, "Inspect the files", subagent_id="session-builder",
+                                                  persistent=words, **selectors)
+    assert (scheduled.status, scheduled.code) == (direct.status, direct.code) == (TOOL_CODE_SPECS[host].status, host)
+    assert json.loads(direct.text)["reason"] == reason
+    if not selectors:
+        assert scheduled.meta["reason"] == reason and reason in scheduled.text
+    assert not [row for row in ctx.pending_events if row.get("type") == "schedule_subagent"]
 
 
 def test_a_host_note_composed_after_the_refusal_does_not_relabel_it():

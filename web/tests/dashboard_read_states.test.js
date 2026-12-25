@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { applyPayload, CODE_PREFIX } from '../modules/i18n.js';
+import { applyPayload, CODE_PREFIX, createTranslator, pendingMisses, SCOPE_SEPARATOR } from '../modules/i18n.js';
+import { hostLivePage, settingsShows } from '../modules/live_pages.js';
 import { initActivity } from '../modules/activity.js';
 import { initLogs } from '../modules/logs.js';
 import { summarizeLogEvent } from '../modules/log_events.js';
@@ -381,7 +382,7 @@ test('Activity delete requires confirmation and reports the withdrawal receipt',
         await click;
         assert.equal(sent.length, confirmed ? 1 : 0);
     }
-    assert.deepEqual(sent, [{ action: 'delete', reason: 'owner deleted the schedule from Activity', expected_hold_id: '' }]);
+    assert.deepEqual(sent, [{ action: 'delete', reason: 'owner confirmed Delete from Activity', expected_hold_id: '' }]);
     assert.deepEqual(toasts(), ['Schedule withdrawn.']);
 });
 
@@ -631,8 +632,9 @@ test('Logs reports partial history without losing live rows or deduplication, th
 
 test('Logs reads oldest to newest, gives every event one anatomy, and shows the kinds chosen or, at rest, All', async (t) => {
     const { mount, routes, ws } = setup(t);
-    const live = { type: 'test_live_event', ts: '2026-09-09T12:00:00Z', message: 'live' };
-    const earlier = { type: 'test_earlier_event', ts: '2026-09-09T11:59:00Z', message: 'earlier' };
+    // Local wall clocks (an ISO text without a zone is local time): the tooltip's day and clock in every time zone.
+    const live = { type: 'test_live_event', ts: new Date('2026-09-09T12:00:00').toISOString(), message: 'live' };
+    const earlier = { type: 'test_earlier_event', ts: new Date('2026-09-09T11:59:00').toISOString(), message: 'earlier' };
     for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
     let finishEvents;
     routes.set(logUrl('events'), () => new Promise((resolve) => { finishEvents = resolve; }));
@@ -662,7 +664,7 @@ test('Logs reads oldest to newest, gives every event one anatomy, and shows the 
     const time = head.querySelector('.log-ts');
     assert.match(time.textContent, /^(Yesterday, |[A-Z][a-z]{2} \d+, (\d{4}, )?)?\d\d:\d\d$/, 'Main\'s clock (a year off this one)');
     assert.equal(time.getAttribute('datetime'), earlier.ts, 'the exact moment stays with it');
-    assert.match(time.getAttribute('title'), /^Sep 9, 2026 at \d\d:59:00$/, 'and is its tooltip, to the second, as a Main message\'s');
+    assert.match(time.getAttribute('title'), /^Sep 9, 2026 at 11:59:00$/, 'and is its tooltip, to the second, as a Main message\'s');
     assert.equal(head.querySelector('.log-name').textContent, 'Test earlier event');
     assert.equal(head.querySelector('.log-words').textContent, 'earlier');
     assert.equal(first.querySelectorAll('details').length, 0, 'one fold: no Record or Timeline fold inside it');
@@ -901,6 +903,351 @@ test('Logs calls a stop completed only when it cancelled its task: a settled rec
     assert.equal(row('Stop handed back').querySelector('.log-words').textContent, 'worker survived kill escalation');
 });
 
+test('Logs keeps a Stop request and its actual transitions through repeated passes, presses and reconnect', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    const works = [{ work_id: 'root-1', name: 'Release notes', episode: { task_id: 'root-1', live: false } }];
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' }, stateSnapshots: { latest: () => ({ works }) } });
+    await settle();
+    // Even two identical descriptions can share a clock stamp. Only a replay of the same record is a twin.
+    let tick = 0;
+    const record = (control_id, event, fields = {}) => ({ ts: '2026-12-13T10:00:00Z', cancel_record_id: `row-${++tick}`,
+        type: 'cancel_intent', event, task_id: 'root-1', request_id: 'ci_r1', control_id, ...fields });
+    const emit = (data) => ws.emit('log', { data });
+    const wait = (control, waiting_for) => record(control, 'cascade_waiting', { waiting_for });
+    const unknown = 'Stop pending: could not reach an engine to check its delegated runs';
+    const refused = 'Stop pending: an engine refused to stop a delegated run';
+    const first = wait('c1', 'delegated_engine_unavailable');
+    const sent = [record('c1', 'requested'), record('c1', 'claimed'), first,
+        record('c1', 'claimed'), record('c1', 'cascade_settle_deferred')];
+    sent.forEach(emit);
+    const entries = mount.querySelector('#log-entries');
+    const part = (node, name) => node.querySelector(name).textContent;
+    assert.equal(entries.children.length, 1);
+    const [card] = entries.children;
+    assert.deepEqual(['.log-name', '.log-task', '.log-count', '.log-facts'].map((name) => part(card, name)),
+        [unknown, 'Release notes', '5 events', 'task root-1'], 'an in-flight pass cannot hide the reason');
+    assert.equal(card.dataset.category, 'system', 'an unknown exit does not prove a refusal');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const timeline = () => card.querySelector('.log-task-timeline').querySelectorAll('.log-task-event');
+    const original = timeline().find((row) => part(row, '.log-name') === unknown);
+    original.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: original });
+    await settle();
+    const late = [wait('c1', 'delegated_cancel_refused'), wait('c1', 'delegated_engine_unavailable')];
+    emit(late[0]);
+    assert.equal(part(card, '.log-name'), refused);
+    assert.equal(card.dataset.category, 'errors');
+    emit(late[1]);
+    assert.equal(part(card, '.log-name'), unknown);
+    assert.equal(card.dataset.category, 'errors', 'the refusal remains discoverable through Errors');
+    assert.deepEqual(timeline().map((row) => part(row, '.log-name')).filter((name) => name === unknown || name === refused),
+        [unknown, refused, unknown], 'A→B→A is three actual records');
+    const second = [record('c2', 'claimed'), wait('c2', 'delegated_run'), record('c2', 'settled', { outcome: 'cancelled' }),
+        wait('c1', 'delegated_engine_unavailable')];
+    second.forEach(emit);
+    assert.equal(entries.children.length, 1);
+    assert.deepEqual(['.log-name', '.log-task', '.log-count'].map((name) => part(card, name)), ['Stop completed', 'Release notes', '11 events']);
+    assert.match(part(timeline().find((row) => part(row, '.log-name') === 'Stop completed'), '.log-facts'), /Stop press c2/);
+    // A record naming no control (an older build's ledger) proves no press: it stays its own row, joined by no id.
+    ws.emit('log', { data: { ts: '2026-12-13T10:01:00.000001+00:00', type: 'cancel_intent', event: 'cascade_settle_deferred',
+        task_id: 'root-1', request_id: 'ci_r1', outcome: 'already_settled' } });
+    assert.equal(entries.children.length, 2);
+    assert.deepEqual(['.log-name', '.log-count'].map((name) => part(entries.children.at(-1), name)),
+        ['Stop pending until everything it covers has stopped', '']);
+    // A reconnect enriches the live twin with a source without interrupting reading of the opened received event.
+    routes.set(logUrl('supervisor'), response({ entries: [...sent, ...late, ...second].map((evt) => evt !== first ? evt :
+        { ...evt, _raw: { ref: 'stored-original', source: { log: 'supervisor' } } }) }));
+    ws.emit('open');
+    await settle();
+    assert.equal(entries.children.length, 2);
+    assert.deepEqual([part(card, '.log-count'), part(card, '.log-name')], ['11 events', 'Stop completed']);
+    assert.ok(timeline().includes(original));
+    assert.match(part(original, '.log-raw-status'), /Received event/);
+    assert.equal(JSON.parse(part(original, '.log-raw')).cancel_record_id, first.cancel_record_id);
+});
+
+test('Logs marks an open Stop as last observed when reconnect history misses its ending', async (t) => {
+    const { mount, routes, ws, calls } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const row = (n, event, fields = {}) => ({ type: 'cancel_intent', task_id: 'root', request_id: 'ci_request', control_id: 'press',
+        cancel_record_id: `row-${n}`, ts: `2026-12-13T10:00:00.${String(n).padStart(6, '0')}Z`, event, ...fields });
+    const emit = data => ws.emit('log', { data });
+    const wait = row(1, 'cascade_waiting', { waiting_for: 'review_operation' });
+    const ended = row(2, 'settled', { outcome: 'cancelled' });
+    emit(wait);
+    const entries = mount.querySelector('#log-entries');
+    const [card] = entries.children;
+    const name = () => card.querySelector('.log-name').textContent;
+    const reason = 'Stop pending: a review it covers has not stopped yet';
+    assert.equal(name(), reason);
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const [original] = card.querySelectorAll('.log-task-event');
+    original.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: original });
+    await settle();
+    ws.emit('close');
+    assert.equal(name(), `Last observed: ${reason}`);
+    const stored = [wait, ended, ...Array.from({ length: 150 }, (_, i) => ({ type: 'unrelated', ts: row(i + 3).ts }))];
+    routes.set(logUrl('supervisor'), response({ entries: stored.slice(-150) }));
+    ws.emit('open', { previouslyConnected: true });
+    await settle();
+    assert.equal(entries.children.length, 151, 'the unrelated tail is drawn without evicting the old card');
+    assert.equal(name(), `Last observed: ${reason}`);
+    const note = () => card.querySelector('[data-log-timeline-note]').textContent;
+    assert.match(note(), /connection gap.*logs\/supervisor\.jsonl · task root · request ci_request/);
+    assert.ok(card.querySelectorAll('.log-task-event').includes(original), 'the open original stays in place');
+    assert.deepEqual(JSON.parse(original.querySelector('.log-raw').textContent), wait);
+    assert.equal(calls.length, 8, 'no additional history read');
+
+    // An ending later recovered from a bounded read settles this exact request, even if the prior reason is not in that tail.
+    routes.set(logUrl('supervisor'), response({ entries: [ended, ...stored.slice(2, -1)] }));
+    ws.emit('close');
+    ws.emit('open', { previouslyConnected: true });
+    await settle();
+    assert.equal(name(), 'Stop completed');
+    emit(row(200, 'cascade_waiting', { waiting_for: 'delegated_run' }));
+    assert.equal(name(), 'Stop completed', 'a later wait cannot reopen the witnessed end');
+    assert.match(note(), /connection gap/, 'the end does not fill the history gap');
+});
+
+test('Logs needs clean supervisor overlap or a newer reason to stop qualifying an old Stop observation', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const row = (n, event, waiting_for) => ({ type: 'cancel_intent', task_id: 'root', request_id: 'ci_request',
+        cancel_record_id: `row-${n}`, ts: `2026-12-13T10:00:0${n}Z`, event, waiting_for });
+    const older = row(1, 'cascade_waiting', 'review_operation');
+    ws.emit('log', { data: older });
+    const [card] = mount.querySelector('#log-entries').children;
+    const name = () => card.querySelector('.log-name').textContent;
+    const reconnect = async () => { ws.emit('close'); ws.emit('open', { previouslyConnected: true }); await settle(); };
+    routes.set(logUrl('supervisor'), response({ entries: [older], skipped_rows: 1, gaps: ['torn_archive_line'] }));
+    await reconnect();
+    assert.match(name(), /^Last observed:.*review/);
+    const claim = row(2, 'claimed');
+    ws.emit('log', { data: claim });
+    assert.match(name(), /^Last observed:.*review/, 'bookkeeping alone does not renew the reason');
+    const newer = row(3, 'cascade_waiting', 'delegated_run');
+    ws.emit('log', { data: newer });
+    assert.equal(name(), 'Stop pending: a delegated run it covers has not stopped yet');
+    routes.set(logUrl('supervisor'), response({ entries: [older, claim, newer], skipped_rows: 0, gaps: [] }));
+    await reconnect();
+    assert.equal(name(), 'Stop pending: a delegated run it covers has not stopped yet', 'exact, clean overlap bridges this reconnect');
+    card.open = true;
+    mount.querySelector('#log-entries').dispatchEvent({ type: 'toggle', target: card });
+    assert.equal(card.querySelector('[data-log-timeline-note]').hidden, true, 'a clean tail reached the earlier gap too');
+    assert.equal(card.querySelector('.log-count').textContent, '3 events', 'the replay did not duplicate the rows');
+});
+
+test('Logs reads clipped Stop history without inventing a press or replacing actual Raw rows', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    let tick = 0;
+    const record = (event, fields = {}) => ({ ts: `2026-12-13T10:00:${String(tick++).padStart(2, '0')}.000001+00:00`,
+        type: 'cancel_intent', event, task_id: 'root-1', request_id: 'ci_r1', control_id: 'c1', ...fields });
+    // The history's window opens after the press's request: its passes still say what the Stop waits for.
+    const history = [1, 2].flatMap(() => [record('claimed', { claim_owner: 'supervisor', generation: tick }),
+        record('cascade_waiting', { waiting_for: 'review_operation' })]);
+    for (const name of ['events', 'tools', 'progress']) routes.set(logUrl(name), response({ entries: [] }));
+    routes.set(logUrl('supervisor'), response({ entries: history }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    const part = (node, name) => node.querySelector(name).textContent;
+    assert.equal(entries.children.length, 1);
+    const [card] = entries.children;
+    assert.deepEqual(['.log-name', '.log-task', '.log-count'].map((name) => part(card, name)),
+        ['Stop pending: a review it covers has not stopped yet', '', '4 events']);
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const rows = card.querySelector('.log-task-timeline').querySelectorAll('.log-task-event');
+    const waiting = 'Stop pending: a review it covers has not stopped yet';
+    assert.deepEqual(rows.map((row) => part(row, '.log-name')), ['Stop picked up', waiting, 'Stop picked up', waiting]);
+    rows[3].open = true;
+    entries.dispatchEvent({ type: 'toggle', target: rows[3] });
+    await settle();
+    await settle();
+    assert.equal(JSON.parse(rows[3].querySelector('.log-raw').textContent).ts, history[3].ts, 'its own record');
+    // The same records arriving live are met once.
+    history.forEach((data) => ws.emit('log', { data }));
+    assert.equal(part(card, '.log-count'), '4 events');
+    // A wait is said in its own words when this client knows its part, by its name when not, and as pending without one.
+    const said = (waiting_for) => summarizeLogEvent({ type: 'cancel_intent', event: 'cascade_waiting', task_id: 'x', waiting_for });
+    assert.deepEqual(['post_task_synthesis', 'some_new_part', ''].map((code) => [said(code).headline, said(code).phase]), [
+        ['Stop pending: the task is still finalizing', 'info'], ['Stop pending: waiting for some new part', 'info'], ['Stop pending', 'info']]);
+});
+
+test('Logs keeps a witnessed wait above claim progress but discloses a real hand-back failure', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    let tick = 0;
+    const emit = (event, fields = {}) => ws.emit('log', { data: { type: 'cancel_intent', task_id: 'root',
+        request_id: 'ci_request', control_id: 'press', ts: `2026-12-13T10:00:0${tick++}Z`, event, ...fields } });
+    emit('cascade_waiting', { waiting_for: 'review_operation' });
+    const [card] = mount.querySelector('#log-entries').children;
+    emit('claim_released', { waiting_for: 'review_operation', error: 'review operation still owns paid work' });
+    emit('scope_recorded', { scope: 'cascade' });
+    assert.equal(card.querySelector('.log-name').textContent, 'Stop pending: a review it covers has not stopped yet');
+    emit('claim_released', { error: 'worker survived kill escalation' });
+    assert.equal(card.querySelector('.log-name').textContent, 'Stop handed back');
+    assert.equal(card.querySelector('.log-words').textContent, 'worker survived kill escalation');
+});
+
+test('Logs can open mid-wait on a current request without a press', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    const row = (n, event, fields = {}) => ({ type: 'cancel_intent', task_id: 'root', request_id: 'ci_skill',
+        cancel_record_id: `skill-row-${n}`, ts: `2026-12-13T10:00:00.${String(n).padStart(6, '0')}Z`, event, ...fields });
+    const release = row(2, 'claim_released', { waiting_for: 'review_operation', error: 'review still owns work' });
+    for (const name of ['events', 'tools', 'progress']) routes.set(logUrl(name), response({ entries: [] }));
+    routes.set(logUrl('supervisor'), response({ entries: [row(1, 'claimed'), release, row(3, 'claimed')] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const entries = mount.querySelector('#log-entries');
+    assert.equal(entries.children.length, 1);
+    const [card] = entries.children;
+    const name = () => card.querySelector('.log-name').textContent;
+    assert.equal(name(), 'Stop pending: a review it covers has not stopped yet');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const handedBack = card.querySelectorAll('.log-task-event').find((item) => item.querySelector('.log-name').textContent === 'Stop handed back');
+    assert.match(handedBack.querySelector('.log-facts').textContent, /review it covers/);
+    assert.doesNotMatch(handedBack.querySelector('.log-facts').textContent, /Stop press|undefined/);
+    const emit = (data) => ws.emit('log', { data });
+    emit(row(4, 'cascade_waiting', { waiting_for: 'delegated_cancel_refused' }));
+    emit(row(5, 'claim_released', { waiting_for: 'review_operation' }));
+    assert.equal(name(), 'Stop pending: an engine refused to stop a delegated run');
+    emit(row(6, 'settled', { outcome: 'cancelled' }));
+    emit(row(7, 'claim_released', { waiting_for: 'review_operation' }));
+    assert.equal(name(), 'Stop completed');
+    assert.equal(entries.children.length, 1);
+});
+
+test('Logs explains an unverified review controller in its expanded release', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const error = 'review controller liveness could not be confirmed';
+    ws.emit('log', { data: { type: 'cancel_intent', event: 'claim_released', task_id: 'root', request_id: 'ci_review',
+        control_id: 'press', ts: '2026-12-13T10:00:00Z', waiting_for: 'review_controller_unverified', error } });
+    const entries = mount.querySelector('#log-entries'), [card] = entries.children;
+    assert.equal(card.querySelector('.log-name').textContent, 'Stop pending: could not confirm whether a review has stopped');
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const [release] = card.querySelectorAll('.log-task-event');
+    release.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: release });
+    assert.equal(release.querySelector('.log-words').textContent, error);
+});
+
+test('Logs paints a late live Stop refusal in place with its Errors count and Raw', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const press = { request_id: 'request', control_id: 'press' };
+    const row = (n, event, fields = {}) => ({ type: 'cancel_intent', ...press, task_id: 'root', event,
+        ts: `2026-12-13T10:00:00.00000${n}Z`, ...fields });
+    const emit = (data) => ws.emit('log', { data });
+    emit(row(1, 'requested'));
+    emit({ type: 'task_cancel_subtree_snapshot', root_task_id: 'root', ...press,
+        ts: '2026-12-13T10:00:00.000002Z', descendant_task_ids: ['child'], descendant_count: 1 });
+    emit(row(4, 'claimed'));
+    const entries = mount.querySelector('#log-entries');
+    const [card] = entries.children;
+    assert.equal(entries.children.length, 1, 'a bound membership snapshot is a timeline row of the Stop');
+    emit(row(5, 'claimed', { task_id: 'other' }));
+    const order = [...entries.children];
+    const timestamp = card.querySelector('.log-ts').textContent;
+    card.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: card });
+    const refusal = row(3, 'cascade_waiting', { waiting_for: 'delegated_cancel_refused', reason: 'engine_refused' });
+    emit(refusal);  // no later frames, retry, refresh or filter click to make this paint
+    assert.deepEqual([...entries.children], order);
+    assert.equal(card.querySelector('.log-ts').textContent, timestamp);
+    assert.equal(card.querySelector('.log-name').textContent, 'Stop pending: an engine refused to stop a delegated run');
+    assert.equal(card.querySelector('.log-failure').hidden, true, 'a pending Stop is not a failed Stop');
+    assert.equal(card.dataset.category, 'errors');
+    const errors = mount.querySelector('[data-log-kind="errors"]');
+    assert.equal(errors.hidden, false);
+    assert.equal(errors.querySelector('.filter-count').textContent, '1');
+    const [, membership, late, claim] = card.querySelectorAll('.log-task-event');
+    assert.match(membership.querySelector('.log-name').textContent, /its subagent/);
+    assert.equal(late.querySelector('.log-failure-word').textContent, 'Failed');
+    assert.match(late.querySelector('.log-facts').textContent, /engine_refused.*Stop press press/);
+    assert.equal(claim.querySelector('.log-name').textContent, 'Stop picked up');
+    late.open = true;
+    entries.dispatchEvent({ type: 'toggle', target: late });
+    await settle();
+    assert.deepEqual(JSON.parse(late.querySelector('.log-raw').textContent), refusal);
+});
+
+for (const delivery of ['history', 'live with backfilled source']) {
+    test(`Logs retains a Stop refusal and opens its Raw after the timeline clips (${delivery})`, async (t) => {
+        const { mount, routes, ws, calls, window } = setup(t);
+        let tick = 0;
+        const row = (event, fields = {}) => ({ type: 'cancel_intent', task_id: 'root', request_id: 'ci_request', control_id: 'press',
+            cancel_record_id: `row-${tick}`, ts: `2026-12-13T10:00:${String(tick++).padStart(2, '0')}Z`, event, ...fields });
+        const refusal = row('cascade_waiting', { waiting_for: 'delegated_cancel_refused', reason: 'engine_refused' });
+        const text = JSON.stringify(refusal), sha256 = 'a'.repeat(64), representation = 'stored';
+        const source = { v: 1, kind: 'log_row', log: 'supervisor', start: 10, length: text.length, sha256 };
+        const compact = { ...refusal, _raw: { ref: 'refusal-ref', source, representation } };
+        const history = [compact, row('cascade_waiting', { waiting_for: 'delegated_run' })];
+        for (let i = 0; i < 15; i++) history.push(row('claimed'), row('cascade_settle_deferred'));
+        history.push(row('settled', { outcome: 'cancelled' }), row('claimed', { task_id: 'different-root' }));
+        for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+        if (delivery === 'history') routes.set(logUrl('supervisor'), response({ entries: history }));
+        const rawUrl = '/api/logs/supervisor/raw?ref=refusal-ref&offset=0&limit=65536';
+        routes.set(rawUrl, response({ source, representation, offset: 0, next_offset: text.length,
+            total_bytes: text.length, has_more: false, sha256, text }));
+        initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+        await settle();
+        if (delivery !== 'history') {
+            [refusal, ...history.slice(1)].forEach((data) => ws.emit('log', { data }));
+            routes.set(logUrl('supervisor'), response({ entries: history }));
+            ws.emit('open');
+            await settle();
+        }
+        const entries = mount.querySelector('#log-entries');
+        const card = entries.children.find((node) => node.dataset.taskGroup === 'stop|root|ci_request');
+        assert.equal(entries.children.length, 2, 'same request and press strings on another task do not join');
+        assert.equal(card.dataset.category, 'errors');
+        mount.querySelector('[data-log-kind="errors"]').dispatchEvent({ type: 'click' });
+        assert.equal(card.hidden, false);
+        assert.equal(card.querySelector('.log-name').textContent, 'Stop completed');
+        assert.equal(card.querySelector('.log-count').textContent, '33 events');
+        card.open = true;
+        entries.dispatchEvent({ type: 'toggle', target: card });
+        assert.match(card.querySelector('[data-log-timeline-note]').textContent, /Earlier records are omitted/);
+        assert.match(card.querySelector('[data-log-timeline-note]').textContent, /logs\/supervisor\.jsonl · task root · request ci_request/);
+        const rows = card.querySelectorAll('.log-task-event');
+        assert.equal(rows.length, 31, 'the normal tail plus just one retained refusal');
+        const retained = rows[0];
+        assert.match(retained.querySelector('.log-name').textContent, /an engine refused/);
+        assert.match(retained.querySelector('.log-facts').textContent, /engine_refused.*Stop press press/);
+        retained.open = true;
+        entries.dispatchEvent({ type: 'toggle', target: retained });
+        await settle();
+        assert.ok(calls.includes(rawUrl));
+        assert.deepEqual(JSON.parse(retained.querySelector('.log-raw').textContent), refusal);
+        t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+        const key = `${CODE_PREFIX}logs.stop.waiting_delegated_cancel_refused`;
+        loadDictionary({ language: 'de', english: false, revision: 7, entries: { [key]: { text: 'Das Stoppen wurde abgelehnt' } } });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.equal(retained.querySelector('.log-name').textContent, 'Das Stoppen wurde abgelehnt');
+        assert.ok(retained.open);
+        assert.deepEqual(JSON.parse(retained.querySelector('.log-raw').textContent), refusal);
+    });
+}
+
 test('Logs keeps the other task\'s id off a closed card: a message sent, a message received; the opened row says it', async (t) => {
     const { mount, routes, ws } = setup(t);
     for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
@@ -1034,6 +1381,52 @@ test('Logs says its rows again in a language chosen, or a translation that arriv
     assert.deepEqual(said(), ['Stop picked up', 'task c1', '2 technical events'], 'and back');
 });
 
+test('Logs repaints its empty state and the overlay never observes the already rendered clear time as English', async (t) => {
+    const { mount, routes, ws, window } = setup(t);
+    for (const name of ['events', 'tools', 'progress', 'supervisor']) routes.set(logUrl(name), response({ entries: [] }));
+    const en = { language: '', english: true, entries: {} };
+    const load = (payload) => {
+        const doc = globalThis.document;
+        const body = doc?.body;
+        if (doc) doc.body = null;  // dictionary and producer event; exercise the real overlay explicitly below
+        try { applyPayload(payload); } finally { if (doc) doc.body = body; }
+        if (doc) window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+    t.after(() => load(en));
+    initLogs({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' } });
+    await settle();
+    const empty = mount.querySelector('[data-log-empty]');
+    assert.equal(empty.textContent, 'No events yet. New events appear here.');
+    ws.emit('log', { data: { type: 'test_event', ts: '2026-09-09T13:00:00Z' } });
+    await mount.querySelector('[data-log-kind="tools"]').fire('click');
+    const button = empty.querySelector('[data-log-show-all]');
+    button.focus();
+    assert.match(empty.textContent, /The filters hide every event\. Show all/);
+    const template = 'Cleared at {time}. New events appear here.';
+    load({ language: 'de', english: false, revision: 5, entries: {
+        [template]: { text: 'Gelöscht um {time}. Neue Ereignisse erscheinen hier.' },
+        'The filters hide every event.': { text: 'Die Filter blenden alle Ereignisse aus.' },
+        'Show all': { text: 'Alle anzeigen' },
+    } });
+    assert.equal(empty.textContent, 'Die Filter blenden alle Ereignisse aus. Alle anzeigen');
+    assert.equal(empty.querySelector('[data-log-show-all]'), button);
+    assert.equal(globalThis.document.activeElement, button);
+    await empty.fire('click', { target: button });
+    assert.equal(empty.hidden, true);
+    await mount.querySelector('#btn-clear-logs').fire('click');
+    const rendered = empty.textContent;
+    assert.match(rendered, /^Gelöscht um \d\d:\d\d\. Neue Ereignisse erscheinen hier\.$/);
+    const overlay = createTranslator();
+    // The double stores text as a string. Exercise the real overlay's text-node path with the actual producer as parent.
+    const producer = empty.querySelector('[data-log-empty-words]') || empty;
+    overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: producer });
+    assert.ok(!pendingMisses().includes(rendered));
+    overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: new NodeStub('span') });
+    assert.ok(pendingMisses().includes(rendered), 'the same translated text with an inserted clock is a miss outside the guard');
+    load(en);
+    assert.equal(empty.textContent, template.replace('{time}', rendered.match(/\d\d:\d\d/)[0]));
+});
+
 test('Logs catches unavailable and malformed sources while retaining later live events', async (t) => {
     const { mount, routes, ws } = setup(t);
     routes.set(logUrl('events'), response(null));
@@ -1106,6 +1499,162 @@ test('Costs reads the allowance from the consciousness snapshot, /api/state when
     assert.deepEqual(opened, [{ task_id: 'wake-1', chat_id: 1 }]);
     await card.fire('click', { target: mount.querySelector('[data-costs-consciousness]') });
     assert.deepEqual(tabs, ['consciousness']);
+});
+
+test('Costs rewords the whole Resume note and its focused task door without reading or remounting', async (t) => {
+    const { mount, routes, window, document, calls } = setup(t);
+    const short = 'Estimated room on Resume: {additional} from the allowance, {available} available now because the total budget has less left';
+    const suffix = '; raising the limit alone resumes nothing. Stop now on its card ends it and frees the clock for its next check.';
+    const dictionary = (entries) => loadDictionary({ language: 'fr', english: false, entries });
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    dictionary({ [short]: { text: 'Seulement {available} sur {additional}' } });
+    routes.set('/api/cost-breakdown', response({}, 503));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 200 }));
+    routes.set('/api/consciousness', response({ enabled: true, status: 'wake_paused', live_wake_task_id: 'wake-1',
+        live_wake_held: true, spent_24h_usd: 20, daily_usd: 20, allowance_status: 'exhausted',
+        model_route: { value: 'local', local: true, layer: 'consciousness' },
+        live_wake_hold: { cause: 'allowance', ceiling_usd: 20, resume_additional_usd: 7, resume_available_usd: 3 } }));
+    const costs = initCosts({ mount, state: { activePage: 'dashboard' } });
+    try {
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+        await settle(); await settle(); await settle();
+        const host = mount.querySelector('#costs-allowance-state');
+        const note = () => host.querySelectorAll('.costs-allowance-line').find(line => line.querySelector('[data-open-task]'))
+            .querySelector('.costs-allowance-note');
+        const button = () => host.querySelector('[data-open-task]');
+        const [heldNote, door] = [note(), button()];
+        assert.match(host.textContent, /Local model/);
+        assert.equal(heldNote.textContent, short.replace('{available}', '$3.00').replace('{additional}', '$7.00') + suffix);
+        assert.ok(heldNote.hasAttribute('data-i18n-fmt'));
+        assert.ok(pendingMisses().includes(short + suffix));
+        assert.ok(pendingMisses().includes(CODE_PREFIX + 'consciousness.open_main'));
+        assert.ok(!pendingMisses().some(key => key.includes('Resume') && /\$(7|3)\.00/.test(key)));
+        door.focus();
+        const reads = calls.length;
+        dictionary({ [short + suffix]: { text: 'Disponibles : {available} sur {additional}. La reprise est manuelle.' },
+            [CODE_PREFIX + 'consciousness.open_main']: { text: 'Ouvrir dans Main' },
+            [CODE_PREFIX + 'consciousness.model.local']: { text: 'Modèle local' } });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.equal(calls.length, reads);
+        const kept = () => {
+            assert.ok(note() === heldNote, 'the held note stayed mounted');
+            assert.ok(button() === door && document.activeElement === door, 'the original door kept focus');
+            assert.equal(door.textContent, 'Ouvrir dans Main ↗');
+            assert.equal(heldNote.textContent, 'Disponibles : $3.00 sur $7.00. La reprise est manuelle.');
+        };
+        kept();
+        window.dispatchEvent(new CustomEvent('ouro:settings-updated', { detail: { source: 'settings-row', page: 'costs', row: 'TOTAL_BUDGET' } }));
+        await settle(); await settle(); await settle();
+        assert.equal(calls.filter(url => url === '/api/consciousness').length, 2);
+        assert.match(host.textContent, /Modèle local/, 'the read really changed the row beside the focused link');
+        kept();
+        const opened = [];
+        window.addEventListener('ouro:open-task', (event) => opened.push(event.detail));
+        await mount.querySelector('.costs-meters').fire('click', { target: door });
+        assert.deepEqual(opened, [{ task_id: 'wake-1', chat_id: 1 }]);
+    } finally { costs.destroy(); }
+});
+
+test('Costs switches the focused total-budget wake door to the catalog label and back', async (t) => {
+    const { mount, routes, window, document, calls } = setup(t);
+    const english = { language: '', english: true, entries: {} };
+    t.after(() => loadDictionary(english));
+    routes.set('/api/cost-breakdown', response({}, 503));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 200 }));
+    routes.set('/api/consciousness', response({ enabled: true, status: 'wake_paused', live_wake_task_id: 'wake-1',
+        live_wake_held: true, live_wake_hold: { cause: 'total_budget' } }));
+    const costs = initCosts({ mount, state: { activePage: 'dashboard' } });
+    try {
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+        await settle(); await settle(); await settle();
+        const button = () => mount.querySelector('#cost-total-state').querySelector('[data-open-task]');
+        const door = button();
+        assert.equal(door.textContent, 'Open in Main ↗');
+        door.focus();
+        const reads = calls.length;
+        const french = { language: 'fr', english: false,
+            entries: { [CODE_PREFIX + 'consciousness.open_main']: { text: 'Ouvrir dans Main' } } };
+        for (const [dictionary, label] of [[french, 'Ouvrir dans Main ↗'], [english, 'Open in Main ↗']]) {
+            loadDictionary(dictionary);
+            window.dispatchEvent({ type: 'ouro:language-changed' });
+            assert.equal(button(), door);
+            assert.equal(document.activeElement, door);
+            assert.equal(door.textContent, label);
+            assert.equal(calls.length, reads);
+        }
+    } finally { costs.destroy(); }
+});
+
+test('Costs moved between the Dashboard and Settings says its wake door in the new list\'s scope at once, not when the read that follows the move answers', async (t) => {
+    const { mount, routes, window, calls } = setup(t);
+    const state = { activePage: 'dashboard', dashboardActiveSubtab: 'costs' };
+    const level = new NodeStub('section');
+    level.className = 'settings-live-page';  // the class of Settings' own host (settings.js `liveLevel`)
+    mount.className = 'dashboard-panel';
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    const held = response({ enabled: true, status: 'wake_paused', live_wake_task_id: 'wake-1', live_wake_held: true,
+        live_wake_hold: { cause: 'total_budget' } });
+    let out = null;  // the read a move starts, answered when the test says
+    routes.set('/api/cost-breakdown', response({}, 503));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 200 }));
+    routes.set('/api/consciousness', () => out?.promise ?? held);
+    // The one body stands under whichever list shows it: look where it is.
+    const door = () => [mount, level].map((host) => host.querySelector('#cost-total-state')).find(Boolean).querySelector('[data-open-task]');
+    const costs = initCosts({ mount, state });
+    try {
+        hostLivePage('costs', level);
+        loadDictionary({ language: 'fr', english: false, entries: Object.fromEntries([['dashboard-panel', 'Ici ↗'], ['settings-live-page', 'Là ↗']]
+            .map(([scope, text]) => [`Open in Main ↗${SCOPE_SEPARATOR}.${scope}`, { text, provenance: 'imported' }])) });
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+        await settle(); await settle(); await settle();
+        const first = door();
+        assert.equal(first.textContent, 'Ici ↗', 'loaded under the Dashboard');
+        const moves = [
+            ['Settings', 'Là ↗', () => { Object.assign(state, { activePage: 'settings', settingsPath: 'costs' }); settingsShows('costs', 'opened'); }],
+            ['the Dashboard', 'Ici ↗', () => { state.activePage = 'dashboard'; window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } })); }],
+        ];
+        for (const [list, words, move] of moves) {
+            let answer;
+            out = { promise: new Promise((resolve) => { answer = resolve; }) };
+            const reads = calls.filter((url) => url === '/api/consciousness').length;
+            move();
+            await settle(); await settle();
+            assert.equal(calls.filter((url) => url === '/api/consciousness').length, reads + 1, `${list}: its read is out`);
+            assert.ok(door() === first, 'the same door');
+            assert.equal(door().textContent, words, `${list}: said in its scope while the read is still out`);
+            answer(held);
+            out = null;
+            await settle(); await settle(); await settle();
+            assert.ok(door() === first && door().textContent === words, `${list}: and after the answer`);
+        }
+    } finally { costs.destroy(); }
+});
+
+test('Costs says its no-estimate Resume sentence in its pin scoped to .costs-allowance-note, before and after a global generated translation arrives', async (t) => {
+    const { mount, routes, window } = setup(t);
+    const sentence = 'No spending estimate is available for Resume. Raising the limit alone resumes nothing. Stop now on its card ends it and frees the clock for its next check.';
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    routes.set('/api/cost-breakdown', response({}, 503));
+    routes.set('/api/settings', response({ TOTAL_BUDGET: 200 }));
+    routes.set('/api/consciousness', response({ enabled: true, status: 'wake_paused', live_wake_task_id: 'wake-1',
+        live_wake_held: true, spent_24h_usd: 20, daily_usd: 20, allowance_status: 'exhausted',
+        live_wake_hold: { cause: 'allowance', ceiling_usd: 20 } }));
+    const costs = initCosts({ mount, state: { activePage: 'dashboard' } });
+    try {
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'costs' } }));
+        await settle(); await settle(); await settle();
+        const note = mount.querySelector('[data-costs-wake-advice]');
+        assert.equal(note.textContent, sentence);
+        const pin = { [`${sentence}${SCOPE_SEPARATOR}.costs-allowance-note`]: { text: 'Pas d’estimation.', provenance: 'imported' } };
+        loadDictionary({ language: 'fr', english: false, entries: pin });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.equal(note.textContent, 'Pas d’estimation.');
+        loadDictionary({ language: 'fr', english: false, revision: 2,
+            entries: { ...pin, [sentence]: { text: 'Estimation générale.', provenance: 'generated' } } });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.equal(note.textContent, 'Pas d’estimation.', 'the global generated words do not outrank the scoped pin');
+        assert.ok(mount.querySelector('[data-costs-wake-advice]') === note, 'the node stays');
+    } finally { costs.destroy(); }
 });
 
 test('Costs reads the window once more when the room time it gave passes, and only then', async (t) => {
@@ -1591,6 +2140,51 @@ test('Activity keeps a queue row\'s own wait beside its known outcome and shows 
         'restart-root': '1', 'pending-root': undefined });
 });
 
+test('A Project hold beside another reason: the visible line says each once, before and after Resume and past its deadline', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    emptyActivity(routes);
+    const hold = { reason: 'project_routing_fence_lookup_failed', label: 'Waiting for Project verification',
+        detail: 'binding unavailable' };
+    const admission = { code: 'project_admission', text: hold.label };
+    const byOwner = { code: 'paused_by_owner', text: 'You paused it' };
+    const root = (id) => ({ id, type: 'task', task: { id, root_task_id: id, title: `Held ${id}`, project_admission_hold: hold } });
+    routes.set(queueUrl, response({ queue: { running: [], pending: ['before', 'after', 'expired'].map(root) } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [],
+        active_chat_activities_complete: true, works: [
+            // Before Resume: the owner's Pause speaks; the hold it will leave is its second reason.
+            projectedWork('before', 'paused', { because: [byOwner, admission] }),
+            // After Resume: the hold is said first (``classify_member``); the earlier attempt's helpers stay tails.
+            projectedWork('after', 'waiting', { because: [admission, { code: 'earlier_work_unconfirmed',
+                text: "Continue starts when the earlier attempt's work is confirmed finished" }],
+            tails: [{ code: 'helpers_running', count: 2, text: '2 subagents still working' }] }),
+            // Past its deadline the line says who paused it; the hold is not one of those reasons.
+            projectedWork('expired', 'paused', { because: [{ code: 'deadline_expired', text: 'Deadline expired' }, byOwner,
+                admission], controls: [{ action: 'stop', target: 'expired' }] })] }));
+    await initActivity({ mount, ws }).refresh();
+    const times = (id, words) => rowOf(mount, id).querySelector('.activity-sub').textContent.split(words).length - 1;
+    for (const id of ['before', 'after', 'expired']) assert.equal(times(id, hold.label), 1, id);
+    assert.equal(times('before', 'You paused it'), 1);
+    assert.equal(times('expired', 'You paused it'), 1);
+    assert.equal(times('expired', 'Deadline expired'), 1);
+    assert.equal(times('after', '2 subagents still working'), 1);
+    assert.equal(times('after', 'Continue starts'), 0, 'no start is promised while its Project check stands');
+});
+
+test('A Project hold its line already says, with no detail, adds no dangling separator', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    emptyActivity(routes);
+    const hold = { reason: 'project_routing_fence_lookup_failed', label: 'Waiting for Project verification' };
+    routes.set(queueUrl, response({ queue: { running: [], pending: [{ id: 'bare', type: 'task',
+        task: { id: 'bare', root_task_id: 'bare', title: 'Held bare', project_admission_hold: hold } }] } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [],
+        active_chat_activities_complete: true, works: [projectedWork('bare', 'waiting',
+            { because: [{ code: 'project_admission', text: hold.label }] })] }));
+    await initActivity({ mount, ws }).refresh();
+    const text = rowOf(mount, 'bare').querySelector('.activity-sub').textContent;
+    assert.equal(text.split(hold.label).length - 1, 1);
+    assert.doesNotMatch(text, /(?:·|:)\s*$/);
+});
+
 test('A retried row says only what the read of its current attempt says, and keeps its control', async (t) => {
     const { mount, routes, ws } = setup(t);
     emptyActivity(routes);
@@ -1930,13 +2524,26 @@ test('Activity keeps a held Continue blocker readable without offering Pause or 
     activity.destroy();
 });
 
-test('Activity keeps saying Reading… while the switch reads what it would change, through a repaint', async (t) => {
+test('Activity keeps the preview through a repaint, then waits for the effective switch and refreshes schedules', async (t) => {
     // The preview read can take seconds on a large install; a repaint meanwhile (the tab shown again) is no reason to
     // look idle, and the turn still asks and sends once (review r2).
-    const { mount, routes, ws } = setup(t);
+    const { mount, routes, ws, calls } = setup(t);
     emptyActivity(routes);
     const frames = [];
-    ws.send = (frame) => frames.push(frame);
+    let polls = 0;
+    ws.send = (frame) => {
+        frames.push(frame);
+        routes.set(backgroundUrl, () => {
+            polls += 1;
+            if (polls === 1) return response({ bg_consciousness_enabled: true });
+            if (polls === 2) return response({ bg_consciousness_enabled: null, bg_consciousness_state: {
+                enabled: null, saved_enabled: true, status: 'starting', position: 'Saved switch: On',
+            } });
+            return response({ bg_consciousness_enabled: true, bg_consciousness_state: {
+                enabled: true, status: 'sleeping', position: 'Also on its own',
+            } });
+        });
+    };
     let release = () => {};
     routes.set('/api/consciousness?switch=on', () => new Promise((resolve) => {
         release = () => resolve(response({ lines: ['Ouroboros will also wake between your messages.'], places: [] }));
@@ -1950,8 +2557,526 @@ test('Activity keeps saying Reading… while the switch reads what it would chan
     assert.deepEqual([toggle().textContent, toggle().disabled], ['Reading…', true]);
     await activity.refresh();
     assert.deepEqual([toggle().textContent, toggle().disabled], ['Reading…', true], 'a repaint keeps the read said');
+    const scheduleReadsBefore = calls.filter((url) => url === schedulesUrl).length;
     release();
     await clicking;
     assert.deepEqual(frames, [{ type: 'command', cmd: '/bg start', ui_control: { name: 'consciousness_toggle' } }]);
-    assert.notEqual(toggle().textContent, 'Reading…');
+    assert.equal(polls, 3, 'polls only state and reuses the confirming read for repaint');
+    assert.equal(toggle().textContent, 'Turn off');
+    assert.equal(calls.filter((url) => url === schedulesUrl).length, scheduleReadsBefore + 1);
+    activity.destroy();
+});
+
+test('an Activity row whose markup is the same keeps its nodes through a read, its Details as the owner left them; a changed neighbour alone is drawn again', async (t) => {
+    const { mount, routes, ws } = setup(t);
+    emptyActivity(routes);
+    const weekly = { id: 'weekly', display_name: 'Weekly', enabled: true, status: 'active', task: { text: 'Read the long report whole.' },
+        trigger: { type: 'cron', expr: '0 9 * * 1' } };
+    const daily = { ...weekly, id: 'daily', display_name: 'Daily' };
+    routes.set(schedulesUrl, response({ tasks: [daily, weekly] }));
+    const activity = initActivity({ mount, ws });
+    await activity.refresh();
+    const rows = () => section(mount, 'schedules').querySelectorAll('.activity-schedule');
+    const [first, second] = rows();
+    const [name, lines] = [first.querySelector('.activity-name'), first.querySelector('.activity-lines')];
+    await activity.refresh();
+    assert.deepEqual(rows().map((row, at) => row === [first, second][at]), [true, true], 'an equal answer keeps every row');
+    second.querySelector('details').open = true;
+    routes.set(schedulesUrl, response({ tasks: [{ ...daily, last_error: 'It could not start.' }, weekly] }));
+    await activity.refresh();
+    // A schedule is its row: the changed one keeps its name and actions, and only its lines are drawn again.
+    assert.deepEqual([rows()[0] === first, rows()[1] === second, first.querySelector('.activity-name') === name,
+        first.querySelector('.activity-lines') === lines], [true, true, true, false]);
+    assert.match(rows()[0].textContent, /It could not start/);
+    assert.equal(second.querySelector('details').hasAttribute('open'), true, 'opening Details is no change of the row');
+    activity.destroy();
+});
+
+test('a refused Activity confirmation, Consciousness included, reads nothing more and gives the focus to the control a read drew meanwhile', async (t) => {
+    const { mount, routes, ws, document, calls } = setup(t);
+    emptyActivity(routes);
+    const weekly = { id: 'weekly', display_name: 'Weekly', enabled: true, status: 'active', trigger: { type: 'cron', expr: '0 9 * * 1' } };
+    const kept = { launch_id: 'kept', name: 'Local preview', state: 'running' };
+    routes.set(schedulesUrl, response({ tasks: [weekly] }));
+    routes.set(keptUrl, response({ services: [kept], complete: true }));
+    routes.set('/api/consciousness?switch=on', response({ lines: ['It will also wake between your messages.'],
+        places: [{ place_id: 'ops', label: 'Ops', state: 'active', people: 2 }] }));
+    const frames = [];
+    ws.send = (frame) => frames.push(frame);
+    const activity = initActivity({ mount, ws });
+    await activity.refresh();
+    const changed = {
+        // What the row offers changes too, so its actions are drawn again.
+        'schedule-delete': () => routes.set(schedulesUrl, response({ tasks: [{ ...weekly, last_error: 'It could not start.', assignment_revision: 'r2' }] })),
+        'kept-stop': () => routes.set(keptUrl, response({ services: [{ ...kept, address: 'http://localhost:6006/' }], complete: true })),
+        'bg-toggle': () => routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, bg_consciousness_state: { position: 'off' },
+            active_chat_activities: [], active_chat_activities_complete: true })),
+    };
+    for (const [act, change] of Object.entries(changed)) {
+        const control = () => mount.querySelector(`[data-act="${act}"]`);
+        const opener = control();
+        const click = mount.fire('click', { target: opener });
+        let dialog = null;
+        for (let turn = 0; turn < 50 && !dialog; turn += 1) { await settle(); dialog = document.body.querySelector('[role="dialog"]'); }
+        assert.ok(dialog, act);
+        const beforeRefresh = control();
+        change();
+        await activity.refresh();  // the read that was out when the question was asked
+        if (act === 'bg-toggle') {
+            assert.equal(control(), beforeRefresh, 'the same switch position keeps its button');
+        } else {
+            assert.notEqual(control(), beforeRefresh, `${act}: the refreshed row has a new button`);
+        }
+        const before = calls.length;
+        await dialog.parentElement.fire('click', { target: dialog.querySelector('[data-confirm-cancel]') });
+        await click;
+        assert.ok(document.activeElement === control(), act);
+        assert.deepEqual([control().disabled, calls.length - before, frames.length], [false, 0, 0], act);
+    }
+    assert.equal(mount.querySelector('[data-act="bg-toggle"]').textContent, 'Turn on');
+    // A one-off fires while its Delete is asked about and goes into the folded Finished group: Escape gives the focus to
+    // its Delete there, the group opened, and asks nothing. Another one joining Finished keeps the first one's name.
+    const once = { id: 'once', display_name: 'Once', enabled: true, status: 'active', trigger: { type: 'once', run_at: '2026-09-20T00:00:00Z' } };
+    const fired = (s) => ({ ...s, enabled: false, status: 'consumed', consumed: true, retained: true, completed_at: '2026-09-21T00:00:00Z' });
+    routes.set(schedulesUrl, response({ tasks: [weekly, once] }));
+    await activity.refresh();
+    const deleteOnce = () => mount.querySelector('[data-act="schedule-delete"][data-id="once"]');
+    const asking = mount.fire('click', { target: deleteOnce() });
+    let question = null;
+    for (let turn = 0; turn < 50 && !question; turn += 1) { await settle(); question = document.body.querySelector('[role="dialog"]'); }
+    routes.set(schedulesUrl, response({ tasks: [weekly, fired(once)] }));
+    await activity.refresh();
+    const finished = section(mount, 'schedules').querySelector('[data-activity-history]');
+    assert.deepEqual([Boolean(finished.open), finished.contains(deleteOnce())], [false, true], 'it went into Finished, folded');
+    const before = calls.length;
+    await question.fire('keydown', { target: question.querySelector('[data-confirm-cancel]'), key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    await asking;
+    assert.deepEqual([document.activeElement === deleteOnce(), finished.open, calls.length - before, frames.length], [true, true, 0, 0]);
+    const name = finished.querySelector('.activity-name');
+    routes.set(schedulesUrl, response({ tasks: [weekly, fired(once), fired({ ...once, id: 'twice', display_name: 'Twice' })] }));
+    await activity.refresh();
+    const grown = section(mount, 'schedules').querySelector('[data-activity-history]');
+    assert.deepEqual([grown === finished, grown.querySelector('summary').textContent, grown.querySelector('.activity-name') === name],
+        [true, 'Finished (2)', true], 'a neighbour joining Finished keeps the name a reader may have selected');
+    activity.destroy();
+});
+
+test('Activity marks a queued work\'s word and reason, the name it stands behind included, as already said', async (t) => {
+    // Astra's second read (forgotten_touchpoints): the reason is said in the owner's language by work_status.js;
+    // left in the row's scanned text, the page overlay would report it, the holder's name included, as a new key for
+    // the generator. The queue row marks what it already said (its word, reason, facts, type and time) as the live row
+    // marks its own (data-i18n-skip): no name stays in the text the overlay reads.
+    const { mount, routes, ws } = setup(t);
+    emptyActivity(routes);
+    const load = (payload) => {  // the dictionary alone: the stub DOM has no overlay walker
+        const doc = globalThis.document;
+        if (!doc) return applyPayload(payload);
+        const { body } = doc;
+        doc.body = null;
+        try { return applyPayload(payload); } finally { doc.body = body; }
+    };
+    t.after(() => load({ language: '', english: true, entries: {} }));
+    load({ language: 'fr', english: false, revision: 2, entries: {
+        'behind “{name}”': { text: 'à la suite de “{name}”', provenance: 'generated' },
+        [CODE_PREFIX + 'task.chip.queued']: { text: 'En file d’attente', provenance: 'generated', source: 'Queued' } } });
+    const behind = { task_id: 't9', lane: 'project', name: 'Add Ollama support' };
+    routes.set(queueUrl, response({ queue: { running: [], pending: [
+        { id: 'q1', type: 'task', task: { id: 'q1', root_task_id: 'q1', suggested_name: 'Release notes' } }] } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
+        works: [{ ...projectedWork('q1', 'queued', { because: [{ code: 'queued', text: 'behind “\u2068Add Ollama support\u2069”', behind }] }),
+            name: 'Release notes' }] }));
+    await initActivity({ mount, ws }).refresh();
+    const sub = rowOf(mount, 'q1').querySelector('.activity-sub');
+    assert.deepEqual(sub.querySelectorAll('[data-i18n-skip]').map((node) => node.textContent),
+        ['En file d’attente · à la suite de “\u2068Add Ollama support\u2069”']);
+    assert.equal(sub._text, '', 'nothing of it is left in the text the overlay reads');
+});
+
+test('Activity says its queue again in a dictionary that arrives, from the reads it drew, folds and focus kept', async (t) => {
+    // Astra's third read (forgotten_touchpoints, regression_surface): the queue's words are said here, never by the page
+    // overlay, so a dictionary that arrives after the read says them again from the accepted queue and state with no
+    // GET; a held Continue's blocker reads its own entry with its run put back locally; the listener leaves with the tab.
+    const { mount, routes, ws, window, calls } = setup(t);
+    emptyActivity(routes);
+    const load = (payload) => {  // the dictionary alone: the stub DOM has no overlay walker
+        const doc = globalThis.document;
+        if (!doc) return applyPayload(payload);
+        const { body } = doc;
+        doc.body = null;
+        try { return applyPayload(payload); } finally { doc.body = body; }
+    };
+    t.after(() => load({ language: '', english: true, entries: {} }));
+    const behind = { task_id: 't9', lane: 'project', name: 'Atlas Nine' };
+    routes.set(queueUrl, response({ queue: { running: [], pending: [
+        { id: 'q1', type: 'task', task: { id: 'q1', root_task_id: 'q1', suggested_name: 'Release notes',
+            description: 'Draft the release notes for the next version' } },
+        { id: 'pred-1-s1', task: { id: 'pred-1-s1', root_task_id: 'pred-1-s1', title: 'Continue Friday report',
+            _budget_pause_hold: { reason: 'continuation_writer_unsettled', selected: false, blockers: [
+                { kind: 'delegated_run', task_id: 'pred-1', run_id: 'run-7', state: 'running' },
+                { kind: 'delegated_run', task_id: 'pred-1', run_id: '', invocation_id: 'unbound', state: 'stop_unknown',
+                    stop_outcome: 'pending_invocation_unbound' }] } } }] } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
+        works: [{ ...projectedWork('q1', 'queued', { because: [{ code: 'queued', text: 'behind “\u2068Atlas Nine\u2069”', behind }] }),
+            name: 'Release notes' },
+        projectedWork('pred-1-s1', 'waiting', { because: [{ code: 'earlier_work_unconfirmed',
+            text: "Continue starts when the earlier attempt's work is confirmed finished" }],
+            controls: [{ action: 'stop', target: 'pred-1-s1' }] })] }));
+    const activity = initActivity({ mount, ws });
+    await activity.refresh();
+    const sub = (id) => rowOf(mount, id).querySelector('.activity-sub').textContent;
+    assert.equal(sub('q1'), 'Queued · behind “\u2068Atlas Nine\u2069”');
+    rowOf(mount, 'q1').querySelector('[data-open-key="order:q1"]').open = true;
+    rowOf(mount, 'q1').querySelector('[data-act="task-control"]').focus();
+    const reads = calls.length;
+    load({ language: 'fr', english: false, revision: 3, entries: {
+        [CODE_PREFIX + 'task.chip.queued']: { text: 'En file d’attente', provenance: 'generated', source: 'Queued' },
+        'behind “{name}”': { text: 'à la suite de “{name}”', provenance: 'generated' },
+        'delegated run {id} is running': { text: 'exécution déléguée {id} en cours', provenance: 'generated' },
+        'a delegated start has an unknown outcome (no run was recorded)': { text: 'un démarrage délégué à issue inconnue', provenance: 'generated' } } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.equal(calls.length, reads, 'a dictionary that arrives reads nothing');
+    assert.equal(sub('q1'), 'En file d’attente · à la suite de “\u2068Atlas Nine\u2069”');
+    assert.match(sub('pred-1-s1'), / · exécution déléguée run-7 en cours; un démarrage délégué à issue inconnue$/);
+    assert.equal(rowOf(mount, 'q1').querySelector('[data-open-key="order:q1"]').hasAttribute('open'), true, 'the fold stays open');
+    assert.deepEqual([globalThis.document.activeElement.dataset.act, globalThis.document.activeElement.dataset.id], ['task-control', 'q1']);
+    activity.destroy();
+    assert.equal(window.events.get('ouro:language-changed')?.length, 0, 'the listener leaves with the tab');
+});
+
+// The dictionary alone, as the shell's own language event follows it (the stub DOM has no overlay walker).
+const loadDictionary = (payload) => {
+    const doc = globalThis.document;
+    if (!doc) return applyPayload(payload);
+    const { body } = doc;
+    doc.body = null;
+    try { return applyPayload(payload); } finally { doc.body = body; }
+};
+
+test('Activity keeps a stale switch disabled in a new language and restores the same position on a fresh read', async (t) => {
+    let activity;
+    t.after(() => activity?.destroy());  // Before the fixture restores window.
+    const { mount, routes, ws, window, calls } = setup(t);
+    emptyActivity(routes);
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    const fresh = routes.get(backgroundUrl);
+    activity = initActivity({ mount, ws });
+    const toggle = () => section(mount, 'background').querySelector('[data-act="bg-toggle"]');
+    const shown = () => [toggle().textContent, toggle().disabled, toggle().dataset.enabled];
+    await activity.refresh();
+    assert.deepEqual(shown(), ['Turn on', false, '0']);
+
+    routes.set(backgroundUrl, response({ error: 'offline' }, 503));
+    await activity.refresh();
+    assert.match(message(section(mount, 'background')), /Previously loaded.*unknown/);
+    assert.deepEqual(shown(), ['Turn on', true, '0']);
+    const reads = calls.length, frames = [];
+    ws.send = (frame) => frames.push(frame);
+    loadDictionary({ language: 'fr', english: false, revision: 23, entries: {
+        [CODE_PREFIX + 'consciousness.switch.on']: { text: 'Activer', provenance: 'generated', source: 'Turn on' },
+    } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.deepEqual(shown(), ['Activer', true, '0']);
+    await mount.fire('click', { target: toggle() });
+    assert.equal(calls.length, reads, 'a dictionary and a disabled press read nothing');
+    assert.deepEqual(frames, []);
+
+    routes.set(backgroundUrl, fresh);
+    await activity.refresh();
+    assert.equal(message(section(mount, 'background')), '');
+    assert.deepEqual(shown(), ['Activer', false, '0']);
+});
+
+test('a dictionary that arrives mid-read says the queue Activity last drew with its own state, never a newer half, and leaves the doors as accepted', async (t) => {
+    const { mount, routes, ws, window, calls } = setup(t);
+    emptyActivity(routes);
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    const token = 'a'.repeat(64);
+    const release = { id: 'q1', type: 'task', task: { id: 'q1', root_task_id: 'q1', suggested_name: 'Release notes' } };
+    const notes = { id: 'q2', type: 'task', task: { id: 'q2', root_task_id: 'q2', suggested_name: 'Meeting notes' } };
+    const state = (works) => response({ bg_consciousness_enabled: false, active_chat_activities: [],
+        active_chat_activities_complete: true, works });
+    const queued = (id, name) => ({ ...projectedWork(id, 'queued'), name });
+    const closable = { ...projectedWork('q1', 'paused', { controls: [{ action: 'stop', target: 'q1' },
+        { action: 'close', target: 'q1', close_expired: token }] }), name: 'Release notes' };
+    routes.set(queueUrl, response({ queue: { running: [], pending: [release] } }));
+    routes.set(backgroundUrl, state([queued('q1', 'Release notes')]));
+    const activity = initActivity({ mount, ws });
+    await activity.refresh();
+    const queue = section(mount, 'queue');
+    const names = () => queue.querySelectorAll('.activity-name').map((node) => node.textContent);
+    const french = { language: 'fr', english: false, revision: 4, entries: {
+        [CODE_PREFIX + 'task.chip.queued']: { text: 'En file d’attente', provenance: 'generated', source: 'Queued' } } };
+
+    // The next queue is in, its state is not: the dictionary says the pair that was drawn, not the new rows beside the old state.
+    const stateOut = deferred();
+    routes.set(queueUrl, response({ queue: { running: [], pending: [release, notes] } }));
+    routes.set(backgroundUrl, () => stateOut.promise);
+    const reading = activity.refresh();
+    await settle();
+    const before = calls.length;
+    loadDictionary(french);
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.equal(calls.length, before, 'a dictionary reads nothing');
+    assert.deepEqual(names(), ['Release notes'], 'the rows it drew, not the newer queue');
+    assert.equal(rowOf(mount, 'q1').querySelector('.activity-sub').textContent, 'En file d’attente');
+    assert.equal(queue.getAttribute('aria-busy'), 'true', 'the read still out is still said');
+    stateOut.resolve(state([closable, queued('q2', 'Meeting notes')]));
+    await reading;
+    assert.deepEqual(names(), ['Meeting notes', 'Release notes']);
+    assert.equal(rowOf(mount, 'q1').querySelector('[data-act="close-expired"]').dataset.closeExpired, token);
+
+    // Now the state is in and the queue is not: the drawn pair is said again (its Close too), but the door reads the
+    // state accepted since, which offers no Close, so a press sends nothing.
+    const queueOut = deferred();
+    routes.set(queueUrl, () => queueOut.promise);
+    routes.set(backgroundUrl, state([queued('q1', 'Release notes'), queued('q2', 'Meeting notes')]));
+    const again = activity.refresh();
+    await settle();
+    const quiet = calls.length;
+    loadDictionary({ language: '', english: true, entries: {} });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.equal(calls.length, quiet, 'a dictionary reads nothing');
+    assert.deepEqual(names(), ['Meeting notes', 'Release notes'], 'the rows it drew');
+    assert.match(rowOf(mount, 'q1').querySelector('.activity-sub').textContent, /^Paused/, 'in the words of the pair it drew');
+    const close = rowOf(mount, 'q1').querySelector('[data-act="close-expired"]');
+    assert.equal(close.dataset.closeExpired, token, 'the drawn pair keeps its own Close');
+    await mount.fire('click', { target: close });
+    assert.equal(calls.length, quiet, 'the door asks the accepted state, which offers no Close');
+    queueOut.resolve(response({ queue: { running: [], pending: [release, notes] } }));
+    await again;
+    assert.ok(rowOf(mount, 'q1').querySelector('[data-act="close-expired"]') === null);
+    assert.equal(rowOf(mount, 'q1').querySelector('.activity-sub').textContent, 'Queued');
+    activity.destroy();
+});
+
+test('a dictionary that arrives keeps the focus on the summary it was on, opens no fold, gives no focus where there was none and leaves a failed read failed', async (t) => {
+    const { mount, routes, ws, window, document } = setup(t);
+    emptyActivity(routes);
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    const order = (id, name, description) => ({ id, type: 'task', task: { id, root_task_id: id, suggested_name: name, description } });
+    routes.set(queueUrl, response({ queue: { running: [], pending: [order('q1', 'Release notes', 'Draft the release notes for the next version'),
+        order('q2', 'Meeting notes', 'Sort the notes from Monday by topic')] } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
+        works: [{ ...projectedWork('q1', 'queued'), name: 'Release notes' }, { ...projectedWork('q2', 'queued'), name: 'Meeting notes' }] }));
+    routes.set(schedulesUrl, response({ tasks: [{ id: 'weekly', display_name: 'Weekly', enabled: true, status: 'active',
+        trigger: { type: 'cron', expr: '0 9 * * 1' } }] }));
+    const activity = initActivity({ mount, ws });
+    await activity.refresh();
+    routes.set(schedulesUrl, response({}, 503));
+    await activity.refresh();
+    const failed = message(section(mount, 'schedules'));
+    assert.match(failed, /Previously loaded/);
+    const fold = (id) => rowOf(mount, id).querySelector('details[data-open-key]');
+    const say = (language, queued) => {
+        loadDictionary(queued ? { language, english: false, revision: 5, entries: {
+            [CODE_PREFIX + 'task.chip.queued']: { text: queued, provenance: 'generated', source: 'Queued' },
+            'Release notes': { text: 'Notes de version', provenance: 'generated' } } } : { language: '', english: true, entries: {} });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+    };
+
+    say('fr', 'En file d’attente');
+    assert.ok(document.activeElement === null, 'no focus is given where there was none');
+    assert.equal(message(section(mount, 'schedules')), failed, 'a dictionary does not call a failed read fresh');
+    assert.match(section(mount, 'schedules').textContent, /Weekly/, 'the rows it last drew stay');
+    assert.equal(rowOf(mount, 'q1').querySelector('.activity-name').textContent, 'Release notes', 'a name stays as written');
+    assert.equal(fold('q1').querySelector('.activity-order').textContent, 'Draft the release notes for the next version');
+
+    // On a closed fold's summary: its row says its caption again, the focus stays on its summary, and the fold stays closed.
+    const summary = fold('q1').querySelector('summary');
+    summary.focus();
+    say('de', 'Eingereiht');
+    assert.ok(fold('q1').querySelector('summary') === summary, 'only the words that changed were drawn again');
+    assert.ok(document.activeElement === fold('q1').querySelector('summary'));
+    assert.equal(fold('q1').hasAttribute('open'), false, 'the focus opens no fold');
+
+    // On an open fold's summary, with a neighbour's fold beside it: that same summary, still open.
+    fold('q1').open = true;
+    fold('q1').querySelector('summary').focus();
+    say('', '');
+    assert.ok(document.activeElement === fold('q1').querySelector('summary'));
+    assert.notEqual(document.activeElement, fold('q2').querySelector('summary'));
+    assert.deepEqual([fold('q1').hasAttribute('open'), fold('q2').hasAttribute('open')], [true, false]);
+    assert.equal(rowOf(mount, 'q1').querySelector('.activity-sub').textContent, 'Queued');
+    assert.equal(window.events.get('ouro:language-changed')?.length, 1, 'one listener');
+    activity.destroy();
+    assert.equal(window.events.get('ouro:language-changed')?.length, 0, 'and it leaves with the tab');
+});
+
+// The reader's selection as the engine reports it (kept_rows.test.js): where it starts and where it ends.
+const selectFrom = (document, start, end = start) => {
+    document.getSelection = () => ({ rangeCount: 1, isCollapsed: false, getRangeAt: () => ({ startContainer: start, endContainer: end }) });
+};
+// The nodes of `nodes` taken out of the document, as they go.
+const watchTaken = (nodes) => {
+    const taken = [];
+    for (const node of nodes) {
+        const remove = node.remove.bind(node);
+        node.remove = () => { taken.push(node); remove(); };
+    }
+    return taken;
+};
+
+test('a dictionary that arrives says a work\'s caption again and keeps the name and open Details the reader selected, the fold and the focus too', async (t) => {
+    const { mount, routes, ws, window, document, calls } = setup(t);
+    emptyActivity(routes);
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    const order = 'Compare the two dated notebook summaries, then return the useful difference.';
+    const token = 'c'.repeat(64);
+    routes.set(queueUrl, response({ queue: { running: [], pending: [
+        { id: 'w1', type: 'task', task: { id: 'w1', root_task_id: 'w1', suggested_name: 'Ledger audit', description: order } },
+        { id: 'w2', type: 'task', task: { id: 'w2', root_task_id: 'w2', suggested_name: 'Archive sweep' } }] } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
+        works: [{ ...projectedWork('w1', 'queued'), name: 'Ledger audit' }, { ...projectedWork('w2', 'paused', {
+            controls: [{ action: 'stop', target: 'w2' }, { action: 'close', target: 'w2', close_expired: token }] }), name: 'Archive sweep' }] }));
+    const activity = initActivity({ mount, ws });
+    await activity.refresh();
+    const row = rowOf(mount, 'w1');
+    const name = row.querySelector('.activity-name');
+    const fold = row.querySelector('details[data-open-key="order:w1"]');
+    const [summary, words] = [fold.querySelector('summary'), fold.querySelector('.activity-order')];
+    fold.open = true;
+    summary.focus();
+    selectFrom(document, name, words);  // from the work's name into its order
+    const taken = watchTaken([row, name, fold, summary, words]);
+    const reads = calls.length;
+    loadDictionary({ language: 'fr', english: false, revision: 7, entries: {
+        [CODE_PREFIX + 'task.chip.queued']: { text: 'En file d’attente', provenance: 'generated', source: 'Queued' } } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.equal(rowOf(mount, 'w1').querySelector('.activity-sub').textContent, 'En file d’attente', 'its caption is said again');
+    assert.deepEqual([rowOf(mount, 'w1') === row, row.querySelector('.activity-name') === name, row.querySelector('.activity-order') === words],
+        [true, true, true], 'the same row, name and order');
+    assert.deepEqual([name.textContent, words.textContent], ['Ledger audit', order]);
+    assert.deepEqual(taken, [], 'nothing the selection is in left the document');
+    assert.deepEqual([fold.hasAttribute('open'), document.activeElement === summary], [true, true], 'the fold stays open, the focus on its summary');
+
+    // A work past its deadline, in its group: its Close is said again beside its name, which stays and which it still names.
+    const late = rowOf(mount, 'w2');
+    const lateName = late.querySelector('.activity-name');
+    selectFrom(document, lateName);
+    const lateTaken = watchTaken([late, lateName]);
+    loadDictionary({ language: 'fr', english: false, revision: 8, entries: {
+        [CODE_PREFIX + 'task.control.close_expired']: { text: 'Fermer', provenance: 'generated', source: 'Close' } } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    const close = rowOf(mount, 'w2').querySelector('[data-act="close-expired"]');
+    assert.deepEqual([close.textContent, close.dataset.closeExpired, close.getAttribute('aria-describedby')], ['Fermer', token, lateName.id]);
+    assert.deepEqual([rowOf(mount, 'w2') === late, late.querySelector('.activity-name') === lateName, lateTaken.length], [true, true, 0]);
+    assert.equal(calls.length, reads, 'a dictionary reads nothing');
+    activity.destroy();
+});
+
+test('an open Paused or Expired group that gains or loses a neighbour keeps the reader\'s name, open Details and focus in the work they are on', async (t) => {
+    const { mount, routes, ws, window, document } = setup(t);
+    emptyActivity(routes);
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    const activity = initActivity({ mount, ws });
+    const order = 'Compare the two dated notebook summaries, then return the useful difference.';
+    for (const [group, extra] of [['paused', () => ({})], ['expired', (id) => ({ controls: [{ action: 'stop', target: id },
+        { action: 'close', target: id, close_expired: `${id}`.padEnd(64, 'c') }] })]]) {
+        const read = async (...ids) => {
+            routes.set(queueUrl, response({ queue: { running: [], pending: ids.map((id) => ({ id, type: 'task', task: {
+                id, root_task_id: id, suggested_name: `Ledger ${id}`, description: `${order} (${id})` } })) } }));
+            routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
+                works: ids.map((id) => ({ ...projectedWork(id, 'paused', extra(id)), name: `Ledger ${id}` })) }));
+            await activity.refresh();
+        };
+        const groupOf = () => mount.querySelector(`details[data-open-key="${group}"]`);
+        const ids = () => groupOf().querySelectorAll('.activity-row').map((each) => each.dataset.rowKey);
+        await read('b2');
+        const row = rowOf(mount, 'b2');
+        const [name, fold] = [row.querySelector('.activity-name'), row.querySelector('details[data-open-key="order:b2"]')];
+        const [summary, words, groupNode] = [fold.querySelector('summary'), fold.querySelector('.activity-order'), groupOf()];
+        fold.open = true;
+        summary.focus();
+        selectFrom(document, name, words);
+        const taken = watchTaken([row, name, fold, summary, words]);
+        const kept = () => [rowOf(mount, 'b2') === row, row.querySelector('.activity-name') === name,
+            row.querySelector('details[data-open-key="order:b2"]') === fold, fold.querySelector('summary') === summary,
+            fold.querySelector('.activity-order') === words, fold.hasAttribute('open'), document.activeElement === summary, groupOf() === groupNode];
+        const place = [true, true, true, true, true, true, true, true];
+        const steps = [['a neighbour arrives before it', ['a1', 'b2']], ['and one after it', ['a1', 'b2', 'c3']],
+            ['the first leaves', ['b2', 'c3']], ['it is alone again', ['b2']]];
+        for (const [step, now] of steps) {
+            await read(...now);
+            assert.deepEqual(ids(), now, `${group}: ${step}`);
+            assert.match(groupOf().querySelector('summary').textContent, new RegExp(`\\(${now.length}\\)$`), `${group}: its count`);
+            assert.deepEqual(kept(), place, `${group}: ${step}, the reader stays where they were`);
+            assert.deepEqual([name.textContent, words.textContent, taken.length], [`Ledger b2`, `${order} (b2)`, 0], `${group}: ${step}`);
+        }
+        // Its caption said in another language while a neighbour stands beside it: the same place.
+        await read('b2', 'c3');
+        loadDictionary({ language: 'fr', english: false, revision: 11, entries: {
+            [CODE_PREFIX + 'task.chip.paused']: { text: 'En pause', provenance: 'generated', source: 'Paused' } } });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        assert.match(rowOf(mount, 'b2').querySelector('.activity-sub').textContent, /En pause/, `${group}: said again`);
+        assert.deepEqual([kept(), taken.length], [place, 0], `${group}: the dictionary keeps the reader's place`);
+        // A neighbour's own name and order are its own: none of the reader's nodes went to it.
+        const other = rowOf(mount, 'c3');
+        assert.deepEqual([other.querySelector('.activity-name') === name, other.querySelector('.activity-name').textContent], [false, 'Ledger c3']);
+        loadDictionary({ language: '', english: true, entries: {} });
+        window.dispatchEvent({ type: 'ouro:language-changed' });
+        await read();
+    }
+    activity.destroy();
+});
+
+test('a renamed or vanished work gives its name to no other row, even one with the same letters', async (t) => {
+    const { mount, routes, ws, document } = setup(t);
+    emptyActivity(routes);
+    const activity = initActivity({ mount, ws });
+    const read = async (...rows) => {
+        routes.set(queueUrl, response({ queue: { running: [], pending: rows.map(([id, name]) => (
+            { id, type: 'task', task: { id, root_task_id: id, suggested_name: name } })) } }));
+        routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
+            works: rows.map(([id, name, state = 'queued']) => ({ ...projectedWork(id, state), name })) }));
+        await activity.refresh();
+    };
+    const nameOf = (id) => rowOf(mount, id).querySelector('.activity-name');
+    await read(['w1', 'Ledger audit'], ['w2', 'Garden plan']);
+    const [first, firstName, secondName] = [rowOf(mount, 'w1'), nameOf('w1'), nameOf('w2')];
+    selectFrom(document, firstName);
+    await read(['w1', 'Garden plan'], ['w2', 'Garden plan']);
+    assert.deepEqual([rowOf(mount, 'w1') === first, nameOf('w1') === firstName, firstName.parentElement], [true, false, null],
+        'a renamed work keeps its row; its old name leaves');
+    assert.equal(nameOf('w2'), secondName, 'the neighbour that already said those letters keeps its own');
+
+    const second = rowOf(mount, 'w2');
+    selectFrom(document, secondName);
+    await read(['w1', 'Garden plan'], ['w3', 'Garden plan']);
+    assert.deepEqual([second.parentElement, secondName.parentElement === second, rowOf(mount, 'w3') === second], [null, true, false],
+        'a vanished work leaves with its row; the newcomer with its letters takes a new one');
+
+    // In a group: a vanished work's row leaves with it, and the newcomer in its place takes a new one.
+    await read(['p1', 'Ledger audit', 'paused']);
+    const [held, heldName] = [rowOf(mount, 'p1'), nameOf('p1')];
+    selectFrom(document, heldName);
+    await read(['p2', 'Ledger audit', 'paused']);
+    assert.deepEqual([held.parentElement, nameOf('p2') === heldName, nameOf('p2').textContent], [null, false, 'Ledger audit']);
+    activity.destroy();
+});
+
+test('a Project hold says its closed sentence by its code and its detail as written, never in a key or in the text the overlay reads', async (t) => {
+    const { mount, routes, ws, window } = setup(t);
+    emptyActivity(routes);
+    t.after(() => loadDictionary({ language: '', english: true, entries: {} }));
+    const detail = 'Ledger room note 7: the morning list could not be read yet';  // the host's own words: any words
+    const hold = { label: 'Waiting for Project verification', detail, reason: 'project_routing_fence_lookup_failed' };
+    routes.set(queueUrl, response({ queue: { running: [], pending: [
+        { id: 'h1', type: 'task', task: { id: 'h1', root_task_id: 'h1', suggested_name: 'Held work', project_admission_hold: hold } }] } }));
+    routes.set(backgroundUrl, response({ bg_consciousness_enabled: false, active_chat_activities: [], active_chat_activities_complete: true,
+        works: [{ ...projectedWork('h1'), name: 'Held work' }] }));
+    loadDictionary({ language: 'fr', english: false, revision: 9, entries: {} });  // cold: what it lacks is asked for
+    const activity = initActivity({ mount, ws });
+    await activity.refresh();
+    const sub = () => rowOf(mount, 'h1').querySelector('.activity-sub');
+    const said = () => sub().querySelectorAll('[data-i18n-skip]').map((node) => node.textContent).at(-1);
+    assert.equal(said(), ` · ${hold.label}: ${detail}`);
+    assert.equal(sub()._text, '', 'nothing of it is in the text the overlay reads');
+    assert.ok(pendingMisses().includes(CODE_PREFIX + 'work.because.project_admission'), 'its sentence is asked for by its code');
+    assert.deepEqual(pendingMisses().filter((key) => key.includes('Ledger room')), [], 'its detail is no key');
+    loadDictionary({ language: 'fr', english: false, revision: 10, entries: {
+        [CODE_PREFIX + 'work.because.project_admission']: { text: 'En attente de la vérification du projet', provenance: 'generated', source: hold.label },
+        [detail]: { text: 'Not these words', provenance: 'generated' } } });
+    window.dispatchEvent({ type: 'ouro:language-changed' });
+    assert.equal(said(), ` · En attente de la vérification du projet: ${detail}`);
+    activity.destroy();
 });

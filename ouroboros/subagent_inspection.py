@@ -68,6 +68,18 @@ def inspect_subagent(subagent_id: str, *, request_kind: str = "text", drive_root
         result["computer"] = _passive_computer(elsewhere, settings)
         return result
     if route.is_session:
+        # A work engine and the owned engine can have unrelated accounts with the same ID.
+        # The passive reader below observes only the owned engine.
+        from ouroboros import execution_domain
+        from ouroboros.deployment_policy import DeploymentPolicyError
+
+        try:
+            owned = execution_domain.current() is None
+        except DeploymentPolicyError:
+            owned = False
+        if not owned:
+            result["availability"] = {"state": "unknown", "reason": "work_engine_unobserved"}
+            return result
         harness, _, model = route.target_id.partition("=")
     elif provider_for_model(route.target_id) == "claudexor":
         harness, model = parse_claudexor_model(route.target_id)

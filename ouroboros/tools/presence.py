@@ -115,31 +115,29 @@ def _cancel_presence_work(ctx: ToolContext, work_ref: str, reason: str = "") -> 
 def get_tools() -> list[ToolEntry]:
     return [ToolEntry(name="configure_presence", schema={
         "name": "configure_presence",
-        "description": "Inspect places and their connector choices; edit state, wakes, notes, folder or model. "
-                       "Only your human switches a place to Active, on its sheet or by a word in Main; propose it there. "
-                       "Only an owner-door turn may confirm an owner account. When your human changes a standing "
-                       "instruction for a place, remove or replace the superseded note in this turn. Safety checks read "
-                       "the current notes of places the host identifies for each call. A note that is their exact "
-                       "words, written in an owner-door turn, is recorded as theirs; your summary is recorded as "
-                       "yours and is no instruction of theirs. "
-                       "Circles group places under shared words every place in one inherits beside its own notes: "
-                       "create_circle/edit_circle (name, text, model)/delete_circle (its places stay connected and keep "
-                       "their notes); set_circle puts place_id in circle_id (empty: none), at most one circle each; "
-                       "set_description sets its short purpose line (empty clears), never a rule. Circle words "
-                       "follow the note rule. Your human's words restrict every place in their circle but consent "
-                       "only where they placed it. list shows each circle's words once; inspect shows the "
-                       "words a place inherits and model_route {value, layer}; read them before you act in another place. "
-                       "A place's empty model inherits its circle's, then consciousness; an empty circle model inherits consciousness. "
-                       "A folder is an address, not a fence. "
-                       "Use canonical account_id and conversation_id from the connector's tools, connection metadata or event route, "
-                       "not display labels; an actor ID is not necessarily a conversation ID. "
-                       "For connect, omitting account_id or conversation_id is admitted only by a generic unrestricted "
-                       "declaration: then empty account_id leaves the account scope unrestricted and empty "
-                       "conversation_id covers all conversations in that scope. contribution_id selects one ordinary "
-                       "published declaration of the connector; omitted, it selects the single non-projected one. "
-                       "Groups for your personal Telegram bot are connected in Circles. For confirm_owner_account/revoke_owner_account, "
-                       "omitted account_id inherits the place's account; empty targets only a confirmation with no account restriction. "
-                       "Connect starts Silent using the installed connector's declaration; disconnect keeps room history.",
+        "description": (
+            'Inspect places/connector choices; edit state, wakes, notes, folder or model. Only my human '
+            'activates a place, on its sheet or by words in Main. Propose it there. Only an owner-door turn '
+            'confirms an owner account. Replace/remove superseded standing notes in the turn my human changes '
+            'them. Safety reads current notes for host-identified places per call. Exact human words written in '
+            "an owner-door turn carry their authorship; my summary stays my own. A place inherits its circle's "
+            'words beside its own notes. create_circle/edit_circle take name, text and model. delete_circle '
+            'preserves connections and notes. set_circle assigns place_id to one circle_id (empty clears). '
+            'set_description sets a short purpose (empty clears, never a rule). Circle words follow note '
+            "provenance. My human's restrictions apply throughout the circle, consent only where placed. list "
+            "shows each circle's words once. Before acting elsewhere, inspect inherited words and model_route "
+            '{value, layer}. Empty place model inherits circle then consciousness; empty circle model inherits '
+            'consciousness. A folder is an address, not a fence. Use canonical account_id and conversation_id '
+            "from the connector's tools, connection metadata or event route, not display labels; an actor ID is "
+            'not necessarily a conversation ID. For connect, omitting account_id or conversation_id is admitted '
+            'only by a generic unrestricted declaration: then empty account_id leaves the account scope '
+            'unrestricted and empty conversation_id covers all conversations in that scope. contribution_id '
+            'selects one ordinary published declaration of the connector; omitted, it selects the single '
+            'non-projected one. Groups for your personal Telegram bot are connected in Circles. For '
+            "confirm_owner_account/revoke_owner_account, omitted account_id inherits the place's account; empty "
+            'targets only a confirmation with no account restriction. Connect starts Silent using the installed '
+            "connector's declaration; disconnect keeps room history."
+        ),
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["list", "inspect", "connect", "disconnect", "set_state",
                 "add_wake", "remove_wake", "add_note", "remove_note", "set_working_folder", "set_model",

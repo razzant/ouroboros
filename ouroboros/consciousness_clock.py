@@ -16,14 +16,14 @@ a wake. With consciousness on, a time at or before the pending appointment is re
 (``consciousness.start``) appoints the earlier of the next attempt Off left (its appointment, or the retry a skip or
 refused admission moved it to) and a named time still ahead, no sooner than MIN after the last wake, boot or skip.
 
-My human's last reported zone (``OWNER_ZONE_STATE_KEY``) is overwritten at owner ingress (``note_owner_zone``) from
-their own message whose client reported a valid IANA zone, dated by that message's own time, never over a report
-dated later; any other message leaves the dated fact as it is.
+My human's last reported zone (``OWNER_ZONE_STATE_KEY``) comes from their own message reporting a valid IANA zone,
+dated by that message's time, never over a later report. The display duty coalesces same-zone refreshes and retries
+refused synchronous stamps; it does not re-accept their messages.
 
 ``own_clock_lines`` renders both for a wake with its appointment and the owner's bounds: facts with their meanings,
 no instruction and no cause beyond them (P5). They are the "Own clock" standing section
-(``consciousness_standing``) of every wake prepared while either stands, from the state the alarm read when it
-admitted that wake (``consciousness._launch``).
+(``consciousness_standing``) of every wake while either stands: ``consciousness._launch`` carries the alarm's
+state with the applicable dated report the server's duty still holds.
 """
 
 from __future__ import annotations
@@ -177,29 +177,38 @@ def choice_receipt(seen: Dict[str, Any], *, interval: Optional[int], clamp_note:
     return text + (f" The wake-up interval is now {interval} s{clamp_note}." if interval is not None else "")
 
 
-def note_owner_zone(live: Dict[str, Any], metadata: Any, *, own: bool, message: Any, at: str, accepted: Any = None) -> None:
-    """At owner ingress, inside the write that stamps their activity: my human's own message (``own``) whose client
-    reported a valid IANA zone overwrites the one dated fact, dated by the ``ts`` its reference carries (a message
-    accepted earlier and processed later keeps when it came), so it never replaces a report dated later; a reference
-    without one is dated ``at``. The zone is the surface its accepted row (``accepted``) recorded, since a same-id
-    retry carries the first acceptance's row beside its own metadata; a row with none (named external ingress,
-    ``message_ingress.accept_local_message``) leaves the metadata's. Any other message leaves the fact as it is."""
+def owner_zone_report(raw: Any, message: Any, at: str) -> Tuple[Optional[Dict[str, Any]], Optional[_dt.datetime]]:
+    """Validate a reported IANA zone and date it by the original message reference, else by intake."""
     from ouroboros.client_surface import normalize_timezone_name
 
-    carried = [source.get("client_surface") for source in (accepted, metadata) if isinstance(source, dict)]
-    surface = next((item for item in carried if isinstance(item, dict) and item), None) if own else None
-    zone = normalize_timezone_name(surface.get("timezone")) if isinstance(surface, dict) else ""
+    zone = normalize_timezone_name(raw)
     if not zone:
-        return
+        return None, None
     sent = parse_deadline_ts(message.get("ts")) if isinstance(message, dict) else None
-    if sent is not None:
-        held = live.get(OWNER_ZONE_STATE_KEY)
-        reported = parse_deadline_ts(held.get("at")) if isinstance(held, dict) else None
-        if reported is not None and reported > sent:
-            return
-        at = str(message["ts"])
-    live[OWNER_ZONE_STATE_KEY] = {"zone": zone, "at": at,
-                                  **({"message": dict(message)} if isinstance(message, dict) else {})}
+    return ({"zone": zone, "at": str(message["ts"]) if sent is not None else at,
+             **({"message": dict(message)} if isinstance(message, dict) else {})}, sent)
+
+
+def reported_timezone(metadata: Any, accepted: Any) -> Any:
+    """The accepted row's surface wins on same-id retries, even for an invalid or missing zone;
+    a named external ingress row without any surface leaves the queued metadata's."""
+    for source in (accepted, metadata):
+        surface = source.get("client_surface") if isinstance(source, dict) else None
+        if isinstance(surface, dict) and surface:
+            return surface.get("timezone")
+    return None
+
+
+def zone_report_time(fact: Any) -> Optional[_dt.datetime]:
+    return parse_deadline_ts(fact.get("at")) if isinstance(fact, dict) else None
+
+
+def note_owner_zone(live: Dict[str, Any], report: Dict[str, Any], sent: Optional[_dt.datetime]) -> None:
+    """Apply eligible evidence in message time (or its original intake time), with later intake breaking ties."""
+    held = zone_report_time(live.get(OWNER_ZONE_STATE_KEY))
+    incoming = sent or zone_report_time(report)
+    if incoming is None or held is None or held <= incoming:
+        live[OWNER_ZONE_STATE_KEY] = dict(report)
 
 
 def _zone_name(fact: Any) -> str:
@@ -215,7 +224,7 @@ def _zone_line(fact: Any, *, now: float) -> str:
     if not zone:
         return "- my human's last reported time zone: unknown"
     offset = utc_offset_text(_dt.datetime.fromtimestamp(now, ZoneInfo(zone)))
-    reported = parse_deadline_ts(fact.get("at"))
+    reported = zone_report_time(fact)
     at = reported.strftime("%Y-%m-%dT%H:%M:%SZ") if reported is not None else str(fact.get("at"))
     return f"- my human's last reported time zone: {zone} ({offset} now), from their message at {at}"
 

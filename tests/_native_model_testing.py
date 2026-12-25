@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros import context, fallback_cooldown, loop, model_wait, usage_accounting as ua
+from ouroboros import context, loop, loop_llm_call, loop_transport, model_wait, usage_accounting as ua
 from ouroboros import llm_claudexor as transport
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.llm import LLMClient
@@ -38,6 +38,34 @@ def result(*, outcome="completed", cash=None, knowledge="unknown", route=None, p
         "cost": {"knowledge": knowledge, "cashUsd": cash, "estimatedUsd": None, "valuationUsd": 12.5,
                  "valuationKnowledge": "exact", "billing": "unknown", "source": "provider", "provenance": ["fixture"]},
         "appliedOptions": {"reasoningEffort": "high"}, "problem": problem}
+
+
+def receipt(preference="standard", native="default", observed="standard"):
+    return {"requested": preference, "submitted": preference, "submittedNative": native,
+            "observed": observed, "observedNative": [native], "reason": None,
+            "source": "codex.service_tier"}
+
+
+def _pool_quota():
+    """The engine's own verdict before dispatch: every compatible account is quota-blocked."""
+    return result(outcome="failed", route={}, problem={
+        "code": "subscription_window_exhausted", "retryable": False,
+        "message": "Every available model account is blocked by subscription quota",
+        "context": {"source": "codex", "poolCause": "quota", "resetsAt": "2099-01-01T00:00:00Z"}})
+
+
+def refusal(preference="economy", reason="capacity"):
+    # Claudexor 6.2.0's emptyModelResult + processingAdmissionProblem after a non-OK POST.
+    refused = result(outcome="failed", route={**ROUTE, "model": None})
+    native = {"economy": "flex", "fast": "priority", "ultrafast": "ultrafast"}[preference]
+    return {**refused, "message": None, "appliedOptions": {}, "usage": dict.fromkeys(refused["usage"]),
+            "cost": {**refused["cost"], "valuationUsd": None, "valuationKnowledge": "unknown"},
+            "processing": {**receipt(preference, native, "unknown"), "observedNative": []},
+            "problem": {"code": "processing_unavailable", "message": "Engine refused processing",
+                "context": {"httpStatus": 429 if reason == "capacity" else 400,
+                    "vendorCode": "resource_unavailable" if reason == "capacity" else "unsupported_parameter",
+                    "parameter": "service_tier", "generationStarted": False,
+                    "processingFallback": "standard", "processingRefusal": reason}}}
 
 
 class Gateway:
@@ -255,7 +283,6 @@ def _capacity_main(monkeypatch, ctx, owner, *, fallback_window, third=False):
     monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-c"] if third else ["account-b"]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
 
     def route_evidence(task, **_kwargs):
         role = task["model_role"]
@@ -294,3 +321,201 @@ def _capacity_main(monkeypatch, ctx, owner, *, fallback_window, third=False):
     tools._ctx.model_wait_context = owner
     owner.worker_slot_held = False
     return tools
+
+
+def real_engine(tmp_path, monkeypatch, answers):
+    """``(connect, asked, closed)``: ``connect`` opens a handshaken ClaudexorGateway on one descriptor whose
+    ``/v2/operations`` answers pop from ``answers["operations"]`` (an int is an HTTP status, a ``httpx.Response`` is
+    answered as it is), every other path is
+    ``answers[path](request)``; ``asked`` records each request's path and query."""
+    import json
+
+    import httpx
+
+    from ouroboros.gateways import claudexor as wire
+
+    home = tmp_path / "engine"
+    (home / "daemon").mkdir(parents=True)
+    (home / "daemon/token").write_text("test-token")
+    (home / "daemon/control-api.json").write_text(json.dumps(
+        {"host": "127.0.0.1", "port": 9999, "tokenPath": str(home / "daemon/token"), "pid": 1}))
+    asked, closed = [], []
+
+    def answer(request):
+        path = request.url.path
+        if path == "/v2/handshake":
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": wire.CLAUDEXOR_PROTOCOL_MAJOR,
+                "engine": {"version": wire.CLAUDEXOR_MIN_VERSION, "sha": "r4"}, "servingMode": "normal"})
+        asked.append(path + (f"?{request.url.query.decode()}" if request.url.query else ""))
+        if path == "/v2/operations":
+            body = answers["operations"].pop(0)
+            if isinstance(body, httpx.Response):
+                return body
+            return httpx.Response(body) if isinstance(body, int) else httpx.Response(200, json=body)
+        return answers[path](request)
+
+    client = httpx.Client
+    monkeypatch.setattr(wire.httpx, "Client", lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(answer)))
+
+    def connect(**_kwargs):
+        gateway = wire.ClaudexorGateway(wire.discover_daemon_at(home))
+        gateway.handshake()
+        close = gateway.close
+        gateway.close = lambda: (closed.append(1), close())
+        return gateway
+
+    return connect, asked, closed
+
+
+# --- the scripted engine's refusals and answers, and the real round loop over them -----
+_DENIAL = {"code": "provider_failed", "message": "Synthetic refusal text.", "retryable": False,
+           "context": {"vendorCode": "cyber_policy"}}
+_BAD_REQUEST = {"code": "invalid_request", "message": "Synthetic bad request.", "retryable": False,
+                "context": {"httpStatus": 400, "vendorCode": "invalid_value"}}
+_WORDS = "Codex content-policy denial"
+
+
+SIBLING = "claudexor::codex=sibling-model"
+THIRD = "claudexor::codex=third-model"
+_FILTER = {"code": "provider_content_refused", "message": "Synthetic filter text.", "retryable": False,
+           "context": {"vendorCode": "content_filter", "failure": {"cause": "content_refusal"}}}
+UNKNOWN = "provider_outcome_unknown_no_resend"
+REPLACED = {  # Settings: the first spare's model is replaced by another, on another account
+    "OUROBOROS_MODEL_FALLBACKS": f"{THIRD},{THIRD}",
+    MODEL_ACCOUNTS_KEY: json.dumps({"main": "account-a", "fallback": ["account-e", "account-d"]}),
+}
+
+
+def _edit_settings(monkeypatch):
+    for key, value in REPLACED.items():
+        monkeypatch.setenv(key, value)
+
+
+SIBLING_C = {**ROUTE_C, "model": "sibling-model"}  # ROUTE_C alone still names the original model on account-c
+THIRD_B = {**ROUTE_B, "model": "third-model"}
+
+
+def _sibling_main(monkeypatch, ctx, owner, fallbacks, *, accounts=("account-b", "account-c"), task_type="task"):
+    """Main on ``MODEL`` (account-a); each fallback is its own model on its own account."""
+    for key, value in {"OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_TASK_REVIEW_MODE": "off", "MCP_ENABLED": "false",
+                       "OUROBOROS_MAX_ROUNDS": "4", "OUROBOROS_IMAGE_INPUT_MODE": "inline", "OUROBOROS_MODEL": MODEL,
+                       "OUROBOROS_MODEL_FALLBACKS": ",".join(fallbacks), "OUROBOROS_SAFETY_MODE": "off",
+                       "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}.items():
+        monkeypatch.setenv(key, value)
+    for key in ("USE_LOCAL_MAIN", "USE_LOCAL_FALLBACK"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": list(accounts)}))
+
+    def route_evidence(task, **_kwargs):
+        index = int(task["model_role"].removeprefix("fallback:")) if task["model_role"].startswith("fallback:") else 0
+        profile = task.get("credential_profile_id") or ("account-a" if task["model_role"] == "main" else accounts[index])
+        return ({"model": task["model"], "provider": "claudexor"}, SimpleNamespace(
+            route_fp=f"capacity-{profile}", status="confirmed", stale=False, window_tokens=900_000, source_id="codex",
+            source="advertised", credential_profile_id=profile, account_fingerprint=f"fingerprint-{profile[-1]}"))
+
+    monkeypatch.setattr(context, "_context_fit_route", route_evidence)
+    ctx.context_fit_plan = replace(ctx.context_fit_plan, model_role="main", model_route=deepcopy(ROUTE))
+    tools = _loop_tools(ctx, owner)
+    tools._ctx.task_metadata = {"model_role": "main"}
+    tools._ctx.is_direct_chat = task_type != "presence"
+    tools._ctx.current_task_type = task_type
+    tools._ctx.model_wait_context = owner
+    owner.worker_slot_held = False
+    return tools
+
+
+def _run_sibling_loop(ctx, tools, events, task_type="task"):
+    notes = []
+    text, usage, trace = loop.run_llm_loop(
+        ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda text, **_kw: notes.append(text), queue.Queue(),
+        task_id="task-one", drive_root=ctx.drive_root, event_queue=events, initial_effort="high", task_type=task_type)
+    return text, usage, notes, trace
+
+
+def _sent(gateway):
+    return [(payload["source"], payload["model"], payload["account"]["profileId"]) for payload, _key in gateway.uploads]
+
+
+# Each model answers from its own list (the last step repeats): the same script through the walk, the wait and the card.
+A, B, C = "exact-model", "sibling-model", "third-model"
+
+
+def _failed(problem):
+    return result(outcome="failed", problem=deepcopy(problem)), "response_received"
+
+
+def _says(text):
+    return _reply(dict(ROUTE), {"role": "assistant", "content": text}), "response_received"
+
+
+_DENIED, _FILTERED, _BAD = _failed(_DENIAL), _failed(_FILTER), _failed(_BAD_REQUEST)
+_QUOTA, _LOST = (_pool_quota(), "not_started"), (result(outcome="unknown"), "unknown")
+_UNDELIVERED = (result(outcome="failed", problem={
+    "code": "transport_not_delivered", "message": "Controlled transport outcome", "retryable": True,
+    "context": {"proof": "connection_not_written", "bodyBytes": 3_000_000, "handedToSocketBytes": 65_536}}), "not_started")
+
+
+def _scripted_round(main_call, monkeypatch, fallbacks, steps, *, metadata=None, switch_to=None,
+                    accounts=("account-b", "account-c"), served=None, on_wait=None, probe=None):
+    """The real round loop over a scripted engine, with no real sleep: what went out, to whom, and how the run ended.
+    ``served``: the account an Auto request to a model was served on (its engine's own answer).
+    ``switch_to``: the owner presses Switch to that model on the run's first wait card (any later card is a Retry).
+    ``on_wait``: called with the sleep's place in ``waits`` before each sleep (Settings may change meanwhile).
+    ``probe``: the recovery probe's every answer (``{}``: nothing found, so a lost reply is not redialed)."""
+    ctx, gateway, owner, events, decide, _observations = main_call
+    tools = _sibling_main(monkeypatch, ctx, owner, fallbacks, accounts=accounts)
+    tools._ctx.task_metadata.update(metadata or {})
+    steps = steps(tools) if callable(steps) else steps
+    waits, sent, create = [], [], gateway.create_model_operation
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda seconds, _wake: waits.append(seconds) or False)
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_k: {"kind": "upstream_http", "status_code": 200})
+    if probe is not None:
+        monkeypatch.setattr(loop_transport, "upstream_transport_reachable", probe)
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_k: True)
+    switched = []
+    if on_wait is not None:
+        sleeps = loop_transport.interruptible_wait_sleep
+        monkeypatch.setattr(loop_transport, "interruptible_wait_sleep",
+                           lambda seconds, wake: (on_wait(len(waits)), sleeps(seconds, wake))[1])
+
+    def catalog(source, account=None, *, requested_model="", **_k):  # the card's own observer
+        wait = next((event for event in reversed(list(events.queue)) if event.get("type") == "task_model_wait"), None)
+        if switch_to and wait and not switched:
+            switched.append(decide({"request_id": "switch-once", "decision_id": f"model_wait:task-one:{wait['wait_id']}",
+                                    "revision": wait["revision"], "action": "switch", "model": switch_to,
+                                    "credential_profile_id": "", "use_local": False, "persist_role": False}).status_code)
+            return {}
+        return {"source": source, "credentialProfileId": account, "models": [{"id": requested_model}]}
+
+    monkeypatch.setattr(ctx.llm, "claudexor_model_catalog", catalog)
+    gateway.results, gateway.dispatch = [], []
+
+    def scripted(ref, *, idempotency_key, **options):
+        if idempotency_key not in gateway.accepted_operations:
+            payload = gateway.uploads[-1][0]
+            rows = steps[payload["model"]]
+            step = rows.pop(0) if len(rows) > 1 else rows[0]
+            value, state = deepcopy(step() if callable(step) else step)
+            if value.get("route"):
+                value["route"] = {**value["route"], "model": payload["model"],
+                                   "credentialProfileId": payload["account"].get("profileId") or (served or {}).get(payload["model"])}
+            gateway.results.append(value)
+            gateway.dispatch.append(state)
+            if state != "not_started":
+                sent.append((payload["model"], payload["account"].get("profileId")))
+            assert len(gateway.results) < 40, f"runaway: {sent}"
+        return create(ref, idempotency_key=idempotency_key, **options)
+
+    monkeypatch.setattr(gateway, "create_model_operation", scripted)
+    text, usage, notes, trace = _run_sibling_loop(ctx, tools, events)
+    cards = {event["wait_id"] for event in list(events.queue) if event.get("type") == "task_model_wait"}
+    return SimpleNamespace(text=text, usage=usage, notes=notes, waits=waits, cards=len(cards), sent=sent, switched=switched, uploads=gateway.uploads,
+                           models=[model for model, _account in sent], source=(trace.get("forced_finalization") or {}).get("source"))
+
+
+def _refusal_rows():
+    """A round that met a typed denial on the primary, then an ordinary refusal on each kind of spare."""
+    denial = {"model": MODEL, "use_local": False, "failure_code": "codex_content_policy_denied",
+              "round_id": "e:round:5", "round": 5, "llm_call_id": "a-1", "ts": "2026-12-16T10:00:01+00:00"}
+    return denial, {"model": MODEL, "use_local": False, "failure_code": "bad_request", "round_id": "e:round:5", "round": 5,
+                     "llm_call_id": "b-1", "ts": "2026-12-16T10:00:02+00:00"}

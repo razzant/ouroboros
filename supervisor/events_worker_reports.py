@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import threading
 import time
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 from ouroboros.cost_projection import LIVE_ROOT_COSTS
+from ouroboros.deadline_utils import activity_now
+from ouroboros.terminal_time import captured_task_attempt
 from ouroboros.utils import atomic_write_json, utc_now_iso
 from ouroboros.outcomes import normalize_outcome_axes
+from supervisor.event_observation import source_epoch as _source_epoch
 from supervisor.events_chat_delivery import _bound_project_chat_id
 
 log = logging.getLogger(__name__)
@@ -22,36 +26,93 @@ log = logging.getLogger(__name__)
 
 from supervisor.log_addressing import address_ctx_event as _address_ctx
 
+# The loop, telemetry and warm-return lane publish to the same RUNNING rows. Only the in-memory stamps share this lock.
+_ACTIVITY_LOCK = threading.Lock()
 
-def _heartbeat_source_time(evt: Dict[str, Any], meta: Dict[str, Any]) -> float | None:
-    """When the worker SPOKE this heartbeat, if it can belong to the attempt RUNNING holds.
 
-    The worker stamps ``ts`` in its own process when it queues the beat; the drain may serve it
-    much later (the telemetry lane once ran 1 h 49 min behind), so the moment of handling is no
-    evidence that the task is alive now. A beat spoken before this attempt started is an earlier
-    attempt's; one dated after the host's own now is clamped to now. No parsable stamp, no
-    liveness evidence (``None``).
+def _matches_activity_attempt(evt: Dict[str, Any], meta: Dict[str, Any]) -> bool:
+    supplied = evt.get("task_attempt")
+    if supplied in (None, ""):
+        return True  # legacy frame: the source clock still bounds it
+    task = meta.get("task")
+    current = captured_task_attempt(task if isinstance(task, dict) else {}, meta.get("attempt"))
+    return current is not None and str(supplied) == str(current)
+
+
+def _activity_source_time(evt: Dict[str, Any], meta: Dict[str, Any], now: float) -> float | None:
+    """Source-clock bounds for a beat or pending progress whose attempt already matched."""
+    spoken = _source_epoch(evt.get("ts"))
+    started = _source_epoch(meta.get("started_at")) or 0.0
+    if started > now and evt.get("task_attempt") not in (None, ""):
+        started = 0.0  # after rollback, the explicit physical attempt still identifies its producer
+    return spoken if spoken is not None and 0 < spoken <= now and started <= spoken else None
+
+
+def note_progress(evt: Dict[str, Any], meta: Dict[str, Any], *, now: float | None = None,
+                  clock: Callable[[], float] | None = None) -> float | None:
+    """Date a RUNNING row by its source time, bounded by its usable start and current clock.
+
+    Missing or future time, or a mismatched attempt, leaves the row untouched. The update is in-place so a cancelled row
+    cannot be reinserted. Sample the clock with the read/write: a concurrent valid stamp must not look like
+    a future one just because its producer acquired the lock first. After a rollback, only valid source time
+    displaces the now-future watermark.
     """
-    from ouroboros.deadline_utils import parse_deadline_ts
-
-    stamped = parse_deadline_ts(evt.get("ts"))
-    if stamped is None:
+    if not isinstance(meta, dict) or not _matches_activity_attempt(evt, meta):
         return None
-    spoken = min(stamped.timestamp(), time.time())
+    source = _source_epoch(evt.get("ts"))
+    if source is None or source <= 0:
+        return None
+    with _ACTIVITY_LOCK:
+        now = activity_now(clock or time.time) if now is None else now
+        if source > now:
+            return None  # a delayed frame from before a wall-clock rollback must not become fresh work
+        started = _source_epoch(meta.get("started_at")) or 0.0
+        previous = _source_epoch(meta.get("last_progress_at"))
+        stamp = max(source, started if started <= now else 0.0)
+        if previous is not None and stamp <= previous <= now:
+            return previous
+        meta["last_progress_at"] = stamp
+        return stamp
+
+
+def pending_heartbeat_rows(ctx: Any) -> list | tuple:
+    """Observe the existing bus outside Q. An unavailable bus or index yields no liveness evidence."""
+    from supervisor import workers
+
     try:
-        started_at = float(meta.get("started_at") or 0.0)
-    except (TypeError, ValueError):
-        started_at = 0.0
-    return None if spoken < started_at else spoken
+        bus = getattr(ctx, "EVENT_Q", None) or workers.get_event_q(create=False)
+        rows = bus.pending_heartbeats()
+    except Exception:
+        log.debug("Queued heartbeats are unobservable; restart reads RUNNING alone", exc_info=True)
+        return []
+    return rows if isinstance(rows, (list, tuple)) else []
+
+
+def fresh_pending_activity(rows: list | tuple, now: float, max_age: float, running: Dict[str, Any]) -> set[str]:
+    """Select fresh observations of the current RUNNING attempts, without dating the rows."""
+    fresh: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        task_id = str(row.get("task_id") or "")
+        meta = running.get(task_id) if task_id else None
+        if not isinstance(meta, dict) or not _matches_activity_attempt(row, meta):
+            continue
+        spoken = _activity_source_time(row, meta, now)
+        if spoken is not None and now - spoken < max_age:
+            fresh.add(task_id)
+    return fresh
+
+
+pending_fresh_heartbeats = fresh_pending_activity  # Restart's existing reader name
 
 
 def _handle_task_heartbeat(evt: Dict[str, Any], ctx: Any) -> None:
     """Liveness stamp and live frame for one running task; a no-op once it left RUNNING.
 
     Reads no store but its room rule's bindings revision, once (cost law L4, ``store_bindings.one_read``):
-    ``last_heartbeat_at`` advances to the beat's own source
-    time when that is newer (``_heartbeat_source_time``: a drained backlog never makes a task
-    look freshly alive, and a late earlier beat never moves the stamp back), and a root's cost
+    ``last_heartbeat_at`` advances to the beat's own source time, except that a clock rollback
+    makes a now-future stamp unusable. Draining an older beat cannot move a valid stamp back. A root's cost
     figure is the one ``LIVE_ROOT_COSTS`` holds, read again only when the root's money moved.
     Mutates the RUNNING entry IN PLACE (the ``_handle_llm_usage`` rule): a write-back would
     resurrect a task a cross-thread cancel popped between the get and the write.
@@ -66,19 +127,18 @@ def _beat(evt: Dict[str, Any], ctx: Any) -> None:
     task_id = str(evt.get("task_id") or "")
     if task_id and task_id in ctx.RUNNING:
         meta = ctx.RUNNING.get(task_id)
-        if not isinstance(meta, dict):
+        if not isinstance(meta, dict) or not _matches_activity_attempt(evt, meta):
             return
-        spoken = _heartbeat_source_time(evt, meta)
-        try:
-            stamped = float(meta.get("last_heartbeat_at") or 0.0)
-        except (TypeError, ValueError):
-            stamped = 0.0
         phase = str(evt.get("phase") or "")
-        newest = spoken is not None and spoken > stamped
-        if newest:
-            meta["last_heartbeat_at"] = spoken
-            if phase:
-                meta["heartbeat_phase"] = phase
+        with _ACTIVITY_LOCK:
+            now = activity_now(time.time)
+            spoken = _activity_source_time(evt, meta, now)
+            prior = _source_epoch(meta.get("last_heartbeat_at")) or 0.0
+            newest = spoken is not None and (prior > now or spoken > prior)
+            if newest:
+                meta["last_heartbeat_at"] = spoken
+                if phase:
+                    meta["heartbeat_phase"] = phase
         size = evt.get("_carrier_rss")  # the worker's own size: the lane's vitals and memory admission's sizes
         if size:
             from supervisor.conversation_lane import note_carrier_rss
@@ -88,11 +148,14 @@ def _beat(evt: Dict[str, Any], ctx: Any) -> None:
 
                 with _queue_lock:  # resolve the physical handoff and record the reading together
                     current = ctx.RUNNING.get(task_id)
-                    if isinstance(current, dict):
+                    if current is meta:
                         slot = getattr(ctx, "WORKERS", {}).get(current.get("worker_id"))
                         note_carrier_rss(slot, size, task_id, spoken, current.get("phase_generation"))
             elif newest:
                 note_carrier_rss(getattr(ctx, "WORKERS", {}).get(meta.get("worker_id")), size, task_id, spoken)
+        # A PID/handoff-bound macOS sample has its own monotonic clock; it can size the worker without dating its life.
+        if spoken is None:
+            return
         task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
         started_at = float(meta.get("started_at") or 0.0)
         runtime_sec = round(max(0.0, time.time() - started_at), 1) if started_at > 0 else None
@@ -111,7 +174,7 @@ def _beat(evt: Dict[str, Any], ctx: Any) -> None:
         cost_fields = LIVE_ROOT_COSTS.fields(ctx.DRIVE_ROOT, task_id, task, evt)
         try:
             ctx.bridge.push_log({
-                "ts": evt.get("ts", utc_now_iso()),
+                "ts": evt["ts"],
                 "type": "task_heartbeat",
                 "task_id": task_id,
                 "task_type": task.get("type"),
@@ -255,6 +318,13 @@ def _handle_update_progress_changed(evt: Dict[str, Any], ctx: Any) -> None:
     ctx.bridge.broadcast({"type": "update_progress_changed"})
 
 
+def _handle_ui_preferences_changed(evt: Dict[str, Any], ctx: Any) -> None:
+    """A worker saved or cleared a standing preference; broadcast ``ui_preferences_changed`` to open windows."""
+    raw_keys = evt.get("keys")
+    keys = [str(k) for k in raw_keys if isinstance(k, str) and k] if isinstance(raw_keys, list) else ["route_preferences"]
+    ctx.bridge.broadcast({"type": "ui_preferences_changed", "keys": keys})
+
+
 def _handle_task_metrics(evt: Dict[str, Any], ctx: Any) -> None:
     payload = {
         "ts": str(evt.get("ts") or utc_now_iso()),
@@ -276,6 +346,8 @@ def _handle_task_metrics(evt: Dict[str, Any], ctx: Any) -> None:
     if "tool_call_counts" in evt:
         counts = evt["tool_call_counts"]
         payload["tool_call_counts"] = dict(counts) if isinstance(counts, dict) else None
+    if isinstance(evt.get("wait_ended_invocation_ids"), list):  # which counted errors were waits (task_tool_metrics)
+        payload["wait_ended_invocation_ids"] = [str(item) for item in evt["wait_ended_invocation_ids"]]
     if evt.get("chat_id") is not None:
         payload["chat_id"] = evt["chat_id"]
     _address_ctx(ctx, payload)
@@ -292,8 +364,8 @@ def _handle_log_event(evt: Dict[str, Any], ctx: Any) -> None:
     A ``task_checkpoint`` arrives already durable: its producer appended the
     events.jsonl row (and the progress.jsonl row of a System checkpoint) before
     queueing the frame (``loop_messages._emit_checkpoint_event``, owner 1A(3)),
-    with lineage and chat stamped by value, so this handler — which under the
-    two-lane bus may run after the task left RUNNING — only addresses and pushes.
+    with lineage and chat stamped by value. Independent telemetry may run before
+    or after the task leaves RUNNING, so this handler only addresses and pushes.
     """
     data = evt.get("data")
     if not isinstance(data, dict):

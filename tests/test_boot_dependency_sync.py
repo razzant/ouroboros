@@ -95,24 +95,90 @@ def test_system_scope_seals_are_readable_and_not_false_unlogged(tmp_path, monkey
     assert report["unlogged_attempts"] == report["orphan_seals"] == report["facts_written"] == 0
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_checkout_wipes_bytecode_only_when_head_moved(tmp_path, monkeypatch, changed):
-    import subprocess
-    cache = tmp_path / "pkg/__pycache__"
-    cache.mkdir(parents=True)
-    (cache / "code.pyc").write_bytes(b"old bytecode")
-    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+@pytest.mark.parametrize("shape", ["head-kept", "head-moved", "change-list-timed-out"])
+def test_a_checkout_drops_only_the_bytecode_of_sources_it_changed(tmp_path, monkeypatch, caplog, shape):
+    """A moved HEAD deletes this interpreter's caches of the ``.py`` files it changed or deleted, and nothing else:
+    a person's ``my-draft.pyc`` (real bytecode), an unchanged module's cache, invalid headers, a folder in a slot
+    and caches reached through links stay. A change list that cannot be read keeps every cache."""
+    import importlib.util
+    import logging
+    import os
+    import py_compile
+    import sys
+
+    from tests._workspace_git import commit, git, git_repository
+
+    tag = sys.implementation.cache_tag
+    repo = git_repository(tmp_path / "repo", unborn=True)
+    (repo / ".gitignore").write_text("__pycache__\n", encoding="utf-8")
+    for name in ("pkg/code.py", "pkg/notes.py", "pkg/kept.py", "pkg/gone.py", "linked/mod.py"):
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text("VALUE = 1\n", encoding="utf-8")
+    old = commit(repo)
+    for name in ("pkg/code.py", "pkg/notes.py", "linked/mod.py"):
+        (repo / name).write_text("VALUE = 2\n", encoding="utf-8")
+    (repo / "pkg" / "gone.py").unlink()
+    new = commit(repo)
+    git(repo, "branch", "ouroboros", old if shape == "head-kept" else new)
+    git(repo, "checkout", "-q", "--detach", old)
+
+    def compiled(source, slot):
+        slot.parent.mkdir(exist_ok=True)
+        py_compile.compile(str(repo / source), cfile=str(slot), doraise=True)
+        assert slot.read_bytes()[:4] == importlib.util.MAGIC_NUMBER  # real bytecode: the header the checkout reads
+        return slot
+
+    with monkeypatch.context() as scoped:  # the names this interpreter itself gives a source's caches
+        scoped.setattr(sys, "pycache_prefix", None)
+        slots = [(source, importlib.util.cache_from_source(str(repo / source), optimization=level))
+                 for source, level in (("pkg/code.py", ""), ("pkg/code.py", 1), ("pkg/gone.py", ""))]
+    stale = [compiled(source, pathlib.Path(slot)) for source, slot in slots]
+    cache = repo / "pkg" / "__pycache__"
+    kept = [compiled("pkg/code.py", cache / "my-draft.pyc"), compiled("pkg/kept.py", cache / f"kept.{tag}.pyc")]
+    for name, payload in ((f"notes.{tag}.pyc", b"a person's notes, never bytecode\n"),
+                          (f"gone.{tag}.opt-2.pyc", importlib.util.MAGIC_NUMBER)):
+        slot = cache / name
+        slot.write_bytes(payload)
+        kept.append(slot)
+    (cache / f"code.{tag}.opt-2.pyc").mkdir()
+    (cache / f"code.{tag}.opt-2.pyc" / "draft.txt").write_bytes(b"draft\n")
+    kept.append(cache / f"code.{tag}.opt-2.pyc" / "draft.txt")
+    shared = tmp_path / "shared-cache"
+    shared.mkdir()
+    shared_file = compiled("pkg/notes.py", shared / "notes.pyc")
+    shared_module = compiled("linked/mod.py", shared / f"mod.{tag}.pyc")
+    kept += [shared_file, shared_module]
+    links = {}
+    for link, target, is_dir in ((cache / f"notes.{tag}.opt-1.pyc", shared_file, False),
+                                 (repo / "linked" / "__pycache__", shared, True)):
+        try:
+            link.symlink_to(target, target_is_directory=is_dir)
+        except OSError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 1314):
+                raise
+        else:
+            links[link] = os.readlink(link)
+    before = {path: path.read_bytes() for path in stale + kept}
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
-    monkeypatch.setattr(git_ops, "git_capture", lambda *a, **kw: (0, "before", ""))
     monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {})
     monkeypatch.setattr(git_ops, "_read_update_intent", lambda: {})
     monkeypatch.setattr(git_ops, "_has_remote", lambda *a: False)
-    monkeypatch.setattr(git_ops, "_run_git_resilient", lambda *a, **kw: None)
     monkeypatch.setattr(git_ops, "update_state", lambda fn: fn({}))
-    monkeypatch.setattr(git_ops_reset.subprocess, "run", lambda cmd, **kw:
-        subprocess.CompletedProcess(cmd, 0, stdout="after" if changed else "before", stderr=""))
-    assert git_ops_reset.checkout_and_reset("ouroboros")[0]
-    assert cache.exists() is not changed
+    if shape == "change-list-timed-out":
+        bounded = git_ops._run_git_process_bounded
+        monkeypatch.setattr(git_ops, "_run_git_process_bounded", lambda cmd, **kw: bounded(cmd, **kw)
+                            if cmd[1:2] != ["diff-tree"] else (git_ops.FETCH_TIMEOUT_RC, b"", b"git process timed out"))
+    caplog.set_level(logging.WARNING, logger="supervisor.git_ops")
+
+    assert git_ops_reset.checkout_and_reset("ouroboros") == (True, "ok")
+
+    assert git(repo, "rev-parse", "HEAD").decode().strip() == (old if shape == "head-kept" else new)
+    after = {path: path.read_bytes() for path in stale + kept if os.path.lexists(path)}
+    assert after == {path: data for path, data in before.items() if not (shape == "head-moved" and path in stale)}
+    assert {link: os.readlink(link) for link in links} == links
+    assert ("Bytecode compiled from" in caplog.text) is (shape == "change-list-timed-out")
 
 
 def test_a_failed_import_test_forgets_the_fingerprint_so_the_next_sync_runs_pip(tmp_path, monkeypatch):

@@ -817,8 +817,9 @@ def live_presence_roots(drive_root: Any) -> dict:
             + [{"task_id": task, "local": False} for task in sorted(everywhere - mine)], "complete": complete}
 
 
-def resolved_presence_turns(drive_root: Any) -> dict:
-    """The one reading every Presence reader shares: ``live_presence_roots`` with each author's durable row read once.
+def resolved_presence_turns(drive_root: Any, census: Any = None) -> dict:
+    """The one reading every Presence reader shares: ``live_presence_roots`` (``census`` when the caller already holds
+    it, as a display revision does) with each author's durable row read once.
 
     ``state`` says what ``row`` proves: ``running`` (the unsettled row its runner owns), ``preparing`` (nothing stored
     yet: a runner publishes its witness before it builds the agent and writes RUNNING, so absence here is a fact of a
@@ -831,7 +832,7 @@ def resolved_presence_turns(drive_root: Any) -> dict:
     from ouroboros.task_results import load_task_result
     from supervisor.cancel_publication import live_presence_row
 
-    census = live_presence_roots(drive_root)
+    census = live_presence_roots(drive_root) if census is None else census
     roots, complete = [], census["complete"]
     for fact in census["roots"]:
         task_id = fact["task_id"]

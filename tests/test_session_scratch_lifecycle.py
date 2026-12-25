@@ -96,7 +96,7 @@ def world(tmp_path, monkeypatch):
     (copy / "edit.py").write_text("print('unique work')\n", encoding="utf-8")
     _wheel(cache)
     _fake_sizer(monkeypatch)
-    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda: None)
+    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda **_asked: None)
     return tmp_path, data, copy, cache
 
 

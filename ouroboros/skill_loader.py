@@ -41,6 +41,7 @@ from ouroboros.skill_conflicts import (
 )
 from ouroboros.skill_review_status import ACCEPTANCE_REASONS, STATUS_BLOCKERS, STATUS_PENDING, STATUS_WARNINGS, VALID_SKILL_REVIEW_STATUSES, normalize_skill_review_status, skill_review_gate, status_from_findings
 from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, utc_now_iso
+from ouroboros._usage_response import provider_cost_value
 from ouroboros.review_records import validate_author_disposition
 from ouroboros.skill_schedule_suggestions import suggested_schedule_fields
 
@@ -76,7 +77,7 @@ class SkillReviewState:
     reviewer_models: List[str] = field(default_factory=list)
     timestamp: str = ""
     prompt_chars: int = 0
-    cost_usd: float = 0.0
+    cost_usd: Optional[float] = None
     raw_result: str = ""
     raw_actor_records: List[Dict[str, Any]] = field(default_factory=list)
     advisory_result: Dict[str, Any] = field(default_factory=dict)
@@ -95,6 +96,7 @@ class SkillReviewState:
     record_id: str = ""
     governance: Dict[str, Any] = field(default_factory=dict)
     seats: List[Dict[str, Any]] = field(default_factory=list)
+    total_tokens: Optional[int] = None
 
     def is_stale_for(self, current_hash: str) -> bool:
         return not current_hash or (self.reviewed_content_hash or self.content_hash) != current_hash
@@ -112,7 +114,8 @@ class SkillReviewState:
             "reviewer_models": list(self.reviewer_models),
             "timestamp": self.timestamp,
             "prompt_chars": int(self.prompt_chars or 0),
-            "cost_usd": float(self.cost_usd or 0.0),
+            "cost_usd": self.cost_usd,
+            "total_tokens": self.total_tokens,
             "raw_result": self.raw_result,
             "raw_actor_records": list(self.raw_actor_records),
             "panel": dict(self.panel),
@@ -318,6 +321,7 @@ def _iter_payload_files(
     *,
     manifest_entry: str = "",
     manifest_scripts: Optional[List[Dict[str, Any]]] = None,
+    directories: Optional[set[pathlib.Path]] = None,
 ) -> List[pathlib.Path]:
     """List regular runtime payload files, excluding cache trees and symlink escapes.
 
@@ -326,6 +330,7 @@ def _iter_payload_files(
     stay listed (reviewers see them); the release digest leaves them out
     (skill_identity). A credential-like name refuses or hides nothing: ``.env``,
     ``credentials.json`` or ``id_rsa`` is payload, hashed and reviewed in every mode.
+    A review can collect ordinary directories during the same walk.
     """
     out: List[pathlib.Path] = []
     seen: set[pathlib.Path] = set()
@@ -360,6 +365,8 @@ def _iter_payload_files(
                 if path.name in _SKILL_DIR_CACHE_NAMES:
                     continue
                 if path.is_dir() and not path.is_symlink():
+                    if directories is not None:
+                        directories.add(path)
                     pending.append(path)
                 else:
                     paths.append(path)
@@ -576,10 +583,12 @@ def _read_review_record(
         prompt_chars = int(data.get("prompt_chars") or 0)
     except (TypeError, ValueError):
         prompt_chars = 0
-    try:
-        cost_usd = float(data.get("cost_usd") or 0.0)
-    except (TypeError, ValueError):
-        cost_usd = 0.0
+    seats = [s for s in data["seats"] if isinstance(s, dict)] if isinstance(data.get("seats"), list) else []
+    cost_usd = provider_cost_value(data.get("cost_usd"))
+    # Older projections wrote the known subtotal even when some seats had no price.
+    if "total_tokens" not in data and any(seat.get("cost_usd") is None for seat in seats):
+        cost_usd = None
+    tokens = data.get("total_tokens")
     return SkillReviewState(
         status=status,
         content_hash=str(data.get("content_hash") or ""),
@@ -587,7 +596,7 @@ def _read_review_record(
         reviewer_models=[str(m) for m in reviewers if m],
         timestamp=str(data.get("timestamp") or ""),
         prompt_chars=prompt_chars,
-        cost_usd=cost_usd,
+        cost_usd=cost_usd, total_tokens=tokens if type(tokens) is int and tokens >= 0 else None,
         raw_result=str(data.get("raw_result") or ""),
         raw_actor_records=[r for r in raw_actor_records if isinstance(r, dict)],
         advisory_result=dict(advisory_result),
@@ -597,7 +606,7 @@ def _read_review_record(
         legacy_content_hashes=[str(item) for item in (data.get("legacy_content_hashes") or []) if item][:4],
         record_id=str(data.get("record_id") or ""),
         governance=dict(data.get("governance") or {}) if isinstance(data.get("governance"), dict) else {},
-        seats=[row for row in (data.get("seats") or []) if isinstance(row, dict)],
+        seats=seats,
     )
 
 
@@ -852,27 +861,39 @@ def _walk_skill_packages(
     include_manifestless_root: bool = False,
     excluded_manifestless_children: frozenset[str] = frozenset(),
     listdir: Optional[Callable[[pathlib.Path], List[pathlib.Path]]] = None,
+    claim_name: Optional[Callable[[str], bool]] = None,
 ) -> List[pathlib.Path]:
     """Yield ordinary packages plus one exact selected manifestless target.
 
     ``listdir`` overrides the traversal reader: the runtime keeps the
     fail-soft ``_safe_listdir`` default (an unreadable repo loads as empty),
     while a strict consumer (the RC auditor) passes a raising lister so a
-    traversal ``OSError`` surfaces instead of silently emptying the walk."""
+    traversal ``OSError`` surfaces instead of silently emptying the walk. Name claims additionally
+    require a readable root, and compare the canonical name of the physical directory."""
     if listdir is None:
         listdir = _safe_listdir
+
+    def selected(path: pathlib.Path) -> bool:
+        if claim_name is not None:
+            # Windows junctions, like symlinks, can give a leaf a different physical name.
+            return claim_name(path.resolve(strict=True).name)
+        if not selected_manifestless_name:
+            return False
+        return _sanitize_skill_name(path.name) == selected_manifestless_name
+
     out: List[pathlib.Path] = []
-    if not root.is_dir():
+    if claim_name is None and not root.is_dir():
         return out
     if _looks_like_skill_dir(root):
         # Back-compat: OUROBOROS_SKILLS_REPO_PATH may point at one skill.
+        if claim_name is not None:
+            next(root.iterdir(), None)  # prove it can be listed, without inspecting links inside its payload
         out.append(root)
         return out
     root_is_selected_manifestless = (
         include_manifestless_root
-        and selected_manifestless_name
         and not _is_orphan_marker_name(root.name)
-        and _sanitize_skill_name(root.name) == selected_manifestless_name
+        and selected(root)
     )
     found_manifest_package = False
     for child in listdir(root):
@@ -891,23 +912,18 @@ def _walk_skill_packages(
                 out.append(grandchild)
                 child_has_manifest_package = True
                 found_manifest_package = True
-            elif (
-                selected_manifestless_name
-                and _sanitize_skill_name(grandchild.name)
-                == selected_manifestless_name
-            ):
+            elif selected(grandchild):
                 out.append(grandchild)
         if (
-            selected_manifestless_name
-            and not child_has_manifest_package
+            not child_has_manifest_package
             and child.name not in excluded_manifestless_children
-            and _sanitize_skill_name(child.name) == selected_manifestless_name
+            and selected(child)
         ):
             out.append(child)
     if root_is_selected_manifestless and not found_manifest_package:
         # Preserve the direct-checkout interpretation only for a leaf package;
         # a checkout root containing real child packages remains a container.
-        return [root]
+        return [root, *out] if claim_name is not None else [root]
     return out
 
 

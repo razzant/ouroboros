@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.test_call_task_lifecycle import direct_call as direct_call
+from tests.test_host_notice import chat as chat
 
 
 @pytest.mark.parametrize("call", [False, True])
@@ -66,6 +67,50 @@ def test_only_restart_refusals_add_a_synthesis_skip(direct_call, seam, case):
             with pytest.raises(OrdinaryPreparation):
                 OuroborosAgent._prepare_task_context(agent, task, {})
     assert bool(task.get("_skip_post_task_synthesis")) is (refused or case == "owner_stop")
+
+
+def test_missing_call_port_keeps_a_translatable_system_refusal(chat, monkeypatch, tmp_path):
+    from ouroboros import agent as agent_module, i18n_memory, ui_translation
+    from ouroboros.agent import Env, OuroborosAgent
+    from ouroboros.gateway import ui_i18n
+    from ouroboros.host_notice import notice_line
+    from supervisor import message_bus
+    from tests._store_shared import read_result
+
+    repo, root = tmp_path / "repo", chat.root
+    repo.mkdir()
+    monkeypatch.setattr(OuroborosAgent, "_log_worker_boot_once", lambda self: None)
+    monkeypatch.setattr(agent_module, "run_llm_loop", lambda **_: pytest.fail("a lost call must not send a model request"))
+    monkeypatch.setattr(i18n_memory, "current_language", lambda: "ru")
+    monkeypatch.setattr(ui_translation, "on_language_event", lambda *_: None)
+    monkeypatch.setattr(ui_i18n, "_LANGUAGE_HOOKS", [])
+    agent = OuroborosAgent(Env(repo_dir=repo, drive_root=root))
+    task = {"id": "lost-call", "type": "task", "chat_id": 1, "text": "Resume saved call",
+            "metadata": {"execution_transport": {"kind": "live_conversation", "call_id": "unavailable-port"}}}
+    events = agent._handle_task_scoped(task)
+    [event] = [row for row in events if row["type"] == "send_message"]
+    phrase = "This call cannot resume here. Start a new call in the room."
+    result = read_result(root, task["id"])
+    assert result["result"] == event["text"] == event["terminal_record"] == phrase
+    assert result["reason_code"] == "realtime_restart_required" and result["status"] == "failed"
+    assert result["outcome_axes"]["execution"]["status"] == "infra_failed"
+    assert event["role"] == "system" and event["terminal_origin"] == "host_notice"
+    assert event["progress_meta"]["notice"] == {"code": "realtime_restart_required"}
+    assert task["_skip_post_task_synthesis"]
+    message_bus.send_with_budget(1, event["text"], role=event["role"], progress_meta=event["progress_meta"], local_only=True)
+    [frame] = [frame for frame in chat.frames if frame.get("notice")]
+    assert frame["notice"]["line"] == phrase
+    [(key, pending)] = i18n_memory.take_pending(root, "ru", 20)
+    assert key == pending["context"]["source"] == phrase
+    ui_i18n._regenerate_sync(root, {"language": "ru"})
+    assert phrase in dict(i18n_memory.take_pending(root, "ru", i18n_memory.MAX_PENDING))
+
+    def seed(doc):
+        i18n_memory.apply_generated(doc, {phrase: {"text": "Начни новый звонок в этой комнате."}}, model="fixture")
+        return doc
+
+    i18n_memory.update_memory(root, "ru", seed, create=True)
+    assert notice_line(frame, "ru", drive_root=root) == "Начни новый звонок в этой комнате."
 
 
 @pytest.mark.parametrize("call", [False, True])

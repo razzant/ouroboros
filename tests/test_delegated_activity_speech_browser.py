@@ -58,7 +58,7 @@ EXPAND = """id => { const card = document.querySelector(`.chat-live-card[data-ta
 
 def _journals():
     pieces = _pieces(PARAGRAPH, 4)
-    say = Daemon([
+    say = Daemon.for_run("run-say", [
         [_harness(1, "tool_call", tool={"name": "Read", "target": "blog/rss_import.py"}),
          _harness(2, "tool_result", tool={"name": "Read", "status": "ok"}), *_stream(3, pieces[:2], K1, complete=False)],
         [_said(5, pieces[2], K1, "fragment")],
@@ -67,8 +67,8 @@ def _journals():
         [_said(10, " the", K2, "fragment"), _abandoned(11, K2),
          _said(12, AGAIN, K3, "complete"), _said(13, AGAIN, K4, "complete")],
         [*_stream(14, ["teh", " cat."], K5, complete="the cat."), _final(17, "the cat."), _run_event(18, "run.completed")],
-    ], run_id="run-say")
-    check = Daemon([[_final(1, SOLE), _run_event(2, "run.completed")]], run_id="run-check")
+    ])
+    check = Daemon.for_run("run-check", [[_final(1, SOLE), _run_event(2, "run.completed")]])
     return say, check
 
 
@@ -386,7 +386,7 @@ def test_words_lost_between_one_keys_fragments_stay_apart_in_the_served_card(eng
         sockets[-1].send(json.dumps(payload))
     for run, lose, bounds in runs:
         steps = [[event for event in LOST if low < event["seq"] <= high] for low, high in zip([0, *bounds], bounds)]
-        daemon = Lossy(steps, run_id=run, **{lose: [2]})
+        daemon = Lossy.for_run(run, steps, **{lose: [2]})
         gateway = _gateway(daemon)
         for step, (after, through) in enumerate(zip([0, *bounds], bounds), start=1):
             daemon.revealed = step
@@ -444,8 +444,8 @@ def test_a_poll_holding_only_the_space_between_words_keeps_it_in_the_served_card
     worker = producer.worker(ROOT, None)
     for payload in producer.say(worker, "Watching a run whose space arrives alone."):
         sockets[-1].send(json.dumps(payload))
-    daemon = Daemon([[_said(1, "the", K1, "fragment")], [_said(2, " ", K1, "fragment")], [_said(3, "cat", K1, "fragment"), _tool(4)]],
-                    run_id="run-space")
+    daemon = Daemon.for_run("run-space", [[_said(1, "the", K1, "fragment")], [_said(2, " ", K1, "fragment")],
+                                          [_said(3, "cat", K1, "fragment"), _tool(4)]])
     gateway = _gateway(daemon)
     for step, (after, through) in enumerate(((0, 1), (1, 2), (2, 4)), start=1):
         daemon.revealed = step
@@ -510,7 +510,7 @@ def test_a_keyed_piece_a_preview_left_out_is_never_joined_across_in_the_served_c
                 [_said(3 + others, "cat", K1, "fragment"), _tool(4 + others)],
                 [_said(5 + others, "the big cat", K1, "complete"), _tool(6 + others)]]
 
-    runs = {"run-left": Daemon(journal(40), run_id="run-left"), "run-shown": Daemon(journal(39), run_id="run-shown")}
+    runs = {"run-left": Daemon.for_run("run-left", journal(40)), "run-shown": Daemon.for_run("run-shown", journal(39))}
 
     def observe(run, steps):
         daemon, gateway = runs[run], _gateway(runs[run])

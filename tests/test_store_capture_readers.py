@@ -461,9 +461,8 @@ def test_the_few_current_rows_cost_the_same_over_any_history_once_analyzed(tmp_p
     maintenance child's ``sqlite_analyze`` wrote planner statistics, their reads stay on their indexes and cost the
     same SQLite VM steps over 10 and 300 closed rows of each, a new connection's schema load included. Without it
     SQLite walks every row: before 3.46 to spare sorting the held few in key order (tests/test_cost_contract.py B7 on
-    the PERSIST leg's SQLite 3.45.1), on every version for the live tasks and the packer's keep rows, and from 3.46
-    for the context's run lines."""
-    from ouroboros import delegate_custody as custody, delegate_custody_current as current, evidence_packer, obligations
+    the PERSIST leg's SQLite 3.45.1), on every version for the live tasks, and from 3.46 for the context's run lines."""
+    from ouroboros import delegate_custody as custody, delegate_custody_current as current, obligations
     from ouroboros import maintenance
     from tests._cost_meter import VM_STEP
     from tests.test_store import publish
@@ -491,11 +490,57 @@ def test_the_few_current_rows_cost_the_same_over_any_history_once_analyzed(tmp_p
             held = tagged("held", lambda: current.snapshot(root)["state"])
             live = tagged("live", lambda: obligations.members(root, "nonterminal"))
             health = tagged("health", lambda: current.health_runs(root, "done-1"))  # the context's run lines
-            keep = tagged("keep", lambda: evidence_packer.keep_rows(root))  # each pack pass
         assert sorted(held) == [f"run-live-{n}" for n in range(3)], sorted(held)
         assert {f"live-{n}" for n in range(3)} <= set(live) and not set(live) & {"done-0", "done-1"}, sorted(live)
         assert sorted(health) == ["run-closed-1", *sorted(held)], sorted(health)
-        assert sorted(keep) == [*[f"live-{n}" for n in range(3)], "planning"], sorted(keep)
-        tags = ("held", "live", "health", "keep")
+        tags = ("held", "live", "health")
         steps[history] = {tag: meter.snapshot(tag)["counts"].get("vm_steps", 0) for tag in tags}
     assert all(steps[300][tag] - steps[10][tag] <= VM_STEP for tag in tags), steps
+
+
+def test_nonterminal_reads_one_body_batch_only_for_possible_retry_latches(tmp_path):
+    from ouroboros import obligations
+    from tests.test_store import publish
+
+    links = {"superseded_by": "replacement", "retry_task_id": "replacement"}
+    stamp = {"status_reconciled_from": "cancel_requested"}
+
+    def row(tid, status="interrupted", **facts):
+        return {"task_id": tid, "status": status, "_schema_version": 1, **facts}
+
+    unrelated = [row("running", "running", **links, **stamp), row("plain-interrupted"),
+                 row("mismatched-link", superseded_by="replacement", retry_task_id="different", **stamp),
+                 row("malformed-link", superseded_by="bad/id", retry_task_id="bad/id", **stamp),
+                 row("settled", "completed", **links, **stamp)]
+    keep = {"running", "plain-interrupted", "mismatched-link", "malformed-link"}
+    for count in (32, 1, 0):
+        root = tmp_path / str(count)
+        retire = [row(f"retired-{i}", **links, **stamp) for i in range(count)]
+        uncertain = [row(f"retry-{case}", **links, **stamp) for case in ("corrupt", "id", "status", "successor", "missing", "no-retry", "other-retry", "padded")]
+        uncertain.append(row("retry-numeric", superseded_by="123", retry_task_id="123", **stamp))
+        controls = [*uncertain, row("retry-no-stamp", **links)] if count > 1 else []
+        publish(root, *unrelated, *retire, *controls)
+        if controls:
+            with store.open_store(root, write=True) as txn:
+                # Leave the compact index untouched when injecting damaged or stale source bodies.
+                txn.conn.executemany("UPDATE task_bodies SET body=? WHERE task_id=?", [
+                    ("{broken", "retry-corrupt"),
+                    (json.dumps(row("other-id", **links, **stamp)), "retry-id"),
+                    (json.dumps(row("retry-status", "running", **links, **stamp)), "retry-status"),
+                    (json.dumps(row("retry-successor", superseded_by="different", **stamp)), "retry-successor"),
+                    # A body that disagrees with its index on either link field is no discharge.
+                    (json.dumps(row("retry-no-retry", superseded_by="replacement", **stamp)), "retry-no-retry"),
+                    (json.dumps(row("retry-other-retry", superseded_by="replacement", retry_task_id="different",
+                                    **stamp)), "retry-other-retry"),
+                    (json.dumps(row("retry-padded", superseded_by=" replacement ", retry_task_id="replacement",
+                                    **stamp)), "retry-padded"),
+                    # A JSON number must not pass for the text ID, even where SQL would coerce it.
+                    (json.dumps(row("retry-numeric", superseded_by=123, retry_task_id="123", **stamp)), "retry-numeric"),
+                ])
+                txn.conn.execute("DELETE FROM task_bodies WHERE task_id='retry-missing'")
+        store.close_connections()
+        with CostMeter(root) as meter:
+            members = tagged("nonterminal", lambda: obligations.members(root, "nonterminal"))
+        assert set(members) == keep | {item["task_id"] for item in controls}
+        reads = meter.snapshot("nonterminal")["counts"].get("task_body_reads", 0)
+        assert reads == int(count > 0), (count, reads)

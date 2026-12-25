@@ -5,7 +5,9 @@ import shutil
 import subprocess
 import sys
 import threading
+import zipfile
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +16,7 @@ from ouroboros import headless, obligations
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.task_status import effective_task_result
 from ouroboros.test_evidence import diagnostic_directory, write_record
-from tests._store_shared import result_signature, unreadable_result
+from tests._store_shared import release_store_handles, result_signature, unreadable_result
 from tests._workspace_git import git_repository
 from tests.test_terminal_file_boundary import (  # noqa: F401 -- shared finite worker/reaper fixtures
     file_recovery,
@@ -108,7 +110,9 @@ def promoted(worker, file_recovery, tmp_path_factory, monkeypatch):  # noqa: F81
     from ouroboros.agent_task_pipeline import _store_task_result
     from supervisor import events, workers
     from supervisor import queue as task_queue
+    from tests._budget_pause_exact_helpers import _install_fresh_supervisor_memory
 
+    _install_fresh_supervisor_memory(monkeypatch)
     ctx, slot, pushed, jobs, returned = file_recovery
     root, tid = worker.root, "prepared"
     ctx.DRIVE_ROOT = root
@@ -458,3 +462,492 @@ def test_later_write_reenrolls_history_and_discloses_recovery_time_capture(tmp_p
     assert "later-unrelated.txt" in manifest["untracked_included"]
     assert "+Written after that task ended." in (artifacts / "workspace.patch").read_text(encoding="utf-8")
     assert "historical" not in obligations.members(root, "pending_drives")
+
+
+@pytest.fixture
+def startup_capture(tmp_path, monkeypatch):
+    from ouroboros import artifact_directories, workspace_patch_capture
+    from tests._workspace_git import git
+
+    root, tid = tmp_path / "data", "recover-once"
+    workspace = git_repository(tmp_path / "workspace", unborn=True)
+    (workspace / "large.bin").write_bytes(b"old workspace bytes\0" * 16)
+    git(workspace, "add", "large.bin")
+    task = {"id": tid, "workspace_root": str(workspace), "task_attempt": 1}
+    write_task_result(root, tid, "completed", result="Retained answer", artifact_status="pending",
+                      workspace_root=str(workspace), task_attempt=1)
+    obligations.drive_started(root, task)
+    git_calls, zip_calls = [], []
+    capture, package = headless.write_workspace_patch_artifacts, artifact_directories._package_directory
+    monkeypatch.setattr(workspace_patch_capture, "_PATCH_FILE_REFERENCE_BYTES", 8)
+    monkeypatch.setattr(headless, "write_workspace_patch_artifacts",
+                        lambda *a, **kw: git_calls.append(a[1]) or capture(*a, **kw))
+    monkeypatch.setattr(artifact_directories, "_package_directory",
+                        lambda *a, **kw: zip_calls.append(a[5]) or package(*a, **kw))
+    return SimpleNamespace(root=root, tid=tid, task=task, workspace=workspace, git=git_calls, zip=zip_calls)
+
+
+@pytest.mark.parametrize("winner", ["published", "reopened", "cancelled"])
+def test_startup_rereads_the_winner_before_opening_the_workspace(startup_capture, monkeypatch, winner):
+    from ouroboros import task_custody
+    from ouroboros.startup_task_files import recover_terminal_task_files
+    from ouroboros.task_store import patch_document
+
+    s = startup_capture
+    take_lock, latest = task_custody.task_custody_lock, []
+
+    @contextmanager
+    def winner_before_lock(root, task_id, **kwargs):
+        if not latest:
+            if winner == "published":
+                with take_lock(root, task_id, **kwargs) as held:
+                    assert held
+                    headless._finalize_task_artifacts_locked(root, s.task, task_id)
+                row = load_task_result(root, task_id)
+                latest.append({item["path"]: Path(item["path"]).read_bytes() for item in row["artifacts"]})
+                assert row["artifact_status"] == "ready_with_changes"
+                (s.workspace / "large.bin").write_bytes(b"later unrelated bytes\0" * 16)
+            else:
+                # A row writer wins before startup can obtain custody: do not overwrite its status or bytes.
+                changes = ({"task_attempt": 2, "artifact_status": "pending", "status": "running"}
+                           if winner == "reopened" else {"status": "cancelled", "artifact_status": "missing"})
+                patch_document(root, task_id, lambda row: {**row, **changes})
+                latest.append({})
+        with take_lock(root, task_id, **kwargs) as held:
+            yield held
+
+    monkeypatch.setattr(task_custody, "task_custody_lock", winner_before_lock)
+    report = recover_terminal_task_files(s.root, set())
+    row = load_task_result(s.root, s.tid)
+    assert row["result"] == "Retained answer"
+    if winner == "published":
+        assert report["recovered"] == [s.tid] and not report["unresolved"]
+        assert len(s.git) == len(s.zip) == 1
+        assert all(Path(path).read_bytes() == raw for path, raw in latest[0].items())
+        archive = next(Path(item["path"]) for item in row["artifacts"] if item["kind"] == "workspace_file_outputs")
+        with zipfile.ZipFile(archive) as payload:
+            assert payload.read("large.bin") == b"old workspace bytes\0" * 16
+        from ouroboros.workspace_capture_result import local_capture
+
+        manifest = headless.current_workspace_manifest(s.root, s.tid, row)
+        _, checked, _ = local_capture(s.root, s.tid, effective_task_result(s.root, row), manifest, store_row=row)
+        assert checked["status"] == "ready_with_changes" and checked["file_results_carried"] == ["large.bin"]
+        _consumers(s.root, s.tid, "completed")
+    else:
+        assert not s.git and not s.zip
+        assert row["status"] == ("running" if winner == "reopened" else "cancelled")
+    assert report["unresolved"] == ([s.tid] if winner == "reopened" else [])
+    assert (s.tid in obligations.members(s.root, "pending_drives")) is (winner == "reopened")
+
+
+@pytest.mark.parametrize("source_status,source_attempt", [("completed", 0), ("running", 1)])
+def test_startup_requires_its_own_settled_source(startup_capture, monkeypatch, source_status, source_attempt):
+    from ouroboros.startup_task_files import recover_terminal_task_files
+
+    s = startup_capture
+    child = headless.prepare_task_drive(s.root, s.tid, "empty")
+    assert child is not None
+    write_task_result(s.root, s.tid, "completed", child_drive_root=str(child))
+    write_task_result(child, s.tid, source_status, task_attempt=source_attempt, result="Child source",
+                      workspace_root=str(s.workspace))
+    monkeypatch.setattr(headless, "write_workspace_patch_artifacts", lambda *a, **kw: pytest.fail("foreign capture"))
+    for _ in range(2):  # even after preserving the first pass's late answer and its drive
+        report = recover_terminal_task_files(s.root, set())
+        assert report["unresolved"] == [s.tid] and not report["recovered"]
+        row = load_task_result(s.root, s.tid)
+        assert row["task_attempt"] == 1 and row["result"] == "Retained answer"
+        assert row["artifact_status"] == "pending"
+        assert bool(row.get("late_attempt_results")) is (source_status == "completed")
+        assert s.tid in obligations.members(s.root, "pending_drives")
+
+
+@pytest.mark.parametrize("explicit_debt", [False, True])
+def test_startup_uncommitted_capture_is_not_a_receipt(startup_capture, monkeypatch, explicit_debt):
+    import errno
+    from ouroboros import store
+    from ouroboros.startup_task_files import recover_terminal_task_files
+
+    s = startup_capture
+    if not explicit_debt:
+        with store.open_store(s.root, write=True) as txn:
+            txn.delete_row("pending_drives", s.tid)  # the derived flag still names the first save
+    write = headless.write_task_result
+
+    def full_disk(root, task_id, status, **fields):
+        if "artifact_finalized_at" in fields:
+            raise OSError(errno.ENOSPC, "test: publication did not reach the task store")
+        return write(root, task_id, status, **fields)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(headless, "write_task_result", full_disk)
+        report = recover_terminal_task_files(s.root, set())
+    assert report["unresolved"] == [s.tid] and not report["recovered"]
+    assert len(s.git) == len(s.zip) == 1
+    unfinished = load_task_result(s.root, s.tid)
+    assert unfinished["artifact_status"] == "pending" and not unfinished.get("artifact_finalized_at")
+    with store.open_store(s.root, write=False) as txn:
+        debt = txn.get_row("pending_drives", s.tid)
+    assert debt["capture_started"] is True and debt.get("capture_only", False) is not explicit_debt
+    base = headless.task_artifacts_dir(s.root, s.tid)
+    orphan = base / "workspace_patch.json"
+    raw = orphan.read_bytes()
+    assert json.loads(raw)["status"] == "ready_with_changes"  # a complete manifest alone means nothing
+    report = recover_terminal_task_files(s.root, set())
+    assert report["recovered"] == [s.tid] and not report["unresolved"]
+    assert len(s.git) == len(s.zip) == 2
+    row = load_task_result(s.root, s.tid)
+    assert headless.current_workspace_manifest(s.root, s.tid, row).parent.parent.resolve() == (base / "captures").resolve()
+    assert orphan.read_bytes() == raw
+    assert s.tid not in obligations.members(s.root, "pending_drives")
+
+
+def test_explicit_recapture_needs_a_current_base_pointer_to_rewrite_in_place(startup_capture):
+    s = startup_capture
+    base = headless.task_artifacts_dir(s.root, s.tid)
+    previous = base / "workspace_patch.json"
+    previous.write_bytes(b"older manifest, not named by this result\n")
+    write_task_result(s.root, s.tid, "completed", artifact_status="ready")
+    headless.finalize_task_artifacts(s.root, s.task)
+    assert previous.read_bytes() == b"older manifest, not named by this result\n"
+    settled = load_task_result(s.root, s.tid)
+    assert settled["artifact_status"] == "ready_with_changes"
+    assert headless.current_workspace_manifest(s.root, s.tid, settled) != previous
+
+
+def test_startup_debt_retirement_cannot_use_a_stale_terminal_receipt(tmp_path):
+    from ouroboros import store
+    from ouroboros.task_store import patch_document
+
+    tid = "reopened-before-retire"
+    task = {"id": tid, "workspace_root": str(tmp_path / "workspace"), "task_attempt": 1}
+    row = write_task_result(tmp_path, tid, "completed", workspace_root=task["workspace_root"],
+                            task_attempt=1, artifact_status="ready_no_changes")
+    obligations.drive_started(tmp_path, task)
+    with store.open_store(tmp_path, write=False) as txn:
+        expected = txn.get_row("pending_drives", tid)
+    patch_document(tmp_path, tid, lambda live: {**live, "task_attempt": 2, "status": "running", "artifact_status": "pending"})
+    assert not obligations.drive_finished(tmp_path, task, row, recheck=True, expected_debt=expected)
+    assert tid in obligations.members(tmp_path, "pending_drives")
+    assert load_task_result(tmp_path, tid)["artifact_status"] == "pending"
+
+
+def test_startup_ready_receipt_cannot_retire_changed_explicit_debt(startup_capture, monkeypatch):
+    from ouroboros import store
+    from ouroboros.startup_task_files import recover_terminal_task_files
+
+    s = startup_capture
+    headless.finalize_task_artifacts(s.root, s.task)
+    finish = obligations.drive_finished
+
+    def handoff(root, task, row, **kw):
+        obligations.drive_started(root, {**task, "child_drive_root": str(root / "task_drives" / s.tid)})
+        return finish(root, task, row, **kw)
+
+    monkeypatch.setattr(obligations, "drive_finished", handoff)
+    report = recover_terminal_task_files(s.root, set())
+    assert report["unresolved"] == [s.tid]
+    with store.open_store(s.root, write=False) as txn:
+        assert txn.get_row("pending_drives", s.tid)["child_drive_root"] == str(s.root / "task_drives" / s.tid)
+    assert len(s.git) == len(s.zip) == 1
+
+
+def test_startup_capture_folds_receipt_once_and_late_review_still_revises_it(startup_capture, monkeypatch):
+    from ouroboros import subagent_metrics, swarm_receipt, swarm_receipt_sources
+    from ouroboros.startup_task_files import recover_terminal_task_files
+
+    s = startup_capture
+    initial = swarm_receipt.publish(s.root, s.tid)
+    scans, original = [], swarm_receipt_sources.tree_inputs
+    monkeypatch.setattr(swarm_receipt_sources, "tree_inputs",
+                        lambda *a, **kw: scans.append(a[1]) or original(*a, **kw))
+    assert recover_terminal_task_files(s.root, set())["recovered"] == [s.tid]
+    assert scans == [s.tid]  # same input starts with a receipt; former prepare + publish folded twice
+    assert load_task_result(s.root, s.tid)["swarm_receipt"] == initial
+    assert not recover_terminal_task_files(s.root, set())["recovered"] and scans == [s.tid]
+    subagent_metrics.publish(s.root, {"task_id": s.tid, "root_task_id": s.tid, "producer_id": "review:late", "actor": {
+        "id": "review:late", "task_id": s.tid, "kind": "review", "terminal": True, "end": "2026-10-22T00:00:09Z"}})
+    # Late publish has its own suffix and direct refresh paths. The boot budget
+    # is above; here the contract is that the late actor reaches the receipt.
+    late = load_task_result(s.root, s.tid)["swarm_receipt"]
+    assert late["revision"] > initial["revision"]
+    assert any(actor["id"] == "review:late" and actor["terminal"] for actor in late["actor_intervals"])
+
+
+def _legacy_files(s):
+    """Produce real legacy files, then model a recovered result whose publication is not recorded."""
+    from ouroboros import store
+    from ouroboros.task_store import patch_document
+
+    headless.finalize_task_artifacts(s.root, s.task)
+    row = load_task_result(s.root, s.tid)
+    assert row["artifact_status"] == "ready_with_changes"
+    files = {Path(item["path"]): Path(item["path"]).read_bytes() for item in row["artifacts"]}
+    assert any(p.suffix == ".zip" for p in files)
+    def lose_publication(current):
+        for key in ("artifact_status", "artifact_bundle", "artifact_error", "artifact_finalized_at", "artifacts"):
+            current.pop(key, None)
+        return {**current, "workspace_mode": "external"}
+
+    patch_document(s.root, s.tid, lose_publication)
+    with store.open_store(s.root, write=True) as txn:
+        txn.delete_row("pending_drives", s.tid)
+    assert s.tid in obligations.members(s.root, "pending_drives")  # only the derived flag remains
+    (s.workspace / "large.bin").write_bytes(b"not from the earlier work\0" * 20)
+    s.git.clear()
+    s.zip.clear()
+    return files
+
+
+@pytest.mark.parametrize("child_state", ["canonical", "adopted", "retired", "export_fails"])
+def test_startup_shows_older_shared_files_without_certifying_a_capture(startup_capture, monkeypatch, child_state):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway.tasks import api_task_artifact, api_task_get
+    from ouroboros.startup_task_files import recover_terminal_task_files
+    from ouroboros.tools.subagent_integration import _locate_child_patch
+
+    s = startup_capture
+    if child_state == "export_fails":
+        (s.workspace / "notes.txt").write_bytes(b"text\n")  # below the fixture's file-reference threshold
+    previous = _legacy_files(s)
+    if child_state != "canonical":
+        child = headless.prepare_task_drive(s.root, s.tid, "empty")
+        assert child is not None
+        write_task_result(child, s.tid, "completed", result="Retained answer", task_attempt=1,
+                          workspace_root=str(s.workspace), workspace_mode="external")
+        copied = headless.adopt_child_drive(s.root, child, s.tid)
+        assert copied["artifact_status"] == "finalizing" and copied["child_status"] == "completed"
+        if child_state == "retired":
+            assert not copied.get("child_drive_root") and not copied.get("drive_root")
+            assert copied["headless_child_drive_root"] == str(child)
+            release_store_handles(child)
+            shutil.rmtree(child)
+    absent = next(path for path in previous if path.name.endswith(".manifest.json"))
+    absent.unlink()
+    del previous[absent]
+    export_failed = child_state == "export_fails"
+    with monkeypatch.context() as fault:
+        if export_failed:
+            def export_fails(*_args):
+                raise OSError(f"cannot read {child / 'private-memory'}")
+            fault.setattr(headless, "build_memory_export", export_fails)
+        assert recover_terminal_task_files(s.root, set())["recovered"] == [s.tid]
+    stored = load_task_result(s.root, s.tid)
+    assert stored["status"] == "completed" and stored["result"] == "Retained answer"
+    assert stored["artifact_status"] == "missing" and "not captured again" in stored["artifact_error"]
+    assert ("memory export could not be saved" in stored["artifact_error"]) is export_failed
+    assert str(s.root) not in stored["artifact_error"]
+    assert not s.git and not s.zip
+    assert s.tid not in obligations.members(s.root, "pending_drives")
+    with pytest.raises(FileNotFoundError, match="historical captures remain available"):
+        headless.current_workspace_manifest(s.root, s.tid, stored)
+    ctx = SimpleNamespace(task_id="observer", drive_root=s.root, budget_drive_root=s.root, task_metadata={})
+    _, capture, _ = _locate_child_patch(ctx, s.tid)
+    assert capture["status"] == "failed" and capture["note"] == stored["artifact_error"]
+
+    app = Starlette(routes=[Route("/api/tasks/{task_id}", api_task_get),
+                           Route("/api/tasks/{task_id}/artifacts/{name}", api_task_artifact)])
+    app.state.drive_root = s.root
+    with TestClient(app) as client:
+        url = f"/api/tasks/{s.tid}"
+        detail = client.get(url).json()
+        assert detail["artifact_bundle"]["status"] == ("failed" if export_failed else "missing")
+        assert detail["artifact_error"] == stored["artifact_error"]
+        assert detail["workspace_capture"]["status"] == "missing"
+        assert not detail["workspace_capture"]["manifest"]
+        by_name = {item["name"]: item for item in detail["artifacts"]}
+        assert by_name[absent.name]["status"] == "missing"
+        assert by_name["workspace_patch.json"]["measured"] is False
+        assert client.get(f"{url}/artifacts/{absent.name}").status_code == 404
+        for path, raw in previous.items():
+            assert by_name[path.name]["kind"] == "workspace_capture_history"
+            reply = client.get(f"{url}/artifacts/{path.name}")
+            assert reply.status_code == 200 and reply.content == raw
+    if export_failed:
+        from ouroboros import task_custody
+
+        original = next(path for path in previous if path.name == "workspace_patch.json")
+        patch = next(path for path in previous if path.name == "workspace.patch")
+        archive = next(path for path in previous if path.suffix == ".zip")
+        child_base = headless.task_artifacts_dir(child, s.tid)
+        capture_kinds = {item["name"]: item["capture_kind"] for item in stored["artifacts"]
+                         if item["kind"] == "workspace_capture_history"}
+        new_rows, copies = [], {}
+        for path in (original, patch, archive, absent):
+            incoming = child_base / path.name
+            if path == archive:
+                with zipfile.ZipFile(incoming, "w") as zipped:
+                    zipped.writestr("child.txt", "A separate result")
+            else:
+                incoming.write_bytes(b"a separate child manifest" if path == original else b"later " + path.name.encode())
+            row = headless._file_artifact(capture_kinds[path.name], incoming)
+            if path == archive:
+                row["immutable"] = True
+            new_rows.append(row)
+            copies[task_custody._collision(path, row["sha256"])] = incoming.read_bytes()
+        editable = original.with_name("draft.txt")
+        editable.write_bytes(b"first draft")
+        (child_base / editable.name).write_bytes(b"second draft")
+        new_rows.append(headless._file_artifact("task_artifact", child_base / editable.name))
+        write_task_result(child, s.tid, "completed", artifacts=new_rows)
+        # Repeated adoption of the very same child bytes keeps one address per version.
+        for _ in range(2):
+            adopted_again = headless.adopt_child_drive(s.root, child, s.tid)
+            assert adopted_again["artifact_error"] == stored["artifact_error"]
+            assert not any(ref["kind"] == "task_artifact" for ref in adopted_again["child_ref_promotion"]["pending_refs"])
+            history = [item["path"] for item in adopted_again["artifacts"] if item.get("kind") == "workspace_capture_history"]
+            assert len(history) == len(set(history)) and set(map(str, copies)) <= set(history)
+            assert not any(item.get("kind") == "workspace_patch_manifest" for item in adopted_again["artifacts"])
+            assert not absent.exists() and editable.read_bytes() == b"second draft"
+            assert all(path.read_bytes() == raw for path, raw in (previous | copies).items())
+
+        # The retirement publisher reads the original child names too, even after copy-back.
+        plan = task_custody._child_store_plan(s.root.resolve(), child.resolve(), s.tid, adopted_again,
+                                            load_task_result(child, s.tid), s.root / "settlement-staging")
+        reused = {entry["rel"]: entry for entry in plan}
+        for path in copies:
+            entry = reused[path.name]
+            assert entry["row"] is None and "staged" not in entry and entry["dest_identity"]
+        with task_custody.task_custody_lock(s.root, s.tid) as held:
+            assert held
+            retired = task_custody._publish(s.root.resolve(), s.tid, plan)
+            fields = task_custody._custody_fields(adopted_again, child_base.resolve(), retired)
+            if fields:
+                write_task_result(s.root, s.tid, "completed", **fields)
+        _, checked, _ = _locate_child_patch(ctx, s.tid)
+        assert checked["status"] == "failed" and checked["note"] == stored["artifact_error"]
+        with TestClient(app) as client:
+            detail = client.get(url).json()
+            assert detail["artifact_bundle"]["status"] == "failed"
+            assert detail["workspace_capture"]["status"] == "missing" and not detail["workspace_capture"]["manifest"]
+            assert client.get(f"{url}/artifacts/{absent.name}").status_code == 404 and not absent.exists()
+            for path, raw in (previous | copies).items():
+                response = client.get(f"{url}/artifacts/{path.name}")
+                assert response.status_code == 200 and response.content == raw
+            assert client.get(f"{url}/artifacts/{original.name}").headers["x-ouroboros-artifact-identity"] == "unmeasured"
+    _consumers(s.root, s.tid, "completed")
+    write_task_result(s.root, s.tid, "completed", project_id="later-placement")
+    assert recover_terminal_task_files(s.root, set())["recovered"] == []
+    assert not s.git and not s.zip
+    assert all(path.read_bytes() == raw for path, raw in previous.items())
+
+    # Explicit recapture remains legal and its new version does not overwrite legacy files.
+    headless.finalize_task_artifacts(s.root, s.task)
+    assert len(s.git) == len(s.zip) == 1
+    current = load_task_result(s.root, s.tid)
+    assert current["artifact_status"] == "ready_with_changes"
+    assert headless.current_workspace_manifest(s.root, s.tid, current).parent.parent.name == "captures"
+    assert all(path.read_bytes() == raw for path, raw in previous.items())
+
+
+@pytest.mark.parametrize("reason", ["explicit_debt", "new_attempt", "unknown_workspace_mode", "interrupted_write"])
+def test_startup_captures_when_legacy_files_cannot_pay_the_debt(startup_capture, reason):
+    from ouroboros import store
+    from ouroboros.startup_task_files import recover_terminal_task_files
+    from ouroboros.task_store import patch_document
+
+    s = startup_capture
+    previous = _legacy_files(s)
+    if reason == "explicit_debt":
+        obligations.drive_started(s.root, {**s.task, "_phase_generation": "first-handoff"})
+    elif reason == "new_attempt":
+        patch_document(s.root, s.tid, lambda row: {**row, "artifact_status": "pending", "task_attempt": 2})
+    elif reason == "unknown_workspace_mode":
+        patch_document(s.root, s.tid, lambda row: {**row, "workspace_mode": ""})
+    else:
+        with store.open_store(s.root, write=True) as txn:
+            obligations.drive_capture_started(txn, s.tid, txn.load(s.tid))
+    assert recover_terminal_task_files(s.root, set())["recovered"] == [s.tid]
+    assert len(s.git) == len(s.zip) == 1
+    assert load_task_result(s.root, s.tid)["artifact_status"] == "ready_with_changes"
+    assert all(path.read_bytes() == raw for path, raw in previous.items())
+
+
+def test_startup_keeps_debt_if_legacy_store_is_unreadable(startup_capture, monkeypatch):
+    from ouroboros import workspace_capture_result
+    from ouroboros.startup_task_files import recover_terminal_task_files
+
+    s = startup_capture
+    previous = _legacy_files(s)
+    def unreadable(*_args):
+        raise PermissionError("cannot inspect legacy manifest")
+
+    before = result_signature(s.root, s.tid)
+    monkeypatch.setattr(workspace_capture_result, "legacy_workspace_materials", unreadable)
+    result = recover_terminal_task_files(s.root, set())
+    assert result["unresolved"] == [s.tid] and result["recovered"] == []
+    assert result_signature(s.root, s.tid) == before and not s.git and not s.zip
+    assert s.tid in obligations.members(s.root, "pending_drives")
+    assert all(path.read_bytes() == raw for path, raw in previous.items())
+
+
+@pytest.mark.parametrize("when", ["before_publication", "after_publication"])
+def test_startup_gap_cannot_clear_an_explicit_debt_that_appeared_after_selection(startup_capture, monkeypatch, when):
+    from ouroboros import workspace_capture_result
+    from ouroboros.startup_task_files import recover_terminal_task_files
+
+    s = startup_capture
+    previous = _legacy_files(s)
+    read = workspace_capture_result.legacy_workspace_materials
+    write = headless.write_task_result
+
+    def debt_arrives(*args):
+        found = read(*args)
+        assert found
+        obligations.drive_started(s.root, {**s.task, "_phase_generation": "handoff-during-selection"})
+        return found
+
+    def handoff_after_write(*args, **kw):
+        row = write(*args, **kw)
+        if kw.get("artifact_status") == "missing":
+            obligations.drive_started(s.root, {**s.task, "_phase_generation": "handoff-after-publication"})
+        return row
+
+    with monkeypatch.context() as race:
+        if when == "before_publication":
+            race.setattr(workspace_capture_result, "legacy_workspace_materials", debt_arrives)
+        else:
+            race.setattr(headless, "write_task_result", handoff_after_write)
+        report = recover_terminal_task_files(s.root, set())
+    assert not s.git and not s.zip
+    assert s.tid in obligations.members(s.root, "pending_drives")
+    if when == "after_publication":
+        assert report["recovered"] == [s.tid]
+        assert load_task_result(s.root, s.tid)["artifact_status"] == "missing"
+        assert recover_terminal_task_files(s.root, set())["unresolved"] == [s.tid]
+        assert s.tid in obligations.members(s.root, "pending_drives")
+        assert not s.git and not s.zip and all(path.read_bytes() == raw for path, raw in previous.items())
+        return  # even a later startup cannot reuse the gap to settle the independent handoff
+    assert report["unresolved"] == [s.tid]
+    assert not load_task_result(s.root, s.tid).get("artifact_status")
+    assert recover_terminal_task_files(s.root, set())["recovered"] == [s.tid]
+    assert len(s.git) == len(s.zip) == 1
+    assert all(path.read_bytes() == raw for path, raw in previous.items())
+
+
+@pytest.mark.parametrize("also_named_canonical", [False, True])
+def test_startup_adopts_the_first_answer_even_without_a_canonical_body(tmp_path, also_named_canonical):
+    from ouroboros.startup_task_files import recover_terminal_task_files
+
+    root, tid = tmp_path / "data", "only-child-answer"
+    child = headless.prepare_task_drive(root, tid, "empty")
+    assert child is not None
+    workspace = git_repository(tmp_path / "workspace", unborn=True)
+    (workspace / "first.txt").write_text("First capture belongs to the child.\n", encoding="utf-8")
+    write_task_result(child, tid, "completed", result="Answer only on its own drive", task_attempt=1,
+                      workspace_root=str(workspace), workspace_mode="external")
+    debt = {"id": tid, "child_drive_root": str(child)}
+    if also_named_canonical:
+        debt["drive_root"] = str(root)
+        other = root / "task_drives" / tid
+        other.mkdir(parents=True, exist_ok=True)
+        write_task_result(other, tid, "completed", result="Wrong source", task_attempt=2)
+    obligations.drive_started(root, debt)
+    assert load_task_result(root, tid, strict=True) is None
+    assert recover_terminal_task_files(root, set())["recovered"] == [tid]
+    settled = load_task_result(root, tid)
+    assert settled["artifact_status"] == "ready_with_changes" and settled["task_attempt"] == 1
+    assert settled["result"] == "Answer only on its own drive"
+    assert any(item["kind"] == "memory_export" for item in settled["artifacts"])

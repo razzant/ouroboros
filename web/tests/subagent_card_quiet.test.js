@@ -76,7 +76,7 @@ test('a Reviewer mark and a row switch patch the card in place, never rebuilding
     one.querySelector('[data-subagent-field="review_eligible"]').listeners.change({ target: { checked: false } });
     assert.deepEqual([one.querySelector('[data-subagent-delivery-field]').hidden,
         one.querySelector('[data-subagent-review-exception]').hidden, dom.rebuilds()], [true, true, 1]);
-    assert.equal(one.querySelector('[data-subagent-field="effort"] option[value=""]').textContent, 'Auto (chat range)');
+    assert.equal(one.querySelector('[data-subagent-field="effort"] option[value=""]').textContent, 'Auto (work’s effort)');
     assert.equal(editor.setting.items[0].enabled, false);
     assert.equal('review_eligible' in editor.setting.items[0], false);
     editor.destroy();

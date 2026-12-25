@@ -1472,6 +1472,162 @@ def test_a_probe_still_staging_is_watched_by_the_sweep_never_closed_as_unsent(tm
     assert after["remote_start_phase"] == "staging", "still its caller's: nothing closed it"
 
 
+@pytest.mark.parametrize("sweep_at_registration", [False, True])
+def test_a_claimed_probe_is_only_observed_until_its_exact_sender_returns(monkeypatch, sweep_at_registration):
+    from ouroboros import config, delegate_engine_claims, remote_stops, review_operation, store
+    from ouroboros import delegate_custody as custody
+    from ouroboros.gateways.claudexor_start_claims import ROUTES, routed
+    from ouroboros.usage_accounting import current_usage_scope
+
+    data = config.DATA_DIR
+    identity = {"pid": 123, "session": "serving", "kernel_birth": "fixture"}
+    monkeypatch.setattr(review_operation, "controller_identity", lambda: identity)
+    monkeypatch.setattr(review_operation, "controller_state", lambda *_a, **_k: "alive")
+    monkeypatch.setattr(remote_stops, "_LOOKED_UP", {})
+    claim_id = "sc-" + "d" * 32
+    now = "2026-12-14T00:00:00Z"
+    settle_bodies, creates = [], []
+
+    class ClaimProbe(_ProbeEngine):
+        def operations(self):
+            return [{"method": method, "path": path} for method, path in ROUTES]
+
+        def start_run(self, request, *, idempotency_key):
+            self.key = idempotency_key
+            assert self.consent == ("store-1", "")
+            assert current_usage_scope().non_task_operation is True
+            send = routed(idempotency_key)
+            assert send, "a compatible probe must not use the plain start"
+            return send(self, "run.create", None, request)
+
+        def handshake(self):
+            return {"storeId": self.store_identity}
+
+        def _request(self, method, path, *, json_body, headers, **_kw):
+            assert method == "POST" and headers["Idempotency-Key"] == self.key
+            echo = {"claimId": claim_id, "storeId": self.store_identity, "operation": "run.create", "threadId": None,
+                    "requestDigest": "sha256:" + "a" * 64}
+            if path == "/v2/start-claims/runs":
+                return {**echo, "state": "open", "issuedAt": now}
+            if path == f"/v2/start-claims/{claim_id}/runs":
+                creates.append(json_body)
+                _sweep_local_probe(data, self, monkeypatch)
+                raise ClaudexorUnavailable("daemon_unreachable", "create answer lost")
+            assert path == f"/v2/start-claims/{claim_id}/settle"
+            settle_bodies.append(dict(json_body))
+            if len(settle_bodies) < 3:
+                raise ClaudexorUnavailable("start_claim_pending", "decision unavailable")
+            return {**echo, "status": "refused", "decidedAt": now}
+
+    engine = ClaimProbe()
+    if sweep_at_registration:
+        register = custody.record_start_requested
+
+        def race(root, **kwargs):
+            assert register(root, **kwargs)
+            key = kwargs["invocation_id"]
+            _sweep_local_probe(data, engine, monkeypatch)  # same server, no task row and no claim yet
+            assert custody.invocation_record(data, key)["state"] == "pending"
+            monkeypatch.setattr(remote_stops, "_LOOKED_UP", {})  # exercise the independent in-create read too
+            return True
+
+        monkeypatch.setattr(custody, "record_start_requested", race)
+    answer, ended = _probe(monkeypatch, engine)
+    assert answer["ok"] is False and ended == []
+    assert len(creates) == 1 and creates[0]["authPreference"] == "subscription"
+    assert [row.get("observeOnly") for row in settle_bodies] == [True, None]
+    assert custody.invocation_record(data, engine.key)["state"] == "pending"
+    monkeypatch.setattr(remote_stops, "_LOOKED_UP", {})
+    observed = _sweep_local_probe(data, engine, monkeypatch)
+    assert any(row["action"] == "invocation_closed" for row in observed)
+    assert len(creates) == 1 and [row.get("observeOnly") for row in settle_bodies] == [True, None, None]
+    with store.open_store(data, write=False) as txn:
+        refusal = txn.get_row("custody_refused", engine.key)
+        assert refusal["failure"][delegate_engine_claims.RECEIPT]["status"] == "refused"
+        assert refusal["request"]["billing_group"] == {"billing_group_id": engine.key, "billing_group_limit_usd": None}
+    assert not list((data / "state" / "remote_engines" / "vps" / "test-session").glob("test-*"))
+
+
+def _sweep_local_probe(data, engine, monkeypatch):
+    from ouroboros import delegate_custody as custody, execution_domain
+
+    monkeypatch.setattr(execution_domain, "engine_factory", lambda *_a, **_k: lambda: engine)
+    return custody.reconcile_orphaned_runs(data, set(), gateway_factory=lambda: engine,
+        observe_pending=lambda: True, replay_pending=lambda: True, attach_remote=False)
+
+
+@pytest.mark.parametrize('status', ['refused', 'turn_sealed'])
+def test_runless_claim_retirement_survives_keep_permission_and_ssh_failures(status, monkeypatch):
+    from contextlib import nullcontext
+
+    from ouroboros import config, delegate_invocation as inv, owner_keep, remote_identity, remote_retirement as retire, store
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_custody_current import fold
+    from ouroboros.gateways import claudexor_start_claims as wire
+
+    data, key = config.DATA_DIR, 'inv-runless'
+    task, now = 'task-1', '2026-12-14T00:00:00Z'
+    payload = {'invocation_id': key, 'task_id': task, 'run_id': ''}
+    claim = {'claim_id': 'sc-' + 'b' * 32, 'store_id': REF['store'],
+        'operation': wire.RUN if status == 'refused' else wire.TURN,
+        'thread_id': None if status == 'refused' else 'thread-1', 'request_digest': 'sha256:' + 'a' * 64}
+    receipt = {**claim, 'status': status, 'decided_at': now}
+    if status == 'turn_sealed':
+        receipt.update(turn_id='turn-1', sealed_at=now)
+    assert custody.emit(data, custody.START_REQUESTED, {**payload, inv.MODE: True, 'engine_ref': dict(REF),
+        'daemon_store_id': REF['store'], 'request': {'prompt': 'p'}, 'root_task_id': task})
+    for phase in ('staging', 'posting'):
+        assert custody.emit(data, custody.REMOTE_START_PHASE, {**payload, 'phase': phase, 'connection': 'vps'})
+    assert custody.emit(data, custody.ENGINE_CLAIM, {**payload, inv.CLAIM: claim})
+    assert not custody.emit(data, custody.START_FAILED, {**payload, 'definite': True,
+        inv.RECEIPT: {**receipt, 'store_id': 'other'}})
+    assert custody.emit(data, custody.START_FAILED, {**payload, 'definite': True, inv.RECEIPT: receipt})
+    assert custody.invocation_record(data, key)['state'] == 'failed_definite'
+    with store.open_store(data, write=False) as txn:
+        duty = txn.get_row(retire.RUNLESS_DUTIES, key)
+        assert duty['staged'] is True
+    assert fold(custody.custody_rows(data))['runless'][key] == duty
+
+    original = deadline._write
+    monkeypatch.setattr(remote_identity, 'installation_id', lambda: 'fixture-install')
+    with deadline._held():
+        deadline._write({**payload, 'state': 'unconfirmed', 'engine_ref': dict(REF), 'installation_id': 'fixture-install'})
+    physical = []
+    monkeypatch.setattr(retire, '_RETIRE_DUE', {})
+    monkeypatch.setattr(retire, 'retire_staged', lambda ref, iid, *, runless, admitted:
+                        physical.append((ref, iid, runless, admitted())) or len(physical) > 1)
+    for held in ('busy', 'owner_keep'):
+        monkeypatch.setattr(owner_keep, 'gate', lambda *_a: nullcontext(held))
+        assert retire.retire_runless(data, lambda: True) == []
+    assert deadline.read(key)['state'] == 'unconfirmed' and not physical
+    monkeypatch.setattr(owner_keep, 'gate', lambda *_a: nullcontext(''))
+    monkeypatch.setattr(deadline, '_write', lambda *_a, **_k: (_ for _ in ()).throw(deadline.RecordUnwritten('busy')))
+    assert retire.retire_runless(data, lambda: True) == []
+    assert deadline.read(key)['state'] == 'unconfirmed' and not physical
+    monkeypatch.setattr(deadline, '_write', original)
+    retire._RETIRE_DUE.clear()
+    with deadline._held():
+        deadline._write({**deadline.read(key), 'engine_ref': OTHER})
+    assert retire.retire_runless(data, lambda: True) == [] and not physical
+    with deadline._held():
+        deadline._write({**deadline.read(key), 'engine_ref': dict(REF)})
+    retire._RETIRE_DUE.clear()
+    result = retire.retire_runless(data, lambda: True)
+    assert deadline.read(key)['state'] == 'terminal'
+    if status == 'refused':
+        assert not result and physical == [(REF, key, True, True)]
+        assert retire.retire_runless(data, lambda: True) == [] and len(physical) == 1  # paced, not forgotten
+        retire._RETIRE_DUE.clear()  # next admitted pass after expiry (a fresh process also starts here)
+        result = retire.retire_runless(data, lambda: True)
+    assert [row['action'] for row in result] == [retire.RUNLESS_RETIRED]
+    assert len(physical) == (2 if status == 'refused' else 0)
+    with store.open_store(data, write=False) as txn:
+        assert txn.get_row(retire.RUNLESS_DUTIES, key) is None
+        assert txn.get_row('custody_refused', key)['failure'][inv.RECEIPT] == receipt
+    # Offline repair would replay the same obligation closure without losing its refusal evidence.
+    assert fold(custody.custody_rows(data))['runless'].get(key) is None
+
+
 def test_an_owed_stop_whose_row_did_not_land_keeps_the_boots_input_and_its_retry_writes_the_rest(tmp_path, monkeypatch):
     from ouroboros import config, remote_stops
     from ouroboros import delegate_custody as custody

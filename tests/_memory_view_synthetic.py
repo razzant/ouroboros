@@ -8,6 +8,7 @@ capture-shape test in ``test_memory_view_floor`` keeps the two from drifting.
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import datetime
 from typing import Any, Dict, List, Optional
@@ -59,6 +60,30 @@ def pages(count: int, chars: int, room: str = "1") -> List[Dict[str, Any]]:
     return [{"kind": "page", "id": f"page-{i:03d}", "room_id": room, "label": "Main",
              "period": f"{mv._minute(_ts(40 + i))} → {mv._minute(_ts(40 + i, 600))}", "text": f"Page {i}. " + prose(chars),
              "status": "", "stamp": "", "fixes": []} for i in range(count)]
+
+
+def placed_pages(count: int, chars: int, room: str = "1") -> List[Dict[str, Any]]:
+    """``pages`` as ``memory_view._story_pages`` captures them for the floor: each with its lead rule and its place in
+    the story's order (``floor_order``: covered-period start, then the record's sequence), oldest first."""
+    from ouroboros.chronicle_lead import LEAD_RULE_VERSION
+
+    return [dict(page, lead_rule=LEAD_RULE_VERSION, floor_order=[1_000 + i, 100 + i])
+            for i, page in enumerate(pages(count, chars, room))]
+
+
+def held_plan(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, sequence: Optional[int] = 10_000) -> Any:
+    """A plan holding ``snapshot`` at ``level`` in every mode, as a parent's tool context carries its view
+    (``context_fit_plan``): the capture's JSON and chronicle sequence, one projection's floor fact and its receipt."""
+    from types import SimpleNamespace
+
+    from ouroboros import memory_floor
+
+    facts = memory_floor.view_receipt(snapshot, mv.render_story(snapshot, level), "", memory_floor.view_facts(
+        snapshot, level, window_tokens=None, mode="max", allowances={}))
+    shown = SimpleNamespace(memory_facts=facts)
+    core = SimpleNamespace(memory_view=canonical_view(snapshot), memory_view_sequence=sequence)
+    return SimpleNamespace(core=core, max_projection=shown, low_projection=shown, nano_projection=shown,
+                           projection=lambda _mode: shown)
 
 
 def marks(count: int = 12) -> List[Dict[str, Any]]:

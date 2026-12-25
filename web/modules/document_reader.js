@@ -831,7 +831,10 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         listen(dialog, 'keydown', (event) => {
             current.body.classList.remove('is-quiet-focus');
             if (current.kind === 'image' && !current.sceneChromeVisible && event.key !== 'Escape') setSceneChrome(current, true);
-            if (current.kind === 'image' && current.loaded && current.viewport && event.key !== 'Escape') {
+            // The plain keys move the picture; with ⌘, Ctrl or Alt they are the window's (its size, a browser's zoom), and
+            // one the app has already answered (interface_size.js) is not the picture's too.
+            if (current.kind === 'image' && current.loaded && current.viewport && event.key !== 'Escape'
+                && !event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.altKey) {
                 if (current.viewport.handleKey(event.key)) event.preventDefault();
             }
         });

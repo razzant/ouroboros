@@ -8,7 +8,58 @@
 // taller than its box) shows only its viewport of it: all of its content must have been in view, by
 // parts while it scrolls too. Rows an overlay lies over are not in view (`visibleRows`).
 
-import { fetchJson } from './api_client.js';
+import { apiFetch, fetchJson, withinRequestLifetime } from './api_client.js';
+
+const record = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+const readablePreferences = (prefs) => record(prefs) && prefs.unreadable !== true;
+const completeSeenSnapshot = (prefs) => (prefs.main_seen_revision === null || Number.isSafeInteger(prefs.main_seen_revision))
+    && record(prefs.project_seen_revision) && record(prefs.read_ahead_revisions);
+
+function readPreferences(etag = '') {
+    return withinRequestLifetime(async (signal) => {
+        const response = await apiFetch('/api/ui/preferences', { cache: 'no-store', signal,
+            headers: etag ? { 'If-None-Match': etag } : undefined });
+        return { response, prefs: response.ok ? await response.json() : null };
+    });
+}
+
+/** Boot restores widths once; its older response can contribute cursor facts, but never the poll validator. */
+export function readInitialPreferences() {
+    return readPreferences().then(({ prefs }) => readablePreferences(prefs) ? prefs : null, () => null);
+}
+
+/** Shared cursor polling is independent of boot; only a complete, applied poll can supply its validator. */
+export function createSharedSeenReader(apply, canPoll) {
+    let etag = '', pending = null, dispatched = false, trailing = false;
+    function refresh() {
+        if (pending) {
+            trailing ||= dispatched && canPoll();
+            return pending;
+        }
+        // Main and Projects can ask in the same snapshot's application. Let both join before dispatch.
+        pending = Promise.resolve().then(async () => {
+            if (!canPoll()) return null;
+            dispatched = true;
+            const sentTag = etag;
+            const { response, prefs } = await readPreferences(sentTag);
+            dispatched = false;
+            const tag = response.headers.get('ETag');
+            if (response.status === 304 && sentTag && tag === sentTag) return null;
+            etag = '';
+            if (!readablePreferences(prefs)) return null;
+            apply(prefs);
+            if (response.status === 200 && completeSeenSnapshot(prefs) && /^(W\/)?"[!#-~\x80-\xff]*"$/.test(tag || '')) etag = tag;
+            return prefs;
+        }).catch(() => { etag = ''; return null; }).finally(() => {
+            const again = trailing;
+            pending = null;
+            dispatched = trailing = false;
+            if (again && canPoll()) void refresh();
+        });
+        return pending;
+    }
+    return refresh;
+}
 
 let spans = {};  // {chat_id: [[from, to], ...]}: the host's answers, joined (a later answer may arrive first)
 const listeners = new Set();
@@ -194,7 +245,7 @@ function coversArea(rects, width, height) {
  * reading area (`project_read_state.readBand`); `shown()` says the room is the one on screen.
  * `sample()` runs at every reading moment the receipt notes (scroll edges, paints, arrivals), when a
  * part inside the feed scrolls, and when what concealed a message not read yet goes away (its own
- * listener and observer; `dispose` removes both).
+ * listener and observer; `dispose` removes both). `flush()` reads a part's scroll still waiting for its frame.
  */
 export function createSharedReadTracker({ chatId, feed, band, shown, post = postSharedRead }) {
     const room = String(Number(chatId) || 0);
@@ -268,11 +319,21 @@ export function createSharedReadTracker({ chatId, feed, band, shown, post = post
             }
         }
     }
-    // A part inside the feed that scrolls (a wide table, a long code block) moves what it shows: a reading moment.
-    const inner = (event) => { if (event.target !== feed) sample(); };
+    // A part inside the feed that scrolls (a wide table, a long code block) moves what it shows: a reading moment, read
+    // on its frame, once, still before paint (laid out inside a scroll event, WebKit can drop that part's own scroll
+    // anchoring). One still waiting is taken by `flush`, which the room calls while it still shows, before it hides or
+    // goes; `dispose` drops it unmeasured.
+    let frame = 0;
+    const take = () => { frame = 0; sample(); };
+    const drop = () => { if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame); frame = 0; };
+    const inner = (event) => {
+        if (event.target === feed || frame) return;
+        if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(take); else sample();
+    };
     feed?.addEventListener?.('scroll', inner, { capture: true, passive: true });
     return {
         sample,
+        flush() { if (frame) { drop(); sample(); } },
         release(node) {
             const address = node?.dataset?.rowAddress;
             if (seen.get(address)?.node === node) seen.delete(address);
@@ -280,6 +341,7 @@ export function createSharedReadTracker({ chatId, feed, band, shown, post = post
         },
         dispose() {
             feed?.removeEventListener?.('scroll', inner, { capture: true });
+            drop();
             unwatch();
             seen.clear();
             sent.clear();

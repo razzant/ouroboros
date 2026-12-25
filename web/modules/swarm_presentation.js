@@ -7,8 +7,11 @@
 // has no line; not knowing is not that proof.
 import { SUBAGENTS_MARK } from './composer_subagents.js';
 import { formatUsd2 } from './utils.js';
+import { fmt, patchChromeAttribute, tx } from './i18n.js';
 
-const counted = (count, one) => `${count} ${one}${count === 1 ? '' : 's'}`;
+const quantified = (n, one, many) => n ? [n === 1 ? one : many, { n }] : null;
+const say = ([source, values]) => values ? fmt(source, values) : tx(source);
+const receiptParts = new WeakMap();
 const recorded = (value) => (typeof value === 'number' && Number.isFinite(value))
     || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Date.parse(value)));
 
@@ -66,13 +69,14 @@ function helperWords(detail, efficiency) {
     const noted = efficiency?.subagent_count;
     const requested = Math.max(Number.isInteger(noted) && noted > 0 ? noted : 0, new Set([...children, ...started]).size);
     const failed = Array.isArray(receipt?.refused_starts) ? receipt.refused_starts.filter((row) => row && typeof row === 'object').length : 0;
-    const words = started.size
-        ? (requested > started.size ? [`${counted(requested, 'subagent')} requested`, `${started.size} started`] : [`${counted(started.size, 'subagent')} started`])
-        : requested ? [`${counted(requested, 'subagent')} requested`, ...(knowsTree(receipt) && !open.size ? ['none started'] : [])] : [];
-    words.push(...(failed ? [`${counted(failed, 'subagent start')} failed`] : []),
-        ...(open.size ? [`${counted(open.size, 'subagent start')} unconfirmed`] : []));
-    if (words.length) return words;
-    return triedNoHelper(receipt, efficiency, rootId) ? [] : ['subagents unknown'];
+    const showRequested = requested > started.size;
+    const words = [showRequested && quantified(requested, '{n} subagent requested', '{n} subagents requested'),
+        started.size ? (showRequested ? ['{n} started', { n: started.size }]
+            : quantified(started.size, '{n} subagent started', '{n} subagents started'))
+            : requested && knowsTree(receipt) && !open.size && ['none started'],
+        quantified(failed, '{n} subagent start failed', '{n} subagent starts failed'),
+        quantified(open.size, '{n} subagent start unconfirmed', '{n} subagent starts unconfirmed')].filter(Boolean);
+    return words.length || triedNoHelper(receipt, efficiency, rootId) ? words : [['subagents unknown']];
 }
 
 function ownBubble(feed, row) {
@@ -89,11 +93,11 @@ export function markSwarmLabel(feed, row, bubble = ownBubble(feed, row)) {
     const doc = time.ownerDocument;
     const label = doc.createElement('span');
     label.className = 'msg-swarm';
-    label.title = 'Sent while Subagents was on Swarm';
+    label.setAttribute('data-i18n-skip', '');
     label.innerHTML = `<svg viewBox="0 0 184 184" aria-hidden="true">${SUBAGENTS_MARK}</svg>`;
     const word = doc.createElement('span');
-    word.textContent = 'Swarm';
     label.append(word);
+    saySwarmLabel(label);
     const dot = doc.createElement('span');
     dot.className = 'msg-swarm-sep';
     dot.setAttribute('aria-hidden', 'true');
@@ -102,8 +106,15 @@ export function markSwarmLabel(feed, row, bubble = ownBubble(feed, row)) {
     return true;
 }
 
-/** A Swarm root's line from its recorded facts: null while none are in this read, '' when they prove nothing to say. */
-function swarmReceiptLine(detail) {
+function saySwarmLabel(label) {
+    const title = 'Sent while Subagents was on Swarm';
+    patchChromeAttribute(label, 'title', title, tx(title));
+    const word = label.lastElementChild, words = tx('Swarm');
+    if (word && word.textContent !== words) word.textContent = words;
+}
+
+/** A Swarm root's bounded display facts: null while absent in this read, no helpers when they prove nothing to say. */
+function swarmReceiptParts(detail) {
     const metadata = detail?.metadata;
     if (metadata?.subagents_mode !== 'swarm' || detail.parent_task_id || metadata.parent_task_id) return null;
     const efficiency = detail.swarm_efficiency && typeof detail.swarm_efficiency === 'object' ? detail.swarm_efficiency : null;
@@ -112,30 +123,38 @@ function swarmReceiptLine(detail) {
     // A start is said only from a start fact: the receipt's actors. Without one, what is known is the requests
     // (`subagent_count` counts emitted children, refused ones too).
     const helpers = helperWords(detail, efficiency);
-    if (!helpers.length) return '';
+    if (!helpers.length) return { helpers };
     const attempts = (Array.isArray(cost?.attempts) ? cost.attempts : []).filter((attempt) => attempt && typeof attempt === 'object');
     const models = new Set(attempts.map((attempt) => String(attempt.model || '')).filter(Boolean)).size;
     // A session is its task: a resumed session is one more attempt of the same session.
     const sessions = new Set(attempts.filter((attempt) => attempt.kind === 'subscription_session')
         .map((attempt) => String(attempt.task_id || attempt.attempt_id || ''))).size;
-    const known = Number(cost?.known_final_usd) > 0 ? `${formatUsd2(cost.known_final_usd)} known` : '';
+    const known = Number(cost?.known_final_usd) > 0 ? formatUsd2(cost.known_final_usd) : '';
     const open = Math.trunc(Number(cost?.unknown_attempts) || 0);
-    return ['Swarm', ...helpers, models && counted(models, 'model'),
-        [known, open > 0 ? `${open} not final` : ''].filter(Boolean).join(' + '),
-        sessions && counted(sessions, 'subscription session')].filter(Boolean).join(' · ');
+    return { helpers, models, known, open, sessions };
+}
+
+function swarmReceiptLine({ helpers, models, known, open, sessions }) {
+    if (!helpers.length) return '';
+    return [tx('Swarm'), ...helpers.map(say), models && say(quantified(models, '{n} model', '{n} models')),
+        [known && fmt('{amount} known', { amount: known }), open > 0 && fmt('{n} not final', { n: open })].filter(Boolean).join(' + '),
+        sessions && say(quantified(sessions, '{n} subscription session', '{n} subscription sessions'))].filter(Boolean).join(' · ');
 }
 
 /** The one line a Swarm root's card says from its recorded facts, or '' when it has none to say. */
 export function swarmReceiptText(detail) {
-    return swarmReceiptLine(detail) || '';
+    const parts = swarmReceiptParts(detail);
+    return parts ? swarmReceiptLine(parts) : '';
 }
 
 /** The receipt line, first in a root card's foot, once the root's detail carries its facts; an event or a row without
  *  them changes nothing, and facts that leave nothing to say take the line away. */
 export function syncSwarmReceipt(record, detail) {
-    const text = record?.root && record.footEl && !record.isSubagent ? swarmReceiptLine(detail) : null;
-    if (text === null || (record.swarmReceiptEl?.textContent ?? '') === text) return false;
+    const parts = record?.root && record.footEl && !record.isSubagent ? swarmReceiptParts(detail) : null;
+    if (!parts) return false;
+    const text = swarmReceiptLine(parts);
     if (!text) {
+        if (!record.swarmReceiptEl) return false;
         record.swarmReceiptEl.remove();
         record.swarmReceiptEl = null;
         return true;
@@ -146,6 +165,19 @@ export function syncSwarmReceipt(record, detail) {
         record.swarmReceiptEl.setAttribute('data-i18n-skip', '');
         record.footEl.prepend(record.swarmReceiptEl);
     }
+    receiptParts.set(record.swarmReceiptEl, parts);
+    if (record.swarmReceiptEl.textContent === text) return false;
     record.swarmReceiptEl.textContent = text;
     return true;
+}
+
+/** Repaint the mounted chrome from its own bounded facts, under the room's passive language write. */
+export function resaySwarmLabels(feed) {
+    for (const label of feed.querySelectorAll('.msg-swarm')) saySwarmLabel(label);
+    for (const label of feed.querySelectorAll('.chat-live-swarm-receipt')) {
+        const parts = receiptParts.get(label);
+        if (!parts) continue;
+        const words = swarmReceiptLine(parts);
+        if (label.textContent !== words) label.textContent = words;
+    }
 }

@@ -46,9 +46,70 @@ def test_a_letter_becomes_an_agent_authored_root_in_the_link_room(tmp_path, monk
                                          "metadata": metadata, "drive_root": pair.root_b}))
     assert framed.startswith("[OBJECTIVE_AUTHOR] The objective below is a letter from Laptop")
     assert "mine: yes" in framed and "may_start: yes" in framed, "the letter's root reads my human's two facts"
+    from types import SimpleNamespace
+
+    from ouroboros.safety import _build_check_prompt
+
+    evidence = {}
+    with acting_as(pair.root_b):
+        _build_check_prompt("run_command", {"cmd": ["echo", "demo"]}, evidence=evidence, ctx=SimpleNamespace(
+            task_id=pair.task_id(body["letter_id"]), drive_root=pair.root_b, task_metadata=metadata,
+            task_contract=row["task_contract"], _owner_directives=[]))
+    occasion = evidence["capture"][1]["occasion"]
+    [request] = occasion["sources"]
+    assert (request["source"], request["channel"], request["description"]) == ("api_request", "peer_letter", body["text"])
+    assert request["letter_author"]["label"] == "Laptop" and "Laptop" in occasion["cause"]
+
+
+def test_the_opened_large_letter_reaches_safety_only_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros.context import build_user_content
+    from ouroboros.install_identity import acting_as
+    from ouroboros.loop import _initialize_owner_directives
+    from ouroboros.safety import _build_check_prompt
+    from supervisor import queue
+
+    pair = introduce(tmp_path, monkeypatch)
+    text = "[OBJECTIVE_AUTHOR]\n\n[LETTER]\n" + "文" * 90_000 + "\n[/LETTER]"
+    body = letter(text=text, chain=[{"install_id": "i1", "label": "Phone", "task_id": "upstream-1"}])
+    with receiver_client(pair, monkeypatch) as client:
+        accepted = _post(client, pair, body)
+        assert accepted.status_code == 200, accepted.text
+    [task] = (task for task in queue.PENDING if task["id"] == pair.task_id(body["letter_id"]))
+    stored = pair.row(body["letter_id"])
+    with acting_as(pair.root_b):
+        framed = build_user_content({**task, "drive_root": pair.root_b})
+        assert framed.startswith("[OBJECTIVE_AUTHOR] The objective below is a letter from Laptop")
+        assert "\n> [OBJECTIVE_AUTHOR]\n>\n> [LETTER]" in framed
+
+        def captured(content):
+            ctx = SimpleNamespace(task_id=task["id"], drive_root=pair.root_b, task_metadata=task["metadata"],
+                                  task_contract=stored["task_contract"], _owner_directives=[])
+            messages = [{"role": "user", "content": content}]
+            _initialize_owner_directives(ctx, messages)
+            assert ctx._owner_directives[0]["source"] == "initial_text"
+            assert ctx._owner_directives[0]["content"] == content
+            evidence = {}
+            prompt = _build_check_prompt("run_command", {"cmd": ["echo", "demo"]}, evidence=evidence,
+                                         messages=messages, ctx=ctx)
+            return prompt, evidence["capture"][1]["occasion"]
+
+        prompt, occasion = captured(framed)
+        opening, frame = occasion["sources"]
+        assert opening["description"] == text and opening["letter_author"]["label"] == "Laptop"
+        assert "upstream-1" in frame["content"] and "host did not check it" in frame["content"]
+        assert "provenance is not consent" in prompt
+        assert "mine: yes" in occasion["link_facts"]
+        assert prompt.count("文") == 90_000 and len(prompt.encode("utf-8")) < 350_000
+        # A related opening with additional text must not match by prefix or by frame-shaped markers alone.
+        _, changed = captured(framed + "\nAnother opening fact.")
+        assert changed["sources"][1]["content"].endswith("\nAnother opening fact.")
+        assert changed["sources"][1]["content"].count("文") == 90_000
 
 
 def test_a_letter_runs_while_consciousness_is_off_and_outside_its_allowance(tmp_path, monkeypatch):
+    from ouroboros.presence_admission import focus_enabled
     from supervisor import consciousness_carriers, queue
 
     pair = introduce(tmp_path, monkeypatch)
@@ -56,14 +117,91 @@ def test_a_letter_runs_while_consciousness_is_off_and_outside_its_allowance(tmp_
     with receiver_client(pair, monkeypatch) as client:
         assert _post(client, pair, body).status_code == 200
         task = next(row for row in queue.PENDING if row["id"] == pair.task_id(body["letter_id"]))
-    monkeypatch.setattr("supervisor.state.control_is", lambda _state, key, default=None: False
-                        if key == "bg_consciousness_enabled" else default)
-    monkeypatch.setattr("supervisor.state.load_state", lambda *args, **kwargs: {})
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root: False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, **_kw: False)
+    assert not focus_enabled(pair.root_b), "the receiver's saved Off also holds place attention"
     own = {"metadata": {"work_kind": "consciousness", "initiator": "consciousness"}}
     assert consciousness_carriers.autonomous_work_enabled(own, pair.root_b) is False, "the switch is off"
     assert consciousness_carriers.autonomous_work_enabled(task, pair.root_b) is True, "the letter still starts"
     assert queue.counts_as_consciousness_root(task) is False, "no consciousness slot or daily allowance"
+
+
+def test_new_work_uses_the_panic_decision_but_answers_do_not(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros.gateway import peer_letters_api as api
+    from ouroboros.peer_links import DOOR_REFUSALS
+
+    place = SimpleNamespace(state="active")
+    records = SimpleNamespace(places={"fixture": place}, peer=lambda _: {"mine": True, "may_start": True})
+    monkeypatch.setattr(api, "_places", lambda _: records)
+    caller = {"place_id": "fixture", "code_confirmed": True}
+    checks = []
+    pending = False
+    saved = {"bg_consciousness_enabled": False, "bg_consciousness_stop_source": "owner"}
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root, *, strict: checks.append(root) or pending)
+    monkeypatch.setattr("supervisor.state.read_state", lambda _: SimpleNamespace(projection=lambda: dict(saved)))
+    assert api._admission(tmp_path, caller, new_work=True) == (None, place)
+    saved["bg_consciousness_stop_source"] = "panic"
+    assert api._admission(tmp_path, caller, new_work=True) == (DOOR_REFUSALS["panic"], place)
+    saved["bg_consciousness_stop_source"] = "owner"
+    pending = True
+    assert api._admission(tmp_path, caller, new_work=True) == (DOOR_REFUSALS["panic"], place)
+    assert api._admission(tmp_path, caller, new_work=False) == (None, place)
+    assert checks == [tmp_path] * 3
+
+
+def test_new_work_card_and_switch_preview_share_the_door_veto(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import peer_link_store, peer_links, place_projection
+    from ouroboros.consciousness_view import switch_preview
+    from ouroboros.gateway import peer_letters_api as api
+
+    place = SimpleNamespace(place_id="fixture", connector="ouroboros", state="active")
+    peer = {"mine": True, "may_start": True}
+    records = SimpleNamespace(places={place.place_id: place}, peer=lambda _: peer)
+    caller = {"place_id": place.place_id, "code_confirmed": True}
+    monkeypatch.setattr(api, "_places", lambda _: records)
+    monkeypatch.setattr(peer_links, "link_of_place", lambda *_: ("fixture-link", {"code_confirmed_at": "checked"}))
+    monkeypatch.setattr(place_projection, "switch_state", lambda *_: "unknown")
+    controls = {}
+    monkeypatch.setattr("supervisor.state.read_state", lambda _: SimpleNamespace(projection=lambda: controls))
+
+    def observed_panic(_root, *, strict):
+        assert strict  # the conservative veto must not be mistaken for evidence of Panic
+        if isinstance(observed, Exception):
+            raise observed
+        return observed
+
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", observed_panic)
+    for enabled, source, observed, hold in (
+        (True, "unknown", False, ""),
+        (False, "owner", False, ""),
+        (False, "unknown", False, ""),
+        (False, "panic", False, "panic"),
+        (True, "unknown", True, "panic"),
+        (True, "unknown", OSError("unreadable input"), "panic_input_unreadable"),
+        (True, "unknown", ValueError("invalid receipt"), "panic_input_unreadable"),
+    ):
+        controls.update(bg_consciousness_enabled=enabled, bg_consciousness_stop_source=source)
+        effect = peer_links.place_permissions(tmp_path, place, peer)
+        letters = place_projection.letters_can_start_work(tmp_path, records=records)
+        line = switch_preview("off", [], letters=letters)["lines"][0]
+        facts = peer_links.peer_facts_line(peer, effect)
+        assert letters is (not hold)
+        assert effect == {"messages": True, "assignments": letters, "reason": hold}
+        assert ("your Ouroboroses ask for work" in line) is letters
+        assert ("starts ordinary work" in facts) is letters
+        assert api._admission(tmp_path, caller, new_work=True) == (peer_links.DOOR_REFUSALS.get(hold), place)
+        assert api._admission(tmp_path, caller, new_work=False) == (None, place)
+        if hold == "panic_input_unreadable":
+            assert "Panic input or its receipt could not be read" in facts and "a Panic stopped" not in facts
+
+    def unreadable_link(*_):
+        raise peer_link_store.PeerLinkError("unknown", "fixture registry unavailable")
+
+    monkeypatch.setattr(peer_links, "link_of_place", unreadable_link)
+    assert place_projection.letters_can_start_work(tmp_path, records=records) is None
 
 
 def test_the_letter_ceiling_binds_its_root_and_its_helpers(tmp_path, monkeypatch):
@@ -133,9 +271,10 @@ def _refusal_cases(pair, client, monkeypatch):
     reply = letter(in_reply_to={"letter_id": accepted["letter_id"], "question_id": question["question_id"]})
     assert _post(client, pair, reply).status_code == 200
     yield "question_closed", _post(client, pair, {**reply, "letter_id": "again-" + reply["letter_id"]})
-    monkeypatch.setattr("supervisor.state.budget_remaining", lambda *args, **kwargs: 0.0)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # new work opens on Main: an API route no catalog prices
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # spent
     yield "no_budget", _post(client, pair, letter())
-    monkeypatch.setattr("supervisor.state.budget_remaining", lambda *args, **kwargs: float("inf"))
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: None)  # no limit
     with acting_as(pair.root_b):
         edit_place(pair.root_b, pair.place_b, "set_peer", author=AUTHOR_OWNER, mine=True, may_start=False)
     yield "peer_may_not_start", _post(client, pair, letter())
@@ -145,6 +284,10 @@ def _refusal_cases(pair, client, monkeypatch):
 
 
 def test_every_refusal_comes_before_any_work_and_leaves_an_audit_row(tmp_path, monkeypatch):
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
+
     import supervisor.queue as queue
 
     pair = introduce(tmp_path, monkeypatch)
@@ -162,6 +305,33 @@ def test_every_refusal_comes_before_any_work_and_leaves_an_audit_row(tmp_path, m
                     "question_closed", "no_budget", "peer_may_not_start", "link_paused"}
     for row in events(pair.root_b):
         assert pair.secret_a() not in str(row), "an audit row never carries a key"
+
+
+def test_a_spent_budget_refuses_only_a_work_letter_that_needs_paid_admission(tmp_path, monkeypatch):
+    """Owner 2A at the letter door: with the total budget spent, a work letter whose new work's first call needs paid
+    admission is 409 ``no_budget`` before any work; one that can still run free (a subscription or local route, a $0
+    tariff the door reads on its own thread) is accepted and queued as at room."""
+    import supervisor.queue as queue
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # spent
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    pair = introduce(tmp_path, monkeypatch)
+    with receiver_client(pair, monkeypatch) as client:
+        for main, local, accepted in (("claudexor::codex=gpt-6-astra", "", True), ("local-model", "true", True),
+                                      ("vendor/free-model", "", True), ("vendor/paid-model", "", False),
+                                      ("openai::gpt-5.2", "", False)):
+            monkeypatch.setenv("OUROBOROS_MODEL", main)
+            monkeypatch.setenv("USE_LOCAL_MAIN", local)
+            body = letter()
+            response = _post(client, pair, body)
+            queued = pair.task_id(body["letter_id"]) in [row["id"] for row in queue.PENDING]
+            if accepted:
+                assert response.status_code == 200 and response.json()["state"] == "accepted_running", response.text
+            else:
+                assert response.status_code == 409 and response.json()["refusal_code"] == "no_budget", response.text
+            assert queued is accepted, main
+    assert [read[0] for read in tariffs.reads] == ["vendor/free-model", "vendor/paid-model"]
 
 
 def test_a_repeated_letter_is_one_record(tmp_path, monkeypatch):
@@ -260,7 +430,8 @@ def test_ask_sender_waits_and_the_answer_wakes_the_same_root(tmp_path, monkeypat
             answer = _ask_sender(ctx, question="Which folder do you mean?")
             checkpoint = checkpoint_owner_wait(ctx, [], {}, {}, 1, [], set())
         assert answer.startswith("OK: question ") and ctx._owner_wait_requested.startswith("peer-question:")
-        assert reads == [("place_reply", {"text": "Which folder do you mean?", "place_id": pair.place_b})], reads
+        assert [(tool, subject["text"], subject["place_id"]) for tool, subject in reads] == [
+            ("place_reply", "Which folder do you mean?", pair.place_b)], reads
         assert (checkpoint["reason"], checkpoint["quiz_id"]) == ("owner", "")
         status = client.get(f"/api/letters/{body['letter_id']}", headers=pair.headers()).json()
         assert status["state"] == "needs_input"
@@ -398,7 +569,7 @@ def test_every_route_checks_the_link_as_it_stands_and_a_paused_link_still_reads_
 def test_one_letter_id_is_one_outcome_on_its_link(tmp_path, monkeypatch):
     """An id that carried an answer never becomes a new letter or another answer, and an id that started work never
     becomes an answer; the answer's receipt is read by address, outside the registry, and leaves with the link."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from ouroboros.peer_letters import ask
 
@@ -424,11 +595,11 @@ def test_one_letter_id_is_one_outcome_on_its_link(tmp_path, monkeypatch):
             reply["letter_id"], "an answer's id reads the letter it answered"
     assert pair.row(second["letter_id"])["peer_questions"][asked[second["letter_id"]]]["state"] == "open"
     with acting_as(pair.root_b):
-        assert "replies" not in peer_links.read_registry(pair.root_b)
-        receipt = peer_links.reply_receipt(pair.root_b, pair.link_id, reply["letter_id"])
+        assert "replies" not in peer_link_store.read_registry(pair.root_b)
+        receipt = peer_link_store.reply_receipt(pair.root_b, pair.link_id, reply["letter_id"])
         assert receipt["target_task_id"] == pair.task_id(first["letter_id"])
         peer_links.revoke(pair.root_b, pair.link_id)
-        assert not peer_links._receipt_path(pair.root_b, pair.link_id, reply["letter_id"]).exists()
+        assert not peer_link_store._receipt_path(pair.root_b, pair.link_id, reply["letter_id"]).exists()
 
 
 def test_the_links_cancel_is_its_own_stop_and_the_stops_owner_judges_a_settled_root(tmp_path, monkeypatch):
@@ -499,7 +670,7 @@ def test_the_result_route_gives_the_addressed_projection_and_nothing_of_the_raw_
 def test_an_answer_whose_receipt_cannot_be_written_is_a_typed_503_and_moves_nothing(tmp_path, monkeypatch):
     """The receipt is the first effect of an answer: a disk that refuses it answers 503 (ask again), the question
     stays open and nothing reaches the asking root; the same answer later lands once."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.install_identity import acting_as
     from ouroboros.owner_mailbox import drain_owner_entries
     from ouroboros.peer_letters import ask
@@ -511,7 +682,7 @@ def test_an_answer_whose_receipt_cannot_be_written_is_a_typed_503_and_moves_noth
 
     pair = introduce(tmp_path, monkeypatch)
     body = letter()
-    real_write = peer_links.atomic_write_json
+    real_write = peer_link_store.atomic_write_json
     with receiver_client(pair, monkeypatch) as client:
         assert _post(client, pair, body).status_code == 200
         with acting_as(pair.root_b):
@@ -522,11 +693,11 @@ def test_an_answer_whose_receipt_cannot_be_written_is_a_typed_503_and_moves_noth
         def refusing(*args, **kwargs):  # the disk refuses the receipt, for now
             raise OSError(28, "No space left on device (fictional)")
 
-        monkeypatch.setattr(peer_links, "atomic_write_json", refusing)
+        monkeypatch.setattr(peer_link_store, "atomic_write_json", refusing)
         refused = _post(client, pair, reply)
         assert refused.status_code == 503 and refused.json()["refusal_code"] == "peer_links_unreadable", refused.text
         assert pair.row(body["letter_id"])["peer_questions"][question_id]["state"] == "open"
-        assert replies() == [] and peer_links.reply_receipt(pair.root_b, pair.link_id, reply["letter_id"]) is None
-        monkeypatch.setattr(peer_links, "atomic_write_json", real_write)
+        assert replies() == [] and peer_link_store.reply_receipt(pair.root_b, pair.link_id, reply["letter_id"]) is None
+        monkeypatch.setattr(peer_link_store, "atomic_write_json", real_write)
         assert _post(client, pair, reply).status_code == 200
     assert len(replies()) == 1 and pair.row(body["letter_id"])["peer_questions"][question_id]["state"] == "answered"

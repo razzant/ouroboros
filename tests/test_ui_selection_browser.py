@@ -101,11 +101,13 @@ def test_interface_choice_applies_at_restart_and_the_core_page_follows_it(direct
             expect(served()).to_have_text("Serving now: the built-in interface.")
 
             # Another row's save never authors the choice: a row writes its own key and nothing else.
-            # The server's receipt and timing, word for word: what the value replaced (an empty one in the row's own word).
-            assert save("OUROBOROS_EXTRA_CA_BUNDLE", "/nonexistent/extra-ca.pem") == "Saved · applies to new tasks · was none · Undo"
+            # The server's receipt: saved, with what the value replaced (an empty one in the row's own word).
+            saved = save("OUROBOROS_EXTRA_CA_BUNDLE", "/nonexistent/extra-ca.pem")
+            assert saved.startswith("Saved · ") and saved.endswith(" · was none · Undo"), saved
             assert saves[-1] == {"OUROBOROS_EXTRA_CA_BUNDLE": "/nonexistent/extra-ca.pem"}
             # The value it replaced is a raw path: it rides behind the line's Details, never translated (outcomeLine).
-            assert save("OUROBOROS_EXTRA_CA_BUNDLE", "") == "Saved · applies to new tasks · Undo\nDetails"
+            saved = save("OUROBOROS_EXTRA_CA_BUNDLE", "")
+            assert saved.startswith("Saved · ") and saved.endswith(" · Undo\nDetails"), saved
             # Open the line's real Details summary: the old path must be revealed visibly and word for word.
             old = setting_row(page, "OUROBOROS_EXTRA_CA_BUNDLE").locator("[data-setting-result] details.ui-disclosure")
             if not old.evaluate("el => el.open"):

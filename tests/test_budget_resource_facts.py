@@ -211,6 +211,20 @@ def test_unbounded_fallback_is_explicit_without_nonfinite_json(root, monkeypatch
     json.dumps(row, allow_nan=False)
 
 
+def test_a_disabled_stop_says_what_still_stops_and_every_other_state_keeps_the_whole_rule():
+    disabled = pacing.resolve_cost_ceiling(10, {})
+    shown = pacing.cost_ceiling_disclosure(disabled)
+    assert shown["state"] == pacing.COST_CEILING_DISABLED and shown["allocation"] == "unreserved_shared_pool"
+    assert shown["rule"].startswith("No early in-task cost stop") and "monetary caps stop" in shown["rule"]
+    assert "hard tree cap" in shown["rule"] and "Total budget" in shown["rule"]
+    assert "legacy_policy_unverified" not in shown["rule"]
+    active = pacing.cost_ceiling_disclosure(pacing.resolve_cost_ceiling(10, {"cost_hard_stop_pct": 50}))
+    assert "cost_hard_stop_pct" in active["rule"] and "legacy_policy_unverified" in active["rule"]
+    legacy = pacing.CostCeiling(state=pacing.COST_CEILING_DISABLED, ceiling_usd=None, root_cap_usd=None,
+                                planning_margin_usd=None, basis=pacing.COST_BASIS_POLICY_UNVERIFIED)
+    assert "legacy_policy_unverified" in pacing.cost_ceiling_disclosure(legacy)["rule"]
+
+
 def test_soft_ceilings_reserve_nothing_and_concurrent_sends_still_share_one_pool(root, monkeypatch):
     monkeypatch.setenv("TOTAL_BUDGET", "10")
     assert pacing.resolve_cost_ceiling(10, {}).state == pacing.COST_CEILING_DISABLED  # ordinary: no early stop
@@ -383,8 +397,8 @@ def test_review_scope_preserves_limit_provenance(tmp_path, monkeypatch):
     parent = ua.UsageScope(drive_root=tmp_path, task_id='task', root_task_id='task', global_limit_usd=80,
                           global_limit_source='task_start_budget_resolver', global_limit_revision='revision-42')
     # Every field the coordinator reads before custody; no writable seat, so nothing is frozen.
-    request = SimpleNamespace(reconcile_only=False, surface='plan_review', task_id='task',
-                              usage_attribution={}, deadline_at='', task_attempt=None,
+    request = SimpleNamespace(reconcile_only=False, surface='plan_review', reporting_surface='plan_review',
+                              task_id='task', usage_attribution={}, deadline_at='', task_attempt=None,
                               checking_source={}, session_root='')
     with ua.usage_scope(parent), pytest.raises(Captured):
         ReviewCoordinator(llm=object(), drive_root=tmp_path).run(request, [object()])

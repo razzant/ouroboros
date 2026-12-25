@@ -29,7 +29,15 @@ from devtools.benchmarks.common.model_slots import (
     single_model_subagents_setting,
 )
 from devtools.benchmarks.common.run_roots import assert_outside_repo, run_root
+from devtools.benchmarks.common.secrets import (
+    LEGACY_OPENAI_KEYS,
+    STRIP_ONLY_PROVIDER_KEYS,
+    STRIP_ONLY_PROVIDER_KINDS,
+    legacy_openai_grant_keys,
+    omit_strip_only_credentials,
+)
 from ouroboros.config import SETTINGS_DEFAULTS
+from ouroboros.provider_models import CONNECTIONS_KEY, parse_model_route
 from ouroboros.utils import truncate_review_artifact
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
@@ -90,20 +98,19 @@ def _resolve_provider_keys(needed: set[str]) -> dict[str, str]:
 
 
 def _credential_keys_for_model(model: str) -> set[str]:
-    """The flat settings a model's built-in route reads (``provider_models`` groups): the openai
-    pair keeps the legacy base URL, which a pinned openai web search drops again; a keyless lane
-    falls back to the OpenRouter key. A named connection's row is not carried into the run."""
-    from ouroboros.provider_models import PROVIDER_CREDENTIAL_GROUPS, parse_model_route
+    """The flat settings planned for a model. A keyless lane keeps the historical OpenRouter fallback."""
+    from ouroboros.provider_models import PROVIDER_CREDENTIAL_GROUPS
 
     route = parse_model_route(str(model or "").strip())  # tolerate "a, b"-split entries with leading spaces
+    if route.kind in STRIP_ONLY_PROVIDER_KINDS:
+        return set()  # no benchmark grant; do not treat it as an implicit OpenRouter route
     if route.kind == "openai":
-        return {"OPENAI_API_KEY", "OPENAI_BASE_URL"}
+        return {"OPENAI_API_KEY"}
     return set(PROVIDER_CREDENTIAL_GROUPS.get(route.kind) or ()) or {"OPENROUTER_API_KEY"}
 
 
 _WEBSEARCH_BACKEND_KEYS: dict[str, tuple[str, ...]] = {
-    # Official OpenAI web_search needs an EMPTY base_url, so deliberately do NOT carry
-    # OPENAI_BASE_URL (carrying it would route web_search off the official endpoint).
+    # An official search leg may use the key only if it is not bound to a compatible endpoint.
     "openai": ("OPENAI_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
@@ -113,28 +120,26 @@ _WEBSEARCH_BACKEND_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _sanitized_host_env(*models: str, websearch_backend: str = "") -> dict[str, str]:
-    blocked = set(SETTINGS_DEFAULTS) | _PROVIDER_ENV_KEYS
-    blocked.update(key for key in os.environ if key.startswith("USE_LOCAL_") or key.startswith("OUROBOROS_"))
-    keep = {key: value for key, value in os.environ.items() if key not in blocked}
-    # Preserve credential env for EVERY configured model-bearing knob (solve + vision +
-    # review models can be different providers, e.g. sonnet main + gpt-4o vision) — else
-    # a cross-provider route is written into settings but cannot authenticate.
-    preserve: set[str] = set()
-    for model in models:
-        if str(model or "").strip():
-            preserve.update(_credential_keys_for_model(model))
-    # The pinned web_search backend may need a provider key unrelated to any model
-    # (e.g. opus solve + 'openai' web backend) — preserve it too, else web_search fails.
-    _ws = (websearch_backend or "").strip().lower()
-    preserve.update(_WEBSEARCH_BACKEND_KEYS.get(_ws, ()))
-    # Official OpenAI Responses web_search is disabled whenever OPENAI_BASE_URL is set,
-    # so an 'openai' web pin must win over a same-provider model that carried the base_url.
-    if _ws == "openai":
-        preserve.discard("OPENAI_BASE_URL")
-    for key in preserve:
-        if os.environ.get(key):
-            keep[key] = os.environ[key]
+def _planned_credential_keys(models: tuple[str, ...], websearch_backend: str) -> set[str]:
+    """Include separately pinned solve, vision, review and search routes."""
+    keys = {key for model in models if model.strip() for key in _credential_keys_for_model(model)}
+    return keys | set(_WEBSEARCH_BACKEND_KEYS.get(websearch_backend.strip().lower(), ()))
+
+
+def _gaia_legacy_grant(settings, models: tuple[str, ...], backend: str) -> frozenset[str]:
+    kinds = {route.kind for route in map(parse_model_route, filter(str.strip, models)) if not route.connection}
+    return legacy_openai_grant_keys(settings, official="openai" in kinds or backend.strip().lower() in {"auto", "openai"},
+                                   compatible="openai-compatible" in kinds)
+
+
+def _sanitized_host_env(*models: str, websearch_backend: str = "", legacy_from_settings: bool = False) -> dict[str, str]:
+    env = os.environ
+    blocked = set(SETTINGS_DEFAULTS) | _PROVIDER_ENV_KEYS | STRIP_ONLY_PROVIDER_KEYS
+    keep = {key: value for key, value in env.items() if key not in blocked and not key.startswith(("USE_LOCAL_", "OUROBOROS_"))}
+    preserve = _planned_credential_keys(models, websearch_backend) - LEGACY_OPENAI_KEYS
+    if not legacy_from_settings:
+        preserve.update(_gaia_legacy_grant(env, models, websearch_backend))
+    keep.update({key: env[key] for key in preserve if env.get(key)})
     return keep
 
 
@@ -183,17 +188,14 @@ def _render_run_settings(
     # the rendered settings carry them (empty placeholders would be popped by the server's
     # apply_settings_to_env, erasing the host-env keys). Without this -> "No supported
     # provider configured." Keys land only in the isolated, gitignored run dir.
-    needed: set[str] = set(_credential_keys_for_model(solve_model))
-    if vision_model:
-        needed |= _credential_keys_for_model(vision_model)
-    for _m in (review_models or "").split(","):
-        if _m.strip():
-            needed |= _credential_keys_for_model(_m.strip())
-    needed |= set(_WEBSEARCH_BACKEND_KEYS.get((websearch_backend or "").strip().lower(), ()))
-    for _k, _v in _resolve_provider_keys(needed).items():
-        settings[_k] = _v
-    if (websearch_backend or "").strip().lower() == "openai":
-        settings.pop("OPENAI_BASE_URL", None)  # official OpenAI web_search needs an EMPTY base_url
+    models = (solve_model, vision_model, *(review_models or "").split(","))
+    needed = _planned_credential_keys(models, websearch_backend)
+    if needed & LEGACY_OPENAI_KEYS:
+        needed.update(LEGACY_OPENAI_KEYS)  # read the address before deciding whether this key can serve
+    settings.update(_resolve_provider_keys(needed))
+    for key in LEGACY_OPENAI_KEYS - _gaia_legacy_grant(settings, models, websearch_backend):
+        settings.pop(key, None)
+    omit_strip_only_credentials(settings)
     # Dedicated Host-Service port: the default 8767 collides with a running desktop app and
     # crashes startup ("port 8767 busy") — auto-pick a free one for the bench server.
     if host_service_port and host_service_port > 0:
@@ -222,7 +224,8 @@ def _settings_env(settings_path: pathlib.Path, solve_model: str, run_dir: pathli
     env = {
         k: str(v)
         for k, v in settings.items()
-        if k not in _PROVIDER_ENV_KEYS and k != "OUROBOROS_SUBAGENTS"
+        if k not in _PROVIDER_ENV_KEYS and k not in STRIP_ONLY_PROVIDER_KEYS
+        and k not in {"OUROBOROS_SUBAGENTS", CONNECTIONS_KEY}
         and v not in (None, "") and not isinstance(v, (list, dict))
     }
     for key in ACTIVE_MODEL_SLOT_KEYS:
@@ -599,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
         _review_models = [m.strip() for m in (args.review_models or "").split(",") if m.strip()]
         env = {
             **_sanitized_host_env(args.solve_model, args.vision_model, *_review_models,
-                                  websearch_backend=args.websearch_backend),
+                                  websearch_backend=args.websearch_backend, legacy_from_settings=True),
             **_settings_env(settings_path, args.solve_model, out, main_port=main_port),
             "GAIA_OUROBOROS_RUN_ROOT": str(out),
             "GAIA_OUROBOROS_SETTINGS": str(settings_path),

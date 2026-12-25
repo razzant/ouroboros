@@ -77,6 +77,105 @@ def test_a_language_request_expiring_before_its_write_is_never_sent_and_renews_a
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('case', ['wedged-in-time', 'wedged-expired', 'healthy-then-new'])
+def test_a_preopen_failure_keeps_the_wait_only_for_the_same_language_handoff(host_world, monkeypatch, case):
+    """Peers consumes a stale candidate on a connected line: only a healthy return ends the outstanding attempt."""
+    import time
+    from contextvars import ContextVar
+    from types import SimpleNamespace
+
+    from ouroboros import config, live_connections, live_context_view, live_usage
+    from ouroboros.usage_ledger import UsageLockUnavailable
+    from tests.test_live_stack_preparation import request
+
+    healthy, expired = case == 'healthy-then-new', case == 'wedged-expired'
+    clock = [0.0]
+    budget, fit = live_usage.check_live_budget, live_connections.PreparedConnection._fit
+    selected_probe = ContextVar('successor_probe', default=False)
+    reads, retry_ahead, settlements, echoes = [], [], [], []
+    monkeypatch.setattr(config, 'get_task_idle_timeout_sec', lambda: 1)
+    monkeypatch.setattr(live_connections, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+
+    def contend(**kwargs):
+        if selected_probe.get() and not reads:
+            reads.append('busy')
+            exc = UsageLockUnavailable('synthetic retryable busy read', reason='contention')
+            exc.rollback_confirmed = True
+            raise exc
+        result = budget(**kwargs)
+        if selected_probe.get():
+            reads.append('fresh')
+        return result
+
+    async def fitted(lease, *args, **kwargs):
+        await fit(lease, *args, **kwargs)
+        if lease.view.connection_number == 3:
+            retry_ahead.append(lease.ahead)
+            clock[0] = 2.0 if expired or healthy else .5
+
+    monkeypatch.setattr(live_usage, 'check_live_budget', contend)
+    monkeypatch.setattr(live_connections.PreparedConnection, '_fit', fitted)
+
+    async def scenario():
+        async with stack(host_world, monkeypatch, 'grok') as run:
+            first, call, host = run.wire, run.call, run.host
+            check, settle = host.check_opening, call.check_preparation
+            unheard, put = live_context_view.sealed_rows_unheard, first.put
+
+            async def scoped_check(wait=None):
+                token = selected_probe.set(wait is not None and host._connection_sequence == 2 and len(reads) < 2)
+                try:
+                    return await check(wait)
+                finally:
+                    selected_probe.reset(token)
+
+            async def peer_settles():
+                task = call.preparing
+                if task is not None and task.done() and not task.cancelled() and (
+                        getattr(task.exception(), 'code', None) == 'prepared_stale'):
+                    assert not first.closed and not call.provider_closed
+                    settlements.append(call.cannot_serve())
+                return await settle()
+
+            def unheard_on_candidate(owner, view):
+                if view.connection_number == 2:
+                    assert reads == ['busy', 'fresh']
+                    return True  # a sealed but undelivered room row was withdrawn before the wire opened
+                return unheard(owner, view)
+
+            def swallow_echo(event):
+                if event.get('type') == 'session.updated':
+                    echoes.append(event)
+                    return
+                put(event)
+
+            monkeypatch.setattr(host, 'check_opening', scoped_check)
+            monkeypatch.setattr(call, 'check_preparation', peer_settles)
+            monkeypatch.setattr(live_context_view, 'sealed_rows_unheard', unheard_on_candidate)
+            short_bound(run, monkeypatch, seconds=.3)
+            if healthy:
+                await request(run)
+                await run.wait(lambda: settlements and not call.renewing and call.preparing is None, 15)
+                assert run.wire is first and not first.closed
+                clock[0] = 2.0  # the first window is gone before a different renewal is requested
+            monkeypatch.setattr(first, 'put', swallow_echo)
+            first.tool('missing-echo', 'set_call_languages', {'languages': ['de-DE']})
+
+            if expired:
+                await asyncio.wait_for(asyncio.shield(run.running), 20)
+            else:
+                await run.wait(lambda: host.connection_number == 3 and call.connected.is_set(), 20)
+                assert recognition_of(run.wire) == 'de-DE' and 'missing-echo' not in first.outputs
+
+        assert settlements == [not healthy] and echoes and retry_ahead == [True]
+        assert len(run.provider.connections) == (1 if expired else 2)
+        assert all(wire.closed for wire in run.provider.connections)
+        assert (run.result[1]['execution_status'], run.result[1]['reason_code']) == (
+            ('infra_failed', 'accounting_wait_expired') if expired else ('ok', 'finished'))
+
+    asyncio.run(scenario())
+
+
 async def spin(flag):
     while not flag.is_set():
         await asyncio.sleep(.005)

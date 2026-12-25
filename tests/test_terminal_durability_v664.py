@@ -29,6 +29,7 @@ def _available_cost_fields(*, calls: int = 0, degraded: bool = False) -> dict:
 
 
 def test_assign_keeps_unsafe_pending_when_terminal_write_is_not_durable(tmp_path, monkeypatch):
+    from ouroboros import task_results
     from supervisor import queue, state, workers
 
     task = {
@@ -47,14 +48,24 @@ def test_assign_keeps_unsafe_pending_when_terminal_write_is_not_durable(tmp_path
     monkeypatch.setattr(workers, "reconstruct_task_cost", lambda *_a, **_k: _available_cost_fields(calls=1))
     monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=events.append))
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", lambda works, **_k: dict.fromkeys(works, True))  # its route pays
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": None)
-    monkeypatch.setattr(
-        "ouroboros.task_results.write_task_result",
-        lambda *_a, **_k: (_ for _ in ()).throw(OSError("durable write failed")),
-    )
+    # The real writer fails in its own store write: its module's name, which no other module binds, so a module first
+    # imported meanwhile (park_confirmation binds write_task_result) keeps the real writer (#5199).
+    real_patch_document, attempts = task_results.patch_document, []
+
+    def patch_document(root, task_id, mutator, **kwargs):
+        if pathlib.Path(root) != tmp_path or task_id != task["id"]:
+            return real_patch_document(root, task_id, mutator, **kwargs)
+        row = mutator({})  # the writer's merge, once, over the empty row a first write meets
+        attempts.append((row["task_id"], row["status"], row["reason_code"]))
+        raise OSError("durable write failed")
+
+    monkeypatch.setattr(task_results, "patch_document", patch_document)
 
     workers.assign_tasks()
 
+    assert attempts == [(task["id"], task_results.STATUS_FAILED, "budget_exhausted")]  # the terminal write, once
     assert [item["id"] for item in workers.PENDING] == [task["id"]]
     assert "_budget_pause" not in workers.PENDING[0]
     assert not any(event.get("type") == "task_done" for event in events)
@@ -69,7 +80,8 @@ def test_corrupt_or_integrity_degraded_ledger_never_permits_budget_resume(
 ):
     from supervisor import queue, state, workers
 
-    state.init(tmp_path, total_budget_limit=10.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     queue.init(tmp_path)
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(queue, "PENDING", [{
@@ -152,7 +164,8 @@ def test_terminal_emitter_still_withholds_an_unavailable_projection(tmp_path, mo
 def _install_supervisor(tmp_path, monkeypatch):
     from supervisor import queue, state, workers
 
-    state.init(tmp_path, total_budget_limit=10.0)
+    state.init(tmp_path)
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
     queue.init(tmp_path)
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)

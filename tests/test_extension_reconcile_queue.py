@@ -26,6 +26,7 @@ from ouroboros.extension_reconcile_queue import (
 )
 from ouroboros.skill_loader import save_enabled
 
+from tests._extension_dispatch_harness import _restore_server_pid  # noqa: F401 (autouse fixture)
 from tests._extension_loader_shared import (
     _prepare_extension,
     extension_tool_answer,
@@ -103,6 +104,10 @@ def queue_supervisor(monkeypatch):
 
         def companion_ownership(self, skill_name, names):
             return [name for name in names if f"{skill_name}:{name}" not in self.runtimes], {}
+
+        def repair_host_service_bindings(self, drive, skill, names):
+            # This supervisor has no Host Service credentials to rotate.
+            return None
 
         def retained_companions(self, _skill_name, _skill_dir):
             return {}  # this fake always stops synchronously
@@ -322,11 +327,33 @@ def test_a_backlog_of_requests_is_one_reconcile_per_skill_and_drains_in_one_pass
     assert process_extension_reconcile_requests(drive_root, lambda: {}) == [] and len(calls) == 3
 
 
+_TICK = "2026-01-01T00:00:00.000001+00:00"
+
+
+def _one_tick_reversed_ids(monkeypatch) -> None:
+    """Every request reads one UTC time, as a coarse clock gives writes within one tick, and draws a random id that
+    sorts before the one drawn before it (#4385)."""
+    import itertools
+    import types
+
+    from ouroboros import extension_reconcile_queue as queue
+
+    ids = itertools.count(0xFFFFFFFF, -1)
+    monkeypatch.setattr(queue, "utc_now_iso", lambda: _TICK)
+    drawn = types.SimpleNamespace(uuid4=lambda: types.SimpleNamespace(hex=f"{next(ids):032x}"))
+    monkeypatch.setattr(queue, "uuid", drawn)
+
+
+@pytest.mark.parametrize("tick", ["clock", "one_tick"])
 def test_a_deferred_skill_keeps_only_its_newest_request_until_the_call_ends(
-    tmp_path: pathlib.Path, monkeypatch,
+    tmp_path: pathlib.Path, monkeypatch, tick,
 ) -> None:
+    """``one_tick``: the three requests carry one time and ids sorting the other way round; the numbers their
+    process gave them still name the third the newest."""
     drive_root = tmp_path / "drive"
     drive_root.mkdir()
+    if tick == "one_tick":
+        _one_tick_reversed_ids(monkeypatch)
     for reason in ("first", "second", "third"):
         request_extension_reconcile(drive_root, "voice", reason=reason)
     calls = _spy_reconcile(monkeypatch, {"action": "extension_reload_pending", "reason": "live_call_active"})
@@ -362,6 +389,78 @@ def test_a_failing_skill_counts_its_attempts_on_one_marker_and_records_the_termi
     events = [json.loads(line) for line in (drive_root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [(row["type"], row["skill"], row["attempts"]) for row in events] == [
         ("extension_reconcile_failed", "broken", MAX_ATTEMPTS)]
+
+
+def test_within_one_tick_a_failing_skill_counts_on_its_newest_request_and_reports_it(
+    tmp_path: pathlib.Path, monkeypatch,
+) -> None:
+    """The attempts ride the newest request of the skill, the last one included, and its terminal failure names that
+    request, even when all of them read one time and their ids sort the other way round."""
+    drive_root = tmp_path / "drive"
+    drive_root.mkdir()
+    _one_tick_reversed_ids(monkeypatch)
+    for reason in ("first", "second", "third"):
+        request_extension_reconcile(drive_root, "broken", reason=reason)
+    calls = _spy_reconcile(monkeypatch, RuntimeError("boom"))
+    for attempt in range(1, MAX_ATTEMPTS):
+        process_extension_reconcile_requests(drive_root, lambda: {})
+        [pending] = list_extension_reconcile_requests(drive_root)
+        assert (pending["reason"], pending["attempts"]) == ("third", attempt)
+    process_extension_reconcile_requests(drive_root, lambda: {})
+    assert calls == ["broken"] * MAX_ATTEMPTS and list_extension_reconcile_requests(drive_root) == []
+    [failed] = list((drive_root / "state" / "extension_reconcile" / "failed").glob("*.json"))
+    row = json.loads(failed.read_text(encoding="utf-8"))
+    assert (row["reason"], row["attempts"], row["status"]) == ("third", MAX_ATTEMPTS, "failed")
+    log = (drive_root / "logs" / "events.jsonl").read_text(encoding="utf-8")
+    events = [json.loads(line) for line in log.splitlines()]
+    assert [(event["type"], event["reason"], event["request_id"], event["attempts"]) for event in events] == [
+        ("extension_reconcile_failed", "third", row["request_id"], MAX_ATTEMPTS)]
+
+
+def test_a_request_written_while_a_pass_runs_stays_for_the_next_and_is_its_newest(
+    tmp_path: pathlib.Path, monkeypatch,
+) -> None:
+    """A worker asks again while the pass reconciles the skill: the pass removes only what it read, keeping its own
+    newest for the deferred skill, and the next pass counts its attempt on the request written meanwhile."""
+    drive_root = tmp_path / "drive"
+    drive_root.mkdir()
+    _one_tick_reversed_ids(monkeypatch)
+    for reason in ("first", "second"):
+        request_extension_reconcile(drive_root, "voice", reason=reason)
+
+    def reconcile(skill_name, *_args, **_kwargs):
+        request_extension_reconcile(drive_root, skill_name, reason="meanwhile")
+        return {"action": "extension_reload_pending", "reason": "live_call_active"}
+
+    monkeypatch.setattr(extension_loader, "reconcile_extension", reconcile)
+    monkeypatch.setattr(extension_loader, "ensure_companions_running", lambda *a, **k: {"action": "noop"})
+    [deferred] = process_extension_reconcile_requests(drive_root, lambda: {})
+    assert (deferred["requests"], deferred["marker_removed"]) == (2, False)
+    assert sorted(row["reason"] for row in list_extension_reconcile_requests(drive_root)) == ["meanwhile", "second"]
+    _spy_reconcile(monkeypatch, RuntimeError("boom"))
+    process_extension_reconcile_requests(drive_root, lambda: {})
+    [pending] = list_extension_reconcile_requests(drive_root)
+    assert (pending["reason"], pending["attempts"]) == ("meanwhile", 1)
+
+
+def test_a_marker_from_before_seq_sorts_by_its_time_and_before_new_ones_in_its_tick(
+    tmp_path: pathlib.Path, monkeypatch,
+) -> None:
+    """A marker an older version wrote has no ``seq``: by UTC it stands where its time puts it, and within its tick
+    before every new request, so old and new markers take one order and the new request is kept."""
+    drive_root = tmp_path / "drive"
+    drive_root.mkdir()
+    _one_tick_reversed_ids(monkeypatch)
+    request_extension_reconcile(drive_root, "voice", reason="new")
+    root = drive_root / "state" / "extension_reconcile"
+    for name, reason, at in (("voice-old-ffff.json", "old, same tick", _TICK),
+                             ("voice-old-0000.json", "old, earlier", "2025-12-31T23:59:59+00:00")):
+        (root / name).write_text(json.dumps({"skill": "voice", "reason": reason, "source": "worker",
+                                             "request_id": name[10:14], "requested_at": at, "attempts": 0}),
+                                 encoding="utf-8")
+    _spy_reconcile(monkeypatch, {"action": "extension_reload_pending", "reason": "live_call_active"})
+    process_extension_reconcile_requests(drive_root, lambda: {})
+    assert [row["reason"] for row in list_extension_reconcile_requests(drive_root)] == ["new"]
 
 
 def test_a_companion_recovery_s_recorded_failure_is_still_a_failed_attempt(

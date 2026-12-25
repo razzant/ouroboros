@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import hmac
 import itertools
 import json
@@ -28,6 +29,7 @@ import ouroboros.extension_loader as extension_loader
 import ouroboros.extension_plugin_api as extension_plugin_api
 from ouroboros import extension_health
 from ouroboros.skill_loader import SkillReviewState, find_skill, save_enabled, save_review_state
+from tests._extension_dispatch_harness import _restore_server_pid  # noqa: F401  (autouse fixture applies on import)
 
 
 def test_companion_supervisor_starts_and_stops_process(tmp_path: pathlib.Path) -> None:
@@ -228,7 +230,10 @@ class _RecordingSupervisor:
         self.stopped: list = []
 
     def start(self, descriptor):
-        self.started.append(descriptor)
+        # The real supervisor resolves the admitted environment at the spawn boundary.
+        launch_env = descriptor.launch_scope() if descriptor.launch_scope else contextlib.nullcontext(descriptor.env)
+        with launch_env as env:
+            self.started.append(dataclasses.replace(descriptor, env=env))
         return True
 
     def companion_ownership(self, skill_name, names):
@@ -319,6 +324,11 @@ class _FakeSpawns(list):
     def __init__(self):
         super().__init__()
         self.monitors: list = []
+        self.demo_settings: dict[str, str] = {}
+
+    def read_changed_demo_settings(self):
+        self.demo_settings["DEMO"] = "changed"
+        return dict(self.demo_settings)
 
 
 class _FakeJob:
@@ -335,6 +345,11 @@ def _supervise_fake_companions(monkeypatch, drive_root: pathlib.Path):
     from ouroboros import extension_companion, process_custody
 
     spawned = _FakeSpawns()
+    spawn_env = extension_plugin_api.companion_spawn_env
+
+    def build_spawn_env(*args, **kwargs):
+        # Refresh's comparison and the guarded spawn read the same synthetic setting.
+        return {**spawn_env(*args, **kwargs), **spawned.demo_settings}
 
     def popen(argv, **_kwargs):
         spawned.append(_FakeCompanionProcess(argv))
@@ -367,6 +382,7 @@ def _supervise_fake_companions(monkeypatch, drive_root: pathlib.Path):
 
     monkeypatch.setattr(extension_companion, "subprocess", types.SimpleNamespace(
         Popen=popen, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE))
+    monkeypatch.setattr(extension_plugin_api, "companion_spawn_env", build_spawn_env)
     for name in ("terminate_process_tree", "kill_process_tree"):
         monkeypatch.setattr(extension_companion, name, stopped)
     for name in ("request_process_tree_kill", "kill_process_on_port"):
@@ -444,7 +460,9 @@ def test_a_start_that_failed_never_closes_its_own_failure_when_the_clock_steps_b
     monkeypatch.setattr(extension_companion, "utc_now_iso", lambda *_args, **_kwargs: clock[0])
     key = f"{loaded.name}:daemon"
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         clock[0] = "2026-11-20T09:59:58.000000+00:00"
         _exhaust(supervisor, key)
         failure = extension_health.read_extension_health(drive_root, loaded.name)["companion_failures"]["daemon"]
@@ -468,7 +486,9 @@ def test_reconcile_answers_and_records_the_companion_it_just_recovered(tmp_path:
     supervisor, spawned = _supervise_fake_companions(monkeypatch, drive_root)
     key = f"{loaded.name}:daemon"
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         _exhaust(supervisor, key)
         assert extension_health.read_extension_health(drive_root, loaded.name)["status"] == extension_health.BROKEN
 
@@ -504,10 +524,12 @@ def test_restarting_one_exhausted_companion_keeps_the_other_s_failure(tmp_path: 
                 "health": extension_health.read_extension_health(drive_root, loaded.name)["status"]}
 
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         _exhaust(supervisor, alpha)
         _exhaust(supervisor, beta)
-        assert supervisor.refresh(loaded.name, "beta", lambda: {"DEMO": "changed"}, compare_keys=["DEMO"],
+        assert supervisor.refresh(loaded.name, "beta", spawned.read_changed_demo_settings, compare_keys=["DEMO"],
                                   still_valid=lambda: True) == "started"
         assert observed() == {"running": [False, True], "companion_failed": True,
                               "reason": "companion_restart_exhausted:alpha", "health": "broken"}
@@ -758,7 +780,7 @@ def test_failed_refresh_before_monitor_classifies_exit_keeps_exhaustion(tmp_path
         spawned[0].end(7)
         monkeypatch.setattr(extension_companion.subprocess, "Popen", refuse_spawn)
         with pytest.raises(OSError, match="replacement refused"):
-            supervisor.refresh(loaded.name, "daemon", lambda: {"DEMO": "changed"},
+            supervisor.refresh(loaded.name, "daemon", spawned.read_changed_demo_settings,
                                compare_keys=["DEMO"], still_valid=lambda: True)
         assert supervisor.snapshot() == {}
         supervisor._monitor_runtime(key, runtime)  # classify only after refresh failed to replace it
@@ -906,14 +928,16 @@ def test_a_failed_automatic_restart_shows_the_absent_companion_until_a_later_sta
         raise OSError("spawn refused: SYNTHETIC-SECRET")
 
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         monkeypatch.setattr(extension_companion.subprocess, "Popen", refused)
         spawned[-1].end(3)
         assert entered.wait(30), "the failed restart never reached its health write"
         assert len(supervisor._restart_history[key]) == 1
         monkeypatch.setattr(extension_companion.subprocess, "Popen", spawn)
         if later == "newer_start":
-            assert supervisor.refresh(loaded.name, "daemon", lambda: {"DEMO": "changed"}, compare_keys=["DEMO"],
+            assert supervisor.refresh(loaded.name, "daemon", spawned.read_changed_demo_settings, compare_keys=["DEMO"],
                                       still_valid=lambda: True) == "started"
         elif later == "stop":
             supervisor.stop(loaded.name, "daemon")
@@ -1220,7 +1244,9 @@ def test_a_reconcile_never_hides_an_exhaustion_recorded_after_its_read(tmp_path:
         return real_announce(*args, **kwargs)
 
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         monkeypatch.setattr(extension_loader, "_announce_extension_state_change", exhaust_before_the_record)
         state = extension_loader.reconcile_extension(loaded.name, drive_root, lambda: {}, repo_path=str(repo_root))
         monkeypatch.setattr(extension_loader, "_announce_extension_state_change", real_announce)
@@ -1273,7 +1299,8 @@ def test_an_old_form_companion_failure_ends_at_that_companion_s_next_start(
             with monkeypatch.context() as earlier:  # its last start precedes the failure the old record names
                 earlier.setattr(extension_companion, "utc_now_iso", lambda: "2026-11-17T01:00:00+00:00")
                 assert extension_loader.load_extension(
-                    loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+                    loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+                ) is None
             spawned[-1].end(0)
             _until(lambda: key not in supervisor.snapshot(), "the companion's exit was never settled")
         failure = {"version": "7.9.0", "sha": "a" * 40, "status": "broken", "reason": "companion_restart_exhausted:daemon",
@@ -1322,7 +1349,9 @@ def test_an_old_joint_failure_names_only_the_companions_still_failed(
     try:
         with monkeypatch.context() as earlier:  # both last started before the failure the old record names
             earlier.setattr(extension_companion, "utc_now_iso", lambda: "2026-11-17T01:00:00+00:00")
-            assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+            assert extension_loader.load_extension(
+                loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+            ) is None
         for process in spawned:
             process.end(0)  # a clean exit: no restart, no new failure
         _until(lambda: not supervisor.snapshot(), "the companions' exits were never settled")
@@ -1337,7 +1366,7 @@ def test_an_old_joint_failure_names_only_the_companions_still_failed(
         beta = "companion 'beta' exhausted its restart budget"
         before = extension_loader.runtime_state_for_loaded_skill(loaded, drive_root, skills=[loaded])
         assert (before["reason"], before["load_error"]) == ("companion_restart_exhausted:alpha,beta", f"{alpha}; {beta}")
-        assert supervisor.refresh(loaded.name, "alpha", lambda: {"DEMO": "changed"}, compare_keys=["DEMO"],
+        assert supervisor.refresh(loaded.name, "alpha", spawned.read_changed_demo_settings, compare_keys=["DEMO"],
                                   still_valid=lambda: True) == "started"
         health = extension_health.read_extension_health(drive_root, loaded.name)
         later = extension_loader.runtime_state_for_loaded_skill(loaded, drive_root, skills=[loaded])
@@ -1369,7 +1398,9 @@ def test_a_companion_s_exhaustion_and_recovery_stay_in_the_events_journal(
     if journal == "unwritable":
         monkeypatch.setattr(extension_health, "append_jsonl", lambda *_args, **_kwargs: False)
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         with caplog.at_level(logging.WARNING):
             _exhaust(supervisor, f"{loaded.name}:daemon", code=7)
             failed_at = extension_health.read_extension_health(drive_root, loaded.name)["companion_failures"][
@@ -1466,7 +1497,7 @@ def test_unconfirmed_stop_notifies_an_open_ready_card_once(tmp_path, monkeypatch
             with monkeypatch.context() as patch:
                 if attempt == "overlapping":
                     patch.setattr(supervisor, "_terminate_runtime", stop_during_refresh)
-                result = supervisor.refresh(loaded.name, "daemon", lambda: {"DEMO": "changed"},
+                result = supervisor.refresh(loaded.name, "daemon", spawned.read_changed_demo_settings,
                                             compare_keys=["DEMO"], still_valid=lambda: True)
             assert result == "stop_unconfirmed"
             reason = "settings refresh"
@@ -1477,7 +1508,7 @@ def test_unconfirmed_stop_notifies_an_open_ready_card_once(tmp_path, monkeypatch
             assert reads[-1]["live_reason"] == "companion_refresh_pending"
             assert "retained_companions" not in reads[-1] and len(spawned) == 1
             monkeypatch.setattr(supervisor, "_terminate_runtime", terminate)
-            assert supervisor.refresh(loaded.name, "daemon", lambda: {"DEMO": "changed"},
+            assert supervisor.refresh(loaded.name, "daemon", spawned.read_changed_demo_settings,
                                       compare_keys=["DEMO"], still_valid=lambda: True) == "started"
             assert [row["live_reason"] for row in reads] == [
                 "ready", "retained_unresolved", "companion_refresh_pending", "ready"]
@@ -1595,7 +1626,7 @@ def test_an_exhaustion_whose_health_write_does_not_land_is_written_again(
                 row = _listed_skill(drive_root, repo_root, loaded.name)
             assert (row["live_loaded"], row["live_reason"], row["load_error"]) == (True, "health_unavailable", None)
             assert extension_health.health_path(drive_root, loaded.name).read_bytes() == before and len(spawned) == 2
-            refreshed = supervisor.refresh(loaded.name, "daemon", lambda: {"DEMO": "changed"},
+            refreshed = supervisor.refresh(loaded.name, "daemon", spawned.read_changed_demo_settings,
                                            compare_keys=["DEMO"], still_valid=lambda: True)
             assert refreshed == "started" and notices == [{"type": "extension_health_changed"}] * 2
             assert _listed_skill(drive_root, repo_root, loaded.name)["live_reason"] == "ready"
@@ -1627,10 +1658,12 @@ def test_a_reconcile_closes_the_failure_a_running_companion_s_start_could_not_re
 
     monkeypatch.setattr(extension_health, "update_json_locked", update_json_locked)
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         _exhaust(supervisor, key)
         lose.set()
-        assert supervisor.refresh(loaded.name, "daemon", lambda: {"DEMO": "changed"}, compare_keys=["DEMO"],
+        assert supervisor.refresh(loaded.name, "daemon", spawned.read_changed_demo_settings, compare_keys=["DEMO"],
                                   still_valid=lambda: True) == "started"
         assert not lose.is_set(), "the start never tried to record its recovery"
         assert extension_health.read_extension_health(drive_root, loaded.name)["status"] == extension_health.BROKEN
@@ -1742,7 +1775,7 @@ def test_a_retained_sibling_does_not_keep_a_running_companion_s_lost_close(tmp_p
         assert known_good["sha"] == "original"
         _exhaust(supervisor, alpha)
         lose.set()
-        assert supervisor.refresh(loaded.name, "alpha", lambda: {"DEMO": "changed"}, compare_keys=["DEMO"],
+        assert supervisor.refresh(loaded.name, "alpha", spawned.read_changed_demo_settings, compare_keys=["DEMO"],
                                   still_valid=lambda: True) == "started"
         assert not lose.is_set(), "the start never tried to record its recovery"
         with supervisor._lock:  # as stop() leaves beta while its death is not observed yet: no current start
@@ -1798,7 +1831,9 @@ def test_a_companion_s_own_health_write_names_the_processes_awaiting_exit_as_see
     supervisor, spawned = _supervise_fake_companions(monkeypatch, drive_root)
     alpha, beta_key = f"{loaded.name}:alpha", f"{loaded.name}:beta"
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         _exhaust(supervisor, alpha)
         with supervisor._lock:
             waiting = supervisor._runtimes[beta_key]
@@ -1816,7 +1851,7 @@ def test_a_companion_s_own_health_write_names_the_processes_awaiting_exit_as_see
 
         with monkeypatch.context() as patch:
             patch.setattr(extension_health, "update_json_locked", change_before_write)
-            assert supervisor.refresh(loaded.name, "alpha", lambda: {"DEMO": "changed"}, compare_keys=["DEMO"],
+            assert supervisor.refresh(loaded.name, "alpha", spawned.read_changed_demo_settings, compare_keys=["DEMO"],
                                       still_valid=lambda: True) == "started"
         health = extension_health.read_extension_health(drive_root, loaded.name)
         observed = health["last_observed"]
@@ -1859,7 +1894,9 @@ def test_a_recovery_failing_after_it_restarted_one_companion_records_the_dispose
         return extension_loader.reconcile_extension(loaded.name, drive_root, lambda: {}, repo_path=str(repo_root))
 
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         good = None
         if had_good:
             assert reconcile()["companions"]["action"] == "already_running"
@@ -2074,7 +2111,9 @@ def test_an_ended_publication_takes_its_companion_failures_with_it(
     loaded, repo_root, drive_root = _reviewed_companion_skill(tmp_path, companions=("alpha", "beta"))
     supervisor, spawned = _supervise_fake_companions(monkeypatch, drive_root)
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         legacy = {"ts": "2026-11-17T01:50:00Z", "version": "7.9.0", "sha": "a" * 40,
                   "status": "broken", "reason": "companion_restart_exhausted:alpha",
                   "load_error": "companion 'alpha' stopped after exhausting its restart budget", "process": "server"}
@@ -2143,7 +2182,9 @@ def test_a_failure_of_a_companion_the_loaded_publication_does_not_register_is_hi
 
     monkeypatch.setattr(extension_health, "update_json_locked", update_json_locked)
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         _exhaust(supervisor, f"{loaded.name}:alpha")
         skill_dir = repo_root / loaded.name
         (skill_dir / "plugin.py").write_text("def register(api):\n" + "".join(
@@ -2277,7 +2318,7 @@ def test_a_reload_deferred_by_a_live_call_keeps_its_own_words(tmp_path: pathlib.
     real_announce = extension_loader._announce_extension_state_change
 
     def recovered_before_the_record(*args, **kwargs):  # after the reconcile's read, before its health write
-        assert supervisor.refresh(loaded.name, "daemon", lambda: {"DEMO": "changed"}, compare_keys=["DEMO"],
+        assert supervisor.refresh(loaded.name, "daemon", spawned.read_changed_demo_settings, compare_keys=["DEMO"],
                                   still_valid=lambda: True) == "started"
         return real_announce(*args, **kwargs)
 
@@ -2385,7 +2426,7 @@ def test_a_start_published_before_it_is_named_last_confirms_nothing(tmp_path, mo
         receipt = extension_loader.reconcile_extension(loaded.name, drive, lambda: {}, repo_path=str(repo))
         assert (receipt["action"], receipt["reason"]) == ("extension_loaded", "ready")
         phase.append("refresh")
-        assert supervisor.refresh(loaded.name, "daemon", lambda: {"DEMO": "changed"}, compare_keys=["DEMO"],
+        assert supervisor.refresh(loaded.name, "daemon", spawned.read_changed_demo_settings, compare_keys=["DEMO"],
                                   still_valid=lambda: True) == "restarted"
         assert samples == [("load", False, False, "health_unavailable"),
                            ("refresh", False, True, "companion_refresh_pending")]
@@ -2635,7 +2676,7 @@ def test_a_held_publication_s_survived_start_reads_alike_on_get_and_on_its_defer
         assert extension_loader.reconcile_extension(loaded.name, drive, lambda: {}, repo_path=str(repo))["live_loaded"]
         _exhaust(supervisor, key)
         lose.set()
-        assert supervisor.refresh(loaded.name, "daemon", lambda: {"DEMO": "changed"}, compare_keys=["DEMO"],
+        assert supervisor.refresh(loaded.name, "daemon", spawned.read_changed_demo_settings, compare_keys=["DEMO"],
                                   still_valid=lambda: True) == "started"
         assert not lose.is_set(), "the restart never tried to record its recovery"
         with extension_loader._lock:
@@ -2940,7 +2981,9 @@ def test_a_windows_start_under_the_fake_companion_harness_reaches_only_its_fake_
     supervisor, spawned = _supervise_fake_companions(monkeypatch, drive_root)
     key = f"{loaded.name}:daemon"
     try:
-        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root, skills=[loaded]) is None
+        assert extension_loader.load_extension(
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
+        ) is None
         _exhaust(supervisor, key)
         recovered = extension_loader.reconcile_extension(loaded.name, drive_root, lambda: {}, repo_path=str(repo_root))
         assert recovered["companions"]["action"] == "started_missing" and _running(supervisor, key)
@@ -2958,7 +3001,7 @@ def test_publish_out_of_process_registration_host_spawns_declared_name(tmp_path:
     ambiguous publication form (neither initial load nor generation-bound
     recovery) is a typed refusal (Ф3.1 fix-round-4)."""
     init_server_process_pid()
-    loaded, _repo_root, drive_root = _reviewed_companion_skill(tmp_path)
+    loaded, repo_root, drive_root = _reviewed_companion_skill(tmp_path)
     fake = _patch_supervisor(monkeypatch)
     # Production-shape per-skill state dir (fix-round-5): the same directory
     # extension_loader resolves via skill_state_dir, where auth_token.json lives.
@@ -2991,11 +3034,13 @@ def test_publish_out_of_process_registration_host_spawns_declared_name(tmp_path:
         extension_loader._publish_out_of_process_registration(
             loaded,
             catalog={"companions": ["daemon"]},
+            drive_root=drive_root,
             state_dir=state_dir,
             settings_reader=lambda: {},
             granted_keys=[],
             dependency_site_dirs_enabled=False,
             current_hash=loaded.content_hash,
+            repo_path=str(repo_root),
         )
         assert len(fake.started) == 1
         assert fake.started[0].name == "daemon"
@@ -3060,7 +3105,7 @@ def test_unload_completing_between_snapshot_and_publication_refuses_recovery(
     fake = _patch_supervisor(monkeypatch)
     try:
         assert extension_loader.load_extension(
-            loaded, lambda: {}, drive_root=drive_root, skills=[loaded],
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
         ) is None
         assert len(fake.started) == 1  # the initial publication's spawn
         # Fix-round-5: the token file the initial publication minted must
@@ -3118,7 +3163,7 @@ def test_recovery_publication_refuses_on_generation_mismatch_without_effects(
     fake = _patch_supervisor(monkeypatch)
     try:
         assert extension_loader.load_extension(
-            loaded, lambda: {}, drive_root=drive_root, skills=[loaded],
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
         ) is None
         first_generation = extension_loader.extension_generation_digest(loaded.name)
         assert first_generation
@@ -3138,7 +3183,7 @@ def test_recovery_publication_refuses_on_generation_mismatch_without_effects(
             monkeypatch.setattr(extension_loader, "skill_state_dir_path", real_state_path)
             extension_loader.unload_extension(skill_name_arg)
             assert extension_loader.load_extension(
-                loaded, lambda: {}, drive_root=drive_root_arg, skills=[loaded],
+                loaded, lambda: {}, drive_root=drive_root_arg, skills=[loaded], repo_path=str(repo_root),
             ) is None
             return real_state_path(drive_root_arg, skill_name_arg)
 
@@ -3179,7 +3224,7 @@ def test_stale_recovery_does_not_break_live_publication_authorization(
     fake = _patch_supervisor(monkeypatch)
     try:
         assert extension_loader.load_extension(
-            loaded_v1, lambda: {}, drive_root=drive_root, skills=[loaded_v1],
+            loaded_v1, lambda: {}, drive_root=drive_root, skills=[loaded_v1], repo_path=str(repo_root),
         ) is None
         token_path = (
             extension_loader.skill_state_dir(drive_root, loaded_v1.name)
@@ -3216,7 +3261,7 @@ def test_stale_recovery_does_not_break_live_publication_authorization(
                 drive_root, skill_name_arg, repo_path=str(repo_root_v2),
             )
             assert extension_loader.load_extension(
-                loaded_v2, lambda: {}, drive_root=drive_root_arg, skills=[loaded_v2],
+                loaded_v2, lambda: {}, drive_root=drive_root_arg, skills=[loaded_v2], repo_path=str(repo_root_v2),
             ) is None
             g2_token_bytes["value"] = token_path.read_bytes()
             return real_state_path(drive_root_arg, skill_name_arg)
@@ -3321,7 +3366,7 @@ def test_stale_recovery_with_env_from_settings_has_zero_filesystem_effects(
     lock_path = pathlib.Path(str(config_mod.SETTINGS_PATH) + ".lock")
     try:
         assert extension_loader.load_extension(
-            loaded, lambda: {}, drive_root=drive_root, skills=[loaded],
+            loaded, _counted_load_settings, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
         ) is None
         # The initial publication DID materialize the env — post-fence — and
         # actually DELIVERED every plane: the settings-derived value, the
@@ -3350,7 +3395,7 @@ def test_stale_recovery_with_env_from_settings_has_zero_filesystem_effects(
 
         monkeypatch.setattr(extension_loader, "skill_state_dir_path", _unload_wins_and_snapshots)
         result = extension_loader.ensure_companions_running(
-            loaded.name, drive_root, lambda: {}, repo_path=str(repo_root),
+            loaded.name, drive_root, _counted_load_settings, repo_path=str(repo_root),
         )
 
         assert result["action"] == "stale_recovery_refused"
@@ -3380,7 +3425,7 @@ def test_transient_hash_error_never_rotates_a_valid_token(
     fake = _patch_supervisor(monkeypatch)
     try:
         assert extension_loader.load_extension(
-            loaded, lambda: {}, drive_root=drive_root, skills=[loaded],
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
         ) is None
         env_token = fake.started[0].env["HOST_SERVICE_TOKEN"]
         state_dir = extension_loader.skill_state_dir_path(drive_root, loaded.name)
@@ -3436,6 +3481,26 @@ def test_transient_hash_error_without_reusable_token_fails_closed(
     assert not (state_dir / host_service.AUTH_TOKEN_FILENAME).exists()
 
 
+def test_two_first_uses_of_a_skill_token_share_one_token(tmp_path: pathlib.Path, monkeypatch) -> None:
+    """Two first uses at once (a skill's notice and its reply watcher) get one token: the one that read no token
+    before the other wrote its own takes that token under the file's writer lock instead of replacing it, which
+    the Host Service would then refuse to the other caller."""
+    state_dir, skill_dir, started, other = tmp_path / "state", tmp_path / "skill", [], []
+    state_dir.mkdir()
+
+    def meanwhile(_skill_dir):  # the other first use runs between this one's read and its write
+        if not started:
+            started.append(True)
+            other.append(extension_plugin_api.mint_skill_token(state_dir, "demo", skill_dir))
+        return "hash-1"
+
+    monkeypatch.setattr(extension_plugin_api, "compute_content_hash", meanwhile)
+    token = extension_plugin_api.mint_skill_token(state_dir, "demo", skill_dir)
+    stored = json.loads((state_dir / host_service.AUTH_TOKEN_FILENAME).read_text(encoding="utf-8"))
+    assert token == other[0] == stored["token"] and stored["content_hash"] == "hash-1"
+    assert extension_plugin_api.mint_skill_token(state_dir, "demo", skill_dir) == token  # reused, not rotated
+
+
 def test_generation_bound_disposal_skips_a_newer_publication(
     tmp_path: pathlib.Path, monkeypatch, caplog,
 ) -> None:
@@ -3444,11 +3509,11 @@ def test_generation_bound_disposal_skips_a_newer_publication(
     never unload a publication it did not make. The same call naming the live
     generation unloads it."""
     init_server_process_pid()
-    loaded, _repo_root, drive_root = _reviewed_companion_skill(tmp_path)
+    loaded, repo_root, drive_root = _reviewed_companion_skill(tmp_path)
     _patch_supervisor(monkeypatch)
     try:
         assert extension_loader.load_extension(
-            loaded, lambda: {}, drive_root=drive_root, skills=[loaded],
+            loaded, lambda: {}, drive_root=drive_root, skills=[loaded], repo_path=str(repo_root),
         ) is None
         live_generation = extension_loader.extension_generation_digest(loaded.name)
         assert live_generation
@@ -4478,7 +4543,7 @@ def test_plugin_api_refresh_is_off_loop_and_refused_to_a_reloaded_generation(tmp
         import ouroboros.config as config_mod
 
         assert extension_loader.load_extension(loaded, config_mod.load_settings, drive_root=drive_root,
-                                               skills=[loaded]) is None
+                                               skills=[loaded], repo_path=str(loaded.skill_dir.parent)) is None
         settings_path.write_text(json.dumps({"TELEGRAM_BOT_TOKEN": "1:B"}), encoding="utf-8")
         assert api.refresh_companion_process("daemon") == "access_closed"  # the old generation's API
         fresh = extension_plugin_api._extensions["tgdemo"].api_instances[0]
@@ -4936,16 +5001,17 @@ def test_a_token_saved_back_during_a_mini_app_refresh_leaves_no_companion_on_the
             return outcomes[-1]
 
         monkeypatch.setattr(supervisor, "refresh", refresh)
-        spawning, spawn = _held(monkeypatch, supervisor, "start",
-                                lambda descriptor: descriptor.env.get(key) == other and armed.pop("start", False))
-        held_start = supervisor.start
+        # The final read of Settings is the launch scope's, at the physical spawn: hold and record after it.
+        spawning, spawn = _held(monkeypatch, supervisor, "_start",
+                                lambda descriptor, *_: descriptor.env.get(key) == other and armed.pop("start", False))
+        held_launch = supervisor._start
 
-        def start(descriptor, **kwargs):
-            started = held_start(descriptor, **kwargs)
+        def launch(descriptor, *args, **kwargs):
+            started = held_launch(descriptor, *args, **kwargs)
             spawned.append((descriptor.env.get(key, ""), runtime().process if started else None))
             return started
 
-        monkeypatch.setattr(supervisor, "start", start)
+        monkeypatch.setattr(supervisor, "_start", launch)
         assert extension_loader.load_extension(world.skill, world.load_settings, drive_root=world.drive,
                                                skills=[world.skill], repo_path="") is None
         until(lambda: outcomes == ["unchanged"], "the observer's first refresh never concluded")

@@ -1045,3 +1045,23 @@ def test_a_history_that_cannot_be_written_changes_nothing(tmp_path):
     assert unreadable.value.code == "place_history_unreadable"
     added = p.edit_place(tmp_path, place.place_id, "add_note", author="owner", text="And me.")
     assert [note.text for note in added.notes] == ["Keep me.", "And me."]
+
+
+def test_a_readable_place_history_capture_does_not_attest_the_edit(tmp_path, monkeypatch):
+    from ouroboros import place_words_history as history
+
+    place = p.edit_place(tmp_path, connect(tmp_path).place_id, "add_note", author="owner", text="Keep me.")
+    before = p.places_path(tmp_path).read_bytes()
+    append = history.append_jsonl
+
+    def lose_receipt(path, row, **kw):
+        assert append(path, row, **kw)
+        return False
+
+    monkeypatch.setattr(history, "append_jsonl", lose_receipt)
+    with pytest.raises(p.PlaceError, match="history write was not confirmed") as error:
+        p.edit_place(tmp_path, place.place_id, "remove_note", author="owner", note_id=place.notes[0].note_id)
+    assert error.value.code == "place_history_unavailable"
+    assert p.places_path(tmp_path).read_bytes() == before
+    [captured] = history.earlier(tmp_path, place.place_id)
+    assert (captured["basis"], captured["action"], captured["text"]) == ("pre_change_capture", "remove_note", "Keep me.")

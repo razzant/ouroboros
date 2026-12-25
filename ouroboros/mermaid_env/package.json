@@ -1,0 +1,8 @@
+{
+  "name": "ouroboros-mermaid-env",
+  "private": true,
+  "description": "jsdom closure for the server-side Mermaid check (ouroboros/mermaid_check.py); its bytes ship as jsdom-env.tar.gz, built by scripts/build_mermaid_env.py",
+  "dependencies": {
+    "jsdom": "31.0.1"
+  }
+}

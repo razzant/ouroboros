@@ -99,6 +99,9 @@ def _fixture_release(
                    "sha256": hashlib.sha256(WINDOWS_GIT_SOURCES).hexdigest()}}}), encoding="utf-8")
     (release_dir / "git-sources-macos-linux-9.9.tar").write_bytes(GIT_SOURCES)
     (release_dir / WINDOWS_GIT_SOURCE_NAME).write_bytes(WINDOWS_GIT_SOURCES)
+    native = release_dir / f"native-sources-linux-{version}.tar.gz"
+    native.write_bytes(gzip.compress(b"matching GTK and WebKit source packages and build inputs"))
+    (release_dir / f"{native.name}.sha256").write_text(f"{_digest(native)}  {native.name}\n", encoding="utf-8")
     version_file = tmp_path / "VERSION"
     version_file.write_text(f"{version}\n", encoding="utf-8")
     readme = tmp_path / "README.md"
@@ -219,7 +222,10 @@ def test_assemble_binds_every_asset_smoke_and_sbom(tmp_path: Path):
     assert len(evidence["artifacts"]) == 10
     assert evidence["experimentalAndroid"]["status"] == "verified"
     upload = json.loads(args.github_output.read_text(encoding="utf-8").split("=", 1)[1]).splitlines()
-    assert len(upload) == 34
+    assert len(upload) == 35
+    native = release_dir / "native-sources-linux-6.87.5.tar.gz"
+    assert evidence["linuxNativeSource"] == {"name": native.name, "size": native.stat().st_size, "sha256": _digest(native)}
+    assert native.as_posix() in upload and native.as_posix() + ".sha256" not in upload
     assert {row["name"] for row in evidence["gitSources"]} == {"git-sources-macos-linux-9.9.tar", WINDOWS_GIT_SOURCE_NAME}
     assert {(release_dir / row["name"]).as_posix() for row in evidence["gitSources"]} <= set(upload)
     assert {Path(path).name for path in upload} >= {row["name"] for row in evidence["artifacts"]}
@@ -233,16 +239,19 @@ def test_assemble_binds_every_asset_smoke_and_sbom(tmp_path: Path):
         "Ouroboros-6.87.5-linux-x86_64.AppImage",
         "Ouroboros-Setup-6.87.5-windows-x64.exe",
     }
-    # One archive + one smoke receipt + one SBOM per proof id, plus both Git source archives.
+    # Each platform has a package, smoke receipt and SBOM. Source archives are separate.
     checksum_lines = (release_dir / "SHA256SUMS").read_text().splitlines()
-    assert len(checksum_lines) == 3 * len(release_proof.PROOF_IDS) + 2
+    assert len(checksum_lines) == 3 * len(release_proof.PROOF_IDS) + 3
+    assert f"{_digest(native)}  {native.name}" in checksum_lines
     assert all(f"{row['sha256']}  {row['name']}" in checksum_lines for row in evidence["gitSources"])
     assert checksum_lines == sorted(checksum_lines, key=lambda line: line.split("  ", 1)[1])
     notes_text = notes.read_text()
     assert "A clear release note." in notes_text
     assert "## Download" in notes_text
     assert "verification evidence, not additional installers" in notes_text
-    assert "its SBOM, and its smoke receipt, and the Git source archives." in notes_text
+    assert "the Linux native source archive and each installer, SBOM and smoke receipt." in notes_text
+    assert "It also covers the bundled Git sources." in notes_text
+    assert f"https://github.com/razzant/ouroboros/releases/download/v6.87.5/{native.name}" in notes_text
     assert "Each installable platform artifact has GitHub build provenance" in notes_text
     assert "/releases/latest" not in notes_text
     for proof_id in release_proof.PROOF_IDS:
@@ -354,9 +363,10 @@ def test_unavailable_android_pair_keeps_verified_desktop_release(tmp_path, failu
     assert evidence["experimentalAndroid"]["buildResult"] == build_result
     assert evidence["experimentalAndroid"]["reason"]
     assert next(row for row in evidence["workflow"]["gates"] if row["name"] == "android-build")["status"] == build_result
-    assert len((release_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()) == 26  # includes both source sets
+    assert len((release_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()) == 27
     upload = json.loads(output.read_text(encoding="utf-8").split("=", 1)[1]).splitlines()
-    assert len(upload) == 28
+    assert len(upload) == 29
+    assert (release_dir / "native-sources-linux-6.87.5.tar.gz").as_posix() in upload
     assert not any("android" in Path(path).name for path in upload)
     text = notes.read_text(encoding="utf-8")
     assert "Android artifacts are unavailable" in text and args.run_url in text
@@ -443,11 +453,39 @@ def test_verify_uploaded_requires_exact_names_sizes_and_digests(tmp_path: Path):
         android_attestation_result="success",
         gate_result=GREEN_GATES, windows_signer_thumbprint=SIGNER, github_output=None))
     metadata = tmp_path / "remote.json"
+    native = "native-sources-linux-6.87.5.tar.gz"
     metadata.write_text(json.dumps({"assets": [
         {"name": path.name, "size": path.stat().st_size, "digest": "sha256:" + _digest(path)}
-        for path in release_dir.iterdir()
+        for path in release_dir.iterdir() if path.name != native + ".sha256"
     ]}), encoding="utf-8")
     release_proof.command_verify_uploaded(argparse.Namespace(test_verdict=_verdict(tmp_path), directory=release_dir, metadata=metadata))
+    original = metadata.read_text(encoding="utf-8")
+    for change, message in [({"size": 1}, "size mismatch"), ({"digest": "sha256:" + "0" * 64}, "digest mismatch"),
+                            (None, "asset set differs")]:
+        draft = json.loads(original)
+        row = next(item for item in draft["assets"] if item["name"] == native)
+        if change:
+            row.update(change)
+        else:
+            draft["assets"].remove(row)
+        metadata.write_text(json.dumps(draft), encoding="utf-8")
+        with pytest.raises(ValueError, match=message):
+            release_proof.command_verify_uploaded(argparse.Namespace(directory=release_dir, metadata=metadata))
+    metadata.write_text(original, encoding="utf-8")
+    proof = release_dir / "release-evidence.json"
+    original_proof = proof.read_bytes()
+    for change in ({"size": 1}, {"sha256": "0" * 64}):
+        evidence = json.loads(original_proof)
+        evidence["linuxNativeSource"].update(change)
+        proof.write_text(json.dumps(evidence), encoding="utf-8")
+        draft = json.loads(original)
+        row = next(item for item in draft["assets"] if item["name"] == proof.name)
+        row.update(size=proof.stat().st_size, digest="sha256:" + _digest(proof))
+        metadata.write_text(json.dumps(draft), encoding="utf-8")
+        with pytest.raises(ValueError, match="release evidence mismatch"):
+            release_proof.command_verify_uploaded(argparse.Namespace(directory=release_dir, metadata=metadata))
+    proof.write_bytes(original_proof)
+    metadata.write_text(original, encoding="utf-8")
     installer = release_dir / release_proof.release_asset_name("macos-arm64", "6.87.5")
     installer_bytes = installer.read_bytes()
     installer.write_bytes(installer_bytes.upper())
@@ -465,11 +503,35 @@ def test_verify_uploaded_requires_exact_names_sizes_and_digests(tmp_path: Path):
         release_proof.command_verify_uploaded(argparse.Namespace(directory=release_dir, metadata=metadata))
 
 
+@pytest.mark.parametrize("fault", ["missing", "wrong_version", "no_digest", "wrong_name", "different_bytes", "empty"])
+def test_linux_native_sources_must_match_the_build_before_assembly(tmp_path, fault):
+    directory, version, readme = _fixture_release(tmp_path, signer=SIGNER)
+    source = directory / "native-sources-linux-6.87.5.tar.gz"
+    checksum = directory / f"{source.name}.sha256"
+    if fault == "missing":
+        source.unlink()
+    elif fault == "wrong_version":
+        source.rename(directory / "native-sources-linux-6.87.4.tar.gz")
+    elif fault == "no_digest":
+        checksum.unlink()
+    elif fault == "wrong_name":
+        checksum.write_text(f"{_digest(source)}  old.tar.gz\n", encoding="utf-8")
+    elif fault == "different_bytes":
+        source.write_bytes(b"!" + source.read_bytes()[1:])
+    else:
+        source.write_bytes(b"")
+        checksum.write_text(f"{_digest(source)}  {source.name}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="native-sources-linux"):
+        _assemble_windows(tmp_path, directory, version, readme, signer=SIGNER)
+    assert not (directory / "release-evidence.json").exists()
+    assert not (directory / "SHA256SUMS").exists()
+
+
 def test_release_publishes_the_pinned_git_sources_and_refuses_other_bytes(tmp_path: Path):
     release_dir, version_file, readme = _fixture_release(tmp_path, signer=SIGNER)
     _, notes = _assemble_windows(tmp_path, release_dir, version_file, readme, signer=SIGNER)
     evidence = json.loads((release_dir / "release-evidence.json").read_text(encoding="utf-8"))
-    assert evidence["schemaVersion"] == 4 and evidence["gitSources"] == [{
+    assert evidence["schemaVersion"] == 5 and evidence["gitSources"] == [{
         "name": "git-sources-macos-linux-9.9.tar", "size": len(GIT_SOURCES), "layout": "dugite",
         "sha256": hashlib.sha256(GIT_SOURCES).hexdigest(), "label": "macOS and Linux", "gitVersion": "9.9"}, {
         "name": WINDOWS_GIT_SOURCE_NAME, "size": len(WINDOWS_GIT_SOURCES), "layout": "mingit",

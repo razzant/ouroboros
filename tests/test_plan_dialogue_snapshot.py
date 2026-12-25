@@ -92,6 +92,123 @@ def test_inline_view_is_the_numbered_conversation(harness):
     assert gap_snapshot == ""
 
 
+def test_an_answer_carries_its_words_once_and_only_an_offered_index_is_a_press():
+    """Words beside a press follow it; with no press (no index, one past the offered options, a JSON true) they are
+    the own answer itself, quoted once, never a second time after it."""
+    from ouroboros.tools.plan_dialogue import _quiz_text
+
+    def answer(index):
+        return _quiz_text({"type": "quiz_answer", "quiz": {"quiz_id": "q5", "options": ["five", "six"],
+                                                           "answered_index": index, "comment": "Seven, please."}})
+
+    assert answer(1) == '[answer q5] chose (2) six — "Seven, please."'
+    for no_press in (None, 2, True):
+        assert answer(no_press) == '[answer q5] own answer: "Seven, please."', no_press
+
+
+def test_a_button_reaches_the_council_as_its_card_showed_it(harness):
+    """A published question keeps a button's detail on the option itself; the accepted answer keeps the labels with
+    ``option_details`` beside them. The council read the first as raw records and the second by its label alone, without
+    the words my human had agreed to. Both stay the asking task's words, and a room view keeps its shorter text."""
+    from ouroboros.tools.plan_dialogue import _quiz_text, attach_own_dialogue, dialogue_view
+
+    detail = "Merge today,\nupdate later."
+    question = {"quiz_id": "q1", "question": "Ship now?",
+                "options": [{"label": "Ship", "detail": detail, "recommended": True}, {"label": "Wait"}]}
+    answer = {"quiz_id": "q1", "state": "answered", "options": ["Ship", "Wait"], "option_details": [detail, ""],
+              "answered_index": 0, "comment": "After the tests."}
+    dialogue_store.append(harness.drive, "chat", {"direction": "out", "chat_id": 1, "ts": "2026-12-01T10:00:00Z",
+                          "type": "quiz", "text": question["question"], "quiz": question})
+    dialogue_store.append(harness.drive, "chat", {"direction": "system", "chat_id": 1, "ts": "2026-12-01T10:01:00Z",
+                          "type": "quiz_answer", "source": "owner_quiz_answer", "task_id": "discussion",
+                          "client_message_id": "quiz_answer:discussion:q1", "text": "host frame", "quiz": answer})
+    ctx = harness.make_ctx()
+    ctx.current_chat_id = 1
+    view, _snapshot, _facts = dialogue_view(attach_own_dialogue(ctx, harness.drive, {}, _ASK, persist=True)["own_dialogue"])
+    shown = detail.replace("\n", "\n  ")  # a continuation line of the same numbered row
+    assert f"[question q1] Ship now? — options: (1) Ship — {shown} (2) Wait; recommended (1)" in view
+    assert (f"[answer q1] chose (1) Ship — {shown} (the choice is my human's; the option's words are the asking task's) "
+            '— "After the tests."') in view
+    assert _quiz_text({"type": "quiz_answer", "quiz": answer}) == '[answer q1] chose (1) Ship — "After the tests."'
+    computer = {**answer, "options": ["Run once"], "option_details": ["On this computer"], "computer_offer": True}
+    shown = _quiz_text({"type": "quiz_answer", "quiz": computer}, provenance=True)
+    assert "Run once — On this computer" in shown and "the option's words are the host's" in shown
+
+
+def test_the_council_names_files_sent_alone_and_who_wrote_a_question_while_a_room_view_keeps_its_bytes():
+    """Files sent alone carry no words of my human: the answer row's text is then the host's frame, which the council
+    read as their own answer, naming the files itself — a file this work received by its name, a declaration whose
+    file never arrived by the transport's reason, so no reception is claimed the recorded facts do not state. The same
+    facts ride a press or written words; a card the host writes under the asking task (here a computer offer) said so
+    on its answer only. An ordinary room view, an answer with words and an answer without attachments keep their text."""
+    from ouroboros.answer_facts import question_text
+    from ouroboros.chat_uploads import delivery_ref
+    from ouroboros.tools.plan_dialogue import _quiz_text
+
+    frame = "The owner answered with an attachment and no words, without choosing an offered option."
+    files = {"quiz_id": "q3", "state": "answered", "options": ["Ship", "Wait"],
+             "attachments": [{"name": "deck.pdf", "path": "uploads/deck.pdf"}, {"name": "notes.md"}]}
+    answer = {"type": "quiz_answer", "text": frame, "quiz": files}
+    council = _quiz_text(answer, provenance=True)
+    assert council == "[answer q3] answered with files only, no words and no offered option: deck.pdf, notes.md"
+    assert "uploads/" not in council  # a host path never rides the council's view
+    assert _quiz_text(answer) == f'[answer q3] own answer: "{frame}"'
+    worded = {**answer, "quiz": {**files, "comment": "See the deck."}}
+    assert _quiz_text(worded) == '[answer q3] own answer: "See the deck."'
+    assert _quiz_text(worded, provenance=True) == ('[answer q3] own answer: "See the deck."\n'
+                                                   "[answer attachments: deck.pdf, notes.md]")
+    bare = {**answer, "quiz": {key: value for key, value in files.items() if key != "attachments"}}
+    assert _quiz_text(bare, provenance=True) == f'[answer q3] own answer: "{frame}"'
+    # Only declarations of files that never arrived: no file is named as received.
+    never = {"type": "quiz_answer", "text": frame, "quiz": {
+        "quiz_id": "q5", "state": "answered", "options": ["Ship", "Wait"],
+        "attachments": [delivery_ref({"name": "clip.mp4", "unavailable": "too_large",
+                                      "size": 30000000, "limit_bytes": 26214400}),
+                       delivery_ref({"name": "notes.md", "unavailable": "download_failed"})]}}
+    assert _quiz_text(never, provenance=True) == (
+        "[answer q5] answered without words or a choice; attachments unavailable\n"
+        "- clip.mp4: not received (reason=too_large, mime=application/octet-stream, size=30000000, "
+        "limit_bytes=26214400, ordinal=0)\n"
+        "- notes.md: not received (reason=download_failed, mime=application/octet-stream, ordinal=1)")
+    assert _quiz_text(never) == f'[answer q5] own answer: "{frame}"'
+    # Mixed beside no words: the received file is named, the never-received one keeps its reason and place.
+    mixed = {"type": "quiz_answer", "text": frame, "quiz": {
+        "quiz_id": "q6", "state": "answered", "options": ["Ship", "Wait"],
+        "attachments": [{**delivery_ref({"name": "notes.md", "unavailable": "download_failed"}), "ordinal": 7},
+                        {"name": "deck.pdf", "mime": "application/pdf", "size": 1200}]}}
+    assert _quiz_text(mixed, provenance=True) == (
+        "[answer q6] answered with files only, no words and no offered option: deck.pdf\n"
+        "- notes.md: not received (reason=download_failed, mime=application/octet-stream, ordinal=7)")
+    assert _quiz_text(mixed) == f'[answer q6] own answer: "{frame}"'
+    # A press beside mixed files: the choice, its words, the received file and the never-received one.
+    pressed = {"type": "quiz_answer", "text": "host frame", "quiz": {
+        "quiz_id": "q7", "state": "answered", "options": ["Ship", "Wait"],
+        "answered_index": 0, "comment": "After the tests.",
+        "attachments": [delivery_ref({"name": "clip.mp4", "unavailable": "too_large",
+                                      "size": 30000000, "limit_bytes": 26214400}),
+                        {"name": "deck.pdf", "mime": "application/pdf", "size": 1200}]}}
+    assert _quiz_text(pressed, provenance=True) == (
+        "[answer q7] chose (1) Ship (the choice is my human's; the option's words are the asking task's) "
+        '— "After the tests."\n'
+        "[answer attachments: deck.pdf]\n"
+        "- clip.mp4: not received (reason=too_large, mime=application/octet-stream, size=30000000, "
+        "limit_bytes=26214400, ordinal=0)")
+    assert _quiz_text(pressed) == '[answer q7] chose (1) Ship — "After the tests."'
+    # A vanished upload is named and unavailable, still never a received file.
+    vanished = {"type": "quiz_answer", "text": frame, "quiz": {
+        "quiz_id": "q8", "state": "answered", "options": ["Ship", "Wait"],
+        "attachments": [{"name": "gone.md", "unavailable": "missing"}]}}
+    assert _quiz_text(vanished, provenance=True) == (
+        "[answer q8] answered without words or a choice; attachments unavailable\n"
+        "- gone.md: unavailable (missing)")
+    offer = {"quiz_id": "q4", "question": "Run the job once on this Mac?", "computer_offer": True,
+             "options": [{"label": "Run once", "detail": "On this computer"}, {"label": "Not now"}]}
+    asked = {"type": "quiz", "text": offer["question"], "quiz": offer}
+    assert _quiz_text(asked, provenance=True).endswith("Not now (the question's and the options' words are the host's)")
+    assert _quiz_text(asked) == question_text(asked, offer) and "host's" not in _quiz_text(asked)
+    assert "host's" not in _quiz_text({**asked, "quiz": {**offer, "computer_offer": False}}, provenance=True)
+
+
 @pytest.mark.parametrize("native_hint", [100_000, 1_000])
 def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkeypatch, native_hint):
     from types import SimpleNamespace
@@ -111,6 +228,7 @@ def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkey
     manifest = attach_own_dialogue(ctx, harness.drive, {}, _ASK, persist=True)
     own = manifest["own_dialogue"]
     packet = "## THE PLAN\n\nOutline first.\n\n".join(render_dialogue(manifest))  # the rows, the plan, this capture's facts
+    seams = (0, len(render_dialogue(manifest)[0]) + len("## THE PLAN\n\nOutline first.\n\n"))  # as its assembly records
     assert "PROGRESS ROW" not in packet  # never inline, for any route
     def slot(name, native=False, session=False):
         return SimpleNamespace(slot_id=name, model="same/model", role_hint="plan reviewer", use_local=False, session_profile=name,
@@ -125,7 +243,7 @@ def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkey
     monkeypatch.setattr(review_native_episode, "review_native_transcript_bound", bound)
     delivery = dialogue_slot_inputs(slots, system_prompt="governance", user_content=packet,
                                    session_task=packet, manifest=manifest, slot_messages={}, native_mandatory_chars=len(packet), session_root=str(harness.workspace), task_id=ctx.task_id,
-                                   output_contract=PLAN_REPLY_CONTRACT)
+                                   output_contract=PLAN_REPLY_CONTRACT, seams=seams)
     small = json.dumps(delivery["slot_messages"]["small"], ensure_ascii=False)
     large = json.dumps(delivery["slot_messages"]["large"], ensure_ascii=False)
     assert "LATEST CHOICE" in small and "exact omitted prefix" in small
@@ -173,12 +291,17 @@ def test_mixed_delivery_keeps_full_file_and_exact_overflow_range(harness, monkey
     assert not (harness.workspace / ".ouroboros-review").exists()
 
 
-def test_a_session_with_a_resolved_window_is_fitted_and_without_one_is_whole(harness, monkeypatch):
-    """A session uses the shared route acknowledgement; unknown capacity keeps the whole dialogue."""
-    from types import SimpleNamespace
-    from ouroboros import capability_evidence as ce, config
-    from ouroboros.review_execution import ReviewRouteKind
+@pytest.mark.parametrize("use_local", [None, True], ids=["local-main", "explicit-local-hint"])
+def test_a_session_with_a_resolved_window_is_fitted_and_without_one_keeps_the_session_ceiling(harness, monkeypatch, use_local):
+    """Neither a local-only Main nor a stale slot's explicit local hint sizes the delegated session. A resolved window
+    does; without one this room, shorter than the ceiling a session's first send keeps, goes whole."""
+    from dataclasses import replace
+
+    from ouroboros import capability_evidence as ce, config, reviewer_window
+    from ouroboros.reviewer_slot_config import review_pool_slots
     from ouroboros.tools.plan_dialogue import attach_own_dialogue, dialogue_slot_inputs, render_dialogue
+    from ouroboros.tools.review_brief_coupling import BriefInputs, first_send_bound
+    from tests.review_pool_rosters import pool_roster, pool_seat
 
     ctx = harness.make_ctx()
     ctx.current_chat_id = 1
@@ -186,20 +309,42 @@ def test_a_session_with_a_resolved_window_is_fitted_and_without_one_is_whole(har
     dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "text": "LATEST CHOICE"})
     manifest = attach_own_dialogue(ctx, harness.drive, {}, _ASK, persist=True)
     packet = "## THE PLAN\n\nOutline first.\n\n".join(render_dialogue(manifest))
-    session = SimpleNamespace(slot_id="delegated", model="cursor=grok", role_hint="plan reviewer", use_local=False,
-                              session_profile="", route=ReviewRouteKind.AGENT_SESSION, retrieves=True, native_retrieval=False)
+    seams = (0, len(render_dialogue(manifest)[0]) + len("## THE PLAN\n\nOutline first.\n\n"))
+    model = "cursor=grok"
+    settings = {"USE_LOCAL_MAIN": True, "OUROBOROS_SUBAGENTS": pool_roster(
+        pool_seat("delegated", model, kind="agent_session"))}
+    monkeypatch.setenv("USE_LOCAL_MAIN", "true")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(harness.drive))
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_TOKENS", "65536")
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
     monkeypatch.setattr(config, "DATA_DIR", harness.drive)
+    from ouroboros.provider_models import review_model_uses_local
+
+    assert review_model_uses_local(model, settings=settings) is True
+    [session] = review_pool_slots(snapshot=settings, role_hint="plan reviewer")
+    assert session.retrieves and not session.use_local
+    session = replace(session, use_local=use_local)
+    health = ce.MetadataWindow(16_384, ce.SOURCE_LOCAL_HEALTH, "fixture")
+    health.density_scope = "tokenizer-v1:owned:local-main"
+    monkeypatch.setattr(ce, "_local_health_window", lambda _model: health)
+    ce.record_token_density(harness.drive, model, prompt_chars=80_000, prompt_tokens=40_000,
+                            tokenizer=health.density_scope)
+    local = reviewer_window.resolve_reviewer_window(model, use_local=True).sizing_window()
+    assert local == 16_384 and reviewer_window.reviewer_tokenizer(model, local) == (health.density_scope, True)
     ack = ce.record_owner_ack(harness.drive, provider="agent_session", model=session.model, window_tokens=40_000)
+    delegated = reviewer_window.resolve_reviewer_window(model, session=True, use_local=use_local).sizing_window()
+    assert delegated == 40_000 and reviewer_window.reviewer_tokenizer(model, delegated, use_local=use_local) == ("", False)
+    assert first_send_bound(BriefInputs(model=model, delegated=True, use_local=use_local)) == 4 * int(30_000 / 1.65)
     fitted = dialogue_slot_inputs([session], system_prompt="g", user_content=packet, session_task=packet, manifest=manifest,
                                   slot_messages={}, native_mandatory_chars=len(packet), session_root=str(harness.workspace), task_id=ctx.task_id,
-                                  output_contract=PLAN_REPLY_CONTRACT)
+                                  output_contract=PLAN_REPLY_CONTRACT, seams=seams)
     task = fitted["slot_session_tasks"]["delegated"]
     assert "LATEST CHOICE" in task and "OLDER " not in task and "1 earlier conversation rows before line 3" in task
     assert fitted["dialogue_delivery"]["delegated"]["window"] == "owner_ack"
     ce.revoke_owner_ack(harness.drive, ack["route_fp"])
     whole = dialogue_slot_inputs([session], system_prompt="g", user_content=packet, session_task=packet, manifest=manifest,
                                  slot_messages={}, native_mandatory_chars=len(packet), session_root=str(harness.workspace), task_id=ctx.task_id,
-                                 output_contract=PLAN_REPLY_CONTRACT)
+                                 output_contract=PLAN_REPLY_CONTRACT, seams=seams)
     assert "OLDER " in whole["slot_session_tasks"]["delegated"] and whole["dialogue_delivery"]["delegated"]["window"] == "unknown"
 
 
@@ -358,6 +503,37 @@ def test_snapshot_qualified_room_keeps_original_gap_disclosure(harness):
     substrate = harness.install({})
     _write(later, ask="council")
     assert "Later room growth" in user_text(substrate.calls[0]["request"].slot_messages["s1"][-1]["content"])
+
+
+def test_a_snapshot_line_number_names_the_same_row_for_every_reader(harness):
+    """A delegated session searches the file, a native seat pages it with ``read_file``, a seat without tools names a
+    ``::lines=`` range. ``read_file`` alone also breaks at U+0085, U+2028 and U+2029, which JSON leaves raw: one such
+    message moved every later row of its page off the number the packet gives. The capture escapes them in the record;
+    the words read back exactly."""
+    from ouroboros import plan_record
+    from ouroboros.review_native_episode import inspection_registry
+    from ouroboros.tools.plan_evidence import resolve_evidence
+
+    said = ["One\u2028two\u2029three\u0085four", 'Кириллица 🐍 and "quotes"\non two lines', "The words asked for"]
+    for second, text in enumerate(said):
+        dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "ts": f"2026-12-01T10:00:0{second}Z", "text": text})
+    ctx = harness.make_ctx()
+    ctx.current_chat_id = 1
+    substrate = harness.install({})
+    _write(ctx, ask="council")
+    carrier = plan_record.load_plan_record(harness.drive, ctx.task_id)["asks"][0]["dialogue_ref"]
+    records = read_actor_source_bytes(harness.drive, ctx.task_id, carrier["ref"]).decode("utf-8")
+    assert records.splitlines() == records.split("\n")[:-1]
+    sent = user_text(substrate.calls[0]["request"].slot_messages["s1"][-1]["content"])
+    registry, _ctx, _schemas = inspection_registry(str(harness.workspace), harness.drive, ctx.task_id)
+    for number, text in enumerate(said, start=2):
+        assert f"\n{number} · 2026-12-01T10:00:0{number - 2}Z · User · " in sent
+        cited = resolve_evidence([f"chat:1@{carrier['sha256']}::lines={number}-{number}"], active_root=harness.workspace,
+                                 allowed_roots=[], resolve_chat=plan_chat_reader(harness.drive, ctx.task_id))["attached"][0]["text"]
+        page = registry.execute("read_file", {"root": "artifact_store", "path": carrier["ref"]["path"],
+                                              "start_line": number, "max_lines": 1})
+        assert json.loads(cited)["text"] == text and cited.strip("\n") == records.split("\n")[number - 1]
+        assert cited.strip("\n") in str(page), (number, page)
 
 
 def test_two_asks_over_an_unchanged_conversation_share_the_cached_prefix_and_each_names_its_capture(harness, monkeypatch):

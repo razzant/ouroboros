@@ -45,7 +45,8 @@ def test_a_real_first_receipt_between_the_window_and_the_accepted_input_asks_for
     def learned():
         from ouroboros.context_window import resolve_window
         return resolve_window(host.plan, 10_000, root=host.ctx.drive_root).accepted, ce.resolve_main_token_density(
-            host.ctx.drive_root, 'gemini-e01-scope', host.turn.model, estimate_tokens=96_550, view_kind=host.plan.view_kind)
+            host.ctx.drive_root, 'gemini-e01-scope', host.turn.model, estimate_tokens=96_550, view_kind=host.plan.view_kind,
+            tokenizer=host.plan.density_scope)
 
     assert not host.renewal_due() and learned()[1][1] == 'cold_estimate'
 
@@ -165,7 +166,7 @@ def _memory_shaped_start(tmp_path, monkeypatch, host_world, size, density=None, 
     through the adapter's own session candidate; returns the evidence and what the floor rung was asked."""
     from dataclasses import replace
     from ouroboros import context_fit, realtime_setup
-    from tests.test_live_call_start_fit import _adapter_start
+    from tests._live_call_start import adapter_start
     asked, real_view, real_candidate = [], context_fit._view_projections, realtime_setup.session_candidate
 
     def view(*args, **kwargs):
@@ -188,7 +189,7 @@ def _memory_shaped_start(tmp_path, monkeypatch, host_world, size, density=None, 
         return real_candidate(host, factory, options, **kwargs)
     monkeypatch.setattr(context_fit, '_view_projections', view)
     monkeypatch.setattr(realtime_setup, 'session_candidate', candidate)
-    (_session, _request, evidence), attempts = _adapter_start(tmp_path, monkeypatch, host_world, 'gemini_live',
+    (_session, _request, evidence), attempts = adapter_start(tmp_path, monkeypatch, host_world, 'gemini_live',
                                                               'gemini-3.8-live')
     assert not attempts
     return evidence, [row for row in asked if row[0]]

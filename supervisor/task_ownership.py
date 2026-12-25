@@ -4,7 +4,9 @@ A pass reads each body once, signed by the store in the same transaction. A reus
 re-checks that signature — UNCHANGED, CHANGED or BUSY — without waiting under the
 queue RLock: a changed or unreadable row means unknown ownership, never permission
 to mutate, and a busy store is neither a change nor proof of sameness. Locked
-callers supply the reads they prepared before acquiring the lock.
+callers supply the reads they prepared before acquiring the lock. A diagnostic
+caller can check the exact store error on a fresh preparation even when the
+ownership predicate conservatively reports a holder.
 """
 from __future__ import annotations
 
@@ -15,6 +17,15 @@ import threading
 log = logging.getLogger(__name__)
 
 UNCHANGED, CHANGED, BUSY = "unchanged", "changed", "busy"
+
+
+class OwnershipChanged(ValueError):
+    """A prepared durable task-result row changed mid-pass; retry on a fresh read without faulting or acking."""
+
+    def __init__(self, message: str, *, task_id: str = "", state: str = CHANGED) -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.state = state
 _SETTLEMENT_READS = threading.local()
 # A hard memory bound on unconsumed preparations per thread (each holds parsed result bodies);
 # a multi-occupant settlement prepares one per occupant, far below it. An evicted one is
@@ -22,12 +33,24 @@ _SETTLEMENT_READS = threading.local()
 _PREPARED_READS_MAX = 64
 
 
+def settlement_control_fields(row):
+    """Ownership's non-lineage fields, beside status and retry pointers in an addressed drive proof."""
+    from ouroboros.review_operation import OPERATIONS_FIELD
+
+    fields = {key: row[key] for key in ("owner_pause", "execution_owner", OPERATIONS_FIELD) if key in row}
+    if isinstance(pause := row.get("budget_pause"), dict):  # queue_kept needs no saved working state
+        fields["budget_pause"] = {key: pause[key] for key in ("state", "source_ref") if key in pause}
+    return fields
+
+
 class TaskOwnershipRead:
-    def __init__(self, root):
+    def __init__(self, root, *, signed_result=None):
         self.root = pathlib.Path(root)
+        self.signed_result = signed_result
         self.rows = {}
         self.stamps = {}
         self.errors = {}
+        self.store_error = None  # a fault observed by this preparation, not a liveness verdict
 
     def _stamp(self, task_id):
         from ouroboros.task_store import signature
@@ -35,6 +58,7 @@ class TaskOwnershipRead:
         return signature(self.root, task_id)
 
     def load(self, task_id):
+        from ouroboros.store import StoreError
         from ouroboros.task_results import load_task_result
         from supervisor import queue
 
@@ -47,18 +71,22 @@ class TaskOwnershipRead:
                 raise ValueError('ownership result busy during this pass') from StoreBusy(
                     'ownership re-check found the store busy', reason='contention')
             if state != UNCHANGED:
-                raise ValueError(f'ownership result {state} during this pass')
+                raise OwnershipChanged(f'ownership result {state} during this pass',
+                                       task_id=str(task_id), state=state)
             return self.rows[task_id]
         if queue._queue_lock._is_owned():
             raise RuntimeError('prepare durable ownership before taking the queue lock')
         try:
-            row, stamp = load_task_result(self.root, task_id, strict=True, signed=True)
+            row, stamp = (self.signed_result(task_id) if self.signed_result is not None else
+                          load_task_result(self.root, task_id, strict=True, signed=True))
             self.rows[task_id] = row or {}
             if stamp is None:
                 from ouroboros.owner_pause import read_fence
                 read_fence(self.root, task_id)  # Preserve missing/quarantined fence authority.
         except Exception as exc:
             self.errors[task_id] = exc
+            if self.store_error is None and isinstance(exc, StoreError):
+                self.store_error = exc
             raise
         self.stamps[task_id] = stamp
         return self.rows[task_id]
@@ -75,15 +103,19 @@ class TaskOwnershipRead:
         """UNCHANGED, CHANGED or BUSY for prepared rows. Under the queue lock the signature
         probe never waits (``acquisition_budget(0)``): a busy store is unknown."""
         from contextlib import nullcontext
-        from ouroboros.store import StoreBusy, acquisition_budget
+        from ouroboros.store import StoreBusy, StoreError, acquisition_budget
         from supervisor import queue
 
         budget = acquisition_budget(0) if queue._queue_lock._is_owned() else nullcontext()
         try:
             with budget:
                 return UNCHANGED if all(self.stamps[tid] == self._stamp(tid) for tid in task_ids) else CHANGED
-        except StoreBusy:
-            return BUSY
+        except StoreError as exc:
+            if self.store_error is None:
+                self.store_error = exc
+            if isinstance(exc, StoreBusy):
+                return BUSY
+            raise
 
     def unchanged(self, task_ids):
         """True only for a proven-unchanged set; busy or changed cannot authorize a mutation."""
@@ -150,3 +182,16 @@ def observe_cancel_retry(q, task_id):
         )
         return None
     return reads, retry_target, settled_retry_status
+
+
+def cascade_retry_leaf(root, task_id):
+    """Read the admitted retry leaf off Q in the same snapshot as its bounded lineage."""
+    from ouroboros.cancel_retry_lineage import cancel_target_document, validated_retry_chain
+    from ouroboros.store import open_store
+
+    with open_store(root, write=False) as txn:
+        pointers = txn.row(task_id, "superseded_by", "retry_task_id")
+        if pointers is None or (not pointers[0] and pointers[1] in (None, "", task_id)):
+            return None  # no retry chain: ordinary custody already handles the exact id
+        leaf, _ = validated_retry_chain(root, task_id, txn=txn, legacy_pair=True)
+        return cancel_target_document(root, leaf, txn=txn)

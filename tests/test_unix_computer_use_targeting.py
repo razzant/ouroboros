@@ -15,8 +15,8 @@ import sys
 
 import pytest
 
-from tests._unix_computer_use import (API, CHORD_POSTED, EVENTS_POSTED, KEYNOTE, RETURN, RIGHT, SAFARI, app_dict, helper_op, inputs, is_input, key,
-                                      load_plugin, mac, receipt)
+from tests._unix_computer_use import (API, CHORD_POSTED, EVENTS_POSTED, KEYNOTE, NAMED_CHORD_POSTED, RETURN, RIGHT, SAFARI,
+                                     app_dict, helper_op, inputs, is_input, key, load_plugin, mac, receipt)
 
 
 # --- an input aimed at an application (macOS) -----------------------------------------------------
@@ -106,9 +106,12 @@ def test_a_refused_input_is_an_honest_failure(tmp_path, monkeypatch):
     out = receipt(api.tools["key"](keys="right"))
     assert out["ok"] is True and out["dispatched"] is True and "permissions_available" not in out, out
     # The chord program prints no count: its line naming the key it pressed is the evidence, for a shortcut and a paste.
-    for chord, proof in ((CHORD_POSTED, ["post_events"]), ("", None)):
-        module, api, state = mac(tmp_path, monkeypatch, chord=(0, "", chord))
-        for out in (receipt(api.tools["key"](keys="cmd+g")), receipt(api.tools["type_text"](text="x", via="paste"))):
+    cases = (("key", {"keys": "cmd+g"}, NAMED_CHORD_POSTED, CHORD_POSTED),
+             ("type_text", {"text": "x", "via": "paste"}, CHORD_POSTED, NAMED_CHORD_POSTED))
+    for tool, args, producer, other_method in cases:
+        for chord, proof in ((producer, ["post_events"]), ("", None), ("diagnostic mentions " + producer, None), (other_method, None)):
+            module, api, _ = mac(tmp_path, monkeypatch, chord=(0, "", chord))
+            out = receipt(api.tools[tool](**args))
             assert out["ok"] is True and out.get("permissions_available") == proof, (chord, out)
 
 
@@ -200,7 +203,7 @@ def test_an_unreadable_layout_is_its_own_refusal_not_a_missing_key(tmp_path, mon
     assert out["ok"] is False and out["reason"] == "layout_unread" and out["dispatched"] is False and "untyped" not in out, out
     assert "could not be read" in out["error"] and "not sent" in out["note"]
     # A Command shortcut goes through the chord program, whose refusal wraps the same words in its key-code line.
-    chord = "Unable to get key code for a (the active keyboard layout could not be read); the shortcut was not sent\n"
+    chord = "Unable to get key code for a (the active keyboard layout could not be read); the Command chord was not sent\n"
     module, api, state = mac(tmp_path, monkeypatch, chord=(0, "", chord))
     out = receipt(api.tools["key"](keys="cmd+a"))
     assert out["ok"] is False and out["reason"] == "layout_unread" and out["dispatched"] is False and "untyped" not in out, out
@@ -227,7 +230,7 @@ def test_text_goes_in_any_layout_and_a_key_the_layout_lacks_is_an_honest_refusal
     assert out["ok"] is True and out["observed_effect"] is True and out["method"] == "unicode_events", out
     assert (out["chars_sent"], out["chars_total"], out["override_only"]) == (15, 15, 15) and "clipboard_replaced" not in out
     assert inputs(state) == [[{"op": "type", "text": "ouroboros probe", "interval_ms": 0}]]
-    stderr = "Unable to get key code for s (no key of com.apple.keylayout.Russian gives s alone or with Shift); nothing was sent\n"
+    stderr = "Unable to get key code for s (no key of com.apple.keylayout.Russian gives s alone or with Shift or Option); nothing was sent\n"
     module, api, state = mac(tmp_path, monkeypatch, events=(0, "", stderr))
     shortcut = receipt(api.tools["key"](keys="cmd+shift+s"))  # Command alone with one character is the chord program's
     assert shortcut["reason"] == "untypable_characters" and "layout" in shortcut["error"] and shortcut["dispatched"] is False
@@ -276,7 +279,7 @@ def test_a_targeted_sequence_stops_when_its_app_leaves_the_front(tmp_path, monke
     out = receipt(api.tools["key"](keys="cmd+tab right", app="Keynote"))
     assert out["ok"] is False and out["reason"] == "target_lost" and out["steps_done"] == 1 and out["steps_total"] == 2, out
     assert inputs(state) == [[key(48, "cmd")]], "the arrow was never sent"
-    assert out["observed_effect"] is True, "the first step ran"
+    assert out["observed_effect"] is out["activation_done"] is True, "both the switch and the first step ran"
     assert out["delivered_to"]["app"] == "Keynote" and out["front"]["app"] == "Safari" and out["front_after"]["app"] == "Safari"
     assert "no longer in front" in out["error"] and "nothing more was sent" in out["error"]
 
@@ -775,6 +778,21 @@ def test_a_refused_step_inside_a_sequence_is_reported_as_not_sent_with_its_facts
     assert out["note"].startswith("1 of 3 step(s) completed") and "was not sent" in out["note"] and "the rest were not sent" in out["note"], out["note"]
 
 
+@pytest.mark.parametrize("timeout", [False, True], ids=["signal", "timeout"])
+def test_local_interrupted_first_key_reports_unknown_dispatch_without_calling_it_remote(tmp_path, monkeypatch, timeout):
+    def interrupt(argv, _state):
+        if timeout:
+            raise subprocess.TimeoutExpired(argv, 10)
+
+    _, api, state = mac(tmp_path, monkeypatch, events=(-9, "", ""), on_input=interrupt)
+    out = receipt(api.tools["key"](keys="right return"))
+    assert (out["ok"], out["dispatched"], out["transport_failed"], out["steps_done"], out["steps_total"]) == (
+        False, None, True, 0, 2), out
+    assert out["error"].startswith("step 'right' outcome unknown") and "remote" not in out["error"], out
+    assert "not sent" not in out["error"] and "unknown" in out["note"], out
+    assert inputs(state) == [[RIGHT]], out
+
+
 def test_a_failed_helper_with_an_unread_front_is_still_a_dispatched_input(tmp_path, monkeypatch):
     """The reader going silent is not proof that nothing was sent: the helper ran, its outcome is unknown."""
     module, api, state = mac(tmp_path, monkeypatch, events=(1, "", "boom"), lsappinfo=False)
@@ -1177,7 +1195,8 @@ def test_proved_automation_recovery_reaches_extension_health_without_inference(t
         return {**base, 'ok': True, 'front': target, 'method': 'system_events', 'activated': True,
                 'verified': True, 'permissions_available': ['automation_system_events']}
 
-    module, api, state = mac(tmp_path, monkeypatch, helper=helper, chord=(0, '', 'Accessibility not enabled'))
+    denial = 'WARNING: Accessibility privileges not enabled (no right to post input events); the paste chord was not sent\n'
+    module, api, state = mac(tmp_path, monkeypatch, helper=helper, chord=(0, '', denial))
     produced = module.mac_input.permission_refusal('automation_system_events')['refusal']
     _automation_refusal_holds(produced)
 
@@ -1243,6 +1262,118 @@ def test_the_typing_deadline_counts_the_time_the_switch_took(tmp_path, monkeypat
     host_left_ms = (mac_input.TYPE_HOST_SEC - spent) * 1000
     assert "until" not in spec and spec["budget_ms"] == (170 - spent) * 1000 - 2000, spec
     assert len(waits) == 1 and spec["budget_ms"] + 2000 <= waits[0] * 1000 <= host_left_ms - 10_000, (spec, waits)
+
+
+def test_local_typing_expired_after_a_switch_does_not_start(tmp_path, monkeypatch):
+    module, api, state = mac(tmp_path, monkeypatch)
+    clock = [1000.0]
+    begin = module._ComputerUse._begin
+
+    def slow_begin(self, *args, **kwargs):
+        clock[0] += 168.25  # not enough of the ORIGINAL 170 s to give the program its reply margin
+        return begin(self, *args, **kwargs)
+
+    monkeypatch.setattr(module.mac_input, "_clock", lambda: clock[0])
+    monkeypatch.setattr(module._ComputerUse, "_begin", slow_begin)
+    out = receipt(api.tools["type_text"](text="x", app="Keynote"))
+    assert (out["ok"], out["dispatched"], out["reason"]) == (False, False, "typing_budget_exhausted"), out
+    assert out["activation_done"] is True and out["observed_effect"] is True and out["front"]["app"] == "Keynote", out
+    assert inputs(state) == [] and "not sent" in out["note"] and "switch" in out["note"], out
+
+
+def test_short_local_typing_keeps_its_own_timeout_after_a_slow_switch(tmp_path, monkeypatch):
+    clock, waits = [1000.0], []
+    module, api, state = mac(tmp_path, monkeypatch)
+    begin, try_command = module._ComputerUse._begin, module._ComputerUse._try
+
+    def slow_begin(self, *args, **kwargs):
+        clock[0] += 15.0  # within the activation helper's 16 s, longer than this text's own budget
+        return begin(self, *args, **kwargs)
+
+    def measured(self, cmd, *, timeout):
+        if is_input(cmd):
+            waits.append(timeout)
+        return try_command(self, cmd, timeout=timeout)
+
+    monkeypatch.setattr(module.mac_input, "_clock", lambda: clock[0])
+    monkeypatch.setattr(module._ComputerUse, "_begin", slow_begin)
+    monkeypatch.setattr(module._ComputerUse, "_try", measured)
+    out = receipt(api.tools["type_text"](text="x", app="Keynote"))
+    spec = json.loads(next(argv[-1] for argv in state["calls"] if is_input(argv)))
+    assert out["ok"] is True and out["delivered_to"]["app"] == "Keynote", out
+    assert waits == [10] and spec["budget_ms"] == 8000 and "until" not in spec, (waits, spec)
+
+
+def test_optional_local_front_read_cannot_spend_the_receipt_reserve(tmp_path, monkeypatch):
+    clock, reads = [1000.0], []
+    module, api, _state = mac(tmp_path, monkeypatch)
+    try_command = module._ComputerUse._try
+
+    def observed(self, cmd, *, timeout):
+        if cmd[0] == "lsappinfo":
+            reads.append((cmd[1], timeout))
+            clock[0] += timeout
+        return try_command(self, cmd, timeout=timeout)
+
+    fake = module.subprocess.run
+
+    def cut(argv, *args, **kwargs):
+        if is_input(argv):
+            clock[0] += kwargs["timeout"] - 0.5
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b'{"posted":8}\n')
+        return fake(argv, *args, **kwargs)
+
+    monkeypatch.setattr(module.mac_input, "_clock", lambda: clock[0])
+    monkeypatch.setattr(module._ComputerUse, "_try", observed)
+    monkeypatch.setattr(module.subprocess, "run", cut)
+    out = receipt(api.tools["type_text"](text="x" * 4500, app="Keynote"))
+    assert reads == [("front", 0.5)] and clock[0] == 1170, reads
+    assert out["posted"] == 8 and out["observed_effect"] is True and out["dispatched"] is None, out
+
+
+@pytest.mark.parametrize("report", ["success_stdout", "error_stderr", "incomplete"])
+def test_local_typing_timeout_keeps_only_complete_helper_counts(tmp_path, monkeypatch, report):
+    def stop(argv, _state):
+        final = b'{"posted":6,"chars_sent":3,"chars_total":3,"override_only":0}\n'
+        stopped = b'__POSTED__ {"posted":4,"chars_sent":2,"chars_total":3,"override_only":0}\n'
+        cut = b'__POSTED__ {"posted":91}'
+        raise subprocess.TimeoutExpired(argv, 10, output=final if report == "success_stdout" else b'{"posted":99}',
+                                        stderr=(stopped if report == "error_stderr" else b"") + cut)
+
+    _, api, state = mac(tmp_path, monkeypatch, on_input=stop)
+    out = receipt(api.tools["type_text"](text="abc", app="Keynote"))
+    assert out["ok"] is False and out["observed_effect"] is out["activation_done"] is True, out
+    assert "returncode" not in out and "permissions_available" not in out and "TimeoutExpired" in out["error"], out
+    assert out["transport_failed"] is True and out["dispatched"] is None, out
+    assert out["reason"] == "input_helper_timeout" and out["front_at_dispatch"]["app"] == "Keynote", out
+    assert "unknown" in out["note"] and "was not sent" not in out["note"] and len(inputs(state)) == 1, out
+    if report == "incomplete":
+        assert "posted" not in out and "chars_sent" not in out, out
+    else:
+        expected = (6, 3, 3) if report == "success_stdout" else (4, 2, 3)
+        assert (out["posted"], out["chars_sent"], out["chars_total"]) == expected, out
+
+
+@pytest.mark.parametrize("report, reason", [
+    (b'{"post_events":false}\n', "permission_denied"),
+    (b'{"post_events":true,"missing":["a"]}\n', "untypable_characters"),
+    (b'{"post_events":false}', "layout_unread"),
+    (b'{"post_events":true,"missing":[],"missing_command":[]}\n', "layout_unread"),
+])
+def test_local_interrupted_lookup_never_sends_and_preserves_complete_negative(tmp_path, monkeypatch, report, reason):
+    module, api, state = mac(tmp_path, monkeypatch)
+    fake = module.subprocess.run
+
+    def cut(argv, *args, **kwargs):
+        if '"op":"resolve"' in argv[-1]:
+            raise subprocess.TimeoutExpired(argv, 30, output=report)
+        return fake(argv, *args, **kwargs)
+
+    monkeypatch.setattr(module.subprocess, "run", cut)
+    out = receipt(api.tools["key"](keys="return a", app="Keynote"))
+    assert (out["ok"], out["reason"], out["dispatched"], out["steps_done"]) == (False, reason, False, 0), out
+    assert out["transport_failed"] is out["activation_done"] is out["observed_effect"] is True, out
+    assert ("refusal" in out) == (reason == "permission_denied") and not inputs(state), out
 
 
 @pytest.mark.parametrize("second", [None, SAFARI])

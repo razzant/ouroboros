@@ -253,6 +253,46 @@ def test_disabled_encoder_can_retain_one_exact_measured_actor():
     assert _pool(disabled_subagents_setting("m/x", review_effort="max")) == [("m/x", "packet", "max")]
 
 
+def test_second_check_is_optional_and_only_the_saved_model_is_an_actor(tmp_path, monkeypatch):
+    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
+    from devtools.benchmarks.terminal_bench import run_tb
+    from ouroboros.safety_config import SAFETY_RECHECK_KEYS
+
+    _scrub_model_route_env(monkeypatch)
+    measured = "openai/gpt-5.5"
+    model, account, tier = SAFETY_RECHECK_KEYS
+    settings = _fixed_actor_settings(measured)
+    assert model not in settings
+    path = tmp_path / "settings.json"
+    for key in SAFETY_RECHECK_KEYS:
+        monkeypatch.setenv(key, "ambient")
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    assert not set(SAFETY_RECHECK_KEYS).intersection(model_slot_snapshot(path))
+    env = {key: "ambient" for key in SAFETY_RECHECK_KEYS}
+    child = fixed_model_actor_snapshot(measured, target=env, target_is_env=True)
+    assert model not in child["model_slots"] and not child["model_route_options"]
+    assert all(env[key] == "ambient" for key in SAFETY_RECHECK_KEYS)
+    settings.update({model: "", account: "profile-a", tier: "flex"})
+    dormant = runtime_actor_snapshot(settings, expected_model=measured)
+    assert not dormant["mismatches"] and model not in dormant["model_slots"]
+    settings[model] = measured
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    for env_overrides in (True, False):
+        slots = model_slot_snapshot(path, env_overrides=env_overrides)
+        assert {key: slots[key] for key in SAFETY_RECHECK_KEYS} == {
+            model: measured, account: "profile-a", tier: "flex"}
+    ids = preflight_model_slots(path, solve_model=measured)
+    assert ids[model] == measured and account not in ids and tier not in ids
+    actor = runtime_actor_snapshot(settings, expected_model=measured)
+    assert actor["mismatches"] == [] and actor["model_slots"][model] == measured
+    assert actor["model_route_options"] == {account: "profile-a", tier: "flex"}
+    settings[model] = "other/checker"
+    assert any(model in error for error in runtime_actor_snapshot(settings, expected_model=measured)["mismatches"])
+    # The isolated Terminal-Bench adapter never forwards these settings from the host.
+    config = types.SimpleNamespace(model=measured, light_model="", settings_path=path)
+    assert not set(SAFETY_RECHECK_KEYS).intersection(run_tb.resolved_model_slots(config))
+
+
 def test_runtime_actor_snapshot_compares_main_and_canonical_actor():
     model = "openai/gpt-5.5"
     settings = _fixed_actor_settings(model)

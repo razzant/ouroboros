@@ -15,6 +15,7 @@ import os
 import pathlib
 import sys
 import threading
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ouroboros.contracts.plugin_api import (
@@ -26,7 +27,7 @@ from ouroboros.contracts.plugin_api import (
     available_capabilities,  # noqa: F401
     capability_available,  # noqa: F401
 )
-from ouroboros.deployment_extensions import discloses_failure, failure_words
+from ouroboros.deployment_extensions import change_refusal, discloses_failure, failure_words
 from ouroboros.event_bus import get_global_event_bus
 from ouroboros.extension_contributions import stage_contributions
 from ouroboros.extension_companion import CompanionDescriptor, get_global_supervisor, is_server_process  # noqa: F401
@@ -78,12 +79,8 @@ from ouroboros.extension_plugin_api import (
     mint_skill_token,  # noqa: F401
     set_ws_broadcaster,  # noqa: F401
 )
-from ouroboros.extension_reconcile_queue import (
-    # Both directions of the process-split announcement live in the module that
-    # owns the durable carriers: worker -> server reconcile request, server ->
-    # workers published generation. The loader only says WHEN state changed.
-    announce_extension_state_change as _announce_extension_state_change,
-)
+from ouroboros.extension_reconcile_queue import announce_extension_state_change as _announce_extension_state_change
+from ouroboros.extension_reconcile_queue import remember_activation_deferral
 from ouroboros.extension_registry_state import (
     # The one-lock live reads stay importable as ``extension_loader.<name>`` (gateway/widgets.py,
     # gateway/extensions.py, extension_process_runner.py, skill_lifecycle_actions.py, tests);
@@ -109,6 +106,7 @@ from ouroboros.extension_registry_state import (
     _routes,  # noqa: F401 — facade re-export (extraction contract)
     SURFACE_KINDS,
     realtime_load_refusal,
+    skill_use_lease,
     _settings_sections,  # noqa: F401 — facade re-export (extraction contract)
     _tools,
     _ui_tabs,  # noqa: F401 — facade re-export (extraction contract)
@@ -149,7 +147,8 @@ def _publish_out_of_process_registration(
     current_hash: str | None = None,
     expected_generation: str | None = None,
     plugin_api_generation: str = "",
-) -> None:
+    repo_path: str | None = None, runtime_identity: str = "",
+) -> list[str]:
     """Publish an out-of-process extension's catalog as ONE staged snapshot.
 
     ABI-9 (staged protocol): the initial load (``current_hash`` given) stages
@@ -217,11 +216,11 @@ def _publish_out_of_process_registration(
                     f"out-of-process companion {name!r} escaped manifest.companion_processes"
                 )
             api.register_companion_process(name)
-        api._publish_registrations(
+        return api._publish_registrations(
             content_hash=current_hash,
             skill_dir=str(skill.skill_dir.resolve()) if current_hash is not None else None,
             import_root=None,
-            require_live_generation=expected_generation,
+            require_live_generation=expected_generation, repo_path=repo_path, runtime_identity=runtime_identity,
         )
     except ExtensionStaleRecoveryError:
         # Typed stale-recovery refusal: nothing was published; disposing by
@@ -268,33 +267,21 @@ def _run_unload_callback(skill_name: str, callback: Callable[[], Any], timeout_s
 
 def _finalize_extension_reconcile(
     state: Dict[str, Any],
-    drive_root: pathlib.Path | None,
+    drive_root: pathlib.Path,
     skill: LoadedSkill | None,
     *,
     reason: str,
     health_stamp: tuple[str, str] | None = None,
 ) -> None:
-    """Close one reconcile: announce the change, receipt it, record its health.
-
-    The announcement itself belongs to ``extension_reconcile_queue`` — one seam,
-    two directions, decided by which process is calling, never here. Its return
-    is projected onto ``state['server_reconcile']``, which names the WORKER
-    handoff only ("requested" / "request_failed" / ""): in the server process
-    the same seam publishes a generation instead of asking anyone to reconcile,
-    so there is no marker to report. The handoff stays asynchronous and
-    fail-soft either way. The durable health vector is then recorded from the
-    finished state, so live->broken attribution covers every reconcile exit and
-    not only the ``reload_all`` sweep (none while the server holds a publication this reconcile cannot place in its
-    folder: another folder's, or any under a shared name or none); a sweep's ``health_stamp`` reads version/sha once.
+    """Announce and record every reconcile exit, not only reload_all. The queue selects a worker request (its
+    asynchronous, fail-soft receipt is ``server_reconcile``) or the server's generation publication (unreported).
+    Record health from this exit, except when a held publication cannot be placed in the chosen directory (another
+    folder's, a shared name or none). ``health_stamp`` shares the sweep's one version/SHA read.
     """
     skill_name = state["skill"]
     announced = _announce_extension_state_change(drive_root, skill_name, reason=reason)
     state["process"] = "server" if is_server_process() else "worker"
-    state["server_reconcile"] = (
-        announced if state["process"] == "worker" and announced in ("requested", "request_failed") else ""
-    )
-    if drive_root is None:
-        return
+    state["server_reconcile"] = announced if announced in ("requested", "request_failed") else ""
     from ouroboros.extension_health import record_health_for_runtime_state
 
     companions, directory, foreign = _publication_facts(skill_name, skill, settled=True)  # foreign: nothing written
@@ -305,6 +292,17 @@ def _finalize_extension_reconcile(
         from ouroboros.onboarding_connections import settle_later
 
         settle_later(drive_root)
+
+
+def _deactivate_extension(state, drive_root, skill, health_stamp):
+    name, reason, present = state["skill"], state["reason"], state.get("loaded_present")
+    if present:
+        unload_extension(name)
+    state.update(action="extension_unloaded" if present else "extension_inactive", live_loaded=False,
+                 loaded_present=False)
+    _finalize_extension_reconcile(state, drive_root, skill, health_stamp=health_stamp,
+                                  reason=reason if reason in {"missing", "not_extension"} else "desired_disabled")
+    return state
 
 
 def reconcile_extension(
@@ -318,16 +316,33 @@ def reconcile_extension(
     retry_load_error: bool = False,
     revert_enabled_on_error: bool = False,
     health_stamp: tuple[str, str] | None = None,
+    _activation_revision: tuple[int, ...] | None = None,
 ) -> Dict[str, Any]:
     """Reconcile one extension's desired and actual live state.
 
     ``revert_enabled_on_error`` is set by enable paths so that a failed
     out-of-process catalog/register dry-run reverts the persisted enabled flag.
     """
-    lifecycle_lock = _lifecycle_lock_for(skill_name)
-    with lifecycle_lock:
+    from ouroboros.skill_install_record import activation_blocks_setup, activation_directory_revision
+
+    lease = skill_use_lease(drive_root, skill_name, reuse_owned_replacement=True)
+    with _lifecycle_lock_for(skill_name), lease as refusal:
         from ouroboros.config import get_skills_repo_path
 
+        if refusal or activation_blocks_setup(drive_root, skill_name):
+            from ouroboros.skill_lifecycle_actions import owner_switch
+
+            if owner_switch(drive_root, skill_name) == "off" and not change_refusal(skill_name, "disable"):
+                # Off tears down the incumbent even while we cannot resolve the staged installation.
+                with _lock:
+                    incumbent = _extensions.get(skill_name)
+                return _deactivate_extension(dict(skill=skill_name, reason="disabled", enabled=False, desired_live=False,
+                                                  loaded_present=incumbent is not None, loaded_matches_current=False),
+                                             drive_root, incumbent.loaded_skill if incumbent else None, health_stamp)
+            remember_activation_deferral(drive_root, skill_name)
+            return dict(skill=skill_name, desired_live=False, action="extension_reload_pending", reason="activation_unsettled")
+        if _activation_revision is not None and _activation_revision != activation_directory_revision(drive_root):
+            skills = None  # the bulk discovery preceded this name's lease
         resolved_repo_path = get_skills_repo_path() if repo_path is None else repo_path
         locations = None if skills is not None else _skill_location_inventory(drive_root, repo_path=resolved_repo_path)
         peers = list(skills) if skills is not None else discover_skill_identity(
@@ -340,37 +355,27 @@ def reconcile_extension(
         # The subject resolved for THIS reconcile IS the selected authority:
         # letting the liveness read re-resolve it would hash the same payload a
         # second time inside one request without making anything fresher.
-        subject = selected_skill or next(
-            (item for item in peers if item.name == safe_name), None
-        )
-        state = runtime_state_for_skill_name(
-            skill_name,
-            drive_root,
-            repo_path=resolved_repo_path,
-            skills=peers if skills is not None else None,
-            selected_skill=subject,
-            locations=locations,
-        )
-        loaded_present = bool(state.get("loaded_present"))
-        was_live = bool(state.get("live_loaded"))
-        if retry_load_error and state.get("reason") == "load_error" and not was_live:
+        subject = selected_skill or next((item for item in peers if item.name == safe_name), None)
+        if _activation_revision is not None and subject is not None:
+            _sweep_stale_extension_imports(drive_root, skill_name, current=subject)
+
+        def read_state(*, fresh: bool = False) -> Dict[str, Any]:
+            return runtime_state_for_skill_name(
+                skill_name, drive_root, repo_path=resolved_repo_path, skills=peers if skills is not None else None,
+                selected_skill=None if fresh else subject, locations=None if fresh else locations,
+            )
+
+        state = read_state()
+        if retry_load_error and state.get("reason") == "load_error" and not state.get("live_loaded"):
             with _lock:
                 _load_failures.pop(skill_name, None)
-            state = runtime_state_for_skill_name(
-                skill_name,
-                drive_root,
-                repo_path=resolved_repo_path,
-                skills=peers if skills is not None else None,
-                selected_skill=subject,
-                locations=locations,
-            )
-            loaded_present = bool(state.get("loaded_present"))
-            was_live = bool(state.get("live_loaded"))
-        elif state.get("reason") == "load_error" and not loaded_present:
+            state = read_state()
+        elif state.get("reason") == "load_error" and not state.get("loaded_present"):
             state["action"] = "extension_load_error"
             _revert_enabled_after_load_error(revert_enabled_on_error, drive_root, skill_name, state)
             _finalize_extension_reconcile(state, drive_root, subject, reason="reconcile_load_error", health_stamp=health_stamp)
             return state
+        loaded_present, was_live = state.get("loaded_present"), state.get("live_loaded")
         granted = frozenset((state.get("grant_status") or {}).get("granted_keys") or [])
         with _lock:
             bundle = _extensions.get(skill_name)
@@ -390,27 +395,14 @@ def reconcile_extension(
             state.update(reason=refusal, action="extension_reload_pending")
             _finalize_extension_reconcile(state, drive_root, subject, reason=refusal, health_stamp=health_stamp)
             return state
-        if state.get("reason") == "missing" or state.get("reason") == "not_extension":
-            if loaded_present:
-                unload_extension(skill_name)
-            state["action"] = "extension_unloaded" if loaded_present else "extension_inactive"
-            state["live_loaded"] = False
-            state["loaded_present"] = False
-            _finalize_extension_reconcile(state, drive_root, subject, reason=str(state.get("reason") or "inactive"), health_stamp=health_stamp)
-            return state
-
         if not state.get("desired_live"):
-            if loaded_present:
-                unload_extension(skill_name)
-            state["action"] = "extension_unloaded" if loaded_present else "extension_inactive"
-            state["live_loaded"] = False
-            state["loaded_present"] = False
-            _finalize_extension_reconcile(state, drive_root, subject, reason="desired_disabled", health_stamp=health_stamp)
-            return state
+            return _deactivate_extension(state, drive_root, subject, health_stamp)
 
         if was_live:
             state["action"] = "extension_already_live"
             if is_server_process():
+                if (names := companion_process_names(bundle)) and (supervisor := get_global_supervisor()):
+                    supervisor.repair_host_service_bindings(drive_root, subject, names)
                 companions = ensure_companions_running(
                     skill_name, drive_root, settings_reader, repo_path=repo_path, selected_skill=selected_skill,
                     return_disposed_state=True,
@@ -422,17 +414,11 @@ def reconcile_extension(
             _finalize_extension_reconcile(state, drive_root, subject, reason="already_live", health_stamp=health_stamp)
             return state
 
-        loaded = subject
-        if loaded is None:
-            state["reason"] = "missing"
-            state["action"] = "extension_inactive"
-            _finalize_extension_reconcile(state, drive_root, subject, reason="missing", health_stamp=health_stamp)
-            return state
         if loaded_present:
             unload_extension(skill_name)
         try:
             err = load_extension(
-                loaded,
+                subject,
                 settings_reader,
                 drive_root=drive_root,
                 skills=skills if skills is not None else None,
@@ -442,23 +428,14 @@ def reconcile_extension(
             log.error("extension %s reconcile load raised", skill_name, exc_info=discloses_failure(skill_name))
             err = f"skill {skill_name!r} load failure: {failure_words(skill_name, exc)}"
         if err:
-            record_load_failure(skill_name, loaded, err)
-            state["reason"] = "load_error"
-            state["load_error"] = err
-            state["action"] = "extension_load_error"
-            state["live_loaded"] = False  # the old publication was unloaded above; a failed load publishes none
-            state["loaded_present"] = False
-            state["loaded_matches_current"] = False
-            state.pop("companion_failed", None)  # these words are the load error's, not the read's companion failure
+            record_load_failure(skill_name, subject, err)
+            state.update(reason="load_error", load_error=err, action="extension_load_error",
+                         live_loaded=False, loaded_present=False, loaded_matches_current=False)
+            state.pop("companion_failed", None)  # the failed fresh load publishes none; old companion health is not its error
             _revert_enabled_after_load_error(revert_enabled_on_error, drive_root, skill_name, state)
             _finalize_extension_reconcile(state, drive_root, subject, reason="load_error", health_stamp=health_stamp)
             return state
-        refreshed = runtime_state_for_skill_name(
-            skill_name,
-            drive_root,
-            repo_path=resolved_repo_path,
-            skills=skills if skills is not None else None,
-        )
+        refreshed = read_state(fresh=True)
         refreshed["action"] = "extension_loaded"
         _finalize_extension_reconcile(refreshed, drive_root, subject, reason="loaded", health_stamp=health_stamp)
         return refreshed
@@ -480,7 +457,17 @@ def ensure_companions_running(
     """
     if not is_server_process():
         return {"action": "not_server", "started": [], "missing": []}
+    from ouroboros.skill_install_record import activation_blocks_setup
+
     supervisor = get_global_supervisor()
+    if activation_blocks_setup(drive_root, skill_name):
+        from ouroboros.skill_lifecycle_actions import owner_switch
+
+        with _lifecycle_lock_for(skill_name):
+            if supervisor is not None and owner_switch(drive_root, skill_name) == "off" and not change_refusal(skill_name, "disable"):
+                supervisor.stop_skill(skill_name)  # also covers a retained companion whose bundle was removed
+                return {"action": "stopped_disabled", "started": [], "missing": []}
+        return {"action": "activation_unsettled", "started": [], "missing": []}
     if supervisor is None:
         return {"action": "no_supervisor", "started": [], "missing": []}
 
@@ -555,7 +542,7 @@ def ensure_companions_running(
     # zero effects (no bundle resurrection, no filesystem writes).
     with _lifecycle_lock_for(skill_name):
         try:
-            _publish_out_of_process_registration(
+            started = _publish_out_of_process_registration(
                 skill,
                 catalog={"companions": missing},
                 drive_root=drive_root,
@@ -563,7 +550,7 @@ def ensure_companions_running(
                 settings_reader=settings_reader,
                 granted_keys=list(grant_status.get("granted_keys") or []),
                 dependency_site_dirs_enabled=bool(auto_specs),
-                expected_generation=observed_generation,
+                expected_generation=observed_generation, repo_path=resolved_repo_path,
             )
         except ExtensionStaleRecoveryError as exc:
             return {
@@ -590,7 +577,7 @@ def ensure_companions_running(
                     log.warning("Could not record companion recovery failure for %s", skill_name,
                                 exc_info=discloses_failure(skill_name))
             raise
-    return {"action": "started_missing", "started": missing, "missing": missing}
+    return {"action": "started_missing" if started == missing else "start_deferred", "started": started, "missing": missing}
 
 
 def load_extension(
@@ -609,7 +596,15 @@ def load_extension(
     """
     if drive_root is None:
         raise TypeError("load_extension requires explicit drive_root")
-    with _lifecycle_lock_for(skill.name):  # a live call's skill refuses an automatic reload
+    from ouroboros.skill_install_record import activation_blocks_setup
+
+    # The runner already holds the call's lease, or the waiting catalog parent's borrow.
+    child = _force_in_process and os.environ.get("OUROBOROS_EXTENSION_PROCESS_CHILD") == "1"
+    lease = nullcontext("") if child else skill_use_lease(drive_root, skill.name, reuse_owned_replacement=True)
+    with _lifecycle_lock_for(skill.name), lease as refusal:
+        if not child and (refusal or activation_blocks_setup(drive_root, skill.name)):
+            remember_activation_deferral(drive_root, skill.name)
+            return refusal or "activation_unsettled"
         return realtime_load_refusal(skill.name) or _load_extension_locked(
             skill, settings_reader, drive_root=drive_root, skills=skills, repo_path=repo_path,
             _force_in_process=_force_in_process)
@@ -677,7 +672,7 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
     state_dir = skill_state_dir(drive_root, skill.name)
     child_in_process_load = _force_in_process and os.environ.get("OUROBOROS_EXTENSION_PROCESS_CHILD") == "1"
     if not child_in_process_load:
-        _sweep_stale_extension_imports(drive_root, skill.name, keep_hashes=(current_hash,))
+        _sweep_stale_extension_imports(drive_root, skill.name, current=skill)
     try:
         from ouroboros.skill_dependencies import auto_install_specs_for_skill
 
@@ -708,6 +703,7 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
             )
 
             if extension_requires_process_isolation(skill.skill_dir, bool(auto_specs)):
+                runtime_identity = extension_import_identity(skill)
                 catalog = catalog_extension_surfaces(
                     skill,
                     drive_root=pathlib.Path(drive_root),
@@ -726,11 +722,11 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
                     granted_keys=granted_core,
                     dependency_site_dirs_enabled=bool(auto_specs),
                     current_hash=current_hash,
-                    plugin_api_generation=negotiation.generation,
+                    plugin_api_generation=negotiation.generation, repo_path=repo_path,
+                    runtime_identity=runtime_identity,
                 )
                 with _lock:
                     bundle = _extensions[skill.name]
-                    bundle.runtime_identity = extension_import_identity(skill)
                     bundle.catalog_identity = catalog.get("_cache_identity")
                 return None
         except Exception as exc:
@@ -793,13 +789,11 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
             api._publish_registrations(
                 content_hash=current_hash,
                 skill_dir=str(skill.skill_dir.resolve()),
-                import_root=str(staged_import_root) if staged_import_root is not None else None,
+                import_root=str(staged_import_root) if staged_import_root is not None else None, repo_path=repo_path,
             )
             with _lock:
                 _extension_modules[skill.name] = module
                 bundle = _extensions.get(skill.name)
-                if bundle:
-                    bundle.runtime_identity = staged_import_root.name
                 for tool_name in list(bundle.tools if bundle else []):
                     if tool_name in _tools:
                         _tools[tool_name]["skills_repo_path"] = str(skill.skill_dir.parent)
@@ -830,8 +824,7 @@ def unload_extension(skill_name: str, *, expected_generation: str | None = None)
     (ABI-9 recovery failure path) to ONLY the publication whose generation the
     caller observed or made: a missing bundle or a different (newer)
     generation is disclosed and left untouched. Returns whether it ran."""
-    lifecycle_lock = _lifecycle_lock_for(skill_name)
-    with lifecycle_lock:
+    with _lifecycle_lock_for(skill_name):
         if expected_generation is not None:
             with _lock:
                 bundle = _extensions.get(skill_name)
@@ -920,52 +913,63 @@ def reload_all(
 ) -> Dict[str, Any]:
     """Refresh all extension liveness and return ``skill: error_or_None``; the measured window counts the
     ``skills`` it discovered (hashes and catalog runs are counted where they happen)."""
+    from ouroboros.contracts.skill_payload_policy import skill_activation_journal_dir
     from ouroboros.context_timing import counted
     from ouroboros.extension_health import fresh_code_stamp, record_health_for_runtime_state
+    from ouroboros.skill_install_record import activation_blocks_setup, read_skill_activation_projection
 
-    skills = discover_skills(drive_root, repo_path=repo_path)
+    def capture(revision: tuple[int, ...]):
+        pending = {p.stem for p in skill_activation_journal_dir(drive_root).glob("*.json")
+                   if activation_blocks_setup(drive_root, p.stem)}
+        return revision, pending, discover_skills(drive_root, repo_path=repo_path)
+
+    # A rollback can replace both the target and its conflict declarations inside a single discovery.
+    revision, pending, skills = read_skill_activation_projection(drive_root, capture)
     counted("skills", len(skills))
+    skills = [s for s in skills if s.name not in pending]
+    targets: dict[str, LoadedSkill | None] = dict.fromkeys(pending)
+    targets.update((s.name, s) for s in skills if s.manifest.is_extension())
     health_stamp = fresh_code_stamp()
-    skill_names = {s.name for s in skills if s.manifest.is_extension()}
+    results: Dict[str, Any] = {}
     with _lock:
         loaded_names = set(_extensions.keys())
     # Also reclaim removed payloads after a process restart (empty registry).
     state_skills = pathlib.Path(drive_root) / "state" / "skills"
     cached_names = {p.name for p in state_skills.iterdir() if (p / "__extension_imports").is_dir()} if state_skills.is_dir() else set()
-    results: Dict[str, Any] = {}
-    for gone in (loaded_names | cached_names) - skill_names:
+    for gone in (loaded_names | cached_names) - targets.keys():
         try:
-            if refusal := realtime_load_refusal(gone):
+            if activation_blocks_setup(drive_root, gone):
+                targets[gone] = None
+            elif refusal := realtime_load_refusal(gone):
                 results[gone] = refusal
-                continue
-            unload_extension(gone)
-            _sweep_stale_extension_imports(drive_root, gone)
+            else:
+                unload_extension(gone)
+                _sweep_stale_extension_imports(drive_root, gone)
         except Exception as exc:
             log.error("Extension reload cleanup failed for %s; continuing", gone, exc_info=discloses_failure(gone))
             results[gone] = failure_words(gone, exc)
-    for skill in skills:
-        if not skill.manifest.is_extension():
-            continue
+    for name, skill in targets.items():
         try:
-            _sweep_stale_extension_imports(drive_root, skill.name, keep_hashes=(skill.content_hash,))
             state = reconcile_extension(
-                skill.name,
+                name,
                 drive_root,
                 settings_reader,
                 repo_path=repo_path,
-                skills=skills,
+                skills=skills if skill is not None else None,
+                _activation_revision=revision,
                 retry_load_error=True,
                 health_stamp=health_stamp,
             )
             load_error = state.get("load_error")
             if load_error:
-                log.error("Extension reload failed for %s: %s", skill.name, load_error)
-            results[skill.name] = load_error or (None if state.get("desired_live") else state.get("reason"))
+                log.error("Extension reload failed for %s: %s", name, load_error)
+            results[name] = load_error or (None if state.get("desired_live") else state.get("reason"))
         except Exception as exc:
-            log.error("Extension reload failed for %s; continuing", skill.name, exc_info=discloses_failure(skill.name))
-            error = failure_words(skill.name, exc)
-            record_load_failure(skill.name, skill, error)
-            results[skill.name] = error
+            log.error("Extension reload failed for %s; continuing", name, exc_info=discloses_failure(name))
+            results[name] = error = failure_words(name, exc)
+            if skill is None:
+                continue
+            record_load_failure(name, skill, error)
             try:
                 failure_state = {"desired_live": True, "reason": "load_error", "load_error": error,
                                  "process": "server" if is_server_process() else "worker"}

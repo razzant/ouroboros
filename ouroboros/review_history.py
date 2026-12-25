@@ -9,14 +9,80 @@ recursively inlined. This view records evidence, not new decisions or review aut
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import json
 import pathlib
 from typing import Any
 
+from ouroboros.store_connections import StoreBusy
+
 
 def _gap(reason: str, **source: Any) -> dict:
     return {"code": "REVIEW_HISTORY_SOURCE_UNAVAILABLE", "reason": reason, "source": source}
+
+
+_COMPLETE_READS = contextvars.ContextVar("complete_review_reads", default=False)
+
+
+class _RequiredReadRefused(Exception):
+    """Unwind selection without treating its refusal as a display gap again."""
+
+    def __init__(self, refusal: BaseException) -> None:
+        self.refusal = refusal
+
+
+def read_refusal(exc: BaseException | None) -> BaseException | None:
+    """The typed refusal of a logical read, through explicit translations only."""
+    from ouroboros.evidence_packs import EvidenceUnavailable
+    from ouroboros.task_source_store import ContainerLockBusy
+
+    busy, seen = None, set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))  # a pass-through translator can raise an exception from itself
+        if isinstance(exc, StoreBusy):
+            if exc.reason != "contention":
+                return exc
+            if not isinstance(busy, StoreBusy):
+                busy = exc
+        elif busy is None and (isinstance(exc, ContainerLockBusy)
+                               or isinstance(exc, EvidenceUnavailable) and exc.reason == "busy"):
+            busy = exc
+        exc = exc.__cause__
+    return busy
+
+
+def note_read_gap(exc: BaseException) -> None:
+    """A reader fell back to less evidence, not to a verified copy of the same facts."""
+    if isinstance(exc, _RequiredReadRefused):
+        raise exc  # own_reach also reports refusals from inside its admission callback
+    if _COMPLETE_READS.get() and (refusal := read_refusal(exc)) is not None:
+        raise _RequiredReadRefused(refusal)
+
+
+def read_review_input(read, *args, **kwargs):
+    """Observe failure only after this required read has tried its own exact-copy fallbacks."""
+    try:
+        return read(*args, **kwargs)
+    except (OSError, ValueError, StoreBusy) as exc:
+        note_read_gap(exc)
+        raise
+
+
+@contextlib.contextmanager
+def complete_reads():
+    """For selection only: stop on the first unresolved typed read refusal, not at the end of the projection."""
+    token = _COMPLETE_READS.set(True)
+    try:
+        yield
+    except _RequiredReadRefused as exc:
+        refusal = exc.refusal
+    else:
+        return
+    finally:
+        _COMPLETE_READS.reset(token)
+    raise refusal
 
 
 def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any = None, unread: list | None = None,
@@ -40,7 +106,14 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
         return []
     key = make_repo_key(pathlib.Path(repo_root)) if repo_root is not None else None
     folders = [pathlib.Path(drive_root)]
-    on_error = None if unread is None else (lambda path, exc: unread.append((path, exc)))
+
+    def report_error(path, exc):
+        if unread is None:
+            raise exc
+        note_read_gap(exc)
+        unread.append((path, exc))
+
+    on_error = report_error if unread is not None else None
     for extra in [attempts_root, *(path for member in (tasks or (task_id,))
                                    for path in retained_task_roots(folders[0], member, on_error=on_error))]:
         if extra and pathlib.Path(extra).resolve() not in {folder.resolve() for folder in folders}:
@@ -52,9 +125,7 @@ def _attempts(drive_root: Any, repo_root: Any, task_id: str, attempts_root: Any 
         try:
             held = _load_state_unlocked(folder, strict_attempt_authority=True).attempts
         except (OSError, TypeError, ValueError) as exc:
-            if unread is None:
-                raise
-            unread.append((folder if len(folders) > 1 else None, exc))
+            report_error(folder if len(folders) > 1 else None, exc)
             continue
         for row in held:
             if (row.task_id in tasks if tasks else row.task_id == task_id) and (key is None or row.repo_key == key):
@@ -125,8 +196,11 @@ def _member_tasks(drive_root: Any, task_id: str, gaps: list | None = None) -> tu
     try:
         from supervisor.continuation_admission import continuation_ancestry
 
-        return tuple(continuation_ancestry(drive_root, task_id, lineage)) or (task_id,)
-    except Exception:  # noqa: BLE001 -- an unreadable chain is this task alone, as the walk itself ends
+        args = {"on_read_error": note_read_gap} if _COMPLETE_READS.get() else {}
+        return tuple(continuation_ancestry(drive_root, task_id, lineage, **args)) or (task_id,)
+    except _RequiredReadRefused:
+        raise
+    except Exception:  # noqa: BLE001 -- the walk reports its own refused reads before returning
         lineage.append(task_id)
         return (task_id,)
     finally:
@@ -185,6 +259,7 @@ def _source_text(drive_root: Any, task_id: str, source: dict, seen: dict, gaps: 
         seen[identity] = source
         return {"text": text, "source": source}
     except (OSError, KeyError, TypeError, ValueError) as exc:
+        note_read_gap(exc)
         gaps.append(_gap(str(exc), source_ref=source))
         return {"source": source, "unavailable": True}
 
@@ -210,6 +285,7 @@ def _author_decisions(drive_root: Any, record: dict, gaps: list) -> list:
             rows.append({**value["decision"], "source_ref": ref})
             ref = value.get("previous_source")
         except (OSError, KeyError, TypeError, ValueError) as exc:
+            note_read_gap(exc)
             gaps.append(_gap(str(exc), record_id=record["record_id"], source_ref=ref))
             break
     if not rows and author:
@@ -284,7 +360,8 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
     ``attempts_root`` names the task's own data folder, where the commit gate writes its attempt rows, read beside
     them when it is another folder. ``series_root`` (a new wave's preparation, of kind ``series_surface``) adds
     ``series_heads``: the heads of that checkout's own series, whichever entrance found them (an attempt, the index,
-    a name), and ``presented_records``, the records shown.
+    a name), and ``presented_records``, the records shown. The work's resident reading (none of those three) adds
+    ``concluded`` when a code record's change ended (``review_doctrine.concluded_records``).
     """
     if isinstance(history, dict) and history.get("kind") == "review_dispute_history":
         return copy.deepcopy(history)
@@ -298,6 +375,7 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
     try:
         attempts = _attempts(drive_root, repo_root, task_id, attempts_root, unread, tasks=tasks)
     except (OSError, TypeError, ValueError) as exc:
+        note_read_gap(exc)
         attempts, unread = [], [(None, exc)]
     gaps.extend(_gap(f"attempt bindings could not be read ({type(exc).__name__})", task_id=task_id,
                      **({"folder": str(folder)} if folder else {})) for folder, exc in unread)
@@ -379,13 +457,18 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
     rounds.extend(copy.deepcopy(list(history or [])))
     # A record succeeds only its own series: its kind, and for code its checkout. A link an older wave wrote across
     # kinds or checkouts demotes nothing.
-    referenced = {p for record in records.values()
-                  for p in ((record.get("brief") or {}).get("dispute_input") or {}).get("previous_records") or []
-                  if p in records and _series_class(records[p].get("surface")) == _series_class(record.get("surface"))
-                  and (_series_class(record.get("surface")) != "code" or _checkout(records[p]) == _checkout(record))}
+    succeeds = {rid: [p for p in ((record.get("brief") or {}).get("dispute_input") or {}).get("previous_records") or []
+                      if p in records and _series_class(records[p].get("surface")) == _series_class(record.get("surface"))
+                      and (_series_class(record.get("surface")) != "code" or _checkout(records[p]) == _checkout(record))]
+                for rid, record in records.items()}
+    referenced = {p for earlier in succeeds.values() for p in earlier}
     heads = [rid for rid in dict.fromkeys(r.get("review_record_id") for r in rounds) if rid in records
              and rid not in referenced]
-    from ouroboros.review_doctrine import history_author_fields
+    from ouroboros.review_doctrine import concluded_records, history_author_fields
+
+    # The work's resident reading says which code changes ended (owner 1A): the emergency cut and the author's notes read it.
+    concluded = concluded_records(drive_root, tasks, {rid: r for rid, r in records.items() if _series_class(r.get(
+        "surface")) == "code"}, succeeds, on_read_error=note_read_gap) if repo_root is None and previous_records is None and series_root is None else {}
 
     decision_rows = []
     for row in rounds:
@@ -407,7 +490,8 @@ def review_dispute_history(history: Any = (), *, drive_root: Any, repo_root: Any
                                   **history_author_fields(decision)})
     from ouroboros.review_history_view import canonical_decision_projection
     result = canonical_decision_projection({"kind": "review_dispute_history", "status": "source_unavailable" if gaps else "complete",
-            "rounds": rounds, "decision_rows": decision_rows, "gaps": gaps, "record_heads": heads})
+            "rounds": rounds, "decision_rows": decision_rows, "gaps": gaps, "record_heads": heads,
+            **({"concluded": concluded} if concluded else {})})
     if series_root is not None:
         key, kind = checkout_key(series_root), _series_class(series_surface)
         result["series_heads"] = [rid for rid in heads if rid != exclude_record_id
@@ -790,6 +874,7 @@ def retain_original_run_answers(ctx, attempt, record, result):
     review decision keeps its own sources and quorum."""
     from ouroboros import review_ledger as ledger
     from ouroboros.review_operation import retained_original_run_answer
+    from ouroboros.review_waiting import ReviewRecordUnreadable, revise_readable
 
     drive = ledger.ledger_root(ctx)
     subject = result.get("subject") or {}
@@ -862,7 +947,10 @@ def retain_original_run_answers(ctx, attempt, record, result):
         if not changed:
             raise ledger.RecordUnchanged()
         return current
-    return ledger.revise_record(drive, rid, append)
+    try:
+        return revise_readable(drive, rid, append)
+    except ReviewRecordUnreadable:  # nothing was written: the collected result stands, a later collection tries again
+        return None
 
 
 def _read_back(ctx, task, seat, words, role):

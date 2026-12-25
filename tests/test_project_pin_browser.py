@@ -587,9 +587,11 @@ def test_many_pins_order_within_groups_long_names_and_short_windows(pins_ui, tmp
     page.locator('#primary-sidebar').screenshot(path=str(evidence / f"many-{ui['tag']}.png"), animations="disabled")
     # A short window keeps the boundary in the whole column's scroll (480 px: a desk's zones fit from 500); the approved
     # two-line rows keep their touch/desk heights.
-    page.set_viewport_size({"width": ui["width"], "height": 480})
-    page.wait_for_function("() => getComputedStyle(document.getElementById('nav-projects-list'))"
-                           ".overflowY === 'visible'")
+    height = 480
+    page.set_viewport_size({"width": ui["width"], "height": height})
+    # WebKit can switch the list's media rule before the resize event sizes the drawer to the new viewport.
+    page.wait_for_function("""height => getComputedStyle(document.getElementById('nav-projects-list')).overflowY === 'visible'
+        && document.getElementById('primary-sidebar').getBoundingClientRect().height === height""", arg=height)
     short = page.evaluate(GROUPS)
     assert_one_boundary(short)
     assert {g["height"] for g in short} == {52 if ui["width"] < 720 else 48}

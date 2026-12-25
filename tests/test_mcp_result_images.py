@@ -552,7 +552,7 @@ def test_a_format_only_the_shared_decoder_knows_reaches_the_model_as_view_image_
     assert _items(trace) == ("attached", [(0, "attached")]) and _pixels(messages) == expected
 
 
-@pytest.mark.parametrize("mode,keep", [("max", 5), ("nano", 2)])
+@pytest.mark.parametrize("mode,keep", [("max", 10), ("low", 5), ("nano", 2)])
 def test_fifty_images_attach_the_mode_floor_and_keep_the_rest_as_files(mcp, mode, keep):
     shots = [_png(seed, size=(8, 8)) for seed in range(50)]
     mcp.peer.result = _images_of(*shots)
@@ -567,17 +567,18 @@ def test_fifty_images_attach_the_mode_floor_and_keep_the_rest_as_files(mcp, mode
 
 
 def test_two_results_in_one_batch_report_each_image_s_final_state(mcp):
-    shots = [_png(seed, size=(8, 8)) for seed in range(10)]
+    shots = [_png(seed, size=(8, 8)) for seed in range(20)]
     results = []
-    for group in (shots[:5], shots[5:]):
+    for group in (shots[:10], shots[10:]):
         mcp.peer.result = _images_of(*group)
         results.append(mcp.registry.execute_result(TOOL, {}))
-    earlier = {"role": "user", "content": [{"type": "text", "text": "earlier"},
-                                           {"type": "image_url", "image_url": {"url": "data:image/png;base64," + B64}}]}
-    messages, trace = _batch(mcp, [_row(results[0], "call-a"), _row(results[1], "call-b")], [earlier])
-    assert _items(trace, 0) == ("unavailable", [(index, "evicted") for index in range(5)])
-    assert _items(trace, 1) == ("attached", [(index, "attached") for index in range(5)])
-    assert _pixels(messages) == shots[5:]
+    earlier = [{"role": "user", "content": [{"type": "text", "text": f"earlier-{i}"},
+                                            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + B64}}]}
+               for i in range(6)]
+    messages, trace = _batch(mcp, [_row(results[0], "call-a"), _row(results[1], "call-b")], earlier)
+    assert _items(trace, 0) == ("unavailable", [(index, "evicted") for index in range(10)])
+    assert _items(trace, 1) == ("attached", [(index, "attached") for index in range(10)])
+    assert _pixels(messages) == shots[10:]
     assert '"evicted"' in next(row["content"] for row in messages if row.get("tool_call_id") == "call-a")
 
 
@@ -620,12 +621,16 @@ def _retire(env, drive, trace, **fields):
     from ouroboros import headless, task_custody
     from ouroboros.task_results import write_task_result
 
-    write_task_result(drive, CHILD, "completed", result="done", artifact_status="ready", trace_refs={
+    write_task_result(drive, CHILD, "completed", result="done", artifact_status="ready",
+        root_task_id=PARENT, parent_task_id=PARENT, delegation_role="subagent", trace_refs={
         "tool_call_refs": [{"manifest_ref": row["trace_ref"]["manifest_ref"]} for row in trace["tool_calls"]]},
         **fields)
     headless.copy_child_task_result(env.data, {"id": CHILD, "drive_root": str(drive)})
     promoted = headless.retry_child_task_refs(env.data, drive, CHILD)
     assert promoted["child_ref_promotion"]["status"] == "complete", promoted["child_ref_promotion"]
+    held = task_custody.settle_child_drive(env.data, CHILD, drive, live=lambda _: False)
+    assert held["reason"] == "related_work_active" and drive.is_dir(), held
+    write_task_result(env.data, PARENT, "completed")
     assert task_custody.settle_child_drive(env.data, CHILD, drive, live=lambda _: False)["status"] == "removed"
     assert task_custody.remove_custody_trash(env.data)["removed"] == 1
     assert not drive.exists()
@@ -811,14 +816,14 @@ def test_every_delivered_locator_outlives_child_retirement_for_its_consumers(mcp
     from ouroboros.tools.tool_result import ToolResult
     from tests.test_late_tool_result_delivery import _late_text
 
-    shots, denied = [_png(seed, size=(8, 8)) for seed in range(7)], _png(99, size=(8, 8))
+    shots, denied = [_png(seed, size=(8, 8)) for seed in range(12)], _png(99, size=(8, 8))
     child = _delegated_child(mcp, attempt=1)
     write_task_result(mcp.data, PARENT, "running")
     write_task_result(mcp.data, CHILD, "running", child_drive_root=str(child.drive))
     messages, trace = [{"role": "user", "content": "look"}], {"tool_calls": []}
     mcp.peer.result = _images_of(*shots)
     shown = _child_call(child, "call-shown", messages, trace)
-    assert _items(trace)[1] == [(i, "attached") for i in range(5)] + [(i, "source_only") for i in (5, 6)]
+    assert _items(trace)[1] == [(i, "attached") for i in range(10)] + [(i, "source_only") for i in (10, 11)]
     mcp.peer.result = mcp_types.CallToolResult(isError=True, content=[
         _text("denied"), _image(base64.b64encode(denied).decode())])
     failed = _child_call(child, "call-denied", messages, trace)
@@ -827,14 +832,14 @@ def test_every_delivered_locator_outlives_child_retirement_for_its_consumers(mcp
     blocks = [block for row in messages if isinstance(row.get("content"), list) for block in row["content"]
               if block.get("type") == "image_url"]
     evicted = copy.deepcopy(messages)
-    assert evict_stale_image_blocks(evicted, incoming=10)
+    assert evict_stale_image_blocks(evicted, incoming=20)
     placeholders = [re.search(r"re-view: view_image path=(.+?)\]", block["text"]).group(1) for row in evicted
                     if isinstance(row.get("content"), list) for block in row["content"] if block.get("_evicted_image")]
     captions = [re.search(r"original: (.+?)[;\]]", block["_caption"]).group(1) for block in blocks]
     # Attached blocks' own addresses first: viewing another copy of these bytes may not restore them.
     images = [*zip([block["_source_path"] for block in blocks], shots), *zip(placeholders, shots), *zip(captions, shots),
               *zip(_retained_paths(shown["result"]), shots), *zip(_retained_paths(failed["result"]), [denied])]
-    assert len(images) == 5 + 5 + 5 + 7 + 1
+    assert len(images) == 10 + 10 + 10 + 12 + 1
     same_task_ref = (shown["tool_result_meta"]["mcp_response_source"]["read"]["arguments"], shown)
 
     def gaps_of(name, consumer, readers):

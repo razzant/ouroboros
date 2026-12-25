@@ -38,6 +38,8 @@ LABELS = ["Source", "Observed", "RSS peak", "CPU time, process lifetime", "CPU s
 
 
 def sample(generation, source, observed_at, **values):
+    """A recorded sample; its first dispatch by default as a sample from before the server recorded receipts wrote
+    it (the handler's seconds between two monotonic stamps of one process)."""
     return {"generation": generation, "source_sha": source, "observed_at": observed_at, "pid": 41812,
             "scope": "server_process", "rss_bytes": 1153433600, "rss_measure": "peak", "cpu_seconds": 842.611204,
             "cpu_percent": 21.402913, "cpu_interval_seconds": 1800.508117, "duty_overruns": None,
@@ -51,8 +53,9 @@ AFTER = sample("d54e68d9ea1c43f9a617c9b226f3ffde", TARGET, "2026-10-21T09:12:05.
                rss_bytes=1331691520, cpu_seconds=1137.432162, cpu_percent=58.38595954311026,
                cpu_interval_seconds=1428.2196088329947, duty_overruns={"reconcile_owner_bindings": 1},
                direct_message_first_dispatch={"task_id": "4e15961e", "attempt_id": "turn_602bcfa57861",
-                                              "accepted_at": 148783.524252125, "dispatched_at": 148798.762589166,
-                                              "seconds": 15.238337040995248})
+                                              "dispatch": "observed_send",
+                                              "dispatched_at": "2026-10-21T09:10:12.762589+00:00",
+                                              "seconds": 2.041, "owner_wait_sec": 15.238})
 
 
 def record(operation=OPERATION, before=BEFORE, after=AFTER, outcome="applied"):
@@ -123,7 +126,9 @@ FACTS = """() => {
         cardText: card.innerText, attemptShown: shown(document.querySelector('#updates-attempt')),
         attemptHeadline: text(document.querySelector('#updates-attempt-headline')),
         footButtons: [...foot.querySelectorAll(':scope > button')].filter(shown).map(text),
+        // The capsule's visible line word and its detailed sentence title (owner 8.12, B).
         notice: {shown: Boolean(notice) && !notice.hidden, text: pill && !pill.hidden ? text(pill) : '',
+                 title: pill && !pill.hidden ? pill.title || '' : '',
                  close: Boolean(close) && !close.hidden, tone: pill?.dataset.tone || ''},
         open: details.open, rawOpen: raw.open, rawShown: shown(raw), rawLabel: text(raw.querySelector('summary')),
         rawText: shown(pre) ? pre.textContent : null, rawOverflow: pre.scrollWidth - pre.clientWidth,
@@ -367,7 +372,8 @@ def test_samples_are_rows_of_their_last_attempt_and_survive_refreshes(updates_ui
     assert after["CPU time, process lifetime"]["value"] == "19 min"
     assert after["CPU share, sample interval"]["value"] == "58.4 % over 24 min"
     assert after["Duty overruns"]["value"] == "reconcile owner bindings ×1"
-    assert after["Direct message to first model call"]["value"] == "15 s from acceptance · task 4e15961e"
+    assert after["Direct message to first model call"]["value"] == "15 s from acceptance · handler 2.0 s · task 4e15961e"
+    assert before["Direct message to first model call"]["value"] == "handler 2.5 s · task c41f9e02"  # an older sample
     assert "Duty overruns" not in before  # null is never shown as 0
     assert opened["rawShown"] and opened["rawLabel"] == "Raw record" and opened["rawText"] is None
     capture(page, prefix + "-open", "#updates-attempt-details > summary")
@@ -401,11 +407,20 @@ def test_samples_are_rows_of_their_last_attempt_and_survive_refreshes(updates_ui
     kept = facts(page)
     assert kept["open"] and kept["rawOpen"] and kept["rawText"] == shown["rawText"]
     assert [pair["value"] for pair in kept["pairs"]] == [pair["value"] for pair in shown["pairs"]]
-    current["status"]["after_update"]["after"]["direct_message_first_dispatch"]["seconds"] = 3.75
+    current["status"]["after_update"]["after"]["direct_message_first_dispatch"]["owner_wait_sec"] = 3.75
     refresh(page, transport, reads)
     moved = facts(page)
-    assert moved["open"] and moved["rawOpen"] and '"seconds": 3.75' in moved["rawText"]
-    assert moved["pairs"][-1]["value"] == "3.8 s from acceptance · task 4e15961e"
+    assert moved["open"] and moved["rawOpen"] and '"owner_wait_sec": 3.75' in moved["rawText"]
+    assert moved["pairs"][-1]["value"] == "3.8 s from acceptance · handler 2.0 s · task 4e15961e"
+
+    current["status"]["after_update"]["after"]["direct_message_first_dispatch"] = {
+        "task_id": "quick", "attempt_id": "turn_quick", "dispatch": "response_only", "seconds": None,
+        "owner_wait_sec": None, "observed_at": "2026-10-21T09:11:00+00:00",
+    }
+    refresh(page, transport, reads)
+    untimed = facts(page)
+    assert untimed["open"] and untimed["rawOpen"] and '"seconds": null' in untimed["rawText"]
+    assert untimed["pairs"][-1]["value"] == "Response confirmed, send time unknown · task quick"
 
     toggle(page, "#updates-attempt-raw > summary", "Space")
     toggle(page, "#updates-attempt-details > summary", "Enter")
@@ -446,8 +461,8 @@ def test_zero_missing_and_long_values_keep_their_words_and_fit(updates_ui, width
 
 
 def test_samples_wait_for_their_attempt_and_never_join_another(updates_ui):
-    running = {**applied(), "active": True, "current_generation": True, "outcome": "", "result": "",
-               "concluded_by": "", "stage": "checking", "stage_started_at": datetime.now(timezone.utc).isoformat()}
+    running = {**applied(), "active": True, "current_generation": True, "outcome": "", "outcome_at": "", "result": "",
+               "concluded_by": "", "stage": "checking", "stage_started_at": "2026-10-21T09:04:00+00:00"}
     current = {"status": status(record(after=None), progress=running)}
     page, transport, reads = open_updates(updates_ui, current)
     # While its update runs, the existing Last attempt is hidden and its samples with it (the accepted cost of A).
@@ -455,7 +470,8 @@ def test_samples_wait_for_their_attempt_and_never_join_another(updates_ui):
     assert during["headline"] == "Checking the update and dependencies…" and not during["attemptShown"]
     assert "RSS" not in during["cardText"] and during["strayBlocks"] == 0
     # The notice names the stage and offers no close: the attempt itself ends it.
-    assert during["notice"] == {"shown": True, "text": "Checking update…", "close": False, "tone": "neutral"}, during
+    assert during["notice"] == {"shown": True, "text": "Updating…",
+                                "title": "Checking the update and dependencies…", "close": False, "tone": "neutral"}, during
     capture(page, "running")
 
     current["status"] = status(record())
@@ -476,7 +492,8 @@ def test_samples_wait_for_their_attempt_and_never_join_another(updates_ui):
     assert "could not be saved" in other["cardText"] and other["heads"] == []
     assert other["rawLabel"] == "Raw record (not matched to this attempt)"
     # Its failure keeps a closable notice; the panel offers no button of its own for it.
-    assert other["notice"] == {"shown": True, "text": "Update not applied", "close": True, "tone": "error"}, other
+    assert {k: v for k, v in other["notice"].items() if k != "title"} == {"shown": True, "text": "Failed", "close": True, "tone": "error"}, other
+    assert other["notice"]["title"].startswith("No update was applied."), other["notice"]
     assert other["footButtons"] == [], other["footButtons"]
     assert json.loads(other["rawText"]) == current["status"]["after_update"]
     capture(page, "another-operation", "#updates-attempt")
@@ -522,7 +539,8 @@ def test_the_notice_closes_itself_and_leaves_the_last_attempt_whole(updates_ui, 
     page.locator("#updates-attempt-details > summary").click()
     toggle(page, "#updates-attempt-raw > summary", "Enter")
     shown = facts(page)
-    assert shown["notice"] == {"shown": True, "text": "Update outcome unconfirmed", "close": True, "tone": "neutral"}
+    assert {k: v for k, v in shown["notice"].items() if k != "title"} == {"shown": True, "text": "Unclear", "close": True, "tone": "neutral"}, shown["notice"]
+    assert shown["notice"]["title"].startswith("The last update outcome is unconfirmed."), shown["notice"]
     assert shown["attemptHeadline"] == "The last update outcome is unconfirmed." and shown["footButtons"] == []
     assert shown["heads"] == ["Before the update (recorded sample, server process)", "After the update"], shown["heads"]
     assert [pair["label"] for pair in shown["pairs"]] == [*(label for label in LABELS if label != "Duty overruns"), "Sample"], shown["pairs"]

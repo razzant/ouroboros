@@ -66,7 +66,7 @@ adb -s "$ANDROID_SERIAL" shell -T su -c 'am force-stop ai.ouroboros.android'
 
 The script refuses to copy while a process remains chrooted in the installation
 or a mount beneath it is visible. It does not kill processes or require the Panic
-file: boot removes it after recording the receipt. Leave room for the archive and
+file: boot empties it after recording the receipt. Leave room for the archive and
 an extracted restore check. The measured size includes caches and builds; it is
 not a universal disk requirement.
 

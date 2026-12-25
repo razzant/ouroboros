@@ -23,7 +23,8 @@ from tests._shared import stop_socket_sharer, wait_test_child_stop
 
 
 
-def _faulted_entry(mode, incoming, outgoing, repo_dir, drive_root, session_id, stop_socket, transport_no_proxy=None):
+def _faulted_entry(mode, incoming, outgoing, repo_dir, drive_root, session_id, stop_socket, transport_no_proxy=None,
+                   *, launch_inputs=None):
     from ouroboros import process_custody, utils
 
     platform.create_new_session()
@@ -38,7 +39,7 @@ def _faulted_entry(mode, incoming, outgoing, repo_dir, drive_root, session_id, s
 
         utils.append_jsonl = blocked_entry_log
         worker_process.worker_main(mode, incoming, outgoing, repo_dir, drive_root, session_id, stop_socket,
-                                   transport_no_proxy)
+                                   transport_no_proxy, launch_inputs=launch_inputs)
         return
 
     def callback():
@@ -53,7 +54,7 @@ def _faulted_entry(mode, incoming, outgoing, repo_dir, drive_root, session_id, s
     threading.Event().wait()
 
 
-def _owner_fault_entry(mode, *args):
+def _owner_fault_entry(mode, *args, **kwargs):
     from ouroboros import claudexor_daemon
     from tests.test_batch1_exact_consumers import _pooled_test_entry
 
@@ -64,10 +65,10 @@ def _owner_fault_entry(mode, *args):
 
     claudexor_daemon.get_owned_daemon = unavailable_owner
     # Actual worker_main -> actual registry -> supported run_command Popen.
-    _pooled_test_entry(mode, *args)
+    _pooled_test_entry(mode, *args, **kwargs)
 
 
-def _observed_owner_fault_entry(mode, *args, evidence):
+def _observed_owner_fault_entry(mode, *args, evidence, **kwargs):
     """Trace the actual request path without holding it for logging or a Queue.
 
     The socket is fixture-owned; a missing datagram is an evidence gap, not proof
@@ -124,7 +125,7 @@ def _observed_owner_fault_entry(mode, *args, evidence):
     shell_process.request_process_tree_kill = traced_child
     os.killpg = traced_kill_group
     emit("observer_ready", pid=os.getpid())
-    _owner_fault_entry(mode, *args)
+    _owner_fault_entry(mode, *args, **kwargs)
 
 
 def _received_events(events):
@@ -171,7 +172,7 @@ def _assert_frozen_child_stop(verdict, diagnose, **context):
 
 
 def _ordinary_close_entry(wid, incoming, outgoing, repo_dir, drive_root, session_id, stop_socket,
-                          transport_no_proxy=None):
+                          transport_no_proxy=None, *, launch_inputs=None):
     import subprocess
     import sys
 

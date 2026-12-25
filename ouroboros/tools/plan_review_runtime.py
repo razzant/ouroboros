@@ -13,18 +13,25 @@ route and ``review_execution._review_route_executor`` binds it.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 from hashlib import sha256
 import json
 import logging
 import pathlib
+import sqlite3
 import time
-from typing import Any, Dict, List, Optional
+import zlib
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from ouroboros.config import EFFORT_SCALE
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now
 from ouroboros.llm import LLMClient
-from ouroboros.review_execution_projection import api_reply_model, review_executions_from_actor_usage
+from ouroboros.review_execution_projection import (
+    api_reply_model, api_review_dispatch_evidence, plan_request_model, review_executions_from_actor_usage,
+)
 from ouroboros.review_records import reported_review_cost
+from ouroboros.review_session_usage import incomplete_review_cash, review_cost_facts, review_credit_observed
+from ouroboros.review_seat_outcome import UNREAD_OUTCOME, raise_review_read_contention, unread_outcome_actor
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import utc_now_iso
 
@@ -47,6 +54,7 @@ HOST_FILE_READ_ASSEMBLED = "host_assembled_packet"
 HOST_FILE_READ_UNOBSERVED = "unobserved"
 # The ``observed_role`` of the one observed source that is the ask's own-room snapshot.
 ROOM_SNAPSHOT_ROLE = "own_room_snapshot"
+PLAN_CALL_READ_ERRORS = (EOFError, zlib.error, sqlite3.DatabaseError)  # outside the shared collector's OSError path
 
 log = logging.getLogger(__name__)
 
@@ -145,7 +153,9 @@ def slot_is_session(slot: Any) -> bool:
 
 
 def plan_wave_budget_gate(ctx, slots, prompt_chars, default_chars):
-    """All callable seats consume the work's allowance. Only API seats have an API tariff to project."""
+    """All callable seats consume the work's allowance. Only API seats have an API tariff to project. The ask's
+    admission binds (a refused ask writes nothing), so at a reached global limit it reads an API seat's tariff its
+    process has not loaded on the tool's thread, as the commit gate does (``fetch_tariffs``, #5202)."""
     from ouroboros.review_substrate import review_usage_category
     from ouroboros.tools.review_helpers import review_wave_budget_gate
     from ouroboros.usage_admission import review_slot_wave_fields
@@ -154,7 +164,7 @@ def plan_wave_budget_gate(ctx, slots, prompt_chars, default_chars):
     return review_wave_budget_gate(
         ctx, surface="plan_review", **wave, categories=review_usage_category("plan_review"),
         prompt_chars=[prompt_chars.get(slot_id, default_chars) for slot_id in wave["slot_ids"]],
-        max_completion_tokens=PLAN_REVIEW_MAX_TOKENS)
+        max_completion_tokens=PLAN_REVIEW_MAX_TOKENS, fetch_tariffs=True)
 
 
 def slot_retrieves(slot: Any) -> bool:
@@ -181,12 +191,15 @@ async def run_plan_review_slots(
     retry_key: str = "",
     reconciliation_identity: Optional[dict] = None,
     release_at_dispatch: bool = False,
+    bind_pending_invocation: Callable[[str, str, str, bool], None] | None = None,
+    reserved_operations: Optional[Dict[str, str]] = None,
 ) -> list[dict]:
     """ONE ``ReviewRequest`` fanned across the named participants through the substrate.
 
     ``release_at_dispatch`` returns at the dispatch barrier (drain window 0): slots
     still running come back as typed ``pending_dispatch`` rows and settle through
     process-local custody into the plan record (``plan_ask.settle_released_reply``).
+    ``reserved_operations`` (seat -> operation id the ask row already names) is what each new send runs under.
 
     api_chat rows read ``messages`` (system + user packet); agent_session rows read
     ``session_task``/``session_root``/``policy.output_contract`` and retrieve the
@@ -226,6 +239,7 @@ async def run_plan_review_slots(
     loop = asyncio.get_running_loop()
     wait_context = copy_wait_context()
     parent_usage = current_usage_scope() or UsageScope()
+    operations = dict(reserved_operations or {})
 
     def run():
         # Carry the admitted root wallet and live wait owner, but no parent
@@ -233,7 +247,8 @@ async def run_plan_review_slots(
         with usage_scope(parent_usage):
             return run_review_request(
                 request, slots=list(slots), drive_root=pathlib.Path(ctx.drive_root),
-                llm=LLMClient(), usage_ctx=ctx,
+                llm=LLMClient(), usage_ctx=ctx, reserved_operations=operations,
+                **({"bind_pending_invocation": bind_pending_invocation} if bind_pending_invocation is not None else {}),
             )
 
     result = await loop.run_in_executor(None, wait_context.run, run)
@@ -250,6 +265,125 @@ async def run_plan_review_slots(
     return rows
 
 
+def checkpoint_participant(root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, operation_id: str, token: str,
+                           *, retry_key: str = "", prompt_paged: bool = False) -> None:
+    """Address this initial seat's durable invocation before its external turn is sent; refused (nothing is sent)
+    when the ask number now names another dispatch than ``retry_key``."""
+    from ouroboros import plan_record
+    from ouroboros.review_operation import controller_identity
+
+    plan_record.update_participant(root, task_id, ask_id=ask_id, seat_id=seat_id, checkpoint=True, retry_key=retry_key, facts={
+        "operation_id": operation_id, "pending_invocation_id": token, "review_controller": controller_identity(),
+        "operation_state": "pending_dispatch", "late_result_pending": True,
+        **({"prompt_paged": True} if prompt_paged else {}),
+    })
+
+
+def _missing_plan_checkpoint(seat: Mapping[str, Any]) -> bool:
+    # The dispatch barrier can reserve operation_id before checkpoint_participant writes the invocation.
+    # Its error response_ref and recovery_binding are written for every released slot, so only an
+    # invocation/run/continuation identity proves that this seat actually started.
+    binding = seat.get("recovery_binding")
+    bound_invocation = binding.get("pending_invocation_id") if isinstance(binding, Mapping) else ""
+    return (seat.get("checkpoint_required") is True and seat.get("route") == "agent_session"
+            and not any((seat.get("pending_invocation_id"), seat.get("delegated_run_id"),
+                         bound_invocation, seat.get("superseded_operation_ids"))))
+
+
+def _reserved_address_only(ask: Mapping[str, Any], seat: Mapping[str, Any]) -> bool:
+    # An API seat's operation its ask row named before the send (``plan_ask.dispatch_ask``) that no barrier or
+    # settlement write has bound since: no wave binding or released wait of its own, only the ask's dispatcher.
+    return (seat.get("route") != "agent_session" and seat.get("operation_state") == "pending_dispatch"
+            and not (seat.get("recovery_binding") or seat.get("late_result_pending"))
+            and isinstance(ask.get("dispatch_controller"), Mapping))
+
+
+def collect_plan_participant(root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
+                             *, usage_ctx: Any, unattended: bool = False, on_external_pending=None,
+                             decide_claim: bool = False) -> tuple[Optional[Dict[str, Any]], Mapping[str, Any]]:
+    """Return the observation and the exact seat used to read it, including any checkpoint refresh.
+    An unreadable call leaves this seat owed, not its siblings; `StoreBusy` asks for another pass."""
+    from types import SimpleNamespace
+
+    from ouroboros import plan_record
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.review_operation import collect_recorded_review_actor, controller_state
+    from ouroboros.review_records import actor_held_before_send
+
+    seat_id = str(participant.get("seat_id") or "")
+    if _missing_plan_checkpoint(participant):
+        controller = ask.get("dispatch_controller")
+        if controller_state(controller) != "dead":
+            return None, participant  # reserving a seat proves neither a start nor a lost controller
+        # The old dispatcher could have checkpointed and sent between the caller's
+        # read and our proof of its death. No writer there can checkpoint after this read.
+        fresh = plan_record.load_plan_record(root, task_id)
+        participant = next((p for a, p in plan_record.pending_participants(fresh)
+                            if a.get("ask_id") == ask.get("ask_id") and a.get("dispatch_controller") == controller
+                            and plan_record.same_dispatch(a, str(ask.get("retry_key") or "")) and p.get("seat_id") == seat_id), {})
+        if _missing_plan_checkpoint(participant):
+            return {"operation_state": "not_dispatched", "cost": 0.0, "model": plan_request_model(participant),
+                    "operation_id": str(participant.get("operation_id") or ""),
+                    "failure_code": "plan_dispatch_controller_lost_before_checkpoint",
+                    "error": "The plan dispatcher exited before binding this participant's start.",
+                    # Keep the barrier's source receipts as evidence; they are not a start.
+                    "prompt_ref": dict(participant.get("prompt_ref") or {}),
+                    "response_ref": dict(participant.get("response_ref") or {}),
+                    "recovery_binding": dict(participant.get("recovery_binding") or {})}, participant
+
+    if not participant.get("operation_id"):
+        return None, participant  # legacy or a changed address without a collectable operation
+
+    slot = SimpleNamespace(slot_id=seat_id, model=plan_request_model(participant),
+                           route=ReviewRouteKind(str(participant.get("route") or "api_chat")))
+    row = {**participant, "slot_id": seat_id,
+           "usage": {key: participant[key] for key in ("review_controller", "pending_invocation_id", "delegated_run_id")
+                     if participant.get(key)}}
+    try:
+        decide_claim = decide_claim and slot.route == ReviewRouteKind.AGENT_SESSION
+        if decide_claim:
+            from ouroboros.delegate_engine_claims import first_handoff, opted_in
+            from ouroboros.delegate_invocation import invocation_record
+            from ouroboros.review_dispatch import recorded_invocation_tokens
+
+            # Only an exact checkpoint admits recovery of a prior handoff, not a fresh send.
+            tokens = recorded_invocation_tokens(row)
+            saved = invocation_record(root, next(iter(tokens))) if len(tokens) == 1 else None
+            decide_claim = opted_in(saved) and not first_handoff(saved)
+        actor = collect_recorded_review_actor(root, task_id=task_id, surface="plan_review", row=row,
+                                              retry_key=str(ask.get("retry_key") or ""), usage_ctx=usage_ctx,
+                                              unattended=unattended, decide_claim=decide_claim, raise_source_busy=True)
+    except PLAN_CALL_READ_ERRORS as exc:
+        raise_review_read_contention(exc)
+        actor = asdict(unread_outcome_actor(slot, str(participant["operation_id"]), row, exc))
+    if actor.get("operation_state") == "custody_lost" and actor.get("failure_code") == UNREAD_OUTCOME:
+        # A recorded controller may still own the unread seat; it is not proven lost.
+        if (controller := row["usage"].get("review_controller")) and controller_state(controller) in {"alive", "unknown"}:
+            return None, participant
+    state = str(actor.get("operation_state") or "")
+    if (state == "custody_lost" and actor.get("failure_code") in {"review_custody_lost", UNREAD_OUTCOME}
+            and _reserved_address_only(ask, participant) and controller_state(ask["dispatch_controller"]) != "dead"):
+        return None, participant  # a reserved address proves neither a send nor a loss while its dispatcher may live
+    if not participant.get(plan_record.HELD_BEFORE_SEND) and actor_held_before_send(actor):
+        return _plan_row_from_actor(actor, slot), participant  # the refusal was never linked, or only a read gap landed
+    if state in {"in_flight", "pending_dispatch"} or (actor.get("late_result_pending") and state != "custody_lost"):
+        if actor.get("operation_id") != participant["operation_id"]:
+            return None, participant
+        usage = actor.get("usage") or {}
+        if on_external_pending is not None and usage.get("start_lookup") in {"not_found", "unavailable", "found", "bound"}:
+            on_external_pending(str(participant["operation_id"]))
+        delivery = {}
+        if ((participant.get("room_delivery") or {}).get("conversation_inline_rows")
+                and _actor_prompt_paged(usage, slot_is_session(slot))):
+            delivery["prompt_paged"] = True
+        if (run := str(usage.get("delegated_run_id") or "")) and run != str(participant.get("delegated_run_id") or ""):
+            delivery["delegated_run_id"] = run
+        elif usage.get("engine_claim") == "unknown" and actor.get("error"):
+            delivery["error"] = actor["error"]
+        return ({"operation_id": actor["operation_id"], "delivery_only": True, **delivery} if delivery else None), participant
+    return _plan_row_from_actor(actor, slot), participant
+
+
 def _typed_facts_from(source: Any, get: Any) -> Dict[str, Any]:
     """The B1 typed failure facts off one source via ``get(source, key)`` — the
     ONE key list is ``review_substrate.TYPED_FAILURE_FACT_KEYS`` (shared with the
@@ -264,8 +398,20 @@ def _typed_facts_from(source: Any, get: Any) -> Dict[str, Any]:
             for key, value in facts.items()}
 
 
+def _actor_prompt_paged(usage: dict, session: bool) -> bool:
+    from ouroboros.review_session_usage import prompt_page_delivery
+
+    return bool(prompt_page_delivery(usage.get("review_source_delivery")) if session else usage.get("native_initial_source"))
+
+
 def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
+    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+    from ouroboros.review_records import actor_held_before_send
+    from ouroboros.review_session_usage import START_UNBOUND
+
     usage = actor.get("usage") or {}
+    unbound = (usage.get("custody_state") == START_UNBOUND and usage.get("delegated_start_attempted") is True
+               and not usage.get("delegated_run_id"))
     provenance = usage.get("verdict_provenance") or {}
     text = actor.get("raw_text") or ""
     error = actor.get("error") or ""
@@ -274,6 +420,16 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
     if not text and not error and provenance.get("raw_transcript_gap"):  # beside its earlier report, kept as evidence
         error = f"the reply could not be read whole ({provenance['raw_transcript_gap']})"
     session = slot_is_session(slot) if slot is not None else False
+    route = "agent_session" if session else "api_chat"
+    request_model = str(getattr(slot, "model", "") or actor.get("model") or "")
+    sent = api_review_dispatch_evidence(usage, operation_state=actor.get("operation_state") or "")
+    observed = None if sent is False else {
+        "route": route, "provider": usage.get("provider"),
+        "physical_dispatch_observed": sent is True or bool(usage.get("delegated_run_id") or api_reply_model(usage)),
+    }
+    incomplete = incomplete_review_cash(usage)
+    cash = review_cost_facts(reported_review_cost(usage), route=route, model=request_model, observed=observed,
+                             incomplete=incomplete, credit_selected=sent is not False and review_credit_observed(usage))
     physical_attempt_state = str(
         usage.get("physical_attempt_state")
         or actor.get("physical_attempt_state")
@@ -294,12 +450,12 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         # substrate ran, so duplicate-model plan rows stay distinguishable.
         "slot_id": str(actor.get("slot_id") or getattr(slot, "slot_id", "") or ""),
         "model": str(usage.get("resolved_model") or actor.get("model") or getattr(slot, "model", "") or ""),
-        "request_model": str(getattr(slot, "model", "") or actor.get("model") or ""),
+        "request_model": request_model,
         # The RESOLVED requested effort of this seat (never a provider-observed applied
         # effort: no telemetry carries one), and whether an envelope's order set it.
         "effort": str(getattr(slot, "effort", "") or ""),
         "declared_effort": str(getattr(slot, "declared_effort", "") or ""),
-        "route": "agent_session" if session else "api_chat",
+        "route": route,
         # Delivery-truthful provenance: a native tool-round actor discloses its
         # HOST-OBSERVED reads through its usage; a session whose journal was folded
         # over the room snapshot reads `harness_observed`, else unobserved; a
@@ -309,6 +465,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
             or (HOST_FILE_READ_UNOBSERVED if session else HOST_FILE_READ_ASSEMBLED)
         ),
         **({"room_read_coverage": coverage} if (coverage := _room_read_coverage(usage)) else {}),
+        **({"prompt_paged": True} if _actor_prompt_paged(usage, session) else {}),
         "text": text,
         "error": error or None,
         "prompt_ref": actor.get("prompt_ref") or {},
@@ -319,7 +476,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         "ask_answer_framed": provenance.get("ask_answer_framed") is True,
         "tokens_in": usage.get("prompt_tokens", 0),
         "tokens_out": usage.get("completion_tokens", 0),
-        "cost": reported_review_cost(usage),
+        "cost": cash["cost_usd"], "cost_kind": cash["cost_kind"], "cost_incomplete": incomplete,
         # Presentation-only receipt from the actor's RETURNED usage. Requested
         # slot route/model, money, profile and raw telemetry never enter it.
         "executions": review_executions_from_actor_usage([actor]),
@@ -327,6 +484,7 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         # success and on pre-typed engines) so downstream never regresses to matching
         # the error prose for the code or the reset instant.
         **_typed_facts_from(actor, lambda source, key: source.get(key)),
+        **({"failure_code": "provider_outcome_unknown"} if unbound and actor.get("failure_code") != QUEUED_WITHOUT_RUN_ID else {}),
         "physical_attempt_state": physical_attempt_state,
         "provider_status_code": provider_status_code,
         "capability_delta": usage.get("capability_delta") or [],
@@ -344,9 +502,11 @@ def _plan_row_from_actor(actor: Dict[str, Any], slot: Any) -> dict:
         # collector defers to it while it lives instead of reading the seat as dead.
         "review_controller": dict(usage.get("review_controller") or {}) if isinstance(usage.get("review_controller"), dict) else {},
         "operation_id": str(actor.get("operation_id") or ""),
-        "operation_state": str(actor.get("operation_state") or "settled"),
+        "operation_state": "custody_lost" if unbound else str(actor.get("operation_state") or "settled"),
         "late_result_pending": bool(actor.get("late_result_pending")),
+        **({"held_before_send": True} if actor_held_before_send(actor) else {}),
         "error_event_logged": actor.get("error_event_logged") is True,  # #1578 append receipt
+        **({"error_event_unconfirmed": True} if actor.get("error_event_unconfirmed") is True else {}),
         "awaiting_since": str(actor.get("awaiting_since") or ""),
         "pending_invocation_id": str(
             usage.get("pending_invocation_id") or actor.get("pending_invocation_id") or ""
@@ -408,6 +568,40 @@ def plan_row_typed_facts(row: Dict[str, Any]) -> Dict[str, Any]:
             "delegated_run_id": delegated_run_id,
         })
     return facts
+
+
+_PARTICIPANT_FACT_KEYS = ("recovery_binding", "operation_id", "operation_state", "late_result_pending",
+                          "awaiting_since", "pending_invocation_id", "delegated_run_id",
+                          # B1 typed failure facts and the substrate's disclosures travel with the seat
+                          "failure_code", "reset_at", "http_status", "transport_status", "reported_cause", "failure_details",
+                          "capability_delta")
+# Receipts the substrate produced for this seat (absent when it produced none): the applied
+# account, the engine's resolved model, the room-read coverage and the host's read attestation.
+_PARTICIPANT_RECEIPT_KEYS = ("applied_profile", "profile_continuity_receipt", "auth_route_receipt",
+                             "room_read_coverage", "host_file_read_attestation", "prompt_paged",
+                             "review_turn_id", "review_thread_receipt")
+
+
+def plan_participant_observation(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """Project the actor's receipts, or a pending read gap with only the facts it observed."""
+    if row.get("delivery_only"):
+        return {**row, "status": "pending"}
+    if row.get("operation_state") == "custody_lost" and row.get("failure_code") == UNREAD_OUTCOME:
+        # An unread outcome supplies no new metadata, reply or cost. Keep the facts of the original send.
+        return {**{key: row[key] for key in ("operation_id", "operation_state", "late_result_pending", "error", "failure_code")},
+                "status": "pending", "unresolved": True}
+    return {
+        "model": str(row.get("model") or ""), "cost": row.get("cost"), "cost_incomplete": row.get("cost_incomplete") is True,
+        "error": str(row.get("error") or ""), "failure_code": str(row.get("failure_code") or ""),
+        "reset_at": str(row.get("reset_at") or ""), "review_thread_id": str(row.get("review_thread_id") or ""),
+        "prompt_ref": row.get("prompt_ref") or {}, "response_ref": row.get("response_ref") or {},
+        **({"held_before_send": True} if row.get("held_before_send") is True else {}),
+        **{k: v for k, v in plan_row_typed_facts(dict(row)).items() if k in _PARTICIPANT_FACT_KEYS},
+        **{k: row[k] for k in _PARTICIPANT_RECEIPT_KEYS if row.get(k)},
+        **{k: row[k] for k in ("reported_model", "resolved_model", "executions", "cost_kind") if k in row},
+        **({"review_controller": dict(row["review_controller"])} if isinstance(row.get("review_controller"), dict) and row["review_controller"] else {}),
+        "earlier_report": row.get("earlier_report") or "", "earlier_report_gap": row.get("earlier_report_gap") or "",
+    }
 
 
 def plan_payload_roots(ctx: ToolContext, locators: List[str]) -> list[pathlib.Path]:
@@ -505,13 +699,10 @@ def plan_panel_health_snapshot(slots: list) -> Optional[Dict[str, Dict[str, str]
     from ouroboros.subagents import delegated_run_shape, route_health
     from ouroboros.review_execution import ReviewRouteUnavailable, session_route_for_review_slot
 
-    if execution_domain() is None and not owned_daemon_provisioned():
-        return None
     evidence: Dict[str, Dict[str, str]] = {}
     by_route: Dict[tuple, tuple[str, str]] = {}
     gateway = None
     try:
-        gateway = native_gateway()  # the seats' engine: the domain's work engine, else the owned one
         for slot in session_slots:
             try:
                 route = session_route_for_review_slot(slot)
@@ -519,6 +710,12 @@ def plan_panel_health_snapshot(slots: list) -> Optional[Dict[str, Dict[str, str]
                 # Dispatch owns the typed refusal; unresolvable slots supply
                 # no health fact and cannot hide a sibling's actual evidence.
                 continue
+            if route.engine:
+                continue  # only that seat's executor may check its explicitly selected engine
+            if gateway is None:
+                if execution_domain() is None and not owned_daemon_provisioned():
+                    return None
+                gateway = native_gateway()  # this deployment's work engine or its owned one
             # The PIN is part of the subject, so it is part of the memo key: two
             # rows on the same harness+model but different accounts must never
             # share one verdict (a spent pin would otherwise be vouched for by a
@@ -531,7 +728,7 @@ def plan_panel_health_snapshot(slots: list) -> Optional[Dict[str, Dict[str, str]
             if key not in by_route:
                 by_route[key] = route_health(gateway, route.route_id, shape,
                                              route_model=route.model,
-                                             pinned_profile=pin)
+                                             pinned_profile=pin, for_dispatch=True)
             code = _structural_skip_code(*by_route[key])
             if code:
                 evidence[str(getattr(slot, "slot_id", "") or "")] = {
@@ -627,7 +824,8 @@ def effective_plan_slots(slots: list) -> list:
     return [apply_review_model_override(slot, waiter.overrides) for slot in slots] if waiter else list(slots)
 
 
-def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None) -> tuple[list, list[dict]]:
+def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None,
+                  packet_sizing: Optional[dict] = None) -> tuple[list, list[dict]]:
     """``(callable_slots, oversize_rows)`` for one ask fanned across mixed-window slots —
     the review organ's calibrated per-slot input caps
     (`review_synthesis.per_slot_input_token_limits`, Capability Evidence windows) against
@@ -640,14 +838,21 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
     # Only api_chat rows are sized: a RETRIEVING (agent_session) row's model id is an opaque
     # harness target, not a provider route (`reviewer_window.reviewer_route(session=True)`), and
     # the review organ's convention (triad: "session rows are not constrained by this pack")
-    # is that such a row is never fit-excluded — it retrieves with its own tools. Its inline
-    # conversation is fitted only to an owner-asserted `reviewer:<slot>` window
-    # (`plan_dialogue.dialogue_slot_inputs`); without one the host invents no window.
-    api_slots = [slot for slot in slots if not slot_retrieves(slot)]
-    api_models = [str(getattr(slot, "model", "") or "") for slot in api_slots]
-    limits = per_slot_input_token_limits(
-        api_models, output_reserve=PLAN_REVIEW_MAX_TOKENS, tokenizer_margin=155_000, slots=api_slots)
-    estimated = max(1, (max(0, int(prompt_chars)) + 3) // 4)  # utils.estimate_tokens on the packet
+    # is that such a row is never fit-excluded — it retrieves with its own tools. Only its inline
+    # conversation is fitted (`plan_dialogue.dialogue_slot_inputs`). A missing window or engine
+    # bound keeps the session inline ceiling, a layout and no claim about the model.
+    limits, unread = {}, []
+    for slot in slots:  # Dialogue and the final fit share one sizing observation for the same frozen row.
+        if slot_retrieves(slot):
+            continue
+        earlier, limit = (packet_sizing or {}).get(slot.slot_id, (None, 0))
+        if earlier == slot:
+            limits[str(slot.slot_id)] = limit
+        else:
+            unread.append(slot)
+    limits.update(per_slot_input_token_limits(
+        [str(getattr(slot, "model", "") or "") for slot in unread], output_reserve=PLAN_REVIEW_MAX_TOKENS,
+        tokenizer_margin=155_000, slots=unread))
     callable_slots, oversize = [], []
     for slot in slots:
         estimated = max(1, (int((slot_prompt_chars or {}).get(str(slot.slot_id), prompt_chars)) + 3) // 4)
@@ -669,11 +874,13 @@ def plan_slot_fit(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional
     return callable_slots, oversize
 
 
-def plan_fanout_inputs(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None) -> dict:
+def plan_fanout_inputs(slots: list, *, prompt_chars: int, slot_prompt_chars: Optional[dict] = None,
+                       packet_sizing: Optional[dict] = None) -> dict:
     """One fresh fan-out: the lane health snapshot, then the fit of each live slot."""
     slots = effective_plan_slots(slots)
     health_evidence = plan_panel_health_snapshot(slots)
     live_slots, health_skip_rows = plan_health_skip_rows(slots, health_evidence)
-    callable_slots, oversize_rows = plan_slot_fit(live_slots, prompt_chars=prompt_chars, slot_prompt_chars=slot_prompt_chars)
+    callable_slots, oversize_rows = plan_slot_fit(live_slots, prompt_chars=prompt_chars,
+                                                 slot_prompt_chars=slot_prompt_chars, packet_sizing=packet_sizing)
     return {"callable_slots": callable_slots, "health_skip_rows": health_skip_rows,
             "oversize_rows": oversize_rows, "health_evidence": health_evidence}

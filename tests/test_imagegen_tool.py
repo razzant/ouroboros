@@ -594,17 +594,49 @@ def test_http_and_encoded_result_limits(monkeypatch):
         image_api.read_result_image(BODY["data"][0])
 
 
-def test_proxy_routed_install_keeps_env_proxy_mounts(monkeypatch):
-    # Mirrors net_transport.keepalive_http_client: with env proxies and no trust
-    # bundle, no explicit transport is attached (httpx would drop the mounts).
-    monkeypatch.setattr(image_api, "env_proxies_configured", lambda: True)
-    monkeypatch.setattr(image_api, "extra_ca_bundle", lambda: None)
+@pytest.mark.parametrize("bundle", [False, True])
+def test_proxy_routed_install_keeps_env_proxy_mounts(monkeypatch, tmp_path, bundle):
+    # Mirrors net_transport.keepalive_http_client: on a proxied install no explicit transport is
+    # attached (httpx would drop the env-proxy mounts). The real ``verify_kwargs`` gives the mount the
+    # setting's trust context: certifi's anchors plus the owner's CA, with no setting an ordinary one.
+    import ssl
+    from ouroboros import config, net_transport
+    from tests._throwaway_ca import throwaway_ca
+
+    for name in ("SSL_CERT_FILE", "SSL_CERT_DIR", "OUROBOROS_EXTRA_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
+    # The merged bundle is written under the data root; the file's stand-in ``verify_kwargs`` is undone.
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(net_transport, "_merged_bundle_cache", {})
+    monkeypatch.setattr(net_transport, "_ssl_context_cache", {})
+    anchors = set(httpx.create_ssl_context().get_ca_certs(binary_form=True))
+    ca_pem = None
+    if bundle:
+        ca_pem, _cert, _key = throwaway_ca(tmp_path)
+        monkeypatch.setenv("OUROBOROS_EXTRA_CA_BUNDLE", str(ca_pem))
+    proxies = {"https": "http://fixture-proxy.invalid:3128"}
+    monkeypatch.setattr("urllib.request.getproxies", lambda: proxies)  # the app's proxy-choice seam
+    monkeypatch.setattr("httpx._utils.getproxies", lambda: proxies)  # httpx imported its own reference
+    monkeypatch.setattr(image_api, "verify_kwargs", net_transport.verify_kwargs)
     monkeypatch.setattr(image_api, "remote_httpx_transport", lambda *a, **k: pytest.fail("explicit transport on a proxied install"))
-    built = {}
-    cls = httpx.Client
-    monkeypatch.setattr(httpx, "Client", lambda **kwargs: built.update(kwargs) or cls(**kwargs))
-    image_api._client(5).close()
-    assert "transport" not in built
+    with image_api._client(5) as client:
+        transport = client._transport_for_url(httpx.URL("https://fixture-images.invalid/v1"))
+        assert transport is not client._transport
+        pool = transport._pool
+        assert type(pool).__name__ == "HTTPProxy"
+        assert (pool._proxy_url.host, pool._proxy_url.port) == (b"fixture-proxy.invalid", 3128)
+        tls = pool._ssl_context
+        assert tls.verify_mode == ssl.CERT_REQUIRED
+        assert tls.check_hostname
+        loaded = set(tls.get_ca_certs(binary_form=True))
+        if bundle:
+            der = ssl.PEM_cert_to_DER_cert(ca_pem.read_text(encoding="ascii"))
+            assert tls is net_transport.trust_ssl_context() is image_api.verify_kwargs()["verify"]
+            assert der not in anchors
+            assert loaded == anchors | {der}
+        else:
+            assert net_transport.extra_ca_bundle() is None
+            assert loaded == anchors
 
 
 def test_subscription_unavailable_does_not_fall_back(monkeypatch, ctx):

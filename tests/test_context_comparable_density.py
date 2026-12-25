@@ -31,6 +31,8 @@ def isolated_density_memo(monkeypatch):
 ])
 def test_real_start_and_first_send_use_comparable_density(main_call, monkeypatch, tmp_path,
                                                          mode, witness_size, expected):
+    from ouroboros.density_identity import target_scope
+    from ouroboros.llm_routing import resolve_target
     from ouroboros.tool_policy import initial_tool_schemas
 
     ctx, gateway, tools, events, build, windows = _native(
@@ -38,7 +40,8 @@ def test_real_start_and_first_send_use_comparable_density(main_call, monkeypatch
     windows["account-a"] = 2_200_000
     ce.record_token_density(ce.canonical_evidence_root(), ce._normalized_density_model(MODEL),
         prompt_chars=witness_size * 4, prompt_tokens=int(witness_size * 1.56),
-        route_fp=_route("account-a"), basis=ce.MAIN_DENSITY_BASIS, source="dispatch_usage", view_kind="owner_turn")
+        route_fp=_route("account-a"), basis=ce.MAIN_DENSITY_BASIS, source="dispatch_usage", view_kind="owner_turn",
+        tokenizer=target_scope(resolve_target(MODEL)))
     plan = build(windows["account-a"])
     assert plan.initial_mode == plan.preferred_mode == mode
     assert plan.projection(mode).calibration_ratio == expected
@@ -75,7 +78,8 @@ def test_real_route_rebind_sizes_its_running_input(main_call, monkeypatch, tmp_p
     shown = list(ctx.messages)
     ce.record_token_density(ce.canonical_evidence_root(), ce._normalized_density_model(MODEL),
         prompt_chars=witness_size * 4, prompt_tokens=int(witness_size * 1.56),
-        route_fp=_route("account-b"), basis=ce.MAIN_DENSITY_BASIS, source="dispatch_usage", view_kind="owner_turn")
+        route_fp=_route("account-b"), basis=ce.MAIN_DENSITY_BASIS, source="dispatch_usage", view_kind="owner_turn",
+        tokenizer=plan.density_scope)
     ctx.tool_schemas = initial_tool_schemas(tools, context_mode="nano")
     rebound, mode = loop._rebind_context_fit_plan(plan, tools, ctx.messages, model=MODEL, use_local=False,
         tool_schemas=ctx.tool_schemas, start_mode="nano", credential_profile_id="account-b")
@@ -105,11 +109,12 @@ def _witness(raw, density=1.56, *, route="route-a", basis=ce.MAIN_DENSITY_BASIS,
 ])
 def test_round_one_uses_only_comparable_same_model_evidence(
         tmp_path, monkeypatch, witness_size, model, basis, observed, expected):
-    plan = _plan(preferred="max", window=900_000)  # admits 891,808: the candidate at 1.56 passes it, at 1.0 fits
+    plan = replace(_plan(preferred="max", window=900_000), density_scope="tokenizer-v1:endpoint:synthetic")
+    # Admits 891,808: the candidate at 1.56 exceeds it, at 1.0 fits.
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(ce, "_read", lambda root: {"token_density": {
-        model: {"pairs": [_witness(witness_size, basis=basis, observed=observed,
-                                   route="route-a" if model == plan.model else "foreign-route")]}}})
+        plan.density_scope: {"pairs": [_witness(witness_size, basis=basis, observed=observed,
+                                                route="route-a" if model == plan.model else "foreign-route")]}}})
     ctx = SimpleNamespace(context_fit_plan=plan, active_context_mode="max", active_model=plan.model,
         messages=plan.messages_for("max") + [{"role": "user", "content": "я" * 2_400_000}],
         tool_schemas=[], active_effort="", accumulated_usage={}, tools=SimpleNamespace(_ctx=SimpleNamespace()),
@@ -127,16 +132,19 @@ def test_a_start_compares_density_at_the_size_it_can_send(tmp_path, monkeypatch,
     """The start's whole captured request (391k estimated tokens here) is compared at what its route can send, its
     usable input (26,464 beside a 92k window and a 65k reply): a witness near that size calibrates it, one near the
     uncut size no longer does. On 07.11 an uncut 5.4 million beside a window under a million matched no witness."""
+    from ouroboros.density_identity import target_scope
     from tests import _memory_scale_fixture as scale
 
     model = "openai/test-model"
-    monkeypatch.setattr(ce, "_read", lambda root: {"token_density": {model: {"pairs": [
+    target = {"provider": "openai", "base_url": "https://text.example.invalid/v1", "resolved_model": "test-model"}
+    tokenizer = target_scope(target)
+    monkeypatch.setattr(ce, "_read", lambda root: {"token_density": {tokenizer: {"pairs": [
         {**_witness(witness_size, 1.05), "view_kind": "owner_turn"}]}}})
     evidence = SimpleNamespace(window_tokens=92_000, status="confirmed", stale=False, route_fp="route-a",
                                source="fixture", response_limit={}, route_facts={"working_reserve_tokens": 10_000})
     plan = context_fit.build_context_fit_plan(SimpleNamespace(drive_root=tmp_path), scale.core(tmp_path),
         {"id": "start", "chat_id": 1, "_is_direct_chat": True}, preferred_mode="max", tool_schemas=scale.tools(),
-        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": model}, evidence))
+        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": model, "_resolved_target": target}, evidence))
     assert plan.window_record.usable == 26_464 and plan.projection(plan.initial_mode).calibration_ratio == expected
 
 

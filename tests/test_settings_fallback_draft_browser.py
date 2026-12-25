@@ -50,13 +50,17 @@ def test_saved_fallback_context_keeps_incomplete_number_through_stay_and_auto(ro
     assert not field.evaluate('input => input.validity.badInput')
     expect(field).to_have_attribute('aria-invalid', 'false')
     field.fill('32768')
+    guards = ('OUROBOROS_MODEL_FALLBACKS', 'USE_LOCAL_FALLBACK', 'OUROBOROS_MODEL_ACCOUNTS',
+              'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES')
+    before = {key: ui['settings']['_meta']['tokens'][key] for key in guards}
     assert press_editor_save(page).startswith('Saved')
-    # One write, of the window map alone, through the checker's transaction: only this fallback's entry changed.
+    # One scoped write through Settings. The checker does not read the fallback entry.
     written = [(path, body) for path, body in ui['posts'] if path in ('/api/settings', '/api/owner/safety-model')]
     expected = [0, 0, 0]
     expected[ordinal] = 32768
-    assert [path for path, _ in written] == ['/api/owner/safety-model']
-    assert written[0][1]['settings'] == {'OUROBOROS_MODEL_CONTEXT_WINDOWS': {'fallback': expected}}
+    assert written == [('/api/settings', {
+        'OUROBOROS_MODEL_CONTEXT_WINDOWS': {'fallback': expected}, 'role_options': 'fallback', 'if_unchanged': before,
+    })]
     expect(level.locator('[data-model-role-context]')).to_have_value('32768')
 
 

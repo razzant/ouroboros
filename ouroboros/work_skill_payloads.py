@@ -11,9 +11,9 @@ and bring results back as bytes the service checks; neither mounts, links or reo
   Applying a result to the live payload stays the service's own apply, with its own refusals.
 - An installed script skill (``tools.skill_exec``, ``skill_dependencies``): its reviewed inventory is copied into
   ``<staging_root>/skills/<name>/<content hash>`` only after the copy hashes to the reviewed content hash
-  (``materialize_skill``), with each file's digest kept on the service; every later use verifies the work copy
-  against those digests and replaces what changed. Its dependencies are built there, in the work domain
-  (``marketplace.isolated_deps``), and the launch names that copy, its environment and the container's runtime.
+  (``materialize_skill``). The record binds the copy's bytes and layout to the physical installed folder, so
+  a layout-only replacement refreshes the copy without changing the release digest. Dependencies are built there
+  in the work domain (``marketplace.isolated_deps``); launch uses that copy and the container's runtime.
 
 A skills checkout already inside the mappings, and every unmanaged installation, keep their own folder as before.
 """
@@ -124,28 +124,74 @@ def _record_path(drive_root: Any, name: str) -> pathlib.Path:
 _BUILT = (".ouroboros_env", "node_modules")
 
 
+def _payload_members(source: pathlib.Path, snapshot: pathlib.Path) -> List[Tuple[str, Any, int]]:
+    """The loader supplies the files. Add only its ordinary directories that had no copied member to make them."""
+    from ouroboros.skill_loader import _SKILL_DIR_CACHE_NAMES
+
+    members = _tree_members(snapshot)
+    copied = {rel for rel, _data, _mode in members}
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    for folder, dirs, _files in os.walk(source, onerror=unreadable, followlinks=False):
+        parent = pathlib.Path(folder)
+        dirs[:] = sorted(name for name in dirs if name not in _SKILL_DIR_CACHE_NAMES
+                         and not (parent / name).is_symlink())
+        for name in dirs:
+            rel = (parent / name).relative_to(source).as_posix()
+            if rel not in copied:
+                members.append((rel, None, 0o755))
+    return members
+
+
+def _source_folder_key(source: pathlib.Path) -> List[Any]:
+    """A replacement picks a different directory even when every reviewed byte is unchanged."""
+    info = source.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise work_domain.WorkDomainRefused("the installed skill no longer names an ordinary folder; nothing was started")
+    return [str(source), info.st_dev, info.st_ino, info.st_ctime_ns]
+
+
+def _file_signature(digest: str, mode: int) -> str:
+    return f"executable:{digest}" if mode & stat.S_IXUSR else digest
+
+
 def _expected(members: List[Tuple[str, Any, int]]) -> Dict[str, str]:
-    return {rel: (f"link:{data}" if isinstance(data, work_domain.Link) else _digest(data))
-            for rel, data, _mode in members if data is not None}
+    expected = {}
+    for rel, data, mode in members:
+        if data is None:
+            expected[rel] = "directory"
+        elif isinstance(data, work_domain.Link):
+            expected[rel] = f"link:{data}"
+        else:
+            expected[rel] = _file_signature(_digest(data), mode)
+    return expected
 
 
 def _verified(home: pathlib.Path, expected: Dict[str, str]) -> bool:
-    """Whether the work copy holds exactly the recorded payload: each file's digest, each link's text, nothing more
-    (its dependency build left out), read by held descriptors."""
+    """Whether the work copy holds the recorded payload, including directories and owner execute bits.
+
+    Reads are confined to held descriptors; the dependency build is left out.
+    """
     found: Dict[str, str] = {}
     try:
         for folder, listed, dirs in work_domain._descend(home, True, None):
             if folder == str(home):
                 dirs[:] = [name for name in dirs if name not in _BUILT]
             for name, kind in listed:
-                rel = pathlib.Path(folder, name).relative_to(home).as_posix()
                 if folder == str(home) and name in _BUILT:
                     continue
+                path = pathlib.Path(folder, name)
+                rel = path.relative_to(home).as_posix()
                 if kind == "file":
-                    found[rel] = work_domain.measure(home / rel, strict=True)["sha256"]
+                    mode = work_domain.lstat(path).st_mode
+                    found[rel] = _file_signature(work_domain.measure(path, strict=True)["sha256"], mode)
                 elif kind == "link":
-                    found[rel] = f"link:{work_domain.readlink(home / rel)}"
-                elif kind != "dir":
+                    found[rel] = f"link:{work_domain.readlink(path)}"
+                elif kind == "dir":
+                    found[rel] = "directory"
+                else:
                     return False
     except OSError:
         return False
@@ -174,43 +220,50 @@ def materialize_skill(drive_root: Any, loaded: Any, content_hash: str) -> pathli
     """The work copy of an installed skill's reviewed payload, ``<staging_root>/skills/<name>/<content_hash>``.
 
     The loader inventory is copied into a private service folder and must hash to ``content_hash`` (the reviewed
-    bytes) before one tar stream unpacks it there as the work domain; each file's digest and each link's text are
-    kept in the skill's service state. A copy that still holds exactly those is used as it is; one that changed
-    (the work domain may write it) loses its payload entries and is unpacked again, its built dependencies
-    (``.ouroboros_env``) left in place."""
-    from ouroboros.skill_loader import compute_content_hash
+    bytes) before one tar stream unpacks it there as the work domain. Reuse requires the same installed directory
+    and identical recorded members (directories, file digests and owner execute bits, links' text). A refresh
+    replaces only payload entries, leaving the dependency build in place."""
+    from ouroboros.skill_identity import is_per_install_note, payload_bucket, payload_digest
     from ouroboros.subagent_worktrees import _copy_payload_inventory
     from ouroboros.utils import atomic_write_json, read_json_dict
 
     home, record = _home(loaded.name, content_hash), _record_path(drive_root, loaded.name)
+    source = pathlib.Path(loaded.skill_dir).resolve()
+    source_key = _source_folder_key(source)
     known = read_json_dict(record) or {}
-    files = known.get("files") if known.get("content_hash") == content_hash and known.get("path") == str(home) else None
-    if isinstance(files, dict) and _verified(home, files):
+    entries = known.get("entries")
+    if (known.get("schema_version") == 2 and known.get("source") == source_key
+            and known.get("content_hash") == content_hash and known.get("path") == str(home)
+            and isinstance(entries, dict) and _verified(home, entries)):
         return home
-    if work_domain.is_dir(home):  # a changed copy: its payload entries go, its dependency build stays
-        for name, _kind in work_domain.entries(home):
-            if name not in _BUILT:
-                work_domain.remove_tree(home / name)
     private = pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-skill-copy-")).resolve()
     try:
         snapshot = private / "payload"
-        _copy_payload_inventory(pathlib.Path(loaded.skill_dir), snapshot, manifest_entry=loaded.manifest.entry,
+        _copy_payload_inventory(source, snapshot, manifest_entry=loaded.manifest.entry,
                                 manifest_scripts=loaded.manifest.scripts)
-        copied = compute_content_hash(snapshot, manifest_entry=loaded.manifest.entry,
-                                      manifest_scripts=loaded.manifest.scripts)
-        if copied != content_hash:
+        # The installed bucket classifies per-install notes. A legacy note can supply the release
+        # declaration for verification, but its bytes do not belong in the work copy.
+        bucket = payload_bucket(source)
+        copied = payload_digest(snapshot, manifest_entry=loaded.manifest.entry,
+                                manifest_scripts=loaded.manifest.scripts, bucket=bucket)
+        members = [item for item in _payload_members(source, snapshot)
+                   if item[1] is None or not is_per_install_note(item[0], bucket)]
+        if copied != content_hash or _source_folder_key(source) != source_key:
             raise work_domain.WorkDomainRefused(f"skill {loaded.name!r} changed while it was copied for the work "
                                                 "domain; re-run skill_review. Nothing was started")
-        members = _tree_members(snapshot)
+        entries = _expected(members)
+        if work_domain.is_dir(home):  # Its dependency build stays where it was made.
+            for name, _kind in work_domain.entries(home):
+                if name not in _BUILT:
+                    work_domain.remove_tree(home / name)
         work_domain.import_tree(home, members)
-        files = _expected(members)
     finally:
         shutil.rmtree(private, ignore_errors=True)
-    record.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(record, {"schema_version": 1, "content_hash": content_hash, "path": str(home), "files": files},
-                      trailing_newline=True)
-    if not _verified(home, files):
+    if not _verified(home, entries):
         raise OSError(f"the work copy of skill {loaded.name!r} did not verify after it was unpacked")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(record, {"schema_version": 2, "content_hash": content_hash, "path": str(home),
+                               "source": source_key, "entries": entries}, trailing_newline=True)
     return home
 
 

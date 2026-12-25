@@ -78,7 +78,7 @@ def matches_include(name: str, pattern: str) -> bool:
     return fnmatch.fnmatch(name, pattern)
 
 
-def search_skip_reason(path: pathlib.Path) -> str:
+def search_skip_reason(path: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> str:
     """Typed reason a path is not searchable, or ``""`` (D3, capinv-447).
 
     Closed vocabulary (file-transport facts, not semantics): ``excluded_name``,
@@ -97,6 +97,8 @@ def search_skip_reason(path: pathlib.Path) -> str:
     for glob_pat in SEARCH_SKIP_GLOBS:
         if fnmatch.fnmatch(name, glob_pat):
             return "excluded_name"
+    if virtual:
+        return "oversized" if size is not None and size > MAX_FILE_SIZE_BYTES else ""
     from ouroboros import work_domain
 
     if work_domain.is_work(path):  # a work file's own metadata through the confined descent, never followed
@@ -229,21 +231,15 @@ class RgMatch:
 
 
 class RgSearchResult(NamedTuple):
-    """Outcome of a ripgrep search: the matches plus two independent caps.
-
-    truncated = the max_results cap was hit; file_capped = the file-scan cap
-    (MAX_SEARCH_FILES_SCANNED) was hit so parts of the tree were not searched;
-    deadline_hit = the wall-clock budget expired before all files/batches were
-    searched (results — incl. a "no matches" — may be INCOMPLETE, distinct from
-    the max_results cap). Grouping these keeps ``format_search_result`` within the
-    parameter limit.
-    """
+    """Hits and distinct cutoffs: result budget, loose file cap, virtual file cap and deadline."""
 
     matches: list[RgMatch]
     truncated: bool
     file_capped: bool
     deadline_hit: bool = False
     files_selected: int | None = None
+    python_regex_files: int = 0  # container/packed sources a regex search read with Python ``re``, not ripgrep
+    virtual_file_capped: bool = False
 
 
 def _rg_binary() -> str:
@@ -404,6 +400,15 @@ def format_dropped_files_note(dropped: dict[str, int] | None) -> str:
     return f" {total} file(s) were present but not searched ({details})."
 
 
+def format_file_cap_note(*, loose: bool, virtual: bool) -> str:
+    """Name the capped scan, not the combined file count."""
+    if not (loose or virtual):
+        return ""
+    phase = ("both the loose and the container/packed scans" if loose and virtual else
+             "the loose scan" if loose else "the container/packed scan")
+    return f" Scan stopped at the {MAX_SEARCH_FILES_SCANNED}-file cap in {phase}; narrow the path or glob."
+
+
 def format_search_result(
     *,
     display_path: str,
@@ -415,13 +420,9 @@ def format_search_result(
     result: RgSearchResult,
     dropped: dict[str, int] | None = None,
 ) -> str:
-    matches, truncated, file_capped = result.matches, result.truncated, result.file_capped
+    matches, truncated = result.matches, result.truncated
     deadline_hit = result.deadline_hit
-    cap_note = (
-        f" Scan stopped after {MAX_SEARCH_FILES_SCANNED} files — large parts of "
-        "the tree were not searched; narrow the path or glob."
-        if file_capped else ""
-    )
+    cap_note = format_file_cap_note(loose=result.file_capped, virtual=result.virtual_file_capped)
     # A deadline cutoff means even a "no matches" may be INCOMPLETE — surface it in BOTH
     # branches so the caller never reads a timed-out search as an authoritative empty result.
     deadline_note = (
@@ -432,18 +433,26 @@ def format_search_result(
     dropped_note = format_dropped_files_note(dropped)
     selection_note = (f" {result.files_selected} file(s) selected by the include mask and resource filters."
                       if result.files_selected is not None else "")
-    rendered = [f"{root_name}:{m.path.relative_to(root_path).as_posix()}:{m.line}: {m.text}" for m in matches]
+    engine = ("ripgrep" if not (regex and result.python_regex_files) else
+              f"ripgrep; {result.python_regex_files} container/packed source(s) searched with Python regex")
+    def _shown(p: pathlib.Path) -> str:
+        try:
+            return p.relative_to(root_path).as_posix()
+        except ValueError:
+            return str(p)
+    rendered = [f"{root_name}:{_shown(m.path)}:{m.line}: {m.text}" for m in matches]
     if not rendered:
         # Surface the file-scan cap, the deadline, AND the filter receipt here: a
         # capped/timed-out/filtered huge-root search with zero matches must never
         # look like a clean "no matches" (the misleading case).
-        return f"No matches found for {'regex' if regex else 'literal'} `{query}` in {display_path} (ripgrep).{selection_note}{cap_note}{deadline_note}{dropped_note}"
-    header = f"Found {len(rendered)} match{'es' if len(rendered) != 1 else ''} in {display_path} (ripgrep)"
+        return (f"No matches found for {'regex' if regex else 'literal'} `{query}` in {display_path} ({engine})."
+                f"{selection_note}{cap_note}{deadline_note}{dropped_note}")
+    header = f"Found {len(rendered)} match{'es' if len(rendered) != 1 else ''} in {display_path} ({engine})"
     header += selection_note
     if truncated:
         header += f" — truncated at {max_results} results"
-    if file_capped:
-        header += f" — scan stopped at {MAX_SEARCH_FILES_SCANNED} files (narrow the path/glob)"
+    if cap_note:
+        header += " —" + cap_note.rstrip(".")
     if deadline_hit:
         header += " — stopped at the time budget (results may be incomplete)"
     if dropped_note:

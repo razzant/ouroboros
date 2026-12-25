@@ -1,6 +1,7 @@
 // Review record -> card text: the panel and reviewer lines a task card's Reviews
 // attempt and a Logs review event print. Pure; the owning surface places the text.
 import { sinceLocalTime } from './utils.js';
+import { fmt, tx } from './i18n.js';
 
 const text = (value) => String(value ?? '').trim();
 const count = (value) => {
@@ -26,7 +27,10 @@ export const seatOwed = (actor, panel) => actorOwed(actor)
 // a slot that is neither answered nor awaited keeps the warning tone.
 export function heldProgress(lead, roster, answered, awaited = actorAwaiting) {
     const unavailable = roster.filter((actor) => !awaited(actor) && !answered(actor)).length;
-    return [`${lead} · ${roster.filter(answered).length} of ${roster.length} answered${unavailable ? ` · ${unavailable} unavailable` : ''}`, unavailable ? 'warn' : ''];
+    const counts = { answered: roster.filter(answered).length, total: roster.length };
+    // Keep the English evidence projection; repaint display words from these same counts.
+    return [`${lead} · ${counts.answered} of ${counts.total} answered${unavailable ? ` · ${unavailable} unavailable` : ''}`,
+        unavailable ? 'warn' : '', { lead, counts, unavailable }];
 }
 
 // A saved Plan card whose own actors cannot say its headcount (`plan_saved_tally`): no number is shown for it.
@@ -40,23 +44,28 @@ export function reviewRecordActivity(panel, verdict, taskPhase) {
     const live = owed && taskPhase === 'running';
     const state = !owed || taskPhase === 'terminal' ? 'terminal' : live ? 'running' : 'unknown';
     const lead = state === 'terminal' ? 'no verdict' : live ? 'in progress' : 'awaiting answers';
-    const [held, heldTone] = owed ? heldProgress(lead, counted, actorAnswered, awaited) : ['', ''];
-    const progress = held && planCountUnknown(panel) ? `${lead} · answer count not established` : held;
+    const [held, heldTone, heldFacts] = owed ? heldProgress(lead, counted, actorAnswered, awaited) : ['', ''];
+    const answerCountUnknown = heldFacts && planCountUnknown(panel);
+    const progress = answerCountUnknown ? `${lead} · answer count not established` : held;
+    const progressFacts = answerCountUnknown ? { lead } : heldFacts;
     const tone = owed ? (heldTone || (live ? 'working' : 'neutral')) : ({ PASS: 'done', FAIL: 'error' }[verdict] || 'warn');
-    return { taskPhase, state, live, progress, tone };
+    return { taskPhase, state, live, progress, progressFacts, tone };
 }
 
 const olderRecordRevision = (next, seen) =>
     Number.isSafeInteger(next) && Number.isSafeInteger(seen) && next < seen;
 
 // A ledger revision orders reviewer facts, not the task status (history can omit it).
-// An explicit task status on a newer revision can reopen; at a tie terminal wins.
+// At a known tie, current ledger attribution beats a pre-upgrade snapshot; terminal phase still wins.
 export function mergeReviewRecordAttempt(previous, incoming) {
     const seen = previous.panel.revision, next = incoming.panel.revision;
     if (olderRecordRevision(next, seen) || (Number.isSafeInteger(seen) && !Number.isSafeInteger(next))) return previous;
     const sameRevision = next === seen || !Number.isSafeInteger(next);
-    const facts = sameRevision && previous.panel.models_from_receipts && !incoming.panel.models_from_receipts
-        ? previous : incoming;
+    const priorAttribution = previous.panel.attribution_from_ledger === true;
+    const nextAttribution = incoming.panel.attribution_from_ledger === true;
+    const keepPrevious = next === seen && Number.isSafeInteger(next) && priorAttribution !== nextAttribution
+        ? priorAttribution : previous.panel.models_from_receipts && !incoming.panel.models_from_receipts;
+    const facts = sameRevision && keepPrevious ? previous : incoming;
     const priorPhase = previous.taskPhase, nextPhase = incoming.taskPhase;
     const taskPhase = sameRevision && [priorPhase, nextPhase].includes('terminal') ? 'terminal'
         : (nextPhase || priorPhase);
@@ -96,42 +105,51 @@ export function mergeReviewTaskPhase(prior, incoming, held) {
 // while Record facts and Logs keep the recorded token. A token outside the table is shown as recorded.
 // An earlier-schema plan wave's aggregate (GREEN, REVISE_PLAN, REVIEW_REQUIRED) reads in the same table.
 const VERDICT_WORDS = Object.freeze({
-    PASS: 'passed', GREEN: 'passed', FAIL: 'rejected', QUORUM_FAILED: 'no verdict', NOT_PERFORMED: 'no verdict', DEGRADED: 'no verdict',
-    NOT_DISPATCHED: 'not sent', UNKNOWN: 'verdict not recorded', rail_degraded: 'released at the task deadline',
+    pass: 'passed', green: 'passed', fail: 'rejected', 'pass so far': 'passed so far',
+    quorum_failed: 'no verdict', not_performed: 'no verdict', degraded: 'no verdict', terminal: 'no verdict',
+    not_dispatched: 'not sent', unknown: 'verdict not recorded', rail_degraded: 'released at the task deadline',
     cycles_exhausted: 'review rounds used up', revise_plan: 'plan revision asked', review_required: 'review required',
-    terminal: 'no verdict', running: 'in progress', unavailable: 'verdict unavailable',
+    running: 'in progress', unavailable: 'verdict unavailable',
 });
+const STATE_LABELS = new Set(['queued', 'open', 'superseded', 'pending', 'unresolved', 'in progress', 'no verdict',
+    'awaiting answers', 'review verdict unavailable', 'not asked yet', 'objections not projected', 'no open objection',
+    'clean', 'passed', 'warnings', 'warning', 'blocked', 'blockers']);
 const SEAT_VERDICT_WORDS = Object.freeze({ PASS: 'passed it', FAIL: 'rejected it', DEGRADED: 'inconclusive', UNKNOWN: 'outcome unknown' });
 
 /** A row's state phrase in words: its leading verdict or lifecycle token says what it means, the rest stays. */
 export function reviewStateWords(phrase) {
     const value = text(phrase);
-    const [lead, ...rest] = value.split(' ');
-    const word = VERDICT_WORDS[lead] || VERDICT_WORDS[lead.toUpperCase()] || VERDICT_WORDS[lead.toLowerCase()];
-    return word ? [word, ...rest].join(' ') : value;
+    const [lead, ...rest] = value.split(' · ');
+    const key = lead.toLowerCase();
+    if (Object.hasOwn(VERDICT_WORDS, key)) return [tx(VERDICT_WORDS[key]), ...rest].join(' · ');
+    return STATE_LABELS.has(key) ? [tx(key), ...rest].join(' · ') : value;
 }
 
-const plainCount = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+export function reviewProgressWords({ lead, counts, unavailable }) {
+    return [reviewStateWords(lead), counts ? fmt('{answered} of {total} answered', counts) : tx('answer count not established'),
+        unavailable > 0 && fmt('{n} unavailable', { n: unavailable })].filter(Boolean).join(' · ');
+}
 
 /** One seat's state in words, tone and wait: from its own answer, else whether it is owed, else how it ended. */
 export function seatStateView(actor, panel, { live = false } = {}) {
     const verdict = text(actor?.semantic_verdict).toUpperCase();
     const findings = (Array.isArray(actor?.findings) ? actor.findings.length : 0) + count(actor?.findings_omitted);
     if (actorAnswered(actor) && (verdict === 'PASS' || verdict === 'FAIL')) {
-        return { word: verdict === 'PASS' && findings ? `passed it · ${plainCount(findings, 'note')}` : SEAT_VERDICT_WORDS[verdict],
+        const word = tx(SEAT_VERDICT_WORDS[verdict]);
+        return { word: verdict === 'PASS' && findings ? `${word} · ${fmt(findings === 1 ? '{n} note' : '{n} notes', { n: findings })}` : word,
             tone: verdict === 'PASS' ? 'ok' : 'error', findings };
     }
     if (seatOwed(actor, panel)) {
-        return { word: `awaiting${actorAwaiting(actor) || actorUnresolved(actor) ? sinceLocalTime(actor?.awaiting_since) : ''}`,
+        return { word: `${tx('awaiting')}${actorAwaiting(actor) || actorUnresolved(actor) ? sinceLocalTime(actor?.awaiting_since) : ''}`,
             tone: live ? 'working' : 'neutral', findings, owed: true };
     }
-    if (text(actor?.operation_state) === 'custody_lost') return { word: 'outcome unknown', tone: 'neutral', findings };
+    if (text(actor?.operation_state) === 'custody_lost') return { word: tx('outcome unknown'), tone: 'neutral', findings };
     if ([actor?.transport_status, actor?.operation_state, verdict.toLowerCase()].map(text).includes('not_dispatched')) {
-        return { word: 'not sent', tone: 'warn', findings };
+        return { word: tx('not sent'), tone: 'warn', findings };
     }
-    if (SEAT_VERDICT_WORDS[verdict]) return { word: SEAT_VERDICT_WORDS[verdict], tone: verdict === 'UNKNOWN' ? 'neutral' : 'warn', findings };
-    if (actorAnswered(actor)) return { word: 'answered without a readable verdict', tone: 'warn', findings };
-    return { word: 'unavailable', tone: 'warn', findings };
+    if (Object.hasOwn(SEAT_VERDICT_WORDS, verdict)) return { word: tx(SEAT_VERDICT_WORDS[verdict]), tone: verdict === 'UNKNOWN' ? 'neutral' : 'warn', findings };
+    if (actorAnswered(actor)) return { word: tx('answered without a readable verdict'), tone: 'warn', findings };
+    return { word: tx('unavailable'), tone: 'warn', findings };
 }
 
 /** The sentence a failed seat's cause reads in, the engine's own words first; a bare failure code stays in facts. */
@@ -223,34 +241,43 @@ export function seatCostText(cost) {
     return cost?.kind === 'usd' && cost.usd !== null && Number.isFinite(usd) ? usdText(usd) : 'cost unknown';
 }
 
-/** The wave total over its priced seats, naming the seats that total cannot include. */
+/** The wave's known charges, naming seats whose full price is unknown. */
 export function waveTotalText(cost) {
     const seats = cost?.seats && typeof cost.seats === 'object' ? cost.seats : {};
     const [priced, subscription, unknown] = [count(seats.usd), count(seats.subscription), count(seats.unknown)];
     const total = Number(cost?.usd);
-    const money = priced && cost.usd !== null && Number.isFinite(total)
-        ? `${usdText(total)}${unknown ? ' for the priced seats' : ''}` : (unknown ? 'cost unknown' : '');
+    const partial = cost?.partial === true;
+    const hasSubtotal = (priced || partial) && cost.usd !== null && Number.isFinite(total);
+    const money = hasSubtotal ? `${usdText(total)}${partial ? ' in known charges' : unknown ? ' for the priced seats' : ''}`
+        : (unknown ? 'cost unknown' : '');
     const parts = [money, subscription ? `${plural(subscription, 'seat')} on a subscription` : '',
-        priced && unknown ? `${plural(unknown, 'seat')} cost unknown` : ''].filter(Boolean);
+        hasSubtotal && unknown ? `${plural(unknown, 'seat')} cost unknown` : ''].filter(Boolean);
     return parts.length ? `Wave total: ${parts.join(' · ')}` : '';
 }
 
-/** Who sat on a pool-era panel and why, in plain words: strictness, who chose, k of n ticked
- * reviewers, advisers (heard, never counted), the reason or the widening, the seats still
- * awaited, those never reached and why, the wave total and the models. Facts every seat
- * shares are said once here. */
-export function panelPoolLines(panel) {
+/** Header of a pool-era panel; exact record readers keep the English projection. */
+export function panelPoolHeader(panel, { localized = false } = {}) {
     const facts = panel?.panel_facts && typeof panel.panel_facts === 'object' ? panel.panel_facts : {};
     const ticked = Array.isArray(facts.pool) ? facts.pool.length : null;
     const [counted, advisers] = [count(facts.seats), count(facts.additional_seats)];
-    const [strictness, chooser, reason] = [text(facts.strictness), text(facts.chosen_by), text(facts.reason)];
-    const lines = [`Panel: ${[
-        Object.hasOwn(STRICTNESS_WORDS, strictness) ? STRICTNESS_WORDS[strictness] : strictness,
-        chooser ? `chosen by ${CHOOSER_WORDS[chooser] || chooser}` : '',
-        ticked ? `${counted} of ${plural(ticked, 'ticked reviewer')}`
-            : `${ticked === 0 ? 'no reviewer ticked · ' : ''}${plural(counted, 'counted seat')}`,
-        advisers ? `${plural(advisers, 'adviser')}, not counted` : '',
-    ].filter(Boolean).join(' · ')}`];
+    const [strictness, chooser] = [text(facts.strictness), text(facts.chosen_by)];
+    const say = key => localized ? tx(key) : key;
+    const frame = (key, params) => localized ? fmt(key, params) : key.replace(/\{(\w+)\}/g, (_, slot) => params[slot]);
+    const by = Object.hasOwn(CHOOSER_WORDS, chooser) ? say(CHOOSER_WORDS[chooser]) : chooser;
+    return [Object.hasOwn(STRICTNESS_WORDS, strictness) ? say(STRICTNESS_WORDS[strictness]) : strictness,
+        chooser && frame('chosen by {who}', { who: by }),
+        ticked ? frame(ticked === 1 ? '{counted} of {n} ticked reviewer' : '{counted} of {n} ticked reviewers', { counted, n: ticked }) : '',
+        ticked === 0 && say('no reviewer ticked'), !ticked && frame(counted === 1 ? '{n} counted seat' : '{n} counted seats', { n: counted }),
+        advisers && frame(advisers === 1 ? '{n} adviser, not counted' : '{n} advisers, not counted', { n: advisers }),
+    ].filter(Boolean).join(' · ');
+}
+
+/** All panel facts shared by its seats, in the record's English: who's on it and why, who is still awaited or
+ * not reached, the wave total and models. */
+export function panelPoolLines(panel) {
+    const facts = panel?.panel_facts && typeof panel.panel_facts === 'object' ? panel.panel_facts : {};
+    const reason = text(facts.reason);
+    const lines = [`Panel: ${panelPoolHeader(panel)}`];
     const widened = (Array.isArray(facts.widened_from) ? facts.widened_from : []).map(text).filter(Boolean);
     const why = widened.length
         ? `widened to every ticked reviewer (Blocking) from the requested ${widened.join(', ')}${reason ? ` · reason given: ${reason}` : ''}`

@@ -430,15 +430,343 @@ def test_resume_keeps_playback_captions_and_response_identity_until_completion()
             host.hub.events.append(cp.PeerControl('peer', cp.PEER_OWNER, {'type':'played', 'item_id':'spoken', 'played_ms':2000}))
             await until(lambda: host.captions)
             assert host.captions[0]['played_ms'] == 2000
-            assert host.captions[0]['completed'] is True
+            assert host.captions[0]['completed'] is False, 'an answer that continues is not yet proven whole'
             assert len(host.sessions) == 2, 'continues holds the interaction open after playback'
             second.emit('response_done', response_id='r1', usage={'audio_output_tokens':42}, raw_usage={'vendor':42}, status='completed', continues=False)
             await until(lambda: len(host.sessions) == 3)
+            assert [(row['completed'], row.get('played_by'), row['played_ms']) for row in host.captions] == [
+                (False, None, 2000), (True, cp.PEER_OWNER, 2000)], 'the terminal receipt brings the page proof once'
             assert len([x for x in host.usage if x[0] == 'done']) == 1, 'liveness alone is not another receipt'
             assert host.options[2].resume_handle == ''
         finally:
             host.hub.ended_by_owner = True
             if not task.done(): await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+def _played(host, peer, played_ms, *, role=cp.PEER_MEETING, item='said'):
+    host.hub.events.append(cp.PeerControl(peer, role, {'type': 'played', 'item_id': item, 'played_ms': played_ms}))
+
+
+def _receipt(session, status='completed', **extra):
+    session.emit('response_done', response_id='r1', usage={}, raw_usage={}, status=status, **extra)
+
+
+async def _skill_call_speaking(*items):
+    """A skill-opened call whose answer r1 sent 1,000 ms of audio and a final caption for each item."""
+    host = Host()
+    host.hub.spec.opened_by = cp.OPENED_BY_SKILL
+    task, session = await started(host)
+    session.emit('ready', input_rate=24000, output_rate=24000)
+    session.emit('response_started', response_id='r1')
+    for item in items:
+        session.emit('audio', item_id=item, rate=24000, pcm=b'\0' * 48000)
+        session.emit('caption', speaker='ouroboros', item_id=item, text=f'Fictional words of {item}.', final=True)
+    await until(lambda: len(host.hub.audio) == len(items))
+    return host, task, session
+
+
+@pytest.mark.parametrize('order', ['receipt_first', 'receipt_last', 'later_partial_reports', 'continued_then_ended'])
+def test_a_meeting_peers_playback_is_named_only_once_the_answers_audio_is_whole(order):
+    """A skill-opened call's meeting peer confirms a completed answer with its role and opaque id only once the answer's
+    terminal receipt proved its audio whole, in whatever order caption, playback reports and receipt arrive: a played
+    caption waits for that receipt. A later partial report of the same item, by another meeting peer or the owner,
+    neither replaces the peer whose own reports covered all of it nor is credited; a receipt that continues the
+    answer proves nothing yet. A playback report says the audio played, not that anyone understood it."""
+    async def scenario():
+        host, task, session = await _skill_call_speaking('said')
+        try:
+            if order == 'receipt_first':
+                _receipt(session)
+            _played(host, 'meeting-7', 1000)
+            if order == 'later_partial_reports':
+                _played(host, 'meeting-8', 400)
+                _played(host, 'owner-tab', 300, role=cp.PEER_OWNER)
+            if order != 'receipt_first':
+                await asyncio.sleep(.05)
+                assert not host.captions, 'a played caption waits for its answer\'s terminal receipt'
+                if order == 'continued_then_ended':
+                    _receipt(session, continues=True)
+                    await asyncio.sleep(.05)
+                    assert not host.captions, 'a continued answer has not proved its audio whole'
+                _receipt(session)
+            await until(lambda: host.captions)
+            [caption] = host.captions
+            assert caption['completed'] is True and caption['played_ms'] == 1000
+            assert (caption.get('played_by'), caption.get('played_peer')) == (cp.PEER_MEETING, 'meeting-7')
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('case', ['peers_never_joined', 'other_item', 'cut_short', 'interrupted', 'no_report'])
+def test_a_meeting_playback_confirms_only_what_one_peer_itself_played_whole(case):
+    """Reports are never joined: two meeting peers that each played part of an item, a peer that played another item
+    whole, a receipt that cut the answer short (though all its audio played), an answer interrupted while it played,
+    or no report at all name no peer and prove nothing whole, whatever else arrived; the caption is still written,
+    unconfirmed."""
+    async def scenario():
+        host, task, session = await _skill_call_speaking('said', 'next')
+        try:
+            if case == 'peers_never_joined':
+                _played(host, 'meeting-7', 600)
+                _played(host, 'meeting-8', 500)
+            elif case == 'other_item':
+                _played(host, 'meeting-7', 500)
+                _played(host, 'meeting-7', 1000, item='next')
+            elif case == 'interrupted':
+                _played(host, 'meeting-7', 600)
+                await asyncio.sleep(.05)
+                session.emit('speech_started')
+                await until(lambda: host.captions)
+                _played(host, 'meeting-7', 1000)  # a late report of the cut-off audio
+            elif case != 'no_report':
+                _played(host, 'meeting-7', 1000)
+            await asyncio.sleep(.05)
+            _receipt(session, 'incomplete' if case == 'cut_short' else 'completed')
+            await asyncio.sleep(.05)
+            host.hub.ended_by_owner = True  # what is still unconfirmed is written as the call ends
+            await asyncio.wait_for(task, 2)
+            captions = {caption['item_id']: caption for caption in host.captions}
+            said = captions['said']
+            assert (said.get('played_by'), said.get('played_peer')) == (None, None)
+            assert said['interrupted'] is (case == 'interrupted')
+            assert said['completed'] is False, 'only one peer whole and a completed receipt prove the words played'
+            if case == 'other_item':  # that peer's whole playback confirms the item it played, and only that one
+                assert (captions['next'].get('played_by'), captions['next'].get('played_peer')) == (
+                    cp.PEER_MEETING, 'meeting-7')
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+def _proven(caption, played_ms, peer):
+    return {**caption, 'completed': True, 'played_ms': played_ms, 'played_by': cp.PEER_MEETING, 'played_peer': peer}
+
+
+@pytest.mark.parametrize('first', ['short_of_whole', 'owner_page'])
+def test_a_meetings_whole_playback_after_its_caption_was_written_follows_once(first):
+    """The owner page's rounding schedules (heard) and proves nothing: 980 of 1,000 ms from a meeting peer writes the
+    caption unconfirmed, the owner's page reporting the whole length writes it as that page's proof; the meeting
+    peer's later whole report follows as one row with the same words and its proof; a repeat, another peer's whole
+    report or one peer's smaller report adds nothing and never makes the item unheard again, so the call still reaches
+    its quiet boundary."""
+    async def scenario():
+        host, task, session = await _skill_call_speaking('said')
+        try:
+            _receipt(session)
+            if first == 'short_of_whole':
+                _played(host, 'meeting-7', 980)
+            else:
+                _played(host, 'owner-tab', 1000, role=cp.PEER_OWNER)
+            await until(lambda: host.captions)
+            [written] = host.captions
+            assert written['completed'] is (first == 'owner_page')
+            assert written['played_ms'] == (980 if first == 'short_of_whole' else 1000)
+            assert written.get('played_by') == (None if first == 'short_of_whole' else cp.PEER_OWNER)
+            for peer, played in (('meeting-7', 1000), ('meeting-7', 1000), ('meeting-8', 1000), ('meeting-9', 400)):
+                _played(host, peer, played)
+            await until(lambda: len(host.captions) == 2)
+            await asyncio.sleep(.05)
+            assert host.captions[1:] == [_proven(written, 1000, 'meeting-7')]
+            host.due = True  # one peer's 400 ms never undid another's whole playback
+            await until(lambda: len(host.sessions) == 2)
+            assert len(host.captions) == 2
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+def test_one_listeners_smaller_report_never_undoes_anothers_whole_playback():
+    """Two meeting listeners: the greatest eligible report schedules the call, each keeps its own; a second listener's
+    later 400 ms neither makes the item unheard again (the renewal still finds its quiet boundary) nor takes credit."""
+    async def scenario():
+        host, task, session = await _skill_call_speaking('said')
+        try:
+            _receipt(session)
+            _played(host, 'meeting-7', 1000)
+            await until(lambda: host.captions)
+            _played(host, 'meeting-8', 400)
+            await asyncio.sleep(.05)
+            host.due = True
+            await until(lambda: len(host.sessions) == 2)
+            [caption] = host.captions
+            assert (caption['played_by'], caption['played_peer'], caption['played_ms']) == (
+                cp.PEER_MEETING, 'meeting-7', 1000)
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('samples, reported, played_ms, proven', [
+    (24001, 1000, 1000, False), (24001, 1001, 1001, True), (24001, 5000, 1001, True), (24000, 1000, 1000, True)])
+def test_a_meeting_report_proves_whole_playback_against_the_exact_audio_length(samples, reported, played_ms, proven):
+    """24,001 samples at 24 kHz last 1,000.04 ms: a meeting peer's whole-millisecond 1,000 is short of them and names
+    no peer and leaves the words unconfirmed, its 1,001 covers them, and a larger report is bounded to that 1,001,
+    never below the audio; 24,000 samples are covered by exactly 1,000. The owner page's rounding still schedules the
+    call: each item is heard, so a renewal finds its quiet boundary whether or not the meeting proved it."""
+    async def scenario():
+        host = Host()
+        host.hub.spec.opened_by = cp.OPENED_BY_SKILL
+        task, session = await started(host)
+        try:
+            session.emit('ready', input_rate=24000, output_rate=24000)
+            session.emit('response_started', response_id='r1')
+            session.emit('audio', item_id='said', rate=24000, pcm=b'\0\0' * samples)
+            session.emit('caption', speaker='ouroboros', item_id='said', text='Fictional words of said.', final=True)
+            await until(lambda: host.hub.audio)
+            _receipt(session)
+            _played(host, 'meeting-7', reported)
+            await until(lambda: host.captions)
+            [caption] = host.captions
+            assert caption['completed'] is proven and caption['played_ms'] == played_ms
+            assert (caption.get('played_by'), caption.get('played_peer')) == (
+                (cp.PEER_MEETING, 'meeting-7') if proven else (None, None))
+            host.due = True
+            await until(lambda: len(host.sessions) == 2)
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('reports, proven', [
+    ((('owner-tab', 980),), None), ((('owner-tab', 999),), None), ((('owner-tab', 600), ('owner-tab-2', 999)), None),
+    ((('owner-tab', 999), ('owner-tab', 1000)), 'owner-tab'), ((('owner-tab', 1000),), 'owner-tab')],
+    ids=['page_980', 'page_999', 'two_pages_short', 'page_whole_later', 'page_whole'])
+def test_an_owner_calls_words_count_as_played_whole_only_by_one_pages_report_of_their_exact_length(reports, proven):
+    """An ordinary owner call: 1,000 ms of audio. 980 or 999 ms from the owner's page (a whole first item can floor to
+    999 after 24 -> 48 kHz: whole milliseconds cannot show the last sample) schedule the call, write the caption as
+    played_ms progress and prove nothing whole; neither do two pages whose greatest report is short. One page's report
+    of the exact length proves it, at once or as one later proof row beside the same words."""
+    async def scenario():
+        host = Host()
+        task, session = await started(host)
+        try:
+            session.emit('ready', input_rate=24000, output_rate=24000)
+            session.emit('response_started', response_id='r1')
+            session.emit('audio', item_id='said', rate=24000, pcm=b'\0' * 48000)
+            session.emit('caption', speaker='ouroboros', item_id='said', text='Fictional words of said.', final=True)
+            await until(lambda: host.hub.audio)
+            _receipt(session)
+            for peer, played in reports:
+                _played(host, peer, played, role=cp.PEER_OWNER)
+            await until(lambda: host.captions)
+            await asyncio.sleep(.05)
+            first = host.captions[0]
+            assert first['played_ms'] >= 980  # the scheduling progress the caption was written at
+            proofs = [row for row in host.captions if row['completed']]
+            assert [(row.get('played_by'), row.get('played_peer'), row['played_ms']) for row in proofs] == (
+                [(cp.PEER_OWNER, proven, 1000)] if proven else [])
+            assert all(row.get('played_by') is None for row in host.captions if not row['completed'])
+            assert all(row['text'] == 'Fictional words of said.' for row in host.captions)
+            host.due = True  # heard: the call still reaches its quiet boundary
+            await until(lambda: len(host.sessions) == 2)
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+
+@pytest.mark.parametrize('peer, ms, samples, status, proven', [
+    ('page', 999, 47999, 'completed', True), ('page', 999, 47998, 'completed', False),
+    ('page', 1000, 48000, 'completed', False), ('late', 1000, 24000, 'completed', False),
+    ('page', 999, 47999, 'incomplete', False), ('page', 1000, None, 'completed', True), ('page', 999, None, 'completed', False)],
+    ids=['every_sample', 'one_sample_short', 'above_sent', 'late_join', 'not_whole_receipt', 'legacy_exact_ms', 'legacy_999'])
+def test_an_owner_pages_exact_sample_count_proves_whole_playback_where_its_floored_ms_cannot(peer, ms, samples, status,
+                                                                                            proven):
+    """A first whole 1,000 ms item sent from 24 kHz to a 48 kHz page is 47,999 samples, which floor to 999 ms; 47,998
+    floor to the same. The page's exact count proves the item only when it equals every sample the hub sent that
+    connection for it, and only with a completed receipt; a count above it, or one from a page that joined after the
+    first chunk, proves nothing even beside whole ms. A report without a count keeps the exact-length ms rule."""
+    from ouroboros.call_peers import LiveCallHub
+
+    async def scenario():
+        host = Host()
+        host.hub = LiveCallHub(cp.CallSpec('exact-samples', 1, 'test', 'test'))
+        host.hub.join(cp.PeerInfo('page', cp.PEER_OWNER, True, True), 48000)
+        task, session = await started(host)
+        try:
+            session.emit('ready', input_rate=24000, output_rate=24000)
+            session.emit('response_started', response_id='r1')
+            session.emit('audio', item_id='said', rate=24000, pcm=b'\0' * 24000)
+            await until(lambda: host.hub.offered_samples('page', 'said', 12000) is not None)
+            host.hub.join(cp.PeerInfo('late', cp.PEER_OWNER, True, True), 48000)
+            session.emit('audio', item_id='said', rate=24000, pcm=b'\0' * 24000)
+            session.emit('caption', speaker='ouroboros', item_id='said', text='Fictional words of said.', final=True)
+            await until(lambda: host.hub.offered_samples('page', 'said', 24000) == 47999)
+            _receipt(session, status=status)
+            report = {'type': 'played', 'item_id': 'said', 'played_ms': ms}
+            host.hub.receive_control(peer, report if samples is None else {**report, 'played_samples': samples})
+            await until(lambda: host.captions)
+            await asyncio.sleep(.05)
+            assert [(row['completed'], row.get('played_peer')) for row in host.captions if row['completed']] == (
+                [(True, peer)] if proven else [])
+        finally:
+            host.hub.receive_control('page', {'type': 'bye'})
+            await asyncio.wait_for(task, 2)
+            host.hub.close('finished')
+    asyncio.run(scenario())
+
+def test_a_caption_a_closing_connection_wrote_unconfirmed_gains_a_later_whole_playback_once():
+    """A connection lost before the meeting reported an answer's whole audio writes its caption unconfirmed as it ends;
+    the whole playback that peer reports on the next connection follows once with the same words and its proof."""
+    async def scenario():
+        host, task, session = await _skill_call_speaking('said')
+        try:
+            _receipt(session)
+            _played(host, 'meeting-7', 500)
+            await asyncio.sleep(.05)
+            session.emit('closed', transport_loss=True, reason='transport_lost')
+            await until(lambda: len(host.sessions) == 2 and host.captions)
+            [unconfirmed] = host.captions
+            assert (unconfirmed['completed'], unconfirmed['played_ms'], unconfirmed.get('played_by')) == (False, 500, None)
+            host.sessions[1].emit('ready', input_rate=24000, output_rate=24000)
+            for played in (900, 1000, 1000):
+                _played(host, 'meeting-7', played)
+            await until(lambda: len(host.captions) == 2)
+            await asyncio.sleep(.05)
+            assert host.captions[1:] == [_proven(unconfirmed, 1000, 'meeting-7')]
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 2)
+    asyncio.run(scenario())
+
+
+def test_a_correction_after_written_words_keeps_their_proof_and_a_later_proof_follows_it():
+    """A replacement of words already written brings only its words, with the proof written before; a meeting's whole
+    report after it proves the corrected words once."""
+    async def scenario():
+        host, task, session = await _skill_call_speaking('said')
+        try:
+            _receipt(session)
+            _played(host, 'owner-tab', 1000, role=cp.PEER_OWNER)
+            await until(lambda: host.captions)
+            session.emit('caption', speaker='ouroboros', item_id='said', text='Corrected fictional words.', final=True,
+                         replace=True)
+            await until(lambda: len(host.captions) == 2)
+            first, corrected = host.captions
+            assert corrected == {**first, 'text': 'Corrected fictional words.', 'replace': True}
+            _played(host, 'meeting-7', 1000)
+            await until(lambda: len(host.captions) == 3)
+            await asyncio.sleep(.05)
+            assert host.captions[2:] == [_proven({**first, 'text': 'Corrected fictional words.'}, 1000, 'meeting-7')]
+        finally:
+            host.hub.ended_by_owner = True
+            if not task.done():
+                await asyncio.wait_for(task, 2)
     asyncio.run(scenario())
 
 
@@ -1374,8 +1702,11 @@ def test_history_keeps_speaking_order_between_the_owners_words_and_the_answer(mo
         host.hub.events.append(cp.PeerControl('peer', cp.PEER_OWNER, {'type': 'played', 'item_id': item, 'played_ms': 20}))
         await until(lambda: calls[0].heard(item))
 
-    def texts(host):
-        return [row['text'] for row in host.captions]
+    def texts(host):  # first rows only: a proof the receipt brings after a caption is a version of the same words
+        firsts = {}
+        for row in host.captions:
+            firsts.setdefault((row['speaker'], row['item_id']), row['text'])
+        return list(firsts.values())
 
     async def scenario():
         host = Host()
@@ -1406,18 +1737,18 @@ def test_history_keeps_speaking_order_between_the_owners_words_and_the_answer(mo
                 # A failed transcript reported with no caption: the words close once nothing is said or awaited.
                 session.events.put_nowait([] if engine == 'never-recognised' else [caption('owner', 'asked', 'What time is it?')])
             expected = ['Noon.'] if engine == 'never-recognised' else ['What time is it?', 'Noon.']
-            await until(lambda: len(host.captions) == len(expected))
+            await until(lambda: len(texts(host)) == len(expected))
             assert texts(host) == expected, 'the answer is written after the words it answers'
             await heard(host, session, 'r2', 'more', 'Anything else?')
             session.input_pending = True
             session.events.put_nowait([LiveEvent('input_started'), caption('owner', 'after', 'No, thanks.', final=False),
                                        caption('ouroboros', 'more', 'Anything else?')])
-            await until(lambda: len(host.captions) == len(expected) + 1)
+            await until(lambda: len(texts(host)) == len(expected) + 1)
             assert texts(host)[-1] == 'Anything else?', 'words begun after an answer never hold it'
             assert 'pending_spoken' not in calls[0].quiet_blockers()
             session.input_pending = False
             session.events.put_nowait([caption('owner', 'after', 'No, thanks.'), LiveEvent('input_done'), done('r2')])
-            await until(lambda: len(host.captions) == len(expected) + 2)
+            await until(lambda: len(texts(host)) == len(expected) + 2)
             assert texts(host) == [*expected, 'Anything else?', 'No, thanks.']
         finally:
             host.hub.ended_by_owner = True

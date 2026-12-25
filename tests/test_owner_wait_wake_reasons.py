@@ -307,14 +307,13 @@ def test_an_unbounded_wait_has_no_general_limit_and_the_task_deadline_is_hard(tm
 def test_a_cold_handoff_is_refused_once_the_task_deadline_passed(tmp_path):
     from ouroboros.deadline_utils import utc_now
     from ouroboros.owner_wait import checkpoint_owner_wait, restore_owner_wait_allowed, set_owner_wait
-    from ouroboros.utils import atomic_write_json
+    from ouroboros import delegate_restart_records
 
     ctx = context(tmp_path)
     block = checkpoint_owner_wait(ctx, [], {}, {}, 1, [], set())
     set_owner_wait(tmp_path, "root-1", {**block, "state": "waiting"})
-    path = tmp_path / "state/delegate_recovery_transactions/tx.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(path, {"status": "normal_exit_acknowledged", "task_ids": ["root-1"]})
+    delegate_restart_records.write(tmp_path, {
+        "transaction_id": "tx", "status": "normal_exit_acknowledged", "task_ids": ["root-1"]})
     handoff = {**block, "restart_transaction_id": "tx"}
     future = (utc_now() + datetime.timedelta(hours=1)).isoformat()
     past = (utc_now() - datetime.timedelta(seconds=1)).isoformat()

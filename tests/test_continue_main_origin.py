@@ -86,3 +86,10 @@ def test_continued_origin_reaches_main_notice_consumer_without_new_authority(tmp
     assert [item["content"] for item in ctx._owner_directives] == [
         "Write the Friday report", "Also add the charts", "Use last week's numbers"]
     assert all(item["content"] != row["text"] for item in ctx._owner_directives)
+    from ouroboros.safety import _build_check_prompt
+
+    evidence = {}
+    _build_check_prompt("run_command", {"cmd": ["echo", "demo"]}, ctx=ctx, evidence=evidence)
+    opening, *later = evidence["capture"][1]["occasion"]["sources"]
+    assert opening["source"] == "origin_message" and "owner" in opening["author"]
+    assert all(item["source"] != "api_request" for item in later)

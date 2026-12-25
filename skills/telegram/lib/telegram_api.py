@@ -337,6 +337,48 @@ def _replace_gfm_tables(text: str, pre_placeholder_map: dict[str, str]) -> str:
     return "".join(output)
 
 
+# A saved chat row's address (`row:<chat>@<ts>#<hex>`) as a Markdown link's destination: bare or in angle brackets,
+# with the title a link may carry. An inline code span as this conversion formats one: a line's text between two
+# runs of as many backticks. And what a link label reads past: a fenced block and a code span as the app reads one,
+# over a line's end too but never a blank line or a fence (both literal, a link inside them too), an escaped
+# character, a bracket, and the blank line that ends its paragraph.
+_ROW = r"row:-?\d+@[^\s#<>)]*#[0-9a-f]{12,64}"
+_ROW_TARGET = re.compile(rf"""\(\s*(?:<{_ROW}>|{_ROW})(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)""")
+_CODE_SPAN = r"(?<!`)(`+)(?!`)([^\n]*?)(?<!`)\1(?!`)"
+_LABEL_MARK = re.compile(r"```[\s\S]*?```|(?<!`)(`+)(?!`)(?:[^\n]|\n(?![ \t]*(?:\n|```|\x00PRE)))*?(?<!`)\1(?!`)"
+                         r"|\\.|[\[\]]|\n[ \t]*\n")
+
+
+def row_link_words(text: str) -> str:
+    """Each link to a saved chat row in Markdown ``text`` as its words: it opens only in the app. A link is read as
+    the app's Markdown reads one: its label's brackets pair one level deep, an escaped one and a code span are its
+    text, it may wrap a line, and a link inside a label is a link too. Code keeps its text, a fenced block as
+    ``markdown_to_telegram_html`` protects one."""
+    cuts: list[tuple[int, int]] = []  # each link's `[` and its `](address)`: what stays is its words
+    opened: list[list[int]] = []  # an opener not paired yet: where it stands, how deep the pairs inside it go
+    read = 0
+    for mark in _LABEL_MARK.finditer(text):
+        if mark.start() < read:
+            continue
+        if mark.group() == "[":
+            opened.append([mark.start(), 0])
+        elif mark.group().isspace():
+            opened.clear()
+        elif mark.group() == "]" and opened:
+            start, depth = opened.pop()
+            if opened:
+                opened[-1][1] = max(opened[-1][1], depth + 1)
+            target = depth < 2 and _ROW_TARGET.match(text, mark.end())
+            if target:
+                cuts += [(start, start + 1), (mark.start(), target.end())]
+                read = target.end()
+    out, kept = [], 0
+    for start, end in sorted(cuts):
+        out.append(text[kept:start])
+        kept = end
+    return "".join(out) + text[kept:]
+
+
 def markdown_to_telegram_html(text: str) -> str:
     """Convert standard rich Markdown text into Telegram-compliant HTML syntax."""
     if not text:
@@ -372,19 +414,22 @@ def markdown_to_telegram_html(text: str) -> str:
     text = re.sub(r"\\\((.+?)\\\)", replace_literal, text, flags=re.DOTALL)
     text = re.sub(r"\\\[(.+?)\\\]", replace_literal, text, flags=re.DOTALL)
 
-    # 3. Convert GFM pipe tables to bounded monospace grids, then escape all
-    # remaining literal HTML from the source.
+    # 3. A link to a saved chat row opens only in the app: here it reads as its words, in a table's cell too.
+    # Then convert GFM pipe tables to bounded monospace grids, and escape all remaining literal HTML.
+    text = row_link_words(text)
     text = _replace_gfm_tables(text, pre_placeholder_map)
     text = _escape_html(text)
 
     # 4. Extract inline code blocks.
     def replace_code(match: re.Match) -> str:
-        inner = match.group(1)
+        inner = match.group(2)
+        if inner[:1] == inner[-1:] == " " and inner.strip(" "):  # the padding a span holding a backtick is written with
+            inner = inner[1:-1]
         placeholder = f"\x00CODE{len(code_placeholder_map)}\x00"
         code_placeholder_map[placeholder] = f"<code>{inner}</code>"
         return placeholder
 
-    text = re.sub(r"`([^`\n]+)`", replace_code, text)
+    text = re.sub(_CODE_SPAN, replace_code, text)
 
     # 5. Headers, task lists, and ordinary list formatting line-by-line.
     lines = []
@@ -420,8 +465,12 @@ def markdown_to_telegram_html(text: str) -> str:
     text = re.sub(r"\*(.+?)\*", r"<i>\1</i>", text)
     text = re.sub(r"(?<!\w)_(?=\S)([^_\n]+?)(?<=\S)_(?!\w)", r"<i>\1</i>", text)
 
-    # 7. Links [text](url) -> <a href="url">text</a>
-    text = re.sub(r"\[(.*?)\]\((.*?)\)", r'<a href="\2">\1</a>', text)
+    # 7. Links [text](url) -> <a href="url">text</a>. A label's brackets pair inside it, one level deep as Markdown
+    # reads them, never with a later link's. A saved row's address still here is text Markdown reads literally (its
+    # opener escaped, its label deeper): it stays as written, never an anchor.
+    text = re.sub(r"\[((?:\\.|[^\[\]\\\n]|\[(?:\\.|[^\[\]\\\n])*\])*)\]\((.*?)\)",
+                  lambda link: link.group(0) if re.match(rf"\s*(?:&lt;)?{_ROW}", link.group(2))
+                  else f'<a href="{link.group(2)}">{link.group(1)}</a>', text)
 
     # 8. Reconstruct protected blocks (longest placeholder first prevents
     # substring prefix collisions such as PLACEHOLDER1/PLACEHOLDER10).
@@ -1125,21 +1174,51 @@ class TelegramClient:
             return str(exc) == "Telegram API editMessageText: message is not modified."
 
 
+async def edit_panel(api, client, chat_id: int, message_id: int, text: str, keyboard: list[list[dict]],
+                     **format_options) -> int:
+    """Return the message that carries this panel, or 0 when a fresh send's id is unknown."""
+    if await client.edit_message_text_with_inline_keyboard(chat_id, message_id, text, keyboard, **format_options):
+        return message_id
+    api.log("warning", "Telegram panel edit failed; sending a fresh panel.")
+    return await client.send_message_with_inline_keyboard(chat_id, text, keyboard, **format_options)
+
+
 _MENU_TEXTS_EN = {
     "menu_title_strict": "🤖 **Ouroboros Control Panel**\nStrict mode is active. Owner /panic remains available.\n\nSelect action:",
     "menu_title": "🤖 **Ouroboros Control Centre**\nCommand Mode: `{command_mode}`\nLanguage: `{language}`\n\nExplore and monitor the core using the buttons below:",
     "btn_metrics": "📉 Status & Metrics",
-    "btn_mind": "🧠 Mind & BG",
+    "btn_mind": "🧠 Consciousness",
     "btn_tasks": "📋 Tasks",
     "btn_language": "🌐 Interface language",
     "btn_refresh": "🔄 Update parameter card",
     "btn_back": "⬅️ Back to main panel",
-    "btn_stop_bg": "🔴 Pause background thoughts",
-    "btn_start_bg": "🟢 Resume background thoughts",
+    "btn_stop_bg": "Turn off consciousness",
+    "btn_start_bg": "Turn on consciousness",
     "metrics_title": "📊 **Ouroboros live metrics**\n\n{info_text}\n---",
     "mind_title": "🧠 **Background Consciousness**\n\nCurrent state: {state_str}\n\nBackground thinking processes information between your chat queries.",
-    "mind_state_active": "🟢 **Thinking** (running)",
-    "mind_state_sleeping": "🔴 **Sleeping** (paused)",
+    "mind_panel_title": "🧠 Consciousness",
+    "mind_preview_in_app": "The full preview does not fit in Telegram. To continue, open Dashboard › Consciousness in the Ouroboros app.",
+    "mind_gloss": "When Ouroboros acts",
+    "mind_state_unknown": "The current position could not be read.",
+    "mind_switch_on_title": "Turn on consciousness?",
+    "mind_switch_off_title": "Turn off consciousness?",
+    "mind_switch_unread": "What it would change could not be read.",
+    "mind_preview_door": "To see what changes before deciding, open Dashboard › Consciousness in the Ouroboros app.",
+    "mind_switch_kept": "Left as it is.",
+    "mind_switch_expired": "This preview is no longer current. Open Consciousness again.",
+    "mind_switch_opening": "The panel is still opening. Tap the button again in a moment.",
+    "mind_switch_reading": "Reading…",
+    "mind_confirm_on": "Turn on",
+    "mind_keep_on": "Keep off",
+    "mind_confirm_off": "Turn off",
+    "mind_keep_off": "Keep on",
+    "mind_turn_requested": "Requesting the change…",
+    "mind_turn_unconfirmed": "The request was sent. The new position is not confirmed yet.",
+    "mind_already_on": "Consciousness is already on",
+    "mind_desktop_only": "Panic-stopped tasks stay stopped here. You can resume them individually.",
+    "mind_people_week": "People who wrote in the last 7 days:",
+    "mind_people_count": "{place}: {n}",
+    "mind_people_at_least": "{place}: at least {n}",
     "tasks_title": "📋 Tasks",
     "lang_title": (
         "🌐 **Interface language of this installation**\n"
@@ -1169,7 +1248,6 @@ _MENU_TEXTS_EN = {
     "slash_blocked_mode": "⛔ This command is not allowed in the current mode. Use `/menu` to see available options.",
     "not_authorized": "Not authorized",
     "updating_status": "Updating status metrics...",
-    "injecting_consciousness": "Injecting consciousness signal...",
     "restricted_safe": "⛔ Restricted in safe mode",
     "unknown_command": "Unknown command",
     "use_miniapp": "Use the Mini App.",

@@ -23,7 +23,7 @@ from ouroboros import server_maintenance as sm
 def _started_by_one_tick(monkeypatch) -> List[str]:
     """Drive one maintenance tick with every due condition true; the names it starts, in order."""
     from ouroboros import claudexor_daemon, maintenance, subscription_census
-    from supervisor import continuation_admission, queue, schedule_time
+    from supervisor import continuation_admission, queue, queue_snapshot, schedule_time, schedule_watch
 
     names: List[str] = []
 
@@ -43,7 +43,11 @@ def _started_by_one_tick(monkeypatch) -> List[str]:
     # An owner Pause; the 20 s block owes its look: owner-pause settlement is due.
     monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {"cur-paused": {"cause": "owner_pause", "fence_id": "f"}})
     monkeypatch.setattr(continuation_admission, "held_continuation_predecessors", lambda pending: ["cur-pred"])
+    # Archive reads a boot still owes: the archive recovery is due.
+    monkeypatch.setattr(queue_snapshot, "archive_recovery_owed", lambda _queue: True)
     monkeypatch.setattr(schedule_time, "_WAKES", {})  # no completed schedule pass here: one is due
+    # A watch's check came due in the table the last schedule pass saw: the watch reader is due.
+    monkeypatch.setattr(schedule_watch, "_LOOK", {str(queue.DRIVE_ROOT): {"identity": None, "due_at": 0.0}})
     # A child of this test's own: owed by construction (a process's first tick), never the process
     # singleton an earlier test's server shutdown stopped (``server._emergency_process_cleanup``).
     monkeypatch.setattr(maintenance, "child", maintenance.MaintenanceChild())

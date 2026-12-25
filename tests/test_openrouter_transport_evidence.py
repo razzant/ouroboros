@@ -30,6 +30,8 @@ def frame(*, generation="gen-fixture", usage=None, finish=None):
 
 
 class Wire:
+    status_code = 200  # The native Messages sender also uses this fixture.
+
     def __init__(self, chunks, *, read_error=None, close_error=None, header="", step=None):
         self.chunks, self.read_error, self.close_error = chunks, read_error, close_error
         self.headers = {"x-generation-id": header} if header else {}
@@ -141,6 +143,172 @@ def test_a_byok_gateway_fee_alone_cannot_settle_a_lost_stream(isolated, asynchro
     assert row.get("cost_usd") == (None if amount is None else pytest.approx(amount, abs=1e-12))
     assert bool(row.get("cost_final")) is (amount is not None)
     assert (getattr(caught.value, "stream_usage", None) is None) is (state == "unresolved")
+
+
+@pytest.mark.parametrize("ending, delta, completion, final", [
+    pytest.param("eof", {"content": "partial"}, 0, False, id="partial-eof"),
+    pytest.param("socket", {"content": "partial"}, 0, False, id="partial-read-error"),
+    pytest.param("eof", {"role": "assistant"}, 0, True, id="role-only-control"),
+    pytest.param("socket", {"content": "partial"}, 5, True, id="billed-free-control"),
+    pytest.param("finished", {"content": "answer"}, 0, True, id="finished-control"),
+])
+def test_provisional_chat_zero_needs_to_agree_with_the_received_stream(isolated, ending, delta, completion, final):
+    choice = {"index": 0, "delta": delta, "finish_reason": "stop" if ending == "finished" else None}
+    frames = [{"choices": [choice]}, {"usage": {"prompt_tokens": 100, "completion_tokens": completion, "cost": 0}}]
+    wire = Wire([f"data: {json.dumps(chunk)}\n\n".encode() for chunk in frames],
+                read_error=httpx.ReadError("synthetic disconnection") if ending == "socket" else None)
+    if ending == "finished":
+        run_driver(wire)
+    else:
+        with pytest.raises(httpx.ReadError if ending == "socket" else IncompleteProviderStream) as failed:
+            run_driver(wire)
+        assert failed.value.stream_receipt["refusal_prior_work"] is ("content" in delta)
+    row, = ledger_rows(isolated)
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+        "settled" if final else "unresolved", 0 if final else None, final)
+    assert ua.usage_projection(isolated)["unresolved_upper_bound_usd"] == (0 if final else 2)
+
+
+@pytest.mark.parametrize("ending, final_bill, expected", [
+    pytest.param("done-only", None, None, id="done-without-finish"),
+    pytest.param("close", None, None, id="close-without-final-price"),
+    pytest.param("close", {"cost": 0}, 0, id="close-keeps-terminal-zero"),
+    pytest.param("close", {"cost": 0, "total_cost": .03}, None, id="close-conflicting-terminal-amounts"),
+])
+def test_chat_terminal_fault_does_not_upgrade_the_starting_zero(isolated, ending, final_bill, expected):
+    start = b'data: {"usage":{"prompt_tokens":100,"completion_tokens":0,"cost":0}}\n\n'
+    chunks = [start, frame(finish="stop" if ending == "close" else None, usage=final_bill), b"data: [DONE]\n\n"]
+    wire = Wire(chunks, close_error=httpx.ReadError("synthetic close failure") if ending == "close" else None)
+    with pytest.raises(RuntimeError if ending == "done-only" else httpx.ReadError):
+        run_driver(wire)
+    row, = ledger_rows(isolated)
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+        "unresolved" if expected is None else "settled", expected, expected is not None)
+
+
+@pytest.mark.parametrize("ending,text,late_usage,late_total,expected", [
+    pytest.param("eof", True, {"completion_tokens": 3}, None, None, id="eof-after-more-output"),
+    pytest.param("read", False, {"completion_tokens": 3}, None, None, id="read-after-counter-growth"),
+    pytest.param("done", True, {"completion_tokens": 1}, None, None, id="done-after-text-without-counter-growth"),
+    pytest.param("done", True, {"completion_tokens": 3, "cost": 0}, None, 0, id="done-with-actual-zero"),
+    pytest.param("done", True, {"completion_tokens": 3}, 0.25, 0.25, id="done-with-later-envelope-price"),
+])
+def test_chat_price_needs_a_source_after_later_output(isolated, monkeypatch, ending, text, late_usage, late_total, expected):
+    monkeypatch.setattr("ouroboros.pricing.estimate_cost_optional",
+                        lambda *a, **kw: pytest.fail("received price evidence must not trigger a fresh lookup"))
+
+    def chunk(body):
+        return ("data: " + json.dumps(body) + "\n\n").encode()
+
+    chunks = [frame(usage={"prompt_tokens": 9, "completion_tokens": 1, "cost": 0}),
+              chunk({"usage": late_usage, **({"total_cost_usd": late_total} if late_total is not None else {}),
+                     "choices": [{"index": 0, "delta": {"content": " more"} if text else {},
+                                  "finish_reason": "stop" if ending == "done" else None}]})]
+    if ending == "done":
+        response = run_driver(Wire([*chunks, b"data: [DONE]\n\n"]))
+        body = response.model_dump()
+        assert body["usage"]["cost"] == 0  # The assembled provider body is still evidence, not the bill.
+        message, usage = LLMClient()._normalize_remote_response(body, target(), skip_cost_fetch=True,
+                                                                wire_completion=response)
+        assert message["content"] == "answer more"
+        assert (usage["cost"], usage["cost_final"], bool(usage.get("cost_invalid"))) == (
+            expected, expected is not None, expected is None)
+    else:
+        error = httpx.ReadError("synthetic read disconnected") if ending == "read" else None
+        with pytest.raises(httpx.ReadError if error is not None else IncompleteProviderStream):
+            run_driver(Wire(chunks, read_error=error))
+    row, = ledger_rows(isolated)
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+        "settled" if ending == "done" else "unresolved", expected, expected is not None)
+    assert row["provider_token_receipt"] == {"prompt_tokens": 9, "completion_tokens": late_usage["completion_tokens"]}
+
+
+@pytest.mark.parametrize("prior,final_bill,state,amount", [
+    pytest.param([frame(usage={"completion_tokens": 5, "cost": 0})], {"total_cost_usd": 0.25},
+                 "settled", 0.25, id="later-envelope-price"),
+    pytest.param([frame(usage={"completion_tokens": 5, "cost": 0.25})], {"usage": {"cost": 0}},
+                 "unresolved", None, id="conflicting-usage-zero"),
+    pytest.param([frame(usage={"completion_tokens": 5, "cost": 0.25})], {"total_cost_usd": 0},
+                 "unresolved", None, id="conflicting-envelope-zero"),
+    pytest.param([frame(), b'data: {"usage":{"completion_tokens":0,"cost":0}}\n\n'], {},
+                 "settled", None, id="zero-count-before-finish"),
+    pytest.param([b'data: {"metadata":{}}\n\n', frame(), b'data: {"usage":{"cost":0}}\n\n'], {},
+                 "settled", None, id="missing-count-after-empty-metadata"),
+    pytest.param([frame(usage={"completion_tokens": 5, "cost": 0})], {},
+                 "settled", 0, id="counted-zero-before-finish"),
+    pytest.param([frame(usage={"completion_tokens": 5, "cost": 0})],
+                 {"usage": {"completion_tokens": 5, "cost": "invalid"}},
+                 "settled", None, id="invalid-terminal-price-after-zero"),
+    pytest.param([frame()], {"usage": {"completion_tokens": 5, "cost": 0, "total_cost": "invalid"}},
+                 "settled", None, id="invalid-total-beside-zero"),
+    pytest.param([frame()], {"usage": {"completion_tokens": 5, "cost": "invalid"}, "total_cost_usd": 0},
+                 "settled", 0, id="explicit-zero-despite-invalid-alias"),
+    pytest.param([frame(finish="stop", usage={"completion_tokens": 5, "cost": 0}),
+                  b'data: {"usage":{"completion_tokens":6}}\n\n'], {},
+                 "settled", None, id="terminal-zero-before-counter-growth"),
+])
+def test_completed_chat_zero_respects_work_and_billing_order(isolated, monkeypatch, prior, final_bill, state, amount):
+    final = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], **final_bill}
+    wire = Wire([*prior, ("data: " + json.dumps(final) + "\n\n").encode(), b"data: [DONE]\n\n"])
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        return wire
+
+    client = LLMClient()
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target())
+    monkeypatch.setattr(client, "_get_remote_client", lambda _route: sdk)
+    monkeypatch.setattr("ouroboros.pricing.estimate_cost_optional",
+                        lambda *a, **kw: pytest.fail("received price evidence must not trigger a fresh lookup"))
+    message, usage = client.chat([{"role": "user", "content": "hello"}], "vendor/fixture", max_tokens=100, stream=True)
+
+    assert message["content"] == "answer" and len(calls) == 1 and calls[0]["stream"] is True
+    assert (usage["cost"], usage["cost_final"], bool(usage.get("cost_invalid"))) == (
+        amount, amount is not None, amount is None)
+    row, = ledger_rows(isolated)
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (state, amount, amount is not None)
+    assert ua.usage_projection(isolated)["unresolved_upper_bound_usd"] == (2 if amount is None else 0)
+
+
+@pytest.mark.parametrize("ending", ["done", "close-error", "read-error", "sse-error"])
+@pytest.mark.parametrize("later,amount", [
+    pytest.param(0.40, None, id="positive-prices-disagree"),
+    pytest.param(0.20, 0.20, id="positive-prices-agree"),
+])
+def test_chat_reconciles_two_terminal_prices(isolated, ending, later, amount):
+    from ouroboros.llm_stream import ProviderStreamError
+
+    last_usage = {"completion_tokens": 5, "cost": later}
+    chunks = [frame(finish="stop", usage={"prompt_tokens": 9, "completion_tokens": 5, "cost": 0.20}),
+              f'data: {json.dumps({"usage": last_usage})}\n\n'.encode()]
+    if ending == "done":
+        response = run_driver(Wire([*chunks, b"data: [DONE]\n\n"]))
+        message, usage = LLMClient()._normalize_remote_response(
+            response.model_dump(), target(), skip_cost_fetch=True, wire_completion=response)
+        assert message["content"] == "answer"
+        assert (usage["cost"], usage["cost_final"], bool(usage.get("cost_invalid"))) == (
+            amount, amount is not None, amount is None)
+    elif ending == "close-error":
+        with pytest.raises(RuntimeError, match="synthetic close failure") as failed:
+            run_driver(Wire([*chunks, b"data: [DONE]\n\n"], close_error=RuntimeError("synthetic close failure")))
+        assert failed.value.stream_receipt["complete"] is True
+    elif ending == "sse-error":
+        chunks.append(b'data: {"error":{"type":"api_error","message":"synthetic stream error"}}\n\n')
+        with pytest.raises(ProviderStreamError) as failed:
+            run_driver(Wire(chunks))
+        assert [report["usage"]["cost"] for report in failed.value.stream_prior_usage] == [0.20, later]
+        assert failed.value.stream_receipt["refusal_prior_work"] is True
+    else:
+        # EOF after finish_reason is a successful Chat close; a read error actually interrupts it.
+        with pytest.raises(httpx.ReadError):
+            run_driver(Wire(chunks, read_error=httpx.ReadError("synthetic disconnection")))
+    row, = ledger_rows(isolated)
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+        "unresolved" if amount is None else "settled", amount, amount is not None)
+    assert row["provider_token_receipt"] == {"prompt_tokens": 9, "completion_tokens": 5}
+    assert ua.usage_projection(isolated)["unresolved_upper_bound_usd"] == (2 if amount is None else 0)
 
 
 @pytest.mark.parametrize(("header", "asynchronous"), [("", False), ("gen-fixture", True)])
@@ -425,6 +593,113 @@ def test_native_close_failure_after_terminal_keeps_the_price_and_invents_no_usag
     assert "provider_token_receipt" not in row
 
 
+@pytest.mark.parametrize("ending, start_count, start_cost, final_cost, expected", [
+    pytest.param("eof-before-usage", 0, 0, None, None, id="eof-after-content"),
+    pytest.param("eof", 1, 0, None, None, id="eof-after-counters"),
+    pytest.param("read", 1, 0, None, None, id="read-error-after-counters"),
+    pytest.param("close", 1, 0, None, None, id="close-after-content-and-usage"),
+    pytest.param("close", 1, 0, 0, 0, id="known-terminal-zero"),
+    pytest.param("read", 1, 0.25, None, 0.25, id="known-positive-start-price"),
+])
+def test_native_compatible_starting_zero_is_not_the_generated_replys_bill(
+        isolated, ending, start_count, start_cost, final_cost, expected):
+    events = [native_start({"input_tokens": 9, "output_tokens": start_count, "cost": start_cost}),
+              {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "partial"}},
+              {"type": "content_block_stop", "index": 0}]
+    if ending != "eof-before-usage":
+        usage = {"output_tokens": 3, **({"cost": final_cost} if final_cost is not None else {})}
+        events.append({**NATIVE_DELTA, "usage": usage})
+    if ending == "close":
+        events.append({"type": "message_stop"})
+    wire = native_wire(events, read_error=httpx.ReadError("synthetic read failure") if ending == "read" else None,
+                       close_error=httpx.ReadError("synthetic close failure") if ending == "close" else None)
+    error, row = send_native(isolated, wire)
+    assert isinstance(error, (IncompleteProviderStream, httpx.ReadError))
+    assert error.stream_receipt["model_output_received"] is True
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+        "unresolved" if expected is None else "settled", expected, expected is not None)
+    assert row["provider_token_receipt"] == {"input_tokens": 9, "completion_tokens": (
+        start_count if ending == "eof-before-usage" else 3)}
+    assert ua.usage_projection(isolated)["unresolved_upper_bound_usd"] == (2 if expected is None else 0)
+
+
+@pytest.mark.parametrize("start_cost,late_cost,expected", [
+    pytest.param(0, None, None, id="no-terminal-price"),
+    pytest.param(0, 0, 0, id="actual-terminal-zero"),
+    pytest.param(0.25, None, 0.25, id="known-positive-start-price"),
+])
+def test_native_completed_reply_does_not_turn_the_starting_zero_into_a_bill(
+        isolated, monkeypatch, start_cost, late_cost, expected):
+    import requests
+
+    final_usage = {"output_tokens": 3, **({"cost": late_cost} if late_cost is not None else {})}
+    wire = native_wire([native_start({"input_tokens": 9, "output_tokens": 1, "cost": start_cost}),
+                        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "answer"}},
+                        {"type": "content_block_stop", "index": 0}, {**NATIVE_DELTA, "usage": final_usage},
+                        {"type": "message_stop"}])
+    calls = []
+
+    def post(url, **_kwargs):
+        calls.append(url)
+        return wire
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr("ouroboros.pricing.estimate_cost_optional",
+                        lambda *a, **kw: pytest.fail("received price evidence must not trigger a fresh lookup"))
+    message, usage = LLMClient()._chat_anthropic(
+        target("anthropic"), [{"role": "user", "content": "hello"}], None, "none", 100, "auto", stream=True)
+    assert calls == ["https://provider.invalid/v1/messages"]
+    assert message["content"] == "answer" and usage["completion_tokens"] == 3
+    assert (usage["cost"], usage["cost_final"], bool(usage.get("cost_invalid"))) == (
+        expected, expected is not None, expected is None)
+    row, = ledger_rows(isolated)
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == ("settled", expected, expected is not None)
+    assert row["provider_token_receipt"] == {"input_tokens": 9, "completion_tokens": 3}
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["message-stop", "eof"])
+@pytest.mark.parametrize("first_cost,output,late_price,total,amount,disputed", [
+    pytest.param(0, 12, {}, None, None, False, id="zero-before-counter-growth"),
+    pytest.param(0, 12, {}, 0.25, 0.25, False, id="price-after-counter-growth"),
+    pytest.param(0, 5, {}, None, 0, False, id="stable-counter-keeps-zero"),
+    pytest.param(0, 5, {}, 0.25, None, True, id="stable-counter-conflicting-price"),
+    pytest.param(0, 5, {"cost": 0.25}, None, None, True, id="stable-counter-conflicting-usage-price"),
+    pytest.param(0.20, 12, {"cost": 0.40}, None, 0.40, False, id="growing-counter-growing-price"),
+    pytest.param(0.40, 12, {"cost": 0.20}, None, None, True, id="growing-counter-decreasing-price"),
+    pytest.param(0.25, 12, {}, 0, None, True, id="positive-price-cannot-fall-to-zero"),
+    pytest.param(0, 12, {"cost": 0}, None, 0, False, id="new-final-zero"),
+    pytest.param(None, 12, {"cost": 0, "total_cost": "invalid"}, None, None, False, id="invalid-total-beside-zero"),
+])
+def test_native_two_deltas_price_the_work_actually_reported(
+        isolated, monkeypatch, complete, first_cost, output, late_price, total, amount, disputed):
+    import requests
+
+    stop = {**NATIVE_DELTA["delta"], **({"total_cost_usd": total} if total is not None else {})}
+    events = [native_start(NATIVE_COUNTERS),
+              {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "answer"}},
+              {"type": "content_block_stop", "index": 0},
+              {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 5, "cost": first_cost}},
+              {"type": "message_delta", "delta": stop, "usage": {"output_tokens": output, **late_price}}]
+    monkeypatch.setattr("ouroboros.pricing.estimate_cost_optional",
+                        lambda *a, **kw: pytest.fail("received price evidence must not trigger a fresh lookup"))
+    if complete:
+        events.append({"type": "message_stop"})
+        monkeypatch.setattr(requests, "post", lambda *a, **kw: native_wire(events))
+        message, usage = LLMClient()._chat_anthropic(
+            target("anthropic"), [{"role": "user", "content": "hello"}], None, "none", 100, "auto", stream=True)
+        assert message["content"] == "answer" and usage["completion_tokens"] == output
+        assert (usage["cost"], usage["cost_final"], bool(usage.get("cost_invalid"))) == (
+            amount, amount is not None, amount is None)
+        row, = ledger_rows(isolated)
+    else:
+        error, row = send_native(isolated, native_wire(events))
+        assert isinstance(error, IncompleteProviderStream)
+    state = "unresolved" if disputed or (not complete and amount is None) else "settled"
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (state, amount, amount is not None)
+    assert row["provider_token_receipt"] == {"input_tokens": 9, "cached_tokens": 0, "completion_tokens": output}
+    assert ua.usage_projection(isolated)["unresolved_upper_bound_usd"] == (2 if amount is None else 0)
+
+
 @pytest.mark.parametrize("usage, expected", [
     pytest.param(None, None, id="no-usage-object"),
     pytest.param({}, {}, id="empty-usage-object"),
@@ -657,6 +932,37 @@ def test_absent_price_still_permits_tariff_estimate(isolated, monkeypatch):
     assert usage["cost"] == 0.75 and usage["cost_estimated"] is True and usage["cost_final"] is False
     assert cost is None and final is False
     assert "cost_invalid" not in usage and "cost_invalid" not in normalized
+
+
+@pytest.mark.parametrize("price,amount,final,basis", [
+    pytest.param({}, 0.75, False, None, id="counters-only-estimate"),
+    pytest.param({"cost": "invalid", "total_cost": 0.25}, 0.25, True, None, id="valid-alternate"),
+    pytest.param({"cost": 0.25, "total_cost": 0.40}, 0.25, True, None, id="same-frame-alias-priority"),
+    pytest.param({"cost": 0.125, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.25}},
+                 0.375, True, "byok_gateway_plus_upstream", id="complete-byok"),
+])
+def test_completed_chat_keeps_ordinary_price_sources(isolated, monkeypatch, price, amount, final, basis):
+    from ouroboros.openrouter_attribution import OPENROUTER_BASE_URL
+
+    def estimate(*_args, **_kwargs):
+        assert not final, "a reported bill must not use the estimator"
+        return 0.75
+
+    monkeypatch.setattr(ua, "estimate_cost_optional", estimate)
+    monkeypatch.setattr("ouroboros.pricing.estimate_cost_optional", estimate)
+    wire = Wire([frame(finish="stop", usage={"prompt_tokens": 9, "completion_tokens": 5, **price}),
+                 b'data: {"usage":{"completion_tokens":5}}\n\n', b"data: [DONE]\n\n"])
+    request = ua.AttemptRequest(model="vendor/fixture", provider="openrouter", reservation_usd=2, drive_root=isolated)
+    response = ua.execute_physical_attempt(request, lambda: consume_stream(wire))
+    message, usage = LLMClient()._normalize_remote_response(
+        response.model_dump(), {**target(), "base_url": OPENROUTER_BASE_URL}, skip_cost_fetch=True,
+        wire_completion=response)
+    assert message["content"] == "answer"
+    assert (usage["cost"], usage["cost_final"], usage.get("cost_basis")) == (amount, final, basis)
+    assert "cost_invalid" not in usage
+    row, = ledger_rows(isolated)
+    assert (row["state"], row["cost_usd"], row["cost_final"], row.get("cost_basis")) == ("settled", amount, final, basis)
+    assert row["cost_estimated"] is (not final)
 
 
 def test_generation_retention_failure_does_not_destroy_response(isolated, monkeypatch):

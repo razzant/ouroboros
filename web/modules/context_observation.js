@@ -5,7 +5,7 @@
 // or persistence. The capsule keeps one newest observation of ended works while its page lives, so their order leaves a
 // dated `last`; a page that saw none says `unknown`, never the saved preference. Nothing here proves freshness: a
 // census that stops arriving leaves the last fold standing, dated by its request's time.
-import { fmt, translateString } from './i18n.js';
+import { fmt, sentence } from './i18n.js';
 import { formatMsgTime } from './utils.js';
 
 export const CONTEXT_MODES = Object.freeze(['nano', 'low', 'max']);
@@ -128,10 +128,13 @@ export function observeContext(prior, rows, chatId, { complete = true } = {}) {
         : { ...UNKNOWN_CONTEXT, byWork, releasedIds, releasedWithoutPreviousIds };
 }
 
-// A mode's word as this install says it (the overlay translates the strip's words the same way).
-const said = (mode) => translateString(CONTEXT_LABELS[mode] || '');
-const listed = (modes) => (modes.length > 1
-    ? fmt('{first} and {second}', { first: modes.slice(0, -1).map(said).join(', '), second: said(modes.at(-1)) }) : said(modes[0]));
+// Detached readers use the selector's mode-label scope; the composer passes its actual rendered labels.
+const said = (mode) => {
+    const label = CONTEXT_LABELS[mode] || '';
+    return sentence(label, { scope: '.chat-context-strip' }) ?? label;
+};
+const listed = (modes, modeWord) => (modes.length > 1
+    ? fmt('{first} and {second}', { first: modes.slice(0, -1).map(modeWord).join(', '), second: modeWord(modes.at(-1)) }) : modeWord(modes[0]));
 
 // The recorded causes of a send that ran below the mode its work held at send (`causeOf` names each).
 const LOWERING = ['memory', 'request', 'route', 'window', 'after_start'];
@@ -139,9 +142,9 @@ const LOWERING = ['memory', 'request', 'route', 'window', 'after_start'];
 // Why the request ran below the mode its work held at send (`cause`), else that the owner's choice changed since. The
 // task card's start row says its recorded reason in these same words (`task_checkpoints.js`). A start the window took
 // from the owner's Max names the work's state (Low for now) apart from that choice, by its cause.
-export function causeOf(fact, preferred) {
-    const asked = said(fact.preferred_at_send);
-    const ran = said(fact.applied);
+export function causeOf(fact, preferred, modeWord = said) {
+    const asked = modeWord(fact.preferred_at_send);
+    const ran = modeWord(fact.applied);
     const books = fact.books !== 'body_map';  // a row from when whole books rode Max (or older, unmarked): they took its room
     switch (asked && fact.cause) {
     case 'memory': return books
@@ -160,7 +163,7 @@ export function causeOf(fact, preferred) {
     default: break;
     }
     return fact.preferred_at_send && fact.preferred_at_send !== preferred
-        ? fmt('Sent before {mode} was chosen.', { mode: said(preferred) }) : '';
+        ? fmt('Sent before {mode} was chosen.', { mode: modeWord(preferred) }) : '';
 }
 
 // Low's target missed at this room's newest owner-Low start (owner 15.11.2026, 3A: where the mode is chosen, the
@@ -168,8 +171,12 @@ export function causeOf(fact, preferred) {
 export function lowMissedOf(fact) {
     const n = Number(fact?.no_memory_tokens);
     if (fact?.applied !== 'low' || fact?.profile !== 'owner_low' || !fact?.target_missed || !(n > 0)) return '';
-    return fmt('Low’s 250K target was not met at the last start here: without memory it already needed about {n}; '
-        + 'memory keeps its shortest tellings.', { n: `${Math.round(n / 1000)}K` });
+    const inputOnly = Number(fact?.target_input_tokens) > 0;
+    return fmt(inputOnly
+        ? 'Low’s 250K input target was not met at the last start here: without memory it already needed about {n}; '
+            + 'memory keeps its shortest tellings.'
+        : 'Low’s 250K target was not met at the last start here: without memory it already needed about {n}; '
+            + 'memory keeps its shortest tellings.', { n: `${Math.round(n / 1000)}K` });
 }
 
 // An explicitly incomplete census: what it listed is kept, but it is not the room's whole current state.
@@ -181,9 +188,9 @@ const incomplete = () => fmt('The current read is incomplete.', {});
  * name ('' leaves the head's own words: agreement looks exactly like today's capsule), and the open hint's one fact
  * line: the observation, `now` or `last`, dated by its newest recorded request, with a short cause on disagreement.
  */
-export function contextShown(observation, preferred) {
+export function contextShown(observation, preferred, modeWord = said) {
     const obs = observation || UNKNOWN_CONTEXT;
-    const chosen = said(CONTEXT_LABELS[preferred] ? preferred : 'max');
+    const chosen = modeWord(CONTEXT_LABELS[preferred] ? preferred : 'max');
     if (obs.state === 'unknown') {
         return { actual: 'unknown', word: '—', lit: [], differs: true,
             label: fmt('Context: actual unknown, {chosen} chosen', { chosen }),
@@ -193,15 +200,16 @@ export function contextShown(observation, preferred) {
     const time = formatMsgTime(obs.latest?.observed_at)?.short;
     if (obs.state === 'mixed') {
         // Each work's own latest request; the time is the newest of them, not a moment all of them shared.
+        const modes = listed(obs.modes, modeWord);
         return { actual: 'mixed', word: 'Mixed', lit: obs.modes, differs: true,
-            label: fmt('Context: Mixed, {modes}, {chosen} chosen', { modes: listed(obs.modes), chosen }),
+            label: fmt('Context: Mixed, {modes}, {chosen} chosen', { modes, chosen }),
             fact: { word: 'Mixed',
-                text: [fmt('Latest requests of works here: {modes}.', { modes: listed(obs.modes) }),
+                text: [fmt('Latest requests of works here: {modes}.', { modes }),
                     time ? fmt('Newest at {time}.', { time }) : ''].filter(Boolean).join(' ') } };
     }
     const mode = obs.modes[0];
-    const word = CONTEXT_LABELS[mode];  // the closed value, which the overlay translates in place
-    const when = { word: fmt(obs.state === 'now' ? '{mode} now' : '{mode} last', { mode: said(mode) }),
+    const word = modeWord(mode);
+    const when = { word: fmt(obs.state === 'now' ? '{mode} now' : '{mode} last', { mode: word }),
         time: time ? fmt('Request at {time}.', { time }) : '' };
     // Agreement is today's closed capsule: its own words name it (as the overlay translated them); open, it is dated.
     // A send made under another mode keeps its own reason before the time (a Low the window took from Max, Low chosen
@@ -209,13 +217,13 @@ export function contextShown(observation, preferred) {
     const note = obs.partial ? incomplete() : '';
     if (mode === preferred) {
         const sent = obs.latest?.preferred_at_send;
-        const why = sent && sent !== mode && LOWERING.includes(obs.latest.cause) ? causeOf(obs.latest, preferred) : '';
+        const why = sent && sent !== mode && LOWERING.includes(obs.latest.cause) ? causeOf(obs.latest, preferred, modeWord) : '';
         const text = [why, when.time, note].filter(Boolean).join(' ');
         return { actual: mode, word, lit: [mode], differs: false, label: '', fact: text ? { word: when.word, text } : null };
     }
-    const why = causeOf(obs.latest, preferred);
+    const why = causeOf(obs.latest, preferred, modeWord);
     const sentence = [why, when.time, note].filter(Boolean).join(' ');
     return { actual: mode, word, lit: [mode], differs: true,
-        label: fmt(obs.state === 'now' ? 'Context: {word} now, {chosen} chosen' : 'Context: {word} last, {chosen} chosen', { word: said(mode), chosen }),
+        label: fmt(obs.state === 'now' ? 'Context: {word} now, {chosen} chosen' : 'Context: {word} last, {chosen} chosen', { word, chosen }),
         fact: { word: when.word, text: sentence } };
 }

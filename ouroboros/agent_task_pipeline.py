@@ -31,6 +31,7 @@ from ouroboros.observability import timed_phase
 from ouroboros.context_timing import timed_section
 from ouroboros.settings_integrity import copy_task_settings_context
 from ouroboros.cost_projection import cost_projection, resolve_cost_pair
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -82,12 +83,13 @@ from ouroboros.task_finalization import (
     model_execution_projection,
     build_swarm_efficiency as _build_swarm_efficiency,  # moved (module ceiling); tests import it here
     deliver_final_message_live, prepare_terminal_send_event, register_final_answer_owed,
-    stamp_root_final_phase, schedule_report_run,
+    stamp_root_final_phase, schedule_report_run, ended_by_event,
     sealed_final_prompt_section, terminal_result_fields, terminal_notice_text,  # noqa: F401 -- the pipeline module keeps its historical import surface for the synthesis leaf
 )
 from ouroboros.dialogue_provenance import is_presence_task, presence_provenance_fields  # noqa: F401 -- the pipeline module keeps its historical import surface for the synthesis leaf
 from ouroboros.presence_runner import PRESENCE_DELIVERY_KEYS, build_presence_result_event
 from ouroboros.task_finalization import PROJECT_ROOM_ADDRESS, presence_root_project_room
+from ouroboros.terminal_time import source_task_attempt
 
 LOCAL_FINAL_ADDRESS = "local"
 
@@ -319,10 +321,10 @@ def _run_post_task_processing_async(
                 log.warning("Post-task result publication remains owed for %s", stage_task_id, exc_info=True)
             _release_owner()  # The following owner-Pause census must see the phase's physical return.
             if not in_worker_process():
-                # Pooled completion still owes child files and accepted inputs.
-                # Its terminal owner cleans up after the first save attempt.
+                # Pooled completion still owes child files and accepted inputs; its terminal owner cleans up.
+                from supervisor.message_bus import try_get_bridge  # #5099: receipts moved here reach surfaces live
                 from supervisor.terminal_delivery import cleanup_settled_owner_mailbox
-                cleanup_settled_owner_mailbox(intent_root, stage_task_id, task_snapshot)
+                cleanup_settled_owner_mailbox(intent_root, stage_task_id, task_snapshot, bridge=try_get_bridge())
                 from supervisor.owner_pause_control import late_phase_settled
                 late_phase_settled(intent_root, stage_task_id)
 
@@ -616,8 +618,13 @@ def _stamp_presence_terminal_facts(
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     if reason_code == "resource_refusal_no_resend":
-        proof = presence_retry_proof(task, usage, llm_trace, ctx)
-        if proof:
+        from ouroboros.task_finalization import saved_presence_quota_project
+
+        refusal = usage.get("resource_refusal")
+        quota = isinstance(refusal, dict) and refusal.get("transport_reason") == "quota"
+        if project := (saved_presence_quota_project(task, ctx) if quota else {}):
+            usage["_quota_moved_presence_project"] = project  # terminal projection still requires round proof
+        elif project is not None and (proof := presence_retry_proof(task, usage, llm_trace, ctx)):
             task["metadata"] = metadata = {**metadata, "presence_retry_proof": proof}
     # The loop's own no-resend predicate, stamped where the Host guard reads the row back: a
     # dispatched attempt left unresolved is not answered by the rail's text or a salvaged draft.
@@ -626,25 +633,24 @@ def _stamp_presence_terminal_facts(
         task["metadata"] = {**metadata, "presence_unknown_outcome": unknown}
 
 
-def _wake_outcome_notice(text: str, loop_outcome: Dict[str, Any], custody_audit: Any = None, spoke=False) -> str:
-    """The host notice a silent run's non-clean outcome publishes (``spoke``: it sent a message); ``""`` if clean.
+def _wake_outcome_notice(text: str, loop_outcome: Dict[str, Any], custody_audit: Any = None, spoke=False) -> tuple[str, dict]:
+    """Clean silence owes no row. Errors, forced/degraded endings and current open custody owe host words.
 
-    Errors, forced or degraded outcomes and delegated custody still open in the current
-    audit (``custody_audit.unreconciled``) are not hidden behind silence, yet the words the
-    run selected as internal are never published for it: they stay the row's ``result``
-    beside this notice (``terminal_host_notice``).
-    """
+    ``spoke`` records an earlier send. Internal ``result`` bytes stay separate from ``terminal_host_notice``."""
+    from ouroboros.host_notice import composed
     from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
 
     execution = normalize_outcome_axes({"outcome_axes": loop_outcome.get("outcome_axes")}).get("execution") or {}
     status, reason = str(execution.get("status") or ""), str(loop_outcome.get("reason_code") or "")
     debt = custody_audit.get("unreconciled") if isinstance(custody_audit, dict) else None
     if status == EXECUTION_OK and not debt:
-        return ""
-    owed = f" {TASK_CAUSE_PHRASES[WARN_DELEGATED_CUSTODY_UNRECONCILED]}" if debt else ""
-    kept = " Its internal result stays in the task details." if str(text or "").strip() else ""
-    head = "sent a message earlier and then ended" if spoke else "chose to finish without a message, but it ended"
-    return f"⚠️ This run {head} {status or 'unknown'} ({reason or 'unspecified'}).{owed}{kept}"
+        return "", {}
+    template = ("⚠️ This run sent a message earlier and then ended {status} ({reason})." if spoke else
+                "⚠️ This run chose to finish without a message, but it ended {status} ({reason}).")
+    return composed("silent_run_outcome", [{"template": template, "values": {
+        "status": status or "unknown", "reason": reason or "unspecified"}},
+        *([{"template": TASK_CAUSE_PHRASES[WARN_DELEGATED_CUSTODY_UNRECONCILED]}] if debt else []),
+        *([{"template": "Its internal result stays in the task details."}] if str(text or "").strip() else [])])
 
 
 def _unavailable_cost_fields(error: str) -> Dict[str, Any]:
@@ -910,9 +916,9 @@ def emit_task_results(
         # Its report is a record on every exit, forced ones before any selection included: keep the quiet fact
         # stored, and explain a non-clean end with the host's own notice (unless the refused door already did).
         usage["wake_silent"] = True
-    notice = (_wake_outcome_notice(text, loop_outcome, custody_audit, usage.get("owner_message_sent") is True)
-              if usage.get("wake_silent") is True
-              and not (legacy_schedule and (llm_trace or {}).get("schedule_report_refused")) else "")
+    notice, said = (_wake_outcome_notice(text, loop_outcome, custody_audit, usage.get("owner_message_sent") is True)
+                    if usage.get("wake_silent") is True
+                    and not (legacy_schedule and (llm_trace or {}).get("schedule_report_refused")) else ("", {}))
     if notice:
         set_terminal_host_notice(usage, str(usage.get("terminal_host_notice") or ""), notice)
     quiet, published = legacy_schedule or (usage.get("wake_silent") is True and not notice), notice or text
@@ -927,12 +933,10 @@ def emit_task_results(
     execution_status = str((outcome_axes.get("execution") or {}).get("status") or "")
     reason_code = str(loop_outcome.get("reason_code") or "")
     if reason_code == REASON_OWNER_REQUESTED_FINALIZATION:
-        # Which stop the owner pressed rides the terminal it ended: this frame, the stored result
-        # (terminal_result_fields) and their readers. The loop's one reason covers both buttons.
-        from supervisor.owner_stop import owner_stop_origin
+        # One loop reason covers both buttons. Keep the cause and its owner through result storage.
+        from supervisor.owner_stop import owner_stop_terminal_fields
 
-        if stop_origin := owner_stop_origin(custody_root, str(task.get("id") or "")):
-            usage["cancel_origin"] = stop_origin
+        usage.update(owner_stop_terminal_fields(custody_root, str(task.get("id") or "")))
     # Pre-store carriers state the status observed now, as the outbox stamp does (a later race may differ).
     from ouroboros.delegate_resume import answer_publication
     publication = answer_publication(ctx)
@@ -965,21 +969,25 @@ def emit_task_results(
     _message_meta = {**subagent_message_meta(task, task_id=str(task.get("id") or "")), **initiator_meta(task)}
     from ouroboros.post_task_synthesis import task_tool_metrics
     tool_metrics = task_tool_metrics(llm_trace)
+    attempt = source_task_attempt(task)
+    attempt_field = {"task_attempt": attempt} if attempt is not None else {}
     send_event = {
         "type": "send_message", "chat_id": _local_room or task["chat_id"],
         "text": published or "\u200b", "log_text": published or "",
         "format": "markdown", "task_id": task.get("id"), "ts": utc_now_iso(),
-        **({"address": LOCAL_FINAL_ADDRESS} if _local_return else {}),
+        **attempt_field,  # the producing attempt travels with the owed answer, never inferred at send
+        **({"address": LOCAL_FINAL_ADDRESS} if task.get("admission_author") else {}),
     }
     if _message_meta:
         # Final frames carry their own durable identity; replay must not depend
         # on a nearby progress row that may age out independently.
         send_event["progress_meta"] = dict(_message_meta)
     send_event = prepare_terminal_send_event(env.drive_root, task, text if legacy_schedule else published, usage, send_event,
-                                             presence=not (_ordinary or _room_owed), custody_audit=custody_audit)
+                                             presence=not (_ordinary or _room_owed), custody_audit=custody_audit, ctx=ctx)
     if notice:  # the host's words, never the model's: a System row with its own delivery identity
         from supervisor.terminal_delivery import project_terminal_result_event
 
+        send_event.setdefault("progress_meta", {}).update(said)
         send_event = project_terminal_result_event(env.drive_root, task, str(task.get("id") or ""), result_text=notice,
                                                    terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE, base_event=send_event)
     if _room_owed:  # no chat until the replay's room rule reads: never the conversation's, maybe a place
@@ -1019,6 +1027,7 @@ def emit_task_results(
             outcome_axes=outcome_axes, reason_code=reason_code,
             **({"delegated_runs_unreconciled": debt} if debt else {}),
             **({"cancel_origin": usage["cancel_origin"]} if usage.get("cancel_origin") else {}))
+        send_event.update(ended_by_event(send_event, reason_code, usage, loop_outcome.get("trace_refs")))  # adoption's
         stamp_root_final_phase(  # shares the pre-store observation, not a later racing write
             send_event, task, terminal_status=terminal_status,
             post_task_open=not task.get("_skip_post_task_synthesis") and not _root_post_task_already_completed(env, task),
@@ -1028,11 +1037,7 @@ def emit_task_results(
             if publication:  # an already owed or delivered answer needs no new rename
                 ctx._selected_answer_context = None
                 publication = None
-    from ouroboros.terminal_time import source_task_attempt
-
     duration_sec = round(time.time() - start_time, 3)
-    attempt = source_task_attempt(task)
-    attempt_field = {"task_attempt": attempt} if attempt is not None else {}
     _live_delivered = False
 
     def complete_publication() -> None:
@@ -1085,7 +1090,7 @@ def emit_task_results(
 
     with timed_phase("result_store", timing=usage.get("_finalization_timing") or {}):
         _store_task_result(env, task, text, usage, llm_trace, review_evidence=review_evidence,
-                           loop_outcome=loop_outcome, cost_fields=task_cost_fields,
+                           loop_outcome=loop_outcome, cost_fields=task_cost_fields, tool_metrics=tool_metrics,
                            **({"publication": publication} if publication else {}))
     if publication:
         complete_publication()
@@ -1246,7 +1251,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
                        usage: Dict[str, Any], llm_trace: Dict[str, Any],
                        review_evidence: Dict[str, Any] | None = None,
                        loop_outcome: Dict[str, Any] | None = None,
-                       cost_fields: Dict[str, Any] | None = None, publication=None) -> None:
+                       cost_fields: Dict[str, Any] | None = None, publication=None, *, tool_metrics: dict | None = None) -> None:
     """Store task result for parent task retrieval.
 
     ``loop_outcome``, when supplied by ``emit_task_results``, is the SINGLE already-
@@ -1278,7 +1283,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         from ouroboros.task_finalization import build_completion_observations
 
         observations = build_completion_observations(
-            env.drive_root, {**task, "started_at": existing.get("started_at")}, llm_trace, final_text=text,
+            env.drive_root, {**task, "started_at": existing.get("started_at")}, llm_trace, final_text=text, tool_metrics=tool_metrics,
         )
         task_contract = build_task_contract(task)
         task = {**task, "task_contract": task_contract}
@@ -1299,13 +1304,13 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         artifact_record = verification_refs.get("artifact")
         if artifact_record and artifact_record not in artifacts:
             artifacts.append(artifact_record)
-        collected_artifacts = collect_task_artifact_records(env.drive_root, str(task.get("id") or ""))
-        artifacts = merge_artifact_records(artifacts, collected_artifacts)
-        provisional = {
-            **existing,
-            "artifacts": artifacts,
-        }
-        artifact_bundle = artifact_bundle_from_result(provisional)
+        from ouroboros.delegate_folder_results import returned_files
+
+        artifacts = merge_artifact_records(
+            artifacts,
+            returned_files(task.get("budget_drive_root") or env.drive_root, str(task.get("id") or ""), env.drive_root),
+            collect_task_artifact_records(env.drive_root, str(task.get("id") or "")))
+        artifact_bundle = artifact_bundle_from_result({**existing, "artifacts": artifacts})
         outcome_axes = dict(outcome_axes)
         existing_artifact_axis = (
             (existing.get("outcome_axes") or {}).get("artifacts")
@@ -1336,9 +1341,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         # monetary authority; the supervisor replaces the root projection with the
         # exact subtree total at terminal handling. Do not independently walk task
         # results here: that was a second accounting engine and could double-count.
-        _own_cost = cost_fields.get("accounted_upper_bound_usd")
-        _cost_with_children = _own_cost
-        _cost_partial = True
+        _cost_with_children = cost_fields.get("accounted_upper_bound_usd")
         root_phase_checkpoint: Dict[str, Any] = {}
         if _is_root_post_task(task):
             incoming_checkpoint = llm_trace.get("root_phase_checkpoint")
@@ -1357,12 +1360,13 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             # ``status``, ``pass_index``); nothing reads them and new rows carry none.
             root_phase_checkpoint.setdefault("post_task_synthesis", "pending_once")
         review_projection = _compact_review_projection(llm_trace, task, env.drive_root)
-        model_execution = model_execution_projection(usage)
+        model_execution = model_execution_projection(usage, reason_code=reason_code, trace=llm_trace, attempt=task.get("_attempt", 0),
+                                                     plan_record_at=(task.get("budget_drive_root") or env.drive_root, task.get("id")), standard_attempt=source_task_attempt(task))
         write_task_result(
             env.drive_root,
             str(task.get("id") or ""),
             status,
-            _terminal_observed=True,
+            _terminal_observed=True, _field_projector=functools.partial(admitted_opening, task),
             **({"_publication": publication} if publication else {}),
             reason_code=reason_code,
             outcome_axes=outcome_axes,
@@ -1421,7 +1425,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             trace_refs=loop_outcome.get("trace_refs") or {},
             **({"model_execution": model_execution} if model_execution is not None else {}),
             **{**cost_fields, "accounted_upper_bound_usd_with_children": _cost_with_children,
-               "cost_with_children_partial": _cost_partial},
+               "cost_with_children_partial": True},
             review_evidence=review_evidence or {},
             completion_observations=observations,
             **({"review_projection": review_projection} if review_projection.get("panels") or review_projection.get("gaps") or review_projection.get("review_records_omitted") else {}),

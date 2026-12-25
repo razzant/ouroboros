@@ -207,18 +207,18 @@ def test_import_failure_does_not_stamp_complete(tmp_path, monkeypatch):
     assert not store.store_path(tmp_path).exists()
 
 
-def test_cancel_migration_stamps_only_success_and_per_generation(tmp_path, monkeypatch):
+def test_cancel_generation_stamp_skips_only_an_empty_recheck(tmp_path, monkeypatch):
     from ouroboros import startup_migrations as m, cancel_intents as c
     calls = []
     monkeypatch.setattr(c, "migrate_legacy_cancel_latches", lambda *a, **kw: calls.append(kw) or [])
-    m.migrate_cancel_latches(tmp_path, records=[], generation=6)
-    m.migrate_cancel_latches(tmp_path, records=[], generation=6)
-    m.migrate_cancel_latches(tmp_path, records=[], generation=7)
-    m.migrate_cancel_latches(tmp_path, records=[], generation=7)
-    assert len(calls) == 2
+    m.migrate_cancel_latches(tmp_path, candidates={}, generation=6)
+    m.migrate_cancel_latches(tmp_path, candidates={}, generation=6)
+    for _ in range(2):
+        m.migrate_cancel_latches(tmp_path, candidates={"owed": {}}, generation=7)
+    assert calls == [{"candidates": {"owed": {}}}] * 2
     monkeypatch.setattr(c, "migrate_legacy_cancel_latches", lambda *a, **kw: (_ for _ in ()).throw(OSError()))
     with pytest.raises(OSError):
-        m.migrate_cancel_latches(tmp_path, records=[], generation=8)
+        m.migrate_cancel_latches(tmp_path, candidates={"owed": {}}, generation=8)
     assert m.watermarks(tmp_path)["cancel_latches_generation"] == 7
 
 
@@ -285,19 +285,21 @@ def test_addressed_custody_backfill_keeps_terminal_receipt_without_history(tmp_p
     assert "task" not in o.members(tmp_path, "delegated_runs")
 
 
-def test_an_old_body_writing_a_legacy_latch_file_is_reconciled_into_an_intent(tmp_path):
+@pytest.mark.parametrize("stamped", [False, True])
+def test_an_old_body_writing_a_legacy_latch_file_is_reconciled_into_an_intent(tmp_path, stamped):
     """P6': a file an unaware body wrote while the store existed is a new row at the next
     import; the legacy cancel latch carve-out stamps it and it becomes an intent."""
     from ouroboros import startup_migrations as m, store_import
-    from ouroboros.cancel_intents import cancel_pending
+    from ouroboros.cancel_intents import active_intent, cancel_pending
     from ouroboros.utils import atomic_write_json
     m.prepare_startup_state(tmp_path)
-    atomic_write_json(tmp_path / "task_results/old-task.json", {"task_id": "old-task", "status": "cancel_requested"})
+    atomic_write_json(tmp_path / "task_results/old-task.json", {"task_id": "old-task", "status": "cancel_requested",
+                      **({"_schema_version": 1} if stamped else {})})
     assert m.prepare_startup_state(tmp_path)["status"] == "unchanged"
     assert not cancel_pending(tmp_path, "old-task", strict=True)
     assert store_import.run_legacy_reconcile(tmp_path)["root_report"]["status"] == "reconciled"
     assert results.load_task_result(tmp_path, "old-task", strict=True)["_schema_version"] == 1
-    assert cancel_pending(tmp_path, "old-task", strict=True)
+    assert active_intent(tmp_path, "old-task", strict=True)["source"] == "boot_migration"
 
 
 def test_a_retired_sets_rows_and_unsent_lines_retire_once_without_delivery(tmp_path, monkeypatch):

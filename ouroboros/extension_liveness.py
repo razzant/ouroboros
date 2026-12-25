@@ -24,7 +24,7 @@ from ouroboros.skill_loader import (
     grant_status_for_skill,
     skill_conflict_status,
 )
-from ouroboros.skill_grant_follow import pending_fact
+from ouroboros.skill_grant_follow import installation_token, pending_fact
 from ouroboros.skill_peer_inventory import discover_conflict_peers
 
 log = logging.getLogger(__name__)
@@ -55,6 +55,7 @@ def _extension_runtime_state(
             and live_bundle.skill_dir == skill_dir_now
         )
         loaded_present = live_bundle is not None
+        loaded_from = str(live_bundle.installation or "") if live_loaded else ""
         load_failure = _load_failures.get(skill.name)
         matched_failure = bool(
             load_failure
@@ -65,12 +66,14 @@ def _extension_runtime_state(
     review_gate = skill.review.gate_for(hash_now)
     if drive_root is None:
         drive_root = pathlib.Path(skill.skill_dir).parent.parent.parent
+    if loaded_from and _installed_anew(pathlib.Path(drive_root), skill.name, skill_dir_now, loaded_from):
+        live_loaded = False  # reconcile and a worker's adoption load it again, from the installation that is here
     peers = list(skills) if skills is not None else list(discover_conflict_peers(
         pathlib.Path(drive_root), skill.name, repo_path=repo_path
     ))
     if not any(peer.name == skill.name for peer in peers):
         peers.append(skill)
-    conflict = skill_conflict_status(skill, peers)
+    conflict = skill_conflict_status(skill, peers, drive_root=drive_root)
     grant_status = grant_status_for_skill(pathlib.Path(drive_root), skill)
     grants_usable = bool(grant_status.get("usable", True))
     reason = "ready"
@@ -123,6 +126,17 @@ def _extension_runtime_state(
     }
     _observe_retained_companions(state, skill)
     return state
+
+
+def _installed_anew(drive_root: pathlib.Path, name: str, skill_dir: str, loaded_from: str) -> bool:
+    """Is the folder a publication loaded from another installation now? The same release uninstalled and installed
+    again is the same bytes in the same folder, so only its installation token tells (``loaded_from`` is the one
+    read at load). One that cannot be proven now changes nothing."""
+    try:
+        now = installation_token(drive_root, name, pathlib.Path(skill_dir))
+    except Exception:  # noqa: BLE001 — unreadable proves no replacement
+        return False
+    return bool(now) and now != loaded_from
 
 
 def _observe_retained_companions(state: Dict[str, Any], skill: Optional[LoadedSkill]) -> None:
@@ -337,9 +351,10 @@ def live_context_publishers(drive_root: pathlib.Path) -> Dict[str, Dict[str, Any
     """Published declarations using the existing readiness authority.
 
     Publication froze manifest/hash identity. Only enable/review/grant controls
-    are reread; no payload hashing or filesystem peer discovery on a prompt
-    path. A worker observes its loaded generation, not an atomic cross-process
-    view. Standard unload removes the declaration.
+    and the folder's installation identity are reread; no payload hashing or
+    filesystem peer discovery on a prompt path. A worker observes its loaded
+    generation, not an atomic cross-process view. Standard unload removes the
+    declaration.
     """
     with _lock:
         published = [(name, bundle.loaded_skill, dict(bundle.context_snapshot), bundle.content_hash)

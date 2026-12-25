@@ -23,6 +23,9 @@ from typing import Any, Mapping
 from ouroboros.archive_reader import display_name, size_words
 
 STAGED = "staged"
+WAKE_FRAME = "the wake opening recorded for this continued work (continuation.owner_sources.wake), not a live event"
+SCHEDULED_FRAME = "the place event retained through scheduled work: history for this run, not a message that woke it"
+CARRIED_PLACE_FRAME = "the place event carried from an earlier turn: history for this run, not a message that woke it"
 # The ``non_text`` kind of an observed change rather than new words (CREATING_SKILLS; ``place_intake.observed_change``).
 STATE_CHANGE = "state_change"
 HEADING = "What the connector reports about this message (host facts, not their words):"
@@ -264,3 +267,412 @@ def connector_facts(message: Any, *, text: str = "", sender: str = "", source: s
     """The facts as one labelled block, or ``""`` when the message carries none."""
     lines = connector_fact_lines(message, text=text, sender=sender, source=source, parent_reader=parent_reader)
     return "\n".join([HEADING, *(f"- {line}" for line in lines)]) if lines else ""
+
+
+def staged_attachment_facts(authority: Mapping[str, Any]) -> dict[str, Any]:
+    """A host manifest's inline facts, without local paths, media data or permission to read them."""
+    manifest = authority.get("attachment_manifest")
+    rows = [{key: row[key] for key in ("ordinal", "label", "status", "reason", "mime", "size", "sha256", "is_image",
+                                      "path_only") if key in row}
+            for row in (manifest if isinstance(manifest, list) else ()) if isinstance(row, Mapping)]
+    ref = _mapping(authority.get("attachment_manifest_ref"))
+    count = ref.get("count")
+    if type(count) is int and count > len(rows):
+        # A task-relative source identifies the staging report; it does not give the checker file access.
+        return {"items": rows, "total_declarations": count, "inline_range": [0, len(rows)],
+                "view": "inline preview [start, end); the full manifest is not available to Safety",
+                "manifest": {key: ref[key] for key in ("kind", "root", "path", "sha256", "size") if key in ref}}
+    return {"items": rows} if rows else {}
+
+
+def _message_facts(message: Mapping[str, Any]) -> dict[str, Any]:
+    """The same one-message projection for the waking event and a selected captured message."""
+    facts = {key: message[key] for key in ("message_id", "sent_at", "sent_at_epoch", "event_type", "event_kind", "revision",
+             "edited_at", "previous_source_event_id", "reply_to_message_id", "quote", "forward_origin",
+             "is_automatic_forward", "media_group_id", "media_group_position", "non_text", "entities",
+             "caption_entities", "mentions", "reply_targets") if key in message}
+    if reply := _mapping(message.get("reply_to_message")):
+        facts["reply_to_message"] = {key: reply[key] for key in (
+            "message_id", "from", "sender_chat", "sent_at", "text", "caption", "forward_origin", "non_text") if key in reply}
+        facts["reply_to_message"].update(_connector_files(reply))
+    facts.update(_connector_files(message))
+    return facts
+
+
+def _connector_files(message):
+    records = message.get("attachments")
+    if not isinstance(records, list):
+        return {}
+    fallback = _first(message, "attachment_stage_note")
+    return {"attachments": [{**row, "reason": row["reason"] or (fallback if row["status"] != STAGED else "")}
+                            for item in records if (row := attachment_outcome(item)) is not None]}
+
+
+def _capture_event(presence):
+    event = _mapping(presence.get("event"))
+    return event if presence.get("binding_id") and event.get("source_event_id") and event.get("conversation_key") else {}
+
+
+def captured_occasion(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Safety's single request snapshot. A derived work may carry it without its original FOCUS frame.
+
+    Never expand a thread, previous turn, or provider envelope into the request. Report unrecorded words distinctly
+    from a captured event whose text is empty. This is occasion and provenance, never owner authority.
+    """
+    presence = _mapping(metadata.get("presence"))
+    if not (event := _capture_event(presence)) or unverified_place_capture(metadata):
+        return {}
+    place = _mapping(presence.get("place"))
+    text = presence.get("observed_text")
+    message, conversation = _mapping(event.get("message")), _mapping(event.get("conversation"))
+    happened = {key: event[key] for key in ("source_event_id", "provider", "account_id", "conversation_id",
+                                          "thread_id", "conversation_key", "actor", "origin", "destination", "facts")
+                if key in event}
+    happened["conversation"] = {key: conversation[key] for key in ("type", "kind", "name", "title", "is_private",
+                                "channel_type", "chat_type", "is_forum", "is_im", "is_group", "is_channel")
+                                if type(conversation.get(key)) in (str, bool)}
+    happened["message"] = _message_facts(message)
+    return {"event": happened,
+            **({"message_text": text} if isinstance(text, str) else {"message_text_status": "not recorded"}),
+            **({"attachments": files} if (files := _mapping(presence.get("staged_attachments"))) else {}),
+            **({"place_at_event": {"place_id": presence.get("place_id"), "label": place.get("label"),
+                                   "state": place.get("state"), "matched_wakes": [wake for wake in place.get("wakes") or ()
+                                      if wake["fact"] in (_mapping(metadata.get("focus")).get("matched_wakes") or ())]}}
+               if place else {}),
+            **({"notes_at_event": place["notes"]} if place.get("notes") else {}),
+            **({"circle_at_event": presence["circle"]} if presence.get("circle") else {})}
+
+
+def carried_presence_metadata(metadata: Mapping[str, Any]) -> dict:
+    """Give a new Place root its route and separately its verified historical proof, never the occurrence itself."""
+    from ouroboros.schedule_contract import (
+        CARRIED_PLACE_CAPTURE_SHA, LIVE_PLACE_CAPTURE_PREFIX, PLACE_CAPTURE_SHA, UNVERIFIED_PLACE_CAPTURE,
+        inherited_place_capture_sha, retained_place_capture_source, scheduled_run,
+    )
+
+    copied = dict(metadata["presence"])
+    scheduled = scheduled_run(metadata)
+    retained = retained_place_capture_source(metadata)
+    if retained:
+        copied.pop(PLACE_CAPTURE_SHA, None)
+    if digest := inherited_place_capture_sha(metadata):
+        return {"presence": copied, CARRIED_PLACE_CAPTURE_SHA: digest if scheduled else LIVE_PLACE_CAPTURE_PREFIX + digest}
+    if retained:
+        copied[UNVERIFIED_PLACE_CAPTURE] = True
+    return {"presence": copied}
+
+
+def unverified_place_capture(metadata: Mapping[str, Any]) -> bool:
+    """A retained carrier is still used by delivery and restrictions; it does not prove a historical capture."""
+    from ouroboros.schedule_contract import (
+        UNVERIFIED_PLACE_CAPTURE, original_place_capture, retained_place_capture_source,
+        witnessed_place_capture_sha,
+    )
+
+    presence = _mapping(metadata.get("presence"))
+    if not presence:
+        return False
+    if retained_place_capture_source(metadata):
+        return not witnessed_place_capture_sha(metadata)
+    return (presence.get(UNVERIFIED_PLACE_CAPTURE) is True
+            or (bool(_capture_event(presence)) and not original_place_capture(metadata)))
+
+
+def place_capture_gap():
+    return {"source": "schedule_place_gap", "content": "No verified historical Place capture is available "
+            "to this work. The retained event and notes, if any, are not evidence for this check."}
+
+
+def captured_sender(event, *, scheduled: bool = False, carried: bool = False):
+    """Label an event's speaker without assigning the words of a reported forward to its sender. ``scheduled``: the
+    event is history retained through scheduled work, not what woke this turn."""
+    began = ("a chat event retained through scheduled work, history for this check and not a wake" if scheduled
+             else "a chat event carried from an earlier turn, history for this check and not a wake" if carried
+             else "a chat event that woke this turn")
+    if origin := _mapping(event.get("message")).get("forward_origin"):
+        return (f"{began}: event.actor sent message_text and the connector reports its text "
+                f"origin as {_origin(origin)}; authorship by event.actor is not confirmed; the other keys are host facts")
+    return f"{began}: event.actor wrote message_text; the other keys are host facts"
+
+
+def place_occasion(typed, metadata, notes):
+    """Standing words at capture, only where different from the current notes read for this call."""
+    from ouroboros.schedule_contract import carried_live_capture, scheduled_run
+
+    at_event = typed.pop("notes_at_event", None) or []
+    place_id = (typed.get("place_at_event") or {}).get("place_id") or _mapping(metadata.get("focus")).get("place_id")
+    circle_then, now = typed.pop("circle_at_event", None), [n for n in notes if n["place_id"] == place_id]
+
+    def versions(rows):
+        return sorted((str(n.get("text")), str(n.get("author")), str(n.get("at") or "")) for n in rows)
+
+    if versions(at_event) != versions(n for n in now if "circle" not in n):
+        typed["notes_at_event"] = at_event
+    circle_now = next(({"name": n["circle"], "text": n["text"], "text_author": n["author"], "placed_by": n["placed_by"]}
+                       for n in now if "circle" in n), None)
+    if (circle_then or {}).get("text") and circle_now != {key: circle_then.get(key) for key in (
+            "name", "text", "text_author", "placed_by")}:
+        typed["circle_at_event"] = circle_then
+    frame = (SCHEDULED_FRAME if scheduled_run(metadata) else CARRIED_PLACE_FRAME if carried_live_capture(metadata)
+             else "the place event captured for this work")
+    return {"source": "initial_text", "host_frame": frame, **typed}
+
+
+def continued_wake_occasion(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """The previous opening as already carried by Continue, not a live event or owner authority."""
+    from ouroboros.api_continuation import successor_sources
+
+    wake = _mapping(successor_sources(metadata).get("wake"))
+    if wake.get("source") != "consciousness_wake":
+        return {}
+    text = wake.get("observed_text")
+    if not isinstance(text, str) and not isinstance(wake.get("focus"), Mapping):
+        return {}  # an own-clock wake with no event words: its reason rides the work's own record
+    return {"source": "initial_text", "host_frame": WAKE_FRAME,
+            "event": {key: wake[key] for key in ("wake_cause", "wake_reason", "focus", "reported") if key in wake},
+            **({"attachments": files} if (files := _mapping(wake.get("staged_attachments"))) else {}),
+            **({"message_text": text} if isinstance(text, str) else {"message_text_status": "not recorded"})}
+
+
+_ROUTE_FIELDS = ("provider", "account_id", "conversation_id", "thread_id")
+
+
+def _landing(event: Mapping[str, Any]) -> tuple[str, str, str, str] | None:
+    """The separate route an automatic reply was retained for (``event.destination``, read as
+    ``place_guard._reply_route`` does): its transport or provider, an account (``*``: any), its conversation and
+    thread; ``None`` naming no route."""
+    route = _mapping(event.get("destination"))
+    provider = str(route.get("provider") or route.get("transport") or "")
+    conversation, account = str(route.get("conversation_id") or ""), str(route.get("account_id") or "")
+    if not (provider and conversation):
+        return None
+    return provider, "" if account == "*" else account, conversation, str(route.get("thread_id") or "")
+
+
+def exact_route(record):
+    """Lossless delivery identity; the serialized conversation key is not reversible."""
+    route = tuple(record.get(key) for key in _ROUTE_FIELDS)
+    return route if all(isinstance(part, str) for part in route) and all(route[:3]) and route[1] != "*" else None
+
+
+def _delivered_event(identity, message, *, wake, route, text, actor, authority):
+    """The exact message retained for coverage, with the sender and words that reached this work."""
+    from ouroboros.dialogue_provenance import reaction_fact
+
+    message = _mapping(message)
+    if not identity or reaction_fact(message):
+        return {}
+    actor = _mapping(actor)
+    sender = _account({**actor, "id": actor.get("platform_actor_id") or actor.get("id")})
+    return {"source_event_id": str(identity), "message": dict(message), "wake": wake,
+            **(dict(zip(_ROUTE_FIELDS, route)) if route else {}),
+            **({"text": text} if isinstance(text, str) else {}),
+            **({"sender": sender} if sender else {}), "actor": dict(actor),
+            **({"attachments": files} if (files := staged_attachment_facts(authority)) else {})}
+
+
+def delivered_mail_event(entry, arrival):
+    """The mailbox's host-stamped route and the text/actor in its one rendered input; no history or context payload."""
+    raw = entry.get("text")
+    try:
+        body = _mapping(json.loads(raw)) if isinstance(raw, str) else {}
+    except ValueError:
+        body = {}
+    from ouroboros.presence_bindings import conversation_key
+
+    key = _mapping(entry.get("sender_origin")).get("conversation_key")
+    route = exact_route(arrival)
+    if (route is None or conversation_key(*route) != key or body.get("conversation_key") not in (None, key)
+            or body.get("source_event_id") not in (None, arrival.get("source_event_id"))):
+        route = None  # a missing or disagreeing copy proves neither address
+    return _delivered_event(arrival.get("source_event_id"), arrival.get("message"),
+                            wake=arrival.get("wake") is not False, route=route, text=body.get("event"),
+                            actor=body.get("actor"), authority=body)
+
+
+def delivered_reentry_events(rows):
+    """Whole incoming rows in the reentry note, never imports, deliveries, or reactions (the latter have no anchor)."""
+    for row in rows:
+        if (row.get("direction") == "in" and row.get("type") != "presence_delivery"
+                and not isinstance(row.get("historical_import"), dict)):
+            transport = _mapping(row.get("transport"))
+            actor = _mapping(transport.get("actor")) or {"display_name": row.get("sender_label"),
+                                                        "platform_actor_id": row.get("sender_session_id")}
+            delivery = _delivered_event(row.get("client_message_id"), transport.get("message"), wake=False,
+                                        route=exact_route(transport), text=row.get("text"), actor=actor, authority=row)
+            if delivery:
+                yield delivery
+
+
+def _late_message(row):
+    """One selected delivered message as evidence, never the speaker's authority or proof of text authorship."""
+    message = _mapping(row.get("message"))
+    text, facts = row.get("text"), _message_facts(message)
+    origin, sent = facts.pop("forward_origin", None), facts.pop("sent_at", None)
+    facts.pop("message_id", None)
+    actor = _mapping(row.get("actor"))
+    sender_facts = {key: actor[key] for key in ("platform_actor_id", "id", "kind", "authenticated", "origin", "is_bot",
+                                              "sender_chat") if key in actor}
+    return {"source_event_id": str(row["source_event_id"]), "sender": row.get("sender") or "sender not recorded",
+            "text_source": "recorded delivery; no owner authority",
+            **({"sent_at": sent} if isinstance(sent, str) else {}),
+            **({"text": text} if isinstance(text, str) else {"text_status": "not recorded with this delivery"}),
+            **({"reported_text_origin": origin} if origin else {}), **({"sender_facts": sender_facts} if sender_facts else {}),
+            **({"message_facts": facts} if facts else {}),
+            **({"attachments": row["attachments"]} if row.get("attachments") else {})}
+
+
+def place_call_message(ctx, metadata, name, args, place, ext_tool):
+    """The one place message the proposed action addresses. Use the resolved route or a proved waking-message gesture.
+
+    A connector tool supplies its message selector; an automatic reply instead uses the actual covered input.
+    No event from another route is shown here, and an unrelated call gets no later context at all.
+    """
+    if unverified_place_capture(metadata):
+        return {}
+    from ouroboros.own_sends import message_identity
+    from ouroboros.presence_continuation import covered_reply_event
+    from ouroboros.place_reply import _gesture_on_waking_message
+    from ouroboros.tool_effects import EFFECT_GESTURE, argument_value, connector_of, effect_of
+
+    presence = _mapping(metadata.get("presence"))
+    event = _mapping(presence.get("event"))
+    route = exact_route(event) if presence.get("binding_id") and event.get("source_event_id") else None
+    routes = {exact_route(found) for row in place.get("places", ()) for found in row.get("routes", ())}
+    same = bool(route and place.get("attributable") is True and routes == {route})
+    # An automatic reply can land outside the conversation it answers: its retained destination is then a separate
+    # route, the one the place facts name. The source stays the event's own, where an anchor is read and matched alone.
+    if not same and name == "place_reply" and route and place.get("attributable") is True:
+        same = bool((landing := _landing(event)) and landing != route and {
+            tuple(str(_mapping(found).get(key) or "") for key in _ROUTE_FIELDS)
+            for row in place.get("places", ()) for found in row.get("routes", ())} == {landing})
+    if name == "place_reply":
+        anchor = covered_reply_event(ctx, metadata) or event
+        if not anchor.get("source_event_id"):
+            return {}
+        if not same or exact_route(anchor) != route:
+            return {"reply_anchor": {"source_event_id": anchor["source_event_id"],
+                                     "text_status": "not established for this route"}}
+        if anchor is event:
+            return {}  # the opening is already on the evidence surface
+        address = message_identity(route[2], anchor.get("message"))
+        return {"reply_anchor": {**_late_message(anchor), **({"message_id": address[1]} if address else {})}}
+    effect = effect_of(name, ext_tool=ext_tool, ctx=ctx, args=args)
+    # The selector belongs to the published declaration, not a field guessed from provider arguments.
+    ident = argument_value(args, effect.message) if effect.declared and effect.message else None
+    if type(ident) not in (str, int) or not (identity := str(ident).strip()):
+        return {}
+    if (not same and route and not (place.get("problem") or place.get("places_unreadable"))
+            and effect.effect == EFFECT_GESTURE and not argument_value(args, effect.thread)
+            and (connector := connector_of(name, ext_tool)) and connector == presence.get("transport_skill")
+            and _gesture_on_waking_message(metadata, effect, args)):
+        # A threadless gesture can identify the exact waking message, but cannot borrow a different account or
+        # narrow a contradictory resolved route. With no matched place, the call must name the account itself.
+        untargeted_thread = (*route[:3], "")
+        same = ((not routes or routes == {untargeted_thread})
+                and (str(args.get("account_id") or "") == route[1]
+                     or (place.get("attributable") is True and routes == {untargeted_thread})))
+    return {"addressed_message": captured_target(event, identity, same_route=same, waking_text=presence.get("observed_text"),
+                                                  delivered=getattr(ctx, "_presence_delivered", None) or ())}
+
+
+def captured_target(event: Mapping[str, Any], identity: str, *, same_route: bool, delivered=(), waking_text=None) -> dict[str, Any]:
+    """Find one already captured message by its platform id, never by matching words or by opening a store.
+
+    A thread snapshot belongs to the admitted event's route. Keep explicit empty text; disagreeing captures prove
+    neither one current revision nor its author. No returned text has owner authority.
+    """
+    from ouroboros.own_sends import message_identity
+
+    field = {"message_id": identity}
+    if not same_route:
+        return {**field, "text_status": "not established for this route"}
+    from ouroboros.dialogue_provenance import reaction_fact
+
+    message = _mapping(event.get("message"))
+    origin = message_identity(event.get("conversation_id"), message)
+    wake = event.get("source_event_id") if origin and origin[1] == identity and not reaction_fact(message) else None
+    route = exact_route(event)
+    matching = {wake: ({**field, "text_source": "the waking message above"},
+                       _first(message, "previous_source_event_id"))} if wake else {}
+    for row in delivered:
+        if (route is None or exact_route(row) != route
+                or not (address := message_identity(route[2], row.get("message")))
+                or address[1] != identity):
+            continue
+        revision = row["source_event_id"]
+        previous = _first(_mapping(row.get("message")), "previous_source_event_id")
+        candidate = ({**field, **_late_message(row)}, previous)
+        if (revision == wake and row.get("text") == waking_text
+                and _message_facts(_mapping(row.get("message"))) == _message_facts(message)
+                and _first(_mapping(row.get("actor")), "platform_actor_id", "id")
+                == _first(_mapping(event.get("actor")), "platform_actor_id", "id")):
+            continue  # the opening carries this very revision; do not repeat its content
+        if revision in matching and matching[revision] != candidate:
+            return {**field, "text_status": "ambiguous among the delivered messages"}
+        matching[revision] = candidate
+    if matching:
+        return _selected_revision(matching) or {**field, "text_status": "ambiguous among the delivered messages"}
+    return _snapshot_target(event, message, identity)
+
+
+def _selected_revision(matching):
+    """A unique, connected chain of provider predecessors, not the order in which replies reached us."""
+    tips = matching.keys() - {previous for _, previous in matching.values()}
+    if len(tips) != 1:
+        return None
+    tip = cursor = next(iter(tips))
+    visited = set()
+    while cursor in matching and cursor not in visited:
+        visited.add(cursor)
+        cursor = matching[cursor][1]
+    return matching[tip][0] if cursor not in matching and visited == matching.keys() else None
+
+
+def _snapshot_target(event, message, identity):
+    """A captured reply or thread is fallback evidence, not a live estimate of the current revision."""
+    from ouroboros.presence_context import _thread_author, _thread_time
+
+    field = {"message_id": identity}
+    reply = _mapping(message.get("reply_to_message"))
+    reply_ids = {str(value).strip() for value in (reply.get("message_id"), message.get("reply_to_message_id"))
+                 if type(value) in (str, int) and str(value).strip()}
+    if identity in reply_ids:
+        if len(reply_ids) > 1:
+            return {**field, "text_status": "ambiguous in the waking message's reply target"}
+        if reply_word_field(reply) is not None or _connector_files(reply).get("attachments") or non_text_items(reply):
+            return {**field, "text_source": "the waking message's recorded reply target above"}
+    conversation = _mapping(event.get("conversation"))
+    observed = (_mapping(_mapping(conversation.get("thread_history")).get("data")).get("messages"),
+                _mapping(conversation.get("history")).get("rows"))
+    selected = None
+    for row in (row for rows in observed if isinstance(rows, list) for row in rows):
+        row = _mapping(row)
+        # A provider may reuse ts as an id only without an explicit one; disagreeing explicit ids prove neither.
+        ids = {str(value).strip() for key in ("message_id", "id")
+               if type(value := row.get(key)) in (str, int) and str(value).strip()}
+        if not ids and type(row.get("ts")) in (str, int):
+            ids = {str(row["ts"]).strip()}
+        if identity not in ids:
+            continue
+        if len(ids) > 1:
+            return {**field, "text_status": "ambiguous in the captured thread"}
+        field_name = next((key for key in ("text", "body", "caption") if isinstance(row.get(key), str)), None)
+        facts = _message_facts(row)
+        if field_name is None and not (carries_content(row) or facts.get("attachments")):
+            continue
+        origin = facts.pop("forward_origin", None)
+        facts.pop("message_id", None)
+        facts.pop("sent_at", None)
+        user = _mapping(row.get("user"))
+        actor_id, name = ((str(user.get("login") or user.get("id") or ""), str(user.get("name") or ""))
+                          if user else _thread_author(row))
+        candidate = {**field, **({"text": row[field_name]} if field_name else {"text_status": "not recorded in the snapshot"}),
+                     "sender": {"id": actor_id, "name": name},
+                     "sent_at": _thread_time(row), "text_source": "recorded thread snapshot; no owner authority",
+                     **({"reported_text_origin": origin} if origin else {}),
+                     **({"message_facts": facts} if facts else {})}
+        if selected is not None and selected != candidate:
+            return {**field, "text_status": "ambiguous in the captured thread"}
+        selected = candidate
+    return selected or {**field, "text_status": "not recorded"}

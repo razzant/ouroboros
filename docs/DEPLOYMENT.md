@@ -30,6 +30,44 @@ An older release ignores the basis: it creates new work roots under `~/Ouroboros
 its direct server given only APP_ROOT keeps memory in `~/Ouroboros/data`. Set DATA_DIR
 and the three work-root keys explicitly before running one on such data.
 
+**Where new Projects go.** Give “Folder for new projects”
+(`OUROBOROS_SUBAGENT_PROJECTS_ROOT`) a writable, persistent directory separate
+from both the checkout and runtime data, inside a work mapping if `execution`
+is configured. For example, one volume can hold sibling `stateful/` (DATA_DIR)
+and `work/projects/` directories. Setting APP_ROOT to DATA_DIR can put the
+default projects directory inside the data it must avoid. Check saved settings
+and deployment policy as well as the launch environment; saving a blank field
+explicitly selects the basis. Check the result with a new test Project and a
+first task in its checkout. Changing the root leaves existing choices intact.
+With `execution`, the work container needs Git and its own access to the
+remote. Publishing a clone there requires Python 3 and Linux
+`renameat2(RENAME_NOREPLACE)` support on the projects volume.
+
+**Recovering an older clone in the data directory.** Stop writes and back up
+the entire profile and repository privately before separating them.
+
+* For a registered Project, keep the original in place. The folder may also
+  hold room records. Rebuild an independent repository outside the data root:
+  preserve Git history, local branches and stashes, then restore reviewed edits
+  (including staged and untracked files). Leave knowledge, journal, workpad,
+  histories, reflections and `.project.json` behind (PERSISTENCE, `projects/<id>/**`).
+  Never export the mixed directory. Verify HEAD, refs, stash list, diffs and file contents;
+  `git rev-parse --git-dir --git-common-dir` must show independent storage outside
+  runtime data, without `objects/info/alternates`. In the same room use
+  **Working folder → Existing folder**. With managed execution, choose a persistent
+  directory inside the executor's [work mappings](#execution-domain). An agent can attach
+  an allowed local directory outside those mappings, but the executor cannot run commands there.
+  Without managed execution, correct `OUROBOROS_USER_FILES_ROOT` if needed; `manage_project_folder`
+  or API `choose` with a fresh `expected` (CLIENT_CONTRACT §6) also accepts an allowed path.
+  Verify history, journal and the next task's directory. Admitted work keeps its binding.
+* If `state/projects.json` failed to initialize, a clone attempted before
+  initialization can itself look like a room in `<DATA_DIR>/projects/`.
+  Only if the operator can establish that
+  the profile never had a registry and the folder holds solely that abandoned
+  clone, set it aside intact outside data while stopped, verify the copy and
+  retry with the corrected root. Otherwise keep all evidence and use registry
+  recovery (PERSISTENCE, `state/projects.json`); do not reset to an empty list.
+
 One server holds `<data>/state/server.lock` until exit, regardless of repository,
 PID file or port. A second waits briefly for Restart, then exits 2;
 unsupported kernel locks refuse startup. Stop releases predating this lock first.
@@ -70,10 +108,12 @@ does not save wizard choices; what the wizard would have asked keeps its factory
 
 | | Factory value | After completing the wizard on fresh data |
 |---|---|---|
-| Safety coverage | `full`: checks outgoing actions plus selected commands as submitted, without opening the files they run | `light`: checks outgoing actions (background consciousness keeps `full`) |
+| Safety coverage | `light` (Outgoing) for the work you give it: outgoing actions are checked; background consciousness keeps `full` (+ Commands) | the same |
 | Access level | `advanced` | the level chosen |
 | Limits | $200 in total, $50 for one task and its helpers, of known spend | the limits entered |
 | Consciousness | off ($15 over 24 hours once started); on when a copied settings document carries the setup choice | on unless switched off |
+
+`light` sends messages, posts, skills, connectors and starting work to the model checker first. It does not send commands or edits: `run_command`, `run_script`, `verify_and_record`, `start_service`, the file write, edit and patch tools and browser page scripts run on the fixed rules alone, which still guard protected paths. `full` (+ Commands) also checks the commands and edits the fixed rules did not already clear: routine reads, test runs and ordinary edits in the workspace or home usually need no model check, some harmless calls still reach the checker because of their arguments or where they run, and it does not inspect files a command loads or restrict program access. To check commands and edits too, choose + Commands in Settings → Permissions and checks → Work you gave it, set `OUROBOROS_SAFETY_MODE=full` (while no level is saved: a saved one wins), or set a deployment policy floor `safety.min_coverage: full` (below). An existing settings file that holds no level keeps `full`. A server that ran an earlier release without one moves to `light` too, unless `OUROBOROS_SAFETY_MODE` or a `full` floor decides its level, and its owner is told so once in the chat, at the first start of this version after the owner has written to it (such notices come at a start, never mid-run); a save that creates the file before that start leaves it on `light`, untold. See [Safety and runtime mode](architecture/06-1-loop-tools-and-safety.md#safety-and-runtime-mode) for coverage.
 
 Reviewers and helpers are proposed from the reachable Main at each read (none while
 the keys present do not settle which provider serves Main) until they are edited on
@@ -95,7 +135,14 @@ Settings if the two differ.
 
 Permissions reports both Safety levels for new work, including forwarded
 `OUROBOROS_SAFETY_MODE` and `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` where the file
-leaves them to the environment. If an existing file lacks the own-life key, boot
+leaves them to the environment. The first save that creates the file, when it makes no
+coverage choice of its own, saves both: background consciousness `full`, and your work
+`light` unless `OUROBOROS_SAFETY_MODE`
+is set or a deployment policy floor refuses `light`, which then keeps deciding. So with
+no settings file a level set only by `OUROBOROS_CONSCIOUSNESS_SAFETY_MODE` gives way to
+the saved `full` at the first save; choose it in Settings to keep it. A saved level wins
+over the variable, the `light` an earlier setup wizard saved included; change it in
+Settings. If an existing file lacks the own-life key, boot
 or task admission can save its compatibility value (CLIENT_CONTRACT §9). A deployment
 policy file (below) can cap the Access level and raise the minimum coverage.
 
@@ -156,6 +203,12 @@ Dashboard → Updates keeps Pillow 12.3 and filelock 3.32.2 without those fixes.
 Plain pip installs on 3.10 have no new filelock requirement. Only a new
 application package or image changes the interpreter.
 
+On Python 3.11+ the runtime lock installs Starlette 1.11.1. On 3.10, Update
+keeps Starlette 1.6.0 and delivers the multipart decoding and route matching
+fixes in `ouroboros/starlette_backport.py`. They apply in memory at server
+startup, only to 1.6.0. If your deployment manages dependencies, install the
+updated `requirements-runtime.lock` in the serving environment before restart.
+
 On Unix, keep the Hugging Face model cache (normally `~/.cache/huggingface/hub`;
 overridable with `HF_HOME` or `HF_HUB_CACHE`) in a directory other accounts cannot
 modify. With the old lock library, a cache writable by other users can allow
@@ -214,17 +267,20 @@ brings Pillow 13 and filelock 4.3.3. A locked source checkout on Python 3.10 kee
 Pillow 12.3 and filelock 3.32.2; recreating its environment on Python 3.12
 (`uv sync --locked --extra browser --group dev --python 3.12`) brings both.
 
-The move leaves what only the old app reads; delete it once that app is gone:
-`state/python-userbase/lib/python3.10` (Windows `Python310`; usually a few MB)
-and the managed container's `/ouroboros/body/venv` (the whole old lock, hundreds
-of MB). The `cpython-310` files in `state/pycache.noindex` are compiled bytecode,
-often hundreds of MB; deleting them, or the whole folder, is safe at any time.
+After retiring the old app, you can delete `state/python-userbase/lib/python3.10`
+(Windows `Python310`; a few MB) and the old container's `/ouroboros/body/venv`
+(whole lock, hundreds of MB). Ordinary sweeps reclaim aged earlier CPython bytecode (e.g. 3.10 on 3.12).
+Deleting `state/pycache.noindex` only costs recompilation.
 
 ## Containers
 
 Two images, one recipe file: [`packaging/docker/compose.yaml`](../packaging/docker/compose.yaml)
 is the executable recipe for both, built from the repository root. Run one
-profile per volume set; never point two containers at one data volume.
+profile per volume set; never point two containers at one data volume. Without the
+Compose plugin, install it, or carry the `image` service's keys over to the plain
+`docker` CLI by hand, naming its volumes as Compose does (`ouroboros_image-data`,
+`ouroboros_image-work`, `ouroboros_image-home`) so that a later switch to Compose reads
+the same data.
 
 | | Immutable image (`ouroboros-web`) | Managed body (`ouroboros-managed`) |
 |---|---|---|
@@ -251,7 +307,21 @@ data stay; packages that lived only in the old venv do not.
 a missing password only warns and the gate then admits every request, so a
 published port without it exposes the whole owner surface. The recipes publish on
 `127.0.0.1`; set the password before publishing further, or keep the port
-unpublished. Packaging adds no stronger boundary of its own.
+unpublished. Packaging adds no stronger boundary of its own. To publish on another
+address, pass a password of your own and replace `192.168.1.20` with the server's own
+address: the shell refuses this command while the variable is unset or empty, and
+without `--service-ports` only its own `-p` applies. Like every one-off below, it
+replaces a running instance of the service, so stop that first (Ctrl-C, or
+`docker compose -f packaging/docker/compose.yaml --profile image stop`).
+
+```bash
+OUROBOROS_NETWORK_PASSWORD="${OUROBOROS_NETWORK_PASSWORD:?set your own password}" \
+  docker compose -f packaging/docker/compose.yaml run --rm \
+  -e OUROBOROS_NETWORK_PASSWORD -p 192.168.1.20:8765:8765 image
+```
+
+Or keep the loopback port and reach it from another machine through an SSH tunnel:
+`ssh -L 127.0.0.1:8765:127.0.0.1:8765 <host>`.
 
 **Managed body.** `docker build --target managed --build-context
 ouroboros-seed=<dir> .` takes a released seed, the `repo.bundle` and
@@ -418,6 +488,14 @@ the last `X-Forwarded-For` entry that is not such a proxy:
   beside the `expected=` origin it saw.
 - Visitors who are not loopback need `OUROBOROS_FILE_BROWSER_DEFAULT` for Files;
   without it the path-addressed `/api/files/*` operations refuse them.
+- `OUROBOROS_MCP_PUBLIC_BASE=https://host[:port]` (public HTTPS origin, no path)
+  serves `/auth/mcp-client.json` without a password for sign-ins there or by a
+  tool. Without it, new tool sign-ins normally use loopback. A plain HTTP LAN
+  browser also falls back to loopback. A saved owner-registered client at the
+  same issuer keeps its HTTPS callback even for tool sign-in. For manual setup,
+  register the exact return address shown by `begin`; enter the app ID and any
+  secret under Details in Extensions → MCP servers. On desktop, use `127.0.0.1`
+  or `[::1]` when the port differs from 8765.
 
 With or without a password, on loopback too, the core answers another site's
 page with HTTP 403, including at the WebSocket handshake (browsers usually report
@@ -433,49 +511,75 @@ rebinding) is not told apart either.
 
 ## Extra CA Certificates
 
-Ouroboros verifies its own provider calls (OpenRouter, OpenAI-compatible endpoints,
-Anthropic, GigaChat, model catalogs and Provider Test) against the `certifi`
-bundle, and its remote MCP servers against what httpx trusts by default (`certifi`,
-or the file or directory `SSL_CERT_FILE` or `SSL_CERT_DIR` names), never the
-operating-system store. A deployment behind a TLS-inspecting
-proxy, or one that talks to an endpoint signed by a CA these lack (for
-example the Russian Trusted Root CA behind GigaChat or a bank's MCP server), sets
-`OUROBOROS_EXTRA_CA_BUNDLE` to a PEM file holding the missing CA certificates.
-The file is added on top of the defaults, so every other provider keeps working;
-an unreadable file or one without certificates (for example, a revocation list
-alone) fails the call instead of silently falling back to the defaults. In Docker,
-mount the file and pass the setting:
+For a TLS-inspecting proxy or an endpoint signed by a CA the defaults lack (for
+example, GigaChat's Russian Trusted Root CA), set **Settings → Host computer →
+Advanced → Extra certificate bundle**. Otherwise leave the field empty. Enter the
+full path to a regular PEM file with plain `CERTIFICATE` blocks and no byte-order
+mark, and keep it in place. Use certificates only from an organization you trust:
+affected clients can trust this CA for any HTTPS host. The bundle adds to
+`certifi` for provider calls (including model catalogs, Test, pricing and capability
+probes) and to httpx's default trust for HTTPS MCP and the app's pinned Node and
+Claudexor downloads (`SSL_CERT_FILE` or `SSL_CERT_DIR` when set, otherwise `certifi`).
+These clients do not read the OS store. Certificate and hostname checks stay on;
+an unreadable file or one with no certificates (such as a revocation list alone)
+fails the affected call. In Docker, mount the file and pass the same setting:
 
 ```bash
-docker run --rm -p 127.0.0.1:8765:8765 \
+docker compose -f packaging/docker/compose.yaml run --rm --service-ports \
   -v "$PWD/extra-ca.pem:/certs/extra-ca.pem:ro" \
-  -e OUROBOROS_EXTRA_CA_BUNDLE=/certs/extra-ca.pem \
-  ouroboros-web
+  -e OUROBOROS_EXTRA_CA_BUNDLE=/certs/extra-ca.pem image
 ```
 
-On a desktop install the same key lives in Settings → Host computer → Advanced. It covers the
-provider calls (model requests, model catalogs, Provider Test, pricing and
-capability probes) and remote MCP servers at `https` addresses: their listing, calls and Test, and
-their sign-in (discovery, registration, code exchange, refresh and revocation). Certificate
-and hostname checks stay on. Behind a TLS-inspecting proxy the file verifies the server as the
-proxy presents it; the hop to a proxy reached over `https` keeps httpcore's certifi check, so
-the file can help with the server's certificate, not with the proxy's own. A server at an `http` address never reads the
-file, nor does its sign-in, even with an `https` authorization server. A saved path serves at once
-the listing, Test and sign-in steps of the Settings page and of the browser's return page, and
-new tasks; a task already running keeps the value it started with, and a path written into the
-settings file by hand takes effect after a restart. Changing only the TLS path relists the enabled `https` servers. An enabled local
-(stdio) server given the setting through `env_from_settings` receives the literal value;
-a change to that value relists all enabled servers, including `http` and `stdio`. A skill
-that uses the setting updates its catalog as for any change to its settings. Replacing the
-file's contents under an unchanged path takes effect at the next connection, so press
-Refresh on a server whose listing already failed. An unusable file, or a certificate refused
-while connecting, stops a sign-in step before anything changes at the provider: its words give
-the next step, the path, host and OpenSSL's text wait under Details, and the page the browser
-came back to offers Finish sign-in for that same return once it is fixed; sign-out still forgets
-the local tokens. Everything else keeps its own
-trust store: `git`, `uv`, `pip`, the Claudexor engine and its runtime downloads, the Telegram
-skill, local (stdio) MCP servers, skills' own service sign-ins, the web-search scraper and
-the browsers.
+`run` is one-off (no restart policy; memory stays in the volumes). For a lasting
+service put the mount and variable under `services.image` in a Compose override
+passed as a second `-f`. Use an absolute path inside the container. Only an explicit
+save of this setting overrides the launch value; saving other settings leaves it
+inherited. Clearing the field overrides the launch value with no extra bundle.
+Undoing a change from an inherited value restores inheritance. Keep the mount in
+place while it supplies the configured file.
+
+**After saving or undoing:** Provider Test and HTTPS MCP listing, Test and sign-in
+use the current path at once, including on the browser's return page. New tasks
+take it; running tasks keep their starting path. Hand-editing the settings file
+needs a restart for the running host's settings. The next app download of a
+missing pinned Node or Claudexor archive reads the current setting; build fetches
+do not use it. A path change relists enabled HTTPS MCP servers, or all enabled
+servers if a local stdio server takes the literal setting via `env_from_settings`.
+Skills using it update their catalogs as for other settings changes. Provider
+and HTTPS MCP clients pick up a replacement at the same path on the next
+connection: press Refresh if listing failed.
+
+**HTTPS MCP:** the extra trust covers listing, calls, Test and sign-in (discovery,
+registration, code exchange, refresh and revocation). An HTTP server and its
+sign-in never use it, even with an HTTPS authorization server. The file verifies
+the server as a TLS-inspecting proxy presents it, not an HTTPS proxy's own hop
+(httpcore keeps its certifi check). An unreadable file or refused certificate stops
+the sign-in step before the provider changes anything. Details give the path,
+host and OpenSSL error; once fixed, use Finish sign-in on the same return page.
+Sign-out still forgets local tokens.
+
+**Claudexor:** Ouroboros reads the path when starting its own local engine, never on
+attach. Use **Restart Claudexor** on a provider page under **Subscriptions** in
+**Accounts and keys** to apply the change. Restarting the app can leave the engine running.
+A bad PEM can block a needed download; an installed runtime can start without it.
+**Diagnostics** reports which environment variables were set or kept and why the
+file was refused, if applicable. This is shown only for a live engine started by
+this server process. It can be absent after an app restart; **Restart Claudexor**
+checks the current setting on a fresh engine start.
+
+`NODE_EXTRA_CA_CERTS` serves Node and its programs, including installers; Codex
+can read `CODEX_CA_CERTIFICATE` when building a client. Explicit Node or Codex
+variables win even if empty; a nonempty `SSL_CERT_FILE` also takes precedence over
+this setting for Codex. The status describes the launch environment, not proof
+that a harness used it: for example, Claudexor 6.7.0 did not forward the bundle to
+clean Codex sessions or sign-in.
+
+Other paths use their own trust configuration: browser traffic, Live Conversation,
+skill installation, the Telegram skill, skills' own service sign-ins, the web-search
+scraper, `git`, `uv`, `pip`, and local stdio MCP servers unless explicitly passed the
+setting, as does the Chromium download for the built-in browser.
+`claudexor remote install` has its own downloads for the other server; they are
+separate from the app's pinned downloads.
 
 ## Deployment Policy File
 
@@ -533,18 +637,20 @@ Supervisor route checks.
   the document's own value. A local checker's server starts only with the model, template and
   port its saved settings name; Stop stays available.
 - `safety.allowed_exits` lists the exits left open, each once; `[]` closes these three at every
-  Access level. `repeat_after_dangerous`: the agent's identical call from a later step lets a
-  returned DANGEROUS call of any tool through in Cyber Pro. `release_after_dangerous`: an employee's
+  Access level. `repeat_after_dangerous`: the same task's identical call from a later step lets a
+  returned DANGEROUS call of any tool through once in Cyber Pro. `release_after_dangerous`: an employee's
   answered card holding the exact words and destination (any other call: the exact call) releases
   a returned DANGEROUS call, which outside that Cyber exit waits for it. `release_unjudged`: the
-  same card releases a call without a verdict. A card may precede the send; it proves no
-  assessment. Closed exits leave a returned call refused, or an unjudged call waiting for a check.
+  same card can release a call without a verdict. Both card exits require a current answer: later or
+  unordered employee input requires a reading; an unavailable checker cannot release a stale card.
+  A card may precede the send; it proves no assessment. Closed exits leave a returned call refused,
+  or an unjudged call waiting for a check.
   Under every list, a later message or card answer of the employee in the same work earns a waiting
-  DANGEROUS call one new reading on new evidence, not a release.
+  or repeated flagged call one new reading on new evidence, not a release.
   Unretained verdicts still prevent unchecked release in the same context; losing all state
   requires a fresh check unless unchecked release is enabled. An explicit list never gains another
   exit implicitly. Omitted, the ordinary exits remain except `release_unjudged` under `safety.checker`,
-  where naming it weakens mandatory checking. A SUSPICIOUS call passes on a later identical call.
+  where naming it weakens mandatory checking. A SUSPICIOUS call passes once on a later identical call.
 - `rules` (at most 64,000 UTF-8 bytes) reach every acting mind, delegated session and Safety
   check as the organization's rules, beside the employee's own, which cannot relax them.
 - `extensions.required` names up to 16 installed extensions that must run, each by `name` (its
@@ -664,8 +770,9 @@ service on a trusted Linux host and the work in containers of its own:
   work needs: private copies of work repositories and a native skill-payload run's copy (`copies`), a
   native run's read-only inputs (a session scratch its task owns and retires with it), session scratch
   and package download caches, private Git indexes (`tmp`), and each installed script skill's reviewed
-  payload (`skills/<name>/<content hash>`, verified against the service's digests before every run and
-  replaced if changed) with its dependencies built there (Python packages with the image's own `python3`
+  payload (`skills/<name>/<content hash>`). Each run verifies its files, executable bits and directories.
+  Replacing the installed folder refreshes this copy even at the same hash. Dependencies are built there
+  (Python packages with the image's own `python3`
   and pip, which Ouroboros does not update). Without it, these are refused; nothing falls back to the service.
 - `dedicated_containers` belong to this installation alone. Panic sends one `docker kill` to the
   identities this server measured at its start (at Panic itself, when it had none) and never waits
@@ -685,6 +792,24 @@ service on a trusted Linux host and the work in containers of its own:
   turning it off excepted. A new extension or version arrives with the next pins and start. Trust
   does not apply to instruction or script skills, MCP servers or native sessions: they follow the
   work domain's rules above.
+
+The Project folder picker and both owner saves, including local terminal attachment, stay within
+`path_mappings` intersected with `OUROBOROS_USER_FILES_ROOT` if set. Use a direct ancestor of the
+mappings or a directory inside one, with its physical or configured mapping prefix and no links
+below it. The picker skips unavailable starting folders and never falls back to the service home.
+For a host path the most specific mapping
+wins, with ties in declaration order. The executor's address must map back to that host path: a
+nested mount can hide a directory while its own source remains selectable. If a mount shadows
+`<staging_root>/copies`, fix that mapping before creating or cloning a new project folder. An
+existing folder can still be viewed or selected when it is separate from the staging paths seen
+by both the service and the executor. A mounted
+directory can represent an entire volume, so **Initialize Git** applies only to the folder explicitly
+selected. It refuses a snapshot across a shadowing mount. The work executor creates the snapshot
+and local exclusions and checks mapped worktrees on save, inspection and admission. These Git
+probes use executor custody even when inspecting a folder; listing names and Git markers uses held
+directories only. If the executor reports Git missing, a plain folder without Git metadata still works.
+Preflight reads project manifests in this same domain. Commands and services keep the mapped
+working directory; if the selected folder is missing or has become a link, launch refuses it.
 
 A path belongs to the work by its spelling inside a mapping, whatever a link there resolves to now.
 Every effect on it runs in the work container under the executor's custody (`work_domain`): file
@@ -748,3 +873,16 @@ deployment connects a destination of its own.
   refuses or cannot be reached is shown there while work and the local logs go on.
   Failures that happen before the extension loads stay in the local logs only,
   as do the launcher's and the Claudexor daemon's.
+- `history_reads` in `logs/supervisor.jsonl` (`supervisor_load`) reports two measurements.
+  Cause groups time GET endpoint exits, including unanswered exits with no status or
+  bytes. `read_paths` (`n`, `total_ms`, `max_ms`) records reader work: `server` times each
+  inline build, including exceptions; `child` times admitted dispatch, including input
+  capture, through a complete status reply, including HTTP refusals returned by the child.
+  Slot waits, server-side refusals before a build and child failures without complete
+  status replies do not count. A HEAD that produces timed work counts only by path.
+  Path counts follow completion, even after a client leaves; they can differ from GET
+  counts, and elapsed times can overlap. In an observed window an absent path has no
+  recorded completions. An idle supervisor defers publication, and exit can lose the
+  open window. Compare server PSS with the row's UTC `ts` and `window_sec`;
+  `room_history_reader_fallback` in `logs/server.log` names changes in fallback cause.
+  A rise in both server reads and PSS does not establish a cause.

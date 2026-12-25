@@ -18,13 +18,14 @@ from __future__ import annotations
 from contextlib import ExitStack
 
 from types import SimpleNamespace
-from ouroboros.owner_pause import run_operation, OwnerPauseRefused
+from ouroboros.delegate_engine_claims import ordinary_sender, start_claim_policy
+from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 
 from ouroboros.config import runtime_setting
 from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, monotonic_now, operation_wait_scope
 
 import asyncio
-import hashlib
 import json
 import logging
 import time
@@ -42,9 +43,11 @@ from ouroboros.review_slot_cancel import (  # noqa: F401 — re-exported seam su
 from ouroboros.review_dispatch import bind_api_review_paid_stamp, invoke_late_review_paid_stamp, invoke_review_paid_stamp, review_operation_binding
 from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES, BillingAuthorityUnavailable
 from ouroboros.delegate_custody_usage import (
-    ReviewAttemptCosts, model_identity_delta, observe_failed_review_send, observe_session_usage, run_names,
+    ReviewAttemptCosts, observe_failed_review_send, observe_session_usage, run_names, session_model_delta,
 )
 from ouroboros.delegate_start_instructions import READONLY_SOURCE_SCOPE
+from ouroboros.helper_receipt import service_gap_fact
+from ouroboros.review_frames import frames_for_send, send_with_frames
 from ouroboros.triad_review import (
     TWO_PART_SESSION_OUTPUT_SCHEMA,
     default_output_contract,
@@ -57,20 +60,21 @@ from ouroboros.deadline_utils import (
 )
 from ouroboros.config import get_finalization_grace_sec
 from ouroboros.review_session_custody import (
-    checkpoint_pending_invocation, failed_start_seat_evidence, settle_unbound_review_start,
-    recover_review_start,
-    recorded_review_shape,
-    review_recovery_facts, continuation_send_admitted, rejoin_recorded_review,
-    continuation_send_source, refuse_budget_pausing_send, continuation_held,
-    join_recorded_review_continuation, stopped_review_failure, full_session_answer,
+    REVIEW_START_LOOKUP_ONLY, bind_review_session_run, checkpoint_pending_invocation, failed_start_seat_evidence,
+    fresh_unsent_close_error, full_session_answer, join_recorded_review_continuation, pin_credit_review_launch,
+    continuation_send_source, recorded_review_shape, recover_review_start, refuse_budget_pausing_send,
+    rejoin_recorded_review, review_prepaid_start, review_recovery_facts, review_start_after_refusal, review_start_failure,
+    review_start_submission, send_review_start, settle_unbound_review_start, stopped_review_failure,
+    retire_orphaned_review_registration as _retire_orphaned_review_registration,
 )
 from ouroboros.review_session_preparation import (
-    prepare_review_session_request, render_review_session_prompt, sent_review_output_schema,
+    effective_route_carries_schema, prepare_review_session_request, prepare_review_transfer,
+    render_review_session_prompt, review_poll_window, review_rejoin_prompt, review_route_capabilities,
+    require_review_start_current, sent_review_output_schema, staged_start_options,
 )
 from ouroboros.review_seat_outcome import contract_parts
-from ouroboros.review_session_usage import (review_event_identity, session_custody_attribution,
-                                             session_failure_identity, session_invocation_fields, session_usage_facts, session_usage_chain,
-                                             combined_session_usage as _combined_session_usage)
+from ouroboros.review_session_usage import (pending_custody_facts, review_event_identity, session_custody_attribution,
+                                             session_failure_identity, session_invocation_fields, session_usage_facts, session_usage_chain)
 if TYPE_CHECKING:  # annotations only — importing the substrate here would cycle
     from ouroboros.review_substrate import ReviewRequest, ReviewSlot
 
@@ -110,7 +114,7 @@ class ReviewRouteUnavailable(RuntimeError):
 
     A missing route fails loudly on its own slot; it never falls back to another
     route, model, or profile. ``code`` is the machine-readable refusal vocabulary
-    (a ``route_health`` reason or a site code); "" is an uncoded raise. ``held_before_send``: a temporary pause refused
+    (a ``route_health`` reason or a site code); "" is an uncoded raise. ``held_before_send``: a control or source check refused
     a selected continuation whose START is durably never handed off (``never_handed_off``), so its token keeps the fate
     it had (``review_custody``).
     """
@@ -121,11 +125,10 @@ class ReviewRouteUnavailable(RuntimeError):
         self.held_before_send = bool(held_before_send)
 
 class ReviewPollUnavailable(ReviewRouteUnavailable):
-    """A LIVE delegated review session could not be observed (#1547): the run started
-    and remains the slot's paid attempt, but every read of it failed (transport, read
-    timeout, 5xx, unreadable body) up to the slot deadline and the deadline cancel/verify
-    was unreachable too. Nothing terminal is known, so the attempt is NOT settled:
-    custody projects it ``in_flight`` for a later attach-only observation."""
+    """A bound review run remains the slot's paid attempt but cannot be observed here:
+    the selected gateway did not prove its store, or reads through the slot deadline
+    and the deadline cancel/read-back failed (#1547). Custody stays ``in_flight`` for
+    a later attach-only observation; no terminal or negative receipt is implied."""
 
     def __init__(self, message: str, *, run_id: str) -> None:
         super().__init__(message, code="review_poll_unavailable")
@@ -153,9 +156,6 @@ class ReviewSessionWaitingOnUser(RuntimeError):
     deliberate non-goal (owner: no host-wait for a review lane; see docs/ARCHITECTURE.md).
     """
 
-_DELIVERY_RANK = {"api_chat": 0, "native_tool_rounds": 1, "agent_session": 2}
-
-
 def slot_delivery(slot: Any) -> str:
     """The delivery a slot runs on — `api_chat` (packet), `native_tool_rounds`
     (an api row bound to a configured subagent) or `agent_session` — the same
@@ -163,13 +163,6 @@ def slot_delivery(slot: Any) -> str:
     if getattr(slot, "route", None) is ReviewRouteKind.AGENT_SESSION:
         return "agent_session"
     return "native_tool_rounds" if getattr(slot, "retrieves", False) else "api_chat"
-
-
-def panel_delivery_class(slots: Any) -> str:
-    """A panel's delivery CLASS is its slowest delivery: session over native
-    over packet, and an empty panel is a packet panel. TELEMETRY classification
-    only (owner R52) — it labels the timing row and paces nothing."""
-    return max((slot_delivery(slot) for slot in slots or ()), key=_DELIVERY_RANK.__getitem__, default="api_chat")
 
 
 # Policy keys a retrieving executor consumes itself (`review_native_episode`,
@@ -316,6 +309,7 @@ class ReviewAssignment:
     # Canonical/budget drive for delegated custody; the API route never reads it.
     custody_root: Any = None
     dispatch_stamp: Any = None
+    review_record_id: str = ""  # only an exact rejoin; not part of the wire or operation identity
 
     @property
     def route(self) -> ReviewRouteKind:
@@ -408,7 +402,6 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         request, slot = self.assignment.request, self.assignment.slot
         if self._chat_kwargs is None:
             self._chat_kwargs = {
-                "messages": self.messages,
                 "model": slot.model,
                 "chat_conversation_id": self.assignment.call_id,
                 "model_role": slot.model_role,
@@ -436,9 +429,14 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         )
         self._chat_kwargs.update(caller_deadline_arguments(getattr(request, "deadline_at", ""),
                                 getattr(self, "_logical_deadline_monotonic", None), reserve_sec=get_finalization_grace_sec()))
+        # The author's frames join this physical send only; the prompt record keeps the text messages.
+        self._chat_kwargs["messages"] = frames_for_send(self)
         return self._chat_kwargs
 
     def execute(self) -> ReviewAttemptResult:
+        return send_with_frames(self, self._send)
+
+    def _send(self) -> ReviewAttemptResult:
         chat_kwargs = self._kwargs()
         chat = getattr(self.llm, "chat", None)
         async_chat = getattr(self.llm, "chat_async", None)
@@ -463,7 +461,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
                 # cannot double-charge a route that already marked dispatch.
                 capture = getattr(exc, "physical_attempt_capture", None)
                 if str(getattr(capture, "state", "") or "") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
-                    invoke_late_review_paid_stamp(self.assignment.dispatch_stamp)
+                    self._stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp, error=exc)
                 self.attempt_costs.failed(observe_failed_review_send(self.usage_observer, exc))
                 raise
         # Null/non-object provider messages follow the caller's empty-response rail.
@@ -600,47 +598,11 @@ _CLAUDEXOR_MAX_SECONDS = 604_800
 _OWN_WINDOW = object()  # an executor no custody bound: it resolves its slot's own window
 
 
-def _retire_orphaned_review_registration(
-    custody: Any, gateway: Any, custody_drive: Any, project_id: str, *,
-    definite_refusal: bool, reason: str, invocation_id: str = "", resolution=None,
-    surface: str = "", slot_id: str = "", start_sent: bool = False,
-    task_id: str = "", root_task_id: str = "", parent_task_id: str = "",
-) -> bool:
-    """Record START_FAILED; only a proven unsent start may release its registration.
-
-    An entered POST may still have created a run unless the remote gateway proved non-admission (``start_sent``).
-    For a definite nonstart, retire_unstarted also checks other users and preserves the duty when shared.
-    """
-    from ouroboros.delegate_registration_policy import retire_unstarted
-
-    def publish(retired, kept, owed=None):
-        return custody.emit(custody_drive, custody.START_FAILED, {
-            "run_id": "", "project_id": project_id, "project_retired": retired,
-            "reason": reason, "invocation_id": invocation_id,
-            "task_id": task_id, "root_task_id": root_task_id, "parent_task_id": parent_task_id,
-            "definite": bool(definite_refusal), "surface": surface, "slot_id": slot_id,
-            "project_retention_reason": kept, **({"start_sent": True} if start_sent else {}),
-            **({"registration_owed": owed} if owed is not None else {})})
-
-    if project_id and definite_refusal:
-        retired, _ = retire_unstarted(custody_drive, gateway, project_id, task_id=task_id,
-                                      invocation_id=invocation_id, resolution=resolution, publish=publish)
-        return retired
-    publish(False, "" if definite_refusal else "start_outcome_unknown_run_may_exist")
-    return False
-
-
 @dataclass(frozen=True)
 class SessionInvocation:
-    """WHO is asking and HOW it should be delivered, as one immutable value.
+    """Immutable caller identity and delivery policy, so a seat cannot pair another slot's route with its ID.
 
-    The same parameter-object pattern as ``ReviewAssignment``: these knobs are the
-    caller's identity and delivery policy, they always travel together, and passing
-    them as nine parallel keyword arguments put the function past the parameter
-    budget while inviting a silent mis-pairing (a slot id from one row beside
-    another row's route). ``retry_state`` is deliberately the caller's OWN mutable
-    dict — the pending invocation id must survive back out to whoever owns the
-    permitted retry — so this value freezes the reference, not the contents.
+    ``retry_state`` stays the caller's mutable dict so exact pending custody returns to the retry owner.
     """
 
     task_id: str
@@ -666,6 +628,9 @@ class SessionInvocation:
     checking_source: Optional[Dict[str, Any]] = None
     answer_binding: Optional[Dict[str, Any]] = None
     first_send_only: bool = False
+    review_record_id: str = ""
+    continuation_sends: Optional[Dict[str | tuple[str, str], bool]] = None  # the call's own ledger (review_price)
+    host_sources: Optional[Dict[str, Any]] = None  # a staged result seat's typed host files
 
 
 def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, Any],
@@ -677,13 +642,88 @@ def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, An
     return late, complete_terminal_facts(gateway, run_id, detail)
 
 
+def _submit_review_wire(gateway, thread_id, request, token, replay, transfer, delivery_facts, *, scope=None,
+                        author_check=None):
+    """Keep a remote result's prepared transfer and wire measurement on its own non-thread start."""
+    from copy import deepcopy
+    from functools import partial
+
+    from ouroboros.delegate_engine_claims import before_create
+    from ouroboros.delegate_registration_policy import read_review_scope_trust
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    if scope is not None and request.get("access") == "full" and not getattr(gateway, "stages_workspace", False):
+        drive, workspace = scope
+        before_create(token, create_check=partial(read_review_scope_trust, gateway, drive, request, workspace))
+    if thread_id is None and getattr(gateway, "stages_workspace", False):
+        options = staged_start_options(gateway, delivery_facts, recovering=replay, prepared_transfer=transfer)
+        fence = None
+        if author_check is not None:
+            def after_staging(posted=None):
+                nonlocal fence
+                try:
+                    author_check()
+                except ReviewRouteUnavailable as exc:  # the remote gateway must account for the staged folder
+                    fence = ClaudexorUnavailable(exc.code, str(exc))
+                    if posted is not None:
+                        fence._remote_posted = posted
+                    raise fence from exc
+            options["before_post"] = options["author_check"] = after_staging
+        before_posting = deepcopy(delivery_facts) if "posting" in options else None
+        try:
+            return gateway.start_run(request, idempotency_key=token, **options)
+        except ClaudexorUnavailable as exc:
+            if exc is fence or (exc.code == "remote_start_stopped" and hasattr(exc, "_remote_posted")):
+                from ouroboros.remote_deadline import start_proven_unrun
+
+                claim = getattr(exc, "engine_claim", "")
+                proven = not claim and start_proven_unrun(exc, recovering=replay)
+                refusal = ReviewRouteUnavailable(str(exc), code=exc.code if claim or proven else REVIEW_START_LOOKUP_ONLY)
+                refusal.engine_claim, refusal.unsent = claim, proven
+                raise refusal from exc
+            if before_posting is not None and getattr(exc, "claim_create_skipped", False):
+                # A prepared body was measured, but this call did not create the accepted run.
+                delivery_facts.clear()
+                delivery_facts.update(before_posting)
+            raise
+    return send_review_start(gateway, thread_id, request, token, replay)
+
+
+def _fresh_stop(exc, recovering):
+    return (not recovering and isinstance(exc, ReviewRouteUnavailable)
+            and exc.code in {"stopped", "stop_unreadable", "panic", "owner_restart"})
+
+
+def _read_continuation_denial(invocation, data_root, gateway, record, run_id):
+    """Recheck a pending full START only after accepted custody and store checks, before a new send.
+
+    A verified Plan snapshot suffices to report its unsent hold; admission still checks the exact row again.
+    A refused replay of an entered handoff can only observe its prior outcome.
+    """
+    record = record or {}
+    body = record.get("request") or {}
+    if run_id or body.get("access") != "full" or record.get("state") != "pending":
+        return
+    from ouroboros.delegate_invocation import start_is_unsent
+    from ouroboros.delegate_registration_policy import read_review_scope_trust
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_session_custody import continuation_send, never_handed_off
+
+    try:
+        read_review_scope_trust(gateway, data_root, body, record.get("execution_root"))
+    except ClaudexorUnavailable as exc:
+        unsent = (continuation_send(invocation) and start_is_unsent(record)
+                  if invocation.surface == "plan_review" else never_handed_off(data_root, invocation))
+        effect = "this start is still unsent" if unsent else "the earlier handoff can only be looked up"
+        raise ReviewRouteUnavailable(f"{exc}; nothing was POSTed now, {effect}", held_before_send=unsent,
+                                     code=exc.code if unsent else REVIEW_START_LOOKUP_ONLY) from exc
+
+
 def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                                  invocation: SessionInvocation) -> Dict[str, Any]:
-    """Run the selected review harness from a durable request; only an explicit pending token permits replay.
-    A bound token rejoins its run. Terminal state, full output and custody settlement are separate observations."""
+    """Observe terminal state, full output and settlement separately; rejoin only the supplied custody token."""
     from ouroboros import delegate_custody as custody
     from ouroboros.execution_domain import seat_gateway
-    from ouroboros.delegate_accepted import accepted_after_refusal
     from ouroboros.delegate_pending import store_facts
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, final_attempt_facts
     from ouroboros.remote_deadline import start_proven_unrun
@@ -699,30 +739,37 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     checking: Dict[str, Any] = {}
     state = retry_state if retry_state is not None else {}
     run_id, turn_id, run_request, invocation_id, started_custody = "", "", None, "", None
+    handle, seconds = {}, 0
     retry_token = str(state.get("pending_invocation_id") or "")
+    observe_bound_run = state.get("observe_bound_run_id")
     unrequested = not (retry_token or invocation.reconcile_only)
     gateway, route = None, session_route
     recovering, project_id, existing_project, generation_end = False, "", "", None  # bound on early recovery failures
     observed, summary = {}, {}  # a failure after start still names what it observed
-    attempt_execution = None
+    attempt_execution = entry = None
     delivery_facts = invocation.source_delivery if invocation.source_delivery is not None else {}
-    continuations, stopped_details, session_usages = [], [], []
-    start_attempted = remote_unrun = False  # handoff and proven non-admission are separate facts
+    continuations, session_usages = [], []
+    start_attempted = remote_unrun = claimed = fresh_credit = False  # handoff and proven non-admission are separate facts
+    author = continuation_send_source(invocation)
+    launch_source = author or SimpleNamespace(drive_root=custody_drive, task_id=task_id, root_task_id=root_task_id)
     registration_resolution = None
-    registry_preparation = ExitStack()
+    registry_preparation, staging = ExitStack(), ExitStack()
     try:
-        record, run_id, started_custody = recover_review_start(custody, custody_drive, retry_token, task_id, surface)
+        record, run_id, started_custody = recover_review_start(custody, custody_drive, retry_token, task_id, surface,
+            slot_id=slot_id, operation_id=str(invocation.operation_id or ""))
+        if observe_bound_run and (run_id != observe_bound_run or started_custody.invocation_id != retry_token):
+            raise ReviewPollUnavailable("The bound review run could not be reverified; nothing was re-sent.",
+                                        run_id=observe_bound_run)
         recovering = record is not None
         if recovering:
             run_request, invocation_id = record.get("request"), retry_token
             source_request = record.get("work_order_source_request") or {}
-            delivery_facts.update(source_request)
             route, project_id, existing_project, key, schema_asked = review_recovery_facts(
-                record, run_request, started_custody, root=root,
-                prompt=(str((run_request or {}).get("prompt") or "")
-                        if source_request.get("original_prompt_sha256") == hashlib.sha256(prompt.encode("utf-8")).hexdigest() else prompt),
+                record, run_request, started_custody, root=root, prompt=review_rejoin_prompt(prompt, run_request, source_request),
                 claimant_task_id=task_id, claimant_surface=surface, claimant_slot_id=slot_id,
                 claimant_operation_id=str(invocation.operation_id or ""))
+            delivery_facts.update(source_request)  # only a token proven this claimant's lends its recorded facts
+            state.update(service_gap_fact(source_request))
             shape = recorded_review_shape(run_request)  # replay original rights and checking copy
             if shape.investigation:
                 checking["custody"] = {k: str(record.get(k) or "") for k in ("authority_source", "execution_root", "target_root")}
@@ -730,31 +777,33 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             use_thread = bool(thread_id or run_request.get("_use_thread"))
             seat_engine, gateway = seat_gateway(record, root, custody_root=custody_drive)  # the recorded engine first reads what it accepted (#3138)
             run_id, started_custody, generation_end = rejoin_recorded_review(invocation, custody_drive, gateway, record, run_id, started_custody)
+            delivery_facts.update(getattr(started_custody, "work_order_source_request", None) or {})
         else:
-            route = session_route if session_route is not None else review_session_route()
-            if route is None:
+            if (route := session_route if session_route is not None else review_session_route()) is None:
                 raise ReviewRouteUnavailable(
                     f"delegated review session has no configured session route ({REVIEW_SESSION_ROUTE_ENV} / "
                     "OUROBOROS_SUBAGENT_HARNESS are empty or `off`)", code="session_route_unconfigured")
-        if invocation.reconcile_only and not recovering:
-            raise ReviewRouteUnavailable("the exact delegated review invocation is no longer available for "
-                "reconciliation; refusing to start a second paid run", code="review_custody_lost")
-        seat_engine, gateway = (seat_engine, gateway) if recovering else seat_gateway(None, root, getattr(route, "engine", ""), custody_drive)  # else the route's
+            if invocation.reconcile_only:
+                raise ReviewRouteUnavailable("the exact delegated review invocation is no longer available for "
+                                             "reconciliation; refusing to start a second paid run", code="review_custody_lost")
+            seat_engine, gateway = seat_gateway(None, root, getattr(route, "engine", ""), custody_drive)
+            pin_credit_review_launch(gateway, route, launch_source)
         if recovering and not run_id and (unproven := custody.replay_store_unproven(record, getattr(gateway, "store_identity", ""))):
             raise ReviewRouteUnavailable(f"{unproven}; the review start was not re-sent", code="invocation_store_unproven")
+        _read_continuation_denial(invocation, custody_drive, gateway, record, run_id)
         if use_thread and shape.investigation and not run_id:
             from ouroboros.review_thread_continuity import require_delegated_review_threads
             require_delegated_review_threads(gateway)
-        if not recovering and not run_id and not (use_thread and thread_id):
-            _require_route_headroom(gateway, route, shape)
+        admitted_context = None if run_id else review_route_capabilities(
+            gateway, route, shape, run_request, check_headroom=not (recovering or use_thread and thread_id))
         if not recovering:
             from ouroboros.delegate_registration_policy import minted_root, resolve_for_start
             if shape.investigation:  # a thread advances its own clone; a run gets a copy per operation
-                checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id,
-                    operation_id=str(invocation.operation_id or ""), root=root, source=invocation.checking_source,
-                    shape=shape, thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, route_id=route.route_id)
+                checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id, root=root,
+                    operation_id=str(invocation.operation_id or ""), source=invocation.checking_source, shape=shape, route_id=route.route_id,
+                    thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, delivery_facts=delivery_facts)
             invocation_id = custody.new_invocation_id()
-            schema_asked = bool(output_schema) and _effective_route_carries_schema(gateway, route.route_id)
+            schema_asked = bool(output_schema) and effective_route_carries_schema(gateway, route.route_id)
             key = custody.idempotency_key(
                 "review_slot", surface, slot_id, task_id, *logical_key_extra,
                 route.route_id, shape.access, shape.mode, root, prompt,
@@ -763,16 +812,14 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 custody_drive, gateway, root, "", shape.access, minted=minted_root(root, custody_drive), thread=use_thread,
                 task_id=task_id, invocation_id=invocation_id, preparation=registry_preparation,
                 used_workspace=checking.get("custody", {}).get("execution_root", ""))
-            existing_project = "" if owned_project_id else project_id
+            # Thread creation can bind the project even if its response is lost.
+            existing_project = project_id if use_thread or not owned_project_id else ""
             if use_thread:
                 from ouroboros.review_thread_continuity import ensure_review_thread
-                # Thread creation can bind the project even if its response is lost.
-                existing_project = project_id
                 thread_id = ensure_review_thread(
                     gateway, custody, thread_id or checking.get("thread_id", ""), route=route, root=root,
                     workspace_root=checking.get("thread_root", ""), ephemeral=ephemeral,
                     surface=surface, slot_id=slot_id, task_id=task_id, access=shape.access)
-                persistent = True
                 if shape.investigation:
                     bind_checking_thread(custody_drive, task_id, f"{surface}:{slot_id}", thread_id)
             run_request = prepare_review_session_request(
@@ -780,100 +827,94 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 thread_id=thread_id, schema_asked=schema_asked,
                 shape=shape, execution=checking.get("execution"), instructions=checking.get("instructions", ""),
                 input_limit=(getattr(gateway, "ask_input_limits", lambda: {})() or {}).get(route.route_id),
-                source_root=custody_drive, delivery_facts=delivery_facts, gateway=gateway)
+                source_root=custody_drive, delivery_facts=delivery_facts, gateway=gateway, admitted_context=admitted_context)
         if not run_id:
-            author = continuation_send_source(invocation)  # a selected continuation answers to its deciding task
-            refuse_budget_pausing_send(invocation, author.task_id if author is not None else task_id, generation_end,
-                                       run_request, str(route.model or ""), custody_drive)
+            refuse_budget_pausing_send(invocation, launch_source.task_id, generation_end, custody_drive)
+            transfer = None if recovering else staging.enter_context(
+                prepare_review_transfer(gateway, run_request, invocation_id, delivery_facts))
             if (not recovering and invocation.owner_deadline_at and owner_deadline_exhausted(
                 deadline_at=invocation.owner_deadline_at, reserve_sec=get_finalization_grace_sec())):
                 raise _deadline_exhausted_error()
             # The cap the stored body itself sends (a replay keeps its bytes); absence = clock off, 0.
             seconds = (bounded_seconds(run_request["maxSeconds"], default=1, maximum=_CLAUDEXOR_MAX_SECONDS)
                        if "maxSeconds" in run_request else 0)
-            try:  # the paid stamp follows the start row, before any POST: a refusal proven unsent spends no wave
-                requested = custody.record_start_requested(  # an adopted registration is held while it lands
-                    custody_drive, gateway=gateway, registration_resolution=registration_resolution,
-                    run_id="", task_id=task_id, idempotency_key=key, invocation_id=invocation_id,
-                    operation_id=str(invocation.operation_id or ""), max_seconds=seconds, request=run_request,
-                    project_id=project_id, project_owned=bool(project_id) and not existing_project,
-                    **({"project_persistent": persistent} if registration_resolution is not None else {}),
-                    route=route.route_id, surface=surface, slot_id=slot_id,
-                    **store_facts({"handshake_store_id": getattr(gateway, "store_identity", ""), "store_identity_unproven": True}),
-                    root_task_id=root_task_id, parent_task_id=parent_task_id, review_source_delivery=delivery_facts,  # #112: recovery replays the row's lineage
-                    work_order_source_request=delivery_facts, prompt_cache_ttl=delivery_facts.get("prompt_cache_ttl"),
-                    **usage_custody, **checking.get("custody", {}), **seat_engine)
-            except BillingAuthorityUnavailable as exc:  # raised before any row or POST: unsent, unpaid, unrequested
-                raise ReviewRouteUnavailable(f"{exc}; the delegated review session was NOT started",
-                                             code="billing_authority_unavailable") from exc
-            except BaseException as exc:  # an ambiguous write can be replayed; a registry refusal preceded the write
-                if getattr(exc, "registration_claim_refused", False):
+            claim_mode, claimed = start_claim_policy(gateway, first=not recovering, record=record)
+            with ordinary_sender(custody_drive, invocation_id, task_id, claim_mode) as (sender, claim_fields), staging:
+                try:  # the paid stamp follows the start row, before any POST: a refusal proven unsent spends no wave
+                    requested = custody.record_start_requested(  # an adopted registration is held while it lands
+                        custody_drive, gateway=gateway, registration_resolution=registration_resolution,
+                        run_id="", task_id=task_id, idempotency_key=key, invocation_id=invocation_id,
+                        operation_id=str(invocation.operation_id or ""), max_seconds=seconds, request=run_request,
+                        project_id=project_id, project_owned=bool(project_id) and not existing_project,
+                        **({"project_persistent": use_thread or persistent} if registration_resolution is not None else {}),
+                        route=route.route_id, surface=surface, slot_id=slot_id,
+                        **store_facts({"handshake_store_id": getattr(gateway, "store_identity", ""), "store_identity_unproven": True}),
+                        root_task_id=root_task_id, parent_task_id=parent_task_id,  # #112: recovery replays the row's lineage
+                        work_order_source_request=delivery_facts, prompt_cache_ttl=delivery_facts.get("prompt_cache_ttl"),
+                        **review_prepaid_start(invocation, run_request, first=unrequested and not recovering),
+                        **usage_custody, **checking.get("custody", {}), **seat_engine, **claim_fields)
+                except BillingAuthorityUnavailable as exc:  # raised before any row or POST: unsent, unpaid, unrequested
+                    raise ReviewRouteUnavailable(f"{exc}; the delegated review session was NOT started",
+                                                 code="billing_authority_unavailable") from exc
+                except BaseException as exc:  # an ambiguous write can be replayed; a registry refusal preceded the write
+                    if isinstance(exc, OwnerPauseRefused) or getattr(exc, "registration_claim_refused", False):
+                        raise
+                    unrequested = False
+                    invoke_review_paid_stamp(invocation.dispatch_stamp)
                     raise
-                unrequested = False
-                invoke_review_paid_stamp(invocation.dispatch_stamp)
-                raise
-            registry_preparation.close()  # START_REQUESTED takes over the preparation's hold.
-            unrequested = False  # neither a paid stamp nor an ambiguous write can be undone
-            invoke_review_paid_stamp(invocation.dispatch_stamp)
-            if not requested:  # no POST was sent, but a False write may still have landed
-                raise ReviewRouteUnavailable("the durable start-request row could not be written; the delegated "
-                                             "review session was NOT started", code="start_request_row_unwritable")
-            state["pending_invocation_id"] = invocation_id
-            checkpoint_pending_invocation(
-                checkpoint=invocation.pending_invocation_checkpoint, invocation_id=invocation_id,
-                state=state, on_failure=lambda: None)  # The outer boundary owns cleanup.
+                registry_preparation.close()  # START_REQUESTED takes over the preparation's hold.
+                fresh_credit = bool(requested and unrequested and "creditApproval" in run_request)
+                unrequested = False  # an inconsistent write may still have left a pending record
+                if not fresh_credit:
+                    invoke_review_paid_stamp(invocation.dispatch_stamp)
+                if not requested:  # no POST was sent, but a False write may still have landed
+                    raise ReviewRouteUnavailable("the durable start-request row could not be written; the delegated "
+                                                 "review session was NOT started", code="start_request_row_unwritable")
+                state.update(pending_invocation_id=invocation_id, **service_gap_fact(delivery_facts))
+                if surface == "plan_review" and (delivery_facts.get("turn_sources") or {}).get("prompt"):
+                    state["paged_invocation"] = invocation_id
+                checkpoint_pending_invocation(
+                    checkpoint=invocation.pending_invocation_checkpoint, invocation_id=invocation_id,
+                    state=state, on_failure=lambda: None)  # The outer boundary owns cleanup.
 
-            def submit():
-                nonlocal start_attempted
-                continuation_send_admitted(invocation, generation_end, run_request, str(route.model or ""), custody_drive)
-                start_attempted = True  # Admission and preparation are not a POST.
-                if use_thread:
-                    from ouroboros.review_thread_continuity import start_review_thread_turn
-                    return start_review_thread_turn(gateway, thread_id, run_request, idempotency_key=invocation_id)
-                return gateway.start_run(run_request, idempotency_key=invocation_id, **(
-                    {"recovering": True} if recovering and getattr(gateway, "stages_workspace", False) else {}))
-            try:
-                launch_source = author or SimpleNamespace(drive_root=custody_drive, task_id=task_id, root_task_id=root_task_id)
-                handle = run_operation(launch_source, submit)
-            except OwnerPauseRefused as exc:  # the launch fence, before any POST
-                raise ReviewRouteUnavailable("New delegated review start is fenced.", code=getattr(exc, "code", str(exc)),
-                    held_before_send=exc.held and continuation_held(custody_drive, invocation, generation_end, run_request, str(route.model or ""))) from exc
-            except ClaudexorUnavailable as exc:
-                if (remote_unrun := getattr(gateway, "stages_workspace", False) and start_proven_unrun(exc, recovering=recovering)):
-                    raise
-                started_custody, exc.accepted_start_lookup = accepted_after_refusal(custody_drive, gateway, invocation_id, exc)
-                if started_custody is None:
-                    raise
-                handle = {"runId": started_custody.run_id}  # observed, captured and settled as every started run
-            run_id = str(handle.get("runId") or handle.get("jobId") or "")
+                replay_source = launch_source if recovering and author is None else None
+
+                def submit(first_handoff=False):
+                    nonlocal start_attempted
+                    start_attempted = True  # Admission and preparation are not a POST.
+                    return _submit_review_wire(gateway, thread_id if use_thread else None, run_request, invocation_id,
+                        recovering and not first_handoff, transfer, delivery_facts,
+                        author_check=lambda: require_review_start_current(
+                            launch_source, continuing=author is not None, replay_source=replay_source),
+                        scope=(custody_drive, checking.get("custody", {}).get("execution_root")))
+
+                try:
+                    handle = run_operation(launch_source, review_start_submission(invocation, generation_end, custody_drive,
+                        launch_source, submit, request=run_request, start=record, token=invocation_id, claimed=claimed,
+                        first=not recovering, fresh_credit=fresh_credit, replay_source=replay_source,
+                        submit_first=lambda: submit(True), sender=sender, gateway=gateway))
+                except ClaudexorUnavailable as exc:
+                    remote_unrun = start_proven_unrun(exc, recovering=recovering, staged=getattr(gateway, "stages_workspace", False))
+                    if remote_unrun:
+                        raise
+                    started_custody, handle = review_start_after_refusal(
+                        custody_drive, gateway, invocation_id, exc, claimed=claimed, delivery_facts=delivery_facts, request=run_request)
+            transfer = None  # The prepared closure must not retain staging state into polling.
+            if not (run_id := str(handle.get("runId") or handle.get("jobId") or "")):
+                raise ReviewRouteUnavailable(f"Claudexor returned a queued handle without a run id: {handle!r}",
+                    code=REVIEW_START_LOOKUP_ONLY if "creditApproval" in run_request else QUEUED_WITHOUT_RUN_ID)
             turn_id = str(handle.get("turnId") or "")
-            if not run_id:
-                raise ReviewRouteUnavailable(
-                    f"Claudexor returned a queued handle without a run id: {handle!r}", code="queued_without_run_id")
         state["pending_invocation_id"] = invocation_id or retry_token
-        if started_custody is not None:
-            entry, custody_durable = started_custody, True
-        else:
-            entry = custody.RunCustody(
-                run_id=run_id, task_id=task_id, route_id=route.route_id, model=str(route.model or ""),
-                profile_id=str(getattr(route, "profile_id", "") or ""), daemon_store_id=custody.admitted_store_id(handle),
-                prompt_cache_ttl=(delivery_facts.get("prompt_cache_ttl")
-                                  if isinstance(delivery_facts.get("prompt_cache_ttl"), dict) else None),
-                project_id=project_id, project_owned=bool(project_id) and not existing_project,
-                project_persistent=bool(use_thread and project_id),
-                root_task_id=root_task_id, parent_task_id=parent_task_id, **usage_custody,
-                ledger_root=str(custody_drive), idempotency_key=key, invocation_id=invocation_id or retry_token,
-                continuation_of=str((record or {}).get("continuation_of") or "") if recovering else "",
-                **checking.get("custody", {}), **seat_engine)
-            # A missing started row leaves the run process-local and unresumable; a read may have bound it first.
-            entry, custody_durable = custody.bind_started(custody_drive, entry, shape={
-                "effort": route.effort, "access": shape.access, "mode": shape.mode,
-                "isolation": shape.isolation, "delegated": shape.delegated, "max_seconds": seconds,
-                "root": root, "surface": surface, "slot_id": slot_id,
-            })[:2]
+        entry, custody_durable = bind_review_session_run(custody, custody_drive, started_custody, handle,
+            route=route, shape=shape, coordinates={"root": root, "surface": surface, "slot_id": slot_id}, seconds=seconds,
+            run_id=run_id, task_id=task_id, idempotency_key=key, invocation_id=invocation_id or retry_token,
+            project_id=project_id, project_owned=bool(project_id) and not existing_project, project_persistent=bool(use_thread and project_id),
+            prompt_cache_ttl=(ttl if isinstance((ttl := delivery_facts.get("prompt_cache_ttl")), dict) else None),
+            continuation_of=str((record or {}).get("continuation_of") or "") if recovering else "",
+            root_task_id=root_task_id, parent_task_id=parent_task_id, **usage_custody, **checking.get("custody", {}),
+            work_order_source_request=delivery_facts if delivery_facts.get("first_send_basis") else {}, **seat_engine)
         run_id = state["delegated_run_id"] = entry.run_id
-        window = min(float("inf") if timeout_sec is None else float(timeout_sec),  # no window: observe until terminal
-                     float("inf") if generation_end is None else max(0.0, generation_end - time.monotonic()))
+        window = review_poll_window(timeout_sec, generation_end, fresh_credit=fresh_credit)
         poll_deadline = time.monotonic() + window
         detail = _poll_session_terminal(gateway, custody, custody_drive, entry, run_id, window)
         seen_runs = {run_id}
@@ -881,7 +922,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             late_success, detail = _complete_review_observation(gateway, run_id, detail, poll_deadline)
             summary, observed = custody.summary_of(detail), final_attempt_facts(detail, run_id)
             attempt_execution = detail.get("attemptExecution")
-            if str(summary.get("state") or "") == "succeeded":
+            if (run_state := str(summary.get("state") or "")) == "succeeded" or observe_bound_run:
                 break
             successor = join_recorded_review_continuation(gateway, custody_drive, entry, detail, invocation,
                 seen=seen_runs, checking=checking)  # a copy gap rides checking: the successor is still observed
@@ -889,9 +930,8 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 break
             continuations.append({"from_run_id": run_id, "run_id": successor.run_id,
                                   "resumable": summary.get("resumable") or detail.get("resumable") or {}})
-            stopped_details.append(detail)
-            session_usages.append(session_usage_facts(run_id, requested_route=str(entry.route_id),
-                observed_attempt=observed, summary=summary, attempt_execution=attempt_execution))
+            session_usages.append(session_usage_chain(run_id, requested_route=str(entry.route_id), observed_attempt=observed,
+                summary=summary, attempt_execution=attempt_execution, previous=[], ledger_recorded=entry.ledger_recorded))
             entry, run_id = successor, successor.run_id
             observed, summary = {}, {}  # Prior-run facts never belong to an unobserved successor.
             attempt_execution = None
@@ -900,22 +940,22 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             state["delegated_run_id"] = run_id
             detail = _poll_session_terminal(gateway, custody, custody_drive, entry, run_id,
                                             max(0.0, poll_deadline - time.monotonic()))
-        run_state = str(summary.get("state") or "")
         if shape.investigation:  # every terminal turn retains its outputs and delta; a continuable stop keeps its copy
             checking["evidence"] = checking.get("legacy_capture_gap") or terminal_seat_evidence(custody_drive, task_id,  # a gap: never an old receipt
                 str(invocation.operation_id or ""), detail, hold=run_state != "succeeded" and bool(summary.get("resumable") or detail.get("resumable")))
         settlement = custody.settle_run(custody_drive, gateway, entry, detail)
         if run_state == "succeeded":
             text, earlier = full_session_answer(gateway, run_id, detail, checkpoint=(custody_drive, entry, invocation.answer_binding if custody_durable else None), timeout_sec=poll_deadline - time.monotonic())
-            spend, estimated, combined_summary = _combined_session_usage(custody, stopped_details, detail)
             thread_receipt: Dict[str, Any] = {}
             if use_thread:
                 thread_receipt, thread_id, turn_id = _session_thread_receipt(gateway, thread_id, run_id, turn_id, route, observed,
                     continued=bool(continuations), run_names=custody.held_run_names(detail, run_id))
-        state.pop("pending_invocation_id", None)
-        state.pop("delegated_run_id", None)
+        for key in ("pending_invocation_id", "delegated_run_id", "service_gap"):  # the gap leaves with its token
+            state.pop(key, None)
         if run_state != "succeeded":
             raise stopped_review_failure(gateway, run_id, detail, summary)
+        usage = session_usage_chain(run_id, requested_route=str(entry.route_id), observed_attempt=observed,
+            summary=summary, attempt_execution=attempt_execution, previous=session_usages, ledger_recorded=entry.ledger_recorded)
         return {
             "run_id": run_id, "thread_id": thread_id, "turn_id": turn_id, "thread_receipt": thread_receipt,
             "profile_continuity_receipt": thread_receipt.get("profile_continuity") or {}, "earlier_assistant_output": earlier,
@@ -929,30 +969,32 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             "route_id": str(entry.route_id), "run_dir": str(summary.get("runDir") or ""),
             "effective_route_ids": [observed["harness_id"]] if observed.get("harness_id") else [],
             "observed_attempt": observed, "model": observed.get("model", ""),
-            "usage": session_usage_chain(run_id, requested_route=str(entry.route_id), observed_attempt=observed,
-                                         summary=summary, attempt_execution=attempt_execution,
-                                         combined_summary=combined_summary, previous=session_usages),
-            "spend": spend, "spend_estimated": estimated,
+            "usage": usage, "spend": usage["cost_disclosed_usd"], "spend_estimated": usage["cost_estimated"],
             # Applied account/access are verbatim telemetry; request echo is not proof.
             "applied_profile": observed.get("profile_id", ""),
             "auth_route_receipt": summary.get("authRoute") or {},
             "applied_access": str(summary.get("effectiveAccess") or ""),
             "requested_access": shape.access, "checking_evidence": checking.get("evidence") or {},
         }
-    except BaseException as exc:
+    except BaseException as failure:
         registry_preparation.close()
-        if start_attempted:
-            exc.delegated_start_attempted = True
-        if unrequested:  # fresh preparation only: no paid stamp or START_REQUESTED write
-            exc.delegated_start_unrequested = True
-        if gateway is not None and not run_id and (project_id or invocation_id):
+        exc, fate = review_start_failure(failure, custody_drive, invocation, generation_end, recovering=recovering,
+                                         claimed=claimed, attempted=start_attempted, run_id=run_id, unrequested=unrequested)
+        if fate in {"refused", "unsent"} or (gateway is not None and not run_id and (project_id or invocation_id)):
             owned = project_id if not existing_project and getattr(exc, "code", "") != "registration_replaced" else ""
-            remote_unrun = settle_unbound_review_start(  # a sent refusal says so; its token and copy follow its own fate
+            staged_stop = isinstance(exc, ReviewRouteUnavailable) and getattr(exc, "unsent", False) is True
+            remote_unrun = remote_unrun or staged_stop
+            prove_unsent = staged_stop or (not start_attempted and (fresh_credit or _fresh_stop(exc, recovering)))
+            closed = settle_unbound_review_start(  # a sent refusal says so; its token and copy follow its own fate
                 custody, custody_drive, state, invocation_id, definite=remote_unrun or not (recovering or start_attempted),
-                remote_unrun=remote_unrun, retire=lambda **k: _retire_orphaned_review_registration(custody, gateway, custody_drive, owned, **k),
+                remote_unrun=remote_unrun, verify_closure=prove_unsent, claim_fate=fate,
+                retire=lambda **k: _retire_orphaned_review_registration(custody, gateway, custody_drive, owned, **k),
                 reason=str(getattr(exc, "code", type(exc).__name__)), resolution=registration_resolution, surface=surface,
                 slot_id=slot_id, task_id=task_id, root_task_id=root_task_id, parent_task_id=parent_task_id,
-                **({"start_sent": True} if remote_unrun and getattr(exc, "unsent", None) is not True else {})) and remote_unrun
+                **({"start_sent": True} if remote_unrun and getattr(exc, "unsent", None) is not True else {}))
+            remote_unrun = closed and (remote_unrun or fate in {"refused", "unsent"})
+            if prove_unsent and not fate:
+                exc = fresh_unsent_close_error(exc, closed=closed)
         if gateway is not None and shape.investigation and not checking.get("evidence"):
             checking["evidence"] = failed_start_seat_evidence(custody_drive, task_id, str(invocation.operation_id or ""),
                 exc, checking, invocation_id, unrequested=unrequested, posted=start_attempted, remote_unrun=remote_unrun)
@@ -964,33 +1006,18 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 attempt_execution = carried.get("attemptExecution")
             exc.delegated_usage = session_usage_chain(run_id, requested_route=str(getattr(route, "route_id", "") or ""),
                 observed_attempt=observed, summary=summary, attempt_execution=attempt_execution, previous=session_usages,
-                source_delivery=delivery_facts)
+                source_delivery=delivery_facts, ledger_recorded=bool(getattr(entry, "ledger_recorded", False)))
             if continuations:
                 exc.delegated_usage["review_continuations"] = continuations
         if checking.get("evidence"):
             exc.checking_evidence = checking["evidence"]
+        if exc is not failure:
+            raise exc from failure
         raise
     finally:
-        if gateway is not None:
-            gateway.close()
-def _require_route_headroom(gateway: Any, route: Any, shape: Any) -> None:
-    """A fresh seat starts only on a route with headroom: a spent subscription window fails the slot
-    typed, never a silent fallback onto metered API spend."""
-    from ouroboros.gateways.claudexor import WINDOW_EXHAUSTED_CODES, ClaudexorSubscriptionWindowExhausted
-    from ouroboros.subagents import route_health
-
-    unavailable, reset_at = route_health(gateway, route.route_id, shape, route_model=route.model,
-                                         pinned_profile=str(getattr(route, "profile_id", "") or ""))
-    if unavailable in WINDOW_EXHAUSTED_CODES or reset_at:
-        from ouroboros.subscription_census import note_limit_failure
-        note_limit_failure(unavailable or "subscription_window_exhausted")  # a seat refused on a spent window: read again
-        raise ClaudexorSubscriptionWindowExhausted(
-            "delegated review route subscription window is exhausted"
-            + (f" (resets {reset_at})" if reset_at else "")
-            + "; this slot fails typed — never a silent fallback onto metered API spend",
-            reset_at=reset_at, code=(unavailable or "subscription_window_exhausted"))
-    if unavailable:
-        raise ReviewRouteUnavailable(f"delegated review route unavailable: {unavailable}", code=unavailable)
+        with staging:
+            if gateway is not None:
+                gateway.close()
 
 
 def _session_thread_receipt(gateway: Any, thread_id: str, run_id: str, turn_id: str, route: Any,
@@ -1013,32 +1040,6 @@ def _session_thread_receipt(gateway: Any, thread_id: str, run_id: str, turn_id: 
     return receipt, thread_id, str(receipt.get("turn_id") or turn_id)
 
 
-def _effective_route_carries_schema(gateway: Any, route_id: str) -> bool:
-    """Can the EFFECTIVE route actually carry ``outputSchema`` on this run (D19)?
-
-    The pinned route's live manifest (``GET /v2/harnesses``) owns these facts;
-    the agent-capability catalog has no structured-output field. Both must hold:
-
-    - ``capabilities.json_schema_output`` — the adapter has a native
-      structured-output flag at all;
-    - NOT ``capabilities.interactive`` — the daemon always arms an interaction
-      channel, and the engine refuses ``outputSchema`` on interactive-transport
-      lanes outright (a typed preflight refusal that would kill the whole
-      review run, not degrade it — orchestrator DT2.1-16).
-
-    This mirrors the engine's own preflight gate, so asking never turns into a
-    refused run. Deciding to ASK is all this answers; trust still comes solely
-    from the run's own ``outputConformance == "passed"`` afterwards."""
-    try:
-        for row in gateway.harnesses():
-            if not isinstance(row, dict) or str(row.get("id") or "") != str(route_id):
-                continue
-            manifest = row.get("manifest") if isinstance(row.get("manifest"), dict) else {}
-            caps = manifest.get("capabilities") if isinstance(manifest.get("capabilities"), dict) else {}
-            return bool(caps.get("json_schema_output")) and not bool(caps.get("interactive"))
-    except Exception:
-        log.debug("harness manifest read failed", exc_info=True)
-    return False
 def _observe_session(gateway: Any, run_id: str, remaining: float, streak: Any) -> tuple:
     """One strict read of a live run on what remains of the slot clock: ``(detail, None)``,
     or ``({}, failure)`` when the run could not be observed (transport, timeout, 5xx,
@@ -1166,26 +1167,18 @@ def session_identity_deltas(slot: Any, facts: Dict[str, Any]) -> List[Dict[str, 
     """Disclose final-attempt identity versus the frozen request, also during pure collection."""
     deltas = []
     effective_routes = facts.get("effective_route_ids") or []
+    pinned = {"kind": "capability_delta", "requested": f"route {facts['route_id']} (pinned pool)"}
     if not effective_routes:
-        deltas.append({
-            "kind": "capability_delta",
-            "requested": f"route {facts['route_id']} (pinned pool)",
-            "effective": "final-attempt route observation unavailable; pinned pool could not be verified",
-            "reason": "session_route_observation_unavailable",
-        })
+        deltas.append({**pinned, "reason": "session_route_observation_unavailable",
+                       "effective": "final-attempt route observation unavailable; pinned pool could not be verified"})
     elif facts["route_id"] and set(effective_routes) != {facts["route_id"]}:
         # Belt over the pin: the request names exactly one eligible
         # harness, so the engine's receipt disagreeing is drift that must
         # surface loudly, never a quietly accepted substitute route.
-        deltas.append({
-            "kind": "capability_delta",
-            "requested": f"route {facts['route_id']} (pinned pool)",
-            "effective": "route(s) " + ", ".join(effective_routes),
-            "reason": "session_ran_off_pinned_route",
-        })
+        deltas.append({**pinned, "effective": "route(s) " + ", ".join(effective_routes),
+                       "reason": "session_ran_off_pinned_route"})
     slot_model = str(slot.model or "")
     session_target = str(getattr(slot, "session_target", "") or "")
-    from ouroboros.provider_models import normalize_model_identity
     if session_target:
         # Structured rows keep the opaque ``harness[=model]`` target in
         # ``slot.model`` for row identity/display, while the daemon sees
@@ -1196,11 +1189,9 @@ def session_identity_deltas(slot: Any, facts: Dict[str, Any]) -> List[Dict[str, 
 
         parsed_target = parse_subagent_harness(session_target)
         slot_model = str(getattr(parsed_target, "model", "") or "")
-    if (
-        slot_model and facts["model"]
-        and normalize_model_identity(slot_model) != normalize_model_identity(facts["model"])
-    ):
-        deltas.append(model_identity_delta(slot_model, facts["model"]))
+    if (delta := session_model_delta(slot_model, {**(facts.get("observed_attempt") or {}), "model": facts["model"]},
+                                     harness=facts.get("route_id"))):  # the seat's requested route reads its model
+        deltas.append(delta)
     return deltas
 
 
@@ -1254,7 +1245,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         self._pending_invocation_checkpoint: Optional[Callable[[str], None]] = None
         # A settled run failure is replayed rather than billed twice.
         self._settled_failure: Optional[BaseException] = None
-        self._first_send_only = False
+        self._first_send_only, self._continuation_sends = False, None
         self._handoff_entered = False
 
     # -- prompt (route-owned; never the api pack) ------------------------------
@@ -1301,7 +1292,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
             started = bool(self._run_id or getattr(exc, "delegated_run_started", False))
             if started:
                 self._session_usage = dict(getattr(exc, "delegated_usage", None) or session_usage_facts(self._run_id))
-                observe_session_usage(self.usage_observer, {**self._session_usage, "cost": None})
+                observe_session_usage(self.usage_observer, self._session_usage)
             self._session_usage["checking_evidence"] = getattr(exc, "checking_evidence", None) or {}  # this attempt's own
             if not self._retry_state.get("pending_invocation_id") or getattr(exc, "code", "") == "review_continuation_handoff_unknown":
                 self._settled_failure = exc
@@ -1317,7 +1308,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         run_id = self._run_id or str(getattr(failure, "delegated_run_id", "") or "")
         pending = str(self._retry_state.get("pending_invocation_id") or "")
         evidence = self._session_usage.get("checking_evidence")  # the last attempt's own, settled or pending
-        return {**(session_failure_identity(self._session_usage) if run_id else {}),
+        return {**(session_failure_identity(self._session_usage) if run_id else pending_custody_facts(self._retry_state)),
                 "delegated_run_started": bool(run_id), "delegated_run_id": run_id,
                 "pending_invocation_id": pending, **({"checking_evidence": evidence} if isinstance(evidence, dict) and evidence else {}),
                 **({"review_continuations": self._session_usage["review_continuations"]}
@@ -1345,6 +1336,8 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         return drive
 
     def _run_session(self) -> None:
+        from ouroboros.review_continuation import PREFIX
+
         request, slot = self.assignment.request, self.assignment.slot
         try:  # Local argument preparation, before any delegated transport can run.
             root, drive, prompt = str(request.session_root or "").strip(), self._custody_drive(), self.session_prompt
@@ -1378,9 +1371,13 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
                 owner_deadline_at=str(getattr(request, "deadline_at", "") or ""),
                 access=str(getattr(slot, "session_access", "") or ""),
                 checking_source=getattr(request, "checking_source", None) or None,
+                host_sources=getattr(request, "session_host_sources", None) or None,
                 answer_binding=(review_operation_binding(request, slot, self.assignment.call_id)
                                 if request.surface == "multi_model_review" else None),
-                first_send_only=bool(self._first_send_only and not self._handoff_entered),
+                first_send_only=(request.surface == "plan_review" and self.assignment.call_id.startswith(PREFIX)
+                                 or (self._first_send_only and not self._handoff_entered)),
+                review_record_id=self.assignment.review_record_id,
+                continuation_sends=self._continuation_sends,
             )
         except BaseException as exc:
             if not self._retry_state and not request.reconcile_only:
@@ -1476,20 +1473,23 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         if text.strip() and self.answer_observer:
             self.answer_observer()
         request, slot = self.assignment.request, self.assignment.slot
-        canonical, method, extraction_usage = canonicalize_session_verdict(
-            text,
-            conformance_passed=self._conformance_passed and not force_extraction,
-            contract=self._output_contract(),
-            llm=self.llm,
-            deadline_at=getattr(request, "deadline_at", "") or "",
-            transport_timeout_sec=getattr(slot, "transport_timeout_sec", None),
-            shape=request_output_shape(request),
-            earlier_assistant_output=self._earlier_assistant_output,
-            parts=tuple(contract_parts(request, slot)),
-            severity_policy=(request.policy or {}).get("severity_policy"),
-            ask_answer_framed=self._ask_answer_framed,
-            output_schema=self._sent_output_schema,
-        )
+        from ouroboros.review_price import observe_light_dispatch
+
+        with observe_light_dispatch(self._continuation_sends):
+            canonical, method, extraction_usage = canonicalize_session_verdict(
+                text,
+                conformance_passed=self._conformance_passed and not force_extraction,
+                contract=self._output_contract(),
+                llm=self.llm,
+                deadline_at=getattr(request, "deadline_at", "") or "",
+                transport_timeout_sec=getattr(slot, "transport_timeout_sec", None),
+                shape=request_output_shape(request),
+                earlier_assistant_output=self._earlier_assistant_output,
+                parts=tuple(contract_parts(request, slot)),
+                severity_policy=(request.policy or {}).get("severity_policy"),
+                ask_answer_framed=self._ask_answer_framed,
+                output_schema=self._sent_output_schema,
+            )
         provenance, landed = verdict_disclosure(text, self._earlier_assistant_output, canonical, method,
                                                 extraction_usage, ask_answer_framed=self._ask_answer_framed)
         usage = {**self._session_usage, **({"extraction": extraction_usage} if extraction_usage else {})}

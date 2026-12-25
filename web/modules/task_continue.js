@@ -201,6 +201,7 @@ export function syncContinueAction(record, detail, { read = fetchTaskDetail, wri
     button.disabled = false;
     button.title = view.kind === 'retry' ? tr('task.continue.retry_title', 'Retry the same unconfirmed Continue action')
         : view.cause === 'author_stop' ? tr('task.continue.stopped_title', 'Start a new task that continues this unfinished work')
+        : view.cause === 'subscription_window_exhausted' ? tr('task.continue.quota_title', 'Continue this work when model quota is available')
         : fmt('Start a new task that continues this interrupted one ({cause})', { cause: tx(view.cause || 'technical interruption') });
     button.onclick = async (event) => {
         event.stopPropagation();

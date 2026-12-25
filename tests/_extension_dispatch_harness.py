@@ -2,7 +2,8 @@
 
 This process acts as the server that publishes and loads extensions, settings and the skills repository are pinned,
 one batch runs through the real loop executor, and only the Safety Supervisor's physical model call is scripted.
-Shared by the generation-adoption and connector target-group tests; ``_restore_server_pid`` applies on import.
+Shared by the extension dispatch tests. Test modules that call ``init_server_process_pid`` import
+``_restore_server_pid`` to keep both the in-process role and the inherited environment local to each test.
 """
 from __future__ import annotations
 
@@ -12,20 +13,25 @@ import pathlib
 
 import pytest
 
-from ouroboros.extension_companion import init_server_process_pid
+from ouroboros import extension_companion
 
 
 @pytest.fixture(autouse=True)
 def _restore_server_pid():
-    original = os.environ.get("OUROBOROS_SERVER_PROCESS_PID")
-    yield
-    init_server_process_pid(int(original) if original else -1)
-    if original is None:
-        os.environ.pop("OUROBOROS_SERVER_PROCESS_PID", None)
+    key = "OUROBOROS_SERVER_PROCESS_PID"
+    original_pid, original_env = extension_companion._SERVER_PROCESS_PID, os.environ.get(key)
+    try:
+        yield
+    finally:
+        extension_companion._SERVER_PROCESS_PID = original_pid
+        if original_env is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original_env
 
 
 def as_server() -> None:
-    init_server_process_pid(os.getpid())
+    extension_companion.init_server_process_pid(os.getpid())
 
 
 def settings_and_repo(monkeypatch, repo_root: pathlib.Path) -> None:

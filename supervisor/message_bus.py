@@ -12,6 +12,7 @@ import queue
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
+from uuid import uuid4
 
 from ouroboros.artifacts import store_chat_media_bytes
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
@@ -20,13 +21,14 @@ from ouroboros import dialogue_store
 from ouroboros.dialogue_provenance import declared_author
 from ouroboros.store import StoreError, acquisition_budget
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+from supervisor.event_observation import direct_activity_follows_placement
 from supervisor.state import load_state
 from supervisor.message_origin import message_origin, stamp_message_origin
 from supervisor.message_ingress import (  # noqa: F401 - the named ingress's public names stay importable here
     _INGRESS_LOCK, accept_chat, accept_local_message, accepted_chat_message, log_chat, record_inbound_message,
     recover_pending_dispatches)
 from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
-from ouroboros.projects_registry import RoomResolver, stamp_project_thread
+from ouroboros.projects_registry import RoomResolver, project_chat_for_task, stamp_project_thread
 from ouroboros.tools.core import (
     LinkActionsValidationError,
     QuizValidationError,
@@ -45,6 +47,12 @@ _BRIDGE: Optional["LocalChatBridge"] = None
 
 class MessageTransportError(RuntimeError):
     """The physical send failed after its durable dialogue append."""
+
+
+def _with_durable_addresses(msg: Dict[str, Any], canonical: str, compat: str) -> Dict[str, Any]:
+    """The durable addresses ride the LIVE frame too: without them a packaged desktop shell can only save
+    this media after a history reload (the bridge cannot be handed a data: URI)."""
+    return {**msg, **{key: url for key, url in (("download_url", canonical), ("download_url_compat", compat)) if url}}
 
 
 def _chat_media_download_url(task_id: str, data: bytes, mime: str) -> Tuple[str, str]:
@@ -175,6 +183,7 @@ class LocalChatBridge:
         self._replay: List[Dict[str, Any]] = []
         self._replay_lock = threading.Lock()
         self._update_counter = 0
+        self._bridge_generation = uuid4().hex
         self._broadcast_fn = None  # set by server.py for WebSocket streaming
         # A2A response subscriptions: {subscription_id: (chat_id, callback)}
         self._response_subs: Dict[str, tuple] = {}
@@ -193,7 +202,13 @@ class LocalChatBridge:
             return self._broadcast_fn(payload) is True
         return False
 
-    def get_updates(self, offset: int, timeout: int = 10) -> List[Dict[str, Any]]:
+    def has_pending_inbox(self) -> bool:
+        """Advisory local peek: the supervisor still takes input at the ordinary bridge door."""
+        with self._replay_lock:
+            replay = bool(self._replay)
+        return replay or not self._inbox.empty()
+
+    def get_updates(self, offset: int, timeout: float = 10) -> List[Dict[str, Any]]:
         """Return the waiting message and a bounded snapshot of its queued peers.
 
         Only the first read may block; the fixed qsize snapshot keeps a busy
@@ -250,6 +265,7 @@ class LocalChatBridge:
             "sender_label", "sender_session_id", "client_message_id", "transport",
             "image_base64", "image_mime", "image_caption", "suppress_chat_log",
             "task_constraint", "task_metadata", "accepted_reply", "accepted_source_ref", "accepted_source_row", "received_at",
+            "_authenticated_inject",
         ):
             value = msg.get(key)
             if value not in (None, "", 0):
@@ -258,6 +274,7 @@ class LocalChatBridge:
         self._update_counter = max(offset, self._update_counter + 1)
         return {
             "update_id": self._update_counter,
+            "bridge_generation": self._bridge_generation,
             "message": message,
         }
 
@@ -304,8 +321,7 @@ class LocalChatBridge:
 
     def subscribe_response(self, chat_id: int, callback) -> str:
         """Subscribe to responses for a chat_id."""
-        import uuid as _uuid
-        sub_id = _uuid.uuid4().hex
+        sub_id = uuid4().hex
         with self._response_subs_lock:
             self._response_subs[sub_id] = (chat_id, callback)
         return sub_id
@@ -359,6 +375,7 @@ class LocalChatBridge:
         accepted_source_ref: Optional[Dict[str, Any]] = None,
         accepted_source_row: Optional[Dict[str, Any]] = None,
         received_at: str = "",
+        _authenticated_inject: bool = False,
     ) -> None:
         """The ONE ingress every transport enqueues through, so it stamps the host receipt time
         ``received_at`` for all of them: an earlier host stamp of this message (its accepted row's
@@ -416,6 +433,7 @@ class LocalChatBridge:
             "accepted_source_ref": dict(accepted_source_ref or {}),
             "accepted_source_row": dict(accepted_source_row or {}),
             "received_at": received_at,
+            **({"_authenticated_inject": True} if _authenticated_inject is True else {}),
         })
 
     def send_message(
@@ -431,6 +449,7 @@ class LocalChatBridge:
         system_type: str = "",
         *,
         local_only: bool = False,
+        committed_project_chat_id: Optional[int] = None, task_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send text to UI, A2A subscribers, and host event stream.
 
@@ -438,6 +457,8 @@ class LocalChatBridge:
         carries its typed role end to end — live WebSocket frame, CHAT_OUTBOUND
         skill event — so it can never be rendered as Ouroboros's own speech
         (Q4 non-mimicry). Absent = the historical assistant framing.
+        A local-only publisher may pass its Project admission bound to the committed chat id;
+        a live frame for that same room need not read the registry again. Only its socket frame carries ``task_attempt``.
         """
         # Text rides VERBATIM end to end: the live frame carries the same
         # bytes as the durable chat.jsonl row, and plain-vs-rich presentation
@@ -447,6 +468,12 @@ class LocalChatBridge:
         message_ts = ts or utc_now_iso()
         transport = {} if local_only else self.chat_transport(chat_id)
         meta = dict(progress_meta or {})
+        if is_progress and meta.get("delegated_activity") and not local_only and not is_a2a_chat_id(chat_id):
+            from ouroboros.chat_references import delegated_activity_transport
+
+            routed = delegated_activity_transport(
+                DATA_DIR, str(task_id or ""), transport, meta, role=role, system_type=system_type)
+            local_only, transport = routed is None, routed or {}
         if local_only:
             meta.pop("transport", None)
         msg = {
@@ -484,9 +511,13 @@ class LocalChatBridge:
                 payload["system_type"] = str(system_type)
             if meta:
                 payload.update(meta)
+            payload.update({"task_attempt": task_attempt} if type(task_attempt) is int and task_attempt >= 0 else {})
             # Last writer on the FINAL chat_id: meta cannot spoof/erase the stamp.
             payload.pop("project_thread", None)
-            stamp_project_thread(DATA_DIR, payload)
+            if local_only and committed_project_chat_id == chat_id == payload["chat_id"]:
+                payload["project_thread"] = True
+            else:
+                stamp_project_thread(DATA_DIR, payload)
             self._broadcast_fn(payload)
         if not local_only and not is_a2a_chat_id(chat_id):
             event = {
@@ -504,6 +535,9 @@ class LocalChatBridge:
                 event["system_type"] = str(system_type)
             if meta:
                 event.update(meta)
+                if "model_execution" in event:  # the owner's processing facts stay in the owner's own history
+                    from ouroboros.lead_fact import owner_only_execution
+                    event["model_execution"] = owner_only_execution(event["model_execution"])
             stamp_message_origin(DATA_DIR, event, chat_id=chat_id, task_id=task_id)
             publish_event(CHAT_OUTBOUND, event)
         return True, "ok"
@@ -525,6 +559,7 @@ class LocalChatBridge:
         cause: str = "", reasoning_effort: str = "",
         project_name: str = "", target_task_ids=None, target_titles=None,
         source_row_address: Optional[str] = None, routing_notice_carrier: str = "", reply_to: Optional[Dict[str, Any]] = None, transport: Optional[dict] = None,
+        local_only: bool = False,
     ) -> None:
         """Emit a typed routing receipt without creating an assistant bubble.
 
@@ -534,6 +569,7 @@ class LocalChatBridge:
         ``routing_notice_carrier`` names the selected carrier of the act's owner notice, this ACK or
         the System row (never delivery proof); ``reply_to`` is the owner message this ACK's notice answers, and
         ``transport`` where it answers him when not this chat's binding (``chat_references.decided_reply_address``).
+        ``local_only`` as in ``send_message``: an agent's note came from no connector, so none hears its receipt.
         """
         payload = {
             "type": "message_annotation",
@@ -602,7 +638,7 @@ class LocalChatBridge:
                 )
         if self._broadcast_fn and not is_a2a_chat_id(chat_id):
             self._broadcast_fn(payload)
-        if not is_a2a_chat_id(chat_id):
+        if not local_only and not is_a2a_chat_id(chat_id):
             from ouroboros.chat_references import projection_fields
             publish_event(CHAT_OUTBOUND, {
                 **(projection_fields(stored) if stored else {}),
@@ -610,6 +646,15 @@ class LocalChatBridge:
                 "text": "",
                 "transport": transport or self.chat_transport(chat_id),
             })
+
+    def _publish_turn(self, topic: str, event: Dict[str, Any]) -> None:
+        """Hand connectors one live row of the turn ``event["task_id"]``, with the address its answer takes
+        (``chat_references.delivery_transport``); a ``program_turn``'s row is the app's alone, as ``local_only``."""
+        from ouroboros.chat_references import delivery_transport, program_turn
+
+        if not program_turn(DATA_DIR, event["task_id"]):
+            transport = delivery_transport(DATA_DIR, self.chat_transport(event["chat_id"]), event["task_id"])
+            publish_event(topic, {**event, "transport": transport})
 
     def send_chat_action(
         self,
@@ -650,6 +695,10 @@ class LocalChatBridge:
 
         if self._broadcast_fn:
             self._broadcast_fn(payload)
+        from ouroboros.chat_references import program_turn
+
+        if program_turn(DATA_DIR, str(activity_id or ""), live_only=True):
+            return True  # the app alone: no connector's people wait for this turn
         publish_event(CHAT_TYPING, {
             "chat_id": int(chat_id or 0),
             "action": str(action or ""),
@@ -668,13 +717,14 @@ class LocalChatBridge:
         caption: str = "",
         mime: str = "image/png",
         task_id: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send photo to UI and host event subscribers."""
         if is_a2a_chat_id(chat_id):
             return True, "ok"
         download_url, download_url_compat = _chat_media_download_url(task_id, photo_bytes, mime)
         b64_str = base64.b64encode(photo_bytes).decode("ascii")
-        msg = {
+        msg = _with_durable_addresses({
             "type": "photo",
             "role": "assistant",
             "image_base64": b64_str,
@@ -683,39 +733,31 @@ class LocalChatBridge:
             "ts": utc_now_iso(),
             "chat_id": int(chat_id or 0),
             "task_id": str(task_id or ""),
-        }
-        # The durable addresses ride the LIVE frame too: without them a
-        # packaged desktop shell can only save this media after a history
-        # reload (the bridge cannot be handed a data: URI).
-        if download_url:
-            msg["download_url"] = download_url
-        if download_url_compat:
-            msg["download_url_compat"] = download_url_compat
+        }, download_url, download_url_compat)
         stored = log_chat(
             "out",
             int(chat_id or 0),
             _owner_id(),
-            caption or "Photo attachment",
+            caption or "Photo attachment",  # uncaptioned, the host's label: no one's words name a writer
             ts=msg["ts"],
-            task_id=str(task_id or ""),
+            task_id=str(task_id or ""), reply_attempt=reply_attempt if caption else None,
             record_type="photo", feed=True,
             mime=str(mime or ""),
             download_url=download_url,
             download_url_compat=download_url_compat,
             caption=str(caption or ""),
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         if stored:
             msg.update(projection_fields(stored))
         stamp_project_thread(DATA_DIR, msg)
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        publish_event(CHAT_PHOTO, {
+        self._publish_turn(CHAT_PHOTO, {
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "task_id": str(task_id or ""),
             **(projection_fields(stored) if stored else {}),
             "chat_id": int(chat_id or 0),
-            "transport": delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id),
             "caption": str(caption or ""),
             "image_base64": b64_str,
             "mime": str(mime or ""),
@@ -730,13 +772,14 @@ class LocalChatBridge:
         caption: str = "",
         mime: str = "video/mp4",
         task_id: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send video to UI and host event subscribers."""
         if is_a2a_chat_id(chat_id):
             return True, "ok"
         download_url, download_url_compat = _chat_media_download_url(task_id, video_bytes, mime)
         b64_str = base64.b64encode(video_bytes).decode("ascii")
-        msg = {
+        msg = _with_durable_addresses({
             "type": "video",
             "role": "assistant",
             "video_base64": b64_str,
@@ -745,39 +788,31 @@ class LocalChatBridge:
             "ts": utc_now_iso(),
             "chat_id": int(chat_id or 0),
             "task_id": str(task_id or ""),
-        }
-        # The durable addresses ride the LIVE frame too: without them a
-        # packaged desktop shell can only save this media after a history
-        # reload (the bridge cannot be handed a data: URI).
-        if download_url:
-            msg["download_url"] = download_url
-        if download_url_compat:
-            msg["download_url_compat"] = download_url_compat
+        }, download_url, download_url_compat)
         stored = log_chat(
             "out",
             int(chat_id or 0),
             _owner_id(),
-            caption or "Video attachment",
+            caption or "Video attachment",  # uncaptioned, the host's label: no one's words name a writer
             ts=msg["ts"],
-            task_id=str(task_id or ""),
+            task_id=str(task_id or ""), reply_attempt=reply_attempt if caption else None,
             record_type="video", feed=True,
             mime=str(mime or ""),
             download_url=download_url,
             download_url_compat=download_url_compat,
             caption=str(caption or ""),
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         if stored:
             msg.update(projection_fields(stored))
         stamp_project_thread(DATA_DIR, msg)
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        publish_event(CHAT_VIDEO, {
+        self._publish_turn(CHAT_VIDEO, {
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "task_id": str(task_id or ""),
             **(projection_fields(stored) if stored else {}),
             "chat_id": int(chat_id or 0),
-            "transport": delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id),
             "caption": str(caption or ""),
             "video_base64": b64_str,
             "mime": str(mime or ""),
@@ -796,6 +831,7 @@ class LocalChatBridge:
         task_id: str = "",
         file_ref: Optional[Dict[str, Any]] = None,
         download_url_compat: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send an arbitrary document/file to UI and host event subscribers."""
         if is_a2a_chat_id(chat_id):
@@ -836,9 +872,9 @@ class LocalChatBridge:
             _owner_id(),
             # The default text is UTF-8 prose: a POSIX byte name is spelled by path_for_prose, while the
             # structured filename below and every wire frame keep the exact name as received.
-            caption or f"📎 {path_for_prose(safe_name)}",
+            caption or f"📎 {path_for_prose(safe_name)}",  # uncaptioned, the host's label: no writer named
             ts=ts,
-            task_id=str(task_id or ""),
+            task_id=str(task_id or ""), reply_attempt=reply_attempt if caption else None,
             record_type="document", feed=True,
             filename=safe_name,
             mime=str(mime or ""),
@@ -847,18 +883,17 @@ class LocalChatBridge:
             size_bytes=size_bytes,
             download_url_compat=download_url_compat,
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         if stored:
             msg.update(projection_fields(stored))
         stamp_project_thread(DATA_DIR, msg)
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        publish_event(CHAT_DOCUMENT, {
+        self._publish_turn(CHAT_DOCUMENT, {
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "task_id": str(task_id or ""),
             **(projection_fields(stored) if stored else {}),
             "chat_id": int(chat_id or 0),
-            "transport": delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id),
             "caption": str(caption or ""),
             "file_base64": b64_str,
             "mime": str(mime or ""),
@@ -878,6 +913,7 @@ class LocalChatBridge:
         actions: List[Dict[str, str]],
         title: str = "",
         task_id: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send validated HTTP(S) and place actions to UI and host event subscribers."""
         safe_title = str(title or "")[:240]
@@ -897,12 +933,12 @@ class LocalChatBridge:
             "chat_id": int(chat_id or 0),
             "task_id": str(task_id or ""),
         }
-        stored = log_chat(
+        stored = log_chat(  # only the sender's whole title names its writer: none for no title or a cut one
             "out", int(chat_id or 0), _owner_id(), safe_title, ts=ts,
-            task_id=str(task_id or ""), record_type="links", feed=True,
-            actions=validated, title=safe_title,
+            task_id=str(task_id or ""), reply_attempt=reply_attempt if title and safe_title == title else None,
+            record_type="links", feed=True, actions=validated, title=safe_title,
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         from ouroboros.sign_in_offers import note as note_sign_in_offers
         # Noted at the row's own time before anyone sees it: a sign-in begun from its button always begins after it.
         note_sign_in_offers(DATA_DIR, int(chat_id or 0), validated, at=ts)
@@ -911,12 +947,11 @@ class LocalChatBridge:
         stamp_project_thread(DATA_DIR, msg)
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        publish_event(CHAT_LINKS, {
+        self._publish_turn(CHAT_LINKS, {
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "task_id": str(task_id or ""),
             **(projection_fields(stored) if stored else {}),
             "chat_id": int(chat_id or 0),
-            "transport": delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id),
             "title": safe_title,
             "actions": validated,
             "ts": ts,
@@ -1026,8 +1061,7 @@ class LocalChatBridge:
         stored = log_chat(
             "out", int(chat_id or 0), _owner_id(), payload["question"], ts=ts,
             task_id=str(task_id or ""), record_type="quiz", feed=True,
-            client_message_id=f"quiz_publication:{task_id}:{qid}",
-            require_write=True,
+            client_message_id=f"quiz_publication:{task_id}:{qid}", require_write=True,
             quiz={
                 "quiz_id": qid,
                 **lifecycle,
@@ -1036,9 +1070,10 @@ class LocalChatBridge:
                 **{key: payload[key] for key in ("options", "stake", "assumption")},
                 "state": str(state or "open"),
                 **({"host_facts": str(host_facts)} if host_facts else {}),
+                "computer_offer": bool(block.get("computer_offer")),  # row-only provenance; no fingerprint
             },
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         if stored:
             from ouroboros.room_appearances import frame_rooms  # a private contact's question: its Project's too
             msg.update(projection_fields(stored), **frame_rooms(DATA_DIR, stored))
@@ -1051,14 +1086,12 @@ class LocalChatBridge:
                 msg["question_delivery"] = delivery
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        quiz_transport = delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id)
         from ouroboros.secret_requests import transport_hint
 
-        publish_event(CHAT_QUIZ, {
+        self._publish_turn(CHAT_QUIZ, {
             **(projection_fields(stored) if stored else {}),  # its parts name its row: a Reply to one quotes it
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "chat_id": int(chat_id or 0),
-            "transport": quiz_transport,
             "wait_for_answer": bool(wait_for_answer),
             "quiz_id": qid,
             "task_id": str(task_id or ""),
@@ -1176,8 +1209,10 @@ class LocalChatBridge:
                 log.debug("quiz_state broadcast failed", exc_info=True)
         # The WebSocket reaches only the SPA. Transport skills need the same
         # lifecycle fact to edit an already delivered card without a reload.
-        quiz_transport = self.chat_transport(chat_id)
-        publish_event(CHAT_QUIZ_STATE, {**msg, "transport": quiz_transport})
+        from ouroboros.chat_references import program_turn
+
+        if not program_turn(DATA_DIR, str(task_id or "")):  # no connector was shown that turn's card
+            publish_event(CHAT_QUIZ_STATE, {**msg, "transport": self.chat_transport(chat_id)})
 
     def push_log(self, event: dict):
         """Stream append_jsonl events to UI."""
@@ -1231,7 +1266,7 @@ def _send_markdown(
     role: str = "",
     system_type: str = "",
     *,
-    local_only: bool = False,
+    local_only: bool = False, task_attempt: Optional[int] = None,
 ) -> Tuple[bool, str]:
     """Send markdown text through the bridge."""
     bridge = get_bridge()
@@ -1247,7 +1282,7 @@ def _send_markdown(
         progress_meta=progress_meta,
         role=role,
         system_type=system_type,
-        **({"local_only": True} if local_only else {}),
+        **({"local_only": True} if local_only else {}), **({"task_attempt": task_attempt} if task_attempt is not None else {}),
     )
 
 
@@ -1261,7 +1296,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                      require_write: bool = False,
                      ensure_record_boundary: bool = False,
                      replay_delivery_id: str = "",
-                     *, local_only: bool = False) -> Dict[str, Any] | bool:
+                     *, local_only: bool = False, reply_attempt: Optional[int] = None, task_attempt: Optional[int] = None) -> Dict[str, Any] | bool:
     """Send an owner-visible row with one voice and timestamp for history and live.
 
     Narration True means model speech, False host speech; absent legacy rows keep
@@ -1275,7 +1310,12 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
     retain this send's room even if task placement changes around the send.
     Replay records dispatch only after those writes, before transport; False
     means its outbox debt no longer permits sending. First live sends are unchanged.
+    ``local_only``: the app alone hears it, as it hears every row of a ``program_turn`` except an answer to relayed
+    words (``reply_to_relay``), which goes where they were said.
+    ``reply_attempt``: the attempt that wrote these words, as their producer stamped the frame; the chat row alone.
+    ``task_attempt``: the attempt whose answer this is (``source_task_attempt``): an answer's row and its owner's frame.
     """
+    answer_attempt = task_attempt if type(task_attempt) is int and task_attempt >= 0 and not is_progress and role != "system" else None
     producer_owned = require_write and not (progress_meta or {}).get("delivery_id")
     with (contextlib.nullcontext() if producer_owned
           else acquisition_budget(0 if is_progress and not require_write else ACQUISITION_SLICE_SEC)):
@@ -1284,11 +1324,16 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         _text = str(text or "")
         msg_ts = ts or utc_now_iso()
         meta = dict(progress_meta or {})
+        meta.pop("stored_history_id", None)  # only the append receipt can name a physical row
         if narration is not None:
             meta["narration"] = bool(narration)
         meta.setdefault("narration", False)
-        from ouroboros.chat_references import answer_reference, live_transport, projection_fields, visible_source_reply
-        if task_id and DATA_DIR and system_type not in ROOM_FIXED_ROW_TYPES and meta.get("_is_direct_chat") is not True:
+        from ouroboros.chat_references import (
+            answer_reference, live_transport, program_turn, projection_fields, visible_source_reply)
+        route_known = bool(task_id and DATA_DIR)
+        direct = meta.get("_is_direct_chat") is True
+        follows_placement = direct_activity_follows_placement(chat_id, meta, is_progress)
+        if route_known and system_type not in ROOM_FIXED_ROW_TYPES and (not direct or follows_placement):
             # The one room rule (A4) at the one send seam: a task-addressed host row
             # lands in its task's Project room on the durable row, the WebSocket frame
             # and every transport alike, whichever producer addressed it. A child row
@@ -1301,20 +1346,34 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
 
             try:
                 with acquisition_budget(ACQUISITION_SLICE_SEC):  # bounded: a busy store never holds a send its full wait
-                    rooms = RoomResolver(DATA_DIR, current=True)
-                    chat_id = rooms(task_id, meta.get("parent_task_id"), meta.get("root_task_id")) or chat_id
-                    lineage = {} if meta.get("parent_task_id") else rooms.lineage(task_id)
+                    if follows_placement:  # direct is the carrier, not the room after a move; no lineage walk
+                        chat_id = project_chat_for_task(DATA_DIR, task_id, strict=True) or chat_id
+                        lineage = {}
+                    else:
+                        rooms = RoomResolver(DATA_DIR, current=True)
+                        chat_id = rooms(task_id, meta.get("parent_task_id"), meta.get("root_task_id")) or chat_id
+                        lineage = {} if meta.get("parent_task_id") else rooms.lineage(task_id)
                 for key in ("parent_task_id", "root_task_id", "delegation_role"):
                     if lineage.get(key) and not meta.get(key):
                         meta[key] = lineage[key]
             except (StoreError, ValueError) as exc:
-                if require_write or not is_progress:  # contention stays StoreBusy: its producer retries it
-                    raise (StoreBusy(f"the room of task {task_id} cannot be read now: {exc}", reason="contention")
-                           if isinstance(exc, StoreBusy) else StoreError(
-                               f"the room of task {task_id} cannot be read now ({type(exc).__name__}: {exc})")) from exc
+                busy = isinstance(exc, StoreBusy)
+                if require_write or not is_progress:
+                    if busy:
+                        refused = StoreBusy(f"the room of task {task_id} cannot be read now: {exc}", reason="contention")
+                        refused.before_room_send = True  # no row, retry buffer or transport was touched
+                        raise refused from exc
+                    raise StoreError(
+                        f"the room of task {task_id} cannot be read now ({type(exc).__name__}: {exc})") from exc
                 log.debug("progress frame of %s withheld: its room cannot be read now", task_id, exc_info=True)
-                return {"chat_id": 0, "withheld": "task_room_unreadable"}
+                withheld = {"chat_id": 0, "withheld": "task_room_unreadable"}
+                if busy:
+                    withheld["room_busy"] = True
+                return withheld
             except Exception:
+                if is_progress and meta.get("delegated_activity"):
+                    return {"chat_id": 0, "withheld": "task_room_unreadable"}
+                route_known = False
                 log.debug("room rule failed for %s; the producer's address stands", task_id, exc_info=True)
 
         if not is_progress and task_id:
@@ -1322,7 +1381,6 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             answer_reference(DATA_DIR, meta, task_id, is_progress=is_progress, chat_id=chat_id, display_row=display)
             if system_type == "project_completion_summary" and meta.get("reply_to"):
                 meta["reply_to"] = visible_source_reply(DATA_DIR, None, chat_id, reply=meta["reply_to"], display_row=display)
-        progress_meta = meta
         if is_progress and DATA_DIR:
             progress_record = {
                 "ts": msg_ts,
@@ -1336,8 +1394,11 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 "role": str(role or "") or "assistant",
                 "system_type": str(system_type or ""),
             }
-            if progress_meta:
-                progress_record.update(dict(progress_meta))
+            progress_record.update({k: v for k, v in meta.items() if k != "convertible_to_project"})
+            if progress_record.get("notice"):
+                from ouroboros.host_notice import stored as stored_notice
+
+                progress_record["notice"] = stored_notice(progress_record)
             writer = dialogue_store.append if require_write else dialogue_store.append_quietly
             if writer(DATA_DIR, "progress", progress_record, idempotent=require_write) is not None:
                 from ouroboros.task_activity_facts import record_narration
@@ -1349,7 +1410,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             portal = chat_id == 1 and system_type in ("project_started", "project_handoff") and bool(
                 task_id and meta.get("project_id"))
             feed = (_text.strip() not in ("", "\u200b") and not portal
-                    and not is_conversation_card_content(progress_meta, system_type))  # a Stop's receipt counts
+                    and not is_conversation_card_content(meta, system_type))  # a Stop's receipt counts
             stored = log_chat(
                 # S3 (Q4): a typed SYSTEM row persists as direction="system", the
                 # role history replay already maps to a system rendering — so the
@@ -1361,51 +1422,59 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 ts=msg_ts,
                 fmt=fmt,
                 source=str(meta.get("source") or ""),
-                task_id=task_id,
+                task_id=task_id, reply_attempt=reply_attempt, task_attempt=answer_attempt,
                 record_type=system_type,
-                message_meta=progress_meta,
+                message_meta={k: v for k, v in meta.items() if k != "convertible_to_project"} if meta else meta,
                 require_write=require_write,
                 ensure_record_boundary=ensure_record_boundary,
                 feed=feed,
+                on_stored=lambda receipt: meta.update(stored_history_id=f"chat:{receipt.seq}"),
             )
 
         if not is_progress and stored:
             from ouroboros.room_appearances import frame_project, frame_rooms
+            answer_attempt = answer_attempt if stored.get("task_attempt") == answer_attempt else None  # what its row keeps
             rooms = frame_rooms(DATA_DIR, stored)
             meta.update(projection_fields(stored), **rooms, **frame_project(DATA_DIR, stored, rooms.get("also_rooms", [])))
         if not meta.get("reply_to"):
             meta.pop("reply_to", None)
         meta.pop("origin_reply", None)  # only the stored row needs this provenance for future room moves
+        if meta.get("project_id") and meta.get("convertible_to_project"): meta["convertible_to_project"] = False
         if _text.strip() in ("", "\u200b"):
             return {"chat_id": chat_id}
-        if not local_only and "transport" not in meta and (carried := live_transport(
-                DATA_DIR, meta, lambda: get_bridge().chat_transport(chat_id), task_id,
-                role=role, system_type=system_type, is_progress=is_progress)):
-            meta["transport"] = carried  # live only, after the rows are written: a room's binding stays its own
-        # Budget footers belong in dashboard/status flows, not every chat reply.
-        full = _text
-        if meta.get("notice"):  # its line goes to readers only: the rows above were written without it; the send
-            from ouroboros.host_notice import view  # alone offers a phrase the translation memory lacks
+        if not local_only and not (is_progress and meta.get("delegated_activity")):
+            local_only = not meta.get("reply_to_relay") and program_turn(
+                DATA_DIR, task_id, live_only=is_progress and role == "system",
+                root_task_id=meta.get("root_task_id") if meta.get("delegation_role") == "subagent" else "")
+            if not local_only and "transport" not in meta and (carried := live_transport(
+                    DATA_DIR, meta, lambda: get_bridge().chat_transport(chat_id), task_id,
+                    role=role, system_type=system_type, is_progress=is_progress)):
+                meta["transport"] = carried  # live only, after the rows are written: a room's binding stays its own
+        if raw_notice := meta.pop("notice", None):  # transient reader fields never enter the stored notice
+            from ouroboros.host_notice import view
 
-            meta.update(view({**meta, "text": _text, "role": role, "system_type": system_type}, drive_root=DATA_DIR,
-                             record_misses=True))
+            meta.update(view({**meta, "text": _text, "role": role or "assistant", "system_type": system_type,
+                              "notice": raw_notice}, drive_root=DATA_DIR, record_misses=True))
 
-        transport = dict(ts=msg_ts, is_progress=is_progress, task_id=task_id, progress_meta=progress_meta)
+        transport = dict(ts=msg_ts, is_progress=is_progress, task_id=task_id, progress_meta=meta)
         if replay_delivery_id:
             from supervisor.terminal_delivery import record_replay_dispatch
 
             if not record_replay_dispatch(DATA_DIR, replay_delivery_id):
                 return False
         try:
-            local = {"local_only": True} if local_only else {}
+            local = {**({"local_only": True} if local_only else {}), **({"task_attempt": answer_attempt} if answer_attempt is not None else {})}
             if fmt == "markdown":
-                receipt = _send_markdown(chat_id, full, **transport, role=role, system_type=system_type, **local)
+                receipt = _send_markdown(chat_id, _text, **transport, role=role, system_type=system_type, **local)
             else:
-                receipt = get_bridge().send_message(chat_id, full, **transport, role=role, system_type=system_type, **local)
+                receipt = get_bridge().send_message(chat_id, _text, **transport, role=role, system_type=system_type, **local)
             if meta.get("delivery_id"):
                 ok, err = receipt
                 if not ok:
                     raise MessageTransportError(f"message transport refused: {err}")
         except Exception as exc:
             raise MessageTransportError(str(exc)) from exc
-        return {"chat_id": chat_id}
+        # log_chat returns the canonical row, including on duplicate. It can disagree with this transport call.
+        recorded_room = (stored or {}).get("chat_id") if not is_progress and route_known else None
+        return {"chat_id": chat_id, **({"resolved_chat_id": recorded_room}
+                if type(recorded_room) is int and require_write and meta.get("delivery_id") else {})}

@@ -2,7 +2,8 @@
 
 Costs is the allowance's one editor, a setting row that saves when its field is left: a typed 0 and decimals save
 and read back after a reload, the posted body is that one limit, and an unrelated row written elsewhere keeps it: a
-row posts its own key and nothing else. Settings has no control for it, only the home's door to Costs.
+row posts its own key and nothing else. Settings has no second control for it: its Costs row opens the same page under
+Settings' list, where the one field stands while Settings shows it.
 Under the field stands the clock's own 24-hour window, from spend seeded through the ledger itself: what it leaves
 out, a reached limit with its conditional room time in the viewer's named zone. A wake held at the allowance it started
 with (and one whose host says the room a Resume would add beside what the total budget leaves of it), the Off switch and
@@ -206,28 +207,28 @@ def test_the_allowance_is_edited_in_costs_alone_and_survives_an_unrelated_row_wr
             # Another unrelated row keeps the decimal too.
             stored = _write_unrelated(page, data_dir, posts, 11)
             assert float(stored[KEY]) == 12.75, stored
-            # It is edited in Costs alone: the page holds one control for it, Settings none, and the home's Costs row is
-            # the door to it, which leads back.
+            # It is edited in Costs alone: the page holds one control for it, and Settings none of its own. The home's
+            # Costs row opens that same page under Settings' list (owner 07.12.2026): the one field, the saved value, no
+            # door to the Dashboard and no return to another place.
             assert page.locator(f'[data-setting-row="{KEY}"]').count() == 1
             _nav(page, "settings")
             home = page.locator("#page-settings [data-settings-home]")
             expect(home).to_be_visible(timeout=30_000)
             assert page.locator(f'#page-settings [data-setting-row="{KEY}"], #page-settings #setting-{KEY}').count() == 0
-            door = home.locator('[data-settings-open="dashboard:costs"]')
-            door.scroll_into_view_if_needed()
+            assert home.locator('[data-settings-open="dashboard:costs"]').count() == 0
+            row = home.locator('[data-settings-open="costs"]')
+            row.scroll_into_view_if_needed()
             if (shot := _evidence(f"{engine}-settings-door.png")) is not None:
-                door.screenshot(path=str(shot))
-            door.click()
-            expect(page.locator(FIELD)).to_be_visible(timeout=30_000)
+                row.screenshot(path=str(shot))
+            row.click()
+            expect(page.locator(f"#page-settings {FIELD}")).to_be_visible(timeout=30_000)
             expect(allowance).to_have_value("12.75")
-            # Owner 14.11: a door from Settings keeps its return in the destination's header on every layout.
-            _shoot(page, f"{engine}-settings-costs-return")
-            back = page.locator('#page-dashboard > .app-page-header [data-shell-back]')
-            expect(back).to_be_visible()
-            expect(back).to_have_attribute('title', back.get_attribute('aria-label'))
-            assert back.get_attribute('aria-label').startswith('Back to Settings')
-            back.click()
+            assert page.locator(f'[data-setting-row="{KEY}"]').count() == 1, "the same one control, under Settings now"
+            _shoot(page, f"{engine}-settings-costs")
+            expect(page.locator("#page-settings.active")).to_be_visible()
             expect(home).to_be_visible()
+            assert page.evaluate("() => Boolean(window.__ouroLayers.returnPage())") is False, "opened in place: no return to another place"
+            assert page.locator("#page-settings > .app-page-header [data-shell-back]").count() == 0
             assert page.errors.unexpected() == [], page.errors.report()
         finally:
             browser.close()
@@ -317,6 +318,143 @@ def _overlay(page, change) -> None:
     page.route("**/api/state*", state)
 
 
+def _check_resume_advice(page, engine, url):
+    """Check the active dictionary and the next revision in a fresh context on the same allowance server."""
+    from playwright.sync_api import expect
+
+    estimate = ("Estimated room on Resume: {additional} from the allowance, {available} available now because "
+                "the total budget has less left")
+    advice = (estimate + "; raising the limit alone resumes nothing. "
+              "Stop now on its card ends it and frees the clock for its next check.")
+    amounts = {"additional": "$7.00", "available": "$3.00"}
+    english = advice.format(**amounts)
+    short_pin = "Оценка без совета: {additional}, доступно {available}"
+    translated = ("Сейчас доступно {available} из {additional}. Повышение лимита не возобновляет задачу. "
+                  "Остановка на карточке освободит часы для следующей проверки.")
+    door_selector = '[data-open-task="wake-held"]'
+    english_door = "Open in Main ↗"
+    costs_door = "Открыть задачу из расходов ↗"
+    held_door = "Открыть задачу пробуждения ↗"
+    # Legacy imports have the typed arrow in the source. Neither entry supplies the catalog code.
+    imported_doors = {f"{english_door}\x1f#costs-allowance-state": costs_door,
+                      f"{english_door}\x1f.cx-held": held_door}
+
+    # Project a held wake using the host producer; leave the isolated server's switch untouched.
+    _overlay(page, lambda bg: _held({**bg, "enabled": True, "allowance_room_after": ""}, {
+        "resume_additional_usd": 7.0, "resume_available_usd": 3.0,
+    }))
+    dictionary = {"language": "en", "english": True, "revision": 0, "entries": {}}
+    page.add_init_script("window.addEventListener('ouro:language-changed', "
+                         "event => { window.testDictionaryRevision = event.detail.revision; });")
+
+    def read_dictionary(route):
+        if dictionary["revision"] < 2:
+            dictionary["revision"] += 1
+        route.fulfill(json=dictionary)
+
+    page.route("**/api/ui/i18n", read_dictionary)
+    # Page-specific reads; the shell's independent /api/state poll stays out of this comparison.
+    data_reads = []
+    page.on("request", lambda request: data_reads.append(request.url)
+            if request.url.partition("?")[0].endswith(("/api/consciousness", "/api/cost-breakdown")) else None)
+    page.goto(url + "/", wait_until="domcontentloaded")
+    # Both the boot read and the first socket-open dictionary refresh must settle before the test switches.
+    page.wait_for_function("window.testDictionaryRevision === 2", timeout=30_000)
+    page.evaluate("""async () => {
+        const i18n = await import('/static/modules/i18n.js');
+        window.testAdviceMisses = [];
+        i18n.setMissTransport(({items}) => { window.testAdviceMisses.push(...items); });
+    }""")
+
+    def apply_dictionary(language, entries, *, imports=None, generated_door=False):
+        dictionary.update(language=language, english=language == "en", revision=dictionary["revision"] + 1,
+                          entries={key: {"text": text, "provenance": "owner"} for key, text in entries.items()}
+                          | {key: {"text": text, "provenance": "imported"} for key, text in (imports or {}).items()})
+        if generated_door:
+            dictionary["entries"]["code:consciousness.open_main"] = {
+                "source": "Open in Main", "text": "Открыть в главном чате", "provenance": "generated"}
+        page.evaluate("""async payload => {
+            (await import('/static/modules/i18n.js')).applyPayload(payload);
+        }""", dictionary)
+        expect(page.locator("html")).to_have_attribute("lang", language)
+
+    def check_misses():
+        # Sample after the overlay's observer and before the next dictionary clears pending misses.
+        items = page.evaluate("""async () => {
+            const i18n = await import('/static/modules/i18n.js');
+            await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+            await i18n.flushMisses();
+            return window.testAdviceMisses.splice(0);
+        }""")
+        rendered = (*amounts.values(), "Оценка без совета:", "Сейчас доступно")
+        assert not [item for item in items if any(value in item["key"] for value in rendered)]
+        return [item["context"] for item in items if item["key"] == advice]
+
+    def capture(label, target):
+        if (shot := _evidence(f"{engine}-held-{label}.png")) is not None:
+            target.screenshot(path=str(shot))
+
+    # Main's shorter estimate has a translation; a freshly opened Costs card must still show all-English advice.
+    apply_dictionary("ru", {estimate: short_pin})
+    _costs(page, url, load=False)
+    line = page.locator("#costs-allowance-state .costs-allowance-line").filter(has=page.locator(door_selector))
+    note, door = line.locator(".costs-allowance-note"), line.locator(door_selector)
+    expect(note).to_be_visible()
+    capture("costs-partial", line)
+    expect(note).to_have_text(english)
+    expect(door).to_have_text(english_door)
+    (missing,) = check_misses()
+    assert missing["source"] == advice and sorted(missing["params"]) == sorted(amounts)
+    original_note, original_door = note.element_handle(), door.element_handle()
+    door.focus()
+    expect(door).to_be_focused()
+    reads_before = list(data_reads)
+    assert any(request.partition("?")[0].endswith("/api/consciousness") for request in reads_before)
+
+    # A newly generated catalog entry must not displace the scoped import already on the button.
+    for language, generated in (("ru", False), ("ru", True), ("en", False)):
+        russian = language == "ru"
+        apply_dictionary(language, {estimate: short_pin, advice: translated} if russian else {},
+                         imports=imported_doors if russian else None, generated_door=generated)
+        expected = translated.format(**amounts) if russian else english
+        expect(note).to_have_text(expected)
+        expect(door).to_have_text(costs_door if language == "ru" else english_door)
+        assert not check_misses()
+        assert data_reads == reads_before, data_reads
+        assert note.evaluate("(current, original) => current === original", original_note)
+        assert door.evaluate("(current, original) => current === original", original_door)
+        expect(door).to_be_focused()
+        capture("costs-generated" if generated else f"costs-{language}", line)
+
+    # The same snapshot is shown with just the estimate on the tab and in the open Shade.
+    for surface, selector in [("dashboard", "[data-cx-held] .cx-held"), ("shade", "#page-chat .cx-shade .cx-held")]:
+        if surface == "dashboard":
+            page.locator("[data-costs-consciousness]").click()
+        else:
+            _nav(page, "chat")
+            page.locator("#page-chat .cx-chip").click()
+        block = page.locator(selector)
+        advice_line = block.locator(".cx-held-advice")
+        expect(advice_line).to_have_text(estimate.format(**amounts), timeout=30_000)
+        link = block.locator(door_selector)
+        expect(link).to_have_text(english_door)
+        link.focus()
+        original = link.element_handle()
+        apply_dictionary("ru", {estimate: short_pin}, imports=imported_doors, generated_door=True)
+        expect(advice_line).to_have_text(short_pin.format(**amounts))
+        expect(link).to_have_text(held_door)
+        check_misses()
+        expect(link).to_be_focused()
+        assert link.evaluate("(current, old) => current === old", original)
+        capture(surface, block)
+        apply_dictionary("en", {})
+        expect(advice_line).to_have_text(estimate.format(**amounts))
+        expect(link).to_have_text(english_door)
+        expect(link).to_be_focused()
+        assert link.evaluate("(current, old) => current === old", original)
+    assert page.errors.unexpected() == [], page.errors.report()
+
+
 @pytest.mark.parametrize("engine", ["webkit", "chromium"])
 def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_with_data, engine):
     """The facts under the field in every state the owner can meet, each looked at on a desktop and a phone in both
@@ -336,6 +474,11 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
+            page = _page(browser, engine, **({"width": 390, "height": 844, "theme": "dark"} if engine == "webkit" else {}))
+            try:
+                _check_resume_advice(page, engine, url)
+            finally:
+                page.context.close()
             pages = {combo: _page(browser, engine, width=combo[0], height=combo[1], theme=combo[2]) for combo in COMBOS}
             _switch(pages[COMBOS[0]], url, True)
 
@@ -362,7 +505,7 @@ def test_the_allowance_says_its_spend_hold_and_room_in_each_state(direct_server_
             # 1. Room left: the server's own window, the unpriced call said, no condition line; last, the model its
             # wake-ups think with (this server's Main, the slot left empty), in every state but Off.
             normal = dict(spent="$13", of="of $20", left="$7 left", share="62.0%", reached=False,
-                          note="Not counted: 1 calls without a known price")
+                          note="For 1 usage record without a complete price, only known amounts count.")
             model = "Model: mock-model (Main model)."
             each("normal", lambda page: (meter_says(page, **normal),
                                          expect(page.locator(".costs-allowance-line")).to_have_text([model])))

@@ -89,10 +89,19 @@ class PlanEngine:
 
 
 @pytest.fixture
-def plan_setup(tmp_path, monkeypatch):
+def plan_setup(tmp_path, monkeypatch, request):
     from ouroboros import claudexor_daemon, usage_accounting
 
-    ctx = _delegating_ctx(tmp_path, acting=True)
+    if getattr(request, "param", None) == "folderless":
+        from ouroboros.tools.registry import ToolContext
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        ctx = ToolContext(repo_dir=repo, drive_root=tmp_path, task_id="t-project", is_direct_chat=True,
+                          project_id="prj-folderless", current_chat_id=42,
+                          task_metadata={"root_task_id": "t-project"})
+    else:
+        ctx = _delegating_ctx(tmp_path, acting=True)
     snapshot = _transport_snapshot(DelegationRoute("some-route", "model"), "workspace_write")
     engine = PlanEngine(tmp_path)
     monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(tmp_path / "snapshots"))

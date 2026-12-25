@@ -39,6 +39,22 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/desktop/autostart",
     "GET /api/desktop/background",
     "POST /api/desktop/background",
+    "GET /api/windows-hosting/status",
+    "POST /api/windows-hosting/enable",
+    "POST /api/windows-hosting/setup",
+    "POST /api/windows-hosting/undo",
+    "POST /api/windows-hosting/authorize-key",
+    "POST /api/windows-hosting/commands",
+    "POST /api/windows-hosting/preview",
+    "GET /api/windows-hosting/preview/{preview_id}",
+    "POST /api/windows-hosting/revoke-key",
+    "GET /api/windows-hosting/passkeys",
+    "POST /api/windows-hosting/passkeys/register/begin",
+    "POST /api/windows-hosting/passkeys/register/finish",
+    "POST /api/windows-hosting/passkeys/add",
+    "POST /api/windows-hosting/passkeys/remove",
+    "POST /api/windows-hosting/passkeys/approve/begin",
+    "POST /api/windows-hosting/passkeys/approve/finish",
     "POST /api/owner/runtime-mode",
     "POST /api/owner/auto-grant",
     "POST /api/owner/context-mode",
@@ -68,6 +84,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/peer-links/accept",
     "POST /api/peer-links/connect-ssh",
     "POST /api/peer-links/introduce",
+    "GET /api/peer-links/door",
     "GET /api/peer-links/{link_id}",
     "POST /api/peer-links/{link_id}/remote-code",
     "POST /api/peer-links/{link_id}/confirm",
@@ -114,10 +131,13 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/update/description",
     "POST /api/update/apply",
     "GET /api/cost-breakdown",
+    "GET /api/route-observation",
+    "DELETE /api/route-preferences",
     "GET /api/storage",
     "POST /api/storage/measure",
     "POST /api/storage/measure/cancel",
     "POST /api/storage/free/preview",
+    "POST /api/storage/free/measure",
     "POST /api/storage/free",
     "POST /api/storage/free/cancel",
     "GET /api/storage/free/items",
@@ -150,6 +170,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/mcp/status",
     "POST /api/mcp/refresh",
     "POST /api/mcp/sign-in",
+    "GET /auth/mcp-client.json",
     "POST /api/sign-in",
     "GET /api/sign-in/status",
     "POST /api/mcp/test",
@@ -172,6 +193,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/claudexor/maintenance/operations/{operation_id}",
     "POST /api/claudexor/maintenance/operations/{operation_id}/cancel",
     "POST /api/claudexor/quota/refresh",
+    "GET /api/owner/claudexor/account-credits",
+    "PATCH /api/owner/claudexor/account-credits",
     "POST /api/claudexor/account-resets",
     "GET /api/claudexor/account-resets/{operation_id}",
     "POST /api/claudexor/wake",
@@ -292,7 +315,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/health": Shape("200:HealthResponse"),
     "GET /api/contract": Shape("200:GatewayContractResponse"),
     "GET /api/state": Shape("200:StateResponse 500:ErrorResponse", query="bindings_since"),
-    "GET /api/consciousness": Shape("200:json 503:json", query="switch", note="?switch=on|off: SwitchPreview {to, lines, places[{place_id, label, state, people, people_capped?}] | places null when unread} read at the press; else status/detail, position/gloss, appointment_at, live_wake_held, live_wake_hold, allowance_status/open_rows/room_after, model_route, spend by cause, places_brief; RecentWakesView: recent_wakes: RecentWake[] | null, recent_wakes_coverage names the shared 50-wake/48 h cap or read failure; full Places use /api/places"),
+    "GET /api/consciousness": Shape("200:json 503:json", query="switch localized", note="?switch=on|off: SwitchPreview {to, lines, places[{place_id, label, state, people, people_capped?}] | places null when unread} read at the press; localized=1 translates ordinary preview lines; else status/detail, position/gloss, appointment_at, live_wake_held, live_wake_hold, allowance_status/open_rows/room_after, model_route, spend by cause, places_brief; RecentWakesView: recent_wakes: RecentWake[] | null, recent_wakes_coverage names the shared 50-wake/48 h cap or read failure; full Places use /api/places"),
     "GET /onboarding": Shape("200:html 303:empty", query="builtin",
                              note="selected setup or builtin wizard; builtin=1 forces builtin; interrupted Reset redirects to the selected main interface"),
     "GET /api/onboarding": Shape("200:html 204:empty 409:ErrorResponse",
@@ -315,8 +338,9 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:OnboardingAttemptResponse 400:ErrorResponse", query="attempt",
         note="read-only; what became of the completion attempt whose attempt_id is given"),
     "GET /api/settings": Shape(
-        "200:SettingsReadResponse", query="websearch_preview response_limit_preview model account local backend",
-        note="masked secrets read back as placeholders; sending a placeholder keeps the stored value"),
+        "200:SettingsReadResponse|MainMemoryBudgetResponse|ResponseLimitPreview|WebSearchRoute 400:ErrorResponse",
+        query="websearch_preview response_limit_preview main_memory_budget model account local backend role window window_from window_account",
+        note="masked secrets read back as placeholders; sending a placeholder keeps the stored value; main_memory_budget=1 answers the read-only Models meter"),
     "POST /api/settings": Shape(
         "200:SettingsSaveResponse 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "SettingsSaveRequest",
         note="partial setting keys; if_unchanged checks per-key tokens; unset restores omission; restart_state includes running values; 409 reset_interrupted: finish Reset first"),
@@ -327,7 +351,8 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/settings/github-origin": Shape(
         "200:GitHubOriginPreview|GitHubOriginSaved|GitHubOriginLocalOnly 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "GitHubOriginRequest",
         note="POST alone interprets actions; omitting confirmation on a recognized connect/create previews; confirmation binds account, repository, visibility, current origin and local-only state; local_only stops further automatic pushes; does not push"),
-    "GET /api/ui/preferences": Shape("200:UiPreferencesResponse"),
+    "GET /api/ui/preferences": Shape("200:UiPreferencesResponse 304:empty", headers="If-None-Match",
+                                     note="private, no-store; readable saved data has a weak ETag; naming its tag (weak or strong, also in a list) gets an empty 304; * alone does not"),
     "GET /api/ui/contributions": Shape("200:UiContributionsResponse", note="live contributions, offers and owner preferences; no-store"),
     "POST /api/ui/preferences": Shape("200:UiPreferencesResponse 400,503:ErrorResponse", "json"),
     "POST /api/ui/holds": Shape("200:UiHoldsResponse 400,503:ErrorResponse", "UiHoldsRequest",
@@ -349,6 +374,37 @@ HTTP_SHAPES: dict[str, Shape] = {
                                          note="the OS sign-in entry; 409 when unavailable on this host"),
     "GET /api/desktop/background": Shape("200:DesktopAutostartResponse"),
     "POST /api/desktop/background": Shape(f"200:DesktopAutostartResponse {_SETTINGS_REFUSAL}", "OwnerEnabledRequest"),
+    "GET /api/windows-hosting/status": Shape("200:json", note="no-store; {supported: false} off Windows; readiness items, account, first_connect, server, door, operation, managed_keys"),
+    "POST /api/windows-hosting/enable": Shape("200:json 400,403,409,501:ErrorResponse", "WindowsHostingEnableRequest",
+                                              note="{enabled, force?, approval}; each step reports its own result; 409 cli_foreign; 403/409 approval"),
+    "POST /api/windows-hosting/setup": Shape("202:json 400,403,409,501,503:ErrorResponse", "WindowsHostingSetupPressRequest",
+                                             note="{key?, interfaces?, approval}; {operation_id, comment_dropped}; one UAC prompt in a worker; poll the status operation"),
+    "POST /api/windows-hosting/undo": Shape("202:json 400,403,409,501,503:ErrorResponse", "WindowsHostingUndoRequest",
+                                            note="{approval}; reverses the recorded setup; 409 receipt_missing or receipt_invalid"),
+    "POST /api/windows-hosting/authorize-key": Shape("200,202:json 400,403,409,501,503:ErrorResponse", "WindowsHostingKeyRequest",
+                                                     note="{key, approval}; 202 with operation_id for an administrator account"),
+    "POST /api/windows-hosting/commands": Shape("200:json 400,501,503:ErrorResponse", "WindowsHostingSetupRequest",
+                                                note="{key?, interfaces?}; the Copy commands text; changes nothing"),
+    "POST /api/windows-hosting/preview": Shape("200:WindowsHostingPreviewResponse 400,409,501,503:ErrorResponse", "WindowsHostingPreviewRequest",
+                                               note="no-store; the server's words for one change; changes nothing; approved in the desktop app on this PC or, when remote, with a passkey"),
+    "GET /api/windows-hosting/preview/{preview_id}": Shape("200:json 404:ErrorResponse",
+                                                           note="no-store; WindowsHostingPreviewResponse, {supported: false} off Windows; passive"),
+    "POST /api/windows-hosting/revoke-key": Shape("200:json 400,403,409,501,503:ErrorResponse", "WindowsHostingRevokeKeyRequest",
+                                                  note="{sha, approval}; removes one key Ouroboros added to this account's own key file; 409 key_not_managed or elevation_not_delegated"),
+    "GET /api/windows-hosting/passkeys": Shape("200:json 503:ErrorResponse",
+                                               note="no-store; {available, unavailable_reason, max, passkeys, pending}; never a public key"),
+    "POST /api/windows-hosting/passkeys/register/begin": Shape("200:json 400,409,501,503:ErrorResponse", "WindowsHostingPasskeyNameRequest",
+                                                               note="{token, options}: WebAuthn creation options for the request's https Origin; user verification required"),
+    "POST /api/windows-hosting/passkeys/register/finish": Shape("200:json 400,409,501,503:ErrorResponse", "WindowsHostingPasskeyCeremonyRequest",
+                                                                note="{pending_id, code, fingerprint}; pending until an approved add_passkey change adds it"),
+    "POST /api/windows-hosting/passkeys/add": Shape("200:json 400,403,409,501,503:ErrorResponse", "WindowsHostingPasskeyAddRequest",
+                                                    note="{pending, approval}; the passkeys view"),
+    "POST /api/windows-hosting/passkeys/remove": Shape("200:json 400,403,404,409,501,503:ErrorResponse", "WindowsHostingPasskeyRemoveRequest",
+                                                       note="{id?, approval}; without id removes every passkey; withdraws their unused approvals"),
+    "POST /api/windows-hosting/passkeys/approve/begin": Shape("200:json 400,404,409,501,503:ErrorResponse", "WindowsHostingPasskeyApproveRequest",
+                                                              note="{token, options}; 409 elevation_not_delegated, approval_local_only, approval_stale, passkey_none or passkey_site_unusable"),
+    "POST /api/windows-hosting/passkeys/approve/finish": Shape("200:json 400,409,501,503:ErrorResponse", "WindowsHostingPasskeyCeremonyRequest",
+                                                               note="{approved, preview_id}; the press then uses the approval once"),
     "POST /api/owner/runtime-mode": Shape(f"200:OwnerRuntimeModeResponse {_SETTINGS_REFUSAL}", "OwnerRuntimeModeRequest"),
     "POST /api/owner/auto-grant": Shape(f"200:OwnerAutoGrantResponse {_SETTINGS_REFUSAL}", "OwnerEnabledRequest"),
     "POST /api/owner/context-mode": Shape(f"200:OwnerContextModeResponse {_SETTINGS_REFUSAL} 404:SettingsWriteRefusal", "OwnerContextModeRequest"),
@@ -420,6 +476,10 @@ HTTP_SHAPES: dict[str, Shape] = {
                                             note="the accepting side's call {link_id, install_id, url | session, "
                                                  "key_sha256, label?, may_start?, protocol?} under the one-time "
                                                  "invitation token (main port for v1, letters door for v2)"),
+    "GET /api/peer-links/door": Shape(
+        "200:json 400,403,501,503:PeerLinkRefusal",
+        note="owner door, read only: the running TLS letters door {transport, door_port, socket_path, "
+             "door_cert_sha256}; peer_door_not_running when none runs"),
     "GET /api/peer-links/{link_id}": Shape(
         "200:PeerLinkIntroResponse 403,503:PeerLinkRefusal",
         note="owner-only local pairing read with ssh_auto, ssh_alias and transport; no place/channel materialization"),
@@ -441,16 +501,17 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="read-only; every status carries the same shape; state hard_block is a refusal; destination "
              "{source_id, mode} picks where it would go (default: the skill's origin, else the hub)"),
     "GET /api/model-catalog": Shape("200:ModelCatalogResponse|ModelProcessingResponse 400:ErrorResponse",
-                                    query="view provider_id source_id harness_id credential_profile_id processing_model",
+                                    query="view provider_id source_id harness_id credential_profile_id processing_model contexts",
                                     note="read-only; a provider that failed is an errors row, not a failed read; "
-                                         "processing_model answers ModelProcessingResponse for that one route"),
-    "POST /api/providers/test": Shape("200:ProviderTestResponse 400:ErrorResponse", "ProviderTestRequest",
-                                      note="a failed probe is 200 with ok false; nothing is saved"),
+                                         "processing_model answers ModelProcessingResponse for that one route; "
+                                         "contexts=1 rides harness_id=cursor only, else 400"),
+    "POST /api/providers/test": Shape("200:ProviderTestResponse 400,409:ErrorResponse", "ProviderTestRequest",
+                                      note="an outdated edit refuses before discovery; a failed probe is 200 with ok false; nothing is saved"),
     "POST /api/tasks": Shape(
         f"200:TaskCreateResponse {_TASK_ERRORS} 422:TaskCreateResponse", "TaskCreateRequest",
         note="task_id is the operation identity; 503 status unconfirmed is an unknown outcome: never resend under a new id"),
     "GET /api/tasks": Shape("200:TaskListResponse 503:ErrorResponse", query="status limit queue_only"),
-    "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse"),
+    "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse", query="review_wait"),
     "GET /api/tasks/{task_id}/artifacts/{name}": Shape(
         "200,206:file 400,404,409,410,500,503:ErrorResponse", query="relpath archive source letter", headers="Range",
         note="Range supported; x-ouroboros-artifact-sha256 when the bytes are verified; ?letter=<letter id> with "
@@ -487,9 +548,13 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/tasks/{task_id}/resume": Shape("200:TaskResumeResponse 400,404,409,503:ErrorResponse", "TaskResumeRequest",
                                               note="a budget-paused task; not idempotent: a repeat is refused; "
                                                    "a 409 may list acceptable_unknown ids to name in the body; "
+                                                   "a malformed body answers 400 naming the field; supervisor "
+                                                   "store/authority refusals, including root_accounting_unavailable, "
+                                                   "answer 503 with resume_refused:true and their own message (a record may "
+                                                   "already be written); proven exhaustion is 409; an unmarked 503 is unknown; "
                                                    "an owner Resume at an own wake's allowance may include consciousness_resume"),
     "POST /api/decisions": Shape(
-        "200,202:DecisionResponse 400,404:ErrorResponse 409:DecisionResponse|ErrorResponse 501,503:ErrorResponse",
+        "200,202:DecisionResponse 400,404,501:ErrorResponse 409,503:DecisionResponse|ErrorResponse",
         "DecisionRequest", note="request_id is the idempotency key; the first answer wins (a card press: unless once)"),
     "POST /api/decisions/secret": Shape(
         "200:SecretDecisionResponse 400,404,409,500,503:SecretDecisionResponse", "SecretDecisionRequest",
@@ -520,19 +585,22 @@ HTTP_SHAPES: dict[str, Shape] = {
     "DELETE /api/chat/upload": Shape("200:ChatUploadDeleteResponse 400,404,409:ErrorResponse", "ChatUploadDeleteRequest",
                                      note="pending uploads only; a repeat answers 404"),
     "GET /api/projects": Shape("200:ProjectListResponse 500:ErrorResponse", query="all chat_id id"),
-    "POST /api/projects": Shape("200:ProjectCreateResponse 400,401,409,500:ErrorResponse", "ProjectCreateRequest",
-                                note="401 error_code auth_required: the git clone needs credentials (not the network gate)"),
+    "POST /api/projects": Shape("200:ProjectCreateResponse 400,401,409,500,503:ErrorResponse", "ProjectCreateRequest",
+                                note="401 error_code auth_required: the git clone needs credentials (not the network gate); "
+                                     "503 error_code project_folder_unsettled: no project registered; "
+                                     "with init_git inspect the folder before retrying"),
     "POST /api/projects/from-task": Shape("200:ProjectFromTaskResponse 400,409,500:ErrorResponse", "ProjectFromTaskRequest",
                                           note="409 reason_code: a naming refusal that leaves the work in Main (error is its one "
                                                "sentence), stale routing, or the task belongs to another project"),
     "POST /api/projects/{project_id}/update": Shape("200:ProjectUpdateResponse 400,404,409,500:ErrorResponse",
                                                     "ProjectUpdateRequest"),
     "POST /api/projects/{project_id}/delete": Shape("200:ProjectDeleteResponse 404,500:ErrorResponse"),
-    "GET /api/projects/{project_id}/folder": Shape("200:ProjectFolderResponse 404,500:ErrorResponse",
-                                                   note="reads this one room's folder; no other route stats a folder"),
+    "GET /api/projects/{project_id}/folder": Shape("200:ProjectFolderResponse 404,500,503:ErrorResponse",
+                                                   note="inspects one room's folder; 503 error_code project_folder_unsettled if unfinished"),
     "POST /api/projects/{project_id}/folder": Shape(
-        "200:ProjectFolderResponse 400,404,409,500:ErrorResponse", "ProjectFolderRequest",
-        note="409 reason_code stale, changed or not_offered: read the folder again; 400 invalid_folder"),
+        "200:ProjectFolderResponse 400,404,409,500,503:ErrorResponse", "ProjectFolderRequest",
+        note="409 reason_code stale, changed or not_offered: read the folder again; 400 invalid_folder; "
+             "503 error_code project_folder_unsettled before writing; 200 folder_error after saving: read again"),
     "GET /api/fs/dirs": Shape("200:FsDirsResponse 400,403,404,500:ErrorResponse", query="path"),
     "GET /api/files/list": Shape(f"200:FileBrowserListResponse {_FILE_ERRORS}", query="path filter"),
     "GET /api/files/read": Shape(f"200:FileBrowserReadResponse {_FILE_ERRORS}", query="path"),
@@ -575,8 +643,8 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/skills/daemons": Shape("200:SkillDaemonsResponse 500:ErrorResponse"),
     "GET /api/skills/lifecycle-queue": Shape("200:SkillLifecycleQueueResponse"),
     "POST /api/skills/{skill}/review": Shape(
-        "200:SkillReviewResponse 400:ErrorResponse", "SkillReviewRequest",
-        note=f"the review runs inside the request (minutes); a duplicate is status pending; {_IN_LANE}"),
+        "200,409:SkillReviewResponse 400:ErrorResponse", "SkillReviewRequest",
+        note=f"a duplicate joins the running review; another revision returns 409; {_IN_LANE}"),
     "GET /api/skills/{skill}/review-history/{job_id}": Shape("200:SkillReviewHistoryDetailResponse 400,404,503:ErrorResponse"),
     "POST /api/skills/{skill}/grants": Shape(f"200:SkillGrantResponse {_SKILL_REFUSAL}", "SkillGrantRequest", note=_IN_LANE),
     "GET /api/skills/{skill}/mcp-connect": Shape("200,400,403,404,409:SkillMcpConnectPreviewResponse",
@@ -632,14 +700,14 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/onboarding/starter-skills": Shape("200:StarterSkillsResponse 500:ErrorResponse",
                                                 note="local data; may start a background fetch of the hub"),
     "GET /api/schedules": Shape("200:ScheduledTasksResponse 503:ErrorResponse"),
-    "POST /api/schedules": Shape("200:ScheduleUpsertResponse 400,409:ErrorResponse", "ScheduleUpsertRequest"),
+    "POST /api/schedules": Shape("200:ScheduleUpsertResponse 400:ErrorResponse 409:ScheduleUpsertConflict", "ScheduleUpsertRequest"),
     "POST /api/schedules/{schedule_id}/action": Shape("200:ScheduleActionResponse 400:ErrorResponse",
                                                       "ScheduleActionRequest"),
     "DELETE /api/schedules/{schedule_id}": Shape("200:ScheduleActionResponse 400:ErrorResponse"),
     "POST /api/command": Shape(
-        "200:CommandResponse|AgentNoteResponse 400,409:CommandRefusal 503:ErrorResponse|CommandRefusal",
+        "200:CommandResponse|AgentNoteResponse 400,404,409:CommandRefusal 503:ErrorResponse|CommandRefusal",
         "CommandRequest|AgentNoteRequest",
-        note="queued, not done, except /panic: accepted immediately, never queued; /panic and /restart may end the connection before or after the answer; an agent note is saved, then queued, and never a command"),
+        note="queued, not done, except /panic: never queued, 200 persisted: true once latched and saved for the next start (a bare 200 from an older core confirms no save), 503 panic_unconfirmed while it stops with its save unconfirmed: durability unknown, it may still be saved (never resend); /panic and /restart may end the connection before or after the answer; an agent note is saved, then queued, and never a command"),
     "GET /api/reset": Shape("200:ResetResponse"),
     "POST /api/reset": Shape("400,409:ErrorResponse", "ResetRequest",
                              note="legacy path: refused; the versioned request is POST /api/reset/v1"),
@@ -658,7 +726,8 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:UpdateDescriptionResponse|UpdateDescriptionLatestResponse 400,409,503:UpdateDescriptionErrorResponse "
         "500:ErrorResponse", "UpdateDescriptionRequest",
         note="admits at most one ordinary Main task that writes the description; write/rewrite answer 409 while a "
-             "requested one runs, latest checks first and answers for the range found; never repeats on its own"),
+             "requested one runs, latest checks first and answers for the range found, offer answers for the update "
+             "shown without a fetch (409 offer_changed, 503 offer_unavailable); never repeats on its own"),
     "POST /api/update/apply": Shape(
         "200:UpdateApplySuccessResponse 400,403:ErrorResponse 409,500:UpdateApplyErrorResponse", "UpdateApplyRequest",
         note="200: inspect status (manual, assisted_started, restart_required, or ok with restarting); adoption requires the landed transaction/merge identity and running_sha after startup"),
@@ -667,17 +736,29 @@ HTTP_SHAPES: dict[str, Shape] = {
                                      note="503: the ledger is unavailable (accounting.available false); spend is unknown, not zero; "
                                           "?period=24h|7d|30d adds a rolling view; project_days=main|unassigned|project:<id> "
                                           "adds a calendar view (days=7|30, default 7), or a selector-bound refusal even on 503; "
-                                          "view=project_days answers CostProjectDaysResponse, that view alone, its refusal too"),
+                                          "view=project_days answers CostProjectDaysResponse, that view alone, its refusal too; "
+                                          "route_preferences lists Ouroboros's saved per-route provider preferences even when spend is zero"),
+    "GET /api/route-observation": Shape("200:RouteObservationResponse 400,500:ErrorResponse",
+                                        query="route subagent_id role period refresh_catalog",
+                                        note="bounded read-only observation of active serving controls, OpenRouter endpoint claims, "
+                                             "usage ledger facts and conditional cold/warm arithmetic; refresh_catalog=true refreshes "
+                                             "OpenRouter endpoints only on OpenRouter routes"),
+    "DELETE /api/route-preferences": Shape("200:RoutePreferencesClearResponse 400,409,500:ErrorResponse",
+                                           query="route",
+                                           note="clears Ouroboros's saved standing provider preference for one route (?route=) or all routes "
+                                                "without changing owner Settings; 409 when OUROBOROS_SETTINGS_SHA256 pins the run"),
     "GET /api/storage": Shape("200:StorageResponse", query="count",
                               note="passive; ?count=<finished_at> omits a count the client already holds"),
     "POST /api/storage/measure": Shape("202:StorageResponse", note="starts one count in a child, or joins the running one"),
     "POST /api/storage/measure/cancel": Shape("202:StorageResponse", note="kills the running count; the saved count stays"),
     "POST /api/storage/free/preview": Shape("202:StorageResponse",
-                                            note="a pure preview of what the retirers would remove now; a second preview joins"),
+                                            note="a pure preview of what the retirers would remove now, ready without sizes; a second preview joins"),
+    "POST /api/storage/free/measure": Shape("202:StorageResponse", "StorageFreeMeasureRequest",
+                                            note="counts the ready plan's sizes, nothing else; a complete count is its next revision"),
     "POST /api/storage/free": Shape("202:StorageResponse", "StorageFreeRequest",
-                                    note="frees exactly the previewed items, the named groups, or the manual discards with accept_loss; started/reason say whether it ran"),
-    "POST /api/storage/free/cancel": Shape("202:StorageResponse", note="stops the listing or the run; what was freed stays freed"),
-    "GET /api/storage/free/items": Shape("200:StorageFreeItemsResponse 400,409:ErrorResponse", query="plan,view,cursor,limit,version",
+                                    note="frees exactly the previewed items, the named groups, or the manual discards with accept_loss at free.version; started/reason say whether it ran"),
+    "POST /api/storage/free/cancel": Shape("202:StorageResponse", "StorageFreeCancelRequest", note="requests Stop of free.operation; free.stop reports intent and outcome; what was freed stays freed"),
+    "GET /api/storage/free/items": Shape("200:StorageFreeItemsResponse 400,409:ErrorResponse", query="plan view cursor limit version",
                                          note="one page of the held plan; version moved: 409 view_changed, restart from cursor 0"),
     "GET /api/services/kept": Shape("200:KeptServicesResponse",
                                     note="what tasks left running, read now from process custody; complete false: the list may miss one"),
@@ -706,6 +787,11 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/mcp/sign-in": Shape("200:McpSignInResponse 400,404:ErrorResponse", "McpSignInRequest",
                                    note="begin answers the provider page; a refused step is 200 with ok false (not_sent: repeat "
                                         "it once fixed)"),
+    "GET /auth/mcp-client.json": Shape("200:json 404:text",
+                                       note="public OAuth client ID metadata document {client_id (this address), client_name, "
+                                            "redirect_uris, grant_types, response_types, token_endpoint_auth_method none, "
+                                            "token_endpoint_auth_methods_supported [none], application_type web}; 404 while "
+                                            "OUROBOROS_MCP_PUBLIC_BASE names no usable origin"),
     "POST /api/sign-in": Shape("200:SignInResponse 400,404:ErrorResponse", "SignInRequest",
                                note="a skill's service sign-in; begin answers the provider page; a refused step "
                                     "is 200 with ok false"),
@@ -756,8 +842,9 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:RemoteCopyReleaseResponse 409:ErrorResponse", note="lets go the files its record names now, so its host "
         "copy may be removed once nothing else holds it; a record it cannot read or change is refused, nothing let go"),
     "GET /api/update/remote-impact": Shape(
-        "200:RemoteImpactResponse", query="target", note="what a code change to target does to connected computers, "
-        "read before Restore, Replace or Update Apply is confirmed; the same report the door says in Main"),
+        "200:RemoteImpactResponse", query="target engine", note="what a code change to target does to connected "
+        "computers (the same report the door says in Main), read before Restore, Replace or Update Apply is confirmed; "
+        "engine=1 (Restore) adds this computer's own engine (engine): passive, one attach-only handshake, never a start"),
     "GET /api/claudexor/maintenance/harnesses": Shape(
         "200:ClaudexorMaintenanceInventory 400,503:ClaudexorMaintenanceProblem", query="harness fresh checkLatest",
         note=f"passive; an engine refusal keeps the engine's status; {_ENGINE}"),
@@ -777,6 +864,13 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:ClaudexorAccountResetReceipt 400:ErrorResponse 409:ClaudexorProblem 503:ClaudexorProblem|ErrorResponse",
         "ClaudexorAccountResetRequest", headers="Idempotency-Key!",
         note="the same key and body replay one receipt; after a lost answer resend both or read the receipt"),
+    "GET /api/owner/claudexor/account-credits": Shape(
+        "200:ClaudexorAccountCredits 400,401,403,404,409,501,503:ClaudexorProblem|ErrorResponse", query="model",
+        note="passive and not cached; 501 means unsupported; eligibility does not grant a send"),
+    "PATCH /api/owner/claudexor/account-credits": Shape(
+        "200:ClaudexorAccountCredits 400,401,403,404,409,501,503:ClaudexorProblem|ErrorResponse",
+        "ClaudexorAccountCreditsPatchRequest",
+        note="owner write; reread GET after 409 or an unconfirmed result; never retry blindly"),
     "GET /api/claudexor/account-resets/{operation_id}": Shape(
         "200:ClaudexorAccountResetReceipt 404:ClaudexorProblem 503:ClaudexorProblem|ErrorResponse",
         note="poll while state is running"),
@@ -837,7 +931,7 @@ WS_SHAPES: dict[str, tuple[str, str]] = {
     "command": ("CommandInbound", ""),
     "conversation_finished": ("", "ConversationFinishedOutbound"),
     "connection_profile": ("", "ConnectionProfileOutbound"),
-    "panic_accepted": ("", "PanicAcceptedOutbound"),
+    "panic_accepted": ("", "PanicAcceptedOutbound"),  # always persisted: true; a bare frame (older core) confirms no save
     "photo": ("", "PhotoOutbound"),
     "video": ("", "VideoOutbound"),
     "document": ("", "DocumentOutbound"),

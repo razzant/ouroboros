@@ -6,6 +6,7 @@ an authored compactor, whose integration is a separate boundary.
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import copy
 import dataclasses
 import hashlib
@@ -40,14 +41,13 @@ def bodies(messages):
 
 
 def core(*, extra=(), memory=False):
-    from ouroboros.memory_view import snapshot_json
     from tests import _memory_view_synthetic as syn
 
     snapshot = syn.snapshot(story=syn.pages(2, 8_000))
     return cf.ContextCore(base_prompt="SYSTEM", bible_md="BIBLE", body_map="MAP", development_md="DEV",
         semi_stable_text="IDENTITY", dynamic_text="MANDATORY CURRENT INDEX", user_content_json=json.dumps("ASSIGNMENT"),
         supplementary_messages_json=json.dumps(extra, ensure_ascii=False),
-        memory_view_json=snapshot_json(snapshot) if memory else "")
+        memory_view=canonical_view(snapshot) if memory else None)
 
 
 def plan_for(snapshot, monkeypatch, *, preferred="max", window=1_000_000, data_root=None):

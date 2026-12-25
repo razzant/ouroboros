@@ -194,7 +194,7 @@ def asking_connector(monkeypatch, tmp_path):
         "requested_keys": ["TELEGRAM_PUBLIC_BOT_TOKEN"],
         "granted_keys": ["TELEGRAM_PUBLIC_BOT_TOKEN"] if saved["readable"] else []})
 
-    async def authenticated(_ctx, token, permission=""):
+    async def authenticated(_ctx, token, permission="", *, allow_watch_sign_in=False):
         return "telegram-bot", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     with TestClient(host_service.create_host_service_app(tmp_path)) as client:

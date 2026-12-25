@@ -162,9 +162,10 @@ def test_runtime_data_drive_word_guess_is_light_only_for_a_top_level_principal(p
 
 
 def test_explicit_redirect_outside_every_root_is_still_fenced_and_names_the_writable_roots(principal, monkeypatch):
-    """The surviving top-level fence is EVIDENCE-based: a real output redirect is
-    explicit shell syntax, not a guess. Its refusal names the reason and every
-    root this task may write (task_drive / artifact_store paths included)."""
+    """Both directions (owner 21.09 5A + 10.12 4B/1B): under a user_files jail (the ``principal``
+    fixture), an explicit redirect outside home stays fenced and names every writable root; on an
+    unjailed local install the same host-shell reach admits outside-home redirects while runtime
+    data stays fenced."""
     registry, _ctx, home, _system, data, scratch = principal
     _mode(monkeypatch, "advanced")
     target = scratch / "redirected.txt"
@@ -176,3 +177,14 @@ def test_explicit_redirect_outside_every_root_is_still_fenced_and_names_the_writ
     assert f"task_drive={data.resolve() / 'task_drives' / 'fence-5a'}" in result.text
     assert "artifact_store=" in result.text and f"user_files={home.resolve()}" in result.text
     assert "outside the user_files home" in result.text  # the real reason user_files declined it
+
+    # Unjailed local host-shell principal: outside-home redirect aligns with user_files write reach;
+    # runtime data remains blocked.
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    allowed = registry.execute_result(
+        "run_command", {"cmd": ["sh", "-c", f"printf x > {shlex.quote(str(target))}"], "cwd": str(home / "project")})
+    assert allowed.status == "ok" and target.exists(), allowed.text
+    planted = data / "logs" / "unjailed_redirect.jsonl"
+    fenced = registry.execute_result(
+        "run_command", {"cmd": ["sh", "-c", f"printf x > {shlex.quote(str(planted))}"], "cwd": str(home / "project")})
+    assert fenced.status == "blocked" and not planted.exists(), fenced.text

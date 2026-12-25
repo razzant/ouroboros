@@ -83,6 +83,8 @@ def _resource_hold(host, clock, monkeypatch, kind, *, deadline=True):  # noqa: F
     if kind == "global_budget":
         with monkeypatch.context() as fault:
             fault.setattr("supervisor.state.budget_remaining", lambda *_a, **_kw: 0)
+            fault.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                          lambda works, **_k: dict.fromkeys(works, True))
             workers.assign_tasks()
         assert task["_budget_pause"]["status"] == "paused_before_dispatch"
         assert task["_budget_pause"]["replay_safe"] is True
@@ -172,6 +174,8 @@ def test_api_queued_deadline_uses_real_admission_receipt(host, clock, tmp_path, 
     if held == "global_budget":
         with monkeypatch.context() as fault:
             fault.setattr("supervisor.state.budget_remaining", lambda *_a, **_kw: 0)
+            fault.setattr("ouroboros.usage_admission.global_limit_refusals",  # the tick's answer: its route pays
+                          lambda works, **_k: dict.fromkeys(works, True))
             workers.assign_tasks()
         assert task["_budget_pause"]["replay_safe"] is True
     else:
